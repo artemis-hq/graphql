@@ -18,9 +18,8 @@ pub(crate) enum MetaPath<'a> {
     /// `#server::schema` (used by the unified derives `SimpleObject`,
     /// `InputObject`, `Enum`, `Scalar`, which depend only on `artemis-server`).
     ServerSchema(CratePath<'a>),
-    /// `#cf` (used by `artemis-code-first` macros `#[object]`, `Union`,
-    /// `Interface`, which re-export `artemis_server::schema::*`).
-    CodeFirst(Option<&'a Type>),
+    /// A local `use ... as <alias>;` bound inside a generated function body.
+    Alias(&'static str),
 }
 
 impl MetaPath<'_> {
@@ -31,14 +30,7 @@ impl MetaPath<'_> {
                 emit::colon2(out, span);
                 emit::ident(out, "schema", span);
             }
-            Self::CodeFirst(cf) => {
-                if let Some(ty) = cf {
-                    ty.to_tokens(out);
-                } else {
-                    emit::colon2(out, span);
-                    emit::ident(out, "artemis_code_first", span);
-                }
-            }
+            Self::Alias(ident) => emit::ident(out, ident, span),
         }
     }
 }
@@ -296,27 +288,32 @@ impl ArgDefault {
         }
     }
 
-    /// Emit `.default_value(...)` directly into `out`.
-    pub(crate) fn emit_call(
-        &self,
+    /// Emit an `Option<ast::Value>` expression (`Some(...)` or `None`) directly
+    /// into `out`.
+    pub(crate) fn emit_opt_ast(
+        opt: Option<&Self>,
         meta: MetaPath<'_>,
         server: CratePath<'_>,
         out: &mut TokenStream,
     ) {
         let cs = Span::call_site();
-        emit::punct(out, '.', Spacing::Alone, cs);
-        emit::ident(out, "default_value", cs);
-        emit::group(out, Delimiter::Parenthesis, cs, |d| match self {
-            Self::Sdl(sdl) => {
-                meta.emit(d, cs);
-                emit::colon2(d, cs);
-                emit::ident(d, "parse_const_value", cs);
-                emit::group(d, Delimiter::Parenthesis, cs, |s| sdl.to_tokens(s));
+        match opt {
+            None => emit::path(out, &["core", "option", "Option", "None"], cs),
+            Some(def) => {
+                emit::path(out, &["core", "option", "Option", "Some"], cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |d| match def {
+                    Self::Sdl(sdl) => {
+                        meta.emit(d, cs);
+                        emit::colon2(d, cs);
+                        emit::ident(d, "parse_const_value", cs);
+                        emit::group(d, Delimiter::Parenthesis, cs, |s| sdl.to_tokens(s));
+                    }
+                    Self::Expr(expr) => {
+                        emit_default_expr_to_ast(expr, meta, server, d);
+                    }
+                });
             }
-            Self::Expr(expr) => {
-                emit_default_expr_to_ast(expr, meta, server, d);
-            }
-        });
+        }
     }
 }
 
@@ -412,12 +409,28 @@ pub(crate) enum Directive {
 }
 
 impl Directive {
+    /// The Apollo Federation 2 `@link` import string for this directive, if any.
+    pub(crate) const fn federation_import(&self) -> Option<&'static str> {
+        match self {
+            Self::Key { .. } => Some("@key"),
+            Self::Shareable => Some("@shareable"),
+            Self::External => Some("@external"),
+            Self::Requires(_) => Some("@requires"),
+            Self::Provides(_) => Some("@provides"),
+            Self::OverrideFrom { .. } => Some("@override"),
+            Self::Inaccessible => Some("@inaccessible"),
+            Self::Tag(_) => Some("@tag"),
+            Self::InterfaceObject => Some("@interfaceObject"),
+            Self::Deprecated(_) | Self::OneOf | Self::SpecifiedBy(_) | Self::Raw(_) => None,
+        }
+    }
+
     #[allow(clippy::too_many_lines)]
-    pub(crate) fn emit(&self, meta: MetaPath<'_>, out: &mut TokenStream) {
+    pub(crate) fn emit_ast(&self, meta: MetaPath<'_>, out: &mut TokenStream) {
         let cs = Span::call_site();
         meta.emit(out, cs);
         emit::colon2(out, cs);
-        emit::ident(out, "DirectiveMeta", cs);
+        emit::ident(out, "AstDirective", cs);
         emit::colon2(out, cs);
         match self {
             Self::Deprecated(reason) => {
@@ -427,14 +440,7 @@ impl Directive {
                         emit::path(a, &["core", "option", "Option", "Some"], cs);
                         emit::group(a, Delimiter::Parenthesis, cs, |s| emit::str_lit(s, r, cs));
                     } else {
-                        emit::path(a, &["core", "option", "Option"], cs);
-                        emit::colon2(a, cs);
-                        emit::punct(a, '<', Spacing::Alone, cs);
-                        emit::punct(a, '&', Spacing::Alone, cs);
-                        emit::ident(a, "str", cs);
-                        emit::punct(a, '>', Spacing::Alone, cs);
-                        emit::colon2(a, cs);
-                        emit::ident(a, "None", cs);
+                        emit::path(a, &["core", "option", "Option", "None"], cs);
                     }
                 });
             }
@@ -479,14 +485,7 @@ impl Directive {
                         emit::path(a, &["core", "option", "Option", "Some"], cs);
                         emit::group(a, Delimiter::Parenthesis, cs, |s| l.to_tokens(s));
                     } else {
-                        emit::path(a, &["core", "option", "Option"], cs);
-                        emit::colon2(a, cs);
-                        emit::punct(a, '<', Spacing::Alone, cs);
-                        emit::punct(a, '&', Spacing::Alone, cs);
-                        emit::ident(a, "str", cs);
-                        emit::punct(a, '>', Spacing::Alone, cs);
-                        emit::colon2(a, cs);
-                        emit::ident(a, "None", cs);
+                        emit::path(a, &["core", "option", "Option", "None"], cs);
                     }
                 });
             }
@@ -704,24 +703,35 @@ impl Directives {
         }
     }
 
-    /// Emit `.directive(...)` builder calls directly into `out`.
-    pub(crate) fn emit_calls(&self, meta: MetaPath<'_>, out: &mut TokenStream) {
-        let cs = Span::call_site();
+    /// Push every distinct federation import from this directive list into `out`.
+    pub(crate) fn collect_fed_imports(&self, out: &mut Vec<&'static str>) {
         for d in &self.items {
-            emit::punct(out, '.', Spacing::Alone, cs);
-            emit::ident(out, "directive", cs);
-            emit::group(out, Delimiter::Parenthesis, cs, |a| d.emit(meta, a));
+            if let Some(imp) = d.federation_import()
+                && !out.contains(&imp)
+            {
+                out.push(imp);
+            }
         }
     }
 
-    /// Emit comma-separated `DirectiveMeta` expressions directly into `out`.
-    pub(crate) fn emit_vec_items(&self, meta: MetaPath<'_>, out: &mut TokenStream) {
+    /// Emit `Vec<ast::Directive>` (`::std::vec::Vec::new()` when empty, or
+    /// `::std::vec![...]` when non-empty) directly into `out`.
+    pub(crate) fn emit_ast_vec(&self, meta: MetaPath<'_>, out: &mut TokenStream) {
         let cs = Span::call_site();
-        for (i, d) in self.items.iter().enumerate() {
-            if i > 0 {
-                emit::punct(out, ',', Spacing::Alone, cs);
-            }
-            d.emit(meta, out);
+        if self.items.is_empty() {
+            emit::path(out, &["std", "vec", "Vec", "new"], cs);
+            emit::group(out, Delimiter::Parenthesis, cs, |_| {});
+        } else {
+            emit::path(out, &["std", "vec"], cs);
+            emit::punct(out, '!', Spacing::Alone, cs);
+            emit::group(out, Delimiter::Bracket, cs, |items| {
+                for (i, d) in self.items.iter().enumerate() {
+                    if i > 0 {
+                        emit::punct(items, ',', Spacing::Alone, cs);
+                    }
+                    d.emit_ast(meta, items);
+                }
+            });
         }
     }
 }
@@ -813,10 +823,10 @@ pub(crate) fn emit_default_expr_to_ast(
     out: &mut TokenStream,
 ) {
     let cs = Span::call_site();
-    let emit_parse = |s: &str, out: &mut TokenStream| {
+    let emit_helper_str = |helper: &str, s: &str, out: &mut TokenStream| {
         meta.emit(out, cs);
         emit::colon2(out, cs);
-        emit::ident(out, "parse_const_value", cs);
+        emit::ident(out, helper, cs);
         emit::group(out, Delimiter::Parenthesis, cs, |a| emit::str_lit(a, s, cs));
     };
     let emit_fallback = |out: &mut TokenStream| {
@@ -835,13 +845,20 @@ pub(crate) fn emit_default_expr_to_ast(
     };
     match expr {
         Expr::Lit(el) => match &el.lit {
-            Lit::Int(i) => emit_parse(i.base10_digits(), out),
-            Lit::Float(f) => emit_parse(f.base10_digits(), out),
-            Lit::Bool(b) => emit_parse(if b.value { "true" } else { "false" }, out),
+            Lit::Int(i) => emit_helper_str("ast_int", i.base10_digits(), out),
+            Lit::Float(f) => emit_helper_str("ast_float", f.base10_digits(), out),
+            Lit::Bool(b) => {
+                meta.emit(out, cs);
+                emit::colon2(out, cs);
+                emit::ident(out, "ast_bool", cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |a| {
+                    emit::ident(a, if b.value { "true" } else { "false" }, cs);
+                });
+            }
             Lit::Str(s) => {
                 meta.emit(out, cs);
                 emit::colon2(out, cs);
-                emit::ident(out, "ast_string", cs);
+                emit::ident(out, "ast_str", cs);
                 emit::group(out, Delimiter::Parenthesis, cs, |a| s.to_tokens(a));
             }
             _ => emit_fallback(out),
@@ -851,11 +868,11 @@ pub(crate) fn emit_default_expr_to_ast(
                 match &el.lit {
                     Lit::Int(i) => {
                         let s = format!("-{}", i.base10_digits());
-                        emit_parse(&s, out);
+                        emit_helper_str("ast_int", &s, out);
                     }
                     Lit::Float(f) => {
                         let s = format!("-{}", f.base10_digits());
-                        emit_parse(&s, out);
+                        emit_helper_str("ast_float", &s, out);
                     }
                     _ => emit_fallback(out),
                 }
@@ -894,23 +911,43 @@ pub(crate) fn emit_type_fn(
     }
 }
 
-/// Emit `.implements("...")` builder calls directly into `out`.
-pub(crate) fn emit_implements_calls(implements: &[LitStr], out: &mut TokenStream) {
+/// Emit `&["@key", "@shareable"]` (or `&[]`) directly into `out`.
+pub(crate) fn emit_static_str_slice(items: &[&str], out: &mut TokenStream) {
     let cs = Span::call_site();
-    for i in implements {
-        emit::punct(out, '.', Spacing::Alone, cs);
-        emit::ident(out, "implements", cs);
-        emit::group(out, Delimiter::Parenthesis, cs, |a| i.to_tokens(a));
-    }
+    emit::punct(out, '&', Spacing::Alone, cs);
+    emit::group(out, Delimiter::Bracket, cs, |arr| {
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                emit::punct(arr, ',', Spacing::Alone, cs);
+            }
+            emit::str_lit(arr, item, cs);
+        }
+    });
 }
 
-/// Emit `.description("...")` directly into `out` when `desc` is `Some`.
-pub(crate) fn emit_opt_desc(desc: Option<&str>, out: &mut TokenStream) {
-    if let Some(d) = desc {
-        let cs = Span::call_site();
-        emit::punct(out, '.', Spacing::Alone, cs);
-        emit::ident(out, "description", cs);
-        emit::group(out, Delimiter::Parenthesis, cs, |a| emit::str_lit(a, d, cs));
+/// Emit `&["A", "B"]` (or `&[]`) directly into `out`.
+pub(crate) fn emit_str_slice(items: &[LitStr], out: &mut TokenStream) {
+    let cs = Span::call_site();
+    emit::punct(out, '&', Spacing::Alone, cs);
+    emit::group(out, Delimiter::Bracket, cs, |arr| {
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                emit::punct(arr, ',', Spacing::Alone, cs);
+            }
+            item.to_tokens(arr);
+        }
+    });
+}
+
+/// Emit `Option<&str>` (`Some("...")` or `None`) directly into `out`.
+pub(crate) fn emit_opt_str(desc: Option<&str>, out: &mut TokenStream) {
+    let cs = Span::call_site();
+    match desc {
+        Some(d) => {
+            emit::path(out, &["core", "option", "Option", "Some"], cs);
+            emit::group(out, Delimiter::Parenthesis, cs, |a| emit::str_lit(a, d, cs));
+        }
+        None => emit::path(out, &["core", "option", "Option", "None"], cs),
     }
 }
 

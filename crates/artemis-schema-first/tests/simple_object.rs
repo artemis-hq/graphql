@@ -832,3 +832,84 @@ fn internal_and_skipped_fields_never_leak_through_typed_object_api() {
     assert!(v.field("warehouseCode").is_none());
     assert!(v.field("internalRank").is_none());
 }
+
+#[test]
+fn enum_and_scalar_from_object_field_fast_path() {
+    use artemis_server::{FromValue, ObjectField};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Enum)]
+    enum Status {
+        Active,
+        Archived,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq, Scalar)]
+    struct Code(String);
+
+    #[derive(SimpleObject)]
+    struct Record {
+        status: Status,
+        code: Code,
+    }
+
+    let rec = Record {
+        status: Status::Archived,
+        code: Code("XYZ".to_owned()),
+    };
+    let status_fv = rec.field("status").expect("status field");
+    assert_eq!(
+        Status::from_object_field(status_fv).expect("status"),
+        Status::Archived
+    );
+    let code_fv = rec.field("code").expect("code field");
+    assert_eq!(
+        Code::from_object_field(code_fv).expect("code"),
+        Code("XYZ".to_owned())
+    );
+
+    // Error paths match `from_value`.
+    let bad_enum = Status::from_object_field(ObjectField::Str("UNKNOWN"));
+    assert!(bad_enum.is_err());
+    let wrong_enum_ty = Status::from_object_field(ObjectField::Int(7));
+    assert!(wrong_enum_ty.is_err());
+    let wrong_scalar_ty = Code::from_object_field(ObjectField::Boolean(true));
+    assert!(wrong_scalar_ty.is_err());
+
+    // Value::Enum & Value::String also work through ObjectField::Owned.
+    assert_eq!(
+        Status::from_object_field(ObjectField::Owned(Value::Enum("ACTIVE".into()))).expect("enum"),
+        Status::Active
+    );
+    assert_eq!(
+        Code::from_object_field(ObjectField::Owned(Code("ABC".into()).into_value())).expect("code"),
+        Code("ABC".to_owned())
+    );
+}
+
+#[test]
+fn nested_default_non_clone_simple_object_preserves_typed_identity_on_take() {
+    #[derive(Default, SimpleObject)]
+    struct NonCloneDefaultInner {
+        id: String,
+        #[graphql(skip)]
+        secret: usize,
+    }
+
+    #[derive(SimpleObject)]
+    struct OuterDefault {
+        inner: NonCloneDefaultInner,
+    }
+
+    let mut outer = OuterDefault {
+        inner: NonCloneDefaultInner {
+            id: "inner-1".to_owned(),
+            secret: 42,
+        },
+    };
+    let fv = outer.take_field("inner").expect("inner field").into_value();
+    let inner = fv
+        .downcast_ref::<NonCloneDefaultInner>()
+        .expect("Default non-Clone nested SimpleObject should be taken as Value::Typed");
+    assert_eq!(inner.id, "inner-1");
+    assert_eq!(inner.secret, 42);
+}

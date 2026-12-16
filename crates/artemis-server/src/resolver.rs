@@ -10,6 +10,7 @@ use artemis_core::{
 };
 use futures_util::FutureExt;
 
+use crate::__private::{MapErr, MapOk, SplitResult};
 use crate::context::{Ctx, Shared};
 use crate::error::Error;
 use crate::handler::AsyncCtxFn;
@@ -151,6 +152,185 @@ where
         Some(ResolveFuture::pending(fut.map(move |res| match res {
             Ok(v) => Ok(v.into_resolved_value()),
             Err(e) => Err(policy.map(e)),
+        })))
+    }
+}
+
+/// An infallible-future async resolver closure (`Fn(Ctx) -> MapOk<Fut>`).
+pub(crate) struct AsyncOkFn<F> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl<F, Fut, T> FieldResolver for AsyncOkFn<F>
+where
+    F: Fn(Ctx<'_>) -> MapOk<Fut> + Send + Sync,
+    Fut: Future<Output = T> + Send + 'static,
+    T: IntoResolvedValue,
+{
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        let fut = (self.f)(Ctx::new(&ctx, &self.shared)).0;
+        ResolveFuture::pending(fut.map(|v| Ok(v.into_resolved_value())))
+    }
+
+    fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
+        let fut = (self.f)(Ctx::new(&ctx, &self.shared)).0;
+        Some(ResolveFuture::pending(
+            fut.map(|v| Ok(v.into_resolved_value())),
+        ))
+    }
+
+    fn resolve_detached_borrowed<'a>(
+        &'a self,
+        ctx: ResolveContext<'_>,
+    ) -> Option<ResolveFuture<'a>> {
+        let fut = (self.f)(Ctx::new(&ctx, &self.shared)).0;
+        Some(ResolveFuture::pending(
+            fut.map(|v| Ok(v.into_resolved_value())),
+        ))
+    }
+}
+
+/// A fallible-setup, infallible-future async resolver closure
+/// (`Fn(Ctx) -> Result<MapOk<Fut>, Error>`).
+pub(crate) struct TryAsyncOkFn<F> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl<F, Fut, T> FieldResolver for TryAsyncOkFn<F>
+where
+    F: Fn(Ctx<'_>) -> Result<MapOk<Fut>, Error> + Send + Sync,
+    Fut: Future<Output = T> + Send + 'static,
+    T: IntoResolvedValue,
+{
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        let fut = match (self.f)(Ctx::new(&ctx, &self.shared)) {
+            Ok(fut) => fut.0,
+            Err(e) => return ResolveFuture::Ready(Err(self.shared.policy.map(e))),
+        };
+        ResolveFuture::pending(fut.map(|v| Ok(v.into_resolved_value())))
+    }
+
+    fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
+        let fut = match (self.f)(Ctx::new(&ctx, &self.shared)) {
+            Ok(fut) => fut.0,
+            Err(e) => return Some(ResolveFuture::Ready(Err(self.shared.policy.map(e)))),
+        };
+        Some(ResolveFuture::pending(
+            fut.map(|v| Ok(v.into_resolved_value())),
+        ))
+    }
+
+    fn resolve_detached_borrowed<'a>(
+        &'a self,
+        ctx: ResolveContext<'_>,
+    ) -> Option<ResolveFuture<'a>> {
+        let fut = match (self.f)(Ctx::new(&ctx, &self.shared)) {
+            Ok(fut) => fut.0,
+            Err(e) => return Some(ResolveFuture::Ready(Err(self.shared.policy.map(e)))),
+        };
+        Some(ResolveFuture::pending(
+            fut.map(|v| Ok(v.into_resolved_value())),
+        ))
+    }
+}
+
+/// A fallible-future async resolver closure (`Fn(Ctx) -> MapErr<Fut>`) where
+/// `Fut: Future<Output = Result<T, E>>` and `E: Into<Error>`.
+pub(crate) struct AsyncErrFn<F> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl<F, Fut, T, E> FieldResolver for AsyncErrFn<F>
+where
+    F: Fn(Ctx<'_>) -> MapErr<Fut> + Send + Sync,
+    Fut: Future<Output = Result<T, E>> + Send + 'static,
+    T: IntoResolvedValue,
+    E: Into<Error>,
+{
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        let fut = (self.f)(Ctx::new(&ctx, &self.shared)).0;
+        let policy = &self.shared.policy;
+        ResolveFuture::pending(fut.map(move |res| match res {
+            Ok(v) => Ok(v.into_resolved_value()),
+            Err(e) => Err(policy.map(e.into())),
+        }))
+    }
+
+    fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
+        let fut = (self.f)(Ctx::new(&ctx, &self.shared)).0;
+        let shared = Arc::clone(&self.shared);
+        Some(ResolveFuture::pending(fut.map(move |res| match res {
+            Ok(v) => Ok(v.into_resolved_value()),
+            Err(e) => Err(shared.policy.map(e.into())),
+        })))
+    }
+
+    fn resolve_detached_borrowed<'a>(
+        &'a self,
+        ctx: ResolveContext<'_>,
+    ) -> Option<ResolveFuture<'a>> {
+        let fut = (self.f)(Ctx::new(&ctx, &self.shared)).0;
+        let policy = &self.shared.policy;
+        Some(ResolveFuture::pending(fut.map(move |res| match res {
+            Ok(v) => Ok(v.into_resolved_value()),
+            Err(e) => Err(policy.map(e.into())),
+        })))
+    }
+}
+
+/// A fallible-setup, fallible-future async resolver closure
+/// (`Fn(Ctx) -> Result<MapErr<Fut>, Error>`) with `E: Into<Error>`.
+pub(crate) struct TryAsyncErrFn<F> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl<F, Fut, T, E> FieldResolver for TryAsyncErrFn<F>
+where
+    F: Fn(Ctx<'_>) -> Result<MapErr<Fut>, Error> + Send + Sync,
+    Fut: Future<Output = Result<T, E>> + Send + 'static,
+    T: IntoResolvedValue,
+    E: Into<Error>,
+{
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        let fut = match (self.f)(Ctx::new(&ctx, &self.shared)) {
+            Ok(fut) => fut.0,
+            Err(e) => return ResolveFuture::Ready(Err(self.shared.policy.map(e))),
+        };
+        let policy = &self.shared.policy;
+        ResolveFuture::pending(fut.map(move |res| match res {
+            Ok(v) => Ok(v.into_resolved_value()),
+            Err(e) => Err(policy.map(e.into())),
+        }))
+    }
+
+    fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
+        let fut = match (self.f)(Ctx::new(&ctx, &self.shared)) {
+            Ok(fut) => fut.0,
+            Err(e) => return Some(ResolveFuture::Ready(Err(self.shared.policy.map(e)))),
+        };
+        let shared = Arc::clone(&self.shared);
+        Some(ResolveFuture::pending(fut.map(move |res| match res {
+            Ok(v) => Ok(v.into_resolved_value()),
+            Err(e) => Err(shared.policy.map(e.into())),
+        })))
+    }
+
+    fn resolve_detached_borrowed<'a>(
+        &'a self,
+        ctx: ResolveContext<'_>,
+    ) -> Option<ResolveFuture<'a>> {
+        let fut = match (self.f)(Ctx::new(&ctx, &self.shared)) {
+            Ok(fut) => fut.0,
+            Err(e) => return Some(ResolveFuture::Ready(Err(self.shared.policy.map(e)))),
+        };
+        let policy = &self.shared.policy;
+        Some(ResolveFuture::pending(fut.map(move |res| match res {
+            Ok(v) => Ok(v.into_resolved_value()),
+            Err(e) => Err(policy.map(e.into())),
         })))
     }
 }
@@ -310,6 +490,105 @@ impl<R: DetachedFieldResolver> FieldResolver for DetachedAsyncFn<R> {
             Ok(v) => Ok(v.into_resolved_value()),
             Err(e) => Err(policy.map(e)),
         })))
+    }
+}
+
+/// Detached macro-generated resolver returning an infallible future (`Output = T`).
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub trait DetachedOkResolver: Send + Sync + 'static {
+    type Output: 'static;
+
+    fn resolve<'a>(
+        &'a self,
+        ctx: &Ctx<'_>,
+    ) -> Result<impl Future<Output = Self::Output> + Send + use<'a, Self>, Error>;
+}
+
+/// Detached macro-generated resolver returning a fallible future
+/// (`Output = Result<T, E>` where `E: Into<Error>`).
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub trait DetachedErrResolver: Send + Sync + 'static {
+    type Output: SplitResult + 'static;
+
+    fn resolve<'a>(
+        &'a self,
+        ctx: &Ctx<'_>,
+    ) -> Result<impl Future<Output = Self::Output> + Send + use<'a, Self>, Error>;
+}
+
+/// Adapter for [`DetachedOkResolver`] producing a single value.
+pub(crate) struct DetachedAsyncOkFn<R> {
+    pub(crate) resolver: R,
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl<R> FieldResolver for DetachedAsyncOkFn<R>
+where
+    R: DetachedOkResolver,
+    R::Output: IntoResolvedValue,
+{
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        let fut = match self.resolver.resolve(&Ctx::new(&ctx, &self.shared)) {
+            Ok(fut) => fut,
+            Err(e) => return ResolveFuture::Ready(Err(self.shared.policy.map(e))),
+        };
+        ResolveFuture::pending(fut.map(|v| Ok(v.into_resolved_value())))
+    }
+
+    fn resolve_detached_borrowed<'a>(
+        &'a self,
+        ctx: ResolveContext<'_>,
+    ) -> Option<ResolveFuture<'a>> {
+        let fut = match self.resolver.resolve(&Ctx::new(&ctx, &self.shared)) {
+            Ok(fut) => fut,
+            Err(e) => return Some(ResolveFuture::Ready(Err(self.shared.policy.map(e)))),
+        };
+        Some(ResolveFuture::pending(
+            fut.map(|v| Ok(v.into_resolved_value())),
+        ))
+    }
+}
+
+/// Adapter for [`DetachedErrResolver`] producing a single value.
+pub(crate) struct DetachedAsyncErrFn<R> {
+    pub(crate) resolver: R,
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl<R> FieldResolver for DetachedAsyncErrFn<R>
+where
+    R: DetachedErrResolver,
+    <R::Output as SplitResult>::Ok: IntoResolvedValue,
+{
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        let fut = match self.resolver.resolve(&Ctx::new(&ctx, &self.shared)) {
+            Ok(fut) => fut,
+            Err(e) => return ResolveFuture::Ready(Err(self.shared.policy.map(e))),
+        };
+        let policy = &self.shared.policy;
+        ResolveFuture::pending(fut.map(move |res| match res.split() {
+            Ok(v) => Ok(v.into_resolved_value()),
+            Err(e) => Err(policy.map(e.into())),
+        }))
+    }
+
+    fn resolve_detached_borrowed<'a>(
+        &'a self,
+        ctx: ResolveContext<'_>,
+    ) -> Option<ResolveFuture<'a>> {
+        let fut = match self.resolver.resolve(&Ctx::new(&ctx, &self.shared)) {
+            Ok(fut) => fut,
+            Err(e) => return Some(ResolveFuture::Ready(Err(self.shared.policy.map(e)))),
+        };
+        let policy = &self.shared.policy;
+        Some(ResolveFuture::pending(fut.map(
+            move |res| match res.split() {
+                Ok(v) => Ok(v.into_resolved_value()),
+                Err(e) => Err(policy.map(e.into())),
+            },
+        )))
     }
 }
 

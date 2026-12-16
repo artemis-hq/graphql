@@ -30,10 +30,12 @@ use artemis_core::{
 };
 use futures_util::{FutureExt, StreamExt};
 
+use crate::__private::{MapErr, MapOk, SplitResult};
 use crate::context::{Ctx, RequestScope, Shared};
 use crate::error::Error;
 use crate::handler::AsyncCtxFn;
 use crate::local::{IntoResolvedValue, WithLocal};
+use crate::resolver::{DetachedErrResolver, DetachedOkResolver};
 use crate::server::ServerInner;
 
 /// A boxed source stream of `T` events: `Send`, `'static`, each item an event
@@ -368,6 +370,249 @@ where
         ListStreamFuture::pending(fut.map(move |res| match res {
             Ok(stream) => Ok(map_events(stream, shared)),
             Err(e) => Err(shared.policy.map(e)),
+        }))
+    }
+}
+
+/// Infallible-future subscribe closure: `Fn(Ctx) -> MapOk<Fut>`.
+pub(crate) struct SubscribeAsyncOkFn<F, S> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _stream: PhantomData<fn() -> S>,
+}
+
+impl<F, Fut, S> SubscriptionResolver for SubscribeAsyncOkFn<F, S>
+where
+    F: Fn(Ctx<'_>) -> MapOk<Fut> + Send + Sync,
+    Fut: Future<Output = S> + Send + 'static,
+    S: Stream + Send + 'static,
+    S::Item: IntoEvent,
+{
+    fn subscribe<'a>(&'a self, ctx: ResolveContext<'a>) -> SubscribeFuture<'a> {
+        let fut = (self.f)(Ctx::new(&ctx, &self.shared)).0;
+        let shared = &self.shared;
+        SubscribeFuture::pending(fut.map(move |stream| Ok(map_events(stream, shared))))
+    }
+}
+
+/// Fallible-setup, infallible-future subscribe closure: `Fn(Ctx) -> Result<MapOk<Fut>, Error>`.
+pub(crate) struct TrySubscribeAsyncOkFn<F, S> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _stream: PhantomData<fn() -> S>,
+}
+
+impl<F, Fut, S> SubscriptionResolver for TrySubscribeAsyncOkFn<F, S>
+where
+    F: Fn(Ctx<'_>) -> Result<MapOk<Fut>, Error> + Send + Sync,
+    Fut: Future<Output = S> + Send + 'static,
+    S: Stream + Send + 'static,
+    S::Item: IntoEvent,
+{
+    fn subscribe<'a>(&'a self, ctx: ResolveContext<'a>) -> SubscribeFuture<'a> {
+        let fut = match (self.f)(Ctx::new(&ctx, &self.shared)) {
+            Ok(fut) => fut.0,
+            Err(e) => return SubscribeFuture::Ready(Err(self.shared.policy.map(e))),
+        };
+        let shared = &self.shared;
+        SubscribeFuture::pending(fut.map(move |stream| Ok(map_events(stream, shared))))
+    }
+}
+
+/// Fallible-future subscribe closure (`E: Into<Error>`): `Fn(Ctx) -> MapErr<Fut>`.
+pub(crate) struct SubscribeAsyncErrFn<F, S> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _stream: PhantomData<fn() -> S>,
+}
+
+impl<F, Fut, S, E> SubscriptionResolver for SubscribeAsyncErrFn<F, S>
+where
+    F: Fn(Ctx<'_>) -> MapErr<Fut> + Send + Sync,
+    Fut: Future<Output = Result<S, E>> + Send + 'static,
+    S: Stream + Send + 'static,
+    S::Item: IntoEvent,
+    E: Into<Error>,
+{
+    fn subscribe<'a>(&'a self, ctx: ResolveContext<'a>) -> SubscribeFuture<'a> {
+        let fut = (self.f)(Ctx::new(&ctx, &self.shared)).0;
+        let shared = &self.shared;
+        SubscribeFuture::pending(fut.map(move |res| match res {
+            Ok(stream) => Ok(map_events(stream, shared)),
+            Err(e) => Err(shared.policy.map(e.into())),
+        }))
+    }
+}
+
+/// Fallible-setup, fallible-future subscribe closure (`E: Into<Error>`).
+pub(crate) struct TrySubscribeAsyncErrFn<F, S> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _stream: PhantomData<fn() -> S>,
+}
+
+impl<F, Fut, S, E> SubscriptionResolver for TrySubscribeAsyncErrFn<F, S>
+where
+    F: Fn(Ctx<'_>) -> Result<MapErr<Fut>, Error> + Send + Sync,
+    Fut: Future<Output = Result<S, E>> + Send + 'static,
+    S: Stream + Send + 'static,
+    S::Item: IntoEvent,
+    E: Into<Error>,
+{
+    fn subscribe<'a>(&'a self, ctx: ResolveContext<'a>) -> SubscribeFuture<'a> {
+        let fut = match (self.f)(Ctx::new(&ctx, &self.shared)) {
+            Ok(fut) => fut.0,
+            Err(e) => return SubscribeFuture::Ready(Err(self.shared.policy.map(e))),
+        };
+        let shared = &self.shared;
+        SubscribeFuture::pending(fut.map(move |res| match res {
+            Ok(stream) => Ok(map_events(stream, shared)),
+            Err(e) => Err(shared.policy.map(e.into())),
+        }))
+    }
+}
+
+/// Infallible-future list-stream closure: `Fn(Ctx) -> MapOk<Fut>`.
+pub(crate) struct ListStreamAsyncOkFn<F, S> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _stream: PhantomData<fn() -> S>,
+}
+
+impl<F, Fut, S> ListStreamResolver for ListStreamAsyncOkFn<F, S>
+where
+    F: Fn(Ctx<'_>) -> MapOk<Fut> + Send + Sync,
+    Fut: Future<Output = S> + Send + 'static,
+    S: Stream + Send + 'static,
+    S::Item: IntoEvent,
+{
+    fn resolve_stream<'a>(&'a self, ctx: ResolveContext<'a>) -> ListStreamFuture<'a> {
+        let fut = (self.f)(Ctx::new(&ctx, &self.shared)).0;
+        let shared = &self.shared;
+        ListStreamFuture::pending(fut.map(move |stream| Ok(map_events(stream, shared))))
+    }
+}
+
+/// Fallible-setup, infallible-future list-stream closure: `Fn(Ctx) -> Result<MapOk<Fut>, Error>`.
+pub(crate) struct TryListStreamAsyncOkFn<F, S> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _stream: PhantomData<fn() -> S>,
+}
+
+impl<F, Fut, S> ListStreamResolver for TryListStreamAsyncOkFn<F, S>
+where
+    F: Fn(Ctx<'_>) -> Result<MapOk<Fut>, Error> + Send + Sync,
+    Fut: Future<Output = S> + Send + 'static,
+    S: Stream + Send + 'static,
+    S::Item: IntoEvent,
+{
+    fn resolve_stream<'a>(&'a self, ctx: ResolveContext<'a>) -> ListStreamFuture<'a> {
+        let fut = match (self.f)(Ctx::new(&ctx, &self.shared)) {
+            Ok(fut) => fut.0,
+            Err(e) => return ListStreamFuture::Ready(Err(self.shared.policy.map(e))),
+        };
+        let shared = &self.shared;
+        ListStreamFuture::pending(fut.map(move |stream| Ok(map_events(stream, shared))))
+    }
+}
+
+/// Fallible-future list-stream closure (`E: Into<Error>`).
+pub(crate) struct ListStreamAsyncErrFn<F, S> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _stream: PhantomData<fn() -> S>,
+}
+
+impl<F, Fut, S, E> ListStreamResolver for ListStreamAsyncErrFn<F, S>
+where
+    F: Fn(Ctx<'_>) -> MapErr<Fut> + Send + Sync,
+    Fut: Future<Output = Result<S, E>> + Send + 'static,
+    S: Stream + Send + 'static,
+    S::Item: IntoEvent,
+    E: Into<Error>,
+{
+    fn resolve_stream<'a>(&'a self, ctx: ResolveContext<'a>) -> ListStreamFuture<'a> {
+        let fut = (self.f)(Ctx::new(&ctx, &self.shared)).0;
+        let shared = &self.shared;
+        ListStreamFuture::pending(fut.map(move |res| match res {
+            Ok(stream) => Ok(map_events(stream, shared)),
+            Err(e) => Err(shared.policy.map(e.into())),
+        }))
+    }
+}
+
+/// Fallible-setup, fallible-future list-stream closure (`E: Into<Error>`).
+pub(crate) struct TryListStreamAsyncErrFn<F, S> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _stream: PhantomData<fn() -> S>,
+}
+
+impl<F, Fut, S, E> ListStreamResolver for TryListStreamAsyncErrFn<F, S>
+where
+    F: Fn(Ctx<'_>) -> Result<MapErr<Fut>, Error> + Send + Sync,
+    Fut: Future<Output = Result<S, E>> + Send + 'static,
+    S: Stream + Send + 'static,
+    S::Item: IntoEvent,
+    E: Into<Error>,
+{
+    fn resolve_stream<'a>(&'a self, ctx: ResolveContext<'a>) -> ListStreamFuture<'a> {
+        let fut = match (self.f)(Ctx::new(&ctx, &self.shared)) {
+            Ok(fut) => fut.0,
+            Err(e) => return ListStreamFuture::Ready(Err(self.shared.policy.map(e))),
+        };
+        let shared = &self.shared;
+        ListStreamFuture::pending(fut.map(move |res| match res {
+            Ok(stream) => Ok(map_events(stream, shared)),
+            Err(e) => Err(shared.policy.map(e.into())),
+        }))
+    }
+}
+
+/// Adapter for [`DetachedOkResolver`] producing a list stream.
+pub(crate) struct DetachedListStreamAsyncOkFn<R> {
+    pub(crate) resolver: R,
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl<R> ListStreamResolver for DetachedListStreamAsyncOkFn<R>
+where
+    R: DetachedOkResolver,
+    R::Output: Stream + Send + 'static,
+    <R::Output as Stream>::Item: IntoEvent,
+{
+    fn resolve_stream<'a>(&'a self, ctx: ResolveContext<'a>) -> ListStreamFuture<'a> {
+        let fut = match self.resolver.resolve(&Ctx::new(&ctx, &self.shared)) {
+            Ok(fut) => fut,
+            Err(e) => return ListStreamFuture::Ready(Err(self.shared.policy.map(e))),
+        };
+        let shared = &self.shared;
+        ListStreamFuture::pending(fut.map(move |stream| Ok(map_events(stream, shared))))
+    }
+}
+
+/// Adapter for [`DetachedErrResolver`] producing a list stream.
+pub(crate) struct DetachedListStreamAsyncErrFn<R> {
+    pub(crate) resolver: R,
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl<R> ListStreamResolver for DetachedListStreamAsyncErrFn<R>
+where
+    R: DetachedErrResolver,
+    <R::Output as SplitResult>::Ok: Stream + Send + 'static,
+    <<R::Output as SplitResult>::Ok as Stream>::Item: IntoEvent,
+{
+    fn resolve_stream<'a>(&'a self, ctx: ResolveContext<'a>) -> ListStreamFuture<'a> {
+        let fut = match self.resolver.resolve(&Ctx::new(&ctx, &self.shared)) {
+            Ok(fut) => fut,
+            Err(e) => return ListStreamFuture::Ready(Err(self.shared.policy.map(e))),
+        };
+        let shared = &self.shared;
+        ListStreamFuture::pending(fut.map(move |res| match res.split() {
+            Ok(stream) => Ok(map_events(stream, shared)),
+            Err(e) => Err(shared.policy.map(e.into())),
         }))
     }
 }

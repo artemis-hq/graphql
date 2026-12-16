@@ -28,6 +28,8 @@ pub(crate) enum CratePath<'a> {
     Default,
     Custom(&'a Type),
     CodeFirst(Option<&'a Type>),
+    /// A local `use ... as <alias>;` bound inside a generated function body.
+    Alias(&'static str),
 }
 
 impl<'a> CratePath<'a> {
@@ -54,6 +56,7 @@ impl<'a> CratePath<'a> {
                 colon2(out, span);
                 ident(out, "artemis_server", span);
             }
+            Self::Alias(name) => ident(out, name, span),
         }
     }
 }

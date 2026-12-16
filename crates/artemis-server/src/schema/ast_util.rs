@@ -283,6 +283,23 @@ impl DirectiveMeta {
             span,
         }
     }
+
+    pub(crate) fn into_ast(self) -> Directive {
+        let span = Span::default();
+        Directive {
+            name: Name::new(self.name.as_str(), span),
+            arguments: self
+                .arguments
+                .into_iter()
+                .map(|(k, v)| Argument {
+                    name: Name::new(k.as_str(), span),
+                    value: v,
+                    span,
+                })
+                .collect(),
+            span,
+        }
+    }
 }
 
 /// Construct an [`artemis_parser::Name`] with an empty span.
@@ -303,10 +320,206 @@ pub(crate) fn ast_description(desc: Option<&str>) -> Option<StringValue> {
 /// Construct a GraphQL string literal [`AstValue`].
 pub fn ast_string(value: impl Into<String>) -> AstValue {
     let s = value.into();
+    ast_str(s.as_str())
+}
+
+/// Construct a GraphQL string literal [`AstValue`] directly from `&str`
+/// without allocating an intermediate `String`.
+#[inline]
+pub fn ast_str(value: &str) -> AstValue {
     AstValue::new(
-        ValueKind::String(StringValue::new(s.as_str(), false, Span::default())),
+        ValueKind::String(StringValue::new(value, false, Span::default())),
         Span::default(),
     )
+}
+
+/// Construct a GraphQL boolean literal [`AstValue`] without parsing.
+#[inline]
+pub fn ast_bool(value: bool) -> AstValue {
+    AstValue::new(ValueKind::Boolean(value), Span::default())
+}
+
+/// Construct a GraphQL integer literal [`AstValue`] from a valid base-10
+/// representation without running the GraphQL parser.
+#[inline]
+pub fn ast_int(raw: &str) -> AstValue {
+    AstValue::new(ValueKind::Int(raw.into()), Span::default())
+}
+
+/// Construct a GraphQL float literal [`AstValue`] from a valid GraphQL float
+/// representation without running the GraphQL parser.
+#[inline]
+pub fn ast_float(raw: &str) -> AstValue {
+    AstValue::new(ValueKind::Float(raw.into()), Span::default())
+}
+
+/// Direct-AST directive constructors emitted by macro-generated
+/// `GraphQLType::register` implementations to construct [`ast::Directive`]
+/// without intermediate `String` allocations.
+#[doc(hidden)]
+pub struct AstDirective;
+
+#[allow(missing_docs)]
+impl AstDirective {
+    #[inline]
+    fn no_args(name: &str) -> Directive {
+        let span = Span::default();
+        Directive {
+            name: Name::new(name, span),
+            arguments: Vec::new(),
+            span,
+        }
+    }
+
+    #[inline]
+    fn one_str_arg(name: &str, arg_name: &str, arg_val: &str) -> Directive {
+        let span = Span::default();
+        Directive {
+            name: Name::new(name, span),
+            arguments: vec![Argument {
+                name: Name::new(arg_name, span),
+                value: ast_str(arg_val),
+                span,
+            }],
+            span,
+        }
+    }
+
+    #[inline]
+    pub fn deprecated(reason: Option<&str>) -> Directive {
+        match reason {
+            Some(r) if !r.is_empty() => Self::one_str_arg("deprecated", "reason", r),
+            _ => Self::no_args("deprecated"),
+        }
+    }
+
+    #[inline]
+    pub fn specified_by(url: &str) -> Directive {
+        Self::one_str_arg("specifiedBy", "url", url)
+    }
+
+    #[inline]
+    pub fn one_of() -> Directive {
+        Self::no_args("oneOf")
+    }
+
+    #[inline]
+    pub fn key(fields: &str, resolvable: Option<bool>) -> Directive {
+        let span = Span::default();
+        let arguments = if let Some(r) = resolvable {
+            vec![
+                Argument {
+                    name: Name::new("fields", span),
+                    value: ast_str(fields),
+                    span,
+                },
+                Argument {
+                    name: Name::new("resolvable", span),
+                    value: ast_bool(r),
+                    span,
+                },
+            ]
+        } else {
+            vec![Argument {
+                name: Name::new("fields", span),
+                value: ast_str(fields),
+                span,
+            }]
+        };
+        Directive {
+            name: Name::new("key", span),
+            arguments,
+            span,
+        }
+    }
+
+    #[inline]
+    pub fn shareable() -> Directive {
+        Self::no_args("shareable")
+    }
+
+    #[inline]
+    pub fn external() -> Directive {
+        Self::no_args("external")
+    }
+
+    #[inline]
+    pub fn requires(fields: &str) -> Directive {
+        Self::one_str_arg("requires", "fields", fields)
+    }
+
+    #[inline]
+    pub fn provides(fields: &str) -> Directive {
+        Self::one_str_arg("provides", "fields", fields)
+    }
+
+    #[inline]
+    pub fn override_from(from: &str, label: Option<&str>) -> Directive {
+        let span = Span::default();
+        let arguments = if let Some(l) = label {
+            vec![
+                Argument {
+                    name: Name::new("from", span),
+                    value: ast_str(from),
+                    span,
+                },
+                Argument {
+                    name: Name::new("label", span),
+                    value: ast_str(l),
+                    span,
+                },
+            ]
+        } else {
+            vec![Argument {
+                name: Name::new("from", span),
+                value: ast_str(from),
+                span,
+            }]
+        };
+        Directive {
+            name: Name::new("override", span),
+            arguments,
+            span,
+        }
+    }
+
+    #[inline]
+    pub fn inaccessible() -> Directive {
+        Self::no_args("inaccessible")
+    }
+
+    #[inline]
+    pub fn tag(name: &str) -> Directive {
+        Self::one_str_arg("tag", "name", name)
+    }
+
+    #[inline]
+    pub fn interface_object() -> Directive {
+        Self::no_args("interfaceObject")
+    }
+
+    pub fn parse_raw(sdl: &str) -> Directive {
+        let trimmed = sdl.trim();
+        let snippet = if trimmed.starts_with('@') {
+            format!("scalar _ArtemisDirectiveHost {trimmed}")
+        } else {
+            format!("scalar _ArtemisDirectiveHost @{trimmed}")
+        };
+        let doc = ast::parse_type_system(&snippet)
+            .into_result()
+            .unwrap_or_else(|errs| {
+                panic!("invalid GraphQL directive `{sdl}`: {errs:?}");
+            });
+        let Some(ast::Definition::Type(ast::TypeDefinition::Scalar(mut s))) =
+            doc.definitions.into_iter().next()
+        else {
+            panic!("failed to parse directive `{sdl}`");
+        };
+        let Some(dir) = s.directives.drain(..).next() else {
+            panic!("no directive found in `{sdl}`");
+        };
+        dir
+    }
 }
 
 /// Parse a GraphQL constant value literal string (e.g. `"10"`, `"\"abc\""`,

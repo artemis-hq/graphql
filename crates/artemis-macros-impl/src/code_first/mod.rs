@@ -14,7 +14,6 @@ use syn::Type;
 use syn::meta::ParseNestedMeta;
 
 use crate::emit::{self, CratePath};
-use crate::meta::MetaPath;
 
 /// `#[object]` on an inherent `impl` block.
 pub fn object(attr: TokenStream, item: TokenStream) -> TokenStream {
@@ -42,10 +41,6 @@ impl CfCrate {
 
     pub(crate) fn set(&mut self, ty: Type) {
         self.0 = Some(ty);
-    }
-
-    pub(crate) fn meta_path(&self) -> MetaPath<'_> {
-        MetaPath::CodeFirst(self.0.as_ref())
     }
 
     pub(crate) fn emit(&self, out: &mut TokenStream, span: Span) {

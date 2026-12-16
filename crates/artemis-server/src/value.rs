@@ -403,6 +403,12 @@ fn mismatch_named(kind: &str, name: &str, value: &Value) -> Error {
 
 #[cold]
 #[inline(never)]
+fn mismatch_named_field(kind: &str, name: &str, field: &ObjectField<'_>) -> Error {
+    mismatch_field(&format!("{kind} {name}"), field)
+}
+
+#[cold]
+#[inline(never)]
 fn field_error(type_name: &str, field: &str, e: &Error) -> Error {
     Error::new(format!("{type_name}.{field}: {e}")).with_code(codes::BAD_USER_INPUT)
 }
@@ -467,6 +473,16 @@ pub fn input_field<T: FromValue>(
     match object.get(field) {
         Some(v) => T::from_value(v).map_err(|e| field_error(type_name, field, &e)),
         None => T::absent().ok_or_else(|| missing_field(type_name, field)),
+    }
+}
+
+/// Like [`input_field`], returning `None` when the field is absent or fails
+/// conversion without formatting a `type_name.field` error string.
+#[inline]
+pub fn input_field_opt<T: FromValue>(object: &OrderedMap<String, Value>, field: &str) -> Option<T> {
+    match object.get(field) {
+        Some(v) => T::from_value(v).ok(),
+        None => T::absent(),
     }
 }
 
@@ -554,6 +570,22 @@ pub fn enum_value<'a>(value: &'a Value, enum_type: &str) -> Result<&'a str, Erro
     match value {
         Value::Enum(s) | Value::String(s) => Ok(s),
         _ => Err(mismatch_named("enum", enum_type, value)),
+    }
+}
+
+/// The name of an enum value read from an [`ObjectField`] (borrowed directly
+/// from [`TypedObject::field`] without materializing an intermediate
+/// [`Value`]), or a `BAD_USER_INPUT` error.
+#[inline]
+pub fn enum_object_field<'a>(
+    field: &'a ObjectField<'a>,
+    enum_type: &str,
+) -> Result<&'a str, Error> {
+    match field {
+        ObjectField::Enum(s) | ObjectField::Str(s) => Ok(s),
+        ObjectField::Value(v) => enum_value(v, enum_type),
+        ObjectField::Owned(v) => enum_value(v, enum_type),
+        other => Err(mismatch_named_field("enum", enum_type, other)),
     }
 }
 

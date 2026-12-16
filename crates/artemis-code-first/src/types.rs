@@ -62,6 +62,11 @@ impl<T: ExternalType> FromValue for External<T> {
     fn from_value(value: &Value) -> Result<Self, Error> {
         Ok(Self::new(value.clone()))
     }
+
+    #[inline]
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Ok(Self::new(field.into_value()))
+    }
 }
 
 impl<T: ExternalType> IntoValue for External<T> {

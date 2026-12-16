@@ -1026,7 +1026,7 @@ fn check_item_entity(target: &Target, schema: &Schema, errors: &mut Errors) {
 /// re-validating or building intermediate `TokenStream`s.
 enum RegistrationPlan {
     Standard,
-    Batch(func::BatchOutput),
+    Batch,
     EntityKey { returns_option: bool },
 }
 
@@ -1081,11 +1081,11 @@ fn plan_registration(
                     );
                     return None;
                 }
-                let Some(out) = func::batch_output(f) else {
+                if !func::is_batch_output(f) {
                     errors.at(ret_span, "a batch #[entity] function returns one value per key, in order: `Vec<T>` or `Result<Vec<T>, E>`");
                     return None;
-                };
-                Some(RegistrationPlan::Batch(out))
+                }
+                Some(RegistrationPlan::Batch)
             }
             EntityMode::LoaderKey { .. } => {
                 let returns_option = match f.output {
@@ -1120,13 +1120,14 @@ fn plan_registration(
 /// When `f.is_self_arc()` is true, the closure argument is wrapped in
 /// `{ let __artemis_this = Arc::clone(&__artemis_this); <closure> }` so every
 /// registration chains cleanly without per-method `let __artemis_builder` bindings.
-#[allow(clippy::too_many_lines)]
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn emit_registration_chain(
     target: &Target,
     f: &Func<'_>,
     plan: &RegistrationPlan,
-    cx: &Context<'_>,
+    krate: CratePath<'_>,
     callee: Callee<'_>,
+    self_ty: Option<&syn::Type>,
     empty: &TokenStream,
     out: &mut TokenStream,
 ) {
@@ -1136,12 +1137,13 @@ fn emit_registration_chain(
         Target::Field { ty, .. } | Target::Entity { ty, .. } => ty.as_str(),
     };
     let g = Gen {
-        krate: cx.krate,
+        krate,
         callee,
         type_name,
         site: target.site(),
         empty,
     };
+    let detached_self_ty = self_ty.filter(|st| func::can_emit_detached_self_arc(f, g.site, st));
     let emit_closure = |args: &mut TokenStream, emit_inner: &dyn Fn(&mut TokenStream)| {
         if f.is_self_arc() {
             emit::group(args, Delimiter::Brace, cs, |blk| {
@@ -1163,44 +1165,90 @@ fn emit_registration_chain(
     emit::punct(out, '.', Spacing::Alone, cs);
     match target {
         Target::Root { root, field, .. } => {
-            let method = match root {
-                Root::Query => "query",
-                Root::Mutation => "mutation",
-                Root::Subscription => "subscription",
-            };
-            emit::ident(out, method, cs);
-            emit::group(out, Delimiter::Parenthesis, cs, |args| {
-                emit::str_lit(args, field, cs);
-                emit::punct(args, ',', Spacing::Alone, cs);
-                emit_closure(args, &|a| func::emit_resolver_closure(&g, f, a));
-            });
+            if let Some(st) = detached_self_ty
+                && !matches!(root, Root::Subscription)
+            {
+                let method = match root {
+                    Root::Query => "__macro_query_detached",
+                    Root::Mutation => "__macro_mutation_detached",
+                    Root::Subscription => unreachable!(),
+                };
+                emit::ident(out, method, cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |args| {
+                    emit::str_lit(args, field, cs);
+                    emit::punct(args, ',', Spacing::Alone, cs);
+                    func::emit_detached_self_arc_resolver(&g, f, st, args);
+                });
+            } else {
+                let method = match (root, f.is_async) {
+                    (Root::Query, false) => "query",
+                    (Root::Query, true) => "__macro_query",
+                    (Root::Mutation, false) => "mutation",
+                    (Root::Mutation, true) => "__macro_mutation",
+                    (Root::Subscription, false) => "subscription",
+                    (Root::Subscription, true) => "__macro_subscription",
+                };
+                emit::ident(out, method, cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |args| {
+                    emit::str_lit(args, field, cs);
+                    emit::punct(args, ',', Spacing::Alone, cs);
+                    emit_closure(args, &|a| func::emit_resolver_closure(&g, f, a));
+                });
+            }
         }
         Target::Field { ty, field, .. } => {
-            emit::ident(out, "resolver", cs);
-            emit::group(out, Delimiter::Parenthesis, cs, |args| {
-                emit::str_lit(args, ty, cs);
-                emit::punct(args, ',', Spacing::Alone, cs);
-                emit::str_lit(args, field, cs);
-                emit::punct(args, ',', Spacing::Alone, cs);
-                emit_closure(args, &|a| func::emit_resolver_closure(&g, f, a));
-            });
+            if let Some(st) = detached_self_ty {
+                emit::ident(out, "__macro_resolver_detached", cs);
+                emit::group(out, Delimiter::Parenthesis, cs, |args| {
+                    emit::str_lit(args, ty, cs);
+                    emit::punct(args, ',', Spacing::Alone, cs);
+                    emit::str_lit(args, field, cs);
+                    emit::punct(args, ',', Spacing::Alone, cs);
+                    func::emit_detached_self_arc_resolver(&g, f, st, args);
+                });
+            } else {
+                emit::ident(
+                    out,
+                    if f.is_async {
+                        "__macro_resolver"
+                    } else {
+                        "resolver"
+                    },
+                    cs,
+                );
+                emit::group(out, Delimiter::Parenthesis, cs, |args| {
+                    emit::str_lit(args, ty, cs);
+                    emit::punct(args, ',', Spacing::Alone, cs);
+                    emit::str_lit(args, field, cs);
+                    emit::punct(args, ',', Spacing::Alone, cs);
+                    emit_closure(args, &|a| func::emit_resolver_closure(&g, f, a));
+                });
+            }
         }
         Target::Entity { ty, mode, .. } => match (mode, plan) {
             (EntityMode::Single, _) => {
-                emit::ident(out, "entity", cs);
+                emit::ident(
+                    out,
+                    if f.is_async {
+                        "__macro_entity"
+                    } else {
+                        "entity"
+                    },
+                    cs,
+                );
                 emit::group(out, Delimiter::Parenthesis, cs, |args| {
                     emit::str_lit(args, ty, cs);
                     emit::punct(args, ',', Spacing::Alone, cs);
                     emit_closure(args, &|a| func::emit_entity_single_closure(&g, f, a));
                 });
             }
-            (EntityMode::Batch, RegistrationPlan::Batch(batch_out)) => {
-                emit::ident(out, "entity_batch", cs);
+            (EntityMode::Batch, RegistrationPlan::Batch) => {
+                emit::ident(out, "__macro_entity_batch", cs);
                 emit::group(out, Delimiter::Parenthesis, cs, |args| {
                     emit::str_lit(args, ty, cs);
                     emit::punct(args, ',', Spacing::Alone, cs);
                     emit_closure(args, &|a| {
-                        func::emit_entity_batch_closure(&g, f, *batch_out, a);
+                        func::emit_entity_batch_closure(&g, f, a);
                     });
                 });
             }
@@ -1275,7 +1323,7 @@ pub(crate) fn emit_declared_entity_chain(
                 if let Some(key) = single {
                     key.to_tokens(args);
                 } else {
-                    func::emit_declared_key_closure(krate, ty, keys, empty, args);
+                    func::emit_declared_key_closure(krate, keys, empty, args);
                 }
             });
         }
@@ -1973,6 +2021,16 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
     let body = lazy(|out| {
         let cs = Span::call_site();
         if errors.is_empty() {
+            let emit_krate = if registered.is_empty() {
+                cx.krate
+            } else {
+                emit::ident(out, "use", cs);
+                cx.krate.emit(out, cs);
+                emit::ident(out, "as", cs);
+                emit::ident(out, "__artemis_s", cs);
+                emit::punct(out, ';', Spacing::Alone, cs);
+                CratePath::Alias("__artemis_s")
+            };
             if uses_self {
                 emit::ident(out, "let", cs);
                 emit::ident(out, "__artemis_this", cs);
@@ -1992,11 +2050,20 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
             emit::ident(out, "__artemis_builder", cs);
             for &target_idx in &item_registered {
                 let target = &seen.entries[target_idx].0;
-                emit_item_entity_chain(target, cx.krate, &empty, out);
+                emit_item_entity_chain(target, emit_krate, &empty, out);
             }
             for (target_idx, f, plan) in &registered {
                 let target = &seen.entries[*target_idx].0;
-                emit_registration_chain(target, f, plan, &cx, Callee::Method(f.ident), &empty, out);
+                emit_registration_chain(
+                    target,
+                    f,
+                    plan,
+                    emit_krate,
+                    Callee::Method(f.ident),
+                    Some(self_ty),
+                    &empty,
+                    out,
+                );
             }
         } else {
             // Keep `register` callable so the only errors are ours.
@@ -2014,6 +2081,7 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
         #imp
         #[automatically_derived]
         impl #krate::Registration for #self_ty {
+            #[allow(unused_imports)]
             fn register(self, __artemis_builder: #krate::ServerBuilder) -> #krate::ServerBuilder {
                 #body
             }
@@ -2026,8 +2094,8 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// `#[entity]` on a free function (per-representation or batch) or on a unit
 /// struct (declarative `key = "...", loader = L` or `from_representation`).
 pub(crate) fn entity(attr: TokenStream, item: TokenStream) -> TokenStream {
-    if syn::parse2::<RawItemFn>(item.clone()).is_ok() {
-        return function(Marker::Entity, attr, item);
+    if let Ok(item_fn) = syn::parse2::<RawItemFn>(item.clone()) {
+        return function_parsed(Marker::Entity, attr, item_fn);
     }
     if let Ok(item_struct) = syn::parse2::<syn::ItemStruct>(item.clone()) {
         return entity_struct(attr, &item_struct);
@@ -2134,8 +2202,7 @@ pub(crate) fn entity_key(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// `#[query]` / `#[mutation]` / `#[resolver]` / `#[entity]` / `#[entity_key]`
 /// on a free function: the function plus `register_<name>(builder) -> builder`.
 pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> TokenStream {
-    let mut errors = Errors::default();
-    let Ok(mut item_fn) = syn::parse2::<RawItemFn>(item.clone()) else {
+    let Ok(item_fn) = syn::parse2::<RawItemFn>(item.clone()) else {
         let msg = if marker == Marker::EntityKey {
             "#[entity_key] goes on a function (or a method inside a #[resolvers] impl block); for \
              a direct key field with no function, use #[entity(Type, key = \"...\", loader = L)] \
@@ -2152,6 +2219,11 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
         out.extend(e.to_compile_error());
         return out;
     };
+    function_parsed(marker, attr, item_fn)
+}
+
+fn function_parsed(marker: Marker, attr: TokenStream, mut item_fn: RawItemFn) -> TokenStream {
+    let mut errors = Errors::default();
     let (args, args_ok) = match Args::parse_tokens(attr) {
         Ok(a) => (a, true),
         Err(e) => {
@@ -2219,7 +2291,16 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
         if errors.is_empty()
             && let Some((target, f, plan)) = &registered
         {
-            emit_registration_chain(target, f, plan, &cx, Callee::Free(f.ident), &empty, out);
+            emit_registration_chain(
+                target,
+                f,
+                plan,
+                cx.krate,
+                Callee::Free(f.ident),
+                None,
+                &empty,
+                out,
+            );
         }
     });
     let tracking = lazy(|out| loaded.emit_tracking(out));

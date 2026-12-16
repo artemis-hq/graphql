@@ -9,6 +9,8 @@ repository.workspace = true
 readme = "README.md"
 keywords = ["graphql", "federation", "code-first", "schema", "macros"]
 categories = ["web-programming", "asynchronous"]
+# The benches need the unpublished `artemis-bench` crate.
+exclude = ["benches/"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -31,11 +33,23 @@ artemis-schema-first = { workspace = true, optional = true }
 artemis-server = { workspace = true }
 
 [dev-dependencies]
+artemis-bench = { workspace = true }
 artemis-dataloader = { workspace = true }
 artemis-schema-first = { workspace = true }
 artemis-test = { workspace = true }
+criterion = { workspace = true }
 tokio = { workspace = true }
 trybuild = { workspace = true }
+
+[[bench]]
+name = "code_first"
+harness = false
+required-features = ["macros"]
+
+[[bench]]
+name = "code_first_allocs"
+harness = false
+required-features = ["macros"]
 
 [[test]]
 name = "code_first"

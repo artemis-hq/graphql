@@ -23,7 +23,7 @@ fn simple_object_expands_typed_object_into_value_and_graphql_type() {
     assert!(out.contains("GraphQLType"), "{out}");
     assert!(out.contains("OutputType"), "{out}");
     assert!(out.contains("ComplexObject"), "{out}");
-    assert!(out.contains("DirectiveMeta :: key"), "{out}");
+    assert!(out.contains("AstDirective :: key"), "{out}");
     // Skipped fields stay on the Rust struct (reachable via `&self` / `ctx.parent`)
     // and are never exposed as GraphQL fields.
     assert!(!out.contains("\"authorId\""), "{out}");
@@ -59,7 +59,7 @@ fn object_modes_expand_expected_traits() {
     )
     .to_string();
     assert!(obj.contains("ObjectType"), "{obj}");
-    assert!(obj.contains("default_value"), "{obj}");
+    assert!(obj.contains("ast_str (\"world\")"), "{obj}");
 
     let ext = code_first::object(
         quote!(extends, name = "Query"),

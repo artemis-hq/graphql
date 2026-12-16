@@ -12,6 +12,7 @@ use artemis_dataloader::BatchLoader;
 use artemis_federation::{EntityBatchResult, EntityContext, EntityResolver, Representation};
 use futures_util::FutureExt;
 
+use crate::__private::{MapErr, MapOk};
 use crate::context::{EntityCtx, Shared};
 use crate::error::{Error, ErrorPolicy, codes};
 use crate::handler::{AsyncEntityBatchCtxFn, AsyncEntityCtxFn};
@@ -199,6 +200,208 @@ where
     }
 }
 
+/// Polls every infallible future of a batch until all are ready, mapping
+/// outputs directly into `Result<ResolvedValue, FieldError>` without an
+/// intermediate `futures_util::future::Map` or `&ErrorPolicy`.
+struct JoinAllOk<Fut: Future> {
+    slots: Vec<Slot<Fut>>,
+}
+
+impl<Fut: Future> Unpin for JoinAllOk<Fut> {}
+
+impl<Fut, T> Future for JoinAllOk<Fut>
+where
+    Fut: Future<Output = T>,
+    T: IntoResolvedValue,
+{
+    type Output = EntityBatchResult;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.as_mut().get_mut();
+        let mut pending = false;
+        for slot in &mut this.slots {
+            if let Slot::Pending(fut) = slot {
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(v) => *slot = Slot::Ready(Ok(v.into_resolved_value())),
+                    Poll::Pending => pending = true,
+                }
+            }
+        }
+        if pending {
+            return Poll::Pending;
+        }
+        Poll::Ready(Ok(this
+            .slots
+            .iter_mut()
+            .map(|slot| match std::mem::replace(slot, Slot::Taken) {
+                Slot::Ready(v) => v,
+                Slot::Pending(_) | Slot::Taken => {
+                    unreachable!("JoinAllOk polled after completion")
+                }
+            })
+            .collect()))
+    }
+}
+
+/// Per-representation infallible-future entity resolver (`Fn(...) -> MapOk<Fut>`).
+pub(crate) struct EntityAsyncOkFn<F> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl<F, Fut, T> EntityResolver for EntityAsyncOkFn<F>
+where
+    F: Fn(EntityCtx<'_>, Representation) -> MapOk<Fut> + Send + Sync,
+    Fut: Future<Output = T> + Send + 'static,
+    T: IntoResolvedValue + Send + 'static,
+{
+    fn resolve_entities<'a>(
+        &'a self,
+        ctx: EntityContext<'a>,
+        mut representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        if representations.is_empty() {
+            return Box::pin(std::future::ready(Ok(Vec::new())));
+        }
+        let ctx = EntityCtx::new(ctx, &self.shared);
+        if representations.len() == 1 {
+            let fut = (self.f)(ctx, representations.pop().expect("len == 1")).0;
+            return Box::pin(fut.map(|v| Ok(vec![Ok(v.into_resolved_value())])));
+        }
+        let slots: Vec<Slot<Fut>> = representations
+            .into_iter()
+            .map(|r| Slot::Pending(Box::pin((self.f)(ctx, r).0)))
+            .collect();
+        Box::pin(JoinAllOk { slots })
+    }
+}
+
+/// Per-representation fallible-setup, infallible-future entity resolver.
+pub(crate) struct EntityTryAsyncOkFn<F> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl<F, Fut, T> EntityResolver for EntityTryAsyncOkFn<F>
+where
+    F: Fn(EntityCtx<'_>, Representation) -> Result<MapOk<Fut>, Error> + Send + Sync,
+    Fut: Future<Output = T> + Send + 'static,
+    T: IntoResolvedValue + Send + 'static,
+{
+    fn resolve_entities<'a>(
+        &'a self,
+        ctx: EntityContext<'a>,
+        mut representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        if representations.is_empty() {
+            return Box::pin(std::future::ready(Ok(Vec::new())));
+        }
+        let ctx = EntityCtx::new(ctx, &self.shared);
+        let policy = &self.shared.policy;
+        if representations.len() == 1 {
+            return match (self.f)(ctx, representations.pop().expect("len == 1")) {
+                Ok(fut) => Box::pin(fut.0.map(|v| Ok(vec![Ok(v.into_resolved_value())]))),
+                Err(e) => Box::pin(std::future::ready(Ok(vec![Err(policy.map(e))]))),
+            };
+        }
+        let slots: Vec<Slot<Fut>> = representations
+            .into_iter()
+            .map(|r| match (self.f)(ctx, r) {
+                Ok(fut) => Slot::Pending(Box::pin(fut.0)),
+                Err(e) => Slot::Ready(Err(policy.map(e))),
+            })
+            .collect();
+        Box::pin(JoinAllOk { slots })
+    }
+}
+
+/// Per-representation fallible-future entity resolver (`E: Into<Error>`).
+pub(crate) struct EntityAsyncErrFn<F> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl<F, Fut, T, E> EntityResolver for EntityAsyncErrFn<F>
+where
+    F: Fn(EntityCtx<'_>, Representation) -> MapErr<Fut> + Send + Sync,
+    Fut: Future<Output = Result<T, E>> + Send + 'static,
+    T: IntoResolvedValue + Send + 'static,
+    E: Into<Error>,
+{
+    fn resolve_entities<'a>(
+        &'a self,
+        ctx: EntityContext<'a>,
+        mut representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        if representations.is_empty() {
+            return Box::pin(std::future::ready(Ok(Vec::new())));
+        }
+        let ctx = EntityCtx::new(ctx, &self.shared);
+        let policy = &self.shared.policy;
+        if representations.len() == 1 {
+            let fut = (self.f)(ctx, representations.pop().expect("len == 1")).0;
+            return Box::pin(fut.map(move |res| {
+                let item = match res {
+                    Ok(v) => Ok(v.into_resolved_value()),
+                    Err(e) => Err(policy.map(e.into())),
+                };
+                Ok(vec![item])
+            }));
+        }
+        let slots: Vec<Slot<Fut>> = representations
+            .into_iter()
+            .map(|r| Slot::Pending(Box::pin((self.f)(ctx, r).0)))
+            .collect();
+        Box::pin(JoinAll { slots, policy })
+    }
+}
+
+/// Per-representation fallible-setup, fallible-future entity resolver (`E: Into<Error>`).
+pub(crate) struct EntityTryAsyncErrFn<F> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+}
+
+impl<F, Fut, T, E> EntityResolver for EntityTryAsyncErrFn<F>
+where
+    F: Fn(EntityCtx<'_>, Representation) -> Result<MapErr<Fut>, Error> + Send + Sync,
+    Fut: Future<Output = Result<T, E>> + Send + 'static,
+    T: IntoResolvedValue + Send + 'static,
+    E: Into<Error>,
+{
+    fn resolve_entities<'a>(
+        &'a self,
+        ctx: EntityContext<'a>,
+        mut representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        if representations.is_empty() {
+            return Box::pin(std::future::ready(Ok(Vec::new())));
+        }
+        let ctx = EntityCtx::new(ctx, &self.shared);
+        let policy = &self.shared.policy;
+        if representations.len() == 1 {
+            return match (self.f)(ctx, representations.pop().expect("len == 1")) {
+                Ok(fut) => Box::pin(fut.0.map(move |res| {
+                    let item = match res {
+                        Ok(v) => Ok(v.into_resolved_value()),
+                        Err(e) => Err(policy.map(e.into())),
+                    };
+                    Ok(vec![item])
+                })),
+                Err(e) => Box::pin(std::future::ready(Ok(vec![Err(policy.map(e))]))),
+            };
+        }
+        let slots: Vec<Slot<Fut>> = representations
+            .into_iter()
+            .map(|r| match (self.f)(ctx, r) {
+                Ok(fut) => Slot::Pending(Box::pin(fut.0)),
+                Err(e) => Slot::Ready(Err(policy.map(e))),
+            })
+            .collect();
+        Box::pin(JoinAll { slots, policy })
+    }
+}
+
 /// An async per-representation entity resolver whose future may borrow `&self`
 /// and [`EntityCtx`].
 ///
@@ -287,6 +490,155 @@ impl<R: AsyncEntityResolver> EntityResolver for BorrowingEntityAsyncFn<R> {
 pub(crate) struct EntityBatchFn<F> {
     pub(crate) f: F,
     pub(crate) shared: Arc<Shared>,
+}
+
+/// One element of a macro-generated batch entity resolver's `Vec<Item>` output,
+/// mapped directly into `Result<ResolvedValue, FieldError>` without an
+/// intermediate `Vec<Result<T, Error>>`.
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub trait MacroBatchItem<M: crate::handler::marker::Sealed>: Sized {
+    fn into_batch_item(self, policy: &ErrorPolicy) -> Result<ResolvedValue, FieldError>;
+}
+
+impl<T: IntoResolvedValue> MacroBatchItem<crate::handler::marker::BatchPlain> for T {
+    #[inline]
+    fn into_batch_item(self, _policy: &ErrorPolicy) -> Result<ResolvedValue, FieldError> {
+        Ok(self.into_resolved_value())
+    }
+}
+
+impl<T, E> MacroBatchItem<crate::handler::marker::BatchItemResult> for Result<T, E>
+where
+    T: IntoResolvedValue,
+    E: Into<Error>,
+{
+    #[inline]
+    fn into_batch_item(self, policy: &ErrorPolicy) -> Result<ResolvedValue, FieldError> {
+        match self {
+            Ok(v) => Ok(v.into_resolved_value()),
+            Err(e) => Err(policy.map(e.into())),
+        }
+    }
+}
+
+/// Output of a macro-generated batch entity resolver (`Vec<T>`,
+/// `Vec<Result<T, E>>`, `Result<Vec<T>, E>`, or `Result<Vec<Result<T, E1>>, E2>`).
+#[doc(hidden)]
+#[allow(missing_docs)]
+pub trait MacroBatchItems<M: crate::handler::marker::Sealed>: Sized {
+    fn into_entity_batch(self, policy: &ErrorPolicy) -> EntityBatchResult;
+}
+
+impl<Item, M> MacroBatchItems<crate::handler::marker::BatchOuterPlain<M>> for Vec<Item>
+where
+    M: crate::handler::marker::Sealed,
+    Item: MacroBatchItem<M>,
+{
+    #[inline]
+    fn into_entity_batch(self, policy: &ErrorPolicy) -> EntityBatchResult {
+        Ok(self
+            .into_iter()
+            .map(|item| item.into_batch_item(policy))
+            .collect())
+    }
+}
+
+impl<Item, E, M> MacroBatchItems<crate::handler::marker::BatchOuterResult<M>>
+    for Result<Vec<Item>, E>
+where
+    M: crate::handler::marker::Sealed,
+    Item: MacroBatchItem<M>,
+    E: Into<Error>,
+{
+    #[inline]
+    fn into_entity_batch(self, policy: &ErrorPolicy) -> EntityBatchResult {
+        let items = self.map_err(|e| policy.map(e.into()))?;
+        Ok(items
+            .into_iter()
+            .map(|item| item.into_batch_item(policy))
+            .collect())
+    }
+}
+
+/// Synchronous macro batch entity resolver: `Fn(EntityCtx, Vec<Rep>) -> Result<Out, Error>`.
+pub(crate) struct MacroEntityBatchSyncFn<F, M> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _marker: PhantomData<fn() -> M>,
+}
+
+impl<F, Out, M> EntityResolver for MacroEntityBatchSyncFn<F, M>
+where
+    F: Fn(EntityCtx<'_>, Vec<Representation>) -> Result<Out, Error> + Send + Sync,
+    M: crate::handler::marker::Sealed,
+    Out: MacroBatchItems<M>,
+{
+    fn resolve_entities<'a>(
+        &'a self,
+        ctx: EntityContext<'a>,
+        representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        let policy = &self.shared.policy;
+        let res = match (self.f)(EntityCtx::new(ctx, &self.shared), representations) {
+            Ok(out) => out.into_entity_batch(policy),
+            Err(e) => Err(policy.map(e)),
+        };
+        Box::pin(std::future::ready(res))
+    }
+}
+
+/// Async macro batch entity resolver (infallible setup): `Fn(...) -> MapOk<Fut>`.
+pub(crate) struct MacroEntityBatchAsyncFn<F, M> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _marker: PhantomData<fn() -> M>,
+}
+
+impl<F, Fut, Out, M> EntityResolver for MacroEntityBatchAsyncFn<F, M>
+where
+    F: Fn(EntityCtx<'_>, Vec<Representation>) -> MapOk<Fut> + Send + Sync,
+    Fut: Future<Output = Out> + Send + 'static,
+    M: crate::handler::marker::Sealed,
+    Out: MacroBatchItems<M>,
+{
+    fn resolve_entities<'a>(
+        &'a self,
+        ctx: EntityContext<'a>,
+        representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        let fut = (self.f)(EntityCtx::new(ctx, &self.shared), representations).0;
+        let policy = &self.shared.policy;
+        Box::pin(fut.map(move |out| out.into_entity_batch(policy)))
+    }
+}
+
+/// Async macro batch entity resolver (fallible setup): `Fn(...) -> Result<MapOk<Fut>, Error>`.
+pub(crate) struct MacroEntityBatchTryAsyncFn<F, M> {
+    pub(crate) f: F,
+    pub(crate) shared: Arc<Shared>,
+    pub(crate) _marker: PhantomData<fn() -> M>,
+}
+
+impl<F, Fut, Out, M> EntityResolver for MacroEntityBatchTryAsyncFn<F, M>
+where
+    F: Fn(EntityCtx<'_>, Vec<Representation>) -> Result<MapOk<Fut>, Error> + Send + Sync,
+    Fut: Future<Output = Out> + Send + 'static,
+    M: crate::handler::marker::Sealed,
+    Out: MacroBatchItems<M>,
+{
+    fn resolve_entities<'a>(
+        &'a self,
+        ctx: EntityContext<'a>,
+        representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        let policy = &self.shared.policy;
+        let fut = match (self.f)(EntityCtx::new(ctx, &self.shared), representations) {
+            Ok(fut) => fut.0,
+            Err(e) => return Box::pin(std::future::ready(Err(policy.map(e)))),
+        };
+        Box::pin(fut.map(move |out| out.into_entity_batch(policy)))
+    }
 }
 
 impl<F, Fut, T> EntityResolver for EntityBatchFn<F>

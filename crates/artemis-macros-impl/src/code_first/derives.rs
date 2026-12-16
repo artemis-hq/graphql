@@ -11,8 +11,8 @@ use syn::{Expr, Fields, ItemEnum, LitStr, Type};
 use crate::diag::Errors;
 use crate::emit::{self, CratePath, lazy};
 use crate::meta::{
-    ArgDefault, DirectiveMask, Directives, emit_implements_calls, emit_opt_desc, emit_type_fn,
-    extract_doc_comment, ident_name, push_syn_err,
+    ArgDefault, DirectiveMask, Directives, MetaPath, emit_opt_str, emit_static_str_slice,
+    emit_str_slice, emit_type_fn, extract_doc_comment, ident_name, push_syn_err,
 };
 
 use super::{CfCrate, parse_crate_type};
@@ -182,7 +182,6 @@ pub(super) fn union(input: TokenStream) -> TokenStream {
 
     let ident = &item.ident;
     let (impl_generics, ty_generics, where_clause) = item.generics.split_for_impl();
-    let meta = cf.meta_path();
 
     let into_value_body = if members.is_empty() {
         quote!(match self {})
@@ -202,10 +201,22 @@ pub(super) fn union(input: TokenStream) -> TokenStream {
         }
     };
 
+    let m_alias = MetaPath::Alias("__artemis_m");
+    let needs_alias = !members.is_empty() || !directives.items.is_empty();
+    let alias_stmt = lazy(|out| {
+        if needs_alias {
+            let cs = Span::call_site();
+            emit::ident(out, "use", cs);
+            cf.emit(out, cs);
+            emit::ident(out, "as", cs);
+            emit::ident(out, "__artemis_m", cs);
+            emit::punct(out, ';', Spacing::Alone, cs);
+        }
+    });
     let register_members = lazy(|out| {
         for m in &members {
             emit_type_fn(
-                meta,
+                m_alias,
                 "register_output",
                 m.inner_ty,
                 Some("__artemis_registry"),
@@ -215,28 +226,34 @@ pub(super) fn union(input: TokenStream) -> TokenStream {
         }
     });
 
-    let member_calls = lazy(|out| {
+    let member_names = lazy(|out| {
         let cs = Span::call_site();
-        for m in &members {
-            emit::punct(out, '.', Spacing::Alone, cs);
-            emit::ident(out, "member", cs);
-            emit::group(out, Delimiter::Parenthesis, cs, |a| {
-                emit::punct(a, '<', Spacing::Alone, cs);
-                m.inner_ty.to_tokens(a);
-                emit::ident(a, "as", cs);
-                cf.emit(a, cs);
-                emit::colon2(a, cs);
-                emit::ident(a, "GraphQLType", cs);
-                emit::punct(a, '>', Spacing::Alone, cs);
-                emit::colon2(a, cs);
-                emit::ident(a, "type_name", cs);
-                emit::group(a, Delimiter::Parenthesis, cs, |_| {});
-            });
-        }
+        emit::punct(out, '&', Spacing::Alone, cs);
+        emit::group(out, Delimiter::Bracket, cs, |arr| {
+            for (i, m) in members.iter().enumerate() {
+                if i > 0 {
+                    emit::punct(arr, ',', Spacing::Alone, cs);
+                }
+                emit::punct(arr, '&', Spacing::Alone, cs);
+                emit::punct(arr, '<', Spacing::Alone, cs);
+                m.inner_ty.to_tokens(arr);
+                emit::ident(arr, "as", cs);
+                m_alias.emit(arr, cs);
+                emit::colon2(arr, cs);
+                emit::ident(arr, "GraphQLType", cs);
+                emit::punct(arr, '>', Spacing::Alone, cs);
+                emit::colon2(arr, cs);
+                emit::ident(arr, "type_name", cs);
+                emit::group(arr, Delimiter::Parenthesis, cs, |_| {});
+            }
+        });
     });
 
-    let container_desc_call = lazy(|out| emit_opt_desc(container_desc.as_deref(), out));
-    let container_dir_calls = lazy(|out| directives.emit_calls(meta, out));
+    let mut fed_imports: Vec<&'static str> = Vec::new();
+    directives.collect_fed_imports(&mut fed_imports);
+    let fed_imports_expr = lazy(|out| emit_static_str_slice(&fed_imports, out));
+    let container_desc_expr = lazy(|out| emit_opt_str(container_desc.as_deref(), out));
+    let container_dir_expr = lazy(|out| directives.emit_ast_vec(m_alias, out));
 
     quote! {
         #[automatically_derived]
@@ -256,12 +273,14 @@ pub(super) fn union(input: TokenStream) -> TokenStream {
                 if !__artemis_registry.begin_type(#gql_name) {
                     return;
                 }
+                #alias_stmt
                 #register_members
-                __artemis_registry.register_union(
-                    #cf::UnionMeta::new(#gql_name)
-                        #container_desc_call
-                        #container_dir_calls
-                        #member_calls
+                __artemis_registry.__register_union(
+                    #gql_name,
+                    #container_desc_expr,
+                    #container_dir_expr,
+                    #member_names,
+                    #fed_imports_expr,
                 );
             }
         }
@@ -463,7 +482,6 @@ pub(super) fn interface(input: TokenStream) -> TokenStream {
 
     let ident = &item.ident;
     let (impl_generics, ty_generics, where_clause) = item.generics.split_for_impl();
-    let meta = cf.meta_path();
 
     let into_value_body = if members.is_empty() {
         quote!(match self {})
@@ -483,11 +501,25 @@ pub(super) fn interface(input: TokenStream) -> TokenStream {
         }
     };
 
+    let m_alias = MetaPath::Alias("__artemis_m");
+    let needs_alias =
+        !iface_fields.is_empty() || !members.is_empty() || !directives.items.is_empty();
+    let alias_stmt = lazy(|out| {
+        if needs_alias {
+            let cs = Span::call_site();
+            emit::ident(out, "use", cs);
+            cf.emit(out, cs);
+            emit::ident(out, "as", cs);
+            emit::ident(out, "__artemis_m", cs);
+            emit::punct(out, ';', Spacing::Alone, cs);
+        }
+    });
+
     let register_members = lazy(|out| {
         let cs = Span::call_site();
         for m in &members {
             emit_type_fn(
-                meta,
+                m_alias,
                 "register_output",
                 m.inner_ty,
                 Some("__artemis_registry"),
@@ -496,12 +528,13 @@ pub(super) fn interface(input: TokenStream) -> TokenStream {
             );
             emit::ident(out, "__artemis_registry", cs);
             emit::punct(out, '.', Spacing::Alone, cs);
-            emit::ident(out, "add_interface_impl", cs);
+            emit::ident(out, "__add_interface_impl", cs);
             emit::group(out, Delimiter::Parenthesis, cs, |a| {
+                emit::punct(a, '&', Spacing::Alone, cs);
                 emit::punct(a, '<', Spacing::Alone, cs);
                 m.inner_ty.to_tokens(a);
                 emit::ident(a, "as", cs);
-                cf.emit(a, cs);
+                m_alias.emit(a, cs);
                 emit::colon2(a, cs);
                 emit::ident(a, "GraphQLType", cs);
                 emit::punct(a, '>', Spacing::Alone, cs);
@@ -515,75 +548,135 @@ pub(super) fn interface(input: TokenStream) -> TokenStream {
         }
     });
 
-    let register_field_types = lazy(|out| {
-        for f in &iface_fields {
-            emit_type_fn(
-                meta,
-                "register_output",
-                &f.ty,
-                Some("__artemis_registry"),
-                true,
-                out,
-            );
-            for a in &f.args {
-                emit_type_fn(
-                    meta,
-                    "register_input",
-                    &a.ty,
-                    Some("__artemis_registry"),
-                    true,
-                    out,
-                );
-            }
-        }
-    });
-
-    let field_meta_exprs = lazy(|out| {
+    let fields_expr = lazy(|out| {
         let cs = Span::call_site();
-        for f in &iface_fields {
-            emit::punct(out, '.', Spacing::Alone, cs);
-            emit::ident(out, "field", cs);
-            emit::group(out, Delimiter::Parenthesis, cs, |a| {
-                cf.emit(a, cs);
-                emit::colon2(a, cs);
-                emit::ident(a, "FieldMeta", cs);
-                emit::colon2(a, cs);
-                emit::ident(a, "new", cs);
-                emit::group(a, Delimiter::Parenthesis, cs, |n| {
-                    emit::str_lit(n, &f.name, cs);
-                    emit::punct(n, ',', Spacing::Alone, cs);
-                    emit_type_fn(meta, "output_type_ref", &f.ty, None, false, n);
-                });
-                emit_opt_desc(f.desc.as_deref(), a);
-                for arg in &f.args {
-                    emit::punct(a, '.', Spacing::Alone, cs);
-                    emit::ident(a, "arg", cs);
-                    emit::group(a, Delimiter::Parenthesis, cs, |aa| {
-                        cf.emit(aa, cs);
-                        emit::colon2(aa, cs);
-                        emit::ident(aa, "InputValueMeta", cs);
-                        emit::colon2(aa, cs);
-                        emit::ident(aa, "new", cs);
-                        emit::group(aa, Delimiter::Parenthesis, cs, |an| {
-                            emit::str_lit(an, &arg.name, cs);
-                            emit::punct(an, ',', Spacing::Alone, cs);
-                            emit_type_fn(meta, "input_type_ref", &arg.ty, None, false, an);
-                        });
-                        emit_opt_desc(arg.desc.as_deref(), aa);
-                        if let Some(def) = &arg.default {
-                            def.emit_call(meta, server, aa);
-                        }
-                        arg.directives.emit_calls(meta, aa);
-                    });
-                }
-                f.directives.emit_calls(meta, a);
-            });
+        if iface_fields.is_empty() {
+            emit::path(out, &["std", "vec", "Vec", "new"], cs);
+            emit::group(out, Delimiter::Parenthesis, cs, |_| {});
+            return;
         }
+        emit::path(out, &["std", "vec"], cs);
+        emit::punct(out, '!', Spacing::Alone, cs);
+        emit::group(out, Delimiter::Bracket, cs, |items| {
+            for (i, f) in iface_fields.iter().enumerate() {
+                if i > 0 {
+                    emit::punct(items, ',', Spacing::Alone, cs);
+                }
+                if f.args.is_empty() && f.desc.is_none() && f.directives.items.is_empty() {
+                    m_alias.emit(items, cs);
+                    emit::colon2(items, cs);
+                    emit::ident(items, "ast_simple_field", cs);
+                    emit::group(items, Delimiter::Parenthesis, cs, |a| {
+                        emit::str_lit(a, &f.name, cs);
+                        emit::punct(a, ',', Spacing::Alone, cs);
+                        emit_type_fn(
+                            m_alias,
+                            "reg_output",
+                            &f.ty,
+                            Some("__artemis_registry"),
+                            false,
+                            a,
+                        );
+                    });
+                    continue;
+                }
+                m_alias.emit(items, cs);
+                emit::colon2(items, cs);
+                emit::ident(items, "ast_field", cs);
+                emit::group(items, Delimiter::Parenthesis, cs, |a| {
+                    emit::str_lit(a, &f.name, cs);
+                    emit::punct(a, ',', Spacing::Alone, cs);
+                    if f.args.is_empty() {
+                        emit::path(a, &["std", "vec", "Vec", "new"], cs);
+                        emit::group(a, Delimiter::Parenthesis, cs, |_| {});
+                    } else {
+                        emit::path(a, &["std", "vec"], cs);
+                        emit::punct(a, '!', Spacing::Alone, cs);
+                        emit::group(a, Delimiter::Bracket, cs, |args_vec| {
+                            for (j, arg) in f.args.iter().enumerate() {
+                                if j > 0 {
+                                    emit::punct(args_vec, ',', Spacing::Alone, cs);
+                                }
+                                if arg.desc.is_none()
+                                    && arg.default.is_none()
+                                    && arg.directives.items.is_empty()
+                                {
+                                    m_alias.emit(args_vec, cs);
+                                    emit::colon2(args_vec, cs);
+                                    emit::ident(args_vec, "ast_simple_input", cs);
+                                    emit::group(args_vec, Delimiter::Parenthesis, cs, |aa| {
+                                        emit::str_lit(aa, &arg.name, cs);
+                                        emit::punct(aa, ',', Spacing::Alone, cs);
+                                        emit_type_fn(
+                                            m_alias,
+                                            "reg_input",
+                                            &arg.ty,
+                                            Some("__artemis_registry"),
+                                            false,
+                                            aa,
+                                        );
+                                    });
+                                } else {
+                                    m_alias.emit(args_vec, cs);
+                                    emit::colon2(args_vec, cs);
+                                    emit::ident(args_vec, "ast_input_value", cs);
+                                    emit::group(args_vec, Delimiter::Parenthesis, cs, |aa| {
+                                        emit::str_lit(aa, &arg.name, cs);
+                                        emit::punct(aa, ',', Spacing::Alone, cs);
+                                        emit_type_fn(
+                                            m_alias,
+                                            "reg_input",
+                                            &arg.ty,
+                                            Some("__artemis_registry"),
+                                            false,
+                                            aa,
+                                        );
+                                        emit::punct(aa, ',', Spacing::Alone, cs);
+                                        emit_opt_str(arg.desc.as_deref(), aa);
+                                        emit::punct(aa, ',', Spacing::Alone, cs);
+                                        ArgDefault::emit_opt_ast(
+                                            arg.default.as_ref(),
+                                            m_alias,
+                                            server,
+                                            aa,
+                                        );
+                                        emit::punct(aa, ',', Spacing::Alone, cs);
+                                        arg.directives.emit_ast_vec(m_alias, aa);
+                                    });
+                                }
+                            }
+                        });
+                    }
+                    emit::punct(a, ',', Spacing::Alone, cs);
+                    emit_type_fn(
+                        m_alias,
+                        "reg_output",
+                        &f.ty,
+                        Some("__artemis_registry"),
+                        false,
+                        a,
+                    );
+                    emit::punct(a, ',', Spacing::Alone, cs);
+                    emit_opt_str(f.desc.as_deref(), a);
+                    emit::punct(a, ',', Spacing::Alone, cs);
+                    f.directives.emit_ast_vec(m_alias, a);
+                });
+            }
+        });
     });
 
-    let container_desc_call = lazy(|out| emit_opt_desc(container_desc.as_deref(), out));
-    let container_dir_calls = lazy(|out| directives.emit_calls(meta, out));
-    let implements_calls = lazy(|out| emit_implements_calls(&implements, out));
+    let mut fed_imports: Vec<&'static str> = Vec::new();
+    directives.collect_fed_imports(&mut fed_imports);
+    for f in &iface_fields {
+        f.directives.collect_fed_imports(&mut fed_imports);
+        for a in &f.args {
+            a.directives.collect_fed_imports(&mut fed_imports);
+        }
+    }
+    let fed_imports_expr = lazy(|out| emit_static_str_slice(&fed_imports, out));
+    let container_desc_expr = lazy(|out| emit_opt_str(container_desc.as_deref(), out));
+    let container_dir_expr = lazy(|out| directives.emit_ast_vec(m_alias, out));
+    let implements_expr = lazy(|out| emit_str_slice(&implements, out));
 
     quote! {
         #[automatically_derived]
@@ -603,13 +696,15 @@ pub(super) fn interface(input: TokenStream) -> TokenStream {
                 if !__artemis_registry.begin_type(#gql_name) {
                     return;
                 }
-                #register_field_types
-                __artemis_registry.register_interface(
-                    #cf::InterfaceMeta::new(#gql_name)
-                        #container_desc_call
-                        #implements_calls
-                        #container_dir_calls
-                        #field_meta_exprs
+                #alias_stmt
+                let __artemis_fields = #fields_expr;
+                __artemis_registry.__register_interface(
+                    #gql_name,
+                    #container_desc_expr,
+                    #implements_expr,
+                    #container_dir_expr,
+                    __artemis_fields,
+                    #fed_imports_expr,
                 );
                 #register_members
             }

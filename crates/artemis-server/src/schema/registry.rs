@@ -1,14 +1,16 @@
 //! [`TypeRegistry`] and metadata descriptors for building GraphQL type-system
 //! ASTs and [`ServerBuilder`] registrations.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 
-use artemis_parser::{self as ast, OperationType, Span};
+use artemis_parser::{self as ast, CompactStr, OperationType, Span};
 
+use crate::sdl::FnvBuildHasher;
 use crate::{Registration, ServerBuilder};
 
 use super::ast_util::{
-    DirectiveMeta, FederationVersion, TypeRef, ast_description, ast_name, ast_string,
+    DirectiveMeta, FederationVersion, TypeRef, ast_description, ast_name, ast_str,
 };
 
 /// A boxed [`ServerBuilder`] registration callback collected during schema traversal.
@@ -59,13 +61,17 @@ impl InputValueMeta {
         self
     }
 
-    fn to_ast(&self) -> ast::InputValueDefinition {
+    fn into_ast(self) -> ast::InputValueDefinition {
         ast::InputValueDefinition {
             description: ast_description(self.description.as_deref()),
             name: ast_name(&self.name),
             ty: self.ty.to_ast(),
-            default_value: self.default_value.clone(),
-            directives: self.directives.iter().map(DirectiveMeta::to_ast).collect(),
+            default_value: self.default_value,
+            directives: self
+                .directives
+                .into_iter()
+                .map(DirectiveMeta::into_ast)
+                .collect(),
             span: Span::default(),
         }
     }
@@ -116,13 +122,21 @@ impl FieldMeta {
         self
     }
 
-    fn to_ast(&self) -> ast::FieldDefinition {
+    fn into_ast(self) -> ast::FieldDefinition {
         ast::FieldDefinition {
             description: ast_description(self.description.as_deref()),
             name: ast_name(&self.name),
-            arguments: self.arguments.iter().map(InputValueMeta::to_ast).collect(),
+            arguments: self
+                .arguments
+                .into_iter()
+                .map(InputValueMeta::into_ast)
+                .collect(),
             ty: self.ty.to_ast(),
-            directives: self.directives.iter().map(DirectiveMeta::to_ast).collect(),
+            directives: self
+                .directives
+                .into_iter()
+                .map(DirectiveMeta::into_ast)
+                .collect(),
             span: Span::default(),
         }
     }
@@ -299,11 +313,15 @@ impl EnumValueMeta {
         self
     }
 
-    fn to_ast(&self) -> ast::EnumValueDefinition {
+    fn into_ast(self) -> ast::EnumValueDefinition {
         ast::EnumValueDefinition {
             description: ast_description(self.description.as_deref()),
             name: ast_name(&self.name),
-            directives: self.directives.iter().map(DirectiveMeta::to_ast).collect(),
+            directives: self
+                .directives
+                .into_iter()
+                .map(DirectiveMeta::into_ast)
+                .collect(),
             span: Span::default(),
         }
     }
@@ -481,13 +499,120 @@ impl ScalarMeta {
     }
 }
 
+/// Construct an [`ast::InputValueDefinition`] directly from `&str` without
+/// allocating intermediate `String` metadata.
+#[doc(hidden)]
+#[inline]
+#[allow(clippy::needless_pass_by_value)]
+pub fn ast_input_value(
+    name: &str,
+    ty: TypeRef,
+    desc: Option<&str>,
+    default_value: Option<ast::Value>,
+    directives: Vec<ast::Directive>,
+) -> ast::InputValueDefinition {
+    ast::InputValueDefinition {
+        description: ast_description(desc),
+        name: ast_name(name),
+        ty: ty.to_ast(),
+        default_value,
+        directives,
+        span: Span::default(),
+    }
+}
+
+/// Construct a plain [`ast::InputValueDefinition`] (no description, default,
+/// or directives).
+#[doc(hidden)]
+#[inline]
+#[allow(clippy::needless_pass_by_value)]
+pub fn ast_simple_input(name: &str, ty: TypeRef) -> ast::InputValueDefinition {
+    ast::InputValueDefinition {
+        description: None,
+        name: ast_name(name),
+        ty: ty.to_ast(),
+        default_value: None,
+        directives: Vec::new(),
+        span: Span::default(),
+    }
+}
+
+/// Construct an [`ast::FieldDefinition`] directly from `&str` (evaluating
+/// `arguments` before `ty` so code-first argument types register before field
+/// return types).
+#[doc(hidden)]
+#[inline]
+#[allow(clippy::needless_pass_by_value)]
+pub fn ast_field(
+    name: &str,
+    arguments: Vec<ast::InputValueDefinition>,
+    ty: TypeRef,
+    desc: Option<&str>,
+    directives: Vec<ast::Directive>,
+) -> ast::FieldDefinition {
+    ast::FieldDefinition {
+        description: ast_description(desc),
+        name: ast_name(name),
+        arguments,
+        ty: ty.to_ast(),
+        directives,
+        span: Span::default(),
+    }
+}
+
+/// Construct a plain [`ast::FieldDefinition`] (no arguments, description, or
+/// directives).
+#[doc(hidden)]
+#[inline]
+#[allow(clippy::needless_pass_by_value)]
+pub fn ast_simple_field(name: &str, ty: TypeRef) -> ast::FieldDefinition {
+    ast::FieldDefinition {
+        description: None,
+        name: ast_name(name),
+        arguments: Vec::new(),
+        ty: ty.to_ast(),
+        directives: Vec::new(),
+        span: Span::default(),
+    }
+}
+
+/// Construct an [`ast::EnumValueDefinition`] directly from `&str`.
+#[doc(hidden)]
+#[inline]
+pub fn ast_enum_value(
+    name: &str,
+    desc: Option<&str>,
+    directives: Vec<ast::Directive>,
+) -> ast::EnumValueDefinition {
+    ast::EnumValueDefinition {
+        description: ast_description(desc),
+        name: ast_name(name),
+        directives,
+        span: Span::default(),
+    }
+}
+
+/// Construct a plain [`ast::EnumValueDefinition`] (no description or
+/// directives).
+#[doc(hidden)]
+#[inline]
+pub fn ast_simple_enum_value(name: &str) -> ast::EnumValueDefinition {
+    ast::EnumValueDefinition {
+        description: None,
+        name: ast_name(name),
+        directives: Vec::new(),
+        span: Span::default(),
+    }
+}
+
 /// Pending computed fields/directives/interfaces to merge into an object
 /// definition (from `#[object(complex)]` or `#[derive(Interface)]`).
 #[derive(Default)]
 struct ObjectAugmentation {
-    fields: Vec<FieldMeta>,
-    directives: Vec<DirectiveMeta>,
-    implements: Vec<String>,
+    fields: Vec<ast::FieldDefinition>,
+    directives: Vec<ast::Directive>,
+    implements: Vec<CompactStr>,
+    fed_imports: Vec<CompactStr>,
 }
 
 impl ObjectAugmentation {
@@ -498,6 +623,7 @@ impl ObjectAugmentation {
     fn extend(&mut self, other: Self) {
         self.fields.extend(other.fields);
         self.directives.extend(other.directives);
+        self.fed_imports.extend(other.fed_imports);
         for iface in other.implements {
             if !self.implements.contains(&iface) {
                 self.implements.push(iface);
@@ -506,12 +632,11 @@ impl ObjectAugmentation {
     }
 
     fn apply_to_ast(self, obj: &mut ast::ObjectTypeDefinition) {
-        obj.fields.extend(self.fields.iter().map(FieldMeta::to_ast));
-        obj.directives
-            .extend(self.directives.iter().map(DirectiveMeta::to_ast));
+        obj.fields.extend(self.fields);
+        obj.directives.extend(self.directives);
         for iface in self.implements {
-            if !obj.interfaces.iter().any(|n| n.as_str() == iface) {
-                obj.interfaces.push(ast_name(&iface));
+            if !obj.interfaces.iter().any(|n| n.as_str() == iface.as_str()) {
+                obj.interfaces.push(ast::Name::new(iface, Span::default()));
             }
         }
     }
@@ -519,9 +644,13 @@ impl ObjectAugmentation {
     fn into_extension_ast(self, name: &str) -> ast::Definition {
         ast::Definition::TypeExtension(ast::TypeExtension::Object(ast::ObjectTypeExtension {
             name: ast_name(name),
-            interfaces: self.implements.iter().map(|i| ast_name(i)).collect(),
-            directives: self.directives.iter().map(DirectiveMeta::to_ast).collect(),
-            fields: self.fields.iter().map(FieldMeta::to_ast).collect(),
+            interfaces: self
+                .implements
+                .into_iter()
+                .map(|i| ast::Name::new(i, Span::default()))
+                .collect(),
+            directives: self.directives,
+            fields: self.fields,
             span: Span::default(),
         }))
     }
@@ -807,7 +936,7 @@ pub(crate) const fn schema_root_emission(
 pub struct TypeRegistry {
     /// Explicit per-type lifecycle state (replaces separate `seen`,
     /// `object_indices`, and `pending_augmentations` tables).
-    types: HashMap<String, TypeEntry>,
+    types: HashMap<CompactStr, TypeEntry, FnvBuildHasher>,
     /// Monotonic counter giving deterministic emission order to pending
     /// augmentations flushed as `extend type` at finalization.
     next_pending_order: usize,
@@ -822,8 +951,8 @@ pub struct TypeRegistry {
     /// Explicit federation `@link` emission mode.
     federation_link: FederationLinkMode,
     /// Federation directives encountered on emitted types/fields (e.g. `"@key"`).
-    federation_imports: Vec<String>,
-    federation_import_set: HashSet<String>,
+    /// Linearly deduplicated because Apollo Federation 2 defines ~10 directives.
+    federation_imports: Vec<CompactStr>,
 }
 
 impl TypeRegistry {
@@ -848,23 +977,31 @@ impl TypeRegistry {
     /// [`super::GraphQLType::register`] before registering field types so
     /// recursive types terminate cleanly.
     pub fn begin_type(&mut self, type_name: &str) -> bool {
-        let phase = self.type_phase(type_name);
-        let (_next, effect) = type_transition(phase, TypeEvent::BeginType);
-        match effect {
-            TypeEffect::BeginAccepted => {
-                match self.types.get_mut(type_name) {
-                    None => {
-                        self.types.insert(type_name.to_owned(), TypeEntry::Seen);
-                    }
-                    Some(TypeEntry::Pending { seen, .. }) => {
-                        *seen = true;
-                    }
-                    Some(_) => unreachable!("BeginAccepted only from Absent or PendingUnseen"),
-                }
+        match self.types.entry(CompactStr::from(type_name)) {
+            Entry::Vacant(slot) => {
+                debug_assert_eq!(
+                    type_transition(TypePhase::Absent, TypeEvent::BeginType).1,
+                    TypeEffect::BeginAccepted
+                );
+                slot.insert(TypeEntry::Seen);
                 true
             }
-            TypeEffect::BeginRejected => false,
-            other => unreachable!("unexpected effect for BeginType: {other:?}"),
+            Entry::Occupied(mut slot) => {
+                let phase = TypeEntry::phase(Some(slot.get()));
+                let (_next, effect) = type_transition(phase, TypeEvent::BeginType);
+                match effect {
+                    TypeEffect::BeginAccepted => {
+                        if let TypeEntry::Pending { seen, .. } = slot.get_mut() {
+                            *seen = true;
+                        } else {
+                            unreachable!("BeginAccepted only from Absent or PendingUnseen");
+                        }
+                        true
+                    }
+                    TypeEffect::BeginRejected => false,
+                    other => unreachable!("unexpected effect for BeginType: {other:?}"),
+                }
+            }
         }
     }
 
@@ -876,15 +1013,32 @@ impl TypeRegistry {
     /// Record a federation directive import (for example `"@key"`).
     pub fn record_federation_import(&mut self, import: impl Into<String>) {
         let import = import.into();
-        if self.federation_import_set.insert(import.clone()) {
-            self.federation_imports.push(import);
+        self.record_federation_import_str(&import);
+    }
+
+    fn record_federation_import_str(&mut self, import: &str) {
+        if !self.federation_imports.iter().any(|s| s.as_str() == import) {
+            self.federation_imports.push(CompactStr::from(import));
+        }
+    }
+
+    fn record_federation_directive_name(&mut self, dir_name: &str) {
+        let already = self.federation_imports.iter().any(|s| {
+            let b = s.as_bytes();
+            b.first() == Some(&b'@') && b.get(1..) == Some(dir_name.as_bytes())
+        });
+        if !already {
+            let mut s = String::with_capacity(dir_name.len() + 1);
+            s.push('@');
+            s.push_str(dir_name);
+            self.federation_imports.push(CompactStr::from(s.as_str()));
         }
     }
 
     fn record_directives(&mut self, directives: &[DirectiveMeta]) {
         for d in directives {
             if d.federation_import {
-                self.record_federation_import(format!("@{}", d.name));
+                self.record_federation_directive_name(&d.name);
             }
         }
     }
@@ -898,9 +1052,45 @@ impl TypeRegistry {
         }
     }
 
-    fn record_augmentation_directives(&mut self, aug: &ObjectAugmentation) {
-        self.record_directives(&aug.directives);
-        self.record_field_directives(&aug.fields);
+    fn collect_meta_fed_imports(
+        directives: &[DirectiveMeta],
+        fields: &[FieldMeta],
+    ) -> Vec<CompactStr> {
+        let mut out = Vec::new();
+        let mut push_dir = |d: &DirectiveMeta| {
+            if d.federation_import {
+                let mut s = String::with_capacity(d.name.len() + 1);
+                s.push('@');
+                s.push_str(&d.name);
+                out.push(CompactStr::from(s.as_str()));
+            }
+        };
+        for d in directives {
+            push_dir(d);
+        }
+        for f in fields {
+            for d in &f.directives {
+                push_dir(d);
+            }
+            for a in &f.arguments {
+                for d in &a.directives {
+                    push_dir(d);
+                }
+            }
+        }
+        out
+    }
+
+    fn record_compact_imports(&mut self, imports: &[CompactStr]) {
+        for imp in imports {
+            self.record_federation_import_str(imp.as_str());
+        }
+    }
+
+    fn record_static_imports(&mut self, imports: &[&'static str]) {
+        for &imp in imports {
+            self.record_federation_import_str(imp);
+        }
     }
 
     /// Set the root `Query` type name.
@@ -937,15 +1127,14 @@ impl TypeRegistry {
 
     fn insert_object_ast(
         &mut self,
-        name: String,
-        mut obj: ast::ObjectTypeDefinition,
-        record_base_fed: impl FnOnce(&mut Self),
+        name: CompactStr,
+        build: impl FnOnce(&mut Self) -> ast::ObjectTypeDefinition,
     ) {
-        let phase = self.type_phase(&name);
+        let phase = self.type_phase(name.as_str());
         let (_next, effect) = type_transition(phase, TypeEvent::RegisterObject);
         match effect {
             TypeEffect::InsertObject => {
-                record_base_fed(self);
+                let obj = build(self);
                 let def_idx = self.definitions.len();
                 self.definitions
                     .push(ast::Definition::Type(ast::TypeDefinition::Object(obj)));
@@ -953,16 +1142,17 @@ impl TypeRegistry {
                     .insert(name, TypeEntry::DefinedObject { def_idx });
             }
             TypeEffect::InsertObjectWithPending => {
-                record_base_fed(self);
-                if let Some(TypeEntry::Pending { augmentation, .. }) = self.types.remove(&name) {
-                    self.record_augmentation_directives(&augmentation);
+                let mut obj = build(self);
+                let def_idx = self.definitions.len();
+                let prev = self
+                    .types
+                    .insert(name, TypeEntry::DefinedObject { def_idx });
+                if let Some(TypeEntry::Pending { augmentation, .. }) = prev {
+                    self.record_compact_imports(&augmentation.fed_imports);
                     augmentation.apply_to_ast(&mut obj);
                 }
-                let def_idx = self.definitions.len();
                 self.definitions
                     .push(ast::Definition::Type(ast::TypeDefinition::Object(obj)));
-                self.types
-                    .insert(name, TypeEntry::DefinedObject { def_idx });
             }
             TypeEffect::Ignore => {}
             other => unreachable!("unexpected effect for RegisterObject: {other:?}"),
@@ -971,16 +1161,15 @@ impl TypeRegistry {
 
     fn register_non_object_type(
         &mut self,
-        name: String,
-        record_fed: impl FnOnce(&mut Self),
-        build_def: impl FnOnce() -> ast::Definition,
+        name: CompactStr,
+        build_def: impl FnOnce(&mut Self) -> ast::Definition,
     ) {
-        let phase = self.type_phase(&name);
+        let phase = self.type_phase(name.as_str());
         let (_next, effect) = type_transition(phase, TypeEvent::RegisterNonObject);
         match effect {
             TypeEffect::InsertNonObject | TypeEffect::InsertNonObjectDiscardPending => {
-                record_fed(self);
-                self.definitions.push(build_def());
+                let def = build_def(self);
+                self.definitions.push(def);
                 self.types.insert(name, TypeEntry::DefinedNonObject);
             }
             TypeEffect::Ignore => {}
@@ -990,30 +1179,130 @@ impl TypeRegistry {
 
     /// Register a GraphQL object type definition.
     pub fn register_object(&mut self, meta: ObjectMeta) {
-        let name = meta.name.clone();
-        let mut implements = Vec::with_capacity(meta.implements.len());
-        for iface in &meta.implements {
-            if !implements
-                .iter()
-                .any(|existing: &ast::Name| existing.as_str() == iface)
-            {
-                implements.push(ast_name(iface));
+        let name = CompactStr::from(meta.name.as_str());
+        self.insert_object_ast(name, |reg| {
+            reg.record_directives(&meta.directives);
+            reg.record_field_directives(&meta.fields);
+            let mut implements = Vec::with_capacity(meta.implements.len());
+            for iface in &meta.implements {
+                if !implements
+                    .iter()
+                    .any(|existing: &ast::Name| existing.as_str() == iface)
+                {
+                    implements.push(ast_name(iface));
+                }
+            }
+            ast::ObjectTypeDefinition {
+                description: ast_description(meta.description.as_deref()),
+                name: ast_name(&meta.name),
+                interfaces: implements,
+                directives: meta
+                    .directives
+                    .into_iter()
+                    .map(DirectiveMeta::into_ast)
+                    .collect(),
+                fields: meta.fields.into_iter().map(FieldMeta::into_ast).collect(),
+                span: Span::default(),
+            }
+        });
+    }
+
+    /// Register a GraphQL object type directly from macro-generated AST parts
+    /// without intermediate `ObjectMeta` / `FieldMeta` `String` or `Vec` allocations.
+    #[doc(hidden)]
+    pub fn __register_object(
+        &mut self,
+        name: &str,
+        desc: Option<&str>,
+        implements: &[&str],
+        directives: Vec<ast::Directive>,
+        fields: Vec<ast::FieldDefinition>,
+        fed_imports: &[&'static str],
+    ) {
+        let key = CompactStr::from(name);
+        self.insert_object_ast(key, |reg| {
+            reg.record_static_imports(fed_imports);
+            let mut impl_names = Vec::with_capacity(implements.len());
+            for &iface in implements {
+                if !impl_names
+                    .iter()
+                    .any(|existing: &ast::Name| existing.as_str() == iface)
+                {
+                    impl_names.push(ast_name(iface));
+                }
+            }
+            ast::ObjectTypeDefinition {
+                description: ast_description(desc),
+                name: ast_name(name),
+                interfaces: impl_names,
+                directives,
+                fields,
+                span: Span::default(),
+            }
+        });
+    }
+
+    /// Shorthand for [`Self::__register_object`] with no description,
+    /// interfaces, directives, or federation imports.
+    #[doc(hidden)]
+    #[inline]
+    pub fn __register_simple_object(&mut self, name: &str, fields: Vec<ast::FieldDefinition>) {
+        self.__register_object(name, None, &[], Vec::new(), fields, &[]);
+    }
+
+    fn augment_object_impl(&mut self, type_name: &str, aug: ObjectAugmentation) {
+        if aug.is_empty() {
+            return;
+        }
+        match self.types.entry(CompactStr::from(type_name)) {
+            Entry::Vacant(slot) => {
+                let order = self.next_pending_order;
+                self.next_pending_order += 1;
+                slot.insert(TypeEntry::Pending {
+                    seen: false,
+                    order,
+                    augmentation: aug,
+                });
+            }
+            Entry::Occupied(mut slot) => {
+                let phase = TypeEntry::phase(Some(slot.get()));
+                let (_next, effect) = type_transition(phase, TypeEvent::AugmentObject);
+                match effect {
+                    TypeEffect::QueuePending => {
+                        let order = self.next_pending_order;
+                        self.next_pending_order += 1;
+                        let seen = phase.is_seen();
+                        slot.insert(TypeEntry::Pending {
+                            seen,
+                            order,
+                            augmentation: aug,
+                        });
+                    }
+                    TypeEffect::AppendPending => {
+                        if let TypeEntry::Pending { augmentation, .. } = slot.get_mut() {
+                            augmentation.extend(aug);
+                        } else {
+                            unreachable!("AppendPending only from PendingUnseen or PendingSeen");
+                        }
+                    }
+                    TypeEffect::ApplyAugmentationInPlace => {
+                        let TypeEntry::DefinedObject { def_idx } = *slot.get() else {
+                            unreachable!("ApplyAugmentationInPlace requires DefinedObject");
+                        };
+                        self.record_compact_imports(&aug.fed_imports);
+                        if let ast::Definition::Type(ast::TypeDefinition::Object(obj)) =
+                            &mut self.definitions[def_idx]
+                        {
+                            aug.apply_to_ast(obj);
+                        } else {
+                            unreachable!("ApplyAugmentationInPlace requires DefinedObject");
+                        }
+                    }
+                    TypeEffect::Ignore => {}
+                    other => unreachable!("unexpected effect for AugmentObject: {other:?}"),
+                }
             }
         }
-        let obj = ast::ObjectTypeDefinition {
-            description: ast_description(meta.description.as_deref()),
-            name: ast_name(&meta.name),
-            interfaces: implements,
-            directives: meta.directives.iter().map(DirectiveMeta::to_ast).collect(),
-            fields: meta.fields.iter().map(FieldMeta::to_ast).collect(),
-            span: Span::default(),
-        };
-        let directives = meta.directives;
-        let fields = meta.fields;
-        self.insert_object_ast(name, obj, move |reg| {
-            reg.record_directives(&directives);
-            reg.record_field_directives(&fields);
-        });
     }
 
     /// Merge computed fields, directives, and implemented interfaces into an
@@ -1031,59 +1320,61 @@ impl TypeRegistry {
         directives: Vec<DirectiveMeta>,
         implements: Vec<String>,
     ) {
+        if fields.is_empty() && directives.is_empty() && implements.is_empty() {
+            return;
+        }
+        let fed_imports = Self::collect_meta_fed_imports(&directives, &fields);
         let mut dedup_impls = Vec::with_capacity(implements.len());
         for iface in implements {
-            if !dedup_impls.contains(&iface) {
-                dedup_impls.push(iface);
+            let c = CompactStr::from(iface.as_str());
+            if !dedup_impls.contains(&c) {
+                dedup_impls.push(c);
+            }
+        }
+        let aug = ObjectAugmentation {
+            fields: fields.into_iter().map(FieldMeta::into_ast).collect(),
+            directives: directives
+                .into_iter()
+                .map(DirectiveMeta::into_ast)
+                .collect(),
+            implements: dedup_impls,
+            fed_imports,
+        };
+        self.augment_object_impl(type_name, aug);
+    }
+
+    /// Direct-AST counterpart of [`Self::augment_object`] for macro expansions.
+    #[doc(hidden)]
+    pub fn __augment_object(
+        &mut self,
+        type_name: &str,
+        fields: Vec<ast::FieldDefinition>,
+        directives: Vec<ast::Directive>,
+        implements: &[&str],
+        fed_imports: &[&'static str],
+    ) {
+        if fields.is_empty() && directives.is_empty() && implements.is_empty() {
+            return;
+        }
+        let fed_imports = if fed_imports.is_empty() {
+            Vec::new()
+        } else {
+            fed_imports.iter().map(|&s| CompactStr::from(s)).collect()
+        };
+        let mut dedup_impls = Vec::with_capacity(implements.len());
+        for &iface in implements {
+            let c = CompactStr::from(iface);
+            if !dedup_impls.contains(&c) {
+                dedup_impls.push(c);
             }
         }
         let aug = ObjectAugmentation {
             fields,
             directives,
             implements: dedup_impls,
+            fed_imports,
         };
-        if aug.is_empty() {
-            return;
-        }
-
-        let phase = self.type_phase(type_name);
-        let (_next, effect) = type_transition(phase, TypeEvent::AugmentObject);
-        match effect {
-            TypeEffect::QueuePending => {
-                let order = self.next_pending_order;
-                self.next_pending_order += 1;
-                let seen = phase.is_seen();
-                self.types.insert(
-                    type_name.to_owned(),
-                    TypeEntry::Pending {
-                        seen,
-                        order,
-                        augmentation: aug,
-                    },
-                );
-            }
-            TypeEffect::AppendPending => {
-                if let Some(TypeEntry::Pending { augmentation, .. }) = self.types.get_mut(type_name)
-                {
-                    augmentation.extend(aug);
-                } else {
-                    unreachable!("AppendPending only from PendingUnseen or PendingSeen");
-                }
-            }
-            TypeEffect::ApplyAugmentationInPlace => {
-                self.record_augmentation_directives(&aug);
-                if let Some(&TypeEntry::DefinedObject { def_idx }) = self.types.get(type_name)
-                    && let ast::Definition::Type(ast::TypeDefinition::Object(obj)) =
-                        &mut self.definitions[def_idx]
-                {
-                    aug.apply_to_ast(obj);
-                } else {
-                    unreachable!("ApplyAugmentationInPlace requires DefinedObject");
-                }
-            }
-            TypeEffect::Ignore => {}
-            other => unreachable!("unexpected effect for AugmentObject: {other:?}"),
-        }
+        self.augment_object_impl(type_name, aug);
     }
 
     /// Record that `object_name` implements `interface_name`.
@@ -1094,11 +1385,24 @@ impl TypeRegistry {
     ) {
         let object_name = object_name.into();
         let interface_name = interface_name.into();
-        self.augment_object(&object_name, Vec::new(), Vec::new(), vec![interface_name]);
+        self.__add_interface_impl(&object_name, &interface_name);
+    }
+
+    /// Allocation-free counterpart of [`Self::add_interface_impl`] for macros.
+    #[doc(hidden)]
+    pub fn __add_interface_impl(&mut self, object_name: &str, interface_name: &str) {
+        self.augment_object_impl(
+            object_name,
+            ObjectAugmentation {
+                fields: Vec::new(),
+                directives: Vec::new(),
+                implements: vec![CompactStr::from(interface_name)],
+                fed_imports: Vec::new(),
+            },
+        );
     }
 
     /// Register an `extend type Name { ... }` extension (for hybrid subgraphs).
-    #[allow(clippy::needless_pass_by_value)]
     pub fn register_object_extension(&mut self, meta: ObjectExtensionMeta) {
         self.record_directives(&meta.directives);
         self.record_field_directives(&meta.fields);
@@ -1108,127 +1412,268 @@ impl TypeRegistry {
                 ast::ObjectTypeExtension {
                     name: ast_name(&meta.name),
                     interfaces: meta.implements.iter().map(|i| ast_name(i)).collect(),
-                    directives: meta.directives.iter().map(DirectiveMeta::to_ast).collect(),
-                    fields: meta.fields.iter().map(FieldMeta::to_ast).collect(),
+                    directives: meta
+                        .directives
+                        .into_iter()
+                        .map(DirectiveMeta::into_ast)
+                        .collect(),
+                    fields: meta.fields.into_iter().map(FieldMeta::into_ast).collect(),
                     span: Span::default(),
                 },
             )));
     }
 
     /// Register a GraphQL `input` object type definition.
-    #[allow(clippy::needless_pass_by_value)]
     pub fn register_input_object(&mut self, meta: InputObjectMeta) {
-        let name = meta.name.clone();
-        self.register_non_object_type(
-            name,
-            |reg| {
-                reg.record_directives(&meta.directives);
-                for f in &meta.fields {
-                    reg.record_directives(&f.directives);
-                }
-            },
-            || {
-                ast::Definition::Type(ast::TypeDefinition::InputObject(
-                    ast::InputObjectTypeDefinition {
-                        description: ast_description(meta.description.as_deref()),
-                        name: ast_name(&meta.name),
-                        directives: meta.directives.iter().map(DirectiveMeta::to_ast).collect(),
-                        fields: meta.fields.iter().map(InputValueMeta::to_ast).collect(),
-                        span: Span::default(),
-                    },
-                ))
-            },
-        );
+        let name = CompactStr::from(meta.name.as_str());
+        self.register_non_object_type(name, |reg| {
+            reg.record_directives(&meta.directives);
+            for f in &meta.fields {
+                reg.record_directives(&f.directives);
+            }
+            ast::Definition::Type(ast::TypeDefinition::InputObject(
+                ast::InputObjectTypeDefinition {
+                    description: ast_description(meta.description.as_deref()),
+                    name: ast_name(&meta.name),
+                    directives: meta
+                        .directives
+                        .into_iter()
+                        .map(DirectiveMeta::into_ast)
+                        .collect(),
+                    fields: meta
+                        .fields
+                        .into_iter()
+                        .map(InputValueMeta::into_ast)
+                        .collect(),
+                    span: Span::default(),
+                },
+            ))
+        });
+    }
+
+    /// Direct-AST counterpart of [`Self::register_input_object`] for macros.
+    #[doc(hidden)]
+    pub fn __register_input_object(
+        &mut self,
+        name: &str,
+        desc: Option<&str>,
+        directives: Vec<ast::Directive>,
+        fields: Vec<ast::InputValueDefinition>,
+        fed_imports: &[&'static str],
+    ) {
+        let key = CompactStr::from(name);
+        self.register_non_object_type(key, |reg| {
+            reg.record_static_imports(fed_imports);
+            ast::Definition::Type(ast::TypeDefinition::InputObject(
+                ast::InputObjectTypeDefinition {
+                    description: ast_description(desc),
+                    name: ast_name(name),
+                    directives,
+                    fields,
+                    span: Span::default(),
+                },
+            ))
+        });
+    }
+
+    /// Shorthand for [`Self::__register_input_object`] with no description,
+    /// directives, or federation imports.
+    #[doc(hidden)]
+    #[inline]
+    pub fn __register_simple_input_object(
+        &mut self,
+        name: &str,
+        fields: Vec<ast::InputValueDefinition>,
+    ) {
+        self.__register_input_object(name, None, Vec::new(), fields, &[]);
     }
 
     /// Register a GraphQL `enum` type definition.
-    #[allow(clippy::needless_pass_by_value)]
     pub fn register_enum(&mut self, meta: EnumMeta) {
-        let name = meta.name.clone();
-        self.register_non_object_type(
-            name,
-            |reg| {
-                reg.record_directives(&meta.directives);
-                for v in &meta.values {
-                    reg.record_directives(&v.directives);
-                }
-            },
-            || {
-                ast::Definition::Type(ast::TypeDefinition::Enum(ast::EnumTypeDefinition {
-                    description: ast_description(meta.description.as_deref()),
-                    name: ast_name(&meta.name),
-                    directives: meta.directives.iter().map(DirectiveMeta::to_ast).collect(),
-                    values: meta.values.iter().map(EnumValueMeta::to_ast).collect(),
-                    span: Span::default(),
-                }))
-            },
-        );
+        let name = CompactStr::from(meta.name.as_str());
+        self.register_non_object_type(name, |reg| {
+            reg.record_directives(&meta.directives);
+            for v in &meta.values {
+                reg.record_directives(&v.directives);
+            }
+            ast::Definition::Type(ast::TypeDefinition::Enum(ast::EnumTypeDefinition {
+                description: ast_description(meta.description.as_deref()),
+                name: ast_name(&meta.name),
+                directives: meta
+                    .directives
+                    .into_iter()
+                    .map(DirectiveMeta::into_ast)
+                    .collect(),
+                values: meta
+                    .values
+                    .into_iter()
+                    .map(EnumValueMeta::into_ast)
+                    .collect(),
+                span: Span::default(),
+            }))
+        });
+    }
+
+    /// Direct-AST counterpart of [`Self::register_enum`] for macros.
+    #[doc(hidden)]
+    pub fn __register_enum(
+        &mut self,
+        name: &str,
+        desc: Option<&str>,
+        directives: Vec<ast::Directive>,
+        values: Vec<ast::EnumValueDefinition>,
+        fed_imports: &[&'static str],
+    ) {
+        let key = CompactStr::from(name);
+        self.register_non_object_type(key, |reg| {
+            reg.record_static_imports(fed_imports);
+            ast::Definition::Type(ast::TypeDefinition::Enum(ast::EnumTypeDefinition {
+                description: ast_description(desc),
+                name: ast_name(name),
+                directives,
+                values,
+                span: Span::default(),
+            }))
+        });
+    }
+
+    /// Shorthand for [`Self::__register_enum`] with no description,
+    /// directives, or federation imports.
+    #[doc(hidden)]
+    #[inline]
+    pub fn __register_simple_enum(&mut self, name: &str, values: Vec<ast::EnumValueDefinition>) {
+        self.__register_enum(name, None, Vec::new(), values, &[]);
     }
 
     /// Register a GraphQL `union` type definition.
-    #[allow(clippy::needless_pass_by_value)]
     pub fn register_union(&mut self, meta: UnionMeta) {
-        let name = meta.name.clone();
-        self.register_non_object_type(
-            name,
-            |reg| {
-                reg.record_directives(&meta.directives);
-            },
-            || {
-                ast::Definition::Type(ast::TypeDefinition::Union(ast::UnionTypeDefinition {
-                    description: ast_description(meta.description.as_deref()),
-                    name: ast_name(&meta.name),
-                    directives: meta.directives.iter().map(DirectiveMeta::to_ast).collect(),
-                    member_types: meta.members.iter().map(|m| ast_name(m)).collect(),
-                    span: Span::default(),
-                }))
-            },
-        );
+        let name = CompactStr::from(meta.name.as_str());
+        self.register_non_object_type(name, |reg| {
+            reg.record_directives(&meta.directives);
+            ast::Definition::Type(ast::TypeDefinition::Union(ast::UnionTypeDefinition {
+                description: ast_description(meta.description.as_deref()),
+                name: ast_name(&meta.name),
+                directives: meta
+                    .directives
+                    .into_iter()
+                    .map(DirectiveMeta::into_ast)
+                    .collect(),
+                member_types: meta.members.iter().map(|m| ast_name(m)).collect(),
+                span: Span::default(),
+            }))
+        });
+    }
+
+    /// Direct-AST counterpart of [`Self::register_union`] for macros.
+    #[doc(hidden)]
+    pub fn __register_union(
+        &mut self,
+        name: &str,
+        desc: Option<&str>,
+        directives: Vec<ast::Directive>,
+        members: &[&str],
+        fed_imports: &[&'static str],
+    ) {
+        let key = CompactStr::from(name);
+        self.register_non_object_type(key, |reg| {
+            reg.record_static_imports(fed_imports);
+            ast::Definition::Type(ast::TypeDefinition::Union(ast::UnionTypeDefinition {
+                description: ast_description(desc),
+                name: ast_name(name),
+                directives,
+                member_types: members.iter().map(|m| ast_name(m)).collect(),
+                span: Span::default(),
+            }))
+        });
     }
 
     /// Register a GraphQL `interface` type definition.
-    #[allow(clippy::needless_pass_by_value)]
     pub fn register_interface(&mut self, meta: InterfaceMeta) {
-        let name = meta.name.clone();
-        self.register_non_object_type(
-            name,
-            |reg| {
-                reg.record_directives(&meta.directives);
-                reg.record_field_directives(&meta.fields);
-            },
-            || {
-                ast::Definition::Type(ast::TypeDefinition::Interface(
-                    ast::InterfaceTypeDefinition {
-                        description: ast_description(meta.description.as_deref()),
-                        name: ast_name(&meta.name),
-                        interfaces: meta.implements.iter().map(|i| ast_name(i)).collect(),
-                        directives: meta.directives.iter().map(DirectiveMeta::to_ast).collect(),
-                        fields: meta.fields.iter().map(FieldMeta::to_ast).collect(),
-                        span: Span::default(),
-                    },
-                ))
-            },
-        );
+        let name = CompactStr::from(meta.name.as_str());
+        self.register_non_object_type(name, |reg| {
+            reg.record_directives(&meta.directives);
+            reg.record_field_directives(&meta.fields);
+            ast::Definition::Type(ast::TypeDefinition::Interface(
+                ast::InterfaceTypeDefinition {
+                    description: ast_description(meta.description.as_deref()),
+                    name: ast_name(&meta.name),
+                    interfaces: meta.implements.iter().map(|i| ast_name(i)).collect(),
+                    directives: meta
+                        .directives
+                        .into_iter()
+                        .map(DirectiveMeta::into_ast)
+                        .collect(),
+                    fields: meta.fields.into_iter().map(FieldMeta::into_ast).collect(),
+                    span: Span::default(),
+                },
+            ))
+        });
+    }
+
+    /// Direct-AST counterpart of [`Self::register_interface`] for macros.
+    #[doc(hidden)]
+    pub fn __register_interface(
+        &mut self,
+        name: &str,
+        desc: Option<&str>,
+        implements: &[&str],
+        directives: Vec<ast::Directive>,
+        fields: Vec<ast::FieldDefinition>,
+        fed_imports: &[&'static str],
+    ) {
+        let key = CompactStr::from(name);
+        self.register_non_object_type(key, |reg| {
+            reg.record_static_imports(fed_imports);
+            ast::Definition::Type(ast::TypeDefinition::Interface(
+                ast::InterfaceTypeDefinition {
+                    description: ast_description(desc),
+                    name: ast_name(name),
+                    interfaces: implements.iter().map(|i| ast_name(i)).collect(),
+                    directives,
+                    fields,
+                    span: Span::default(),
+                },
+            ))
+        });
     }
 
     /// Register a custom GraphQL `scalar` type definition.
-    #[allow(clippy::needless_pass_by_value)]
     pub fn register_scalar(&mut self, meta: ScalarMeta) {
-        let name = meta.name.clone();
-        self.register_non_object_type(
-            name,
-            |reg| {
-                reg.record_directives(&meta.directives);
-            },
-            || {
-                ast::Definition::Type(ast::TypeDefinition::Scalar(ast::ScalarTypeDefinition {
-                    description: ast_description(meta.description.as_deref()),
-                    name: ast_name(&meta.name),
-                    directives: meta.directives.iter().map(DirectiveMeta::to_ast).collect(),
-                    span: Span::default(),
-                }))
-            },
-        );
+        let name = CompactStr::from(meta.name.as_str());
+        self.register_non_object_type(name, |reg| {
+            reg.record_directives(&meta.directives);
+            ast::Definition::Type(ast::TypeDefinition::Scalar(ast::ScalarTypeDefinition {
+                description: ast_description(meta.description.as_deref()),
+                name: ast_name(&meta.name),
+                directives: meta
+                    .directives
+                    .into_iter()
+                    .map(DirectiveMeta::into_ast)
+                    .collect(),
+                span: Span::default(),
+            }))
+        });
+    }
+
+    /// Direct-AST counterpart of [`Self::register_scalar`] for macros.
+    #[doc(hidden)]
+    pub fn __register_scalar(
+        &mut self,
+        name: &str,
+        desc: Option<&str>,
+        directives: Vec<ast::Directive>,
+        fed_imports: &[&'static str],
+    ) {
+        let key = CompactStr::from(name);
+        self.register_non_object_type(key, |reg| {
+            reg.record_static_imports(fed_imports);
+            ast::Definition::Type(ast::TypeDefinition::Scalar(ast::ScalarTypeDefinition {
+                description: ast_description(desc),
+                name: ast_name(name),
+                directives,
+                span: Span::default(),
+            }))
+        });
     }
 
     /// Add an arbitrary AST definition (for example a custom `directive @auth ...`
@@ -1240,12 +1685,12 @@ impl TypeRegistry {
     pub fn add_definition(&mut self, def: ast::Definition) {
         match def {
             ast::Definition::Type(ast::TypeDefinition::Object(obj)) => {
-                let name = obj.name.as_str().to_owned();
-                self.insert_object_ast(name, obj, |_| {});
+                let name = obj.name.value.clone();
+                self.insert_object_ast(name, |_| obj);
             }
             ast::Definition::Type(other) => {
-                let name = other.name().as_str().to_owned();
-                self.register_non_object_type(name, |_| {}, move || ast::Definition::Type(other));
+                let name = other.name().value.clone();
+                self.register_non_object_type(name, |_| ast::Definition::Type(other));
             }
             other => {
                 self.definitions.push(other);
@@ -1260,7 +1705,7 @@ impl TypeRegistry {
     }
 
     fn flush_pending_augmentations(&mut self) {
-        let mut pending_to_flush: Vec<(usize, String, ObjectAugmentation)> = Vec::new();
+        let mut pending_to_flush: Vec<(usize, CompactStr, ObjectAugmentation)> = Vec::new();
         for (name, entry) in self.types.drain() {
             let phase = TypeEntry::phase(Some(&entry));
             let (_next, effect) = type_transition(phase, TypeEvent::Finalize);
@@ -1283,8 +1728,8 @@ impl TypeRegistry {
         }
         pending_to_flush.sort_by_key(|(order, _, _)| *order);
         for (_, name, aug) in pending_to_flush {
-            self.record_augmentation_directives(&aug);
-            self.definitions.push(aug.into_extension_ast(&name));
+            self.record_compact_imports(&aug.fed_imports);
+            self.definitions.push(aug.into_extension_ast(name.as_str()));
         }
     }
 
@@ -1308,22 +1753,37 @@ impl TypeRegistry {
         if let Some(version) =
             federation_link_emission(self.federation_link, !self.federation_imports.is_empty())
         {
-            let mut link = DirectiveMeta::new("link").string_arg("url", version.url());
+            let span = Span::default();
+            let mut args = Vec::with_capacity(if self.federation_imports.is_empty() {
+                1
+            } else {
+                2
+            });
+            args.push(ast::Argument {
+                name: ast_name("url"),
+                value: ast_str(version.url()),
+                span,
+            });
             if !self.federation_imports.is_empty() {
                 let items = self
                     .federation_imports
                     .iter()
-                    .map(|imp| ast_string(imp.as_str()))
+                    .map(|imp| ast_str(imp.as_str()))
                     .collect();
-                link = link.arg(
-                    "import",
-                    ast::Value::new(ast::ValueKind::List(items), Span::default()),
-                );
+                args.push(ast::Argument {
+                    name: ast_name("import"),
+                    value: ast::Value::new(ast::ValueKind::List(items), span),
+                    span,
+                });
             }
             definitions.push(ast::Definition::SchemaExtension(ast::SchemaExtension {
-                directives: vec![link.to_ast()],
+                directives: vec![ast::Directive {
+                    name: ast_name("link"),
+                    arguments: args,
+                    span,
+                }],
                 root_operation_types: Vec::new(),
-                span: Span::default(),
+                span,
             }));
         }
 
@@ -1671,7 +2131,7 @@ mod tests {
                                 format!("raw_{step_idx}"),
                                 TypeRef::non_null(TypeRef::named("ID")),
                             )
-                            .to_ast(),
+                            .into_ast(),
                         ],
                         span: Span::default(),
                     }));

@@ -190,8 +190,9 @@ pub mod stream {
     pub use artemis_core::subscription::{Iter, iter};
 }
 pub use value::{
-    AsFieldValue, FromValue, FromValueRef, IntoValue, TakeFieldValue, enum_value, input_field,
-    input_field_or_else, input_field_ref, input_object, object_field, unknown_enum_value,
+    AsFieldValue, FromValue, FromValueRef, IntoValue, TakeFieldValue, enum_object_field,
+    enum_value, input_field, input_field_opt, input_field_or_else, input_field_ref, input_object,
+    object_field, unknown_enum_value,
 };
 
 /// Internal dispatch helpers used by `artemis-schema-first` and
@@ -204,9 +205,55 @@ pub mod __private {
     use std::sync::Arc;
 
     use crate::{
-        AsFieldValue, Ctx, Error, FromValue, IntoValue, ObjectField, TakeFieldValue, TypedObject,
-        Value,
+        AsFieldValue, Ctx, Error, FromValue, IntoValue, ObjectField, OrderedMap, TakeFieldValue,
+        TypedObject, Value,
     };
+
+    /// Build an `OrderedMap<String, Value>` from a fixed array of `(field_name, ObjectField)`
+    /// entries in one shared helper (used by `#[derive(SimpleObject)]::to_value_object`).
+    #[inline]
+    pub fn object_map<const N: usize>(
+        entries: [(&'static str, ObjectField<'_>); N],
+    ) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(N);
+        for (name, field) in entries {
+            map.insert(String::from(name), field.into_value());
+        }
+        map
+    }
+
+    pub use crate::resolver::{DetachedErrResolver, DetachedOkResolver};
+
+    /// Zero-cost marker wrapping an infallible async future returned by a
+    /// macro-generated resolver closure so the adapter maps `T` to
+    /// `ResolvedValue` (or `EventStream`) in one combinator without capturing
+    /// `&ErrorPolicy` or branching on `Result`.
+    pub struct MapOk<Fut>(pub Fut);
+
+    /// Zero-cost marker wrapping a fallible async future (`Output = Result<T, E>`
+    /// where `E: Into<Error>`) returned by a macro-generated resolver closure so
+    /// the adapter maps `T` and `E` in one combinator instead of double-wrapping
+    /// `futures_util::future::Map`.
+    pub struct MapErr<Fut>(pub Fut);
+
+    /// Split any `Result<T, E>` (including 1-arg type aliases like
+    /// `artemis_server::Result<T>`) into its `Ok` and `Err` types.
+    pub trait SplitResult {
+        type Ok;
+        type Err: Into<Error>;
+
+        fn split(self) -> Result<Self::Ok, Self::Err>;
+    }
+
+    impl<T, E: Into<Error>> SplitResult for Result<T, E> {
+        type Ok = T;
+        type Err = E;
+
+        #[inline]
+        fn split(self) -> Result<T, E> {
+            self
+        }
+    }
 
     // --- Borrowed field dispatch (`AsFieldValue` -> `IntoValue + Clone`) ---
 
@@ -248,16 +295,17 @@ pub mod __private {
         }
     }
 
-    // --- Owned take_field dispatch (`TakeFieldValue` -> `AsFieldValue` -> `IntoValue + Clone`) ---
+    // --- Owned take_field dispatch (`TakeFieldValue` -> `TypedObject + Default` -> `AsFieldValue` -> `IntoValue + Clone`) ---
 
-    pub struct Take3<'a, T: ?Sized>(&'a mut T);
+    pub struct Take4<'a, T: ?Sized>(&'a mut T);
+    pub struct Take3<'a, T: ?Sized>(Take4<'a, T>);
     pub struct Take2<'a, T: ?Sized>(Take3<'a, T>);
     pub struct Take1<'a, T: ?Sized>(Take2<'a, T>);
 
     impl<'a, T: ?Sized> Take1<'a, T> {
         #[inline]
         pub const fn new(v: &'a mut T) -> Self {
-            Self(Take2(Take3(v)))
+            Self(Take2(Take3(Take4(v))))
         }
     }
 
@@ -287,6 +335,19 @@ pub mod __private {
             &mut self.0
         }
     }
+    impl<'a, T: ?Sized> Deref for Take3<'a, T> {
+        type Target = Take4<'a, T>;
+        #[inline]
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+    impl<T: ?Sized> DerefMut for Take3<'_, T> {
+        #[inline]
+        fn deref_mut(&mut self) -> &mut Self::Target {
+            &mut self.0
+        }
+    }
 
     pub trait TakeTier1 {
         fn __artemis_take(&mut self) -> Value;
@@ -294,24 +355,34 @@ pub mod __private {
     impl<T: TakeFieldValue> TakeTier1 for Take1<'_, T> {
         #[inline]
         fn __artemis_take(&mut self) -> Value {
-            self.0.0.0.take_field_value()
+            self.0.0.0.0.take_field_value()
         }
     }
 
     pub trait TakeTier2 {
         fn __artemis_take(&mut self) -> Value;
     }
-    impl<T: AsFieldValue> TakeTier2 for Take2<'_, T> {
+    impl<T: TypedObject + Default + 'static> TakeTier2 for Take2<'_, T> {
         #[inline]
         fn __artemis_take(&mut self) -> Value {
-            self.0.0.as_field_value().into_value()
+            Value::Typed(Arc::new(std::mem::take(self.0.0.0)))
         }
     }
 
     pub trait TakeTier3 {
         fn __artemis_take(&mut self) -> Value;
     }
-    impl<T: IntoValue + Clone> TakeTier3 for Take3<'_, T> {
+    impl<T: AsFieldValue> TakeTier3 for Take3<'_, T> {
+        #[inline]
+        fn __artemis_take(&mut self) -> Value {
+            self.0.0.as_field_value().into_value()
+        }
+    }
+
+    pub trait TakeTier4 {
+        fn __artemis_take(&mut self) -> Value;
+    }
+    impl<T: IntoValue + Clone> TakeTier4 for Take4<'_, T> {
         #[inline]
         fn __artemis_take(&mut self) -> Value {
             self.0.clone().into_value()

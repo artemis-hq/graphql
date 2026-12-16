@@ -38,8 +38,9 @@ use crate::error::{
 use crate::handler::{
     AsyncCtxFn, AsyncEntityBatchCtxFn, AsyncEntityCtxFn, EntityOutput, EventOutput, FieldItem,
     FieldOutput, IntoEntityResolver, IntoFieldResolver, IntoListStreamResolver,
-    IntoSubscriptionResolver, SubscriptionOutput, build_entity_async_fn,
-    build_subscription_async_fn, build_subscription_event_async_fn, marker,
+    IntoSubscriptionResolver, MacroDetachedFieldResolver, MacroEntityBatchOutput,
+    MacroEntityOutput, MacroFieldOutput, MacroSubscriptionOutput, SubscriptionOutput,
+    build_entity_async_fn, build_subscription_async_fn, build_subscription_event_async_fn, marker,
 };
 use crate::lifecycle::{
     BuildEvent, Detection, DirectiveKnowledge, Federation, Stage, builtin_directives,
@@ -1196,6 +1197,140 @@ impl ServerBuilder {
         F: Fn(EntityCtx<'_>, Representation) -> Out + Send + Sync + 'static,
         M: marker::Sealed,
         Out: EntityOutput<M>,
+    {
+        self.push_built_entity(type_name, Out::into_built(f, marker::Token(())))
+    }
+
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn __macro_resolver<F, Out, M>(
+        self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        f: F,
+    ) -> Self
+    where
+        F: Fn(Ctx<'_>) -> Out + Send + Sync + 'static,
+        M: marker::Sealed,
+        Out: MacroFieldOutput<M>,
+    {
+        self.push_built_field(
+            Target::Type(type_name.into()),
+            field_name,
+            Out::into_built(f, marker::Token(())),
+        )
+    }
+
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn __macro_query<F, Out, M>(self, field_name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(Ctx<'_>) -> Out + Send + Sync + 'static,
+        M: marker::Sealed,
+        Out: MacroFieldOutput<M>,
+    {
+        self.push_built_field(
+            Target::Root(OperationType::Query),
+            field_name,
+            Out::into_built(f, marker::Token(())),
+        )
+    }
+
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn __macro_mutation<F, Out, M>(self, field_name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(Ctx<'_>) -> Out + Send + Sync + 'static,
+        M: marker::Sealed,
+        Out: MacroFieldOutput<M>,
+    {
+        self.push_built_field(
+            Target::Root(OperationType::Mutation),
+            field_name,
+            Out::into_built(f, marker::Token(())),
+        )
+    }
+
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn __macro_resolver_detached<R, M>(
+        self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        resolver: R,
+    ) -> Self
+    where
+        M: marker::Sealed,
+        R: MacroDetachedFieldResolver<M>,
+    {
+        self.push_built_field(
+            Target::Type(type_name.into()),
+            field_name,
+            resolver.into_built(marker::Token(())),
+        )
+    }
+
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn __macro_query_detached<R, M>(self, field_name: impl Into<String>, resolver: R) -> Self
+    where
+        M: marker::Sealed,
+        R: MacroDetachedFieldResolver<M>,
+    {
+        self.push_built_field(
+            Target::Root(OperationType::Query),
+            field_name,
+            resolver.into_built(marker::Token(())),
+        )
+    }
+
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn __macro_mutation_detached<R, M>(self, field_name: impl Into<String>, resolver: R) -> Self
+    where
+        M: marker::Sealed,
+        R: MacroDetachedFieldResolver<M>,
+    {
+        self.push_built_field(
+            Target::Root(OperationType::Mutation),
+            field_name,
+            resolver.into_built(marker::Token(())),
+        )
+    }
+
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn __macro_subscription<F, Out, M>(self, field_name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(Ctx<'_>) -> Out + Send + Sync + 'static,
+        M: marker::Sealed,
+        Out: MacroSubscriptionOutput<M>,
+    {
+        self.push_built_subscribe_resolver(
+            Target::Root(OperationType::Subscription),
+            field_name,
+            Out::into_built(f, marker::Token(())),
+        )
+    }
+
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn __macro_entity<F, Out, M>(self, type_name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(EntityCtx<'_>, Representation) -> Out + Send + Sync + 'static,
+        M: marker::Sealed,
+        Out: MacroEntityOutput<M>,
+    {
+        self.push_built_entity(type_name, Out::into_built(f, marker::Token(())))
+    }
+
+    #[doc(hidden)]
+    #[allow(missing_docs)]
+    pub fn __macro_entity_batch<F, Out, M>(self, type_name: impl Into<String>, f: F) -> Self
+    where
+        F: Fn(EntityCtx<'_>, Vec<Representation>) -> Out + Send + Sync + 'static,
+        M: marker::Sealed,
+        Out: MacroEntityBatchOutput<M>,
     {
         self.push_built_entity(type_name, Out::into_built(f, marker::Token(())))
     }

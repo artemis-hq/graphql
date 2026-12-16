@@ -96,6 +96,38 @@ pub fn input_type_ref<T: InputType>() -> TypeRef {
     T::type_ref()
 }
 
+/// Register an [`OutputType`] and return its [`TypeRef`] in one call.
+#[doc(hidden)]
+#[inline]
+pub fn reg_output<T: OutputType>(registry: &mut TypeRegistry) -> TypeRef {
+    T::register(registry);
+    T::type_ref()
+}
+
+/// Register a [`ResolverOutput`] and return its [`TypeRef`] in one call.
+#[doc(hidden)]
+#[inline]
+pub fn reg_resolver_output<T: ResolverOutput>(registry: &mut TypeRegistry) -> TypeRef {
+    T::register(registry);
+    T::type_ref()
+}
+
+/// Register an [`InputType`] and return its [`TypeRef`] in one call.
+#[doc(hidden)]
+#[inline]
+pub fn reg_input<T: InputType>(registry: &mut TypeRegistry) -> TypeRef {
+    T::register(registry);
+    T::type_ref()
+}
+
+/// Register a [`StreamItemOutput`] and return its item [`TypeRef`] in one call.
+#[doc(hidden)]
+#[inline]
+pub fn reg_stream_item<T: StreamItemOutput>(registry: &mut TypeRegistry) -> TypeRef {
+    T::register_item(registry);
+    T::item_type_ref()
+}
+
 /// A GraphQL object type whose fields (and optional federation entity
 /// resolvers) are registered via an instance of `Self` (for example `Query`,
 /// `Mutation`, or any `#[object] impl MyType`).
