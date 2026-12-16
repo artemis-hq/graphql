@@ -13,5 +13,7 @@ feature, this crate re-exports `#[object]`, `Union` and `Interface` alongside
 the unified `SimpleObject`, `InputObject`, `Enum` and `Scalar` derives from
 `artemis-schema-first`.
 
-See the [code-first guide](../../docs/code-first.md) and
-`examples/subgraph-code-first`.
+Part of [Artemis](https://github.com/artemis-hq/graphql), a Rust GraphQL
+stack for federation subgraphs. See the
+[code-first guide](https://github.com/artemis-hq/graphql/blob/main/docs/code-first.md)
+and `examples/subgraph-code-first`.

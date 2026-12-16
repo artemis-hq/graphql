@@ -5,7 +5,7 @@ Shared `proc_macro2` expansion logic for Artemis proc-macro crates (used by
 implementation detail with no stability promise of its own: depend on
 `artemis-schema-first` or `artemis-code-first` directly instead.
 
-Part of [Artemis](https://github.com/artemis-graphql/graphql), a Rust GraphQL
+Part of [Artemis](https://github.com/artemis-hq/graphql), a Rust GraphQL
 stack for federation subgraphs. The crate documentation has the API and a
 tested example; the repository's `docs/` directory has the guides.
 

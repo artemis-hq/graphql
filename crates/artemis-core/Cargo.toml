@@ -4,6 +4,7 @@ description = "GraphQL type system, schema validation, document validation, intr
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 repository.workspace = true
 readme = "README.md"
 keywords = ["graphql", "federation", "executor", "schema"]

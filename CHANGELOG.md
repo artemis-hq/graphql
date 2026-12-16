@@ -6,8 +6,9 @@ the workspace shares one version. The format follows
 
 ## [Unreleased]
 
-Nothing has been published yet. The first release will be `0.1.0` and
-will contain the following.
+## [0.1.0-alpha.1] - 2026-12-16
+
+First alpha prerelease on crates.io (`MIT OR Apache-2.0`).
 
 ### Added
 
@@ -47,9 +48,12 @@ will contain the following.
   (`ServerBuilder::automatic_persisted_queries`,
   `ServerBuilder::trusted_operations`, `ServerBuilder::persisted_operations`),
   `ServerBuilder::federated_tracing`, and `list_stream` async list fields.
-- `artemis-macros` and `artemis-macros-impl`: `#[resolvers]` and the
-  related attributes, plus `InputObject`, `Enum` and `Scalar` derives,
-  with optional compile-time checks against the SDL.
+- `artemis-schema-first` and `artemis-macros-impl`: `#[resolvers]` and the
+  related attributes, plus the unified `SimpleObject`, `InputObject`, `Enum`
+  and `Scalar` derives, with optional compile-time checks against the SDL.
+- `artemis-code-first` and `artemis-code-first-macros`: code-first schema
+  construction (`#[object]`, `Union`, `Interface`, re-exported unified
+  derives, and runtime `Schema` / `TypeRegistry`) targeting `artemis-server`.
 - `artemis-codegenerator`: `build.rs` generation of types, borrowed parent
   views, resolver traits and registration from SDL.
 - `artemis-axum`: GraphQL over HTTP (including APQ and GraphQL-over-HTTP
@@ -71,8 +75,8 @@ will contain the following.
   HTTP, SSE, multipart and WebSocket clients that check the protocols they
   read (features `axum`, `ws`).
 - Guides under `docs/`, compiled as doc tests, and a README per crate.
-- Package metadata for publishing (except the licence, see
-  `RELEASING.md`), a documentation build and a 1.88 MSRV check in CI.
+- Package metadata for publishing (`MIT OR Apache-2.0`), a documentation
+  build and a 1.88 MSRV check in CI.
 - `artemis-core`: `Instrumentation::supplies_documents()` (default
   `false`) says whether an instrumentation can supply the document of a
   request that carries no `query`. `PersistedOperations` returns `true`
@@ -225,4 +229,5 @@ will contain the following.
 
 See [docs/known-limitations.md](docs/known-limitations.md).
 
-[Unreleased]: https://github.com/artemis-graphql/graphql/commits/main
+[Unreleased]: https://github.com/artemis-hq/graphql/compare/v0.1.0-alpha.1...HEAD
+[0.1.0-alpha.1]: https://github.com/artemis-hq/graphql/releases/tag/v0.1.0-alpha.1

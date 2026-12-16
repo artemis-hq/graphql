@@ -7,7 +7,7 @@ arguments and parents, and the `SimpleObject`, `InputObject`, `Enum` and
 both value conversions and `artemis_server::schema` metadata. Given the schema
 path, they check names and types against the SDL at compile time.
 
-Part of [Artemis](https://github.com/artemis-graphql/graphql), a Rust GraphQL
+Part of [Artemis](https://github.com/artemis-hq/graphql), a Rust GraphQL
 stack for federation subgraphs. The crate documentation has the API and a
 tested example; the repository's `docs/` directory has the guides.
 

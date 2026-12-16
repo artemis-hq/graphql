@@ -5,19 +5,16 @@ against it, a test, and an HTTP endpoint.
 
 ## Dependencies
 
-Artemis is not on crates.io yet. Use a path or git dependency on this
-repository:
-
 ```toml
 [dependencies]
-artemis-server = { path = "../artemis/crates/artemis-server" }
-artemis-schema-first = { path = "../artemis/crates/artemis-schema-first" }
-artemis-axum = { path = "../artemis/crates/artemis-axum" }
+artemis-server = "0.1.0-alpha.1"
+artemis-schema-first = "0.1.0-alpha.1"
+artemis-axum = "0.1.0-alpha.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 
 [dev-dependencies]
-artemis-test = { path = "../artemis/crates/artemis-test" }
+artemis-test = "0.1.0-alpha.1"
 ```
 
 ## A schema and its resolvers

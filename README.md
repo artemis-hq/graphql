@@ -9,8 +9,8 @@ written in this repository: the parser, the executor, the dataloader,
 federation, the server framework and the axum transport. It plays the role
 that graphql-java, java-dataloader, federation-jvm and DGS play on the JVM.
 
-> **Status:** unreleased (version `0.1.0`, nothing published to crates.io).
-> The API can still change. See
+> **Status:** alpha prerelease (`0.1.0-alpha.1` on crates.io).
+> The API can still change before `0.1.0`. See
 > [known limitations and what is unverified](docs/known-limitations.md)
 > before relying on it.
 
@@ -38,18 +38,18 @@ federated subgraph written four ways.
 
 ## Quick start
 
-Artemis is not on crates.io. Depend on the repository by path or git:
+Add the Artemis crates from crates.io:
 
 ```toml
 [dependencies]
-artemis-server = { git = "https://github.com/artemis-graphql/graphql" }
-artemis-schema-first = { git = "https://github.com/artemis-graphql/graphql" }
-artemis-axum = { git = "https://github.com/artemis-graphql/graphql" }
+artemis-server = "0.1.0-alpha.1"
+artemis-schema-first = "0.1.0-alpha.1"
+artemis-axum = "0.1.0-alpha.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 
 [dev-dependencies]
-artemis-test = { git = "https://github.com/artemis-graphql/graphql" }
+artemis-test = "0.1.0-alpha.1"
 ```
 
 A schema, a typed domain struct, its resolver, and a test:
@@ -183,3 +183,8 @@ cargo check --workspace --benches --profile profiling
 checks, including the feature combinations and the `graphql-tla` conformance
 suite (`./conformance/graphql-tla/run.sh`). The concurrency-heavy state
 machines are model-checked with TLA+; see [specs](docs/specs.md).
+
+## License
+
+Dual-licensed under [MIT](LICENSE-MIT) or [Apache-2.0](LICENSE-APACHE), at
+your option.

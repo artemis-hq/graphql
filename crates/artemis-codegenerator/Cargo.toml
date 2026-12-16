@@ -4,6 +4,7 @@ description = "Build-script code generation for artemis-server: Rust types, reso
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 repository.workspace = true
 readme = "README.md"
 keywords = ["graphql", "codegen", "build-script", "sdl"]

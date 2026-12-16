@@ -7,17 +7,15 @@ federation-jvm and DGS play on the JVM.
 We build every layer ourselves rather than forking or depending on existing
 parser and dataloader crates.
 
-## Open decisions
+## Decisions
 
 - **The `artemis` name.** `artemis`, `artemis-codegen`, and `artemis-build` are
   taken on crates.io by an abandoned GraphQL client (last published March 2021).
-  This plan keeps the `artemis-` prefix and names codegen
-  `artemis-codegenerator`. Before the first publish, either ask the owner to
-  transfer the names, keep the `artemis-` prefix without an umbrella `artemis`
-  crate (or use `artemis-graphql`), or pick a new prefix.
-- **Licence.** Not chosen yet. MIT OR Apache-2.0 is the Rust default.
-- **Async runtime.** Core and dataloader should stay runtime-agnostic; the
-  transport/server layer (`artemis-axum`) will use tokio.
+  Artemis keeps the `artemis-` prefix across its published crates and names
+  codegen `artemis-codegenerator`.
+- **Licence.** Dual-licensed `MIT OR Apache-2.0`.
+- **Async runtime.** Core and dataloader stay runtime-agnostic; the
+  transport/server layer (`artemis-axum`) uses tokio.
 
 ## Crates
 

@@ -4,6 +4,7 @@ description = "Proc macros for artemis-code-first (#[object], Union, Interface);
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 repository.workspace = true
 readme = "README.md"
 keywords = ["graphql", "federation", "code-first", "macros"]

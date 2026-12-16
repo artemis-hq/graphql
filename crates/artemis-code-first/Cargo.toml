@@ -4,6 +4,7 @@ description = "Code-first GraphQL schema construction for Artemis: derive object
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
+license.workspace = true
 repository.workspace = true
 readme = "README.md"
 keywords = ["graphql", "federation", "code-first", "schema", "macros"]

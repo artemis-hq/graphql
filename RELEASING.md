@@ -1,31 +1,7 @@
 # Releasing
 
-A checklist for publishing the Artemis crates to crates.io. Nothing has
-been published yet.
-
-## Blocked: decide these first
-
-1. **The licence.** No crate has a `license` field and the repository has
-   no licence file. crates.io refuses a crate without one. Once a licence
-   is chosen:
-   - add the licence file(s) at the root, and a copy (or a symlink) in each
-     published crate, because `cargo package` only includes files under the
-     crate's directory;
-   - set `license = "…"` in `[workspace.package]` and
-     `license.workspace = true` in every published crate;
-   - remove the "License TBD" comment in the root `Cargo.toml` and the
-     open decision in `plan.md`.
-2. **The crate names.** `artemis` itself is taken on crates.io (an
-   abandoned GraphQL client). The ten `artemis-*` names below were free
-   when checked on 2026-12-06. Keep the prefix without an umbrella crate,
-   ask for a transfer, or rename. A rename touches every `Cargo.toml`, the
-   `use artemis_*` paths in code and docs, the paths that `artemis-schema-first`
-   and `artemis-codegenerator` emit, the trybuild `.stderr` snapshots and
-   the codegen snapshots.
-
-Also go through the API review list in the pull request that added this
-file before the first release. Renaming or hiding items is cheap before
-0.1.0 and costly after.
+A checklist for publishing the Artemis crates to crates.io (`MIT OR Apache-2.0`,
+all crates published under the `artemis-*` prefix).
 
 ## Publish order
 
@@ -61,11 +37,12 @@ on `artemis-server` stays versioned.)
 
 1. Make sure `main` is green in CI, including the MSRV and documentation
    jobs.
-2. Bump `version` in `[workspace.package]` and every
-   `version = "…"` of the `artemis-*` entries in
-   `[workspace.dependencies]`, including the exact `=` entries for
-   `artemis-macros-impl` and `artemis-code-first-macros`. All crates share
-   one version.
+2. Bump `version` in `[workspace.package]`, every `version = "…"` of the
+   `artemis-*` entries in `[workspace.dependencies]` (including the exact `=`
+   entries for `artemis-macros-impl` and `artemis-code-first-macros`), and
+   `artemis-axum`'s optional dependency version in `crates/artemis-test/Cargo.toml`.
+   All crates share one version. Then regenerate the codegen snapshots with
+   `ARTEMIS_UPDATE_SNAPSHOTS=1 cargo test -p artemis-codegenerator --test snapshots`.
 3. Move the `[Unreleased]` section of `CHANGELOG.md` under the new
    version and date, and add the compare link.
 4. Check the packages:
