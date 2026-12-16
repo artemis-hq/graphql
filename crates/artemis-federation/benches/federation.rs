@@ -26,7 +26,7 @@ use artemis_federation::{
     FederatedTracingInstrumentation, FederatedTracingRequest, SubgraphBuilder, TransformedSubgraph,
 };
 use artemis_parser::parse;
-use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
+use criterion::{BatchSize, BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
 fn bench_transform(c: &mut Criterion) {
     let medium_sdl = graphql::medium_sdl();
@@ -154,11 +154,57 @@ fn bench_ftv1(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_server_entities_e2e(c: &mut Criterion) {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let server = support::realistic_entities_server();
+    let vars = support::entities_variables(100, EntityMix::MixedTypes);
+
+    // Warm the server's document cache once outside the timed loop.
+    let warm = rt.block_on(server.execute(support::server_entities_request(
+        ENTITIES_QUERY,
+        &vars,
+        false,
+    )));
+    assert!(warm.errors.is_empty(), "{:?}", warm.errors);
+    let warm_ftv1 = rt.block_on(server.execute(support::server_entities_request(
+        ENTITIES_QUERY,
+        &vars,
+        true,
+    )));
+    assert!(warm_ftv1.errors.is_empty(), "{:?}", warm_ftv1.errors);
+    assert!(warm_ftv1.extensions.get("ftv1").is_some());
+
+    let mut group = c.benchmark_group("server_entities/mixed_100");
+    group.throughput(Throughput::Elements(100));
+
+    for (label, ftv1) in [("ftv1_off", false), ("ftv1_on", true)] {
+        group.bench_function(label, |b| {
+            b.iter_batched(
+                || support::server_entities_request(ENTITIES_QUERY, &vars, ftv1),
+                |req| {
+                    rt.block_on(async {
+                        let resp = server.execute(req).await;
+                        debug_assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+                        debug_assert_eq!(resp.extensions.get("ftv1").is_some(), ftv1);
+                        black_box(resp)
+                    })
+                },
+                BatchSize::SmallInput,
+            );
+        });
+    }
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_transform,
     bench_service,
     bench_entities,
-    bench_ftv1
+    bench_ftv1,
+    bench_server_entities_e2e
 );
 criterion_main!(benches);

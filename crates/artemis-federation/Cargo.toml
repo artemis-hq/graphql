@@ -21,6 +21,11 @@ artemis-parser = { workspace = true }
 
 [dev-dependencies]
 artemis-bench = { workspace = true }
+artemis-dataloader = { workspace = true }
+# Dev-only (`server_entities` e2e bench): `artemis-server` depends on this
+# crate, a dev-dependency cycle cargo resolves to one library; path-only so
+# `cargo package` drops it.
+artemis-server = { path = "../artemis-server" }
 # Dev-only (`block_on`): `artemis-test` depends on this crate through
 # `artemis-server`, a dev-dependency cycle cargo resolves to one library.
 artemis-test = { workspace = true }

@@ -117,7 +117,35 @@ fn main() {
         r,
     ));
 
+    measure_server_entities(&rt, &mut rows);
+
     println!("\n=== artemis-federation deterministic allocation report ===");
     let table: Vec<_> = rows.iter().map(|(n, o, r)| (n.as_str(), *o, *r)).collect();
     print_alloc_table(&table);
+}
+
+fn measure_server_entities(
+    rt: &tokio::runtime::Runtime,
+    rows: &mut Vec<(String, u64, artemis_bench::alloc::AllocReport)>,
+) {
+    let server = support::realistic_entities_server();
+    let vars = support::entities_variables(100, EntityMix::MixedTypes);
+    let warm = rt.block_on(server.execute(support::server_entities_request(
+        ENTITIES_QUERY,
+        &vars,
+        false,
+    )));
+    assert!(warm.errors.is_empty(), "{:?}", warm.errors);
+
+    for (label, ftv1) in [
+        ("server _entities mixed_100 ftv1 off (per rep)", false),
+        ("server _entities mixed_100 ftv1 on (per rep)", true),
+    ] {
+        let req = support::server_entities_request(ENTITIES_QUERY, &vars, ftv1);
+        let (resp, r) =
+            measure_allocs(|| rt.block_on(async { black_box(server.execute(req).await) }));
+        assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+        assert_eq!(resp.extensions.get("ftv1").is_some(), ftv1);
+        rows.push((label.to_owned(), 100, r));
+    }
 }

@@ -34,21 +34,58 @@ where
         ctx: EntityContext<'a>,
         representations: Vec<Representation>,
     ) -> BoxFuture<'a, EntityBatchResult> {
+        let Ok(res) = self.resolve_entities_sync(ctx, representations) else {
+            unreachable!("EntityFn::resolve_entities_sync always returns Ok");
+        };
+        Box::pin(std::future::ready(res))
+    }
+
+    #[inline]
+    fn is_sync_per_item(&self) -> bool {
+        true
+    }
+
+    #[inline]
+    fn resolve_entity_sync(
+        &self,
+        ctx: EntityContext<'_>,
+        representation: Representation,
+    ) -> Result<Result<ResolvedValue, FieldError>, Representation> {
+        let ctx = EntityCtx::new(ctx, &self.shared);
+        // When a request timeout is active, fall back on item 0 to the batch
+        // sync path so a mid-batch cancellation fails the entire batch.
+        if ctx.cancellation().is_some() {
+            return Err(representation);
+        }
+        Ok(match (self.f)(ctx, representation) {
+            Ok(v) => Ok(v.into_resolved_value()),
+            Err(e) => Err(self.shared.policy.map(e)),
+        })
+    }
+
+    fn resolve_entities_sync(
+        &self,
+        ctx: EntityContext<'_>,
+        representations: Vec<Representation>,
+    ) -> Result<EntityBatchResult, Vec<Representation>> {
         let ctx = EntityCtx::new(ctx, &self.shared);
         let mut out = Vec::with_capacity(representations.len());
         for r in representations {
             if ctx.is_cancelled() {
-                return Box::pin(std::future::ready(Err(FieldError::new(
+                return Ok(Err(FieldError::new(
                     artemis_core::timeout::REQUEST_TIMEOUT_MESSAGE,
                 )
-                .with_extension("code", Value::from(artemis_core::codes::REQUEST_TIMEOUT)))));
+                .with_extension(
+                    "code",
+                    Value::from(artemis_core::codes::REQUEST_TIMEOUT),
+                )));
             }
             out.push(match (self.f)(ctx, r) {
                 Ok(v) => Ok(v.into_resolved_value()),
                 Err(e) => Err(self.shared.policy.map(e)),
             });
         }
-        Box::pin(std::future::ready(Ok(out)))
+        Ok(Ok(out))
     }
 }
 

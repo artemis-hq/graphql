@@ -76,9 +76,9 @@ impl StrId {
 
 /// Byte slice inside [`StringTable`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-struct StrSpan {
-    offset: u32,
-    len: u32,
+pub(crate) struct StrSpan {
+    pub(crate) offset: u32,
+    pub(crate) len: u32,
 }
 
 impl StrSpan {
@@ -265,15 +265,27 @@ impl StringTable {
     }
 
     #[inline]
-    fn spans_slice(&self) -> &[StrSpan] {
+    pub(crate) fn spans_slice(&self) -> &[StrSpan] {
         self.spans.as_slice()
     }
 
     #[inline]
-    fn text(&self) -> &str {
+    pub(crate) fn text(&self) -> &str {
         &self.buf
     }
 
+    #[inline]
+    pub(crate) fn get_bytes(&self, id: StrId) -> &[u8] {
+        if id.is_empty() {
+            return b"";
+        }
+        let span = self.spans.get(id);
+        let start = span.offset as usize;
+        let end = start + span.len as usize;
+        &self.buf.as_bytes()[start..end]
+    }
+
+    #[cfg(test)]
     #[inline]
     pub(crate) fn get(&self, id: StrId) -> &str {
         if id.is_empty() {

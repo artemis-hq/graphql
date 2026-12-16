@@ -578,3 +578,68 @@ fn mixed_and_all_sync_partial_fallbacks_preserve_order_and_never_double_resolve(
     assert_eq!(u_sync_batch.sync_batch_calls.load(Ordering::Relaxed), 2);
     assert_eq!(u_sync_batch.async_batch_calls.load(Ordering::Relaxed), 0);
 }
+
+#[test]
+fn mixed_sync_and_async_batches_preserve_batch_error_order() {
+    let subgraph = SubgraphBuilder::new()
+        .add_sdl(ENTITY_SDL)
+        .async_entity_batch_resolver("P", |_ctx, reps| async move {
+            Ok(reps
+                .into_iter()
+                .map(|r| {
+                    Err(FieldError::new(format!(
+                        "P failed: {}",
+                        r.get("id").unwrap()
+                    )))
+                })
+                .collect())
+        })
+        .sync_entity_resolver("U", |_ctx, r| {
+            Err(FieldError::new(format!(
+                "U failed: {}",
+                r.get("id").unwrap()
+            )))
+        })
+        .async_entity_batch_resolver("N1", |_ctx, reps| async move {
+            Ok(reps
+                .into_iter()
+                .map(|r| {
+                    Err(FieldError::new(format!(
+                        "N1 failed: {}",
+                        r.get("id").unwrap()
+                    )))
+                })
+                .collect())
+        })
+        .entity_resolver_impl("Node", RepresentationEntityResolver)
+        .build()
+        .expect("valid subgraph");
+
+    let query = "query($representations: [_Any!]!) { _entities(representations: $representations) { __typename ... on P { id } ... on U { id } ... on N1 { id } } }";
+    let resp = run(
+        subgraph.schema(),
+        query,
+        Some(&reps(
+            r#"[
+              { __typename: "P", id: "0" },
+              { __typename: "U", id: "1" },
+              { __typename: "N1", id: "2" },
+              { __typename: "U", id: "3" }
+            ]"#,
+        )),
+    );
+    let msgs: Vec<&str> = resp.errors.iter().map(|e| e.message.as_str()).collect();
+    assert_eq!(
+        msgs,
+        vec![
+            "P failed: \"0\"",
+            "U failed: \"1\"",
+            "U failed: \"3\"",
+            "N1 failed: \"2\"",
+        ]
+    );
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[null,null,null,null]}"#
+    );
+}
