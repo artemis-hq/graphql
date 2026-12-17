@@ -21,6 +21,7 @@
 use std::any::{Any, TypeId, type_name};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
+use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -47,13 +48,15 @@ const LOADER_HASH_THRESHOLD: usize = 8;
 ///
 /// The common cases (zero or one `app_data` value) avoid `OrderedMap`'s heap
 /// `Vec` allocation at startup and avoid a pointer chase + redundant `TypeId`
-/// comparison on every [`Ctx::data`] call.
-#[derive(Default)]
+/// comparison on every [`Ctx::data`] call. `Many` is `Arc`-wrapped so cloning
+/// the application data into a [`ContextData`] is a single refcount bump with
+/// no heap allocation, whatever the number of entries.
+#[derive(Default, Clone)]
 pub(crate) enum AppData {
     #[default]
     Empty,
     One(TypeId, Arc<dyn Any + Send + Sync>),
-    Many(OrderedMap<TypeId, Arc<dyn Any + Send + Sync>>),
+    Many(Arc<OrderedMap<TypeId, Arc<dyn Any + Send + Sync>>>),
 }
 
 impl AppData {
@@ -69,11 +72,20 @@ impl AppData {
                 let mut entries = OrderedMap::with_capacity(2);
                 entries.insert(prev_id, prev);
                 entries.insert(id, value);
-                *self = Self::Many(entries);
+                *self = Self::Many(Arc::new(entries));
             }
             Self::Many(entries) => {
-                entries.insert(id, value);
+                Arc::make_mut(entries).insert(id, value);
             }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_, _) => 1,
+            Self::Many(entries) => entries.len(),
         }
     }
 
@@ -480,10 +492,19 @@ fn lookup_arc<T: Send + Sync + 'static>(data: &RequestData, app: &AppData) -> Op
 #[cold]
 #[inline(never)]
 fn missing_data<T>() -> Error {
+    let name = type_name::<T>();
+    if name.starts_with("alloc::sync::Arc<") || name.starts_with("std::sync::Arc<") {
+        return Error::internal_message(format!(
+            "no context value of type `{name}` was provided: values registered with \
+             ServerBuilder::app_data / app_data_arc or Request::data / data_arc are keyed \
+             by the inner type `T`, not `Arc<T>` — call `ctx.data::<T>()` to borrow `&T` \
+             or `ctx.data_arc::<T>()` to clone `Arc<T>`"
+        ));
+    }
     Error::internal_message(format!(
-        "no context value of type `{}` was provided (register it with \
-         ServerBuilder::app_data or attach it with Request::data)",
-        type_name::<T>()
+        "no context value of type `{name}` was provided (register it with \
+         ServerBuilder::app_data / app_data_arc or attach it with Request::data / \
+         Request::data_arc)"
     ))
 }
 
@@ -742,10 +763,12 @@ impl<'a> CtxInner<'a> {
 /// - **`_value`** (`arg_value`, `parent_field_value`, `parent_value`): raw
 ///   [`Value`] without typed conversion (`Option<&Value>` for a named lookup,
 ///   `&Value` for the whole parent).
-/// - **`_arc`** (`data_arc`, `local_arc`, `parent_arc`): cloned `Arc<T>` (for
-///   moving into an `async move` block), returning `Result<Arc<T>, Error>`.
-/// - **`_opt`** (`data_opt`, `local_opt`): returns `Option` instead of failing
-///   when absent.
+/// - **`_arc`** (`data_arc`, `data_arc_opt`, `local_arc`, `parent_arc`): cloned
+///   `Arc<T>` (for moving into an `async move` block), returning
+///   `Result<Arc<T>, Error>` (or `Option<Arc<T>>` with `_opt`).
+/// - **`_opt`** (`data_opt`, `data_arc_opt`, `local_opt`, `extract_opt`):
+///   returns `Option` (or `Result<Option<T>, Error>` for `extract_opt`) instead
+///   of failing when absent.
 /// - **`_named`** (`loader_named`): looks up a loader registered under a string
 ///   name.
 pub struct Ctx<'a> {
@@ -915,22 +938,75 @@ impl<'a> Ctx<'a> {
 
     /// An injected value of type `T`: request data first, then application
     /// data, failing with an internal error when absent.
+    ///
+    /// Values registered with [`crate::ServerBuilder::app_data`],
+    /// [`crate::ServerBuilder::app_data_arc`], [`crate::Request::data`], or
+    /// [`crate::Request::data_arc`] are always keyed by the inner type `T`,
+    /// never by `Arc<T>`. To obtain a cloned `Arc<T>` instead of borrowing
+    /// `&T`, call [`Ctx::data_arc::<T>()`](Ctx::data_arc) (or
+    /// [`Ctx::data_arc_opt::<T>()`](Ctx::data_arc_opt)) — calling
+    /// `ctx.data::<Arc<T>>()` will not find a value registered via
+    /// `app_data_arc(Arc<T>)`.
     #[inline]
     pub fn data<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
         self.data_opt::<T>().ok_or_else(missing_data::<T>)
     }
 
     /// Like [`Ctx::data`], returning `None` when absent.
+    ///
+    /// Keyed by `T`, not `Arc<T>` — use [`Ctx::data_arc_opt`] to get an
+    /// optional `Arc<T>`.
     #[inline]
     pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
         lookup::<T>(self.inner.data(), &self.shared.app)
     }
 
-    /// An injected value as a shared `Arc<T>` (for moving into an async
-    /// block).
+    /// An injected value as a shared `Arc<T>` (cloning only the `Arc`, never
+    /// `T` — ideal for moving into an `async move` block), failing with an
+    /// internal error when absent.
+    ///
+    /// Works identically whether the value was registered with
+    /// [`crate::ServerBuilder::app_data`] / [`crate::Request::data`] or
+    /// [`crate::ServerBuilder::app_data_arc`] / [`crate::Request::data_arc`].
+    /// Pass the inner type `T`, not `Arc<T>`.
     #[inline]
     pub fn data_arc<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
-        lookup_arc::<T>(self.inner.data(), &self.shared.app).ok_or_else(missing_data::<T>)
+        self.data_arc_opt::<T>().ok_or_else(missing_data::<T>)
+    }
+
+    /// Like [`Ctx::data_arc`], returning `None` when absent instead of failing.
+    #[inline]
+    pub fn data_arc_opt<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        lookup_arc::<T>(self.inner.data(), &self.shared.app)
+    }
+
+    /// Extract a value implementing [`FromCtx`] synchronously from this
+    /// context.
+    #[inline]
+    pub fn extract<T: FromCtx>(&self) -> Result<T, Error> {
+        T::from_ctx(self)
+    }
+
+    /// Optionally extract a value implementing [`FromCtx`] synchronously from
+    /// this context (delegating to [`FromCtx::from_ctx_opt`]).
+    #[inline]
+    pub fn extract_opt<T: FromCtx>(&self) -> Result<Option<T>, Error> {
+        T::from_ctx_opt(self)
+    }
+
+    /// Snapshot this request's dependency-injection data (request data
+    /// shadowing application data), extensions, and cancellation handle into
+    /// an owned, `'static` [`ContextData`].
+    ///
+    /// Application data is shared by reference count; the request-scoped
+    /// entry table is copied (one allocation when the request carries any
+    /// data, plus a refcount bump per entry, never a clone of a value).
+    #[inline]
+    pub fn context_data(&self) -> ContextData {
+        ContextData {
+            request: self.inner.data().clone(),
+            app: self.shared.app.clone(),
+        }
     }
 
     /// A subtree-scoped local context value of type `T`, inherited from an
@@ -1108,21 +1184,71 @@ impl<'a> EntityCtx<'a> {
 
     /// An injected value of type `T` (request data, then application data),
     /// failing with an internal error when absent.
+    ///
+    /// Values registered with [`crate::ServerBuilder::app_data`],
+    /// [`crate::ServerBuilder::app_data_arc`], [`crate::Request::data`], or
+    /// [`crate::Request::data_arc`] are keyed by `T`, not `Arc<T>`. Use
+    /// [`EntityCtx::data_arc::<T>()`](EntityCtx::data_arc) to obtain an
+    /// `Arc<T>`.
     #[inline]
     pub fn data<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
         self.data_opt::<T>().ok_or_else(missing_data::<T>)
     }
 
     /// Like [`EntityCtx::data`], returning `None` when absent.
+    ///
+    /// Keyed by `T`, not `Arc<T>` — use [`EntityCtx::data_arc_opt`] to get an
+    /// optional `Arc<T>`.
     #[inline]
     pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
         lookup::<T>(self.inner.data, &self.shared.app)
     }
 
-    /// An injected value as a shared `Arc<T>`.
+    /// An injected value as a shared `Arc<T>` (cloning only the `Arc`, never
+    /// `T`), failing with an internal error when absent.
+    ///
+    /// Works identically for values registered with `app_data` / `Request::data`
+    /// or `app_data_arc` / `Request::data_arc`. Pass `T`, not `Arc<T>`.
     #[inline]
     pub fn data_arc<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
-        lookup_arc::<T>(self.inner.data, &self.shared.app).ok_or_else(missing_data::<T>)
+        self.data_arc_opt::<T>().ok_or_else(missing_data::<T>)
+    }
+
+    /// Like [`EntityCtx::data_arc`], returning `None` when absent instead of
+    /// failing.
+    #[inline]
+    pub fn data_arc_opt<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        lookup_arc::<T>(self.inner.data, &self.shared.app)
+    }
+
+    /// Extract a value implementing [`FromEntityCtx`] synchronously from this
+    /// entity context.
+    #[inline]
+    pub fn extract<T: FromEntityCtx>(&self) -> Result<T, Error> {
+        T::from_entity_ctx(self)
+    }
+
+    /// Optionally extract a value implementing [`FromEntityCtx`] synchronously
+    /// from this entity context (delegating to
+    /// [`FromEntityCtx::from_entity_ctx_opt`]).
+    #[inline]
+    pub fn extract_opt<T: FromEntityCtx>(&self) -> Result<Option<T>, Error> {
+        T::from_entity_ctx_opt(self)
+    }
+
+    /// Snapshot this request's dependency-injection data (request data
+    /// shadowing application data), extensions, and cancellation handle into
+    /// an owned, `'static` [`ContextData`].
+    ///
+    /// Application data is shared by reference count; the request-scoped
+    /// entry table is copied (one allocation when the request carries any
+    /// data, plus a refcount bump per entry, never a clone of a value).
+    #[inline]
+    pub fn context_data(&self) -> ContextData {
+        ContextData {
+            request: self.inner.data.clone(),
+            app: self.shared.app.clone(),
+        }
     }
 
     /// A subtree-scoped local context value of type `T`, failing with an
@@ -1205,5 +1331,203 @@ impl<'a> EntityCtx<'a> {
     #[inline]
     pub fn is_cancelled(&self) -> bool {
         self.cancellation().is_some_and(Cancellation::is_cancelled)
+    }
+}
+
+/// Owned, `'static`, `Send + Sync` handle to a request's dependency-injection
+/// data (per-request [`crate::Request::data`] shadowing server-wide
+/// [`crate::ServerBuilder::app_data`]), request extensions, and cancellation
+/// handle.
+///
+/// Creating or cloning one never clones a stored value: application data is
+/// shared by a single refcount bump, and the request-scoped entry table is
+/// copied (one small allocation when the request carries data, plus a
+/// refcount bump per entry). Prefer [`Ctx::data_arc`] or a `#[data] x: Arc<T>`
+/// parameter when a resolver only needs one value.
+///
+/// Unlike [`Ctx`] and [`EntityCtx`], `ContextData` does not borrow from the
+/// resolver invocation, so `async fn` resolvers can accept it by value
+/// (`data: ContextData` or `#[extract] data: ContextData` in
+/// `artemis-schema-first` / `artemis-code-first`, or via
+/// [`Ctx::context_data`] / [`EntityCtx::context_data`]) and share helper
+/// functions across sync and async resolvers without lifetime gymnastics.
+#[derive(Clone)]
+pub struct ContextData {
+    request: RequestData,
+    app: AppData,
+}
+
+impl fmt::Debug for ContextData {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ContextData")
+            .field("request", &self.request)
+            .field("app_entry_count", &self.app.len())
+            .finish()
+    }
+}
+
+impl ContextData {
+    /// An injected value of type `T`: request data first, then application
+    /// data, failing with an internal error when absent.
+    ///
+    /// Keyed by `T`, not `Arc<T>` — call [`ContextData::data_arc`] to clone an
+    /// `Arc<T>`.
+    #[inline]
+    pub fn data<T: Send + Sync + 'static>(&self) -> Result<&T, Error> {
+        self.data_opt::<T>().ok_or_else(missing_data::<T>)
+    }
+
+    /// Like [`ContextData::data`], returning `None` when absent.
+    #[inline]
+    pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        lookup::<T>(&self.request, &self.app)
+    }
+
+    /// An injected value as a shared `Arc<T>` (cloning only the `Arc`, never
+    /// `T`), failing with an internal error when absent.
+    #[inline]
+    pub fn data_arc<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
+        self.data_arc_opt::<T>().ok_or_else(missing_data::<T>)
+    }
+
+    /// Like [`ContextData::data_arc`], returning `None` when absent.
+    #[inline]
+    pub fn data_arc_opt<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        lookup_arc::<T>(&self.request, &self.app)
+    }
+
+    /// The request's `extensions` map (from the GraphQL-over-HTTP body).
+    #[inline]
+    pub fn request_extensions(&self) -> Option<&OrderedMap<String, Value>> {
+        Some(
+            self.request
+                .get::<RequestExtensions>()
+                .map_or(&EMPTY_EXTENSIONS, |ext| &ext.0),
+        )
+    }
+
+    /// Cooperative cancellation and deadline handle for this request, if a
+    /// timeout or deadline is active.
+    #[inline]
+    pub fn cancellation(&self) -> Option<&Cancellation> {
+        self.request.get::<Cancellation>()
+    }
+
+    /// Absolute deadline for this request, if a timeout is configured.
+    #[inline]
+    pub fn deadline(&self) -> Option<Instant> {
+        self.cancellation().and_then(Cancellation::deadline)
+    }
+
+    /// Remaining time until this request's deadline (`Some(Duration::ZERO)`
+    /// once cancelled or expired, `None` if no timeout is configured).
+    #[inline]
+    pub fn remaining_timeout(&self) -> Option<Duration> {
+        self.cancellation().and_then(Cancellation::remaining)
+    }
+
+    /// Return `true` if this request has been cancelled or its deadline has
+    /// elapsed.
+    #[inline]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancellation().is_some_and(Cancellation::is_cancelled)
+    }
+}
+
+/// Extract an owned value synchronously from a resolver's [`Ctx`].
+///
+/// Implement this for domain request-context types (such as an authenticated
+/// user, market/tenant context, or parsed request headers) and consume them
+/// via `#[extract]` parameters in `artemis-schema-first` / `artemis-code-first`
+/// or directly via [`Ctx::extract`] / [`Ctx::extract_opt`].
+///
+/// In `async fn` resolvers, `#[extract]` runs [`FromCtx::from_ctx`]
+/// synchronously *before* the returned future starts, keeping the future
+/// `'static` with zero lifetime issues and propagating extraction errors before
+/// polling.
+///
+/// `Option<T>` implements `FromCtx` for every `T: FromCtx` by delegating to
+/// [`FromCtx::from_ctx_opt`], so `#[extract] x: Option<MyType>` works out of
+/// the box. Override [`FromCtx::from_ctx_opt`] when absence (`Ok(None)`)
+/// should be distinguished from invalid data (`Err(_)`).
+pub trait FromCtx: Sized {
+    /// Extract `Self` synchronously from `ctx`.
+    fn from_ctx(ctx: &Ctx<'_>) -> Result<Self, Error>;
+
+    /// Optional extraction used by `Option<Self>` and [`Ctx::extract_opt`].
+    ///
+    /// The default implementation calls [`FromCtx::from_ctx`] and turns any
+    /// `Err` into `Ok(None)`. Override this when absence (`Ok(None)`) should
+    /// not swallow validation or parsing errors (`Err(_)`).
+    #[inline]
+    fn from_ctx_opt(ctx: &Ctx<'_>) -> Result<Option<Self>, Error> {
+        Ok(Self::from_ctx(ctx).ok())
+    }
+}
+
+impl<T: FromCtx> FromCtx for Option<T> {
+    #[inline]
+    fn from_ctx(ctx: &Ctx<'_>) -> Result<Self, Error> {
+        T::from_ctx_opt(ctx)
+    }
+}
+
+impl FromCtx for ContextData {
+    #[inline]
+    fn from_ctx(ctx: &Ctx<'_>) -> Result<Self, Error> {
+        Ok(ctx.context_data())
+    }
+}
+
+impl FromCtx for LocalContext {
+    #[inline]
+    fn from_ctx(ctx: &Ctx<'_>) -> Result<Self, Error> {
+        Ok(ctx.local_context().clone())
+    }
+}
+
+/// Extract an owned value synchronously from a federation entity resolver's
+/// [`EntityCtx`].
+///
+/// The entity-resolver counterpart to [`FromCtx`], consumed via `#[extract]`
+/// parameters in `#[entity]` / `#[entity(batch)]` functions or directly via
+/// [`EntityCtx::extract`] / [`EntityCtx::extract_opt`].
+///
+/// `Option<T>` implements `FromEntityCtx` for every `T: FromEntityCtx` by
+/// delegating to [`FromEntityCtx::from_entity_ctx_opt`].
+pub trait FromEntityCtx: Sized {
+    /// Extract `Self` synchronously from `ctx`.
+    fn from_entity_ctx(ctx: &EntityCtx<'_>) -> Result<Self, Error>;
+
+    /// Optional extraction used by `Option<Self>` and
+    /// [`EntityCtx::extract_opt`].
+    ///
+    /// The default implementation calls [`FromEntityCtx::from_entity_ctx`] and
+    /// turns any `Err` into `Ok(None)`. Override this when absence (`Ok(None)`)
+    /// should not swallow validation or parsing errors (`Err(_)`).
+    #[inline]
+    fn from_entity_ctx_opt(ctx: &EntityCtx<'_>) -> Result<Option<Self>, Error> {
+        Ok(Self::from_entity_ctx(ctx).ok())
+    }
+}
+
+impl<T: FromEntityCtx> FromEntityCtx for Option<T> {
+    #[inline]
+    fn from_entity_ctx(ctx: &EntityCtx<'_>) -> Result<Self, Error> {
+        T::from_entity_ctx_opt(ctx)
+    }
+}
+
+impl FromEntityCtx for ContextData {
+    #[inline]
+    fn from_entity_ctx(ctx: &EntityCtx<'_>) -> Result<Self, Error> {
+        Ok(ctx.context_data())
+    }
+}
+
+impl FromEntityCtx for LocalContext {
+    #[inline]
+    fn from_entity_ctx(ctx: &EntityCtx<'_>) -> Result<Self, Error> {
+        Ok(ctx.local_context().clone())
     }
 }

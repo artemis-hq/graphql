@@ -1,0 +1,71 @@
+error: `#[extract]` produces an owned value; take `Market` by value
+  --> tests/ui/extractors.rs:27:35
+   |
+27 | fn sync_extract_ref(#[extract] m: &Market) -> i32 {
+   |                                   ^^^^^^^
+
+error: `#[extract]` produces an owned value; take `Market` by value
+  --> tests/ui/extractors.rs:32:42
+   |
+32 | async fn async_extract_ref(#[extract] m: &Market) -> i32 {
+   |                                          ^^^^^^^
+
+error: `#[extract]` produces an owned value; take `Option<Market>` by value
+  --> tests/ui/extractors.rs:37:46
+   |
+37 | async fn async_extract_opt_ref(#[extract] m: Option<&Market>) -> i32 {
+   |                                              ^^^^^^^^^^^^^^^
+
+error: unexpected argument for #[extract]
+  --> tests/ui/extractors.rs:42:31
+   |
+42 | fn extract_with_arg(#[extract("market")] m: Market) -> i32 {
+   |                               ^^^^^^^^
+
+error: `#[data]`: a parameter takes one parameter attribute
+  --> tests/ui/extractors.rs:47:38
+   |
+47 | fn duplicate_extract_data(#[extract] #[data] m: Market) -> i32 {
+   |                                      ^^^^^^^
+
+error: `ContextData` is always available and cheap to clone; take `ContextData` directly by value
+  --> tests/ui/extractors.rs:52:29
+   |
+52 | fn bare_context_data_ref(d: &ContextData) -> i32 {
+   |                             ^^^^^^^^^^^^
+
+error: `ContextData` is always available and cheap to clone; take `ContextData` directly by value (not behind `&`, `Option`, or `Arc`)
+  --> tests/ui/extractors.rs:57:42
+   |
+57 | fn data_attr_context_data_ref(#[data] d: &ContextData) -> i32 {
+   |                                          ^^^^^^^^^^^^
+
+error: `ContextData` is always available and cheap to clone; take `ContextData` directly by value (not behind `&`, `Option`, or `Arc`)
+  --> tests/ui/extractors.rs:62:42
+   |
+62 | fn data_attr_context_data_opt(#[data] d: Option<ContextData>) -> i32 {
+   |                                          ^^^^^^^^^^^^^^^^^^^
+
+error: `ContextData` is always available and cheap to clone; take `ContextData` directly by value (not behind `&`, `Option`, or `Arc`)
+  --> tests/ui/extractors.rs:67:42
+   |
+67 | fn data_attr_context_data_arc(#[data] d: Arc<ContextData>) -> i32 {
+   |                                          ^^^^^^^^^^^^^^^^
+
+error: `#[extract]` is not available here: an #[entity_key] function only takes key fields (or `&Representation`)
+  --> tests/ui/extractors.rs:72:24
+   |
+72 | fn loader_extract_attr(#[extract] m: Market, id: String) -> String {
+   |                        ^^^^^^^^^^
+
+error: an #[entity_key] function only takes key fields (or `&Representation`): move this parameter to a resolver
+  --> tests/ui/extractors.rs:77:27
+   |
+77 | fn loader_context_data(d: ContextData, id: String) -> String {
+   |                           ^^^^^^^^^^^
+
+error: unknown argument `nmae` for #[query]; it takes no `key = value` arguments
+  --> tests/ui/extractors.rs:86:13
+   |
+86 |     #[query(nmae = "x")]
+   |             ^^^^

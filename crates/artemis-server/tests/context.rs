@@ -6,7 +6,7 @@ mod common;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use artemis_server::{OrderedMap, Request, Server, Value, codes};
+use artemis_server::{ContextData, OrderedMap, Request, Server, Value, codes};
 use common::{data, run, v};
 
 struct Db {
@@ -225,7 +225,10 @@ fn application_data_is_shared_across_requests() {
 fn server_and_execute_future_are_send_and_sync() {
     fn assert_send<T: Send>(_: &T) {}
     fn assert_send_sync<T: Send + Sync>() {}
+    fn assert_static<T: 'static>() {}
     assert_send_sync::<Server>();
+    assert_send_sync::<ContextData>();
+    assert_static::<ContextData>();
     let server = server();
     let fut = server.execute(Request::new("{ locale }"));
     assert_send(&fut);
@@ -513,5 +516,244 @@ fn request_root_value_reaches_subscription_root() {
     assert_eq!(
         events[1].data.as_ref().unwrap().to_json_string(),
         r#"{"ticks":"second:2"}"#
+    );
+}
+
+#[test]
+fn data_arc_and_data_arc_opt_work_with_app_data_and_app_data_arc() {
+    let db = Arc::new(Db {
+        greeting: "ArcHi",
+        calls: AtomicUsize::new(0),
+    });
+    let db_check = Arc::clone(&db);
+    let server = Server::builder()
+        .sdl(
+            r"
+            type Query {
+                fromAppDataArc: Boolean!
+                fromAppData: String!
+                optPresent: String
+                optAbsent: String
+                requestShadow: String!
+            }
+            ",
+        )
+        .app_data_arc(db)
+        .app_data(Locale("en"))
+        .query("fromAppDataArc", move |ctx| {
+            // `data_arc` and `data_arc_opt` return the exact Arc registered via `app_data_arc`.
+            let a = ctx.data_arc::<Db>()?;
+            let b = ctx.data_arc_opt::<Db>().expect("present");
+            Ok(Arc::ptr_eq(&a, &db_check) && Arc::ptr_eq(&a, &b))
+        })
+        .query("fromAppData", |ctx| {
+            // `app_data(T)` wraps T in an Arc; `data_arc` / `data_arc_opt` share that Arc.
+            let a = ctx.data_arc::<Locale>()?;
+            let b = ctx.data_arc_opt::<Locale>().expect("present");
+            assert!(Arc::ptr_eq(&a, &b));
+            Ok(a.0)
+        })
+        .query("optPresent", |ctx| {
+            Ok(ctx.data_arc_opt::<CurrentUser>().map(|u| u.0.clone()))
+        })
+        .query("optAbsent", |ctx| {
+            Ok(ctx.data_arc_opt::<CurrentUser>().map(|u| u.0.clone()))
+        })
+        .query("requestShadow", |ctx| Ok(ctx.data_arc::<Locale>()?.0))
+        .build()
+        .unwrap();
+
+    assert_eq!(
+        data(
+            &server,
+            Request::new("{ fromAppDataArc fromAppData optAbsent }")
+        ),
+        r#"{"fromAppDataArc":true,"fromAppData":"en","optAbsent":null}"#
+    );
+    let req_user = Arc::new(CurrentUser("grace".into()));
+    assert_eq!(
+        data(
+            &server,
+            Request::new("{ optPresent requestShadow }")
+                .data_arc(req_user)
+                .data(Locale("de"))
+        ),
+        r#"{"optPresent":"grace","requestShadow":"de"}"#
+    );
+}
+
+#[test]
+fn entity_ctx_data_arc_and_data_arc_opt() {
+    let db = Arc::new(Db {
+        greeting: "EntityHi",
+        calls: AtomicUsize::new(0),
+    });
+    let db_check = Arc::clone(&db);
+    let server = Server::builder()
+        .sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            type Query { ping: Boolean }
+            type Item @key(fields: "id") { id: ID! label: String! }
+            "#,
+        )
+        .app_data_arc(db)
+        .app_data(Locale("en"))
+        .query("ping", |_| Ok(true))
+        .entity("Item", move |ctx, rep| {
+            let id = rep
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let db = ctx.data_arc::<Db>()?;
+            assert!(Arc::ptr_eq(&db, &db_check));
+            let locale = ctx.data_arc_opt::<Locale>().expect("locale");
+            let user = ctx
+                .data_arc_opt::<CurrentUser>()
+                .map_or("anon".to_owned(), |u| u.0.clone());
+            Ok(Value::object([
+                ("id", Value::from(id.as_str())),
+                (
+                    "label",
+                    Value::from(format!("{}:{}:{}:{id}", db.greeting, locale.0, user)),
+                ),
+            ]))
+        })
+        .build()
+        .unwrap();
+
+    let query = r#"{ _entities(representations: [{ __typename: "Item", id: "1" }]) { ... on Item { id label } } }"#;
+    assert_eq!(
+        data(&server, Request::new(query)),
+        r#"{"_entities":[{"id":"1","label":"EntityHi:en:anon:1"}]}"#
+    );
+    assert_eq!(
+        data(
+            &server,
+            Request::new(query).data_arc(Arc::new(CurrentUser("ada".into())))
+        ),
+        r#"{"_entities":[{"id":"1","label":"EntityHi:en:ada:1"}]}"#
+    );
+}
+
+#[test]
+fn missing_data_arc_wrapper_diagnostic_guides_to_inner_type() {
+    let db = Arc::new(Db {
+        greeting: "Hi",
+        calls: AtomicUsize::new(0),
+    });
+    let server = Server::builder()
+        .sdl("type Query { oops: String }")
+        .expose_internal_errors(true)
+        .app_data_arc(db)
+        .query("oops", |ctx| {
+            // Classic footgun: looking up `Arc<Db>` instead of `Db`.
+            let db = ctx.data::<Arc<Db>>()?;
+            Ok(db.greeting)
+        })
+        .build()
+        .unwrap();
+
+    let response = run(&server, Request::new("{ oops }"));
+    assert_eq!(response.errors.len(), 1);
+    let msg = &response.errors[0].message;
+    assert!(
+        msg.contains("ctx.data::<T>()") && msg.contains("ctx.data_arc::<T>()"),
+        "expected helpful Arc<T> guidance in error message, got: {msg}"
+    );
+}
+
+#[test]
+fn context_data_and_from_ctx_traits() {
+    use artemis_server::{Ctx, EntityCtx, Error, FromCtx, FromEntityCtx};
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct MarketContext {
+        locale: &'static str,
+        user: Option<String>,
+    }
+
+    impl FromCtx for MarketContext {
+        fn from_ctx(ctx: &Ctx<'_>) -> Result<Self, Error> {
+            let locale = ctx.data::<Locale>()?.0;
+            let user = ctx.data_opt::<CurrentUser>().map(|u| u.0.clone());
+            Ok(Self { locale, user })
+        }
+    }
+
+    impl FromEntityCtx for MarketContext {
+        fn from_entity_ctx(ctx: &EntityCtx<'_>) -> Result<Self, Error> {
+            let locale = ctx.data::<Locale>()?.0;
+            let user = ctx.data_opt::<CurrentUser>().map(|u| u.0.clone());
+            Ok(Self { locale, user })
+        }
+    }
+
+    let server = Server::builder()
+        .sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            type Query {
+                extracted: String!
+                viaOwnedData: String!
+            }
+            type Item @key(fields: "id") { id: ID! tag: String! }
+            "#,
+        )
+        .app_data(Locale("us"))
+        .query("extracted", |ctx| {
+            let market: MarketContext = ctx.extract()?;
+            let opt: Option<MarketContext> = ctx.extract_opt()?;
+            assert_eq!(opt.as_ref(), Some(&market));
+            Ok(format!(
+                "{}:{}",
+                market.locale,
+                market.user.as_deref().unwrap_or("anon")
+            ))
+        })
+        .query("viaOwnedData", |ctx| {
+            let owned: ContextData = ctx.context_data();
+            Ok(async move {
+                let locale = owned.data::<Locale>()?.0;
+                let user = owned
+                    .data_arc_opt::<CurrentUser>()
+                    .map_or("anon".to_owned(), |u| u.0.clone());
+                Ok(format!("{locale}:{user}"))
+            })
+        })
+        .entity("Item", |ctx, rep| {
+            let id = rep
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let market: MarketContext = ctx.extract()?;
+            let owned: ContextData = ctx.extract()?;
+            assert_eq!(owned.data::<Locale>()?.0, market.locale);
+            Ok(Value::object([
+                ("id", Value::from(id.as_str())),
+                (
+                    "tag",
+                    Value::from(format!(
+                        "{}:{}",
+                        market.locale,
+                        market.user.as_deref().unwrap_or("anon")
+                    )),
+                ),
+            ]))
+        })
+        .build()
+        .unwrap();
+
+    assert_eq!(
+        data(
+            &server,
+            Request::new(
+                r#"{ extracted viaOwnedData _entities(representations: [{ __typename: "Item", id: "1" }]) { ... on Item { tag } } }"#
+            )
+            .data(CurrentUser("ada".into()))
+        ),
+        r#"{"extracted":"us:ada","viaOwnedData":"us:ada","_entities":[{"tag":"us:ada"}]}"#
     );
 }

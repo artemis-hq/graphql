@@ -5,7 +5,7 @@ use std::any::Any;
 use std::cell::Cell;
 use std::collections::HashMap;
 use std::future::Future;
-use std::ops::Deref;
+use std::ops::{BitAnd, BitAndAssign, BitOr, BitOrAssign, Deref};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, Instant};
@@ -30,6 +30,23 @@ use crate::value::Value;
 /// fast paths for phases that no installed instrumentation observes (for
 /// example, a parse/validation cache or depth/complexity guard that does not
 /// touch execution, field resolution, or compiled subscription plans).
+///
+/// Phases can be combined with `|` / `|=` and intersected with `&` / `&=`
+/// (or [`InstrumentationPhases::union`] / [`InstrumentationPhases::without`]
+/// in `const` contexts):
+///
+/// ```
+/// use artemis_core::InstrumentationPhases;
+///
+/// let phases = InstrumentationPhases::REQUEST
+///     | InstrumentationPhases::EXECUTE
+///     | InstrumentationPhases::FIELD;
+/// assert!(phases.contains(InstrumentationPhases::EXECUTE));
+/// assert_eq!(
+///     phases & InstrumentationPhases::PARSE,
+///     InstrumentationPhases::NONE,
+/// );
+/// ```
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct InstrumentationPhases(u8);
 
@@ -88,6 +105,38 @@ impl InstrumentationPhases {
     #[inline]
     pub const fn is_empty(self) -> bool {
         self.0 == 0
+    }
+}
+
+impl BitOr for InstrumentationPhases {
+    type Output = Self;
+
+    #[inline]
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
+impl BitOrAssign for InstrumentationPhases {
+    #[inline]
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl BitAnd for InstrumentationPhases {
+    type Output = Self;
+
+    #[inline]
+    fn bitand(self, rhs: Self) -> Self::Output {
+        Self(self.0 & rhs.0)
+    }
+}
+
+impl BitAndAssign for InstrumentationPhases {
+    #[inline]
+    fn bitand_assign(&mut self, rhs: Self) {
+        self.0 &= rhs.0;
     }
 }
 
@@ -4620,5 +4669,60 @@ mod tests {
         }
         state2.on_hook_return(0, &res_outer);
         assert_eq!(state2.validated_by(), Some(0));
+    }
+
+    #[test]
+    fn instrumentation_phases_bitwise_ops() {
+        let combined = InstrumentationPhases::REQUEST
+            | InstrumentationPhases::EXECUTE
+            | InstrumentationPhases::FIELD;
+        assert_eq!(
+            combined,
+            InstrumentationPhases::REQUEST
+                .union(InstrumentationPhases::EXECUTE)
+                .union(InstrumentationPhases::FIELD)
+        );
+        assert!(combined.contains(InstrumentationPhases::REQUEST));
+        assert!(combined.contains(InstrumentationPhases::EXECUTE));
+        assert!(combined.contains(InstrumentationPhases::FIELD));
+        assert!(!combined.intersects(InstrumentationPhases::PARSE));
+        assert!(!combined.intersects(InstrumentationPhases::VALIDATE));
+        assert!(!combined.intersects(InstrumentationPhases::SUBSCRIBE));
+
+        // BitOrAssign
+        let mut assigned = InstrumentationPhases::NONE;
+        assigned |= InstrumentationPhases::PARSE;
+        assigned |= InstrumentationPhases::VALIDATE;
+        assert_eq!(
+            assigned,
+            InstrumentationPhases::PARSE | InstrumentationPhases::VALIDATE
+        );
+
+        // BitAnd and BitAndAssign
+        let overlap = combined & (InstrumentationPhases::EXECUTE | InstrumentationPhases::PARSE);
+        assert_eq!(overlap, InstrumentationPhases::EXECUTE);
+        assert_eq!(combined & InstrumentationPhases::ALL, combined);
+        assert_eq!(
+            combined & InstrumentationPhases::NONE,
+            InstrumentationPhases::NONE
+        );
+
+        let mut masked = InstrumentationPhases::ALL;
+        masked &= InstrumentationPhases::REQUEST | InstrumentationPhases::SUBSCRIBE;
+        assert_eq!(
+            masked,
+            InstrumentationPhases::REQUEST.union(InstrumentationPhases::SUBSCRIBE)
+        );
+        masked &= InstrumentationPhases::FIELD;
+        assert!(masked.is_empty());
+
+        // All six phase bits OR'd together equal ALL.
+        let all = InstrumentationPhases::REQUEST
+            | InstrumentationPhases::PARSE
+            | InstrumentationPhases::VALIDATE
+            | InstrumentationPhases::SUBSCRIBE
+            | InstrumentationPhases::EXECUTE
+            | InstrumentationPhases::FIELD;
+        assert_eq!(all, InstrumentationPhases::ALL);
     }
 }

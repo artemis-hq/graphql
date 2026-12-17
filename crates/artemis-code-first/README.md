@@ -17,3 +17,5 @@ Part of [Artemis](https://github.com/artemis-hq/graphql), a Rust GraphQL
 stack for federation subgraphs. See the
 [code-first guide](https://github.com/artemis-hq/graphql/blob/main/docs/code-first.md)
 and `examples/subgraph-code-first`.
+
+Artemis is in alpha (`0.1.0-alpha`): its API can still change before `0.1.0`.

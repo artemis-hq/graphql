@@ -160,7 +160,7 @@ pub use artemis_federation::{
     FederatedTracingRequest, Representation,
 };
 pub use builder::{FederationMode, Requirements, ServerBuilder};
-pub use context::{Ctx, EntityCtx};
+pub use context::{ContextData, Ctx, EntityCtx, FromCtx, FromEntityCtx};
 pub use diagnostics::{BuildError, Diagnostic, DiagnosticCode};
 pub use directive::{DirectiveSite, DirectiveTarget, DirectiveWiring};
 pub use entity::AsyncEntityResolver;

@@ -164,12 +164,22 @@ impl Request {
     }
 
     /// Attach a request-scoped value (replacing one of the same type).
+    ///
+    /// Stored internally in an `Arc<T>` keyed by `TypeId::of::<T>()` and
+    /// reached with [`Ctx::data::<T>()`](crate::Ctx::data) (borrowing `&T`) or
+    /// [`Ctx::data_arc::<T>()`](crate::Ctx::data_arc) (cloning `Arc<T>`).
     pub fn data<T: Send + Sync + 'static>(mut self, value: T) -> Self {
         self.data.insert(value);
         self
     }
 
-    /// Attach an already shared request-scoped value.
+    /// Attach an already `Arc`-wrapped request-scoped value without
+    /// double-wrapping it.
+    ///
+    /// Keyed by the inner type `T`, **not** `Arc<T>`: read it with
+    /// [`Ctx::data::<T>()`](crate::Ctx::data) (borrowing `&T`) or
+    /// [`Ctx::data_arc::<T>()`](crate::Ctx::data_arc) /
+    /// [`Ctx::data_arc_opt::<T>()`](crate::Ctx::data_arc_opt) (cloning `Arc<T>`).
     pub fn data_arc<T: Send + Sync + 'static>(mut self, value: Arc<T>) -> Self {
         self.data.insert_arc(value);
         self

@@ -142,3 +142,24 @@ jobs:
           name: graphql-tla-reports
           path: ${{ runner.temp }}/graphql-tla-reports/*.json
           if-no-files-found: ignore
+
+  packaging:
+    name: Workspace packaging & publish dry-run
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Between releases, the current workspace version is already on crates.io,
+      # so `--no-verify` checks every publishable crate's manifest, versioned
+      # dependencies, excludes, and upload order without resolving stale
+      # crates.io copies of modified workspace crates. Full verification runs
+      # after the version bump (see `RELEASING.md`).
+      - name: Verify full-workspace lockstep packaging
+        env:
+          RUSTFLAGS: ""
+        run: cargo publish --workspace --dry-run --no-verify
