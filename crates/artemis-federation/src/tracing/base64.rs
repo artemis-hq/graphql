@@ -122,11 +122,12 @@ pub(crate) fn decode(input: &str) -> Result<Vec<u8>, &'static str> {
     let mut out = Vec::with_capacity(chunks * 3 - pad);
 
     let full_chunks = if pad == 0 { chunks } else { chunks - 1 };
-    for chunk in bytes[..full_chunks * 4].chunks_exact(4) {
-        let a = DECODE_TABLE[usize::from(chunk[0])];
-        let b = DECODE_TABLE[usize::from(chunk[1])];
-        let c = DECODE_TABLE[usize::from(chunk[2])];
-        let d = DECODE_TABLE[usize::from(chunk[3])];
+    let (body_chunks, _) = bytes[..full_chunks * 4].as_chunks::<4>();
+    for &[c0, c1, c2, c3] in body_chunks {
+        let a = DECODE_TABLE[usize::from(c0)];
+        let b = DECODE_TABLE[usize::from(c1)];
+        let c = DECODE_TABLE[usize::from(c2)];
+        let d = DECODE_TABLE[usize::from(c3)];
         if (a | b | c | d) == INVALID {
             return Err("invalid base64 character");
         }
