@@ -238,6 +238,7 @@ pub(crate) enum Role<'a> {
 /// A parameter.
 #[derive(Clone)]
 pub(crate) struct Param<'a> {
+    pub(crate) input_idx: usize,
     pub(crate) ty: &'a Type,
     pub(crate) role: Role<'a>,
 }
@@ -474,6 +475,7 @@ pub(crate) fn strip_helpers(sig: &mut Signature, errors: &mut Errors) -> Vec<Str
 /// Analyse `sig` for `site` and `receiver_mode` using parameter attributes
 /// previously stripped by [`strip_helpers`], borrowing identifiers and types
 /// directly from `sig` without cloning AST nodes.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn parse<'a>(
     sig: &'a Signature,
     helpers: &[StrippedHelper],
@@ -565,7 +567,11 @@ pub(crate) fn parse<'a>(
                 if !admit(site, &role, &pt.ty, &mut uses, errors) {
                     continue;
                 }
-                params.push(Param { ty: &pt.ty, role });
+                params.push(Param {
+                    input_idx,
+                    ty: &pt.ty,
+                    role,
+                });
             }
         }
     }

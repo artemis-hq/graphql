@@ -34,7 +34,7 @@ error: unknown argument `nmae` for #[query]; it takes no `key = value` arguments
 57 |     #[query(nmae = "x")]
    |             ^^^^
 
-error: unknown argument `nmae` for #[graphql] on an input field (did you mean `name`?); expected one of: `name`, `default`, `default_sdl`, `skip`, `deprecation`, `inaccessible`, `tag`, `directive`
+error: unknown argument `nmae` for #[graphql] on an input field (did you mean `name`?); expected one of: `name`, `default`, `default_sdl`, `skip`, `unchecked`, `deprecation`, `inaccessible`, `tag`, `directive`
   --> tests/ui/implicit_states.rs:66:15
    |
 66 |     #[graphql(nmae = "x")]

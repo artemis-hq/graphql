@@ -1,0 +1,212 @@
+error[E0277]: `RichText` cannot be used as a GraphQL input type
+  --> tests/ui/sdl_direction_mismatch.rs:59:11
+   |
+59 |     body: RichText,
+   |           ^^^^^^^^ expected a GraphQL input type implementing `InputType`
+   |
+help: the trait `InputType` is not implemented for `RichText`
+  --> tests/ui/sdl_direction_mismatch.rs:16:1
+   |
+16 | struct RichText(String);
+   | ^^^^^^^^^^^^^^^
+   = note: derive `InputObject`, `Enum`, or `Scalar`, implement `GraphQLType + InputType`, or opt out with `#[graphql(unchecked)]`
+   = help: the following other types implement trait `InputType`:
+             BookFilter
+             Box<T>
+             Id
+             Option<T>
+             RichTextInput
+             Vec<T>
+             bool
+             f64
+           and $N others
+note: required by a bound in `register_input`
+  --> $WORKSPACE/crates/artemis-server/src/schema/types.rs
+   |
+   | pub fn register_input<T: InputType>(registry: &mut TypeRegistry) {
+   |                          ^^^^^^^^^ required by this bound in `register_input`
+
+error[E0277]: `RichText` cannot be used as a GraphQL input type
+  --> tests/ui/sdl_direction_mismatch.rs:59:11
+   |
+59 |     body: RichText,
+   |           ^^^^^^^^ expected a GraphQL input type (`InputType`, or `Value`)
+   |
+help: the trait `InputType` is not implemented for `RichText`
+  --> tests/ui/sdl_direction_mismatch.rs:16:1
+   |
+16 | struct RichText(String);
+   | ^^^^^^^^^^^^^^^
+   = note: derive `InputObject`, `Enum`, or `Scalar`, implement `GraphQLType + InputType`, or opt out with `#[graphql(unchecked)]`
+   = help: the following other types implement trait `InputType`:
+             BookFilter
+             Box<T>
+             Id
+             Option<T>
+             RichTextInput
+             Vec<T>
+             bool
+             f64
+           and $N others
+   = note: required for `RichText` to implement `SdlInput`
+note: required by a bound in `assert_sdl_input`
+  --> $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+   |
+   | pub const fn assert_sdl_input<T: SdlInput>(coord: &str, expected: &str, kind: SdlTypeKind) {
+   |                                  ^^^^^^^^ required by this bound in `assert_sdl_input`
+
+error[E0277]: `Result<Option<BookFilter>, _>` is not a valid field resolver return type
+  --> tests/ui/sdl_direction_mismatch.rs:64:1
+   |
+64 | #[resolvers(schema = "../../../../crates/artemis-schema-first/tests/fixtures/typed_sdl.graphql")]
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Result<T, Error>`, an `async` future resolving to `Result<T, Error>`, or `Result<Fut, Error>` (where `T` is a GraphQL value or a `Stream` for a list field)
+   |
+   = help: the trait `FieldOutput<_>` is not implemented for `Result<Option<BookFilter>, _>`
+help: the following other types implement trait `FieldOutput<M>`
+  --> $WORKSPACE/crates/artemis-server/src/handler.rs
+   |
+   | / impl<T, M> FieldOutput<marker::Sync<M>> for Result<T, Error>
+   | | where
+   | |     M: marker::Sealed,
+   | |     T: FieldItem<M>,
+   | |____________________^ `Result<T, artemis_server::Error>` implements `FieldOutput<artemis_server::marker::Sync<M>>`
+...
+   | / impl<Fut, T, M> FieldOutput<marker::TryAsync<M>> for Result<Fut, Error>
+   | | where
+   | |     M: marker::Sealed,
+   | |     Fut: Future<Output = Result<T, Error>> + Send + 'static,
+   | |     T: FieldItem<M>,
+   | |____________________^ `Result<Fut, artemis_server::Error>` implements `FieldOutput<artemis_server::marker::TryAsync<M>>`
+note: required by a bound in `ServerBuilder::query`
+  --> $WORKSPACE/crates/artemis-server/src/builder.rs
+   |
+   | impl ServerBuilder {
+...
+   |     pub fn query<F, Out, M>(self, field_name: impl Into<String>, f: F) -> Self
+...
+   |         Out: FieldOutput<M>,
+   |              ^^^^^^^^^^^^^^ required by this bound in `ServerBuilder::query`
+   = note: this error originates in the attribute macro `resolvers` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0277]: the trait bound `Author: FromValue` is not satisfied
+  --> tests/ui/sdl_direction_mismatch.rs:81:23
+   |
+81 |     fn search(filter: Option<Author>) -> Vec<Value> {
+   |                       ------^^^^^^^^
+   |                       |
+   |                       unsatisfied trait bound
+   |                       required by a bound introduced by this call
+   |
+help: the trait `FromValue` is not implemented for `Author`
+  --> tests/ui/sdl_direction_mismatch.rs:44:1
+   |
+44 | struct Author {
+   | ^^^^^^^^^^^^^
+   = help: the following other types implement trait `FromValue`:
+             BookFilter
+             Box<BookFilter>
+             Box<RichTextInput>
+             Id
+             Option<T>
+             OrderedMap<std::string::String, artemis_server::Value>
+             RichText
+             RichTextInput
+           and $N others
+   = note: required for `Option<Author>` to implement `FromValue`
+note: required by a bound in `Ctx::<'a>::arg`
+  --> $WORKSPACE/crates/artemis-server/src/context.rs
+   |
+   | impl<'a> Ctx<'a> {
+...
+   |     pub fn arg<T: FromValue>(&self, name: &str) -> Result<T, Error> {
+   |                   ^^^^^^^^^ required by this bound in `Ctx::<'a>::arg`
+
+error[E0277]: `RichText` cannot be used as a GraphQL input type
+  --> tests/ui/sdl_direction_mismatch.rs:68:21
+   |
+68 |     fn render(body: RichText) -> RichText {
+   |                     ^^^^^^^^ expected a GraphQL input type (`InputType`, or `Value`)
+   |
+help: the trait `InputType` is not implemented for `RichText`
+  --> tests/ui/sdl_direction_mismatch.rs:16:1
+   |
+16 | struct RichText(String);
+   | ^^^^^^^^^^^^^^^
+   = note: derive `InputObject`, `Enum`, or `Scalar`, implement `GraphQLType + InputType`, or opt out with `#[graphql(unchecked)]`
+   = help: the following other types implement trait `InputType`:
+             BookFilter
+             Box<T>
+             Id
+             Option<T>
+             RichTextInput
+             Vec<T>
+             bool
+             f64
+           and $N others
+   = note: required for `RichText` to implement `SdlInput`
+note: required by a bound in `assert_sdl_input`
+  --> $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+   |
+   | pub const fn assert_sdl_input<T: SdlInput>(coord: &str, expected: &str, kind: SdlTypeKind) {
+   |                                  ^^^^^^^^ required by this bound in `assert_sdl_input`
+
+error[E0277]: `BookFilter` cannot be used as a GraphQL output type
+  --> tests/ui/sdl_direction_mismatch.rs:74:24
+   |
+74 |     fn book(id: Id) -> Option<BookFilter> {
+   |                        ^^^^^^^^^^^^^^^^^^ expected a GraphQL output type implementing `OutputType`
+   |
+help: the trait `OutputType` is not implemented for `BookFilter`
+  --> tests/ui/sdl_direction_mismatch.rs:51:1
+   |
+51 | struct BookFilter {
+   | ^^^^^^^^^^^^^^^^^
+   = note: derive `SimpleObject`, `Enum`, `Scalar`, `Union`, or `Interface`, implement `GraphQLType + OutputType`, or opt out with `#[graphql(unchecked)]`
+   = help: the following other types implement trait `OutputType`:
+             &str
+             Arc<T>
+             Author
+             Box<T>
+             Cow<'_, str>
+             Id
+             Option<T>
+             RichText
+           and $N others
+   = note: required for `Option<BookFilter>` to implement `OutputType`
+   = note: required for `Option<BookFilter>` to implement `ResolverOutput`
+   = note: required for `Option<BookFilter>` to implement `SdlOutput`
+note: required by a bound in `assert_sdl_output`
+  --> $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+   |
+   | pub const fn assert_sdl_output<T: SdlOutput>(
+   |                                   ^^^^^^^^^ required by this bound in `assert_sdl_output`
+
+error[E0277]: `Author` cannot be used as a GraphQL input type
+  --> tests/ui/sdl_direction_mismatch.rs:81:23
+   |
+81 |     fn search(filter: Option<Author>) -> Vec<Value> {
+   |                       ^^^^^^^^^^^^^^ expected a GraphQL input type implementing `InputType`
+   |
+help: the trait `InputType` is not implemented for `Author`
+  --> tests/ui/sdl_direction_mismatch.rs:44:1
+   |
+44 | struct Author {
+   | ^^^^^^^^^^^^^
+   = note: derive `InputObject`, `Enum`, or `Scalar`, implement `GraphQLType + InputType`, or opt out with `#[graphql(unchecked)]`
+   = help: the following other types implement trait `InputType`:
+             BookFilter
+             Box<T>
+             Id
+             Option<T>
+             RichTextInput
+             Vec<T>
+             bool
+             f64
+           and $N others
+   = note: required for `Option<Author>` to implement `InputType`
+   = note: required for `Option<Author>` to implement `SdlInput`
+note: required by a bound in `assert_sdl_input`
+  --> $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+   |
+   | pub const fn assert_sdl_input<T: SdlInput>(coord: &str, expected: &str, kind: SdlTypeKind) {
+   |                                  ^^^^^^^^ required by this bound in `assert_sdl_input`

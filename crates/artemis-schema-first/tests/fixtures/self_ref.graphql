@@ -1,0 +1,9 @@
+type Category {
+  name: String!
+  parent: Category
+  children: [Category!]!
+}
+
+type Query {
+  root: Category
+}

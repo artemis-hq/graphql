@@ -1,0 +1,273 @@
+error[E0080]: evaluation panicked: SDL type mismatch on field `Book.price`: expected GraphQL type `Decimal`, found `DateTime`
+  --> tests/ui/sdl_type_mismatch.rs:57:12
+   |
+57 |     price: DateTime,
+   |            ^^^^^^^^ evaluation of `<BadBook as artemis_server::schema::GraphQLType>::register::_` failed inside this call
+   |
+note: inside `assert_sdl_output::<DateTime>`
+  --> $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+   |
+   | /     check_named(
+   | |         T::SDL_TYPE_NAME,
+   | |         T::IS_WILDCARD,
+   | |         coord,
+...  |
+   | |         allowed_concrete,
+   | |     );
+   | |_____^
+note: inside `schema::sdl_check::check_named`
+  --> $RUST/core/src/panic.rs
+   |
+   = note: the failure occurred here
+   |
+  ::: $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+   |
+   |     panic!("{}", buf.as_str());
+   |     -------------------------- in this macro invocation
+
+error[E0080]: evaluation panicked: SDL type mismatch on field `Book.genre`: expected GraphQL type `Genre`, found `Currency`
+  --> tests/ui/sdl_type_mismatch.rs:59:12
+   |
+59 |     genre: Currency,
+   |            ^^^^^^^^ evaluation of `<BadBook as artemis_server::schema::GraphQLType>::register::_` failed inside this call
+   |
+note: inside `assert_sdl_output::<Currency>`
+  --> $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+   |
+   | /     check_named(
+   | |         T::SDL_TYPE_NAME,
+   | |         T::IS_WILDCARD,
+   | |         coord,
+...  |
+   | |         allowed_concrete,
+   | |     );
+   | |_____^
+note: inside `schema::sdl_check::check_named`
+  --> $RUST/core/src/panic.rs
+   |
+   = note: the failure occurred here
+   |
+  ::: $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+   |
+   |     panic!("{}", buf.as_str());
+   |     -------------------------- in this macro invocation
+
+error[E0080]: evaluation panicked: SDL type mismatch on input field `BookFilter.genre`: expected GraphQL type `Genre`, found `Currency`
+  --> tests/ui/sdl_type_mismatch.rs:71:12
+   |
+71 |     genre: Option<Currency>,
+   |            ^^^^^^ evaluation of `<BadBookFilter as artemis_server::schema::GraphQLType>::register::_` failed inside this call
+   |
+note: inside `assert_sdl_input::<Option<Currency>>`
+  --> $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+   |
+   | /     check_named(
+   | |         T::SDL_TYPE_NAME,
+   | |         T::IS_WILDCARD,
+   | |         coord,
+...  |
+   | |         &[],
+   | |     );
+   | |_____^
+note: inside `schema::sdl_check::check_named`
+  --> $RUST/core/src/panic.rs
+   |
+   = note: the failure occurred here
+   |
+  ::: $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+   |
+   |     panic!("{}", buf.as_str());
+   |     -------------------------- in this macro invocation
+
+error[E0080]: evaluation panicked: SDL type mismatch on input field `BookFilter.maxPrice`: expected GraphQL type `Decimal`, found `DateTime`
+  --> tests/ui/sdl_type_mismatch.rs:72:16
+   |
+72 |     max_price: Option<DateTime>,
+   |                ^^^^^^ evaluation of `<BadBookFilter as artemis_server::schema::GraphQLType>::register::_` failed inside this call
+   |
+note: inside `assert_sdl_input::<Option<DateTime>>`
+  --> $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+   |
+   | /     check_named(
+   | |         T::SDL_TYPE_NAME,
+   | |         T::IS_WILDCARD,
+   | |         coord,
+...  |
+   | |         &[],
+   | |     );
+   | |_____^
+note: inside `schema::sdl_check::check_named`
+  --> $RUST/core/src/panic.rs
+   |
+   = note: the failure occurred here
+   |
+  ::: $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+   |
+   |     panic!("{}", buf.as_str());
+   |     -------------------------- in this macro invocation
+
+error[E0080]: evaluation panicked: SDL type mismatch on return type of `Book.author`: expected GraphQL type `Author`, found `Book`
+  --> tests/ui/sdl_type_mismatch.rs:96:25
+   |
+96 |     fn book_author() -> BadBook {
+   |                         ^^^^^^^ evaluation of `<BadResolvers as artemis_server::Registration>::register::_` failed inside this call
+   |
+note: inside `assert_sdl_output::<BadBook>`
+  --> $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+   |
+   | /     check_named(
+   | |         T::SDL_TYPE_NAME,
+   | |         T::IS_WILDCARD,
+   | |         coord,
+...  |
+   | |         allowed_concrete,
+   | |     );
+   | |_____^
+note: inside `schema::sdl_check::check_named`
+  --> $RUST/core/src/panic.rs
+   |
+   = note: the failure occurred here
+   |
+  ::: $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+   |
+   |     panic!("{}", buf.as_str());
+   |     -------------------------- in this macro invocation
+
+error[E0080]: evaluation panicked: SDL type mismatch on argument `filter` of `Query.search`: expected GraphQL type `BookFilter`, found `AuthorFilter`
+   --> tests/ui/sdl_type_mismatch.rs:102:23
+    |
+102 |     fn search(filter: Option<AuthorFilter>) -> Vec<Value> {
+    |                       ^^^^^^ evaluation of `<BadResolvers as artemis_server::Registration>::register::_` failed inside this call
+    |
+note: inside `assert_sdl_input::<Option<AuthorFilter>>`
+   --> $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+    |
+    | /     check_named(
+    | |         T::SDL_TYPE_NAME,
+    | |         T::IS_WILDCARD,
+    | |         coord,
+...   |
+    | |         &[],
+    | |     );
+    | |_____^
+note: inside `schema::sdl_check::check_named`
+   --> $RUST/core/src/panic.rs
+    |
+    = note: the failure occurred here
+    |
+   ::: $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+    |
+    |     panic!("{}", buf.as_str());
+    |     -------------------------- in this macro invocation
+
+error[E0080]: evaluation panicked: SDL type mismatch on return type of `Query.node`: expected GraphQL type `Node` (or implementing type: `Book`, `Author`), found `Shelf`
+   --> tests/ui/sdl_type_mismatch.rs:109:24
+    |
+109 |     fn node(id: Id) -> Option<Shelf> {
+    |                        ^^^^^^ evaluation of `<BadResolvers as artemis_server::Registration>::register::_` failed inside this call
+    |
+note: inside `assert_sdl_output::<Option<Shelf>>`
+   --> $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+    |
+    | /     check_named(
+    | |         T::SDL_TYPE_NAME,
+    | |         T::IS_WILDCARD,
+    | |         coord,
+...   |
+    | |         allowed_concrete,
+    | |     );
+    | |_____^
+note: inside `schema::sdl_check::check_named`
+   --> $RUST/core/src/panic.rs
+    |
+    = note: the failure occurred here
+    |
+   ::: $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+    |
+    |     panic!("{}", buf.as_str());
+    |     -------------------------- in this macro invocation
+
+error[E0080]: evaluation panicked: SDL type mismatch on item type of `Query.booksStream`: expected GraphQL type `Book`, found `Author`
+   --> tests/ui/sdl_type_mismatch.rs:116:45
+    |
+116 |     fn books_stream() -> impl Stream<Item = Author> + Send + 'static {
+    |                                             ^^^^^^ evaluation of `<BadResolvers as artemis_server::Registration>::register::_` failed inside this call
+    |
+note: inside `assert_sdl_output::<Author>`
+   --> $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+    |
+    | /     check_named(
+    | |         T::SDL_TYPE_NAME,
+    | |         T::IS_WILDCARD,
+    | |         coord,
+...   |
+    | |         allowed_concrete,
+    | |     );
+    | |_____^
+note: inside `schema::sdl_check::check_named`
+   --> $RUST/core/src/panic.rs
+    |
+    = note: the failure occurred here
+    |
+   ::: $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+    |
+    |     panic!("{}", buf.as_str());
+    |     -------------------------- in this macro invocation
+
+error[E0080]: evaluation panicked: SDL type mismatch on event type of `Subscription.bookAdded`: expected GraphQL type `Book`, found `Author`
+   --> tests/ui/sdl_type_mismatch.rs:122:24
+    |
+122 |     fn book_added() -> Iter<std::vec::IntoIter<Author>> {
+    |                        ^^^^ evaluation of `<BadResolvers as artemis_server::Registration>::register::_` failed inside this call
+    |
+note: inside `assert_sdl_stream_output::<artemis_server::stream::Iter<std::vec::IntoIter<Author>>>`
+   --> $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+    |
+    | /     check_named(
+    | |         S::SDL_TYPE_NAME,
+    | |         S::IS_WILDCARD,
+    | |         coord,
+...   |
+    | |         allowed_concrete,
+    | |     );
+    | |_____^
+note: inside `schema::sdl_check::check_named`
+   --> $RUST/core/src/panic.rs
+    |
+    = note: the failure occurred here
+    |
+   ::: $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+    |
+    |     panic!("{}", buf.as_str());
+    |     -------------------------- in this macro invocation
+
+error[E0277]: `MissingGraphQLType` cannot be used as a GraphQL output type
+   --> tests/ui/sdl_type_mismatch.rs:128:26
+    |
+128 |     fn author(id: Id) -> Option<MissingGraphQLType> {
+    |                          ^^^^^^^^^^^^^^^^^^^^^^^^^^ expected a GraphQL output type implementing `OutputType`
+    |
+help: the trait `OutputType` is not implemented for `MissingGraphQLType`
+   --> tests/ui/sdl_type_mismatch.rs:82:1
+    |
+ 82 | struct MissingGraphQLType;
+    | ^^^^^^^^^^^^^^^^^^^^^^^^^
+    = note: derive `SimpleObject`, `Enum`, `Scalar`, `Union`, or `Interface`, implement `GraphQLType + OutputType`, or opt out with `#[graphql(unchecked)]`
+    = help: the following other types implement trait `OutputType`:
+              &str
+              Arc<T>
+              Author
+              BadBook
+              Box<T>
+              Cow<'_, str>
+              Currency
+              DateTime
+            and $N others
+    = note: required for `Option<MissingGraphQLType>` to implement `OutputType`
+    = note: required for `Option<MissingGraphQLType>` to implement `ResolverOutput`
+    = note: required for `Option<MissingGraphQLType>` to implement `SdlOutput`
+note: required by a bound in `assert_sdl_output`
+   --> $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+    |
+    | pub const fn assert_sdl_output<T: SdlOutput>(
+    |                                   ^^^^^^^^^ required by this bound in `assert_sdl_output`

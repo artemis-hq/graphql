@@ -98,3 +98,13 @@ pub fn derive_enum(item: TokenStream) -> TokenStream {
 pub fn derive_scalar(item: TokenStream) -> TokenStream {
     derive::scalar(item)
 }
+
+/// `#[derive(Union)]`.
+pub fn derive_union(item: TokenStream) -> TokenStream {
+    derive::union(item)
+}
+
+/// `#[derive(Interface)]`.
+pub fn derive_interface(item: TokenStream) -> TokenStream {
+    derive::interface(item)
+}

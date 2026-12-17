@@ -136,6 +136,10 @@ pub struct TypeInfo {
     pub input_fields: Vec<InputInfo>,
     /// Values of an enum.
     pub values: Vec<CompactStr>,
+    /// Member object types of a union.
+    pub members: Vec<CompactStr>,
+    /// Interfaces implemented by an object or interface (`implements A & B`).
+    pub interfaces: Vec<CompactStr>,
     /// Whether it carries a federation `@key`.
     pub has_key: bool,
     /// Top-level field names of each `@key(fields: "...")` directive.
@@ -149,6 +153,8 @@ impl TypeInfo {
             fields: Vec::new(),
             input_fields: Vec::new(),
             values: Vec::new(),
+            members: Vec::new(),
+            interfaces: Vec::new(),
             has_key: false,
             keys: Vec::new(),
         }
@@ -423,17 +429,24 @@ impl SchemaIndex {
             T::Object(o) => {
                 let info = self.entry(o.name.value, Kind::Object);
                 info.kind = Kind::Object;
+                info.interfaces
+                    .extend(o.interfaces.into_iter().map(|n| n.value));
                 Self::fields(info, o.fields);
                 Self::keyed(info, &o.directives);
             }
             T::Interface(i) => {
                 let info = self.entry(i.name.value, Kind::Interface);
                 info.kind = Kind::Interface;
+                info.interfaces
+                    .extend(i.interfaces.into_iter().map(|n| n.value));
                 Self::fields(info, i.fields);
                 Self::keyed(info, &i.directives);
             }
             T::Union(u) => {
-                self.entry(u.name.value, Kind::Union).kind = Kind::Union;
+                let info = self.entry(u.name.value, Kind::Union);
+                info.kind = Kind::Union;
+                info.members
+                    .extend(u.member_types.into_iter().map(|n| n.value));
             }
             T::Enum(e) => {
                 let info = self.entry(e.name.value, Kind::Enum);
@@ -458,16 +471,22 @@ impl SchemaIndex {
             }
             T::Object(o) => {
                 let info = self.entry(o.name.value, Kind::Object);
+                info.interfaces
+                    .extend(o.interfaces.into_iter().map(|n| n.value));
                 Self::fields(info, o.fields);
                 Self::keyed(info, &o.directives);
             }
             T::Interface(i) => {
                 let info = self.entry(i.name.value, Kind::Interface);
+                info.interfaces
+                    .extend(i.interfaces.into_iter().map(|n| n.value));
                 Self::fields(info, i.fields);
                 Self::keyed(info, &i.directives);
             }
             T::Union(u) => {
-                self.entry(u.name.value, Kind::Union);
+                self.entry(u.name.value, Kind::Union)
+                    .members
+                    .extend(u.member_types.into_iter().map(|n| n.value));
             }
             T::Enum(e) => {
                 self.entry(e.name.value, Kind::Enum)
@@ -511,6 +530,49 @@ impl SchemaIndex {
     /// Whether `name` is a built-in scalar.
     pub fn is_builtin_scalar(name: &str) -> bool {
         BUILTIN_SCALARS.contains(&name)
+    }
+
+    /// Whether `type_info` directly or transitively implements `iface`.
+    fn implements_interface(&self, type_info: &TypeInfo, iface: &str, depth: usize) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        for implemented in &type_info.interfaces {
+            if implemented == iface {
+                return true;
+            }
+            if let Some(parent) = self.get(implemented.as_str())
+                && self.implements_interface(parent, iface, depth + 1)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Every object type in the schema implementing `iface` (directly or
+    /// transitively), in definition order.
+    pub fn interface_implementors(&self, iface: &str) -> Vec<&str> {
+        self.types
+            .iter()
+            .filter_map(|(name, info)| {
+                (info.kind == Kind::Object && self.implements_interface(info, iface, 0))
+                    .then_some(name.as_str())
+            })
+            .collect()
+    }
+
+    /// Every object or sub-interface type implementing `iface` (used for
+    /// allowed output types of fields returning `iface`).
+    pub fn interface_subtypes(&self, iface: &str) -> Vec<&str> {
+        self.types
+            .iter()
+            .filter_map(|(name, info)| {
+                (matches!(info.kind, Kind::Object | Kind::Interface)
+                    && self.implements_interface(info, iface, 0))
+                .then_some(name.as_str())
+            })
+            .collect()
     }
 }
 

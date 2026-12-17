@@ -743,6 +743,9 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
         ObjectMode::Object => {
             quote! {
                 impl #impl_generics #cf::GraphQLType for #self_ty #where_clause {
+                    const SDL_TYPE_NAME: ::core::option::Option<&'static str> =
+                        ::core::option::Option::Some(#gql_name);
+
                     fn type_name() -> ::std::borrow::Cow<'static, str> {
                         ::std::borrow::Cow::Borrowed(#gql_name)
                     }
@@ -812,6 +815,9 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
         ObjectMode::Subscription => {
             quote! {
                 impl #impl_generics #cf::GraphQLType for #self_ty #where_clause {
+                    const SDL_TYPE_NAME: ::core::option::Option<&'static str> =
+                        ::core::option::Option::Some(#gql_name);
+
                     fn type_name() -> ::std::borrow::Cow<'static, str> {
                         ::std::borrow::Cow::Borrowed(#gql_name)
                     }

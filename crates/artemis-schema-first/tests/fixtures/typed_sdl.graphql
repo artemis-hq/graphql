@@ -1,0 +1,70 @@
+scalar DateTime
+scalar Decimal
+scalar RichText
+
+enum Genre {
+  SCIENCE_FICTION
+  POETRY
+  HISTORY
+}
+
+enum Currency {
+  USD
+  EUR
+}
+
+interface Node {
+  id: ID!
+  label(uppercase: Boolean = false): String!
+}
+
+type Book implements Node {
+  id: ID!
+  label(uppercase: Boolean = false): String!
+  title: String!
+  price: Decimal!
+  published: DateTime
+  genre: Genre!
+  summary: RichText
+  author: Author!
+}
+
+type Author implements Node {
+  id: ID!
+  label(uppercase: Boolean = false): String!
+  name: String!
+}
+
+type Shelf {
+  label: String!
+}
+
+union SearchResult = Book | Author
+
+input BookFilter {
+  titleContains: String
+  genre: Genre
+  maxPrice: Decimal
+}
+
+input AuthorFilter {
+  nameContains: String
+}
+
+input RichTextInput {
+  body: RichText!
+}
+
+type Query {
+  search(filter: BookFilter): [SearchResult!]!
+  nodes: [Node!]!
+  node(id: ID!): Node
+  book(id: ID!): Book
+  author(id: ID!): Author
+  render(body: RichText!): RichText!
+  booksStream: [Book!]!
+}
+
+type Subscription {
+  bookAdded: Book!
+}

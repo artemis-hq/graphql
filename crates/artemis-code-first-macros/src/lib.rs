@@ -1,10 +1,10 @@
-//! Code-first proc macros for `artemis-code-first`: `#[object]`, `Union`, and
-//! `Interface`.
+//! Code-first proc macro for `artemis-code-first`: `#[object]`.
 //!
-//! The shared data-type derives (`SimpleObject`, `InputObject`, `Enum`,
-//! `Scalar`) are exported canonically by `artemis-schema-first` and
-//! re-exported alongside these macros by `artemis-code-first`. Depend on
-//! `artemis-code-first` instead of this crate directly.
+//! All six shared data-type derives (`SimpleObject`, `InputObject`, `Enum`,
+//! `Scalar`, `Union`, `Interface`) are exported canonically by
+//! `artemis-schema-first` and re-exported alongside `#[object]` by
+//! `artemis-code-first`. Depend on `artemis-code-first` instead of this crate
+//! directly.
 
 use proc_macro::TokenStream;
 
@@ -16,15 +16,16 @@ pub fn object(attr: TokenStream, item: TokenStream) -> TokenStream {
 }
 
 /// Derive a GraphQL union type (`IntoValue`, `GraphQLType`, `OutputType`) from
-/// an enum of single-field tuple variants.
+/// an enum of single-field tuple variants (unified with `artemis-schema-first`).
 #[proc_macro_derive(Union, attributes(graphql))]
 pub fn derive_union(item: TokenStream) -> TokenStream {
-    artemis_macros_impl::code_first::derive_union(item.into()).into()
+    artemis_macros_impl::derive_union(item.into()).into()
 }
 
 /// Derive a GraphQL interface type (`IntoValue`, `GraphQLType`, `OutputType`)
-/// from an enum of single-field tuple variants implementing the interface.
+/// from an enum of single-field tuple variants implementing the interface
+/// (unified with `artemis-schema-first`).
 #[proc_macro_derive(Interface, attributes(graphql))]
 pub fn derive_interface(item: TokenStream) -> TokenStream {
-    artemis_macros_impl::code_first::derive_interface(item.into()).into()
+    artemis_macros_impl::derive_interface(item.into()).into()
 }

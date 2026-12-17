@@ -86,6 +86,8 @@ impl<T: ExternalType> TakeFieldValue for External<T> {
 }
 
 impl<T: ExternalType> GraphQLType for External<T> {
+    const SDL_TYPE_NAME: Option<&'static str> = Some(T::NAME);
+
     fn type_name() -> Cow<'static, str> {
         Cow::Borrowed(T::NAME)
     }

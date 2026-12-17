@@ -560,14 +560,128 @@ fn item_entity_target(
     })
 }
 
-/// Check a target and its function against the SDL.
-#[allow(clippy::too_many_lines)]
+/// `#[graphql(unchecked)]` opt-out annotations stripped from a resolver
+/// function and its parameters.
+#[derive(Default)]
+struct UncheckedInfo {
+    return_type: bool,
+    params: Vec<(usize, Span)>,
+}
+
+impl UncheckedInfo {
+    fn is_param_unchecked(&self, input_idx: usize) -> bool {
+        self.params.iter().any(|(idx, _)| *idx == input_idx)
+    }
+
+    fn validate_params(&self, f: &Func<'_>, errors: &mut Errors) {
+        for &(input_idx, span) in &self.params {
+            if let Some(p) = f.params.iter().find(|p| p.input_idx == input_idx)
+                && !matches!(p.role, Role::Input { .. })
+            {
+                errors.at(
+                    span,
+                    "`#[graphql(unchecked)]` only applies to GraphQL arguments and representation fields",
+                );
+            }
+        }
+    }
+}
+
+fn parse_unchecked_graphql_attr(
+    attr: &Attribute,
+    what: &str,
+    already: &mut bool,
+    errors: &mut Errors,
+) -> Option<Span> {
+    let mut found_span = None;
+    match &attr.meta {
+        syn::Meta::Path(p) => {
+            errors.spanned(p, format!("expected `#[graphql(unchecked)]` on {what}"));
+        }
+        syn::Meta::NameValue(nv) => {
+            errors.spanned(nv, "use `#[graphql(unchecked)]` instead of `=`");
+        }
+        syn::Meta::List(_) => {
+            if let Err(e) = attr.parse_nested_meta(|meta| {
+                if meta.path.is_ident("unchecked") {
+                    if meta.input.peek(Token![=]) || meta.input.peek(syn::token::Paren) {
+                        return Err(meta.error("`unchecked` takes no value"));
+                    }
+                    if *already {
+                        errors.at(meta.path.span(), "`unchecked` is given twice");
+                    } else {
+                        *already = true;
+                        found_span = Some(meta.path.span());
+                    }
+                    Ok(())
+                } else {
+                    Err(meta.error(format!(
+                        "unknown attribute for `#[graphql(...)]` on {what}; expected `unchecked`"
+                    )))
+                }
+            }) {
+                errors.push(e);
+            }
+        }
+    }
+    found_span
+}
+
+/// Strip `#[graphql(unchecked)]` from a resolver function/method's attributes
+/// and its parameters.
+fn strip_unchecked_attrs(
+    fn_attrs: &mut Vec<Attribute>,
+    sig: &mut Signature,
+    errors: &mut Errors,
+) -> UncheckedInfo {
+    let mut info = UncheckedInfo::default();
+    let mut i = 0;
+    while i < fn_attrs.len() {
+        if fn_attrs[i].path().is_ident("graphql") {
+            let attr = fn_attrs.remove(i);
+            parse_unchecked_graphql_attr(&attr, "a resolver", &mut info.return_type, errors);
+        } else {
+            i += 1;
+        }
+    }
+    for (input_idx, input) in sig.inputs.iter_mut().enumerate() {
+        let syn::FnArg::Typed(pt) = input else {
+            continue;
+        };
+        if pt.attrs.is_empty() {
+            continue;
+        }
+        let mut seen_param = false;
+        let mut j = 0;
+        while j < pt.attrs.len() {
+            if pt.attrs[j].path().is_ident("graphql") {
+                let attr = pt.attrs.remove(j);
+                if let Some(span) =
+                    parse_unchecked_graphql_attr(&attr, "a parameter", &mut seen_param, errors)
+                {
+                    info.params.push((input_idx, span));
+                }
+            } else {
+                j += 1;
+            }
+        }
+    }
+    info
+}
+
+/// Check a target and its function against the SDL, accumulating compile-time
+/// `const _: ()` assertions for user-defined types and custom scalars into
+/// `asserts`.
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn check_sdl(
     target: &Target,
     f: &Func<'_>,
     schema: &Schema,
+    krate: CratePath<'_>,
+    unchecked: &UncheckedInfo,
     sig_ident: &Ident,
     errors: &mut Errors,
+    asserts: &mut TokenStream,
 ) {
     let index = &schema.index;
     let field: Option<&FieldInfo> = match target {
@@ -648,7 +762,9 @@ fn check_sdl(
             found
         }
         Target::Entity { ty, ty_span, mode } => {
-            check_entity(ty, *ty_span, mode, f, schema, errors);
+            check_entity(
+                ty, *ty_span, mode, f, schema, krate, unchecked, errors, asserts,
+            );
             return;
         }
     };
@@ -669,6 +785,9 @@ fn check_sdl(
         if let Err(e) = check::input(index, &arg.ty, &Shape::of(p.ty), arg.has_default) {
             let coord = target.coordinate(Some(schema));
             errors.spanned(p.ty, format!("argument `{name}` of `{coord}`: {e}"));
+        } else if !unchecked.is_param_unchecked(p.input_idx) {
+            let coord = format!("argument `{name}` of `{}`", target.coordinate(Some(schema)));
+            check::emit_input_assert(krate, index, arg.ty.as_ast(), p.ty, &coord, asserts);
         }
     }
     if !f.takes_ctx() {
@@ -698,33 +817,69 @@ fn check_sdl(
         }
     );
     if subscription {
-        check_events(target, f, field, schema, errors);
+        check_events(
+            target,
+            f,
+            field,
+            schema,
+            krate,
+            unchecked.return_type,
+            errors,
+            asserts,
+        );
     } else if target.site() == Site::ListStream {
-        check_items(target, f, field, schema, errors);
+        check_items(
+            target,
+            f,
+            field,
+            schema,
+            krate,
+            unchecked.return_type,
+            errors,
+            asserts,
+        );
     } else if f.misplaced_stream().is_some() {
         // Reported by `misplaced_stream`, with what the field is.
-    } else if let Some(ty) = f.output.value_type()
-        && let Err(e) = check::output(index, &field.ty, &Shape::of(ty))
-    {
-        let coord = target.coordinate(Some(schema));
-        errors.spanned(ty, format!("`{coord}` returns `{}`: {e}", field.ty));
+    } else if let Some(ty) = f.output.value_type() {
+        if let Err(e) = check::output(index, &field.ty, &Shape::of(ty)) {
+            let coord = target.coordinate(Some(schema));
+            errors.spanned(ty, format!("`{coord}` returns `{}`: {e}", field.ty));
+        } else if !unchecked.return_type {
+            let coord = format!("return type of `{}`", target.coordinate(Some(schema)));
+            check::emit_output_assert(krate, index, field.ty.as_ast(), ty, &coord, asserts);
+        }
     }
 }
 
 /// A subscription's events against its field's type: the stream's item
 /// (`impl Stream<Item = T>`, or `Result<T, E>` items) when the macro can see
-/// it. A named stream type is left to rustc and the server.
+/// it, and a compile-time `SdlStreamOutput` check for named stream types.
+#[allow(clippy::too_many_arguments)]
 fn check_events(
     target: &Target,
     f: &Func<'_>,
     field: &FieldInfo,
     schema: &Schema,
+    krate: CratePath<'_>,
+    return_unchecked: bool,
     errors: &mut Errors,
+    asserts: &mut TokenStream,
 ) {
     let Some(stream) = f.output.value_type() else {
         return;
     };
     let Some(item) = func::stream_item(stream) else {
+        if !return_unchecked {
+            let coord = format!("event type of `{}`", target.coordinate(Some(schema)));
+            check::emit_stream_output_assert(
+                krate,
+                &schema.index,
+                field.ty.as_ast(),
+                stream,
+                &coord,
+                asserts,
+            );
+        }
         return;
     };
     let event = crate::types::unwrap_first_arg(item, "Result").unwrap_or(item);
@@ -734,18 +889,33 @@ fn check_events(
             event,
             format!("the events of `{coord}` are `{}`: {e}", field.ty),
         );
+    } else if !return_unchecked {
+        let coord = format!("event type of `{}`", target.coordinate(Some(schema)));
+        check::emit_output_assert(
+            krate,
+            &schema.index,
+            field.ty.as_ast(),
+            event,
+            &coord,
+            asserts,
+        );
     }
 }
 
 /// A list-stream resolver's items against its field's type: the field must
 /// be a list, and the stream's item (`impl Stream<Item = T>`, or `Result<T,
-/// E>` items) its item type, when the macro can see it.
+/// E>` items) its item type, with a compile-time `SdlStreamOutput` check for
+/// named stream types.
+#[allow(clippy::too_many_arguments)]
 fn check_items(
     target: &Target,
     f: &Func<'_>,
     field: &FieldInfo,
     schema: &Schema,
+    krate: CratePath<'_>,
+    return_unchecked: bool,
     errors: &mut Errors,
+    asserts: &mut TokenStream,
 ) {
     let coord = target.coordinate(Some(schema));
     let Some(item_ty) = field.ty.list_item_ast() else {
@@ -772,6 +942,17 @@ fn check_items(
         return;
     };
     let Some(item) = func::stream_item(stream) else {
+        if !return_unchecked {
+            let label = format!("item type of `{coord}`");
+            check::emit_stream_output_assert(
+                krate,
+                &schema.index,
+                item_ty,
+                stream,
+                &label,
+                asserts,
+            );
+        }
         return;
     };
     let item = crate::types::unwrap_first_arg(item, "Result").unwrap_or(item);
@@ -780,6 +961,9 @@ fn check_items(
             item,
             format!("the items of `{coord}: {}` are `{item_ty}`: {e}", field.ty),
         );
+    } else if !return_unchecked {
+        let label = format!("item type of `{coord}`");
+        check::emit_output_assert(krate, &schema.index, item_ty, item, &label, asserts);
     }
 }
 
@@ -923,13 +1107,17 @@ fn check_entity_type<'a>(
     Some(info)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn check_entity(
     ty: &str,
     ty_span: Span,
     mode: &EntityMode,
     f: &Func<'_>,
     schema: &Schema,
+    krate: CratePath<'_>,
+    unchecked: &UncheckedInfo,
     errors: &mut Errors,
+    asserts: &mut TokenStream,
 ) {
     let Some(info) = check_entity_type(ty, ty_span, schema, errors) else {
         return;
@@ -955,6 +1143,9 @@ fn check_entity(
         };
         if let Err(e) = check::input(index, &field.ty, &Shape::of(rust), false) {
             errors.spanned(rust, format!("representation field `{ty}.{name}`: {e}"));
+        } else if !unchecked.is_param_unchecked(p.input_idx) {
+            let coord = format!("representation field `{ty}.{name}`");
+            check::emit_input_assert(krate, index, field.ty.as_ast(), rust, &coord, asserts);
         }
         if matches!(mode, EntityMode::LoaderKey { .. })
             && !info.keys.is_empty()
@@ -967,6 +1158,27 @@ fn check_entity(
                     info.format_keys()
                 ),
             );
+        }
+    }
+    if !unchecked.return_type {
+        match mode {
+            EntityMode::Single => {
+                if let Some(ret_ty) = f.output.value_type() {
+                    let coord = format!("return type of entity `{ty}`");
+                    check::emit_named_output_assert(krate, index, ty, ret_ty, &coord, asserts);
+                }
+            }
+            EntityMode::Batch => {
+                if let Some(ret_ty) = f.output.value_type()
+                    && let Some(item_ty) = unwrap_named(ret_ty, "Vec")
+                {
+                    let coord = format!("item type of batch entity `{ty}`");
+                    check::emit_named_output_assert(krate, index, ty, item_ty, &coord, asserts);
+                }
+            }
+            EntityMode::LoaderKey { .. }
+            | EntityMode::LoaderDirect { .. }
+            | EntityMode::FromRepresentation => {}
         }
     }
 }
@@ -1712,6 +1924,7 @@ struct MarkedMethod {
     marker: Marker,
     attr: Attribute,
     helpers: Vec<StrippedHelper>,
+    unchecked: UncheckedInfo,
     marker_errors: Errors,
     helper_errors: Errors,
 }
@@ -1824,11 +2037,14 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
         method.add_allow_lint = true;
         let mut helper_errors = Errors::default();
         let helpers = func::strip_helpers(&mut method.sig, &mut helper_errors);
+        let unchecked =
+            strip_unchecked_attrs(&mut method.attrs, &mut method.sig, &mut helper_errors);
         prepared.push(MarkedMethod {
             item_idx,
             marker,
             attr,
             helpers,
+            unchecked,
             marker_errors,
             helper_errors,
         });
@@ -1839,6 +2055,7 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut item_registered: Vec<usize> = Vec::with_capacity(item_entity_attrs.len());
     let mut registered: Vec<(usize, Func<'_>, RegistrationPlan)> =
         Vec::with_capacity(prepared.len());
+    let mut sdl_asserts = TokenStream::new();
     let mut uses_self = false;
     let mut seen = CoordIndex::with_capacity(item_entity_attrs.len() + prepared.len());
 
@@ -1928,8 +2145,19 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
             ReceiverMode::SelfArc,
             &mut local,
         );
+        m.unchecked.validate_params(&f, &mut local);
+        let mut method_asserts = TokenStream::new();
         if let Some(schema) = &cx.schema {
-            check_sdl(&target, &f, schema, &method.sig.ident, &mut local);
+            check_sdl(
+                &target,
+                &f,
+                schema,
+                cx.krate,
+                &m.unchecked,
+                &method.sig.ident,
+                &mut local,
+                &mut method_asserts,
+            );
         }
         if target.site() == Site::Resolver {
             misplaced_stream(m.marker, &target, &f, cx.schema.as_ref(), &mut local);
@@ -1964,15 +2192,18 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
             && before
             && let (Some(target_idx), Some(plan)) = (target_idx, plan)
         {
+            sdl_asserts.extend(method_asserts);
             registered.push((target_idx, f, plan));
         }
     }
     let self_ty = &imp.self_ty;
+    let sdl_asserts = check::replace_self(sdl_asserts, self_ty);
     let krate = cx.krate;
     let empty = TokenStream::new();
     let body = lazy(|out| {
         let cs = Span::call_site();
         if errors.is_empty() {
+            out.extend(sdl_asserts.clone());
             if uses_self {
                 emit::ident(out, "let", cs);
                 emit::ident(out, "__artemis_this", cs);
@@ -2133,6 +2364,7 @@ pub(crate) fn entity_key(attr: TokenStream, item: TokenStream) -> TokenStream {
 
 /// `#[query]` / `#[mutation]` / `#[resolver]` / `#[entity]` / `#[entity_key]`
 /// on a free function: the function plus `register_<name>(builder) -> builder`.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut errors = Errors::default();
     let Ok(mut item_fn) = syn::parse2::<RawItemFn>(item.clone()) else {
@@ -2173,8 +2405,10 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
         None
     };
     let helpers = func::strip_helpers(&mut item_fn.sig, &mut errors);
+    let unchecked = strip_unchecked_attrs(&mut item_fn.attrs, &mut item_fn.sig, &mut errors);
     let ret = ret_span(&item_fn.sig);
     let mut registered: Option<(Target, Func<'_>, RegistrationPlan)> = None;
+    let mut sdl_asserts = TokenStream::new();
     if let Some(target) = target {
         let f = func::parse(
             &item_fn.sig,
@@ -2183,8 +2417,18 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
             ReceiverMode::FreeFn,
             &mut errors,
         );
+        unchecked.validate_params(&f, &mut errors);
         if let Some(schema) = &cx.schema {
-            check_sdl(&target, &f, schema, &item_fn.sig.ident, &mut errors);
+            check_sdl(
+                &target,
+                &f,
+                schema,
+                cx.krate,
+                &unchecked,
+                &item_fn.sig.ident,
+                &mut errors,
+                &mut sdl_asserts,
+            );
         }
         if target.site() == Site::Resolver {
             misplaced_stream(marker, &target, &f, cx.schema.as_ref(), &mut errors);
@@ -2215,6 +2459,9 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
     let empty = TokenStream::new();
     let body = lazy(|out| {
         let cs = Span::call_site();
+        if errors.is_empty() {
+            out.extend(sdl_asserts.clone());
+        }
         emit::ident(out, "__artemis_builder", cs);
         if errors.is_empty()
             && let Some((target, f, plan)) = &registered

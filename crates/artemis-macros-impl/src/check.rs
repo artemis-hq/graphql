@@ -1,11 +1,19 @@
-//! Compatibility of Rust types with SDL types, as far as it is decidable
-//! from tokens: nullability (`Option`), list-ness (`Vec`), and the kind of
-//! built-in scalar a Rust primitive converts to. User types, aliases and
-//! `Value` are accepted (rustc and the server's startup checks cover
-//! them).
+//! Compatibility of Rust types with SDL types:
+//! - token-level checks (`output`, `output_ast`, `input`) for nullability
+//!   (`Option`), list-ness (`Vec`), and built-in primitive scalar kinds;
+//! - zero-cost `const _: ()` assertion emitters (`emit_output_assert`,
+//!   `emit_input_assert`, `emit_stream_output_assert`, `emit_named_output_assert`,
+//!   `emit_union_member_assert`, `emit_interface_member_assert`) so rustc verifies
+//!   user-defined Rust types, custom scalars, and input/output direction via
+//!   `artemis_server::schema::{GraphQLType, SdlOutput, SdlInput, SdlStreamOutput}`.
 
 use artemis_parser as ast;
+use proc_macro2::{Span, TokenStream};
+use quote::quote_spanned;
+use syn::spanned::Spanned;
+use syn::{GenericArgument, Ident, Lifetime, PathArguments, Type, TypeParamBound};
 
+use crate::emit::CratePath;
 use crate::sdl::{Kind, SchemaIndex, TypeRef};
 use crate::types::{ScalarKind, Shape};
 
@@ -137,4 +145,363 @@ fn scalar(index: &SchemaIndex, name: &str, kind: ScalarKind, dir: Direction) -> 
         },
         kind.describe()
     ))
+}
+
+// ---------------------------------------------------------------------------
+// Compile-time `const _: ()` assertions for user-defined types & scalars
+// ---------------------------------------------------------------------------
+
+fn sdl_kind_ident(kind: Kind, span: Span) -> Ident {
+    let name = match kind {
+        Kind::Scalar => "Scalar",
+        Kind::Enum => "Enum",
+        Kind::Object => "Object",
+        Kind::Interface => "Interface",
+        Kind::Union => "Union",
+        Kind::InputObject => "InputObject",
+    };
+    Ident::new(name, span)
+}
+
+/// Whether `ty` can appear as a turbofish type argument in a `const _: ()`
+/// assertion (i.e. contains no `impl Trait`, `_`, or `!`).
+fn is_assertable_type(ty: &Type) -> bool {
+    match ty {
+        Type::ImplTrait(_) | Type::Infer(_) | Type::Never(_) => false,
+        Type::Reference(r) => is_assertable_type(&r.elem),
+        Type::Paren(p) => is_assertable_type(&p.elem),
+        Type::Group(g) => is_assertable_type(&g.elem),
+        Type::Slice(s) => is_assertable_type(&s.elem),
+        Type::Array(a) => is_assertable_type(&a.elem),
+        Type::Tuple(t) => t.elems.iter().all(is_assertable_type),
+        Type::Path(p) => p.path.segments.iter().all(|seg| match &seg.arguments {
+            PathArguments::AngleBracketed(a) => a.args.iter().all(|arg| match arg {
+                GenericArgument::Type(t) => is_assertable_type(t),
+                GenericArgument::AssocType(a) => is_assertable_type(&a.ty),
+                _ => true,
+            }),
+            _ => true,
+        }),
+        _ => true,
+    }
+}
+
+/// Clone `ty` with every elided or named lifetime replaced by `'static`, so
+/// types such as `&str` or `Cow<'_, str>` are valid inside `const _: ()`.
+fn erase_lifetimes(ty: &Type) -> Type {
+    let mut ty = ty.clone();
+    erase_lifetimes_in_place(&mut ty);
+    ty
+}
+
+fn static_lifetime(span: Span) -> Lifetime {
+    Lifetime::new("'static", span)
+}
+
+fn erase_lifetimes_in_place(ty: &mut Type) {
+    match ty {
+        Type::Reference(r) => {
+            let span = r.lifetime.as_ref().map_or(r.and_token.span, Lifetime::span);
+            r.lifetime = Some(static_lifetime(span));
+            erase_lifetimes_in_place(&mut r.elem);
+        }
+        Type::Paren(p) => erase_lifetimes_in_place(&mut p.elem),
+        Type::Group(g) => erase_lifetimes_in_place(&mut g.elem),
+        Type::Slice(s) => erase_lifetimes_in_place(&mut s.elem),
+        Type::Array(a) => erase_lifetimes_in_place(&mut a.elem),
+        Type::Tuple(t) => {
+            for elem in &mut t.elems {
+                erase_lifetimes_in_place(elem);
+            }
+        }
+        Type::TraitObject(o) => {
+            for bound in &mut o.bounds {
+                match bound {
+                    TypeParamBound::Lifetime(lt) => *lt = static_lifetime(lt.span()),
+                    TypeParamBound::Trait(t) => erase_lifetimes_in_path(&mut t.path),
+                    _ => {}
+                }
+            }
+        }
+        Type::Path(p) => {
+            if let Some(qself) = &mut p.qself {
+                erase_lifetimes_in_place(&mut qself.ty);
+            }
+            erase_lifetimes_in_path(&mut p.path);
+        }
+        _ => {}
+    }
+}
+
+fn erase_lifetimes_in_path(path: &mut syn::Path) {
+    for seg in &mut path.segments {
+        if let PathArguments::AngleBracketed(args) = &mut seg.arguments {
+            for arg in &mut args.args {
+                match arg {
+                    GenericArgument::Lifetime(lt) => *lt = static_lifetime(lt.span()),
+                    GenericArgument::Type(t) => erase_lifetimes_in_place(t),
+                    GenericArgument::AssocType(a) => erase_lifetimes_in_place(&mut a.ty),
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+fn allowed_concrete_for<'a>(
+    index: &'a SchemaIndex,
+    name: &str,
+    info: &'a crate::sdl::TypeInfo,
+) -> Vec<&'a str> {
+    match info.kind {
+        Kind::Union => info
+            .members
+            .iter()
+            .map(artemis_parser::CompactStr::as_str)
+            .collect(),
+        Kind::Interface => index.interface_subtypes(name),
+        _ => Vec::new(),
+    }
+}
+
+/// Emit `#krate::schema::#fn_name::<#ty>(...)` with every token carrying `span`
+/// so both trait-bound errors and const-eval panics underline the offending
+/// Rust type directly.
+fn emit_schema_const_call(
+    krate: CratePath<'_>,
+    fn_name: &str,
+    ty: &Type,
+    args: &TokenStream,
+    span: Span,
+    out: &mut TokenStream,
+) {
+    let mut krate_ts = TokenStream::new();
+    krate.emit(&mut krate_ts, span);
+    let fn_ident = Ident::new(fn_name, span);
+    out.extend(quote_spanned! { span =>
+        const _: () = #krate_ts::schema::#fn_ident::<#ty>(#args);
+    });
+}
+
+/// Emit a compile-time `const _: ()` assertion that output type `rust_ty`
+/// matches the named GraphQL type of `sdl_ty`.
+pub(crate) fn emit_output_assert(
+    krate: CratePath<'_>,
+    index: &SchemaIndex,
+    sdl_ty: &ast::Type,
+    rust_ty: &Type,
+    coord: &str,
+    out: &mut TokenStream,
+) {
+    emit_named_output_assert(
+        krate,
+        index,
+        sdl_ty.type_name().as_str(),
+        rust_ty,
+        coord,
+        out,
+    );
+}
+
+/// Emit a compile-time `const _: ()` assertion that output type `rust_ty`
+/// matches the named GraphQL type `sdl_type_name`.
+pub(crate) fn emit_named_output_assert(
+    krate: CratePath<'_>,
+    index: &SchemaIndex,
+    sdl_type_name: &str,
+    rust_ty: &Type,
+    coord: &str,
+    out: &mut TokenStream,
+) {
+    if !is_assertable_type(rust_ty) {
+        return;
+    }
+    let Some(info) = index.get(sdl_type_name) else {
+        return;
+    };
+    let span = rust_ty.span();
+    let clean_ty = erase_lifetimes(rust_ty);
+    let kind_ident = sdl_kind_ident(info.kind, span);
+    let allowed = allowed_concrete_for(index, sdl_type_name, info);
+    let mut krate_ts = TokenStream::new();
+    krate.emit(&mut krate_ts, span);
+    let args = quote_spanned! { span =>
+        #coord,
+        #sdl_type_name,
+        #krate_ts::schema::SdlTypeKind::#kind_ident,
+        &[#(#allowed),*],
+    };
+    emit_schema_const_call(krate, "assert_sdl_output", &clean_ty, &args, span, out);
+}
+
+/// Emit a compile-time `const _: ()` assertion that input type `rust_ty`
+/// matches the named GraphQL type of `sdl_ty`.
+pub(crate) fn emit_input_assert(
+    krate: CratePath<'_>,
+    index: &SchemaIndex,
+    sdl_ty: &ast::Type,
+    rust_ty: &Type,
+    coord: &str,
+    out: &mut TokenStream,
+) {
+    if !is_assertable_type(rust_ty) {
+        return;
+    }
+    let sdl_type_name = sdl_ty.type_name().as_str();
+    let Some(info) = index.get(sdl_type_name) else {
+        return;
+    };
+    let span = rust_ty.span();
+    let clean_ty = erase_lifetimes(rust_ty);
+    let kind_ident = sdl_kind_ident(info.kind, span);
+    let mut krate_ts = TokenStream::new();
+    krate.emit(&mut krate_ts, span);
+    let args = quote_spanned! { span =>
+        #coord,
+        #sdl_type_name,
+        #krate_ts::schema::SdlTypeKind::#kind_ident,
+    };
+    emit_schema_const_call(krate, "assert_sdl_input", &clean_ty, &args, span, out);
+}
+
+/// Emit a compile-time `const _: ()` assertion that concrete stream type
+/// `stream_ty`'s items match the named GraphQL type of `sdl_ty`.
+pub(crate) fn emit_stream_output_assert(
+    krate: CratePath<'_>,
+    index: &SchemaIndex,
+    sdl_ty: &ast::Type,
+    stream_ty: &Type,
+    coord: &str,
+    out: &mut TokenStream,
+) {
+    if !is_assertable_type(stream_ty) {
+        return;
+    }
+    let sdl_type_name = sdl_ty.type_name().as_str();
+    let Some(info) = index.get(sdl_type_name) else {
+        return;
+    };
+    let span = stream_ty.span();
+    let clean_ty = erase_lifetimes(stream_ty);
+    let kind_ident = sdl_kind_ident(info.kind, span);
+    let allowed = allowed_concrete_for(index, sdl_type_name, info);
+    let mut krate_ts = TokenStream::new();
+    krate.emit(&mut krate_ts, span);
+    let args = quote_spanned! { span =>
+        #coord,
+        #sdl_type_name,
+        #krate_ts::schema::SdlTypeKind::#kind_ident,
+        &[#(#allowed),*],
+    };
+    emit_schema_const_call(
+        krate,
+        "assert_sdl_stream_output",
+        &clean_ty,
+        &args,
+        span,
+        out,
+    );
+}
+
+/// Emit a compile-time `const _: ()` assertion that a `#[derive(Union)]`
+/// variant's inner type is a member of `union_name` in the SDL.
+pub(crate) fn emit_union_member_assert(
+    krate: CratePath<'_>,
+    union_name: &str,
+    members: &[&str],
+    variant_name: &str,
+    inner_ty: &Type,
+    out: &mut TokenStream,
+) {
+    if !is_assertable_type(inner_ty) {
+        return;
+    }
+    let span = inner_ty.span();
+    let clean_ty = erase_lifetimes(inner_ty);
+    let coord = format!("union `{union_name}` variant `{variant_name}`");
+    let args = quote_spanned! { span =>
+        #coord,
+        #union_name,
+        &[#(#members),*],
+    };
+    emit_schema_const_call(
+        krate,
+        "assert_sdl_union_member",
+        &clean_ty,
+        &args,
+        span,
+        out,
+    );
+}
+
+/// Emit a compile-time `const _: ()` assertion that a `#[derive(Interface)]`
+/// variant's inner type is an object type implementing `interface_name` in the
+/// SDL.
+pub(crate) fn emit_interface_member_assert(
+    krate: CratePath<'_>,
+    interface_name: &str,
+    implementors: &[&str],
+    variant_name: &str,
+    inner_ty: &Type,
+    out: &mut TokenStream,
+) {
+    if !is_assertable_type(inner_ty) {
+        return;
+    }
+    let span = inner_ty.span();
+    let clean_ty = erase_lifetimes(inner_ty);
+    let coord = format!("interface `{interface_name}` variant `{variant_name}`");
+    let args = quote_spanned! { span =>
+        #coord,
+        #interface_name,
+        &[#(#implementors),*],
+    };
+    emit_schema_const_call(
+        krate,
+        "assert_sdl_interface_member",
+        &clean_ty,
+        &args,
+        span,
+        out,
+    );
+}
+
+/// Replace every `Self` in emitted `const _: ()` assertions with `self_ty`
+/// (the `#[resolvers]` impl's self type, or a derive's type): the assertions
+/// are nested items, which cannot name `Self` of the enclosing impl (E0401). The substituted tokens
+/// take the span of the `Self` they replace so diagnostics stay on the user's
+/// type.
+pub(crate) fn replace_self(ts: TokenStream, self_ty: &impl quote::ToTokens) -> TokenStream {
+    use proc_macro2::{Group, TokenTree};
+
+    fn respan(ts: TokenStream, span: Span) -> TokenStream {
+        ts.into_iter()
+            .map(|mut tt| {
+                if let TokenTree::Group(g) = &tt {
+                    let mut ng = Group::new(g.delimiter(), respan(g.stream(), span));
+                    ng.set_span(span);
+                    tt = TokenTree::Group(ng);
+                } else {
+                    tt.set_span(span);
+                }
+                tt
+            })
+            .collect()
+    }
+
+    let mut out = TokenStream::new();
+    for tt in ts {
+        match tt {
+            TokenTree::Ident(id) if id == "Self" => {
+                out.extend(respan(self_ty.to_token_stream(), id.span()));
+            }
+            TokenTree::Group(g) => {
+                let mut ng = Group::new(g.delimiter(), replace_self(g.stream(), self_ty));
+                ng.set_span(g.span());
+                out.extend([TokenTree::Group(ng)]);
+            }
+            other => out.extend([other]),
+        }
+    }
+    out
 }
