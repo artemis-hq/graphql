@@ -602,3 +602,184 @@ fn multi_sdl_merges_federation_links_in_server_builder() {
         r#"{"_entities":[{"id":"1","createdAt":"2026-01-01T00:00:00Z","greeting":"hello ada@example.com"}]}"#
     );
 }
+
+fn assert_entity_ctx_copy<T: Clone + Copy>() {}
+
+fn collect_selected_fields_for_type(
+    set: &artemis_parser::SelectionSet,
+    target_type: &str,
+    fragments: &HashMap<String, &artemis_parser::FragmentDefinition>,
+    out: &mut Vec<String>,
+) {
+    for sel in &set.selections {
+        match sel {
+            artemis_parser::Selection::Field(f) => out.push(f.name.as_str().to_owned()),
+            artemis_parser::Selection::InlineFragment(inline) => {
+                if inline
+                    .type_condition
+                    .as_ref()
+                    .is_none_or(|tc| tc.as_str() == target_type)
+                {
+                    collect_selected_fields_for_type(
+                        &inline.selection_set,
+                        target_type,
+                        fragments,
+                        out,
+                    );
+                }
+            }
+            artemis_parser::Selection::FragmentSpread(spread) => {
+                if let Some(frag) = fragments.get(spread.name.as_str())
+                    && frag.type_condition.as_str() == target_type
+                {
+                    collect_selected_fields_for_type(
+                        &frag.selection_set,
+                        target_type,
+                        fragments,
+                        out,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn assert_server_merged_entities_ast(ctx: &EntityCtx<'_>) {
+    assert_eq!(ctx.field_node().name.as_str(), "_entities");
+    assert_eq!(ctx.field_nodes().len(), 2);
+    assert!(std::ptr::eq(ctx.field_node(), ctx.field_nodes()[0]));
+    assert!(std::ptr::eq(
+        ctx.field_node(),
+        ctx.entity_context().field_node
+    ));
+    assert!(std::ptr::eq(
+        ctx.operation(),
+        ctx.entity_context().operation
+    ));
+    assert!(std::ptr::eq(
+        ctx.fragments(),
+        ctx.entity_context().fragments
+    ));
+
+    let op = ctx.operation();
+    assert_eq!(op.operation_type, artemis_parser::OperationType::Query);
+    assert!(!op.shorthand);
+    assert_eq!(
+        op.name.as_ref().map(artemis_parser::Name::as_str),
+        Some("LoadWidgets")
+    );
+
+    let fragments = ctx.fragments();
+    assert_eq!(fragments.len(), 2);
+    assert!(fragments.contains_key("WidgetExtra"));
+    assert!(fragments.contains_key("GadgetExtra"));
+}
+
+async fn resolve_gadget(ctx: &EntityCtx<'_>, rep: Representation) -> Result<Value, Error> {
+    assert_eq!(ctx.type_name(), "Gadget");
+    assert_server_merged_entities_ast(ctx);
+    let id = rep.get("id").cloned().unwrap_or(Value::Null);
+    Ok(Value::object([
+        ("id", id),
+        ("code", Value::from("g-async")),
+    ]))
+}
+
+#[test]
+fn entity_ctx_exposes_ast_fields_operation_and_fragments() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    assert_entity_ctx_copy::<EntityCtx<'_>>();
+
+    let checks = Arc::new(AtomicUsize::new(0));
+    let w_checks = Arc::clone(&checks);
+    let s_checks = Arc::clone(&checks);
+
+    let server = Server::builder()
+        .sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            type Query { ping: Boolean }
+            type Widget @key(fields: "id") { id: ID! label: String secret: String }
+            type Gadget @key(fields: "id") { id: ID! code: String }
+            type Sprocket @key(fields: "id") { id: ID! weight: Int }
+            "#,
+        )
+        .query("ping", |_| Ok(true))
+        .entity("Widget", move |ctx, rep| {
+            assert_eq!(ctx.type_name(), "Widget");
+            assert_server_merged_entities_ast(&ctx);
+            w_checks.fetch_add(1, Ordering::Relaxed);
+
+            let mut selected = Vec::new();
+            for node in ctx.field_nodes() {
+                if let Some(ss) = &node.selection_set {
+                    collect_selected_fields_for_type(ss, "Widget", ctx.fragments(), &mut selected);
+                }
+            }
+            let id = rep.get("id").cloned().unwrap_or(Value::Null);
+            let mut obj = vec![("id", id), ("label", Value::from("w-sync"))];
+            if selected.iter().any(|name| name == "secret") {
+                obj.push(("secret", Value::from("projected")));
+            }
+            Ok(Value::object(obj))
+        })
+        .entity_async_fn("Gadget", resolve_gadget)
+        .entity_batch("Sprocket", move |ctx: EntityCtx<'_>, reps| {
+            assert_eq!(ctx.type_name(), "Sprocket");
+            assert_server_merged_entities_ast(&ctx);
+            s_checks.fetch_add(1, Ordering::Relaxed);
+            async move {
+                Ok(reps
+                    .into_iter()
+                    .map(|rep| {
+                        let id = rep.get("id").cloned().unwrap_or(Value::Null);
+                        Ok(Value::object([("id", id), ("weight", Value::Int(7))]))
+                    })
+                    .collect())
+            }
+        })
+        .build()
+        .expect("server builds");
+
+    let query = r"
+        query LoadWidgets($representations: [_Any!]!) {
+            _entities(representations: $representations) {
+                __typename
+                ... on Widget { id label }
+                ... on Gadget { id }
+                ... on Sprocket { id weight }
+            }
+            _entities(representations: $representations) {
+                ...WidgetExtra
+                ...GadgetExtra
+            }
+        }
+        fragment WidgetExtra on Widget { secret }
+        fragment GadgetExtra on Gadget { code }
+    ";
+
+    let response = run(
+        &server,
+        Request::new(query).variable(
+            "representations",
+            v(r#"[
+                { __typename: "Widget", id: "1" },
+                { __typename: "Gadget", id: "2" },
+                { __typename: "Sprocket", id: "3" }
+            ]"#),
+        ),
+    );
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        response.data.unwrap().to_json_string(),
+        concat!(
+            r#"{"_entities":["#,
+            r#"{"__typename":"Widget","id":"1","label":"w-sync","secret":"projected"},"#,
+            r#"{"__typename":"Gadget","id":"2","code":"g-async"},"#,
+            r#"{"__typename":"Sprocket","id":"3","weight":7}"#,
+            r#"]}"#,
+        )
+    );
+    assert_eq!(checks.load(Ordering::Relaxed), 2);
+}

@@ -497,3 +497,361 @@ fn async_batch_resolver_with_dataloader_style_keys() {
         r#"{"_entities":[{"id":"1","name":"loaded"},{"id":"2","name":"loaded"}]}"#
     );
 }
+
+fn assert_copy<T: Clone + Copy>() {}
+
+fn selection_field_names(set: &artemis_parser::SelectionSet) -> Vec<&str> {
+    set.selections
+        .iter()
+        .filter_map(|sel| match sel {
+            artemis_parser::Selection::Field(f) => Some(f.name.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn selection_inline_types(set: &artemis_parser::SelectionSet) -> Vec<&str> {
+    set.selections
+        .iter()
+        .filter_map(|sel| match sel {
+            artemis_parser::Selection::InlineFragment(frag) => frag
+                .type_condition
+                .as_ref()
+                .map(artemis_parser::Name::as_str),
+            _ => None,
+        })
+        .collect()
+}
+
+fn selection_spread_names(set: &artemis_parser::SelectionSet) -> Vec<&str> {
+    set.selections
+        .iter()
+        .filter_map(|sel| match sel {
+            artemis_parser::Selection::FragmentSpread(spread) => Some(spread.name.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn assert_merged_entities_ast_ctx(ctx: EntityContext<'_>) {
+    assert_eq!(ctx.field_node.name.as_str(), "_entities");
+    assert!(ctx.field_node.alias.is_none());
+    assert_eq!(ctx.field_nodes.len(), 2);
+    assert!(std::ptr::eq(ctx.field_node, ctx.field_nodes[0]));
+
+    let ss0 = ctx
+        .field_node
+        .selection_set
+        .as_ref()
+        .expect("selection set");
+    assert_eq!(selection_field_names(ss0), ["__typename"]);
+    assert_eq!(selection_inline_types(ss0), ["A", "B"]);
+    assert_eq!(selection_spread_names(ss0), ["AFields"]);
+
+    let ss1 = ctx.field_nodes[1]
+        .selection_set
+        .as_ref()
+        .expect("merged selection set");
+    assert_eq!(selection_inline_types(ss1), ["A"]);
+    assert_eq!(selection_spread_names(ss1), ["BFields"]);
+
+    assert_eq!(ctx.fragments.len(), 2);
+    let a_frag = ctx.fragments.get("AFields").expect("AFields fragment");
+    assert_eq!(a_frag.type_condition.as_str(), "A");
+    assert_eq!(selection_field_names(&a_frag.selection_set), ["name"]);
+
+    let b_frag = ctx.fragments.get("BFields").expect("BFields fragment");
+    assert_eq!(b_frag.type_condition.as_str(), "B");
+    assert_eq!(selection_field_names(&b_frag.selection_set), ["name"]);
+
+    assert_eq!(
+        ctx.operation.operation_type,
+        artemis_parser::OperationType::Query
+    );
+    assert!(!ctx.operation.shorthand);
+    assert_eq!(
+        ctx.operation
+            .name
+            .as_ref()
+            .map(artemis_parser::Name::as_str),
+        Some("FetchEntities")
+    );
+}
+
+const MERGED_AST_QUERY: &str = r"
+    query FetchEntities($representations: [_Any!]!) {
+        _entities(representations: $representations) {
+            __typename
+            ... on A { id }
+            ... on B { id }
+            ...AFields
+        }
+        _entities(representations: $representations) {
+            ... on A { id }
+            ...BFields
+        }
+    }
+    fragment AFields on A { name }
+    fragment BFields on B { name }
+";
+
+#[test]
+fn entity_context_exposes_ast_on_single_type_sync_and_async() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    assert_copy::<EntityContext<'_>>();
+
+    let checks = Arc::new(AtomicUsize::new(0));
+
+    // Single-type sync per-item (`resolve_one_batch` -> `resolve_one_sync_per_item`).
+    let c1 = Arc::clone(&checks);
+    let sync_only = SubgraphBuilder::new()
+        .add_sdl(SDL)
+        .sync_entity_resolver("A", move |ctx, rep| {
+            assert_merged_entities_ast_ctx(ctx);
+            c1.fetch_add(1, Ordering::Relaxed);
+            let mut fields = rep.into_fields();
+            fields.insert("name".to_owned(), Value::from("sync-a"));
+            Ok(Value::Object(fields))
+        })
+        .build()
+        .unwrap();
+    assert_eq!(
+        run_ok(
+            sync_only.schema(),
+            MERGED_AST_QUERY,
+            Some(&reps(r#"[{ __typename: "A", id: "1" }]"#)),
+        ),
+        r#"{"_entities":[{"__typename":"A","id":"1","name":"sync-a"}]}"#
+    );
+    assert_eq!(checks.swap(0, Ordering::Relaxed), 1);
+
+    // Single-type async batch (`resolve_one_batch` -> `finish_one_batch_sync_or_async`).
+    let c2 = Arc::clone(&checks);
+    let async_only = SubgraphBuilder::new()
+        .add_sdl(SDL)
+        .async_entity_batch_resolver("B", move |ctx, reps_in| {
+            assert_merged_entities_ast_ctx(ctx);
+            c2.fetch_add(1, Ordering::Relaxed);
+            async move {
+                Ok(reps_in
+                    .into_iter()
+                    .map(|rep| {
+                        let mut fields = rep.into_fields();
+                        fields.insert("name".to_owned(), Value::from("async-b"));
+                        Ok(Value::Object(fields).into())
+                    })
+                    .collect())
+            }
+        })
+        .build()
+        .unwrap();
+    assert_eq!(
+        run_ok(
+            async_only.schema(),
+            MERGED_AST_QUERY,
+            Some(&reps(r#"[{ __typename: "B", id: "2" }]"#)),
+        ),
+        r#"{"_entities":[{"__typename":"B","id":"2","name":"async-b"}]}"#
+    );
+    assert_eq!(checks.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn entity_context_exposes_ast_on_multi_type_batches() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let checks = Arc::new(AtomicUsize::new(0));
+
+    // Multi-type mixed sync + async batch (`resolve_many_batches`).
+    let c3a = Arc::clone(&checks);
+    let c3b = Arc::clone(&checks);
+    let mixed = SubgraphBuilder::new()
+        .add_sdl(SDL)
+        .sync_entity_resolver("A", move |ctx, rep| {
+            assert_merged_entities_ast_ctx(ctx);
+            c3a.fetch_add(1, Ordering::Relaxed);
+            let mut fields = rep.into_fields();
+            fields.insert("name".to_owned(), Value::from("mixed-a"));
+            Ok(Value::Object(fields))
+        })
+        .async_entity_batch_resolver("B", move |ctx, reps_in| {
+            assert_merged_entities_ast_ctx(ctx);
+            c3b.fetch_add(1, Ordering::Relaxed);
+            async move {
+                Ok(reps_in
+                    .into_iter()
+                    .map(|rep| {
+                        let mut fields = rep.into_fields();
+                        fields.insert("name".to_owned(), Value::from("mixed-b"));
+                        Ok(Value::Object(fields).into())
+                    })
+                    .collect())
+            }
+        })
+        .build()
+        .unwrap();
+    assert_eq!(
+        run_ok(
+            mixed.schema(),
+            MERGED_AST_QUERY,
+            Some(&reps(
+                r#"[{ __typename: "A", id: "1" }, { __typename: "B", id: "2" }]"#,
+            )),
+        ),
+        r#"{"_entities":[{"__typename":"A","id":"1","name":"mixed-a"},{"__typename":"B","id":"2","name":"mixed-b"}]}"#
+    );
+    assert_eq!(checks.swap(0, Ordering::Relaxed), 2);
+
+    // Multi-type all sync per-item (`resolve_many_all_sync_per_item`).
+    let c4a = Arc::clone(&checks);
+    let c4b = Arc::clone(&checks);
+    let all_sync = SubgraphBuilder::new()
+        .add_sdl(SDL)
+        .sync_entity_resolver("A", move |ctx, rep| {
+            assert_merged_entities_ast_ctx(ctx);
+            c4a.fetch_add(1, Ordering::Relaxed);
+            let mut fields = rep.into_fields();
+            fields.insert("name".to_owned(), Value::from("all-sync-a"));
+            Ok(Value::Object(fields))
+        })
+        .sync_entity_resolver("B", move |ctx, rep| {
+            assert_merged_entities_ast_ctx(ctx);
+            c4b.fetch_add(1, Ordering::Relaxed);
+            let mut fields = rep.into_fields();
+            fields.insert("name".to_owned(), Value::from("all-sync-b"));
+            Ok(Value::Object(fields))
+        })
+        .build()
+        .unwrap();
+    assert_eq!(
+        run_ok(
+            all_sync.schema(),
+            MERGED_AST_QUERY,
+            Some(&reps(
+                r#"[{ __typename: "A", id: "1" }, { __typename: "B", id: "2" }]"#,
+            )),
+        ),
+        r#"{"_entities":[{"__typename":"A","id":"1","name":"all-sync-a"},{"__typename":"B","id":"2","name":"all-sync-b"}]}"#
+    );
+    assert_eq!(checks.load(Ordering::Relaxed), 2);
+}
+
+struct AstFallbackResolver {
+    checks: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl EntityResolver for AstFallbackResolver {
+    fn is_sync_per_item(&self) -> bool {
+        true
+    }
+
+    fn resolve_entity_sync(
+        &self,
+        ctx: EntityContext<'_>,
+        representation: Representation,
+    ) -> Result<Result<artemis_core::ResolvedValue, FieldError>, Representation> {
+        assert_merged_entities_ast_ctx(ctx);
+        self.checks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Err(representation)
+    }
+
+    fn resolve_entities<'a>(
+        &'a self,
+        ctx: EntityContext<'a>,
+        representations: Vec<Representation>,
+    ) -> artemis_core::BoxFuture<'a, EntityBatchResult> {
+        assert_merged_entities_ast_ctx(ctx);
+        self.checks
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Box::pin(std::future::ready(Ok(representations
+            .into_iter()
+            .map(|rep| {
+                let mut fields = rep.into_fields();
+                fields.insert("name".to_owned(), Value::from("fallback-a"));
+                Ok(Value::Object(fields).into())
+            })
+            .collect())))
+    }
+}
+
+#[test]
+fn entity_context_exposes_ast_on_multi_type_sync_fallback() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let checks = Arc::new(AtomicUsize::new(0));
+    let cb = Arc::clone(&checks);
+    let fallback = SubgraphBuilder::new()
+        .add_sdl(SDL)
+        .entity_resolver_impl(
+            "A",
+            AstFallbackResolver {
+                checks: Arc::clone(&checks),
+            },
+        )
+        .sync_entity_resolver("B", move |ctx, rep| {
+            assert_merged_entities_ast_ctx(ctx);
+            cb.fetch_add(1, Ordering::Relaxed);
+            let mut fields = rep.into_fields();
+            fields.insert("name".to_owned(), Value::from("after-fallback-b"));
+            Ok(Value::Object(fields))
+        })
+        .build()
+        .unwrap();
+    assert_eq!(
+        run_ok(
+            fallback.schema(),
+            MERGED_AST_QUERY,
+            Some(&reps(
+                r#"[{ __typename: "A", id: "1" }, { __typename: "B", id: "2" }]"#,
+            )),
+        ),
+        r#"{"_entities":[{"__typename":"A","id":"1","name":"fallback-a"},{"__typename":"B","id":"2","name":"after-fallback-b"}]}"#
+    );
+    assert_eq!(checks.load(Ordering::Relaxed), 3);
+}
+
+#[test]
+fn entity_context_exposes_shorthand_aliased_operation() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let ran = Arc::new(AtomicBool::new(false));
+    let ran_clone = Arc::clone(&ran);
+    let subgraph = SubgraphBuilder::new()
+        .add_sdl(SDL)
+        .sync_entity_resolver("A", move |ctx, rep| {
+            assert_eq!(ctx.field_node.name.as_str(), "_entities");
+            assert_eq!(
+                ctx.field_node
+                    .alias
+                    .as_ref()
+                    .map(artemis_parser::Name::as_str),
+                Some("ents")
+            );
+            assert_eq!(ctx.field_nodes.len(), 1);
+            assert!(ctx.fragments.is_empty());
+            assert_eq!(
+                ctx.operation.operation_type,
+                artemis_parser::OperationType::Query
+            );
+            assert!(ctx.operation.shorthand);
+            assert!(ctx.operation.name.is_none());
+            ran_clone.store(true, Ordering::Relaxed);
+            let mut fields = rep.into_fields();
+            fields.insert("name".to_owned(), Value::from("shorthand"));
+            Ok(Value::Object(fields))
+        })
+        .build()
+        .unwrap();
+
+    assert_eq!(
+        run_ok(
+            subgraph.schema(),
+            r#"{ ents: _entities(representations: [{ __typename: "A", id: "1" }]) { ... on A { id name } } }"#,
+            None,
+        ),
+        r#"{"ents":[{"id":"1","name":"shorthand"}]}"#
+    );
+    assert!(ran.load(Ordering::Relaxed));
+}
