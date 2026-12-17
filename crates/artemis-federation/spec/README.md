@@ -12,10 +12,15 @@ TLA+ specifications for the state machines in `artemis-federation`.
   an application named like the link directive is a link; an application of
   the link or federation spec under any other name is an error
   (`INVALID_LINK_DIRECTIVE_USAGE`); anything else is the user's own directive.
+  Several federation links are merged by `link::merge_federation_links`;
+  each federation application carries an abstract `compat` bit (whether it
+  merges: same major version, `as:`, `for:`, non-conflicting imports).
   The outcome is a `Linkage` (`V1`, `V2 { version, link }`) or an error.
   It checks that no link-spec or federation application is dropped silently
   (`NoIgnoredSpecLink`), that the link directive's name is the link spec's
-  namespace (`LinkNameMatchesNamespace`), and that resolution finishes.
+  namespace (`LinkNameMatchesNamespace`), that federation links are merged
+  only when every one is compatible (`MergeOnlyCompatible`), and that
+  resolution finishes.
   Pinned by `link::tests::classify_application_agrees_with_the_model` (all
   6 rows) and `link::tests::bootstrap_and_url_kind_agree_with_the_model`
   (the abstraction of a real application to the model's triple).

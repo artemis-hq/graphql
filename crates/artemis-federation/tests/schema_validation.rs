@@ -5,7 +5,9 @@ mod common;
 
 use artemis_core::Value;
 use artemis_federation::{
-    DiagnosticCode, FederationError, RepresentationEntityResolver, Subgraph, SubgraphBuilder,
+    DiagnosticCode, FederationError, Link, LinkPurpose, LinkUrl, RepresentationEntityResolver,
+    Subgraph, SubgraphBuilder, Version, merge_federation_links,
+    merge_federation_links_in_documents,
 };
 use common::{reps, run_ok};
 
@@ -341,4 +343,350 @@ fn query_root_created_when_absent() {
     assert_eq!(subgraph.schema().query_type_name(), "Query");
     let fields: Vec<&String> = subgraph.schema().query_type().fields.keys().collect();
     assert_eq!(fields, ["_entities", "_service"]);
+}
+
+#[test]
+fn merges_multiple_federation_links_across_sdl_documents() {
+    let platform_globals = r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key", "@shareable"])
+          @link(url: "https://specs.company.com/platform/v1.0", import: ["@auth"])
+        directive @auth on FIELD_DEFINITION
+        scalar DateTime
+    "#;
+    let service_sdl = r#"
+        extend schema @link(
+          url: "https://specs.apollo.dev/federation/v2.7",
+          import: ["@key", "@external", "@requires", "@override"]
+        )
+        type Query { user: User }
+        type User @key(fields: "id") {
+          id: ID!
+          createdAt: DateTime @shareable
+          legacyName: String @external
+          displayName: String @requires(fields: "legacyName") @override(from: "legacy") @auth
+        }
+    "#;
+    let extra_sdl = r#"
+        extend schema @link(
+          url: "https://specs.apollo.dev/federation/v2.5",
+          import: ["@authenticated", "@shareable"]
+        )
+        extend type User {
+          secret: String @authenticated
+        }
+    "#;
+
+    let subgraph = SubgraphBuilder::new()
+        .add_sdl(platform_globals)
+        .add_sdl(service_sdl)
+        .add_sdl(extra_sdl)
+        .entity_resolver_impl("User", RepresentationEntityResolver)
+        .build()
+        .unwrap_or_else(|e| panic!("expected multi-SDL federation merge to succeed:\n{e}"));
+
+    let meta = subgraph.metadata();
+    assert_eq!(meta.spec.version(), Some(Version::new(2, 7)));
+    assert_eq!(
+        meta.links
+            .links_for("https://specs.apollo.dev/federation")
+            .count(),
+        1
+    );
+
+    let sdl = subgraph.sdl();
+    // Single merged federation @link line with highest version and deduplicated unioned imports.
+    assert_eq!(
+        sdl.matches("https://specs.apollo.dev/federation/").count(),
+        1,
+        "duplicate federation @link in _service SDL:\n{sdl}"
+    );
+    assert!(
+        sdl.contains(
+            r#"@link(url: "https://specs.apollo.dev/federation/v2.7", import: ["@key", "@shareable", "@external", "@requires", "@override", "@authenticated"])"#
+        ),
+        "unexpected merged @link in _service SDL:\n{sdl}"
+    );
+    // Custom non-federation @link preserved.
+    assert!(
+        sdl.contains(r#"@link(url: "https://specs.company.com/platform/v1.0", import: ["@auth"])"#),
+        "{sdl}"
+    );
+    // No empty `extend schema` stubs left behind.
+    assert_eq!(
+        sdl.matches("extend schema").count(),
+        1,
+        "unexpected empty extend schema stub in _service SDL:\n{sdl}"
+    );
+
+    // `_service { sdl }` itself must be valid, Rover-composable single-document SDL.
+    let reparsed = SubgraphBuilder::new()
+        .add_sdl(sdl)
+        .entity_resolver_impl("User", RepresentationEntityResolver)
+        .build()
+        .unwrap_or_else(|e| panic!("_service SDL failed to re-build:\n{e}\nSDL:\n{sdl}"));
+    assert_eq!(reparsed.sdl(), sdl);
+}
+
+#[test]
+fn merges_federation_links_preserving_aliases_as_and_for() {
+    let doc1 = r#"
+        extend schema @link(
+          url: "https://specs.apollo.dev/federation/v2.3",
+          as: "fed",
+          for: EXECUTION,
+          import: [{ name: "@key", as: "@primaryKey" }, "@shareable"]
+        )
+        type Query { item: Item }
+    "#;
+    let doc2 = r#"
+        extend schema @link(
+          url: "https://specs.apollo.dev/federation/v2.5",
+          as: "fed",
+          import: [{ name: "@key", as: "@primaryKey" }, "@external", "FieldSet"]
+        )
+        type Item @primaryKey(fields: "id") {
+          id: ID!
+          tag: String @external
+          label: String @fed__requires(fields: "tag") @shareable
+        }
+    "#;
+
+    let subgraph = SubgraphBuilder::new()
+        .add_sdl(doc1)
+        .add_sdl(doc2)
+        .entity_resolver_impl("Item", RepresentationEntityResolver)
+        .build()
+        .unwrap_or_else(|e| panic!("{e}"));
+
+    let link = subgraph.metadata().spec.link().expect("v2 link");
+    assert_eq!(link.url.version, Some(Version::new(2, 5)));
+    assert_eq!(link.alias.as_deref(), Some("fed"));
+    assert_eq!(link.purpose, Some(LinkPurpose::Execution));
+    assert!(subgraph.schema().directive("primaryKey").is_some());
+    assert!(subgraph.schema().directive("fed__requires").is_some());
+    assert!(subgraph.schema().type_def("FieldSet").is_some());
+
+    let sdl = subgraph.sdl();
+    assert_eq!(
+        sdl.matches("https://specs.apollo.dev/federation/").count(),
+        1,
+        "{sdl}"
+    );
+    assert!(sdl.contains(r#"as: "fed""#), "{sdl}");
+    assert!(sdl.contains("for: EXECUTION"), "{sdl}");
+    assert!(
+        sdl.contains(r#"{ name: "@key", as: "@primaryKey" }"#),
+        "{sdl}"
+    );
+    assert_eq!(sdl.matches("extend schema").count(), 1, "{sdl}");
+
+    // Round-trip the emitted `_service { sdl }` through a fresh builder.
+    SubgraphBuilder::new()
+        .add_sdl(sdl)
+        .entity_resolver_impl("Item", RepresentationEntityResolver)
+        .build()
+        .unwrap_or_else(|e| panic!("_service SDL round-trip failed: {e}\n{sdl}"));
+}
+
+#[test]
+fn merges_federation_links_while_keeping_non_empty_schema_blocks_and_renamed_link_directive() {
+    // Non-empty `extend schema` (has `@composeDirective` and root operation type) must stay.
+    let doc1 = r#"
+        schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"]) {
+          query: RootQuery
+        }
+        type RootQuery { a: Int }
+    "#;
+    let doc2 = r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/federation/v2.5", import: ["@composeDirective", "@shareable"])
+          @link(url: "https://specs.company.com/custom/v1.0", import: ["@custom"])
+          @composeDirective(name: "@custom")
+        {
+          mutation: RootMutation
+        }
+        directive @custom on OBJECT
+        type RootMutation { ok: Boolean }
+    "#;
+    let sg = SubgraphBuilder::new()
+        .add_sdl(doc1)
+        .add_sdl(doc2)
+        .build()
+        .unwrap_or_else(|e| panic!("{e}"));
+    let sdl = sg.sdl();
+    assert_eq!(
+        sdl.matches("https://specs.apollo.dev/federation/").count(),
+        1,
+        "{sdl}"
+    );
+    assert!(sdl.contains("mutation: RootMutation"), "{sdl}");
+    assert!(
+        sdl.contains(r#"@composeDirective(name: "@custom")"#),
+        "{sdl}"
+    );
+
+    // Renamed `@link` directive (`@lk`) across two documents.
+    let lk1 = r#"
+        extend schema
+          @lk(url: "https://specs.apollo.dev/link/v1.0", as: "lk")
+          @lk(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        type Query { a: Int }
+    "#;
+    let lk2 = r#"
+        extend schema @lk(url: "https://specs.apollo.dev/federation/v2.6", import: ["@policy"])
+        type Item @key(fields: "id") { id: ID! name: String @policy(policies: [["read"]]) }
+    "#;
+    let sg_lk = SubgraphBuilder::new()
+        .add_sdl(lk1)
+        .add_sdl(lk2)
+        .entity_resolver_impl("Item", RepresentationEntityResolver)
+        .build()
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(sg_lk.metadata().spec.version(), Some(Version::new(2, 6)));
+    assert_eq!(sg_lk.metadata().spec.link_directive_name(), "lk");
+    assert_eq!(
+        sg_lk
+            .sdl()
+            .matches("https://specs.apollo.dev/federation/")
+            .count(),
+        1,
+        "{}",
+        sg_lk.sdl()
+    );
+    assert_eq!(sg_lk.sdl().matches("extend schema").count(), 1);
+}
+
+#[test]
+fn merging_federation_links_rejects_conflicts_and_incompatible_versions() {
+    let build_pair = |a: &str, b: &str| {
+        SubgraphBuilder::new()
+            .add_sdl(a)
+            .add_sdl(b)
+            .build()
+            .expect_err("expected merge error")
+    };
+
+    // 1. Conflicting `as:` namespace aliases (`fed1` vs `fed2`, and default vs `fed`).
+    let err = build_pair(
+        r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", as: "fed1", import: ["@key"]) type Query { a: Int }"#,
+        r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.5", as: "fed2", import: ["@shareable"])"#,
+    );
+    assert!(err.has(DiagnosticCode::InvalidLinkDirectiveUsage), "{err}");
+    assert!(
+        err.to_string().contains("fed1") && err.to_string().contains("fed2"),
+        "{err}"
+    );
+
+    let err = build_pair(
+        r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"]) type Query { a: Int }"#,
+        r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.5", as: "fed", import: ["@shareable"])"#,
+    );
+    assert!(err.has(DiagnosticCode::InvalidLinkDirectiveUsage), "{err}");
+
+    // 2. Conflicting import aliases for the same directive (`@key` vs `@primaryKey`).
+    let err = build_pair(
+        r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"]) type Query { a: Int }"#,
+        r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.5", import: [{ name: "@key", as: "@primaryKey" }])"#,
+    );
+    assert!(err.has(DiagnosticCode::InvalidLinkDirectiveUsage), "{err}");
+    assert!(err.to_string().contains("@primaryKey"), "{err}");
+
+    // 3. Two different spec directives aliased to the same local name.
+    let err = build_pair(
+        r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: [{ name: "@key", as: "@k" }]) type Query { a: Int }"#,
+        r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.5", import: [{ name: "@tag", as: "@k" }])"#,
+    );
+    assert!(err.has(DiagnosticCode::InvalidLinkDirectiveUsage), "{err}");
+
+    // 4. Conflicting `for:` purposes (`SECURITY` vs `EXECUTION`).
+    let err = build_pair(
+        r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", for: SECURITY, import: ["@key"]) type Query { a: Int }"#,
+        r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.5", for: EXECUTION, import: ["@shareable"])"#,
+    );
+    assert!(err.has(DiagnosticCode::InvalidLinkDirectiveUsage), "{err}");
+
+    // 5. Incompatible major versions (v1.0 vs v2.3, and v2.3 vs v3.0).
+    let err = build_pair(
+        r#"extend schema @link(url: "https://specs.apollo.dev/federation/v1.0", import: ["@key"]) type Query { a: Int }"#,
+        r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@shareable"])"#,
+    );
+    assert!(
+        err.has(DiagnosticCode::UnknownFederationLinkVersion),
+        "{err}"
+    );
+    assert!(err.to_string().contains("major"), "{err}");
+
+    let err = build_pair(
+        r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"]) type Query { a: Int }"#,
+        r#"extend schema @link(url: "https://specs.apollo.dev/federation/v3.0", import: ["@shareable"])"#,
+    );
+    assert!(
+        err.has(DiagnosticCode::UnknownFederationLinkVersion),
+        "{err}"
+    );
+
+    // 6. Unknown import against the highest merged version still fails.
+    let err = build_pair(
+        r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.0", import: ["@interfaceObject"]) type Query { a: Int }"#,
+        r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.1", import: ["@key"])"#,
+    );
+    assert!(err.has(DiagnosticCode::UnknownFederationImport), "{err}");
+
+    // 7. Unknown applied directive still fails with `@link(import:)` hint.
+    let err = build_pair(
+        r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"]) type Query { a: Int @tag(name: "x") }"#,
+        r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.5", import: ["@shareable"])"#,
+    );
+    assert!(err.has(DiagnosticCode::UnknownDirective), "{err}");
+    assert!(err.to_string().contains("@federation__tag"), "{err}");
+
+    // 8. Public helper functions work standalone.
+    assert_eq!(merge_federation_links(&[]).unwrap(), None);
+    let mut docs = vec![
+        artemis_parser::parse_type_system(
+            r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])"#,
+        )
+        .into_result()
+        .unwrap(),
+        artemis_parser::parse_type_system(
+            r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.6", import: ["@key", "@policy"]) type Query { ok: Boolean }"#,
+        )
+        .into_result()
+        .unwrap(),
+    ];
+    let merged = merge_federation_links_in_documents(&mut docs)
+        .unwrap()
+        .expect("merged link");
+    assert_eq!(merged.url.version, Some(Version::new(2, 6)));
+    assert_eq!(merged.imports.len(), 2);
+    // Second document's empty `extend schema` was dropped, leaving only `type Query`.
+    assert_eq!(docs[1].definitions.len(), 1);
+}
+
+/// With mixed majors, an unsupported v2.x is reported as unsupported, while
+/// only the other major is reported as a cross-major conflict.
+#[test]
+fn merging_mixed_majors_reports_unsupported_v2_separately() {
+    let link = |url: &str| Link {
+        url: LinkUrl::parse(url).unwrap(),
+        alias: None,
+        imports: Vec::new(),
+        purpose: None,
+    };
+    let errs = merge_federation_links(&[
+        link("https://specs.apollo.dev/federation/v2.99"),
+        link("https://specs.apollo.dev/federation/v3.0"),
+    ])
+    .unwrap_err();
+    let messages: Vec<String> = errs.iter().map(ToString::to_string).collect();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert!(
+        messages[0].contains("Unsupported federation version v2.99"),
+        "{messages:?}"
+    );
+    assert!(
+        messages[1].contains("cannot merge across major versions"),
+        "{messages:?}"
+    );
 }

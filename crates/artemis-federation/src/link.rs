@@ -146,6 +146,16 @@ pub enum LinkPurpose {
     Execution,
 }
 
+impl LinkPurpose {
+    /// The GraphQL enum value name (`"SECURITY"` or `"EXECUTION"`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Security => "SECURITY",
+            Self::Execution => "EXECUTION",
+        }
+    }
+}
+
 /// A parsed `@link` application.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Link {
@@ -250,6 +260,95 @@ impl Link {
         }
         let ns = self.namespace().unwrap_or(name);
         format!("{ns}__{name}")
+    }
+
+    /// Build an AST `@<directive_name>(...)` application representing this link.
+    pub fn to_directive(&self, directive_name: &str) -> ast::Directive {
+        const SPAN: ast::Span = ast::Span::new(0, 0);
+        let mut arguments = Vec::with_capacity(4);
+        arguments.push(ast::Argument {
+            name: ast::Name::new("url", SPAN),
+            value: ast::Value::new(
+                ast::ValueKind::String(ast::StringValue::new(self.url.url.as_str(), false, SPAN)),
+                SPAN,
+            ),
+            span: SPAN,
+        });
+        if let Some(alias) = &self.alias {
+            arguments.push(ast::Argument {
+                name: ast::Name::new("as", SPAN),
+                value: ast::Value::new(
+                    ast::ValueKind::String(ast::StringValue::new(alias.as_str(), false, SPAN)),
+                    SPAN,
+                ),
+                span: SPAN,
+            });
+        }
+        if let Some(purpose) = self.purpose {
+            arguments.push(ast::Argument {
+                name: ast::Name::new("for", SPAN),
+                value: ast::Value::new(
+                    ast::ValueKind::Enum(ast::Name::new(purpose.as_str(), SPAN)),
+                    SPAN,
+                ),
+                span: SPAN,
+            });
+        }
+        if !self.imports.is_empty() {
+            let items = self
+                .imports
+                .iter()
+                .map(|imp| match &imp.alias {
+                    Some(alias) if alias != &imp.name => ast::Value::new(
+                        ast::ValueKind::Object(vec![
+                            ast::ObjectField {
+                                name: ast::Name::new("name", SPAN),
+                                value: ast::Value::new(
+                                    ast::ValueKind::String(ast::StringValue::new(
+                                        imp.name.as_str(),
+                                        false,
+                                        SPAN,
+                                    )),
+                                    SPAN,
+                                ),
+                                span: SPAN,
+                            },
+                            ast::ObjectField {
+                                name: ast::Name::new("as", SPAN),
+                                value: ast::Value::new(
+                                    ast::ValueKind::String(ast::StringValue::new(
+                                        alias.as_str(),
+                                        false,
+                                        SPAN,
+                                    )),
+                                    SPAN,
+                                ),
+                                span: SPAN,
+                            },
+                        ]),
+                        SPAN,
+                    ),
+                    _ => ast::Value::new(
+                        ast::ValueKind::String(ast::StringValue::new(
+                            imp.name.as_str(),
+                            false,
+                            SPAN,
+                        )),
+                        SPAN,
+                    ),
+                })
+                .collect();
+            arguments.push(ast::Argument {
+                name: ast::Name::new("import", SPAN),
+                value: ast::Value::new(ast::ValueKind::List(items), SPAN),
+                span: SPAN,
+            });
+        }
+        ast::Directive {
+            name: ast::Name::new(directive_name, SPAN),
+            arguments,
+            span: SPAN,
+        }
     }
 }
 
@@ -505,4 +604,300 @@ pub fn is_graphql_name(s: &str) -> bool {
     let mut bytes = s.bytes();
     matches!(bytes.next(), Some(b'_' | b'a'..=b'z' | b'A'..=b'Z'))
         && bytes.all(|b| b == b'_' || b.is_ascii_alphanumeric())
+}
+
+/// Merge one or more Apollo Federation `@link` applications targeting
+/// `https://specs.apollo.dev/federation/v*` into a single canonical [`Link`].
+///
+/// - Selects the highest compatible Federation v2.x version (rejecting missing,
+///   unsupported, or incompatible major versions such as v1 vs v2).
+/// - Requires all links to agree on their effective namespace (`as:`) and
+///   compatible `for:` purpose.
+/// - Unions and deduplicates `import:` entries in first-appearance order while
+///   preserving import aliases (`{ name: "@key", as: "@primaryKey" }`) and
+///   rejecting conflicting aliases or duplicate local names.
+///
+/// Returns `Ok(None)` when `links` is empty.
+#[allow(clippy::too_many_lines)]
+pub fn merge_federation_links(links: &[Link]) -> Result<Option<Link>, Vec<Diagnostic>> {
+    use crate::spec::{FEDERATION_SPEC_IDENTITY, MAX_FEDERATION_VERSION, MIN_FEDERATION_VERSION};
+
+    if links.is_empty() {
+        return Ok(None);
+    }
+
+    let mut diagnostics = Vec::new();
+    let mut best_url: Option<&LinkUrl> = None;
+    let mut best_version: Option<Version> = None;
+    let mut seen_major: Option<u32> = None;
+    let mut has_mixed_majors = false;
+
+    for link in links {
+        if link.url.identity != FEDERATION_SPEC_IDENTITY {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticCode::InvalidLinkDirectiveUsage,
+                format!(
+                    "Cannot merge non-federation @link url \"{}\": expected \"{FEDERATION_SPEC_IDENTITY}\"",
+                    link.url.url
+                ),
+            ));
+            continue;
+        }
+        if let Some(v) = link.url.version {
+            match seen_major {
+                None => seen_major = Some(v.major),
+                Some(m) if m != v.major => has_mixed_majors = true,
+                Some(_) => {}
+            }
+        }
+    }
+
+    for link in links {
+        if link.url.identity != FEDERATION_SPEC_IDENTITY {
+            continue;
+        }
+        match link.url.version {
+            Some(v) if v.major == 2 && v <= MAX_FEDERATION_VERSION => {
+                if best_version.is_none_or(|cur| v > cur) {
+                    best_version = Some(v);
+                    best_url = Some(&link.url);
+                }
+            }
+            Some(v) => {
+                let message = if has_mixed_majors && v.major != 2 {
+                    format!(
+                        "Incompatible federation @link version {v}: cannot merge across major \
+                         versions (supported versions are {MIN_FEDERATION_VERSION} to \
+                         {MAX_FEDERATION_VERSION})"
+                    )
+                } else {
+                    format!(
+                        "Unsupported federation version {v}: supported versions are \
+                         {MIN_FEDERATION_VERSION} to {MAX_FEDERATION_VERSION}"
+                    )
+                };
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticCode::UnknownFederationLinkVersion,
+                    message,
+                ));
+            }
+            None => {
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticCode::UnknownFederationLinkVersion,
+                    format!("Federation @link url \"{}\" has no version", link.url.url),
+                ));
+            }
+        }
+    }
+
+    let base_ns = links[0].namespace().unwrap_or("federation");
+    let mut all_explicit_default_alias = links[0].alias.as_deref() == Some("federation");
+    for link in &links[1..] {
+        let ns = link.namespace().unwrap_or("federation");
+        if ns != base_ns {
+            diagnostics.push(Diagnostic::new(
+                DiagnosticCode::InvalidLinkDirectiveUsage,
+                format!(
+                    "Conflicting federation @link(as:) namespace aliases: \"{base_ns}\" and \"{ns}\""
+                ),
+            ));
+        }
+        all_explicit_default_alias &= link.alias.as_deref() == Some("federation");
+    }
+    let merged_alias = if base_ns != "federation" {
+        Some(base_ns.to_owned())
+    } else if all_explicit_default_alias {
+        Some("federation".to_owned())
+    } else {
+        None
+    };
+
+    let mut merged_purpose: Option<LinkPurpose> = None;
+    for link in links {
+        if let Some(purpose) = link.purpose {
+            match merged_purpose {
+                None => merged_purpose = Some(purpose),
+                Some(prev) if prev == purpose => {}
+                Some(prev) => {
+                    diagnostics.push(Diagnostic::new(
+                        DiagnosticCode::InvalidLinkDirectiveUsage,
+                        format!(
+                            "Conflicting federation @link(for:) purposes: {} and {}",
+                            prev.as_str(),
+                            purpose.as_str()
+                        ),
+                    ));
+                }
+            }
+        }
+    }
+
+    let mut merged_imports: Vec<LinkImport> = Vec::new();
+    for link in links {
+        for imp in &link.imports {
+            let local = imp.local_name();
+            if let Some(existing) = merged_imports.iter_mut().find(|e| e.name == imp.name) {
+                if existing.local_name() != local {
+                    diagnostics.push(Diagnostic::new(
+                        DiagnosticCode::InvalidLinkDirectiveUsage,
+                        format!(
+                            "Conflicting @link(import:) aliases for \"{}\": \"{}\" and \"{local}\"",
+                            imp.name,
+                            existing.local_name()
+                        ),
+                    ));
+                } else if existing.alias.is_some() && imp.alias.is_none() {
+                    existing.alias = None;
+                }
+                continue;
+            }
+            if let Some(existing) = merged_imports.iter().find(|e| e.local_name() == local) {
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticCode::InvalidLinkDirectiveUsage,
+                    format!(
+                        "Conflicting @link(import:) local name \"{local}\": imported for both \
+                         \"{}\" and \"{}\"",
+                        existing.name, imp.name
+                    ),
+                ));
+                continue;
+            }
+            let normalized_alias = imp
+                .alias
+                .as_ref()
+                .filter(|a| a.as_str() != imp.name)
+                .cloned();
+            merged_imports.push(LinkImport {
+                name: imp.name.clone(),
+                alias: normalized_alias,
+            });
+        }
+    }
+
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
+    }
+
+    let url = best_url
+        .expect("validated non-empty federation links have a winning url")
+        .clone();
+    Ok(Some(Link {
+        url,
+        alias: merged_alias,
+        imports: merged_imports,
+        purpose: merged_purpose,
+    }))
+}
+
+/// Merge multiple Apollo Federation `@link` directives across `docs` in place.
+///
+/// When `docs` contains two or more `@link` applications targeting
+/// `https://specs.apollo.dev/federation/v*`, this validates version
+/// compatibility, `as:` namespaces, `for:` purposes, and import aliases,
+/// replaces the first federation `@link` with the merged directive, removes
+/// subsequent federation `@link` directives, and drops any `extend schema`
+/// definitions that become empty.
+///
+/// Returns `Ok(None)` when `docs` contains no federation `@link`, or
+/// `Ok(Some(link))` with the resolved federation [`Link`]. When `docs` contains
+/// at most one federation `@link`, `docs` is left untouched.
+pub fn merge_federation_links_in_documents(
+    docs: &mut [ast::Document],
+) -> Result<Option<Link>, Vec<Diagnostic>> {
+    let mut diagnostics = Vec::new();
+    let links = Links::collect(docs, &mut diagnostics);
+    let fed_links: Vec<Link> = links
+        .links_for(crate::spec::FEDERATION_SPEC_IDENTITY)
+        .cloned()
+        .collect();
+    if fed_links.is_empty() {
+        return if diagnostics.is_empty() {
+            Ok(None)
+        } else {
+            Err(diagnostics)
+        };
+    }
+    let merged = match merge_federation_links(&fed_links) {
+        Ok(merged) => merged,
+        Err(errs) => {
+            diagnostics.extend(errs);
+            None
+        }
+    };
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
+    }
+    let merged = merged.expect("non-empty fed_links produces Some");
+    if fed_links.len() > 1 {
+        rewrite_federation_links_in_docs(docs, &links.link_directive_name, &merged);
+    }
+    Ok(Some(merged))
+}
+
+pub(crate) fn rewrite_federation_links_in_docs(
+    docs: &mut [ast::Document],
+    link_directive_name: &str,
+    merged: &Link,
+) {
+    let mut replaced_first = false;
+    for doc in docs {
+        let mut def_idx = 0;
+        while def_idx < doc.definitions.len() {
+            let mut drop_empty_ext = false;
+            match &mut doc.definitions[def_idx] {
+                ast::Definition::Schema(schema) => {
+                    rewrite_schema_directives(
+                        &mut schema.directives,
+                        link_directive_name,
+                        merged,
+                        &mut replaced_first,
+                    );
+                }
+                ast::Definition::SchemaExtension(ext) => {
+                    let removed = rewrite_schema_directives(
+                        &mut ext.directives,
+                        link_directive_name,
+                        merged,
+                        &mut replaced_first,
+                    );
+                    if removed && ext.directives.is_empty() && ext.root_operation_types.is_empty() {
+                        drop_empty_ext = true;
+                    }
+                }
+                _ => {}
+            }
+            if drop_empty_ext {
+                doc.definitions.remove(def_idx);
+            } else {
+                def_idx += 1;
+            }
+        }
+    }
+}
+
+fn rewrite_schema_directives(
+    directives: &mut Vec<ast::Directive>,
+    link_directive_name: &str,
+    merged: &Link,
+    replaced_first: &mut bool,
+) -> bool {
+    let mut removed_any = false;
+    let mut i = 0;
+    while i < directives.len() {
+        let is_fed_link = directives[i].name.as_str() == link_directive_name
+            && UrlKind::of(&directives[i]).0 == UrlKind::Federation;
+        if is_fed_link {
+            if *replaced_first {
+                directives.remove(i);
+                removed_any = true;
+            } else {
+                directives[i] = merged.to_directive(link_directive_name);
+                *replaced_first = true;
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    removed_any
 }

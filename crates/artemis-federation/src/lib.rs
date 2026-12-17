@@ -75,13 +75,17 @@ pub use entity::{
 };
 pub use error::{Diagnostic, DiagnosticCode, FederationError};
 pub use field_set::{FieldSet, FieldSetSelection, FieldSetUsage};
-pub use link::{Link, LinkImport, LinkPurpose, LinkUrl, Links, Version};
+pub use link::{
+    Link, LinkImport, LinkPurpose, LinkUrl, Links, Version, merge_federation_links,
+    merge_federation_links_in_documents,
+};
 pub use metadata::{EntityKey, EntityKind, EntityType, SubgraphMetadata};
 pub use spec::{FederationDirective, FederationSpec, FederationType};
 pub use subgraph::{Subgraph, SubgraphBuilder};
 pub use tracing::{
     ErrorTransformFn, FEDERATED_TRACING_EXTENSION_KEY, FEDERATED_TRACING_HEADER_NAME,
     FEDERATED_TRACING_HEADER_VALUE, FederatedTracingErrorPolicy, FederatedTracingInstrumentation,
-    FederatedTracingOptions, FederatedTracingRequest, ShouldTraceFn,
+    FederatedTracingOptions, FederatedTracingRequest, Ftv1DecodeError, Ftv1Error, Ftv1Location,
+    Ftv1Node, Ftv1NodeId, Ftv1Timestamp, Ftv1Trace, ShouldTraceFn, decode_ftv1, decode_ftv1_bytes,
 };
 pub use transform::TransformedSubgraph;

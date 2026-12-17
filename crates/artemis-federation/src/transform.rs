@@ -107,23 +107,15 @@ pub fn parse_sdl(sdl: &str) -> Result<ast::Document, FederationError> {
 }
 
 #[allow(clippy::too_many_lines)]
-fn transform_documents(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, FederationError> {
+fn transform_documents(
+    mut docs: Vec<ast::Document>,
+) -> Result<TransformedSubgraph, FederationError> {
     let mut diagnostics = Vec::new();
 
-    let sdl = if docs.len() == 1 {
-        ast::print_document(&docs[0])
-    } else {
-        let mut sdl = String::new();
-        for (i, doc) in docs.iter().enumerate() {
-            if i > 0 {
-                sdl.push('\n');
-            }
-            sdl.push_str(&ast::print_document(doc));
-        }
-        sdl
-    };
-
-    let links = Links::collect(&docs, &mut diagnostics);
+    let mut links = Links::collect(&docs, &mut diagnostics);
+    let fed_link_count = links
+        .links_for(crate::spec::FEDERATION_SPEC_IDENTITY)
+        .count();
     let spec = match FederationSpec::from_links(&links) {
         Ok(spec) => Some(spec),
         Err(d) => {
@@ -133,6 +125,45 @@ fn transform_documents(docs: Vec<ast::Document>) -> Result<TransformedSubgraph, 
     };
     let Some(spec) = spec.filter(|_| diagnostics.is_empty()) else {
         return Err(FederationError::new(diagnostics));
+    };
+
+    if fed_link_count > 1
+        && let Some(merged) = spec.link()
+    {
+        crate::link::rewrite_federation_links_in_docs(
+            &mut docs,
+            &links.link_directive_name,
+            merged,
+        );
+        let mut kept_first = false;
+        links.links.retain_mut(|l| {
+            if l.url.identity != crate::spec::FEDERATION_SPEC_IDENTITY {
+                return true;
+            }
+            if kept_first {
+                false
+            } else {
+                *l = merged.clone();
+                kept_first = true;
+                true
+            }
+        });
+    }
+
+    let sdl = if docs.len() == 1 {
+        ast::print_document(&docs[0])
+    } else {
+        let mut sdl = String::new();
+        for doc in &docs {
+            if doc.definitions.is_empty() {
+                continue;
+            }
+            if !sdl.is_empty() {
+                sdl.push('\n');
+            }
+            sdl.push_str(&ast::print_document(doc));
+        }
+        sdl
     };
 
     let mut definitions = if docs.len() == 1 {

@@ -1,7 +1,21 @@
-//! Minimal standard RFC 4648 base64 encoder (with `=` padding) for `ftv1`
-//! trace payloads, avoiding a runtime crate dependency for a single call site.
+//! Minimal standard RFC 4648 base64 encoder and decoder (with `=` padding)
+//! for `ftv1` trace payloads, avoiding a runtime crate dependency.
 
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const INVALID: u8 = 0xFF;
+
+const DECODE_TABLE: [u8; 256] = {
+    let mut table = [INVALID; 256];
+    let mut i = 0usize;
+    while i < 64 {
+        #[allow(clippy::cast_possible_truncation)]
+        {
+            table[ALPHABET[i] as usize] = i as u8;
+        }
+        i += 1;
+    }
+    table
+};
 
 /// Encoded base64 length for an input of `input_len` bytes.
 #[inline]
@@ -90,9 +104,69 @@ pub(crate) fn encode_in_place(mut buf: Vec<u8>, input_len: usize) -> String {
     String::from_utf8(buf).expect("base64 output is valid ASCII UTF-8")
 }
 
+/// Decode standard RFC 4648 base64 (with `=` padding) into raw bytes.
+pub(crate) fn decode(input: &str) -> Result<Vec<u8>, &'static str> {
+    let bytes = input.as_bytes();
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    if !bytes.len().is_multiple_of(4) {
+        return Err("base64 length must be a multiple of 4");
+    }
+    let chunks = bytes.len() / 4;
+    let pad = if bytes[bytes.len() - 1] == b'=' {
+        if bytes[bytes.len() - 2] == b'=' { 2 } else { 1 }
+    } else {
+        0
+    };
+    let mut out = Vec::with_capacity(chunks * 3 - pad);
+
+    let full_chunks = if pad == 0 { chunks } else { chunks - 1 };
+    let (body_chunks, _) = bytes[..full_chunks * 4].as_chunks::<4>();
+    for &[c0, c1, c2, c3] in body_chunks {
+        let a = DECODE_TABLE[usize::from(c0)];
+        let b = DECODE_TABLE[usize::from(c1)];
+        let c = DECODE_TABLE[usize::from(c2)];
+        let d = DECODE_TABLE[usize::from(c3)];
+        if (a | b | c | d) == INVALID {
+            return Err("invalid base64 character");
+        }
+        out.push((a << 2) | (b >> 4));
+        out.push((b << 4) | (c >> 2));
+        out.push((c << 6) | d);
+    }
+
+    if pad > 0 {
+        let last = &bytes[full_chunks * 4..];
+        let a = DECODE_TABLE[usize::from(last[0])];
+        let b = DECODE_TABLE[usize::from(last[1])];
+        if (a | b) == INVALID {
+            return Err("invalid base64 character");
+        }
+        if pad == 2 {
+            if (b & 0x0F) != 0 {
+                return Err("non-zero trailing base64 padding bits");
+            }
+            out.push((a << 2) | (b >> 4));
+        } else {
+            let c = DECODE_TABLE[usize::from(last[2])];
+            if c == INVALID {
+                return Err("invalid base64 character");
+            }
+            if (c & 0x03) != 0 {
+                return Err("non-zero trailing base64 padding bits");
+            }
+            out.push((a << 2) | (b >> 4));
+            out.push((b << 4) | (c >> 2));
+        }
+    }
+
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{encode_in_place, encoded_len};
+    use super::{decode, encode_in_place, encoded_len};
 
     fn encode(input: &[u8]) -> String {
         let mut buf = vec![0u8; encoded_len(input.len())];
@@ -102,13 +176,18 @@ mod tests {
 
     #[test]
     fn rfc4648_test_vectors() {
-        assert_eq!(encode(b""), "");
-        assert_eq!(encode(b"f"), "Zg==");
-        assert_eq!(encode(b"fo"), "Zm8=");
-        assert_eq!(encode(b"foo"), "Zm9v");
-        assert_eq!(encode(b"foob"), "Zm9vYg==");
-        assert_eq!(encode(b"fooba"), "Zm9vYmE=");
-        assert_eq!(encode(b"foobar"), "Zm9vYmFy");
+        for (raw, b64) in [
+            (b"".as_slice(), ""),
+            (b"f", "Zg=="),
+            (b"fo", "Zm8="),
+            (b"foo", "Zm9v"),
+            (b"foob", "Zm9vYg=="),
+            (b"fooba", "Zm9vYmE="),
+            (b"foobar", "Zm9vYmFy"),
+        ] {
+            assert_eq!(encode(raw), b64);
+            assert_eq!(decode(b64).unwrap(), raw);
+        }
     }
 
     #[test]
@@ -119,7 +198,24 @@ mod tests {
             let actual = encode(&input);
             let expected = base64::engine::general_purpose::STANDARD.encode(&input);
             assert_eq!(actual, expected, "mismatch at length {len}");
+            assert_eq!(
+                decode(&actual).unwrap(),
+                input,
+                "decode round-trip mismatch at length {len}"
+            );
             input.push(u8::try_from(len.wrapping_mul(37).wrapping_add(13) & 0xFF).unwrap());
         }
+    }
+
+    #[test]
+    fn decode_rejects_malformed_base64() {
+        assert!(decode("abc").is_err());
+        assert!(decode("!!!!").is_err());
+        assert!(decode("====").is_err());
+        assert!(decode("A===").is_err());
+        assert!(decode("Zg==Zg==").is_err());
+        // Non-zero trailing bits in 2-pad (`Zh==` has bit 0 set in second sextet) and 1-pad (`Zm9=`).
+        assert!(decode("Zh==").is_err());
+        assert!(decode("Zm9=").is_err());
     }
 }

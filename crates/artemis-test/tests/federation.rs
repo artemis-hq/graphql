@@ -3,7 +3,7 @@
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
 
-use artemis_server::{Server, Value};
+use artemis_server::{FederatedTracingOptions, FederatedTracingRequest, Server, Value};
 use artemis_test::{EntityRepresentation, ExpectedError, Tester, block_on};
 
 const SDL: &str = r#"
@@ -135,5 +135,50 @@ fn a_plain_server_has_no_service() {
     assert!(
         message.contains("Cannot query field \\\"_service\\\" on type \\\"Query\\\""),
         "{message}"
+    );
+}
+
+#[test]
+fn ftv1_trace_helper_decodes_response_extension() {
+    let server = Server::builder()
+        .sdl(SDL)
+        .federated_tracing(FederatedTracingOptions::new())
+        .query("top", |_| {
+            Ok(Value::object([
+                ("sku", Value::from("apollo-1")),
+                ("upc", Value::from("0001")),
+                ("name", Value::from("Lunar Module")),
+            ]))
+        })
+        .entity("Product", |_ctx, rep| Ok(rep.into_value()))
+        .build()
+        .expect("valid subgraph");
+    let t = Tester::new(server);
+
+    // Without the tracing marker, `try_ftv1_trace` returns `Ok(None)`.
+    let untraced = t.execute_blocking("{ top { sku } }");
+    untraced.assert_ok();
+    assert_eq!(untraced.try_ftv1_trace().unwrap(), None);
+
+    // With `FederatedTracingRequest::Ftv1`, `ftv1_trace()` decodes the trace.
+    let traced = t
+        .query("{ featured: top { sku name } }")
+        .data(FederatedTracingRequest::Ftv1)
+        .execute_blocking();
+    traced.assert_ok();
+    let trace = traced.ftv1_trace();
+    assert!(trace.start_time.is_some());
+    assert!(trace.end_time.is_some());
+    let featured = trace
+        .root
+        .as_ref()
+        .and_then(|r| r.child_field("featured"))
+        .expect("featured node");
+    assert_eq!(featured.original_field_name, "top");
+    assert_eq!(featured.parent_type, "Query");
+    assert_eq!(featured.field_type, "Product");
+    assert_eq!(
+        featured.child_field("sku").map(|n| n.field_type.as_str()),
+        Some("ID!")
     );
 }

@@ -160,7 +160,8 @@ pub use artemis_core::{
 pub use artemis_federation::{
     FEDERATED_TRACING_EXTENSION_KEY, FEDERATED_TRACING_HEADER_NAME, FEDERATED_TRACING_HEADER_VALUE,
     FederatedTracingErrorPolicy, FederatedTracingInstrumentation, FederatedTracingOptions,
-    FederatedTracingRequest, Representation,
+    FederatedTracingRequest, Ftv1DecodeError, Ftv1Error, Ftv1Location, Ftv1Node, Ftv1NodeId,
+    Ftv1Timestamp, Ftv1Trace, Representation, decode_ftv1, decode_ftv1_bytes,
 };
 pub use builder::{FederationMode, Requirements, ServerBuilder};
 pub use context::{ContextData, Ctx, EntityCtx, FromCtx, FromEntityCtx};
