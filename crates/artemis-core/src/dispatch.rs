@@ -22,6 +22,11 @@ pub trait BatchDispatcher: Send + Sync {
 
     /// Dispatch a single wave across all pending loaders, returning the total
     /// number of keys dispatched.
+    ///
+    /// Implementations should drain the pending keys queued before this call so
+    /// [`BatchDispatcher::has_pending`] becomes `false` unless a running loader
+    /// wave enqueues new keys (chained or re-entrant loads), which
+    /// `DispatchDriver` will dispatch concurrently in follow-up waves.
     fn dispatch(&self) -> BoxFuture<'_, usize>;
 
     /// Return `true` if this dispatcher may still receive batches.
@@ -274,7 +279,7 @@ enum DriverStorage<F> {
     },
     Dispatching {
         inner: F,
-        active_dispatch: BoxFuture<'static, usize>,
+        active_dispatch: ChainedDispatch,
     },
     Done,
 }
@@ -314,10 +319,124 @@ impl<F: Future + Unpin> DispatchDriver<F> {
         self.cancellation = cancellation;
         self
     }
+
+    fn start_dispatch(&mut self) -> DriverAction {
+        let DriverStorage::PollingInner { inner, .. } =
+            std::mem::replace(&mut self.storage, DriverStorage::Done)
+        else {
+            unreachable!("StartDispatch only valid from PollingInner");
+        };
+        self.storage = DriverStorage::Dispatching {
+            inner,
+            active_dispatch: ChainedDispatch::new(&self.dispatcher, self.cancellation.as_ref()),
+        };
+        DriverAction::PollDispatch
+    }
 }
 
 fn dispatch_owned(dispatcher: Arc<dyn BatchDispatcher>) -> BoxFuture<'static, usize> {
     Box::pin(async move { dispatcher.dispatch().await })
+}
+
+/// Drives a primary `dispatcher.dispatch()` wave alongside any follow-up waves
+/// enqueued while active waves are suspended (for example, chained `LoaderA ->
+/// LoaderB` or re-entrant `LoaderA -> LoaderA` loads inside `load_batch`).
+struct ChainedDispatch {
+    dispatcher: Arc<dyn BatchDispatcher>,
+    cancellation: Option<Cancellation>,
+    primary: Option<BoxFuture<'static, usize>>,
+    chained: Vec<BoxFuture<'static, usize>>,
+    total: usize,
+    done: bool,
+}
+
+impl ChainedDispatch {
+    fn new(dispatcher: &Arc<dyn BatchDispatcher>, cancellation: Option<&Cancellation>) -> Self {
+        let dispatcher = Arc::clone(dispatcher);
+        let primary = Some(dispatch_owned(Arc::clone(&dispatcher)));
+        Self {
+            dispatcher,
+            cancellation: cancellation.cloned(),
+            primary,
+            chained: Vec::new(),
+            total: 0,
+            done: false,
+        }
+    }
+}
+
+impl Unpin for ChainedDispatch {}
+
+impl Future for ChainedDispatch {
+    type Output = usize;
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        assert!(!self.done, "ChainedDispatch polled after completion");
+        let this = &mut *self;
+        let mut saw_empty_wave = false;
+        loop {
+            let mut any_pending = false;
+            let mut any_progressed = false;
+
+            if let Some(fut) = this.primary.as_mut() {
+                match fut.as_mut().poll(cx) {
+                    Poll::Ready(n) => {
+                        this.total += n;
+                        this.primary = None;
+                        if n > 0 {
+                            any_progressed = true;
+                        } else {
+                            saw_empty_wave = true;
+                        }
+                    }
+                    Poll::Pending => any_pending = true,
+                }
+            }
+
+            let mut i = 0;
+            while i < this.chained.len() {
+                match this.chained[i].as_mut().poll(cx) {
+                    Poll::Ready(n) => {
+                        this.total += n;
+                        drop(this.chained.swap_remove(i));
+                        if n > 0 {
+                            any_progressed = true;
+                        } else {
+                            saw_empty_wave = true;
+                        }
+                    }
+                    Poll::Pending => {
+                        any_pending = true;
+                        i += 1;
+                    }
+                }
+            }
+
+            if !any_pending {
+                this.done = true;
+                return Poll::Ready(this.total);
+            }
+            if any_progressed {
+                continue;
+            }
+
+            let cancelled = this
+                .cancellation
+                .as_ref()
+                .is_some_and(Cancellation::is_cancelled);
+            if !cancelled && this.dispatcher.has_pending() {
+                if saw_empty_wave {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
+                }
+                this.chained
+                    .push(dispatch_owned(Arc::clone(&this.dispatcher)));
+                continue;
+            }
+
+            return Poll::Pending;
+        }
+    }
 }
 
 impl<F: Future + Unpin> Future for DispatchDriver<F> {
@@ -341,7 +460,7 @@ impl<F: Future + Unpin> Future for DispatchDriver<F> {
                     let event = match &mut this.storage {
                         DriverStorage::Dispatching {
                             active_dispatch, ..
-                        } => match active_dispatch.as_mut().poll(cx) {
+                        } => match Pin::new(active_dispatch).poll(cx) {
                             Poll::Pending => DriverEvent::DispatchPending,
                             Poll::Ready(0) => DriverEvent::DispatchReadyEmpty,
                             Poll::Ready(_) => DriverEvent::DispatchReadyNonEmpty,
@@ -407,16 +526,7 @@ impl<F: Future + Unpin> Future for DispatchDriver<F> {
                 }
 
                 DriverAction::StartDispatch => {
-                    let DriverStorage::PollingInner { inner, .. } =
-                        std::mem::replace(&mut this.storage, DriverStorage::Done)
-                    else {
-                        unreachable!("StartDispatch only valid from PollingInner");
-                    };
-                    this.storage = DriverStorage::Dispatching {
-                        inner,
-                        active_dispatch: dispatch_owned(Arc::clone(&this.dispatcher)),
-                    };
-                    action = DriverAction::PollDispatch;
+                    action = this.start_dispatch();
                 }
 
                 DriverAction::YieldAndWake => {
