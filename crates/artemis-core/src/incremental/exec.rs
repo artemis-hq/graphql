@@ -593,6 +593,7 @@ impl<'a> Unit<'a> {
                     ExecutionId::next()
                 },
                 errors: ErrorSink::new(op.source),
+                response_headers: crate::ResponseHeaderSink::new(),
                 cancellation: op.data.get::<Cancellation>(),
             },
             records: Mutex::new(Vec::new()),
@@ -852,6 +853,7 @@ pub(crate) fn start_group_step<'a>(
             has_field_wrappers: false,
             execution_id: ExecutionId::NONE,
             errors: ErrorSink::new(op.source),
+            response_headers: crate::ResponseHeaderSink::new(),
             cancellation: op.data.get::<Cancellation>(),
         };
         let mut entries: Vec<(String, Value)> = Vec::with_capacity(record.fields.len());
@@ -960,6 +962,7 @@ pub(crate) fn start_group_step<'a>(
             };
 
             let errors = ErrorSink::new(op.source);
+            let response_headers = crate::ResponseHeaderSink::new();
             let rctx = ResolveContext {
                 schema: op.schema,
                 parent: record.parent_value.as_ref(),
@@ -975,6 +978,7 @@ pub(crate) fn start_group_step<'a>(
                 operation: op.operation,
                 fragments: op.fragments,
                 errors: &errors,
+                response_headers: &response_headers,
             };
             if let Some(resolved) = resolver.resolve_detached_borrowed(rctx) {
                 op.hit(FastPath::SingleLeafGroup);
@@ -1603,6 +1607,7 @@ pub(crate) fn start_stream_batch<'a>(
             has_field_wrappers: false,
             execution_id: ExecutionId::NONE,
             errors: ErrorSink::new(op.source),
+            response_headers: crate::ResponseHeaderSink::new(),
             cancellation: op.data.get::<Cancellation>(),
         };
         let done = match complete_stream_items_step(
@@ -1726,6 +1731,7 @@ async fn run_stream_batch_compiled_uninstrumented<'a>(
         has_field_wrappers: false,
         execution_id: ExecutionId::NONE,
         errors: ErrorSink::new(op.source),
+        response_headers: crate::ResponseHeaderSink::new(),
         cancellation: op.data.get::<Cancellation>(),
     };
     let plan = record
@@ -2554,6 +2560,7 @@ async fn spine_field<'x, 'a: 'x>(
             operation: ctx.operation,
             fragments: ctx.fragments,
             errors: &ctx.errors,
+            response_headers: &ctx.response_headers,
         };
         if let Some(list_stream) = list_stream {
             match list_stream.resolve_stream(rctx) {

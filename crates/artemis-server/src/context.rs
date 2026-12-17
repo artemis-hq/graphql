@@ -19,6 +19,7 @@
 //! [`crate::Request`] and puts whatever it extracted into request data.
 
 use std::any::{Any, TypeId, type_name};
+use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::future::Future;
@@ -30,7 +31,8 @@ use std::time::{Duration, Instant};
 
 use artemis_core::{
     BatchDispatcher, BoxFuture, Cancellation, FieldDef, LocalContext, ObjectType, OrderedMap,
-    OwnedResolveContext, PathSegment, RequestData, ResolveContext, Schema, Value,
+    OwnedResolveContext, PathSegment, RequestData, ResolveContext, ResponseHeadersHandle, Schema,
+    Value,
 };
 use artemis_dataloader::{BatchLoader, DataLoader};
 use artemis_federation::EntityContext;
@@ -723,6 +725,30 @@ impl<'a> CtxInner<'a> {
             Self::Owned(c) => c.report_error_at(relative_path, error),
         }
     }
+
+    #[inline]
+    fn set_response_header(&self, name: Cow<'static, str>, value: Cow<'static, str>) {
+        match self {
+            Self::Borrowed(c) => c.set_response_header(name, value),
+            Self::Owned(c) => c.set_response_header(name, value),
+        }
+    }
+
+    #[inline]
+    fn append_response_header(&self, name: Cow<'static, str>, value: Cow<'static, str>) {
+        match self {
+            Self::Borrowed(c) => c.append_response_header(name, value),
+            Self::Owned(c) => c.append_response_header(name, value),
+        }
+    }
+
+    #[inline]
+    fn response_headers_handle(&self) -> ResponseHeadersHandle {
+        match self {
+            Self::Borrowed(c) => c.response_headers_handle(),
+            Self::Owned(c) => c.response_headers_handle(),
+        }
+    }
 }
 
 /// The context a resolver registered on [`crate::ServerBuilder`] receives.
@@ -1031,6 +1057,41 @@ impl<'a> Ctx<'a> {
             .add_error_at(relative_path, self.shared.policy.map(error));
     }
 
+    /// Set an outgoing HTTP response header, replacing any earlier value for
+    /// the same header name.
+    ///
+    /// HTTP transports such as `artemis-axum` propagate these headers onto the
+    /// outgoing HTTP response while preserving transport invariants
+    /// (`Content-Type`, `Allow`, `Content-Length`, `Transfer-Encoding`, and
+    /// persisted-operation error `Cache-Control`). Only responses sent as a
+    /// single HTTP body carry them; see [`artemis_core::headers`].
+    #[inline]
+    pub fn set_response_header(
+        &self,
+        name: impl Into<Cow<'static, str>>,
+        value: impl Into<Cow<'static, str>>,
+    ) {
+        self.inner.set_response_header(name.into(), value.into());
+    }
+
+    /// Append an outgoing HTTP response header value without removing earlier
+    /// values for the same header name.
+    #[inline]
+    pub fn append_response_header(
+        &self,
+        name: impl Into<Cow<'static, str>>,
+        value: impl Into<Cow<'static, str>>,
+    ) {
+        self.inner.append_response_header(name.into(), value.into());
+    }
+
+    /// Return a cloneable `'static` handle for setting or appending HTTP
+    /// response headers from inside an `async move` resolver block.
+    #[inline]
+    pub fn response_headers(&self) -> ResponseHeadersHandle {
+        self.inner.response_headers_handle()
+    }
+
     /// The underlying `artemis-core` context.
     #[inline]
     pub fn resolve_context(&self) -> ResolveContext<'_> {
@@ -1050,6 +1111,7 @@ impl<'a> Ctx<'a> {
                 operation: c.operation,
                 fragments: c.fragments,
                 errors: c.errors,
+                response_headers: c.response_headers,
             },
             CtxInner::Owned(c) => c.as_resolve_context(),
         }
@@ -1178,6 +1240,35 @@ impl<'a> EntityCtx<'a> {
     #[inline]
     pub const fn entity_context(&self) -> &EntityContext<'a> {
         &self.inner
+    }
+
+    /// Set an outgoing HTTP response header, replacing any earlier value for
+    /// the same header name.
+    #[inline]
+    pub fn set_response_header(
+        &self,
+        name: impl Into<Cow<'static, str>>,
+        value: impl Into<Cow<'static, str>>,
+    ) {
+        self.inner.set_response_header(name, value);
+    }
+
+    /// Append an outgoing HTTP response header value without removing earlier
+    /// values for the same header name.
+    #[inline]
+    pub fn append_response_header(
+        &self,
+        name: impl Into<Cow<'static, str>>,
+        value: impl Into<Cow<'static, str>>,
+    ) {
+        self.inner.append_response_header(name, value);
+    }
+
+    /// Return a cloneable `'static` handle for setting or appending HTTP
+    /// response headers from inside an `async move` entity resolver block.
+    #[inline]
+    pub fn response_headers(&self) -> ResponseHeadersHandle {
+        self.inner.response_headers_handle()
     }
 
     /// Cooperative cancellation and deadline handle for this request, if a

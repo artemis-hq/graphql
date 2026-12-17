@@ -1460,6 +1460,7 @@ mod tests {
             errors: vec![crate::GraphQLError::new("boom\nhere")],
             extensions: ext,
             incremental: None,
+            headers: crate::ResponseHeaders::new(),
         };
         let mut resp_bytes = Vec::new();
         response.write_json_bytes(|chunk| resp_bytes.extend_from_slice(chunk));
@@ -1648,6 +1649,7 @@ mod tests {
             errors: Vec::new(),
             extensions: crate::OrderedMap::new(),
             incremental: None,
+            headers: crate::ResponseHeaders::new(),
         };
         assert_eq!(resp.to_json_string(), format!("{{\"data\":{inner_plain}}}"));
 

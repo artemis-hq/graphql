@@ -66,6 +66,7 @@ pub(crate) fn incremental_timeout_response() -> ExecutionResponse {
             completed: Vec::new(),
             has_next: false,
         })),
+        headers: crate::ResponseHeaders::new(),
     }
 }
 

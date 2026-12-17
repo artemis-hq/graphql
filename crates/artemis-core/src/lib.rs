@@ -37,12 +37,14 @@
 //! ```
 
 pub mod cache;
+pub mod cache_control;
 pub mod coerce;
 mod depth;
 pub mod dispatch;
 pub mod error;
 pub mod executor;
 mod fragment_cycles;
+pub mod headers;
 pub mod incremental;
 pub mod instrumentation;
 pub mod introspection;
@@ -67,12 +69,20 @@ pub use cache::{
     DEFAULT_DOCUMENT_CACHE_MAX_ENTRIES, DocumentCache, DocumentCacheConfig, DocumentCacheStats,
     DocumentKey,
 };
+pub use cache_control::{
+    CACHE_CONTROL_DIRECTIVE_NAME, CACHE_CONTROL_DIRECTIVE_SDL, CACHE_CONTROL_EXTENSION_KEY,
+    CACHE_CONTROL_HEADER_NAME, CacheControlInstrumentation, CacheControlOptions, CacheControlScope,
+    CachePolicy,
+};
 pub use depth::DEFAULT_MAX_DEPTH;
 pub use dispatch::BatchDispatcher;
 pub use error::{ErrorSink, FieldError, GraphQLError, PathSegment, SchemaError, codes};
 pub use executor::{
     DEFAULT_MAX_COMMENTS, DEFAULT_MAX_SOURCE_LENGTH, DEFAULT_MAX_TOKENS, DEFAULT_PARSE_OPTIONS,
     ExecutionRequest, ExecutionResponse, OperationTypes, collect_fields, execute, execute_document,
+};
+pub use headers::{
+    HeaderOp, ResponseHeader, ResponseHeaderSink, ResponseHeaders, ResponseHeadersHandle,
 };
 pub use incremental::execute_incremental;
 pub use instrumentation::{

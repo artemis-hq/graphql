@@ -483,6 +483,7 @@ impl CompiledSubPlan {
             errors,
             extensions: OrderedMap::new(),
             incremental: None,
+            headers: crate::ResponseHeaders::new(),
         }
     }
 }

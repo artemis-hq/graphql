@@ -143,16 +143,19 @@ mod subscription;
 mod value;
 
 pub use artemis_core::{
-    APOLLO_MANIFEST_FORMAT, APOLLO_MANIFEST_VERSION, APQ_VERSION, ApqConfig, Cancellation,
-    CancelledFuture, DEFAULT_DOCUMENT_CACHE_MAX_BYTES, DEFAULT_DOCUMENT_CACHE_MAX_DOCUMENT_BYTES,
-    DEFAULT_DOCUMENT_CACHE_MAX_ENTRIES, DEFAULT_MAX_DEPTH, DocumentCache, DocumentCacheConfig,
-    DocumentCacheStats, DocumentKey, FieldError, LocalContext, LocalContextTree,
-    LocalContextUpdate, ManifestError, ManifestOperation, ObjectField, OperationManifest,
-    OperationStore, OperationTypes, OrderedMap, PathSegment, PersistedOperations, ResolvedValue,
-    Sha256, StoredOperation, Timer, TrustedOperationsConfig, TypedObject, Value,
-    is_timeout_response, persisted_query_not_found_response,
-    persisted_query_not_supported_response, request_timeout_error, request_timeout_response,
-    sha256, sha256_hex,
+    APOLLO_MANIFEST_FORMAT, APOLLO_MANIFEST_VERSION, APQ_VERSION, ApqConfig,
+    CACHE_CONTROL_DIRECTIVE_NAME, CACHE_CONTROL_DIRECTIVE_SDL, CACHE_CONTROL_EXTENSION_KEY,
+    CACHE_CONTROL_HEADER_NAME, CacheControlInstrumentation, CacheControlOptions, CacheControlScope,
+    CachePolicy, Cancellation, CancelledFuture, DEFAULT_DOCUMENT_CACHE_MAX_BYTES,
+    DEFAULT_DOCUMENT_CACHE_MAX_DOCUMENT_BYTES, DEFAULT_DOCUMENT_CACHE_MAX_ENTRIES,
+    DEFAULT_MAX_DEPTH, DocumentCache, DocumentCacheConfig, DocumentCacheStats, DocumentKey,
+    FieldError, HeaderOp, LocalContext, LocalContextTree, LocalContextUpdate, ManifestError,
+    ManifestOperation, ObjectField, OperationManifest, OperationStore, OperationTypes, OrderedMap,
+    PathSegment, PersistedOperations, ResolvedValue, ResponseHeader, ResponseHeaderSink,
+    ResponseHeaders, ResponseHeadersHandle, Sha256, StoredOperation, Timer,
+    TrustedOperationsConfig, TypedObject, Value, is_timeout_response,
+    persisted_query_not_found_response, persisted_query_not_supported_response,
+    request_timeout_error, request_timeout_response, sha256, sha256_hex,
 };
 pub use artemis_federation::{
     FEDERATED_TRACING_EXTENSION_KEY, FEDERATED_TRACING_HEADER_NAME, FEDERATED_TRACING_HEADER_VALUE,
