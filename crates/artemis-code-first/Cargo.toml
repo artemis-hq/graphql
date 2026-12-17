@@ -42,6 +42,10 @@ name = "code_first"
 required-features = ["macros"]
 
 [[test]]
+name = "extractors"
+required-features = ["macros"]
+
+[[test]]
 name = "hybrid"
 required-features = ["macros"]
 

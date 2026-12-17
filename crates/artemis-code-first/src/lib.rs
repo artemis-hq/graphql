@@ -27,7 +27,9 @@ pub use artemis_server::schema::{
     input_type_ref, output_type_ref, parse_const_value, register_input, register_output,
     register_resolver_output, resolver_output_type_ref, value_to_ast,
 };
-pub use artemis_server::{Id, LocalContext, LocalContextUpdate, WithLocal};
+pub use artemis_server::{
+    ContextData, FromCtx, FromEntityCtx, Id, LocalContext, LocalContextUpdate, WithLocal,
+};
 pub use schema::{Schema, SchemaBuilder};
 pub use types::{External, ExternalType};
 

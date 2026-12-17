@@ -9,7 +9,9 @@
 //! |---|---|---|
 //! | `name: T` (no attribute), `#[arg("gqlName")]` | GraphQL argument | `ctx.arg::<T>("name")` |
 //! | `name: T` in `#[entity]`, `#[field("field")]` | representation field | `input_field::<T>(rep.fields(), ..)` |
-//! | `#[data] x: &T` / `Option<&T>` / `Arc<T>` / `Option<Arc<T>>` / `T` / `Option<T>` | app or request data | `ctx.data` / `data_opt` / `data_arc` / `.cloned()` |
+//! | `#[data] x: &T` / `Option<&T>` / `Arc<T>` / `Option<Arc<T>>` / `T` / `Option<T>` | app or request data | `ctx.data` / `data_opt` / `data_arc` / `data_arc_opt` / `.cloned()` |
+//! | `data: ContextData` (with or without `#[data]` / `#[extract]`) | owned request + app data handle | `ctx.context_data()` |
+//! | `#[extract] x: T` / `Option<T>` | custom `FromCtx` / `FromEntityCtx` extractor (sync + `async fn`) | `ctx.extract::<T>()` |
 //! | `#[local] x: &T` / `Option<&T>` / `Arc<T>` / `Option<Arc<T>>` / `T` / `Option<T>` | subtree local context | `ctx.local` / `local_opt` / `local_arc` / `.cloned()` |
 //! | `local: &LocalContext` / `LocalContext` (with or without `#[local]`) | the local context map | `ctx.local_context()` / `.clone()` |
 //! | `x: DataLoader<L>`, `#[loader("name")]` | this request's dataloader | `ctx.loader::<L>()` |
@@ -222,6 +224,8 @@ pub(crate) enum Role<'a> {
     },
     Representations,
     Data(Data<'a>),
+    ContextData,
+    Extract,
     Local(Data<'a>),
     LocalContext {
         by_ref: bool,
@@ -414,6 +418,8 @@ fn helper_name(attr: &syn::Attribute) -> Option<&'static str> {
         Some("field")
     } else if ident == "data" {
         Some("data")
+    } else if ident == "extract" {
+        Some("extract")
     } else if ident == "local" {
         Some("local")
     } else if ident == "loader" {
@@ -433,10 +439,10 @@ pub(crate) struct StrippedHelper {
     pub(crate) attr: syn::Attribute,
 }
 
-/// Remove parameter attributes (`#[arg]`, `#[field]`, `#[data]`, `#[local]`,
-/// `#[loader]`, `#[parent]`) from `sig.inputs` in place, returning the first
-/// parameter attribute found per parameter (and reporting duplicates in
-/// `errors`).
+/// Remove parameter attributes (`#[arg]`, `#[field]`, `#[data]`, `#[extract]`,
+/// `#[local]`, `#[loader]`, `#[parent]`) from `sig.inputs` in place, returning
+/// the first parameter attribute found per parameter (and reporting duplicates
+/// in `errors`).
 pub(crate) fn strip_helpers(sig: &mut Signature, errors: &mut Errors) -> Vec<StrippedHelper> {
     let mut helpers = Vec::new();
     for (input_idx, input) in sig.inputs.iter_mut().enumerate() {
@@ -817,6 +823,17 @@ fn role<'a>(
                 "data" => {
                     errors.take(args.check("#[data]", &[], 0))?;
                     let data = data_form(ty);
+                    if is_named(data.inner(), "ContextData") || wraps_context_data(data.inner()) {
+                        if matches!(data, Data::Owned(t) if is_named(t, "ContextData")) {
+                            return Some(Role::ContextData);
+                        }
+                        errors.spanned(
+                            ty,
+                            "`ContextData` is always available and cheap to clone; take \
+                             `ContextData` directly by value (not behind `&`, `Option`, or `Arc`)",
+                        );
+                        return None;
+                    }
                     if is_async && matches!(data, Data::Ref(_) | Data::OptRef(_)) {
                         errors.spanned(
                             ty,
@@ -825,6 +842,32 @@ fn role<'a>(
                         return None;
                     }
                     Some(Role::Data(data))
+                }
+                "extract" => {
+                    errors.take(args.check("#[extract]", &[], 0))?;
+                    if let Some(inner) = unwrap_ref(ty) {
+                        errors.spanned(
+                            ty,
+                            format!(
+                                "`#[extract]` produces an owned value; take `{}` by value",
+                                inner.to_token_stream()
+                            ),
+                        );
+                        return None;
+                    }
+                    if let Some(opt_inner) = unwrap_named(ty, "Option")
+                        && let Some(inner) = unwrap_ref(opt_inner)
+                    {
+                        errors.spanned(
+                            ty,
+                            format!(
+                                "`#[extract]` produces an owned value; take `Option<{}>` by value",
+                                inner.to_token_stream()
+                            ),
+                        );
+                        return None;
+                    }
+                    Some(Role::Extract)
                 }
                 "local" => {
                     errors.take(args.check("#[local]", &[], 0))?;
@@ -915,6 +958,17 @@ fn role<'a>(
                     return None;
                 }
                 return Some(Role::LocalContext { by_ref });
+            }
+            if let Some(by_ref) = named_or_ref(ty, "ContextData") {
+                if by_ref {
+                    errors.spanned(
+                        ty,
+                        "`ContextData` is always available and cheap to clone; take `ContextData` \
+                         directly by value",
+                    );
+                    return None;
+                }
+                return Some(Role::ContextData);
             }
             if is_named(ty, "DataLoader") {
                 return loader(ty, None, errors);
@@ -1014,8 +1068,8 @@ fn context<'a>(ty: &'a Type, site: Site, is_async: bool, errors: &mut Errors) ->
         errors.spanned(
             ty,
             "async functions return a `'static` future, so they cannot take the context: \
-             take what you need as parameters (`#[data] x: Arc<T>`, `DataLoader<L>`, \
-             arguments)",
+             take what you need as parameters (`#[data] x: Arc<T>`, `#[extract] x: T`, \
+             `ContextData`, `DataLoader<L>`, arguments)",
         );
         return None;
     }
@@ -1041,6 +1095,14 @@ fn wraps_local_context(ty: &Type) -> bool {
         .or_else(|| unwrap_named(ty, "Option"))
         .or_else(|| unwrap_named(ty, "Arc"));
     inner.is_some_and(|t| is_named(t, "LocalContext") || wraps_local_context(t))
+}
+
+/// Whether `ty` is `ContextData` behind at least one `&`, `Option` or `Arc`.
+fn wraps_context_data(ty: &Type) -> bool {
+    let inner = unwrap_ref(ty)
+        .or_else(|| unwrap_named(ty, "Option"))
+        .or_else(|| unwrap_named(ty, "Arc"));
+    inner.is_some_and(|t| is_named(t, "ContextData") || wraps_context_data(t))
 }
 
 fn data_form(ty: &Type) -> Data<'_> {
@@ -1110,7 +1172,7 @@ fn param_kind(p: &Param<'_>) -> ParamKind {
         {
             ParamKind::Bound { fallible: false }
         }
-        Role::LocalContext { .. } => ParamKind::Bound { fallible: false },
+        Role::LocalContext { .. } | Role::ContextData => ParamKind::Bound { fallible: false },
         Role::Parent { field: None }
             if unwrap_ref(p.ty).is_some_and(|inner| is_named(inner, "Value"))
                 || is_named(p.ty, "Value") =>
@@ -1305,12 +1367,7 @@ fn emit_extraction_expr(
             Data::Ref(t) => emit_method_turbo1_empty(out, ctx, "data", t, empty, span),
             Data::OptRef(t) => emit_method_turbo1_empty(out, ctx, "data_opt", t, empty, span),
             Data::Arc(t) => emit_method_turbo1_empty(out, ctx, "data_arc", t, empty, span),
-            Data::OptArc(t) => {
-                emit_method_turbo1_empty(out, ctx, "data_arc", t, empty, span);
-                emit::punct(out, '.', Spacing::Alone, span);
-                emit::ident(out, "ok", span);
-                emit::empty_parens(out, empty, span);
-            }
+            Data::OptArc(t) => emit_method_turbo1_empty(out, ctx, "data_arc_opt", t, empty, span),
             Data::Owned(t) => {
                 let cs = Span::call_site();
                 emit_method_turbo1_empty(out, ctx, "data", t, empty, span);
@@ -1327,6 +1384,15 @@ fn emit_extraction_expr(
                 emit::empty_parens(out, empty, span);
             }
         },
+        Role::ContextData => {
+            emit::ident(out, ctx, span);
+            emit::punct(out, '.', Spacing::Alone, span);
+            emit::ident(out, "context_data", span);
+            emit::empty_parens(out, empty, span);
+        }
+        Role::Extract => {
+            emit_method_turbo1_empty(out, ctx, "extract", ty, empty, span);
+        }
         Role::Local(d) => match *d {
             Data::Ref(t) => emit_method_turbo1_empty(out, ctx, "local", t, empty, span),
             Data::OptRef(t) => emit_method_turbo1_empty(out, ctx, "local_opt", t, empty, span),
@@ -2363,9 +2429,11 @@ mod tests {
         ("loader", Site::EntityKey),
     ];
 
-    const HELPERS: [&str; 7] = ["none", "arg", "field", "data", "local", "loader", "parent"];
+    const HELPERS: [&str; 8] = [
+        "none", "arg", "field", "data", "extract", "local", "loader", "parent",
+    ];
 
-    const TYPES: [&str; 15] = [
+    const TYPES: [&str; 18] = [
         "CtxV",
         "CtxR",
         "ECtx",
@@ -2381,10 +2449,13 @@ mod tests {
         "LCtxR",
         "OptLCtxR",
         "ArcLCtx",
+        "CDatV",
+        "CDatR",
+        "ArcCDat",
     ];
 
     fn is_ref(t: &str) -> bool {
-        matches!(t, "CtxR" | "RepR" | "RefPlain" | "LCtxR")
+        matches!(t, "CtxR" | "RepR" | "RefPlain" | "LCtxR" | "CDatR")
     }
 
     fn is_data_ref(t: &str) -> bool {
@@ -2393,6 +2464,10 @@ mod tests {
 
     fn is_wrapped_lctx(t: &str) -> bool {
         matches!(t, "OptLCtxR" | "ArcLCtx")
+    }
+
+    fn is_wrapped_cdat(t: &str) -> bool {
+        matches!(t, "CDatR" | "ArcCDat")
     }
 
     fn is_entity_site(s: &str) -> bool {
@@ -2428,13 +2503,18 @@ mod tests {
                     input(t)
                 }
             }
-            "data" => {
-                if is_async && is_data_ref(t) {
+            "data" => match t {
+                "CDatV" => "CDat",
+                _ if is_wrapped_cdat(t) => "err",
+                _ if is_async && is_data_ref(t) => "err",
+                _ if is_data_ref(t) => "DataRef",
+                _ => "DataOwned",
+            },
+            "extract" => {
+                if is_data_ref(t) {
                     "err"
-                } else if is_data_ref(t) {
-                    "DataRef"
                 } else {
-                    "DataOwned"
+                    "Extract"
                 }
             }
             "local" => match t {
@@ -2460,7 +2540,8 @@ mod tests {
                 "CtxV" | "CtxR" | "ECtx" => context(s, is_async, t),
                 "LCtxV" => "LCtxV",
                 "LCtxR" if !is_async => "LCtxR",
-                "LCtxR" => "err",
+                "LCtxR" | "CDatR" => "err",
+                "CDatV" => "CDat",
                 "DL" => "Loader",
                 "RepV" if is_entity_site(s) && s != "batch" => "RepV",
                 "RepR" if is_entity_site(s) && s != "batch" && !is_async => "RepR",
@@ -2523,6 +2604,8 @@ mod tests {
                 Data::Ref(_) | Data::OptRef(_) => "DataRef",
                 Data::Arc(_) | Data::OptArc(_) | Data::Owned(_) | Data::OptOwned(_) => "DataOwned",
             },
+            Role::ContextData => "CDat",
+            Role::Extract => "Extract",
             Role::Local(d) => match d {
                 Data::Ref(_) | Data::OptRef(_) => "LocalRef",
                 Data::Arc(_) | Data::OptArc(_) | Data::Owned(_) | Data::OptOwned(_) => "LocalOwned",
@@ -2547,6 +2630,7 @@ mod tests {
             "arg" => quote!(#[arg]),
             "field" => quote!(#[field]),
             "data" => quote!(#[data]),
+            "extract" => quote!(#[extract]),
             "local" => quote!(#[local]),
             "loader" => quote!(#[loader]),
             "parent" => quote!(#[parent]),
@@ -2568,6 +2652,9 @@ mod tests {
             "LCtxR" => quote!(&LocalContext),
             "OptLCtxR" => quote!(Option<&LocalContext>),
             "ArcLCtx" => quote!(Arc<LocalContext>),
+            "CDatV" => quote!(ContextData),
+            "CDatR" => quote!(&ContextData),
+            "ArcCDat" => quote!(Arc<ContextData>),
             _ => unreachable!(),
         };
         parse_quote!(#attr #name: #ty_tok)
@@ -2613,7 +2700,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(rows, 6 * 2 * 7 * 15);
+        assert_eq!(rows, 6 * 2 * 8 * 18);
     }
 
     /// Exhaustively pins `decide_receiver` and `parse` against `spec/Params.tla`
@@ -2712,7 +2799,7 @@ mod tests {
         }
     }
 
-    /// Every row of `spec/Params.tla` (6 sites x 2 async x 105 x 105 parameter
+    /// Every row of `spec/Params.tla` (6 sites x 2 async x 144 x 144 parameter
     /// pairs): `parse` keeps exactly the roles the model keeps, and reports an
     /// error exactly when it drops one.
     #[test]
@@ -2766,6 +2853,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(rows, 6 * 2 * 105 * 105);
+        assert_eq!(rows, 6 * 2 * 144 * 144);
     }
 }

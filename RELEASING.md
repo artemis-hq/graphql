@@ -22,8 +22,8 @@ crates.io before it is uploaded:
 12. `artemis-opentelemetry`
 13. `artemis-test`
 
-`artemis-bench`, `artemis-docs` and the four examples are
-`publish = false`.
+`artemis-bench`, `artemis-docs`, `artemis-conformance-graphql-tla` and the
+four examples are `publish = false`.
 
 Dev-dependency cycles are broken with versionless path dependencies, which
 `cargo package` drops. These are `artemis-server` / `artemis-federation` →
@@ -45,31 +45,34 @@ on `artemis-server` stays versioned.)
    `ARTEMIS_UPDATE_SNAPSHOTS=1 cargo test -p artemis-codegenerator --test snapshots`.
 3. Move the `[Unreleased]` section of `CHANGELOG.md` under the new
    version and date, and add the compare link.
-4. Check the packages:
+4. Check the packages (all 13 publishable crates in lockstep):
    ```bash
-   cargo package -p artemis-parser -p artemis-dataloader -p artemis-core \
-     -p artemis-federation -p artemis-server -p artemis-macros-impl \
-     -p artemis-schema-first -p artemis-code-first-macros -p artemis-code-first \
-     -p artemis-codegenerator -p artemis-axum \
-     -p artemis-opentelemetry -p artemis-test
-   cargo publish --dry-run -p artemis-parser -p artemis-dataloader -p artemis-core \
-     -p artemis-federation -p artemis-server -p artemis-macros-impl \
-     -p artemis-schema-first -p artemis-code-first-macros -p artemis-code-first \
-     -p artemis-codegenerator -p artemis-axum \
-     -p artemis-opentelemetry -p artemis-test
+   cargo publish --workspace --dry-run
    ```
-   Both resolve workspace members locally, so they pass before anything is
-   on crates.io. A dry run of a single crate whose dependencies are not
-   published yet fails with "no matching package named …". That is
-   expected.
+   (Or list every crate explicitly with `-p …` in dependency order.)
+   This resolves workspace members locally and verifies every publishable
+   crate — including `artemis-axum`, `artemis-opentelemetry`, and
+   `artemis-test` — before anything is on crates.io. CI's `packaging` job
+   runs it with `--no-verify` on every pull request (manifests, versioned
+   dependencies, excludes and upload order; see the comment in `ci.yml`),
+   so run the verifying dry run here after the version bump. A dry run of a
+   single crate whose dependencies are not published yet fails with "no
+   matching package named …". That is expected.
 5. Read `cargo package --list -p <crate>` for each crate. Benches are
    excluded because they need the unpublished `artemis-bench`. `spec/`
    (the TLA+ models), `tests/` and the README are included.
 6. Tag the release commit (`vX.Y.Z`) and push the tag.
-7. Publish in the order above, either one at a time
-   (`cargo publish -p <crate>`) or all at once with the same multi-package
-   `cargo publish` command as in step 4, without `--dry-run`.
-8. Check the docs.rs builds. `artemis-axum`, `artemis-code-first` and
-   `artemis-test` set `[package.metadata.docs.rs] all-features = true`, so
-   their optional modules are documented. CI checks the same build
+7. Publish all 13 crates in lockstep in one workspace upload:
+   ```bash
+   cargo publish --workspace
+   ```
+   Cargo publishes every non-`publish = false` workspace member in
+   dependency order so `artemis-axum`, `artemis-opentelemetry`, and
+   `artemis-test` can never drift behind the core crates. (You can still
+   publish individually in the order above with `cargo publish -p <crate>`
+   if resuming a partial upload.)
+8. Check the docs.rs builds. `artemis-axum`, `artemis-code-first`,
+   `artemis-opentelemetry`, and `artemis-test` set
+   `[package.metadata.docs.rs] all-features = true`, so their optional
+   modules are documented. CI checks the same build
    (`cargo doc --all-features` with `-D warnings`).

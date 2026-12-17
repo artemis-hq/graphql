@@ -1525,14 +1525,33 @@ impl ServerBuilder {
     // Application data and errors
     // ------------------------------------------------------------------
 
-    /// Register an application-level value shared by every request,
-    /// reached with [`Ctx::data`] / [`Ctx::data_arc`].
+    /// Register an application-level value shared by every request.
+    ///
+    /// Stored internally in an `Arc<T>` keyed by `TypeId::of::<T>()` and
+    /// reached with [`Ctx::data::<T>()`](Ctx::data) /
+    /// [`Ctx::data_opt::<T>()`](Ctx::data_opt) (to borrow `&T`) or
+    /// [`Ctx::data_arc::<T>()`](Ctx::data_arc) /
+    /// [`Ctx::data_arc_opt::<T>()`](Ctx::data_arc_opt) (to clone the `Arc<T>`).
     pub fn app_data<T: Send + Sync + 'static>(self, value: T) -> Self {
         self.app_data_arc(Arc::new(value))
     }
 
-    /// Register an already shared application-level value. It is looked
-    /// up as `T` (`ctx.data::<T>()`), not as `Arc<T>`.
+    /// Register an already `Arc`-wrapped application-level value without
+    /// double-wrapping it.
+    ///
+    /// The value is keyed by the inner type `TypeId::of::<T>()`, **not**
+    /// `TypeId::of::<Arc<T>>()`:
+    ///
+    /// - call [`Ctx::data::<T>()`](Ctx::data) / [`Ctx::data_opt::<T>()`](Ctx::data_opt)
+    ///   to borrow `&T`;
+    /// - call [`Ctx::data_arc::<T>()`](Ctx::data_arc) /
+    ///   [`Ctx::data_arc_opt::<T>()`](Ctx::data_arc_opt) to clone the `Arc<T>`
+    ///   (zero clone of `T`);
+    /// - in `artemis-schema-first` / `artemis-code-first`, `#[data] x: &T` and
+    ///   `#[data] x: Arc<T>` both read this entry.
+    ///
+    /// Calling `ctx.data::<Arc<T>>()` will **not** find a value registered
+    /// here and will fail with an internal error at runtime.
     pub fn app_data_arc<T: Send + Sync + 'static>(mut self, value: Arc<T>) -> Self {
         self.app_types.push((TypeId::of::<T>(), type_name::<T>()));
         self.app.insert_arc(value);

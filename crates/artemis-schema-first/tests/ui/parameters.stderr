@@ -4,7 +4,7 @@ error: async functions return a `'static` future, so they cannot borrow from the
 13 | async fn borrows_data(#[data] db: &Db) -> i32 {
    |                                   ^^^
 
-error: async functions return a `'static` future, so they cannot take the context: take what you need as parameters (`#[data] x: Arc<T>`, `DataLoader<L>`, arguments)
+error: async functions return a `'static` future, so they cannot take the context: take what you need as parameters (`#[data] x: Arc<T>`, `#[extract] x: T`, `ContextData`, `DataLoader<L>`, arguments)
   --> tests/ui/parameters.rs:18:25
    |
 18 | async fn takes_ctx(ctx: &Ctx<'_>) -> i32 {

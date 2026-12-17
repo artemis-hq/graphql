@@ -10,5 +10,4 @@ Part of [Artemis](https://github.com/artemis-hq/graphql), a Rust GraphQL
 stack for federation subgraphs. The crate documentation has the API and a
 tested example; the repository's `docs/` directory has the guides.
 
-Artemis is unreleased: this crate has not been published, and its API can
-still change.
+Artemis is in alpha (`0.1.0-alpha`): its API can still change before `0.1.0`.

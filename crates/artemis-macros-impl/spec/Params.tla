@@ -22,6 +22,16 @@
 \* `Role::Local` and `Role::LocalContext` borrow `ctx` into locals before
 \* any by-value `Ctx` move, so their `Use` is `None`.
 \*
+\* `#[extract] x: T` (`Role::Extract`) runs `FromCtx` / `FromEntityCtx`
+\* synchronously into an owned local before the call (and before an `async`
+\* future is built), so it never borrows and its `Use` is `None`; `&T` and
+\* `Option<&T>` forms are rejected. `ContextData` (`Role::ContextData`, the
+\* owned request + app data handle) is taken by value with or without
+\* `#[data]`; `&ContextData` (bare or `#[data]`) and wrapped forms under
+\* `#[data]` (`Option<ContextData>`, `Arc<ContextData>`, ...) are rejected.
+\* `#[extract] data: ContextData` is an ordinary `Role::Extract` (its
+\* `FromCtx` impl returns `ctx.context_data()`).
+\*
 \* Pinned by func::tests::classification_agrees_with_the_model (every
 \* site x is_async x helper x type), func::tests::uses_agree_with_the_model
 \* (every state x use), func::tests::pairs_agree_with_the_model (every
@@ -35,21 +45,24 @@ EXTENDS Integers, Sequences, FiniteSets
 
 Sites == {"resolver", "subscription", "stream", "single", "batch", "loader"}
 ReceiverModes == {"free_fn", "self_arc", "parent"}
-Helpers == {"none", "arg", "field", "data", "local", "loader", "parent"}
+Helpers == {"none", "arg", "field", "data", "extract", "local", "loader", "parent"}
 \* CtxV `Ctx<'_>`, CtxR `&Ctx<'_>`, ECtx `EntityCtx<'_>` (Copy), RepV
 \* `Representation`, RepR `&Representation`, VecRep `Vec<Representation>`,
 \* DL `DataLoader<K, L>`, VecK `Vec<K>`, Plain `T`, RefPlain `&T`,
 \* OptRefPlain `Option<&T>`, LCtxV `LocalContext`, LCtxR `&LocalContext`,
 \* OptLCtxR `Option<&LocalContext>`, ArcLCtx `Arc<LocalContext>` (also
-\* represents `Option<LocalContext>` and `Option<Arc<LocalContext>>`).
+\* represents `Option<LocalContext>` and `Option<Arc<LocalContext>>`),
+\* CDatV `ContextData`, CDatR `&ContextData`, ArcCDat `Arc<ContextData>`.
 Types == {
     "CtxV", "CtxR", "ECtx", "RepV", "RepR", "VecRep", "DL", "VecK",
     "Plain", "RefPlain", "OptRefPlain",
-    "LCtxV", "LCtxR", "OptLCtxR", "ArcLCtx"
+    "LCtxV", "LCtxR", "OptLCtxR", "ArcLCtx",
+    "CDatV", "CDatR", "ArcCDat"
 }
-Refs == {"CtxR", "RepR", "RefPlain", "LCtxR"}
+Refs == {"CtxR", "RepR", "RefPlain", "LCtxR", "CDatR"}
 DataRefs == Refs \cup {"OptRefPlain", "OptLCtxR"}
 WrappedLCtx == {"OptLCtxR", "ArcLCtx"}
+WrappedCDat == {"CDatR", "ArcCDat"}
 Params == Helpers \X Types
 
 VARIABLES table, site, is_async, p1, p2, r1, r2, accepted,
@@ -77,8 +90,12 @@ Classify(s, a, h, t) ==
                 IF (h = "arg" /\ IsEntity(s)) \/ (h = "field" /\ ~IsEntity(s)) THEN "err"
                 ELSE IF s = "batch" THEN BatchInput(t) ELSE Input(t)
            [] h = "data" ->
-                IF a /\ t \in DataRefs THEN "err"
+                IF t = "CDatV" THEN "CDat"
+                ELSE IF t \in WrappedCDat THEN "err"
+                ELSE IF a /\ t \in DataRefs THEN "err"
                 ELSE IF t \in DataRefs THEN "DataRef" ELSE "DataOwned"
+           [] h = "extract" ->
+                IF t \in DataRefs THEN "err" ELSE "Extract"
            [] h = "local" ->
                 IF t \in {"LCtxV", "LCtxR"} THEN (IF a /\ t = "LCtxR" THEN "err" ELSE t)
                 ELSE IF t \in WrappedLCtx THEN "err"
@@ -91,6 +108,8 @@ Classify(s, a, h, t) ==
            [] h = "none" ->
                 IF t \in {"CtxV", "CtxR", "ECtx"} THEN Context(s, a, t)
                 ELSE IF t \in {"LCtxV", "LCtxR"} THEN (IF a /\ t = "LCtxR" THEN "err" ELSE t)
+                ELSE IF t = "CDatV" THEN "CDat"
+                ELSE IF t = "CDatR" THEN "err"
                 ELSE IF t = "DL" THEN "Loader"
                 ELSE IF IsEntity(s) /\ t \in {"RepV", "RepR"}
                      THEN (IF s = "batch" \/ (a /\ t = "RepR") THEN "err" ELSE t)
@@ -173,20 +192,24 @@ Supplied(s) ==
     CASE s = "loader" -> {"Input", "RepR"}
       [] s = "subscription" -> {
             "Input", "CtxV", "CtxR",
-            "DataRef", "DataOwned", "LocalRef", "LocalOwned", "LCtxV", "LCtxR", "Loader"
+            "DataRef", "DataOwned", "CDat", "Extract",
+            "LocalRef", "LocalOwned", "LCtxV", "LCtxR", "Loader"
          }
       [] s \in {"resolver", "stream"} -> {
             "Input", "CtxV", "CtxR",
-            "DataRef", "DataOwned", "LocalRef", "LocalOwned", "LCtxV", "LCtxR",
+            "DataRef", "DataOwned", "CDat", "Extract",
+            "LocalRef", "LocalOwned", "LCtxV", "LCtxR",
             "Loader", "ParentRef", "ParentOwned"
          }
       [] s = "single" -> {
             "Input", "ECtx", "RepV", "RepR",
-            "DataRef", "DataOwned", "LocalRef", "LocalOwned", "LCtxV", "LCtxR", "Loader"
+            "DataRef", "DataOwned", "CDat", "Extract",
+            "LocalRef", "LocalOwned", "LCtxV", "LCtxR", "Loader"
          }
       [] s = "batch" -> {
             "Input", "ECtx", "Reps",
-            "DataRef", "DataOwned", "LocalRef", "LocalOwned", "LCtxV", "LCtxR", "Loader"
+            "DataRef", "DataOwned", "CDat", "Extract",
+            "LocalRef", "LocalOwned", "LCtxV", "LCtxR", "Loader"
          }
 
 \* Roles that borrow from the request context and cannot cross an async
@@ -221,6 +244,20 @@ LocalContextHelperMatchesBare ==
     (table = "params") =>
         \A t \in {"LCtxV", "LCtxR"} :
             Admit(site, Classify(site, is_async, "local", t)) = Admit(site, Classify(site, is_async, "none", t))
+\* `ContextData` / `&ContextData` behave identically with or without
+\* `#[data]` at every site and async mode.
+ContextDataHelperMatchesBare ==
+    (table = "params") =>
+        \A t \in {"CDatV", "CDatR"} :
+            Admit(site, Classify(site, is_async, "data", t)) = Admit(site, Classify(site, is_async, "none", t))
+\* Wrapped `ContextData` forms under `#[data]` are never accepted (as a
+\* nested `Role::Data` lookup of a `ContextData` entry).
+ContextDataNotWrappedUnderData ==
+    accepted => (~(p1[1] = "data" /\ p1[2] \in WrappedCDat) /\ ~(p2[1] = "data" /\ p2[2] \in WrappedCDat))
+\* `#[extract]` always produces an owned value: no accepted `#[extract]`
+\* parameter is a reference form.
+ExtractIsOwned ==
+    accepted => (~(p1[1] = "extract" /\ p1[2] \in DataRefs) /\ ~(p2[1] = "extract" /\ p2[2] \in DataRefs))
 \* Every accepted receiver is actually supplied by the enclosing container and site.
 EveryReceiverSupplied ==
     (table = "receiver") =>
@@ -248,6 +285,13 @@ ProbeRejectedDoubleMove == ~(table = "params" /\ r1 = "CtxR" /\ r2 = "CtxV" /\ ~
 ProbeRejectedAsyncLocalRef == ~(table = "params" /\ is_async /\ p1[1] = "local" /\ p1[2] = "OptRefPlain" /\ ~accepted)
 ProbeRejectedAsyncLCtxRef == ~(table = "params" /\ is_async /\ p1[1] = "none" /\ p1[2] = "LCtxR" /\ ~accepted)
 ProbeRejectedWrappedLCtx == ~(table = "params" /\ ~is_async /\ p1[1] = "local" /\ p1[2] = "ArcLCtx" /\ ~accepted)
+ProbeExtractAsync == ~(table = "params" /\ accepted /\ is_async /\ site = "resolver" /\ r1 = "Extract" /\ r2 = "Input")
+ProbeCtxMoveAndExtract == ~(table = "params" /\ accepted /\ ~is_async /\ r1 = "CtxV" /\ r2 = "Extract")
+ProbeBatchExtract == ~(table = "params" /\ accepted /\ site = "batch" /\ is_async /\ r1 = "Extract" /\ r2 = "Input")
+ProbeSubscriptionCDat == ~(table = "params" /\ accepted /\ site = "subscription" /\ is_async /\ r1 = "CDat" /\ r2 = "Extract")
+ProbeRejectedExtractRef == ~(table = "params" /\ p1[1] = "extract" /\ p1[2] = "OptRefPlain" /\ ~accepted)
+ProbeRejectedWrappedCDat == ~(table = "params" /\ ~is_async /\ p1[1] = "data" /\ p1[2] = "ArcCDat" /\ ~accepted)
+ProbeRejectedLoaderCDat == ~(table = "params" /\ site = "loader" /\ ~is_async /\ r1 = "CDat" /\ r2 = "Input" /\ ~accepted)
 ProbeReceiverSelfArc == ~(table = "receiver" /\ recv = "self_arc")
 ProbeReceiverParent == ~(table = "receiver" /\ recv = "parent")
 ProbeRejectedComplexEntitySelf == ~(table = "receiver" /\ rMode = "parent" /\ site = "single" /\ hasRecv /\ recv = "err")

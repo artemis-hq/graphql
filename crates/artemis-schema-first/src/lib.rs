@@ -188,7 +188,9 @@
 //! |---|---|
 //! | `name: T` | GraphQL argument `name` (camelCased), converted with `FromValue`; `#[arg("gqlName")]` renames it |
 //! | `#[data] x: &T`, `Option<&T>` | application or request data (`Ctx::data` / `Ctx::data_opt`) |
-//! | `#[data] x: Arc<T>`, `Option<Arc<T>>`, `T`, `Option<T>` | the same, shared or cloned (usable in `async fn`) |
+//! | `#[data] x: Arc<T>`, `Option<Arc<T>>`, `T`, `Option<T>` | the same, shared or cloned (usable in `async fn`; uses `Ctx::data_arc` / `Ctx::data_arc_opt`) |
+//! | `data: ContextData` (with or without `#[data]` / `#[extract]`) | owned `'static` snapshot of request + app data (`Ctx::context_data`, usable in sync and `async fn`) |
+//! | `#[extract] x: T`, `Option<T>` | custom extractor implementing `FromCtx` (resolvers/subscriptions/streams) or `FromEntityCtx` (`#[entity]`), run synchronously before `async fn` starts |
 //! | `#[local] x: &T`, `Option<&T>` | subtree local context (`Ctx::local` / `Ctx::local_opt`) |
 //! | `#[local] x: Arc<T>`, `Option<Arc<T>>`, `T`, `Option<T>` | the same, shared or cloned (usable in `async fn`) |
 //! | `local: &LocalContext` / `LocalContext` | the subtree `LocalContext` map (by value in `async fn`) |
@@ -217,7 +219,93 @@
 //! number of times, or by value once.
 //!
 //! `async fn`s return a `'static` future, so they cannot borrow from the
-//! context: take `Arc<T>` / owned data instead of `&T`, and no `Ctx`.
+//! context: take `Arc<T>` / owned data, `ContextData`, or a custom
+//! `#[extract]` parameter instead of `&T` or `Ctx`.
+//!
+//! ## Custom extractors (`#[extract]`) and `ContextData`
+//!
+//! Implement `artemis_server::FromCtx` (and `FromEntityCtx` for `#[entity]`
+//! functions) on any owned domain context type — such as a parsed market
+//! context, tenant, or authenticated user — and take it with `#[extract]` in
+//! both sync and `async fn` resolvers. Extraction runs synchronously against
+//! `&Ctx<'_>` *before* the `async` future starts, so the future remains
+//! `'static` with zero lifetime issues and extraction errors short-circuit
+//! before polling:
+//!
+//! - `#[extract] market: MarketContext` calls `MarketContext::from_ctx(&ctx)?`
+//!   and propagates any `Error` (public or mapped) as a GraphQL field error.
+//! - `#[extract] market: Option<MarketContext>` calls
+//!   `MarketContext::from_ctx_opt(&ctx)?`. By default, `from_ctx_opt` turns any
+//!   `Err` from `from_ctx` into `Ok(None)`; override `from_ctx_opt` when
+//!   absence (`Ok(None)`) should be distinguished from invalid input (`Err(_)`).
+//! - For helpers that inspect several request/app data entries directly, take
+//!   `data: ContextData` by value (bare or with `#[extract]`). `ContextData`
+//!   is `'static` (it shares the stored values, never cloning them), and exposes `data`, `data_opt`,
+//!   `data_arc`, `data_arc_opt`, `request_extensions`, and cancellation helpers.
+//!
+//! ```
+//! use artemis_schema_first::resolvers;
+//! use artemis_server::{ContextData, Ctx, Error, FromCtx, Request, Server};
+//!
+//! struct RequestHeaders { market: String }
+//!
+//! #[derive(Clone, Debug)]
+//! struct MarketContext { market: String }
+//!
+//! impl FromCtx for MarketContext {
+//!     fn from_ctx(ctx: &Ctx<'_>) -> Result<Self, Error> {
+//!         let headers = ctx.data_opt::<RequestHeaders>()
+//!             .ok_or_else(|| Error::new("missing market header").with_code("BAD_USER_INPUT"))?;
+//!         Ok(Self { market: headers.market.clone() })
+//!     }
+//! }
+//!
+//! struct Api;
+//!
+//! #[resolvers]
+//! impl Api {
+//!     #[query]
+//!     fn sync_market(#[extract] market: MarketContext) -> String {
+//!         market.market
+//!     }
+//!
+//!     #[query]
+//!     async fn async_market(#[extract] market: MarketContext) -> String {
+//!         market.market
+//!     }
+//!
+//!     #[query]
+//!     async fn maybe_market(#[extract] market: Option<MarketContext>) -> Option<String> {
+//!         market.map(|m| m.market)
+//!     }
+//!
+//!     #[query]
+//!     async fn via_context_data(data: ContextData) -> Option<String> {
+//!         data.data_opt::<RequestHeaders>().map(|h| h.market.clone())
+//!     }
+//! }
+//!
+//! let server = Server::builder()
+//!     .sdl("type Query { syncMarket: String! asyncMarket: String! maybeMarket: String viaContextData: String }")
+//!     .register(Api)
+//!     .build()
+//!     .unwrap();
+//!
+//! let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+//! let resp = rt.block_on(server.execute(
+//!     Request::new("{ syncMarket asyncMarket maybeMarket viaContextData }")
+//!         .data(RequestHeaders { market: "US".into() }),
+//! ));
+//! assert_eq!(
+//!     resp.to_json_string(),
+//!     r#"{"data":{"syncMarket":"US","asyncMarket":"US","maybeMarket":"US","viaContextData":"US"}}"#,
+//! );
+//! let missing = rt.block_on(server.execute(Request::new("{ maybeMarket viaContextData }")));
+//! assert_eq!(
+//!     missing.to_json_string(),
+//!     r#"{"data":{"maybeMarket":null,"viaContextData":null}}"#,
+//! );
+//! ```
 //!
 //! # Derives
 //!
