@@ -6,6 +6,71 @@ the workspace shares one version. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.2] - 2026-12-17
+
+### Added
+
+- `artemis-core`, `artemis-federation`, `artemis-server`, `artemis-axum`:
+  outbound HTTP response header propagation via transport-agnostic
+  `ResponseHeaders`, `ResponseHeader`, `HeaderOp` (`Set` / `Append`),
+  `ResponseHeaderSink`, and `ResponseHeadersHandle` (lazy, zero-allocation
+  when unused), wired into `ResolveContext`, `OwnedResolveContext`,
+  `EntityContext`, `Ctx`, `EntityCtx`, and `ExecutionResponse::headers`.
+  `artemis-axum` applies `response.headers` on `GraphQL` and
+  `GraphQLResponse` while protecting transport invariants (`Content-Type`,
+  `Allow`, `Content-Length`, `Content-Encoding`, `Transfer-Encoding`, and
+  persisted-operation error `Cache-Control`), and adds `GraphQL::on_response`
+  for direct response customization on single-response HTTP paths.
+- `artemis-core`, `artemis-server`: built-in Apollo `@cacheControl`
+  instrumentation (`CacheControlInstrumentation`, `CacheControlOptions`,
+  `CacheControlScope`, `CachePolicy`, `CACHE_CONTROL_DIRECTIVE_SDL`, and
+  `ServerBuilder::cache_control`) computing `Cache-Control` headers and
+  optional `extensions.cacheControl` hints per Apollo cache-control rules
+  (including `inheritMaxAge`, interfaces/unions, Federation `_entities`, and
+  resolver `Cache-Control` merging).
+- `artemis-server`, `artemis-schema-first`, `artemis-macros-impl`:
+  compile-time SDL type and direction checking for user-defined Rust types
+  and custom scalars (`GraphQLType::SDL_TYPE_NAME`, `SdlOutput`, `SdlInput`,
+  `SdlStreamOutput`, `SdlTypeKind`, and `const` assertions across
+  `#[resolvers]`, `#[query]`, `#[mutation]`, `#[subscription]`,
+  `#[resolver]`, `#[entity]`, `#[entity_key]`, `SimpleObject`, and
+  `InputObject` when `schema = ...` or `[package.metadata.artemis] schema`
+  is active), with `#[graphql(unchecked)]` opt-out.
+- `artemis-schema-first`, `artemis-code-first`, `artemis-macros-impl`:
+  unified `#[derive(Union)]` and `#[derive(Interface)]` exported from
+  `artemis-schema-first` and re-exported identically from
+  `artemis-code-first`, with compile-time SDL member and implementor
+  verification.
+- `artemis-federation`, `artemis-server`: multi-SDL Federation `v2.x`
+  `@link` merging and deduplication (`merge_federation_links`,
+  `merge_federation_links_in_documents`, `Link::to_directive`,
+  `LinkPurpose::as_str`), automatically emitting a single Rover-composable
+  `@link` directive in `_service { sdl }`.
+- `artemis-federation`, `artemis-server`, `artemis-test`: dependency-free
+  public `ftv1` trace decoder (`decode_ftv1`, `decode_ftv1_bytes`,
+  `Ftv1Trace`, `Ftv1Node`, `Ftv1NodeId`, `Ftv1Timestamp`, `Ftv1Error`,
+  `Ftv1Location`, `Ftv1DecodeError`) and `TestResponse::ftv1_trace` /
+  `TestResponse::try_ftv1_trace` helpers.
+- `artemis-server`, `artemis-schema-first`, `artemis-code-first`,
+  `artemis-macros-impl`: synchronous pre-future resolver extractors
+  (`FromCtx`, `FromEntityCtx`, owned `ContextData`, and `#[extract]`
+  parameter support, including `Result` error propagation and `Option<T>`
+  extraction via `from_ctx_opt` / `from_entity_ctx_opt`).
+- `artemis-server`, `artemis-macros-impl`: `Ctx::data_arc_opt` and
+  `EntityCtx::data_arc_opt` (emitted automatically for
+  `#[data] x: Option<Arc<T>>`), plus targeted diagnostics when looking up
+  `Arc<T>` directly instead of `T`.
+- `artemis-core`: bitwise `BitOr`, `BitOrAssign`, `BitAnd`, and
+  `BitAndAssign` implementations on `InstrumentationPhases`.
+
+### Changed
+
+- `artemis-federation`: removed the now-unused
+  `DiagnosticCode::DuplicateFederationLink` variant following multi-SDL
+  `@link` merging.
+- Workspace packaging: lockstep `cargo publish --workspace` release workflow
+  and CI packaging verification across all 13 publishable crates.
+
 ## [0.1.0-alpha.1] - 2026-12-16
 
 First alpha prerelease on crates.io (`MIT OR Apache-2.0`).
@@ -229,5 +294,6 @@ First alpha prerelease on crates.io (`MIT OR Apache-2.0`).
 
 See [docs/known-limitations.md](docs/known-limitations.md).
 
-[Unreleased]: https://github.com/artemis-hq/graphql/compare/v0.1.0-alpha.1...HEAD
+[Unreleased]: https://github.com/artemis-hq/graphql/compare/v0.1.0-alpha.2...HEAD
+[0.1.0-alpha.2]: https://github.com/artemis-hq/graphql/compare/v0.1.0-alpha.1...v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/artemis-hq/graphql/releases/tag/v0.1.0-alpha.1
