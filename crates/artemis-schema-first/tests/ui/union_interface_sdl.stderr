@@ -1,0 +1,100 @@
+error: `Book` is an object type in the schema, not a union (`Union`)
+  --> tests/ui/union_interface_sdl.rs:44:12
+   |
+44 |     name = "Book",
+   |            ^^^^^^
+
+error: `SearchResult` is a union in the schema, not an interface (`Interface`)
+  --> tests/ui/union_interface_sdl.rs:65:12
+   |
+65 |     name = "SearchResult",
+   |            ^^^^^^^^^^^^^^
+
+error: interface `Node` has no field `ghost`
+  --> tests/ui/union_interface_sdl.rs:88:18
+   |
+88 |     field(name = "ghost", ty = "String"),
+   |                  ^^^^^^^
+
+error: interface field `Node.id`: `ID` is a built-in scalar and the Rust type is a boolean; use `Id`, `String`, or an integer
+  --> tests/ui/union_interface_sdl.rs:89:29
+   |
+89 |     field(name = "id", ty = "bool"),
+   |                             ^^^^^^
+
+error: interface field `Node.label` has no argument `unknown_arg`
+  --> tests/ui/union_interface_sdl.rs:93:20
+   |
+93 |         arg(name = "unknown_arg", ty = "bool")
+   |                    ^^^^^^^^^^^^^
+
+error: `Union` can only be derived for enums with single-field tuple variants
+   --> tests/ui/union_interface_sdl.rs:113:1
+    |
+113 | struct UnionOnStruct {
+    | ^^^^^^
+
+error: `Interface` can only be derived for enums with single-field tuple variants
+   --> tests/ui/union_interface_sdl.rs:118:1
+    |
+118 | struct InterfaceOnStruct {
+    | ^^^^^^
+
+error[E0080]: evaluation panicked: SDL union mismatch on union `SearchResult` variant `Shelf`: GraphQL type `Shelf` is not a member of union `SearchResult` (expected one of: `Book`, `Author`)
+  --> tests/ui/union_interface_sdl.rs:59:11
+   |
+59 |     Shelf(Shelf),
+   |           ^^^^^ evaluation of `<NonMemberUnion as artemis_server::schema::GraphQLType>::register::_` failed inside this call
+   |
+note: inside `assert_sdl_union_member::<Shelf>`
+  --> $RUST/core/src/panic.rs
+   |
+   = note: the failure occurred here
+   |
+  ::: $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+   |
+   |     panic!("{}", buf.as_str());
+   |     -------------------------- in this macro invocation
+
+error[E0080]: evaluation panicked: SDL interface mismatch on interface `Node` variant `Shelf`: GraphQL type `Shelf` does not implement interface `Node` (expected one of: `Book`, `Author`)
+  --> tests/ui/union_interface_sdl.rs:80:11
+   |
+80 |     Shelf(Shelf),
+   |           ^^^^^ evaluation of `<NonImplementingInterface as artemis_server::schema::GraphQLType>::register::_` failed inside this call
+   |
+note: inside `assert_sdl_interface_member::<Shelf>`
+  --> $RUST/core/src/panic.rs
+   |
+   = note: the failure occurred here
+   |
+  ::: $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+   |
+   |     panic!("{}", buf.as_str());
+   |     -------------------------- in this macro invocation
+
+error[E0080]: evaluation panicked: SDL type mismatch on interface field `Node.label`: expected GraphQL type `String`, found `Decimal`
+   --> tests/ui/union_interface_sdl.rs:105:32
+    |
+105 |     field(name = "label", ty = "Decimal")
+    |                                ^^^^^^^^^ evaluation of `<BadInterfaceFieldScalar as artemis_server::schema::GraphQLType>::register::_` failed inside this call
+    |
+note: inside `assert_sdl_output::<Decimal>`
+   --> $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+    |
+    | /     check_named(
+    | |         T::SDL_TYPE_NAME,
+    | |         T::IS_WILDCARD,
+    | |         coord,
+...   |
+    | |         allowed_concrete,
+    | |     );
+    | |_____^
+note: inside `schema::sdl_check::check_named`
+   --> $RUST/core/src/panic.rs
+    |
+    = note: the failure occurred here
+    |
+   ::: $WORKSPACE/crates/artemis-server/src/schema/sdl_check.rs
+    |
+    |     panic!("{}", buf.as_str());
+    |     -------------------------- in this macro invocation

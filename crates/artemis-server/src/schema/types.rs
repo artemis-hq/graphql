@@ -14,11 +14,23 @@ use super::registry::TypeRegistry;
 /// A Rust type that corresponds to a GraphQL type reference.
 ///
 /// Built-in scalars (`String`, `bool`, integers, floats, [`Id`]) and container
-/// wrappers (`Option<T>`, `Vec<T>`, `Box<T>`, `Arc<T>`, `&str`) implement this
-/// trait out of the box. User-defined types implement it manually or through
-/// the unified `SimpleObject`, `InputObject`, `Enum`, `Scalar` derives and
-/// `artemis-code-first`'s `Union`, `Interface`, and `#[object]` macros.
+/// wrappers (`Option<T>`, `Vec<T>`, `Box<T>`, `Arc<T>`, `&str`, `Cow<'_, str>`)
+/// implement this trait out of the box. User-defined types implement it
+/// manually or through the unified `SimpleObject`, `InputObject`, `Enum`,
+/// `Scalar`, `Union`, and `Interface` derives and `artemis-code-first`'s
+/// `#[object]` macro.
 pub trait GraphQLType {
+    /// Compile-time GraphQL named type (for example `Some("Product")`,
+    /// `Some("Decimal")`, or `Some("String")`), used by
+    /// `artemis-schema-first`'s compile-time SDL type checking.
+    ///
+    /// Automatically populated by built-in scalars, container wrappers, and
+    /// all Artemis derive/attribute macros. Manual implementations that set
+    /// this to `Some("MyScalar")` participate in compile-time SDL name
+    /// checking; leaving the default `None` skips name checking while still
+    /// enforcing [`OutputType`] / [`InputType`] direction.
+    const SDL_TYPE_NAME: Option<&'static str> = None;
+
     /// The named GraphQL type (for example `"String"`, `"ID"`, `"Product"`).
     fn type_name() -> Cow<'static, str>;
 
@@ -37,6 +49,11 @@ pub trait GraphQLType {
 
 /// A GraphQL type that may appear in output positions (object field return
 /// types, subscription event types, union/interface members).
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be used as a GraphQL output type",
+    label = "expected a GraphQL output type implementing `OutputType`",
+    note = "derive `SimpleObject`, `Enum`, `Scalar`, `Union`, or `Interface`, implement `GraphQLType + OutputType`, or opt out with `#[graphql(unchecked)]`"
+)]
 pub trait OutputType: GraphQLType + IntoValue {}
 
 /// A Rust return type that may be returned from a field, subscription, or
@@ -52,6 +69,11 @@ impl<T: OutputType> ResolverOutput for T {}
 
 /// A GraphQL type that may appear in input positions (field arguments, input
 /// object fields).
+#[diagnostic::on_unimplemented(
+    message = "`{Self}` cannot be used as a GraphQL input type",
+    label = "expected a GraphQL input type implementing `InputType`",
+    note = "derive `InputObject`, `Enum`, or `Scalar`, implement `GraphQLType + InputType`, or opt out with `#[graphql(unchecked)]`"
+)]
 pub trait InputType: GraphQLType + FromValue {}
 
 /// Register an [`OutputType`] into `registry` (statically checking the
@@ -173,6 +195,8 @@ impl<T: ResolverOutput, E> StreamItemOutput for Result<T, E> {
 macro_rules! impl_builtin_scalar {
     ($ty:ty => $gql:literal) => {
         impl GraphQLType for $ty {
+            const SDL_TYPE_NAME: Option<&'static str> = Some($gql);
+
             fn type_name() -> Cow<'static, str> {
                 Cow::Borrowed($gql)
             }
@@ -196,6 +220,8 @@ impl_builtin_scalar!(String => "String");
 impl_builtin_scalar!(Id => "ID");
 
 impl GraphQLType for &str {
+    const SDL_TYPE_NAME: Option<&'static str> = Some("String");
+
     fn type_name() -> Cow<'static, str> {
         Cow::Borrowed("String")
     }
@@ -205,11 +231,25 @@ impl GraphQLType for &str {
 
 impl OutputType for &str {}
 
+impl GraphQLType for Cow<'_, str> {
+    const SDL_TYPE_NAME: Option<&'static str> = Some("String");
+
+    fn type_name() -> Cow<'static, str> {
+        Cow::Borrowed("String")
+    }
+
+    fn register(_registry: &mut TypeRegistry) {}
+}
+
+impl OutputType for Cow<'_, str> {}
+
 // ---------------------------------------------------------------------------
 // Built-in wrappers: Option, Vec, Box, Arc, WithLocal
 // ---------------------------------------------------------------------------
 
 impl<T: GraphQLType> GraphQLType for Option<T> {
+    const SDL_TYPE_NAME: Option<&'static str> = T::SDL_TYPE_NAME;
+
     fn type_name() -> Cow<'static, str> {
         T::type_name()
     }
@@ -227,6 +267,8 @@ impl<T: OutputType> OutputType for Option<T> {}
 impl<T: InputType> InputType for Option<T> {}
 
 impl<T: GraphQLType> GraphQLType for Vec<T> {
+    const SDL_TYPE_NAME: Option<&'static str> = T::SDL_TYPE_NAME;
+
     fn type_name() -> Cow<'static, str> {
         T::type_name()
     }
@@ -244,6 +286,8 @@ impl<T: OutputType> OutputType for Vec<T> {}
 impl<T: InputType> InputType for Vec<T> {}
 
 impl<T: GraphQLType> GraphQLType for Box<T> {
+    const SDL_TYPE_NAME: Option<&'static str> = T::SDL_TYPE_NAME;
+
     fn type_name() -> Cow<'static, str> {
         T::type_name()
     }
@@ -261,6 +305,8 @@ impl<T: OutputType> OutputType for Box<T> where Box<T>: IntoValue {}
 impl<T: InputType> InputType for Box<T> where Box<T>: FromValue {}
 
 impl<T: GraphQLType> GraphQLType for Arc<T> {
+    const SDL_TYPE_NAME: Option<&'static str> = T::SDL_TYPE_NAME;
+
     fn type_name() -> Cow<'static, str> {
         T::type_name()
     }
@@ -277,6 +323,8 @@ impl<T: GraphQLType> GraphQLType for Arc<T> {
 impl<T: OutputType + TypedObject + 'static> OutputType for Arc<T> {}
 
 impl<T: GraphQLType> GraphQLType for WithLocal<T> {
+    const SDL_TYPE_NAME: Option<&'static str> = T::SDL_TYPE_NAME;
+
     fn type_name() -> Cow<'static, str> {
         T::type_name()
     }

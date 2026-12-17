@@ -1,5 +1,6 @@
 //! Unified derives: `#[derive(SimpleObject)]`, `#[derive(InputObject)]`,
-//! `#[derive(Enum)]`, and `#[derive(Scalar)]`.
+//! `#[derive(Enum)]`, `#[derive(Scalar)]`, `#[derive(Union)]`, and
+//! `#[derive(Interface)]`.
 //!
 //! Each derive emits:
 //! - value conversions (`TypedObject`, `IntoValue`, `FromValue`,
@@ -22,8 +23,9 @@ use crate::check;
 use crate::diag::Errors;
 use crate::emit::{self, CratePath, lazy};
 use crate::meta::{
-    DirectiveMask, Directives, MetaPath, emit_default_expr_to_ast, emit_implements_calls,
-    emit_opt_desc, emit_type_fn, extract_doc_comment, ident_name, parse_rename_rule, push_syn_err,
+    ArgDefault, DirectiveMask, Directives, MetaPath, emit_default_expr_to_ast,
+    emit_implements_calls, emit_opt_desc, emit_type_fn, extract_doc_comment, ident_name,
+    parse_rename_rule, push_syn_err,
 };
 use crate::names::{RenameRule, did_you_mean, strip_raw_owned};
 use crate::sdl::{Kind, Loaded, Schema, SchemaSource, TypeInfo};
@@ -633,6 +635,7 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
     const FIELD_ALLOWED: &[&str] = &[
         "name",
         "skip",
+        "unchecked",
         "deprecation",
         "shareable",
         "external",
@@ -743,6 +746,7 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
         span: Span,
         desc: Option<String>,
         skip: bool,
+        unchecked: bool,
         directives: Directives,
     }
 
@@ -751,6 +755,7 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
         let ident = field.ident.as_ref().expect("named field");
         let mut f_name: Option<(String, Span, Span)> = None;
         let mut skip = false;
+        let mut unchecked: Option<Span> = None;
         let mut f_dirs = Directives::default();
 
         for_each_graphql_attr(&field.attrs, &mut errors, |meta, errors| {
@@ -763,6 +768,10 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
                 if !check_dup(skip, meta.path.span(), "skip", errors) {
                     skip = true;
                 }
+            } else if meta.path.is_ident("unchecked") {
+                if !check_dup(unchecked.is_some(), meta.path.span(), "unchecked", errors) {
+                    unchecked = Some(meta.path.span());
+                }
             } else if !f_dirs.try_parse_meta_masked(meta, DirectiveMask::FIELD)? {
                 report_unknown_attr(meta, "#[graphql] on an output field", FIELD_ALLOWED, errors);
             }
@@ -774,6 +783,12 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
                 errors.at(
                     key_span,
                     "`skip` fields are hidden from GraphQL; remove `name`",
+                );
+            }
+            if let Some(unchecked_span) = unchecked {
+                errors.at(
+                    unchecked_span,
+                    "`skip` fields are hidden from GraphQL; remove `unchecked`",
                 );
             }
             if !f_dirs.items.is_empty() {
@@ -815,6 +830,7 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
             span,
             desc: extract_doc_comment(&field.attrs),
             skip,
+            unchecked: unchecked.is_some(),
             directives: f_dirs,
         });
     }
@@ -833,6 +849,7 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
     }
 
     let loaded = load_schema_source(schema_source, name_span, &mut errors);
+    let mut sdl_asserts = TokenStream::new();
     if let Some(schema) = &loaded.schema
         && let Some(info) = sdl_type(
             schema,
@@ -877,6 +894,16 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
                         check::output(&schema.index, &sdl_field.ty, &Shape::of(f.ty))
                     {
                         errors.spanned(f.ty, format!("field `{type_name}.{}`: {e}", f.name));
+                    } else if !f.unchecked {
+                        let coord = format!("field `{type_name}.{}`", f.name);
+                        check::emit_output_assert(
+                            krate,
+                            &schema.index,
+                            sdl_field.ty.as_ast(),
+                            f.ty,
+                            &coord,
+                            &mut sdl_asserts,
+                        );
                     }
                 }
             }
@@ -901,6 +928,8 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
     }
 
     let ident = &s.ident;
+    // Nested `const _: ()` items cannot name `Self` (E0401).
+    let sdl_asserts = check::replace_self(sdl_asserts, ident);
     if !errors.is_empty() {
         return finish_errors(
             &errors,
@@ -920,7 +949,7 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
 
     let meta = MetaPath::ServerSchema(krate);
     let register_field_types = lazy(|out| {
-        for f in fields.iter().filter(|f| !f.skip) {
+        for f in fields.iter().filter(|f| !f.skip && !f.unchecked) {
             emit_type_fn(
                 meta,
                 "register_output",
@@ -933,7 +962,7 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
     });
     let field_meta_exprs = lazy(|out| {
         let cs = Span::call_site();
-        for f in fields.iter().filter(|f| !f.skip) {
+        for f in fields.iter().filter(|f| !f.skip && !f.unchecked) {
             emit::punct(out, '.', Spacing::Alone, cs);
             emit::ident(out, "field", cs);
             emit::group(out, Delimiter::Parenthesis, cs, |a| {
@@ -980,11 +1009,15 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
 
         #[automatically_derived]
         impl #meta::GraphQLType for #ident {
+            const SDL_TYPE_NAME: ::core::option::Option<&'static str> =
+                ::core::option::Option::Some(#type_name);
+
             fn type_name() -> ::std::borrow::Cow<'static, str> {
                 ::std::borrow::Cow::Borrowed(#type_name)
             }
 
             fn register(__artemis_registry: &mut #meta::TypeRegistry) {
+                #sdl_asserts
                 if !__artemis_registry.begin_type(#type_name) {
                     return;
                 }
@@ -1030,6 +1063,7 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
         "default",
         "default_sdl",
         "skip",
+        "unchecked",
         "deprecation",
         "inaccessible",
         "tag",
@@ -1124,6 +1158,7 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
         default: DefaultKind,
         default_sdl: Option<LitStr>,
         skip: bool,
+        unchecked: bool,
         directives: Directives,
     }
 
@@ -1134,6 +1169,7 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
         let mut default = DefaultKind::None;
         let mut default_sdl: Option<(LitStr, Span)> = None;
         let mut skip = false;
+        let mut unchecked: Option<Span> = None;
         let mut f_dirs = Directives::default();
 
         for_each_graphql_attr(&field.attrs, &mut errors, |meta, errors| {
@@ -1179,6 +1215,10 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
                 if !check_dup(skip, meta.path.span(), "skip", errors) {
                     skip = true;
                 }
+            } else if meta.path.is_ident("unchecked") {
+                if !check_dup(unchecked.is_some(), meta.path.span(), "unchecked", errors) {
+                    unchecked = Some(meta.path.span());
+                }
             } else if !f_dirs.try_parse_meta_masked(meta, DirectiveMask::INPUT_VALUE)? {
                 report_unknown_attr(meta, "#[graphql] on an input field", FIELD_ALLOWED, errors);
             }
@@ -1212,6 +1252,12 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
                     "`skip` fields are not read from the input; remove `name`",
                 );
             }
+            if let Some(unchecked_span) = unchecked {
+                errors.at(
+                    unchecked_span,
+                    "`skip` fields are not read from the input; remove `unchecked`",
+                );
+            }
             if !f_dirs.items.is_empty() {
                 errors.at(
                     ident.span(),
@@ -1243,11 +1289,13 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
             default,
             default_sdl: default_sdl.map(|(lit, _)| lit),
             skip,
+            unchecked: unchecked.is_some(),
             directives: f_dirs,
         });
     }
 
     let loaded = load_schema_source(schema_source, name_span, &mut errors);
+    let mut sdl_asserts = TokenStream::new();
     if let Some(schema) = &loaded.schema
         && let Some(info) = sdl_type(
             schema,
@@ -1276,6 +1324,16 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
                         i.has_default || !matches!(f.default, DefaultKind::None),
                     ) {
                         errors.spanned(f.ty, format!("input field `{type_name}.{}`: {e}", f.name));
+                    } else if !f.unchecked {
+                        let coord = format!("input field `{type_name}.{}`", f.name);
+                        check::emit_input_assert(
+                            krate,
+                            &schema.index,
+                            i.ty.as_ast(),
+                            f.ty,
+                            &coord,
+                            &mut sdl_asserts,
+                        );
                     }
                 }
             }
@@ -1294,6 +1352,8 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
     }
 
     let ident = &s.ident;
+    // Nested `const _: ()` items cannot name `Self` (E0401).
+    let sdl_asserts = check::replace_self(sdl_asserts, ident);
     if !errors.is_empty() {
         return finish_errors(
             &errors,
@@ -1354,7 +1414,7 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
 
     let meta = MetaPath::ServerSchema(krate);
     let register_field_types = lazy(|out| {
-        for f in fields.iter().filter(|f| !f.skip) {
+        for f in fields.iter().filter(|f| !f.skip && !f.unchecked) {
             emit_type_fn(
                 meta,
                 "register_input",
@@ -1367,7 +1427,7 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
     });
     let field_meta_exprs = lazy(|out| {
         let cs = Span::call_site();
-        for f in fields.iter().filter(|f| !f.skip) {
+        for f in fields.iter().filter(|f| !f.skip && !f.unchecked) {
             emit::punct(out, '.', Spacing::Alone, cs);
             emit::ident(out, "field", cs);
             emit::group(out, Delimiter::Parenthesis, cs, |a| {
@@ -1427,11 +1487,15 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
 
         #[automatically_derived]
         impl #meta::GraphQLType for #ident {
+            const SDL_TYPE_NAME: ::core::option::Option<&'static str> =
+                ::core::option::Option::Some(#type_name);
+
             fn type_name() -> ::std::borrow::Cow<'static, str> {
                 ::std::borrow::Cow::Borrowed(#type_name)
             }
 
             fn register(__artemis_registry: &mut #meta::TypeRegistry) {
+                #sdl_asserts
                 if !__artemis_registry.begin_type(#type_name) {
                     return;
                 }
@@ -1731,6 +1795,9 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
         }
         #[automatically_derived]
         impl #meta::GraphQLType for #ident {
+            const SDL_TYPE_NAME: ::core::option::Option<&'static str> =
+                ::core::option::Option::Some(#type_name);
+
             fn type_name() -> ::std::borrow::Cow<'static, str> {
                 ::std::borrow::Cow::Borrowed(#type_name)
             }
@@ -2000,6 +2067,9 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
         }
         #[automatically_derived]
         impl #meta::GraphQLType for #ident {
+            const SDL_TYPE_NAME: ::core::option::Option<&'static str> =
+                ::core::option::Option::Some(#type_name);
+
             fn type_name() -> ::std::borrow::Cow<'static, str> {
                 ::std::borrow::Cow::Borrowed(#type_name)
             }
@@ -2053,5 +2123,793 @@ fn scalar_fallback(krate: CratePath<'_>, s: &ItemStruct, has_coercer: bool) -> T
                 __artemis_builder
             }
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Union & Interface (shared member helpers)
+// ---------------------------------------------------------------------------
+
+struct MemberVariant<'a> {
+    ident: &'a syn::Ident,
+    inner_ty: &'a Type,
+    unchecked: bool,
+}
+
+fn parse_member_variants<'a>(
+    item: &'a ItemEnum,
+    derive_name: &str,
+    errors: &mut Errors,
+) -> Vec<MemberVariant<'a>> {
+    let mut members = Vec::with_capacity(item.variants.len());
+    for v in &item.variants {
+        let mut unchecked = false;
+        for_each_graphql_attr(&v.attrs, errors, |meta, errors| {
+            if meta.path.is_ident("unchecked") {
+                if !check_dup(unchecked, meta.path.span(), "unchecked", errors) {
+                    unchecked = true;
+                }
+            } else {
+                report_unknown_attr(
+                    meta,
+                    &format!("#[graphql] on a `{derive_name}` variant"),
+                    &["unchecked"],
+                    errors,
+                );
+            }
+            Ok(())
+        });
+        match &v.fields {
+            Fields::Unnamed(u) if u.unnamed.len() == 1 => {
+                members.push(MemberVariant {
+                    ident: &v.ident,
+                    inner_ty: &u.unnamed[0].ty,
+                    unchecked,
+                });
+            }
+            _ => {
+                errors.spanned(
+                    v,
+                    format!("`{derive_name}` variants must be single-field tuple variants like `Variant(Type)`"),
+                );
+            }
+        }
+    }
+    members
+}
+
+fn emit_member_into_arms(
+    members: &[MemberVariant<'_>],
+    meta: MetaPath<'_>,
+    server: CratePath<'_>,
+    out: &mut TokenStream,
+) {
+    let cs = Span::call_site();
+    for m in members {
+        emit::ident(out, "Self", cs);
+        emit::colon2(out, cs);
+        m.ident.to_tokens(out);
+        emit::group(out, Delimiter::Parenthesis, cs, |p| {
+            emit::ident(p, "__artemis_inner", cs);
+        });
+        emit::punct(out, '=', Spacing::Joint, cs);
+        emit::punct(out, '>', Spacing::Alone, cs);
+        emit::group(out, Delimiter::Parenthesis, cs, |tup| {
+            server.emit(tup, cs);
+            emit::colon2(tup, cs);
+            emit::ident(tup, "IntoValue", cs);
+            emit::colon2(tup, cs);
+            emit::ident(tup, "into_value", cs);
+            emit::group(tup, Delimiter::Parenthesis, cs, |a| {
+                emit::ident(a, "__artemis_inner", cs);
+            });
+            emit::punct(tup, ',', Spacing::Alone, cs);
+            emit::punct(tup, '<', Spacing::Alone, cs);
+            m.inner_ty.to_tokens(tup);
+            emit::ident(tup, "as", cs);
+            meta.emit(tup, cs);
+            emit::colon2(tup, cs);
+            emit::ident(tup, "GraphQLType", cs);
+            emit::punct(tup, '>', Spacing::Alone, cs);
+            emit::colon2(tup, cs);
+            emit::ident(tup, "type_name", cs);
+            emit::group(tup, Delimiter::Parenthesis, cs, |_| {});
+        });
+        emit::punct(out, ',', Spacing::Alone, cs);
+    }
+}
+
+fn emit_abstract_into_value_body(
+    members: &[MemberVariant<'_>],
+    meta: MetaPath<'_>,
+    server: CratePath<'_>,
+) -> TokenStream {
+    if members.is_empty() {
+        quote!(match self {})
+    } else {
+        let into_arms = lazy(|out| emit_member_into_arms(members, meta, server, out));
+        quote! {
+            let (mut __artemis_value, __artemis_typename) = match self {
+                #into_arms
+            };
+            if let #server::Value::Object(ref mut __artemis_map) = __artemis_value {
+                __artemis_map.insert(
+                    ::std::string::String::from("__typename"),
+                    #server::Value::String(__artemis_typename.into_owned()),
+                );
+            }
+            __artemis_value
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Union
+// ---------------------------------------------------------------------------
+
+/// `#[derive(Union)]`.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn union(item: TokenStream) -> TokenStream {
+    const FALLBACK_TRAITS: &[Trait] = &[Trait::IntoValue, Trait::GraphQLType, Trait::OutputType];
+
+    let mut errors = Errors::default();
+    let e: ItemEnum = match syn::parse2::<Item>(item) {
+        Ok(Item::Enum(e)) => e,
+        Ok(other) => {
+            return wrong_item(
+                &other,
+                "`Union` can only be derived for enums with single-field tuple variants",
+                FALLBACK_TRAITS,
+            );
+        }
+        Err(e) => return e.to_compile_error(),
+    };
+    reject_generics(&e.generics, "Union", &mut errors);
+
+    let mut name_override: Option<(String, Span)> = None;
+    let mut schema_source: Option<SchemaSource> = None;
+    let mut crate_override: Option<Type> = None;
+    let mut directives = Directives::default();
+
+    for_each_graphql_attr(&e.attrs, &mut errors, |meta, errors| {
+        if meta.path.is_ident("name") {
+            let s: LitStr = meta.value()?.parse()?;
+            if !check_dup(name_override.is_some(), meta.path.span(), "name", errors) {
+                name_override = Some((s.value(), s.span()));
+            }
+        } else if meta.path.is_ident("schema") {
+            let parsed = parse_schema_attr(meta, errors);
+            if !check_dup(schema_source.is_some(), meta.path.span(), "schema", errors) {
+                schema_source = parsed;
+            }
+        } else if meta.path.is_ident("crate") {
+            let ty: Type = meta.value()?.parse()?;
+            if !check_dup(crate_override.is_some(), meta.path.span(), "crate", errors) {
+                crate_override = Some(ty);
+            }
+        } else if meta.path.is_ident("server_crate") {
+            skip_meta_rest(meta);
+            errors.spanned(&meta.path, "use `crate` instead of `server_crate`");
+        } else if directives.try_parse_meta_masked(meta, DirectiveMask::UNION)? {
+            // handled
+        } else {
+            skip_meta_rest(meta);
+            errors.spanned(&meta.path, "unknown attribute on `Union`");
+        }
+        Ok(())
+    });
+
+    let krate = crate_override
+        .as_ref()
+        .map_or(CratePath::Default, CratePath::Custom);
+    let (type_name, name_span) =
+        name_override.unwrap_or_else(|| (ident_name(&e.ident), e.ident.span()));
+    let container_desc = extract_doc_comment(&e.attrs);
+    let members = parse_member_variants(&e, "Union", &mut errors);
+
+    let loaded = load_schema_source(schema_source, name_span, &mut errors);
+    let mut sdl_asserts = TokenStream::new();
+    if let Some(schema) = &loaded.schema
+        && let Some(info) = sdl_type(
+            schema,
+            &type_name,
+            name_span,
+            Kind::Union,
+            "Union",
+            &mut errors,
+        )
+    {
+        let sdl_members: Vec<&str> = info
+            .members
+            .iter()
+            .map(artemis_parser::CompactStr::as_str)
+            .collect();
+        for m in &members {
+            if !m.unchecked {
+                check::emit_union_member_assert(
+                    krate,
+                    &type_name,
+                    &sdl_members,
+                    &m.ident.to_string(),
+                    m.inner_ty,
+                    &mut sdl_asserts,
+                );
+            }
+        }
+    }
+
+    let ident = &e.ident;
+    // Nested `const _: ()` items cannot name `Self` (E0401).
+    let sdl_asserts = check::replace_self(sdl_asserts, ident);
+    if !errors.is_empty() {
+        return finish_errors(
+            &errors,
+            fallback(krate, ident, &e.generics, FALLBACK_TRAITS),
+        );
+    }
+
+    let meta = MetaPath::ServerSchema(krate);
+    let into_value_body = emit_abstract_into_value_body(&members, meta, krate);
+
+    let register_members = lazy(|out| {
+        for m in &members {
+            emit_type_fn(
+                meta,
+                "register_output",
+                m.inner_ty,
+                Some("__artemis_registry"),
+                true,
+                out,
+            );
+        }
+    });
+
+    let member_calls = lazy(|out| {
+        let cs = Span::call_site();
+        for m in &members {
+            emit::punct(out, '.', Spacing::Alone, cs);
+            emit::ident(out, "member", cs);
+            emit::group(out, Delimiter::Parenthesis, cs, |a| {
+                emit::punct(a, '<', Spacing::Alone, cs);
+                m.inner_ty.to_tokens(a);
+                emit::ident(a, "as", cs);
+                meta.emit(a, cs);
+                emit::colon2(a, cs);
+                emit::ident(a, "GraphQLType", cs);
+                emit::punct(a, '>', Spacing::Alone, cs);
+                emit::colon2(a, cs);
+                emit::ident(a, "type_name", cs);
+                emit::group(a, Delimiter::Parenthesis, cs, |_| {});
+            });
+        }
+    });
+
+    let container_desc_call = lazy(|out| emit_opt_desc(container_desc.as_deref(), out));
+    let container_dir_calls = lazy(|out| directives.emit_calls(meta, out));
+    let tracking = lazy(|out| loaded.emit_tracking(out));
+
+    quote! {
+        #[automatically_derived]
+        #[allow(deprecated)]
+        impl #krate::IntoValue for #ident {
+            fn into_value(self) -> #krate::Value {
+                #into_value_body
+            }
+        }
+
+        #[automatically_derived]
+        impl #krate::IntoValue for ::std::boxed::Box<#ident> {
+            #[inline]
+            fn into_value(self) -> #krate::Value {
+                (*self).into_value()
+            }
+        }
+
+        #[automatically_derived]
+        impl #meta::GraphQLType for #ident {
+            const SDL_TYPE_NAME: ::core::option::Option<&'static str> =
+                ::core::option::Option::Some(#type_name);
+
+            fn type_name() -> ::std::borrow::Cow<'static, str> {
+                ::std::borrow::Cow::Borrowed(#type_name)
+            }
+
+            fn register(__artemis_registry: &mut #meta::TypeRegistry) {
+                #sdl_asserts
+                if !__artemis_registry.begin_type(#type_name) {
+                    return;
+                }
+                #register_members
+                __artemis_registry.register_union(
+                    #meta::UnionMeta::new(#type_name)
+                        #container_desc_call
+                        #container_dir_calls
+                        #member_calls
+                );
+            }
+        }
+
+        #[automatically_derived]
+        impl #meta::OutputType for #ident {}
+
+        #tracking
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Interface
+// ---------------------------------------------------------------------------
+
+struct InterfaceArg {
+    name: String,
+    name_span: Span,
+    ty: Type,
+    desc: Option<String>,
+    default: Option<ArgDefault>,
+    directives: Directives,
+}
+
+struct InterfaceField {
+    name: String,
+    name_span: Span,
+    ty: Type,
+    desc: Option<String>,
+    args: Vec<InterfaceArg>,
+    directives: Directives,
+}
+
+/// `#[derive(Interface)]`.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn interface(item: TokenStream) -> TokenStream {
+    const FALLBACK_TRAITS: &[Trait] = &[Trait::IntoValue, Trait::GraphQLType, Trait::OutputType];
+
+    let mut errors = Errors::default();
+    let e: ItemEnum = match syn::parse2::<Item>(item) {
+        Ok(Item::Enum(e)) => e,
+        Ok(other) => {
+            return wrong_item(
+                &other,
+                "`Interface` can only be derived for enums with single-field tuple variants",
+                FALLBACK_TRAITS,
+            );
+        }
+        Err(e) => return e.to_compile_error(),
+    };
+    reject_generics(&e.generics, "Interface", &mut errors);
+
+    let mut name_override: Option<(String, Span)> = None;
+    let mut schema_source: Option<SchemaSource> = None;
+    let mut crate_override: Option<Type> = None;
+    let mut directives = Directives::default();
+    let mut implements: Vec<LitStr> = Vec::new();
+    let mut iface_fields: Vec<InterfaceField> = Vec::new();
+
+    for_each_graphql_attr(&e.attrs, &mut errors, |meta, errors| {
+        if meta.path.is_ident("name") {
+            let s: LitStr = meta.value()?.parse()?;
+            if !check_dup(name_override.is_some(), meta.path.span(), "name", errors) {
+                name_override = Some((s.value(), s.span()));
+            }
+        } else if meta.path.is_ident("schema") {
+            let parsed = parse_schema_attr(meta, errors);
+            if !check_dup(schema_source.is_some(), meta.path.span(), "schema", errors) {
+                schema_source = parsed;
+            }
+        } else if meta.path.is_ident("implements") {
+            let s: LitStr = meta.value()?.parse()?;
+            implements.push(s);
+        } else if meta.path.is_ident("crate") {
+            let ty: Type = meta.value()?.parse()?;
+            if !check_dup(crate_override.is_some(), meta.path.span(), "crate", errors) {
+                crate_override = Some(ty);
+            }
+        } else if meta.path.is_ident("server_crate") {
+            skip_meta_rest(meta);
+            errors.spanned(&meta.path, "use `crate` instead of `server_crate`");
+        } else if meta.path.is_ident("field") {
+            let mut f_name: Option<LitStr> = None;
+            let mut f_ty: Option<Type> = None;
+            let mut f_desc: Option<String> = None;
+            let mut f_args: Vec<InterfaceArg> = Vec::new();
+            let mut f_dirs = Directives::default();
+
+            meta.parse_nested_meta(|nested| {
+                if nested.path.is_ident("name") {
+                    let s: LitStr = nested.value()?.parse()?;
+                    if f_name.is_some() {
+                        return Err(nested.error("`name` cannot be specified more than once"));
+                    }
+                    f_name = Some(s);
+                    Ok(())
+                } else if nested.path.is_ident("ty") {
+                    let s: LitStr = nested.value()?.parse()?;
+                    if f_ty.is_some() {
+                        return Err(nested.error("`ty` cannot be specified more than once"));
+                    }
+                    f_ty = Some(s.parse()?);
+                    Ok(())
+                } else if nested.path.is_ident("desc") {
+                    let s: LitStr = nested.value()?.parse()?;
+                    if f_desc.is_some() {
+                        return Err(nested.error("`desc` cannot be specified more than once"));
+                    }
+                    f_desc = Some(s.value());
+                    Ok(())
+                } else if nested.path.is_ident("arg") {
+                    let mut a_name: Option<LitStr> = None;
+                    let mut a_ty: Option<Type> = None;
+                    let mut a_desc: Option<String> = None;
+                    let mut a_default: Option<ArgDefault> = None;
+                    let mut a_dirs = Directives::default();
+
+                    nested.parse_nested_meta(|am| {
+                        if am.path.is_ident("name") {
+                            let s: LitStr = am.value()?.parse()?;
+                            if a_name.is_some() {
+                                return Err(am.error("`name` cannot be specified more than once"));
+                            }
+                            a_name = Some(s);
+                            Ok(())
+                        } else if am.path.is_ident("ty") {
+                            let s: LitStr = am.value()?.parse()?;
+                            if a_ty.is_some() {
+                                return Err(am.error("`ty` cannot be specified more than once"));
+                            }
+                            a_ty = Some(s.parse()?);
+                            Ok(())
+                        } else if am.path.is_ident("desc") {
+                            let s: LitStr = am.value()?.parse()?;
+                            if a_desc.is_some() {
+                                return Err(am.error("`desc` cannot be specified more than once"));
+                            }
+                            a_desc = Some(s.value());
+                            Ok(())
+                        } else if am.path.is_ident("default") {
+                            let expr: Expr = am.value()?.parse()?;
+                            ArgDefault::set_expr(&mut a_default, expr, am.path.span())
+                        } else if am.path.is_ident("default_sdl") {
+                            let lit: LitStr = am.value()?.parse()?;
+                            ArgDefault::set_sdl(&mut a_default, lit, am.path.span())
+                        } else if a_dirs.try_parse_meta_masked(&am, DirectiveMask::INPUT_VALUE)? {
+                            Ok(())
+                        } else {
+                            Err(am.error("unknown attribute inside `arg(...)`"))
+                        }
+                    })?;
+
+                    let a_name = a_name
+                        .ok_or_else(|| nested.error("`arg(...)` requires `name = \"...\"`"))?;
+                    let a_ty =
+                        a_ty.ok_or_else(|| nested.error("`arg(...)` requires `ty = \"...\"`"))?;
+                    f_args.push(InterfaceArg {
+                        name_span: a_name.span(),
+                        name: a_name.value(),
+                        ty: a_ty,
+                        desc: a_desc,
+                        default: a_default,
+                        directives: a_dirs,
+                    });
+                    Ok(())
+                } else if f_dirs.try_parse_meta_masked(&nested, DirectiveMask::FIELD)? {
+                    Ok(())
+                } else {
+                    Err(nested.error("unknown attribute inside `field(...)`"))
+                }
+            })?;
+
+            let f_name =
+                f_name.ok_or_else(|| meta.error("`field(...)` requires `name = \"...\"`"))?;
+            let f_ty = f_ty.ok_or_else(|| meta.error("`field(...)` requires `ty = \"...\"`"))?;
+            iface_fields.push(InterfaceField {
+                name_span: f_name.span(),
+                name: f_name.value(),
+                ty: f_ty,
+                desc: f_desc,
+                args: f_args,
+                directives: f_dirs,
+            });
+        } else if directives.try_parse_meta_masked(meta, DirectiveMask::INTERFACE)? {
+            // handled
+        } else {
+            skip_meta_rest(meta);
+            errors.spanned(&meta.path, "unknown attribute on `Interface`");
+        }
+        Ok(())
+    });
+
+    let krate = crate_override
+        .as_ref()
+        .map_or(CratePath::Default, CratePath::Custom);
+    let (type_name, name_span) =
+        name_override.unwrap_or_else(|| (ident_name(&e.ident), e.ident.span()));
+    let container_desc = extract_doc_comment(&e.attrs);
+    let members = parse_member_variants(&e, "Interface", &mut errors);
+
+    let loaded = load_schema_source(schema_source, name_span, &mut errors);
+    let mut sdl_asserts = TokenStream::new();
+    if let Some(schema) = &loaded.schema
+        && let Some(info) = sdl_type(
+            schema,
+            &type_name,
+            name_span,
+            Kind::Interface,
+            "Interface",
+            &mut errors,
+        )
+    {
+        let implementors = schema.index.interface_implementors(&type_name);
+        for m in &members {
+            if !m.unchecked {
+                check::emit_interface_member_assert(
+                    krate,
+                    &type_name,
+                    &implementors,
+                    &m.ident.to_string(),
+                    m.inner_ty,
+                    &mut sdl_asserts,
+                );
+            }
+        }
+        for imp_lit in &implements {
+            let parent = imp_lit.value();
+            if !info.interfaces.iter().any(|i| i == &parent) {
+                errors.at(
+                    imp_lit.span(),
+                    format!("interface `{type_name}` does not implement `{parent}` in the schema"),
+                );
+            }
+        }
+        for f in &iface_fields {
+            match info.field(&f.name) {
+                None => errors.at(
+                    f.name_span,
+                    format!(
+                        "interface `{type_name}` has no field `{}`{}",
+                        f.name,
+                        did_you_mean(&f.name, info.fields.iter().map(|s| s.name.as_str()))
+                    ),
+                ),
+                Some(sdl_field) => {
+                    if let Err(err) = check::output(&schema.index, &sdl_field.ty, &Shape::of(&f.ty))
+                    {
+                        errors.spanned(
+                            &f.ty,
+                            format!("interface field `{type_name}.{}`: {err}", f.name),
+                        );
+                    } else {
+                        let coord = format!("interface field `{type_name}.{}`", f.name);
+                        check::emit_output_assert(
+                            krate,
+                            &schema.index,
+                            sdl_field.ty.as_ast(),
+                            &f.ty,
+                            &coord,
+                            &mut sdl_asserts,
+                        );
+                    }
+                    for arg in &f.args {
+                        match sdl_field.args.iter().find(|a| a.name == arg.name) {
+                            None => errors.at(
+                                arg.name_span,
+                                format!(
+                                    "interface field `{type_name}.{}` has no argument `{}`{}",
+                                    f.name,
+                                    arg.name,
+                                    did_you_mean(
+                                        &arg.name,
+                                        sdl_field.args.iter().map(|a| a.name.as_str()),
+                                    )
+                                ),
+                            ),
+                            Some(sdl_arg) => {
+                                if let Err(err) = check::input(
+                                    &schema.index,
+                                    &sdl_arg.ty,
+                                    &Shape::of(&arg.ty),
+                                    sdl_arg.has_default || arg.default.is_some(),
+                                ) {
+                                    errors.spanned(
+                                        &arg.ty,
+                                        format!(
+                                            "argument `{}` of interface field `{type_name}.{}`: {err}",
+                                            arg.name, f.name
+                                        ),
+                                    );
+                                } else {
+                                    let coord = format!(
+                                        "argument `{}` of interface field `{type_name}.{}`",
+                                        arg.name, f.name
+                                    );
+                                    check::emit_input_assert(
+                                        krate,
+                                        &schema.index,
+                                        sdl_arg.ty.as_ast(),
+                                        &arg.ty,
+                                        &coord,
+                                        &mut sdl_asserts,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    for sdl_arg in sdl_field.args.iter().filter(|a| a.is_required()) {
+                        if !f.args.iter().any(|a| a.name == sdl_arg.name) {
+                            errors.at(
+                                f.name_span,
+                                format!(
+                                    "interface field `{type_name}.{}` has a required argument `{}: {}` missing from `field(...)`",
+                                    f.name, sdl_arg.name, sdl_arg.ty
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let ident = &e.ident;
+    // Nested `const _: ()` items cannot name `Self` (E0401).
+    let sdl_asserts = check::replace_self(sdl_asserts, ident);
+    if !errors.is_empty() {
+        return finish_errors(
+            &errors,
+            fallback(krate, ident, &e.generics, FALLBACK_TRAITS),
+        );
+    }
+
+    let meta = MetaPath::ServerSchema(krate);
+    let into_value_body = emit_abstract_into_value_body(&members, meta, krate);
+
+    let register_members = lazy(|out| {
+        let cs = Span::call_site();
+        for m in &members {
+            emit_type_fn(
+                meta,
+                "register_output",
+                m.inner_ty,
+                Some("__artemis_registry"),
+                true,
+                out,
+            );
+            emit::ident(out, "__artemis_registry", cs);
+            emit::punct(out, '.', Spacing::Alone, cs);
+            emit::ident(out, "add_interface_impl", cs);
+            emit::group(out, Delimiter::Parenthesis, cs, |a| {
+                emit::punct(a, '<', Spacing::Alone, cs);
+                m.inner_ty.to_tokens(a);
+                emit::ident(a, "as", cs);
+                meta.emit(a, cs);
+                emit::colon2(a, cs);
+                emit::ident(a, "GraphQLType", cs);
+                emit::punct(a, '>', Spacing::Alone, cs);
+                emit::colon2(a, cs);
+                emit::ident(a, "type_name", cs);
+                emit::group(a, Delimiter::Parenthesis, cs, |_| {});
+                emit::punct(a, ',', Spacing::Alone, cs);
+                emit::str_lit(a, &type_name, cs);
+            });
+            emit::punct(out, ';', Spacing::Alone, cs);
+        }
+    });
+
+    let register_field_types = lazy(|out| {
+        for f in &iface_fields {
+            emit_type_fn(
+                meta,
+                "register_output",
+                &f.ty,
+                Some("__artemis_registry"),
+                true,
+                out,
+            );
+            for a in &f.args {
+                emit_type_fn(
+                    meta,
+                    "register_input",
+                    &a.ty,
+                    Some("__artemis_registry"),
+                    true,
+                    out,
+                );
+            }
+        }
+    });
+
+    let field_meta_exprs = lazy(|out| {
+        let cs = Span::call_site();
+        for f in &iface_fields {
+            emit::punct(out, '.', Spacing::Alone, cs);
+            emit::ident(out, "field", cs);
+            emit::group(out, Delimiter::Parenthesis, cs, |a| {
+                meta.emit(a, cs);
+                emit::colon2(a, cs);
+                emit::ident(a, "FieldMeta", cs);
+                emit::colon2(a, cs);
+                emit::ident(a, "new", cs);
+                emit::group(a, Delimiter::Parenthesis, cs, |n| {
+                    emit::str_lit(n, &f.name, cs);
+                    emit::punct(n, ',', Spacing::Alone, cs);
+                    emit_type_fn(meta, "output_type_ref", &f.ty, None, false, n);
+                });
+                emit_opt_desc(f.desc.as_deref(), a);
+                for arg in &f.args {
+                    emit::punct(a, '.', Spacing::Alone, cs);
+                    emit::ident(a, "arg", cs);
+                    emit::group(a, Delimiter::Parenthesis, cs, |aa| {
+                        meta.emit(aa, cs);
+                        emit::colon2(aa, cs);
+                        emit::ident(aa, "InputValueMeta", cs);
+                        emit::colon2(aa, cs);
+                        emit::ident(aa, "new", cs);
+                        emit::group(aa, Delimiter::Parenthesis, cs, |an| {
+                            emit::str_lit(an, &arg.name, cs);
+                            emit::punct(an, ',', Spacing::Alone, cs);
+                            emit_type_fn(meta, "input_type_ref", &arg.ty, None, false, an);
+                        });
+                        emit_opt_desc(arg.desc.as_deref(), aa);
+                        if let Some(def) = &arg.default {
+                            def.emit_call(meta, krate, aa);
+                        }
+                        arg.directives.emit_calls(meta, aa);
+                    });
+                }
+                f.directives.emit_calls(meta, a);
+            });
+        }
+    });
+
+    let container_desc_call = lazy(|out| emit_opt_desc(container_desc.as_deref(), out));
+    let container_dir_calls = lazy(|out| directives.emit_calls(meta, out));
+    let implements_calls = lazy(|out| emit_implements_calls(&implements, out));
+    let tracking = lazy(|out| loaded.emit_tracking(out));
+
+    quote! {
+        #[automatically_derived]
+        #[allow(deprecated)]
+        impl #krate::IntoValue for #ident {
+            fn into_value(self) -> #krate::Value {
+                #into_value_body
+            }
+        }
+
+        #[automatically_derived]
+        impl #krate::IntoValue for ::std::boxed::Box<#ident> {
+            #[inline]
+            fn into_value(self) -> #krate::Value {
+                (*self).into_value()
+            }
+        }
+
+        #[automatically_derived]
+        impl #meta::GraphQLType for #ident {
+            const SDL_TYPE_NAME: ::core::option::Option<&'static str> =
+                ::core::option::Option::Some(#type_name);
+
+            fn type_name() -> ::std::borrow::Cow<'static, str> {
+                ::std::borrow::Cow::Borrowed(#type_name)
+            }
+
+            fn register(__artemis_registry: &mut #meta::TypeRegistry) {
+                #sdl_asserts
+                if !__artemis_registry.begin_type(#type_name) {
+                    return;
+                }
+                #register_field_types
+                __artemis_registry.register_interface(
+                    #meta::InterfaceMeta::new(#type_name)
+                        #container_desc_call
+                        #implements_calls
+                        #container_dir_calls
+                        #field_meta_exprs
+                );
+                #register_members
+            }
+        }
+
+        #[automatically_derived]
+        impl #meta::OutputType for #ident {}
+
+        #tracking
     }
 }

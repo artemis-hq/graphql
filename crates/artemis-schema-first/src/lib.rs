@@ -1,7 +1,7 @@
 //! Schema-first proc macros for [`artemis-server`]: resolver and entity registration
 //! with typed argument, parent and context extraction, derives for output
-//! objects (`SimpleObject`), input objects, enums and scalars, and
-//! compile-time checks against the SDL.
+//! objects (`SimpleObject`), input objects, enums, scalars, unions and
+//! interfaces, and compile-time checks against the SDL.
 //!
 //! The macros only generate calls a user could write by hand: every
 //! expansion is plain calls into `artemis-server`'s public API
@@ -221,13 +221,14 @@
 //!
 //! # Derives
 //!
-//! The four derives here (`SimpleObject`, `InputObject`, `Enum`, `Scalar`) are
-//! the single unified derives shared across all Artemis tiers —
-//! `artemis-code-first` re-exports these exact macros. Each derive emits both
-//! the `artemis-server` value conversions and `artemis_server::schema`
-//! metadata (`GraphQLType`, `OutputType`, `InputType`), so a type derived once
-//! works in runtime closures, `#[resolvers]`, `artemis-codegenerator`
-//! (`Config::map_type`), and `artemis_code_first::Schema` without needing a dependency on
+//! All six derives here (`SimpleObject`, `InputObject`, `Enum`, `Scalar`,
+//! `Union`, `Interface`) are the single unified derives shared across all
+//! Artemis tiers — `artemis-code-first` re-exports these exact macros. Each
+//! derive emits both the `artemis-server` value conversions and
+//! `artemis_server::schema` metadata (`GraphQLType`, `OutputType`,
+//! `InputType`), so a type derived once works in runtime closures,
+//! `#[resolvers]`, `artemis-codegenerator` (`Config::map_type`), and
+//! `artemis_code_first::Schema` without needing a dependency on
 //! `artemis-code-first`.
 //!
 //! - [`SimpleObject`] (structs with named fields): `TypedObject`, `IntoValue`,
@@ -237,7 +238,10 @@
 //!   `ctx.parent::<T>()`, and registered in a code-first schema. Fields are
 //!   camelCased by default; `#[graphql(skip)]` hides Rust-only fields from
 //!   GraphQL responses and schema metadata while keeping them accessible on
-//!   the typed parent; `#[graphql(resolvers = "a")]` (or
+//!   the typed parent; `#[graphql(unchecked)]` opts a field out of compile-time
+//!   `GraphQLType` checking (the field is still serialized, but is left out of
+//!   `GraphQLType` schema metadata, so a code-first schema does not expose
+//!   it); `#[graphql(resolvers = "a")]` (or
 //!   `resolvers = ["a", "b"]`) declares SDL fields served by field resolvers
 //!   when compile-time SDL checking is enabled; `#[graphql(complex)]` invokes
 //!   a same-crate `#[object(complex)] impl Self`; federation directives such as
@@ -248,10 +252,13 @@
 //!   (camelCased) with `input_field`; `Option` fields are optional,
 //!   `#[graphql(default)]` / `#[graphql(default = expr)]` fill absent fields,
 //!   `#[graphql(default_sdl = "...")]` sets an explicit SDL constant default,
-//!   `#[graphql(one_of)]` attaches `@oneOf`, and `#[graphql(skip)]` always
-//!   uses `Default::default()` (omitted from GraphQL input and schema
-//!   metadata; takes neither `default`, `default_sdl`, `name`, nor
-//!   directives).
+//!   `#[graphql(one_of)]` attaches `@oneOf`, `#[graphql(unchecked)]` opts a
+//!   field out of compile-time `GraphQLType` checking (it is still read, but is
+//!   left out of `GraphQLType` schema metadata, so a code-first schema does not
+//!   expose it), and `#[graphql(skip)]`
+//!   always uses `Default::default()` (omitted from GraphQL input and schema
+//!   metadata; takes neither `default`, `default_sdl`, `name`, `unchecked`,
+//!   nor directives).
 //! - [`Enum`] (unit-only enums): `FromValue`, `IntoValue`, `AsFieldValue`,
 //!   `GraphQLType`, `InputType`, and `OutputType`; values are
 //!   `SCREAMING_SNAKE_CASE` (`InStock` → `IN_STOCK`), one per variant.
@@ -261,6 +268,18 @@
 //!   `#[graphql(serialize = f, parse = g)]`, emits `register_scalar` (for
 //!   schema-first `ServerBuilder::register`) and registers the coercer
 //!   automatically when used in a code-first schema.
+//! - [`Union`] (enums of single-field tuple variants `Variant(MemberType)`):
+//!   `IntoValue` (for `Self` and `Box<Self>`, preserving concrete `__typename`
+//!   for both `TypedObject` and `Value::Object` members), `GraphQLType`, and
+//!   `OutputType`. With a schema path, verifies the type is a `union` in the
+//!   SDL and that every variant's inner type is a member of that union.
+//! - [`Interface`] (enums of single-field tuple variants `Variant(ImplType)`):
+//!   `IntoValue` (for `Self` and `Box<Self>`, preserving concrete `__typename`),
+//!   `GraphQLType`, and `OutputType`. With a schema path, verifies the type is
+//!   an `interface` in the SDL, that every variant's inner type is an object
+//!   type implementing that interface, and (when `#[graphql(field(...))]`
+//!   declarations are present) that declared interface fields and arguments
+//!   match the SDL.
 //!
 //! Names are overridable with `#[graphql(name = "...")]` (type, field,
 //! variant) and `#[graphql(rename_all = "...")]` (`camelCase`,
@@ -308,11 +327,24 @@
 //!   type/nullability/list-ness, or missing an SDL field not listed in
 //!   `#[graphql(resolvers = ...)]`; an input object field or enum value missing
 //!   from the SDL, a required input field or an enum value without a Rust
-//!   counterpart, or a type of the wrong kind.
+//!   counterpart, a union variant whose inner type is not a member of the SDL
+//!   union, an interface variant whose inner type does not implement the SDL
+//!   interface (or a `field(...)` declaration that does not match the SDL), or
+//!   a type of the wrong kind;
+//! - user-defined Rust types and custom scalars: zero-cost `const` assertions
+//!   verify both input/output direction (`OutputType` / `InputType`) and the
+//!   GraphQL type name (`GraphQLType::SDL_TYPE_NAME`), catching mismatches such
+//!   as `DateTime` where SDL expects `Decimal`, returning `Book` for an
+//!   `Author!` field, passing `WrongInput` for `BookFilter!`, or using an
+//!   output-only scalar in an input position.
 //!
-//! What only rustc can tell (user types, aliases, `Value`) is accepted
-//! here; the server's startup verification remains the safety net, and
-//! is the only check when no schema path is configured. Schema files, and
+//! `artemis_server::Value` (and `OrderedMap<String, Value>`, plus
+//! `ResolvedValue` in output positions) acts as a wildcard and always passes;
+//! for custom `IntoValue` / `FromValue` types that do not implement
+//! `GraphQLType`, put `#[graphql(unchecked)]` on the field, parameter, or
+//! resolver function to opt out. When no schema path is configured, no
+//! `const` assertions are emitted for resolvers and the server's startup
+//! verification remains the safety net. Schema files, and
 //! `Cargo.toml` when the macro read its `[package.metadata.artemis]`
 //! (found or not), are `include_str!`ed by the expansion so Cargo re-runs
 //! the macros when they change. A file *added* to a schema directory is
@@ -854,4 +886,111 @@ pub fn derive_enum(item: TokenStream) -> TokenStream {
 #[proc_macro_derive(Scalar, attributes(graphql))]
 pub fn derive_scalar(item: TokenStream) -> TokenStream {
     artemis_macros_impl::derive_scalar(item.into()).into()
+}
+
+/// Derive `IntoValue` (for `Self` and `Box<Self>`), `GraphQLType`, and
+/// `OutputType` for an enum of single-field tuple variants representing a
+/// GraphQL union (re-exported identically by `artemis-code-first`).
+///
+/// When a schema path is configured (`#[graphql(schema = "...")]` or
+/// `[package.metadata.artemis] schema`), verifies at compile time that the
+/// type is a `union` in the SDL and that each variant's inner type is a member
+/// of that union.
+///
+/// ```
+/// use artemis_schema_first::{SimpleObject, Union};
+/// use artemis_server::{Request, Server};
+///
+/// #[derive(SimpleObject)]
+/// struct Book { title: String }
+///
+/// #[derive(SimpleObject)]
+/// struct Author { name: String }
+///
+/// #[derive(Union)]
+/// enum SearchResult {
+///     Book(Book),
+///     Author(Author),
+/// }
+///
+/// let server = Server::builder()
+///     .sdl("
+///         type Query { search: [SearchResult!]! }
+///         union SearchResult = Book | Author
+///         type Book { title: String! }
+///         type Author { name: String! }
+///     ")
+///     .query("search", |_| Ok(vec![
+///         SearchResult::Book(Book { title: "Dune".into() }),
+///         SearchResult::Author(Author { name: "Frank Herbert".into() }),
+///     ]))
+///     .build()
+///     .unwrap();
+///
+/// let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+/// let resp = rt.block_on(server.execute(Request::new(
+///     "{ search { __typename ... on Book { title } ... on Author { name } } }"
+/// )));
+/// assert_eq!(
+///     resp.to_json_string(),
+///     r#"{"data":{"search":[{"__typename":"Book","title":"Dune"},{"__typename":"Author","name":"Frank Herbert"}]}}"#
+/// );
+/// ```
+#[proc_macro_derive(Union, attributes(graphql))]
+pub fn derive_union(item: TokenStream) -> TokenStream {
+    artemis_macros_impl::derive_union(item.into()).into()
+}
+
+/// Derive `IntoValue` (for `Self` and `Box<Self>`), `GraphQLType`, and
+/// `OutputType` for an enum of single-field tuple variants representing a
+/// GraphQL interface (re-exported identically by `artemis-code-first`).
+///
+/// When a schema path is configured (`#[graphql(schema = "...")]` or
+/// `[package.metadata.artemis] schema`), verifies at compile time that the
+/// type is an `interface` in the SDL, that each variant's inner type is an
+/// object type implementing that interface, and (when `#[graphql(field(...))]`
+/// declarations are present) that those fields and arguments match the SDL.
+///
+/// ```
+/// use artemis_schema_first::{Interface, SimpleObject};
+/// use artemis_server::{Request, Server};
+///
+/// #[derive(SimpleObject)]
+/// struct Book { id: String, title: String }
+///
+/// #[derive(SimpleObject)]
+/// struct Author { id: String, name: String }
+///
+/// #[derive(Interface)]
+/// enum Node {
+///     Book(Book),
+///     Author(Author),
+/// }
+///
+/// let server = Server::builder()
+///     .sdl("
+///         type Query { nodes: [Node!]! }
+///         interface Node { id: ID! }
+///         type Book implements Node { id: ID! title: String! }
+///         type Author implements Node { id: ID! name: String! }
+///     ")
+///     .query("nodes", |_| Ok(vec![
+///         Node::Book(Book { id: "b1".into(), title: "Dune".into() }),
+///         Node::Author(Author { id: "a1".into(), name: "Frank Herbert".into() }),
+///     ]))
+///     .build()
+///     .unwrap();
+///
+/// let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+/// let resp = rt.block_on(server.execute(Request::new(
+///     "{ nodes { __typename id ... on Book { title } ... on Author { name } } }"
+/// )));
+/// assert_eq!(
+///     resp.to_json_string(),
+///     r#"{"data":{"nodes":[{"__typename":"Book","id":"b1","title":"Dune"},{"__typename":"Author","id":"a1","name":"Frank Herbert"}]}}"#
+/// );
+/// ```
+#[proc_macro_derive(Interface, attributes(graphql))]
+pub fn derive_interface(item: TokenStream) -> TokenStream {
+    artemis_macros_impl::derive_interface(item.into()).into()
 }

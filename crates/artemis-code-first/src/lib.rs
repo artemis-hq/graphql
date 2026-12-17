@@ -9,11 +9,11 @@
 //! metadata traits in [`artemis_server::schema`] ([`GraphQLType`],
 //! [`OutputType`], [`InputType`], [`ObjectType`], [`ComplexObject`],
 //! [`ObjectExtension`], [`SubscriptionType`]) and
-//! [`artemis_server::ServerBuilder`] calls. The four data-type derives
-//! (`SimpleObject`, `InputObject`, `Enum`, `Scalar`) are re-exported directly
-//! from `artemis-schema-first`, so a type derived once works in every tier.
-//! Built-in scalar conversions (including [`Id`], re-exported from
-//! `artemis-server`) follow
+//! [`artemis_server::ServerBuilder`] calls. All six data-type derives
+//! (`SimpleObject`, `InputObject`, `Enum`, `Scalar`, `Union`, `Interface`) are
+//! re-exported directly from `artemis-schema-first`, so a type derived once
+//! works in every tier. Built-in scalar conversions (including [`Id`],
+//! re-exported from `artemis-server`) follow
 //! [`artemis_server`'s built-in scalar mapping](artemis_server#built-in-scalar-mapping).
 
 mod schema;
@@ -31,14 +31,14 @@ pub use artemis_server::{Id, LocalContext, LocalContextUpdate, WithLocal};
 pub use schema::{Schema, SchemaBuilder};
 pub use types::{External, ExternalType};
 
-/// Code-first proc macros (`#[object]`, `Union`, `Interface`) and the unified
-/// data-type derives (`SimpleObject`, `InputObject`, `Enum`, `Scalar`,
-/// re-exported from `artemis-schema-first`). Enabled by the default `macros`
-/// feature.
+/// Code-first `#[object]` attribute macro and the six unified data-type
+/// derives (`SimpleObject`, `InputObject`, `Enum`, `Scalar`, `Union`,
+/// `Interface`, re-exported from `artemis-schema-first`). Enabled by the
+/// default `macros` feature.
 #[cfg(feature = "macros")]
-pub use artemis_code_first_macros::{Interface, Union, object};
+pub use artemis_code_first_macros::object;
 #[cfg(feature = "macros")]
-pub use artemis_schema_first::{Enum, InputObject, Scalar, SimpleObject};
+pub use artemis_schema_first::{Enum, InputObject, Interface, Scalar, SimpleObject, Union};
 
 /// Re-exports used by macro expansions so callers do not need extra imports.
 #[doc(hidden)]

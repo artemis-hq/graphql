@@ -1,11 +1,9 @@
-//! Expansion logic for `artemis-code-first-macros` (`#[object]`, `Union`,
-//! `Interface`).
+//! Expansion logic for `artemis-code-first-macros` (`#[object]`).
 //!
-//! The four shared data-type derives (`SimpleObject`, `InputObject`, `Enum`,
-//! `Scalar`) live in `crate::derive` and are exported canonically by
-//! `artemis-schema-first` and re-exported by `artemis-code-first`.
+//! All six data-type derives (`SimpleObject`, `InputObject`, `Enum`, `Scalar`,
+//! `Union`, `Interface`) live in `crate::derive` and are exported canonically
+//! by `artemis-schema-first` and re-exported by `artemis-code-first`.
 
-mod derives;
 mod object;
 
 use proc_macro2::{Span, TokenStream};
@@ -21,14 +19,14 @@ pub fn object(attr: TokenStream, item: TokenStream) -> TokenStream {
     object::expand(attr, item)
 }
 
-/// `#[derive(Union)]`.
+/// `#[derive(Union)]` (same expansion as [`crate::derive_union`]).
 pub fn derive_union(item: TokenStream) -> TokenStream {
-    derives::union(item)
+    crate::derive::union(item)
 }
 
-/// `#[derive(Interface)]`.
+/// `#[derive(Interface)]` (same expansion as [`crate::derive_interface`]).
 pub fn derive_interface(item: TokenStream) -> TokenStream {
-    derives::interface(item)
+    crate::derive::interface(item)
 }
 
 /// Path to `artemis_code_first` (`::artemis_code_first` or custom `crate = ...`).
