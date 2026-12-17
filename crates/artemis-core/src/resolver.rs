@@ -344,6 +344,32 @@ impl<'a> ResolveContext<'a> {
         self.errors
             .push_field_error(error, self.field_node.span, path);
     }
+
+    /// Create a view of this context with `parent` replaced by a shorter-lived
+    /// reference.
+    #[inline]
+    pub(crate) fn reborrow_with_parent<'p>(&self, parent: &'p Value) -> ResolveContext<'p>
+    where
+        'a: 'p,
+    {
+        ResolveContext {
+            schema: self.schema,
+            parent,
+            parent_type: self.parent_type,
+            field_def: self.field_def,
+            field_node: self.field_node,
+            field_nodes: self.field_nodes,
+            arguments: self.arguments,
+            variables: self.variables,
+            path: self.path,
+            data: self.data,
+            local_context: self.local_context,
+            operation: self.operation,
+            fragments: self.fragments,
+            errors: self.errors,
+            response_headers: self.response_headers,
+        }
+    }
 }
 
 /// Owned AST field-node list for [`OwnedResolveContext`], staying
