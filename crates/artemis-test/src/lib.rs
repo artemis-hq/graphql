@@ -96,6 +96,10 @@ mod tester;
 #[cfg(feature = "ws")]
 pub mod ws;
 
+pub use artemis_server::{
+    Ftv1DecodeError, Ftv1Error, Ftv1Location, Ftv1Node, Ftv1NodeId, Ftv1Timestamp, Ftv1Trace,
+    decode_ftv1, decode_ftv1_bytes,
+};
 pub use federation::{EntityRepresentation, SERVICE_SDL_QUERY};
 pub use incremental::{Incremental, MergeError, merge_incremental};
 pub use path::PathError;

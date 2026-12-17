@@ -290,20 +290,20 @@ pub struct FederationSpec {
 impl FederationSpec {
     /// Resolve the federation spec from the subgraph's links.
     ///
+    /// Multiple `@link` applications targeting the federation spec
+    /// (`https://specs.apollo.dev/federation/v*`) are merged via
+    /// [`crate::link::merge_federation_links`] (selecting the highest
+    /// compatible v2.x version, unioning imports, and rejecting incompatible
+    /// versions or conflicting aliases).
+    ///
     /// With no federation `@link`, the subgraph is a federation v1 subgraph
     /// whose directives are unprefixed (`@key`) and whose field set scalar is
     /// `_FieldSet`.
     #[allow(clippy::too_many_lines)]
     pub fn from_links(links: &Links) -> Result<Self, Vec<Diagnostic>> {
         let mut diagnostics = Vec::new();
-        let mut fed_links = links.links_for(FEDERATION_SPEC_IDENTITY);
-        let link = fed_links.next().cloned();
-        if fed_links.next().is_some() {
-            diagnostics.push(Diagnostic::new(
-                DiagnosticCode::DuplicateFederationLink,
-                "The federation spec may only be @link-ed once",
-            ));
-        }
+        let fed_links: Vec<Link> = links.links_for(FEDERATION_SPEC_IDENTITY).cloned().collect();
+        let link = crate::link::merge_federation_links(&fed_links)?;
         let Some(link) = link else {
             let mut directives: [Option<Cow<'static, str>>; FederationDirective::ALL.len()] =
                 std::array::from_fn(|_| None);
@@ -315,38 +315,18 @@ impl FederationSpec {
             let mut types: [Option<Cow<'static, str>>; FederationType::ALL.len()] =
                 std::array::from_fn(|_| None);
             types[FederationType::FieldSet.index()] = Some(Cow::Borrowed("_FieldSet"));
-            return if diagnostics.is_empty() {
-                Ok(Self {
-                    linkage: Linkage::V1,
-                    link_directive: links.link_directive_name.clone(),
-                    directives,
-                    types,
-                })
-            } else {
-                Err(diagnostics)
-            };
+            return Ok(Self {
+                linkage: Linkage::V1,
+                link_directive: links.link_directive_name.clone(),
+                directives,
+                types,
+            });
         };
 
-        let version = match link.url.version {
-            Some(v) if v.major == 2 && v <= MAX_FEDERATION_VERSION => v,
-            Some(v) => {
-                diagnostics.push(Diagnostic::new(
-                    DiagnosticCode::UnknownFederationLinkVersion,
-                    format!(
-                        "Unsupported federation version {v}: supported versions are \
-                         {MIN_FEDERATION_VERSION} to {MAX_FEDERATION_VERSION}"
-                    ),
-                ));
-                return Err(diagnostics);
-            }
-            None => {
-                diagnostics.push(Diagnostic::new(
-                    DiagnosticCode::UnknownFederationLinkVersion,
-                    format!("Federation @link url \"{}\" has no version", link.url.url),
-                ));
-                return Err(diagnostics);
-            }
-        };
+        let version = link
+            .url
+            .version
+            .expect("merge_federation_links validated federation version");
 
         let mut directives: [Option<Cow<'static, str>>; FederationDirective::ALL.len()] =
             std::array::from_fn(|_| None);

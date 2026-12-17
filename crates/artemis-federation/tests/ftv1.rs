@@ -7,12 +7,13 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use artemis_core::{
-    ExecutionRequest, ExecutionResponse, FieldError, Value, execute, execute_incremental,
-    subscribe, subscription,
+    ExecutionRequest, ExecutionResponse, FieldError, PathSegment, Value, execute,
+    execute_incremental, subscribe, subscription,
 };
 use artemis_federation::{
     FEDERATED_TRACING_EXTENSION_KEY, FederatedTracingInstrumentation, FederatedTracingOptions,
-    FederatedTracingRequest, SubgraphBuilder,
+    FederatedTracingRequest, Ftv1Node, Ftv1NodeId, Ftv1Trace, SubgraphBuilder,
+    decode_ftv1 as decode_ftv1_public,
 };
 use base64::Engine as _;
 use prost::Message as _;
@@ -89,6 +90,57 @@ struct ProtoTrace {
     root: Option<ProtoNode>,
 }
 
+fn assert_node_matches_prost(actual: &Ftv1Node, expected: &ProtoNode) {
+    match (&actual.id, &expected.id) {
+        (None, None) => {}
+        (Some(Ftv1NodeId::ResponseName(a)), Some(ProtoNodeId::ResponseName(b))) => {
+            assert_eq!(a, b);
+        }
+        (Some(Ftv1NodeId::Index(a)), Some(ProtoNodeId::Index(b))) => assert_eq!(a, b),
+        (a, b) => panic!("node id mismatch: public={a:?}, prost={b:?}"),
+    }
+    assert_eq!(actual.original_field_name, expected.original_field_name);
+    assert_eq!(actual.field_type, expected.r#type);
+    assert_eq!(actual.parent_type, expected.parent_type);
+    assert_eq!(actual.start_time, expected.start_time);
+    assert_eq!(actual.end_time, expected.end_time);
+    assert_eq!(actual.errors.len(), expected.error.len());
+    for (ae, pe) in actual.errors.iter().zip(&expected.error) {
+        assert_eq!(ae.message, pe.message);
+        assert_eq!(ae.time_ns, pe.time_ns);
+        assert_eq!(ae.json, pe.json);
+        assert_eq!(ae.locations.len(), pe.location.len());
+        for (al, pl) in ae.locations.iter().zip(&pe.location) {
+            assert_eq!(al.line, pl.line);
+            assert_eq!(al.column, pl.column);
+        }
+    }
+    assert_eq!(actual.children.len(), expected.child.len());
+    for (ac, pc) in actual.children.iter().zip(&expected.child) {
+        assert_node_matches_prost(ac, pc);
+    }
+}
+
+fn assert_public_decoder_matches_prost(encoded: &str, expected: &ProtoTrace) -> Ftv1Trace {
+    let actual = decode_ftv1_public(encoded)
+        .expect("public artemis_federation::decode_ftv1 must decode emitted ftv1 trace");
+    assert_eq!(
+        actual.start_time.map(|t| (t.seconds, t.nanos)),
+        expected.start_time.as_ref().map(|t| (t.seconds, t.nanos))
+    );
+    assert_eq!(
+        actual.end_time.map(|t| (t.seconds, t.nanos)),
+        expected.end_time.as_ref().map(|t| (t.seconds, t.nanos))
+    );
+    assert_eq!(actual.duration_ns, expected.duration_ns);
+    match (&actual.root, &expected.root) {
+        (Some(ar), Some(pr)) => assert_node_matches_prost(ar, pr),
+        (None, None) => {}
+        (a, b) => panic!("root presence mismatch: public={a:?}, prost={b:?}"),
+    }
+    actual
+}
+
 fn decode_ftv1(resp: &ExecutionResponse) -> ProtoTrace {
     let encoded = resp
         .extensions
@@ -98,7 +150,11 @@ fn decode_ftv1(resp: &ExecutionResponse) -> ProtoTrace {
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded)
         .expect("extensions.ftv1 must be valid standard base64");
-    ProtoTrace::decode(bytes.as_slice()).expect("extensions.ftv1 must decode as reports.Trace")
+    let prost_trace =
+        ProtoTrace::decode(bytes.as_slice()).expect("extensions.ftv1 must decode as reports.Trace");
+    // Verify the crate's own public decoder matches `prost` field-for-field on every test.
+    let _ = assert_public_decoder_matches_prost(encoded, &prost_trace);
+    prost_trace
 }
 
 fn find_field<'a>(node: &'a ProtoNode, response_name: &str) -> &'a ProtoNode {
@@ -884,4 +940,116 @@ async fn traces_deeper_than_the_inline_encoder_stack_round_trip() {
             assert_eq!(chain_depth(trace.root.as_ref().unwrap()), depth);
         }
     }
+}
+
+#[tokio::test]
+async fn public_decoder_round_trips_queries_lists_aliases_errors_and_entities() {
+    let subgraph = test_subgraph();
+    let tracer = Arc::new(FederatedTracingInstrumentation::new());
+
+    // 1. Queries, aliases, list indices (including index 0), and field errors.
+    let resp = execute(
+        subgraph.schema(),
+        ExecutionRequest::new(
+            r#"{ member: user(id: "7") { fullName: name profile { bio } } items(count: 3) { id label } nullableFail }"#,
+        )
+        .data(ftv1_headers())
+        .instrumentation(tracer.clone()),
+    )
+    .await;
+    let raw = resp
+        .extensions
+        .get(FEDERATED_TRACING_EXTENSION_KEY)
+        .and_then(Value::as_str)
+        .expect("extensions.ftv1");
+    let trace = decode_ftv1_public(raw).expect("decode_ftv1");
+
+    let start_ts = trace.start_time.expect("start_time");
+    let end_ts = trace.end_time.expect("end_time");
+    assert!(start_ts.to_system_time().is_some());
+    assert!(end_ts.to_system_time().is_some());
+    assert!(end_ts.seconds >= start_ts.seconds);
+
+    let root = trace.root.as_ref().expect("root node");
+    assert_eq!(root.id, None);
+    assert_eq!(root.response_name(), None);
+    assert_eq!(root.index(), None);
+
+    let full_name = trace
+        .find_path(&[
+            PathSegment::Field("member".to_owned()),
+            PathSegment::Field("fullName".to_owned()),
+        ])
+        .expect("member.fullName");
+    assert_eq!(full_name.response_name(), Some("fullName"));
+    assert_eq!(full_name.original_field_name, "name");
+    assert_eq!(full_name.parent_type, "User");
+    assert_eq!(full_name.field_type, "String!");
+    assert!(full_name.duration_ns() <= trace.duration_ns);
+
+    let item0_label = trace
+        .find_path(&[
+            PathSegment::Field("items".to_owned()),
+            PathSegment::Index(0),
+            PathSegment::Field("label".to_owned()),
+        ])
+        .expect("items.0.label");
+    assert_eq!(item0_label.parent_type, "Item");
+    assert_eq!(item0_label.field_type, "String!");
+    let item0 = root
+        .child_field("items")
+        .and_then(|n| n.child_index(0))
+        .expect("items.0");
+    assert_eq!(item0.index(), Some(0));
+
+    let failed = root.child_field("nullableFail").expect("nullableFail");
+    assert_eq!(failed.errors.len(), 1);
+    assert_eq!(failed.errors[0].message, "nullable exploded");
+    assert!(!failed.errors[0].locations.is_empty());
+    assert!(failed.errors[0].json.contains("BOOM"));
+
+    // 2. `_entities` with alias and per-item error.
+    let reps = Value::List(vec![
+        Value::object([
+            ("__typename", Value::from("Product")),
+            ("upc", Value::from("1")),
+        ]),
+        Value::object([
+            ("__typename", Value::from("Product")),
+            ("upc", Value::from("bad")),
+        ]),
+    ]);
+    let ent_resp = execute(
+        subgraph.schema(),
+        ExecutionRequest::new(
+            "query($reps: [_Any!]!) { _entities(representations: $reps) { ... on Product { upc title: name } } }",
+        )
+        .variable("reps", reps)
+        .data(ftv1_headers())
+        .instrumentation(tracer),
+    )
+    .await;
+    let ent_raw = ent_resp
+        .extensions
+        .get(FEDERATED_TRACING_EXTENSION_KEY)
+        .and_then(Value::as_str)
+        .expect("entities extensions.ftv1");
+    let ent_trace = decode_ftv1_public(ent_raw).expect("decode entities ftv1");
+    let title0 = ent_trace
+        .find_path(&[
+            PathSegment::Field("_entities".to_owned()),
+            PathSegment::Index(0),
+            PathSegment::Field("title".to_owned()),
+        ])
+        .expect("_entities.0.title");
+    assert_eq!(title0.original_field_name, "name");
+    assert_eq!(title0.parent_type, "Product");
+    let err1 = ent_trace
+        .find_path(&[
+            PathSegment::Field("_entities".to_owned()),
+            PathSegment::Index(1),
+        ])
+        .expect("_entities.1");
+    assert_eq!(err1.errors.len(), 1);
+    assert_eq!(err1.errors[0].message, "product lookup failed");
 }

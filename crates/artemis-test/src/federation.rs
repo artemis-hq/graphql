@@ -2,6 +2,7 @@
 //! and a check that the served SDL is the loaded one.
 
 use artemis_core::{TypeDef, Value};
+use artemis_server::{FEDERATED_TRACING_EXTENSION_KEY, Ftv1DecodeError, Ftv1Trace, decode_ftv1};
 
 use crate::response::TestResponse;
 use crate::tester::{TestRequest, Tester};
@@ -237,5 +238,40 @@ impl TestResponse {
     #[track_caller]
     pub fn entities(&self) -> &[Value] {
         self.get_ref("_entities")
+    }
+
+    /// Decode `extensions.ftv1` from this response if present.
+    ///
+    /// Returns `Ok(None)` when `extensions.ftv1` is absent.
+    pub fn try_ftv1_trace(&self) -> Result<Option<Ftv1Trace>, Ftv1DecodeError> {
+        let Some(value) = self
+            .response()
+            .extensions
+            .get(FEDERATED_TRACING_EXTENSION_KEY)
+        else {
+            return Ok(None);
+        };
+        let encoded = value.as_str().ok_or(Ftv1DecodeError::InvalidBase64(
+            "extensions.ftv1 must be a string",
+        ))?;
+        decode_ftv1(encoded).map(Some)
+    }
+
+    /// Decode `extensions.ftv1` from this response.
+    ///
+    /// # Panics
+    ///
+    /// If `extensions.ftv1` is missing, not a string, or cannot be decoded.
+    #[track_caller]
+    pub fn ftv1_trace(&self) -> Ftv1Trace {
+        match self.try_ftv1_trace() {
+            Ok(Some(trace)) => trace,
+            Ok(None) => panic!(
+                "the response has no `extensions.{FEDERATED_TRACING_EXTENSION_KEY}` trace\nresponse: {self:?}"
+            ),
+            Err(err) => panic!(
+                "failed to decode `extensions.{FEDERATED_TRACING_EXTENSION_KEY}`: {err}\nresponse: {self:?}"
+            ),
+        }
     }
 }

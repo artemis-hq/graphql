@@ -19,8 +19,6 @@ pub enum DiagnosticCode {
     InvalidLinkIdentifier,
     /// A `@link` application is malformed (bad `as`, `import`, `for`, ...).
     InvalidLinkDirectiveUsage,
-    /// The federation spec is linked more than once.
-    DuplicateFederationLink,
     /// The linked federation version is not supported.
     UnknownFederationLinkVersion,
     /// An `@link(import:)` names an element the linked federation version does not define.
@@ -68,7 +66,6 @@ impl DiagnosticCode {
             Self::InvalidGraphQL => "INVALID_GRAPHQL",
             Self::InvalidLinkIdentifier => "INVALID_LINK_IDENTIFIER",
             Self::InvalidLinkDirectiveUsage => "INVALID_LINK_DIRECTIVE_USAGE",
-            Self::DuplicateFederationLink => "DUPLICATE_FEDERATION_LINK",
             Self::UnknownFederationLinkVersion => "UNKNOWN_FEDERATION_LINK_VERSION",
             Self::UnknownFederationImport => "UNKNOWN_FEDERATION_IMPORT",
             Self::UnknownDirective => "UNKNOWN_DIRECTIVE",

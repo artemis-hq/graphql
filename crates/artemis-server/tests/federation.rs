@@ -539,3 +539,66 @@ fn entity_loader_by_name_converts_via_from_value_and_errors_per_item() {
         ]
     );
 }
+
+#[test]
+fn multi_sdl_merges_federation_links_in_server_builder() {
+    let platform_globals = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key", "@shareable"])
+        scalar DateTime
+    "#;
+    let service_sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.7", import: ["@key", "@external", "@requires"])
+        type Query { ping: String! }
+        type Account @key(fields: "id") {
+            id: ID!
+            createdAt: DateTime @shareable
+            email: String @external
+            greeting: String @requires(fields: "email")
+        }
+    "#;
+
+    let server = Server::builder()
+        .sdl_named("platform-globals.graphqls", platform_globals)
+        .sdl_named("subgraph.graphqls", service_sdl)
+        .query("ping", |_| Ok("pong"))
+        .entity("Account", |_ctx, rep| {
+            let id = rep.get("id").cloned().unwrap_or(Value::Null);
+            let email = rep.get("email").cloned().unwrap_or(Value::Null);
+            Ok(Value::object([
+                ("id", id),
+                ("email", email),
+                ("createdAt", Value::from("2026-01-01T00:00:00Z")),
+            ]))
+        })
+        .resolver("Account", "greeting", |ctx| {
+            let email: Option<String> = ctx.parent_field("email")?;
+            Ok(format!("hello {}", email.unwrap_or_default()))
+        })
+        .build()
+        .unwrap_or_else(|e| panic!("multi-SDL federated server should build:\n{e}"));
+
+    assert!(server.is_federated());
+    let sdl = server.service_sdl().expect("service sdl");
+    assert_eq!(
+        sdl.matches("https://specs.apollo.dev/federation/").count(),
+        1,
+        "{sdl}"
+    );
+    assert!(
+        sdl.contains(
+            r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.7", import: ["@key", "@shareable", "@external", "@requires"])"#
+        ),
+        "{sdl}"
+    );
+    assert_eq!(sdl.matches("extend schema").count(), 1, "{sdl}");
+
+    let json = entities(
+        &server,
+        r#"[{ __typename: "Account", id: "1", email: "ada@example.com" }]"#,
+        "... on Account { id createdAt greeting }",
+    );
+    assert_eq!(
+        json,
+        r#"{"_entities":[{"id":"1","createdAt":"2026-01-01T00:00:00Z","greeting":"hello ada@example.com"}]}"#
+    );
+}

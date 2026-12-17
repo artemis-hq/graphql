@@ -37,8 +37,14 @@
 //! exactly one emission or discard.
 
 mod base64;
+mod decode;
 mod lifecycle;
 mod proto;
+
+pub use self::decode::{
+    Ftv1DecodeError, Ftv1Error, Ftv1Location, Ftv1Node, Ftv1NodeId, Ftv1Timestamp, Ftv1Trace,
+    decode_ftv1, decode_ftv1_bytes,
+};
 
 use std::any::Any;
 use std::borrow::Cow;
