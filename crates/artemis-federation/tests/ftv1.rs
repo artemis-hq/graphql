@@ -1005,7 +1005,7 @@ async fn public_decoder_round_trips_queries_lists_aliases_errors_and_entities() 
     let failed = root.child_field("nullableFail").expect("nullableFail");
     assert_eq!(failed.errors.len(), 1);
     assert_eq!(failed.errors[0].message, "nullable exploded");
-    assert!(!failed.errors[0].locations.is_empty());
+    assert_eq!(failed.errors[0].locations.len(), 1);
     assert!(failed.errors[0].json.contains("BOOM"));
 
     // 2. `_entities` with alias and per-item error.
