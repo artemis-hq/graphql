@@ -110,6 +110,10 @@ pub type ErrorTransformFn = Arc<dyn Fn(&GraphQLError) -> Option<GraphQLError> + 
 /// Predicate deciding whether a request should produce an `ftv1` trace.
 pub type ShouldTraceFn = Arc<dyn Fn(&RequestContext<'_>) -> bool + Send + Sync>;
 
+/// Predicate deciding whether an individual field resolution should be
+/// recorded as a `Trace.Node` in an `ftv1` trace.
+pub type ShouldTraceFieldFn = Arc<dyn Fn(&FieldInstrumentationContext<'_>) -> bool + Send + Sync>;
+
 /// Controls how GraphQL errors are recorded inside an `ftv1` trace.
 #[derive(Clone, Default)]
 pub enum FederatedTracingErrorPolicy {
@@ -142,7 +146,9 @@ impl fmt::Debug for FederatedTracingErrorPolicy {
 pub struct FederatedTracingOptions {
     errors: FederatedTracingErrorPolicy,
     include_error_json: bool,
+    include_trivial_fields: bool,
     should_trace: Option<ShouldTraceFn>,
+    should_trace_field: Option<ShouldTraceFieldFn>,
 }
 
 impl Default for FederatedTracingOptions {
@@ -150,7 +156,9 @@ impl Default for FederatedTracingOptions {
         Self {
             errors: FederatedTracingErrorPolicy::Unmodified,
             include_error_json: true,
+            include_trivial_fields: true,
             should_trace: None,
+            should_trace_field: None,
         }
     }
 }
@@ -160,15 +168,21 @@ impl fmt::Debug for FederatedTracingOptions {
         f.debug_struct("FederatedTracingOptions")
             .field("errors", &self.errors)
             .field("include_error_json", &self.include_error_json)
+            .field("include_trivial_fields", &self.include_trivial_fields)
             .field("custom_should_trace", &self.should_trace.is_some())
+            .field(
+                "custom_should_trace_field",
+                &self.should_trace_field.is_some(),
+            )
             .finish()
     }
 }
 
 impl FederatedTracingOptions {
     /// Default options: trace when [`FederatedTracingRequest::Ftv1`] is present
-    /// in [`artemis_core::RequestData`], include response errors unmodified
-    /// with their JSON payload.
+    /// in [`artemis_core::RequestData`], trace all fields
+    /// (`include_trivial_fields = true`), and include response errors
+    /// unmodified with their JSON payload.
     pub fn new() -> Self {
         Self::default()
     }
@@ -201,6 +215,26 @@ impl FederatedTracingOptions {
         self
     }
 
+    /// Whether to record trivial fields without a custom resolver (default
+    /// property lookups and built-in introspection, where
+    /// [`FieldInstrumentationContext::has_custom_resolver`] is `false`),
+    /// defaulting to `true` for full backwards compatibility.
+    ///
+    /// When `false`:
+    /// - Successful trivial fields are omitted from `Trace.Node` with zero
+    ///   per-field tree mutations.
+    /// - Custom-resolved fields remain traced; if a custom-resolved child
+    ///   sits beneath skipped trivial parent objects or list elements, bare
+    ///   intermediate container nodes (empty `parent_type`, `type`, and
+    ///   `original_field_name`, with zero timestamps) are created lazily to
+    ///   preserve the response path.
+    /// - Errors on skipped or coerced trivial fields are still recorded at
+    ///   their exact response paths in the trace.
+    pub const fn include_trivial_fields(mut self, include: bool) -> Self {
+        self.include_trivial_fields = include;
+        self
+    }
+
     /// Override the predicate that decides whether a request is traced.
     ///
     /// By default, tracing runs only when [`FederatedTracingRequest::Ftv1`] is
@@ -213,6 +247,23 @@ impl FederatedTracingOptions {
         self
     }
 
+    /// Set a field-level predicate deciding whether an individual field
+    /// resolution is recorded in the `ftv1` trace.
+    ///
+    /// When unset (`None`, the default), there is zero closure overhead. When
+    /// set, it runs once per field in [`Instrumentation::on_field_start`] (never
+    /// on skipped requests or subscription event streams). When combined with
+    /// [`Self::include_trivial_fields`] set to `false`, trivial fields
+    /// (`!ctx.has_custom_resolver`) are skipped before invoking this predicate.
+    /// Errors on skipped fields are still recorded at their response paths.
+    pub fn should_trace_field<F>(mut self, predicate: F) -> Self
+    where
+        F: Fn(&FieldInstrumentationContext<'_>) -> bool + Send + Sync + 'static,
+    {
+        self.should_trace_field = Some(Arc::new(predicate));
+        self
+    }
+
     fn matches(&self, ctx: &RequestContext<'_>) -> bool {
         if let Some(pred) = &self.should_trace {
             return pred(ctx);
@@ -221,6 +272,17 @@ impl FederatedTracingOptions {
             ctx.data().get::<FederatedTracingRequest>(),
             Some(FederatedTracingRequest::Ftv1)
         )
+    }
+
+    #[inline]
+    fn traces_field(&self, ctx: &FieldInstrumentationContext<'_>) -> bool {
+        if !self.include_trivial_fields && !ctx.has_custom_resolver {
+            return false;
+        }
+        if let Some(pred) = &self.should_trace_field {
+            return pred(ctx);
+        }
+        true
     }
 
     /// Map `err` for the trace, returning the response path it is recorded
@@ -652,6 +714,12 @@ impl TraceTree {
     }
 }
 
+/// Zero-sized marker returned from [`Instrumentation::on_field_start`] when a
+/// custom [`FederatedTracingOptions::should_trace_field`] predicate admitted
+/// the field, so `on_field_end` records completion without invoking the
+/// predicate a second time (`Box::new(TracedField)` allocates 0 bytes).
+struct TracedField;
+
 struct TraceState {
     start_wall: Timestamp,
     start_instant: Instant,
@@ -783,6 +851,15 @@ impl Instrumentation for FederatedTracingInstrumentation {
         if state.ignores(event) {
             return None;
         }
+        if event == TraceEvent::SubscriptionField {
+            // Subscription root fields must always transition `Recording -> Streaming`
+            // even when field filtering would otherwise skip them.
+            let _ = state.step_locked(event);
+            return None;
+        }
+        if !self.options.traces_field(ctx) {
+            return None;
+        }
         let start_ns = state.elapsed_ns();
         if let Some((_, mut tree)) = state.step_locked(event) {
             tree.start_field(
@@ -795,6 +872,9 @@ impl Instrumentation for FederatedTracingInstrumentation {
                 std::ptr::from_ref(ctx.field_def) as usize,
                 start_ns,
             );
+            if self.options.should_trace_field.is_some() {
+                return Some(Box::new(TracedField));
+            }
         }
         None
     }
@@ -802,9 +882,17 @@ impl Instrumentation for FederatedTracingInstrumentation {
     fn on_field_end(
         &self,
         ctx: &FieldInstrumentationContext<'_>,
-        _field_state: Option<Box<dyn Any + Send>>,
+        field_state: Option<Box<dyn Any + Send>>,
         _result: Result<&Value, &GraphQLError>,
     ) {
+        let was_traced = if self.options.should_trace_field.is_some() {
+            field_state.is_some()
+        } else {
+            self.options.include_trivial_fields || ctx.has_custom_resolver
+        };
+        if !was_traced {
+            return;
+        }
         let Some(state) = ctx.state::<TraceState>() else {
             return;
         };
