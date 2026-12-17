@@ -387,6 +387,34 @@ impl<'a> ResolveContext<'a> {
             response_headers: self.response_headers,
         }
     }
+
+    /// Create a view of this context with `arguments` replaced by a shorter-lived
+    /// reference (for example in an `ARGUMENT_DEFINITION` directive wrapper that
+    /// rewrites coerced field arguments before delegating to an inner
+    /// [`FieldResolver`]).
+    #[inline]
+    pub fn with_arguments<'b>(&self, arguments: &'b OrderedMap<String, Value>) -> ResolveContext<'b>
+    where
+        'a: 'b,
+    {
+        ResolveContext {
+            schema: self.schema,
+            parent: self.parent,
+            parent_type: self.parent_type,
+            field_def: self.field_def,
+            field_node: self.field_node,
+            field_nodes: self.field_nodes,
+            arguments,
+            variables: self.variables,
+            path: self.path,
+            data: self.data,
+            local_context: self.local_context,
+            operation: self.operation,
+            fragments: self.fragments,
+            errors: self.errors,
+            response_headers: self.response_headers,
+        }
+    }
 }
 
 /// Owned AST field-node list for [`OwnedResolveContext`], staying
@@ -1530,6 +1558,79 @@ mod arc_unwrap_tests {
         assert_eq!(resp.to_json_string(), r#"{"data":{"answer":42}}"#);
         assert_eq!(owned_calls.load(Ordering::SeqCst), 1);
         assert_eq!(borrowed_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn resolve_context_with_arguments_rewrites_for_inner_resolver() {
+        struct RewriteArgsWrapper {
+            inner: Arc<dyn FieldResolver>,
+        }
+
+        impl FieldResolver for RewriteArgsWrapper {
+            fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+                let mut rewritten = ctx.arguments.clone();
+                rewritten.insert("code".to_owned(), Value::from("INTERNAL-42"));
+                let orig_before = ctx.arg_value("code").and_then(Value::as_str);
+                assert_eq!(orig_before, Some("DISPLAY-42"));
+
+                if let Some(fut) = self
+                    .inner
+                    .resolve_detached_borrowed(ctx.with_arguments(&rewritten))
+                {
+                    assert_eq!(
+                        ctx.arg_value("code").and_then(Value::as_str),
+                        Some("DISPLAY-42")
+                    );
+                    return fut;
+                }
+
+                ResolveFuture::pending(async move {
+                    let res = self.inner.resolve(ctx.with_arguments(&rewritten)).await;
+                    assert_eq!(
+                        ctx.arg_value("code").and_then(Value::as_str),
+                        Some("DISPLAY-42")
+                    );
+                    res
+                })
+            }
+
+            fn resolve_detached_borrowed<'a>(
+                &'a self,
+                ctx: ResolveContext<'_>,
+            ) -> Option<ResolveFuture<'a>> {
+                let mut rewritten = ctx.arguments.clone();
+                rewritten.insert("code".to_owned(), Value::from("INTERNAL-42"));
+                let fut = self
+                    .inner
+                    .resolve_detached_borrowed(ctx.with_arguments(&rewritten))?;
+                assert_eq!(
+                    ctx.arg_value("code").and_then(Value::as_str),
+                    Some("DISPLAY-42")
+                );
+                Some(fut)
+            }
+        }
+
+        let inner: Arc<dyn FieldResolver> = Arc::new(SyncResolver(|ctx: ResolveContext<'_>| {
+            Ok(ctx.arg_value("code").cloned().unwrap_or(Value::Null))
+        }));
+        let schema = crate::SchemaBuilder::new()
+            .add_sdl("type Query { lookup(code: String!): String! }")
+            .resolver_impl("Query", "lookup", RewriteArgsWrapper { inner })
+            .build()
+            .unwrap();
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let resp = rt.block_on(crate::execute(
+            &schema,
+            crate::ExecutionRequest::new(r#"{ lookup(code: "DISPLAY-42") }"#),
+        ));
+        assert_eq!(
+            resp.to_json_string(),
+            r#"{"data":{"lookup":"INTERNAL-42"}}"#
+        );
     }
 }
 

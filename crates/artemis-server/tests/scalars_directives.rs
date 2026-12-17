@@ -2,14 +2,18 @@
 
 mod common;
 
-use std::sync::Arc;
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 
 use artemis_core::{FieldResolver, ResolveContext, ResolveFuture, ScalarCoercer};
 use artemis_server::{
-    AsFieldValue, DirectiveSite, DirectiveTarget, Error, FieldError, FromValue, Id, IntoValue,
-    MapResult, ObjectField, Request, Server, TakeFieldValue, Value, codes,
+    AsFieldValue, Ctx, DiagnosticCode, DirectiveSite, DirectiveTarget, Error, FieldError,
+    FromValue, Id, IntoValue, MapResult, ObjectField, Request, Server, TakeFieldValue, Value,
+    codes,
 };
-use common::{data, json, run};
+use common::{build_err, data, json, run};
 
 // ---------------------------------------------------------------------------
 // Custom scalars
@@ -290,6 +294,592 @@ fn wirings_can_reject_sites_at_startup() {
         Some("@prefix on Query.a")
     );
     assert!(err.diagnostics[0].message.contains("needs a string"));
+}
+
+#[derive(Clone, Default)]
+struct EventLog(Arc<Mutex<Vec<String>>>);
+
+impl EventLog {
+    fn push(&self, entry: impl Into<String>) {
+        self.0.lock().unwrap().push(entry.into());
+    }
+
+    fn take(&self) -> Vec<String> {
+        std::mem::take(&mut *self.0.lock().unwrap())
+    }
+}
+
+struct YieldOnce(bool);
+
+impl Future for YieldOnce {
+    type Output = ();
+
+    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
+        if self.0 {
+            Poll::Ready(())
+        } else {
+            self.0 = true;
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }
+    }
+}
+
+struct SyncNormalizeArg {
+    arg_name: String,
+    inner: Arc<dyn FieldResolver>,
+}
+
+impl SyncNormalizeArg {
+    fn rewrite_args(&self, ctx: &ResolveContext<'_>) -> artemis_core::OrderedMap<String, Value> {
+        let mut rewritten = ctx.arguments.clone();
+        if let Some(s) = rewritten.get(&self.arg_name).and_then(Value::as_str) {
+            rewritten.insert(self.arg_name.clone(), Value::from(s.trim().to_uppercase()));
+        }
+        rewritten
+    }
+}
+
+impl FieldResolver for SyncNormalizeArg {
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        let rewritten = self.rewrite_args(&ctx);
+        if let Some(fut) = self
+            .inner
+            .resolve_detached_borrowed(ctx.with_arguments(&rewritten))
+        {
+            return fut;
+        }
+        ResolveFuture::pending(
+            async move { self.inner.resolve(ctx.with_arguments(&rewritten)).await },
+        )
+    }
+
+    fn resolve_detached_borrowed<'a>(
+        &'a self,
+        ctx: ResolveContext<'_>,
+    ) -> Option<ResolveFuture<'a>> {
+        let rewritten = self.rewrite_args(&ctx);
+        self.inner
+            .resolve_detached_borrowed(ctx.with_arguments(&rewritten))
+    }
+}
+
+struct AsyncSkuRewriter {
+    arg_name: String,
+    inner: Arc<dyn FieldResolver>,
+}
+
+impl FieldResolver for AsyncSkuRewriter {
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        ResolveFuture::pending(async move {
+            YieldOnce(false).await;
+            let mut rewritten = ctx.arguments.clone();
+            if let Some(display_sku) = rewritten.get(&self.arg_name).and_then(Value::as_str) {
+                let internal = display_sku
+                    .strip_prefix("DISPLAY-")
+                    .map_or_else(|| display_sku.to_owned(), |rest| format!("INTERNAL-{rest}"));
+                if let Some(log) = ctx.data_opt::<EventLog>() {
+                    log.push(format!("sku:{}={internal}", self.arg_name));
+                }
+                rewritten.insert(self.arg_name.clone(), Value::from(internal));
+            }
+            self.inner.resolve(ctx.with_arguments(&rewritten)).await
+        })
+    }
+}
+
+struct AsyncStructUpdateSkuRewriter {
+    arg_name: String,
+    inner: Arc<dyn FieldResolver>,
+}
+
+impl FieldResolver for AsyncStructUpdateSkuRewriter {
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        ResolveFuture::pending(async move {
+            YieldOnce(false).await;
+            let mut rewritten = ctx.arguments.clone();
+            if let Some(display_sku) = rewritten.get(&self.arg_name).and_then(Value::as_str) {
+                let internal = format!("STRUCT-{display_sku}");
+                rewritten.insert(self.arg_name.clone(), Value::from(internal));
+            }
+            let next_ctx = ResolveContext {
+                arguments: &rewritten,
+                ..ctx
+            };
+            self.inner.resolve(next_ctx).await
+        })
+    }
+}
+
+struct AppendArgField {
+    arg_name: String,
+    inner: Arc<dyn FieldResolver>,
+}
+
+impl FieldResolver for AppendArgField {
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        let arg = ctx
+            .arg_value(&self.arg_name)
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_owned();
+        self.inner.resolve(ctx).map_value(move |res| {
+            res.map(|v| match v {
+                Value::String(s) => Value::String(format!("{s}[{arg}]")),
+                other => other,
+            })
+        })
+    }
+}
+
+async fn async_lookup(ctx: &Ctx<'_>) -> Result<String, Error> {
+    let code = ctx.arg_ref::<&str>("code")?;
+    YieldOnce(false).await;
+    Ok(format!("async:{code}"))
+}
+
+fn arg_name_for(site: &DirectiveSite<'_>, dir: &str) -> Result<String, String> {
+    site.argument
+        .filter(|_| site.location == DirectiveTarget::ArgumentDefinition)
+        .map(|arg| arg.name.clone())
+        .ok_or_else(|| format!("@{dir} requires ARGUMENT_DEFINITION: {}", site.coordinate()))
+}
+
+#[test]
+fn argument_directives_rewrite_args_sync_and_async_for_custom_and_property_resolvers() {
+    let sdl = r#"
+        directive @normalize on ARGUMENT_DEFINITION
+        directive @sku on ARGUMENT_DEFINITION
+        directive @structSku on ARGUMENT_DEFINITION
+        directive @appendArg(name: String!) on FIELD_DEFINITION
+
+        type Query {
+            syncLookup(code: String! @normalize): String!
+            asyncLookup(code: String! @normalize): String!
+            productExperience(displaySku: String! @sku): String!
+            structUpdateExperience(displaySku: String! @structSku): String!
+            product: Product!
+        }
+
+        type Product {
+            plainSkuProp(displaySku: String! @sku): String!
+            normalizedSummary(tag: String! @normalize): String! @appendArg(name: "tag")
+            asyncSummary(displaySku: String! @sku): String! @appendArg(name: "displaySku")
+        }
+    "#;
+
+    let server = Server::builder()
+        .sdl(sdl)
+        .directive("normalize", |site: &DirectiveSite<'_>, inner| {
+            let arg_name = arg_name_for(site, "normalize")?;
+            Ok(Arc::new(SyncNormalizeArg { arg_name, inner }) as Arc<dyn FieldResolver>)
+        })
+        .directive("sku", |site: &DirectiveSite<'_>, inner| {
+            let arg_name = arg_name_for(site, "sku")?;
+            Ok(Arc::new(AsyncSkuRewriter { arg_name, inner }) as Arc<dyn FieldResolver>)
+        })
+        .directive("structSku", |site: &DirectiveSite<'_>, inner| {
+            let arg_name = arg_name_for(site, "structSku")?;
+            Ok(Arc::new(AsyncStructUpdateSkuRewriter { arg_name, inner })
+                as Arc<dyn FieldResolver>)
+        })
+        .directive("appendArg", |site: &DirectiveSite<'_>, inner| {
+            let arg_name: String = site.arg("name").map_err(|e| e.to_string())?;
+            Ok(Arc::new(AppendArgField { arg_name, inner }) as Arc<dyn FieldResolver>)
+        })
+        .query("syncLookup", |ctx| ctx.arg::<String>("code"))
+        .query_async_fn("asyncLookup", async_lookup)
+        .query("productExperience", |ctx| {
+            let sku: String = ctx.arg("displaySku")?;
+            Ok(async move {
+                YieldOnce(false).await;
+                Ok(format!("exp:{sku}"))
+            })
+        })
+        .query("structUpdateExperience", |ctx| {
+            ctx.arg::<String>("displaySku")
+        })
+        .query("product", |_| {
+            Ok(Value::object([
+                ("plainSkuProp", Value::from("from-parent")),
+                ("normalizedSummary", Value::from("item")),
+                ("asyncSummary", Value::from("item")),
+            ]))
+        })
+        .property_field("Product", "plainSkuProp")
+        .property_field("Product", "normalizedSummary")
+        .property_field("Product", "asyncSummary")
+        .build()
+        .expect("builds");
+
+    let log = EventLog::default();
+    let resp = data(
+        &server,
+        Request::new(
+            r#"{
+                syncLookup(code: "  abc-1  ")
+                asyncLookup(code: "  xyz-2  ")
+                productExperience(displaySku: "DISPLAY-42")
+                structUpdateExperience(displaySku: "99")
+                product {
+                    plainSkuProp(displaySku: "DISPLAY-7")
+                    normalizedSummary(tag: "  sale  ")
+                    asyncSummary(displaySku: "DISPLAY-8")
+                }
+            }"#,
+        )
+        .data(log.clone()),
+    );
+    assert_eq!(
+        resp,
+        concat!(
+            r#"{"syncLookup":"ABC-1","asyncLookup":"async:XYZ-2","productExperience":"exp:INTERNAL-42","structUpdateExperience":"STRUCT-99","#,
+            r#""product":{"plainSkuProp":"from-parent","normalizedSummary":"item[SALE]","asyncSummary":"item[INTERNAL-8]"}}"#,
+        )
+    );
+    let events = log.take();
+    assert!(
+        events.contains(&"sku:displaySku=INTERNAL-7".to_owned()),
+        "expected PropertyResolver-backed field to run @sku wrapper: {events:?}"
+    );
+}
+
+struct TransformArg {
+    arg_name: String,
+    tag: String,
+    prefix: Option<String>,
+    inner: Arc<dyn FieldResolver>,
+}
+
+impl FieldResolver for TransformArg {
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        if let Some(log) = ctx.data_opt::<EventLog>() {
+            log.push(format!("{}:{}", self.tag, self.arg_name));
+        }
+        let mut rewritten = ctx.arguments.clone();
+        if let Some(val) = rewritten.get(&self.arg_name).and_then(Value::as_str) {
+            let next = match &self.prefix {
+                Some(p) => format!("{p}{val}"),
+                None => val.trim().to_owned(),
+            };
+            rewritten.insert(self.arg_name.clone(), Value::from(next));
+        }
+        if let Some(fut) = self
+            .inner
+            .resolve_detached_borrowed(ctx.with_arguments(&rewritten))
+        {
+            return fut;
+        }
+        ResolveFuture::pending(
+            async move { self.inner.resolve(ctx.with_arguments(&rewritten)).await },
+        )
+    }
+}
+
+#[test]
+fn multiple_argument_directives_on_different_arguments_and_same_argument() {
+    let sdl = r#"
+        directive @trim on ARGUMENT_DEFINITION
+        directive @prefixArg(with: String!) on ARGUMENT_DEFINITION
+
+        type Query {
+            combine(
+                first: String! @trim @prefixArg(with: "A:")
+                second: String! @trim @prefixArg(with: "B:")
+                untouched: String!
+            ): String!
+        }
+    "#;
+
+    let server = Server::builder()
+        .sdl(sdl)
+        .directive("trim", |site: &DirectiveSite<'_>, inner| {
+            let arg = site.argument.expect("argument site");
+            Ok(Arc::new(TransformArg {
+                arg_name: arg.name.clone(),
+                tag: "trim".to_owned(),
+                prefix: None,
+                inner,
+            }) as Arc<dyn FieldResolver>)
+        })
+        .directive("prefixArg", |site: &DirectiveSite<'_>, inner| {
+            let arg = site.argument.expect("argument site");
+            let prefix: String = site.arg("with").map_err(|e| e.to_string())?;
+            Ok(Arc::new(TransformArg {
+                arg_name: arg.name.clone(),
+                tag: "prefix".to_owned(),
+                prefix: Some(prefix),
+                inner,
+            }) as Arc<dyn FieldResolver>)
+        })
+        .query("combine", |ctx| {
+            let first: String = ctx.arg("first")?;
+            let second: String = ctx.arg("second")?;
+            let untouched: String = ctx.arg("untouched")?;
+            Ok(format!("{first}|{second}|{untouched}"))
+        })
+        .build()
+        .expect("builds");
+
+    let log = EventLog::default();
+    let out = data(
+        &server,
+        Request::new(
+            r#"{ combine(first: "  hello  ", second: "  world  ", untouched: "  keep  ") }"#,
+        )
+        .data(log.clone()),
+    );
+    assert_eq!(out, r#"{"combine":"A:hello|B:world|  keep  "}"#);
+    assert_eq!(
+        log.take(),
+        vec!["trim:first", "prefix:first", "trim:second", "prefix:second"]
+    );
+}
+
+struct TraceWrapper {
+    label: String,
+    inner: Arc<dyn FieldResolver>,
+}
+
+impl FieldResolver for TraceWrapper {
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        if let Some(log) = ctx.data_opt::<EventLog>() {
+            log.push(format!("enter:{}", self.label));
+        }
+        let label = self.label.clone();
+        let log = ctx.data_opt::<EventLog>().cloned();
+        match self.inner.resolve(ctx) {
+            ResolveFuture::Ready(res) => {
+                if let Some(log) = log {
+                    log.push(format!("exit:{label}"));
+                }
+                ResolveFuture::Ready(res)
+            }
+            ResolveFuture::Pending(fut) => ResolveFuture::Pending(Box::pin(async move {
+                let res = fut.await;
+                if let Some(log) = log {
+                    log.push(format!("exit:{label}"));
+                }
+                res
+            })),
+        }
+    }
+}
+
+struct RewriteArgTo {
+    arg_name: String,
+    to: String,
+    inner: Arc<dyn FieldResolver>,
+}
+
+impl FieldResolver for RewriteArgTo {
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        let mut rewritten = ctx.arguments.clone();
+        rewritten.insert(self.arg_name.clone(), Value::from(self.to.as_str()));
+        ResolveFuture::pending(
+            async move { self.inner.resolve(ctx.with_arguments(&rewritten)).await },
+        )
+    }
+}
+
+struct RecordFieldArgs {
+    inner: Arc<dyn FieldResolver>,
+}
+
+impl FieldResolver for RecordFieldArgs {
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        if let Some(log) = ctx.data_opt::<EventLog>() {
+            let a = ctx.arg_value("a").and_then(Value::as_str).unwrap_or("");
+            let b = ctx.arg_value("b").and_then(Value::as_str).unwrap_or("");
+            log.push(format!("field-saw:{a},{b}"));
+        }
+        self.inner.resolve(ctx)
+    }
+}
+
+type RecordedSites = Vec<(DirectiveTarget, Option<String>, String)>;
+
+fn build_composition_server() -> (Server, Arc<Mutex<RecordedSites>>) {
+    let sdl = r#"
+        directive @auth(role: String!) on OBJECT | FIELD_DEFINITION
+        directive @trace(label: String!) on OBJECT | ARGUMENT_DEFINITION | FIELD_DEFINITION
+        directive @rewriteArg(to: String!) on ARGUMENT_DEFINITION
+        directive @recordArg on FIELD_DEFINITION
+
+        type Query {
+            box: Box!
+        }
+
+        type Box @trace(label: "obj") @auth(role: "user") {
+            inspect(
+                a: String! @trace(label: "arg:a") @rewriteArg(to: "A")
+                b: String! @trace(label: "arg:b") @rewriteArg(to: "B")
+            ): String! @recordArg @trace(label: "field")
+        }
+    "#;
+
+    let wired_sites: Arc<Mutex<RecordedSites>> = Arc::new(Mutex::new(Vec::new()));
+    let wired_sites_trace = Arc::clone(&wired_sites);
+
+    let server = Server::builder()
+        .sdl(sdl)
+        .directive("auth", |site: &DirectiveSite<'_>, next| {
+            assert_eq!(site.location, DirectiveTarget::Object);
+            assert!(site.argument.is_none());
+            let role = site
+                .arg_value("role")
+                .and_then(Value::as_str)
+                .ok_or("@auth needs role:")?
+                .to_owned();
+            Ok(Arc::new(Authorized { role, next }) as Arc<dyn FieldResolver>)
+        })
+        .directive("trace", move |site: &DirectiveSite<'_>, inner| {
+            let label: String = site.arg("label").map_err(|e| e.to_string())?;
+            wired_sites_trace.lock().unwrap().push((
+                site.location,
+                site.argument.map(|a| a.name.clone()),
+                site.coordinate(),
+            ));
+            Ok(Arc::new(TraceWrapper { label, inner }) as Arc<dyn FieldResolver>)
+        })
+        .directive("rewriteArg", |site: &DirectiveSite<'_>, inner| {
+            assert_eq!(site.location, DirectiveTarget::ArgumentDefinition);
+            let arg = site.argument.expect("argument site");
+            let to: String = site.arg("to").map_err(|e| e.to_string())?;
+            Ok(Arc::new(RewriteArgTo {
+                arg_name: arg.name.clone(),
+                to,
+                inner,
+            }) as Arc<dyn FieldResolver>)
+        })
+        .directive("recordArg", |site: &DirectiveSite<'_>, inner| {
+            assert_eq!(site.location, DirectiveTarget::FieldDefinition);
+            assert!(site.argument.is_none());
+            Ok(Arc::new(RecordFieldArgs { inner }) as Arc<dyn FieldResolver>)
+        })
+        .query("box", |_| Ok(Value::object::<&str>([])))
+        .resolver("Box", "inspect", |ctx| {
+            let a: String = ctx.arg("a")?;
+            let b: String = ctx.arg("b")?;
+            if let Some(log) = ctx.data_opt::<EventLog>() {
+                log.push(format!("resolver:{a},{b}"));
+            }
+            Ok(format!("{a}+{b}"))
+        })
+        .build()
+        .expect("builds");
+
+    (server, wired_sites)
+}
+
+#[test]
+fn object_argument_and_field_directives_compose_in_documented_order() {
+    let (server, wired_sites) = build_composition_server();
+
+    assert_eq!(
+        *wired_sites.lock().unwrap(),
+        vec![
+            (
+                DirectiveTarget::FieldDefinition,
+                None,
+                "Box.inspect".to_owned()
+            ),
+            (
+                DirectiveTarget::ArgumentDefinition,
+                Some("b".to_owned()),
+                "Box.inspect(b:)".to_owned(),
+            ),
+            (
+                DirectiveTarget::ArgumentDefinition,
+                Some("a".to_owned()),
+                "Box.inspect(a:)".to_owned(),
+            ),
+            (DirectiveTarget::Object, None, "Box.inspect".to_owned()),
+        ]
+    );
+
+    // Authorized caller: entry runs Object -> Argument(a, then b) -> Field -> FieldResolver.
+    let log = EventLog::default();
+    let ok = data(
+        &server,
+        Request::new(r#"{ box { inspect(a: "raw-a", b: "raw-b") } }"#)
+            .data(Roles(vec!["user"]))
+            .data(log.clone()),
+    );
+    assert_eq!(ok, r#"{"box":{"inspect":"A+B"}}"#);
+    assert_eq!(
+        log.take(),
+        vec![
+            "enter:obj",
+            "enter:arg:a",
+            "enter:arg:b",
+            "enter:field",
+            "field-saw:A,B",
+            "resolver:A,B",
+            "exit:field",
+            "exit:arg:b",
+            "exit:arg:a",
+            "exit:obj",
+        ]
+    );
+
+    // Unauthorized caller: outer Object @auth short-circuits before any arg or field logic runs.
+    let denied_log = EventLog::default();
+    let denied = run(
+        &server,
+        Request::new(r#"{ box { inspect(a: "raw-a", b: "raw-b") } }"#).data(denied_log.clone()),
+    );
+    assert_eq!(denied.errors.len(), 1, "{:?}", denied.errors);
+    assert_eq!(denied.errors[0].message, "requires role user");
+    assert_eq!(denied_log.take(), Vec::<String>::new());
+}
+
+#[test]
+fn argument_directive_wiring_failure_reports_diagnostic_with_arg_coordinate() {
+    let err = build_err(
+        Server::builder()
+            .sdl(
+                r"
+                directive @sku on ARGUMENT_DEFINITION
+                type Query {
+                    product(count: Int! @sku, code: String! @sku): String!
+                }
+                ",
+            )
+            .query("product", |_| Ok("ok"))
+            .directive("sku", |site: &DirectiveSite<'_>, inner| {
+                let arg = site
+                    .argument
+                    .filter(|_| site.location == DirectiveTarget::ArgumentDefinition)
+                    .ok_or_else(|| format!("@sku on {} requires an argument", site.coordinate()))?;
+                if arg.ty.type_name() != "String" {
+                    return Err(format!(
+                        "@sku on {} requires String argument, got {}",
+                        site.coordinate(),
+                        arg.ty
+                    ));
+                }
+                Ok(inner)
+            }),
+    );
+
+    assert_eq!(err.diagnostics.len(), 1, "{err}");
+    assert_eq!(
+        err.diagnostics[0].code,
+        DiagnosticCode::DirectiveWiringFailed
+    );
+    assert_eq!(err.diagnostics[0].code.as_str(), "DIRECTIVE_WIRING_FAILED");
+    assert_eq!(
+        err.diagnostics[0].coordinate.as_deref(),
+        Some("@sku on Query.product(count:)")
+    );
+    assert!(
+        err.diagnostics[0]
+            .message
+            .contains("requires String argument, got Int!"),
+        "{}",
+        err.diagnostics[0].message
+    );
 }
 
 #[test]

@@ -343,6 +343,24 @@ fn directive_wirings() {
             Some("@upper on Query.a".to_owned())
         )]
     );
+
+    let arg_sdl =
+        "directive @upper on ARGUMENT_DEFINITION type Query { b(x: String @upper): String }";
+    let err = build_err(
+        Server::builder()
+            .sdl(arg_sdl)
+            .query("b", |_| Ok("x"))
+            .directive("upper", |site: &artemis_server::DirectiveSite<'_>, _| {
+                Err(format!("@upper cannot wrap {}", site.coordinate()))
+            }),
+    );
+    assert_eq!(
+        problems(&err),
+        [(
+            C::DirectiveWiringFailed,
+            Some("@upper on Query.b(x:)".to_owned())
+        )]
+    );
 }
 
 const SUBGRAPH: &str = r#"
