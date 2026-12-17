@@ -86,12 +86,13 @@ pub use headers::{
 };
 pub use incremental::execute_incremental;
 pub use instrumentation::{
-    ExecuteAction, ExecuteContext, ExecutionId, ExecutionInfo, FieldInstrumentationContext,
-    FieldTiming, FieldTimingInstrumentation, FieldWrapContext, FieldWrapper, Instrumentation,
-    InstrumentationPhases, MaxComplexityInstrumentation, MaxDepthInstrumentation, NextExecute,
-    NextField, NextParse, NextSubscribe, NextValidate, ParseContext, ParseResult, RequestAction,
-    RequestContext, RequestEndContext, SubscribeContext, ValidateContext, ValidateResult,
-    ValidationCacheability,
+    ComplexityConfig, ExecuteAction, ExecuteContext, ExecutionId, ExecutionInfo,
+    FieldInstrumentationContext, FieldTiming, FieldTimingInstrumentation, FieldWrapContext,
+    FieldWrapper, Instrumentation, InstrumentationPhases, MaxComplexityInstrumentation,
+    MaxDepthInstrumentation, NextExecute, NextField, NextParse, NextSubscribe, NextValidate,
+    ParseContext, ParseResult, RequestAction, RequestContext, RequestEndContext, SubscribeContext,
+    ValidateContext, ValidateResult, ValidationCacheability, compute_document_complexity,
+    compute_query_complexity,
 };
 pub use json::JsonError;
 pub use local_context::{
