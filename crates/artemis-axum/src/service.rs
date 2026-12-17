@@ -46,6 +46,7 @@ type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 pub(crate) type SyncContextFn = dyn Fn(Parts, Request) -> Result<Request, Response> + Send + Sync;
 pub(crate) type AsyncContextFn =
     dyn Fn(Parts, Request) -> BoxFuture<Result<Request, Response>> + Send + Sync;
+pub(crate) type ResponseHook = dyn Fn(&artemis_server::Response, &mut Response) + Send + Sync;
 
 #[derive(Clone)]
 pub(crate) enum ContextHook {
@@ -59,6 +60,7 @@ struct GraphQLConfig {
     body_limit: usize,
     timeout: Option<Duration>,
     context: Option<ContextHook>,
+    on_response: Option<Arc<ResponseHook>>,
     #[cfg(feature = "graphiql")]
     graphiql: bool,
     multipart: bool,
@@ -209,6 +211,7 @@ impl fmt::Debug for GraphQL {
             .field("body_limit", &c.body_limit)
             .field("timeout", &c.timeout)
             .field("context", &c.context.is_some())
+            .field("on_response", &c.on_response.is_some())
             .field("multipart", &c.multipart)
             .field("shutdown", &c.shutdown.is_some());
         #[cfg(feature = "graphiql")]
@@ -230,6 +233,7 @@ impl GraphQL {
                 body_limit: DEFAULT_BODY_LIMIT,
                 timeout: None,
                 context: None,
+                on_response: None,
                 #[cfg(feature = "graphiql")]
                 graphiql: true,
                 multipart: true,
@@ -334,6 +338,46 @@ impl GraphQL {
     {
         let built = Out::into_hook(hook, marker::Token(()));
         self.with(|c| c.context = Some(built.hook))
+    }
+
+    /// Set an outbound response hook invoked after GraphQL execution produces
+    /// a single HTTP response.
+    ///
+    /// The hook receives a reference to the executed [`artemis_server::Response`]
+    /// (including `data`, `errors`, `extensions`, and `headers`) and a mutable
+    /// reference to the outgoing [`axum::response::Response`] after
+    /// `response.headers` and transport headers (`Content-Type`, `Allow`,
+    /// persisted-operation `Cache-Control`) have been applied.
+    ///
+    /// Resolvers and instrumentations can emit standard HTTP headers directly
+    /// without installing an `on_response` hook via
+    /// [`artemis_server::Ctx::set_response_header`] or
+    /// [`artemis_server::Response::set_header`]; use `on_response` when you
+    /// also need direct access to the outgoing HTTP response (for example to
+    /// inspect `extensions`, add headers derived from GraphQL errors, or
+    /// adjust status codes). Replaces a previously set hook.
+    ///
+    /// ```
+    /// # use artemis_axum::GraphQL;
+    /// # use artemis_server::Server;
+    /// use http::HeaderValue;
+    ///
+    /// # let server = Server::builder().sdl("type Query { ok: Boolean! }").query("ok", |_| Ok(true)).build().unwrap();
+    /// let graphql = GraphQL::new(server).on_response(|gql, http_resp| {
+    ///     if gql.is_ok() {
+    ///         http_resp
+    ///             .headers_mut()
+    ///             .insert("x-graphql-ok", HeaderValue::from_static("1"));
+    ///     }
+    /// });
+    /// # let _ = graphql;
+    /// ```
+    #[must_use]
+    pub fn on_response<F>(self, hook: F) -> Self
+    where
+        F: Fn(&artemis_server::Response, &mut Response) + Send + Sync + 'static,
+    {
+        self.with(|c| c.on_response = Some(Arc::new(hook)))
     }
 
     /// Serve the `GraphiQL` IDE to browsers: a `GET` (or `HEAD`) with no
@@ -604,10 +648,16 @@ where
                     stage.on(Event::of_response(&response)),
                     &response,
                     headers,
+                    config.on_response.as_deref(),
                 );
             }
             let response = config.server.execute(request).await;
-            finish_executed(stage.on(Event::of_response(&response)), &response, headers)
+            finish_executed(
+                stage.on(Event::of_response(&response)),
+                &response,
+                headers,
+                config.on_response.as_deref(),
+            )
         }
         #[cfg(feature = "sse")]
         Stage::Executing(Delivery::EventStream) => {
@@ -678,10 +728,20 @@ where
         Stage::Executing(Delivery::Single(_)) => {
             if unsupported {
                 let response = persisted_query_not_supported_response();
-                finish_executed(stage.on(Event::of_response(&response)), &response, headers)
+                finish_executed(
+                    stage.on(Event::of_response(&response)),
+                    &response,
+                    headers,
+                    config.on_response.as_deref(),
+                )
             } else {
                 let response = config.server.execute(request).await;
-                finish_executed(stage.on(Event::of_response(&response)), &response, headers)
+                finish_executed(
+                    stage.on(Event::of_response(&response)),
+                    &response,
+                    headers,
+                    config.on_response.as_deref(),
+                )
             }
         }
         #[cfg(feature = "sse")]
@@ -923,7 +983,12 @@ fn execute_sse_boxed(
                 // A GET's mutation, refused by the server: `405`, as
                 // the decode-time check answers it, not an event.
                 Err(response) if Event::of_response(&response) == Event::Refused => {
-                    return finish_executed(stage.on(Event::Refused), &response, HeaderMap::new());
+                    return finish_executed(
+                        stage.on(Event::Refused),
+                        &response,
+                        HeaderMap::new(),
+                        config.on_response.as_deref(),
+                    );
                 }
                 Err(response) => artemis_server::ResponseStream::once(response),
             }
@@ -966,7 +1031,12 @@ fn execute_multipart_boxed(
                     Event::Executed(Outcome::Data) => Event::Executed(Outcome::RequestError),
                     event => event,
                 };
-                finish_executed(stage.on(event), &response, HeaderMap::new())
+                finish_executed(
+                    stage.on(event),
+                    &response,
+                    HeaderMap::new(),
+                    config.on_response.as_deref(),
+                )
             }
         }
     })
@@ -1088,8 +1158,9 @@ fn finish_executed(
     stage: Stage,
     response: &artemis_server::Response,
     headers: HeaderMap,
+    on_response: Option<&ResponseHook>,
 ) -> Response {
-    match stage {
+    let mut http_response = match stage {
         Stage::Done(reply @ Reply::Executed { .. }) => {
             crate::response::reply_response_with_headers(reply, response, headers)
         }
@@ -1097,7 +1168,11 @@ fn finish_executed(
             crate::extract::mutation_over_get().into_response_with_headers(headers)
         }
         stage => unreachable!("after execution: {stage:?}"),
+    };
+    if let Some(hook) = on_response {
+        hook(response, &mut http_response);
     }
+    http_response
 }
 
 /// A HEAD response: GET's status and headers, with `Content-Length` kept

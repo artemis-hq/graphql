@@ -17,6 +17,7 @@ use crate::coerce::{
 };
 use crate::dispatch::{BatchDispatcher, DispatchDriver, JoinAll};
 use crate::error::{ErrorSink, GraphQLError, PathSegment, SourceLocation, codes};
+use crate::headers::{ResponseHeaderSink, ResponseHeaders};
 use crate::incremental::{IncrementalParts, ListStreamResolver};
 use crate::instrumentation::{
     DeferredFieldEnds, DynExecuteBase, DynFieldBase, ExecuteAction, ExecuteContext,
@@ -885,6 +886,10 @@ pub struct ExecutionResponse {
     /// subsequent payload has no `data` and delivers results for earlier
     /// `pending` ids. See [`crate::incremental`] for the format.
     pub incremental: Option<Box<IncrementalParts>>,
+    /// Transport-agnostic outgoing HTTP response headers attached during
+    /// execution (by resolvers or instrumentations). Empty (zero-allocation)
+    /// when unused; never serialized into the GraphQL JSON payload.
+    pub headers: ResponseHeaders,
 }
 
 impl ExecutionResponse {
@@ -895,6 +900,7 @@ impl ExecutionResponse {
             errors,
             extensions: OrderedMap::new(),
             incremental: None,
+            headers: ResponseHeaders::new(),
         }
     }
 
@@ -905,7 +911,50 @@ impl ExecutionResponse {
             errors,
             extensions: OrderedMap::new(),
             incremental: None,
+            headers: ResponseHeaders::new(),
         }
+    }
+
+    /// Set an outgoing HTTP response header, replacing any earlier value for
+    /// the same header name.
+    pub fn set_header(
+        &mut self,
+        name: impl Into<Cow<'static, str>>,
+        value: impl Into<Cow<'static, str>>,
+    ) -> &mut Self {
+        self.headers.insert(name, value);
+        self
+    }
+
+    /// Append an outgoing HTTP response header value without removing earlier
+    /// values for the same header name.
+    pub fn append_header(
+        &mut self,
+        name: impl Into<Cow<'static, str>>,
+        value: impl Into<Cow<'static, str>>,
+    ) -> &mut Self {
+        self.headers.append(name, value);
+        self
+    }
+
+    /// Builder-style variant of [`ExecutionResponse::set_header`].
+    pub fn with_header(
+        mut self,
+        name: impl Into<Cow<'static, str>>,
+        value: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        self.headers.insert(name, value);
+        self
+    }
+
+    /// Builder-style variant of [`ExecutionResponse::append_header`].
+    pub fn with_appended_header(
+        mut self,
+        name: impl Into<Cow<'static, str>>,
+        value: impl Into<Cow<'static, str>>,
+    ) -> Self {
+        self.headers.append(name, value);
+        self
     }
 
     /// `true` unless this payload of an incremental response announces that
@@ -2072,6 +2121,7 @@ pub(crate) struct ExecCtx<'a> {
     pub(crate) has_field_wrappers: bool,
     pub(crate) execution_id: ExecutionId,
     pub(crate) errors: ErrorSink<'a>,
+    pub(crate) response_headers: ResponseHeaderSink,
     pub(crate) cancellation: Option<&'a Cancellation>,
 }
 
@@ -2403,6 +2453,7 @@ pub async fn execute(schema: &Schema, mut request: ExecutionRequest) -> Executio
         has_field_wrappers: false,
         execution_id: ExecutionId::NONE,
         errors: ErrorSink::new(Some(&request.query)),
+        response_headers: ResponseHeaderSink::new(),
         cancellation: request.data.get::<Cancellation>(),
     };
     if let Some(cancel) = ctx.cancellation
@@ -2451,6 +2502,7 @@ pub async fn execute(schema: &Schema, mut request: ExecutionRequest) -> Executio
         errors: ctx.errors.into_errors(),
         extensions: OrderedMap::new(),
         incremental: None,
+        headers: ctx.response_headers.into_headers(),
     }
 }
 
@@ -2575,6 +2627,7 @@ async fn execute_inner(schema: &Schema, mut request: ExecutionRequest) -> Execut
         has_field_wrappers: false,
         execution_id: ExecutionId::NONE,
         errors: ErrorSink::new(Some(&request.query)),
+        response_headers: ResponseHeaderSink::new(),
         cancellation: request.data.get::<Cancellation>(),
     };
     if let Some(cancel) = ctx.cancellation
@@ -2623,6 +2676,7 @@ async fn execute_inner(schema: &Schema, mut request: ExecutionRequest) -> Execut
         errors: ctx.errors.into_errors(),
         extensions: OrderedMap::new(),
         incremental: None,
+        headers: ctx.response_headers.into_headers(),
     }
 }
 
@@ -3684,6 +3738,7 @@ pub(crate) async fn execute_operation_body<'a>(
         has_field_wrappers,
         execution_id,
         errors: ErrorSink::new(source),
+        response_headers: ResponseHeaderSink::new(),
         cancellation: env.data.get::<Cancellation>(),
     };
 
@@ -3755,6 +3810,7 @@ pub(crate) async fn execute_operation_body<'a>(
         errors,
         extensions: OrderedMap::new(),
         incremental: None,
+        headers: ctx.response_headers.into_headers(),
     }
 }
 
@@ -7410,6 +7466,7 @@ fn resolve_hybrid_custom_field<'a>(
             operation: ctx.operation,
             fragments: ctx.fragments,
             errors: &ctx.errors,
+            response_headers: &ctx.response_headers,
         };
 
         match resolver.resolve_detached_borrowed(rctx) {
@@ -8909,6 +8966,7 @@ fn execute_field_step<'a>(
             operation: ctx.operation,
             fragments: ctx.fragments,
             errors: &ctx.errors,
+            response_headers: &ctx.response_headers,
         };
 
         match resolver.resolve_detached_borrowed(rctx) {
@@ -9030,6 +9088,7 @@ fn box_borrowed_async_fallback<'a>(
             operation: ctx.operation,
             fragments: ctx.fragments,
             errors: &ctx.errors,
+            response_headers: &ctx.response_headers,
         };
         let outcome = match resolver.resolve_taking_args(rctx, arguments) {
             Ok(ResolveFuture::Ready(res)) => res,
@@ -9050,6 +9109,7 @@ fn box_borrowed_async_fallback<'a>(
                     operation: ctx.operation,
                     fragments: ctx.fragments,
                     errors: &ctx.errors,
+                    response_headers: &ctx.response_headers,
                 };
                 match resolver.resolve(rctx) {
                     ResolveFuture::Ready(res) => res,
@@ -9437,6 +9497,7 @@ fn execute_compiled_fields_wrapped<'a>(
                     operation: ctx.operation,
                     fragments: ctx.fragments,
                     errors: &ctx.errors,
+                    response_headers: &ctx.response_headers,
                 };
                 let has_custom_resolver = entry.base.resolver.is_some();
                 let wrap_ctx = FieldWrapContext {
@@ -10105,6 +10166,7 @@ fn execute_list_objects_wrapped<'a>(
                     operation: ctx.operation,
                     fragments: ctx.fragments,
                     errors: &ctx.errors,
+                    response_headers: &ctx.response_headers,
                 };
                 let wrap_ctx = FieldWrapContext {
                     execution_id: ctx.execution_id,
@@ -10361,6 +10423,7 @@ fn execute_list_objects_wrapped<'a>(
                                         operation: ctx.operation,
                                         fragments: ctx.fragments,
                                         errors: &ctx.errors,
+                                        response_headers: &ctx.response_headers,
                                     };
                                     let chas_custom = cbase.resolver.is_some();
                                     let cwrap_ctx = FieldWrapContext {
@@ -10765,6 +10828,7 @@ fn execute_field_wrapped<'a>(
             operation: ctx.operation,
             fragments: ctx.fragments,
             errors: &ctx.errors,
+            response_headers: &ctx.response_headers,
         };
         let has_custom_resolver = resolver.is_some();
         let wrap_ctx = FieldWrapContext {

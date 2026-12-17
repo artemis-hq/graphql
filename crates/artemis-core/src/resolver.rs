@@ -2,6 +2,7 @@
 //! context data, mirroring `graphql-java`'s `DataFetcher` architecture.
 
 use std::any::{Any, TypeId};
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
@@ -12,6 +13,7 @@ use std::time::{Duration, Instant};
 use artemis_parser as ast;
 
 use crate::error::{ErrorSink, FieldError, PathSegment};
+use crate::headers::{ResponseHeaderSink, ResponseHeadersHandle};
 use crate::incremental::list_stream::{
     AsyncListStreamer, CollectListStream, ItemStream, ListStreamResolver, SyncListStreamer,
 };
@@ -237,6 +239,9 @@ pub struct ResolveContext<'a> {
     /// Execution-scoped error collector for errors beyond the resolver's own
     /// result (see [`ResolveContext::report_error_at`]).
     pub errors: &'a ErrorSink<'a>,
+    /// Execution-scoped collector for outgoing HTTP response headers emitted
+    /// by resolvers during execution.
+    pub response_headers: &'a ResponseHeaderSink,
 }
 
 impl<'a> ResolveContext<'a> {
@@ -295,6 +300,35 @@ impl<'a> ResolveContext<'a> {
     #[inline]
     pub fn is_cancelled(&self) -> bool {
         self.cancellation().is_some_and(Cancellation::is_cancelled)
+    }
+
+    /// Set an outgoing HTTP response header, replacing any earlier value for
+    /// the same header name.
+    #[inline]
+    pub fn set_response_header(
+        &self,
+        name: impl Into<Cow<'static, str>>,
+        value: impl Into<Cow<'static, str>>,
+    ) {
+        self.response_headers.insert(name, value);
+    }
+
+    /// Append an outgoing HTTP response header value without removing earlier
+    /// values for the same header name.
+    #[inline]
+    pub fn append_response_header(
+        &self,
+        name: impl Into<Cow<'static, str>>,
+        value: impl Into<Cow<'static, str>>,
+    ) {
+        self.response_headers.append(name, value);
+    }
+
+    /// Obtain a cloneable `'static` handle for emitting response headers from
+    /// an `async move` future.
+    #[inline]
+    pub fn response_headers_handle(&self) -> ResponseHeadersHandle {
+        self.response_headers.handle()
     }
 
     /// Report an additional error located at this field, at the response path
@@ -499,6 +533,35 @@ impl<'a> OwnedResolveContext<'a> {
             .push_field_error(error, self.field_nodes.first().span, path);
     }
 
+    /// Set an outgoing HTTP response header, replacing any earlier value for
+    /// the same header name.
+    #[inline]
+    pub fn set_response_header(
+        &self,
+        name: impl Into<Cow<'static, str>>,
+        value: impl Into<Cow<'static, str>>,
+    ) {
+        self.exec.response_headers.insert(name, value);
+    }
+
+    /// Append an outgoing HTTP response header value without removing earlier
+    /// values for the same header name.
+    #[inline]
+    pub fn append_response_header(
+        &self,
+        name: impl Into<Cow<'static, str>>,
+        value: impl Into<Cow<'static, str>>,
+    ) {
+        self.exec.response_headers.append(name, value);
+    }
+
+    /// Obtain a cloneable `'static` handle for emitting response headers from
+    /// an `async move` future.
+    #[inline]
+    pub fn response_headers_handle(&self) -> ResponseHeadersHandle {
+        self.exec.response_headers.handle()
+    }
+
     /// Borrow a [`ResolveContext`] referencing the fields owned by `self`.
     #[inline]
     pub fn as_resolve_context(&self) -> ResolveContext<'_> {
@@ -517,6 +580,7 @@ impl<'a> OwnedResolveContext<'a> {
             operation: self.exec.operation,
             fragments: self.exec.fragments,
             errors: &self.exec.errors,
+            response_headers: &self.exec.response_headers,
         }
     }
 }

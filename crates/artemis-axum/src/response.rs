@@ -6,7 +6,10 @@ use axum::body::Body;
 use axum::response::{IntoResponse, Response};
 use bytes::{Bytes, BytesMut};
 use http::HeaderValue;
-use http::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE};
+use http::header::{
+    ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderName,
+    TRANSFER_ENCODING,
+};
 use http_body_util::Full;
 
 use crate::format::ResponseFormat;
@@ -217,8 +220,12 @@ pub(crate) fn reply_response_with_headers(
     let body = encode_response_bytes(response);
     let allow = reply.allow();
     let cache = reply.cache_control();
-    let header_cap = 1 + usize::from(allow.is_some()) + usize::from(cache.is_some());
+    let custom = response.headers.as_slice();
+    let header_cap = 1 + usize::from(allow.is_some()) + usize::from(cache.is_some()) + custom.len();
     let mut resp = json_response_bytes_with_headers(status, format, body, header_cap, headers);
+    if !custom.is_empty() {
+        apply_response_headers(resp.headers_mut(), custom, cache.is_some());
+    }
     if let Some(allow) = allow {
         resp.headers_mut()
             .insert(ALLOW, HeaderValue::from_static(allow));
@@ -228,6 +235,45 @@ pub(crate) fn reply_response_with_headers(
             .insert(CACHE_CONTROL, HeaderValue::from_static(cache));
     }
     resp
+}
+
+/// Apply transport-agnostic response headers emitted by resolvers or
+/// instrumentations onto the outgoing HTTP `HeaderMap`, protecting
+/// transport-owned headers (`Content-Type`, `Allow`, `Content-Length`,
+/// `Content-Encoding`, `Transfer-Encoding`, and `Cache-Control` when the
+/// transport sets it for persisted-operation errors).
+/// Invalid header names or values are silently ignored.
+#[cold]
+fn apply_response_headers(
+    target: &mut http::HeaderMap,
+    custom: &[artemis_server::ResponseHeader],
+    protect_cache_control: bool,
+) {
+    for header in custom {
+        let Ok(name) = HeaderName::from_bytes(header.name.as_bytes()) else {
+            continue;
+        };
+        if name == CONTENT_TYPE
+            || name == ALLOW
+            || name == CONTENT_LENGTH
+            || name == CONTENT_ENCODING
+            || name == TRANSFER_ENCODING
+            || (protect_cache_control && name == CACHE_CONTROL)
+        {
+            continue;
+        }
+        let Ok(value) = HeaderValue::from_str(&header.value) else {
+            continue;
+        };
+        match header.op {
+            artemis_server::HeaderOp::Set => {
+                target.insert(name, value);
+            }
+            artemis_server::HeaderOp::Append => {
+                target.append(name, value);
+            }
+        }
+    }
 }
 
 /// A response with `body` as its content, labelled `format`: the encoded

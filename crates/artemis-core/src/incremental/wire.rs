@@ -203,6 +203,7 @@ impl PayloadBuilder {
                 completed: self.completed,
                 has_next,
             })),
+            headers: crate::ResponseHeaders::new(),
         }
     }
 }

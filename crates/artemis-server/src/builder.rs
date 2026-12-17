@@ -12,11 +12,12 @@ use std::time::Duration;
 
 use artemis_core::incremental::ListStreamResolver;
 use artemis_core::{
-    ApqConfig, DEFAULT_MAX_DEPTH, DocumentCache, DocumentCacheConfig, FieldResolver,
-    FnTypeResolver, Instrumentation, PersistedOperations, RequestData, ResolveContext,
-    ResolveFuture, ResolverRegistry, ScalarCoercer, Schema, SchemaBuilder, Stream,
-    SubscriptionResolver, Timer, TrustedOperationsConfig, TypeDef, TypeResolver, Value,
-    is_builtin_scalar, is_introspection_type,
+    ApqConfig, CACHE_CONTROL_DIRECTIVE_NAME, CACHE_CONTROL_DIRECTIVE_SDL,
+    CacheControlInstrumentation, CacheControlOptions, DEFAULT_MAX_DEPTH, DocumentCache,
+    DocumentCacheConfig, FieldResolver, FnTypeResolver, Instrumentation, PersistedOperations,
+    RequestData, ResolveContext, ResolveFuture, ResolverRegistry, ScalarCoercer, Schema,
+    SchemaBuilder, Stream, SubscriptionResolver, Timer, TrustedOperationsConfig, TypeDef,
+    TypeResolver, Value, is_builtin_scalar, is_introspection_type,
 };
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig};
 use artemis_federation::{
@@ -400,6 +401,7 @@ pub struct ServerBuilder {
     instrumentations: Vec<Arc<dyn Instrumentation>>,
     document_cache: DocumentCacheSetting,
     federated_tracing: Option<FederatedTracingOptions>,
+    cache_control: Option<CacheControlOptions>,
     apq: Option<ApqConfig>,
     trusted_operations: Option<TrustedOperationsConfig>,
     persisted_operations: Option<Arc<PersistedOperations>>,
@@ -1684,6 +1686,20 @@ impl ServerBuilder {
         self
     }
 
+    /// Enable Apollo `@cacheControl` calculation (off by default) with the
+    /// given [`CacheControlOptions`] (use [`CacheControlOptions::new`] for
+    /// defaults).
+    ///
+    /// Installs [`CacheControlInstrumentation`] and, if the schema does not
+    /// already declare `directive @cacheControl`, adds it from
+    /// [`CACHE_CONTROL_DIRECTIVE_SDL`] (with `enum CacheControlScope` unless
+    /// the schema declares that enum itself).
+    /// Calling this method again replaces the previous options.
+    pub fn cache_control(mut self, options: CacheControlOptions) -> Self {
+        self.cache_control = Some(options);
+        self
+    }
+
     /// Enable Automatic Persisted Queries (APQ), off by default.
     ///
     /// Clients speak the Apollo APQ v1 protocol
@@ -1774,6 +1790,41 @@ impl ServerBuilder {
         // did not load or parse leaves the schema `Incomplete`, and checking
         // registrations against the rest would only produce noise.
         let complete = every_source_read && syntax_ok && !docs.is_empty();
+        if self.cache_control.is_some() && complete {
+            let mut has_directive = false;
+            let mut has_scope_enum = false;
+            for doc in &docs {
+                for def in &doc.definitions {
+                    match def {
+                        ast::Definition::Directive(d)
+                            if d.name.as_str() == CACHE_CONTROL_DIRECTIVE_NAME =>
+                        {
+                            has_directive = true;
+                        }
+                        ast::Definition::Type(t) if t.name().as_str() == "CacheControlScope" => {
+                            has_scope_enum = true;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if !has_directive {
+                // A schema declaring only `enum CacheControlScope` gets just
+                // the directive, which refers to it.
+                let sdl = if has_scope_enum {
+                    let at = CACHE_CONTROL_DIRECTIVE_SDL
+                        .find("directive")
+                        .expect("built-in @cacheControl SDL declares the directive");
+                    &CACHE_CONTROL_DIRECTIVE_SDL[at..]
+                } else {
+                    CACHE_CONTROL_DIRECTIVE_SDL
+                };
+                let cc_doc = ast::parse_type_system(sdl)
+                    .into_result()
+                    .expect("built-in @cacheControl SDL is valid");
+                docs.push(cc_doc);
+            }
+        }
         let index = SchemaIndex::new(&docs);
         let detection = match (index.federation_detected, complete) {
             (true, _) => Detection::Detected,
@@ -2393,16 +2444,20 @@ impl ServerBuilder {
             DocumentCacheSetting::Config(cfg) => Some(Arc::new(DocumentCache::with_config(cfg))),
             DocumentCacheSetting::Shared(cache) => Some(cache),
         };
+        let mut user_instrumentations = self.instrumentations;
+        if let Some(opts) = self.cache_control {
+            user_instrumentations.push(Arc::new(CacheControlInstrumentation::with_options(opts)));
+        }
         let pipeline = assemble(
             self.federated_tracing.is_some(),
             PersistedHooks::of(persisted_operations.as_deref()),
             document_cache.is_some(),
-            UserHooks::of(&self.instrumentations),
+            UserHooks::of(&user_instrumentations),
         );
         // The list `pipeline` describes, outermost first. Avoid an
         // intermediate `Vec` + copy in the common built-ins-only configurations.
         let instrumentations: Option<Arc<[Arc<dyn Instrumentation>]>> =
-            if self.instrumentations.is_empty() {
+            if user_instrumentations.is_empty() {
                 match (
                     self.federated_tracing,
                     &persisted_operations,
@@ -2448,7 +2503,7 @@ impl ServerBuilder {
                 let extra = usize::from(self.federated_tracing.is_some())
                     + usize::from(persisted_operations.is_some())
                     + usize::from(document_cache.is_some());
-                let mut insts = Vec::with_capacity(self.instrumentations.len() + extra);
+                let mut insts = Vec::with_capacity(user_instrumentations.len() + extra);
                 if let Some(opts) = self.federated_tracing {
                     // Place federated tracing outermost so its duration covers the
                     // full request and its `on_request_end` runs after inner hooks.
@@ -2466,7 +2521,7 @@ impl ServerBuilder {
                 if let Some(cache) = &document_cache {
                     insts.push(Arc::clone(cache) as Arc<dyn Instrumentation>);
                 }
-                insts.extend(self.instrumentations);
+                insts.extend(user_instrumentations);
                 Some(Arc::from(insts))
             };
         let cache_only_inst = if pipeline.execute_route() == crate::pipeline::Route::Resolve {

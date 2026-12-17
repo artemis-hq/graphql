@@ -3,6 +3,7 @@
 //! routes representations by `__typename`, batches them per type, and
 //! returns results in the original representation order.
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -10,8 +11,8 @@ use std::task::{Context, Poll};
 
 use artemis_core::{
     BoxFuture, FieldError, FieldResolver, LocalContext, LocalContextTree, OrderedMap, PathSegment,
-    RequestData, ResolveContext, ResolveFuture, ResolvedListBuilder, ResolvedValue, ScalarCoercer,
-    Schema, Value,
+    RequestData, ResolveContext, ResolveFuture, ResolvedListBuilder, ResolvedValue,
+    ResponseHeaderSink, ResponseHeadersHandle, ScalarCoercer, Schema, Value,
 };
 
 use crate::metadata::{EntityKind, SubgraphMetadata};
@@ -95,9 +96,39 @@ pub struct EntityContext<'a> {
     pub local_context: &'a LocalContext,
     /// Coerced operation variables.
     pub variables: &'a OrderedMap<String, Value>,
+    /// Execution-scoped collector for outgoing HTTP response headers.
+    pub response_headers: &'a ResponseHeaderSink,
 }
 
 impl<'a> EntityContext<'a> {
+    /// Set an outgoing HTTP response header, replacing any earlier value for
+    /// the same header name.
+    #[inline]
+    pub fn set_response_header(
+        &self,
+        name: impl Into<Cow<'static, str>>,
+        value: impl Into<Cow<'static, str>>,
+    ) {
+        self.response_headers.insert(name, value);
+    }
+
+    /// Append an outgoing HTTP response header value without removing earlier
+    /// values for the same header name.
+    #[inline]
+    pub fn append_response_header(
+        &self,
+        name: impl Into<Cow<'static, str>>,
+        value: impl Into<Cow<'static, str>>,
+    ) {
+        self.response_headers.append(name, value);
+    }
+
+    /// Obtain a cloneable `'static` handle for emitting response headers from
+    /// an `async move` future.
+    #[inline]
+    pub fn response_headers_handle(&self) -> ResponseHeadersHandle {
+        self.response_headers.handle()
+    }
     /// Look up request-scoped data by type.
     pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
         self.data.get::<T>()
@@ -1195,6 +1226,7 @@ impl EntitiesResolver {
             data: ctx.data,
             local_context: ctx.local_context,
             variables: ctx.variables,
+            response_headers: ctx.response_headers,
         };
         if batch.resolver.is_sync_per_item() {
             return Self::resolve_one_sync_per_item(ctx, reps, batch, ectx);
@@ -1425,6 +1457,7 @@ impl EntitiesResolver {
                 data: ctx.data,
                 local_context: ctx.local_context,
                 variables: ctx.variables,
+                response_headers: ctx.response_headers,
             };
             dispatch_batch_into_pending(&mut reps, batch, ectx, &mut pending);
         }
@@ -1450,6 +1483,7 @@ impl EntitiesResolver {
                 data: ctx.data,
                 local_context: ctx.local_context,
                 variables: ctx.variables,
+                response_headers: ctx.response_headers,
             };
             let entity = batch.entity;
             match batch.indices {
@@ -1556,6 +1590,7 @@ impl EntitiesResolver {
                 data: ctx.data,
                 local_context: ctx.local_context,
                 variables: ctx.variables,
+                response_headers: ctx.response_headers,
             };
             dispatch_batch_into_pending(reps, batch, batch_ectx, &mut pending);
         }

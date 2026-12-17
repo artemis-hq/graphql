@@ -2270,6 +2270,7 @@ async fn create_source_event_stream<'d>(
     };
 
     let errors = ErrorSink::new(source);
+    let response_headers = crate::ResponseHeaderSink::new();
     let result = {
         let ctx = ResolveContext {
             schema,
@@ -2286,6 +2287,7 @@ async fn create_source_event_stream<'d>(
             operation,
             fragments,
             errors: &errors,
+            response_headers: &response_headers,
         };
         match resolver.subscribe(ctx) {
             SubscribeFuture::Ready(result) => result,
