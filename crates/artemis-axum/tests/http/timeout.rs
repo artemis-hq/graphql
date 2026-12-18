@@ -572,3 +572,188 @@ async fn sse_and_single_timeout_protocol_and_on_response_semantics() {
     assert_eq!(r.headers["x-saw-timeout"], "1");
     assert!(on_response_ran.load(Ordering::SeqCst));
 }
+
+/// T-4 (`spec/asis/SseTimeoutBudgetAsIs.tla`, `HookNeverLoosensServerTimeoutForSseEvents`):
+/// when `Server::timeout` is configured without `GraphQL::timeout`, a sync or
+/// async context hook setting a longer `Request::timeout` must NOT loosen the
+/// per-event timeout of live SSE subscription events (where `artemis-core`
+/// strips setup `deadline` and runs each event with `event_timeout = exec.timeout`).
+#[cfg(feature = "sse")]
+#[tokio::test(start_paused = true)]
+async fn sse_subscription_event_cannot_loosen_server_timeout_in_context_hook() {
+    let server = Server::builder()
+        .sdl("type Query { ok: Boolean! } type Subscription { ticks: Tick! } type Tick { id: Int! detail: String! }")
+        .timeout(Some(Duration::from_millis(25)))
+        .query("ok", |_| Ok(true))
+        .subscription("ticks", |_| Ok(artemis_server::stream::iter([1_i64])))
+        .subscription_event("ticks", |ctx| {
+            let id = ctx.parent_value().as_i64().unwrap();
+            Ok(artemis_server::Value::object([(
+                "id",
+                artemis_server::Value::Int(id),
+            )]))
+        })
+        .resolver("Tick", "detail", |_| async {
+            // Exceeds Server::timeout (25ms), well under the hook's attempted 10s.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            Ok("slow-event")
+        })
+        .build()
+        .unwrap();
+
+    // 1. Sync context hook trying to loosen Server::timeout (25ms -> 10s).
+    let sync_svc = GraphQL::new(server.clone())
+        .sse(true)
+        .context(|_parts, req| Ok(req.timeout(Duration::from_secs(10))));
+    let r = send(
+        sync_svc,
+        post(
+            r#"{"query":"subscription { ticks { id detail } }"}"#,
+            Some("text/event-stream"),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.content_type(), "text/event-stream; charset=utf-8");
+    assert!(
+        r.body.contains(codes::REQUEST_TIMEOUT),
+        "sync hook loosened Server::timeout for SSE event: {}",
+        r.body
+    );
+    assert!(
+        !r.body.contains("slow-event"),
+        "sync hook let slow SSE event succeed: {}",
+        r.body
+    );
+
+    // 2. Async context hook trying to loosen Server::timeout (25ms -> 10s).
+    let async_svc = GraphQL::new(server.clone())
+        .sse(true)
+        .context(|_parts, req| async move {
+            tokio::task::yield_now().await;
+            Ok(req.timeout(Duration::from_secs(10)))
+        });
+    let r = send(
+        async_svc,
+        post(
+            r#"{"query":"subscription { ticks { id detail } }"}"#,
+            Some("text/event-stream"),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(
+        r.body.contains(codes::REQUEST_TIMEOUT),
+        "async hook loosened Server::timeout for SSE event: {}",
+        r.body
+    );
+    assert!(
+        !r.body.contains("slow-event"),
+        "async hook let slow SSE event succeed: {}",
+        r.body
+    );
+
+    // 3. Context hook replacing Request keeps Server::timeout for SSE events.
+    let replaced_svc = GraphQL::new(server)
+        .sse(true)
+        .context(|_parts, req| Ok(artemis_server::Request::new(req.query)));
+    let r = send(
+        replaced_svc,
+        post(
+            r#"{"query":"subscription { ticks { id detail } }"}"#,
+            Some("text/event-stream"),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(
+        r.body.contains(codes::REQUEST_TIMEOUT),
+        "replaced request dropped Server::timeout for SSE event: {}",
+        r.body
+    );
+}
+
+/// Complement to `sse_subscription_event_cannot_loosen_server_timeout_in_context_hook`:
+/// context hooks may still tighten per-event SSE subscription timeouts, and
+/// `GraphQL::timeout` continues to act as the per-endpoint override.
+#[cfg(feature = "sse")]
+#[tokio::test(start_paused = true)]
+async fn sse_subscription_event_hook_tightening_and_endpoint_override() {
+    let make_server = |server_timeout: Option<Duration>, event_sleep: Duration| {
+        Server::builder()
+            .sdl("type Query { ok: Boolean! } type Subscription { ticks: Tick! } type Tick { detail: String! }")
+            .timeout(server_timeout)
+            .query("ok", |_| Ok(true))
+            .subscription("ticks", |_| Ok(artemis_server::stream::iter([1_i64])))
+            .subscription_event("ticks", |_| {
+                Ok(artemis_server::Value::object([(
+                    "id",
+                    artemis_server::Value::Int(1),
+                )]))
+            })
+            .resolver("Tick", "detail", move |_| async move {
+                tokio::time::sleep(event_sleep).await;
+                Ok("event-ok")
+            })
+            .build()
+            .unwrap()
+    };
+
+    // 1. Tightening Server::timeout (10s -> 25ms) bounds live SSE events at 25ms.
+    let svc = GraphQL::new(make_server(
+        Some(Duration::from_secs(10)),
+        Duration::from_millis(100),
+    ))
+    .sse(true)
+    .context(|_parts, req| Ok(req.timeout(Duration::from_millis(25))));
+    let r = send(
+        svc,
+        post(
+            r#"{"query":"subscription { ticks { detail } }"}"#,
+            Some("text/event-stream"),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains(codes::REQUEST_TIMEOUT), "body: {}", r.body);
+
+    // 2. Endpoint GraphQL::timeout(200ms) overrides shorter Server::timeout(25ms):
+    //    a 100ms event succeeds even when hook tries to loosen to 10s, while a
+    //    500ms event times out at the 200ms endpoint cap.
+    let svc_ok = GraphQL::new(make_server(
+        Some(Duration::from_millis(25)),
+        Duration::from_millis(100),
+    ))
+    .sse(true)
+    .timeout(Some(Duration::from_millis(200)))
+    .context(|_parts, req| Ok(req.timeout(Duration::from_secs(10))));
+    let r = send(
+        svc_ok,
+        post(
+            r#"{"query":"subscription { ticks { detail } }"}"#,
+            Some("text/event-stream"),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains("event-ok"), "body: {}", r.body);
+    assert!(!r.body.contains(codes::REQUEST_TIMEOUT), "body: {}", r.body);
+
+    let svc_to = GraphQL::new(make_server(
+        Some(Duration::from_millis(25)),
+        Duration::from_millis(500),
+    ))
+    .sse(true)
+    .timeout(Some(Duration::from_millis(200)))
+    .context(|_parts, req| Ok(req.timeout(Duration::from_secs(10))));
+    let r = send(
+        svc_to,
+        post(
+            r#"{"query":"subscription { ticks { detail } }"}"#,
+            Some("text/event-stream"),
+        ),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.body.contains(codes::REQUEST_TIMEOUT), "body: {}", r.body);
+}

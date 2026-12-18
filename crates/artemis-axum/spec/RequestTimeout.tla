@@ -27,9 +27,14 @@
 \*    bypassing `lifecycle::transition` (`LifecycleReplyMatchesHttp`).
 \*
 \* Fixed (`Fixed = TRUE`, `RequestTimeout.cfg`):
-\* 1. `finish_context` narrows `request.deadline` against `budget.deadline` and
-\*    `request.timeout` against `config.timeout` (never dropping or loosening
-\*    the request budget, while still allowing a hook to tighten it).
+\* 1. `lifecycle::clamp_request_budget` (`src/lifecycle.rs`, called by
+\*    `apply_request_budget` in `apply_context_start` and `finish_context`)
+\*    narrows `request.deadline` against `budget.deadline` AND narrows
+\*    `request.timeout` against `TimeoutPolicy::effective_timeout()`
+\*    (`config.timeout.or(server.timeout())`, never dropping or loosening the
+\*    active endpoint or server timeout — including per-event timeouts for
+\*    live SSE subscriptions after `artemis-core` strips setup `deadline` in
+\*    `subscription.rs:1597, 1925` — while still allowing a hook to tighten).
 \* 2. `lifecycle.rs` adds explicit `Event::ContextTimedOut` and
 \*    `Reply::ContextTimeout` (`504`, `application/graphql-response+json`,
 \*    no `Allow`, no `Cache-Control`). `service.rs` passes an explicit
@@ -45,7 +50,9 @@
 \*        no `on_response`.
 \*      * `sse`: `200 text/event-stream` with one `next` carrying
 \*        `REQUEST_TIMEOUT` + `complete`, no `on_response` (`graphql-sse`
-\*        delivers all execution errors over the accepted stream).
+\*        delivers all execution errors over the accepted stream); live SSE
+\*        subscription events run with `sseEventCap = exec.timeout`, bounded
+\*        by `EffectiveConfigured`.
 EXTENDS Naturals
 
 CONSTANTS Fixed
@@ -67,6 +74,7 @@ VARIABLES
     reqTimeout,       \* request.timeout: none | short | long | stricter
     hookAction,       \* unset | none | kept | replaced | tightened | loosened | rejected | timedOut
     effectiveCap,     \* none | budget | freshServer | stricter | loosened
+    sseEventCap,      \* none | short | long | stricter (live SSE subscription event_timeout)
     lifecycleReply,   \* none | rejected408 | hook | contextTimeout | executedData | executedTimeout | eventStream | multipart
     httpStatus,       \* 0 | 200 | 401 | 408 | 504
     httpCtype,        \* none | gql | sse | multipart | custom
@@ -76,8 +84,8 @@ VARIABLES
 
 vars == <<serverTimeout, endpointTimeout, hookKind, delivery, method, stage,
           budget, reqDeadline, reqTimeout, hookAction, effectiveCap,
-          lifecycleReply, httpStatus, httpCtype, executed, execTimedOut,
-          onResponseRan>>
+          sseEventCap, lifecycleReply, httpStatus, httpCtype, executed,
+          execTimedOut, onResponseRan>>
 
 EffectiveConfigured ==
     IF endpointTimeout /= "none" THEN endpointTimeout ELSE serverTimeout
@@ -96,6 +104,7 @@ TypeOK ==
     /\ reqTimeout \in {"none", "short", "long", "stricter"}
     /\ hookAction \in {"unset", "none", "kept", "replaced", "tightened", "loosened", "rejected", "timedOut"}
     /\ effectiveCap \in {"none", "budget", "freshServer", "stricter", "loosened"}
+    /\ sseEventCap \in {"none", "short", "long", "stricter"}
     /\ lifecycleReply \in {"none", "rejected408", "hook", "contextTimeout",
                            "executedData", "executedTimeout", "eventStream", "multipart"}
     /\ httpStatus \in {0, 200, 401, 408, 504}
@@ -118,6 +127,7 @@ Init ==
     /\ reqTimeout = "none"
     /\ hookAction = "unset"
     /\ effectiveCap = "none"
+    /\ sseEventCap = "none"
     /\ lifecycleReply = "none"
     /\ httpStatus = 0
     /\ httpCtype = "none"
@@ -146,30 +156,33 @@ ReadBody ==
                 /\ stage' = "decoded"
                 /\ UNCHANGED <<lifecycleReply, httpStatus, httpCtype>>
     /\ UNCHANGED <<serverTimeout, endpointTimeout, hookKind, delivery, method,
-                   reqDeadline, reqTimeout, hookAction, effectiveCap, executed,
-                   execTimedOut, onResponseRan>>
+                   reqDeadline, reqTimeout, hookAction, effectiveCap, sseEventCap,
+                   executed, execTimedOut, onResponseRan>>
 
-\* Helper: apply `finish_context` constraints after a hook returns `Ok(req)`
-\* (`service.rs:925-935`).
-\* As-is (`Fixed = FALSE`): does NOT re-apply budget.deadline or config.timeout.
-\* Fixed (`Fixed = TRUE`): narrows `reqDeadline` against `budget` and
-\* `reqTimeout` against `endpointTimeout`.
+\* Helpers mirroring `lifecycle::clamp_request_budget` (`src/lifecycle.rs`):
+\* - As-is (`Fixed = FALSE`): `finish_context` does NOT re-apply budget.deadline
+\*   or `EffectiveConfigured`.
+\* - Fixed (`Fixed = TRUE`): narrows `reqDeadline` against `budget` and
+\*   `reqTimeout` against `EffectiveConfigured` (both `GraphQL::timeout` and
+\*   inherited `Server::timeout()`).
 NarrowDeadline(d) ==
     IF ~HasBudget THEN d
     ELSE IF d = "stricter" THEN "stricter"
     ELSE "budget"
 
 NarrowTimeout(t) ==
-    IF endpointTimeout = "none" THEN t
+    IF EffectiveConfigured = "none" THEN t
     ELSE IF t = "stricter" THEN "stricter"
-    ELSE IF t = "short" /\ endpointTimeout = "long" THEN "short"
-    ELSE endpointTimeout
+    ELSE IF t = "short" /\ EffectiveConfigured = "long" THEN "short"
+    ELSE EffectiveConfigured
 
-\* What `apply_context_start` (`service.rs:805-810`) sets before calling the hook.
+\* What `apply_context_start` (`service.rs:888`) sets before calling the hook.
 PreHookDeadline == IF HasBudget THEN "budget" ELSE "none"
-PreHookTimeout == IF endpointTimeout /= "none" THEN endpointTimeout ELSE "none"
+PreHookTimeout  ==
+    IF Fixed THEN NarrowTimeout("none")
+    ELSE IF endpointTimeout /= "none" THEN endpointTimeout ELSE "none"
 
-\* No context hook (`service.rs:812-815`).
+\* No context hook (`service.rs:890-900`).
 ContextNone ==
     /\ stage = "decoded"
     /\ hookKind = "none"
@@ -178,8 +191,8 @@ ContextNone ==
     /\ hookAction' = "none"
     /\ stage' = "executing"
     /\ UNCHANGED <<serverTimeout, endpointTimeout, hookKind, delivery, method,
-                   budget, effectiveCap, lifecycleReply, httpStatus, httpCtype,
-                   executed, execTimedOut, onResponseRan>>
+                   budget, effectiveCap, sseEventCap, lifecycleReply, httpStatus,
+                   httpCtype, executed, execTimedOut, onResponseRan>>
 
 \* Synchronous context hook (`service.rs:816-819`).
 \* Hook receives `(parts, request)` with PreHookDeadline / PreHookTimeout and
@@ -212,11 +225,12 @@ ContextSync ==
                 /\ stage' = "executing"
                 /\ UNCHANGED <<lifecycleReply, httpStatus, httpCtype>>
     /\ UNCHANGED <<serverTimeout, endpointTimeout, hookKind, delivery, method,
-                   budget, effectiveCap, executed, execTimedOut, onResponseRan>>
+                   budget, effectiveCap, sseEventCap, executed, execTimedOut,
+                   onResponseRan>>
 
-\* Start of async context hook (`service.rs:820-844`).
+\* Start of async context hook (`service.rs:915-948`).
 \* If `budget` is already `"expired"`, returns timeout immediately before
-\* invoking the hook (`service.rs:824-828`).
+\* invoking the hook (`service.rs:919-931`).
 ContextAsyncStart ==
     /\ stage = "decoded"
     /\ hookKind = "async"
@@ -233,7 +247,8 @@ ContextAsyncStart ==
            /\ stage' = "awaitingHook"
            /\ UNCHANGED <<hookAction, lifecycleReply, httpStatus, httpCtype>>
     /\ UNCHANGED <<serverTimeout, endpointTimeout, hookKind, delivery, method,
-                   budget, effectiveCap, executed, execTimedOut, onResponseRan>>
+                   budget, effectiveCap, sseEventCap, executed, execTimedOut,
+                   onResponseRan>>
 
 \* Completion or timeout of async context hook (`service.rs:632-638`, `898-909`).
 ContextAsyncFinish ==
@@ -275,17 +290,20 @@ ContextAsyncFinish ==
                 /\ stage' = "executing"
                 /\ UNCHANGED <<lifecycleReply, httpStatus, httpCtype>>
     /\ UNCHANGED <<serverTimeout, endpointTimeout, hookKind, delivery, method,
-                   effectiveCap, executed, execTimedOut, onResponseRan>>
+                   effectiveCap, sseEventCap, executed, execTimedOut, onResponseRan>>
 
 \* Effective cap seen by `Server::execute` / `subscribe` / `execute_incremental`
-\* (`artemis-server/src/server.rs:643-644` + `resolve_timeout`):
+\* (`artemis-server/src/server.rs:630-631` + `resolve_timeout`):
 \*   exec.deadline = request.deadline
 \*   exec.timeout  = request.timeout.or(server.timeout())
+ExecTimeout ==
+    IF reqTimeout /= "none" THEN reqTimeout ELSE serverTimeout
+
 ComputeEffectiveCap ==
     IF reqDeadline = "stricter" \/ reqTimeout = "stricter" THEN "stricter"
     ELSE IF reqDeadline = "budget" THEN
-        \* Even if reqTimeout was loosened, deadline = budget caps execution.
-        IF reqTimeout = "short" /\ endpointTimeout = "long" THEN "stricter"
+        \* Even if reqTimeout was loosened, deadline = budget caps setup/single execution.
+        IF reqTimeout = "short" /\ EffectiveConfigured = "long" THEN "stricter"
         ELSE "budget"
     ELSE \* reqDeadline = "none"!
         IF reqTimeout /= "none" THEN
@@ -295,7 +313,7 @@ ComputeEffectiveCap ==
         ELSE IF serverTimeout /= "none" THEN "freshServer"
         ELSE "none"
 
-\* Execution (`service.rs:643-672`, `968-1043`).
+\* Execution (`service.rs:660-688`, `1081-1156`).
 Execute ==
     /\ stage = "executing"
     /\ LET cap == ComputeEffectiveCap
@@ -309,6 +327,7 @@ Execute ==
                 /\ (~canTimeout => ~to)
                 /\ (mustTimeout => to)
                 /\ execTimedOut' = to
+                /\ sseEventCap' = "none"
                 /\ stage' = "done"
                 /\ lifecycleReply' = IF to THEN "executedTimeout" ELSE "executedData"
                 /\ httpStatus' = IF to THEN 504 ELSE 200
@@ -317,11 +336,14 @@ Execute ==
           ELSE IF delivery = "sse" THEN
               \* `execute_sse_boxed`: `subscribe` timeout returns `Err(request_timeout_response())`,
               \* wrapped in `ResponseStream::once(response)` -> `200 text/event-stream` (`Event::Streamed`),
-              \* `on_response` does not run.
+              \* `on_response` does not run. On live subscription setup success (`~to`),
+              \* `artemis-core` strips setup `deadline` (`subscription.rs:1597, 1925`) and
+              \* bounds each live event with `event_timeout = ExecTimeout` (`subscription.rs:1440`).
               \E to \in BOOLEAN :
                 /\ (~canTimeout => ~to)
                 /\ (mustTimeout => to)
                 /\ execTimedOut' = to
+                /\ sseEventCap' = IF to THEN "none" ELSE ExecTimeout
                 /\ stage' = "done"
                 /\ lifecycleReply' = "eventStream"
                 /\ httpStatus' = 200
@@ -334,6 +356,7 @@ Execute ==
                 /\ (~canTimeout => mode = "ok")
                 /\ (mustTimeout => mode = "preStreamTimeout")
                 /\ execTimedOut' = (mode /= "ok")
+                /\ sseEventCap' = "none"
                 /\ stage' = "done"
                 /\ IF mode = "preStreamTimeout" THEN
                        /\ lifecycleReply' = "executedTimeout"
@@ -408,6 +431,19 @@ OnResponseOnlyOnSingleExecutedHttp ==
 HookTightenHonored ==
     (Done /\ executed /\ hookAction = "tightened") => effectiveCap = "stricter"
 
+\* T-4: A context hook must never drop or loosen the effective endpoint or
+\* server timeout for live SSE subscription events (where `artemis-core`
+\* strips setup `deadline` and bounds each event with `exec.timeout`).
+HookNeverLoosensServerTimeoutForSseEvents ==
+    (Done /\ executed /\ delivery = "sse" /\ ~execTimedOut /\ HasBudget) =>
+        /\ (EffectiveConfigured = "short" => sseEventCap \in {"short", "stricter"})
+        /\ (EffectiveConfigured = "long"  => sseEventCap \in {"short", "long", "stricter"})
+
+\* Tightening in a context hook still propagates to live SSE subscription events.
+HookTightenHonoredForSseEvents ==
+    (Done /\ executed /\ delivery = "sse" /\ ~execTimedOut /\ hookAction = "tightened")
+        => sseEventCap = "stricter"
+
 Finishes == <>Done
 
 -----------------------------------------------------------------------------
@@ -432,4 +468,16 @@ ProbeSingleExecTimeout == ~(Done /\ delivery = "single" /\ lifecycleReply = "exe
 ProbeMultipartPreStreamTimeout == ~(Done /\ delivery = "multipart" /\ lifecycleReply = "executedTimeout" /\ onResponseRan)
 ProbeMultipartMidStreamTimeout == ~(Done /\ delivery = "multipart" /\ lifecycleReply = "multipart" /\ execTimedOut /\ ~onResponseRan)
 ProbeSseExecTimeout == ~(Done /\ delivery = "sse" /\ lifecycleReply = "eventStream" /\ execTimedOut /\ ~onResponseRan)
+ProbeSseEventHookLoosenedClampedToServer ==
+    ~(Done /\ executed /\ delivery = "sse" /\ ~execTimedOut
+      /\ serverTimeout = "short" /\ endpointTimeout = "none"
+      /\ hookAction = "loosened" /\ sseEventCap = "short")
+ProbeSseEventHookTightened ==
+    ~(Done /\ executed /\ delivery = "sse" /\ ~execTimedOut
+      /\ serverTimeout = "long" /\ endpointTimeout = "none"
+      /\ hookAction = "tightened" /\ sseEventCap = "stricter")
+ProbeSseEventEndpointOverridesServer ==
+    ~(Done /\ executed /\ delivery = "sse" /\ ~execTimedOut
+      /\ serverTimeout = "short" /\ endpointTimeout = "long"
+      /\ hookAction = "loosened" /\ sseEventCap = "long")
 =============================================================================

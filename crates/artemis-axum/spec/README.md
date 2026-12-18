@@ -393,16 +393,42 @@ streaming transports. "§" is the
     `PersistedCacheControlProtected`,
     `CustomCacheControlHonoredWhenUnprotected`, `NoStaleRefusedField`.
 - [`RequestTimeout.tla`](RequestTimeout.tla) (`RequestTimeout.cfg`,
-  `Fixed = TRUE`, 3,633 distinct states, depth 5, all 13 probes reached)
+  `Fixed = TRUE`, 3,633 distinct states, depth 5, all 16 probes reached)
   models HTTP request timeout budget propagation across `prepare_request`,
   POST body reads, sync/async context hooks (including replacing, tightening,
   or loosening `Request`), delivery-specific execution timeouts (`single`,
-  `sse`, `multipart`), and `GraphQL::on_response` (`src/service.rs`,
-  `src/lifecycle.rs`). Checks `EndpointTimeoutNeverDropped`,
-  `SharedDeadlineNeverReset`, `LifecycleReplyMatchesHttp`,
-  `PreExecutionTimeoutNeverStreamed`, `ContextTimeoutIs504Gql`,
-  `SseExecutionTimeoutStreams`, `OnResponseOnlyOnSingleExecutedHttp`,
-  `HookTightenHonored`, and `Finishes`.
+  `sse` — including live SSE subscription per-event `event_timeout` after
+  `artemis-core` strips setup `deadline` — and `multipart`), and
+  `GraphQL::on_response` (`src/service.rs`, `src/lifecycle.rs`). Checks
+  `EndpointTimeoutNeverDropped`, `SharedDeadlineNeverReset`,
+  `LifecycleReplyMatchesHttp`, `PreExecutionTimeoutNeverStreamed`,
+  `ContextTimeoutIs504Gql`, `SseExecutionTimeoutStreams`,
+  `OnResponseOnlyOnSingleExecutedHttp`, `HookTightenHonored`,
+  `HookNeverLoosensServerTimeoutForSseEvents`,
+  `HookTightenHonoredForSseEvents`, and `Finishes`. Pinned by
+  `lifecycle::tests::timeout_budget_clamp_agrees_with_the_model` (all 360
+  combinations of `endpoint × server × budget_deadline × req_deadline ×
+  req_timeout`).
+  - [`asis/SseTimeoutBudgetAsIs.tla`](asis/SseTimeoutBudgetAsIs.tla)
+    (`asis/SseTimeoutBudgetAsIs.cfg`, 3,009 distinct states, depth 5, all 6
+    probes reached) models the code after PR #163 and before `clamp_request_budget`
+    in `src/lifecycle.rs`: `apply_request_budget` clamped `request.deadline`
+    against `budget.deadline` (so `SetupBoundedByConfiguredBudget` held for
+    single queries, multipart, and SSE setup), but clamped `request.timeout`
+    ONLY when `GraphQL::timeout` was `Some`, skipping the clamp when the budget
+    was inherited from `Server::timeout()`. It reports:
+    - `HookNeverLoosensServerTimeoutForSseEvents` (T-4, 3 steps): when
+      `Server::timeout` is configured without `GraphQL::timeout` and a sync or
+      async context hook calls `req.timeout(longer)`, `artemis-core` strips
+      setup `deadline` after `CreateSourceEventStream` and executes each live
+      SSE subscription event with `event_timeout = exec.timeout =
+      request.timeout.or(server.timeout)`, silently loosening `Server::timeout`.
+      Reproduced by `tests/http/timeout.rs`
+      `sse_subscription_event_cannot_loosen_server_timeout_in_context_hook`.
+      Fixed by explicit `TimeoutPolicy::effective_timeout` and
+      `clamp_request_budget` in `src/lifecycle.rs`, clamping `request.timeout`
+      against `config.timeout.or(server.timeout())` as well as `request.deadline`
+      against `budget.deadline`.
   - [`asis/RequestTimeoutAsIs.cfg`](asis/RequestTimeoutAsIs.cfg)
     (`Fixed = FALSE`) models the code before `finish_context` re-applied the
     request budget and before `Event::ContextTimedOut` / `Reply::ContextTimeout`
@@ -793,7 +819,7 @@ Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that outcome (all 35 in
 `HttpRequestProbes.cfg`, one run each, all 10 in `Negotiation.cfg`, all 4 in `SseResponse.cfg`,
 all 13 in `WsConnection.cfg`, all 7 in `WsDriver.cfg`, all 9 in
-`MultipartBody.cfg`, all 16 in `ExtractorResponse.cfg`, all 13 in
+`MultipartBody.cfg`, all 16 in `ExtractorResponse.cfg`, all 16 in
 `RequestTimeout.cfg`, all 6 in `ResponseBuf.cfg`, all 12 in `WsFrameBuf.cfg`). `MultipartBodyNoRefCheck.cfg`
 is expected to list `FramesIntact`. The checker reports
 only the first invariant a state violates, in `.cfg` order, so rules come
@@ -807,6 +833,7 @@ violated`. The as-is models are expected to list `RequestErrorIsNot2xx`,
 `PeerCloseAnswered`, `ControlBounded` (`WsDriverAsIs`),
 `EndpointTimeoutNeverDropped`, `SharedDeadlineNeverReset`,
 `LifecycleReplyMatchesHttp` (`RequestTimeoutAsIs`),
+`HookNeverLoosensServerTimeoutForSseEvents` (`SseTimeoutBudgetAsIs`),
 `IdleSlabIsEmpty`, `IdleSlabBounded`, `NoCorruptedOutput` (`ResponseBufAsIs`),
 `NoCorruptedFrame`, `IdleBufIsEmpty`, `IdleSlabBounded`, `HintBounded`,
 `SlabCapBounded`, `TeardownReleasesBuf`, `SerPanicContained`,
@@ -857,7 +884,8 @@ probe. The others take seconds.
   `request_mut` / `into_parts` / `execute`, `mutation_over_get_response`, or
   `GraphQLResponse`'s fields / `reply` / `IntoResponse` / `apply_response_headers`
   change.
-- `RequestTimeout.tla`: `prepare_request`, `read_body_with_timeout_boxed`,
+- `RequestTimeout.tla`: `TimeoutPolicy`, `clamp_request_budget`,
+  `prepare_request`, `read_body_with_timeout_boxed`,
   `apply_context_start`, `apply_request_budget`, `finish_context`,
   `timeout_context_hook_boxed`, `execute_sse_boxed`, `execute_multipart_boxed`,
   `finish_executed`, or `Event::ContextTimedOut` / `Reply::ContextTimeout` change.
