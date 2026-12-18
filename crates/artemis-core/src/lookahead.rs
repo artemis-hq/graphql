@@ -102,6 +102,50 @@ impl<'a> SelectionSetLookahead<'a> {
     /// This performs zero heap allocation and can be used both with standard
     /// field resolvers and custom contexts (for example inspecting `_entities`
     /// with `parent_return_type = "_Entity"` or a concrete entity type name).
+    ///
+    /// ```
+    /// use std::collections::HashMap;
+    ///
+    /// use artemis_core::{OrderedMap, Schema, SelectionSetLookahead};
+    /// use artemis_parser as ast;
+    ///
+    /// let schema = Schema::from_sdl(
+    ///     "type Query { user: User } type User { id: ID! profile: Profile } \
+    ///      type Profile { bio: String }",
+    /// )
+    /// .unwrap();
+    /// let doc = ast::parse("{ user { id ...P } } fragment P on User { profile { bio } }")
+    ///     .into_result()
+    ///     .unwrap();
+    /// let mut fragments = HashMap::new();
+    /// let mut user = None;
+    /// for def in &doc.definitions {
+    ///     match def {
+    ///         ast::Definition::Fragment(f) => {
+    ///             fragments.insert(f.name.as_str().to_owned(), f);
+    ///         }
+    ///         ast::Definition::Operation(op) => {
+    ///             if let Some(ast::Selection::Field(f)) = op.selection_set.selections.first() {
+    ///                 user = Some(f);
+    ///             }
+    ///         }
+    ///         _ => {}
+    ///     }
+    /// }
+    /// let user = user.unwrap();
+    /// let vars = OrderedMap::new();
+    /// let ss = SelectionSetLookahead::new(
+    ///     &schema,
+    ///     std::slice::from_ref(&user),
+    ///     "User",
+    ///     &fragments,
+    ///     &vars,
+    /// );
+    /// assert!(ss.contains("profile/bio"));
+    /// assert!(!ss.contains("profile/missing"));
+    /// let names: Vec<_> = ss.immediate_fields().iter().map(|f| f.name()).collect();
+    /// assert_eq!(names, ["id", "profile"]);
+    /// ```
     #[inline]
     pub const fn new(
         schema: &'a Schema,
@@ -183,6 +227,14 @@ impl<'a> SelectionSetLookahead<'a> {
     /// expanding fragments, evaluating `@skip`/`@include`, and merging
     /// duplicate selections across [`Self::field_nodes`] and fragments in
     /// first-seen source order.
+    ///
+    /// Selections sharing a response name are merged into one
+    /// [`SelectedField`] only when they also resolve to the same schema field
+    /// and return type. On an abstract [`Self::parent_return_type`], a
+    /// covariant field selected both directly and inside `... on Concrete`
+    /// therefore yields one entry per return type; use
+    /// [`Self::immediate_fields_for_type`] to get the executor's merged view
+    /// for a single concrete type.
     pub fn immediate_fields(&self) -> Vec<SelectedField<'a>> {
         self.collect_fields(self.parent_return_type, None)
     }
@@ -320,10 +372,16 @@ impl<'a> SelectionSetLookahead<'a> {
             }
             let alias = field.alias.as_ref().map(ast::Name::as_str);
             let response_name = alias.unwrap_or(name);
+            // `scope` is the most specific type known for this selection, but
+            // when narrowing to an overlapping abstract type (e.g. interface
+            // `Node` narrowed to interface `Named` via `*_for_type`), fields
+            // selected directly on the parent are only declared on
+            // `parent_return_type`, so fall back to it last.
             let field_def = self
                 .schema
                 .field_def(scope, name)
-                .or_else(|| self.schema.field_def(eff_root, name));
+                .or_else(|| self.schema.field_def(eff_root, name))
+                .or_else(|| self.schema.field_def(self.parent_return_type, name));
             let child_return_type = field_def.map_or("", |fd| fd.ty.type_name());
             let key = (response_name, name, child_return_type);
 
@@ -577,10 +635,11 @@ impl<'a> SelectedField<'a> {
         self.field_def.map(|fd| fd.ty.type_name())
     }
 
-    /// Borrow a [`SelectionSetLookahead`] over this field's child selection set.
+    /// Borrow the [`SelectionSetLookahead`] over this field's child selection
+    /// set (no clone; use [`Self::into_selection_set`] to take ownership).
     #[inline]
-    pub fn selection_set(&self) -> SelectionSetLookahead<'a> {
-        self.selection_set.clone()
+    pub const fn selection_set(&self) -> &SelectionSetLookahead<'a> {
+        &self.selection_set
     }
 
     /// Consume this [`SelectedField`] into its child [`SelectionSetLookahead`].
@@ -1524,5 +1583,95 @@ mod tests {
             resp.data.expect("data").to_json_string(),
             r#"{"item":{"b":true}}"#
         );
+    }
+
+    #[test]
+    fn lookahead_types_are_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<SelectionSetLookahead<'static>>();
+        assert_send_sync::<SelectedField<'static>>();
+    }
+
+    #[test]
+    fn interface_narrowed_to_overlapping_interface_keeps_parent_field_defs() {
+        // Regression: narrowing an interface parent (`Node`) to an overlapping
+        // interface (`Named`) that does not declare `related` used to lose the
+        // field's return type, dropping typed fragments under it.
+        let schema = Schema::from_sdl(
+            r"
+            type Query { node: Node }
+            interface Named { name: String! }
+            interface Node { id: ID! related: Node }
+            type ConcreteA implements Node & Named {
+                id: ID!
+                name: String!
+                related: Node
+                onlyA: Int
+            }
+            ",
+        )
+        .expect("schema");
+        let doc = ast::parse("{ node { related { ... on ConcreteA { onlyA } } } }")
+            .into_result()
+            .expect("parse");
+        let ast::Definition::Operation(op) = &doc.definitions[0] else {
+            unreachable!()
+        };
+        let ast::Selection::Field(node_field) = &op.selection_set.selections[0] else {
+            unreachable!()
+        };
+        let frags = HashMap::new();
+        let vars = OrderedMap::new();
+        let ss = SelectionSetLookahead::new(
+            &schema,
+            std::slice::from_ref(&node_field),
+            "Node",
+            &frags,
+            &vars,
+        );
+        assert!(ss.contains("related/onlyA"));
+
+        let named_fields = ss.immediate_fields_for_type("Named");
+        assert_eq!(named_fields.len(), 1);
+        assert_eq!(named_fields[0].name(), "related");
+        assert_eq!(named_fields[0].return_type(), Some("Node"));
+        assert_eq!(named_fields[0].selection_set().parent_return_type(), "Node");
+        assert!(ss.contains_for_type("Named", "related/onlyA"));
+        assert!(ss.contains_for_type("Named", "**/onlyA"));
+    }
+
+    #[test]
+    fn selected_field_selection_set_borrows_merged_nodes() {
+        let schema = Schema::from_sdl(
+            "type Query { user: User } type User { profile: Profile } \
+             type Profile { bio: String avatar: String }",
+        )
+        .expect("schema");
+        let doc = ast::parse("{ user { profile { bio } profile { avatar } } }")
+            .into_result()
+            .expect("parse");
+        let ast::Definition::Operation(op) = &doc.definitions[0] else {
+            unreachable!()
+        };
+        let ast::Selection::Field(user) = &op.selection_set.selections[0] else {
+            unreachable!()
+        };
+        let frags = HashMap::new();
+        let vars = OrderedMap::new();
+        let ss =
+            SelectionSetLookahead::new(&schema, std::slice::from_ref(&user), "User", &frags, &vars);
+        let fields = ss.immediate_fields();
+        assert_eq!(fields.len(), 1);
+        let profile = &fields[0];
+        assert_eq!(profile.field_nodes().len(), 2);
+        // Borrowing must not clone the merged node list.
+        assert!(std::ptr::eq(
+            profile.selection_set().field_nodes().as_ptr(),
+            profile.field_nodes().as_ptr()
+        ));
+        assert!(profile.selection_set().contains("bio"));
+        assert!(profile.selection_set().contains("avatar"));
+        let owned = profile.clone().into_selection_set();
+        assert!(owned.contains("avatar"));
     }
 }
