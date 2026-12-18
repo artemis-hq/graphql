@@ -86,10 +86,11 @@ use crate::coerce::coerce_argument_values;
 use crate::dispatch::{BatchDispatcher, DispatchDriver};
 use crate::error::{ErrorSink, FieldError, GraphQLError, PathSegment, SourceLocation};
 use crate::executor::{
-    EMPTY_REQUEST_STATES, ExecutionRequest, ExecutionResponse, OperationEnv, ParsedDoc,
-    RootFieldLocal, ValueInput, collect_fields, execute_operation_body,
-    execute_operation_with_phases, has_any_field_callbacks, has_any_field_wrapper, index_fragments,
-    parse_query_uninstrumented, parse_request, prepare_operation,
+    EMPTY_REQUEST_STATES, ExecuteOutcome, ExecutionRequest, ExecutionResponse, OperationEnv,
+    ParsedDoc, RootFieldLocal, TimedExecuteTracker, ValueInput, collect_fields,
+    execute_operation_body, execute_operation_body_outcome, execute_operation_with_phases,
+    execute_operation_with_phases_outcome, has_any_field_callbacks, has_any_field_wrapper,
+    index_fragments, parse_query_uninstrumented, parse_request, prepare_operation,
 };
 use crate::incremental::StreamTimeout;
 use crate::instrumentation::{
@@ -1491,30 +1492,34 @@ where
         ))
         .await;
     }
-    let (document, validated_by) = if masks.active.contains(InstrumentationPhases::PARSE) {
-        parse_request(&schema, &request, &EMPTY_REQUEST_STATES, masks)?
+    let mut tracker = TimedExecuteTracker::new_parsing(request.data.get::<Cancellation>());
+    if tracker.abort_if_cancelled(&mut None) {
+        return Err(request_timeout_response());
+    }
+    let parse_res = if masks.active.contains(InstrumentationPhases::PARSE) {
+        parse_request(&schema, &request, &EMPTY_REQUEST_STATES, masks)
     } else {
-        (
-            ParsedDoc::Owned(parse_query_uninstrumented(
-                &request.query,
-                request.parse_options,
-            )?),
-            None,
-        )
+        parse_query_uninstrumented(&request.query, request.parse_options)
+            .map(|doc| (ParsedDoc::Owned(doc), None))
     };
+    let (document, validated_by) = tracker.on_parse_result(parse_res, &mut None)?;
     let (op_index, variables, has_fragments, source, root_info) = {
-        let prepared = prepare_operation(
-            &schema,
-            &document,
-            document.as_arc(),
-            Some(&request.query),
-            &request,
-            validated_by,
-            &EMPTY_REQUEST_STATES,
-            masks,
+        let prepared = tracker.on_prepare_result(
+            prepare_operation(
+                &schema,
+                &document,
+                document.as_arc(),
+                Some(&request.query),
+                &request,
+                validated_by,
+                &EMPTY_REQUEST_STATES,
+                masks,
+            ),
+            &mut None,
         )?;
         if prepared.operation.operation_type != ast::OperationType::Subscription {
             if let Some(analysis) = crate::incremental::analyse(&schema, &prepared, &request.data) {
+                tracker.handoff_stream(&mut None);
                 let index = prepared.index;
                 let variables = prepared.variables;
                 let timeout = stream_timeout.and_then(|(budget, t)| {
@@ -1535,11 +1540,12 @@ where
                     timeout,
                 ));
             }
+            tracker.enter_execute();
             let root_type = schema
                 .root_type(prepared.operation.operation_type)
                 .expect("prepare_operation checked the root type");
             let env = OperationEnv::uninstrumented(&request);
-            let response = execute_operation_body(
+            let outcome = execute_operation_body_outcome(
                 &schema,
                 Some(&request.query),
                 prepared.operation,
@@ -1556,6 +1562,7 @@ where
                 0,
             )
             .await;
+            let response = tracker.settle_execute(outcome, None)?;
             return if response.data.is_some() {
                 Ok(ResponseStream::once(response))
             } else {
@@ -1563,7 +1570,7 @@ where
             };
         }
         let has_fragments = !prepared.fragments.is_empty();
-        let (source, root_info) = create_source_event_stream(
+        let (source, root_info) = match create_source_event_stream(
             &schema,
             &request,
             prepared.operation,
@@ -1571,7 +1578,17 @@ where
             &prepared.variables,
             true,
         )
-        .await?;
+        .await
+        {
+            Ok(ok) => {
+                if tracker.abort_if_cancelled(&mut None) {
+                    return Err(request_timeout_response());
+                }
+                tracker.handoff_stream(&mut None);
+                ok
+            }
+            Err(resp) => return Err(tracker.finish_request_error(resp, &mut None)),
+        };
         (
             prepared.index,
             prepared.variables,
@@ -1701,7 +1718,7 @@ where
     );
 
     let outcome = {
-        let request_hooks = has_active_request.then(|| {
+        let mut request_hooks = has_active_request.then(|| {
             RequestHooks::new(
                 &schema,
                 &request.data,
@@ -1712,27 +1729,47 @@ where
                 started,
             )
         });
+        let mut tracker = TimedExecuteTracker::new_parsing(request.data.get::<Cancellation>());
 
-        match parse_request(&schema, &request, &states, effective_masks) {
-            Err(mut response) => {
-                if let Some(h) = request_hooks {
-                    h.finish(Some(&mut response));
-                }
-                SetupOutcome::Error(response)
-            }
-            Ok((document, validated_by)) => {
-                let step = {
-                    match prepare_operation(
-                        &schema,
-                        &document,
-                        document.as_arc(),
-                        Some(&request.query),
-                        &request,
-                        validated_by,
-                        &states,
-                        effective_masks,
+        if tracker.abort_if_cancelled(&mut request_hooks) {
+            SetupOutcome::Error(request_timeout_response())
+        } else {
+            match tracker.on_parse_result(
+                parse_request(&schema, &request, &states, effective_masks),
+                &mut request_hooks,
+            ) {
+                Err(response) => SetupOutcome::Error(response),
+                Ok((document, validated_by)) => {
+                    enum PrepStep {
+                        Error(ExecutionResponse),
+                        Incremental(
+                            usize,
+                            OrderedMap<String, Value>,
+                            crate::incremental::Analysis,
+                        ),
+                        Single(ExecuteOutcome),
+                        Sub(
+                            usize,
+                            OrderedMap<String, Value>,
+                            bool,
+                            EventStream,
+                            RootFieldInfo,
+                        ),
+                    }
+                    let step = match tracker.on_prepare_result(
+                        prepare_operation(
+                            &schema,
+                            &document,
+                            document.as_arc(),
+                            Some(&request.query),
+                            &request,
+                            validated_by,
+                            &states,
+                            effective_masks,
+                        ),
+                        &mut request_hooks,
                     ) {
-                        Err(response) => Err(response),
+                        Err(response) => PrepStep::Error(response),
                         Ok(prepared) => {
                             if prepared.operation.operation_type == ast::OperationType::Subscription
                             {
@@ -1761,28 +1798,32 @@ where
                                     )
                                     .await
                                 };
-                                sub_res.map(|(source, root_info)| {
-                                    (
-                                        None,
-                                        None,
-                                        Some((
-                                            prepared.index,
-                                            prepared.variables,
-                                            has_fragments,
-                                            source,
-                                            root_info,
-                                        )),
-                                    )
-                                })
+                                match sub_res {
+                                    Ok((source, root_info)) => {
+                                        if tracker.abort_if_cancelled(&mut request_hooks) {
+                                            PrepStep::Error(request_timeout_response())
+                                        } else {
+                                            tracker.handoff_stream(&mut request_hooks);
+                                            PrepStep::Sub(
+                                                prepared.index,
+                                                prepared.variables,
+                                                has_fragments,
+                                                source,
+                                                root_info,
+                                            )
+                                        }
+                                    }
+                                    Err(response) => PrepStep::Error(
+                                        tracker.finish_request_error(response, &mut request_hooks),
+                                    ),
+                                }
                             } else if let Some(analysis) =
                                 crate::incremental::analyse(&schema, &prepared, &request.data)
                             {
-                                Ok((
-                                    Some((prepared.index, prepared.variables, analysis)),
-                                    None,
-                                    None,
-                                ))
+                                tracker.handoff_stream(&mut request_hooks);
+                                PrepStep::Incremental(prepared.index, prepared.variables, analysis)
                             } else {
+                                tracker.enter_execute();
                                 let env = OperationEnv {
                                     data: &request.data,
                                     local_context: &request.local_context,
@@ -1798,7 +1839,7 @@ where
                                     request_states: &states,
                                     operation_name: request.operation_name.as_deref(),
                                 };
-                                let response = execute_operation_with_phases(
+                                let outcome = execute_operation_with_phases_outcome(
                                     &schema,
                                     &document,
                                     Some(&request.query),
@@ -1813,57 +1854,37 @@ where
                                     effective_masks.field_callbacks,
                                 )
                                 .await;
-                                Ok((None, Some(response), None))
+                                PrepStep::Single(outcome)
+                            }
+                        }
+                    };
+                    match step {
+                        PrepStep::Error(response) => SetupOutcome::Error(response),
+                        PrepStep::Incremental(index, variables, analysis) => {
+                            SetupOutcome::Incremental {
+                                document,
+                                index,
+                                variables,
+                                analysis,
+                            }
+                        }
+                        PrepStep::Single(outcome) => {
+                            match tracker.settle_execute(outcome, request_hooks) {
+                                Ok(response) => SetupOutcome::Single(response),
+                                Err(timeout_response) => SetupOutcome::Error(timeout_response),
+                            }
+                        }
+                        PrepStep::Sub(op_index, variables, has_fragments, source, root_info) => {
+                            SetupOutcome::Sub {
+                                document,
+                                op_index,
+                                variables,
+                                has_fragments,
+                                source,
+                                root_info,
                             }
                         }
                     }
-                };
-                match step {
-                    Err(mut response) => {
-                        if let Some(h) = request_hooks {
-                            h.finish(Some(&mut response));
-                        }
-                        SetupOutcome::Error(response)
-                    }
-                    Ok((Some((index, variables, analysis)), _, _)) => {
-                        if let Some(h) = request_hooks {
-                            h.disarm();
-                        }
-                        SetupOutcome::Incremental {
-                            document,
-                            index,
-                            variables,
-                            analysis,
-                        }
-                    }
-                    Ok((_, Some(mut response), _)) => {
-                        if let Some(cancel) = request.data.get::<Cancellation>()
-                            && cancel.is_cancelled()
-                        {
-                            cancel.trigger();
-                            drop(request_hooks);
-                            SetupOutcome::Error(request_timeout_response())
-                        } else {
-                            if let Some(h) = request_hooks {
-                                h.finish(Some(&mut response));
-                            }
-                            SetupOutcome::Single(response)
-                        }
-                    }
-                    Ok((_, _, Some((op_index, variables, has_fragments, source, root_info)))) => {
-                        if let Some(h) = request_hooks {
-                            h.disarm();
-                        }
-                        SetupOutcome::Sub {
-                            document,
-                            op_index,
-                            variables,
-                            has_fragments,
-                            source,
-                            root_info,
-                        }
-                    }
-                    Ok((None, None, None)) => unreachable!(),
                 }
             }
         }

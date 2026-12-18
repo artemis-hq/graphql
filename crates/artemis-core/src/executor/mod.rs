@@ -10,6 +10,7 @@ mod introspection;
 mod path;
 mod request;
 mod stream_items;
+mod timed;
 mod wrapped;
 
 pub use self::compile::collect_fields;
@@ -36,6 +37,7 @@ pub(crate) use self::stream_items::{
     complete_stream_items_step, delegate_complete_value, delegate_complete_value_step,
     delegate_field_step,
 };
+pub(crate) use self::timed::{ExecuteCommit, ExecuteOutcome, TimedExecuteTracker};
 pub(crate) use self::wrapped::WrappedFieldBase;
 
 use std::collections::HashMap;
@@ -360,50 +362,58 @@ async fn execute_inner(schema: &Schema, mut request: ExecutionRequest) -> Execut
         (None, PhaseMasks::EMPTY)
     };
 
+    let mut tracker = TimedExecuteTracker::new_parsing(request.data.get::<Cancellation>());
+    if tracker.abort_if_cancelled(&mut None) {
+        return request_timeout_response();
+    }
     let states_ref = states.as_ref().unwrap_or(&EMPTY_REQUEST_STATES);
-    let (doc, validated_by) = match parse_request(schema, &request, states_ref, masks) {
+    let (doc, validated_by) = match tracker.on_parse_result(
+        parse_request(schema, &request, states_ref, masks),
+        &mut None,
+    ) {
         Ok(ok) => ok,
         Err(response) => return response,
     };
-    if let Some(cancel) = request.data.get::<Cancellation>()
-        && cancel.is_cancelled()
-    {
-        cancel.trigger();
-        return request_timeout_response();
-    }
     let has_validate = masks.active.contains(InstrumentationPhases::VALIDATE);
     let insts = if has_validate {
         request.effective_instrumentations()
     } else {
         &[]
     };
-    let prepared = match prepare_operation_parts(PrepareOpArgs {
-        schema,
-        document: &doc,
-        document_arc: doc.as_arc(),
-        source: Some(&request.query),
-        operation_name: request.operation_name.as_deref(),
-        raw_variables: &request.variables,
-        extensions: &request.extensions,
-        data: &request.data,
-        instrumentations: insts,
-        validate: request.validate,
-        max_depth: request.max_depth,
-        allowed: request.allowed_operations,
-        validated_by,
-        states: states_ref,
-        has_validate,
-        validate_mask: masks.validate,
-    }) {
+    let prepared = match tracker.on_prepare_result(
+        prepare_operation_parts(PrepareOpArgs {
+            schema,
+            document: &doc,
+            document_arc: doc.as_arc(),
+            source: Some(&request.query),
+            operation_name: request.operation_name.as_deref(),
+            raw_variables: &request.variables,
+            extensions: &request.extensions,
+            data: &request.data,
+            instrumentations: insts,
+            validate: request.validate,
+            max_depth: request.max_depth,
+            allowed: request.allowed_operations,
+            validated_by,
+            states: states_ref,
+            has_validate,
+            validate_mask: masks.validate,
+        }),
+        &mut None,
+    ) {
         Ok(prepared) => prepared,
         Err(response) => return response,
     };
     drop(states);
     if prepared.operation.operation_type == ast::OperationType::Subscription {
-        return ExecutionResponse::from_errors(vec![GraphQLError::new(
-            SUBSCRIPTION_NEEDS_STREAM_MESSAGE,
-        )]);
+        return tracker.finish_request_error(
+            ExecutionResponse::from_errors(vec![GraphQLError::new(
+                SUBSCRIPTION_NEEDS_STREAM_MESSAGE,
+            )]),
+            &mut None,
+        );
     }
+    tracker.enter_execute();
     let root_type = schema
         .root_type(prepared.operation.operation_type)
         .expect("prepare_operation checked the root type");
@@ -460,23 +470,25 @@ async fn execute_inner(schema: &Schema, mut request: ExecutionRequest) -> Execut
             }
         }
     };
-    if let Some(cancel) = ctx.cancellation
+    let outcome = if let Some(cancel) = ctx.cancellation
         && cancel.is_cancelled()
     {
         cancel.trigger();
-        return request_timeout_response();
-    }
-    let data = match data_result {
-        Ok(val) => Some(val),
-        Err(NullBubble) => Some(Value::Null),
+        ExecuteOutcome::TimedOut
+    } else {
+        let data = match data_result {
+            Ok(val) => Some(val),
+            Err(NullBubble) => Some(Value::Null),
+        };
+        ExecuteOutcome::Committed(ExecutionResponse {
+            data,
+            errors: ctx.errors.into_errors(),
+            extensions: OrderedMap::new(),
+            incremental: None,
+            headers: ctx.response_headers.into_headers(),
+        })
     };
-    ExecutionResponse {
-        data,
-        errors: ctx.errors.into_errors(),
-        extensions: OrderedMap::new(),
-        incremental: None,
-        headers: ctx.response_headers.into_headers(),
-    }
+    tracker.settle_execute(outcome, None).unwrap_or_else(|e| e)
 }
 
 #[cold]
@@ -490,7 +502,7 @@ async fn execute_instrumented(
     has_request: bool,
 ) -> ExecutionResponse {
     let insts = request.effective_instrumentations();
-    let request_hooks = has_request.then(|| {
+    let mut request_hooks = has_request.then(|| {
         RequestHooks::new(
             schema,
             &request.data,
@@ -501,51 +513,43 @@ async fn execute_instrumented(
             started,
         )
     });
-    let mut response = match parse_request(schema, &request, &states, masks) {
-        Ok((doc, validated_by)) => {
-            if let Some(cancel) = request.data.get::<Cancellation>()
-                && cancel.is_cancelled()
-            {
-                cancel.trigger();
-                drop(request_hooks);
-                return request_timeout_response();
-            }
-            execute_document_parts(DocumentExecArgs {
-                schema,
-                document: &doc,
-                document_arc: doc.as_arc(),
-                source: Some(&request.query),
-                operation_name: request.operation_name.as_deref(),
-                variables: &request.variables,
-                extensions: &request.extensions,
-                data: &request.data,
-                local_context: &request.local_context,
-                root_value: &request.root_value,
-                resolvers: request.resolvers.as_deref(),
-                dispatcher: request.dispatcher.as_ref(),
-                instrumentations: insts,
-                validate: request.validate,
-                max_depth: request.max_depth,
-                allowed: request.allowed_operations,
-                validated_by,
-                states: &states,
-                masks,
-            })
-            .await
-        }
-        Err(response) => response,
-    };
-    if let Some(cancel) = request.data.get::<Cancellation>()
-        && cancel.is_cancelled()
-    {
-        cancel.trigger();
-        drop(request_hooks);
+    let mut tracker = TimedExecuteTracker::new_parsing(request.data.get::<Cancellation>());
+    if tracker.abort_if_cancelled(&mut request_hooks) {
         return request_timeout_response();
     }
-    if let Some(h) = request_hooks {
-        h.finish(Some(&mut response));
-    }
-    response
+    let (doc, validated_by) = match tracker.on_parse_result(
+        parse_request(schema, &request, &states, masks),
+        &mut request_hooks,
+    ) {
+        Ok(ok) => ok,
+        Err(response) => return response,
+    };
+    execute_document_parts(
+        DocumentExecArgs {
+            schema,
+            document: &doc,
+            document_arc: doc.as_arc(),
+            source: Some(&request.query),
+            operation_name: request.operation_name.as_deref(),
+            variables: &request.variables,
+            extensions: &request.extensions,
+            data: &request.data,
+            local_context: &request.local_context,
+            root_value: &request.root_value,
+            resolvers: request.resolvers.as_deref(),
+            dispatcher: request.dispatcher.as_ref(),
+            instrumentations: insts,
+            validate: request.validate,
+            max_depth: request.max_depth,
+            allowed: request.allowed_operations,
+            validated_by,
+            states: &states,
+            masks,
+        },
+        tracker,
+        request_hooks,
+    )
+    .await
 }
 
 pub(crate) fn parse_query_uninstrumented(
@@ -615,6 +619,7 @@ fn start_execute_document_instrumented<'a>(
     masks: PhaseMasks,
 ) -> StartExecuteDocument<'a> {
     if !masks.active.contains(InstrumentationPhases::REQUEST) {
+        let tracker = TimedExecuteTracker::new_preparing(request.data.get::<Cancellation>());
         return StartExecuteDocument::Instrumented(Box::pin(execute_document_parts(
             DocumentExecArgs {
                 schema,
@@ -637,6 +642,8 @@ fn start_execute_document_instrumented<'a>(
                 states: &EMPTY_REQUEST_STATES,
                 masks,
             },
+            tracker,
+            None,
         )));
     }
     let (started, states, overrides) =
@@ -769,33 +776,44 @@ async fn execute_document_inner(
     let operation_name = overrides.operation_name(request);
     let extensions = overrides.extensions(request);
     let data = overrides.data(request);
-    let prepared = match prepare_operation_parts(PrepareOpArgs {
-        schema,
-        document,
-        document_arc: None,
-        source: None,
-        operation_name,
-        raw_variables: overrides.variables(request),
-        extensions,
-        data,
-        instrumentations: insts,
-        validate: overrides.validate,
-        max_depth: request.max_depth,
-        allowed: request.allowed_operations,
-        validated_by: None,
-        states: states_ref,
-        has_validate,
-        validate_mask: masks.validate,
-    }) {
+    let mut tracker = TimedExecuteTracker::new_preparing(data.get::<Cancellation>());
+    if tracker.abort_if_cancelled(&mut None) {
+        return request_timeout_response();
+    }
+    let prepared = match tracker.on_prepare_result(
+        prepare_operation_parts(PrepareOpArgs {
+            schema,
+            document,
+            document_arc: None,
+            source: None,
+            operation_name,
+            raw_variables: overrides.variables(request),
+            extensions,
+            data,
+            instrumentations: insts,
+            validate: overrides.validate,
+            max_depth: request.max_depth,
+            allowed: request.allowed_operations,
+            validated_by: None,
+            states: states_ref,
+            has_validate,
+            validate_mask: masks.validate,
+        }),
+        &mut None,
+    ) {
         Ok(prepared) => prepared,
         Err(response) => return response,
     };
     drop(states);
     if prepared.operation.operation_type == ast::OperationType::Subscription {
-        return ExecutionResponse::from_errors(vec![GraphQLError::new(
-            SUBSCRIPTION_NEEDS_STREAM_MESSAGE,
-        )]);
+        return tracker.finish_request_error(
+            ExecutionResponse::from_errors(vec![GraphQLError::new(
+                SUBSCRIPTION_NEEDS_STREAM_MESSAGE,
+            )]),
+            &mut None,
+        );
     }
+    tracker.enter_execute();
     let root_type = schema
         .root_type(prepared.operation.operation_type)
         .expect("prepare_operation checked the root type");
@@ -806,7 +824,7 @@ async fn execute_document_inner(
         operation_name,
         ..OperationEnv::uninstrumented(request)
     };
-    execute_operation_body(
+    let outcome = execute_operation_body_outcome(
         schema,
         None,
         prepared.operation,
@@ -822,7 +840,8 @@ async fn execute_document_inner(
         0,
         0,
     )
-    .await
+    .await;
+    tracker.settle_execute(outcome, None).unwrap_or_else(|e| e)
 }
 
 /// Pre-computed instrumentation state for [`execute_document_instrumented`].
@@ -908,42 +927,40 @@ async fn execute_document_instrumented<'a>(
             started,
         )
     });
-    let mut response = execute_document_parts(DocumentExecArgs {
-        schema,
-        document,
-        document_arc: None,
-        source: None,
-        operation_name: overrides.operation_name(request),
-        variables: overrides.variables(request),
-        extensions,
-        data,
-        local_context: overrides.local_context(request),
-        root_value: &request.root_value,
-        resolvers: request.resolvers.as_deref(),
-        dispatcher: request.dispatcher.as_ref(),
-        instrumentations: insts,
-        validate: overrides.validate,
-        max_depth: request.max_depth,
-        allowed: request.allowed_operations,
-        validated_by: None,
-        states: &states,
-        masks,
-    })
-    .await;
-    if let Some(cancel) = data.get::<Cancellation>()
-        && cancel.is_cancelled()
-    {
-        cancel.trigger();
-        drop(request_hooks);
-        return request_timeout_response();
-    }
-    if let Some(h) = request_hooks {
-        h.finish(Some(&mut response));
-    }
-    response
+    let tracker = TimedExecuteTracker::new_preparing(data.get::<Cancellation>());
+    execute_document_parts(
+        DocumentExecArgs {
+            schema,
+            document,
+            document_arc: None,
+            source: None,
+            operation_name: overrides.operation_name(request),
+            variables: overrides.variables(request),
+            extensions,
+            data,
+            local_context: overrides.local_context(request),
+            root_value: &request.root_value,
+            resolvers: request.resolvers.as_deref(),
+            dispatcher: request.dispatcher.as_ref(),
+            instrumentations: insts,
+            validate: overrides.validate,
+            max_depth: request.max_depth,
+            allowed: request.allowed_operations,
+            validated_by: None,
+            states: &states,
+            masks,
+        },
+        tracker,
+        request_hooks,
+    )
+    .await
 }
 
-async fn execute_document_parts(args: DocumentExecArgs<'_>) -> ExecutionResponse {
+async fn execute_document_parts(
+    args: DocumentExecArgs<'_>,
+    mut tracker: TimedExecuteTracker<'_>,
+    mut request_hooks: Option<RequestHooks<'_>>,
+) -> ExecutionResponse {
     let DocumentExecArgs {
         schema,
         document,
@@ -965,24 +982,30 @@ async fn execute_document_parts(args: DocumentExecArgs<'_>) -> ExecutionResponse
         states,
         masks,
     } = args;
-    let prepared = match prepare_operation_parts(PrepareOpArgs {
-        schema,
-        document,
-        document_arc,
-        source,
-        operation_name,
-        raw_variables: variables,
-        extensions,
-        data,
-        instrumentations,
-        validate,
-        max_depth,
-        allowed,
-        validated_by,
-        states,
-        has_validate: masks.active.contains(InstrumentationPhases::VALIDATE),
-        validate_mask: masks.validate,
-    }) {
+    if tracker.abort_if_cancelled(&mut request_hooks) {
+        return request_timeout_response();
+    }
+    let prepared = match tracker.on_prepare_result(
+        prepare_operation_parts(PrepareOpArgs {
+            schema,
+            document,
+            document_arc,
+            source,
+            operation_name,
+            raw_variables: variables,
+            extensions,
+            data,
+            instrumentations,
+            validate,
+            max_depth,
+            allowed,
+            validated_by,
+            states,
+            has_validate: masks.active.contains(InstrumentationPhases::VALIDATE),
+            validate_mask: masks.validate,
+        }),
+        &mut request_hooks,
+    ) {
         Ok(prepared) => prepared,
         Err(response) => return response,
     };
@@ -991,10 +1014,14 @@ async fn execute_document_parts(args: DocumentExecArgs<'_>) -> ExecutionResponse
         // by `Subscribe`, with a stream of responses. A single-response
         // entry point cannot return one, so it is a request error rather
         // than one execution of the selection set against the root value.
-        return ExecutionResponse::from_errors(vec![GraphQLError::new(
-            SUBSCRIPTION_NEEDS_STREAM_MESSAGE,
-        )]);
+        return tracker.finish_request_error(
+            ExecutionResponse::from_errors(vec![GraphQLError::new(
+                SUBSCRIPTION_NEEDS_STREAM_MESSAGE,
+            )]),
+            &mut request_hooks,
+        );
     }
+    tracker.enter_execute();
     let env = OperationEnv {
         data,
         local_context,
@@ -1006,7 +1033,7 @@ async fn execute_document_parts(args: DocumentExecArgs<'_>) -> ExecutionResponse
         request_states: states,
         operation_name,
     };
-    execute_operation_with_phases(
+    let outcome = execute_operation_with_phases_outcome(
         schema,
         document,
         source,
@@ -1020,7 +1047,10 @@ async fn execute_document_parts(args: DocumentExecArgs<'_>) -> ExecutionResponse
         masks.field,
         masks.field_callbacks,
     )
-    .await
+    .await;
+    tracker
+        .settle_execute(outcome, request_hooks)
+        .unwrap_or_else(|e| e)
 }
 
 /// The request error [`execute`] and [`execute_document`] return for a
@@ -1376,7 +1406,7 @@ impl<'b, 'r: 'b, 'a: 'b> DynExecuteBase<'b> for ExecuteBodyBase<'r, 'a> {
 /// Execute a prepared operation's root selection set against `root_value`
 /// using precomputed [`PhaseMasks`] (spec §6.2.1 `ExecuteQuery`, §6.2.2
 /// `ExecuteMutation`, and `ExecuteSubscriptionEvent`).
-#[expect(clippy::too_many_arguments, clippy::too_many_lines)]
+#[expect(clippy::too_many_arguments)]
 pub(crate) async fn execute_operation_with_phases<'a>(
     schema: &'a Schema,
     document: &'a ast::Document,
@@ -1391,6 +1421,42 @@ pub(crate) async fn execute_operation_with_phases<'a>(
     field_mask: u64,
     field_cb_mask: u64,
 ) -> ExecutionResponse {
+    execute_operation_with_phases_outcome(
+        schema,
+        document,
+        source,
+        operation,
+        fragments,
+        variables,
+        env,
+        root_value,
+        active,
+        execute_mask,
+        field_mask,
+        field_cb_mask,
+    )
+    .await
+    .into_response()
+}
+
+/// Execute a prepared operation with explicit [`ExecuteOutcome`] settlement so
+/// callers with outer `RequestHooks` never re-check cancellation after
+/// `on_execute_end` has committed (`spec/TimedExecute.tla`).
+#[expect(clippy::too_many_arguments, clippy::too_many_lines)]
+pub(crate) async fn execute_operation_with_phases_outcome<'a>(
+    schema: &'a Schema,
+    document: &'a ast::Document,
+    source: Option<&'a str>,
+    operation: &'a ast::OperationDefinition,
+    fragments: &'a HashMap<String, &'a ast::FragmentDefinition>,
+    variables: &'a OrderedMap<String, Value>,
+    env: &'a OperationEnv<'a>,
+    root_value: ValueInput<'a>,
+    active: InstrumentationPhases,
+    execute_mask: u64,
+    field_mask: u64,
+    field_cb_mask: u64,
+) -> ExecuteOutcome {
     let root_type = schema
         .root_type(operation.operation_type)
         .expect("prepare_operation checked the root type");
@@ -1406,7 +1472,7 @@ pub(crate) async fn execute_operation_with_phases<'a>(
         } else {
             ExecutionId::NONE
         };
-        return execute_operation_body(
+        return execute_operation_body_outcome(
             schema,
             source,
             operation,
@@ -1425,7 +1491,16 @@ pub(crate) async fn execute_operation_with_phases<'a>(
         .await;
     }
 
+    let cancellation = env.data.get::<Cancellation>();
+    if let Some(cancel) = cancellation
+        && cancel.is_cancelled()
+    {
+        cancel.trigger();
+        return ExecuteOutcome::TimedOut;
+    }
+
     let execution_id = ExecutionId::next();
+    let commit = ExecuteCommit::new();
     let mut guard = ExecuteHooksRange::new(
         ExecutionInfo {
             execution_id,
@@ -1488,15 +1563,19 @@ pub(crate) async fn execute_operation_with_phases<'a>(
                         i + 1,
                         execute_mask,
                         base_ref,
+                        Some(&commit),
                     );
                     match env.instrumentations[i].wrap_execute(inner_ctx, next) {
                         ExecuteAction::Continue(returned_ctx, returned_next) => {
                             inner_ctx = returned_ctx;
                             base_ref = returned_next.into_base();
                         }
-                        ExecuteAction::Respond(mut resp) => {
-                            guard.finish(&mut resp);
-                            return resp;
+                        ExecuteAction::Respond(resp) => {
+                            return commit.settle_outer_guard(
+                                cancellation,
+                                guard,
+                                ExecuteOutcome::Committed(resp),
+                            );
                         }
                         ExecuteAction::Future(fut) => {
                             fut_out = Some(fut);
@@ -1514,16 +1593,12 @@ pub(crate) async fn execute_operation_with_phases<'a>(
                 fut_out
             };
             if let Some(fut) = wrapped_fut {
-                let mut resp = fut.await;
-                if let Some(cancel) = env.data.get::<Cancellation>()
-                    && cancel.is_cancelled()
-                {
-                    cancel.trigger();
-                    drop(guard);
-                    return request_timeout_response();
-                }
-                guard.finish(&mut resp);
-                return resp;
+                let resp = fut.await;
+                return commit.settle_outer_guard(
+                    cancellation,
+                    guard,
+                    ExecuteOutcome::Committed(resp),
+                );
             }
         }
         base_holder
@@ -1532,7 +1607,7 @@ pub(crate) async fn execute_operation_with_phases<'a>(
             .expect("base not consumed when all wrappers continued")
     };
 
-    let mut resp = execute_operation_body(
+    let outcome = execute_operation_body_outcome(
         schema,
         source,
         operation,
@@ -1549,15 +1624,7 @@ pub(crate) async fn execute_operation_with_phases<'a>(
         field_cb_mask,
     )
     .await;
-    if let Some(cancel) = env.data.get::<Cancellation>()
-        && cancel.is_cancelled()
-    {
-        cancel.trigger();
-        drop(guard);
-        return request_timeout_response();
-    }
-    guard.finish(&mut resp);
-    resp
+    commit.settle_outer_guard(cancellation, guard, outcome)
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1577,6 +1644,43 @@ pub(crate) async fn execute_operation_body<'a>(
     field_mask: u64,
     field_cb_mask: u64,
 ) -> ExecutionResponse {
+    execute_operation_body_outcome(
+        schema,
+        source,
+        operation,
+        root_type,
+        fragments,
+        variables,
+        env,
+        root_value,
+        execution_id,
+        has_field_hooks,
+        has_field_callbacks,
+        has_field_wrappers,
+        field_mask,
+        field_cb_mask,
+    )
+    .await
+    .into_response()
+}
+
+#[expect(clippy::too_many_arguments)]
+pub(crate) async fn execute_operation_body_outcome<'a>(
+    schema: &'a Schema,
+    source: Option<&'a str>,
+    operation: &'a ast::OperationDefinition,
+    root_type: &'a ObjectType,
+    fragments: &'a HashMap<String, &'a ast::FragmentDefinition>,
+    variables: &'a OrderedMap<String, Value>,
+    env: &'a OperationEnv<'a>,
+    root_value: ValueInput<'a>,
+    execution_id: ExecutionId,
+    has_field_hooks: bool,
+    has_field_callbacks: bool,
+    has_field_wrappers: bool,
+    field_mask: u64,
+    field_cb_mask: u64,
+) -> ExecuteOutcome {
     let ctx = ExecCtx {
         schema,
         source,
@@ -1604,7 +1708,7 @@ pub(crate) async fn execute_operation_body<'a>(
         && cancel.is_cancelled()
     {
         cancel.trigger();
-        return request_timeout_response();
+        return ExecuteOutcome::TimedOut;
     }
 
     // Execute the root selection set (serial for mutations, concurrent otherwise).
@@ -1653,7 +1757,7 @@ pub(crate) async fn execute_operation_body<'a>(
         && cancel.is_cancelled()
     {
         cancel.trigger();
-        return request_timeout_response();
+        return ExecuteOutcome::TimedOut;
     }
 
     let data = match data_result {
@@ -1663,13 +1767,13 @@ pub(crate) async fn execute_operation_body<'a>(
 
     let errors = ctx.errors.into_errors();
 
-    ExecutionResponse {
+    ExecuteOutcome::Committed(ExecutionResponse {
         data,
         errors,
         extensions: OrderedMap::new(),
         incremental: None,
         headers: ctx.response_headers.into_headers(),
-    }
+    })
 }
 
 fn select_operation<'a>(

@@ -751,6 +751,7 @@ where
                 index: i + 1,
                 execute_mask,
                 base: base_ref,
+                commit: None,
             };
             match instrumentations[i].wrap_execute(inner_ctx, next) {
                 ExecuteAction::Continue(returned_ctx, returned_next) => {

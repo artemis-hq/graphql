@@ -2977,3 +2977,800 @@ mod chained_dispatch_states {
         );
     }
 }
+
+mod timed_execute_states {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use artemis_core::{
+        ExecuteAction, ExecuteContext, ExecutionInfo, ExecutionRequest, ExecutionResponse,
+        GraphQLError, Instrumentation, InstrumentationPhases, NextExecute, NextParse, NextValidate,
+        ParseContext, ParseResult, RequestAction, RequestContext, RequestEndContext, SchemaBuilder,
+        ValidateContext, ValidateResult, Value, execute, execute_document, execute_incremental,
+        is_timeout_response, subscribe,
+    };
+
+    struct SlowExecuteEndHook {
+        sleep: Duration,
+        wrap_future: bool,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Instrumentation for SlowExecuteEndHook {
+        fn on_request_start(&self, _ctx: &mut RequestContext<'_>) -> RequestAction {
+            self.events.lock().unwrap().push("req_start");
+            RequestAction::Continue
+        }
+
+        fn on_request_end(
+            &self,
+            _ctx: &RequestEndContext<'_>,
+            _response: Option<&mut ExecutionResponse>,
+        ) {
+            self.events.lock().unwrap().push("req_end");
+        }
+
+        fn on_request_cancelled(&self, _ctx: &RequestEndContext<'_>) {
+            self.events.lock().unwrap().push("req_cancel");
+        }
+
+        fn on_execute_start(&self, _info: &ExecutionInfo<'_>) {
+            self.events.lock().unwrap().push("exec_start");
+        }
+
+        fn wrap_execute<'a>(
+            &'a self,
+            ctx: ExecuteContext<'a>,
+            next: NextExecute<'a>,
+        ) -> ExecuteAction<'a> {
+            if self.wrap_future {
+                ExecuteAction::Future(Box::pin(async move { next.run(ctx).await }))
+            } else {
+                ExecuteAction::Continue(ctx, next)
+            }
+        }
+
+        fn on_execute_end(&self, _info: &ExecutionInfo<'_>, _response: &mut ExecutionResponse) {
+            self.events.lock().unwrap().push("exec_end");
+            std::thread::sleep(self.sleep);
+        }
+
+        fn on_execute_cancelled(&self, _info: &ExecutionInfo<'_>) {
+            self.events.lock().unwrap().push("exec_cancel");
+        }
+    }
+
+    async fn run_single_entry(
+        entry: &str,
+        schema: &artemis_core::Schema,
+        doc: &artemis_parser::Document,
+        req: ExecutionRequest,
+    ) -> ExecutionResponse {
+        match entry {
+            "execute" => execute(schema, req).await,
+            "execute_document" => execute_document(schema, doc, &req).await,
+            "execute_incremental" => match execute_incremental(schema, req).await {
+                Ok(mut stream) => {
+                    let resp = stream.next().await.expect("single payload");
+                    assert!(stream.next().await.is_none());
+                    resp
+                }
+                Err(resp) => resp,
+            },
+            "subscribe" => match subscribe(schema, req).await {
+                Ok(mut stream) => {
+                    let resp = stream.next().await.expect("single payload");
+                    assert!(stream.next().await.is_none());
+                    resp
+                }
+                Err(resp) => resp,
+            },
+            other => unreachable!("unknown entry {other}"),
+        }
+    }
+
+    /// TE-1: Deadline expiring DURING `on_execute_end` must NOT split-brain
+    /// (`exec_end` + `req_cancel` + timeout response) on any of the 4 timed
+    /// single-response entry points, for both direct body execution and
+    /// `ExecuteAction::Future`.
+    #[tokio::test]
+    async fn te1_deadline_expiring_during_on_execute_end_preserves_response_on_all_four_entries() {
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { ok: String! }")
+            .incremental_delivery(true)
+            .sync_resolver("Query", "ok", |_| Ok(Value::from("done")))
+            .build()
+            .expect("valid schema");
+        let doc = artemis_parser::parse("{ ok }").into_result().unwrap();
+
+        for wrap_future in [false, true] {
+            for entry in [
+                "execute",
+                "execute_document",
+                "execute_incremental",
+                "subscribe",
+            ] {
+                let events = Arc::new(Mutex::new(Vec::new()));
+                let hook: Arc<dyn Instrumentation> = Arc::new(SlowExecuteEndHook {
+                    sleep: Duration::from_millis(55),
+                    wrap_future,
+                    events: Arc::clone(&events),
+                });
+                let req = ExecutionRequest::new("{ ok }")
+                    .instrumentation(hook)
+                    .timeout(Some(Duration::from_millis(25)));
+                let resp = run_single_entry(entry, &schema, &doc, req).await;
+                assert!(
+                    !is_timeout_response(&resp),
+                    "TE-1 ({entry}, wrap_future={wrap_future}): deadline expiring during on_execute_end must NOT turn committed response into timeout: {resp:?}"
+                );
+                assert_eq!(
+                    resp.data
+                        .as_ref()
+                        .and_then(Value::as_object)
+                        .and_then(|o| o.get("ok")),
+                    Some(&Value::from("done")),
+                    "TE-1 ({entry}, wrap_future={wrap_future}): response data must be preserved"
+                );
+                assert_eq!(
+                    *events.lock().unwrap(),
+                    vec!["req_start", "exec_start", "exec_end", "req_end"],
+                    "TE-1 ({entry}, wrap_future={wrap_future}): hooks must pair cleanly without split-brain"
+                );
+            }
+        }
+    }
+
+    struct SlowRespondHook {
+        sleep: Duration,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Instrumentation for SlowRespondHook {
+        fn on_request_start(&self, _ctx: &mut RequestContext<'_>) -> RequestAction {
+            self.events.lock().unwrap().push("req_start");
+            RequestAction::Continue
+        }
+
+        fn on_request_end(
+            &self,
+            _ctx: &RequestEndContext<'_>,
+            _response: Option<&mut ExecutionResponse>,
+        ) {
+            self.events.lock().unwrap().push("req_end");
+        }
+
+        fn on_request_cancelled(&self, _ctx: &RequestEndContext<'_>) {
+            self.events.lock().unwrap().push("req_cancel");
+        }
+
+        fn on_execute_start(&self, _info: &ExecutionInfo<'_>) {
+            self.events.lock().unwrap().push("exec_start");
+        }
+
+        fn wrap_execute<'a>(
+            &'a self,
+            _ctx: ExecuteContext<'a>,
+            _next: NextExecute<'a>,
+        ) -> ExecuteAction<'a> {
+            std::thread::sleep(self.sleep);
+            ExecuteAction::Respond(ExecutionResponse::new(
+                Some(Value::object([("ok", Value::from("cached"))])),
+                Vec::new(),
+            ))
+        }
+
+        fn on_execute_end(&self, _info: &ExecutionInfo<'_>, _response: &mut ExecutionResponse) {
+            self.events.lock().unwrap().push("exec_end");
+        }
+
+        fn on_execute_cancelled(&self, _info: &ExecutionInfo<'_>) {
+            self.events.lock().unwrap().push("exec_cancel");
+        }
+    }
+
+    /// TE-2: `ExecuteAction::Respond` when already past the timeout deadline
+    /// must NOT call `on_execute_end`; it must cancel execute & request hooks
+    /// and return `request_timeout_response()`.
+    #[tokio::test]
+    async fn te2_wrap_execute_respond_after_deadline_cancels_hooks_and_times_out() {
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { ok: String! }")
+            .incremental_delivery(true)
+            .sync_resolver("Query", "ok", |_| Ok(Value::from("done")))
+            .build()
+            .expect("valid schema");
+        let doc = artemis_parser::parse("{ ok }").into_result().unwrap();
+
+        for entry in [
+            "execute",
+            "execute_document",
+            "execute_incremental",
+            "subscribe",
+        ] {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let hook: Arc<dyn Instrumentation> = Arc::new(SlowRespondHook {
+                sleep: Duration::from_millis(55),
+                events: Arc::clone(&events),
+            });
+            let req = ExecutionRequest::new("{ ok }")
+                .instrumentation(hook)
+                .timeout(Some(Duration::from_millis(25)));
+            let resp = run_single_entry(entry, &schema, &doc, req).await;
+            assert!(
+                is_timeout_response(&resp),
+                "TE-2 ({entry}): Respond after deadline must time out: {resp:?}"
+            );
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec!["req_start", "exec_start", "exec_cancel", "req_cancel"],
+                "TE-2 ({entry}): Respond after deadline must cancel execute and request hooks (never exec_end)"
+            );
+        }
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SleepIn {
+        RequestStart,
+        Parse,
+    }
+
+    struct SlowStartOrParseHook {
+        sleep_in: SleepIn,
+        parse_err: bool,
+        with_request_phase: bool,
+        sleep: Duration,
+        validate_ran: Arc<AtomicBool>,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Instrumentation for SlowStartOrParseHook {
+        fn phases(&self) -> InstrumentationPhases {
+            let mut p = InstrumentationPhases::PARSE.union(InstrumentationPhases::VALIDATE);
+            if self.with_request_phase {
+                p = p.union(InstrumentationPhases::REQUEST);
+            }
+            p
+        }
+
+        fn on_request_start(&self, _ctx: &mut RequestContext<'_>) -> RequestAction {
+            self.events.lock().unwrap().push("req_start");
+            if self.sleep_in == SleepIn::RequestStart {
+                std::thread::sleep(self.sleep);
+            }
+            RequestAction::Continue
+        }
+
+        fn on_request_end(
+            &self,
+            _ctx: &RequestEndContext<'_>,
+            _response: Option<&mut ExecutionResponse>,
+        ) {
+            self.events.lock().unwrap().push("req_end");
+        }
+
+        fn on_request_cancelled(&self, _ctx: &RequestEndContext<'_>) {
+            self.events.lock().unwrap().push("req_cancel");
+        }
+
+        fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+            if self.sleep_in == SleepIn::Parse {
+                std::thread::sleep(self.sleep);
+            }
+            if self.parse_err {
+                ParseResult {
+                    result: Err(vec![GraphQLError::new("custom parse error")]),
+                    validated: false,
+                }
+            } else {
+                next.run(ctx)
+            }
+        }
+
+        fn wrap_validate<'a>(
+            &'a self,
+            ctx: ValidateContext<'a>,
+            next: NextValidate<'a>,
+        ) -> ValidateResult {
+            self.validate_ran.store(true, Ordering::SeqCst);
+            next.run(ctx)
+        }
+    }
+
+    /// TE-3: Missing pre-prepare cancellation checks on `execute_document`,
+    /// `execute_incremental`, and `subscribe` allowed validation to run after
+    /// the timeout deadline had already elapsed.
+    #[tokio::test]
+    async fn te3_pre_prepare_cancellation_skips_validation_across_all_entries() {
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { ok: String! }")
+            .incremental_delivery(true)
+            .sync_resolver("Query", "ok", |_| Ok(Value::from("done")))
+            .build()
+            .expect("valid schema");
+        let doc = artemis_parser::parse("{ ok }").into_result().unwrap();
+
+        // 1. execute_document: on_request_start exceeds deadline -> wrap_validate must NOT run.
+        {
+            let validate_ran = Arc::new(AtomicBool::new(false));
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let hook: Arc<dyn Instrumentation> = Arc::new(SlowStartOrParseHook {
+                sleep_in: SleepIn::RequestStart,
+                parse_err: false,
+                with_request_phase: true,
+                sleep: Duration::from_millis(55),
+                validate_ran: Arc::clone(&validate_ran),
+                events: Arc::clone(&events),
+            });
+            let req = ExecutionRequest::new("{ ok }")
+                .instrumentation(hook)
+                .timeout(Some(Duration::from_millis(25)));
+            let resp = execute_document(&schema, &doc, &req).await;
+            assert!(is_timeout_response(&resp));
+            assert!(
+                !validate_ran.load(Ordering::SeqCst),
+                "TE-3 (execute_document): wrap_validate must not run when already expired"
+            );
+            assert_eq!(*events.lock().unwrap(), vec!["req_start", "req_cancel"]);
+        }
+
+        // 2. execute / execute_incremental / subscribe: slow wrap_parse exceeds deadline
+        //    and returns Ok -> wrap_validate must NOT run (both with and without REQUEST hook).
+        for with_request_phase in [true, false] {
+            for entry in ["execute", "execute_incremental", "subscribe"] {
+                let validate_ran = Arc::new(AtomicBool::new(false));
+                let events = Arc::new(Mutex::new(Vec::new()));
+                let hook: Arc<dyn Instrumentation> = Arc::new(SlowStartOrParseHook {
+                    sleep_in: SleepIn::Parse,
+                    parse_err: false,
+                    with_request_phase,
+                    sleep: Duration::from_millis(55),
+                    validate_ran: Arc::clone(&validate_ran),
+                    events: Arc::clone(&events),
+                });
+                let req = ExecutionRequest::new("{ ok }")
+                    .instrumentation(hook)
+                    .timeout(Some(Duration::from_millis(25)));
+                let resp = run_single_entry(entry, &schema, &doc, req).await;
+                assert!(
+                    is_timeout_response(&resp),
+                    "TE-3 ({entry}, req_hook={with_request_phase}): expected timeout: {resp:?}"
+                );
+                assert!(
+                    !validate_ran.load(Ordering::SeqCst),
+                    "TE-3 ({entry}, req_hook={with_request_phase}): wrap_validate must not run after slow parse expired deadline"
+                );
+                if with_request_phase {
+                    assert_eq!(*events.lock().unwrap(), vec!["req_start", "req_cancel"]);
+                }
+            }
+        }
+    }
+
+    struct SlowValidateHook {
+        validate_err: bool,
+        with_request_phase: bool,
+        with_execute_phase: bool,
+        sleep: Duration,
+        exec_started: Arc<AtomicBool>,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Instrumentation for SlowValidateHook {
+        fn phases(&self) -> InstrumentationPhases {
+            let mut p = InstrumentationPhases::VALIDATE;
+            if self.with_request_phase {
+                p = p.union(InstrumentationPhases::REQUEST);
+            }
+            if self.with_execute_phase {
+                p = p.union(InstrumentationPhases::EXECUTE);
+            }
+            p
+        }
+
+        fn on_request_start(&self, _ctx: &mut RequestContext<'_>) -> RequestAction {
+            self.events.lock().unwrap().push("req_start");
+            RequestAction::Continue
+        }
+
+        fn on_request_end(
+            &self,
+            _ctx: &RequestEndContext<'_>,
+            _response: Option<&mut ExecutionResponse>,
+        ) {
+            self.events.lock().unwrap().push("req_end");
+        }
+
+        fn on_request_cancelled(&self, _ctx: &RequestEndContext<'_>) {
+            self.events.lock().unwrap().push("req_cancel");
+        }
+
+        fn wrap_validate<'a>(
+            &'a self,
+            ctx: ValidateContext<'a>,
+            next: NextValidate<'a>,
+        ) -> ValidateResult {
+            std::thread::sleep(self.sleep);
+            if self.validate_err {
+                ValidateResult::errors(vec![GraphQLError::new("custom validate error")])
+            } else {
+                next.run(ctx)
+            }
+        }
+
+        fn on_execute_start(&self, _info: &ExecutionInfo<'_>) {
+            self.exec_started.store(true, Ordering::SeqCst);
+            self.events.lock().unwrap().push("exec_start");
+        }
+
+        fn on_execute_end(&self, _info: &ExecutionInfo<'_>, _response: &mut ExecutionResponse) {
+            self.events.lock().unwrap().push("exec_end");
+        }
+
+        fn on_execute_cancelled(&self, _info: &ExecutionInfo<'_>) {
+            self.events.lock().unwrap().push("exec_cancel");
+        }
+    }
+
+    /// TE-4: Slow validation exceeding the deadline must NOT enter
+    /// `on_execute_start` on any of the 4 timed single-response entries.
+    #[tokio::test]
+    async fn te4_pre_execute_cancellation_after_slow_validate_skips_on_execute_start() {
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { ok: String! }")
+            .incremental_delivery(true)
+            .sync_resolver("Query", "ok", |_| Ok(Value::from("done")))
+            .build()
+            .expect("valid schema");
+        let doc = artemis_parser::parse("{ ok }").into_result().unwrap();
+
+        for entry in [
+            "execute",
+            "execute_document",
+            "execute_incremental",
+            "subscribe",
+        ] {
+            let exec_started = Arc::new(AtomicBool::new(false));
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let hook: Arc<dyn Instrumentation> = Arc::new(SlowValidateHook {
+                validate_err: false,
+                with_request_phase: true,
+                with_execute_phase: true,
+                sleep: Duration::from_millis(55),
+                exec_started: Arc::clone(&exec_started),
+                events: Arc::clone(&events),
+            });
+            let req = ExecutionRequest::new("{ ok }")
+                .instrumentation(hook)
+                .timeout(Some(Duration::from_millis(25)));
+            let resp = run_single_entry(entry, &schema, &doc, req).await;
+            assert!(
+                is_timeout_response(&resp),
+                "TE-4 ({entry}): expected timeout after slow validate: {resp:?}"
+            );
+            assert!(
+                !exec_started.load(Ordering::SeqCst),
+                "TE-4 ({entry}): on_execute_start must not run after validate exceeded deadline"
+            );
+            assert_eq!(*events.lock().unwrap(), vec!["req_start", "req_cancel"]);
+        }
+    }
+
+    /// TE-5: Parse and prepare/validation errors produced after the deadline
+    /// has already elapsed must consistently return `request_timeout_response()`
+    /// and run `on_request_cancelled` (never `on_request_end`) across all 4
+    /// entries, whether `REQUEST` hooks are active or not.
+    #[tokio::test]
+    async fn te5_parse_and_prepare_errors_after_deadline_return_timeout_consistently() {
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { ok: String! }")
+            .incremental_delivery(true)
+            .sync_resolver("Query", "ok", |_| Ok(Value::from("done")))
+            .build()
+            .expect("valid schema");
+        let doc = artemis_parser::parse("{ ok }").into_result().unwrap();
+
+        // 1. Parse error after deadline
+        for with_request_phase in [true, false] {
+            for entry in ["execute", "execute_incremental", "subscribe"] {
+                let events = Arc::new(Mutex::new(Vec::new()));
+                let hook: Arc<dyn Instrumentation> = Arc::new(SlowStartOrParseHook {
+                    sleep_in: SleepIn::Parse,
+                    parse_err: true,
+                    with_request_phase,
+                    sleep: Duration::from_millis(55),
+                    validate_ran: Arc::new(AtomicBool::new(false)),
+                    events: Arc::clone(&events),
+                });
+                let req = ExecutionRequest::new("{ ok }")
+                    .instrumentation(hook)
+                    .timeout(Some(Duration::from_millis(25)));
+                let resp = run_single_entry(entry, &schema, &doc, req).await;
+                assert!(
+                    is_timeout_response(&resp),
+                    "TE-5 parse err ({entry}, req_hook={with_request_phase}): must return timeout: {resp:?}"
+                );
+                if with_request_phase {
+                    assert_eq!(
+                        *events.lock().unwrap(),
+                        vec!["req_start", "req_cancel"],
+                        "TE-5 parse err ({entry}): must cancel request hooks"
+                    );
+                }
+            }
+        }
+
+        // 2. Prepare/validate error after deadline
+        for (with_request_phase, with_execute_phase) in
+            [(true, false), (false, true), (false, false)]
+        {
+            for entry in [
+                "execute",
+                "execute_document",
+                "execute_incremental",
+                "subscribe",
+            ] {
+                let events = Arc::new(Mutex::new(Vec::new()));
+                let hook: Arc<dyn Instrumentation> = Arc::new(SlowValidateHook {
+                    validate_err: true,
+                    with_request_phase,
+                    with_execute_phase,
+                    sleep: Duration::from_millis(55),
+                    exec_started: Arc::new(AtomicBool::new(false)),
+                    events: Arc::clone(&events),
+                });
+                let req = ExecutionRequest::new("{ ok }")
+                    .instrumentation(hook)
+                    .timeout(Some(Duration::from_millis(25)));
+                let resp = run_single_entry(entry, &schema, &doc, req).await;
+                assert!(
+                    is_timeout_response(&resp),
+                    "TE-5 validate err ({entry}, req={with_request_phase}, exec={with_execute_phase}): must return timeout: {resp:?}"
+                );
+                if with_request_phase {
+                    assert_eq!(
+                        *events.lock().unwrap(),
+                        vec!["req_start", "req_cancel"],
+                        "TE-5 validate err ({entry}): must cancel request hooks"
+                    );
+                }
+            }
+        }
+    }
+
+    struct OuterFutureHook {
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Instrumentation for OuterFutureHook {
+        fn on_request_start(&self, _ctx: &mut RequestContext<'_>) -> RequestAction {
+            self.events.lock().unwrap().push("outer:req_start");
+            RequestAction::Continue
+        }
+
+        fn on_request_end(
+            &self,
+            _ctx: &RequestEndContext<'_>,
+            _response: Option<&mut ExecutionResponse>,
+        ) {
+            self.events.lock().unwrap().push("outer:req_end");
+        }
+
+        fn on_request_cancelled(&self, _ctx: &RequestEndContext<'_>) {
+            self.events.lock().unwrap().push("outer:req_cancel");
+        }
+
+        fn on_execute_start(&self, _info: &ExecutionInfo<'_>) {
+            self.events.lock().unwrap().push("outer:exec_start");
+        }
+
+        fn wrap_execute<'a>(
+            &'a self,
+            ctx: ExecuteContext<'a>,
+            next: NextExecute<'a>,
+        ) -> ExecuteAction<'a> {
+            ExecuteAction::Future(Box::pin(async move { next.run(ctx).await }))
+        }
+
+        fn on_execute_end(&self, _info: &ExecutionInfo<'_>, _response: &mut ExecutionResponse) {
+            self.events.lock().unwrap().push("outer:exec_end");
+        }
+
+        fn on_execute_cancelled(&self, _info: &ExecutionInfo<'_>) {
+            self.events.lock().unwrap().push("outer:exec_cancel");
+        }
+    }
+
+    struct InnerNestedHook {
+        sleep: Duration,
+        respond_after_sleep: bool,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Instrumentation for InnerNestedHook {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::EXECUTE
+        }
+
+        fn on_execute_start(&self, _info: &ExecutionInfo<'_>) {
+            self.events.lock().unwrap().push("inner:exec_start");
+        }
+
+        fn wrap_execute<'a>(
+            &'a self,
+            ctx: ExecuteContext<'a>,
+            next: NextExecute<'a>,
+        ) -> ExecuteAction<'a> {
+            if self.respond_after_sleep {
+                std::thread::sleep(self.sleep);
+                ExecuteAction::Respond(ExecutionResponse::new(
+                    Some(Value::object([("ok", Value::from("inner_cached"))])),
+                    Vec::new(),
+                ))
+            } else {
+                ExecuteAction::Continue(ctx, next)
+            }
+        }
+
+        fn on_execute_end(&self, _info: &ExecutionInfo<'_>, _response: &mut ExecutionResponse) {
+            self.events.lock().unwrap().push("inner:exec_end");
+            if !self.respond_after_sleep {
+                std::thread::sleep(self.sleep);
+            }
+        }
+
+        fn on_execute_cancelled(&self, _info: &ExecutionInfo<'_>) {
+            self.events.lock().unwrap().push("inner:exec_cancel");
+        }
+    }
+
+    /// Multi-hook `NextExecute::run`: inner `on_execute_end` crossing the
+    /// deadline must not split-brain outer `on_execute_cancelled` /
+    /// `on_request_cancelled`, and inner `ExecuteAction::Respond` after
+    /// deadline must cancel both inner and outer execute + request hooks.
+    #[tokio::test]
+    async fn te6_nested_wrap_execute_agrees_on_commit_and_cancel() {
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { ok: String! }")
+            .sync_resolver("Query", "ok", |_| Ok(Value::from("done")))
+            .build()
+            .expect("valid schema");
+
+        // Case 1: deadline expires during inner `on_execute_end` -> commit everywhere.
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let req = ExecutionRequest::new("{ ok }")
+            .instrumentation(Arc::new(OuterFutureHook {
+                events: Arc::clone(&events),
+            }))
+            .instrumentation(Arc::new(InnerNestedHook {
+                sleep: Duration::from_millis(55),
+                respond_after_sleep: false,
+                events: Arc::clone(&events),
+            }))
+            .timeout(Some(Duration::from_millis(25)));
+        let resp = execute(&schema, req).await;
+        assert!(
+            !is_timeout_response(&resp),
+            "committed response preserved: {resp:?}"
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "outer:req_start",
+                "outer:exec_start",
+                "inner:exec_start",
+                "inner:exec_end",
+                "outer:exec_end",
+                "outer:req_end",
+            ]
+        );
+
+        // Case 2: inner `wrap_execute` returns `Respond` after deadline -> cancel everywhere.
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let req = ExecutionRequest::new("{ ok }")
+            .instrumentation(Arc::new(OuterFutureHook {
+                events: Arc::clone(&events),
+            }))
+            .instrumentation(Arc::new(InnerNestedHook {
+                sleep: Duration::from_millis(55),
+                respond_after_sleep: true,
+                events: Arc::clone(&events),
+            }))
+            .timeout(Some(Duration::from_millis(25)));
+        let resp = execute(&schema, req).await;
+        assert!(
+            is_timeout_response(&resp),
+            "expired inner Respond times out: {resp:?}"
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec![
+                "outer:req_start",
+                "outer:exec_start",
+                "inner:exec_start",
+                "inner:exec_cancel",
+                "outer:exec_cancel",
+                "outer:req_cancel",
+            ]
+        );
+    }
+
+    /// Panic inside `on_execute_end` after commit must still cancel outer
+    /// `RequestHooks` and transition `CancelGuard` to `Cancelled` (preserving
+    /// `Timeout.tla`'s `PanicLeavesDoneAndDisposed`).
+    #[tokio::test]
+    async fn te7_panic_in_on_execute_end_cancels_request_hooks_and_cancellation() {
+        struct PanicInExecEndHook {
+            events: Arc<Mutex<Vec<&'static str>>>,
+            cancel_slot: Arc<Mutex<Option<artemis_core::Cancellation>>>,
+        }
+        impl Instrumentation for PanicInExecEndHook {
+            fn on_request_start(&self, ctx: &mut RequestContext<'_>) -> RequestAction {
+                self.events.lock().unwrap().push("req_start");
+                *self.cancel_slot.lock().unwrap() =
+                    ctx.data().get::<artemis_core::Cancellation>().cloned();
+                RequestAction::Continue
+            }
+            fn on_request_end(
+                &self,
+                _ctx: &RequestEndContext<'_>,
+                _response: Option<&mut ExecutionResponse>,
+            ) {
+                self.events.lock().unwrap().push("req_end");
+            }
+            fn on_request_cancelled(&self, _ctx: &RequestEndContext<'_>) {
+                self.events.lock().unwrap().push("req_cancel");
+            }
+            fn on_execute_start(&self, _info: &ExecutionInfo<'_>) {
+                self.events.lock().unwrap().push("exec_start");
+            }
+            fn on_execute_end(&self, _info: &ExecutionInfo<'_>, _response: &mut ExecutionResponse) {
+                self.events.lock().unwrap().push("exec_end");
+                panic!("boom in on_execute_end");
+            }
+            fn on_execute_cancelled(&self, _info: &ExecutionInfo<'_>) {
+                self.events.lock().unwrap().push("exec_cancel");
+            }
+        }
+
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { ok: String! }")
+            .sync_resolver("Query", "ok", |_| Ok(Value::from("done")))
+            .build()
+            .expect("valid schema");
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let cancel_slot = Arc::new(Mutex::new(None));
+        let req = ExecutionRequest::new("{ ok }")
+            .instrumentation(Arc::new(PanicInExecEndHook {
+                events: Arc::clone(&events),
+                cancel_slot: Arc::clone(&cancel_slot),
+            }))
+            .timeout(Some(Duration::from_secs(10)));
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            futures_poll_once(execute(&schema, req))
+        }));
+        assert!(panicked.is_err(), "panic in on_execute_end must propagate");
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["req_start", "exec_start", "exec_end", "req_cancel"]
+        );
+        let cancel = cancel_slot
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("cancellation captured");
+        assert!(
+            cancel.is_cancelled(),
+            "CancelGuard must transition to Cancelled on panic during on_execute_end"
+        );
+    }
+
+    fn futures_poll_once<F: std::future::Future>(fut: F) -> std::task::Poll<F::Output> {
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let mut fut = std::pin::pin!(fut);
+        fut.as_mut().poll(&mut cx)
+    }
+}

@@ -100,10 +100,10 @@ pub(crate) use plan::Analysis;
 
 use crate::error::GraphQLError;
 use crate::executor::{
-    EMPTY_REQUEST_STATES, ExecutionRequest, ExecutionResponse, OperationEnv, ParsedDoc, ValueInput,
-    execute_operation_body, execute_operation_with_phases, has_any_field_callbacks,
-    has_any_field_wrapper, index_fragments, parse_query_uninstrumented, parse_request,
-    prepare_operation,
+    EMPTY_REQUEST_STATES, ExecuteOutcome, ExecutionRequest, ExecutionResponse, OperationEnv,
+    ParsedDoc, TimedExecuteTracker, ValueInput, execute_operation_body_outcome,
+    execute_operation_with_phases_outcome, has_any_field_callbacks, has_any_field_wrapper,
+    index_fragments, parse_query_uninstrumented, parse_request, prepare_operation,
 };
 use crate::instrumentation::{
     ExecutionId, InstrumentationPhases, OwnedRequestHooks, PhaseMasks, RequestHooks, RequestStates,
@@ -221,33 +221,40 @@ where
         .await;
     }
 
-    let (document, validated_by) = if masks.active.contains(InstrumentationPhases::PARSE) {
-        parse_request(&schema, &request, &EMPTY_REQUEST_STATES, masks)?
+    let mut tracker = TimedExecuteTracker::new_parsing(request.data.get::<Cancellation>());
+    if tracker.abort_if_cancelled(&mut None) {
+        return Err(request_timeout_response());
+    }
+    let parse_res = if masks.active.contains(InstrumentationPhases::PARSE) {
+        parse_request(&schema, &request, &EMPTY_REQUEST_STATES, masks)
     } else {
-        (
-            ParsedDoc::Owned(parse_query_uninstrumented(
-                &request.query,
-                request.parse_options,
-            )?),
-            None,
-        )
+        parse_query_uninstrumented(&request.query, request.parse_options)
+            .map(|doc| (ParsedDoc::Owned(doc), None))
     };
-    let prepared = prepare_operation(
-        &schema,
-        &document,
-        document.as_arc(),
-        Some(&request.query),
-        &request,
-        validated_by,
-        &EMPTY_REQUEST_STATES,
-        masks,
+    let (document, validated_by) = tracker.on_parse_result(parse_res, &mut None)?;
+    let prepared = tracker.on_prepare_result(
+        prepare_operation(
+            &schema,
+            &document,
+            document.as_arc(),
+            Some(&request.query),
+            &request,
+            validated_by,
+            &EMPTY_REQUEST_STATES,
+            masks,
+        ),
+        &mut None,
     )?;
     if prepared.operation.operation_type == ast::OperationType::Subscription {
-        return Err(ExecutionResponse::from_errors(vec![GraphQLError::new(
-            INCREMENTAL_NOT_FOR_SUBSCRIPTIONS_MESSAGE,
-        )]));
+        return Err(tracker.finish_request_error(
+            ExecutionResponse::from_errors(vec![GraphQLError::new(
+                INCREMENTAL_NOT_FOR_SUBSCRIPTIONS_MESSAGE,
+            )]),
+            &mut None,
+        ));
     }
     if let Some(analysis) = analyse(&schema, &prepared, &request.data) {
+        tracker.handoff_stream(&mut None);
         let index = prepared.index;
         let variables = prepared.variables;
         let timeout = stream_timeout.and_then(|(budget, timer)| {
@@ -268,11 +275,12 @@ where
             timeout,
         ));
     }
+    tracker.enter_execute();
     let root_type = schema
         .root_type(prepared.operation.operation_type)
         .expect("prepare_operation checked the root type");
     let env = OperationEnv::uninstrumented(&request);
-    let response = execute_operation_body(
+    let outcome = execute_operation_body_outcome(
         &schema,
         Some(&request.query),
         prepared.operation,
@@ -289,6 +297,7 @@ where
         0,
     )
     .await;
+    let response = tracker.settle_execute(outcome, None)?;
     if response.data.is_some() {
         Ok(ResponseStream::once(response))
     } else {
@@ -347,7 +356,7 @@ where
             .contains(InstrumentationPhases::REQUEST);
 
     let branch = {
-        let request_hooks = has_active_request.then(|| {
+        let mut request_hooks = has_active_request.then(|| {
             RequestHooks::new(
                 &schema,
                 &request.data,
@@ -358,101 +367,101 @@ where
                 started,
             )
         });
+        let mut tracker = TimedExecuteTracker::new_parsing(request.data.get::<Cancellation>());
 
-        match parse_request(&schema, &request, &states, effective_masks) {
-            Err(mut response) => {
-                if let Some(h) = request_hooks {
-                    h.finish(Some(&mut response));
-                }
-                Branch::Error(response)
-            }
-            Ok((document, validated_by)) => {
-                let step = match prepare_operation(
-                    &schema,
-                    &document,
-                    document.as_arc(),
-                    Some(&request.query),
-                    &request,
-                    validated_by,
-                    &states,
-                    effective_masks,
-                ) {
-                    Err(response) => Err(response),
-                    Ok(prepared) => {
-                        if prepared.operation.operation_type == ast::OperationType::Subscription {
-                            Err(ExecutionResponse::from_errors(vec![GraphQLError::new(
-                                INCREMENTAL_NOT_FOR_SUBSCRIPTIONS_MESSAGE,
-                            )]))
-                        } else if let Some(analysis) = analyse(&schema, &prepared, &request.data) {
-                            Ok((Some((prepared.index, prepared.variables, analysis)), None))
-                        } else {
-                            let env = OperationEnv {
-                                data: &request.data,
-                                local_context: &request.local_context,
-                                root_field_local: None,
-                                extensions: &request.extensions,
-                                resolvers: request.resolvers.as_deref(),
-                                dispatcher: request.dispatcher.as_ref(),
-                                instrumentations: if effective_masks.active.is_empty() {
-                                    &[]
-                                } else {
-                                    request.effective_instrumentations()
-                                },
-                                request_states: &states,
-                                operation_name: request.operation_name.as_deref(),
-                            };
-                            let response = execute_operation_with_phases(
-                                &schema,
-                                &document,
-                                Some(&request.query),
-                                prepared.operation,
-                                &prepared.fragments,
-                                &prepared.variables,
-                                &env,
-                                ValueInput::Borrowed(&request.root_value),
-                                effective_masks.active,
-                                effective_masks.execute,
-                                effective_masks.field,
-                                effective_masks.field_callbacks,
-                            )
-                            .await;
-                            Ok((None, Some(response)))
-                        }
+        if tracker.abort_if_cancelled(&mut request_hooks) {
+            Branch::Error(request_timeout_response())
+        } else {
+            match tracker.on_parse_result(
+                parse_request(&schema, &request, &states, effective_masks),
+                &mut request_hooks,
+            ) {
+                Err(response) => Branch::Error(response),
+                Ok((document, validated_by)) => {
+                    enum PrepStep {
+                        Error(ExecutionResponse),
+                        Incremental(usize, OrderedMap<String, Value>, Analysis),
+                        Single(ExecuteOutcome),
                     }
-                };
-                match step {
-                    Err(mut response) => {
-                        if let Some(h) = request_hooks {
-                            h.finish(Some(&mut response));
+                    let step = match tracker.on_prepare_result(
+                        prepare_operation(
+                            &schema,
+                            &document,
+                            document.as_arc(),
+                            Some(&request.query),
+                            &request,
+                            validated_by,
+                            &states,
+                            effective_masks,
+                        ),
+                        &mut request_hooks,
+                    ) {
+                        Err(response) => PrepStep::Error(response),
+                        Ok(prepared) => {
+                            if prepared.operation.operation_type == ast::OperationType::Subscription
+                            {
+                                PrepStep::Error(tracker.finish_request_error(
+                                    ExecutionResponse::from_errors(vec![GraphQLError::new(
+                                        INCREMENTAL_NOT_FOR_SUBSCRIPTIONS_MESSAGE,
+                                    )]),
+                                    &mut request_hooks,
+                                ))
+                            } else if let Some(analysis) =
+                                analyse(&schema, &prepared, &request.data)
+                            {
+                                tracker.handoff_stream(&mut request_hooks);
+                                PrepStep::Incremental(prepared.index, prepared.variables, analysis)
+                            } else {
+                                tracker.enter_execute();
+                                let env = OperationEnv {
+                                    data: &request.data,
+                                    local_context: &request.local_context,
+                                    root_field_local: None,
+                                    extensions: &request.extensions,
+                                    resolvers: request.resolvers.as_deref(),
+                                    dispatcher: request.dispatcher.as_ref(),
+                                    instrumentations: if effective_masks.active.is_empty() {
+                                        &[]
+                                    } else {
+                                        request.effective_instrumentations()
+                                    },
+                                    request_states: &states,
+                                    operation_name: request.operation_name.as_deref(),
+                                };
+                                let outcome = execute_operation_with_phases_outcome(
+                                    &schema,
+                                    &document,
+                                    Some(&request.query),
+                                    prepared.operation,
+                                    &prepared.fragments,
+                                    &prepared.variables,
+                                    &env,
+                                    ValueInput::Borrowed(&request.root_value),
+                                    effective_masks.active,
+                                    effective_masks.execute,
+                                    effective_masks.field,
+                                    effective_masks.field_callbacks,
+                                )
+                                .await;
+                                PrepStep::Single(outcome)
+                            }
                         }
-                        Branch::Error(response)
-                    }
-                    Ok((Some((index, variables, analysis)), _)) => {
-                        if let Some(h) = request_hooks {
-                            h.disarm();
-                        }
-                        Branch::Incremental {
+                    };
+                    match step {
+                        PrepStep::Error(response) => Branch::Error(response),
+                        PrepStep::Incremental(index, variables, analysis) => Branch::Incremental {
                             document,
                             index,
                             variables,
                             analysis,
-                        }
-                    }
-                    Ok((_, Some(mut response))) => {
-                        if let Some(cancel) = request.data.get::<Cancellation>()
-                            && cancel.is_cancelled()
-                        {
-                            cancel.trigger();
-                            drop(request_hooks);
-                            Branch::Error(request_timeout_response())
-                        } else {
-                            if let Some(h) = request_hooks {
-                                h.finish(Some(&mut response));
+                        },
+                        PrepStep::Single(outcome) => {
+                            match tracker.settle_execute(outcome, request_hooks) {
+                                Ok(response) => Branch::Single(response),
+                                Err(timeout_response) => Branch::Error(timeout_response),
                             }
-                            Branch::Single(response)
                         }
                     }
-                    Ok((None, None)) => unreachable!(),
                 }
             }
         }

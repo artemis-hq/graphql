@@ -926,6 +926,77 @@ This directory holds TLA+ specifications for the explicit state machines in
   deposited `shared.payload`, drops `timeout` before `publisher` on abort,
   drop, or unwind, and `execute_incremental_timed` / `subscribe_timed` pass
   `(CancelSlot, CancelHandoff)` into `TimeoutFuture::with_cancel_slot`.
+- [`TimedExecute.tla`](TimedExecute.tla) models the explicit timed
+  single-response execution and request/execute hook settlement lifecycle
+  (`TimedExecutePhase`, `TimedExecuteEvent`, `TimedExecuteAction`,
+  `timed_execute_transition`, `ExecuteCommit`, `ExecuteOutcome`, and
+  `TimedExecuteTracker` in `src/executor/timed.rs`) across all four timed
+  single-response entry points (`execute_timed` / `execute_inner` /
+  `execute_instrumented` and `execute_document_timed` / `execute_document_inner`
+  / `execute_document_instrumented` in `src/executor/mod.rs`,
+  `execute_incremental_timed` / `execute_incremental_inner` /
+  `execute_incremental_instrumented` in `src/incremental/mod.rs`, and
+  `subscribe_timed` / `subscribe_inner` / `subscribe_instrumented` in
+  `src/subscription.rs`), plus `execute_operation_with_phases_outcome`
+  (`src/executor/mod.rs`) and nested `NextExecute::run`
+  (`src/instrumentation/mod.rs`). `TimedExecuteTransition(p, ev)` mirrors
+  `timed_execute_transition` across all 35 `(TimedExecutePhase,
+  TimedExecuteEvent)` pairs, pinned by
+  `executor::timed::tests::timed_execute_transition_agrees_with_spec_on_every_pair`.
+  It checks valid transitions (`NoInvalidTransition`), hook closing
+  (`HooksClosedWhenDone`), absence of execute/request and nested-execute
+  split-brain (`NoSplitBrainHooks`, `NoNestedExecSplitBrain`,
+  `NoTimeoutAfterExecEnded`, `NoTimeoutAfterNestedExecEnded`), no
+  `on_execute_end` started while already cancelled
+  (`NoExecEndStartedWhileCancelled`), pre-prepare and pre-execute cancellation
+  enforcement (`NoPrepareWhenAlreadyCancelled`, `NoExecStartWhenAlreadyCancelled`),
+  consistent parse/prepare error timeout handling (`NoRequestErrorWhenCancelled`),
+  exact timeout/non-timeout hook pairing (`TimeoutPairsWithCancelHooks`,
+  `NonTimeoutPairsWithEndHooks`), unwind cancellation on panic during
+  `on_execute_end` (`PanicEndsCancelled`), and temporal liveness/monotonicity
+  (`EventuallyDone`, `CommittedLeadsToOkOrPanic`, `CommittedNeverReverts`).
+  400 distinct states (depth 7), all 13 probes reached.
+  [`asis/TimedExecuteAsIs.tla`](asis/TimedExecuteAsIs.tla) (420 distinct states,
+  depth 7, all 5 probes reached) models the old code, kept as evidence; it
+  violates:
+  - `NoSplitBrainHooks` and `NoTimeoutAfterExecEnded` (TE-1): when wall-clock
+    crossed `budget.deadline` during `guard.finish(&mut resp)` (`on_execute_end`)
+    inside `execute_operation_with_phases`, all four outer callers
+    (`execute_instrumented`, `execute_document_instrumented`,
+    `execute_incremental_instrumented`, `subscribe_instrumented`) re-checked
+    `cancel.is_cancelled()` (now `true`), triggered cancel, dropped
+    `request_hooks` (`on_request_cancelled`), and returned
+    `request_timeout_response()` even though `on_execute_end` had already
+    completed. Reproduced by
+    `tests/regressions/implicit_states.rs::timed_execute_states::te1_deadline_expiring_during_on_execute_end_preserves_response_on_all_four_entries`.
+  - `NoExecEndStartedWhileCancelled` (TE-2): `ExecuteAction::Respond` in
+    `execute_operation_with_phases` (and `NextExecute::run`) skipped checking
+    `cancel.is_cancelled()` and called `guard.finish(&mut resp)` unconditionally,
+    which also tripped TE-1 in the outer caller. Reproduced by
+    `timed_execute_states::te2_wrap_execute_respond_after_deadline_cancels_hooks_and_times_out`
+    and `te6_nested_wrap_execute_agrees_on_commit_and_cancel`.
+  - `NoPrepareWhenAlreadyCancelled` (TE-3): `execute_document_*`,
+    `execute_incremental_*`, and `subscribe_*` lacked pre-prepare cancellation
+    checks before `prepare_operation` / `prepare_operation_parts`. Reproduced by
+    `timed_execute_states::te3_pre_prepare_cancellation_skips_validation_across_all_entries`.
+  - `NoExecStartWhenAlreadyCancelled` (TE-4): none of the four entries checked
+    cancellation after `prepare_operation` before entering `ExecuteHooksRange`
+    (`on_execute_start`). Reproduced by
+    `timed_execute_states::te4_pre_execute_cancellation_after_slow_validate_skips_on_execute_start`.
+  - `NoRequestErrorWhenCancelled` (TE-5): `execute_inner`,
+    `execute_document_inner`, `start_execute_document_instrumented` (`!REQUEST`),
+    `execute_incremental_*`, and `subscribe_*` returned parse/prepare errors
+    (and ran `on_request_end`) without checking `cancel.is_cancelled()`,
+    disagreeing with `execute_instrumented` and `execute_document_instrumented`.
+    Reproduced by
+    `timed_execute_states::te5_parse_and_prepare_errors_after_deadline_return_timeout_consistently`.
+  Fixed: `TimedExecuteTracker` drives `timed_execute_transition` across parse,
+  prepare, and execute settlement on all four entries (leaving the untimed
+  `execute` fast path untouched), `execute_operation_with_phases_outcome` and
+  `NextExecute::run` share a stack-allocated `ExecuteCommit` gate across
+  `Respond`, `Future`, and body exits and return `ExecuteOutcome::{Committed,
+  TimedOut}` so outer callers never re-check cancellation after commit while
+  keeping `CancelGuard` armed across `on_execute_end` so panics still cancel.
 
 ## Run them
 
@@ -1165,6 +1236,22 @@ Expected: `DispatchDriver.tla` passes with all 9 probes reached;
 `NoSubSetupWaveWhenCancelled`, `NoSpuriousYieldAfterProgress`, and
 `PanicLeavesDoneAndDisposed` with all 4 probes reached.
 
+The `TimedExecute` models run with `TLA_VERSION=0.0.11`:
+
+```bash
+TLA_VERSION=0.0.11 node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/TimedExecute.tla"
+
+TLA_VERSION=0.0.11 node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/asis/TimedExecuteAsIs.tla"
+```
+
+Expected: `TimedExecute.tla` passes with all 13 probes reached;
+`asis/TimedExecuteAsIs.tla` violates `NoRequestErrorWhenCancelled`,
+`NoPrepareWhenAlreadyCancelled`, `NoExecStartWhenAlreadyCancelled`,
+`NoExecEndStartedWhileCancelled`, `NoSplitBrainHooks`, and
+`NoTimeoutAfterExecEnded` with all 5 probes reached.
+
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 9 probes in
 `DispatchDriver.cfg`, all 4 probes in `DefaultCoercion.cfg`, all 4 probes
@@ -1304,6 +1391,18 @@ Any other name in the list is a bug in the code or in the model; drop the
   `src/subscription.rs` change (rerun `StreamTimeout.tla`, `Publisher.tla`,
   `incremental::lifecycle::tests::stream_table_is_pinned`, and
   `tests/regressions/implicit_states.rs::stream_timeout_states`).
+- `TimedExecutePhase`, `TimedExecuteEvent`, `TimedExecuteAction`,
+  `timed_execute_transition`, `ExecuteCommit`, `ExecuteOutcome`, or
+  `TimedExecuteTracker` in `src/executor/timed.rs`, `execute_inner` /
+  `execute_instrumented` / `execute_document_inner` /
+  `execute_document_instrumented` / `execute_document_parts` /
+  `execute_operation_with_phases_outcome` in `src/executor/mod.rs`,
+  `NextExecute::run` in `src/instrumentation/mod.rs`,
+  `execute_incremental_inner` / `execute_incremental_instrumented` in
+  `src/incremental/mod.rs`, or `subscribe_inner` / `subscribe_instrumented` in
+  `src/subscription.rs` change (rerun `TimedExecute.tla`,
+  `executor::timed::tests::timed_execute_transition_agrees_with_spec_on_every_pair`,
+  and `tests/regressions/implicit_states.rs::timed_execute_states`).
 
 ## What they do not cover
 
@@ -1431,3 +1530,9 @@ Any other name in the list is a bug in the code or in the model; drop the
   / SSE / WebSocket timeout integration is covered by
   `crates/artemis-axum/tests/http/timeout.rs` and
   `crates/artemis-server/tests/streaming_and_lifecycle/timeout.rs`.
+- `TimedExecute.tla` models one single-response request across all four timed
+  entry points with one outer `RequestHooks` layer and up to two nested
+  `ExecuteHooksRange` layers (`execute_operation_with_phases_outcome` +
+  `NextExecute::run`); multi-hook close unwinds are covered by `HookClose.tla`,
+  `TimeoutFuture` / `CancelGuard` mechanics by `Timeout.tla`, and incremental
+  streaming handoff after `StreamHandoff` by `StreamTimeout.tla`.
