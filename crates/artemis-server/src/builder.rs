@@ -2599,6 +2599,7 @@ fn apply_wirings(
     let query = schema.query_type_name().to_owned();
     let subscription = schema.subscription_type_name().map(str::to_owned);
     let mut updates = Vec::new();
+    let mut arg_sites = Vec::new();
     for (type_name, def) in schema.types() {
         let TypeDef::Object(object) = def else {
             continue;
@@ -2613,19 +2614,34 @@ fn apply_wirings(
             {
                 continue;
             }
+            arg_sites.clear();
+            for arg in field.arguments.values() {
+                for d in &arg.directives {
+                    if let Some(w) = wiring_for(&d.name) {
+                        arg_sites.push((d, arg, w));
+                    }
+                }
+            }
+            // Wrap innermost-to-outermost: Field -> Argument (reversed so
+            // declaration order runs outside-in on entry) -> Object.
+            // Request entry therefore runs Object -> Argument -> Field -> FieldResolver.
             let sites = field
                 .directives
                 .iter()
-                .map(|d| (d, DirectiveTarget::FieldDefinition))
+                .filter_map(|d| {
+                    wiring_for(&d.name).map(|w| (d, DirectiveTarget::FieldDefinition, None, w))
+                })
                 .chain(
-                    object
-                        .directives
+                    arg_sites
                         .iter()
-                        .map(|d| (d, DirectiveTarget::Object)),
+                        .rev()
+                        .map(|&(d, arg, w)| (d, DirectiveTarget::ArgumentDefinition, Some(arg), w)),
                 )
-                .filter_map(|(d, loc)| wiring_for(&d.name).map(|w| (d, loc, w)));
+                .chain(object.directives.iter().filter_map(|d| {
+                    wiring_for(&d.name).map(|w| (d, DirectiveTarget::Object, None, w))
+                }));
             let mut resolver: Option<Arc<dyn FieldResolver>> = None;
-            for (directive, location, wiring) in sites {
+            for (directive, location, argument, wiring) in sites {
                 let current = resolver.take().unwrap_or_else(|| {
                     schema
                         .resolvers()
@@ -2645,6 +2661,7 @@ fn apply_wirings(
                     schema,
                     type_name,
                     field,
+                    argument,
                     directive,
                     location,
                 };
@@ -2664,6 +2681,7 @@ fn apply_wirings(
             }
         }
     }
+    drop(arg_sites);
     let registry = schema.resolvers_mut();
     // `register_resolver_impl` atomically replaces any `FieldEntry::ListStream` entry
     // with the directive-wrapped `FieldEntry::Field` (which wraps the prior

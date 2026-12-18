@@ -63,8 +63,10 @@ repository rather than run as published. Read them with this page in mind.
 - SSE *single connection* mode, the legacy `subscriptions-transport-ws`
   protocol, WebSocket compression, `Last-Event-ID` resumption, and HTTP/2
   extended CONNECT (#36).
-- Directive wirings cover the `FIELD_DEFINITION` and `OBJECT` locations only
-  (#18).
+- Directive wirings cover the `FIELD_DEFINITION`, `ARGUMENT_DEFINITION`
+  (object field arguments), and `OBJECT` locations only (#18). On root
+  subscription fields they wrap the per-event resolver, not the subscribe
+  (source-stream) resolver.
 - `artemis-schema-first` checks types only syntactically, and nullability
   leniently. Nested `@key` fields are checked only at the top level. With no
   schema configured, nothing is checked. There is no output-object derive

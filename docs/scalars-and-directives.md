@@ -126,10 +126,11 @@ register the same calls.
 ## Directives
 
 A `DirectiveWiring` registered for `@name` runs once at build time for
-every field the directive applies to. That covers fields that carry it
-(`FIELD_DEFINITION`) and every field of an object type that carries it
-(`OBJECT`). The wiring returns the resolver to use, usually the given one
-wrapped. `MapResult` post-processes a result:
+every object field site the directive applies to. That covers fields that
+carry it (`FIELD_DEFINITION`), arguments on those fields (`ARGUMENT_DEFINITION`,
+where `site.argument` is `Some(&InputValueDef)`), and every field of an object
+type that carries it (`OBJECT`). The wiring returns the resolver to use,
+usually the given one wrapped. `MapResult` post-processes a result:
 
 ```rust
 use std::sync::Arc;
@@ -162,8 +163,69 @@ Tester::new(server)
     .assert_data(r#"{"name":"ADA","plain":"ada"}"#);
 ```
 
+At runtime, wrappers execute on request entry in deterministic order:
+`OBJECT` -> `ARGUMENT_DEFINITION` (in argument and directive declaration
+order) -> `FIELD_DEFINITION` -> field resolver (and exit in reverse order).
+Several `OBJECT` or `FIELD_DEFINITION` directives on one site enter in
+reverse declaration order (the first-declared wraps innermost). On a root
+subscription field the wrappers run around the per-event resolver; the
+subscribe resolver sees the arguments as requested.
+An argument-level wrapper can asynchronously translate or rewrite
+`ctx.arguments` and delegate with `ResolveContext::with_arguments`:
+
+```rust
+use std::sync::Arc;
+
+use artemis_core::{FieldResolver, ResolveContext, ResolveFuture};
+use artemis_server::{DirectiveSite, DirectiveTarget, Server, Value};
+use artemis_test::Tester;
+
+struct SkuRewriter {
+    arg_name: String,
+    inner: Arc<dyn FieldResolver>,
+}
+
+impl FieldResolver for SkuRewriter {
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        ResolveFuture::pending(async move {
+            std::future::ready(()).await;
+            let mut rewritten = ctx.arguments.clone();
+            if let Some(display_sku) = rewritten.get(&self.arg_name).and_then(Value::as_str) {
+                rewritten.insert(
+                    self.arg_name.clone(),
+                    Value::from(format!("internal:{display_sku}")),
+                );
+            }
+            self.inner.resolve(ctx.with_arguments(&rewritten)).await
+        })
+    }
+}
+
+let server = Server::builder()
+    .sdl(r#"
+        directive @sku on ARGUMENT_DEFINITION
+        type Query { productExperience(displaySku: String! @sku): String! }
+    "#)
+    .directive("sku", |site: &DirectiveSite<'_>, inner| {
+        let Some(arg) = site.argument.filter(|_| site.location == DirectiveTarget::ArgumentDefinition) else {
+            return Err(format!("@sku only supports arguments, not {}", site.coordinate()));
+        };
+        Ok(Arc::new(SkuRewriter {
+            arg_name: arg.name.clone(),
+            inner,
+        }) as Arc<dyn FieldResolver>)
+    })
+    .query("productExperience", |ctx| ctx.arg::<String>("displaySku"))
+    .build()
+    .unwrap();
+
+Tester::new(server)
+    .execute_blocking(r#"{ productExperience(displaySku: "ABC-1") }"#)
+    .assert_data(r#"{"productExperience":"internal:ABC-1"}"#);
+```
+
 A wiring that returns `Err(message)` rejects the site, and the build fails
 with a `DIRECTIVE_WIRING_FAILED` diagnostic. Wirings cover the
-`FIELD_DEFINITION` and `OBJECT` locations only. Directives on other
-locations are kept in the schema (`Schema::type_def(..)` and the applied
-directives on each definition) but nothing is wired for them.
+`FIELD_DEFINITION`, `ARGUMENT_DEFINITION`, and `OBJECT` locations only.
+Directives on other locations are kept in the schema (`Schema::type_def(..)`
+and the applied directives on each definition) but nothing is wired for them.
