@@ -672,7 +672,7 @@ impl<'a> Graph<'a> {
                 let group = &mut self.groups[g];
                 step(&mut group.phase, RecordEvent::Settle);
                 group.path = done.path;
-                group.result = Some((data, done.errors, done.extensions));
+                group.result = Some((Value::Object(data), done.errors, done.extensions));
                 if !done.records.is_empty() {
                     self.add_records(done.records, Owner::Group(g));
                 }

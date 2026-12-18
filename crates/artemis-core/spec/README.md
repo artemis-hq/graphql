@@ -654,6 +654,53 @@ This directory holds TLA+ specifications for the explicit state machines in
   `Running` through `StreamBatchEvent::WrapCancelled -> FinishExhausted`
   without panicking.
 
+- [`IncrementalExecuteHandoff.tla`](IncrementalExecuteHandoff.tla) models the
+  single-owner handoff of `Vec<NewRecord>` and response/data reconciliation
+  across `run_execute_chain(...).await` in `run_initial` and
+  `run_group_instrumented` (`src/incremental/exec.rs`,
+  `src/incremental/publisher.rs`). `HandoffTransition(p, ev)` is the exact
+  28-pair transition table of `execute_handoff_transition`, pinned row-for-row
+  by `incremental::exec::tests::execute_handoff_transition_agrees_with_spec_on_every_pair`.
+  `IncrementalExecuteHandoff` (`Pending | Running | Completed(Vec<NewRecord>) |
+  Collected`, with `Drop` driving `OuterDrop`) replaces the raw
+  `records_slot: Mutex<Vec<NewRecord>>` side-channel, `filter_reachable_records`
+  / `record_reachable` re-filters records against the final `response.data`
+  requiring `Value::Object` for `Fragment`/`Group` and `Value::List` for
+  `Stream`, `collect_initial` clears the placeholder `response.incremental`
+  marker placed for `on_execute_end`, and `GroupDone::data` is narrowed to
+  `Option<OrderedMap<String, Value>>` so non-object settled group data is
+  unrepresentable at the type level. It checks transition validity
+  (`NoInvalidHandoffTransition`), variant/phase alignment
+  (`VariantPayloadMatchesPhase`), no pending incremental work without Object
+  initial data (`NoPendingWithoutObjectData`), exact `hasNext` alignment on
+  initial responses (`InitialHasNextMatchesPending`), Object-only group
+  settlement (`GroupSettleRequiresObjectData`), immediate dropping of
+  unreachable/aborted `ItemStream`s (`StreamDroppedWhenUnreachableOrAborted`),
+  container-typed record reachability (`AllDeliveredRecordsReachable`),
+  preservation of unmodified body records (`UnmodifiedBodyPreservesRecords`),
+  and empty records on short-circuit/cancel/unwind
+  (`AbortedDeliversNoRecords`). 610 distinct states, depth 6, all 17 probes
+  reached.
+  [`asis/IncrementalExecuteHandoffAsIs.tla`](asis/IncrementalExecuteHandoffAsIs.tla)
+  models the old `records_slot: Mutex<Vec<NewRecord>>` side-channel and raw
+  `GroupDone::data: Option<Value>`, kept as evidence (658 distinct states,
+  depth 6); it violates:
+  - `NoPendingWithoutObjectData` (IEH-1/IEH-2): `run_initial` forwarded stale
+    `records_slot` entries without re-filtering against `response.data` (or
+    clearing `response.incremental`), emitting `pending` + `hasNext: true` with
+    `data: None` / `data: null` / non-object `data` and running orphaned
+    deferred/streamed work.
+  - `AllDeliveredRecordsReachable` and `StreamDroppedWhenUnreachableOrAborted`
+    (IEH-3/IEH-5): pruning a subtree (`null`, key removal, or wrong JSON value
+    type) in `wrap_execute` for `run_initial` or `run_group_instrumented` left
+    unreachable `Fragment`/`Group`/`Stream` records active and leaked live
+    `ItemStream`s into `Publisher`.
+  - `GroupSettleRequiresObjectData` (IEH-4, masking `ProbeGroupNullData` in
+    as-is): `run_group_instrumented` passed `Some(Value::Null)` or non-object
+    `response.data` straight to `Graph::group_done`, settling the deferred
+    fragment with invalid `incremental[].data: null` instead of failing it.
+  Reproduced by `tests/incremental/execute_handoff.rs::*`.
+
 - [`SubscriptionEventLocal.tla`](SubscriptionEventLocal.tla) models the
   explicit per-event `LocalContext` routing state machine for subscriptions
   (`RootEventMode`, `EventTreeShape`, `EventLocalPlan`, `event_local_plan`,
@@ -1313,6 +1360,22 @@ Expected: `TimedExecute.tla` passes with all 13 probes reached;
 `NoExecEndStartedWhileCancelled`, `NoSplitBrainHooks`, and
 `NoTimeoutAfterExecEnded` with all 5 probes reached.
 
+The `IncrementalExecuteHandoff` models run with `TLA_VERSION=0.0.11`:
+
+```bash
+TLA_VERSION=0.0.11 node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/IncrementalExecuteHandoff.tla"
+
+TLA_VERSION=0.0.11 node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/asis/IncrementalExecuteHandoffAsIs.tla"
+```
+
+Expected: `IncrementalExecuteHandoff.tla` passes with all 17 probes reached;
+`asis/IncrementalExecuteHandoffAsIs.tla` violates
+`GroupSettleRequiresObjectData` (masking `ProbeGroupNullData`),
+`NoPendingWithoutObjectData`, `StreamDroppedWhenUnreachableOrAborted`, and
+`AllDeliveredRecordsReachable`.
+
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 9 probes in
 `DispatchDriver.cfg`, all 4 probes in `DefaultCoercion.cfg`, all 4 probes
@@ -1409,6 +1472,15 @@ Any other name in the list is a bug in the code or in the model; drop the
   `incremental::exec::tests::stream_batch_handoff_transition_agrees_with_spec_on_every_pair`,
   `incremental::exec::tests::stream_batch_transition_agrees_with_spec_on_every_pair`,
   and `tests/incremental_states.rs`).
+- `ExecuteUnitKind`, `ExecuteHandoffPhase`, `ExecuteResponseDataKind`,
+  `ExecuteHandoffEvent`, `ExecuteHandoffAction`, `execute_handoff_transition`,
+  `IncrementalExecuteHandoff`, `filter_reachable_records`, `record_reachable`,
+  `run_initial`, `run_initial_body`, `run_group_instrumented`, or `GroupDone`
+  in `src/incremental/exec.rs`, or `Graph::group_done` / `publish` initial
+  emission in `src/incremental/publisher.rs` change (rerun
+  `IncrementalExecuteHandoff.tla`,
+  `incremental::exec::tests::execute_handoff_transition_agrees_with_spec_on_every_pair`,
+  and `tests/incremental/execute_handoff.rs`).
 - `RootEventMode`, `EventTreeShape`, `EventLocalPlan`, `event_local_plan`,
   `RoutedEventLocal`, `Subscription::execute_event_direct`,
   `Subscription::execute_event_with_hooks`, or `SubscriptionRunner` in
@@ -1556,6 +1628,16 @@ Any other name in the list is a bug in the code or in the model; drop the
   `FnExecuteBase(Option<F>)`), while multi-batch publisher handling and
   execute-hook close pairing are covered by `Publisher.tla`, `HookClose.tla`,
   and `tests/incremental_states.rs`.
+- `IncrementalExecuteHandoff.tla` models one instrumented `run_initial` or
+  `run_group_instrumented` unit across `run_execute_chain` with three
+  representative record kinds (`RootObj`, `SubObj`, `SubStream`) and eight
+  representative `ExecutionResponse.data` shapes (`None`, `Null`, `NonObject`,
+  and five `Value::Object` pruning/type-mismatch shapes); it assumes
+  `NextExecute::run` invokes the base closure at most once (enforced by Rust
+  ownership), while multi-level fragment graphs, `CacheControl` header
+  suppression on `on_execute_end`, and execute-hook close pairing are covered
+  by `Publisher.tla`, `CacheControl.tla`, `HookClose.tla`, and
+  `tests/incremental/execute_handoff.rs`.
 - `SubscriptionEventLocal.tla` bounds the type universe to 2 concrete
   `TypeId`s (`"A"`, `"B"`), 2 list items at 1 level of list nesting, one
   wrapper layer, and `MaxEvents = 2` sequential events (also checked at
