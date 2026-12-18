@@ -19,9 +19,62 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use artemis_core::json::DEFAULT_MAX_NESTING;
 use axum::extract::ws::Message;
+
+/// Fast, deterministic word-at-a-time hasher for internal WS operation-id maps
+/// (avoids `SipHash` overhead on short operation ids).
+#[derive(Default)]
+pub(crate) struct FastHasher(u64);
+
+const FX_K: u64 = 0x517c_c1b7_2722_0a95;
+
+impl FastHasher {
+    #[inline]
+    fn add_word(&mut self, word: u64) {
+        self.0 = (self.0.rotate_left(5) ^ word).wrapping_mul(FX_K);
+    }
+}
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, mut bytes: &[u8]) {
+        while let Some((chunk, rest)) = bytes.split_first_chunk::<8>() {
+            self.add_word(u64::from_ne_bytes(*chunk));
+            bytes = rest;
+        }
+        if let Some((chunk, rest)) = bytes.split_first_chunk::<4>() {
+            self.add_word(u64::from(u32::from_ne_bytes(*chunk)));
+            bytes = rest;
+        }
+        if let Some((chunk, rest)) = bytes.split_first_chunk::<2>() {
+            self.add_word(u64::from(u16::from_ne_bytes(*chunk)));
+            bytes = rest;
+        }
+        if let Some(&b) = bytes.first() {
+            self.add_word(u64::from(b));
+        }
+    }
+
+    #[inline]
+    fn write_u8(&mut self, i: u8) {
+        self.add_word(u64::from(i));
+    }
+
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.add_word(i as u64);
+    }
+}
+
+pub(crate) type FastHashMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
 
 /// The connection, as far as the server's frames are concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,7 +302,7 @@ pub(crate) fn op_event(op: Op, owed: Owed, event: OpEvent) -> Result<(Op, Owed),
 #[derive(Debug)]
 pub(crate) struct Checker {
     conn: Conn,
-    ops: HashMap<String, (Op, u8)>,
+    ops: FastHashMap<String, (Op, u8)>,
     /// The last events (`true` = server wrote, `false` = server read), kept as
     /// raw messages and formatted only if a violation is reported.
     transcript: VecDeque<(bool, Message)>,
@@ -259,7 +312,7 @@ impl Default for Checker {
     fn default() -> Self {
         Self {
             conn: Conn::AwaitingInit,
-            ops: HashMap::new(),
+            ops: FastHashMap::default(),
             transcript: VecDeque::with_capacity(TRANSCRIPT),
         }
     }
@@ -389,13 +442,12 @@ impl<'a> JsonScanner<'a> {
 
     #[inline]
     fn skip_ws(&mut self) {
-        while let Some(b) = self.peek() {
-            if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
-                self.pos += 1;
-            } else {
-                break;
-            }
+        let bytes = self.bytes;
+        let mut i = self.pos;
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
         }
+        self.pos = i;
     }
 
     fn finish(&mut self) -> Result<(), ()> {
@@ -407,27 +459,54 @@ impl<'a> JsonScanner<'a> {
         }
     }
 
+    #[inline]
+    fn scan_string_end(&self, mut i: usize) -> usize {
+        const LO: u64 = 0x0101_0101_0101_0101;
+        const HI: u64 = 0x8080_8080_8080_8080;
+        let bytes = self.bytes;
+        while let Some(chunk) = bytes.get(i..i + 8) {
+            let mut word = [0u8; 8];
+            word.copy_from_slice(chunk);
+            let w = u64::from_le_bytes(word);
+            let ctrl = w.wrapping_sub(LO * 0x20) & !w;
+            let q = w ^ (LO * u64::from(b'"'));
+            let quote = q.wrapping_sub(LO) & !q;
+            let bs = w ^ (LO * u64::from(b'\\'));
+            let backslash = bs.wrapping_sub(LO) & !bs;
+            let stops = (ctrl | quote | backslash) & HI;
+            if stops != 0 {
+                return i + (stops.trailing_zeros() / 8) as usize;
+            }
+            i += 8;
+        }
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b == b'"' || b == b'\\' || b < 0x20 {
+                break;
+            }
+            i += 1;
+        }
+        i
+    }
+
+    #[inline]
     fn string_cow(&mut self) -> Result<Cow<'a, str>, ()> {
         if self.peek() != Some(b'"') {
             return Err(());
         }
-        self.pos += 1;
-        let start = self.pos;
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if b == b'"' {
-                let s = &self.src[start..self.pos];
-                self.pos += 1;
-                return Ok(Cow::Borrowed(s));
+        let start = self.pos + 1;
+        let end = self.scan_string_end(start);
+        match self.bytes.get(end) {
+            Some(&b'"') => {
+                self.pos = end + 1;
+                Ok(Cow::Borrowed(&self.src[start..end]))
             }
-            if b == b'\\' {
-                return self.string_escaped(start);
+            Some(&b'\\') => {
+                self.pos = end;
+                self.string_escaped(start)
             }
-            if b < 0x20 {
-                return Err(());
-            }
-            self.pos += 1;
+            _ => Err(()),
         }
-        Err(())
     }
 
     #[cold]
@@ -509,46 +588,46 @@ impl<'a> JsonScanner<'a> {
         Ok(val)
     }
 
+    #[inline]
     fn skip_string(&mut self) -> Result<(), ()> {
         if self.peek() != Some(b'"') {
             return Err(());
         }
-        self.pos += 1;
-        while let Some(&b) = self.bytes.get(self.pos) {
-            if b == b'"' {
-                self.pos += 1;
-                return Ok(());
-            }
-            if b == b'\\' {
-                self.pos += 1;
-                let esc = *self.bytes.get(self.pos).ok_or(())?;
-                self.pos += 1;
-                match esc {
-                    b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
-                    b'u' => {
-                        let code = self.hex4()?;
-                        if (0xD800..=0xDBFF).contains(&code) {
-                            if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
-                                return Err(());
-                            }
-                            self.pos += 2;
-                            let low = self.hex4()?;
-                            if !(0xDC00..=0xDFFF).contains(&low) {
-                                return Err(());
-                            }
-                        } else if (0xDC00..=0xDFFF).contains(&code) {
-                            return Err(());
-                        }
-                    }
-                    _ => return Err(()),
+        let mut i = self.scan_string_end(self.pos + 1);
+        loop {
+            match self.bytes.get(i) {
+                Some(&b'"') => {
+                    self.pos = i + 1;
+                    return Ok(());
                 }
-            } else if b < 0x20 {
-                return Err(());
-            } else {
-                self.pos += 1;
+                Some(&b'\\') => {
+                    self.pos = i + 1;
+                    let esc = *self.bytes.get(self.pos).ok_or(())?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => {}
+                        b'u' => {
+                            let code = self.hex4()?;
+                            if (0xD800..=0xDBFF).contains(&code) {
+                                if self.bytes.get(self.pos..self.pos + 2) != Some(b"\\u") {
+                                    return Err(());
+                                }
+                                self.pos += 2;
+                                let low = self.hex4()?;
+                                if !(0xDC00..=0xDFFF).contains(&low) {
+                                    return Err(());
+                                }
+                            } else if (0xDC00..=0xDFFF).contains(&code) {
+                                return Err(());
+                            }
+                        }
+                        _ => return Err(()),
+                    }
+                    i = self.scan_string_end(self.pos);
+                }
+                _ => return Err(()),
             }
         }
-        Err(())
     }
 
     fn skip_number(&mut self) -> Result<(), ()> {
@@ -604,13 +683,47 @@ impl<'a> JsonScanner<'a> {
         self.skip_ws();
         match self.peek() {
             Some(b'"') => self.skip_string(),
-            Some(b'{') => self.object(|_, p| p.skip_value()),
+            Some(b'{') => self.skip_object(),
             Some(b'[') => self.skip_array(),
             Some(b't') => self.expect_bytes(b"true"),
             Some(b'f') => self.expect_bytes(b"false"),
             Some(b'n') => self.expect_bytes(b"null"),
             Some(b'-' | b'0'..=b'9') => self.skip_number(),
             _ => Err(()),
+        }
+    }
+
+    fn skip_object(&mut self) -> Result<(), ()> {
+        if self.depth_left == 0 {
+            return Err(());
+        }
+        self.depth_left -= 1;
+        self.pos += 1;
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            self.depth_left += 1;
+            return Ok(());
+        }
+        loop {
+            self.skip_ws();
+            self.skip_string()?;
+            self.skip_ws();
+            if self.peek() != Some(b':') {
+                return Err(());
+            }
+            self.pos += 1;
+            self.skip_value()?;
+            self.skip_ws();
+            match self.peek() {
+                Some(b',') => self.pos += 1,
+                Some(b'}') => {
+                    self.pos += 1;
+                    self.depth_left += 1;
+                    return Ok(());
+                }
+                _ => return Err(()),
+            }
         }
     }
 

@@ -63,6 +63,85 @@ impl fmt::Display for PathError {
 
 impl std::error::Error for PathError {}
 
+/// Parse an ASCII decimal `usize` in one pass if `seg` is non-empty and
+/// consists solely of ASCII digits (matching `segments`).
+#[inline]
+fn parse_index(seg: &str) -> Option<usize> {
+    let bytes = seg.as_bytes();
+    let &first = bytes.first()?;
+    if !first.is_ascii_digit() {
+        return None;
+    }
+    let mut n = usize::from(first - b'0');
+    for &b in &bytes[1..] {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n = n.checked_mul(10)?.checked_add(usize::from(b - b'0'))?;
+    }
+    Some(n)
+}
+
+/// Fast-path lookup returning `Option<&Value>` in a register (no 72-byte
+/// `PathError` return slot on the stack). On `None`, callers fall back to
+/// [`lookup`] to build the detailed error.
+pub(crate) fn lookup_fast<'v>(root: &'v Value, path: &str) -> Option<&'v Value> {
+    if path.is_empty() {
+        return Some(root);
+    }
+    let bytes = path.as_bytes();
+    let mut start = 0usize;
+    let mut current = root;
+    loop {
+        let mut end = start;
+        while end < bytes.len() && bytes[end] != b'.' {
+            end += 1;
+        }
+        let seg = &path[start..end];
+        current = match current {
+            Value::Object(map) => {
+                if parse_index(seg).is_some() {
+                    return None;
+                }
+                map.get(seg)?
+            }
+            Value::List(items) => {
+                let n = parse_index(seg)?;
+                items.get(n)?
+            }
+            _ => return None,
+        };
+        if end == bytes.len() {
+            return Some(current);
+        }
+        start = end + 1;
+    }
+}
+
+/// Check whether dotted `path` matches `segs` with the exact same segment
+/// parsing as [`segments`], without allocating.
+#[inline]
+pub(crate) fn matches_segments(path: &str, segs: &[PathSegment]) -> bool {
+    if path.is_empty() {
+        return segs.is_empty();
+    }
+    let mut iter = segs.iter();
+    for seg in path.split('.') {
+        let Some(actual) = iter.next() else {
+            return false;
+        };
+        let ok = if let Some(n) = parse_index(seg) {
+            matches!(actual, PathSegment::Index(i) if *i == n)
+        } else {
+            matches!(actual, PathSegment::Field(f) if f == seg)
+        };
+        if !ok {
+            return false;
+        }
+    }
+    iter.next().is_none()
+}
+
 /// Follow `path` from `root` without allocating on the happy path.
 pub(crate) fn lookup<'v>(root: &'v Value, path: &str) -> Result<&'v Value, PathError> {
     if path.is_empty() {
@@ -70,11 +149,7 @@ pub(crate) fn lookup<'v>(root: &'v Value, path: &str) -> Result<&'v Value, PathE
     }
     let mut current = root;
     for (i, seg) in path.split('.').enumerate() {
-        let index = if !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()) {
-            seg.parse::<usize>().ok()
-        } else {
-            None
-        };
+        let index = parse_index(seg);
         let next = match (index, current) {
             (None, Value::Object(map)) => map.get(seg).ok_or_else(|| {
                 let keys: Vec<&str> = map.keys().map(String::as_str).collect();

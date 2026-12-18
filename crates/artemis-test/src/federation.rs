@@ -7,6 +7,93 @@ use artemis_server::{FEDERATED_TRACING_EXTENSION_KEY, Ftv1DecodeError, Ftv1Trace
 use crate::response::TestResponse;
 use crate::tester::{TestRequest, Tester};
 
+const INLINE_FIELDS: usize = 4;
+
+/// Inline-backed field list for [`EntityRepresentation`]: up to 4 fields
+/// (`__typename` plus up to 3 key/`@requires` fields) stay inline so
+/// [`EntityRepresentation::into_value`] allocates only the final copy-on-write
+/// `SharedSlice` object via [`Value::object`], with zero intermediate `Vec`
+/// allocations.
+#[derive(Clone)]
+#[allow(clippy::large_enum_variant)]
+enum RepFields {
+    Inline {
+        len: u8,
+        slots: [(String, Value); INLINE_FIELDS],
+    },
+    Heap(Vec<(String, Value)>),
+}
+
+impl RepFields {
+    #[inline]
+    fn as_slice(&self) -> &[(String, Value)] {
+        match self {
+            Self::Inline { len, slots } => &slots[..usize::from(*len)],
+            Self::Heap(v) => v.as_slice(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, key: String, value: Value) {
+        match self {
+            Self::Inline { len, slots } => {
+                let idx = usize::from(*len);
+                if idx < INLINE_FIELDS {
+                    slots[idx] = (key, value);
+                    *len += 1;
+                    return;
+                }
+                let mut v = Vec::with_capacity(INLINE_FIELDS * 2);
+                for (k, val) in slots.iter_mut() {
+                    v.push((std::mem::take(k), std::mem::replace(val, Value::Null)));
+                }
+                v.push((key, value));
+                *self = Self::Heap(v);
+            }
+            Self::Heap(v) => v.push((key, value)),
+        }
+    }
+
+    #[inline]
+    fn into_value(self) -> Value {
+        match self {
+            Self::Inline { len, mut slots } => match len {
+                1 => {
+                    let [a, ..] = slots;
+                    Value::object([a])
+                }
+                2 => {
+                    let [a, b, ..] = slots;
+                    Value::object([a, b])
+                }
+                3 => {
+                    let [a, b, c, ..] = slots;
+                    Value::object([a, b, c])
+                }
+                4 => Value::object(slots),
+                _ => Value::object(
+                    slots[..usize::from(len)]
+                        .iter_mut()
+                        .map(|(k, v)| (std::mem::take(k), std::mem::replace(v, Value::Null))),
+                ),
+            },
+            Self::Heap(v) => Value::object(v),
+        }
+    }
+}
+
+impl std::fmt::Debug for RepFields {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_list().entries(self.as_slice()).finish()
+    }
+}
+
+impl PartialEq for RepFields {
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
 /// An entity representation (`_Any`): `__typename` and key fields, as the
 /// router sends them to `_entities`.
 ///
@@ -24,27 +111,32 @@ use crate::tester::{TestRequest, Tester};
 pub struct EntityRepresentation {
     /// In the order added, repeats included (`Debug` and `==` show them;
     /// `into_value` keeps a repeated key's first position and last value).
-    fields: Vec<(String, Value)>,
+    fields: RepFields,
 }
 
 impl EntityRepresentation {
     /// A representation of the entity type `typename`.
+    #[inline]
     pub fn new(typename: &str) -> Self {
+        let mut slots = [const { (String::new(), Value::Null) }; INLINE_FIELDS];
+        slots[0] = ("__typename".to_owned(), Value::from(typename));
         Self {
-            fields: vec![("__typename".to_owned(), Value::from(typename))],
+            fields: RepFields::Inline { len: 1, slots },
         }
     }
 
     /// Add a key (or `@requires`d) field; nested keys take a
     /// [`Value::object`].
+    #[inline]
     pub fn field(mut self, name: impl Into<String>, value: impl Into<Value>) -> Self {
-        self.fields.push((name.into(), value.into()));
+        self.fields.push(name.into(), value.into());
         self
     }
 
     /// The representation as a GraphQL value.
+    #[inline]
     pub fn into_value(self) -> Value {
-        Value::object(self.fields)
+        self.fields.into_value()
     }
 }
 
@@ -99,10 +191,19 @@ impl Tester {
             .into_iter()
             .map(EntityRepresentation::into_value)
             .collect();
-        self.query(format!(
-            "query($representations: [_Any!]!) {{ _entities(representations: $representations) {{ {selection} }} }}"
-        ))
-        .variable("representations", Value::List(reps))
+        self.entities_inner(reps, selection)
+    }
+
+    fn entities_inner(&self, reps: Vec<Value>, selection: &str) -> TestRequest<'_> {
+        const PREFIX: &str =
+            "query($representations: [_Any!]!) { _entities(representations: $representations) { ";
+        const SUFFIX: &str = " } }";
+        let mut query = String::with_capacity(PREFIX.len() + selection.len() + SUFFIX.len());
+        query.push_str(PREFIX);
+        query.push_str(selection);
+        query.push_str(SUFFIX);
+        self.query(query)
+            .variable("representations", Value::List(reps))
     }
 
     /// The SDL the subgraph serves, queried through `_service { sdl }`.

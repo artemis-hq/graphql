@@ -97,16 +97,7 @@ where
     fn request(&self, method: Method, query: impl Into<String>) -> HttpRequest<'_, S> {
         HttpRequest {
             tester: self,
-            method,
-            query: query.into(),
-            operation_name: None,
-            variables: None,
-            extensions: None,
-            headers: vec![(
-                http::header::ACCEPT,
-                HeaderValue::from_static(GRAPHQL_RESPONSE_JSON),
-            )],
-            body: None,
+            inner: HttpRequestInner::new(method, query.into()),
         }
     }
 
@@ -145,24 +136,139 @@ where
     }
 }
 
-/// A GraphQL-over-HTTP request being built by an [`HttpTester`].
-#[must_use = "a request does nothing until it is sent"]
-pub struct HttpRequest<'t, S> {
-    tester: &'t HttpTester<S>,
+/// Non-generic request builder state so [`HttpRequest`] methods compile once
+/// rather than once per `tower::Service` type `S`.
+struct HttpRequestInner {
     method: Method,
     query: String,
     operation_name: Option<String>,
     variables: Option<OrderedMap<String, Value>>,
     extensions: Option<OrderedMap<String, Value>>,
-    headers: Vec<(HeaderName, HeaderValue)>,
+    accept: HeaderValue,
+    extra_headers: Vec<(HeaderName, HeaderValue)>,
     body: Option<String>,
+}
+
+impl HttpRequestInner {
+    fn new(method: Method, query: String) -> Self {
+        Self {
+            method,
+            query,
+            operation_name: None,
+            variables: None,
+            extensions: None,
+            accept: HeaderValue::from_static(GRAPHQL_RESPONSE_JSON),
+            extra_headers: Vec::new(),
+            body: None,
+        }
+    }
+
+    fn variable(&mut self, name: String, value: Value) {
+        self.variables
+            .get_or_insert_with(OrderedMap::new)
+            .insert(name, value);
+    }
+
+    #[track_caller]
+    fn variables_json(&mut self, json: &str) {
+        match Value::from_json(json) {
+            Ok(Value::Object(map)) => self.variables = Some(map),
+            _ => panic!("variables must be a JSON object: {json}"),
+        }
+    }
+
+    fn extension(&mut self, name: String, value: Value) {
+        self.extensions
+            .get_or_insert_with(OrderedMap::new)
+            .insert(name, value);
+    }
+
+    #[track_caller]
+    fn header(&mut self, name: &str, value: &str) {
+        let name = HeaderName::try_from(name).expect("a valid header name");
+        let value = HeaderValue::try_from(value).expect("a valid header value");
+        if name == http::header::ACCEPT {
+            self.accept = value;
+        } else {
+            self.extra_headers.push((name, value));
+        }
+    }
+
+    #[track_caller]
+    fn accept(&mut self, value: &str) {
+        self.accept = HeaderValue::try_from(value).expect("a valid header value");
+    }
+
+    #[track_caller]
+    fn into_request(self, path: &str) -> http::Request<Body> {
+        let mut builder = http::Request::builder().method(self.method.clone());
+        let body = if self.method == Method::GET {
+            let mut uri = String::with_capacity(path.len() + self.query.len() * 2 + 16);
+            uri.push_str(path);
+            uri.push(if uri.contains('?') { '&' } else { '?' });
+            uri.push_str("query=");
+            push_percent_encoded(&mut uri, &self.query);
+            if let Some(name) = &self.operation_name {
+                uri.push_str("&operationName=");
+                push_percent_encoded(&mut uri, name);
+            }
+            if let Some(v) = self.variables {
+                uri.push_str("&variables=");
+                let json = Value::Object(v).to_json_string();
+                push_percent_encoded(&mut uri, &json);
+            }
+            if let Some(e) = self.extensions {
+                uri.push_str("&extensions=");
+                let json = Value::Object(e).to_json_string();
+                push_percent_encoded(&mut uri, &json);
+            }
+            builder = builder.uri(uri);
+            Body::empty()
+        } else {
+            builder = builder
+                .uri(path)
+                .header(http::header::CONTENT_TYPE, "application/json");
+            let json = self.body.unwrap_or_else(|| {
+                let mut out = String::with_capacity(self.query.len() + 32);
+                out.push_str(r#"{"query":"#);
+                push_json_escaped(&mut out, &self.query);
+                if let Some(name) = &self.operation_name {
+                    out.push_str(r#","operationName":"#);
+                    push_json_escaped(&mut out, name);
+                }
+                if let Some(v) = self.variables {
+                    out.push_str(r#","variables":"#);
+                    out.push_str(&Value::Object(v).to_json_string());
+                }
+                if let Some(e) = self.extensions {
+                    out.push_str(r#","extensions":"#);
+                    out.push_str(&Value::Object(e).to_json_string());
+                }
+                out.push('}');
+                out
+            });
+            Body::from(json)
+        };
+        builder = builder.header(http::header::ACCEPT, self.accept);
+        for (name, value) in self.extra_headers {
+            builder = builder.header(name, value);
+        }
+        builder.body(body).expect("a valid request")
+    }
+}
+
+/// A GraphQL-over-HTTP request being built by an [`HttpTester`].
+#[must_use = "a request does nothing until it is sent"]
+pub struct HttpRequest<'t, S> {
+    tester: &'t HttpTester<S>,
+    inner: HttpRequestInner,
 }
 
 impl<S> fmt::Debug for HttpRequest<'_, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HttpRequest")
-            .field("method", &self.method)
-            .field("query", &self.query)
+            .field("method", &self.inner.method)
+            .field("query", &self.inner.query)
             .finish_non_exhaustive()
     }
 }
@@ -173,9 +279,7 @@ where
 {
     /// Set one variable.
     pub fn variable(mut self, name: impl Into<String>, value: impl Into<Value>) -> Self {
-        self.variables
-            .get_or_insert_with(OrderedMap::new)
-            .insert(name.into(), value.into());
+        self.inner.variable(name.into(), value.into());
         self
     }
 
@@ -186,24 +290,19 @@ where
     /// If `json` is not a JSON object.
     #[track_caller]
     pub fn variables_json(mut self, json: &str) -> Self {
-        match Value::from_json(json) {
-            Ok(Value::Object(map)) => self.variables = Some(map),
-            _ => panic!("variables must be a JSON object: {json}"),
-        }
+        self.inner.variables_json(json);
         self
     }
 
     /// Select the operation to run.
     pub fn operation_name(mut self, name: impl Into<String>) -> Self {
-        self.operation_name = Some(name.into());
+        self.inner.operation_name = Some(name.into());
         self
     }
 
     /// Set one entry of `extensions`.
     pub fn extension(mut self, name: impl Into<String>, value: impl Into<Value>) -> Self {
-        self.extensions
-            .get_or_insert_with(OrderedMap::new)
-            .insert(name.into(), value.into());
+        self.inner.extension(name.into(), value.into());
         self
     }
 
@@ -215,72 +314,28 @@ where
     /// If `name` or `value` is not a valid header.
     #[track_caller]
     pub fn header(mut self, name: &str, value: &str) -> Self {
-        let name = HeaderName::try_from(name).expect("a valid header name");
-        let value = HeaderValue::try_from(value).expect("a valid header value");
-        if name == http::header::ACCEPT {
-            self.headers.retain(|(n, _)| *n != http::header::ACCEPT);
-        }
-        self.headers.push((name, value));
+        self.inner.header(name, value);
         self
     }
 
     /// Set `Accept`.
     #[track_caller]
-    pub fn accept(self, value: &str) -> Self {
-        self.header("accept", value)
+    pub fn accept(mut self, value: &str) -> Self {
+        self.inner.accept(value);
+        self
     }
 
     /// Send `body` as the POST body instead of the JSON built from the
     /// query, variables, … (for malformed-request tests).
     pub fn raw_body(mut self, body: impl Into<String>) -> Self {
-        self.body = Some(body.into());
+        self.inner.body = Some(body.into());
         self
     }
 
     /// The `http::Request` this sends.
     #[track_caller]
     pub fn into_request(self) -> http::Request<Body> {
-        let mut params: Vec<(&str, Value)> = vec![("query", Value::from(self.query))];
-        if let Some(name) = self.operation_name {
-            params.push(("operationName", Value::from(name)));
-        }
-        if let Some(v) = self.variables {
-            params.push(("variables", Value::Object(v)));
-        }
-        if let Some(e) = self.extensions {
-            params.push(("extensions", Value::Object(e)));
-        }
-        let mut builder = http::Request::builder().method(self.method.clone());
-        let body = if self.method == Method::GET {
-            let mut uri = self.tester.path.clone();
-            uri.push(if uri.contains('?') { '&' } else { '?' });
-            for (i, (k, v)) in params.iter().enumerate() {
-                if i > 0 {
-                    uri.push('&');
-                }
-                let v = match v {
-                    Value::String(s) => s.clone(),
-                    other => other.to_json_string(),
-                };
-                uri.push_str(k);
-                uri.push('=');
-                uri.push_str(&percent_encode(&v));
-            }
-            builder = builder.uri(uri);
-            Body::empty()
-        } else {
-            builder = builder
-                .uri(self.tester.path.as_str())
-                .header(http::header::CONTENT_TYPE, "application/json");
-            let json = self
-                .body
-                .unwrap_or_else(|| Value::object(params).to_json_string());
-            Body::from(json)
-        };
-        for (name, value) in self.headers {
-            builder = builder.header(name, value);
-        }
-        builder.body(body).expect("a valid request")
+        self.inner.into_request(&self.tester.path)
     }
 
     /// Send the request and read the whole response.
@@ -291,9 +346,10 @@ where
 
     /// Send with `Accept: text/event-stream` and read the event stream as
     /// it arrives (for subscriptions that do not end by themselves).
-    pub async fn sse(self) -> SseStream {
+    pub async fn sse(mut self) -> SseStream {
         let tester = self.tester;
-        let request = self.accept("text/event-stream").into_request();
+        self.inner.accept = HeaderValue::from_static("text/event-stream");
+        let request = self.into_request();
         SseStream::new(tester.call(request).await)
     }
 
@@ -305,20 +361,25 @@ where
     /// If the response is not `200 multipart/mixed` with well-formed parts
     /// that merge (see [`merge_incremental`](crate::merge_incremental)).
     #[track_caller]
-    pub fn multipart(self) -> impl Future<Output = Incremental> {
+    pub fn multipart(mut self) -> impl Future<Output = Incremental> {
         let location = std::panic::Location::caller();
-        let request = self.accept("multipart/mixed");
+        self.inner.accept = HeaderValue::from_static("multipart/mixed");
         async move {
-            let response = request.send().await;
-            if response.status != StatusCode::OK {
-                panic!(
-                    "expected status 200 for a multipart response (at {location}), got {response:?}"
-                );
-            }
-            let parts = response.multipart_parts_at(location);
-            incremental_or_panic(parts, location)
+            let response = self.send().await;
+            finish_multipart_response(response, location)
         }
     }
+}
+
+fn finish_multipart_response(
+    response: HttpResponse,
+    location: &std::panic::Location<'_>,
+) -> Incremental {
+    if response.status != StatusCode::OK {
+        panic!("expected status 200 for a multipart response (at {location}), got {response:?}");
+    }
+    let parts = response.multipart_parts_at(location);
+    incremental_or_panic(parts, location)
 }
 
 /// A response read to the end.
@@ -435,6 +496,22 @@ impl HttpResponse {
     /// is not UTF-8.
     #[track_caller]
     pub fn sse_events(&self) -> Vec<SseEvent> {
+        if let Ok(text) = std::str::from_utf8(&self.body) {
+            let bytes = text.as_bytes();
+            let mut pos = 0usize;
+            let mut events = Vec::new();
+            while let Some(end) = find_blank_line(bytes, pos) {
+                let next_pos = end + 2;
+                if let SseItem::Event(e) = parse_block(&text[pos..next_pos]) {
+                    events.push(e);
+                }
+                pos = next_pos;
+            }
+            if let Err(e) = finish_sse(&bytes[pos..]) {
+                panic!("{e}: {self:?}");
+            }
+            return events;
+        }
         let mut pos = 0;
         let mut events = Vec::new();
         loop {
@@ -465,14 +542,72 @@ impl HttpResponse {
     /// response.
     #[track_caller]
     pub fn sse_responses(&self) -> Vec<TestResponse> {
-        // The whole body is split into events first, so that a framing
-        // error (an event that is not UTF-8, a body cut inside an event) is
-        // reported before anything the GraphQL-over-SSE checks would refuse.
+        // Fast path: when the whole body is valid UTF-8, validate and decode in
+        // a single pass without buffering block slices. On any protocol error,
+        // verify the rest of the body's framing first so framing errors always
+        // take precedence over protocol errors.
+        if let Ok(text) = std::str::from_utf8(&self.body) {
+            let bytes = text.as_bytes();
+            let mut pos = 0usize;
+            let mut state = SseState::Open;
+            let mut out = Vec::new();
+            let mut i = 0usize;
+            while let Some(end) = find_blank_line(bytes, pos) {
+                let next_pos = end + 2;
+                let item = parse_block_ref(&text[pos..next_pos]);
+                pos = next_pos;
+                let input = SseInput::of_ref(&item);
+                state = match sse_transition(state, input) {
+                    Ok(next) => next,
+                    Err(e) => {
+                        let mut rem = pos;
+                        while let Some(end) = find_blank_line(bytes, rem) {
+                            rem = end + 2;
+                        }
+                        if let Err(framing) = finish_sse(&bytes[rem..]) {
+                            panic!("{framing}: {self:?}");
+                        }
+                        panic!("{e} (item {i}): {self:?}");
+                    }
+                };
+                if let SseItemRef::Event { event, data } = item
+                    && input == SseInput::Next
+                {
+                    match response_from_json(&data) {
+                        Ok(r) => out.push(TestResponse::new(r)),
+                        Err(e) => {
+                            let mut rem = pos;
+                            while let Some(end) = find_blank_line(bytes, rem) {
+                                rem = end + 2;
+                            }
+                            if let Err(framing) = finish_sse(&bytes[rem..]) {
+                                panic!("{framing}: {self:?}");
+                            }
+                            let ev = SseEvent {
+                                event: event.map(str::to_owned),
+                                data: data.into_owned(),
+                            };
+                            panic!("event data is not a GraphQL response ({e}): {ev:?}");
+                        }
+                    }
+                }
+                i += 1;
+            }
+            if let Err(e) = finish_sse(&bytes[pos..]) {
+                panic!("{e}: {self:?}");
+            }
+            if let Err(e) = sse_transition(state, SseInput::End) {
+                panic!("{e} (item {i}): {self:?}");
+            }
+            return out;
+        }
+
+        // Slow path (non-UTF-8 body): scan blocks to report the first framing
+        // error before anything else.
         let mut pos = 0;
-        let mut blocks = Vec::new();
         loop {
             match next_sse_block(&self.body, &mut pos, 0) {
-                Ok(Some(raw)) => blocks.push(raw),
+                Ok(Some(_)) => {}
                 Ok(None) => break,
                 Err(e) => panic!("{e}: {self:?}"),
             }
@@ -480,36 +615,7 @@ impl HttpResponse {
         if let Err(e) = finish_sse(&self.body[pos..]) {
             panic!("{e}: {self:?}");
         }
-        let mut state = SseState::Open;
-        let mut out = Vec::new();
-        let mut i = 0usize;
-        for block in blocks {
-            let item = parse_block_ref(block);
-            let input = SseInput::of_ref(&item);
-            state = match sse_transition(state, input) {
-                Ok(next) => next,
-                Err(e) => panic!("{e} (item {i}): {self:?}"),
-            };
-            if let SseItemRef::Event { event, data } = item
-                && input == SseInput::Next
-            {
-                match response_from_json(&data) {
-                    Ok(r) => out.push(TestResponse::new(r)),
-                    Err(e) => {
-                        let ev = SseEvent {
-                            event: event.map(str::to_owned),
-                            data: data.into_owned(),
-                        };
-                        panic!("event data is not a GraphQL response ({e}): {ev:?}");
-                    }
-                }
-            }
-            i += 1;
-        }
-        if let Err(e) = sse_transition(state, SseInput::End) {
-            panic!("{e} (item {i}): {self:?}");
-        }
-        out
+        unreachable!("invalid UTF-8 body must fail next_sse_block or finish_sse")
     }
 }
 
@@ -567,15 +673,39 @@ impl SseItemRef<'_> {
     }
 }
 
+/// Find the index of the first `needle` byte in `bytes[from..]`, scanning
+/// eight bytes at a time via SWAR.
+#[inline]
+fn find_byte(bytes: &[u8], mut i: usize, needle: u8) -> Option<usize> {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let mask = LO * u64::from(needle);
+    while let Some(chunk) = bytes.get(i..i + 8) {
+        let mut word = [0u8; 8];
+        word.copy_from_slice(chunk);
+        let x = u64::from_le_bytes(word) ^ mask;
+        let hit = x.wrapping_sub(LO) & !x & HI;
+        if hit != 0 {
+            return Some(i + (hit.trailing_zeros() / 8) as usize);
+        }
+        i += 8;
+    }
+    while i < bytes.len() {
+        if bytes[i] == needle {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 /// Find the offset of the first `b"\n\n"` in `bytes`, starting at `from`.
 #[inline]
 fn find_blank_line(bytes: &[u8], from: usize) -> Option<usize> {
     let mut i = from;
-    let len = bytes.len();
-    while i + 1 < len {
-        // Scan for `\n`, then check the following byte.
-        let rel = bytes[i..len - 1].iter().position(|&b| b == b'\n')?;
-        let at = i + rel;
+    let limit = bytes.len().saturating_sub(1);
+    while i < limit {
+        let at = find_byte(&bytes[..limit], i, b'\n')?;
         if bytes[at + 1] == b'\n' {
             return Some(at);
         }
@@ -794,26 +924,47 @@ pub(crate) fn sse_stream_transition(
 
 /// Parse one block (up to and including its blank line) without allocating
 /// when there is at most one `data:` line.
+#[inline]
 fn parse_block_ref(raw: &str) -> SseItemRef<'_> {
     let mut event: Option<&str> = None;
     let mut data: Option<Cow<'_, str>> = None;
-    for line in raw.lines() {
-        if line.starts_with(':') || line.is_empty() {
-            continue;
-        }
-        let (field, value) = line.split_once(':').unwrap_or((line, ""));
-        let value = value.strip_prefix(' ').unwrap_or(value);
-        match field {
-            "event" => event = Some(value),
-            "data" => match &mut data {
+    let bytes = raw.as_bytes();
+    let mut start = 0usize;
+    while start < bytes.len() {
+        let end = find_byte(bytes, start, b'\n').unwrap_or(bytes.len());
+        let line_end = if end > start && bytes[end - 1] == b'\r' {
+            end - 1
+        } else {
+            end
+        };
+        let line = &raw[start..line_end];
+        start = if end < bytes.len() { end + 1 } else { end };
+
+        if let Some(rest) = line.strip_prefix("data") {
+            let value = if rest.is_empty() {
+                ""
+            } else if let Some(v) = rest.strip_prefix(':') {
+                v.strip_prefix(' ').unwrap_or(v)
+            } else {
+                continue;
+            };
+            match &mut data {
                 Some(d) => {
                     let owned = d.to_mut();
                     owned.push('\n');
                     owned.push_str(value);
                 }
                 None => data = Some(Cow::Borrowed(value)),
-            },
-            _ => {}
+            }
+        } else if let Some(rest) = line.strip_prefix("event") {
+            let value = if rest.is_empty() {
+                ""
+            } else if let Some(v) = rest.strip_prefix(':') {
+                v.strip_prefix(' ').unwrap_or(v)
+            } else {
+                continue;
+            };
+            event = Some(value);
         }
     }
     if event.is_none() && data.is_none() {
@@ -1068,6 +1219,26 @@ impl SseStream {
     }
 }
 
+/// Find the first occurrence of `needle` (non-empty, starting with `needle[0]`)
+/// in `haystack[from..]`.
+#[inline]
+fn find_subslice(haystack: &[u8], mut from: usize, needle: &[u8]) -> Option<usize> {
+    let first = needle[0];
+    let nlen = needle.len();
+    if haystack.len() < nlen {
+        return None;
+    }
+    let limit = haystack.len() - nlen + 1;
+    while from < limit {
+        let at = find_byte(&haystack[..limit], from, first)?;
+        if &haystack[at..at + nlen] == needle {
+            return Some(at);
+        }
+        from = at + 1;
+    }
+    None
+}
+
 /// Split a `multipart/mixed` GraphQL body into its decoded parts.
 fn parse_multipart(
     content_type: &str,
@@ -1086,15 +1257,35 @@ fn parse_multipart(
         .map(|b| b.trim_matches('"'))
         .next()
         .ok_or("no boundary parameter")?;
-    let delimiter = format!("\r\n--{boundary}");
-    let mut chunks = body.split(delimiter.as_str());
-    let preamble = chunks.next().unwrap_or("");
-    if !preamble.is_empty() {
-        return Err(format!("unexpected preamble {preamble:?}"));
+    let mut stack_delim = [0u8; 128];
+    let heap_delim;
+    let delim: &[u8] = if 4 + boundary.len() <= stack_delim.len() {
+        stack_delim[..4].copy_from_slice(b"\r\n--");
+        stack_delim[4..4 + boundary.len()].copy_from_slice(boundary.as_bytes());
+        &stack_delim[..4 + boundary.len()]
+    } else {
+        heap_delim = format!("\r\n--{boundary}");
+        heap_delim.as_bytes()
+    };
+
+    let bytes = body.as_bytes();
+    let Some(first_delim) = find_subslice(bytes, 0, delim) else {
+        if !body.is_empty() {
+            return Err(format!("unexpected preamble {body:?}"));
+        }
+        return Err("the body has no close delimiter".to_owned());
+    };
+    if first_delim != 0 {
+        return Err(format!("unexpected preamble {:?}", &body[..first_delim]));
     }
+
     let mut parts = Vec::new();
     let mut closed = false;
-    for chunk in chunks {
+    let mut pos = first_delim + delim.len();
+    loop {
+        let next_delim = find_subslice(bytes, pos, delim);
+        let chunk_end = next_delim.unwrap_or(bytes.len());
+        let chunk = &body[pos..chunk_end];
         if closed {
             return Err("a part follows the close delimiter".to_owned());
         }
@@ -1103,22 +1294,32 @@ fn parse_multipart(
                 return Err(format!("unexpected epilogue {rest:?}"));
             }
             closed = true;
-            continue;
-        }
-        let chunk = chunk
-            .strip_prefix("\r\n")
-            .ok_or_else(|| format!("a delimiter is not followed by CRLF: {chunk:?}"))?;
-        let (headers, payload) = chunk
-            .split_once("\r\n\r\n")
-            .ok_or_else(|| format!("a part has no blank line after its headers: {chunk:?}"))?;
-        if !headers.lines().any(|h| {
-            h.as_bytes()
+        } else {
+            let chunk = chunk
+                .strip_prefix("\r\n")
+                .ok_or_else(|| format!("a delimiter is not followed by CRLF: {chunk:?}"))?;
+            let sep = find_subslice(chunk.as_bytes(), 0, b"\r\n\r\n")
+                .ok_or_else(|| format!("a part has no blank line after its headers: {chunk:?}"))?;
+            let headers = &chunk[..sep];
+            let payload = &chunk[sep + 4..];
+            let has_json_ct = headers
+                .as_bytes()
                 .get(..JSON_CT_PREFIX.len())
                 .is_some_and(|prefix| prefix.eq_ignore_ascii_case(JSON_CT_PREFIX))
-        }) {
-            return Err(format!("a part is not application/json: {headers:?}"));
+                || headers.lines().any(|h| {
+                    h.as_bytes()
+                        .get(..JSON_CT_PREFIX.len())
+                        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(JSON_CT_PREFIX))
+                });
+            if !has_json_ct {
+                return Err(format!("a part is not application/json: {headers:?}"));
+            }
+            parts.push(response_from_json(payload)?);
         }
-        parts.push(response_from_json(payload)?);
+        let Some(at) = next_delim else {
+            break;
+        };
+        pos = at + delim.len();
     }
     if !closed {
         return Err("the body has no close delimiter".to_owned());
@@ -1126,18 +1327,50 @@ fn parse_multipart(
     Ok(parts)
 }
 
-/// Percent-encode a query-string value (everything but unreserved
-/// characters).
-fn percent_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+/// Append `s` percent-encoded (everything but RFC 3986 unreserved characters).
+fn push_percent_encoded(out: &mut String, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
             out.push(char::from(b));
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0f)]));
         }
     }
-    out
+}
+
+/// Append `s` as a JSON string literal (with surrounding quotes and escapes).
+pub(crate) fn push_json_escaped(out: &mut String, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => Some(r#"\""#),
+            b'\\' => Some(r"\\"),
+            b'\x08' => Some(r"\b"),
+            b'\x0c' => Some(r"\f"),
+            b'\n' => Some(r"\n"),
+            b'\r' => Some(r"\r"),
+            b'\t' => Some(r"\t"),
+            0..=0x1f => None,
+            _ => continue,
+        };
+        out.push_str(&s[start..i]);
+        if let Some(e) = esc {
+            out.push_str(e);
+        } else {
+            out.push_str(r"\u00");
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0f)]));
+        }
+        start = i + 1;
+    }
+    out.push_str(&s[start..]);
+    out.push('"');
 }
 
 #[cfg(test)]

@@ -125,7 +125,12 @@ where
     if merged.data.is_none() {
         return Err(err(0, "the initial payload has no `data`".to_owned()));
     }
-    let mut checker = Checker::default();
+    let mut checker = Checker::with_capacity(
+        first
+            .incremental
+            .as_deref()
+            .map_or(0, |parts| parts.pending.len()),
+    );
     for (i, payload) in std::iter::once(first).chain(payloads).enumerate() {
         let Some(parts) = payload.incremental.as_deref() else {
             return Err(err(i, "the payload has no incremental parts".to_owned()));
@@ -232,7 +237,7 @@ where
         // An id announced by this payload sits in the data delivered by now
         // (its parent is delivered first, at the latest in this payload).
         for p in &parts.pending {
-            if navigate(data, &p.path).is_err() {
+            if navigate_ref(data, &p.path).is_none() {
                 return Err(err(
                     i,
                     format!(
@@ -351,51 +356,127 @@ pub(crate) fn id_transition(state: IdState, event: IdEvent) -> Result<IdState, I
     }
 }
 
+/// Maximum canonical decimal id (`"0"`..`"4095"`) stored in the dense O(1)
+/// lookup table inside [`Checker`]; any other id falls back to `by_str`.
+const MAX_DENSE_ID: usize = 4096;
+
+/// Parse a canonical non-negative decimal integer id (`"0"` or `[1-9][0-9]*`)
+/// strictly below [`MAX_DENSE_ID`]. Leading zeros like `"01"` return `None` so
+/// they never collide with `"1"`.
+#[inline]
+fn parse_dense_id(id: &str) -> Option<usize> {
+    let bytes = id.as_bytes();
+    let &first = bytes.first()?;
+    if first == b'0' {
+        return (bytes.len() == 1).then_some(0);
+    }
+    if !matches!(first, b'1'..=b'9') || bytes.len() > 4 {
+        return None;
+    }
+    let mut n = usize::from(first - b'0');
+    for &b in &bytes[1..] {
+        if !b.is_ascii_digit() {
+            return None;
+        }
+        n = n * 10 + usize::from(b - b'0');
+    }
+    (n < MAX_DENSE_ID).then_some(n)
+}
+
 /// The protocol state of one incremental response: its phase and every
 /// id it announced, borrowing both ids and paths from the payload slice.
 #[derive(Debug, Default)]
 pub(crate) struct Checker<'a> {
     phase: Phase,
-    ids: OrderedMap<&'a str, (IdState, &'a [PathSegment])>,
+    /// Announced ids in exact announcement order (for `end()` diagnostics).
+    entries: Vec<(&'a str, IdState, &'a [PathSegment])>,
+    /// O(1) index from canonical decimal id `n` -> `entry_idx + 1` (`0` = absent).
+    by_num: Vec<u32>,
+    /// Fallback map for non-canonical or large ids.
+    by_str: OrderedMap<&'a str, usize>,
+    /// Count of entries currently in `IdState::Pending` for O(1) `end()`.
+    pending_count: usize,
 }
 
 impl<'a> Checker<'a> {
+    fn with_capacity(pending_hint: usize) -> Self {
+        Self {
+            phase: Phase::Initial,
+            entries: Vec::with_capacity(pending_hint),
+            by_num: Vec::new(),
+            by_str: OrderedMap::new(),
+            pending_count: 0,
+        }
+    }
+
+    #[inline]
     fn payload(&mut self, has_next: bool) -> Result<(), &'static str> {
         self.phase = payload_transition(self.phase, PayloadEvent::Payload { has_next })?;
         Ok(())
     }
 
     /// Apply `event` to `id` (with the announced `path`); returns the id's path.
+    #[inline]
     fn on(
         &mut self,
         id: &'a str,
         event: IdEvent,
         path: Option<&'a [PathSegment]>,
     ) -> Result<&'a [PathSegment], IdError> {
-        if let Some(entry) = self.ids.get_mut(id) {
-            entry.0 = id_transition(entry.0, event)?;
-            Ok(entry.1)
+        let existing_idx = if let Some(n) = parse_dense_id(id) {
+            self.by_num
+                .get(n)
+                .copied()
+                .and_then(|slot| (slot != 0).then(|| (slot - 1) as usize))
+        } else {
+            self.by_str.get(id).copied()
+        };
+
+        if let Some(idx) = existing_idx {
+            let entry = &mut self.entries[idx];
+            let prev = entry.1;
+            let next = id_transition(prev, event)?;
+            entry.1 = next;
+            if prev == IdState::Pending && next == IdState::Completed {
+                self.pending_count -= 1;
+            }
+            Ok(entry.2)
         } else {
             let next = id_transition(IdState::Unknown, event)?;
             let path = path.unwrap_or(&[]);
-            self.ids.insert(id, (next, path));
+            let idx = self.entries.len();
+            self.entries.push((id, next, path));
+            if next == IdState::Pending {
+                self.pending_count += 1;
+            }
+            if let Some(n) = parse_dense_id(id) {
+                if n >= self.by_num.len() {
+                    let target_len = (n + 1).max(self.entries.capacity().min(MAX_DENSE_ID));
+                    self.by_num.resize(target_len, 0);
+                }
+                #[allow(clippy::cast_possible_truncation)]
+                {
+                    self.by_num[n] = (idx + 1) as u32;
+                }
+            } else {
+                self.by_str.insert(id, idx);
+            }
             Ok(path)
         }
     }
 
     fn end(&mut self) -> Result<(), String> {
         self.phase = payload_transition(self.phase, PayloadEvent::End).map_err(str::to_owned)?;
-        let open: Vec<&str> = self
-            .ids
-            .iter()
-            .filter(|(_, (s, _))| *s == IdState::Pending)
-            .map(|(id, _)| *id)
-            .collect();
-        if open.is_empty() {
-            Ok(())
-        } else {
-            Err(format!("ids never completed: {}", open.join(", ")))
+        if self.pending_count == 0 {
+            return Ok(());
         }
+        let open: Vec<&str> = self
+            .entries
+            .iter()
+            .filter(|(_, s, _)| *s == IdState::Pending)
+            .map(|(id, _, _)| *id)
+            .collect();
+        Err(format!("ids never completed: {}", open.join(", ")))
     }
 }
 
@@ -414,21 +495,41 @@ fn merge_object<'a>(
     target: &mut OrderedMap<String, Value>,
     fields: &'a OrderedMap<String, Value>,
 ) -> Result<(), Vec<&'a str>> {
+    if target.is_empty() {
+        target.clone_from(fields);
+        return Ok(());
+    }
     for (k, v) in fields {
-        match (target.get_mut(k.as_str()), v) {
-            (Some(Value::Object(existing)), Value::Object(more)) => {
-                if let Err(mut rev_path) = merge_object(existing, more) {
-                    rev_path.push(k.as_str());
-                    return Err(rev_path);
+        if let Value::Object(more) = v {
+            match target.get_mut(k.as_str()) {
+                Some(Value::Object(existing)) => {
+                    if let Err(mut rev_path) = merge_object(existing, more) {
+                        rev_path.push(k.as_str());
+                        return Err(rev_path);
+                    }
+                }
+                Some(_) => return Err(vec![k.as_str()]),
+                None => {
+                    target.insert(k.clone(), v.clone());
                 }
             }
-            (Some(_), _) => return Err(vec![k.as_str()]),
-            (None, _) => {
-                target.insert(k.clone(), v.clone());
-            }
+        } else if target.insert(k.clone(), v.clone()).is_some() {
+            return Err(vec![k.as_str()]);
         }
     }
     Ok(())
+}
+
+fn navigate_ref<'v>(root: &'v Value, at: &[PathSegment]) -> Option<&'v Value> {
+    let mut current = root;
+    for seg in at {
+        current = match (seg, current) {
+            (PathSegment::Field(f), Value::Object(map)) => map.get(f.as_str())?,
+            (PathSegment::Index(n), Value::List(items)) => items.get(*n)?,
+            _ => return None,
+        };
+    }
+    Some(current)
 }
 
 fn step_mut<'v>(current: &'v mut Value, seg: &PathSegment) -> Option<&'v mut Value> {
@@ -473,4 +574,27 @@ fn navigate_two<'v>(
         })?;
     }
     Ok(current)
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::decode::response_from_json;
+
+    use super::merge_incremental;
+
+    #[test]
+    fn checker_handles_leading_zero_non_numeric_and_large_ids_in_order() {
+        let payloads: Vec<_> = [
+            r#"{"data":{"a":1},"pending":[{"id":"01","path":[]},{"id":"1","path":[]},{"id":"abc","path":[]},{"id":"5000","path":[]}],"hasNext":true}"#,
+            r#"{"incremental":[{"id":"1","data":{"b":2}}],"completed":[{"id":"1"}],"hasNext":false}"#,
+        ]
+        .iter()
+        .map(|s| response_from_json(s).unwrap())
+        .collect();
+        let err = merge_incremental(&payloads).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "payload 1: ids never completed: 01, abc, 5000"
+        );
+    }
 }

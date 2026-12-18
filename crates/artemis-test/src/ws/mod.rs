@@ -31,7 +31,7 @@
 //! });
 //! ```
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
@@ -40,16 +40,19 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::task::{Context, Poll, Waker};
 
 use artemis_axum::ws::GraphQLWs;
-use artemis_core::Value;
 use artemis_core::json::{self, TopLevel};
+use artemis_core::{GraphQLError, Value};
+use artemis_server::Response;
 use axum::extract::ws::{CloseFrame, Message};
 use futures_core::Stream;
 use futures_sink::Sink;
 
-use crate::decode::{error_from_value, response_from_value};
+use crate::decode::{DecodedWsOp, decode_ws_op_fast, error_from_value, response_from_value};
+use crate::http::push_json_escaped;
 use crate::response::TestResponse;
 
 mod check;
+use check::FastHashMap;
 
 /// Endpoint liveness of the in-memory WebSocket (spec/WsSocket.tla).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -207,7 +210,7 @@ struct Shared {
     violation: ViolationState,
     /// Active (not yet completed, errored, or cancelled) subscription count
     /// per operation id.
-    subscribed: HashMap<String, usize>,
+    subscribed: FastHashMap<String, usize>,
 }
 
 impl Shared {
@@ -354,13 +357,30 @@ pub enum OperationError {
 }
 
 enum ParsedOpMsg {
-    Next(Value),
+    Next(Response),
+    NextRaw(Value),
     Complete,
-    Error(Value),
+    Error(Vec<GraphQLError>),
+    ErrorRaw(Value),
     Other,
 }
 
 fn parse_op_message(text: &str) -> Option<(Option<String>, ParsedOpMsg)> {
+    if let Ok((id, op)) = decode_ws_op_fast(text) {
+        let parsed = match op {
+            DecodedWsOp::Next(r) => ParsedOpMsg::Next(r),
+            DecodedWsOp::Complete => ParsedOpMsg::Complete,
+            DecodedWsOp::Error(errs) => ParsedOpMsg::Error(errs),
+            DecodedWsOp::Other => ParsedOpMsg::Other,
+        };
+        return Some((id, parsed));
+    }
+    parse_op_message_slow(text)
+}
+
+#[cold]
+#[inline(never)]
+fn parse_op_message_slow(text: &str) -> Option<(Option<String>, ParsedOpMsg)> {
     #[derive(Clone, Copy)]
     enum Kind {
         Next,
@@ -394,18 +414,16 @@ fn parse_op_message(text: &str) -> Option<(Option<String>, ParsedOpMsg)> {
         return None;
     }
     let parsed = match kind {
-        Kind::Next => ParsedOpMsg::Next(payload),
+        Kind::Next => ParsedOpMsg::NextRaw(payload),
         Kind::Complete => ParsedOpMsg::Complete,
-        Kind::Error => ParsedOpMsg::Error(payload),
+        Kind::Error => ParsedOpMsg::ErrorRaw(payload),
         Kind::Other => ParsedOpMsg::Other,
     };
     Some((id, parsed))
 }
 
 struct Stashed {
-    message: WsMessage,
-    /// Operation id of `message`, if it is a per-operation message.
-    id: Option<String>,
+    message: Message,
     /// Already-parsed operation message (so `next_for` never parses a
     /// stashed message twice).
     parsed: Option<ParsedOpMsg>,
@@ -425,7 +443,7 @@ struct WsStash {
     /// Live (`Some`) entries currently in `slots`.
     count: usize,
     /// Per-operation-id queue of sequence numbers into `slots`.
-    by_id: HashMap<String, VecDeque<usize>>,
+    by_id: FastHashMap<String, VecDeque<usize>>,
 }
 
 impl WsStash {
@@ -433,22 +451,18 @@ impl WsStash {
         self.count
     }
 
-    fn push(&mut self, message: WsMessage, id: Option<String>, parsed: Option<ParsedOpMsg>) {
+    fn push(&mut self, message: Message, id: Option<String>, parsed: Option<ParsedOpMsg>) {
         let seq = self.head + self.slots.len();
-        if let Some(id_str) = id.as_deref() {
-            if let Some(queue) = self.by_id.get_mut(id_str) {
+        if let Some(id_owned) = id {
+            if let Some(queue) = self.by_id.get_mut(id_owned.as_str()) {
                 queue.push_back(seq);
             } else {
                 let mut queue = VecDeque::new();
                 queue.push_back(seq);
-                self.by_id.insert(id_str.to_owned(), queue);
+                self.by_id.insert(id_owned, queue);
             }
         }
-        self.slots.push_back(Some(Stashed {
-            message,
-            id,
-            parsed,
-        }));
+        self.slots.push_back(Some(Stashed { message, parsed }));
         self.count += 1;
     }
 
@@ -607,23 +621,18 @@ impl WsClient {
         }
     }
 
-    fn observe_received(&self, msg: &WsMessage, parsed: Option<(&str, &ParsedOpMsg)>) {
-        if let Some((id, parsed)) = parsed {
-            if matches!(parsed, ParsedOpMsg::Complete | ParsedOpMsg::Error(_)) {
-                lock(&self.socket).finish_op(id);
-            }
+    fn observe_received(&self, msg: &Message) {
+        if !matches!(msg, Message::Text(_)) {
             return;
         }
-        let WsMessage::Text(text) = msg else {
-            return;
-        };
         if lock(&self.socket).subscribed.is_empty() {
             return;
         }
-        if let Some((Some(id), parsed)) = parse_op_message(text)
-            && matches!(parsed, ParsedOpMsg::Complete | ParsedOpMsg::Error(_))
-        {
-            lock(&self.socket).finish_op(&id);
+        match check::classify_server(msg) {
+            check::ServerFrame::Complete(id) | check::ServerFrame::Error(id) => {
+                lock(&self.socket).finish_op(&id);
+            }
+            _ => {}
         }
     }
 
@@ -642,24 +651,21 @@ impl WsClient {
 
     async fn recv_at(&mut self, location: &std::panic::Location<'_>) -> Option<WsMessage> {
         if let Some(stashed) = self.stash.pop_front() {
-            self.observe_received(
-                &stashed.message,
-                stashed.id.as_deref().zip(stashed.parsed.as_ref()),
-            );
-            return Some(stashed.message);
+            self.observe_received(&stashed.message);
+            return Some(convert(stashed.message));
         }
         let msg = std::future::poll_fn(|cx| self.poll_socket_at(cx, Some(location))).await?;
-        self.observe_received(&msg, None);
-        Some(msg)
+        self.observe_received(&msg);
+        Some(convert(msg))
     }
 
-    /// Take the next message off the socket, checking it.
+    /// Take the next raw message off the socket, checking it.
     #[track_caller]
     fn poll_socket_at(
         &mut self,
         cx: &mut Context<'_>,
         location: Option<&std::panic::Location<'_>>,
-    ) -> Poll<Option<WsMessage>> {
+    ) -> Poll<Option<Message>> {
         let mut s = lock(&self.socket);
         if let Some(m) = s.to_client.pop_front() {
             let index = self.received;
@@ -671,7 +677,7 @@ impl WsClient {
                     None => panic!("{violation}"),
                 }
             }
-            return Poll::Ready(Some(convert(m)));
+            return Poll::Ready(Some(m));
         }
         if s.endpoints.server_gone() {
             return Poll::Ready(None);
@@ -688,16 +694,13 @@ impl WsClient {
     #[track_caller]
     pub fn try_recv(&mut self) -> Option<WsMessage> {
         if let Some(stashed) = self.stash.pop_front() {
-            self.observe_received(
-                &stashed.message,
-                stashed.id.as_deref().zip(stashed.parsed.as_ref()),
-            );
-            return Some(stashed.message);
+            self.observe_received(&stashed.message);
+            return Some(convert(stashed.message));
         }
         match self.poll_socket_at(&mut Context::from_waker(Waker::noop()), None) {
             Poll::Ready(Some(m)) => {
-                self.observe_received(&m, None);
-                Some(m)
+                self.observe_received(&m);
+                Some(convert(m))
             }
             Poll::Ready(None) | Poll::Pending => None,
         }
@@ -751,22 +754,26 @@ impl WsClient {
 
     /// Send `subscribe` with variables (a JSON object).
     pub fn subscribe_with(&self, id: &str, query: &str, variables: Option<Value>) {
-        let mut payload = vec![("query", Value::from(query))];
+        let mut out = String::with_capacity(id.len() + query.len() + 64);
+        out.push_str(r#"{"id":"#);
+        push_json_escaped(&mut out, id);
+        out.push_str(r#","type":"subscribe","payload":{"query":"#);
+        push_json_escaped(&mut out, query);
         if let Some(v) = variables {
-            payload.push(("variables", v));
+            out.push_str(r#","variables":"#);
+            out.push_str(&v.to_json_string());
         }
-        let message = Value::object([
-            ("id", Value::from(id)),
-            ("type", Value::from("subscribe")),
-            ("payload", Value::object(payload)),
-        ]);
-        self.send(&message.to_json_string());
+        out.push_str("}}");
+        self.send_message(Message::Text(out.into()));
     }
 
     /// Send `complete` for operation `id` (cancel it).
     pub fn complete(&self, id: &str) {
-        let message = Value::object([("id", Value::from(id)), ("type", Value::from("complete"))]);
-        self.send(&message.to_json_string());
+        let mut out = String::with_capacity(id.len() + 32);
+        out.push_str(r#"{"id":"#);
+        push_json_escaped(&mut out, id);
+        out.push_str(r#","type":"complete"}"#);
+        self.send_message(Message::Text(out.into()));
     }
 
     /// The `next` payloads of operation `id` until its `complete`. Messages
@@ -842,17 +849,19 @@ impl WsClient {
                 };
                 (message, None)
             };
-            let WsMessage::Text(text) = &message else {
-                if matches!(message, WsMessage::Close(_)) {
+            let Message::Text(ref raw_text) = message else {
+                if matches!(message, Message::Close(_)) {
                     // Keep the close frame in the stash so a subsequent `recv()`
                     // still observes it in arrival order, and remember it for
                     // other operations awaiting `Closed(...)`.
-                    self.close_frame = Some(message.clone());
-                    self.stash.push(message.clone(), None, None);
-                    return Err(OperationError::Closed(Some(message)));
+                    let ws_msg = convert(message.clone());
+                    self.close_frame = Some(ws_msg.clone());
+                    self.stash.push(message, None, None);
+                    return Err(OperationError::Closed(Some(ws_msg)));
                 }
                 continue;
             };
+            let text = raw_text.as_str();
             let parsed = if let Some(p) = parsed {
                 p
             } else {
@@ -866,7 +875,8 @@ impl WsClient {
                 parsed
             };
             match parsed {
-                ParsedOpMsg::Next(payload) => match response_from_value(payload) {
+                ParsedOpMsg::Next(r) => return Ok(Some(TestResponse::new(r))),
+                ParsedOpMsg::NextRaw(payload) => match response_from_value(payload) {
                     Ok(r) => return Ok(Some(TestResponse::new(r))),
                     Err(e) => {
                         panic!(
@@ -878,7 +888,13 @@ impl WsClient {
                     lock(&self.socket).finish_op(id);
                     return Ok(None);
                 }
-                ParsedOpMsg::Error(payload) => {
+                ParsedOpMsg::Error(errors) => {
+                    lock(&self.socket).finish_op(id);
+                    return Err(OperationError::Error(Box::new(TestResponse::new(
+                        artemis_server::Response::from_errors(errors),
+                    ))));
+                }
+                ParsedOpMsg::ErrorRaw(payload) => {
                     lock(&self.socket).finish_op(id);
                     let errors = match payload {
                         Value::List(errors) => errors
@@ -1099,14 +1115,14 @@ mod tests {
             }
         };
 
-        stash.push(WsMessage::Text("a1".into()), Some("a".into()), None);
-        stash.push(WsMessage::Text("b1".into()), Some("b".into()), None);
-        stash.push(WsMessage::Text("c1".into()), Some("c".into()), None);
+        stash.push(Message::Text("a1".into()), Some("a".into()), None);
+        stash.push(Message::Text("b1".into()), Some("b".into()), None);
+        stash.push(Message::Text("c1".into()), Some("c".into()), None);
         assert_invariants(&stash);
 
         // Pop front leaves a stale seq for "a" in `by_id` while "b"/"c" remain.
         assert_eq!(
-            stash.pop_front().unwrap().message,
+            convert(stash.pop_front().unwrap().message),
             WsMessage::Text("a1".into())
         );
         assert_invariants(&stash);
@@ -1114,12 +1130,12 @@ mod tests {
         // Out-of-order pop of "c" leaves a trailing tombstone; popping "b" drains
         // the stash to 0 and must clear `by_id` (including stale "a").
         assert_eq!(
-            stash.pop_for("c").unwrap().message,
+            convert(stash.pop_for("c").unwrap().message),
             WsMessage::Text("c1".into())
         );
         assert_invariants(&stash);
         assert_eq!(
-            stash.pop_for("b").unwrap().message,
+            convert(stash.pop_for("b").unwrap().message),
             WsMessage::Text("b1".into())
         );
         assert_invariants(&stash);
