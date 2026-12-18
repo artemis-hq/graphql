@@ -10,6 +10,11 @@ use opentelemetry::propagation::{Extractor, Injector, TextMapPropagator};
 use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceFlags, TraceId, TraceState};
 use opentelemetry::{Context, global};
 
+use crate::lifecycle::{
+    ExtractDecision, ExtractFacts, ParentContextFacts, ParentContextSource, extract_decision,
+    parent_context_source,
+};
+
 const SUPPORTED_VERSION: u8 = 0;
 const MAX_VERSION: u8 = 254;
 const TRACEPARENT_HEADER: &str = "traceparent";
@@ -55,16 +60,14 @@ impl ParentTraceContext {
     /// valid span), so callers can avoid inserting anything into request data
     /// and let request execution fall back to the ambient context.
     pub fn extract(extractor: &dyn Extractor) -> Option<Self> {
-        Context::map_current(|ambient| {
-            let global_result = global::get_text_map_propagator(|p| {
-                Self::extract_from_ambient(ambient, extractor, p)
-            });
-            if global_result.is_some() {
-                return global_result;
-            }
-            W3cTraceContextPropagator::extract_span_context(extractor)
-                .map(|sc| Self(ambient.with_remote_span_context(sc)))
-        })
+        let ambient = Context::current();
+        let global_result =
+            global::get_text_map_propagator(|p| Self::extract_from_ambient(&ambient, extractor, p));
+        if global_result.is_some() {
+            return global_result;
+        }
+        W3cTraceContextPropagator::extract_span_context(extractor)
+            .map(|sc| Self(ambient.with_remote_span_context(sc)))
     }
 
     /// Extract a [`ParentTraceContext`] from any [`Extractor`] using an
@@ -82,7 +85,8 @@ impl ParentTraceContext {
         extractor: &dyn Extractor,
         propagator: &dyn TextMapPropagator,
     ) -> Option<Self> {
-        Context::map_current(|ambient| Self::extract_from_ambient(ambient, extractor, propagator))
+        let ambient = Context::current();
+        Self::extract_from_ambient(&ambient, extractor, propagator)
     }
 
     fn extract_from_ambient(
@@ -91,12 +95,33 @@ impl ParentTraceContext {
         propagator: &dyn TextMapPropagator,
     ) -> Option<Self> {
         let extracted = propagator.extract_with_context(ambient, extractor);
-        let extracted_new_span = {
-            let span = extracted.span();
-            let extracted_sc = span.span_context();
-            extracted_sc.is_valid() && extracted_sc != ambient.span().span_context()
+        let facts = {
+            let ext_span = extracted.span();
+            let ext_sc = ext_span.span_context();
+            let amb_span = ambient.span();
+            let amb_sc = amb_span.span_context();
+            ExtractFacts {
+                extracted_valid: ext_sc.is_valid(),
+                ambient_valid: amb_sc.is_valid(),
+                differs_from_ambient: ext_sc != amb_sc,
+            }
         };
-        extracted_new_span.then_some(Self(extracted))
+        match extract_decision(facts) {
+            ExtractDecision::Accept => Some(Self(extracted)),
+            ExtractDecision::Reject => None,
+            ExtractDecision::ProbeEmpty => {
+                // Temporarily attach an empty context while probing because
+                // `opentelemetry::trace::noop::NoopTextMapPropagator::extract_with_context`
+                // ignores its `cx` argument and returns `Context::current()`.
+                let _empty_guard = Context::new().attach();
+                let probe = propagator.extract_with_context(&Context::new(), extractor);
+                probe
+                    .span()
+                    .span_context()
+                    .is_valid()
+                    .then_some(Self(extracted))
+            }
+        }
     }
 
     /// Extract a [`ParentTraceContext`] from HTTP request headers (for example
@@ -459,29 +484,35 @@ impl RequestTraceContext {
 }
 
 /// Resolve the parent [`Context`] for a GraphQL request from its typed
-/// [`RequestData`] or ambient task context.
+/// [`RequestData`] or ambient task context (`spec/ParentContext.tla`).
 ///
 /// Lookup order:
 /// 1. A [`ParentTraceContext`] attached to [`RequestData`] by the transport's
 ///    context hook.
 /// 2. A raw [`opentelemetry::Context`] attached to [`RequestData`].
-/// 3. The ambient [`Context::current()`] if it already carries a valid span
-///    (for example from an outer HTTP tracing middleware).
-/// 4. An empty root [`Context::new()`].
+/// 3. The ambient [`Context::current()`] (preserving any active span,
+///    `is_telemetry_suppressed()`, baggage, or custom values; an empty root
+///    context when nothing is attached).
 pub(crate) fn resolve_parent_context(data: &RequestData) -> Context {
-    if let Some(parent) = data.get::<ParentTraceContext>() {
-        return parent.0.clone();
-    }
-    if let Some(cx) = data.get::<Context>() {
-        return cx.clone();
-    }
-    Context::map_current(|cx| {
-        if cx.span().span_context().is_valid() {
-            cx.clone()
-        } else {
-            Context::new()
+    let parent_trace = data.get::<ParentTraceContext>();
+    let raw_cx = if parent_trace.is_none() {
+        data.get::<Context>()
+    } else {
+        None
+    };
+    match parent_context_source(ParentContextFacts {
+        has_parent_trace_context: parent_trace.is_some(),
+        has_raw_context: raw_cx.is_some(),
+    }) {
+        ParentContextSource::ParentTraceContext => parent_trace
+            .expect("checked by parent_context_source")
+            .0
+            .clone(),
+        ParentContextSource::RawContext => {
+            raw_cx.expect("checked by parent_context_source").clone()
         }
-    })
+        ParentContextSource::Ambient => Context::current(),
+    }
 }
 
 /// Return the currently active OpenTelemetry [`Context`] inside a resolver

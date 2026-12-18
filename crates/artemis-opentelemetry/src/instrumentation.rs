@@ -18,7 +18,9 @@ use opentelemetry::global::{self, BoxedTracer};
 use opentelemetry::trace::{FutureExt, Span, SpanKind, Status, TraceContextExt, Tracer};
 use opentelemetry::{Context, Key, KeyValue, StringValue};
 
-use crate::lifecycle::{RequestFacts, RequestMode, SpanGuard, SpanHandle, SpanSlot, request_mode};
+use crate::lifecycle::{
+    RequestFacts, RequestMode, SharedSpanGuard, SpanGuard, SpanHandle, SpanSlot, request_mode,
+};
 use crate::propagation::{RequestTraceContext, resolve_parent_context};
 use crate::sanitize::{sanitize_document, sanitize_document_into};
 use crate::semconv;
@@ -291,7 +293,7 @@ where
         if !request.request_recording {
             return operation_name_val;
         }
-        let span = request.request_cx.span();
+        let span = request.request_cx().span();
         let doc_attr = sanitized_doc.map(|doc| KeyValue::new(semconv::GRAPHQL_DOCUMENT, doc));
 
         if let Some(ty) = operation_type {
@@ -367,7 +369,9 @@ where
     ) -> SpanGuard<SpanHandle<T::Span>> {
         let mut builder = self.tracer.span_builder(name);
         builder.span_kind = Some(SpanKind::Internal);
-        let span = self.tracer.build_with_context(builder, &request.request_cx);
+        let span = self
+            .tracer
+            .build_with_context(builder, request.request_cx());
         SpanGuard::open(SpanHandle::Detached(span))
     }
 }
@@ -671,8 +675,10 @@ enum RequestState {
 }
 
 struct TracedRequest {
-    /// `parent.with_span(request span)`.
-    request_cx: Context,
+    /// RAII owner of `parent.with_span(request span)`: guarantees the request
+    /// span ends once even if dropped without `on_request_end` or
+    /// `on_request_cancelled`, and ignores duplicate close hooks.
+    span: SharedSpanGuard,
     /// Whether the request span was recording when started in
     /// `on_request_start` (avoids an extra `SpanRef::is_recording()` lock in
     /// `apply_operation_metadata`).
@@ -684,12 +690,17 @@ struct TracedRequest {
 }
 
 impl TracedRequest {
-    fn new(request_cx: Context, request_recording: bool) -> Self {
+    const fn new(request_cx: Context, request_recording: bool) -> Self {
         Self {
-            request_cx,
+            span: SharedSpanGuard::open(request_cx),
             request_recording,
             operation_name: OnceLock::new(),
         }
+    }
+
+    #[inline]
+    const fn request_cx(&self) -> &Context {
+        self.span.context()
     }
 
     /// Parent of a field span: the span current while the field resolves
@@ -700,7 +711,7 @@ impl TracedRequest {
             if cx.span().span_context().is_valid() {
                 f(cx)
             } else {
-                f(&self.request_cx)
+                f(self.request_cx())
             }
         })
     }
@@ -876,16 +887,13 @@ where
         };
         match request_mode(facts) {
             RequestMode::Traced => {
-                let request_cx = parent_cx.with_span(span);
+                let traced = TracedRequest::new(parent_cx.with_span(span), facts.span_recording);
                 // Expose the request span's context via `RequestData` as an
                 // explicit fallback for resolvers that cannot use task-local
                 // `Context::current()`.
                 ctx.data_mut()
-                    .insert(RequestTraceContext(request_cx.clone()));
-                ctx.set_state(RequestState::Traced(TracedRequest::new(
-                    request_cx,
-                    facts.span_recording,
-                )));
+                    .insert(RequestTraceContext(traced.request_cx().clone()));
+                ctx.set_state(RequestState::Traced(traced));
                 RequestAction::Continue
             }
             RequestMode::PassThrough => {
@@ -986,8 +994,8 @@ where
         let mut builder = self.tracer.span_builder(semconv::SPAN_SUBSCRIBE);
         builder.span_kind = Some(SpanKind::Internal);
         builder.attributes = Some(attrs);
-        let span = self.tracer.build_with_context(builder, &state.request_cx);
-        let sub_cx = state.request_cx.with_span(span);
+        let span = self.tracer.build_with_context(builder, state.request_cx());
+        let sub_cx = state.request_cx().with_span(span);
         let guard = SpanGuard::open(sub_cx.clone());
 
         Box::pin(async move {
@@ -1041,8 +1049,8 @@ where
         let mut builder = self.tracer.span_builder(span_name);
         builder.span_kind = Some(SpanKind::Internal);
         builder.attributes = Some(attrs);
-        let span = self.tracer.build_with_context(builder, &state.request_cx);
-        let exec_cx = state.request_cx.with_span(span);
+        let span = self.tracer.build_with_context(builder, state.request_cx());
+        let exec_cx = state.request_cx().with_span(span);
         let guard = SpanGuard::open(exec_cx.clone());
 
         ExecuteAction::future(async move {
@@ -1070,20 +1078,21 @@ where
         let Some(RequestState::Traced(state)) = ctx.state::<RequestState>() else {
             return;
         };
-        // artemis-core runs exactly one of `on_request_end` and
-        // `on_request_cancelled` after `Continue`, so the request span is
-        // `Open` here (spec/RequestTrace.tla, RequestEndedOnce).
-        let guard = SpanGuard::open(state.request_cx.clone());
         let errors = response.map_or(&[][..], |resp| &resp.errors[..]);
-        finish_with_errors(guard, semconv::ERROR_TYPE_REQUEST, errors);
+        if errors.is_empty() {
+            state.span.complete();
+        } else {
+            state.span.fail_with(|slot| {
+                record_errors(slot, semconv::ERROR_TYPE_REQUEST, errors);
+            });
+        }
     }
 
     fn on_request_cancelled(&self, ctx: &RequestEndContext<'_>) {
         let Some(RequestState::Traced(state)) = ctx.state::<RequestState>() else {
             return;
         };
-        // Dropping the open guard ends the span with `graphql.cancelled`.
-        drop(SpanGuard::open(state.request_cx.clone()));
+        state.span.cancel();
     }
 }
 

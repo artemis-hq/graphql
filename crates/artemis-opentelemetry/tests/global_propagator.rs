@@ -27,12 +27,7 @@ impl TextMapPropagator for GlobalTaggingW3cPropagator {
 
     fn extract_with_context(&self, cx: &Context, extractor: &dyn Extractor) -> Context {
         let next = self.0.extract_with_context(cx, extractor);
-        let extracted = {
-            let next_span = next.span();
-            let next_sc = next_span.span_context();
-            next_sc.is_valid() && next_sc != cx.span().span_context()
-        };
-        if extracted {
+        if extractor.get("traceparent").is_some() && next.span().span_context().is_valid() {
             next.with_value(GlobalPropagatorTag("from-global"))
         } else {
             cx.clone()
@@ -125,5 +120,31 @@ fn extract_via_registered_global_propagator_preserves_ambient_values_and_ignores
         assert!(sc.is_remote());
         assert_eq!(sc.trace_id(), expected_trace);
         assert_eq!(sc.span_id(), expected_span);
+    }
+
+    // 4. Ambient already carries the exact same remote SpanContext as the carrier:
+    //    `extract` must still use the global propagator (preserving its values)
+    //    instead of falling back to bare `W3cTraceContextPropagator`.
+    {
+        let same_sc = opentelemetry::trace::SpanContext::new(
+            expected_trace,
+            expected_span,
+            opentelemetry::trace::TraceFlags::SAMPLED,
+            true,
+            opentelemetry::trace::TraceState::default(),
+        );
+        let _guard = Context::new()
+            .with_remote_span_context(same_sc)
+            .with_value(AmbientTag("from-middleware"))
+            .attach();
+
+        let parent = ParentTraceContext::extract(&carrier).expect("valid traceparent");
+        let cx = parent.context();
+        assert_eq!(cx.get::<AmbientTag>(), Some(&AmbientTag("from-middleware")));
+        assert_eq!(
+            cx.get::<GlobalPropagatorTag>(),
+            Some(&GlobalPropagatorTag("from-global"))
+        );
+        assert!(ParentTraceContext::extract(&empty).is_none());
     }
 }
