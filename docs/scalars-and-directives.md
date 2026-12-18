@@ -166,6 +166,10 @@ Tester::new(server)
 At runtime, wrappers execute on request entry in deterministic order:
 `OBJECT` -> `ARGUMENT_DEFINITION` (in argument and directive declaration
 order) -> `FIELD_DEFINITION` -> field resolver (and exit in reverse order).
+Several `OBJECT` or `FIELD_DEFINITION` directives on one site enter in
+reverse declaration order (the first-declared wraps innermost). On a root
+subscription field the wrappers run around the per-event resolver; the
+subscribe resolver sees the arguments as requested.
 An argument-level wrapper can asynchronously translate or rewrite
 `ctx.arguments` and delegate with `ResolveContext::with_arguments`:
 

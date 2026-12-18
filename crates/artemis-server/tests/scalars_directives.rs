@@ -835,6 +835,54 @@ fn object_argument_and_field_directives_compose_in_documented_order() {
 }
 
 #[test]
+fn argument_directives_see_coerced_defaults_variables_and_absent_args() {
+    let server = Server::builder()
+        .sdl(
+            r#"
+            directive @normalize on ARGUMENT_DEFINITION
+            type Query {
+                lookup(code: String = "  dflt  " @normalize, extra: String @normalize): String!
+            }
+            "#,
+        )
+        .directive("normalize", |site: &DirectiveSite<'_>, inner| {
+            let arg_name = arg_name_for(site, "normalize")?;
+            Ok(Arc::new(SyncNormalizeArg { arg_name, inner }) as Arc<dyn FieldResolver>)
+        })
+        .query("lookup", |ctx| {
+            let code: Option<String> = ctx.arg("code")?;
+            let extra: Option<String> = ctx.arg("extra")?;
+            Ok(format!("{code:?}|{extra:?}"))
+        })
+        .build()
+        .expect("builds");
+
+    // Default value applies before the wrapper; an absent nullable argument
+    // stays absent (the wrapper does not invent it).
+    assert_eq!(
+        data(&server, Request::new("{ lookup }")),
+        r#"{"lookup":"Some(\"DFLT\")|None"}"#
+    );
+    // Variables are coerced into `ctx.arguments` before the wrapper runs.
+    assert_eq!(
+        data(
+            &server,
+            Request::new(r"query($c: String, $e: String) { lookup(code: $c, extra: $e) }")
+                .variables(artemis_core::OrderedMap::from_iter([
+                    ("c".to_owned(), Value::from(" var ")),
+                    ("e".to_owned(), Value::from(" x ")),
+                ])),
+        ),
+        r#"{"lookup":"Some(\"VAR\")|Some(\"X\")"}"#
+    );
+    // Explicit null passes through untouched.
+    assert_eq!(
+        data(&server, Request::new("{ lookup(code: null) }")),
+        r#"{"lookup":"None|None"}"#
+    );
+}
+
+#[test]
 fn argument_directive_wiring_failure_reports_diagnostic_with_arg_coordinate() {
     let err = build_err(
         Server::builder()

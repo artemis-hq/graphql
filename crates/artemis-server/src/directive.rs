@@ -27,9 +27,16 @@
 //!   `FieldResolver`
 //! - **Response exit:** `FieldResolver` -> `Field` -> `Argument` -> `Object`
 //!
+//! Within the `OBJECT` and `FIELD_DEFINITION` groups the first-declared
+//! directive wraps innermost, so on entry those run in *reverse* declaration
+//! order (`@a @b` enters `@b` then `@a`); `ARGUMENT_DEFINITION` directives
+//! enter in declaration order.
+//!
 //! As a result, an object-level authorization check runs before argument
 //! rewriting, and both field-level directives and the field resolver see the
-//! rewritten `ctx.arguments`.
+//! rewritten `ctx.arguments`. On a root subscription field the wrapped
+//! resolver is the per-event resolver: the subscribe (source-stream) resolver
+//! still sees the arguments as requested.
 //!
 //! # Async argument-rewriting example
 //!
