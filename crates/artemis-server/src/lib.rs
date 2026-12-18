@@ -152,8 +152,8 @@ pub use artemis_core::{
     FieldError, HeaderOp, LocalContext, LocalContextTree, LocalContextUpdate, ManifestError,
     ManifestOperation, ObjectField, OperationManifest, OperationStore, OperationTypes, OrderedMap,
     PathSegment, PersistedOperations, ResolvedValue, ResponseHeader, ResponseHeaderSink,
-    ResponseHeaders, ResponseHeadersHandle, Sha256, StoredOperation, Timer,
-    TrustedOperationsConfig, TypedObject, Value, is_timeout_response,
+    ResponseHeaders, ResponseHeadersHandle, SelectedField, SelectionSetLookahead, Sha256,
+    StoredOperation, Timer, TrustedOperationsConfig, TypedObject, Value, is_timeout_response,
     persisted_query_not_found_response, persisted_query_not_supported_response,
     request_timeout_error, request_timeout_response, sha256, sha256_hex,
 };

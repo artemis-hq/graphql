@@ -13,7 +13,7 @@ use std::task::{Context, Poll};
 use artemis_core::{
     BoxFuture, FieldError, FieldResolver, LocalContext, LocalContextTree, OrderedMap, PathSegment,
     RequestData, ResolveContext, ResolveFuture, ResolvedListBuilder, ResolvedValue,
-    ResponseHeaderSink, ResponseHeadersHandle, ScalarCoercer, Schema, Value,
+    ResponseHeaderSink, ResponseHeadersHandle, ScalarCoercer, Schema, SelectionSetLookahead, Value,
 };
 use artemis_parser as ast;
 
@@ -181,6 +181,28 @@ impl<'a> EntityContext<'a> {
     /// Look up a cloned `Arc<T>` from subtree-scoped local context.
     pub fn local_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         self.local_context.get_arc::<T>()
+    }
+
+    /// Lazy lookahead view over the `_entities` selection set scoped to this
+    /// batch's entity type (`self.type_name`).
+    ///
+    /// Because `_entities` returns `[_Entity]` in the schema while this batch
+    /// resolves a single entity type (`self.type_name`, either an object entity
+    /// or an entity interface), scoping the lookahead to `self.type_name` lets
+    /// callers inspect selections applicable to this entity naturally via
+    /// [`SelectionSetLookahead::contains`] and
+    /// [`SelectionSetLookahead::immediate_fields`] (including inline/named
+    /// fragments on `self.type_name`, implemented interfaces, or `_Entity`),
+    /// while excluding fragments targeting sibling entity types.
+    #[inline]
+    pub const fn selection_set(&self) -> SelectionSetLookahead<'a> {
+        SelectionSetLookahead::new(
+            self.schema,
+            self.field_nodes,
+            self.type_name,
+            self.fragments,
+            self.variables,
+        )
     }
 }
 

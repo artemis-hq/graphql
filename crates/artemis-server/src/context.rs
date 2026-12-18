@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 use artemis_core::{
     BatchDispatcher, BoxFuture, Cancellation, FieldDef, LocalContext, ObjectType, OrderedMap,
     OwnedResolveContext, PathSegment, RequestData, ResolveContext, ResponseHeadersHandle, Schema,
-    Value,
+    SelectionSetLookahead, Value,
 };
 use artemis_dataloader::{BatchLoader, DataLoader};
 use artemis_federation::EntityContext;
@@ -771,6 +771,14 @@ impl<'a> CtxInner<'a> {
             Self::Owned(c) => c.response_headers_handle(),
         }
     }
+
+    #[inline]
+    fn selection_set(&self) -> SelectionSetLookahead<'a> {
+        match self {
+            Self::Borrowed(c) => c.selection_set(),
+            Self::Owned(c) => c.selection_set(),
+        }
+    }
 }
 
 /// The context a resolver registered on [`crate::ServerBuilder`] receives.
@@ -1223,6 +1231,16 @@ impl<'a> Ctx<'a> {
     pub fn is_cancelled(&self) -> bool {
         self.cancellation().is_some_and(Cancellation::is_cancelled)
     }
+
+    /// Lazy lookahead view over this field's selection set.
+    ///
+    /// Constructing the view copies only references (zero heap allocation);
+    /// AST traversal, fragment expansion, and `@skip`/`@include` evaluation
+    /// run on demand when query methods are called.
+    #[inline]
+    pub fn selection_set(&self) -> SelectionSetLookahead<'a> {
+        self.inner.selection_set()
+    }
 }
 
 /// The context an entity resolver registered on [`crate::ServerBuilder`]
@@ -1396,6 +1414,17 @@ impl<'a> EntityCtx<'a> {
     #[inline]
     pub const fn entity_context(&self) -> &EntityContext<'a> {
         &self.inner
+    }
+
+    /// Lazy lookahead view over the `_entities` selection set scoped to this
+    /// batch's entity type ([`EntityCtx::type_name`]).
+    ///
+    /// Selections inside inline or named fragments targeting this entity type
+    /// (or a shared interface / `_Entity`) are included automatically, while
+    /// fragments for sibling entity types are excluded.
+    #[inline]
+    pub const fn selection_set(&self) -> SelectionSetLookahead<'a> {
+        self.inner.selection_set()
     }
 
     /// Set an outgoing HTTP response header, replacing any earlier value for

@@ -18,6 +18,7 @@ use crate::incremental::list_stream::{
     AsyncListStreamer, CollectListStream, ItemStream, ListStreamResolver, SyncListStreamer,
 };
 use crate::local_context::{LocalContext, ResolvedValue};
+use crate::lookahead::SelectionSetLookahead;
 use crate::map::OrderedMap;
 use crate::subscription::{AsyncSubscriber, EventStream, SubscriptionResolver, SyncSubscriber};
 use crate::timeout::Cancellation;
@@ -249,6 +250,22 @@ impl<'a> ResolveContext<'a> {
     #[inline]
     pub fn arg_value(&self, name: &str) -> Option<&'a Value> {
         self.arguments.get(name)
+    }
+
+    /// Lazy lookahead view over this field's selection set.
+    ///
+    /// Constructing the view copies only references (zero heap allocation);
+    /// AST traversal, fragment expansion, and `@skip`/`@include` evaluation
+    /// run on demand when query methods are called.
+    #[inline]
+    pub fn selection_set(&self) -> SelectionSetLookahead<'a> {
+        SelectionSetLookahead::new(
+            self.schema,
+            self.field_nodes,
+            self.field_def.ty.type_name(),
+            self.fragments,
+            self.variables,
+        )
     }
 
     /// Look up a request-scoped context value by type.
@@ -499,6 +516,18 @@ impl<'a> OwnedResolveContext<'a> {
     #[inline]
     pub fn arg_value(&self, name: &str) -> Option<&Value> {
         self.arguments.get(name)
+    }
+
+    /// Lazy lookahead view over this field's selection set (zero allocation).
+    #[inline]
+    pub fn selection_set(&self) -> SelectionSetLookahead<'_> {
+        SelectionSetLookahead::new(
+            self.exec.schema,
+            self.field_nodes.as_slice(),
+            self.field_def.ty.type_name(),
+            self.exec.fragments,
+            self.exec.variables,
+        )
     }
 
     /// Request-scoped dependency-injection / context data.
