@@ -147,6 +147,38 @@ pub(super) enum PendingObjectFields<'a> {
 }
 
 impl<'a> PendingObjectFields<'a> {
+    /// Absorb a `FieldStep::PendingDetached` outcome from the two-slot
+    /// (`detached_holder`, `step_detached`) stack arrangement while preserving
+    /// the coupling invariant `matches!(self, OneDetached(_)) == detached_holder.is_some()`.
+    #[inline]
+    pub(super) fn record_detached_from_slots(
+        &mut self,
+        ctx: &'a ExecCtx<'a>,
+        slot_idx: usize,
+        detached_holder: &mut Option<PendingDetachedField<'a>>,
+        step_detached: &mut Option<PendingDetachedField<'a>>,
+    ) {
+        if let Some(pd) = step_detached.take() {
+            self.push_detached(ctx, slot_idx, pd, detached_holder);
+        } else if matches!(self, Self::None) {
+            debug_assert!(
+                detached_holder.is_some(),
+                "PendingDetached must populate detached_holder when self is None"
+            );
+            *self = Self::OneDetached(slot_idx);
+        } else {
+            let pd = detached_holder
+                .take()
+                .expect("PendingDetached populated detached_holder");
+            self.push_detached(ctx, slot_idx, pd, detached_holder);
+        }
+        debug_assert_eq!(
+            matches!(self, Self::OneDetached(_)),
+            detached_holder.is_some(),
+            "PendingObjectFields::OneDetached must stay coupled with detached_holder"
+        );
+    }
+
     #[inline]
     pub(super) fn push_detached(
         &mut self,
@@ -830,16 +862,12 @@ pub(super) fn execute_compiled_fields_borrowed<'a>(
             FieldStep::PendingDetached => {
                 let slot_idx = result_map.len();
                 result_map.push_unique(cf.response_name.to_owned(), Value::Null);
-                if let Some(pd) = step_detached.take() {
-                    pending.push_detached(ctx, slot_idx, pd, &mut detached_holder);
-                } else if matches!(pending, PendingObjectFields::None) {
-                    pending = PendingObjectFields::OneDetached(slot_idx);
-                } else {
-                    let pd = detached_holder
-                        .take()
-                        .expect("PendingDetached populated detached_holder");
-                    pending.push_detached(ctx, slot_idx, pd, &mut detached_holder);
-                }
+                pending.record_detached_from_slots(
+                    ctx,
+                    slot_idx,
+                    &mut detached_holder,
+                    &mut step_detached,
+                );
             }
             FieldStep::PendingFuture(fut) => {
                 let slot_idx = result_map.len();
@@ -897,16 +925,12 @@ pub(super) fn execute_compiled_fields_borrowed_parallel_raw<'a>(
             FieldStep::PendingDetached => {
                 let slot_idx = result_map.len();
                 result_map.push_unique(cf.response_name.to_owned(), Value::Null);
-                if let Some(pd) = step_detached.take() {
-                    pending.push_detached(ctx, slot_idx, pd, &mut detached_holder);
-                } else if matches!(pending, PendingObjectFields::None) {
-                    pending = PendingObjectFields::OneDetached(slot_idx);
-                } else {
-                    let pd = detached_holder
-                        .take()
-                        .expect("PendingDetached populated detached_holder");
-                    pending.push_detached(ctx, slot_idx, pd, &mut detached_holder);
-                }
+                pending.record_detached_from_slots(
+                    ctx,
+                    slot_idx,
+                    &mut detached_holder,
+                    &mut step_detached,
+                );
             }
             FieldStep::PendingFuture(fut) => {
                 let slot_idx = result_map.len();

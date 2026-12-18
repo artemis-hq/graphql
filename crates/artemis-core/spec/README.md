@@ -1089,6 +1089,62 @@ This directory holds TLA+ specifications for the explicit state machines in
   `Respond`, `Future`, and body exits and return `ExecuteOutcome::{Committed,
   TimedOut}` so outer callers never re-check cancellation after commit while
   keeping `CancelGuard` armed across `on_execute_end` so panics still cancel.
+- [`DetachedListWork.tla`](DetachedListWork.tla) models two-stage detached and
+  mixed detached + boxed concurrent list / stream-item completion
+  (`DetachedWorkShape`, `DetachedDispatchStrategy`,
+  `detached_dispatch_strategy`, `DetachedStagePhase`, `DetachedStageEvent`,
+  `DetachedStageAction`, `detached_stage_transition`,
+  `finish_detached_item_object`, `run_single_detached_item`,
+  `run_pure_detached_items`, `merge_detached_and_pending_in_index_order`,
+  `finalize_list_mixed_detached`, and `finalize_list_detached` in
+  `src/executor/complete.rs`; `PendingStreamItems::shape`,
+  `complete_stream_items_inner`, and `await_stream_items_pending` in
+  `src/executor/stream_items.rs`; `PendingObjectFields::record_detached_from_slots`
+  and `DISCARDED_SLOT` in `src/executor/fields.rs`).
+  `DispatchStrategy(sh)` is the exact 5-row table of
+  `detached_dispatch_strategy`, pinned by
+  `executor::complete::tests::detached_dispatch_strategy_agrees_with_spec_on_every_shape`;
+  `StageTransition(p, ev)` is the exact 25-pair transition table of
+  `detached_stage_transition`, pinned by
+  `executor::complete::tests::detached_stage_transition_agrees_with_spec_on_every_pair`.
+  It checks transition validity (`NoInvalidTransition`), list-index error
+  ordering across `Complete` and `Stream` (`ErrorOrderMatchesListIndex`),
+  Stage-2 `DataLoader` wave coalescing in mixed detached + pending mode
+  (`MixedWavesCoalesced`), cooperative cancellation before Stage 2
+  (`NoStage2WorkWhenCancelled`), `DISCARDED_SLOT` safety
+  (`DiscardedSlotNeverWritten`), exact non-null bubbling and `first_failed`
+  truncation (`OutcomeAndBubblingExact`), and liveness (`EventuallyTerminal`).
+  940 distinct states (depth 5), all 13 probes reached.
+  [`asis/DetachedListWorkAsIs.tla`](asis/DetachedListWorkAsIs.tla) (936
+  distinct states, depth 6, all 8 probes reached) models the code before the
+  refactor, kept as evidence; it violates:
+  - `ErrorOrderMatchesListIndex` (DL-1a) and `MixedWavesCoalesced` (DL-1b):
+    `PendingStreamItems::ManyDetached` (`stream_items.rs:761-847`) polled
+    `det_join` and `pen_join` separately in a `poll_fn` and waited for BOTH to
+    finish before calling `complete_detached_field_step` and spawning
+    `child_futs` for detached items, emitting pending item 1's error before
+    detached item 0's error and splitting Stage-2 `DataLoader` loads into two
+    waves instead of coalescing them. Reproduced by
+    `tests/incremental/stream_items_states.rs::many_detached_mixed_stream_error_order_matches_execute`
+    and `many_detached_mixed_stream_coalesces_stage2_dataloader_waves`.
+  - `NoStage2WorkWhenCancelled` (DL-2): neither `finalize_list_detached`
+    (`complete.rs:1999-2051`), `finalize_list_mixed_detached`
+    (`complete.rs:1941-1948`), nor `await_stream_items_pending`
+    (`stream_items.rs:719-727, 805-874`) checked `ctx.is_cancelled()` between
+    Stage 1 (`detached_futs`) and Stage 2 (`complete_detached_field_step` +
+    `child_futs`), nor did `finish_resolved_saved_async` after closing field
+    hooks. Reproduced by
+    `tests/incremental/stream_items_states.rs::finalize_list_detached_checks_cancellation_before_stage2`,
+    `finalize_list_mixed_detached_checks_cancellation_before_stage2`, and
+    `await_stream_items_pending_checks_cancellation_before_stage2`.
+  Fixed: both `complete.rs` and `stream_items.rs` route through
+  `detached_dispatch_strategy`, `detached_stage_transition`,
+  `run_single_detached_item`, `run_pure_detached_items`, and
+  `merge_detached_and_pending_in_index_order` (preserving zero-allocation fast
+  paths for sync/single/pure-detached batches), check `ctx.is_cancelled()` at
+  every Stage 1 -> Stage 2 and Stage 2 -> child boundary (and in
+  `finish_resolved_saved_async` after hook closing), and guard `DISCARDED_SLOT`
+  centrally via `finish_detached_item_object`.
 
 ## Run them
 
@@ -1376,6 +1432,21 @@ Expected: `IncrementalExecuteHandoff.tla` passes with all 17 probes reached;
 `NoPendingWithoutObjectData`, `StreamDroppedWhenUnreachableOrAborted`, and
 `AllDeliveredRecordsReachable`.
 
+The `DetachedListWork` models run with `TLA_VERSION=0.0.11`:
+
+```bash
+TLA_VERSION=0.0.11 node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/DetachedListWork.tla"
+
+TLA_VERSION=0.0.11 node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/asis/DetachedListWorkAsIs.tla"
+```
+
+Expected: `DetachedListWork.tla` passes with all 13 probes reached;
+`asis/DetachedListWorkAsIs.tla` violates `NoStage2WorkWhenCancelled`,
+`ErrorOrderMatchesListIndex`, and `MixedWavesCoalesced` with all 8 probes
+reached.
+
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 9 probes in
 `DispatchDriver.cfg`, all 4 probes in `DefaultCoercion.cfg`, all 4 probes
@@ -1540,6 +1611,18 @@ Any other name in the list is a bug in the code or in the model; drop the
   `src/subscription.rs` change (rerun `TimedExecute.tla`,
   `executor::timed::tests::timed_execute_transition_agrees_with_spec_on_every_pair`,
   and `tests/regressions/implicit_states.rs::timed_execute_states`).
+- `DetachedWorkShape`, `DetachedDispatchStrategy`,
+  `detached_dispatch_strategy`, `DetachedStagePhase`, `DetachedStageEvent`,
+  `DetachedStageAction`, `detached_stage_transition`,
+  `finish_detached_item_object`, `run_single_detached_item`,
+  `run_pure_detached_items`, `merge_detached_and_pending_in_index_order`,
+  `finalize_list_mixed_detached`, `finalize_list_detached`, or
+  `finish_resolved_saved_async` in `src/executor/complete.rs`,
+  `PendingStreamItems` / `complete_stream_items_inner` /
+  `await_stream_items_pending` in `src/executor/stream_items.rs`, or
+  `PendingObjectFields` / `DISCARDED_SLOT` in `src/executor/fields.rs` change
+  (rerun `DetachedListWork.tla`, `executor::complete::tests`, and
+  `tests/incremental/stream_items_states.rs`).
 
 ## What they do not cover
 
@@ -1686,3 +1769,10 @@ Any other name in the list is a bug in the code or in the model; drop the
   `NextExecute::run`); multi-hook close unwinds are covered by `HookClose.tla`,
   `TimeoutFuture` / `CancelGuard` mechanics by `Timeout.tla`, and incremental
   streaming handoff after `StreamHandoff` by `StreamTimeout.tla`.
+- `DetachedListWork.tla` bounds the list to 2 items (`0, 1`) and abstracts
+  per-item Stage 1 / Stage 2 outcomes to `OkSync`, `OkChildWave`, `ErrStage1`,
+  and `PreBubbled` (`meta.bubbled = TRUE` / `DISCARDED_SLOT`), relying on
+  `DispatchDriver.tla` for `JoinAll` and `DataLoader` driver mechanics and
+  `Timeout.tla` / `StreamTimeout.tla` for outer timeout wrapping; real
+  `DataLoader` wave batching, error paths, and `TimeoutFuture` cancellation
+  races are covered by `tests/incremental/stream_items_states.rs`.
