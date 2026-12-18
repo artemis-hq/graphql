@@ -328,7 +328,7 @@ impl<F: Future + Unpin> DispatchDriver<F> {
         };
         self.storage = DriverStorage::Dispatching {
             inner,
-            active_dispatch: ChainedDispatch::new(&self.dispatcher, self.cancellation.as_ref()),
+            active_dispatch: ChainedDispatch::new(&self.dispatcher),
         };
         DriverAction::PollDispatch
     }
@@ -341,9 +341,11 @@ fn dispatch_owned(dispatcher: Arc<dyn BatchDispatcher>) -> BoxFuture<'static, us
 /// Drives a primary `dispatcher.dispatch()` wave alongside any follow-up waves
 /// enqueued while active waves are suspended (for example, chained `LoaderA ->
 /// LoaderB` or re-entrant `LoaderA -> LoaderA` loads inside `load_batch`).
-struct ChainedDispatch {
-    dispatcher: Arc<dyn BatchDispatcher>,
-    cancellation: Option<Cancellation>,
+///
+/// The dispatcher and cancellation token are borrowed on every poll rather than
+/// stored, so starting a wave costs no extra `Arc` / `Cancellation` clones
+/// beyond the owned handle the `'static` primary wave future needs.
+pub(crate) struct ChainedDispatch {
     primary: Option<BoxFuture<'static, usize>>,
     chained: Vec<BoxFuture<'static, usize>>,
     total: usize,
@@ -351,38 +353,42 @@ struct ChainedDispatch {
 }
 
 impl ChainedDispatch {
-    fn new(dispatcher: &Arc<dyn BatchDispatcher>, cancellation: Option<&Cancellation>) -> Self {
-        let dispatcher = Arc::clone(dispatcher);
-        let primary = Some(dispatch_owned(Arc::clone(&dispatcher)));
+    pub(crate) fn new(dispatcher: &Arc<dyn BatchDispatcher>) -> Self {
         Self {
-            dispatcher,
-            cancellation: cancellation.cloned(),
-            primary,
+            primary: Some(dispatch_owned(Arc::clone(dispatcher))),
             chained: Vec::new(),
             total: 0,
             done: false,
         }
     }
-}
 
-impl Unpin for ChainedDispatch {}
+    /// Run a full chained dispatch to completion, returning the total number
+    /// of keys dispatched across the primary and every follow-up wave.
+    pub(crate) async fn run(
+        dispatcher: &Arc<dyn BatchDispatcher>,
+        cancellation: Option<&Cancellation>,
+    ) -> usize {
+        let mut this = Self::new(dispatcher);
+        std::future::poll_fn(|cx| this.poll_chained(dispatcher, cancellation, cx)).await
+    }
 
-impl Future for ChainedDispatch {
-    type Output = usize;
-
-    fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    pub(crate) fn poll_chained(
+        &mut self,
+        dispatcher: &Arc<dyn BatchDispatcher>,
+        cancellation: Option<&Cancellation>,
+        cx: &mut Context<'_>,
+    ) -> Poll<usize> {
         assert!(!self.done, "ChainedDispatch polled after completion");
-        let this = &mut *self;
         let mut saw_empty_wave = false;
         loop {
             let mut any_pending = false;
             let mut any_progressed = false;
 
-            if let Some(fut) = this.primary.as_mut() {
+            if let Some(fut) = self.primary.as_mut() {
                 match fut.as_mut().poll(cx) {
                     Poll::Ready(n) => {
-                        this.total += n;
-                        this.primary = None;
+                        self.total = self.total.saturating_add(n);
+                        self.primary = None;
                         if n > 0 {
                             any_progressed = true;
                         } else {
@@ -394,11 +400,11 @@ impl Future for ChainedDispatch {
             }
 
             let mut i = 0;
-            while i < this.chained.len() {
-                match this.chained[i].as_mut().poll(cx) {
+            while i < self.chained.len() {
+                match self.chained[i].as_mut().poll(cx) {
                     Poll::Ready(n) => {
-                        this.total += n;
-                        drop(this.chained.swap_remove(i));
+                        self.total = self.total.saturating_add(n);
+                        drop(self.chained.swap_remove(i));
                         if n > 0 {
                             any_progressed = true;
                         } else {
@@ -413,24 +419,20 @@ impl Future for ChainedDispatch {
             }
 
             if !any_pending {
-                this.done = true;
-                return Poll::Ready(this.total);
+                self.done = true;
+                return Poll::Ready(self.total);
             }
             if any_progressed {
                 continue;
             }
 
-            let cancelled = this
-                .cancellation
-                .as_ref()
-                .is_some_and(Cancellation::is_cancelled);
-            if !cancelled && this.dispatcher.has_pending() {
+            let cancelled = cancellation.is_some_and(Cancellation::is_cancelled);
+            if !cancelled && dispatcher.has_pending() {
                 if saw_empty_wave {
                     cx.waker().wake_by_ref();
                     return Poll::Pending;
                 }
-                this.chained
-                    .push(dispatch_owned(Arc::clone(&this.dispatcher)));
+                self.chained.push(dispatch_owned(Arc::clone(dispatcher)));
                 continue;
             }
 
@@ -460,7 +462,11 @@ impl<F: Future + Unpin> Future for DispatchDriver<F> {
                     let event = match &mut this.storage {
                         DriverStorage::Dispatching {
                             active_dispatch, ..
-                        } => match Pin::new(active_dispatch).poll(cx) {
+                        } => match active_dispatch.poll_chained(
+                            &this.dispatcher,
+                            this.cancellation.as_ref(),
+                            cx,
+                        ) {
                             Poll::Pending => DriverEvent::DispatchPending,
                             Poll::Ready(0) => DriverEvent::DispatchReadyEmpty,
                             Poll::Ready(_) => DriverEvent::DispatchReadyNonEmpty,

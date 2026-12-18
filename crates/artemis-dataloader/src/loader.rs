@@ -2871,6 +2871,18 @@ pub trait Dispatchable: Send + Sync {
     fn pending_len(&self) -> usize;
 
     /// Dispatch all currently queued keys, returning the number of keys dispatched.
+    ///
+    /// For a [`DataLoader`] this runs a **single wave**: keys queued while the
+    /// wave is in flight (chained loads on other loaders, or re-entrant loads on
+    /// this one awaited inside [`BatchLoader::load_batch`]) are left pending for
+    /// the caller to dispatch concurrently, as
+    /// [`LoaderRegistry::dispatch_all`](crate::LoaderRegistry::dispatch_all) and
+    /// `artemis-core`'s executor driver do. A caller that only awaits this
+    /// future while such a load is outstanding will never see it resolve; use
+    /// [`DataLoader::dispatch`] to drive re-entrant waves of a standalone loader.
+    /// For a [`LoaderRegistry`](crate::LoaderRegistry) this is
+    /// [`LoaderRegistry::dispatch_all`](crate::LoaderRegistry::dispatch_all),
+    /// which drives chained waves itself.
     fn dispatch_boxed(&self) -> DispatchFuture<'_>;
 }
 

@@ -39,8 +39,11 @@
 //!   the current wave before launching Wave 2, coalescing re-entrant keys with sibling keys.
 //! - **Coalescing across chunks and siblings**: All sibling loaders in a wave and all
 //!   [`LoaderConfig::max_batch_size`] chunks of a loader are polled before any downstream
-//!   chained wave is started, so keys queued across chunks or sibling loaders collapse into
-//!   a single downstream `load_batch` call.
+//!   chained wave is started, so keys queued *synchronously within the same poll* across
+//!   chunks or sibling loaders collapse into a single downstream `load_batch` call. A
+//!   downstream wave starts as soon as every active wave is suspended with keys queued, so
+//!   if sibling `load_batch` futures first await independent I/O and only then enqueue
+//!   downstream keys, each one that wakes separately may trigger its own downstream wave.
 //! - **Cancellation and panic safety**: If an outer dispatch future is dropped mid-chain (or
 //!   any `load_batch` panics), every active wave's guard cleans up uncached pending cache
 //!   entries and aborts unresolved slots so waiters never hang or leave poisoned cache state.
@@ -58,8 +61,10 @@
 //!    prevent memory leaks.
 //! 4. **Awaited vs. non-awaited secondary loads**: Loads `.await`ed inside `load_batch`
 //!    complete within the same [`LoaderRegistry::dispatch_all`] call and are included in its
-//!    returned count; non-awaited ("fire-and-forget") loads queued before `load_batch`
-//!    returns remain pending for the next wave or [`LoaderRegistry::dispatch_until_empty`].
+//!    returned count. Non-awaited ("fire-and-forget") loads are only guaranteed to be
+//!    dispatched by a later wave or [`LoaderRegistry::dispatch_until_empty`]; they may be
+//!    swept into a chained wave of the current call if another active wave is still
+//!    suspended when they are queued.
 //!
 //! # Example
 //!

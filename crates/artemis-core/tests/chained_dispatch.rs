@@ -650,3 +650,71 @@ async fn dispatch_driver_empty_chained_wave_does_not_spin() {
         .await
         .expect("empty chained wave test timed out");
 }
+
+/// Regression: the incremental publisher's I-6 resume path (a stream with
+/// always-ready items) dispatches waves itself rather than through
+/// `DispatchDriver`. With a one-shot dispatcher (mirroring
+/// `artemis-server::RequestScope`), a deferred load whose `load_batch` chains
+/// into another loader must still have its downstream waves driven instead of
+/// hanging forever on the first wave.
+#[tokio::test]
+async fn incremental_resume_path_drives_chained_waves() {
+    let run = async {
+        let recorded_b = RecordedBatches::default();
+        let recorded_c = RecordedBatches::default();
+        let loader_c = DataLoader::new(LeafLoaderC {
+            recorded: recorded_c.clone(),
+        });
+        let loader_b = DataLoader::new(MidLoaderB {
+            leaf: loader_c.clone(),
+            recorded: recorded_b.clone(),
+        });
+        let dispatcher = Arc::new(OneShotDispatcher::new(vec![
+            Arc::new(loader_b.clone()) as Arc<dyn Dispatchable>,
+            Arc::new(loader_c.clone()) as Arc<dyn Dispatchable>,
+        ]));
+
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { user: User numbers: [Int] } type User { id: Int! bio: String! }")
+            .incremental_delivery(true)
+            .sync_resolver("Query", "user", |_| {
+                Ok(Value::object([("id", Value::Int(1))]))
+            })
+            .async_resolver("User", "bio", move |_| {
+                let loader_b = loader_b.clone();
+                async move {
+                    let bio = loader_b.load(1).await.map_err(FieldError::new)?;
+                    Ok(Value::String(bio.unwrap_or_default()))
+                }
+            })
+            .sync_list_stream("Query", "numbers", |_| {
+                Ok(artemis_core::incremental::item_stream(
+                    artemis_core::subscription::iter((0..).map(|i| Ok(Value::Int(i)))),
+                ))
+            })
+            .build()
+            .unwrap();
+        let request = ExecutionRequest::new(
+            "{ user { id ... @defer { bio } } numbers @stream(initialCount: 0) }",
+        )
+        .dispatcher(dispatcher as Arc<dyn BatchDispatcher>);
+        let mut stream = artemis_core::execute_incremental(&schema, request)
+            .await
+            .unwrap();
+        let mut delivered = false;
+        for _ in 0..100 {
+            let payload = stream.next().await.unwrap().to_json_string();
+            if payload.contains("B(1)->C-10") {
+                delivered = true;
+                break;
+            }
+        }
+        assert!(delivered, "chained deferred load never delivered");
+        assert_eq!(recorded_b.batches(), vec![vec![1]]);
+        assert_eq!(recorded_c.batches(), vec![vec![10]]);
+    };
+
+    tokio::time::timeout(TEST_TIMEOUT, run)
+        .await
+        .expect("incremental resume path deadlocked on a chained wave");
+}

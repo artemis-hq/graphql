@@ -37,7 +37,7 @@ use std::task::{Context, Poll};
 
 use futures_core::Stream;
 
-use crate::dispatch::{BatchDispatcher, DispatchDriver};
+use crate::dispatch::{BatchDispatcher, ChainedDispatch, DispatchDriver};
 use crate::error::{GraphQLError, PathSegment};
 use crate::executor::{ExecutionResponse, StepResult};
 use crate::incremental::exec::{
@@ -908,7 +908,10 @@ pub(crate) async fn publish<'a>(
             && let Some(d) = dispatcher.as_ref()
             && d.has_pending()
         {
-            d.dispatch().await;
+            // Drive chained / re-entrant follow-up waves too: a `load_batch`
+            // awaiting another loader would otherwise never see its keys
+            // dispatched by a one-shot dispatcher and hang this loop.
+            ChainedDispatch::run(d, cancellation).await;
         }
         if !graph.resume.is_empty() {
             std::mem::swap(&mut resume_buf, &mut graph.resume);
