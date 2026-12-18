@@ -1020,8 +1020,7 @@ mod tests {
         let msg = repoll
             .expect_err("re-poll after panic must panic cleanly on Done")
             .downcast::<&str>()
-            .map(|s| *s)
-            .unwrap_or("");
+            .map_or("", |s| *s);
         assert!(
             msg.contains("polled after completion"),
             "CD-5: re-poll must report polled-after-completion, got {msg:?}"
