@@ -39,6 +39,7 @@ use artemis_federation::EntityContext;
 use artemis_parser as ast;
 
 use crate::error::{Error, ErrorPolicy};
+use crate::join::{JoinAction, JoinEvent, JoinPhase, join_transition};
 use crate::loaders::{LoaderFactory, LoaderKey, ScopedLoader};
 use crate::scope::{
     LookupSource, RequestScope, ScopeMatch, ServerId, decide_lookup, with_active_scope,
@@ -279,9 +280,33 @@ static EMPTY_EXTENSIONS: OrderedMap<String, Value> = OrderedMap::new();
 
 /// Polls multiple concurrent loader dispatch futures to completion and sums
 /// their dispatched key counts.
-struct JoinAllSum<'a> {
-    futs: Vec<Option<BoxFuture<'a, usize>>>,
-    total: usize,
+///
+/// Governed by [`join_transition`](crate::join::join_transition) and
+/// model-checked by `spec/JoinAllFutures.tla`. `Running` is moved out via
+/// `std::mem::replace(this, Self::Completed)` before polling so any panic
+/// unwinds with `self` already `Completed` and immediately drops every sibling
+/// `DispatchFuture` / `DispatchGuard`.
+enum JoinAllSum<'a> {
+    Running {
+        futs: Vec<Option<BoxFuture<'a, usize>>>,
+        total: usize,
+    },
+    Completed,
+}
+
+impl<'a> JoinAllSum<'a> {
+    #[inline]
+    const fn new(futs: Vec<Option<BoxFuture<'a, usize>>>) -> Self {
+        Self::Running { futs, total: 0 }
+    }
+
+    #[inline]
+    const fn phase(&self) -> JoinPhase {
+        match self {
+            Self::Running { .. } => JoinPhase::Running,
+            Self::Completed => JoinPhase::Completed,
+        }
+    }
 }
 
 impl Future for JoinAllSum<'_> {
@@ -289,22 +314,62 @@ impl Future for JoinAllSum<'_> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let mut pending = false;
-        for slot in &mut this.futs {
-            if let Some(fut) = slot {
-                match fut.as_mut().poll(cx) {
-                    Poll::Ready(n) => {
-                        this.total += n;
-                        *slot = None;
+        // Move `Running` out before polling: if any loader dispatch panics and
+        // the caller catches the unwind, `this` is already `Completed` and all
+        // sibling `DispatchFuture`s drop immediately during unwind.
+        let mut prev = std::mem::replace(this, Self::Completed);
+        let Some((phase, action)) = join_transition(prev.phase(), JoinEvent::PollEntered) else {
+            unreachable!("JoinAllSum::poll invalid phase on PollEntered");
+        };
+        match action {
+            JoinAction::Trap => panic!("JoinAllSum polled after completion"),
+            JoinAction::PollSlots => {
+                let Self::Running { futs, total } = &mut prev else {
+                    unreachable!("PollSlots requires Running state");
+                };
+                let mut pending = false;
+                for slot in futs.iter_mut() {
+                    if let Some(fut) = slot {
+                        match fut.as_mut().poll(cx) {
+                            Poll::Ready(n) => {
+                                *total = total.saturating_add(n);
+                                *slot = None;
+                            }
+                            Poll::Pending => pending = true,
+                        }
                     }
-                    Poll::Pending => pending = true,
+                }
+                let event = if pending {
+                    JoinEvent::PassPending
+                } else {
+                    JoinEvent::PassAllReady
+                };
+                let Some((next_phase, next_action)) = join_transition(phase, event) else {
+                    unreachable!("JoinAllSum::poll invalid pass outcome");
+                };
+                match next_action {
+                    JoinAction::RestorePending => {
+                        *this = prev;
+                        debug_assert_eq!(this.phase(), next_phase);
+                        Poll::Pending
+                    }
+                    JoinAction::FinishReady => {
+                        let out = *total;
+                        // `this` is already `Self::Completed`; drop `prev` to free `futs`.
+                        drop(prev);
+                        debug_assert_eq!(this.phase(), next_phase);
+                        Poll::Ready(out)
+                    }
+                    JoinAction::PollSlots
+                    | JoinAction::UnwindCompleted
+                    | JoinAction::Dispose
+                    | JoinAction::Trap => unreachable!("unexpected action after PollSlots"),
                 }
             }
-        }
-        if pending {
-            Poll::Pending
-        } else {
-            Poll::Ready(this.total)
+            JoinAction::RestorePending
+            | JoinAction::FinishReady
+            | JoinAction::UnwindCompleted
+            | JoinAction::Dispose => unreachable!("unexpected action on PollEntered"),
         }
     }
 }
@@ -348,7 +413,7 @@ impl BatchDispatcher for RequestScope {
             }
         }
         if let Some(futs) = futs {
-            Box::pin(JoinAllSum { futs, total: 0 })
+            Box::pin(JoinAllSum::new(futs))
         } else if let Some(loader) = first {
             // Single pending loader (the common case per GraphQL level): return
             // its dispatch future directly without an extra outer `Box::pin`.
@@ -1674,5 +1739,248 @@ mod scope_bug_tests {
                 "Weak reference upgraded and initialized a RequestScope sitting in SPARE_SCOPE!"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod join_all_sum_tests {
+    use std::collections::HashMap;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::pin::Pin;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    use artemis_core::{BatchDispatcher, RequestData};
+    use artemis_dataloader::{BatchLoader, DataLoader};
+
+    use super::*;
+    use crate::loaders::LoaderFactory;
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct CountingPanicFuture {
+        polls: Arc<AtomicUsize>,
+    }
+
+    impl Future for CountingPanicFuture {
+        type Output = usize;
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<usize> {
+            self.polls.fetch_add(1, Ordering::SeqCst);
+            panic!("boom in child dispatch");
+        }
+    }
+
+    fn panic_message(payload: &(dyn Any + Send)) -> String {
+        if let Some(s) = payload.downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            String::new()
+        }
+    }
+
+    /// Bug 1: `JoinAllSum` must panic on re-poll after returning `Poll::Ready`
+    /// instead of silently returning `Poll::Ready(total)` a second time.
+    #[test]
+    fn join_all_sum_repoll_after_completion_panics() {
+        let mut fut = JoinAllSum::new(vec![
+            Some(Box::pin(std::future::ready(2))),
+            Some(Box::pin(std::future::ready(3))),
+        ]);
+        let mut cx = Context::from_waker(Waker::noop());
+
+        assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Ready(5));
+        assert_eq!(fut.phase(), JoinPhase::Completed);
+
+        let repoll = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut fut).poll(&mut cx)));
+        let payload = repoll.expect_err("re-poll after completion must panic");
+        let msg = panic_message(payload.as_ref());
+        assert!(
+            msg.contains("JoinAllSum polled after completion"),
+            "expected completed panic, got {msg:?}"
+        );
+    }
+
+    /// Bug 2: A caught panic inside `JoinAllSum::poll` must drop all sibling
+    /// futures immediately during unwind and trap any subsequent re-poll
+    /// without re-polling the panicked child.
+    #[test]
+    fn join_all_sum_caught_panic_drops_sibling_and_traps_repoll() {
+        let sibling_dropped = Arc::new(AtomicBool::new(false));
+        let flag = DropFlag(Arc::clone(&sibling_dropped));
+        let panicker_polls = Arc::new(AtomicUsize::new(0));
+
+        let panicker: BoxFuture<'static, usize> = Box::pin(CountingPanicFuture {
+            polls: Arc::clone(&panicker_polls),
+        });
+        let sibling: BoxFuture<'static, usize> = Box::pin(async move {
+            let _flag = flag;
+            std::future::pending::<usize>().await
+        });
+
+        let mut fut = JoinAllSum::new(vec![Some(panicker), Some(sibling)]);
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let first = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut fut).poll(&mut cx)));
+        assert!(first.is_err(), "expected panic from slot 0");
+        assert_eq!(fut.phase(), JoinPhase::Completed);
+        assert!(
+            sibling_dropped.load(Ordering::SeqCst),
+            "sibling future must be dropped immediately during unwind while JoinAllSum is still alive"
+        );
+
+        let repoll = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut fut).poll(&mut cx)));
+        let payload = repoll.expect_err("re-poll after caught panic must panic");
+        let msg = panic_message(payload.as_ref());
+        assert!(
+            msg.contains("JoinAllSum polled after completion"),
+            "expected completed panic, got {msg:?}"
+        );
+        assert_eq!(
+            panicker_polls.load(Ordering::SeqCst),
+            1,
+            "panicked child future must never be re-polled"
+        );
+    }
+
+    /// Bug 2 (end-to-end via `RequestScope::dispatch`): when loader 0 has an
+    /// active in-flight `DispatchFuture`/`DispatchGuard` (`Poll::Pending`) and
+    /// loader 1 panics inside `load_batch` with the unwind caught, sibling
+    /// loader 0's `DispatchFuture`/`DispatchGuard` drops immediately during
+    /// unwind, aborting its pending `load` waiter instead of leaving it alive.
+    #[test]
+    fn join_all_sum_caught_panic_via_request_scope_drops_sibling_loader_guard() {
+        #[derive(Clone)]
+        struct PanickingLoader;
+        impl BatchLoader for PanickingLoader {
+            type Key = i64;
+            type Value = i64;
+            type Error = std::convert::Infallible;
+            async fn load_batch(&self, _keys: &[i64]) -> Result<HashMap<i64, i64>, Self::Error> {
+                panic!("boom in loader 1 batch")
+            }
+        }
+
+        #[derive(Clone)]
+        struct PendingSiblingLoader {
+            dropped: Arc<AtomicBool>,
+        }
+        impl BatchLoader for PendingSiblingLoader {
+            type Key = i64;
+            type Value = i64;
+            type Error = std::convert::Infallible;
+            fn load_batch(
+                &self,
+                _keys: &[i64],
+            ) -> impl Future<Output = Result<HashMap<i64, i64>, Self::Error>> + Send {
+                let flag = DropFlag(Arc::clone(&self.dropped));
+                async move {
+                    let _flag = flag;
+                    std::future::pending::<Result<HashMap<i64, i64>, Self::Error>>().await
+                }
+            }
+        }
+
+        let sibling_batch_dropped = Arc::new(AtomicBool::new(false));
+        let dropped_for_factory = Arc::clone(&sibling_batch_dropped);
+        let shared = Arc::new(Shared::new(
+            AppData::default(),
+            ErrorPolicy::default(),
+            vec![
+                // Register PendingSiblingLoader at slot 0 so its `dispatch()`
+                // starts `load_batch` and arms its `DispatchGuard` before
+                // slot 1 (`PanickingLoader`) panics on the same poll pass.
+                LoaderFactory::typed::<PendingSiblingLoader, _>(move |_| {
+                    DataLoader::new(PendingSiblingLoader {
+                        dropped: Arc::clone(&dropped_for_factory),
+                    })
+                }),
+                LoaderFactory::typed::<PanickingLoader, _>(|_| DataLoader::new(PanickingLoader)),
+            ],
+        ));
+        let data = RequestData::new();
+        let scope = RequestScope::new(shared.server_id);
+        let loaders = scope.loaders(&shared, &data);
+        let l0 = loaders
+            .get_typed::<PendingSiblingLoader>(0)
+            .expect("loader 0");
+        let l1 = loaders.get_typed::<PanickingLoader>(1).expect("loader 1");
+
+        let mut cx = Context::from_waker(Waker::noop());
+        let mut req0 = Box::pin(l0.load(1));
+        let mut req1 = Box::pin(l1.load(2));
+        assert!(matches!(req0.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(req1.as_mut().poll(&mut cx), Poll::Pending));
+
+        let mut dispatch_fut = scope.dispatch();
+        let res = catch_unwind(AssertUnwindSafe(|| dispatch_fut.as_mut().poll(&mut cx)));
+        assert!(res.is_err(), "expected panic from loader 1");
+        assert!(
+            sibling_batch_dropped.load(Ordering::SeqCst),
+            "sibling loader 0 DispatchFuture/load_batch must drop immediately during unwind"
+        );
+        // Sibling loader 0's waiter must already see dispatch cancellation
+        // (its DispatchGuard dropped during unwind while `dispatch_fut` is still alive).
+        let waiter_res = catch_unwind(AssertUnwindSafe(|| req0.as_mut().poll(&mut cx)));
+        let waiter_payload = waiter_res
+            .expect_err("sibling loader waiter must be aborted immediately during unwind");
+        assert!(
+            panic_message(waiter_payload.as_ref()).contains("dispatch was cancelled or panicked"),
+            "expected aborted dispatch waiter"
+        );
+        // Keep `dispatch_fut` alive across the assertions above.
+        let repoll = catch_unwind(AssertUnwindSafe(|| dispatch_fut.as_mut().poll(&mut cx)));
+        assert!(
+            repoll.is_err(),
+            "re-polling dispatch_fut after panic must trap"
+        );
+    }
+
+    /// Bug 3: `JoinAllSum` must accumulate counts with `saturating_add`
+    /// instead of unchecked `+=`.
+    #[test]
+    fn join_all_sum_saturates_total_without_overflow() {
+        let mut fut = JoinAllSum::new(vec![
+            Some(Box::pin(std::future::ready(usize::MAX))),
+            Some(Box::pin(std::future::ready(1))),
+        ]);
+        let mut cx = Context::from_waker(Waker::noop());
+        assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Ready(usize::MAX));
+    }
+
+    #[test]
+    fn join_all_sum_multi_poll_pending_then_ready_and_empty_traps() {
+        let ready = Arc::new(AtomicBool::new(false));
+        let ready_flag = Arc::clone(&ready);
+        let delayed: BoxFuture<'static, usize> = Box::pin(std::future::poll_fn(move |_| {
+            if ready_flag.load(Ordering::SeqCst) {
+                Poll::Ready(4)
+            } else {
+                Poll::Pending
+            }
+        }));
+        let mut fut = JoinAllSum::new(vec![Some(Box::pin(std::future::ready(3))), Some(delayed)]);
+        let mut cx = Context::from_waker(Waker::noop());
+
+        assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending);
+        assert_eq!(fut.phase(), JoinPhase::Running);
+
+        ready.store(true, Ordering::SeqCst);
+        assert_eq!(Pin::new(&mut fut).poll(&mut cx), Poll::Ready(7));
+        assert_eq!(fut.phase(), JoinPhase::Completed);
+
+        // Even an empty JoinAllSum completes once and traps on re-poll.
+        let mut empty = JoinAllSum::new(Vec::new());
+        assert_eq!(Pin::new(&mut empty).poll(&mut cx), Poll::Ready(0));
+        let repoll = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut empty).poll(&mut cx)));
+        assert!(repoll.is_err());
     }
 }

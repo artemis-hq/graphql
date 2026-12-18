@@ -203,6 +203,57 @@ TLA+ specifications for the state machines in `artemis-server`.
     during TLS teardown. Reproduced by `tests/core_features/request_scope_states.rs`
     (`execute_during_tls_destruction_does_not_panic`,
     `polling_precreated_execute_future_during_tls_destruction_does_not_panic`).
+- [`JoinAllFutures.tla`](JoinAllFutures.tla) models the shared explicit
+  lifecycle state machine (`src/join.rs::join_transition`) driving both
+  `JoinAllSum` (`src/context.rs`, multi-loader dispatch) and `JoinAll`
+  (`src/entity.rs`, federation entity batch resolution). Both futures store
+  an explicit `Running { ... } | Completed` state enum and move `Running` out
+  via `std::mem::replace(this, Self::Completed)` before polling any slot so
+  that: (a) any child panic unwinds with `self` already `Completed` and
+  immediately drops all sibling futures, already-resolved `Slot::Ready`
+  values, and the backing `Vec`; (b) normal completion consumes/drops the
+  moved-out storage (removing `Slot::Taken` and freeing the `Vec`); (c)
+  `JoinAllSum` accumulates counts with `saturating_add`; and (d) any re-poll
+  after normal completion or a caught panic traps via
+  `(Completed, PollEntered) -> (Completed, Trap)`.
+  The model runs both combinators over two slots (also verified at three
+  slots, `MaxSpuriousWakes = 2`, `MaxRepolls = 2`: 1,431 distinct states,
+  depth 22), including `EntityTryAsyncFn` pre-ready slots, multi-poll
+  pending-then-ready sequences, caught panics before or after a sibling
+  resolves, hostile post-completion re-polls, and mid-flight drops.
+  It checks `NoInvalidTransition`, `NoDoubleCompletion`,
+  `JoinAllSumNoTotalOverflow`, `JoinAllSumPanicDropsSiblings`,
+  `JoinAllPanicDropsSiblings`, `NoRepollPanickedChild`,
+  `CompletedFreesStorage`, `SelfStateMatchesPhase`, `CompletedIsTerminal`,
+  and `EventuallyCompleted`. 332 distinct states (depth 13), all 12 probes
+  reached; no property violated.
+  Pinned to `src/join.rs` by
+  `join::tests::join_transition_agrees_with_spec_on_every_pair` (all
+  3 × 5 = 15 `(JoinPhase, JoinEvent)` pairs).
+  The as-is model before this pass is
+  [`asis/JoinAllFuturesAsIs.tla`](asis/JoinAllFuturesAsIs.tla) (466 distinct
+  states, depth 15, all 5 probes reached), which reports:
+  - `JoinAllSumNoDoubleCompletion`: `JoinAllSum` had no `Running | Completed`
+    state; re-polling after `Poll::Ready` saw all `None` slots and silently
+    returned `Poll::Ready(self.total)` a second time. Reproduced by
+    `context::join_all_sum_tests::join_all_sum_repoll_after_completion_panics`.
+  - `JoinAllSumPanicDropsSiblings` & `NoRepollPanickedChild`: `JoinAllSum`
+    polled `self.futs` in place without moving it out first, so a caught
+    panic left sibling `DispatchFuture` / `DispatchGuard` instances alive
+    during unwind and a re-poll re-polled the panicked child. Reproduced by
+    `context::join_all_sum_tests::join_all_sum_caught_panic_drops_sibling_and_traps_repoll`
+    and `join_all_sum_caught_panic_via_request_scope_drops_sibling_loader_guard`.
+  - `JoinAllSumNoTotalOverflow`: `JoinAllSum` used unchecked `this.total += n`
+    instead of `saturating_add`. Reproduced by
+    `context::join_all_sum_tests::join_all_sum_saturates_total_without_overflow`.
+  - `JoinAllPanicDropsSiblings`, `NoRepollPanickedChild`, and
+    `CompletedFreesStorage`: `JoinAll` polled `self.slots` in place (leaking
+    sibling pending futures and already-resolved `Slot::Ready` values on
+    caught panic and re-polling panicked children on re-poll) and replaced
+    completed slots with `Slot::Taken` in place instead of freeing the `Vec`.
+    Reproduced by
+    `entity::join_all_tests::join_all_caught_panic_drops_sibling_pending_future_and_traps_repoll`
+    and `join_all_caught_panic_drops_already_resolved_values_immediately`.
 - [`SubscriptionScope.tla`](SubscriptionScope.tla) models the dataloader
   scopes of `Server::subscribe` (`execution_request` and `EventLoaders`,
   `src/server.rs` and `src/subscription.rs`) composed with `artemis-core`'s
@@ -281,6 +332,12 @@ npx --yes tla@0.0.11 -continue crates/artemis-server/spec/RequestScope.tla \
 npx --yes tla@0.0.11 -continue crates/artemis-server/spec/asis/RequestScopeAsIs.tla \
   | grep "is violated" | sort | uniq -c
 
+npx --yes tla@0.0.22 -continue crates/artemis-server/spec/JoinAllFutures.tla \
+  | grep "violated" | sort | uniq -c
+
+npx --yes tla@0.0.22 -continue crates/artemis-server/spec/asis/JoinAllFuturesAsIs.tla \
+  | grep "is violated" | sort | uniq -c
+
 npx --yes tla@0.0.11 -continue crates/artemis-server/spec/Pipeline.tla \
   | grep "violated" | sort | uniq -c
 
@@ -302,7 +359,8 @@ npx --yes tla@0.0.11 -continue \
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 13 probes in
-`Build.cfg`, all 11 in `BuildSubscriptions.cfg`, all 12 in `RequestScope.cfg`, all 16 in
+`Build.cfg`, all 11 in `BuildSubscriptions.cfg`, all 12 in `RequestScope.cfg`,
+all 12 in `JoinAllFutures.cfg`, all 16 in
 `Pipeline.cfg` and all 8 in `SubscriptionScope.cfg` must appear; the as-is configuration of `SubscriptionScope` stops at its
 temporal violation, so it lists fewer). Any other name in
 the list is a bug in the code or in the model; drop the `grep` to see its
@@ -311,7 +369,12 @@ shortest counterexample trace. A temporal violation prints `Temporal property
 `NoNoiseOnIncompleteSdl`, `FederationDisabledIsTrue`, `UnknownDirectiveIsTrue`,
 `ServesWhatTheSdlIs` and `EntityLoaderVerified`; `asis/RequestScopeAsIs.tla`
 is expected to list `SpareScopeAlwaysUnused`, `NoCrossServerOrRequestBleed`,
-`NoScopePoisoning` and `NoTlsTeardownPanic` (and all 5 probes); `asis/PipelineAsIs.cfg`
+`NoScopePoisoning` and `NoTlsTeardownPanic` (and all 5 probes);
+`asis/JoinAllFuturesAsIs.tla` is expected to list
+`JoinAllSumNoDoubleCompletion`, `JoinAllSumPanicDropsSiblings`,
+`JoinAllSumNoTotalOverflow`, `JoinAllPanicDropsSiblings`,
+`NoRepollPanickedChild`, and `CompletedFreesStorage` (and all 5 probes);
+`asis/PipelineAsIs.cfg`
 and `asis/PipelineRequestHooksAsIs.cfg` list `QuerylessNotMisanswered` and
 `HandlesPersistedIsTrue`. `Build.tla` takes two to four minutes (124,416
 distinct states: every combination of inputs including incremental-delivery
@@ -321,7 +384,9 @@ distinct states). `BuildSubscriptions.cfg` holds the entity and wiring
 inputs to two and one cases and varies the subscription registration over
 all five cases (51,840 distinct states, under a minute); every input at once
 does not finish in 30 minutes. `RequestScope.tla` takes ~1 second (4,224
-distinct states; `asis/RequestScopeAsIs.tla` 3,700 distinct states), `Pipeline.tla` seconds (5,366) and
+distinct states; `asis/RequestScopeAsIs.tla` 3,700 distinct states),
+`JoinAllFutures.tla` takes <1 second (332 distinct states;
+`asis/JoinAllFuturesAsIs.tla` 466 distinct states), `Pipeline.tla` seconds (5,366) and
 `SubscriptionScope.tla` explores 106,508 in about a minute.
 
 ## Rerun when
@@ -355,6 +420,10 @@ distinct states; `asis/RequestScopeAsIs.tla` 3,700 distinct states), `Pipeline.t
   in `src/server.rs`, or `EventLoaders` in `src/subscription.rs` change; a new
   writer touches `SCOPE_TLS`; or `artemis-core`'s `DispatchDriver` /
   `artemis-dataloader`'s drop behaviour change (rerun their own specs too).
+- `JoinAllFutures.tla`: `join_transition`, `JoinPhase`, `JoinEvent`, or
+  `JoinAction` in `src/join.rs` change; `JoinAllSum` or `RequestScope::dispatch`
+  in `src/context.rs` change; `JoinAll`, `Slot`, `EntityAsyncFn`,
+  `EntityTryAsyncFn`, or `BorrowingEntityAsyncFn` in `src/entity.rs` change.
 
 ## What they do not cover
 
@@ -392,6 +461,13 @@ distinct states; `asis/RequestScopeAsIs.tla` 3,700 distinct states), `Pipeline.t
   directly on the *same* server (`S1`) while `S1`'s `Server::execute` is active
   on the same thread shares `S1`'s `ServerId` and is outside the `Server::execute`
   entry point.
+- `JoinAllFutures.tla` bounds the batch to two slots (also checked at three
+  slots), `MaxSpuriousWakes = 1`, and `MaxRepolls = 1` (also checked at 2 each).
+  It abstracts `JoinAllSum`'s `usize` count arithmetic to `{"0", "1", "MAX"}`
+  and `JoinAll`'s per-slot result payload to `Slot::Ready` presence (whether
+  the value is dropped on unwind or consumed on completion). Internal
+  `DataLoader::dispatch` wave loops and `DispatchGuard` abort semantics are
+  covered by `artemis-dataloader/spec/WaveDispatch.tla` and `BatchWaiters.tla`.
 - `SubscriptionScope.tla` abstracts an event's execution to "loads one key
   through its own registry, from cache or in a wave" and the source to one
   load before each event; waves are atomic (the driver is

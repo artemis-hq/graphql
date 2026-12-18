@@ -15,6 +15,7 @@ use futures_util::FutureExt;
 use crate::context::{EntityCtx, Shared};
 use crate::error::{Error, ErrorPolicy, codes};
 use crate::handler::{AsyncEntityBatchCtxFn, AsyncEntityCtxFn};
+use crate::join::{JoinAction, JoinEvent, JoinPhase, join_transition};
 use crate::local::IntoResolvedValue;
 use crate::value::FromValue;
 
@@ -89,10 +90,7 @@ where
             .into_iter()
             .map(|r| Slot::Pending(Box::pin((self.f)(ctx, r))))
             .collect();
-        Box::pin(JoinAll {
-            slots: futures,
-            policy,
-        })
+        Box::pin(JoinAll::new(futures, policy))
     }
 }
 
@@ -140,24 +138,44 @@ where
                 Err(e) => Slot::Ready(Err(policy.map(e))),
             })
             .collect();
-        Box::pin(JoinAll {
-            slots: futures,
-            policy,
-        })
+        Box::pin(JoinAll::new(futures, policy))
     }
 }
 
 enum Slot<Fut: Future> {
     Pending(Pin<Box<Fut>>),
     Ready(Result<ResolvedValue, FieldError>),
-    Taken,
 }
 
 /// Polls every future of a batch until all are ready, mapping outputs directly
 /// into `Result<ResolvedValue, FieldError>` without an intermediate `Vec`.
-struct JoinAll<'a, Fut: Future> {
-    slots: Vec<Slot<Fut>>,
-    policy: &'a ErrorPolicy,
+///
+/// Governed by [`join_transition`](crate::join::join_transition) and
+/// model-checked by `spec/JoinAllFutures.tla`. `Running` is moved out via
+/// `std::mem::replace(this, Self::Completed)` before polling so any panic
+/// unwinds with `self` already `Completed` and immediately drops every sibling
+/// future, any already-resolved `Slot::Ready` value, and the backing `Vec`.
+enum JoinAll<'a, Fut: Future> {
+    Running {
+        slots: Vec<Slot<Fut>>,
+        policy: &'a ErrorPolicy,
+    },
+    Completed,
+}
+
+impl<'a, Fut: Future> JoinAll<'a, Fut> {
+    #[inline]
+    const fn new(slots: Vec<Slot<Fut>>, policy: &'a ErrorPolicy) -> Self {
+        Self::Running { slots, policy }
+    }
+
+    #[inline]
+    const fn phase(&self) -> JoinPhase {
+        match self {
+            Self::Running { .. } => JoinPhase::Running,
+            Self::Completed => JoinPhase::Completed,
+        }
+    }
 }
 
 impl<Fut: Future> Unpin for JoinAll<'_, Fut> {}
@@ -172,30 +190,75 @@ where
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.as_mut().get_mut();
-        let policy = this.policy;
-        let mut pending = false;
-        for slot in &mut this.slots {
-            if let Slot::Pending(fut) = slot {
-                match fut.as_mut().poll(cx) {
-                    Poll::Ready(Ok(v)) => *slot = Slot::Ready(Ok(v.into_resolved_value())),
-                    Poll::Ready(Err(e)) => *slot = Slot::Ready(Err(policy.map(e.into()))),
-                    Poll::Pending => pending = true,
+        // Move `Running` out before polling: if any representation future
+        // panics and the caller catches the unwind, `this` is already
+        // `Completed` and all sibling futures + ready values drop immediately.
+        let mut prev = std::mem::replace(this, Self::Completed);
+        let Some((phase, action)) = join_transition(prev.phase(), JoinEvent::PollEntered) else {
+            unreachable!("JoinAll::poll invalid phase on PollEntered");
+        };
+        match action {
+            JoinAction::Trap => panic!("JoinAll polled after completion"),
+            JoinAction::PollSlots => {
+                let Self::Running { slots, policy } = &mut prev else {
+                    unreachable!("PollSlots requires Running state");
+                };
+                let policy = *policy;
+                let mut pending = false;
+                for slot in slots.iter_mut() {
+                    if let Slot::Pending(fut) = slot {
+                        match fut.as_mut().poll(cx) {
+                            Poll::Ready(Ok(v)) => {
+                                *slot = Slot::Ready(Ok(v.into_resolved_value()));
+                            }
+                            Poll::Ready(Err(e)) => *slot = Slot::Ready(Err(policy.map(e.into()))),
+                            Poll::Pending => pending = true,
+                        }
+                    }
+                }
+                let event = if pending {
+                    JoinEvent::PassPending
+                } else {
+                    JoinEvent::PassAllReady
+                };
+                let Some((next_phase, next_action)) = join_transition(phase, event) else {
+                    unreachable!("JoinAll::poll invalid pass outcome");
+                };
+                match next_action {
+                    JoinAction::RestorePending => {
+                        *this = prev;
+                        debug_assert_eq!(this.phase(), next_phase);
+                        Poll::Pending
+                    }
+                    JoinAction::FinishReady => {
+                        let Self::Running { slots, .. } = prev else {
+                            unreachable!("FinishReady requires Running state");
+                        };
+                        // `this` is already `Self::Completed`; consume `slots`
+                        // by value so the `Vec` allocation is freed immediately.
+                        let out = slots
+                            .into_iter()
+                            .map(|slot| match slot {
+                                Slot::Ready(v) => v,
+                                Slot::Pending(_) => {
+                                    unreachable!("JoinAll FinishReady with pending slot")
+                                }
+                            })
+                            .collect();
+                        debug_assert_eq!(this.phase(), next_phase);
+                        Poll::Ready(Ok(out))
+                    }
+                    JoinAction::PollSlots
+                    | JoinAction::UnwindCompleted
+                    | JoinAction::Dispose
+                    | JoinAction::Trap => unreachable!("unexpected action after PollSlots"),
                 }
             }
+            JoinAction::RestorePending
+            | JoinAction::FinishReady
+            | JoinAction::UnwindCompleted
+            | JoinAction::Dispose => unreachable!("unexpected action on PollEntered"),
         }
-        if pending {
-            return Poll::Pending;
-        }
-        Poll::Ready(Ok(this
-            .slots
-            .iter_mut()
-            .map(|slot| match std::mem::replace(slot, Slot::Taken) {
-                Slot::Ready(v) => v,
-                Slot::Pending(_) | Slot::Taken => {
-                    unreachable!("JoinAll polled after completion")
-                }
-            })
-            .collect()))
     }
 }
 
@@ -278,7 +341,7 @@ impl<R: AsyncEntityResolver> EntityResolver for BorrowingEntityAsyncFn<R> {
                 .into_iter()
                 .map(|r| Slot::Pending(Box::pin(self.resolver.resolve(&ctx, r))))
                 .collect();
-            JoinAll { slots, policy }.await
+            JoinAll::new(slots, policy).await
         })
     }
 }
@@ -480,5 +543,234 @@ where
                 }
             }
         }))
+    }
+}
+
+#[cfg(test)]
+mod join_all_tests {
+    use std::any::Any;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::Waker;
+
+    use artemis_core::{ObjectField, TypedObject};
+
+    use super::*;
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct TrackedObject {
+        _drop_flag: DropFlag,
+    }
+    impl TypedObject for TrackedObject {
+        fn type_name(&self) -> &'static str {
+            "Tracked"
+        }
+        fn field(&self, _name: &str) -> Option<ObjectField<'_>> {
+            None
+        }
+        fn to_value_object(&self) -> artemis_core::OrderedMap<String, Value> {
+            artemis_core::OrderedMap::new()
+        }
+        fn as_any(&self) -> &(dyn Any + Send + Sync) {
+            self
+        }
+        fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+            self
+        }
+    }
+
+    enum TestChild {
+        Ready(Option<Result<ResolvedValue, Error>>),
+        Delayed {
+            ready: Arc<AtomicBool>,
+            value: Option<Result<ResolvedValue, Error>>,
+        },
+        Pending {
+            _drop_flag: DropFlag,
+        },
+        Panic(Arc<AtomicUsize>),
+    }
+
+    impl Future for TestChild {
+        type Output = Result<ResolvedValue, Error>;
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let this = self.get_mut();
+            match this {
+                Self::Ready(val) => Poll::Ready(val.take().expect("ready polled once")),
+                Self::Delayed { ready, value } => {
+                    if ready.load(Ordering::SeqCst) {
+                        Poll::Ready(value.take().expect("delayed ready once"))
+                    } else {
+                        Poll::Pending
+                    }
+                }
+                Self::Pending { .. } => Poll::Pending,
+                Self::Panic(polls) => {
+                    polls.fetch_add(1, Ordering::SeqCst);
+                    panic!("boom in entity child");
+                }
+            }
+        }
+    }
+
+    fn panic_message(payload: &(dyn Any + Send)) -> String {
+        if let Some(s) = payload.downcast_ref::<&str>() {
+            (*s).to_owned()
+        } else if let Some(s) = payload.downcast_ref::<String>() {
+            s.clone()
+        } else {
+            String::new()
+        }
+    }
+
+    /// Bug 4a: A caught panic inside `JoinAll::poll` must immediately drop
+    /// sibling pending futures during unwind and trap subsequent re-polls
+    /// without re-polling the panicked child.
+    #[test]
+    fn join_all_caught_panic_drops_sibling_pending_future_and_traps_repoll() {
+        let sibling_dropped = Arc::new(AtomicBool::new(false));
+        let panicker_polls = Arc::new(AtomicUsize::new(0));
+        let policy = ErrorPolicy::default();
+
+        let mut fut = JoinAll::new(
+            vec![
+                Slot::Pending(Box::pin(TestChild::Panic(Arc::clone(&panicker_polls)))),
+                Slot::Pending(Box::pin(TestChild::Pending {
+                    _drop_flag: DropFlag(Arc::clone(&sibling_dropped)),
+                })),
+            ],
+            &policy,
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let first = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut fut).poll(&mut cx)));
+        assert!(first.is_err(), "expected panic from slot 0");
+        assert_eq!(fut.phase(), JoinPhase::Completed);
+        assert!(
+            sibling_dropped.load(Ordering::SeqCst),
+            "sibling pending future must be dropped immediately during unwind while JoinAll is still alive"
+        );
+
+        let repoll = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut fut).poll(&mut cx)));
+        let payload = repoll.expect_err("re-poll after caught panic must panic");
+        let msg = panic_message(payload.as_ref());
+        assert!(
+            msg.contains("JoinAll polled after completion"),
+            "expected completed panic, got {msg:?}"
+        );
+        assert_eq!(
+            panicker_polls.load(Ordering::SeqCst),
+            1,
+            "panicked child future must never be re-polled"
+        );
+    }
+
+    /// Bug 4b: When slot 0 already resolved (`Slot::Ready`) and slot 1 panics
+    /// during `JoinAll::poll`, slot 0's resolved value must also drop
+    /// immediately during unwind while `JoinAll` is still alive.
+    #[test]
+    fn join_all_caught_panic_drops_already_resolved_values_immediately() {
+        let ready_dropped = Arc::new(AtomicBool::new(false));
+        let panicker_polls = Arc::new(AtomicUsize::new(0));
+        let policy = ErrorPolicy::default();
+
+        let tracked = ResolvedValue::new(Value::Typed(Arc::new(TrackedObject {
+            _drop_flag: DropFlag(Arc::clone(&ready_dropped)),
+        })));
+        let mut fut = JoinAll::new(
+            vec![
+                Slot::Pending(Box::pin(TestChild::Ready(Some(Ok(tracked))))),
+                Slot::Pending(Box::pin(TestChild::Panic(Arc::clone(&panicker_polls)))),
+            ],
+            &policy,
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let first = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut fut).poll(&mut cx)));
+        assert!(first.is_err(), "expected panic from slot 1");
+        assert_eq!(fut.phase(), JoinPhase::Completed);
+        assert!(
+            ready_dropped.load(Ordering::SeqCst),
+            "already-resolved Slot::Ready value must drop immediately during unwind"
+        );
+
+        let repoll = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut fut).poll(&mut cx)));
+        let payload = repoll.expect_err("re-poll after caught panic must panic");
+        let msg = panic_message(payload.as_ref());
+        assert!(
+            msg.contains("JoinAll polled after completion"),
+            "expected completed panic, got {msg:?}"
+        );
+        assert_eq!(
+            panicker_polls.load(Ordering::SeqCst),
+            1,
+            "panicked child future must never be re-polled"
+        );
+    }
+
+    /// Normal multi-poll completion, `EntityTryAsyncFn` pre-ready slots, and
+    /// empty-batch completion all transition to `Completed` and trap re-polls.
+    #[test]
+    fn join_all_completion_pre_ready_and_repoll_trap() {
+        let policy = ErrorPolicy::default();
+        let ready = Arc::new(AtomicBool::new(false));
+        let mut cx = Context::from_waker(Waker::noop());
+
+        let mut fut = JoinAll::new(
+            vec![
+                Slot::Pending(Box::pin(TestChild::Delayed {
+                    ready: Arc::clone(&ready),
+                    value: Some(Ok(ResolvedValue::new(Value::Int(1)))),
+                })),
+                Slot::Ready(Err(FieldError::new("setup error"))),
+            ],
+            &policy,
+        );
+
+        assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending));
+        assert_eq!(fut.phase(), JoinPhase::Running);
+
+        ready.store(true, Ordering::SeqCst);
+        let Poll::Ready(Ok(items)) = Pin::new(&mut fut).poll(&mut cx) else {
+            panic!("expected Ready(Ok(_))");
+        };
+        assert_eq!(fut.phase(), JoinPhase::Completed);
+        assert_eq!(items.len(), 2);
+        assert!(items[0].is_ok());
+        assert!(items[1].is_err());
+
+        let repoll = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut fut).poll(&mut cx)));
+        let payload = repoll.expect_err("re-poll after completion must panic");
+        assert!(panic_message(payload.as_ref()).contains("JoinAll polled after completion"));
+
+        // All-pre-ready slots (e.g. EntityTryAsyncFn where all setup calls errored).
+        let mut all_ready: JoinAll<'_, TestChild> = JoinAll::new(
+            vec![
+                Slot::Ready(Err(FieldError::new("e1"))),
+                Slot::Ready(Err(FieldError::new("e2"))),
+            ],
+            &policy,
+        );
+        let Poll::Ready(Ok(items)) = Pin::new(&mut all_ready).poll(&mut cx) else {
+            panic!("expected Ready(Ok(_)) for all-pre-ready slots");
+        };
+        assert_eq!(items.len(), 2);
+        assert_eq!(all_ready.phase(), JoinPhase::Completed);
+        assert!(catch_unwind(AssertUnwindSafe(|| Pin::new(&mut all_ready).poll(&mut cx))).is_err());
+
+        // Empty batch also completes once and traps on re-poll.
+        let mut empty: JoinAll<'_, TestChild> = JoinAll::new(Vec::new(), &policy);
+        assert!(matches!(
+            Pin::new(&mut empty).poll(&mut cx),
+            Poll::Ready(Ok(ref v)) if v.is_empty()
+        ));
+        assert!(catch_unwind(AssertUnwindSafe(|| Pin::new(&mut empty).poll(&mut cx))).is_err());
     }
 }

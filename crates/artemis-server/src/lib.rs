@@ -129,6 +129,7 @@ mod entity;
 mod error;
 mod handler;
 mod id;
+mod join;
 mod lifecycle;
 mod loaders;
 mod local;
