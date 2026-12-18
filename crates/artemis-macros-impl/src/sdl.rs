@@ -816,32 +816,302 @@ impl SchemaSource {
     }
 }
 
-/// A file's (mtime, size): the same staleness test as Cargo's own
-/// fingerprints.
-type FileStamp = (Option<SystemTime>, u64);
-
-fn stamp_of(meta: &std::fs::Metadata) -> FileStamp {
-    (meta.modified().ok(), meta.len())
+/// A file's `(mtime, size)`: the same staleness fingerprint as Cargo's own
+/// fingerprints. Only constructible when both `metadata()` and
+/// `Metadata::modified()` succeed, so missing/unreadable files and
+/// filesystems without mtime are represented as `Option<FileStamp>::None`
+/// and can never produce a false cache hit.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct FileStamp {
+    modified: SystemTime,
+    len: u64,
 }
 
-fn file_stamp(path: &Path) -> FileStamp {
-    std::fs::metadata(path).map_or((None, 0), |m| stamp_of(&m))
+fn stamp_of(meta: &std::fs::Metadata) -> Option<FileStamp> {
+    Some(FileStamp {
+        modified: meta.modified().ok()?,
+        len: meta.len(),
+    })
 }
 
-/// `Some(stamp)` if `path` exists and is a regular (non-directory) file.
+/// `Some(stamp)` if `path` exists and its mtime is readable.
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = std::fs::metadata(path).ok()?;
+    stamp_of(&meta)
+}
+
+/// `Some(stamp)` if `path` exists, is a regular (non-directory) file, and
+/// its mtime is readable.
 fn regular_file_stamp(path: &Path) -> Option<FileStamp> {
     let meta = std::fs::metadata(path).ok()?;
-    (!meta.is_dir()).then(|| stamp_of(&meta))
+    (!meta.is_dir()).then(|| stamp_of(&meta)).flatten()
 }
 
-struct ConfigEntry {
+/// Maximum number of entries retained in each process-global proc-macro
+/// cache (`CONFIG` and `CACHE`), preventing unbounded growth in long-lived
+/// proc-macro servers such as `rust-analyzer`.
+const MAX_CACHE_ENTRIES: usize = 256;
+
+/// Lifecycle state of a single cache slot (`spec/MacroSdlCache.tla`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SlotStatus {
+    /// No valid value cached (absent or invalidated after an error or
+    /// uncacheable read).
+    Empty,
+    /// A verified `(stamp, value)` pair is cached.
+    Ready,
+}
+
+/// Result of comparing a live filesystem stamp against a cached stamp
+/// (`spec/MacroSdlCache.tla`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StampMatch {
+    /// Live stamp was readable and equaled the cached stamp.
+    Matched,
+    /// Live stamp was readable and differed from the cached stamp.
+    Mismatched,
+    /// `metadata()` or `Metadata::modified()` failed (file missing,
+    /// unreadable, or filesystem has no mtime).
+    Unavailable,
+}
+
+/// Decision for a cache lookup (`CheckHit` in `spec/MacroSdlCache.tla`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum LookupOutcome {
+    /// Reuse the cached value without reading disk.
+    Hit,
+    /// Proceed to read and parse from disk.
+    Reload,
+}
+
+/// Pure `const fn` hit/reload rule (`CheckHit` in `spec/MacroSdlCache.tla`).
+/// A hit requires both a `Ready` slot and a readable, matching live stamp.
+const fn check_cached_hit(status: SlotStatus, stamp_match: StampMatch) -> LookupOutcome {
+    match (status, stamp_match) {
+        (SlotStatus::Ready, StampMatch::Matched) => LookupOutcome::Hit,
+        (SlotStatus::Ready, StampMatch::Mismatched | StampMatch::Unavailable)
+        | (
+            SlotStatus::Empty,
+            StampMatch::Matched | StampMatch::Mismatched | StampMatch::Unavailable,
+        ) => LookupOutcome::Reload,
+    }
+}
+
+/// Whether a completed read produced a consistent, cacheable stamp
+/// (`VerifyReadStamp` in `spec/MacroSdlCache.tla`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum StampVerdict {
+    /// Pre-read and post-read stamps were both available and equal.
+    Consistent,
+    /// Pre-read or post-read stamp was unavailable, or the file changed
+    /// between pre-read stat and post-read stat (TOCTOU).
+    Uncacheable,
+}
+
+/// Pure `const fn` post-read stamp verification (`VerifyReadStamp` in
+/// `spec/MacroSdlCache.tla`).
+const fn verify_read_stamp(pre_valid: bool, post_valid: bool, stamps_equal: bool) -> StampVerdict {
+    match (pre_valid, post_valid, stamps_equal) {
+        (true, true, true) => StampVerdict::Consistent,
+        _ => StampVerdict::Uncacheable,
+    }
+}
+
+/// Event sent to a cache slot after a reload finishes (`spec/MacroSdlCache.tla`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum CommitEvent {
+    /// Read + parse succeeded and `verify_read_stamp` returned `Consistent`.
+    StoreConsistent,
+    /// Read + parse succeeded, but `verify_read_stamp` returned `Uncacheable`.
+    StoreUncacheable,
+    /// Stat/collect, read, or parse failed with an error.
+    LoadFailed,
+}
+
+/// Effect of applying a `CommitEvent` to a cache slot (`spec/MacroSdlCache.tla`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum SlotAction {
+    /// Store the verified `(stamp, value)` and advance `generation`.
+    WriteAndBump,
+    /// Clear the cached `(stamp, value)` (transitioning to `Empty`) and
+    /// advance `generation`.
+    InvalidateAndBump,
+    /// Leave the slot and `generation` untouched.
+    Ignore,
+}
+
+/// Result of `transition_slot` (`TransitionSlot` in `spec/MacroSdlCache.tla`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+struct SlotTransition {
+    next_status: SlotStatus,
+    action: SlotAction,
+}
+
+/// Pure `const fn` transition table for cache slot commits
+/// (`TransitionSlot` in `spec/MacroSdlCache.tla`).
+const fn transition_slot(
+    status: SlotStatus,
+    gen_matches: bool,
+    event: CommitEvent,
+) -> SlotTransition {
+    match (status, gen_matches, event) {
+        (SlotStatus::Empty | SlotStatus::Ready, true, CommitEvent::StoreConsistent) => {
+            SlotTransition {
+                next_status: SlotStatus::Ready,
+                action: SlotAction::WriteAndBump,
+            }
+        }
+        (SlotStatus::Ready, true, CommitEvent::StoreUncacheable | CommitEvent::LoadFailed) => {
+            SlotTransition {
+                next_status: SlotStatus::Empty,
+                action: SlotAction::InvalidateAndBump,
+            }
+        }
+        (SlotStatus::Empty, true, CommitEvent::StoreUncacheable | CommitEvent::LoadFailed) => {
+            SlotTransition {
+                next_status: SlotStatus::Empty,
+                action: SlotAction::Ignore,
+            }
+        }
+        (status, false, _) => SlotTransition {
+            next_status: status,
+            action: SlotAction::Ignore,
+        },
+    }
+}
+
+/// Concrete payload of a cache slot: data only exists in `Ready`, making
+/// invalid combinations (such as a cached value without a verified stamp)
+/// unrepresentable.
+#[derive(Clone)]
+enum SlotState<S, V> {
+    Empty,
+    Ready { stamp: S, value: V },
+}
+
+impl<S, V> SlotState<S, V> {
+    const fn status(&self) -> SlotStatus {
+        match self {
+            Self::Empty => SlotStatus::Empty,
+            Self::Ready { .. } => SlotStatus::Ready,
+        }
+    }
+}
+
+struct CacheSlot<K, S, V> {
+    key: K,
+    generation: u64,
+    state: SlotState<S, V>,
+}
+
+struct CacheTable<K, S, V> {
+    entries: Vec<CacheSlot<K, S, V>>,
+    next_gen: u64,
+    absent_gen: u64,
+    max_entries: usize,
+}
+
+impl<K, S, V> CacheTable<K, S, V> {
+    const fn new(max_entries: usize) -> Self {
+        Self {
+            entries: Vec::new(),
+            next_gen: 1,
+            absent_gen: 0,
+            max_entries,
+        }
+    }
+
+    fn alloc_gen(&mut self) -> u64 {
+        let g = self.next_gen;
+        self.next_gen = self.next_gen.wrapping_add(1).max(1);
+        g
+    }
+
+    fn evict_one_if_full(&mut self) {
+        if self.max_entries == 0 || self.entries.len() < self.max_entries {
+            return;
+        }
+        let idx = self
+            .entries
+            .iter()
+            .position(|e| matches!(e.state, SlotState::Empty))
+            .unwrap_or(0);
+        self.entries.remove(idx);
+        self.absent_gen = self.alloc_gen();
+    }
+
+    fn apply_commit(
+        &mut self,
+        find: impl Fn(&K) -> bool,
+        make_key: impl FnOnce() -> K,
+        observed_gen: u64,
+        event: CommitEvent,
+        payload: Option<(S, V)>,
+    ) {
+        if let Some(slot_idx) = self.entries.iter().position(|e| find(&e.key)) {
+            let status = self.entries[slot_idx].state.status();
+            let gen_matches = observed_gen == self.entries[slot_idx].generation;
+            let tr = transition_slot(status, gen_matches, event);
+            match tr.action {
+                SlotAction::WriteAndBump => {
+                    let (stamp, value) = payload.expect("StoreConsistent supplies payload");
+                    let new_gen = self.alloc_gen();
+                    let slot = &mut self.entries[slot_idx];
+                    slot.generation = new_gen;
+                    slot.state = SlotState::Ready { stamp, value };
+                }
+                SlotAction::InvalidateAndBump => {
+                    let new_gen = self.alloc_gen();
+                    let slot = &mut self.entries[slot_idx];
+                    slot.generation = new_gen;
+                    slot.state = SlotState::Empty;
+                }
+                SlotAction::Ignore => {}
+            }
+            debug_assert_eq!(self.entries[slot_idx].state.status(), tr.next_status);
+        } else {
+            let gen_matches = observed_gen == self.absent_gen;
+            let tr = transition_slot(SlotStatus::Empty, gen_matches, event);
+            match tr.action {
+                SlotAction::WriteAndBump => {
+                    if self.max_entries == 0 {
+                        return;
+                    }
+                    let (stamp, value) = payload.expect("StoreConsistent supplies payload");
+                    self.evict_one_if_full();
+                    let new_gen = self.alloc_gen();
+                    self.entries.push(CacheSlot {
+                        key: make_key(),
+                        generation: new_gen,
+                        state: SlotState::Ready { stamp, value },
+                    });
+                }
+                SlotAction::InvalidateAndBump | SlotAction::Ignore => {}
+            }
+        }
+    }
+}
+
+impl<K, S, V> Default for CacheTable<K, S, V> {
+    fn default() -> Self {
+        Self::new(MAX_CACHE_ENTRIES)
+    }
+}
+
+/// Lock a process-global cache mutex, recovering cleanly if a prior panic
+/// poisoned it rather than disabling caching for the life of the process.
+fn lock_cache<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+struct ConfigKey {
     manifest_dir: PathBuf,
     manifest_path: Arc<PathBuf>,
-    stamp: FileStamp,
-    found: Option<Arc<[String]>>,
 }
 
-type ConfigCache = Mutex<Vec<ConfigEntry>>;
+type ConfigCache = Mutex<CacheTable<ConfigKey, FileStamp, Option<Arc<[String]>>>>;
 
 type CrateConfig = (Option<Arc<[String]>>, Arc<PathBuf>);
 
@@ -852,40 +1122,109 @@ type CrateConfig = (Option<Arc<[String]>>, Arc<PathBuf>);
 fn crate_schema(manifest_dir: &Path) -> Result<CrateConfig, String> {
     static CONFIG: OnceLock<ConfigCache> = OnceLock::new();
     let cache = CONFIG.get_or_init(Mutex::default);
+    crate_schema_with(cache, manifest_dir, file_stamp, |path| {
+        std::fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", path.display()))
+    })
+}
+
+fn crate_schema_with(
+    cache: &ConfigCache,
+    manifest_dir: &Path,
+    mut stat: impl FnMut(&Path) -> Option<FileStamp>,
+    mut read: impl FnMut(&Path) -> Result<String, String>,
+) -> Result<CrateConfig, String> {
     // Fast path: reuse the cached `<dir>/Cargo.toml` PathBuf and check its
     // stamp with a single `stat` and zero path allocations.
-    let cached = cache.lock().ok().and_then(|entries| {
-        entries
+    let (observed_gen, manifest_path, cached) = {
+        let table = lock_cache(cache);
+        if let Some(slot) = table
+            .entries
             .iter()
-            .find(|e| e.manifest_dir == manifest_dir)
-            .map(|e| (Arc::clone(&e.manifest_path), e.stamp, e.found.clone()))
-    });
-    let (manifest_path, stamp) = if let Some((path, cached_stamp, found)) = cached {
-        let stamp = file_stamp(&path);
-        if stamp == cached_stamp {
-            return Ok((found, path));
-        }
-        (path, stamp)
-    } else {
-        let path = Arc::new(manifest_dir.join("Cargo.toml"));
-        let stamp = file_stamp(&path);
-        (path, stamp)
-    };
-    let text = std::fs::read_to_string(&*manifest_path)
-        .map_err(|e| format!("cannot read {}: {e}", manifest_path.display()))?;
-    let found: Option<Arc<[String]>> = parse_crate_config(&text)?.map(Arc::from);
-    if let Ok(mut entries) = cache.lock() {
-        if let Some(entry) = entries.iter_mut().find(|e| e.manifest_dir == manifest_dir) {
-            entry.stamp = stamp;
-            entry.found.clone_from(&found);
+            .find(|e| e.key.manifest_dir == manifest_dir)
+        {
+            let cached = match &slot.state {
+                SlotState::Empty => None,
+                SlotState::Ready { stamp, value } => Some((*stamp, value.clone())),
+            };
+            (slot.generation, Arc::clone(&slot.key.manifest_path), cached)
         } else {
-            entries.push(ConfigEntry {
+            (
+                table.absent_gen,
+                Arc::new(manifest_dir.join("Cargo.toml")),
+                None,
+            )
+        }
+    };
+
+    let pre_stamp = stat(&manifest_path);
+    let (status, stamp_match) = match (&cached, pre_stamp) {
+        (Some((cached_stamp, _)), Some(live)) if live == *cached_stamp => {
+            (SlotStatus::Ready, StampMatch::Matched)
+        }
+        (Some(_), Some(_)) => (SlotStatus::Ready, StampMatch::Mismatched),
+        (Some(_), None) => (SlotStatus::Ready, StampMatch::Unavailable),
+        (None, Some(_)) => (SlotStatus::Empty, StampMatch::Mismatched),
+        (None, None) => (SlotStatus::Empty, StampMatch::Unavailable),
+    };
+    if check_cached_hit(status, stamp_match) == LookupOutcome::Hit {
+        let (_, found) = cached.expect("Hit only when Ready");
+        return Ok((found, manifest_path));
+    }
+
+    let commit_err = |cache: &ConfigCache| {
+        let mut table = lock_cache(cache);
+        table.apply_commit(
+            |k| k.manifest_dir == manifest_dir,
+            || ConfigKey {
                 manifest_dir: manifest_dir.to_owned(),
                 manifest_path: Arc::clone(&manifest_path),
-                stamp,
-                found: found.clone(),
-            });
+            },
+            observed_gen,
+            CommitEvent::LoadFailed,
+            None,
+        );
+    };
+
+    let text = match read(&manifest_path) {
+        Ok(t) => t,
+        Err(e) => {
+            commit_err(cache);
+            return Err(e);
         }
+    };
+    let found: Option<Arc<[String]>> = match parse_crate_config(&text) {
+        Ok(parsed) => parsed.map(Arc::from),
+        Err(e) => {
+            commit_err(cache);
+            return Err(e);
+        }
+    };
+
+    let post_stamp = stat(&manifest_path);
+    let verdict = verify_read_stamp(
+        pre_stamp.is_some(),
+        post_stamp.is_some(),
+        pre_stamp == post_stamp,
+    );
+    let (event, payload) = match (verdict, pre_stamp) {
+        (StampVerdict::Consistent, Some(verified)) => (
+            CommitEvent::StoreConsistent,
+            Some((verified, found.clone())),
+        ),
+        _ => (CommitEvent::StoreUncacheable, None),
+    };
+    {
+        let mut table = lock_cache(cache);
+        table.apply_commit(
+            |k| k.manifest_dir == manifest_dir,
+            || ConfigKey {
+                manifest_dir: manifest_dir.to_owned(),
+                manifest_path: Arc::clone(&manifest_path),
+            },
+            observed_gen,
+            event,
+            payload,
+        );
     }
     Ok((found, manifest_path))
 }
@@ -962,7 +1301,7 @@ pub fn parse_crate_config(toml: &str) -> Result<Option<Vec<String>>, String> {
 /// from the same `metadata` call.
 fn collect_files(
     path: &Path,
-    out: &mut Vec<(PathBuf, FileStamp)>,
+    out: &mut Vec<(PathBuf, Option<FileStamp>)>,
     saw_dir: &mut bool,
 ) -> Result<(), String> {
     let Ok(meta) = std::fs::metadata(path) else {
@@ -977,7 +1316,7 @@ fn collect_files(
 fn collect_with_meta(
     path: &Path,
     meta: &std::fs::Metadata,
-    out: &mut Vec<(PathBuf, FileStamp)>,
+    out: &mut Vec<(PathBuf, Option<FileStamp>)>,
     saw_dir: &mut bool,
 ) -> Result<(), String> {
     if meta.is_dir() {
@@ -1008,36 +1347,117 @@ fn collect_with_meta(
 
 type Stamp = Arc<[(PathBuf, FileStamp)]>;
 
-struct SchemaCacheEntry {
+struct SchemaKey {
     manifest_dir: PathBuf,
     paths: Vec<String>,
+}
+
+#[derive(Clone)]
+struct SchemaValue {
     has_dir: bool,
-    stamp: Stamp,
     schema: Schema,
 }
 
-type SchemaCache = Mutex<Vec<SchemaCacheEntry>>;
+type SchemaCache = Mutex<CacheTable<SchemaKey, Stamp, SchemaValue>>;
 
 /// Load and index `paths` (relative to `manifest_dir`), reusing the index
 /// of an earlier expansion in the same compilation while no file changed.
 fn load_cached(manifest_dir: &Path, paths: &[String]) -> Result<Schema, String> {
     static CACHE: OnceLock<SchemaCache> = OnceLock::new();
     let cache = CACHE.get_or_init(Mutex::default);
+    load_cached_with(
+        cache,
+        manifest_dir,
+        paths,
+        regular_file_stamp,
+        collect_files,
+        |f, name| {
+            std::fs::read_to_string(f).map_err(|e| format!("cannot read schema file {name}: {e}"))
+        },
+    )
+}
 
-    // Fast path: for file-only entries, verify each cached file's stamp
-    // with one `metadata` call and zero path/Vec/String allocations.
-    let cached = cache.lock().ok().and_then(|entries| {
-        entries
-            .iter()
-            .find(|e| e.manifest_dir == manifest_dir && e.paths.as_slice() == paths)
-            .map(|e| (e.has_dir, Arc::clone(&e.stamp), e.schema.clone()))
-    });
-    if let Some((false, ref stamp, ref schema)) = cached
-        && stamp.iter().all(|(p, s)| regular_file_stamp(p) == Some(*s))
+fn lookup_schema_slot(
+    cache: &SchemaCache,
+    manifest_dir: &Path,
+    paths: &[String],
+) -> (u64, Option<(bool, Stamp, Schema)>) {
+    let table = lock_cache(cache);
+    if let Some(slot) = table
+        .entries
+        .iter()
+        .find(|e| e.key.manifest_dir == manifest_dir && e.key.paths.as_slice() == paths)
     {
-        return Ok(schema.clone());
+        let cached = match &slot.state {
+            SlotState::Empty => None,
+            SlotState::Ready { stamp, value } => {
+                Some((value.has_dir, Arc::clone(stamp), value.schema.clone()))
+            }
+        };
+        (slot.generation, cached)
+    } else {
+        (table.absent_gen, None)
     }
+}
 
+fn commit_schema_slot(
+    cache: &SchemaCache,
+    manifest_dir: &Path,
+    paths: &[String],
+    observed_gen: u64,
+    event: CommitEvent,
+    payload: Option<(Stamp, SchemaValue)>,
+) {
+    let mut table = lock_cache(cache);
+    table.apply_commit(
+        |k| k.manifest_dir == manifest_dir && k.paths.as_slice() == paths,
+        || SchemaKey {
+            manifest_dir: manifest_dir.to_owned(),
+            paths: paths.to_vec(),
+        },
+        observed_gen,
+        event,
+        payload,
+    );
+}
+
+fn check_file_only_stamp_hit(
+    stamp: &[(PathBuf, FileStamp)],
+    regular_stat: &mut impl FnMut(&Path) -> Option<FileStamp>,
+) -> LookupOutcome {
+    let mut stamp_match = StampMatch::Matched;
+    for (p, expected) in stamp {
+        match regular_stat(p) {
+            None => {
+                stamp_match = StampMatch::Unavailable;
+                break;
+            }
+            Some(actual) if actual != *expected => {
+                stamp_match = StampMatch::Mismatched;
+                break;
+            }
+            Some(_) => {}
+        }
+    }
+    check_cached_hit(SlotStatus::Ready, stamp_match)
+}
+
+struct CollectedSchemaFiles {
+    roots: Vec<PathBuf>,
+    root_ranges: Vec<std::ops::Range<usize>>,
+    stamped: Vec<(PathBuf, Option<FileStamp>)>,
+    saw_dir: bool,
+}
+
+fn collect_schema_files(
+    manifest_dir: &Path,
+    paths: &[String],
+    collect: &mut impl FnMut(
+        &Path,
+        &mut Vec<(PathBuf, Option<FileStamp>)>,
+        &mut bool,
+    ) -> Result<(), String>,
+) -> Result<CollectedSchemaFiles, String> {
     let roots: Vec<PathBuf> = paths.iter().map(|p| manifest_dir.join(p)).collect();
     let mut stamped = Vec::new();
     let mut saw_dir = false;
@@ -1045,7 +1465,7 @@ fn load_cached(manifest_dir: &Path, paths: &[String]) -> Result<Schema, String> 
     let mut root_ranges = Vec::with_capacity(roots.len());
     for (given, root) in paths.iter().zip(&roots) {
         let before = stamped.len();
-        collect_files(root, &mut stamped, &mut saw_dir).map_err(|e| {
+        collect(root, &mut stamped, &mut saw_dir).map_err(|e| {
             e.replace(
                 &root.display().to_string(),
                 &format!("`{given}` ({})", root.display()),
@@ -1063,22 +1483,33 @@ fn load_cached(manifest_dir: &Path, paths: &[String]) -> Result<Schema, String> 
                 .join(", ")
         ));
     }
-    if let Some((_, ref cached_stamp, ref schema)) = cached
-        && cached_stamp.as_ref() == stamped.as_slice()
+    Ok(CollectedSchemaFiles {
+        roots,
+        root_ranges,
+        stamped,
+        saw_dir,
+    })
+}
+
+fn read_and_parse_schema_files(
+    paths: &[String],
+    collected: &CollectedSchemaFiles,
+    read: &mut impl FnMut(&Path, &str) -> Result<String, String>,
+) -> Result<SchemaIndex, String> {
+    let mut texts = Vec::with_capacity(collected.stamped.len());
+    for ((given, root), range) in paths
+        .iter()
+        .zip(&collected.roots)
+        .zip(&collected.root_ranges)
     {
-        return Ok(schema.clone());
-    }
-    let mut texts = Vec::with_capacity(stamped.len());
-    for ((given, root), range) in paths.iter().zip(&roots).zip(root_ranges) {
-        for (f, _) in &stamped[range] {
+        for (f, _) in &collected.stamped[range.clone()] {
             let name = match f.strip_prefix(root) {
                 Ok(rest) if !rest.as_os_str().is_empty() => {
                     format!("{}/{}", given.trim_end_matches('/'), rest.display())
                 }
                 _ => given.clone(),
             };
-            let text = std::fs::read_to_string(f)
-                .map_err(|e| format!("cannot read schema file {name}: {e}"))?;
+            let text = read(f, &name)?;
             texts.push((name, text));
         }
     }
@@ -1086,30 +1517,770 @@ fn load_cached(manifest_dir: &Path, paths: &[String]) -> Result<Schema, String> 
         .iter()
         .map(|(n, t)| (n.as_str(), t.as_str()))
         .collect();
-    let index = SchemaIndex::parse(&sources).map_err(|e| format!("invalid SDL: {e}"))?;
-    let files: Vec<PathBuf> = stamped.iter().map(|(p, _)| p.clone()).collect();
-    let stamp: Stamp = Arc::from(stamped);
+    SchemaIndex::parse(&sources).map_err(|e| format!("invalid SDL: {e}"))
+}
+
+fn load_cached_with(
+    cache: &SchemaCache,
+    manifest_dir: &Path,
+    paths: &[String],
+    mut regular_stat: impl FnMut(&Path) -> Option<FileStamp>,
+    mut collect: impl FnMut(
+        &Path,
+        &mut Vec<(PathBuf, Option<FileStamp>)>,
+        &mut bool,
+    ) -> Result<(), String>,
+    mut read: impl FnMut(&Path, &str) -> Result<String, String>,
+) -> Result<Schema, String> {
+    // Fast path: for file-only entries, verify each cached file's stamp
+    // with one `metadata` call and zero path/Vec/String allocations.
+    let (observed_gen, cached) = lookup_schema_slot(cache, manifest_dir, paths);
+    if let Some((false, ref stamp, ref schema)) = cached
+        && check_file_only_stamp_hit(stamp, &mut regular_stat) == LookupOutcome::Hit
+    {
+        return Ok(schema.clone());
+    }
+
+    let collected = match collect_schema_files(manifest_dir, paths, &mut collect) {
+        Ok(c) => c,
+        Err(e) => {
+            commit_schema_slot(
+                cache,
+                manifest_dir,
+                paths,
+                observed_gen,
+                CommitEvent::LoadFailed,
+                None,
+            );
+            return Err(e);
+        }
+    };
+
+    let pre_stamps: Option<Vec<(PathBuf, FileStamp)>> = collected
+        .stamped
+        .iter()
+        .map(|(p, s)| s.map(|fs| (p.clone(), fs)))
+        .collect();
+    if let Some((_, ref cached_stamp, ref schema)) = cached {
+        let stamp_match = match &pre_stamps {
+            None => StampMatch::Unavailable,
+            Some(ps) if cached_stamp.as_ref() == ps.as_slice() => StampMatch::Matched,
+            Some(_) => StampMatch::Mismatched,
+        };
+        if check_cached_hit(SlotStatus::Ready, stamp_match) == LookupOutcome::Hit {
+            return Ok(schema.clone());
+        }
+    }
+
+    let index = match read_and_parse_schema_files(paths, &collected, &mut read) {
+        Ok(idx) => idx,
+        Err(e) => {
+            commit_schema_slot(
+                cache,
+                manifest_dir,
+                paths,
+                observed_gen,
+                CommitEvent::LoadFailed,
+                None,
+            );
+            return Err(e);
+        }
+    };
+
+    // Post-read stamp verification: only cache if every read file still has
+    // the exact same valid stamp as before reading (prevents TOCTOU pairs).
+    let post_stamps: Option<Vec<(PathBuf, FileStamp)>> = collected
+        .stamped
+        .iter()
+        .map(|(p, _)| regular_stat(p).map(|fs| (p.clone(), fs)))
+        .collect();
+    let stamps_equal = match (&pre_stamps, &post_stamps) {
+        (Some(pre), Some(post)) => pre == post,
+        _ => false,
+    };
+    let verdict = verify_read_stamp(pre_stamps.is_some(), post_stamps.is_some(), stamps_equal);
+
+    let files: Vec<PathBuf> = collected.stamped.into_iter().map(|(p, _)| p).collect();
     let schema = Schema {
         index: Arc::new(index),
         files: Arc::new(files),
     };
-    if let Ok(mut entries) = cache.lock() {
-        if let Some(entry) = entries
-            .iter_mut()
-            .find(|e| e.manifest_dir == manifest_dir && e.paths.as_slice() == paths)
-        {
-            entry.has_dir = saw_dir;
-            entry.stamp = stamp;
-            entry.schema = schema.clone();
-        } else {
-            entries.push(SchemaCacheEntry {
-                manifest_dir: manifest_dir.to_owned(),
-                paths: paths.to_vec(),
-                has_dir: saw_dir,
-                stamp,
-                schema: schema.clone(),
-            });
+    let (event, payload) = match (verdict, pre_stamps) {
+        (StampVerdict::Consistent, Some(verified)) => (
+            CommitEvent::StoreConsistent,
+            Some((
+                Arc::from(verified),
+                SchemaValue {
+                    has_dir: collected.saw_dir,
+                    schema: schema.clone(),
+                },
+            )),
+        ),
+        _ => (CommitEvent::StoreUncacheable, None),
+    };
+    commit_schema_slot(cache, manifest_dir, paths, observed_gen, event, payload);
+    Ok(schema)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    fn stamp(secs: u64, len: u64) -> FileStamp {
+        FileStamp {
+            modified: SystemTime::UNIX_EPOCH + Duration::from_secs(secs),
+            len,
         }
     }
-    Ok(schema)
+
+    /// Exhaustive table-driven pinning test asserting that `check_cached_hit`
+    /// (6 rows), `verify_read_stamp` (8 rows), and `transition_slot` (12 rows)
+    /// agree row-for-row with `spec/MacroSdlCache.tla`.
+    #[test]
+    fn cache_state_machine_tables_agree_with_model() {
+        let statuses = [SlotStatus::Empty, SlotStatus::Ready];
+        let matches = [
+            StampMatch::Matched,
+            StampMatch::Mismatched,
+            StampMatch::Unavailable,
+        ];
+        let mut hit_rows = 0;
+        for status in statuses {
+            for stamp_match in matches {
+                hit_rows += 1;
+                let expected = if status == SlotStatus::Ready && stamp_match == StampMatch::Matched
+                {
+                    LookupOutcome::Hit
+                } else {
+                    LookupOutcome::Reload
+                };
+                assert_eq!(
+                    check_cached_hit(status, stamp_match),
+                    expected,
+                    "check_cached_hit({status:?}, {stamp_match:?})"
+                );
+            }
+        }
+        assert_eq!(hit_rows, 6);
+
+        let mut verify_rows = 0;
+        for pre_valid in [false, true] {
+            for post_valid in [false, true] {
+                for stamps_equal in [false, true] {
+                    verify_rows += 1;
+                    let expected = if pre_valid && post_valid && stamps_equal {
+                        StampVerdict::Consistent
+                    } else {
+                        StampVerdict::Uncacheable
+                    };
+                    assert_eq!(
+                        verify_read_stamp(pre_valid, post_valid, stamps_equal),
+                        expected,
+                        "verify_read_stamp({pre_valid}, {post_valid}, {stamps_equal})"
+                    );
+                }
+            }
+        }
+        assert_eq!(verify_rows, 8);
+
+        let events = [
+            CommitEvent::StoreConsistent,
+            CommitEvent::StoreUncacheable,
+            CommitEvent::LoadFailed,
+        ];
+        let mut slot_rows = 0;
+        for status in statuses {
+            for gen_matches in [false, true] {
+                for event in events {
+                    slot_rows += 1;
+                    let expected = match (status, gen_matches, event) {
+                        (_, false, _) => SlotTransition {
+                            next_status: status,
+                            action: SlotAction::Ignore,
+                        },
+                        (
+                            SlotStatus::Empty | SlotStatus::Ready,
+                            true,
+                            CommitEvent::StoreConsistent,
+                        ) => SlotTransition {
+                            next_status: SlotStatus::Ready,
+                            action: SlotAction::WriteAndBump,
+                        },
+                        (
+                            SlotStatus::Ready,
+                            true,
+                            CommitEvent::StoreUncacheable | CommitEvent::LoadFailed,
+                        ) => SlotTransition {
+                            next_status: SlotStatus::Empty,
+                            action: SlotAction::InvalidateAndBump,
+                        },
+                        (
+                            SlotStatus::Empty,
+                            true,
+                            CommitEvent::StoreUncacheable | CommitEvent::LoadFailed,
+                        ) => SlotTransition {
+                            next_status: SlotStatus::Empty,
+                            action: SlotAction::Ignore,
+                        },
+                    };
+                    assert_eq!(
+                        transition_slot(status, gen_matches, event),
+                        expected,
+                        "transition_slot({status:?}, {gen_matches}, {event:?})"
+                    );
+                }
+            }
+        }
+        assert_eq!(slot_rows, 12);
+    }
+
+    /// Bug 1 (`NoStaleOverwrite`): a slower thread reading v1 must not overwrite
+    /// a newer v2 entry committed by a concurrent thread in `CONFIG`.
+    #[test]
+    fn config_concurrent_stale_overwrite_does_not_regress() {
+        let cache = Arc::new(ConfigCache::default());
+        let dir = PathBuf::from("/virtual/crate");
+        let (t1_read_done_tx, t1_read_done_rx) = mpsc::channel();
+        let (t2_done_tx, t2_done_rx) = mpsc::channel();
+
+        let c1 = Arc::clone(&cache);
+        let d1 = dir.clone();
+        let t1 = std::thread::spawn(move || {
+            crate_schema_with(
+                &c1,
+                &d1,
+                |_| Some(stamp(1, 10)),
+                |_| {
+                    t1_read_done_tx.send(()).unwrap();
+                    t2_done_rx.recv().unwrap();
+                    Ok("[package.metadata.artemis]\nschema = \"v1.graphql\"\n".to_owned())
+                },
+            )
+            .unwrap()
+        });
+
+        t1_read_done_rx.recv().unwrap();
+
+        // Thread 2 reads newer v2 and commits it first.
+        let (found2, _) = crate_schema_with(
+            &cache,
+            &dir,
+            |_| Some(stamp(2, 20)),
+            |_| Ok("[package.metadata.artemis]\nschema = \"v2.graphql\"\n".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(found2.as_deref(), Some(&["v2.graphql".to_owned()][..]));
+
+        // Let thread 1 finish its stale commit.
+        t2_done_tx.send(()).unwrap();
+        let _ = t1.join().unwrap();
+
+        // A subsequent lookup at v2 must be a cache HIT returning v2 (not regressed to v1).
+        let reads = AtomicUsize::new(0);
+        let (found3, _) = crate_schema_with(
+            &cache,
+            &dir,
+            |_| Some(stamp(2, 20)),
+            |_| {
+                reads.fetch_add(1, Ordering::SeqCst);
+                Ok("[package.metadata.artemis]\nschema = \"v2.graphql\"\n".to_owned())
+            },
+        )
+        .unwrap();
+        assert_eq!(found3.as_deref(), Some(&["v2.graphql".to_owned()][..]));
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "stale thread overwrote v2 cache entry with v1"
+        );
+    }
+
+    /// Bug 1 (`NoStaleOverwrite`): a slower thread reading v1 must not overwrite
+    /// a newer v2 entry committed by a concurrent thread in `CACHE`.
+    #[test]
+    fn schema_concurrent_stale_overwrite_does_not_regress() {
+        let cache = Arc::new(SchemaCache::default());
+        let dir = PathBuf::from("/virtual/crate");
+        let paths = vec!["schema.graphql".to_owned()];
+        let (t1_read_done_tx, t1_read_done_rx) = mpsc::channel();
+        let (t2_done_tx, t2_done_rx) = mpsc::channel();
+
+        let c1 = Arc::clone(&cache);
+        let d1 = dir.clone();
+        let p1 = paths.clone();
+        let t1 = std::thread::spawn(move || {
+            load_cached_with(
+                &c1,
+                &d1,
+                &p1,
+                |_| Some(stamp(1, 10)),
+                |root, out, _| {
+                    out.push((root.to_owned(), Some(stamp(1, 10))));
+                    Ok(())
+                },
+                |_, _| {
+                    t1_read_done_tx.send(()).unwrap();
+                    t2_done_rx.recv().unwrap();
+                    Ok("type Query { v1: Int }".to_owned())
+                },
+            )
+            .unwrap()
+        });
+
+        t1_read_done_rx.recv().unwrap();
+
+        // Thread 2 loads and commits newer v2 first.
+        let s2 = load_cached_with(
+            &cache,
+            &dir,
+            &paths,
+            |_| Some(stamp(2, 20)),
+            |root, out, _| {
+                out.push((root.to_owned(), Some(stamp(2, 20))));
+                Ok(())
+            },
+            |_, _| Ok("type Query { v2: Int }".to_owned()),
+        )
+        .unwrap();
+        assert!(s2.index.get("Query").unwrap().field("v2").is_some());
+
+        // Let thread 1 finish its stale commit.
+        t2_done_tx.send(()).unwrap();
+        let _ = t1.join().unwrap();
+
+        // Subsequent lookup at v2 must HIT cached v2 (no reload, no regression).
+        let reads = AtomicUsize::new(0);
+        let s3 = load_cached_with(
+            &cache,
+            &dir,
+            &paths,
+            |_| Some(stamp(2, 20)),
+            |root, out, _| {
+                out.push((root.to_owned(), Some(stamp(2, 20))));
+                Ok(())
+            },
+            |_, _| {
+                reads.fetch_add(1, Ordering::SeqCst);
+                Ok("type Query { v2: Int }".to_owned())
+            },
+        )
+        .unwrap();
+        assert!(s3.index.get("Query").unwrap().field("v2").is_some());
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            0,
+            "stale thread overwrote v2 schema cache entry with v1"
+        );
+    }
+
+    /// Bug 2 (`CacheStampMatchesContent`): concurrent edit between stat and read
+    /// must not cache `(old_stamp, new_content)` in `CONFIG`.
+    #[test]
+    fn config_stat_before_read_toctou_does_not_cache_mismatched_pair() {
+        let cache = ConfigCache::default();
+        let dir = PathBuf::from("/virtual/crate");
+        let stat_calls = AtomicUsize::new(0);
+        // Pre-read stat sees stamp 1; disk mutates to stamp 2 before read_to_string.
+        let (found, _) = crate_schema_with(
+            &cache,
+            &dir,
+            |_| {
+                let n = stat_calls.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Some(stamp(1, 10))
+                } else {
+                    Some(stamp(2, 20))
+                }
+            },
+            |_| Ok("[package.metadata.artemis]\nschema = \"v2.graphql\"\n".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(found.as_deref(), Some(&["v2.graphql".to_owned()][..]));
+
+        // If `(stamp 1, v2)` was mistakenly cached, a lookup observing stamp 1 would
+        // get a false hit returning `v2`!
+        let (found2, _) = crate_schema_with(
+            &cache,
+            &dir,
+            |_| Some(stamp(1, 10)),
+            |_| Ok("[package.metadata.artemis]\nschema = \"v1.graphql\"\n".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(
+            found2.as_deref(),
+            Some(&["v1.graphql".to_owned()][..]),
+            "TOCTOU cached mismatched (stamp 1, v2) pair"
+        );
+    }
+
+    /// Bug 2 (`CacheStampMatchesContent`): concurrent edit between `collect_files`
+    /// and `read_to_string` must not cache `(old_stamp, new_content)` in `CACHE`.
+    #[test]
+    fn schema_stat_before_read_toctou_does_not_cache_mismatched_pair() {
+        let cache = SchemaCache::default();
+        let dir = PathBuf::from("/virtual/crate");
+        let paths = vec!["schema.graphql".to_owned()];
+
+        // collect_files captures stamp 1; disk mutates to stamp 2 before read_to_string.
+        let s = load_cached_with(
+            &cache,
+            &dir,
+            &paths,
+            |_| Some(stamp(2, 20)),
+            |root, out, _| {
+                out.push((root.to_owned(), Some(stamp(1, 10))));
+                Ok(())
+            },
+            |_, _| Ok("type Query { v2: Int }".to_owned()),
+        )
+        .unwrap();
+        assert!(s.index.get("Query").unwrap().field("v2").is_some());
+
+        // A lookup observing stamp 1 must NOT get a false hit returning v2!
+        let s2 = load_cached_with(
+            &cache,
+            &dir,
+            &paths,
+            |_| Some(stamp(1, 10)),
+            |root, out, _| {
+                out.push((root.to_owned(), Some(stamp(1, 10))));
+                Ok(())
+            },
+            |_, _| Ok("type Query { v1: Int }".to_owned()),
+        )
+        .unwrap();
+        assert!(
+            s2.index.get("Query").unwrap().field("v1").is_some(),
+            "TOCTOU cached mismatched (stamp 1, v2) schema pair"
+        );
+    }
+
+    /// Bug 3 (`NoSentinelStampCached` + `NoFalseHitOnMissingOrUnreadable`):
+    /// transient `metadata()` failure producing `None` followed by successful
+    /// read must not cache a sentinel and cause a false hit when the file is later deleted.
+    #[test]
+    fn config_failed_metadata_never_caches_sentinel_or_false_hits_on_delete() {
+        let cache = ConfigCache::default();
+        let dir = PathBuf::from("/virtual/crate");
+
+        // Call 1: metadata() transiently fails -> None, read_to_string succeeds.
+        let (found1, _) = crate_schema_with(
+            &cache,
+            &dir,
+            |_| None,
+            |_| Ok("[package.metadata.artemis]\nschema = \"a.graphql\"\n".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(found1.as_deref(), Some(&["a.graphql".to_owned()][..]));
+
+        // Call 2: file is deleted (metadata() fails -> None, read fails).
+        let res2 = crate_schema_with(
+            &cache,
+            &dir,
+            |_| None,
+            |_| Err("cannot read Cargo.toml: not found".to_owned()),
+        );
+        assert!(
+            res2.is_err(),
+            "deleted Cargo.toml got a false cache hit via unavailable stamp"
+        );
+    }
+
+    /// Bug 4a (`NoStaleEntryRetainedOnError`): an error reloading a previously
+    /// cached `CONFIG` entry must invalidate the stale entry.
+    #[test]
+    fn config_error_evicts_stale_entry() {
+        let cache = ConfigCache::default();
+        let dir = PathBuf::from("/virtual/crate");
+
+        // Populate cache at stamp 1.
+        let (found1, _) = crate_schema_with(
+            &cache,
+            &dir,
+            |_| Some(stamp(1, 10)),
+            |_| Ok("[package.metadata.artemis]\nschema = \"v1.graphql\"\n".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(found1.as_deref(), Some(&["v1.graphql".to_owned()][..]));
+
+        // Disk is edited to invalid config (stamp 2) -> reload fails.
+        let err = crate_schema_with(
+            &cache,
+            &dir,
+            |_| Some(stamp(2, 20)),
+            |_| Ok("[package.metadata.artemis]\nschema = 123\n".to_owned()),
+        );
+        assert!(err.is_err());
+
+        // Even if a subsequent check sees stamp 1 again (e.g. coarse mtime / revert),
+        // the stale entry must have been evicted so read is invoked.
+        let reads = AtomicUsize::new(0);
+        let _ = crate_schema_with(
+            &cache,
+            &dir,
+            |_| Some(stamp(1, 10)),
+            |_| {
+                reads.fetch_add(1, Ordering::SeqCst);
+                Ok("[package.metadata.artemis]\nschema = \"v1.graphql\"\n".to_owned())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "stale CONFIG entry was retained after an error"
+        );
+    }
+
+    /// Bug 4a (`NoStaleEntryRetainedOnError`): an error reloading a previously
+    /// cached `CACHE` entry must invalidate the stale entry.
+    #[test]
+    fn schema_error_evicts_stale_entry() {
+        let cache = SchemaCache::default();
+        let dir = PathBuf::from("/virtual/crate");
+        let paths = vec!["schema.graphql".to_owned()];
+
+        // Populate cache at stamp 1.
+        let _ = load_cached_with(
+            &cache,
+            &dir,
+            &paths,
+            |_| Some(stamp(1, 10)),
+            |root, out, _| {
+                out.push((root.to_owned(), Some(stamp(1, 10))));
+                Ok(())
+            },
+            |_, _| Ok("type Query { v1: Int }".to_owned()),
+        )
+        .unwrap();
+
+        // Disk is edited to invalid SDL (stamp 2) -> reload fails.
+        let err = load_cached_with(
+            &cache,
+            &dir,
+            &paths,
+            |_| Some(stamp(2, 20)),
+            |root, out, _| {
+                out.push((root.to_owned(), Some(stamp(2, 20))));
+                Ok(())
+            },
+            |_, _| Ok("type Query { broken".to_owned()),
+        );
+        assert!(err.is_err());
+
+        // Subsequent check seeing stamp 1 must reload (stale entry evicted).
+        let reads = AtomicUsize::new(0);
+        let _ = load_cached_with(
+            &cache,
+            &dir,
+            &paths,
+            |_| Some(stamp(1, 10)),
+            |root, out, _| {
+                out.push((root.to_owned(), Some(stamp(1, 10))));
+                Ok(())
+            },
+            |_, _| {
+                reads.fetch_add(1, Ordering::SeqCst);
+                Ok("type Query { v1: Int }".to_owned())
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "stale CACHE entry was retained after an error"
+        );
+    }
+
+    /// A stale thread whose reload fails after another thread already committed
+    /// a newer valid entry must NOT evict the newer valid entry.
+    #[test]
+    fn stale_error_does_not_evict_newer_commit() {
+        let cache = Arc::new(ConfigCache::default());
+        let dir = PathBuf::from("/virtual/crate");
+        let _ = crate_schema_with(
+            &cache,
+            &dir,
+            |_| Some(stamp(1, 10)),
+            |_| Ok("[package.metadata.artemis]\nschema = \"v1.graphql\"\n".to_owned()),
+        )
+        .unwrap();
+
+        let (t1_started_tx, t1_started_rx) = mpsc::channel();
+        let (t2_done_tx, t2_done_rx) = mpsc::channel();
+        let c1 = Arc::clone(&cache);
+        let d1 = dir.clone();
+        let t1 = std::thread::spawn(move || {
+            crate_schema_with(
+                &c1,
+                &d1,
+                |_| Some(stamp(2, 20)),
+                |_| {
+                    t1_started_tx.send(()).unwrap();
+                    t2_done_rx.recv().unwrap();
+                    Err("transient read error on v2".to_owned())
+                },
+            )
+        });
+
+        t1_started_rx.recv().unwrap();
+
+        // Thread 2 commits valid v3 while thread 1 is paused before failing.
+        let (found3, _) = crate_schema_with(
+            &cache,
+            &dir,
+            |_| Some(stamp(3, 30)),
+            |_| Ok("[package.metadata.artemis]\nschema = \"v3.graphql\"\n".to_owned()),
+        )
+        .unwrap();
+        assert_eq!(found3.as_deref(), Some(&["v3.graphql".to_owned()][..]));
+
+        t2_done_tx.send(()).unwrap();
+        assert!(t1.join().unwrap().is_err());
+
+        // Cached v3 must still be intact (HIT, 0 reads).
+        let reads = AtomicUsize::new(0);
+        let (found_hit, _) = crate_schema_with(
+            &cache,
+            &dir,
+            |_| Some(stamp(3, 30)),
+            |_| {
+                reads.fetch_add(1, Ordering::SeqCst);
+                Ok("[package.metadata.artemis]\nschema = \"v3.graphql\"\n".to_owned())
+            },
+        )
+        .unwrap();
+        assert_eq!(found_hit.as_deref(), Some(&["v3.graphql".to_owned()][..]));
+        assert_eq!(reads.load(Ordering::SeqCst), 0);
+    }
+
+    /// Bug 4b (`PoisonDoesNotDisableCache`): a poisoned `CONFIG` mutex must
+    /// recover instead of silently disabling caching forever.
+    #[test]
+    fn config_poisoned_mutex_recovers_and_caches() {
+        let cache = Arc::new(ConfigCache::default());
+        let poison_ref = Arc::clone(&cache);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_ref.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(cache.is_poisoned());
+
+        let dir = PathBuf::from("/virtual/crate");
+        let reads = AtomicUsize::new(0);
+        for _ in 0..2 {
+            let _ = crate_schema_with(
+                &cache,
+                &dir,
+                |_| Some(stamp(1, 10)),
+                |_| {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    Ok("[package.metadata.artemis]\nschema = \"a.graphql\"\n".to_owned())
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "poisoned CONFIG mutex disabled caching permanently"
+        );
+    }
+
+    /// Bug 4b (`PoisonDoesNotDisableCache`): a poisoned `CACHE` mutex must
+    /// recover instead of silently disabling caching forever.
+    #[test]
+    fn schema_poisoned_mutex_recovers_and_caches() {
+        let cache = Arc::new(SchemaCache::default());
+        let poison_ref = Arc::clone(&cache);
+        let _ = std::thread::spawn(move || {
+            let _guard = poison_ref.lock().unwrap();
+            panic!("intentional poison");
+        })
+        .join();
+        assert!(cache.is_poisoned());
+
+        let dir = PathBuf::from("/virtual/crate");
+        let paths = vec!["schema.graphql".to_owned()];
+        let reads = AtomicUsize::new(0);
+        for _ in 0..2 {
+            let _ = load_cached_with(
+                &cache,
+                &dir,
+                &paths,
+                |_| Some(stamp(1, 10)),
+                |root, out, _| {
+                    out.push((root.to_owned(), Some(stamp(1, 10))));
+                    Ok(())
+                },
+                |_, _| {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    Ok("type Query { ok: Int }".to_owned())
+                },
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            reads.load(Ordering::SeqCst),
+            1,
+            "poisoned CACHE mutex disabled caching permanently"
+        );
+    }
+
+    /// Cache table respects `max_entries` bound and rejects pre-eviction stale
+    /// commits via `absent_gen`.
+    #[test]
+    fn cache_table_eviction_bounds_growth_and_rejects_pre_eviction_commit() {
+        let mut table: CacheTable<usize, u64, u64> = CacheTable::new(2);
+        let gen0 = table.absent_gen;
+
+        table.apply_commit(
+            |&k| k == 1,
+            || 1,
+            gen0,
+            CommitEvent::StoreConsistent,
+            Some((1, 10)),
+        );
+        table.apply_commit(
+            |&k| k == 2,
+            || 2,
+            gen0,
+            CommitEvent::StoreConsistent,
+            Some((2, 20)),
+        );
+        assert_eq!(table.entries.len(), 2);
+        let key1_gen = table.entries[0].generation;
+
+        // Inserting key 3 evicts key 1 and bumps absent_gen.
+        table.apply_commit(
+            |&k| k == 3,
+            || 3,
+            gen0,
+            CommitEvent::StoreConsistent,
+            Some((3, 30)),
+        );
+        assert_eq!(table.entries.len(), 2);
+        assert!(table.entries.iter().all(|e| e.key != 1));
+
+        // A stale commit for evicted key 1 (carrying key1_gen or gen0) is ignored.
+        table.apply_commit(
+            |&k| k == 1,
+            || 1,
+            key1_gen,
+            CommitEvent::StoreConsistent,
+            Some((1, 99)),
+        );
+        table.apply_commit(
+            |&k| k == 1,
+            || 1,
+            gen0,
+            CommitEvent::StoreConsistent,
+            Some((1, 99)),
+        );
+        assert!(table.entries.iter().all(|e| e.key != 1));
+    }
 }

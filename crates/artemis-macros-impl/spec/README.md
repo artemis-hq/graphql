@@ -117,6 +117,29 @@ lookups.
   IDE's expansion (`IdeUpToDate`). Pinned by
   `sdl::tests::decide_source_agrees_with_the_model` (6 rows, and Cargo.toml
   read exactly when the model reads it).
+- [`MacroSdlCache.tla`](MacroSdlCache.tla): concurrency and filesystem
+  staleness lifecycle of the two process-global proc-macro caches in
+  `src/sdl.rs` (`CONFIG` / `crate_schema_with` and `CACHE` /
+  `load_cached_with`), driven by three pure `const fn` tables
+  (`check_cached_hit`, `verify_read_stamp`, `transition_slot`), an explicit
+  `SlotState<S, V>` (`Empty | Ready { stamp, value }`) paired with monotonic
+  slot generations (`CacheTable`), `Option<FileStamp>` (requiring both
+  `metadata()` and `Metadata::modified()`, eliminating the `(None, 0)`
+  sentinel), post-read stamp verification, bounded entry eviction
+  (`MAX_CACHE_ENTRIES = 256` with `absent_gen`), and mutex poison recovery
+  via `PoisonError::into_inner`. Models two concurrent worker threads, up to
+  two filesystem edits (valid edit, invalid edit, deletion), up to three
+  invocations, transient `metadata()` failures, and mutex poisoning. Rules:
+  `NoStaleOverwrite` (a slower worker never overwrites a newer cached
+  version), `CacheStampMatchesContent` (every `Ready` slot's stamp matches
+  the content version it was parsed from), `NoSentinelStampCached` (an
+  unavailable stamp is never cached), `EmptySlotHasNoPayload`,
+  `NoFalseHitOnMissingOrUnreadable` (missing/unreadable files never get a
+  hit), and `NoStaleEntryRetainedOnError` (errors evict the observed stale
+  `Ready` slot without clobbering newer concurrent commits). Pinned by
+  `sdl::tests::cache_state_machine_tables_agree_with_model` (6 + 8 + 12
+  rows) and the concurrency/TOCTOU/sentinel/error/poison/eviction tests in
+  `sdl::tests`.
 - [`Expansion.tla`](Expansion.tla): what one invocation reports and emits
   when something is wrong, per kind (free function, `#[resolvers]` method,
   the six unified derives in `src/derive/*.rs`, and code-first `#[object]`
@@ -246,6 +269,19 @@ The as-is models in [`asis/`](asis/) are the code before this pass (PR
   `Box<Self>` impls), and `UncheckedDoesNotRequireGraphQLType` (`union.rs` /
   `interface.rs` `#[graphql(unchecked)]` variants still emitted
   `GraphQLType` / `OutputType` calls in `IntoValue` and `register`).
+- `asis/MacroSdlCacheAsIs.tla` captures the pre-fix proc-macro `CONFIG` and
+  `CACHE` caches in `src/sdl.rs` (45,087 distinct states, depth 16): violates
+  `NoStaleOverwrite` (lock-release-stat-read-unconditional-overwrite allowed
+  a slower thread reading v1 to overwrite a newer v2 entry),
+  `CacheStampMatchesContent` (stat-before-read TOCTOU cached `(old_stamp,
+  new_content)` without post-read stamp verification),
+  `NoSentinelStampCached` and `NoFalseHitOnMissingOrUnreadable` (`file_stamp`
+  returned `(None, 0)` on `metadata()` failure; caching it after a
+  succeeding read caused later deleted/unreadable files to match `(None, 0)`
+  and return stale config), `NoStaleEntryRetainedOnError` (returning `Err`
+  left previously cached stale entries intact), and
+  `PoisonDoesNotDisableCache` (`cache.lock().ok()` silently disabled caching
+  forever once poisoned). Reproduced by the 9 tests in `sdl::tests`.
 
 Every violation is reproduced by a test that fails on the pre-fix code:
 `tests/implicit_states.rs` (11 tests), `sdl::tests::
@@ -261,7 +297,7 @@ Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched
 by `npx`.
 
 ```bash
-for spec in AttrArgs Params ObjectAttrs SchemaSource Expansion InputFields EntityJoin; do
+for spec in AttrArgs Params ObjectAttrs SchemaSource MacroSdlCache Expansion InputFields EntityJoin; do
   npx --yes tla@0.0.15 -continue crates/artemis-macros-impl/spec/$spec.tla \
     | grep -E "is violated|was violated" | sort | uniq -c
 done
@@ -274,8 +310,8 @@ model; drop the `grep` to see its shortest counterexample. A temporal
 violation prints `Temporal property ... was violated`. The as-is models
 (`asis/*AsIs.tla`) are expected to list the rules above. Sizes: AttrArgs
 3,224 rows, Params 248,904, ObjectAttrs 3,129, SchemaSource 6,611 states
-(3 edits), Expansion 1,562, InputFields 16, EntityJoin 416; each runs in
-seconds.
+(3 edits), MacroSdlCache 42,635 states (2 workers, 2 edits, 3 calls),
+Expansion 1,562, InputFields 16, EntityJoin 416; each runs in seconds.
 
 ## Rerun when
 
@@ -298,6 +334,10 @@ seconds.
 - `SchemaSource.tla`: `decide_source`, `crate_schema`, `load_cached` or
   `Loaded::tracking` (`src/sdl.rs`) change; a new schema origin is
   added; Cargo starts or stops fingerprinting `[package.metadata]`.
+- `MacroSdlCache.tla`: `FileStamp`, `file_stamp`, `regular_file_stamp`,
+  `check_cached_hit`, `verify_read_stamp`, `transition_slot`, `CacheTable`,
+  `lock_cache`, `crate_schema_with`, or `load_cached_with` (`src/sdl.rs`)
+  change.
 - `Expansion.tla`: `function` / `resolvers` / `plan_registration`
   (`src/item.rs`), `decide_stream_hint` / `misplaced_stream`, or any unified
   derive (`src/derive/{simple_object,input_object,enumeration,scalar,union,interface,attrs}.rs`)
@@ -312,6 +352,7 @@ seconds.
 
 - Bounds: two parameters per function (a conflict needs two), argument
   lists of up to three positional items, three edits in `SchemaSource`,
+  two concurrent workers / two edits / three invocations in `MacroSdlCache`,
   three representations in `EntityJoin`.
 - rustc's own type errors on a role's extraction (`#[arg] x: Ctx<'_>`:
   no `FromValue`; `#[local] x: &mut T`: `&T` vs `&mut T`) are spanned on
