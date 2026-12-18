@@ -20,13 +20,12 @@
 
 use std::any::{Any, TypeId, type_name};
 use std::borrow::Cow;
-use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
@@ -41,6 +40,9 @@ use artemis_parser as ast;
 
 use crate::error::{Error, ErrorPolicy};
 use crate::loaders::{LoaderFactory, LoaderKey, ScopedLoader};
+use crate::scope::{
+    LookupSource, RequestScope, ScopeMatch, ServerId, decide_lookup, with_active_scope,
+};
 use crate::sdl::FnvBuildHasher;
 use crate::value::{FromValue, FromValueRef};
 
@@ -133,10 +135,12 @@ impl ScopedLoaders {
     fn get_typed<L: BatchLoader + 'static>(&self, idx: usize) -> Option<DataLoader<L>> {
         let loader: &dyn ScopedLoader = match self {
             Self::Single(l) => {
-                debug_assert_eq!(idx, 0);
+                if idx != 0 {
+                    return None;
+                }
                 l.as_ref()
             }
-            Self::Many(ls) => ls[idx].as_ref(),
+            Self::Many(ls) => ls.get(idx)?.as_ref(),
         };
         (loader as &dyn Any)
             .downcast_ref::<DataLoader<L>>()
@@ -146,6 +150,7 @@ impl ScopedLoaders {
 
 /// State shared by all requests of a server.
 pub(crate) struct Shared {
+    pub(crate) server_id: ServerId,
     pub(crate) app: AppData,
     pub(crate) policy: ErrorPolicy,
     pub(crate) loaders: Box<[LoaderFactory]>,
@@ -196,6 +201,7 @@ impl Shared {
             m
         });
         Self {
+            server_id: ServerId::next(),
             app,
             policy,
             loaders: loaders.into_boxed_slice(),
@@ -254,51 +260,6 @@ impl Shared {
 /// whenever a request carries non-empty `extensions`.
 pub(crate) struct RequestExtensions(pub(crate) OrderedMap<String, Value>);
 
-/// Per-request dataloader scope and [`BatchDispatcher`].
-///
-/// The loader instances are instantiated lazily on the first [`Ctx::loader`]
-/// or [`EntityCtx::loader`] call so requests and subscription events that touch
-/// no dataloader pay zero loader allocations, and idle subscriptions whose
-/// subscribe resolver uses no loader retain none.
-///
-/// For [`crate::Server::execute`], unused scopes are recycled per thread and
-/// bound via a poll-scoped thread-local guard instead of being inserted into
-/// [`RequestData`], so requests that touch no dataloader pay zero scope and
-/// zero `RequestData` allocations. Subscriptions and incremental streams keep
-/// storing the scope in [`RequestData`] because their streams are polled
-/// directly by callers.
-///
-/// It is also the request's [`BatchDispatcher`]: `artemis-core`'s executor
-/// calls it whenever the frontier of resolvers has yielded with loads
-/// queued, so each level of the query becomes one batch per loader.
-pub(crate) struct RequestScope {
-    loaders: OnceLock<ScopedLoaders>,
-}
-
-impl RequestScope {
-    #[inline]
-    pub(crate) const fn new() -> Self {
-        Self {
-            loaders: OnceLock::new(),
-        }
-    }
-
-    #[inline]
-    pub(crate) fn is_unused(&self) -> bool {
-        self.loaders.get().is_none()
-    }
-
-    #[inline]
-    fn loaders_if_init(&self) -> Option<&ScopedLoaders> {
-        self.loaders.get()
-    }
-
-    #[inline]
-    fn loaders(&self, shared: &Shared, data: &RequestData) -> &ScopedLoaders {
-        self.loaders.get_or_init(|| shared.new_scoped_loaders(data))
-    }
-}
-
 pub(crate) const INST_STRIPES: usize = 16;
 
 static NEXT_INST_STRIPE: AtomicUsize = AtomicUsize::new(0);
@@ -306,86 +267,12 @@ static NEXT_INST_STRIPE: AtomicUsize = AtomicUsize::new(0);
 thread_local! {
     static THREAD_INST_STRIPE: usize =
         NEXT_INST_STRIPE.fetch_add(1, Ordering::Relaxed) & (INST_STRIPES - 1);
-    static ACTIVE_SCOPE: RefCell<Option<Arc<RequestScope>>> = const { RefCell::new(None) };
-    static SPARE_SCOPE: Cell<Option<Arc<RequestScope>>> = const { Cell::new(None) };
 }
 
 /// Per-thread stripe index for [`crate::server::ServerInner::inst_stripes`].
 #[inline]
 pub(crate) fn thread_inst_stripe() -> usize {
-    THREAD_INST_STRIPE.with(|&i| i)
-}
-
-/// Take a pristine [`RequestScope`] from the current thread's spare slot (or
-/// allocate a fresh one).
-#[inline]
-pub(crate) fn take_spare_scope() -> Arc<RequestScope> {
-    SPARE_SCOPE.with(|slot| slot.take().unwrap_or_else(|| Arc::new(RequestScope::new())))
-}
-
-/// Return an unused [`RequestScope`] to the current thread's spare slot when
-/// execution has released all other references.
-#[inline]
-fn recycle_scope(scope: Arc<RequestScope>) {
-    if scope.is_unused() && Arc::strong_count(&scope) == 1 {
-        let _ = SPARE_SCOPE.try_with(|slot| {
-            slot.set(Some(scope));
-        });
-    }
-}
-
-/// Owns a [`Server::execute`](crate::Server::execute) request's scope handle
-/// and recycles it on drop if no loader was initialized.
-pub(crate) struct RecycleScope(pub(crate) Option<Arc<RequestScope>>);
-
-impl Drop for RecycleScope {
-    #[inline]
-    fn drop(&mut self) {
-        if let Some(scope) = self.0.take() {
-            recycle_scope(scope);
-        }
-    }
-}
-
-/// Poll-scoped RAII guard binding the executing request's [`RequestScope`] to
-/// the current thread without `Arc` refcount traffic.
-pub(crate) struct ScopeGuard<'a> {
-    slot: &'a mut Option<Arc<RequestScope>>,
-    prev: Option<Arc<RequestScope>>,
-    active: bool,
-}
-
-impl<'a> ScopeGuard<'a> {
-    #[inline]
-    pub(crate) fn enter(slot: &'a mut Option<Arc<RequestScope>>) -> Self {
-        let Some(current) = slot.take() else {
-            return Self {
-                slot,
-                prev: None,
-                active: false,
-            };
-        };
-        let prev = ACTIVE_SCOPE.with(|cell| cell.borrow_mut().replace(current));
-        Self {
-            slot,
-            prev,
-            active: true,
-        }
-    }
-}
-
-impl Drop for ScopeGuard<'_> {
-    #[inline]
-    fn drop(&mut self) {
-        if self.active {
-            let prev = self.prev.take();
-            let current = ACTIVE_SCOPE
-                .try_with(|cell| std::mem::replace(&mut *cell.borrow_mut(), prev))
-                .ok()
-                .flatten();
-            *self.slot = current;
-        }
-    }
+    THREAD_INST_STRIPE.try_with(|&i| i).unwrap_or(0)
 }
 
 static EMPTY_EXTENSIONS: OrderedMap<String, Value> = OrderedMap::new();
@@ -599,17 +486,22 @@ fn loader_at<L>(data: &RequestData, shared: &Shared, idx: usize) -> Option<DataL
 where
     L: BatchLoader + 'static,
 {
-    // Subscriptions and incremental streams store their scope in `RequestData`
-    // (checked first so a subscription event polled inside `Server::execute`
-    // always sees its own event scope). When `data` is empty (the common case
-    // for `Server::execute`), `data.get` returns `None` without touching the
-    // heap, and we read the poll-scoped active scope directly.
-    if let Some(s) = scope(data) {
-        return loader_from_scope(s, idx, shared, data);
+    // Subscriptions, incremental streams, and TLS-teardown fallback store
+    // their scope in `RequestData` (checked first so a subscription event
+    // polled inside `Server::execute` always sees its own event scope).
+    // Both `RequestData` and `ACTIVE_SCOPE` require a matching `server_id`
+    // (`decide_lookup` in `src/scope.rs`), preventing cross-server bleed or
+    // uninitialized-scope poisoning.
+    let data_scope = scope(data);
+    let data_match = data_scope.map_or(ScopeMatch::Absent, |s| s.match_server(shared.server_id));
+    if decide_lookup(data_match, ScopeMatch::Absent) == LookupSource::RequestData {
+        return loader_from_scope(data_scope?, idx, shared, data);
     }
-    let lookup = ACTIVE_SCOPE.with(|cell| {
-        let borrow = cell.borrow();
-        let Some(s) = borrow.as_ref() else {
+    let lookup = with_active_scope(shared.server_id, |active_match, active| {
+        if decide_lookup(data_match, active_match) != LookupSource::ActiveTls {
+            return ActiveLookup::None;
+        }
+        let Some(s) = active else {
             return ActiveLookup::None;
         };
         if let Some(loaders) = s.loaders_if_init() {
@@ -620,7 +512,8 @@ where
         } else {
             ActiveLookup::NeedsInit(Arc::clone(s))
         }
-    });
+    })
+    .unwrap_or(ActiveLookup::None);
     match lookup {
         ActiveLookup::None => None,
         ActiveLookup::Ready(loader) => loader,
@@ -1679,5 +1572,107 @@ impl FromEntityCtx for LocalContext {
     #[inline]
     fn from_entity_ctx(ctx: &EntityCtx<'_>) -> Result<Self, Error> {
         Ok(ctx.local_context().clone())
+    }
+}
+
+#[cfg(test)]
+mod scope_bug_tests {
+    use std::collections::HashMap;
+    use std::sync::{Arc, Barrier};
+
+    use artemis_core::RequestData;
+    use artemis_dataloader::{BatchLoader, DataLoader};
+
+    use super::*;
+    use crate::loaders::LoaderFactory;
+
+    #[derive(Clone)]
+    struct DummyLoader;
+
+    impl BatchLoader for DummyLoader {
+        type Key = i64;
+        type Value = i64;
+        type Error = std::convert::Infallible;
+
+        fn load_batch(
+            &self,
+            keys: &[i64],
+        ) -> impl Future<Output = Result<HashMap<i64, i64>, Self::Error>> + Send {
+            std::future::ready(Ok(keys.iter().map(|&k| (k, k)).collect()))
+        }
+    }
+
+    fn dummy_shared() -> Arc<Shared> {
+        Arc::new(Shared::new(
+            AppData::default(),
+            ErrorPolicy::default(),
+            vec![LoaderFactory::typed::<DummyLoader, _>(|_| {
+                DataLoader::new(DummyLoader)
+            })],
+        ))
+    }
+
+    /// Bug RS-1a (TOCTOU + Relaxed ordering in `recycle_scope`):
+    /// If a concurrent thread holds an `Arc<RequestScope>` clone, initializes
+    /// `OnceLock`, and drops its clone concurrently with `recycle_scope`,
+    /// `recycle_scope` must NEVER place an initialized `RequestScope` into
+    /// `SPARE_SCOPE`.
+    #[test]
+    fn recycle_scope_never_recycles_concurrently_initialized_scope() {
+        let shared = dummy_shared();
+
+        for _ in 0..20_000 {
+            let scope = Arc::new(RequestScope::new(shared.server_id));
+            let worker_scope = Arc::clone(&scope);
+            let worker_shared = Arc::clone(&shared);
+            let barrier = Arc::new(Barrier::new(2));
+            let worker_barrier = Arc::clone(&barrier);
+
+            std::thread::scope(|s| {
+                s.spawn(move || {
+                    let worker_data = RequestData::new();
+                    worker_barrier.wait();
+                    let _ = worker_scope.loaders(&worker_shared, &worker_data);
+                    drop(worker_scope);
+                });
+                barrier.wait();
+                crate::scope::recycle_scope(scope);
+            });
+
+            let (next, _) = crate::scope::acquire_scope(true, false, shared.server_id);
+            assert!(
+                next.expect("scope acquired").is_unused(),
+                "TOCTOU bug: SPARE_SCOPE returned an ALREADY-INITIALIZED RequestScope!"
+            );
+        }
+    }
+
+    /// Bug RS-1b (`Arc::strong_count(&scope) == 1` ignores `Weak` refs and
+    /// lacks Acquire ordering; `Arc::get_mut` requires strict uniqueness):
+    /// A scope with a live `Weak<RequestScope>` (which can be upgraded on
+    /// another thread and initialized!) must NOT be recycled into `SPARE_SCOPE`.
+    #[test]
+    fn recycle_scope_does_not_recycle_while_weak_ref_exists() {
+        let shared = dummy_shared();
+        let data = RequestData::new();
+
+        // Clear any leftover spare scope on this thread.
+        let _ = crate::scope::acquire_scope(true, false, shared.server_id);
+
+        let scope = Arc::new(RequestScope::new(shared.server_id));
+        let weak = Arc::downgrade(&scope);
+        crate::scope::recycle_scope(scope);
+
+        // With `Arc::get_mut`, `scope` was dropped instead of recycled, so
+        // `weak.upgrade()` returns `None` and the spare slot stays clean.
+        if let Some(upgraded) = weak.upgrade() {
+            let _ = upgraded.loaders(&shared, &data);
+            drop(upgraded);
+            let (next, _) = crate::scope::acquire_scope(true, false, shared.server_id);
+            assert!(
+                next.expect("scope acquired").is_unused(),
+                "Weak reference upgraded and initialized a RequestScope sitting in SPARE_SCOPE!"
+            );
+        }
     }
 }

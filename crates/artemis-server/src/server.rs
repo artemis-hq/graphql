@@ -1,6 +1,5 @@
 //! [`Server`], [`Request`] and request execution.
 
-use std::future::Future;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -14,13 +13,11 @@ use artemis_federation::{Subgraph, SubgraphMetadata};
 
 use crate::builder::ServerBuilder;
 pub(crate) use crate::context::INST_STRIPES;
-use crate::context::{
-    RecycleScope, RequestExtensions, RequestScope, ScopeGuard, Shared, take_spare_scope,
-    thread_inst_stripe,
-};
+use crate::context::{RequestExtensions, Shared, thread_inst_stripe};
 use crate::error::ErrorPolicy;
 use crate::pipeline::{Pipeline, Route};
-use crate::subscription::{EventLoaders, ResponseStream, ServerSchema};
+use crate::scope::{RequestScope, ScopeStorage, acquire_scope, run_scoped};
+use crate::subscription::{ResponseStream, ServerSchema};
 use crate::value::IntoValue;
 
 /// The response to a [`Request`]: `artemis-core`'s spec-shaped execution
@@ -300,6 +297,7 @@ enum ExecInstrumentations {
 pub(crate) struct ServerInner {
     pub(crate) built: BuiltSchema,
     pub(crate) shared: Arc<Shared>,
+    pub(crate) event_loaders: Option<Arc<dyn artemis_core::EventScope>>,
     pub(crate) instrumentations: Option<SharedInstrumentations>,
     /// Per-thread lazily cloned `Arc` handles to the shared instrumentation
     /// slice so concurrent requests do not contend on one `Arc` refcount.
@@ -396,15 +394,7 @@ impl Server {
         } else {
             self.execution_request_for_execute(request)
         };
-        // Declared before `fut` so Rust's LIFO drop order drops `fut` (and
-        // `exec.dispatcher`'s `Arc`) before `scope` checks `Arc::strong_count == 1`.
-        let mut scope = RecycleScope(scope);
-        let mut fut = std::pin::pin!(execute(self.inner.built.schema(), exec));
-        std::future::poll_fn(|cx| {
-            let _guard = ScopeGuard::enter(&mut scope.0);
-            fut.as_mut().poll(cx)
-        })
-        .await
+        run_scoped(scope, execute(self.inner.built.schema(), exec)).await
     }
 
     #[inline(never)]
@@ -512,10 +502,8 @@ impl Server {
     /// ```
     #[allow(clippy::result_large_err)] // the request error is the response itself
     pub async fn subscribe(&self, request: Request) -> Result<ResponseStream, Response> {
-        static EVENT_LOADERS: OnceLock<Arc<dyn artemis_core::EventScope>> = OnceLock::new();
         let mut exec = self.execution_request(request);
-        if !self.inner.shared.loaders.is_empty() {
-            let scope = EVENT_LOADERS.get_or_init(|| Arc::new(EventLoaders));
+        if let Some(scope) = &self.inner.event_loaders {
             exec.event_scope = Some(Arc::clone(scope));
         }
         artemis_core::subscribe(ServerSchema(Arc::clone(&self.inner)), exec).await
@@ -621,20 +609,19 @@ impl Server {
             }
             data.insert(RequestExtensions(extensions));
         }
-        let out_scope = if has_loaders {
-            if scope_in_data {
-                let scope = Arc::new(RequestScope::new());
+        let out_scope = match acquire_scope(has_loaders, scope_in_data, shared.server_id) {
+            (None, ScopeStorage::None) => None,
+            (Some(scope), ScopeStorage::InData) => {
                 data.insert_arc(Arc::clone(&scope));
                 exec.dispatcher = Some(scope);
                 None
-            } else {
-                let scope = take_spare_scope();
+            }
+            (Some(scope), ScopeStorage::ThreadLocal) => {
                 let cloned = Arc::clone(&scope);
                 exec.dispatcher = Some(cloned);
                 Some(scope)
             }
-        } else {
-            None
+            _ => unreachable!(),
         };
         exec.data = data;
         exec.parse_options = self.inner.parse_options;

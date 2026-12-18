@@ -2593,9 +2593,15 @@ impl ServerBuilder {
         } else {
             None
         };
+        let event_loaders: Option<Arc<dyn artemis_core::EventScope>> = (!shared.loaders.is_empty())
+            .then(|| {
+                Arc::new(crate::subscription::EventLoaders::new(shared.server_id))
+                    as Arc<dyn artemis_core::EventScope>
+            });
         Server::from_inner(ServerInner {
             built,
             shared,
+            event_loaders,
             instrumentations,
             inst_stripes: [const { std::sync::OnceLock::new() }; INST_STRIPES],
             cache_only_inst,

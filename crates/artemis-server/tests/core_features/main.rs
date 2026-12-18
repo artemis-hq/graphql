@@ -13,5 +13,6 @@ mod implicit_states;
 mod local_context;
 mod local_context_states;
 mod registration;
+mod request_scope_states;
 mod scalars_directives;
 mod verification;

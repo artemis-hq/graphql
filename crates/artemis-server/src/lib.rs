@@ -137,6 +137,7 @@ mod registration;
 mod resolver;
 mod scalar;
 pub mod schema;
+mod scope;
 mod sdl;
 mod server;
 mod subscription;
