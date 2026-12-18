@@ -1124,7 +1124,7 @@ mod tests {
     use crate::executor::ExecutionRequest;
     use crate::headers::ResponseHeaderSink;
     use crate::instrumentation::{
-        DynFieldBase, ExecutionId, ExecutionInfo, FieldWrapContext, PhaseMasks,
+        DynFieldBase, ExecutionId, ExecutionInfo, FieldLayerStep, FieldWrapContext, PhaseMasks,
         run_field_layer_root, start_request_ref,
     };
     use crate::local_context::{LocalContext, ResolvedValue};
@@ -1261,8 +1261,11 @@ mod tests {
             extensions: &exts,
             request_state: req_state,
         };
-        let (late_fut, _) =
-            run_field_layer_root(&insts, &states, 1, 0, None, wrap_ctx1, &mut node_base);
+        let FieldLayerStep::Pending { fut: late_fut, .. } =
+            run_field_layer_root(&insts, &states, 1, 0, None, wrap_ctx1, &mut node_base)
+        else {
+            panic!("expected pending future for PendingOnceBase");
+        };
 
         // Cancel exec1 BEFORE the abstract future resolves, then start exec2!
         cc.on_execute_cancelled(&info1);
@@ -1304,7 +1307,11 @@ mod tests {
             extensions: &exts,
             request_state: req_state,
         };
-        let (fut2, _) = run_field_layer_root(&insts, &states, 1, 0, None, wrap_ctx2, &mut pub_base);
+        let FieldLayerStep::Pending { fut: fut2, .. } =
+            run_field_layer_root(&insts, &states, 1, 0, None, wrap_ctx2, &mut pub_base)
+        else {
+            panic!("expected pending future for PendingOnceBase");
+        };
         let _ = rt.block_on(fut2);
 
         let mut resp2 = ExecutionResponse::new(Some(Value::Object(OrderedMap::new())), Vec::new());

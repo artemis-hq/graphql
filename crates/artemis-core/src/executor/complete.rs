@@ -1562,6 +1562,9 @@ fn complete_abstract_list_step<'a>(
         ValueInput::Owned(Value::List(mut items)) => {
             let len = items.len();
             for (idx, slot) in items.iter_mut().enumerate() {
+                if ctx.is_cancelled() {
+                    return StepResult::Ready(Err(NullBubble));
+                }
                 let item = std::mem::replace(slot, Value::Null);
                 if item.is_null() {
                     if meta.item_non_null {
@@ -1686,6 +1689,9 @@ fn complete_abstract_list_step<'a>(
             let len = items_slice.len();
             let mut out = Vec::with_capacity(len);
             for (idx, item) in items_slice.iter().enumerate() {
+                if ctx.is_cancelled() {
+                    return StepResult::Ready(Err(NullBubble));
+                }
                 if item.is_null() {
                     if meta.item_non_null {
                         let err_path = if let Some(buf) = list_active_buf.as_mut() {

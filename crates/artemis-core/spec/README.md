@@ -3,6 +3,68 @@
 This directory holds TLA+ specifications for the explicit state machines in
 `artemis-core`.
 
+- [`WrappedField.tla`](WrappedField.tla) models the field-wrapper onion chain,
+  deferred `on_field_end` (`FieldLayerStep`, `DeferredFieldEnds`),
+  `NextField::resolve` / `NextField::resolve_with_parent` dispatch
+  (`src/instrumentation/mod.rs`, `src/instrumentation/runners.rs`), wrapped
+  object/list execution (`ObjectResult`, `ResultSlot`, `ListFieldPath`,
+  `WrappedListPhase` in `src/executor/wrapped.rs`), and cooperative
+  cancellation across wrapped fields, wrapped lists, and abstract lists
+  (`src/executor/complete.rs`). `NextFieldDispatch(rem, cbs, maySusp)` is the
+  exact 8-triple decision table of `next_field_dispatch`, pinned by
+  `instrumentation::runners::tests::next_field_dispatch_agrees_with_spec_on_every_triple`;
+  `WrappedListTransition(p, ev)` is the exact 36-pair transition table of
+  `wrapped_list_transition`, pinned by
+  `executor::wrapped::tests::wrapped_list_transition_agrees_with_spec_on_every_pair`.
+  `FieldLayerStep::{Ready, Pending}` makes `(Ready, Some(DeferredFieldEnds))`
+  unrepresentable, `ObjectResult::{Building, Bubbled}` + `ResultSlot::{Active,
+  Discarded}` replace the `DISCARDED_SLOT = usize::MAX` sentinel, and
+  `ListFieldPath::{FirstSync, TailFlat}` replaces the `first_sync_path =
+  usize::MAX` sentinel. It checks no leaked inner `on_field_start` on unpolled
+  `NextField::resolve` futures (`NoUnpolledInnerStartLeak`), zero wrapper/hook/resolver
+  work once cooperatively cancelled (`NoWorkWhenCancelled`), transition validity
+  (`NoInvalidTransition`), outer/inner hook pairing (`OuterHooksPairedOnCompletion`,
+  `InnerHooksMatchCallbacksWhenPolled`), synchronous completion on
+  `EagerSyncLayer` (`EagerSyncEndsImmediately`), and lazy start on
+  `LazyAsyncLayer`/`WithParent` (`LazyNeverStartsBeforePoll`). 175 distinct
+  states (depth 10) with `MaxItems = 2`, `MaxFields = 2` (also checked at
+  `MaxItems = 3`: 217 states, and `MaxFields = 3`: 217 states), all 15 probes
+  reached. [`asis/WrappedFieldAsIs.tla`](asis/WrappedFieldAsIs.tla) (265
+  distinct states, depth 10, all 4 probes reached) models the code before the
+  refactor, kept as evidence; it violates:
+  - `NoUnpolledInnerStartLeak` (WF-1): `NextField::resolve` eagerly ran
+    `run_field_layer_split` before returning `ResolveFuture::Pending`, invoking
+    inner `on_field_start` hooks and attaching `deferred.finish()` via `.map()`.
+    If an outer `FieldWrapper` dropped that unpolled `ResolveFuture` and
+    returned a fallback, inner `on_field_start` ran without a matching
+    `on_field_end` while the field and request completed normally. Reproduced by
+    `tests/hooks/wrapped_field_states.rs::wf1_next_field_resolve_dropped_unpolled_does_not_leak_inner_on_field_start`.
+  - `NoWrappedListSyncWorkWhenCancelled` (WF-2): `execute_list_objects_wrapped`
+    never checked `ctx.is_cancelled()` in its item or field loops, continuing to
+    invoke `FieldWrapper`, `on_field_start`, and resolvers after timeout expiry.
+    Reproduced by `tests/hooks/wrapped_field_states.rs::wf2_wrapped_list_sync_loop_stops_on_cooperative_cancellation`.
+  - `NoWrappedListTailWorkWhenCancelled` (WF-3): `finish_wrapped_list_async_tail`
+    never checked `ctx.is_cancelled()` in its tail item or field loops,
+    continuing to invoke `FieldWrapper`, `on_field_start`, and resolvers for all
+    remaining items after timeout expiry. Reproduced by
+    `tests/hooks/wrapped_field_states.rs::wf3_wrapped_list_async_tail_stops_on_cooperative_cancellation`.
+  - `NoWrappedSingleWorkWhenCancelled` and `NoAbstractListWorkWhenCancelled`
+    (WF-4): `execute_field_wrapped` did not check `ctx.is_cancelled()` before
+    entering `run_field_layer_root`, and `complete_abstract_list_step` omitted
+    `ctx.is_cancelled()` in both its `Owned` and `Borrowed` list loops.
+    Reproduced by `tests/hooks/wrapped_field_states.rs::wf4a_execute_field_wrapped_stops_on_cooperative_cancellation`,
+    `wf4b_abstract_list_stops_on_cooperative_cancellation`, and
+    `wf4b_abstract_list_borrowed_stops_on_cooperative_cancellation`.
+  Fixed: `NextField::resolve` routes through `next_field_dispatch`, keeping
+  `DirectBase`, `EagerLayer`, and `EagerSyncLayer` zero-allocation while
+  deferring `LazyAsyncLayer` into `run_field_layer_async` (also eliminating the
+  redundant `.map(...)` `Box::pin` in `NextField::resolve_with_parent`);
+  `execute_list_objects_wrapped`, `finish_wrapped_list_async_tail`,
+  `execute_compiled_fields_wrapped`, `execute_field_wrapped`, and
+  `complete_abstract_list_step` check `ctx.is_cancelled()` cooperatively, and
+  wrapped list execution drives `WrappedListPhase` through
+  `wrapped_list_transition`.
+
 - [`DispatchDriver.tla`](DispatchDriver.tla) models `DispatchDriver`,
   `ChainedDispatch`, and `JoinAll` (`src/dispatch.rs`) driven by an async
   runtime, concurrent sibling resolvers (mixing `DataLoader` waves and external
@@ -1516,6 +1578,22 @@ Expected: `PersistedOperations.tla` passes with all 9 probes reached;
 `ManifestCacheOnlyWhenFullyValid`, `NoStaleCarriedDecision`, and
 `NoApqCachePoisoning` with all 6 probes reached.
 
+The `WrappedField` models run with `TLA_VERSION=0.0.21`:
+
+```bash
+TLA_VERSION=0.0.21 node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/WrappedField.tla"
+
+TLA_VERSION=0.0.21 node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/asis/WrappedFieldAsIs.tla"
+```
+
+Expected: `WrappedField.tla` passes with all 15 probes reached;
+`asis/WrappedFieldAsIs.tla` violates `NoUnpolledInnerStartLeak`,
+`NoWrappedListSyncWorkWhenCancelled`, `NoWrappedListTailWorkWhenCancelled`,
+`NoWrappedSingleWorkWhenCancelled`, and `NoAbstractListWorkWhenCancelled` with
+all 4 probes reached.
+
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 9 probes in
 `DispatchDriver.cfg`, all 4 probes in `DefaultCoercion.cfg`, all 4 probes
@@ -1528,6 +1606,18 @@ Any other name in the list is a bug in the code or in the model; drop the
 
 ## Rerun when
 
+- `NextFieldDispatch`, `next_field_dispatch`, `FieldLayerStep`,
+  `DeferredFieldEnds`, `run_field_layer_split`, `run_field_layer_root`,
+  `run_field_layer_eager`, or `run_field_layer_async` in
+  `src/instrumentation/runners.rs`, `NextField::resolve` /
+  `NextField::resolve_with_parent` / `DynFieldBase::is_always_sync` in
+  `src/instrumentation/mod.rs`, `WrappedListPhase` / `WrappedListEvent` /
+  `WrappedListAction` / `wrapped_list_transition` / `ObjectResult` /
+  `ResultSlot` / `ListFieldPath` / wrapped execution in
+  `src/executor/wrapped.rs`, or `complete_abstract_list_step` in
+  `src/executor/complete.rs` change (rerun `WrappedField.tla`,
+  `instrumentation::runners::tests`, `executor::wrapped::tests`, and
+  `tests/hooks/wrapped_field_states.rs`);
 - `driver_transition`, `DriverStorage`, `DispatchDriver::poll`,
   `wave_transition`, `ChainedStorage`, `ChainedDispatch`, or `JoinAll` in
   `src/dispatch.rs`, or `DispatchDriver::with_cancellation` call sites in
@@ -1772,8 +1862,17 @@ Any other name in the list is a bug in the code or in the model; drop the
   real TinyLFU counters, and multi-victim resident weight-increasing updates
   are not modelled in TLA+ (covered by `cache::tests` and
   `crates/artemis-server/tests/persisted_and_cache/document_cache.rs`).
-- Field wrapping (`execute_compiled_fields_wrapped`) has no model: the
-  field-end timing it got wrong is checked by `tests/field_end_states.rs`.
+- `WrappedField.tla` bounds list length to `MaxItems = 2` and fields per object
+  to `MaxFields = 2` (175 distinct states, depth 10; also checked at
+  `MaxItems = 3` and `MaxFields = 3`: 217 states each), models one outer
+  observer/wrapper layer and one inner observer layer, and follows the
+  documented `on_field_start`/`on_field_end` contract (mid-flight future drops
+  release per-field state via `Drop` without fabricating an `on_field_end`
+  result). Per-field `on_field_end` completion timing across async siblings is
+  covered by `tests/hooks/field_end_states.rs`, and full multi-layer onion
+  ordering / `resolve_with_parent` hydration / cancellation integration is
+  covered by `tests/hooks/wrapping_hooks.rs`, `tests/hooks/field_wrapper_parent.rs`,
+  and `tests/hooks/wrapped_field_states.rs`.
 - `LocalContextTree.tla` bounds the type universe to 2 concrete `TypeId`s
   (`"A"`, `"B"`), 2 list items at 1 level of list nesting, and `MaxSteps = 2`
   (also checked at `MaxSteps = 3`, 18,967 states); deeper 2D nested lists

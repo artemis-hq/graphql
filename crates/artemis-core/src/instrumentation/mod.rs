@@ -13,11 +13,15 @@ pub use self::max_complexity::{
 };
 pub use self::max_depth::MaxDepthInstrumentation;
 pub(crate) use self::runners::{
-    CloseEvent, DeferredFieldEnds, ExecuteHooksRange, OwnedRequestHooks, RequestHooks,
-    close_request_hooks, field_depth_of_path, run_execute_chain, run_field_layer_root,
-    run_parse_chain, run_subscribe_chain, run_validate_chain, start_request_mut, start_request_ref,
+    CloseEvent, DeferredFieldEnds, ExecuteHooksRange, FieldLayerStep, OwnedRequestHooks,
+    RequestHooks, close_request_hooks, field_depth_of_path, run_execute_chain,
+    run_field_layer_root, run_parse_chain, run_subscribe_chain, run_validate_chain,
+    start_request_mut, start_request_ref,
 };
-use self::runners::{FieldLayer, run_field_layer};
+use self::runners::{
+    FieldLayer, NextFieldDispatch, has_matching_inner_wrapper, next_field_dispatch,
+    run_field_layer_async, run_field_layer_eager,
+};
 
 use std::any::Any;
 use std::cell::Cell;
@@ -1986,6 +1990,14 @@ impl<'a> FieldWrapContext<'a> {
 }
 
 pub(crate) trait DynFieldBase: Send {
+    /// `true` when [`Self::resolve`] is guaranteed to return
+    /// [`ResolveFuture::Ready`] without suspending (e.g., default property
+    /// lookup or built-in introspection).
+    #[inline]
+    fn is_always_sync(&self) -> bool {
+        false
+    }
+
     fn resolve<'b>(&'b mut self, ctx: FieldWrapContext<'b>) -> ResolveFuture<'b>;
 
     fn resolve_with_parent<'b>(
@@ -2019,23 +2031,65 @@ impl<'a> NextField<'a> {
     /// Invoke the next field wrapper or the underlying field resolver.
     #[inline]
     pub fn resolve(self, ctx: FieldWrapContext<'a>) -> ResolveFuture<'a> {
-        if self.instrumentations.len() <= 64
-            && (self.index >= 64 || (self.field_mask & (!0u64 << self.index)) == 0)
-        {
+        let total = self.instrumentations.len();
+        let has_remaining_field = if total <= 64 {
+            self.index < 64 && (self.field_mask & (!0u64 << self.index)) != 0
+        } else {
+            next_slot_with_phase(
+                self.instrumentations,
+                self.states,
+                self.field_mask,
+                self.index,
+                InstrumentationPhases::FIELD,
+            ) < total
+        };
+        if !has_remaining_field {
+            debug_assert_eq!(
+                next_field_dispatch(false, false, false),
+                NextFieldDispatch::DirectBase
+            );
             return self.base.resolve(ctx);
         }
-        run_field_layer(
-            FieldLayer {
-                instrumentations: self.instrumentations,
-                states: self.states,
-                start_index: self.index,
-                field_mask: self.field_mask,
-                field_cb_mask: self.field_cb_mask,
-                location: self.location,
-                base: self.base,
-            },
-            ctx,
-        )
+        let has_inner_callbacks = if total <= 64 {
+            self.index < 64 && (self.field_cb_mask & (!0u64 << self.index)) != 0
+        } else {
+            (self.index..total).any(|i| {
+                slot_has_field_callbacks(self.instrumentations, self.states, self.field_cb_mask, i)
+            })
+        };
+        let inner_may_suspend = if has_inner_callbacks {
+            !self.base.is_always_sync()
+                || has_matching_inner_wrapper(
+                    self.instrumentations,
+                    self.states,
+                    self.field_mask,
+                    self.index,
+                    ctx.resolve.parent_type,
+                    ctx.resolve.field_def,
+                    ctx.has_custom_resolver,
+                    field_depth_of_path(ctx.resolve.path),
+                )
+        } else {
+            false
+        };
+        let layer = FieldLayer {
+            instrumentations: self.instrumentations,
+            states: self.states,
+            start_index: self.index,
+            field_mask: self.field_mask,
+            field_cb_mask: self.field_cb_mask,
+            location: self.location,
+            base: self.base,
+        };
+        match next_field_dispatch(has_remaining_field, has_inner_callbacks, inner_may_suspend) {
+            NextFieldDispatch::DirectBase => layer.base.resolve(ctx),
+            NextFieldDispatch::EagerLayer | NextFieldDispatch::EagerSyncLayer => {
+                run_field_layer_eager(layer, ctx)
+            }
+            NextFieldDispatch::LazyAsyncLayer => {
+                ResolveFuture::Pending(Box::pin(run_field_layer_async(layer, ctx)))
+            }
+        }
     }
 
     /// Invoke the next field wrapper or the underlying field resolver using an
@@ -2076,7 +2130,7 @@ impl<'a> NextField<'a> {
         ResolveFuture::Pending(Box::pin(async move {
             let parent = parent;
             let ctx = ctx.reborrow_with_parent(&parent);
-            run_field_layer(
+            run_field_layer_async(
                 FieldLayer {
                     instrumentations,
                     states,
