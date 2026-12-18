@@ -1187,3 +1187,257 @@ fn load_many_ordered_single_slots_abort_unwind_completes_and_releases_waker() {
         expect_polled_after_completion_panic(&mut chunked_slots, &waker);
     }
 }
+
+/// WD-1 (`NoSpuriousYieldAfterProgress`): `DataLoader::dispatch` must reset
+/// empty-wave tracking across `any_progressed` passes so newly queued re-entrant
+/// keys dispatch in the same poll without a spurious `wake_by_ref()` yield.
+#[test]
+fn wd1_loader_dispatch_does_not_spuriously_yield_after_mixed_empty_and_progress_pass() {
+    struct MixedReentrantLoader {
+        self_handle: Arc<Mutex<Option<DataLoader<Self>>>>,
+        k10_polls: Arc<AtomicUsize>,
+        k20_dispatched: Arc<AtomicBool>,
+    }
+
+    impl BatchLoader for MixedReentrantLoader {
+        type Key = u64;
+        type Value = u64;
+        type Error = ();
+
+        fn load_batch(
+            &self,
+            keys: &[u64],
+        ) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
+            let keys = keys.to_vec();
+            let handle = self.self_handle.lock().unwrap().clone().unwrap();
+            let k10_polls = Arc::clone(&self.k10_polls);
+            let k20_dispatched = Arc::clone(&self.k20_dispatched);
+            async move {
+                if keys == [1] {
+                    // Await k10 (chained wave 1), then await k20 (synchronous wave 2).
+                    let v10 = handle.load(10).await?.unwrap();
+                    let v20 = handle.load(20).await?.unwrap();
+                    return Ok(HashMap::from([(1, v10 + v20)]));
+                }
+                if keys == [10] {
+                    // Poll 1 (Poll 1 of dispatch): Pending.
+                    // Poll 2 (Pass 1 of Poll 2 of dispatch): Pending, so the loop sees
+                    //        `has_pending` (k99) and spawns `nested[1]`.
+                    // Poll 3 (Pass 2 of Poll 2 of dispatch): drain k99 synchronously
+                    //        (so `nested[1]` returns Ready(0) right after us in Pass 2!)
+                    //        and resolve k10 with Ready(1) (`any_progressed = true`).
+                    std::future::poll_fn(|_cx| {
+                        let n = k10_polls.fetch_add(1, Ordering::SeqCst) + 1;
+                        if n >= 3 {
+                            let mut drain = Box::pin(handle.dispatch());
+                            let noop = Waker::noop();
+                            let _ = drain.as_mut().poll(&mut Context::from_waker(noop));
+                            Poll::Ready(())
+                        } else {
+                            Poll::Pending
+                        }
+                    })
+                    .await;
+                    return Ok(HashMap::from([(10, 100)]));
+                }
+                if keys == [20] {
+                    k20_dispatched.store(true, Ordering::SeqCst);
+                }
+                // Keys 20 and 99 resolve synchronously.
+                Ok(keys.into_iter().map(|k| (k, k * 10)).collect())
+            }
+        }
+    }
+
+    let self_handle = Arc::new(Mutex::new(None));
+    let k10_polls = Arc::new(AtomicUsize::new(0));
+    let k20_dispatched = Arc::new(AtomicBool::new(false));
+    let loader = DataLoader::new(MixedReentrantLoader {
+        self_handle: Arc::clone(&self_handle),
+        k10_polls: Arc::clone(&k10_polls),
+        k20_dispatched: Arc::clone(&k20_dispatched),
+    });
+    *self_handle.lock().unwrap() = Some(loader.clone());
+
+    let f1 = loader.load(1);
+    let noop = Waker::noop();
+    let mut cx = Context::from_waker(noop);
+
+    let mut dispatch = Box::pin(loader.dispatch());
+    // Poll 1: `first` (k1) queues k10, spawns `nested[0]` (k10, poll #1 -> Pending).
+    assert_eq!(dispatch.as_mut().poll(&mut cx), Poll::Pending);
+    assert_eq!(k10_polls.load(Ordering::SeqCst), 1);
+
+    // Queue k99 externally.
+    // On Poll 2:
+    // - Pass 1: `first` Pending, `nested[0]` (poll #2 -> Pending). Loop sees
+    //   `has_pending` (k99) and spawns `nested[1]`.
+    // - Pass 2: `first` Pending, `nested[0]` (poll #3 -> drains k99 synchronously
+    //   and returns Ready(1) -> `any_progressed = true`), `nested[1]` (queue now
+    //   empty -> Ready(0) -> `saw_empty_wave = true`).
+    // - Pass 3: `first` wakes with k10=100, queues k20, returns Pending.
+    //   Must dispatch k20 immediately and finish Poll 2 with Ready(3)!
+    let _f99 = loader.load(99);
+    let poll2 = dispatch.as_mut().poll(&mut cx);
+    assert_eq!(
+        poll2,
+        Poll::Ready(3),
+        "WD-1: DataLoader::dispatch spuriously yielded Poll::Pending on stale saw_empty_wave"
+    );
+    assert!(
+        k20_dispatched.load(Ordering::SeqCst),
+        "WD-1: k20 must be dispatched in the same poll after Pass 2 progressed"
+    );
+
+    let mut f1 = Box::pin(f1);
+    assert_eq!(f1.as_mut().poll(&mut cx), Poll::Ready(Ok(Some(300))));
+    *self_handle.lock().unwrap() = None;
+}
+
+/// WD-1 (`NoSpuriousYieldAfterProgress`): `LoaderRegistry::dispatch_all` must
+/// reset empty-wave tracking across `any_progressed` passes so newly queued
+/// chained keys dispatch in the same poll without a spurious `wake_by_ref()`.
+#[test]
+#[allow(clippy::too_many_lines)]
+fn wd1_registry_dispatch_all_does_not_spuriously_yield_after_mixed_empty_and_progress_pass() {
+    use artemis_dataloader::LoaderRegistry;
+
+    struct SyncLeaf {
+        dispatched: Arc<AtomicBool>,
+    }
+    impl BatchLoader for SyncLeaf {
+        type Key = u64;
+        type Value = u64;
+        type Error = ();
+        fn load_batch(
+            &self,
+            keys: &[u64],
+        ) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
+            self.dispatched.store(true, Ordering::SeqCst);
+            let map = keys.iter().map(|&k| (k, k * 10)).collect();
+            async move { Ok(map) }
+        }
+    }
+
+    struct DrainEmptyLoader;
+    impl BatchLoader for DrainEmptyLoader {
+        type Key = u64;
+        type Value = u64;
+        type Error = ();
+        fn load_batch(
+            &self,
+            keys: &[u64],
+        ) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
+            let map = keys.iter().map(|&k| (k, k)).collect();
+            async move { Ok(map) }
+        }
+    }
+
+    struct GatedMid {
+        polls: Arc<AtomicUsize>,
+        drain_target: DataLoader<DrainEmptyLoader>,
+    }
+    impl BatchLoader for GatedMid {
+        type Key = u64;
+        type Value = u64;
+        type Error = ();
+        fn load_batch(
+            &self,
+            keys: &[u64],
+        ) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
+            let keys = keys.to_vec();
+            let polls = Arc::clone(&self.polls);
+            let drain_target = self.drain_target.clone();
+            async move {
+                std::future::poll_fn(|_cx| {
+                    let n = polls.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n >= 3 {
+                        let mut drain = Box::pin(drain_target.dispatch());
+                        let noop = Waker::noop();
+                        let _ = drain.as_mut().poll(&mut Context::from_waker(noop));
+                        Poll::Ready(())
+                    } else {
+                        Poll::Pending
+                    }
+                })
+                .await;
+                Ok(keys.into_iter().map(|k| (k, k * 100)).collect())
+            }
+        }
+    }
+
+    struct ChainedTop {
+        mid: DataLoader<GatedMid>,
+        leaf: DataLoader<SyncLeaf>,
+    }
+    impl BatchLoader for ChainedTop {
+        type Key = u64;
+        type Value = u64;
+        type Error = ();
+        fn load_batch(
+            &self,
+            keys: &[u64],
+        ) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
+            let keys = keys.to_vec();
+            let mid = self.mid.clone();
+            let leaf = self.leaf.clone();
+            async move {
+                let m = mid.load(keys[0]).await?.unwrap();
+                let l = leaf.load(keys[0] + 1).await?.unwrap();
+                Ok(HashMap::from([(keys[0], m + l)]))
+            }
+        }
+    }
+
+    let mid_polls = Arc::new(AtomicUsize::new(0));
+    let leaf_dispatched = Arc::new(AtomicBool::new(false));
+    let leaf = DataLoader::new(SyncLeaf {
+        dispatched: Arc::clone(&leaf_dispatched),
+    });
+    let drain_loader = DataLoader::new(DrainEmptyLoader);
+    let mid = DataLoader::new(GatedMid {
+        polls: Arc::clone(&mid_polls),
+        drain_target: drain_loader.clone(),
+    });
+    let top = DataLoader::new(ChainedTop {
+        mid: mid.clone(),
+        leaf: leaf.clone(),
+    });
+
+    let registry = LoaderRegistry::new()
+        .loader(top)
+        .loader(mid)
+        .loader(drain_loader)
+        .loader(leaf);
+
+    let f_top = registry.get::<ChainedTop>().unwrap().load(1);
+    let noop = Waker::noop();
+    let mut cx = Context::from_waker(noop);
+
+    let mut dispatch = Box::pin(registry.dispatch_all());
+    // Poll 1: Top queues Mid(1), spawns Mid wave (poll #1 -> Pending).
+    assert_eq!(dispatch.as_mut().poll(&mut cx), Poll::Pending);
+    assert_eq!(mid_polls.load(Ordering::SeqCst), 1);
+
+    // Queue DrainEmptyLoader externally.
+    // On Poll 2:
+    // - Pass 1: Top Pending, Mid (poll #2 -> Pending). Loop spawns DrainEmptyLoader wave.
+    // - Pass 2: Top Pending, Mid (poll #3 -> drains DrainEmptyLoader & finishes Ready(1)
+    //   -> any_progressed = true), DrainEmptyLoader (empty -> Ready(0) -> saw_empty_wave = true).
+    // - Pass 3: Top wakes, queues Leaf(2), Pending.
+    //   Must dispatch Leaf(2) immediately and finish Poll 2 with Ready(3)!
+    let _f_drain = registry.get::<DrainEmptyLoader>().unwrap().load(99);
+    let poll2 = dispatch.as_mut().poll(&mut cx);
+    assert_eq!(
+        poll2,
+        Poll::Ready(3),
+        "WD-1: LoaderRegistry::dispatch_all spuriously yielded Poll::Pending on stale saw_empty_wave"
+    );
+    assert!(
+        leaf_dispatched.load(Ordering::SeqCst),
+        "WD-1: Leaf must be dispatched in the same poll after Pass 2 progressed"
+    );
+
+    let mut f_top = Box::pin(f_top);
+    assert_eq!(f_top.as_mut().poll(&mut cx), Poll::Ready(Ok(Some(120))));
+}

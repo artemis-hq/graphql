@@ -3,14 +3,63 @@
 This directory holds TLA+ specifications for the explicit state machines in
 `artemis-core`.
 
-- [`DispatchDriver.tla`](DispatchDriver.tla) models `DispatchDriver` and
-  `JoinAll` (`src/dispatch.rs`) driven by an async runtime, concurrent sibling
-  resolvers (mixing `DataLoader` waves and external I/O), and a hostile
-  `BatchDispatcher` (sync waves, async waves, stalling 0-key waves, spurious
-  wakeups). `Transition(p, ev)` is the exact transition table of
-  `driver_transition` in `src/dispatch.rs`, pinned across all 28
-  `(DriverPhase, DriverEvent)` pairs by the unit test
-  `dispatch::tests::driver_transition_agrees_with_spec_on_every_pair`.
+- [`DispatchDriver.tla`](DispatchDriver.tla) models `DispatchDriver`,
+  `ChainedDispatch`, and `JoinAll` (`src/dispatch.rs`) driven by an async
+  runtime, concurrent sibling resolvers (mixing `DataLoader` waves and external
+  I/O), a hostile `BatchDispatcher` (sync waves, async waves, chained follow-up
+  waves, mixed empty + progressing passes, stalling 0-key waves, spurious
+  wakeups), cooperative `Cancellation` across every timed entry point
+  (`executor/mod.rs`, `incremental/publisher.rs`, and
+  `subscription.rs:2260`), and caught-panic unwinding. `Transition(p, ev)` is
+  the exact 28-pair transition table of `driver_transition`, pinned by
+  `dispatch::tests::driver_transition_agrees_with_spec_on_every_pair`;
+  `WaveTransition(p, ev)` is the exact 21-pair transition table of
+  `wave_transition`, pinned by
+  `dispatch::tests::wave_transition_agrees_with_spec_on_every_pair`.
+  `ChainedStorage::{Primary, Chained, Done}` keeps the common unchained path
+  allocation-free while making empty-active and done-with-futures states
+  unrepresentable. It checks transition validity (`NoInvalidTransition`),
+  frontier coalescing (`FrontierCoalesced`), no waves started after
+  cancellation (`NoWaveStartedWhenCancelled`), no spurious `wake_by_ref()`
+  yield after a progressing pass (`NoSpuriousYieldAfterProgress`), structural
+  storage/phase alignment (`StoragePhaseConsistent`, `RemainingMatchesPending`),
+  immediate disposal on caught unwind (`PanicLeavesDoneAndDisposed`), no lost
+  wakeup (`NeverParkedWithoutWakeup`, with CD-1 accepted by design: when
+  `cancelled = TRUE`, returning `Poll::Pending` hands off cleanly to the owning
+  `TimeoutFuture`/`StreamTimeout` without aborting an in-flight batch into a
+  live `LoadFuture`), and liveness (`EventuallyDone`). 2,211 distinct states
+  (depth 25) with `Resolvers = {1, 2}`, `MaxEmptyWaves = 1`, all 9 probes
+  reached. [`asis/ChainedDispatchAsIs.tla`](asis/ChainedDispatchAsIs.tla) (456
+  distinct states, depth 8, all 4 probes reached) models the code before the
+  refactor, kept as evidence; it violates:
+  - `NoPublisherWaveWhenCancelled` (CD-2): `publisher.rs` top-of-loop resume
+    dispatch called `ChainedDispatch::run(d, cancellation)` without checking
+    cancellation first, starting a primary wave after timeout while suppressing
+    chained waves inside `poll_chained`. Reproduced by
+    `dispatch::tests::cd2_chained_dispatch_run_does_not_start_primary_wave_when_already_cancelled`
+    and `tests/regressions/implicit_states.rs::chained_dispatch_states::cd2_incremental_resume_path_does_not_start_wave_after_timeout`.
+  - `NoSubSetupWaveWhenCancelled` (CD-3): `subscription.rs`
+    `create_source_event_stream` constructed `DispatchDriver::new(fut, ...)`
+    without `.with_cancellation(...)`, starting dataloader waves after
+    subscription setup timed out. Reproduced by
+    `chained_dispatch_states::cd3_subscription_setup_dispatch_driver_respects_cancellation_timeout`.
+  - `NoSpuriousYieldAfterProgress` (CD-4): `ChainedDispatch::poll_chained`
+    declared `saw_empty_wave` outside `loop`, latching it across
+    `any_progressed` passes so newly queued chained keys on Pass 2 spuriously
+    yielded via `wake_by_ref()`. Reproduced by
+    `dispatch::tests::cd4_chained_dispatch_does_not_spuriously_yield_after_mixed_empty_and_progress_pass`.
+  - `PanicLeavesDoneAndDisposed` (CD-5): `ChainedDispatch::poll_chained`,
+    `DispatchDriver::poll`, and `JoinAll::poll_with` polled in place, leaving
+    sibling waves / `inner` alive on caught unwinds instead of transitioning to
+    `Done` and dropping them immediately. Reproduced by
+    `dispatch::tests::cd5_chained_dispatch_caught_panic_transitions_to_done_and_drops_sibling_waves`
+    and `cd5_dispatch_driver_caught_panic_transitions_to_done_and_drops_inner`.
+  Fixed: `ChainedDispatch` uses `ChainedStorage` + `wave_transition` (clearing
+  `AfterEmptyWave -> Polling` on `PassProgressed`), `ChainedDispatch::run` and
+  `publish` guard on `Cancellation::is_cancelled`, `create_source_event_stream`
+  passes `.with_cancellation(...)`, and `ChainedDispatch::poll_chained`,
+  `DispatchDriver::poll`, and `JoinAll::poll_with` move active storage out
+  before polling.
 - [`DefaultCoercion.tla`](DefaultCoercion.tla) models the 3-state DFS
   topological default-value coercer (`DefaultCoercionState` +
   `resolve_input_field_default` in `src/schema_builder.rs`), verifying O(V + E)
@@ -205,21 +254,25 @@ This directory holds TLA+ specifications for the explicit state machines in
   nested fragment was never announced after its parent).
 - [`IncrementalDispatch.tla`](IncrementalDispatch.tla) models dataloader
   dispatch for incremental work: the `publish` loop, the request's
-  `BatchDispatcher` driven by `DispatchDriver` (`drive(NextCompletions)`),
-  a deferred grouped field set waiting on a load, and a stream whose next
-  item may be ready at every poll, with a consumer that polls, holds a
-  payload, or drops the stream. It checks that no wake-up is lost
-  (`NoLostWakeup`) and that the deferred load is dispatched and the unit
-  delivered unless the stream is dropped (`DeferredLoadResolves`). 270
-  distinct states, all 5 probes reached.
+  `BatchDispatcher` driven by `DispatchDriver` (`drive(NextCompletions)`) and
+  `ChainedDispatch::run` (top-of-loop resume path, including chained follow-up
+  waves and cooperative `Cancellation`), a deferred grouped field set waiting
+  on a load, and a stream whose next item may be ready at every poll, with a
+  consumer that polls, holds a payload, or drops the stream. It checks that no
+  wake-up is lost (`NoLostWakeup`), no wave starts once cancelled
+  (`NoWaveStartedWhenCancelled`), and that the deferred load is dispatched and
+  the unit delivered unless the stream is dropped or cancelled by timeout
+  (`DeferredLoadResolves`). 733 distinct states (depth 27), all 7 probes
+  reached.
   [`asis/IncrementalDispatchAsIs.cfg`](asis/IncrementalDispatchAsIs.cfg)
   (`Fixes = FALSE`, 352 states) violates `DeferredLoadResolves` (I-6): a
   stream with a ready item resumes in every iteration, so the units are
   never all pending at once and the driver never starts the wave; the
   deferred load starves as long as the stream produces. Reproduced by
   `tests/dataloader_integration.rs::a_ready_stream_does_not_starve_a_deferred_load`.
-  Fixed: before resuming streams, the loop runs a wave if units are
-  running and keys are queued.
+  Fixed: before resuming streams, the loop checks `Cancellation` (exiting
+  cleanly if cancelled, CD-2) and runs `ChainedDispatch::run(d, cancellation)`
+  if units are running and keys are queued.
 
   Behaviour verified outside the models: `tests/incremental_states.rs::a_running_group_cancelled_by_failures_closes_its_hooks`
   (a running unit cancelled by failures has its future dropped at once and
@@ -1097,8 +1150,23 @@ violates `NoTimeoutAfterHookEnded` (masking `CompletedMatchesPayloadAndHook` and
 `TimeoutPairsWithCancelHook`), `SetupTeardownSeesCancelled`, and
 `SetupOkNeverCancels` with all 6 probes reached.
 
+The `DispatchDriver` and `ChainedDispatch` models run with `TLA_VERSION=0.0.11`:
+
+```bash
+TLA_VERSION=0.0.11 node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/DispatchDriver.tla"
+
+TLA_VERSION=0.0.11 node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/asis/ChainedDispatchAsIs.tla"
+```
+
+Expected: `DispatchDriver.tla` passes with all 9 probes reached;
+`asis/ChainedDispatchAsIs.tla` violates `NoPublisherWaveWhenCancelled`,
+`NoSubSetupWaveWhenCancelled`, `NoSpuriousYieldAfterProgress`, and
+`PanicLeavesDoneAndDisposed` with all 4 probes reached.
+
 Invariants named `Probe*` are reachability probes and are *supposed* to be
-listed: each proves the model reaches that situation (all 5 probes in
+listed: each proves the model reaches that situation (all 9 probes in
 `DispatchDriver.cfg`, all 4 probes in `DefaultCoercion.cfg`, all 4 probes
 in `FieldTiming.cfg` and all 14 probes in `SubscriptionStream.cfg` must
 appear). `asis/SubscriptionStreamAsIs.tla` is expected to list
@@ -1109,8 +1177,12 @@ Any other name in the list is a bug in the code or in the model; drop the
 
 ## Rerun when
 
-- `driver_transition`, `DriverStorage`, `DispatchDriver::poll`, or `JoinAll`
-  in `src/dispatch.rs` changes, or a new phase/event is added;
+- `driver_transition`, `DriverStorage`, `DispatchDriver::poll`,
+  `wave_transition`, `ChainedStorage`, `ChainedDispatch`, or `JoinAll` in
+  `src/dispatch.rs`, or `DispatchDriver::with_cancellation` call sites in
+  `src/executor/mod.rs`, `src/incremental/publisher.rs`, or
+  `src/subscription.rs` change (rerun `DispatchDriver.tla`,
+  `IncrementalDispatch.tla`, and `dispatch::tests`);
 - `DefaultCoercionState`, `resolve_input_field_default`, or
   `coerce_schema_defaults` in `src/schema_builder.rs` changes;
 - `timing_transition`, `TimingSessions`, or the `FieldTimingInstrumentation`
@@ -1235,10 +1307,12 @@ Any other name in the list is a bug in the code or in the model; drop the
 
 ## What they do not cover
 
-- `DispatchDriver.tla` does not model future cancellation (`Drop`) mid-wave,
-  panics inside user resolvers or `BatchDispatcher`, or unbounded chains of
-  spurious empty waves (`MaxEmptyWaves = 1` in `.cfg`, also checked with 3
-  resolvers and `MaxEmptyWaves = 2`).
+- `DispatchDriver.tla` abstracts chained follow-up waves to a single
+  primary + chained slot (`MaxEmptyWaves = 1`, `MaxLoopSteps = 4`,
+  `Resolvers = {1, 2}`: 2,211 distinct states, depth 25) and relies on
+  `Timeout.tla` / `StreamTimeout.tla` for the outer timeout abort when
+  cancellation fires (CD-1). Multi-level chained waves and large fanouts are
+  covered by `tests/limits_and_dispatch/chained_dispatch.rs`.
 - `DefaultCoercion.tla` models single-dependency edges per field over 2 fields
   (`Fields = {1, 2}`, `MaxExtraInputs = 2`, also checked at 3 fields); scalar
   and enum coercion rules themselves are covered by Rust unit and conformance

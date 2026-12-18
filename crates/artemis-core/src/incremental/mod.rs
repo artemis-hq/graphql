@@ -613,6 +613,9 @@ where
             cancel.trigger();
             return;
         }
+        let Some(final_payload) = final_payload else {
+            return;
+        };
         // Close request hooks before transitioning to `Completed` and handing
         // over the terminal payload synchronously (no `YieldOnce`): if an
         // `on_request_end` hook panics, `IncrementalStream::drop` observes the

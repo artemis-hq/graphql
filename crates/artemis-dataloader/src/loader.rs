@@ -7,13 +7,14 @@ use std::hash::Hash;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
+use std::task::{Context, Poll};
 
 use crate::hash::{FastBuildHasher, FastHashMap};
+use crate::join::WavePass;
 use crate::lifecycle::{
     BatchEffect, BatchEvent, BatchPhase, ChunkDispatchEffect, ChunkDispatchEvent,
-    ChunkDispatchPhase, Eviction, KeyPhase, batch_transition, chunk_dispatch_transition,
-    transition,
+    ChunkDispatchPhase, Eviction, KeyPhase, WaveAction, WaveEvent, WavePhase, batch_transition,
+    chunk_dispatch_transition, transition, wave_transition,
 };
 use crate::slot::{
     Batch, ChunkLayout, LoadFuture, LoadManyFuture, LoadManyOrderedFuture, LoadManyOrderedState,
@@ -923,65 +924,70 @@ where
             return 0;
         }
         let first_fut = std::pin::pin!(self.dispatch_once());
-        let mut first = Some(first_fut);
-        let mut nested: Vec<DispatchFuture<'_>> = Vec::new();
-        let mut total = 0usize;
+        let mut waves = LoaderWaves::Primary {
+            primary: first_fut,
+            total: 0,
+        };
 
         std::future::poll_fn(|cx| {
-            let mut saw_empty_wave = false;
+            let mut active = std::mem::replace(&mut waves, LoaderWaves::Done);
+            if matches!(active, LoaderWaves::Done) {
+                panic!("DataLoader::dispatch polled after completion");
+            }
+            let (mut phase, mut action) =
+                wave_transition(WavePhase::Polling, WaveEvent::PollEntered)
+                    .expect("valid PollEntered");
             loop {
-                let mut any_pending = false;
-                let mut any_progressed = false;
-
-                if let Some(fut) = first.as_mut() {
-                    match fut.as_mut().poll(cx) {
-                        Poll::Ready(n) => {
-                            total += n;
-                            first = None;
-                            if n > 0 {
-                                any_progressed = true;
-                            } else {
-                                saw_empty_wave = true;
-                            }
+                match action {
+                    WaveAction::PollPass => match active.poll_pass(cx) {
+                        WavePass::AllDone(total) => {
+                            let (next, act) = wave_transition(phase, WaveEvent::PassAllDone)
+                                .expect("valid PassAllDone");
+                            debug_assert_eq!(
+                                (next, act),
+                                (WavePhase::Done, WaveAction::ReturnReady)
+                            );
+                            return Poll::Ready(total);
                         }
-                        Poll::Pending => any_pending = true,
+                        WavePass::Progressed => {
+                            (phase, action) = wave_transition(phase, WaveEvent::PassProgressed)
+                                .expect("valid PassProgressed");
+                        }
+                        WavePass::PendingAfterEmptyWave => {
+                            (phase, action) = wave_transition(phase, WaveEvent::PassEmptyOnly)
+                                .expect("valid PassEmptyOnly");
+                        }
+                        WavePass::PendingQuiet => {
+                            (phase, action) = wave_transition(phase, WaveEvent::PassQuiet)
+                                .expect("valid PassQuiet");
+                        }
+                    },
+                    WaveAction::CheckPending => {
+                        let event = if self.inner.has_pending.load(Ordering::Acquire) {
+                            WaveEvent::PendingKeys
+                        } else {
+                            WaveEvent::NoPendingKeys
+                        };
+                        (phase, action) =
+                            wave_transition(phase, event).expect("valid CheckPending transition");
                     }
-                }
-
-                let mut i = 0;
-                while i < nested.len() {
-                    match nested[i].as_mut().poll(cx) {
-                        Poll::Ready(n) => {
-                            total += n;
-                            drop(nested.swap_remove(i));
-                            if n > 0 {
-                                any_progressed = true;
-                            } else {
-                                saw_empty_wave = true;
-                            }
-                        }
-                        Poll::Pending => {
-                            any_pending = true;
-                            i += 1;
-                        }
+                    WaveAction::SpawnChained => {
+                        active.push_nested(self.dispatch_once_boxed());
+                        action = WaveAction::PollPass;
                     }
-                }
-
-                if !any_pending {
-                    return Poll::Ready(total);
-                }
-                if any_progressed {
-                    continue;
-                }
-                if self.inner.has_pending.load(Ordering::Acquire) {
-                    if saw_empty_wave {
+                    WaveAction::YieldAndWake => {
+                        waves = active;
                         cx.waker().wake_by_ref();
                         return Poll::Pending;
                     }
-                    nested.push(self.dispatch_once_boxed());
-                    continue;
+                    WaveAction::ReturnPending => {
+                        waves = active;
+                        return Poll::Pending;
+                    }
+                    WaveAction::ReturnReady => {
+                        unreachable!("ReturnReady handled directly on WavePass::AllDone")
+                    }
                 }
-                return Poll::Pending;
             }
         })
         .await
@@ -2851,6 +2857,134 @@ where
             remove_pending_cache_entries(self.inner, self.keys, self.batch_id, 0);
         }
         self.batch.abort_unresolved();
+    }
+}
+
+/// Active wave storage for [`DataLoader::dispatch`].
+///
+/// Mirrors `ChainedStorage` in `artemis-core`: keeps the common unchained path
+/// on the stack-pinned `primary` future with zero `Vec` allocation, spills to
+/// `Chained` only when a re-entrant wave is spawned (`!nested.is_empty()`), and
+/// enters `Done` atomically on completion or unwind.
+enum LoaderWaves<'a, F: Future<Output = usize>> {
+    Primary {
+        primary: Pin<&'a mut F>,
+        total: usize,
+    },
+    Chained {
+        primary: Option<Pin<&'a mut F>>,
+        nested: Vec<DispatchFuture<'a>>,
+        total: usize,
+    },
+    Done,
+}
+
+impl<'a, F: Future<Output = usize>> LoaderWaves<'a, F> {
+    fn push_nested(&mut self, fut: DispatchFuture<'a>) {
+        match std::mem::replace(self, Self::Done) {
+            Self::Primary { primary, total } => {
+                *self = Self::Chained {
+                    primary: Some(primary),
+                    nested: vec![fut],
+                    total,
+                };
+            }
+            Self::Chained {
+                primary,
+                mut nested,
+                total,
+            } => {
+                nested.push(fut);
+                *self = Self::Chained {
+                    primary,
+                    nested,
+                    total,
+                };
+            }
+            Self::Done => unreachable!("push_nested only valid while active"),
+        }
+    }
+
+    fn poll_pass(&mut self, cx: &mut Context<'_>) -> WavePass {
+        match self {
+            Self::Primary { primary, total } => match primary.as_mut().poll(cx) {
+                Poll::Ready(n) => {
+                    let sum = total.saturating_add(n);
+                    *self = Self::Done;
+                    WavePass::AllDone(sum)
+                }
+                Poll::Pending => WavePass::PendingQuiet,
+            },
+            Self::Chained {
+                primary,
+                nested,
+                total,
+            } => {
+                let mut any_pending = false;
+                let mut any_progressed = false;
+                let mut saw_empty_wave = false;
+
+                if let Some(fut) = primary.as_mut() {
+                    match fut.as_mut().poll(cx) {
+                        Poll::Ready(n) => {
+                            *total = total.saturating_add(n);
+                            *primary = None;
+                            if n > 0 {
+                                any_progressed = true;
+                            } else {
+                                saw_empty_wave = true;
+                            }
+                        }
+                        Poll::Pending => any_pending = true,
+                    }
+                }
+
+                let mut i = 0;
+                while i < nested.len() {
+                    match nested[i].as_mut().poll(cx) {
+                        Poll::Ready(n) => {
+                            *total = total.saturating_add(n);
+                            drop(nested.swap_remove(i));
+                            if n > 0 {
+                                any_progressed = true;
+                            } else {
+                                saw_empty_wave = true;
+                            }
+                        }
+                        Poll::Pending => {
+                            any_pending = true;
+                            i += 1;
+                        }
+                    }
+                }
+
+                if !any_pending {
+                    let sum = *total;
+                    *self = Self::Done;
+                    return WavePass::AllDone(sum);
+                }
+
+                if nested.is_empty() {
+                    let Some(prim) = primary.take() else {
+                        unreachable!("any_pending implies primary is Some when nested is empty");
+                    };
+                    let sum = *total;
+                    *self = Self::Primary {
+                        primary: prim,
+                        total: sum,
+                    };
+                }
+
+                if any_progressed {
+                    WavePass::Progressed
+                } else if saw_empty_wave {
+                    WavePass::PendingAfterEmptyWave
+                } else {
+                    WavePass::PendingQuiet
+                }
+            }
+            Self::Done => unreachable!("poll_pass only valid while active"),
+        }
     }
 }
 

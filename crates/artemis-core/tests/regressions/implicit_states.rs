@@ -2815,3 +2815,165 @@ mod stream_timeout_states {
         );
     }
 }
+
+mod chained_dispatch_states {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use artemis_core::{
+        BatchDispatcher, BoxFuture, ExecutionRequest, FieldError, SchemaBuilder, Value,
+        execute_incremental, is_timeout_response, subscribe,
+    };
+
+    struct RecordingPendingDispatcher {
+        pending: AtomicBool,
+        dispatch_calls: AtomicUsize,
+    }
+
+    impl BatchDispatcher for RecordingPendingDispatcher {
+        fn has_pending(&self) -> bool {
+            self.pending.load(Ordering::SeqCst)
+        }
+
+        fn dispatch(&self) -> BoxFuture<'_, usize> {
+            self.dispatch_calls.fetch_add(1, Ordering::SeqCst);
+            self.pending.store(false, Ordering::SeqCst);
+            Box::pin(async { 1 })
+        }
+    }
+
+    /// CD-2: `publisher.rs` top-of-loop resume dispatch (`ChainedDispatch::run`)
+    /// must NOT start a new dataloader wave when the request's cancellation
+    /// deadline has expired.
+    #[tokio::test]
+    async fn cd2_incremental_resume_path_does_not_start_wave_after_timeout() {
+        struct ExpireOnCheckDispatcher {
+            pending: AtomicBool,
+            armed_expire: AtomicBool,
+            dispatch_calls: AtomicUsize,
+        }
+
+        impl BatchDispatcher for ExpireOnCheckDispatcher {
+            fn has_pending(&self) -> bool {
+                let p = self.pending.load(Ordering::SeqCst);
+                if p && self.armed_expire.swap(false, Ordering::SeqCst) {
+                    // Simulate wall-clock deadline crossing right before the
+                    // top-of-loop `ChainedDispatch::run` call at publisher.rs:914.
+                    std::thread::sleep(Duration::from_millis(45));
+                }
+                p
+            }
+
+            fn dispatch(&self) -> BoxFuture<'_, usize> {
+                self.dispatch_calls.fetch_add(1, Ordering::SeqCst);
+                self.pending.store(false, Ordering::SeqCst);
+                Box::pin(async { 1 })
+            }
+        }
+
+        let dispatcher = Arc::new(ExpireOnCheckDispatcher {
+            pending: AtomicBool::new(false),
+            armed_expire: AtomicBool::new(false),
+            dispatch_calls: AtomicUsize::new(0),
+        });
+        let d_defer = Arc::clone(&dispatcher);
+
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { user: User nums: [Int!]! } type User { id: Int! bio: String! }")
+            .incremental_delivery(true)
+            .sync_resolver("Query", "user", |_| {
+                Ok(Value::object([("id", Value::Int(1))]))
+            })
+            .async_resolver("User", "bio", move |_| {
+                let d = Arc::clone(&d_defer);
+                async move {
+                    d.pending.store(true, Ordering::SeqCst);
+                    std::future::pending::<Result<Value, FieldError>>().await
+                }
+            })
+            .sync_list_stream("Query", "nums", |_| {
+                Ok(artemis_core::incremental::item_stream(
+                    artemis_core::subscription::iter((0..5_i64).map(|i| Ok(Value::Int(i)))),
+                ))
+            })
+            .build()
+            .expect("valid schema");
+
+        let req = ExecutionRequest::new(
+            "{ user { id ... @defer { bio } } nums @stream(initialCount: 0) }",
+        )
+        .dispatcher(Arc::clone(&dispatcher) as Arc<dyn BatchDispatcher>)
+        .timeout(Some(Duration::from_millis(25)));
+
+        let mut stream = execute_incremental(&schema, req)
+            .await
+            .expect("initial stream starts");
+        // Poll 1: initial payload.
+        let first = stream.next().await.expect("initial payload");
+        assert!(!first.is_last());
+        // Poll 2: deferred `bio` queues key (stays in `running`) and `nums`
+        // emits item 0 (puts stream onto `graph.resume`).
+        let item0 = stream.next().await.expect("item 0 payload");
+        assert!(!item0.is_last());
+        assert_eq!(dispatcher.dispatch_calls.load(Ordering::SeqCst), 0);
+
+        // Poll 3: `publish` enters top-of-loop resume check (`!graph.resume.is_empty()
+        // && !running.is_empty() && d.has_pending()`). `has_pending()` crosses the
+        // 25ms deadline, so `ChainedDispatch::run` MUST NOT start a wave!
+        dispatcher.armed_expire.store(true, Ordering::SeqCst);
+        let third = stream.next().await.expect("timeout payload");
+        assert!(is_timeout_response(&third));
+        assert_eq!(
+            dispatcher.dispatch_calls.load(Ordering::SeqCst),
+            0,
+            "CD-2: incremental resume path must not start a dataloader wave after timeout"
+        );
+    }
+
+    /// CD-3: `subscription.rs` `create_source_event_stream` must pass
+    /// `.with_cancellation(...)` to `DispatchDriver` so a timed-out subscribe
+    /// resolver does not trigger new dataloader waves after deadline expiry.
+    #[tokio::test]
+    async fn cd3_subscription_setup_dispatch_driver_respects_cancellation_timeout() {
+        let dispatcher = Arc::new(RecordingPendingDispatcher {
+            pending: AtomicBool::new(false),
+            dispatch_calls: AtomicUsize::new(0),
+        });
+        let d_sub = Arc::clone(&dispatcher);
+
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { ok: Boolean } type Subscription { events: Int! }")
+            .sync_resolver("Query", "ok", |_| Ok(Value::Boolean(true)))
+            .async_subscription("Subscription", "events", move |_| {
+                let d = Arc::clone(&d_sub);
+                async move {
+                    // Burn past the 25ms setup deadline on the first poll, queue a
+                    // dataloader key, and suspend. DispatchDriver must see
+                    // cancellation and refuse to start a batch wave!
+                    std::thread::sleep(Duration::from_millis(45));
+                    d.pending.store(true, Ordering::SeqCst);
+                    std::future::pending::<
+                        Result<artemis_core::subscription::EventStream, FieldError>,
+                    >()
+                    .await
+                }
+            })
+            .build()
+            .expect("valid schema");
+
+        let req = ExecutionRequest::new("subscription { events }")
+            .dispatcher(Arc::clone(&dispatcher) as Arc<dyn BatchDispatcher>)
+            .timeout(Some(Duration::from_millis(25)));
+
+        let Err(resp) = subscribe(&schema, req).await else {
+            panic!("expected subscription setup timeout");
+        };
+        assert!(is_timeout_response(&resp));
+        assert_eq!(
+            dispatcher.dispatch_calls.load(Ordering::SeqCst),
+            0,
+            "CD-3: subscription setup DispatchDriver must not start a wave after timeout"
+        );
+    }
+}

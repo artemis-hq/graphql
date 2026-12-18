@@ -12,11 +12,14 @@
 //! - [`chunk_dispatch_transition`]: a chunked `dispatch()` call's storage mode
 //!   ([`ChunkDispatchPhase`]), governing the one-way `Unified -> Chunked`
 //!   switch and prefix flush.
+//! - [`wave_transition`]: the chained / re-entrant wave-driver loop shared by
+//!   `DataLoader::dispatch` and `LoaderRegistry::dispatch_all` ([`WavePhase`]).
 //!
 //! The batch and waiter machines are model-checked together in
-//! `spec/BatchWaiters.tla`, and chunked dispatch coordination is model-checked
-//! in `spec/ChunkedDispatch.tla`. `cargo test -p artemis-dataloader lifecycle`
-//! checks that the transition table agrees with its spec on every pair.
+//! `spec/BatchWaiters.tla`, chunked dispatch coordination is model-checked
+//! in `spec/ChunkedDispatch.tla`, and wave-loop dispatch is model-checked in
+//! `spec/WaveDispatch.tla`. `cargo test -p artemis-dataloader lifecycle`
+//! checks that the transition tables agree with their specs on every pair.
 
 /// Where a key is in its lifecycle, as far as the cache can tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -276,5 +279,146 @@ pub(crate) const fn chunk_dispatch_transition(
         (Chunked, ChunkOk | ChunkErr) => (Chunked, PublishChunk),
         (Chunked, ChunkPending) => (Chunked, Nothing),
         (Chunked, AllGroupsDone) | (Settled, _) => (Settled, Nothing),
+    }
+}
+
+/// Explicit lifecycle phase of the chained / re-entrant wave-driver loop
+/// shared by [`DataLoader::dispatch`](crate::DataLoader::dispatch) and
+/// [`LoaderRegistry::dispatch_all`](crate::LoaderRegistry::dispatch_all).
+///
+/// Matches `WaveTransition(p, ev)` in `spec/WaveDispatch.tla`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WavePhase {
+    /// Ready to poll active waves and spawn chained / re-entrant waves when
+    /// keys are pending.
+    Polling,
+    /// An empty (`Ready(0)`) wave finished during the latest pass without any
+    /// non-empty (`Ready(n > 0)`) wave progressing. If pending keys remain,
+    /// yield via `wake_by_ref()` instead of spinning.
+    AfterEmptyWave,
+    /// All active waves completed (or unwound via panic); owns no futures.
+    Done,
+}
+
+/// Events observed by the wave-driver loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaveEvent {
+    /// A fresh `Future::poll` call began (clears any prior `AfterEmptyWave` guard).
+    PollEntered,
+    /// A poll pass completed every active wave (no waves remain pending).
+    PassAllDone,
+    /// At least one wave returned `Ready(n > 0)` while >=1 wave remains pending.
+    /// Clears `AfterEmptyWave` so newly queued chained keys dispatch immediately.
+    PassProgressed,
+    /// No wave returned `Ready(n > 0)`, >=1 returned `Ready(0)`, and >=1 remains pending.
+    PassEmptyOnly,
+    /// Every active wave returned `Poll::Pending`.
+    PassQuiet,
+    /// Pending keys exist (`has_pending() == true`).
+    PendingKeys,
+    /// No pending keys exist (`has_pending() == false`).
+    NoPendingKeys,
+}
+
+/// Side effect prescribed by [`wave_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WaveAction {
+    /// Poll all active waves once.
+    PollPass,
+    /// Check whether pending keys exist (`has_pending()`).
+    CheckPending,
+    /// Spawn newly pending chained / re-entrant wave(s) and run another poll pass.
+    SpawnChained,
+    /// Call `cx.waker().wake_by_ref()` and return `Poll::Pending`.
+    YieldAndWake,
+    /// Return `Poll::Pending` (relying on armed wakers).
+    ReturnPending,
+    /// Return `Poll::Ready(total)`.
+    ReturnReady,
+}
+
+/// Pure transition table for the wave-driver loop (21 `(WavePhase, WaveEvent)` pairs).
+///
+/// Mirrors `WaveTransition(p, ev)` in `spec/WaveDispatch.tla`.
+#[inline]
+pub(crate) const fn wave_transition(
+    phase: WavePhase,
+    event: WaveEvent,
+) -> Option<(WavePhase, WaveAction)> {
+    use WaveAction as A;
+    use WaveEvent as E;
+    use WavePhase as P;
+
+    match (phase, event) {
+        (P::Polling | P::AfterEmptyWave, E::PollEntered | E::PassProgressed) => {
+            Some((P::Polling, A::PollPass))
+        }
+        (P::Polling | P::AfterEmptyWave, E::PassAllDone) => Some((P::Done, A::ReturnReady)),
+        (P::Polling | P::AfterEmptyWave, E::PassEmptyOnly) => {
+            Some((P::AfterEmptyWave, A::CheckPending))
+        }
+        (P::Polling | P::AfterEmptyWave, E::PassQuiet) => Some((phase, A::CheckPending)),
+        (P::Polling, E::PendingKeys) => Some((P::Polling, A::SpawnChained)),
+        (P::AfterEmptyWave, E::PendingKeys) => Some((P::Polling, A::YieldAndWake)),
+        (P::Polling | P::AfterEmptyWave, E::NoPendingKeys) => Some((P::Polling, A::ReturnPending)),
+        (P::Done, _) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pins every `(WavePhase, WaveEvent)` pair (21 rows) of `wave_transition`
+    /// to `WaveTransition(p, ev)` in `spec/WaveDispatch.tla`.
+    #[test]
+    fn wave_transition_agrees_with_spec_on_every_pair() {
+        use WaveAction as A;
+        use WaveEvent as E;
+        use WavePhase as P;
+
+        let phases = [P::Polling, P::AfterEmptyWave, P::Done];
+        let events = [
+            E::PollEntered,
+            E::PassAllDone,
+            E::PassProgressed,
+            E::PassEmptyOnly,
+            E::PassQuiet,
+            E::PendingKeys,
+            E::NoPendingKeys,
+        ];
+
+        let expected = |p: P, e: E| -> Option<(P, A)> {
+            match (p, e) {
+                (P::Polling | P::AfterEmptyWave, E::PollEntered | E::PassProgressed) => {
+                    Some((P::Polling, A::PollPass))
+                }
+                (P::Polling | P::AfterEmptyWave, E::PassAllDone) => Some((P::Done, A::ReturnReady)),
+                (P::Polling | P::AfterEmptyWave, E::PassEmptyOnly) => {
+                    Some((P::AfterEmptyWave, A::CheckPending))
+                }
+                (P::Polling, E::PassQuiet) => Some((P::Polling, A::CheckPending)),
+                (P::AfterEmptyWave, E::PassQuiet) => Some((P::AfterEmptyWave, A::CheckPending)),
+                (P::Polling, E::PendingKeys) => Some((P::Polling, A::SpawnChained)),
+                (P::AfterEmptyWave, E::PendingKeys) => Some((P::Polling, A::YieldAndWake)),
+                (P::Polling | P::AfterEmptyWave, E::NoPendingKeys) => {
+                    Some((P::Polling, A::ReturnPending))
+                }
+                (P::Done, _) => None,
+            }
+        };
+
+        let mut checked = 0;
+        for &p in &phases {
+            for &e in &events {
+                assert_eq!(
+                    wave_transition(p, e),
+                    expected(p, e),
+                    "mismatch on ({p:?}, {e:?})"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 21);
     }
 }

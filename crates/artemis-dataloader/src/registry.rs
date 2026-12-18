@@ -6,7 +6,8 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use crate::hash::FastHashMap;
-use crate::join::{ActiveDispatches, INLINE_JOIN_CAP};
+use crate::join::{ActiveDispatches, WavePass};
+use crate::lifecycle::{WaveAction, WaveEvent, WavePhase, wave_transition};
 use crate::loader::{BatchLoader, DataLoader, DispatchFuture, Dispatchable};
 
 /// Registries with at most this many loaders scan `loaders` linearly instead of
@@ -26,17 +27,33 @@ where
     }
 }
 
-enum RegistryKey {
+enum SmallKey {
     Type(TypeId),
     Named(String),
-    /// Key was moved into `by_type` / `by_name` once the registry crossed
-    /// `SMALL_REGISTRY_LIMIT`.
-    Indexed,
 }
 
-struct RegistryEntry {
-    key: RegistryKey,
+struct SmallEntry {
+    key: SmallKey,
     loader: Box<dyn RegisteredLoader>,
+}
+
+struct IndexedRegistry {
+    loaders: Vec<Box<dyn RegisteredLoader>>,
+    by_type: FastHashMap<TypeId, usize>,
+    by_name: FastHashMap<String, usize>,
+}
+
+enum RegistryStorage {
+    /// Up to [`SMALL_REGISTRY_LIMIT`] loaders: linear scan, zero hash map overhead.
+    Small(Vec<SmallEntry>),
+    /// More than [`SMALL_REGISTRY_LIMIT`] loaders: O(1) lookup via hash indices.
+    Indexed(Box<IndexedRegistry>),
+}
+
+impl Default for RegistryStorage {
+    fn default() -> Self {
+        Self::Small(Vec::new())
+    }
 }
 
 /// A standalone request-scoped registry of heterogeneous [`DataLoader`] instances.
@@ -47,18 +64,13 @@ struct RegistryEntry {
 /// dispatches every loader with pending keys concurrently.
 #[derive(Default)]
 pub struct LoaderRegistry {
-    loaders: Vec<RegistryEntry>,
-    by_type: FastHashMap<TypeId, usize>,
-    by_name: FastHashMap<String, usize>,
-    /// `true` once `loaders.len()` has exceeded [`SMALL_REGISTRY_LIMIT`] and
-    /// `by_type` / `by_name` are populated and kept in sync.
-    indexed: bool,
+    storage: RegistryStorage,
 }
 
 impl std::fmt::Debug for LoaderRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LoaderRegistry")
-            .field("len", &self.loaders.len())
+            .field("len", &self.len())
             .field("pending_len", &self.pending_len())
             .finish_non_exhaustive()
     }
@@ -72,17 +84,45 @@ impl LoaderRegistry {
 
     #[cold]
     #[inline(never)]
-    fn build_indices(&mut self) {
-        self.indexed = true;
-        for (idx, entry) in self.loaders.iter_mut().enumerate() {
-            match std::mem::replace(&mut entry.key, RegistryKey::Indexed) {
-                RegistryKey::Type(type_id) => {
-                    self.by_type.insert(type_id, idx);
+    fn promote_to_indexed(&mut self) {
+        let RegistryStorage::Small(entries) =
+            std::mem::replace(&mut self.storage, RegistryStorage::Small(Vec::new()))
+        else {
+            unreachable!("promote_to_indexed only called from Small");
+        };
+        let mut loaders = Vec::with_capacity(entries.len());
+        let mut by_type = FastHashMap::default();
+        let mut by_name = FastHashMap::default();
+        for (idx, entry) in entries.into_iter().enumerate() {
+            match entry.key {
+                SmallKey::Type(type_id) => {
+                    by_type.insert(type_id, idx);
                 }
-                RegistryKey::Named(name) => {
-                    self.by_name.insert(name, idx);
+                SmallKey::Named(name) => {
+                    by_name.insert(name, idx);
                 }
-                RegistryKey::Indexed => {}
+            }
+            loaders.push(entry.loader);
+        }
+        self.storage = RegistryStorage::Indexed(Box::new(IndexedRegistry {
+            loaders,
+            by_type,
+            by_name,
+        }));
+    }
+
+    #[inline]
+    fn for_each_loader(&self, mut f: impl FnMut(&dyn RegisteredLoader)) {
+        match &self.storage {
+            RegistryStorage::Small(entries) => {
+                for entry in entries {
+                    f(entry.loader.as_ref());
+                }
+            }
+            RegistryStorage::Indexed(indexed) => {
+                for loader in &indexed.loaders {
+                    f(loader.as_ref());
+                }
             }
         }
     }
@@ -98,32 +138,35 @@ impl LoaderRegistry {
         L: BatchLoader + 'static,
     {
         let type_id = TypeId::of::<DataLoader<L>>();
-        let existing = if self.indexed {
-            self.by_type.get(&type_id).copied()
-        } else {
-            self.loaders
-                .iter()
-                .position(|entry| matches!(entry.key, RegistryKey::Type(id) if id == type_id))
-        };
-        if let Some(idx) = existing {
-            self.loaders[idx].loader = Box::new(loader);
-        } else {
-            let idx = self.loaders.len();
-            if self.indexed {
-                self.by_type.insert(type_id, idx);
-                self.loaders.push(RegistryEntry {
-                    key: RegistryKey::Indexed,
-                    loader: Box::new(loader),
-                });
-            } else {
-                self.loaders.push(RegistryEntry {
-                    key: RegistryKey::Type(type_id),
-                    loader: Box::new(loader),
-                });
-                if self.loaders.len() > SMALL_REGISTRY_LIMIT {
-                    self.build_indices();
+        let should_promote = match &mut self.storage {
+            RegistryStorage::Small(entries) => {
+                if let Some(entry) = entries
+                    .iter_mut()
+                    .find(|entry| matches!(entry.key, SmallKey::Type(id) if id == type_id))
+                {
+                    entry.loader = Box::new(loader);
+                    false
+                } else {
+                    entries.push(SmallEntry {
+                        key: SmallKey::Type(type_id),
+                        loader: Box::new(loader),
+                    });
+                    entries.len() > SMALL_REGISTRY_LIMIT
                 }
             }
+            RegistryStorage::Indexed(indexed) => {
+                if let Some(&idx) = indexed.by_type.get(&type_id) {
+                    indexed.loaders[idx] = Box::new(loader);
+                } else {
+                    let idx = indexed.loaders.len();
+                    indexed.by_type.insert(type_id, idx);
+                    indexed.loaders.push(Box::new(loader));
+                }
+                false
+            }
+        };
+        if should_promote {
+            self.promote_to_indexed();
         }
         self
     }
@@ -148,32 +191,35 @@ impl LoaderRegistry {
         L: BatchLoader + 'static,
     {
         let name = name.into();
-        let existing = if self.indexed {
-            self.by_name.get(&name).copied()
-        } else {
-            self.loaders
-                .iter()
-                .position(|entry| matches!(&entry.key, RegistryKey::Named(n) if n == &name))
-        };
-        if let Some(idx) = existing {
-            self.loaders[idx].loader = Box::new(loader);
-        } else {
-            let idx = self.loaders.len();
-            if self.indexed {
-                self.by_name.insert(name, idx);
-                self.loaders.push(RegistryEntry {
-                    key: RegistryKey::Indexed,
-                    loader: Box::new(loader),
-                });
-            } else {
-                self.loaders.push(RegistryEntry {
-                    key: RegistryKey::Named(name),
-                    loader: Box::new(loader),
-                });
-                if self.loaders.len() > SMALL_REGISTRY_LIMIT {
-                    self.build_indices();
+        let should_promote = match &mut self.storage {
+            RegistryStorage::Small(entries) => {
+                if let Some(entry) = entries
+                    .iter_mut()
+                    .find(|entry| matches!(&entry.key, SmallKey::Named(n) if n == &name))
+                {
+                    entry.loader = Box::new(loader);
+                    false
+                } else {
+                    entries.push(SmallEntry {
+                        key: SmallKey::Named(name),
+                        loader: Box::new(loader),
+                    });
+                    entries.len() > SMALL_REGISTRY_LIMIT
                 }
             }
+            RegistryStorage::Indexed(indexed) => {
+                if let Some(&idx) = indexed.by_name.get(&name) {
+                    indexed.loaders[idx] = Box::new(loader);
+                } else {
+                    let idx = indexed.loaders.len();
+                    indexed.by_name.insert(name, idx);
+                    indexed.loaders.push(Box::new(loader));
+                }
+                false
+            }
+        };
+        if should_promote {
+            self.promote_to_indexed();
         }
         self
     }
@@ -194,17 +240,18 @@ impl LoaderRegistry {
         L: BatchLoader + 'static,
     {
         let type_id = TypeId::of::<DataLoader<L>>();
-        let loader = if self.indexed {
-            let &idx = self.by_type.get(&type_id)?;
-            &self.loaders[idx].loader
-        } else {
-            &self
-                .loaders
+        let loader: &dyn RegisteredLoader = match &self.storage {
+            RegistryStorage::Small(entries) => entries
                 .iter()
-                .find(|entry| matches!(entry.key, RegistryKey::Type(id) if id == type_id))?
+                .find(|entry| matches!(entry.key, SmallKey::Type(id) if id == type_id))?
                 .loader
+                .as_ref(),
+            RegistryStorage::Indexed(indexed) => {
+                let &idx = indexed.by_type.get(&type_id)?;
+                indexed.loaders[idx].as_ref()
+            }
         };
-        (loader.as_ref() as &dyn Any).downcast_ref::<DataLoader<L>>()
+        (loader as &dyn Any).downcast_ref::<DataLoader<L>>()
     }
 
     /// Look up a loader registered by name, downcasting to `DataLoader<L>`.
@@ -216,48 +263,107 @@ impl LoaderRegistry {
     where
         L: BatchLoader + 'static,
     {
-        let loader = if self.indexed {
-            let &idx = self.by_name.get(name)?;
-            &self.loaders[idx].loader
-        } else {
-            &self
-                .loaders
+        let loader: &dyn RegisteredLoader = match &self.storage {
+            RegistryStorage::Small(entries) => entries
                 .iter()
-                .find(|entry| matches!(&entry.key, RegistryKey::Named(n) if n == name))?
+                .find(|entry| matches!(&entry.key, SmallKey::Named(n) if n == name))?
                 .loader
+                .as_ref(),
+            RegistryStorage::Indexed(indexed) => {
+                let &idx = indexed.by_name.get(name)?;
+                indexed.loaders[idx].as_ref()
+            }
         };
-        (loader.as_ref() as &dyn Any).downcast_ref::<DataLoader<L>>()
+        (loader as &dyn Any).downcast_ref::<DataLoader<L>>()
     }
 
     /// Number of registered loaders.
     pub fn len(&self) -> usize {
-        self.loaders.len()
+        match &self.storage {
+            RegistryStorage::Small(entries) => entries.len(),
+            RegistryStorage::Indexed(indexed) => indexed.loaders.len(),
+        }
     }
 
     /// Returns `true` if no loaders are registered.
     pub fn is_empty(&self) -> bool {
-        self.loaders.is_empty()
+        self.len() == 0
     }
 
     /// Returns `true` if any registered loader has keys queued for dispatch.
     pub fn has_pending(&self) -> bool {
-        self.loaders.iter().any(|entry| entry.loader.has_pending())
+        match &self.storage {
+            RegistryStorage::Small(entries) => {
+                entries.iter().any(|entry| entry.loader.has_pending())
+            }
+            RegistryStorage::Indexed(indexed) => {
+                indexed.loaders.iter().any(|loader| loader.has_pending())
+            }
+        }
     }
 
     /// Total number of queued keys across all registered loaders.
     pub fn pending_len(&self) -> usize {
-        self.loaders
-            .iter()
-            .map(|entry| entry.loader.pending_len())
-            .sum()
+        let mut total = 0usize;
+        self.for_each_loader(|loader| total += loader.pending_len());
+        total
     }
 
     /// Clear caches on all registered loaders without removing any loaders from
     /// the registry.
     pub fn clear_caches(&self) {
-        for entry in &self.loaders {
-            entry.loader.clear_all();
+        self.for_each_loader(RegisteredLoader::clear_all);
+    }
+
+    fn spawn_pending_into<'a>(&'a self, active: &mut ActiveDispatches<'a>) -> bool {
+        let spill_cap = self.len();
+        let mut spawned = false;
+        match &self.storage {
+            RegistryStorage::Small(entries) => {
+                for entry in entries {
+                    if entry.loader.has_pending() {
+                        active.push(entry.loader.dispatch_boxed(), spill_cap);
+                        spawned = true;
+                    }
+                }
+            }
+            RegistryStorage::Indexed(indexed) => {
+                for loader in &indexed.loaders {
+                    if loader.has_pending() {
+                        active.push(loader.dispatch_boxed(), spill_cap);
+                        spawned = true;
+                    }
+                }
+            }
         }
+        spawned
+    }
+
+    fn collect_pending<'a>(&'a self) -> Option<ActiveDispatches<'a>> {
+        let spill_cap = self.len();
+        let mut active: Option<ActiveDispatches<'a>> = None;
+        let mut push = |loader: &'a dyn RegisteredLoader| {
+            if loader.has_pending() {
+                let fut = loader.dispatch_boxed();
+                match &mut active {
+                    Some(existing) => existing.push(fut, spill_cap),
+                    None => active = Some(ActiveDispatches::single(fut)),
+                }
+            }
+        };
+        match &self.storage {
+            RegistryStorage::Small(entries) => {
+                for entry in entries {
+                    push(entry.loader.as_ref());
+                }
+            }
+            RegistryStorage::Indexed(indexed) => {
+                for loader in &indexed.loaders {
+                    push(loader.as_ref());
+                }
+            }
+        }
+        active
     }
 
     /// Dispatch a single wave across all registered loaders that currently have
@@ -277,47 +383,14 @@ impl LoaderRegistry {
     /// returns remain pending for a subsequent `dispatch_all` call or
     /// [`LoaderRegistry::dispatch_until_empty`].
     pub async fn dispatch_all(&self) -> usize {
-        let mut inline: [Option<DispatchFuture<'_>>; INLINE_JOIN_CAP] =
-            [const { None }; INLINE_JOIN_CAP];
-        let mut inline_count = 0usize;
-        let mut spilled: Option<Vec<DispatchFuture<'_>>> = None;
-
-        for entry in &self.loaders {
-            if entry.loader.has_pending() {
-                let fut = entry.loader.dispatch_boxed();
-                if let Some(vec) = &mut spilled {
-                    vec.push(fut);
-                } else if inline_count < INLINE_JOIN_CAP {
-                    inline[inline_count] = Some(fut);
-                    inline_count += 1;
-                } else {
-                    let mut vec = Vec::with_capacity(self.loaders.len());
-                    for slot in &mut inline {
-                        if let Some(existing) = slot.take() {
-                            vec.push(existing);
-                        }
-                    }
-                    vec.push(fut);
-                    spilled = Some(vec);
-                }
-            }
+        let Some(active) = self.collect_pending() else {
+            return 0;
+        };
+        DispatchAllFuture {
+            registry: self,
+            active,
         }
-
-        if let Some(futs) = spilled {
-            DispatchAllFuture {
-                registry: self,
-                active: ActiveDispatches::spilled(futs),
-            }
-            .await
-        } else if inline_count > 0 {
-            DispatchAllFuture {
-                registry: self,
-                active: ActiveDispatches::inline(inline),
-            }
-            .await
-        } else {
-            0
-        }
+        .await
     }
 
     /// Repeatedly call [`LoaderRegistry::dispatch_all`] until no registered loader
@@ -350,37 +423,56 @@ impl Future for DispatchAllFuture<'_> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let mut saw_empty_wave = false;
+        let (mut phase, mut action) =
+            wave_transition(WavePhase::Polling, WaveEvent::PollEntered).expect("valid PollEntered");
         loop {
-            let outcome = this.active.poll_pass(cx);
-            if !outcome.any_pending {
-                return Poll::Ready(this.active.finish());
-            }
-            if outcome.saw_empty_wave {
-                saw_empty_wave = true;
-            }
-            if outcome.any_progressed {
-                continue;
-            }
-
-            if !saw_empty_wave {
-                let mut spawned_chained = false;
-                for entry in &this.registry.loaders {
-                    if entry.loader.has_pending() {
-                        this.active
-                            .push(entry.loader.dispatch_boxed(), this.registry.loaders.len());
-                        spawned_chained = true;
+            match action {
+                WaveAction::PollPass => match this.active.poll_pass(cx) {
+                    WavePass::AllDone(total) => {
+                        let (next, act) = wave_transition(phase, WaveEvent::PassAllDone)
+                            .expect("valid PassAllDone");
+                        debug_assert_eq!((next, act), (WavePhase::Done, WaveAction::ReturnReady));
+                        return Poll::Ready(total);
+                    }
+                    WavePass::Progressed => {
+                        (phase, action) = wave_transition(phase, WaveEvent::PassProgressed)
+                            .expect("valid PassProgressed");
+                    }
+                    WavePass::PendingAfterEmptyWave => {
+                        (phase, action) = wave_transition(phase, WaveEvent::PassEmptyOnly)
+                            .expect("valid PassEmptyOnly");
+                    }
+                    WavePass::PendingQuiet => {
+                        (phase, action) =
+                            wave_transition(phase, WaveEvent::PassQuiet).expect("valid PassQuiet");
+                    }
+                },
+                WaveAction::CheckPending => {
+                    let event = if this.registry.has_pending() {
+                        WaveEvent::PendingKeys
+                    } else {
+                        WaveEvent::NoPendingKeys
+                    };
+                    (phase, action) =
+                        wave_transition(phase, event).expect("valid CheckPending transition");
+                }
+                WaveAction::SpawnChained => {
+                    if this.registry.spawn_pending_into(&mut this.active) {
+                        action = WaveAction::PollPass;
+                    } else {
+                        // Another task drained the pending keys between CheckPending and spawn.
+                        return Poll::Pending;
                     }
                 }
-                if spawned_chained {
-                    continue;
+                WaveAction::YieldAndWake => {
+                    cx.waker().wake_by_ref();
+                    return Poll::Pending;
                 }
-            } else if this.registry.has_pending() {
-                cx.waker().wake_by_ref();
-                return Poll::Pending;
+                WaveAction::ReturnPending => return Poll::Pending,
+                WaveAction::ReturnReady => {
+                    unreachable!("ReturnReady handled directly on WavePass::AllDone")
+                }
             }
-
-            return Poll::Pending;
         }
     }
 }
