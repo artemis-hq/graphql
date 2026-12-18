@@ -1,0 +1,134 @@
+error[E0277]: `Result<NotGraphQL, _>` is not a valid field resolver return type
+  --> tests/ui/closure_resolvers.rs:10:10
+   |
+10 |         .query("a", |_ctx| Ok(NotGraphQL))
+   |          ^^^^^ expected `Result<T, Error>`, an `async` future resolving to `Result<T, Error>`, or `Result<Fut, Error>` (where `T` is a GraphQL value or a `Stream` for a list field)
+   |
+   = help: the trait `FieldOutput<_>` is not implemented for `Result<NotGraphQL, _>`
+help: the following other types implement trait `FieldOutput<M>`
+  --> src/handler.rs
+   |
+   | / impl<T, M> FieldOutput<marker::Sync<M>> for Result<T, Error>
+   | | where
+   | |     M: marker::Sealed,
+   | |     T: FieldItem<M>,
+   | |____________________^ `Result<T, artemis_server::Error>` implements `FieldOutput<artemis_server::marker::Sync<M>>`
+...
+   | / impl<Fut, T, M> FieldOutput<marker::TryAsync<M>> for Result<Fut, Error>
+   | | where
+   | |     M: marker::Sealed,
+   | |     Fut: Future<Output = Result<T, Error>> + Send + 'static,
+   | |     T: FieldItem<M>,
+   | |____________________^ `Result<Fut, artemis_server::Error>` implements `FieldOutput<artemis_server::marker::TryAsync<M>>`
+note: required by a bound in `ServerBuilder::query`
+  --> src/builder.rs
+   |
+   | impl ServerBuilder {
+...
+   |     pub fn query<F, Out, M>(self, field_name: impl Into<String>, f: F) -> Self
+...
+   |         Out: FieldOutput<M>,
+   |              ^^^^^^^^^^^^^^ required by this bound in `ServerBuilder::query`
+
+error[E0277]: `{integer}` is not a valid field resolver return type
+  --> tests/ui/closure_resolvers.rs:11:10
+   |
+11 |         .query("b", |_ctx| 42)
+   |          ^^^^^ expected `Result<T, Error>`, an `async` future resolving to `Result<T, Error>`, or `Result<Fut, Error>` (where `T` is a GraphQL value or a `Stream` for a list field)
+   |
+   = help: the trait `Future` is not implemented for `{integer}`
+help: the following other types implement trait `FieldOutput<M>`
+  --> src/handler.rs
+   |
+   | / impl<T, M> FieldOutput<marker::Sync<M>> for Result<T, Error>
+   | | where
+   | |     M: marker::Sealed,
+   | |     T: FieldItem<M>,
+   | |____________________^ `Result<T, artemis_server::Error>` implements `FieldOutput<artemis_server::marker::Sync<M>>`
+...
+   | / impl<Fut, T, M> FieldOutput<marker::TryAsync<M>> for Result<Fut, Error>
+   | | where
+   | |     M: marker::Sealed,
+   | |     Fut: Future<Output = Result<T, Error>> + Send + 'static,
+   | |     T: FieldItem<M>,
+   | |____________________^ `Result<Fut, artemis_server::Error>` implements `FieldOutput<artemis_server::marker::TryAsync<M>>`
+   = note: required for `{integer}` to implement `FieldOutput<artemis_server::marker::Async<_>>`
+note: required by a bound in `ServerBuilder::query`
+  --> src/builder.rs
+   |
+   | impl ServerBuilder {
+...
+   |     pub fn query<F, Out, M>(self, field_name: impl Into<String>, f: F) -> Self
+...
+   |         Out: FieldOutput<M>,
+   |              ^^^^^^^^^^^^^^ required by this bound in `ServerBuilder::query`
+
+error[E0271]: expected `{async block@closure_resolvers.rs:12:28}` to be a future that resolves to `Result<_, Error>`, but it resolves to `{integer}`
+  --> tests/ui/closure_resolvers.rs:12:10
+   |
+12 |         .query("c", |_ctx| async move { 42 });
+   |          ^^^^^ expected `Result<_, Error>`, found integer
+   |
+   = note: expected enum `Result<_, artemis_server::Error>`
+              found type `{integer}`
+   = note: required for `{async block@$DIR/tests/ui/closure_resolvers.rs:12:28: 12:38}` to implement `FieldOutput<artemis_server::marker::Async<_>>`
+note: required by a bound in `ServerBuilder::query`
+  --> src/builder.rs
+   |
+   | impl ServerBuilder {
+...
+   |     pub fn query<F, Out, M>(self, field_name: impl Into<String>, f: F) -> Self
+...
+   |         Out: FieldOutput<M>,
+   |              ^^^^^^^^^^^^^^ required by this bound in `ServerBuilder::query`
+
+error[E0599]: no method named `does_not_exist` found for struct `Ctx<'a>` in the current scope
+  --> tests/ui/closure_resolvers.rs:36:31
+   |
+36 |         .query("a", |ctx| ctx.does_not_exist())
+   |                               ^^^^^^^^^^^^^^ method not found in `Ctx<'_>`
+
+error[E0599]: no method named `does_not_exist` found for struct `Ctx<'a>` in the current scope
+  --> tests/ui/closure_resolvers.rs:38:25
+   |
+38 |             let _ = ctx.does_not_exist();
+   |                         ^^^^^^^^^^^^^^ method not found in `Ctx<'_>`
+
+error: future cannot be sent between threads safely
+  --> tests/ui/closure_resolvers.rs:18:10
+   |
+18 |         .query("a", |_ctx| async move {
+   |          ^^^^^ future created by async block is not `Send`
+   |
+   = help: within `{async block@$DIR/tests/ui/closure_resolvers.rs:18:28: 18:38}`, the trait `Send` is not implemented for `Rc<i32>`
+help: the following other types implement trait `FieldOutput<M>`
+  --> src/handler.rs
+   |
+   | / impl<T, M> FieldOutput<marker::Sync<M>> for Result<T, Error>
+   | | where
+   | |     M: marker::Sealed,
+   | |     T: FieldItem<M>,
+   | |____________________^ `Result<T, artemis_server::Error>` implements `FieldOutput<artemis_server::marker::Sync<M>>`
+...
+   | / impl<Fut, T, M> FieldOutput<marker::TryAsync<M>> for Result<Fut, Error>
+   | | where
+   | |     M: marker::Sealed,
+   | |     Fut: Future<Output = Result<T, Error>> + Send + 'static,
+   | |     T: FieldItem<M>,
+   | |____________________^ `Result<Fut, artemis_server::Error>` implements `FieldOutput<artemis_server::marker::TryAsync<M>>`
+note: future is not `Send` as this value is used across an await
+  --> tests/ui/closure_resolvers.rs:20:36
+   |
+19 |             let rc = Rc::new(1);
+   |                 -- has type `Rc<i32>` which is not `Send`
+20 |             std::future::ready(()).await;
+   |                                    ^^^^^ await occurs here, with `rc` maybe used later
+note: required by a bound in `ServerBuilder::query`
+  --> src/builder.rs
+   |
+   | impl ServerBuilder {
+...
+   |     pub fn query<F, Out, M>(self, field_name: impl Into<String>, f: F) -> Self
+...
+   |         Out: FieldOutput<M>,
+   |              ^^^^^^^^^^^^^^ required by this bound in `ServerBuilder::query`

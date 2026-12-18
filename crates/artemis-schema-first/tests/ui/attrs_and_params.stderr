@@ -1,0 +1,113 @@
+error: unknown argument `nmae` for #[query]; expected one of: `schema`, `crate`
+  --> tests/ui/attrs_and_params.rs:10:9
+   |
+10 | #[query(nmae = "hello")]
+   |         ^^^^
+
+error: name the field's type: #[resolver(Product)] or #[resolver(Product.warehouse)]
+  --> tests/ui/attrs_and_params.rs:16:4
+   |
+16 | fn no_type() -> i32 {
+   |    ^^^^^^^
+
+error: name the type without quotes: #[resolver(Product)] or #[resolver(Product.warehouse)]
+  --> tests/ui/attrs_and_params.rs:20:12
+   |
+20 | #[resolver("Book.title")]
+   |            ^^^^^^^^^^^^
+
+error: #[query] goes on a function (or on a method inside a #[resolvers] impl block)
+  --> tests/ui/attrs_and_params.rs:26:1
+   |
+26 | struct NotAFunction;
+   | ^^^^^^
+
+error: #[resolvers] goes on an inherent `impl` block: `#[resolvers] impl MyResolvers { ... }`
+  --> tests/ui/attrs_and_params.rs:29:1
+   |
+29 | struct NotAnImpl;
+   | ^^^^^^
+
+error: set `schema` on #[resolvers], not on a method
+  --> tests/ui/attrs_and_params.rs:35:13
+   |
+35 |     #[query(schema = "x.graphql")]
+   |             ^^^^^^
+
+error: #[mutation]: a method takes one marker attribute
+  --> tests/ui/attrs_and_params.rs:41:5
+   |
+41 |     #[mutation]
+   |     ^^^^^^^^^^^
+
+error: `Query.dup` is already registered by `dup`
+  --> tests/ui/attrs_and_params.rs:52:8
+   |
+52 |     fn dup_again() -> i32 {
+   |        ^^^^^^^^^
+
+error: async functions return a `'static` future, so they cannot borrow from the request context: take `Arc<T>` or an owned `T: Clone` instead
+  --> tests/ui/attrs_and_params.rs:60:35
+   |
+60 | async fn borrows_data(#[data] db: &Db) -> i32 {
+   |                                   ^^^
+
+error: async functions return a `'static` future, so they cannot take the context: take what you need as parameters (`#[data] x: Arc<T>`, `#[extract] x: T`, `ContextData`, `DataLoader<L>`, arguments)
+  --> tests/ui/attrs_and_params.rs:65:25
+   |
+65 | async fn takes_ctx(ctx: &Ctx<'_>) -> i32 {
+   |                         ^^^^^^^^
+
+error: arguments are converted into owned values; take `String`
+  --> tests/ui/attrs_and_params.rs:70:23
+   |
+70 | fn borrowed_arg(name: &str) -> i32 {
+   |                       ^^^^
+
+error: a resolver cannot be generic: the macro must name every argument type
+  --> tests/ui/attrs_and_params.rs:75:12
+   |
+75 | fn generic<T>(value: T) -> i32 {
+   |            ^
+
+error: `#[field]` is for #[entity] functions; use `#[arg]` for arguments
+  --> tests/ui/attrs_and_params.rs:80:22
+   |
+80 | fn field_in_resolver(#[field] id: String) -> i32 {
+   |                      ^^^^^^^^
+
+error: #[entity] functions take representation fields: use `#[field]`
+  --> tests/ui/attrs_and_params.rs:85:18
+   |
+85 | fn arg_in_entity(#[arg] id: String) -> Value {
+   |                  ^^^^^^
+
+error: `#[arg]`: a parameter takes one parameter attribute
+  --> tests/ui/attrs_and_params.rs:90:22
+   |
+90 | fn two_roles(#[data] #[arg] id: String) -> i32 {
+   |                      ^^^^^^
+
+error: dataloader parameters must be `DataLoader<L>`
+  --> tests/ui/attrs_and_params.rs:95:28
+   |
+95 | fn bad_loader(#[loader] l: Arc<Db>) -> i32 {
+   |                            ^^^^^^^
+
+error: use a plain identifier here: the macro derives the GraphQL name from it
+   --> tests/ui/attrs_and_params.rs:100:12
+    |
+100 | fn pattern((a, b): (i32, i32)) -> i32 {
+    |            ^^^^^^
+
+error: async functions return a `'static` future, so they cannot borrow from the request context: take an owned value
+   --> tests/ui/attrs_and_params.rs:107:46
+    |
+107 | async fn async_raw_parent_ref(#[parent] raw: &Value) -> String {
+    |                                              ^^^^^^
+
+error: take `&self`: the value is shared by every request (registration moves it into an `Arc`)
+   --> tests/ui/attrs_and_params.rs:117:17
+    |
+117 |     fn by_value(self) -> i32 {
+    |                 ^^^^

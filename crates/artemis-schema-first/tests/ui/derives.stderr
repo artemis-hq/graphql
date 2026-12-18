@@ -1,71 +1,149 @@
 error: `InputObject` can only be derived for structs with named fields
- --> tests/ui/derives.rs:8:1
+ --> tests/ui/derives.rs:9:1
   |
-8 | enum NotAStruct {
+9 | enum InputNotAStruct {
   | ^^^^
 
 error: `InputObject` needs named fields: each one is an input field of the same name (camelCased)
-  --> tests/ui/derives.rs:13:13
+  --> tests/ui/derives.rs:14:18
    |
-13 | struct Tuple(i32);
-   |             ^^^^^
+14 | struct InputTuple(i32);
+   |                  ^^^^^
 
 error: GraphQL enum values carry no data: `Enum` variants cannot have fields
-  --> tests/ui/derives.rs:17:6
+  --> tests/ui/derives.rs:18:6
    |
-17 |     A(i32),
+18 |     A(i32),
    |      ^^^^^
 
-error: `Scalar` wraps exactly one value: `struct Sku(String);` converts through `String`
-  --> tests/ui/derives.rs:21:8
-   |
-21 | struct Unit;
-   |        ^^^^
-
 error: unknown rename rule; expected one of: "camelCase", "PascalCase", "snake_case", "SCREAMING_SNAKE_CASE", "lowercase", "UPPERCASE", "verbatim"
-  --> tests/ui/derives.rs:24:24
+  --> tests/ui/derives.rs:22:24
    |
-24 | #[graphql(rename_all = "kebab-case")]
+22 | #[graphql(rename_all = "kebab-case")]
    |                        ^^^^^^^^^^^^
 
 error: input field `BookInput.published`: it is nullable (`DateTime`), so the Rust type must be an `Option` (or the SDL type non-null, or given a default value)
-  --> tests/ui/derives.rs:34:16
+  --> tests/ui/derives.rs:32:16
    |
-34 |     published: i64,
+32 |     published: i64,
    |                ^^^
 
 error: input type `BookInput` has no field `isbn`
-  --> tests/ui/derives.rs:35:5
+  --> tests/ui/derives.rs:33:5
    |
-35 |     isbn: String,
+33 |     isbn: String,
    |     ^^^^
 
 error: input type `BookInput` has a required field `pages: Int!` and the struct has no field for it
-  --> tests/ui/derives.rs:31:8
+  --> tests/ui/derives.rs:29:8
    |
-31 | struct BookInput {
+29 | struct BookInput {
    |        ^^^^^^^^^
 
 error: enum `Genre` has no value `ROMANCE`
-  --> tests/ui/derives.rs:43:5
+  --> tests/ui/derives.rs:41:5
    |
-43 |     Romance,
+41 |     Romance,
    |     ^^^^^^^
 
 error: enum `Genre` has values with no variant: HISTORY; add them (clients can send any value of the schema)
-  --> tests/ui/derives.rs:40:6
+  --> tests/ui/derives.rs:38:6
    |
-40 | enum Genre {
+38 | enum Genre {
    |      ^^^^^
 
 error: `Genre` is an enum in the schema, not an input object type (`InputObject`)
-  --> tests/ui/derives.rs:47:101
+  --> tests/ui/derives.rs:45:101
    |
-47 | #[graphql(schema = "../../../../crates/artemis-schema-first/tests/fixtures/library.graphql", name = "Genre")]
+45 | #[graphql(schema = "../../../../crates/artemis-schema-first/tests/fixtures/library.graphql", name = "Genre")]
    |                                                                                                     ^^^^^^^
 
-error: `serialize` needs `parse` too (both or neither)
-  --> tests/ui/derives.rs:53:94
+error: `SimpleObject` can only be derived for structs with named fields
+  --> tests/ui/derives.rs:52:1
    |
-53 | #[graphql(schema = "../../../../crates/artemis-schema-first/tests/fixtures/library.graphql", serialize = ser)]
-   |                                                                                              ^^^^^^^^^
+52 | enum SimpleNotAStruct {
+   | ^^^^
+
+error: `SimpleObject` needs named fields: each visible field is a GraphQL field of the same name (camelCased)
+  --> tests/ui/derives.rs:57:19
+   |
+57 | struct SimpleTuple(i32);
+   |                   ^^^^^
+
+error: `SimpleObject` does not support generic types
+  --> tests/ui/derives.rs:60:15
+   |
+60 | struct Generic<T> {
+   |               ^^^
+
+error: `same` is already the GraphQL name of field `first`
+  --> tests/ui/derives.rs:68:22
+   |
+68 |     #[graphql(name = "same")]
+   |                      ^^^^^^
+
+error: the schema has no type `Prodct` (did you mean `Product`?); name the GraphQL type with #[graphql(name = "...")]
+  --> tests/ui/derives.rs:75:8
+   |
+75 | struct Prodct {
+   |        ^^^^^^
+
+error: `ProductInput` is an input object type in the schema, not an object type (`SimpleObject`)
+  --> tests/ui/derives.rs:82:12
+   |
+82 |     name = "ProductInput"
+   |            ^^^^^^^^^^^^^^
+
+error: field `name` is both a visible field on the struct (`name`) and listed in `resolvers`; mark the struct field `#[graphql(skip)]` or remove `name` from `resolvers`
+  --> tests/ui/derives.rs:92:18
+   |
+92 |     resolvers = ["name", "ghost"]
+   |                  ^^^^^^
+
+error: object type `Product` has no field `ghost`
+  --> tests/ui/derives.rs:92:26
+   |
+92 |     resolvers = ["name", "ghost"]
+   |                          ^^^^^^^
+
+error: field `Product.name`: the field is non-null (`String!`) and the Rust type is an `Option`: return the value itself, or make the field nullable in the SDL
+  --> tests/ui/derives.rs:97:11
+   |
+97 |     name: Option<String>,
+   |           ^^^^^^^^^^^^^^
+
+error: field `Product.stock`: `Int` is a built-in scalar and the Rust type is a string; use `i32`, `i64`, `u32`, `u64`, or `usize`
+  --> tests/ui/derives.rs:99:12
+   |
+99 |     stock: String,
+   |            ^^^^^^
+
+error: field `Product.tags`: the SDL type `[String!]` is a list and the Rust type is not a `Vec`
+   --> tests/ui/derives.rs:101:11
+    |
+101 |     tags: String,
+    |           ^^^^^^
+
+error: object type `Product` has no field `notee` (did you mean `note`?); mark Rust-only fields with `#[graphql(skip)]`
+   --> tests/ui/derives.rs:103:5
+    |
+103 |     notee: Option<String>,
+    |     ^^^^^
+
+error: field `Product.reviews` takes arguments in the schema, so a struct field cannot serve it; mark it `#[graphql(skip)]` and register a field resolver
+   --> tests/ui/derives.rs:105:5
+    |
+105 |     reviews: Vec<String>,
+    |     ^^^^^^^
+
+error: object type `Product` has field `note: String` and the struct has no field for it; add the field, or declare it as resolved with `#[graphql(resolvers = "note")]`
+  --> tests/ui/derives.rs:94:8
+   |
+94 | struct BadProduct {
+   |        ^^^^^^^^^^
+
+error: object type `Product` has field `warehouse: Warehouse!` and the struct has no field for it; add the field, or declare it as resolved with `#[graphql(resolvers = "warehouse")]`
+  --> tests/ui/derives.rs:94:8
+   |
+94 | struct BadProduct {
+   |        ^^^^^^^^^^

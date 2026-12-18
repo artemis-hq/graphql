@@ -327,17 +327,26 @@ async fn serves_over_loopback() {
 #[tokio::test]
 #[ignore = "requires the `rover` CLI and network access to download composition"]
 async fn rover_composes() {
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
     let tester = Tester::new(artemis_example_subgraph::server(&Inventory::seeded()).unwrap());
     let sdl = tester.service_sdl().await;
-    let dir = std::env::temp_dir().join(format!("artemis-example-compose-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let sdl_path = dir.join("inventory.graphql");
+    let dir = TempDir(
+        std::env::temp_dir().join(format!("artemis-example-compose-{}", std::process::id())),
+    );
+    std::fs::create_dir_all(&dir.0).expect("temp dir");
+    let sdl_path = dir.0.join("inventory.graphql");
     std::fs::write(&sdl_path, sdl).expect("write sdl");
     let config = format!(
         "federation_version: =2.3.2\nsubgraphs:\n  inventory:\n    routing_url: http://127.0.0.1:4001/graphql\n    schema:\n      file: {}\n",
         sdl_path.display()
     );
-    let config_path = dir.join("supergraph.yaml");
+    let config_path = dir.0.join("supergraph.yaml");
     std::fs::write(&config_path, config).expect("write config");
     let output = std::process::Command::new("rover")
         .args([

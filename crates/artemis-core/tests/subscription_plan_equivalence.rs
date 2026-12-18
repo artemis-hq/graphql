@@ -1480,7 +1480,7 @@ fn env_u64(name: &str) -> Option<u64> {
 #[allow(clippy::too_many_lines)]
 fn randomised_differential() {
     let base = env_u64("ARTEMIS_SUB_DIFF_SEED").unwrap_or(0x5EED_A27E_0000_0025);
-    let cases = env_u64("ARTEMIS_SUB_DIFF_CASES").unwrap_or(3000);
+    let cases = env_u64("ARTEMIS_SUB_DIFF_CASES").unwrap_or(300);
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();

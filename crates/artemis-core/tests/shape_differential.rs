@@ -1248,27 +1248,25 @@ fn deep_nesting_on_2mib_stack() {
         .unwrap();
 
     let levels = DEFAULT_MAX_DEPTH - 2;
-    for via_list in [false, true] {
-        for hybrid in [false, true] {
-            let child = if via_list { "list" } else { "kid" };
-            let extra = if hybrid { " cs" } else { "" };
-            let mut inner = format!("a b c e{extra}");
-            for _ in 0..levels {
-                inner = format!("a b c e{extra} {child} {{ {inner} }}");
-            }
-            for shape in [Shape::Lin, Shape::Shr] {
-                for placement in ["d", "c"] {
-                    for inst in [false, true] {
-                        let query = format!("{{ {placement} {{ {inner} }} }}");
-                        let schema = schema.clone();
-                        let data = build(levels, shape, via_list);
-                        let label = format!(
-                            "via_list={via_list} hybrid={hybrid} {shape:?} placement={placement} inst={inst}"
-                        );
-                        let l2 = label.clone();
-                        let handle = std::thread::Builder::new()
-                            .stack_size(2 * 1024 * 1024)
-                            .spawn(move || {
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            for via_list in [false, true] {
+                for hybrid in [false, true] {
+                    let child = if via_list { "list" } else { "kid" };
+                    let extra = if hybrid { " cs" } else { "" };
+                    let mut inner = format!("a b c e{extra}");
+                    for _ in 0..levels {
+                        inner = format!("a b c e{extra} {child} {{ {inner} }}");
+                    }
+                    for shape in [Shape::Lin, Shape::Shr] {
+                        for placement in ["d", "c"] {
+                            for inst in [false, true] {
+                                let query = format!("{{ {placement} {{ {inner} }} }}");
+                                let data = build(levels, shape, via_list);
+                                let label = format!(
+                                    "via_list={via_list} hybrid={hybrid} {shape:?} placement={placement} inst={inst}"
+                                );
                                 let root = Value::object([("d", data.clone())]);
                                 let held = Arc::new(Value::object([("d", data)]));
                                 let mut req = ExecutionRequest::new(query);
@@ -1280,14 +1278,14 @@ fn deep_nesting_on_2mib_stack() {
                                     );
                                 }
                                 let resp = block_on(execute(&schema, req));
-                                assert!(resp.errors.is_empty(), "{l2}: {:?}", resp.errors);
-                                assert!(resp.data.is_some());
-                            })
-                            .unwrap();
-                        assert!(handle.join().is_ok(), "{label} panicked");
+                                assert!(resp.errors.is_empty(), "{label}: {:?}", resp.errors);
+                                assert!(resp.data.is_some(), "{label}");
+                            }
+                        }
                     }
                 }
             }
-        }
-    }
+        })
+        .unwrap();
+    handle.join().expect("deep_nesting_on_2mib_stack panicked");
 }

@@ -5,7 +5,7 @@
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use artemis_core::{
     ExecutionRequest, ExecutionResponse, FieldError, PathSegment, Value, execute,
@@ -738,6 +738,10 @@ async fn subscriptions_and_incremental_delivery_behaviour() {
 
 #[tokio::test]
 async fn concurrent_requests_with_async_resolvers_do_not_bleed() {
+    let slow_started = Arc::new(tokio::sync::Notify::new());
+    let fast_done = Arc::new(tokio::sync::Notify::new());
+    let s_started = Arc::clone(&slow_started);
+    let f_done = Arc::clone(&fast_done);
     let subgraph = SubgraphBuilder::new()
         .add_sdl(
             r#"
@@ -745,9 +749,14 @@ async fn concurrent_requests_with_async_resolvers_do_not_bleed() {
             type Query { slow: String! fast: String! }
             "#,
         )
-        .async_resolver("Query", "slow", |_| async {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-            Ok(Value::from("slow"))
+        .async_resolver("Query", "slow", move |_| {
+            let started = Arc::clone(&s_started);
+            let release = Arc::clone(&f_done);
+            async move {
+                started.notify_one();
+                release.notified().await;
+                Ok(Value::from("slow"))
+            }
         })
         .sync_resolver("Query", "fast", |_| Ok(Value::from("fast")))
         .build()
@@ -761,12 +770,18 @@ async fn concurrent_requests_with_async_resolvers_do_not_bleed() {
                 .data(ftv1_headers())
                 .instrumentation(tracer.clone()),
         ),
-        execute(
-            subgraph.schema(),
-            ExecutionRequest::new("{ fast }")
-                .data(ftv1_headers())
-                .instrumentation(tracer),
-        ),
+        async {
+            slow_started.notified().await;
+            let resp = execute(
+                subgraph.schema(),
+                ExecutionRequest::new("{ fast }")
+                    .data(ftv1_headers())
+                    .instrumentation(tracer.clone()),
+            )
+            .await;
+            fast_done.notify_one();
+            resp
+        },
     );
 
     let t_slow = decode_ftv1(&r_slow);
@@ -777,9 +792,10 @@ async fn concurrent_requests_with_async_resolvers_do_not_bleed() {
     assert_eq!(root_slow.child.len(), 1);
     assert_eq!(find_field(&root_slow, "slow").r#type, "String!");
     assert!(
-        t_slow.duration_ns >= 10_000_000,
-        "slow trace took {}ns",
-        t_slow.duration_ns
+        t_slow.duration_ns >= t_fast.duration_ns,
+        "slow trace ({}ns) should span fast trace ({}ns)",
+        t_slow.duration_ns,
+        t_fast.duration_ns
     );
 
     assert_eq!(root_fast.child.len(), 1);
@@ -1700,6 +1716,10 @@ async fn selective_tracing_subscription_short_circuit_still_emits_no_trace() {
 
 #[tokio::test]
 async fn selective_tracing_concurrent_async_resolvers_with_trivial_siblings() {
+    let slow_started = Arc::new(tokio::sync::Notify::new());
+    let fast_done = Arc::new(tokio::sync::Notify::new());
+    let s_started = Arc::clone(&slow_started);
+    let f_done = Arc::clone(&fast_done);
     let subgraph = SubgraphBuilder::new()
         .add_sdl(
             r#"
@@ -1708,12 +1728,17 @@ async fn selective_tracing_concurrent_async_resolvers_with_trivial_siblings() {
             type Box { id: ID! label: String! detail: String! }
             "#,
         )
-        .async_resolver("Query", "slow", |_| async {
-            tokio::time::sleep(Duration::from_millis(15)).await;
-            Ok(Value::object([
-                ("id", Value::from("s1")),
-                ("label", Value::from("Slow")),
-            ]))
+        .async_resolver("Query", "slow", move |_| {
+            let started = Arc::clone(&s_started);
+            let release = Arc::clone(&f_done);
+            async move {
+                started.notify_one();
+                release.notified().await;
+                Ok(Value::object([
+                    ("id", Value::from("s1")),
+                    ("label", Value::from("Slow")),
+                ]))
+            }
         })
         .async_resolver("Query", "fast", |_| async {
             Ok(Value::object([
@@ -1744,12 +1769,18 @@ async fn selective_tracing_concurrent_async_resolvers_with_trivial_siblings() {
                 .data(ftv1_headers())
                 .instrumentation(tracer.clone()),
         ),
-        execute(
-            subgraph.schema(),
-            ExecutionRequest::new("{ fast { id label detail } }")
-                .data(ftv1_headers())
-                .instrumentation(tracer),
-        ),
+        async {
+            slow_started.notified().await;
+            let resp = execute(
+                subgraph.schema(),
+                ExecutionRequest::new("{ fast { id label detail } }")
+                    .data(ftv1_headers())
+                    .instrumentation(tracer.clone()),
+            )
+            .await;
+            fast_done.notify_one();
+            resp
+        },
     );
 
     let t_slow = decode_ftv1(&r_slow);
@@ -1760,9 +1791,14 @@ async fn selective_tracing_concurrent_async_resolvers_with_trivial_siblings() {
     assert_eq!(slow_detail.parent_type, "Box");
     assert!(slow_detail.start_time <= slow_detail.end_time);
     assert!(slow_detail.end_time <= t_slow.duration_ns);
-    assert!(t_slow.duration_ns >= 10_000_000);
 
     let t_fast = decode_ftv1(&r_fast);
+    assert!(
+        t_slow.duration_ns >= t_fast.duration_ns,
+        "slow trace ({}ns) should span fast trace ({}ns)",
+        t_slow.duration_ns,
+        t_fast.duration_ns
+    );
     let fast_box = find_field(t_fast.root.as_ref().unwrap(), "fast");
     assert!(find_field_opt(fast_box, "id").is_none());
     assert!(find_field_opt(fast_box, "label").is_none());

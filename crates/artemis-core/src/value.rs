@@ -1549,9 +1549,9 @@ mod tests {
             s
         }
 
-        // Every ASCII byte 0..0x80 at every position in strings of length 1..=20
-        // (exercises SWAR 8-byte fast path, tail bytes, and every escape branch).
-        for len in 1..=20usize {
+        // Every ASCII byte 0..0x80 at every position across SWAR 8-byte / 16-byte
+        // stage boundaries (exercises SWAR fast path, tail bytes, and every escape branch).
+        for len in [1, 2, 7, 8, 9, 15, 16, 17, 20] {
             for pos in 0..len {
                 for b in 0u8..0x80 {
                     let mut bytes = vec![b'x'; len];

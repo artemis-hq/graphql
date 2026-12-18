@@ -19,12 +19,6 @@ fn schema() -> Schema {
         .expect("valid schema")
 }
 
-fn rt() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .expect("runtime")
-}
-
 fn pq_ext(hash: &str) -> OrderedMap<String, Value> {
     let mut pq = OrderedMap::new();
     pq.insert("version".to_owned(), Value::Int(1));
@@ -43,57 +37,67 @@ fn has_data(resp: &ExecutionResponse) -> bool {
 /// cache; the registration (`query` + hash) is served by the outer cache, so
 /// the `DocumentOnly` persisted validate hook is skipped and the document is
 /// never registered: every later hash-only request is `PersistedQueryNotFound`.
-#[test]
-fn apq_registers_when_an_outer_document_cache_serves_the_registration() {
+#[tokio::test]
+async fn apq_registers_when_an_outer_document_cache_serves_the_registration() {
     let schema = schema();
     let cache: Arc<dyn Instrumentation> = Arc::new(DocumentCache::new());
     let persisted: Arc<dyn Instrumentation> = Arc::new(PersistedOperations::apq(ApqConfig::new()));
     let query = "{ hello }";
     let hash = sha256_hex(query.as_bytes());
     let run = |req: ExecutionRequest| {
-        rt().block_on(execute(
-            &schema,
-            req.instrumentation(Arc::clone(&cache))
-                .instrumentation(Arc::clone(&persisted)),
-        ))
+        let schema = &schema;
+        let cache = Arc::clone(&cache);
+        let persisted = Arc::clone(&persisted);
+        async move {
+            execute(
+                schema,
+                req.instrumentation(cache).instrumentation(persisted),
+            )
+            .await
+        }
     };
 
-    assert!(has_data(&run(ExecutionRequest::new(query))));
-    let register = run(ExecutionRequest::new(query).extensions(pq_ext(&hash)));
+    assert!(has_data(&run(ExecutionRequest::new(query)).await));
+    let register = run(ExecutionRequest::new(query).extensions(pq_ext(&hash))).await;
     assert!(has_data(&register), "{:?}", register.errors);
-    let lookup = run(ExecutionRequest::new("").extensions(pq_ext(&hash)));
+    let lookup = run(ExecutionRequest::new("").extensions(pq_ext(&hash))).await;
     assert!(has_data(&lookup), "{:?}", lookup.errors);
 }
 
 /// The server's order (`[PersistedOperations, DocumentCache]`) already
 /// registered on a cache hit; it still does.
-#[test]
-fn apq_registers_when_an_inner_document_cache_serves_the_registration() {
+#[tokio::test]
+async fn apq_registers_when_an_inner_document_cache_serves_the_registration() {
     let schema = schema();
     let cache: Arc<dyn Instrumentation> = Arc::new(DocumentCache::new());
     let persisted: Arc<dyn Instrumentation> = Arc::new(PersistedOperations::apq(ApqConfig::new()));
     let query = "{ hello }";
     let hash = sha256_hex(query.as_bytes());
     let run = |req: ExecutionRequest| {
-        rt().block_on(execute(
-            &schema,
-            req.instrumentation(Arc::clone(&persisted))
-                .instrumentation(Arc::clone(&cache)),
-        ))
+        let schema = &schema;
+        let cache = Arc::clone(&cache);
+        let persisted = Arc::clone(&persisted);
+        async move {
+            execute(
+                schema,
+                req.instrumentation(persisted).instrumentation(cache),
+            )
+            .await
+        }
     };
-    assert!(has_data(&run(ExecutionRequest::new(query))));
-    assert!(has_data(&run(
-        ExecutionRequest::new(query).extensions(pq_ext(&hash))
-    )));
-    assert!(has_data(&run(
-        ExecutionRequest::new("").extensions(pq_ext(&hash))
-    )));
+    assert!(has_data(&run(ExecutionRequest::new(query)).await));
+    assert!(has_data(
+        &run(ExecutionRequest::new(query).extensions(pq_ext(&hash))).await
+    ));
+    assert!(has_data(
+        &run(ExecutionRequest::new("").extensions(pq_ext(&hash))).await
+    ));
 }
 
 /// An APQ registration of a document deeper than `max_depth` is rejected
 /// and not registered, whichever order the cache is in.
-#[test]
-fn apq_never_registers_a_document_over_the_depth_limit() {
+#[tokio::test]
+async fn apq_never_registers_a_document_over_the_depth_limit() {
     let schema = schema();
     let query = "{ deep { deep { deep { hello } } } }";
     let hash = sha256_hex(query.as_bytes());
@@ -102,23 +106,27 @@ fn apq_never_registers_a_document_over_the_depth_limit() {
         let persisted: Arc<dyn Instrumentation> =
             Arc::new(PersistedOperations::apq(ApqConfig::new()));
         let run = |req: ExecutionRequest, max_depth| {
-            let req = if cache_outer {
-                req.instrumentation(Arc::clone(&cache))
-                    .instrumentation(Arc::clone(&persisted))
-            } else {
-                req.instrumentation(Arc::clone(&persisted))
-                    .instrumentation(Arc::clone(&cache))
-            };
-            rt().block_on(execute(&schema, req.max_depth(max_depth)))
+            let schema = &schema;
+            let cache = Arc::clone(&cache);
+            let persisted = Arc::clone(&persisted);
+            async move {
+                let req = if cache_outer {
+                    req.instrumentation(cache).instrumentation(persisted)
+                } else {
+                    req.instrumentation(persisted).instrumentation(cache)
+                };
+                execute(schema, req.max_depth(max_depth)).await
+            }
         };
         // Cached without a depth limit, then registered under a limit of 2.
-        assert!(has_data(&run(ExecutionRequest::new(query), None)));
+        assert!(has_data(&run(ExecutionRequest::new(query), None).await));
         let register = run(
             ExecutionRequest::new(query).extensions(pq_ext(&hash)),
             Some(2),
-        );
+        )
+        .await;
         assert!(!has_data(&register));
-        let lookup = run(ExecutionRequest::new("").extensions(pq_ext(&hash)), None);
+        let lookup = run(ExecutionRequest::new("").extensions(pq_ext(&hash)), None).await;
         assert_eq!(
             lookup.errors.first().map(|e| e.message.as_str()),
             Some("PersistedQueryNotFound"),
@@ -208,7 +216,7 @@ fn request(q: &str, id: Option<&String>, ext: &OrderedMap<String, Value>) -> Exe
 }
 
 /// What artemis-server's `Server::execute` does with a resolution.
-fn run_server_route(
+async fn run_server_route(
     schema: &Schema,
     persisted: &Arc<PersistedOperations>,
     q: &str,
@@ -217,28 +225,28 @@ fn run_server_route(
 ) -> ExecutionResponse {
     match persisted.__resolve_for_server(q, id.map(String::as_str), ext) {
         ServerPersistedResolution::Respond(resp) => resp,
-        ServerPersistedResolution::ValidatedSharedHit(insts) => rt().block_on(execute(
-            schema,
-            ExecutionRequest::new(q).shared_instrumentations(insts),
-        )),
-        ServerPersistedResolution::ValidatedHit(inst) => rt().block_on(execute(
-            schema,
-            ExecutionRequest::new(q).instrumentation(inst),
-        )),
-        ServerPersistedResolution::PlainQuery => {
-            rt().block_on(execute(schema, ExecutionRequest::new(q)))
+        ServerPersistedResolution::ValidatedSharedHit(insts) => {
+            execute(
+                schema,
+                ExecutionRequest::new(q).shared_instrumentations(insts),
+            )
+            .await
         }
+        ServerPersistedResolution::ValidatedHit(inst) => {
+            execute(schema, ExecutionRequest::new(q).instrumentation(inst)).await
+        }
+        ServerPersistedResolution::PlainQuery => execute(schema, ExecutionRequest::new(q)).await,
         ServerPersistedResolution::NeedsFullPipeline(decision) => {
             let mut req = request(q, id, ext)
                 .instrumentation(Arc::clone(persisted) as Arc<dyn Instrumentation>);
             decision.attach(&mut req);
-            rt().block_on(execute(schema, req))
+            execute(schema, req).await
         }
     }
 }
 
-#[test]
-fn server_route_and_hook_route_agree_on_every_request_shape() {
+#[tokio::test]
+async fn server_route_and_hook_route_agree_on_every_request_shape() {
     let schema = schema();
     let shapes = shapes();
     for (name, make) in configs() {
@@ -255,20 +263,22 @@ fn server_route_and_hook_route_agree_on_every_request_shape() {
                         request("", None, &ext),
                         request("", Some(&"custom-id".to_owned()), &OrderedMap::new()),
                     ] {
-                        let _ = rt().block_on(execute(
+                        let _ = execute(
                             &schema,
                             req.instrumentation(Arc::clone(p) as Arc<dyn Instrumentation>),
-                        ));
+                        )
+                        .await;
                     }
                 }
             }
             for (q, id, ext) in &shapes {
-                let hooks = rt().block_on(execute(
+                let hooks = execute(
                     &schema,
                     request(q, id.as_ref(), ext)
                         .instrumentation(Arc::clone(&a) as Arc<dyn Instrumentation>),
-                ));
-                let server = run_server_route(&schema, &b, q, id.as_ref(), ext);
+                )
+                .await;
+                let server = run_server_route(&schema, &b, q, id.as_ref(), ext).await;
                 assert_eq!(
                     hooks.to_json_string(),
                     server.to_json_string(),
@@ -296,8 +306,8 @@ impl artemis_core::OperationStore for CountingStore {
 /// Before the fix the same request called the store twice (once in
 /// `__resolve_for_server`, once more in `on_request_start` on the full
 /// pipeline it asked for).
-#[test]
-fn a_request_needing_the_full_pipeline_looks_up_the_store_once() {
+#[tokio::test]
+async fn a_request_needing_the_full_pipeline_looks_up_the_store_once() {
     let schema = schema();
     let store = Arc::new(CountingStore(std::sync::atomic::AtomicUsize::new(0)));
     let persisted = Arc::new(PersistedOperations::trusted(
@@ -312,24 +322,25 @@ fn a_request_needing_the_full_pipeline_looks_up_the_store_once() {
     drop(resolution);
     store.0.store(0, std::sync::atomic::Ordering::SeqCst);
 
-    let resp = run_server_route(&schema, &persisted, "", id.as_ref(), &OrderedMap::new());
+    let resp = run_server_route(&schema, &persisted, "", id.as_ref(), &OrderedMap::new()).await;
     assert!(has_data(&resp), "{:?}", resp.errors);
     assert_eq!(store.0.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     // The hook route alone also looks it up once.
     store.0.store(0, std::sync::atomic::Ordering::SeqCst);
-    let resp = rt().block_on(execute(
+    let resp = execute(
         &schema,
         request("", id.as_ref(), &OrderedMap::new())
             .instrumentation(Arc::clone(&persisted) as Arc<dyn Instrumentation>),
-    ));
+    )
+    .await;
     assert!(has_data(&resp));
     assert_eq!(store.0.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 /// A decision carried for one instance is not used by another.
-#[test]
-fn a_carried_decision_is_only_used_by_the_instance_that_made_it() {
+#[tokio::test]
+async fn a_carried_decision_is_only_used_by_the_instance_that_made_it() {
     let schema = schema();
     let mut manifest = artemis_core::OperationManifest::new();
     manifest.insert("op", QUERY);
@@ -345,6 +356,6 @@ fn a_carried_decision_is_only_used_by_the_instance_that_made_it() {
     let mut req = request("", Some(&"op".to_owned()), &OrderedMap::new())
         .instrumentation(b as Arc<dyn Instrumentation>);
     decision.attach(&mut req);
-    let resp = rt().block_on(execute(&schema, req));
+    let resp = execute(&schema, req).await;
     assert!(!has_data(&resp), "b's own allow-list rejects the id");
 }

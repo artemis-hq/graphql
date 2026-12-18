@@ -1,0 +1,194 @@
+error[E0277]: `NotGraphQL` cannot be returned from a field resolver
+  --> tests/ui/async_fn_resolvers.rs:52:10
+   |
+52 |         .query_async_fn("a", bad_item)
+   |          ^^^^^^^^^^^^^^ expected a GraphQL value (`IntoResolvedValue` / `IntoValue`) or a `Stream` of list items (`Stream<Item: IntoEvent> + Send + 'static`)
+   |
+help: the trait `FieldItem<_>` is not implemented for `NotGraphQL`
+  --> tests/ui/async_fn_resolvers.rs:5:1
+   |
+ 5 | struct NotGraphQL;
+   | ^^^^^^^^^^^^^^^^^
+note: required by a bound in `ServerBuilder::query_async_fn`
+  --> src/builder.rs
+   |
+   | impl ServerBuilder {
+...
+   |     pub fn query_async_fn<F, T, M>(self, field_name: impl Into<String>, f: F) -> Self
+...
+   |         T: FieldItem<M>,
+   |            ^^^^^^^^^^^^ required by this bound in `ServerBuilder::query_async_fn`
+
+error[E0271]: expected `impl Future<Output = i32>` to be a future that resolves to `Result<_, Error>`, but it resolves to `i32`
+  --> tests/ui/async_fn_resolvers.rs:53:30
+   |
+53 |         .query_async_fn("b", missing_result)
+   |          --------------      ^^^^^^^^^^^^^^ expected `Result<_, Error>`, found `i32`
+   |          |
+   |          required by a bound introduced by this call
+   |
+   = note: expected enum `Result<_, artemis_server::Error>`
+              found type `i32`
+note: required by a bound in `ServerBuilder::query_async_fn`
+  --> src/builder.rs
+   |
+   | impl ServerBuilder {
+...
+   |     pub fn query_async_fn<F, T, M>(self, field_name: impl Into<String>, f: F) -> Self
+...
+   |         for<'a> <F as AsyncCtxFn<'a>>::Fut: Future<Output = Result<T, Error>> + Send,
+   |                                                    ^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `ServerBuilder::query_async_fn`
+
+error[E0631]: type mismatch in function arguments
+  --> tests/ui/async_fn_resolvers.rs:54:30
+   |
+19 | async fn by_value_ctx(_ctx: Ctx<'_>) -> Result<i32, Error> {
+   | ---------------------------------------------------------- found signature defined here
+...
+54 |         .query_async_fn("c", by_value_ctx)
+   |          --------------      ^^^^^^^^^^^^ expected due to this
+   |          |
+   |          required by a bound introduced by this call
+   |
+   = note: expected function signature `fn(&Ctx<'_>) -> _`
+              found function signature `fn(Ctx<'_>) -> _`
+   = note: required for `for<'a> fn(Ctx<'a>) -> impl Future<Output = Result<i32, artemis_server::Error>> {by_value_ctx}` to implement `for<'a> AsyncCtxFn<'a>`
+note: required by a bound in `ServerBuilder::query_async_fn`
+  --> src/builder.rs
+   |
+   | impl ServerBuilder {
+...
+   |     pub fn query_async_fn<F, T, M>(self, field_name: impl Into<String>, f: F) -> Self
+   |     where
+   |         F: for<'a> AsyncCtxFn<'a>,
+   |            ^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `ServerBuilder::query_async_fn`
+help: consider wrapping the function in a closure
+   |
+54 |         .query_async_fn("c", |_ctx: &Ctx<'_>| by_value_ctx(*_ctx))
+   |                              ++++++++++++++++             +++++++
+help: consider adjusting the signature so it borrows its argument
+   |
+19 | async fn by_value_ctx(_ctx: &Ctx<'_>) -> Result<i32, Error> {
+   |                             +
+
+error[E0277]: the trait bound `i32: Stream` is not satisfied
+  --> tests/ui/async_fn_resolvers.rs:55:10
+   |
+55 |         .subscription_async_fn("ticks", not_a_stream);
+   |          ^^^^^^^^^^^^^^^^^^^^^ the trait `Stream` is not implemented for `i32`
+   |
+   = help: the following other types implement trait `Stream`:
+             &mut S
+             AssertUnwindSafe<S>
+             Box<S>
+             Pin<P>
+             artemis_core::subscription::ResponseStream<'_>
+             artemis_server::stream::Iter<I>
+             futures_util::abortable::Abortable<St>
+             futures_util::future::either::Either<A, B>
+           and $N others
+note: required by a bound in `ServerBuilder::subscription_async_fn`
+  --> src/builder.rs
+   |
+   | impl ServerBuilder {
+...
+   |     pub fn subscription_async_fn<F, S>(self, field_name: impl Into<String>, f: F) -> Self
+...
+   |         S: Stream + Send + 'static,
+   |            ^^^^^^ required by this bound in `ServerBuilder::subscription_async_fn`
+
+error[E0277]: the trait bound `i32: Stream` is not satisfied
+  --> tests/ui/async_fn_resolvers.rs:47:13
+   |
+47 |       let _ = Server::builder()
+   |  _____________^
+48 | |         .sdl(
+49 | |             "type Query { a: Int b: Int c: Int }
+50 | |              type Subscription { ticks: Int! }",
+...  |
+54 | |         .query_async_fn("c", by_value_ctx)
+55 | |         .subscription_async_fn("ticks", not_a_stream);
+   | |_____________________________________________________^ the trait `Stream` is not implemented for `i32`
+   |
+   = help: the following other types implement trait `Stream`:
+             &mut S
+             AssertUnwindSafe<S>
+             Box<S>
+             Pin<P>
+             artemis_core::subscription::ResponseStream<'_>
+             artemis_server::stream::Iter<I>
+             futures_util::abortable::Abortable<St>
+             futures_util::future::either::Either<A, B>
+           and $N others
+
+error: future cannot be sent between threads safely
+  --> tests/ui/async_fn_resolvers.rs:68:30
+   |
+68 |         .query_async_fn("a", non_send_query)
+   |                              ^^^^^^^^^^^^^^ future returned by `non_send_query` is not `Send`
+   |
+   = help: within `impl for<'a> Future<Output = Result<i32, artemis_server::Error>>`, the trait `Send` is not implemented for `Rc<i32>`
+note: future is not `Send` as this value is used across an await
+  --> tests/ui/async_fn_resolvers.rs:25:28
+   |
+24 |     let rc = Rc::new(ctx.arg::<i32>("x")?);
+   |         -- has type `Rc<i32>` which is not `Send`
+25 |     std::future::ready(()).await;
+   |                            ^^^^^ await occurs here, with `rc` maybe used later
+note: required by a bound in `ServerBuilder::query_async_fn`
+  --> src/builder.rs
+   |
+   | impl ServerBuilder {
+...
+   |     pub fn query_async_fn<F, T, M>(self, field_name: impl Into<String>, f: F) -> Self
+...
+   |         for<'a> <F as AsyncCtxFn<'a>>::Fut: Future<Output = Result<T, Error>> + Send,
+   |                                                                                 ^^^^ required by this bound in `ServerBuilder::query_async_fn`
+
+error: future cannot be sent between threads safely
+  --> tests/ui/async_fn_resolvers.rs:69:41
+   |
+69 |         .subscription_async_fn("ticks", non_send_subscription)
+   |                                         ^^^^^^^^^^^^^^^^^^^^^ future returned by `non_send_subscription` is not `Send`
+   |
+   = help: within `impl for<'a> Future<Output = Result<artemis_server::stream::Iter<std::ops::Range<i32>>, artemis_server::Error>>`, the trait `Send` is not implemented for `Rc<i32>`
+note: future is not `Send` as this value is used across an await
+  --> tests/ui/async_fn_resolvers.rs:33:28
+   |
+32 |     let rc = Rc::new(1);
+   |         -- has type `Rc<i32>` which is not `Send`
+33 |     std::future::ready(()).await;
+   |                            ^^^^^ await occurs here, with `rc` maybe used later
+note: required by a bound in `ServerBuilder::subscription_async_fn`
+  --> src/builder.rs
+   |
+   | impl ServerBuilder {
+...
+   |     pub fn subscription_async_fn<F, S>(self, field_name: impl Into<String>, f: F) -> Self
+...
+   |         for<'a> <F as AsyncCtxFn<'a>>::Fut: Future<Output = Result<S, Error>> + Send,
+   |                                                                                 ^^^^ required by this bound in `ServerBuilder::subscription_async_fn`
+
+error: future cannot be sent between threads safely
+  --> tests/ui/async_fn_resolvers.rs:70:34
+   |
+70 |         .entity_async_fn("User", non_send_entity);
+   |                                  ^^^^^^^^^^^^^^^ future returned by `non_send_entity` is not `Send`
+   |
+   = help: within `impl for<'a> Future<Output = Result<i32, artemis_server::Error>>`, the trait `Send` is not implemented for `Rc<i32>`
+note: future is not `Send` as this value is used across an await
+  --> tests/ui/async_fn_resolvers.rs:42:28
+   |
+41 |     let rc = Rc::new(1);
+   |         -- has type `Rc<i32>` which is not `Send`
+42 |     std::future::ready(()).await;
+   |                            ^^^^^ await occurs here, with `rc` maybe used later
+note: required by a bound in `ServerBuilder::entity_async_fn`
+  --> src/builder.rs
+   |
+   | impl ServerBuilder {
+...
+   |     pub fn entity_async_fn<F, T>(self, type_name: impl Into<String>, f: F) -> Self
+...
+   |         for<'a> <F as AsyncEntityCtxFn<'a>>::Fut: Future<Output = Result<T, Error>> + Send,
+   |                                                                                       ^^^^ required by this bound in `ServerBuilder::entity_async_fn`

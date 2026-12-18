@@ -302,7 +302,7 @@ async fn executes_abstract_types_interfaces_and_unions() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn executes_mutations_serially_and_queries_in_parallel() {
     let counter = Arc::new(AtomicUsize::new(0));
     let c1 = Arc::clone(&counter);

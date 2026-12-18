@@ -655,13 +655,17 @@ mod field_timing_sessions {
                 .instrumentation(timing.clone())
         };
 
-        // Cancelled mid-flight: `slow` never resolves before the timeout.
-        let dropped = tokio::time::timeout(
-            std::time::Duration::from_millis(5),
-            execute(&schema, request()),
-        )
-        .await;
-        assert!(dropped.is_err(), "execution should still be pending");
+        // Cancelled mid-flight: poll once so `slow` parks on `gate`, then drop.
+        {
+            use std::future::Future;
+            use std::task::{Context, Waker};
+            let fut = std::pin::pin!(execute(&schema, request()));
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(
+                fut.poll(&mut cx).is_pending(),
+                "execution should still be pending"
+            );
+        }
         assert_eq!(lifecycle.started.load(Ordering::SeqCst), 1);
         assert_eq!(lifecycle.ended.load(Ordering::SeqCst), 0);
         assert_eq!(lifecycle.cancelled.load(Ordering::SeqCst), 1);

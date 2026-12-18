@@ -10,110 +10,134 @@ error: `desc` is only supported on `#[object]` and `#[object(subscription)]`; `#
 48 | #[object(extends, name = "Product", desc = "silently dropped before")]
    |                                     ^^^^
 
-error: `implements` is not supported on `#[object(subscription)]`
-  --> tests/ui/implicit_states.rs:55:37
+error: `desc` is only supported on `#[object]` and `#[object(subscription)]`; `#[object(complex)]` and `#[object(extends)]` augment an existing type
+  --> tests/ui/implicit_states.rs:56:19
    |
-55 | #[object(subscription, implements = "Node", key = "id")]
+56 | #[object(complex, desc = "silently dropped on complex")]
+   |                   ^^^^
+
+error: `implements` is not supported on `#[object(subscription)]`
+  --> tests/ui/implicit_states.rs:63:37
+   |
+63 | #[object(subscription, implements = "Node", key = "id")]
    |                                     ^^^^^^
 
 error: `#[entity]` / `#[entity_key]` is not supported on `#[object(subscription)]`
-  --> tests/ui/implicit_states.rs:56:1
+  --> tests/ui/implicit_states.rs:64:1
    |
-56 | #[entity(from_representation)]
+64 | #[entity(from_representation)]
    | ^
 
 error: this federation directive is not supported on `#[object(subscription)]`
-  --> tests/ui/implicit_states.rs:55:45
+  --> tests/ui/implicit_states.rs:63:45
    |
-55 | #[object(subscription, implements = "Node", key = "id")]
+63 | #[object(subscription, implements = "Node", key = "id")]
    |                                             ^^^
 
 error: `#[graphql(stream)]` is for list-stream fields on `#[object]`, not `#[object(subscription)]` methods
-  --> tests/ui/implicit_states.rs:58:15
+  --> tests/ui/implicit_states.rs:66:15
    |
-58 |     #[graphql(stream)]
+66 |     #[graphql(stream)]
    |               ^^^^^^
 
-error: `#[graphql(...)]` field options do not apply to `#[entity]` / `#[entity_key]` methods
-  --> tests/ui/implicit_states.rs:71:15
+error: `#[entity]` / `#[entity_key]` is not supported on `#[object(subscription)]`
+  --> tests/ui/implicit_states.rs:71:5
    |
-71 |     #[graphql(desc = "ignored")]
+71 |     #[entity]
+   |     ^^^^^^^^^
+
+error: `#[graphql(...)]` field options do not apply to `#[entity]` / `#[entity_key]` methods
+  --> tests/ui/implicit_states.rs:84:15
+   |
+84 |     #[graphql(desc = "ignored")]
    |               ^^^^
 
 error: `#[entity]` on a method returns the entity, not a loader key: use `#[entity(key = "...", loader = L)]` on the `#[object]` impl block when a key field maps directly, or `#[entity_key(loader = L)]` on a method that computes the loader key
-  --> tests/ui/implicit_states.rs:70:5
+  --> tests/ui/implicit_states.rs:83:5
    |
-70 |     #[entity(loader = ProductLoader)]
+83 |     #[entity(loader = ProductLoader)]
    |     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 error: `name` cannot be specified more than once
-  --> tests/ui/implicit_states.rs:82:22
+  --> tests/ui/implicit_states.rs:95:22
    |
-82 | #[object(name = "A", name = "B", one_of)]
+95 | #[object(name = "A", name = "B", one_of)]
    |                      ^^^^
 
 error: unknown attribute on `#[object]`
-  --> tests/ui/implicit_states.rs:82:34
+  --> tests/ui/implicit_states.rs:95:34
    |
-82 | #[object(name = "A", name = "B", one_of)]
+95 | #[object(name = "A", name = "B", one_of)]
    |                                  ^^^^^^
 
 error: unknown attribute on `#[object]` method
-  --> tests/ui/implicit_states.rs:84:21
+  --> tests/ui/implicit_states.rs:97:21
    |
-84 |     #[graphql(skip, bogus)]
+97 |     #[graphql(skip, bogus)]
    |                     ^^^^^
 
+error: `#[graphql(skip)]` hides this method from GraphQL; remove other `#[graphql(...)]` options
+   --> tests/ui/implicit_states.rs:100:21
+    |
+100 |     #[graphql(skip, name = "x")]
+    |                     ^^^^
+
 error: use `#[object(subscription)]` on the impl block instead of `#[subscription]` on a method
-  --> tests/ui/implicit_states.rs:87:5
-   |
-87 |     #[subscription]
-   |     ^^^^^^^^^^^^^^^
+   --> tests/ui/implicit_states.rs:103:5
+    |
+103 |     #[subscription]
+    |     ^^^^^^^^^^^^^^^
 
 error: `#[graphql(skip)]` cannot be combined with `#[entity]` / `#[entity_key]`
-  --> tests/ui/implicit_states.rs:92:15
-   |
-92 |     #[graphql(skip)]
-   |               ^^^^
+   --> tests/ui/implicit_states.rs:108:15
+    |
+108 |     #[graphql(skip)]
+    |               ^^^^
+
+error: a method takes at most one `#[entity]` or `#[entity_key]` attribute
+   --> tests/ui/implicit_states.rs:114:5
+    |
+114 |     #[entity(batch)]
+    |     ^^^^^^^^^^^^^^^^
 
 error: `default` and `default_sdl` cannot be combined; keep one
-  --> tests/ui/implicit_states.rs:97:44
-   |
-97 |     fn dual_default(#[graphql(default = 1, default_sdl = "2")] x: i64) -> i64 {
-   |                                            ^^^^^^^^^^^
+   --> tests/ui/implicit_states.rs:119:44
+    |
+119 |     fn dual_default(#[graphql(default = 1, default_sdl = "2")] x: i64) -> i64 {
+    |                                            ^^^^^^^^^^^
 
 error: unknown attribute on `#[object]` method
-   --> tests/ui/implicit_states.rs:101:15
+   --> tests/ui/implicit_states.rs:123:15
     |
-101 |     #[graphql(one_of)]
+123 |     #[graphql(one_of)]
     |               ^^^^^^
 
 error: unknown attribute on parameter `#[graphql(...)]`
-   --> tests/ui/implicit_states.rs:102:32
+   --> tests/ui/implicit_states.rs:124:32
     |
-102 |     fn bad_field_dir(#[graphql(key = "id")] x: i64) -> i64 {
+124 |     fn bad_field_dir(#[graphql(key = "id")] x: i64) -> i64 {
     |                                ^^^
 
 error: unknown attribute on `Union`
-   --> tests/ui/implicit_states.rs:111:11
+   --> tests/ui/implicit_states.rs:133:11
     |
-111 | #[graphql(key = "id")]
+133 | #[graphql(key = "id")]
     |           ^^^
 
 error: `Union` variants must be single-field tuple variants like `Variant(Type)`
-   --> tests/ui/implicit_states.rs:113:5
+   --> tests/ui/implicit_states.rs:135:5
     |
-113 |     Unit,
+135 |     Unit,
     |     ^^^^
 
 error: unknown attribute on `Interface`
-   --> tests/ui/implicit_states.rs:117:11
+   --> tests/ui/implicit_states.rs:139:11
     |
-117 | #[graphql(one_of)]
+139 | #[graphql(one_of)]
     |           ^^^^^^
 
 error: `default` and `default_sdl` cannot be combined; keep one
-   --> tests/ui/implicit_states.rs:121:46
+   --> tests/ui/implicit_states.rs:143:46
     |
-121 |     arg(name = "x", ty = "i64", default = 1, default_sdl = "2")
+143 |     arg(name = "x", ty = "i64", default = 1, default_sdl = "2")
     |                                              ^^^^^^^^^^^

@@ -1500,8 +1500,13 @@ async fn subscription_drop_mid_event_cancels_execute_then_request() {
     .unwrap();
 
     // Poll once so the first event begins executing and awaits `gate`.
-    let pending = tokio::time::timeout(Duration::from_millis(10), stream.next()).await;
-    assert!(pending.is_err());
+    {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+        let next_fut = std::pin::pin!(stream.next());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(next_fut.poll(&mut cx).is_pending());
+    }
 
     // Now drop the stream: in-flight event cancels BEFORE request cancels.
     drop(stream);
@@ -1640,11 +1645,13 @@ async fn incremental_delivery_tracks_request_end_and_early_drop_cancellation() {
         Some(Value::object([("fast", Value::from("now"))]))
     );
     // Poll next (starts deferred fragment, blocks on `gate`).
-    assert!(
-        tokio::time::timeout(Duration::from_millis(10), stream.next())
-            .await
-            .is_err()
-    );
+    {
+        use std::future::Future;
+        use std::task::{Context, Waker};
+        let next_fut = std::pin::pin!(stream.next());
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(next_fut.poll(&mut cx).is_pending());
+    }
     drop(stream);
     let events = log.lock().unwrap().clone();
     assert_eq!(events.iter().filter(|e| *e == "A:exec:start").count(), 2);

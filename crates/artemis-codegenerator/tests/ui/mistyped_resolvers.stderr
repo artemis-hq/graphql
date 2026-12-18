@@ -1,0 +1,115 @@
+error[E0046]: not all trait items implemented, missing: `posts`
+  --> tests/ui/mistyped_resolvers.rs:17:1
+   |
+17 |   impl schema::PersonResolvers for MissingStream {
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing `posts` in implementation
+   |
+  ::: tests/ui/../snapshots/behaviour.rs
+   |
+   | /     fn posts(
+   | |         &self,
+   | |         ctx: &Ctx<'_>,
+   | |         parent: &Person,
+   | |         args: PersonPostsArgs,
+   | |     ) -> impl Future<Output = Result<impl Stream<Item: StreamItem<Option<String>>> + Send + use<Self>, Error>> + Send;
+   | |______________________________________________________________________________________________________________________- `posts` from trait
+
+error[E0053]: method `friend` has an incompatible type for trait
+  --> tests/ui/mistyped_resolvers.rs:26:58
+   |
+26 |     fn friend(&self, _: &Ctx<'_>, _: &schema::Person) -> Result<String, Error> {
+   |                                                          ^^^^^^^^^^^^^^^^^^^^^ expected `Option<Person>`, found `std::string::String`
+   |
+note: type in trait
+  --> tests/ui/../snapshots/behaviour.rs
+   |
+   |     fn friend(&self, ctx: &Ctx<'_>, parent: &Person) -> Result<Option<Person>, Error>;
+   |                                                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: expected signature `fn(&WholeStream, &Ctx<'_>, &Person) -> Result<Option<Person>, Error>`
+              found signature `fn(&WholeStream, &Ctx<'_>, &Person) -> Result<std::string::String, Error>`
+help: change the output type to match the trait
+   |
+26 -     fn friend(&self, _: &Ctx<'_>, _: &schema::Person) -> Result<String, Error> {
+26 +     fn friend(&self, _: &Ctx<'_>, _: &schema::Person) -> Result<Option<Person>, artemis_server::Error> {
+   |
+
+error[E0277]: the trait bound `Vec<Option<std::string::String>>: Stream` is not satisfied
+  --> tests/ui/mistyped_resolvers.rs:35:10
+   |
+35 |     ) -> Result<Vec<Option<String>>, Error> {
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `Stream` is not implemented for `Vec<Option<std::string::String>>`
+   |
+   = help: the following other types implement trait `Stream`:
+             &mut S
+             AssertUnwindSafe<S>
+             Box<S>
+             Pin<P>
+             artemis_core::subscription::ResponseStream<'_>
+             artemis_server::stream::Iter<I>
+             futures_util::abortable::Abortable<St>
+             futures_util::future::either::Either<A, B>
+           and $N others
+note: required by a bound in `PersonResolvers::posts::{anon_assoc#1}`
+  --> tests/ui/../snapshots/behaviour.rs
+   |
+   | pub trait PersonResolvers {
+...
+   |     ) -> impl Future<Output = Result<impl Stream<Item: StreamItem<Option<String>>> + Send + use<Self>, Error>> + Send;
+   |                                           ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `PersonResolvers::posts::{anon_assoc#1}`
+
+error[E0277]: the trait bound `<impl Stream + StreamItem<std::string::String> + Send as Stream>::Item: StreamItem<Person>` is not satisfied
+  --> tests/ui/mistyped_resolvers.rs:55:10
+   |
+55 |     ) -> Result<impl Stream<Item: StreamItem<String>> + Send + use<>, Error> {
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ the trait `StreamItem<Person>` is not implemented for `<impl Stream + StreamItem<std::string::String> + Send as Stream>::Item`
+   |
+help: the following other types implement trait `StreamItem<T>`
+  --> $WORKSPACE/crates/artemis-server/src/subscription.rs
+   |
+   | impl<T: IntoResolvedValue, E: Into<Error>> StreamItem<T> for Result<T, E> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Result<T, E>`
+   |
+   | impl<T: IntoResolvedValue> StreamItem<T> for WithLocal<T> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `WithLocal<T>`
+   |
+   | impl<T: IntoResolvedValue, E: Into<Error>> StreamItem<T> for Result<WithLocal<T>, E> {}
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Result<WithLocal<T>, E>`
+note: required by a bound in `SubscriptionResolvers::greetings::{anon_assoc#0}`
+  --> tests/ui/../snapshots/behaviour.rs
+   |
+   | pub trait SubscriptionResolvers {
+...
+   |     ) -> Result<impl Stream<Item: StreamItem<Person>> + Send + use<Self>, Error>;
+   |                                   ^^^^^^^^^^^^^^^^^^ required by this bound in `SubscriptionResolvers::greetings::{anon_assoc#0}`
+
+error[E0271]: expected `impl Future<Output = Result<Person, Error>>` to be a future that resolves to `Result<String, Error>`, but it resolves to `Result<Person, Error>`
+  --> tests/ui/mistyped_resolvers.rs:70:10
+   |
+70 |     ) -> Result<schema::Person, Error> {
+   |          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ expected `Result<String, Error>`, found `Result<Person, Error>`
+   |
+   = note: expected enum `Result<std::string::String, Error>`
+              found enum `Result<Person, Error>`
+note: required by a bound in `SubscriptionResolvers::names_event::{anon_assoc#0}`
+  --> tests/ui/../snapshots/behaviour.rs
+   |
+   | pub trait SubscriptionResolvers {
+...
+   |     ) -> impl Future<Output = Result<String, Error>> + Send;
+   |                      ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `SubscriptionResolvers::names_event::{anon_assoc#0}`
+
+error[E0046]: not all trait items implemented, missing: `greetings_event`
+  --> tests/ui/mistyped_resolvers.rs:42:1
+   |
+42 |   impl schema::SubscriptionResolvers for BadSubscriptions {
+   |   ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ missing `greetings_event` in implementation
+   |
+  ::: tests/ui/../snapshots/behaviour.rs
+   |
+   | /     fn greetings_event(
+   | |         &self,
+   | |         ctx: &Ctx<'_>,
+   | |         event: Person,
+   | |         args: SubscriptionGreetingsArgs,
+   | |     ) -> Result<String, Error>;
+   | |_______________________________- `greetings_event` from trait

@@ -97,4 +97,17 @@ impl BadEntityKey {
     }
 }
 
+struct UnitReturns;
+
+#[object]
+impl UnitReturns {
+    fn omitted_return() {}
+
+    fn explicit_unit() -> () {}
+
+    fn fallible_unit() -> Result<(), Error> {
+        Ok(())
+    }
+}
+
 fn main() {}

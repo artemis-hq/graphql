@@ -91,7 +91,7 @@ async fn http_execution_timeout_returns_504_and_uses_tokio_timer_under_paused_ti
     assert!(dropped.load(Ordering::SeqCst));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn http_context_async_timeout_returns_504_and_drops_hook() {
     let hook_dropped = Arc::new(AtomicBool::new(false));
     let hd = Arc::clone(&hook_dropped);
@@ -125,7 +125,7 @@ async fn http_context_async_timeout_returns_504_and_drops_hook() {
     assert!(!resolver_ran.load(Ordering::SeqCst));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn http_slow_body_read_returns_408_and_drops_body() {
     let body_dropped = Arc::new(AtomicBool::new(false));
     let bd = Arc::clone(&body_dropped);
@@ -154,30 +154,32 @@ async fn http_slow_body_read_returns_408_and_drops_body() {
     assert!(body_dropped.load(Ordering::SeqCst));
 }
 
+// Uses real time because `TimeoutBudget` measures elapsed `std::time::Instant`
+// between the async context hook and GraphQL execution.
 #[tokio::test]
 async fn http_shared_deadline_spans_context_and_execution() {
     let server = Server::builder()
         .sdl("type Query { work: String! }")
-        .timeout(Some(Duration::from_millis(80)))
+        .timeout(Some(Duration::from_millis(60)))
         .query("work", |_| async {
-            tokio::time::sleep(Duration::from_millis(55)).await;
+            tokio::time::sleep(Duration::from_millis(45)).await;
             Ok("done")
         })
         .build()
         .unwrap();
 
     let svc = GraphQL::new(server).context(|_parts, req| async move {
-        tokio::time::sleep(Duration::from_millis(50)).await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
         Ok(req)
     });
 
-    // 50ms context + 55ms resolver = 105ms > 80ms shared deadline -> 504.
+    // 30ms context + 45ms resolver = 75ms > 60ms shared deadline -> 504.
     let r = send(svc, post(r#"{"query":"{ work }"}"#, Some(GQL))).await;
     assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT);
     assert!(r.body.contains(codes::REQUEST_TIMEOUT));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn per_request_timeout_from_http_header_and_endpoint_override() {
     let server = Server::builder()
         .sdl("type Query { slow: String! }")
@@ -212,7 +214,7 @@ async fn per_request_timeout_from_http_header_and_endpoint_override() {
     assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn graphql_request_extractor_returns_504_on_timeout() {
     async fn handler(State(server): State<Server>, req: GraphQLRequest) -> GraphQLResponse {
         req.execute(&server).await
@@ -237,7 +239,7 @@ async fn graphql_request_extractor_returns_504_on_timeout() {
     assert!(r.body.contains(codes::REQUEST_TIMEOUT));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn multipart_incremental_timeout_mid_stream_aborts_and_closes_cleanly() {
     let dropped = Arc::new(AtomicBool::new(false));
     let d = Arc::clone(&dropped);
@@ -274,7 +276,7 @@ async fn multipart_incremental_timeout_mid_stream_aborts_and_closes_cleanly() {
 }
 
 #[cfg(feature = "sse")]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn sse_query_times_out_while_live_subscription_survives() {
     struct ChannelStream(tokio::sync::mpsc::UnboundedReceiver<i64>);
     impl artemis_server::stream::Stream for ChannelStream {
@@ -334,7 +336,7 @@ async fn sse_query_times_out_while_live_subscription_survives() {
 }
 
 #[cfg(feature = "ws")]
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ws_query_times_out_and_drops_resolver() {
     use artemis_axum::ws::GraphQLWs;
     use artemis_server::Value;

@@ -1,0 +1,107 @@
+error: `Query` has no field `bok` (did you mean `book`?)
+  --> tests/ui/sdl_resolvers.rs:14:8
+   |
+14 |     fn bok(id: String) -> Option<Value> {
+   |        ^^^
+
+error: the schema has no type `Bok` (did you mean `Book`?)
+  --> tests/ui/sdl_resolvers.rs:18:16
+   |
+18 |     #[resolver(Bok.title)]
+   |                ^^^
+
+error: `Book` has no field `titel` (did you mean `title`?)
+  --> tests/ui/sdl_resolvers.rs:23:21
+   |
+23 |     #[resolver(Book.titel)]
+   |                     ^^^^^
+
+error: `Node` is an interface, and resolvers are registered on object types; register the resolver on each object type implementing it
+  --> tests/ui/sdl_resolvers.rs:28:16
+   |
+28 |     #[resolver(Node.id)]
+   |                ^^^^
+
+error: `Mutation` has no field `removeBook`
+  --> tests/ui/sdl_resolvers.rs:33:16
+   |
+33 |     #[mutation("removeBook")]
+   |                ^^^^^^^^^^^^
+
+error: `Query.book` has a required argument `id: ID!` and the function takes no parameter for it; add `id: <type>` (or `#[arg("id")] name: <type>`)
+  --> tests/ui/sdl_resolvers.rs:45:8
+   |
+45 |     fn book() -> Option<Value> {
+   |        ^^^^
+
+error: `Query.books` has no argument `frist` (did you mean `first`?)
+  --> tests/ui/sdl_resolvers.rs:51:14
+   |
+51 |     fn books(frist: Option<i32>, genre: String, filter: Option<i64>) -> Vec<Value> {
+   |              ^^^^^
+
+error: argument `genre` of `Query.books`: it is nullable (`Genre`), so the Rust type must be an `Option` (or the SDL type non-null, or given a default value)
+  --> tests/ui/sdl_resolvers.rs:51:41
+   |
+51 |     fn books(frist: Option<i32>, genre: String, filter: Option<i64>) -> Vec<Value> {
+   |                                         ^^^^^^
+
+error: argument `filter` of `Query.books`: `BookFilter` is an input object type and the Rust type is an integer; use a type deriving `InputObject` (or `Value`)
+  --> tests/ui/sdl_resolvers.rs:51:57
+   |
+51 |     fn books(frist: Option<i32>, genre: String, filter: Option<i64>) -> Vec<Value> {
+   |                                                         ^^^^^^^^^^^
+
+error: argument `id` of `Query.rating`: `ID` is a built-in scalar and the Rust type is an integer; use `Id` or `String`
+  --> tests/ui/sdl_resolvers.rs:57:19
+   |
+57 |     fn rating(id: i64) -> Option<f64> {
+   |                   ^^^
+
+error: `Query.count` has no argument `verbose` (it takes no arguments)
+  --> tests/ui/sdl_resolvers.rs:63:14
+   |
+63 |     fn count(verbose: bool) -> i32 {
+   |              ^^^^^^^
+
+error: `Query.count` returns `Int!`: the field is non-null (`Int!`) and the Rust type is an `Option`: return the value itself, or make the field nullable in the SDL
+  --> tests/ui/sdl_resolvers.rs:73:19
+   |
+73 |     fn count() -> Option<i32> {
+   |                   ^^^^^^^^^^^
+
+error: `Query.titles` returns `[String!]!`: the SDL type `[String!]` is a list and the Rust type is not a `Vec`
+  --> tests/ui/sdl_resolvers.rs:78:20
+   |
+78 |     fn titles() -> String {
+   |                    ^^^^^^
+
+error: `Query.rating` returns `Float`: the SDL type `Float` is not a list and the Rust type is a `Vec`
+  --> tests/ui/sdl_resolvers.rs:83:43
+   |
+83 |     async fn rating(id: String) -> Result<Vec<f64>, Error> {
+   |                                           ^^^^^^^^
+
+error: `Book.title` returns `String!`: `String` is a built-in scalar and the Rust type is an integer; use `String`
+  --> tests/ui/sdl_resolvers.rs:88:19
+   |
+88 |     fn title() -> i64 {
+   |                   ^^^
+
+error: `Book.author` returns `Author!`: `Author` is an object type and the Rust type is a string; use a type deriving `SimpleObject` (or `Value`)
+  --> tests/ui/sdl_resolvers.rs:93:20
+   |
+93 |     fn author() -> String {
+   |                    ^^^^^^
+
+error: `Author.name` returns `String!`: `String` is a built-in scalar and the Rust type is an `Id`; use `String`
+  --> tests/ui/sdl_resolvers.rs:99:25
+   |
+99 |     fn author_name() -> Id {
+   |                         ^^
+
+error: `Query.count` returns `Int!`: `Int` is a built-in scalar and the Rust type is an integer; use `i32`, `i64`, `u32`, `u64`, or `usize`
+   --> tests/ui/sdl_resolvers.rs:112:19
+    |
+112 | fn count_u16() -> u16 {
+    |                   ^^^

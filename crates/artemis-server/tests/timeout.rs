@@ -66,7 +66,7 @@ async fn async_resolver_is_dropped_immediately_on_timeout() {
     assert!(dropped.load(Ordering::SeqCst));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn custom_timer_supports_tokio_timer_and_drops_all_siblings() {
     struct DropCounter(Arc<AtomicUsize>);
     impl Drop for DropCounter {
@@ -225,7 +225,7 @@ impl BatchLoader for SlowBatchLoader {
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn dataloader_batch_is_aborted_mid_flight_on_timeout() {
     let dropped = Arc::new(AtomicBool::new(false));
     let calls = Arc::new(AtomicUsize::new(0));
@@ -237,6 +237,7 @@ async fn dataloader_batch_is_aborted_mid_flight_on_timeout() {
     let server = Server::builder()
         .sdl("type Query { books: [Book!]! } type Book { id: Int! author: String }")
         .timeout(Some(Duration::from_millis(30)))
+        .timer(TokioTimer)
         .loader(loader)
         .query("books", |_| {
             Ok((1..=5_i64)
@@ -335,24 +336,25 @@ async fn federation_entities_abort_async_and_sync_on_timeout() {
     assert!(called > 0 && called < 10, "sync entity ran {called} times");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn ctx_cancellation_notifies_spawned_tasks_on_timeout_and_disconnect() {
-    let task_aborted = Arc::new(AtomicBool::new(false));
-    let ta = Arc::clone(&task_aborted);
+    let (task_tx, task_rx) = tokio::sync::oneshot::channel();
+    let task_tx = Arc::new(Mutex::new(Some(task_tx)));
 
     let server = Server::builder()
         .sdl("type Query { work: String! }")
         .timeout(Some(Duration::from_millis(30)))
+        .timer(TokioTimer)
         .query("work", move |ctx| {
             let cancel = ctx.cancellation().expect("cancellation present").clone();
             assert!(ctx.deadline().is_some());
             assert!(ctx.remaining_timeout().is_some_and(|d| !d.is_zero()));
             assert!(!ctx.is_cancelled());
-            let ta = Arc::clone(&ta);
+            let tx = task_tx.lock().unwrap().take().expect("once");
             async move {
                 tokio::spawn(async move {
                     cancel.cancelled().await;
-                    ta.store(true, Ordering::SeqCst);
+                    let _ = tx.send(());
                 });
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 Ok("done")
@@ -363,31 +365,28 @@ async fn ctx_cancellation_notifies_spawned_tasks_on_timeout_and_disconnect() {
 
     let resp = server.execute(Request::new("{ work }")).await;
     assert!(is_timeout_response(&resp));
-    // Give the spawned task a tick to run after being woken.
-    for _ in 0..10 {
-        if task_aborted.load(Ordering::SeqCst) {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert!(task_aborted.load(Ordering::SeqCst));
+    tokio::time::timeout(Duration::from_secs(1), task_rx)
+        .await
+        .expect("spawned task should observe cancellation promptly")
+        .expect("spawned task should send completion");
 
     // Also verify early caller drop (client disconnect) triggers cancellation.
-    let disconnect_aborted = Arc::new(AtomicBool::new(false));
-    let da = Arc::clone(&disconnect_aborted);
+    let (disconnect_tx, disconnect_rx) = tokio::sync::oneshot::channel();
+    let disconnect_tx = Arc::new(Mutex::new(Some(disconnect_tx)));
     let started = Arc::new(tokio::sync::Notify::new());
     let s = Arc::clone(&started);
     let server = Server::builder()
         .sdl("type Query { work: String! }")
         .timeout(Some(Duration::from_secs(30)))
+        .timer(TokioTimer)
         .query("work", move |ctx| {
             let cancel = ctx.cancellation().unwrap().clone();
-            let da = Arc::clone(&da);
+            let tx = disconnect_tx.lock().unwrap().take().expect("once");
             let s = Arc::clone(&s);
             async move {
                 tokio::spawn(async move {
                     cancel.cancelled().await;
-                    da.store(true, Ordering::SeqCst);
+                    let _ = tx.send(());
                 });
                 s.notify_one();
                 std::future::pending::<Result<&'static str, artemis_server::Error>>().await
@@ -400,13 +399,10 @@ async fn ctx_cancellation_notifies_spawned_tasks_on_timeout_and_disconnect() {
     started.notified().await;
     handle.abort();
     let _ = handle.await;
-    for _ in 0..10 {
-        if disconnect_aborted.load(Ordering::SeqCst) {
-            break;
-        }
-        tokio::task::yield_now().await;
-    }
-    assert!(disconnect_aborted.load(Ordering::SeqCst));
+    tokio::time::timeout(Duration::from_secs(1), disconnect_rx)
+        .await
+        .expect("spawned task should observe disconnect cancellation promptly")
+        .expect("spawned task should send completion");
 }
 
 struct TraceInst {
@@ -521,7 +517,7 @@ async fn instrumentation_runs_cancelled_hooks_inner_to_outer_on_timeout() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn per_request_timeout_and_zero_duration_and_persisted_fast_path() {
     let ran = Arc::new(AtomicBool::new(false));
     let r = Arc::clone(&ran);
@@ -529,6 +525,7 @@ async fn per_request_timeout_and_zero_duration_and_persisted_fast_path() {
     let server = Server::builder()
         .sdl("type Query { slow: String! }")
         .timeout(Some(Duration::from_secs(30)))
+        .timer(TokioTimer)
         .apq(ApqConfig::default())
         .query("slow", move |_| {
             r.store(true, Ordering::SeqCst);
@@ -555,7 +552,7 @@ async fn per_request_timeout_and_zero_duration_and_persisted_fast_path() {
     assert!(ran.load(Ordering::SeqCst));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn incremental_defer_and_stream_abort_mid_stream_on_timeout() {
     struct HangingItemStream {
         emitted: bool,
@@ -582,6 +579,7 @@ async fn incremental_defer_and_stream_abort_mid_stream_on_timeout() {
         .sdl("type Query { fast: String! slow: String! nums: [Int!]! }")
         .incremental_delivery(true)
         .timeout(Some(Duration::from_millis(35)))
+        .timer(TokioTimer)
         .query("fast", |_| Ok("now"))
         .query("slow", move |_| {
             let flag = DropFlag(Arc::clone(&dd));
@@ -643,7 +641,7 @@ async fn incremental_defer_and_stream_abort_mid_stream_on_timeout() {
     assert!(stream_dropped.load(Ordering::SeqCst));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn subscription_setup_and_events_respect_timeout_without_killing_idle_stream() {
     struct ChannelStream(tokio::sync::mpsc::UnboundedReceiver<i64>);
     impl Stream for ChannelStream {
@@ -664,6 +662,7 @@ async fn subscription_setup_and_events_respect_timeout_without_killing_idle_stre
     let server = Server::builder()
         .sdl("type Query { ok: Boolean } type Subscription { hangSetup: Int! ticks: Tick! } type Tick { id: Int! detail: String! }")
         .timeout(Some(Duration::from_millis(35)))
+        .timer(TokioTimer)
         .query("ok", |_| Ok(true))
         .subscription("hangSetup", move |_| {
             let flag = DropFlag(Arc::clone(&ssd));
@@ -739,7 +738,7 @@ async fn subscription_setup_and_events_respect_timeout_without_killing_idle_stre
     assert!(sub.next().await.is_none());
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn execute_document_enforces_timeout() {
     let schema = SchemaBuilder::new()
         .add_sdl("type Query { slow: String! }")
@@ -750,7 +749,9 @@ async fn execute_document_enforces_timeout() {
         .build()
         .unwrap();
     let doc = artemis_parser::parse("{ slow }").into_result().unwrap();
-    let req = ExecutionRequest::new("{ slow }").timeout(Some(Duration::from_millis(25)));
+    let req = ExecutionRequest::new("{ slow }")
+        .timeout(Some(Duration::from_millis(25)))
+        .timer(TokioTimer);
     let resp = execute_document(&schema, &doc, &req).await;
     assert!(is_timeout_response(&resp));
 }

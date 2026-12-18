@@ -702,15 +702,23 @@ fn mixed_batch_is_routed_per_type_in_order() {
 #[test]
 #[ignore = "requires the `rover` CLI and network access to download composition"]
 fn rover_composes() {
-    let dir = std::env::temp_dir().join(format!("artemis-fed-compose-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    let sdl_path = dir.join("products.graphql");
+    struct TempDir(std::path::PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let dir =
+        TempDir(std::env::temp_dir().join(format!("artemis-fed-compose-{}", std::process::id())));
+    std::fs::create_dir_all(&dir.0).expect("temp dir");
+    let sdl_path = dir.0.join("products.graphql");
     std::fs::write(&sdl_path, subgraph().sdl()).expect("write sdl");
     let config = format!(
         "federation_version: =2.3.2\nsubgraphs:\n  products:\n    routing_url: http://localhost:4001\n    schema:\n      file: {}\n",
         sdl_path.display()
     );
-    let config_path = dir.join("supergraph.yaml");
+    let config_path = dir.0.join("supergraph.yaml");
     std::fs::write(&config_path, config).expect("write config");
     let output = std::process::Command::new("rover")
         .args([
