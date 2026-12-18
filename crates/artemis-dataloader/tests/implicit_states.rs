@@ -1441,3 +1441,532 @@ fn wd1_registry_dispatch_all_does_not_spuriously_yield_after_mixed_empty_and_pro
     let mut f_top = Box::pin(f_top);
     assert_eq!(f_top.as_mut().poll(&mut cx), Poll::Ready(Ok(Some(120))));
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests for `LoaderState` pending-queue state machine
+// (`spec/asis/PendingQueueAsIs.tla` -> `spec/PendingQueue.tla`).
+// ---------------------------------------------------------------------------
+
+/// A key whose `Clone` panics when its shared countdown hits 0.
+#[derive(Debug)]
+struct PanicCloneKey {
+    id: u64,
+    /// `None` => never panics. `Some(c)` => decrements `c` on each `clone()`
+    /// and panics when the previous value was 1 (i.e. on the N-th clone).
+    fail_on_clone: Option<Arc<AtomicUsize>>,
+}
+
+impl PanicCloneKey {
+    fn ok(id: u64) -> Self {
+        Self {
+            id,
+            fail_on_clone: None,
+        }
+    }
+
+    fn panic_on_clone(id: u64, nth: usize) -> Self {
+        Self {
+            id,
+            fail_on_clone: Some(Arc::new(AtomicUsize::new(nth))),
+        }
+    }
+}
+
+impl PartialEq for PanicCloneKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.id == other.id
+    }
+}
+
+impl Eq for PanicCloneKey {}
+
+impl std::hash::Hash for PanicCloneKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.id.hash(state);
+    }
+}
+
+impl Clone for PanicCloneKey {
+    fn clone(&self) -> Self {
+        if let Some(counter) = &self.fail_on_clone {
+            let prev = counter.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
+                Some(v.saturating_sub(1))
+            });
+            assert!(
+                prev != Ok(1),
+                "boom in PanicCloneKey::clone for key {}",
+                self.id
+            );
+        }
+        Self {
+            id: self.id,
+            fail_on_clone: self.fail_on_clone.clone(),
+        }
+    }
+}
+
+#[derive(Clone, Default)]
+struct RecordingPanicKeyLoader {
+    batches: Arc<Mutex<Vec<Vec<u64>>>>,
+}
+
+impl BatchLoader for RecordingPanicKeyLoader {
+    type Key = PanicCloneKey;
+    type Value = u64;
+    type Error = String;
+
+    #[allow(clippy::mutable_key_type)]
+    fn load_batch(
+        &self,
+        keys: &[PanicCloneKey],
+    ) -> impl Future<Output = Result<HashMap<PanicCloneKey, u64>, String>> + Send {
+        self.batches
+            .lock()
+            .unwrap()
+            .push(keys.iter().map(|k| k.id).collect());
+        let map = keys
+            .iter()
+            .map(|k| (PanicCloneKey::ok(k.id), k.id * 10))
+            .collect();
+        std::future::ready(Ok(map))
+    }
+}
+
+/// Iterator that yields `first` and panics on the second call to `next()`.
+struct PanicOnSecondIter<T> {
+    first: Option<T>,
+    panicked: bool,
+}
+
+impl<T> PanicOnSecondIter<T> {
+    fn new(first: T) -> Self {
+        Self {
+            first: Some(first),
+            panicked: false,
+        }
+    }
+}
+
+impl<T> Iterator for PanicOnSecondIter<T> {
+    type Item = T;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if let Some(item) = self.first.take() {
+            return Some(item);
+        }
+        if !self.panicked {
+            self.panicked = true;
+            panic!("boom in iterator next() on element 2");
+        }
+        None
+    }
+}
+
+/// PQ-1 (`PendingKeysImpliesBatch`, `NeverWedged`):
+///
+/// Trace (`spec/asis/PendingQueueAsIs.tla`): in `uncached + no-dedup` mode,
+/// `load_many` / `load_many_ordered` unwinds on element 2 (`iter.next()` or
+/// `K::clone()`). The loader must roll back the partial enqueue so
+/// `pending_keys` is empty, `has_pending()` is false, and a later `load(k2)`
+/// dispatches ONLY `[k2]` (no orphaned `k1` leaked into `load_batch`).
+#[test]
+fn pq1_uncached_no_dedup_load_many_and_ordered_unwind_leaves_no_orphans() {
+    let noop = Waker::noop();
+
+    // Case 1: load_many panicking in iter.next() on element 2.
+    {
+        let backend = RecordingPanicKeyLoader::default();
+        let loader = DataLoader::with_config(
+            backend.clone(),
+            LoaderConfig::new().caching(false).deduplication(false),
+        );
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            drop(loader.load_many(PanicOnSecondIter::new(PanicCloneKey::ok(1))));
+        }));
+        assert!(res.is_err());
+        assert!(!loader.has_pending());
+        assert_eq!(loader.pending_len(), 0);
+
+        let mut f2 = loader.load(PanicCloneKey::ok(2));
+        assert!(loader.has_pending());
+        assert_eq!(
+            loader.pending_len(),
+            1,
+            "PQ-1: orphaned key from panicked load_many remained in pending_keys"
+        );
+        let mut d = Box::pin(loader.dispatch());
+        assert_eq!(
+            d.as_mut().poll(&mut Context::from_waker(noop)),
+            Poll::Ready(1)
+        );
+        assert_eq!(*backend.batches.lock().unwrap(), vec![vec![2]]);
+        assert_eq!(poll_once(&mut f2, noop), Poll::Ready(Ok(Some(20))));
+    }
+
+    // Case 2: load_many_ordered panicking in iter.next() on element 2.
+    {
+        let backend = RecordingPanicKeyLoader::default();
+        let loader = DataLoader::with_config(
+            backend.clone(),
+            LoaderConfig::new().caching(false).deduplication(false),
+        );
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            drop(loader.load_many_ordered(PanicOnSecondIter::new(PanicCloneKey::ok(1))));
+        }));
+        assert!(res.is_err());
+        assert!(!loader.has_pending());
+        assert_eq!(loader.pending_len(), 0);
+
+        let mut f2 = loader.load(PanicCloneKey::ok(2));
+        assert!(loader.has_pending());
+        assert_eq!(
+            loader.pending_len(),
+            1,
+            "PQ-1: orphaned key from panicked load_many_ordered remained in pending_keys"
+        );
+        let mut d = Box::pin(loader.dispatch());
+        assert_eq!(
+            d.as_mut().poll(&mut Context::from_waker(noop)),
+            Poll::Ready(1)
+        );
+        assert_eq!(*backend.batches.lock().unwrap(), vec![vec![2]]);
+        assert_eq!(poll_once(&mut f2, noop), Poll::Ready(Ok(Some(20))));
+    }
+
+    // Case 3: load_many panicking in K::clone() on element 2.
+    {
+        let backend = RecordingPanicKeyLoader::default();
+        let loader = DataLoader::with_config(
+            backend.clone(),
+            LoaderConfig::new().caching(false).deduplication(false),
+        );
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            drop(loader.load_many([PanicCloneKey::ok(1), PanicCloneKey::panic_on_clone(2, 1)]));
+        }));
+        assert!(res.is_err());
+        assert!(!loader.has_pending());
+        assert_eq!(loader.pending_len(), 0);
+
+        let mut f3 = loader.load(PanicCloneKey::ok(3));
+        assert_eq!(loader.pending_len(), 1);
+        let mut d = Box::pin(loader.dispatch());
+        assert_eq!(
+            d.as_mut().poll(&mut Context::from_waker(noop)),
+            Poll::Ready(1)
+        );
+        assert_eq!(*backend.batches.lock().unwrap(), vec![vec![3]]);
+        assert_eq!(poll_once(&mut f3, noop), Poll::Ready(Ok(Some(30))));
+    }
+}
+
+/// PQ-2 (`PendingBatchImpliesKeys`, `PendingKeysImpliesHasPending`, `NeverWedged`):
+///
+/// Trace (`spec/asis/PendingQueueAsIs.tla`): `load(k1)` / `load_many([k1])` /
+/// `load_many_ordered([k1])` panics in `K::clone()` on the first key when the
+/// queue was empty. Previously `ensure_*_batch` had already set
+/// `pending_batch = Some` and `has_pending = true`; then `dispatch()` cleared
+/// `has_pending = false` while leaving `pending_batch = Some`, permanently
+/// wedging every subsequent `load(k2)`!
+#[test]
+fn pq2_clone_panic_before_push_does_not_leave_stale_batch_or_wedge_loader() {
+    let noop = Waker::noop();
+
+    let configs = [
+        ("cached", LoaderConfig::new().caching(true)),
+        (
+            "uncached_dedup",
+            LoaderConfig::new().caching(false).deduplication(true),
+        ),
+    ];
+
+    for (label, config) in configs {
+        for entrypoint in [
+            "load",
+            "load_many_cold",
+            "load_many_warm",
+            "load_many_ordered_cold",
+            "load_many_ordered_warm",
+        ] {
+            if !config.caching && entrypoint.ends_with("_warm") {
+                continue;
+            }
+            let backend = RecordingPanicKeyLoader::default();
+            let loader = DataLoader::with_config(backend.clone(), config.clone());
+            if entrypoint.ends_with("_warm") {
+                loader.prime(PanicCloneKey::ok(99), 990);
+            }
+
+            let res = catch_unwind(AssertUnwindSafe(|| match entrypoint {
+                "load" => {
+                    drop(loader.load(PanicCloneKey::panic_on_clone(1, 1)));
+                }
+                "load_many_cold" | "load_many_warm" => {
+                    drop(loader.load_many([PanicCloneKey::panic_on_clone(1, 1)]));
+                }
+                "load_many_ordered_cold" | "load_many_ordered_warm" => {
+                    drop(loader.load_many_ordered([PanicCloneKey::panic_on_clone(1, 1)]));
+                }
+                _ => unreachable!(),
+            }));
+            assert!(res.is_err(), "{label}/{entrypoint}: expected clone panic");
+            assert!(
+                !loader.has_pending(),
+                "PQ-2 ({label}/{entrypoint}): has_pending must be false after 1st-key clone panic"
+            );
+            assert_eq!(loader.pending_len(), 0);
+
+            // Empty dispatch must not leave any stale pending_batch behind.
+            let mut d0 = Box::pin(loader.dispatch());
+            assert_eq!(
+                d0.as_mut().poll(&mut Context::from_waker(noop)),
+                Poll::Ready(0)
+            );
+
+            // Subsequent load MUST be visible and dispatchable (not wedged!).
+            let mut f2 = loader.load(PanicCloneKey::ok(2));
+            assert!(
+                loader.has_pending(),
+                "PQ-2 ({label}/{entrypoint}): loader wedged after empty dispatch following clone panic"
+            );
+            assert_eq!(loader.pending_len(), 1);
+            let mut d1 = Box::pin(loader.dispatch());
+            assert_eq!(
+                d1.as_mut().poll(&mut Context::from_waker(noop)),
+                Poll::Ready(1),
+                "PQ-2 ({label}/{entrypoint}): subsequent dispatch returned 0 (wedged!)"
+            );
+            assert_eq!(*backend.batches.lock().unwrap(), vec![vec![2]]);
+            assert_eq!(poll_once(&mut f2, noop), Poll::Ready(Ok(Some(20))));
+        }
+    }
+}
+
+/// PQ-3 (`DupFlagCoversDuplicates`):
+///
+/// Trace (`spec/asis/PendingQueueAsIs.tla`): in `load_many_cached_warm_miss`
+/// and `load_many_uncached_dedup` (warm path), pushing `key.clone()` into
+/// `pending_keys` before `cache.insert(key.clone(), ..)` /
+/// `pending_index.insert(key.clone(), ..)` unwinds on the 2nd clone. Previously
+/// this left `k1` in `pending_keys` absent from `index` with
+/// `pending_may_have_dups == false`, so a subsequent `load(k1)` queued a second
+/// `k1` and resolved to `Ok(None)`!
+#[test]
+fn pq3_warm_miss_second_clone_panic_does_not_corrupt_dup_flag_or_return_none() {
+    let noop = Waker::noop();
+
+    // Case 1: cached warm path (`load_many_cached_warm_miss`).
+    {
+        let backend = RecordingPanicKeyLoader::default();
+        let loader = DataLoader::with_config(backend.clone(), LoaderConfig::new().caching(true));
+        // Prime an unrelated key so `load_many` enters `load_many_cached_warm`.
+        loader.prime(PanicCloneKey::ok(99), 990);
+
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            // 1st clone succeeds (`pending_keys.push`), 2nd clone panics (`cache.insert`).
+            drop(loader.load_many([PanicCloneKey::panic_on_clone(1, 2)]));
+        }));
+        assert!(res.is_err());
+        assert!(!loader.has_pending());
+        assert_eq!(loader.pending_len(), 0);
+
+        let mut f1 = loader.load(PanicCloneKey::ok(1));
+        assert_eq!(loader.pending_len(), 1);
+        let mut d = Box::pin(loader.dispatch());
+        assert_eq!(
+            d.as_mut().poll(&mut Context::from_waker(noop)),
+            Poll::Ready(1)
+        );
+        assert_eq!(*backend.batches.lock().unwrap(), vec![vec![1]]);
+        assert_eq!(
+            poll_once(&mut f1, noop),
+            Poll::Ready(Ok(Some(10))),
+            "PQ-3 (cached): load(k1) must resolve to Ok(Some(10)), not Ok(None)"
+        );
+    }
+
+    // Case 2: uncached_dedup warm path (`load_many_uncached_dedup` when pending_index non-empty).
+    {
+        let backend = RecordingPanicKeyLoader::default();
+        let loader = DataLoader::with_config(
+            backend.clone(),
+            LoaderConfig::new().caching(false).deduplication(true),
+        );
+        // Seed one queued key so `pending_index` is non-empty (enters warm path).
+        let mut f0 = loader.load(PanicCloneKey::ok(10));
+        assert_eq!(loader.pending_len(), 1);
+
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            // 1st clone succeeds (`pending_keys.push`), 2nd clone panics (`pending_index.insert`).
+            drop(loader.load_many([PanicCloneKey::panic_on_clone(1, 2)]));
+        }));
+        assert!(res.is_err());
+        assert_eq!(loader.pending_len(), 1);
+
+        let mut f1 = loader.load(PanicCloneKey::ok(1));
+        assert_eq!(loader.pending_len(), 2);
+        let mut d = Box::pin(loader.dispatch());
+        assert_eq!(
+            d.as_mut().poll(&mut Context::from_waker(noop)),
+            Poll::Ready(2)
+        );
+        assert_eq!(*backend.batches.lock().unwrap(), vec![vec![10, 1]]);
+        assert_eq!(poll_once(&mut f0, noop), Poll::Ready(Ok(Some(100))));
+        assert_eq!(
+            poll_once(&mut f1, noop),
+            Poll::Ready(Ok(Some(10))),
+            "PQ-3 (uncached_dedup): load(k1) must resolve to Ok(Some(10)), not Ok(None)"
+        );
+    }
+}
+
+/// PQ-4 (`CachedErrorNoPartialEnqueue`):
+///
+/// Trace (`spec/asis/PendingQueueAsIs.tla`): when `cache_errors = true` and
+/// key 20 already holds a cached error, calling `load_many([k_miss, 20])` or
+/// `load_many_ordered([k_miss, 20])` returns an immediate `Err` and must roll
+/// back `k_miss` from `pending_keys`, `cache`, and any newly-opened
+/// `pending_batch`, while preserving any keys that were already queued prior
+/// to the call.
+#[test]
+fn pq4_cached_error_early_return_rolls_back_earlier_misses() {
+    let noop = Waker::noop();
+
+    let backend = TrackedLoader {
+        fail_key: 20,
+        gate: Arc::new(AtomicBool::new(true)),
+    };
+    let loader = DataLoader::with_config(backend, LoaderConfig::new().cache_errors(true));
+
+    // Populate a cached error for key 20.
+    let mut err_fut = loader.load(20);
+    let mut d = Box::pin(loader.dispatch());
+    assert_eq!(
+        d.as_mut().poll(&mut Context::from_waker(noop)),
+        Poll::Ready(1)
+    );
+    assert_eq!(
+        poll_once(&mut err_fut, noop),
+        Poll::Ready(Err("cached failure".to_string()))
+    );
+    assert!(!loader.has_pending());
+    assert_eq!(loader.cache_len(), 1);
+
+    // 1. load_many([11, 20]) on empty queue rolls back key 11 completely.
+    let mut fut_many = loader.load_many([11, 20]);
+    assert_eq!(
+        poll_once(&mut fut_many, noop),
+        Poll::Ready(Err("cached failure".to_string()))
+    );
+    assert!(
+        !loader.has_pending(),
+        "PQ-4: load_many([miss, cached_err]) must not leave has_pending = true"
+    );
+    assert_eq!(loader.pending_len(), 0);
+    assert_eq!(
+        loader.cache_len(),
+        1,
+        "PQ-4: load_many([miss, cached_err]) must not leave miss in cache"
+    );
+
+    // 2. load_many_ordered([12, 20]) on empty queue rolls back key 12 completely.
+    let mut fut_ord = loader.load_many_ordered([12, 20]);
+    assert_eq!(
+        poll_once(&mut fut_ord, noop),
+        Poll::Ready(Err("cached failure".to_string()))
+    );
+    assert!(
+        !loader.has_pending(),
+        "PQ-4: load_many_ordered([miss, cached_err]) must not leave has_pending = true"
+    );
+    assert_eq!(loader.pending_len(), 0);
+    assert_eq!(loader.cache_len(), 1);
+
+    // 3. When key 5 was ALREADY queued before the call, rolling back key 13
+    //    must preserve key 5 and dispatch only key 5.
+    let mut f5 = loader.load(5);
+    assert_eq!(loader.pending_len(), 1);
+
+    let mut fut_many2 = loader.load_many([13, 20]);
+    assert_eq!(
+        poll_once(&mut fut_many2, noop),
+        Poll::Ready(Err("cached failure".to_string()))
+    );
+    assert!(loader.has_pending());
+    assert_eq!(
+        loader.pending_len(),
+        1,
+        "PQ-4: rollback must remove only key 13 and preserve prior queued key 5"
+    );
+    assert_eq!(loader.cache_len(), 2); // keys 20 and 5
+
+    let mut d2 = Box::pin(loader.dispatch());
+    assert_eq!(
+        d2.as_mut().poll(&mut Context::from_waker(noop)),
+        Poll::Ready(1)
+    );
+    assert!(matches!(poll_once(&mut f5, noop), Poll::Ready(Ok(Some(_)))));
+}
+
+/// `RollbackKeepOpen`: when keys are already queued, a panicking `load_many`
+/// or `load_many_ordered` must roll back only the keys it added (keeping the
+/// open batch and previously queued keys intact across all three `KeyIndex`
+/// modes).
+#[test]
+fn pq_rollback_keep_open_preserves_prior_queued_keys_across_all_modes() {
+    let noop = Waker::noop();
+    let configs = [
+        ("cached", LoaderConfig::new().caching(true)),
+        (
+            "uncached_dedup",
+            LoaderConfig::new().caching(false).deduplication(true),
+        ),
+        (
+            "uncached_no_dedup",
+            LoaderConfig::new().caching(false).deduplication(false),
+        ),
+    ];
+
+    for (label, config) in configs {
+        for ordered in [false, true] {
+            let backend = RecordingPanicKeyLoader::default();
+            let loader = DataLoader::with_config(backend.clone(), config.clone());
+
+            let mut f_prior = loader.load(PanicCloneKey::ok(10));
+            assert!(loader.has_pending());
+            assert_eq!(loader.pending_len(), 1);
+
+            let res = catch_unwind(AssertUnwindSafe(|| {
+                if ordered {
+                    drop(loader.load_many_ordered(PanicOnSecondIter::new(PanicCloneKey::ok(20))));
+                } else {
+                    drop(loader.load_many(PanicOnSecondIter::new(PanicCloneKey::ok(20))));
+                }
+            }));
+            assert!(res.is_err(), "{label}/ordered={ordered}: expected panic");
+
+            assert!(loader.has_pending());
+            assert_eq!(
+                loader.pending_len(),
+                1,
+                "{label}/ordered={ordered}: rollback must keep only prior key 10"
+            );
+            if config.caching {
+                assert_eq!(
+                    loader.cache_len(),
+                    1,
+                    "{label}/ordered={ordered}: rolled-back key 20 must not remain in cache"
+                );
+            }
+
+            let mut d = Box::pin(loader.dispatch());
+            assert_eq!(
+                d.as_mut().poll(&mut Context::from_waker(noop)),
+                Poll::Ready(1)
+            );
+            assert_eq!(*backend.batches.lock().unwrap(), vec![vec![10]]);
+            assert_eq!(poll_once(&mut f_prior, noop), Poll::Ready(Ok(Some(100))));
+            assert!(!loader.has_pending());
+            assert_eq!(loader.pending_len(), 0);
+        }
+    }
+}
