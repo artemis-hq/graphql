@@ -443,26 +443,71 @@ This directory holds TLA+ specifications for the explicit state machines in
   `persisted_states::server_route_and_hook_route_agree_on_every_request_shape`
   (5 configurations, warm and cold, every request shape), not by a model.
 - [`DocumentCacheTable.tla`](DocumentCacheTable.tla) models one shard of
-  `DocumentCache` (`ShardState`, `src/cache.rs`): the open-addressing
-  table that is also the CLOCK ring, its growth, cluster repair after a
-  removal, single- and multi-victim CLOCK eviction, in-place update and
-  TinyLFU admission (the sketch abstracted to any candidate frequency and
-  ageing at any time), with any insert, lookup, removal or clear in any
-  order. It checks that every resident entry is reachable from its home
-  slot (`Findable`), no key is resident twice (`NoDuplicates`), a probe
-  always ends (`ProbingTerminates`), the table never grows past
-  `2 * max_entries` (`NoSlotsBeyondCap`), `len` and `bytes` match the table
-  (`LenAccurate`, `BytesAccurate`) and stay within the limits
-  (`WithinBounds`), and resident frequencies and the hand stay in range
-  (`ResidentFreqPositive`, `HandInRing`). 53,762 distinct states with
-  three colliding keys, all 6 probes reached; no violation (there is no
-  Rust transition table to pin: the machine is the data structure). The
-  bound cannot tell a repair of only the first of several holes from the
-  real one, so
-  `cache::tests::multi_victim_eviction_keeps_every_resident_findable`
-  checks the same table properties on the real `ShardState` after every
-  step of a colliding workload; it fails when only the first hole is
-  repaired.
+  `DocumentCache` (`ShardState` + `CacheStorage`, `src/cache.rs`): the
+  cache-level pre-shard gate (`CacheGate(mode, fit)`, exact 4-row table of
+  `cache_insert_gate`, pinned by
+  `cache::tests::cache_insert_gate_agrees_with_spec_on_every_pair`), the
+  explicit shard insert/update admission state machine
+  (`InsertTransition(p, ev)`, exact 60-pair table of `insert_transition`,
+  pinned by `cache::tests::insert_transition_agrees_with_spec_on_every_pair`),
+  the open-addressing table that is also the CLOCK ring, its growth, cluster
+  repair after a removal, single- and multi-victim CLOCK eviction (excluding
+  a resident key during a weight-increasing update so it never self-evicts or
+  gets lost on rejection), in-place update, and TinyLFU admission (the sketch
+  abstracted to any candidate frequency and ageing at any time), with any
+  insert, oversized insert, disabled-cache insert, lookup, removal, or clear
+  in any order, and zero hidden TLA+ rollback. It checks that every resident
+  entry is reachable from its home slot (`Findable`), no key is resident twice
+  (`NoDuplicates`), a probe always ends (`ProbingTerminates`), the table never
+  grows past `2 * max_entries` (`NoSlotsBeyondCap`), `len` and `bytes` match
+  the table (`LenAccurate`, `BytesAccurate`) and stay within the limits
+  (`WithinBounds`), resident frequencies and the hand stay in range
+  (`ResidentFreqPositive`, `HandInRing`), no transition hits `Invalid`
+  (`NoInvalidTransition`), rejected updates preserve resident entries and
+  occupancy (`RejectedUpdatePreservesResident`, `RejectedNeverSilentlyDrops`),
+  and disabled-cache rejection stats match the configured byte limit
+  (`DisabledRejectionStatAccurate`). 115,669 distinct states (depth 19) with
+  three colliding keys (`Weights = {1, 2}`, `MaxEntries = 3`, `MaxBytes = 3`,
+  `MaxFreq = 2`), all 13 probes reached; no violation. The bound cannot tell a
+  repair of only the first of several holes from the real one (or a
+  weight-increasing resident update evicting two victims), so
+  `cache::tests::multi_victim_eviction_keeps_every_resident_findable`,
+  `cache::tests::resident_weight_increase_evicts_colder_victims_and_survives_cluster_relocation`,
+  and `cache::tests::colliding_weight_varying_updates_never_lose_residents_on_rejection`
+  check the same properties directly on `ShardState`.
+  [`asis/DocumentCacheUpdateAsIs.tla`](asis/DocumentCacheUpdateAsIs.tla)
+  (2,625 distinct states, depth 12) models the old `insert_inner` and
+  `disabled_rejected` behavior without TLA+ rollback, kept as evidence; it
+  violates:
+  - `RejectedOneShotPreservesResident` (DC-1a, 32 violating states) and
+    `RejectedSweepPreservesResident` (DC-1b, 8 violating states): when a
+    resident key was re-inserted with a larger weight that did not fit in
+    place, `ShardState::insert_inner` unconditionally called
+    `self.remove_at(slot_idx)` before consulting `TinyLfuFilter` or
+    `evict_for_admission`, permanently deleting the resident entry (with
+    `evictions == 0` and shrunken `len`/`bytes`) whenever admission returned
+    `RejectedByAdmission` (masking `RejectedNeverSilentlyDrops`,
+    `ProbeUpdateRejectedOneShot`, and `ProbeUpdateRejectedCold`). The earlier
+    `DocumentCacheTable.tla` missed this because `Admit` used `UNCHANGED
+    <<slots, len, bytes>>` on rejection, silently rolling back the removal.
+    Reproduced by
+    `cache::tests::dc1a_rejected_one_shot_weight_increase_preserves_resident_entry`
+    and
+    `cache::tests::dc1b_rejected_sweep_weight_increase_preserves_hot_resident_entry`.
+  - `DisabledRejectionStatAccurate` (DC-2, 1,220 violating states): a
+    zero-capacity cache (`max_entries == 0` or `max_cacheable_bytes == 0`)
+    incremented a single `disabled_rejected` counter that `stats()` always
+    reported in `rejected_too_large`, misclassifying within-byte-limit inserts
+    on `max_entries == 0` caches and zero-weight inserts on `max_bytes == 0` /
+    `max_document_bytes == 0` caches (masking `ProbeDisabledWithinLimit`).
+    Reproduced by
+    `cache::tests::dc2_disabled_cache_separates_too_large_from_admission_rejection`.
+  Fixed: `CacheStorage::{Disabled, Enabled}` + `cache_insert_gate` preserve
+  `max_cacheable_bytes` and separate `rejected_too_large` from
+  `rejected_by_admission`; `ShardState::insert_inner` runs through
+  `insert_transition` and keeps any resident entry intact in `slots` (excluding
+  its slot in `evict_for_admission`), re-locating and updating it in place
+  only after eviction succeeds.
 - [`LocalContextTree.tla`](LocalContextTree.tla) models `LocalContextUpdate`
   (`ExtendOne`, `ExtendMany`, `Replace`), `LocalContextTree` (`Scoped`,
   `List`), `ResolvedValue::with_update` / `replace_local` / `clear_local` /
@@ -991,6 +1036,22 @@ Expected: `HookClose.cfg`, `RequestEntry.cfg`, `PersistedApq.cfg` and
 violates `EditsApplied` (masking `ProbeParseValidate`) and
 `PersistedApqAsIs.cfg` violates `RegistrationSticks`.
 
+The `DocumentCacheTable` update/admission as-is model runs the same way:
+
+```bash
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/DocumentCacheTable.tla"
+
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/asis/DocumentCacheUpdateAsIs.tla"
+```
+
+Expected: `DocumentCacheTable.tla` passes with all 13 probes reached;
+`asis/DocumentCacheUpdateAsIs.tla` violates `DisabledRejectionStatAccurate`
+(masking `ProbeDisabledWithinLimit`), `RejectedOneShotPreservesResident`
+(masking `RejectedNeverSilentlyDrops` and `ProbeUpdateRejectedOneShot`), and
+`RejectedSweepPreservesResident` (masking `ProbeUpdateRejectedCold`).
+
 The `LocalContextTree` models run the same way:
 
 ```bash
@@ -1231,8 +1292,12 @@ Any other name in the list is a bug in the code or in the model; drop the
 - `PersistedOperations`' hooks, `validation_cacheability`,
   `needs_cached_validate` or `validated_by` change, or the server's
   instrumentation order changes (rerun `PersistedApq.tla`);
-- `ShardState` in `src/cache.rs` changes (rerun `DocumentCacheTable.tla`
-  and `cache::tests`).
+- `CacheStorage`, `cache_insert_gate`, `InsertPhase`, `InsertEvent`,
+  `InsertAction`, `insert_transition`, `ShardState`, or `DocumentCache`
+  insert/stats paths in `src/cache.rs` change (rerun `DocumentCacheTable.tla`,
+  `cache::tests::cache_insert_gate_agrees_with_spec_on_every_pair`,
+  `cache::tests::insert_transition_agrees_with_spec_on_every_pair`, and
+  `cache::tests`).
 - `tree_transition_plan`, `LocalContextUpdate`, `LocalContextTree`,
   `ResolvedValue::with_update` / `wrap_update` in `src/local_context.rs`, or
   `WithLocal::into_resolve_output` / `with_update` in
@@ -1362,9 +1427,12 @@ Any other name in the list is a bug in the code or in the model; drop the
   positions, not trusted-document manifests (covered by
   `tests/persisted_states.rs`) or concurrent registrations (each is one
   `insert` under the store's lock).
-- `DocumentCacheTable.tla` is one shard with three keys; shard selection,
-  the `get` read path's atomics and the real TinyLFU counters are not
-  modelled (see the multi-victim note above).
+- `DocumentCacheTable.tla` is one shard with three keys (`Weights = {1, 2}`,
+  `MaxEntries = 3`, `MaxBytes = 3`, `MaxFreq = 2`) plus empty-table
+  disabled-cache checks; shard selection, the `get` read path's atomics, the
+  real TinyLFU counters, and multi-victim resident weight-increasing updates
+  are not modelled in TLA+ (covered by `cache::tests` and
+  `crates/artemis-server/tests/persisted_and_cache/document_cache.rs`).
 - Field wrapping (`execute_compiled_fields_wrapped`) has no model: the
   field-end timing it got wrong is checked by `tests/field_end_states.rs`.
 - `LocalContextTree.tla` bounds the type universe to 2 concrete `TypeId`s
