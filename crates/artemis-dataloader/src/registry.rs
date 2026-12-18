@@ -1,9 +1,12 @@
 //! Standalone request-scoped [`LoaderRegistry`] for managing heterogeneous [`DataLoader`]s.
 
 use std::any::{Any, TypeId};
+use std::future::Future;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 
 use crate::hash::FastHashMap;
-use crate::join::{INLINE_JOIN_CAP, JoinAllSum};
+use crate::join::{ActiveDispatches, INLINE_JOIN_CAP};
 use crate::loader::{BatchLoader, DataLoader, DispatchFuture, Dispatchable};
 
 /// Registries with at most this many loaders scan `loaders` linearly instead of
@@ -257,10 +260,22 @@ impl LoaderRegistry {
         }
     }
 
-    /// Dispatch a single wave across all registered loaders that currently have pending keys.
+    /// Dispatch a single wave across all registered loaders that currently have
+    /// pending keys, automatically driving any chained or re-entrant loads
+    /// awaited inside an active [`BatchLoader::load_batch`] future.
     ///
-    /// Pending loaders are dispatched concurrently. Returns the total number of queued keys
-    /// dispatched across all loaders in this wave (`0` if nothing was pending).
+    /// Pending loaders are dispatched concurrently. If an active `load_batch`
+    /// future yields while waiting on another registered loader (or on an
+    /// uncached re-entrant load against itself), `dispatch_all` spawns and
+    /// polls the downstream loader wave concurrently until all active waves
+    /// settle, coalescing keys queued across sibling loaders or chunks.
+    ///
+    /// Returns the total number of queued keys dispatched across the initial
+    /// wave and any awaited chained waves (`0` if nothing was pending).
+    ///
+    /// Non-awaited ("fire-and-forget") loads queued before a `load_batch`
+    /// returns remain pending for a subsequent `dispatch_all` call or
+    /// [`LoaderRegistry::dispatch_until_empty`].
     pub async fn dispatch_all(&self) -> usize {
         let mut inline: [Option<DispatchFuture<'_>>; INLINE_JOIN_CAP] =
             [const { None }; INLINE_JOIN_CAP];
@@ -289,11 +304,17 @@ impl LoaderRegistry {
         }
 
         if let Some(futs) = spilled {
-            JoinAllSum::spilled(futs).await
-        } else if inline_count == 1 {
-            inline[0].take().expect("one pending future").await
-        } else if inline_count > 1 {
-            JoinAllSum::inline(inline).await
+            DispatchAllFuture {
+                registry: self,
+                active: ActiveDispatches::spilled(futs),
+            }
+            .await
+        } else if inline_count > 0 {
+            DispatchAllFuture {
+                registry: self,
+                active: ActiveDispatches::inline(inline),
+            }
+            .await
         } else {
             0
         }
@@ -302,8 +323,10 @@ impl LoaderRegistry {
     /// Repeatedly call [`LoaderRegistry::dispatch_all`] until no registered loader
     /// has any remaining pending keys.
     ///
-    /// Useful when a batch loader triggers secondary loads against another registered
-    /// loader. Returns the total number of keys dispatched across all waves.
+    /// Useful when a batch loader triggers non-awaited secondary loads against
+    /// another registered loader; awaited chained loads also complete inside
+    /// [`LoaderRegistry::dispatch_all`] itself. Returns the total number of
+    /// keys dispatched across all waves.
     pub async fn dispatch_until_empty(&self) -> usize {
         let mut total = 0;
         loop {
@@ -314,6 +337,51 @@ impl LoaderRegistry {
             total += dispatched;
         }
         total
+    }
+}
+
+struct DispatchAllFuture<'a> {
+    registry: &'a LoaderRegistry,
+    active: ActiveDispatches<'a>,
+}
+
+impl Future for DispatchAllFuture<'_> {
+    type Output = usize;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let mut saw_empty_wave = false;
+        loop {
+            let outcome = this.active.poll_pass(cx);
+            if !outcome.any_pending {
+                return Poll::Ready(this.active.finish());
+            }
+            if outcome.saw_empty_wave {
+                saw_empty_wave = true;
+            }
+            if outcome.any_progressed {
+                continue;
+            }
+
+            if !saw_empty_wave {
+                let mut spawned_chained = false;
+                for entry in &this.registry.loaders {
+                    if entry.loader.has_pending() {
+                        this.active
+                            .push(entry.loader.dispatch_boxed(), this.registry.loaders.len());
+                        spawned_chained = true;
+                    }
+                }
+                if spawned_chained {
+                    continue;
+                }
+            } else if this.registry.has_pending() {
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+
+            return Poll::Pending;
+        }
     }
 }
 

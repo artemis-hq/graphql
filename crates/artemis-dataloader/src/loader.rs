@@ -908,11 +908,90 @@ where
 
     /// Dispatch all currently queued keys to the underlying [`BatchLoader`].
     ///
-    /// Returns the number of queued keys dispatched (`0` if the queue was empty).
+    /// Returns the number of queued keys dispatched (`0` if the queue was empty),
+    /// including any re-entrant loads against this same `DataLoader` awaited
+    /// inside [`BatchLoader::load_batch`].
     ///
     /// If [`LoaderConfig::max_batch_size`] is exceeded, the queued keys are split
     /// into chunks of at most `max_batch_size` and executed concurrently.
+    ///
+    /// Re-entrant dependencies must be acyclic: awaiting a key that is already
+    /// in flight inside the same `load_batch` invocation (or forming a cycle
+    /// between keys) will deadlock.
     pub async fn dispatch(&self) -> usize {
+        if !self.inner.has_pending.load(Ordering::Acquire) {
+            return 0;
+        }
+        let first_fut = std::pin::pin!(self.dispatch_once());
+        let mut first = Some(first_fut);
+        let mut nested: Vec<DispatchFuture<'_>> = Vec::new();
+        let mut total = 0usize;
+
+        std::future::poll_fn(|cx| {
+            let mut saw_empty_wave = false;
+            loop {
+                let mut any_pending = false;
+                let mut any_progressed = false;
+
+                if let Some(fut) = first.as_mut() {
+                    match fut.as_mut().poll(cx) {
+                        Poll::Ready(n) => {
+                            total += n;
+                            first = None;
+                            if n > 0 {
+                                any_progressed = true;
+                            } else {
+                                saw_empty_wave = true;
+                            }
+                        }
+                        Poll::Pending => any_pending = true,
+                    }
+                }
+
+                let mut i = 0;
+                while i < nested.len() {
+                    match nested[i].as_mut().poll(cx) {
+                        Poll::Ready(n) => {
+                            total += n;
+                            drop(nested.swap_remove(i));
+                            if n > 0 {
+                                any_progressed = true;
+                            } else {
+                                saw_empty_wave = true;
+                            }
+                        }
+                        Poll::Pending => {
+                            any_pending = true;
+                            i += 1;
+                        }
+                    }
+                }
+
+                if !any_pending {
+                    return Poll::Ready(total);
+                }
+                if any_progressed {
+                    continue;
+                }
+                if self.inner.has_pending.load(Ordering::Acquire) {
+                    if saw_empty_wave {
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
+                    }
+                    nested.push(self.dispatch_once_boxed());
+                    continue;
+                }
+                return Poll::Pending;
+            }
+        })
+        .await
+    }
+
+    fn dispatch_once_boxed(&self) -> DispatchFuture<'_> {
+        Box::pin(self.dispatch_once())
+    }
+
+    async fn dispatch_once(&self) -> usize {
         if !self.inner.has_pending.load(Ordering::Acquire) {
             return 0;
         }
@@ -2792,6 +2871,18 @@ pub trait Dispatchable: Send + Sync {
     fn pending_len(&self) -> usize;
 
     /// Dispatch all currently queued keys, returning the number of keys dispatched.
+    ///
+    /// For a [`DataLoader`] this runs a **single wave**: keys queued while the
+    /// wave is in flight (chained loads on other loaders, or re-entrant loads on
+    /// this one awaited inside [`BatchLoader::load_batch`]) are left pending for
+    /// the caller to dispatch concurrently, as
+    /// [`LoaderRegistry::dispatch_all`](crate::LoaderRegistry::dispatch_all) and
+    /// `artemis-core`'s executor driver do. A caller that only awaits this
+    /// future while such a load is outstanding will never see it resolve; use
+    /// [`DataLoader::dispatch`] to drive re-entrant waves of a standalone loader.
+    /// For a [`LoaderRegistry`](crate::LoaderRegistry) this is
+    /// [`LoaderRegistry::dispatch_all`](crate::LoaderRegistry::dispatch_all),
+    /// which drives chained waves itself.
     fn dispatch_boxed(&self) -> DispatchFuture<'_>;
 }
 
@@ -2808,6 +2899,8 @@ where
     }
 
     fn dispatch_boxed(&self) -> DispatchFuture<'_> {
-        Box::pin(self.dispatch())
+        // Box a single-wave dispatch so registry/executor drivers finish polling
+        // all sibling loaders in the current wave before launching Wave 2.
+        Box::pin(self.dispatch_once())
     }
 }

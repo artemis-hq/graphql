@@ -23,6 +23,49 @@
 //! [`LoaderRegistry::dispatch_all`]) executes the queued batch. Cache hits resolve
 //! immediately on the first poll without touching the queue.
 //!
+//! # Chained dispatch
+//!
+//! A [`BatchLoader::load_batch`] implementation may itself enqueue and `.await` loads on
+//! another registered [`DataLoader`] (cross-loader chaining, e.g. `LoaderA -> LoaderB -> LoaderC`)
+//! or on an uncached key of the *same* [`DataLoader`] (re-entrant self-loading):
+//!
+//! - **Cross-loader and multi-level chains**: When [`LoaderRegistry::dispatch_all`] (or an
+//!   external driver such as `artemis-core`'s `DispatchDriver`) sees active wave futures
+//!   yield `Pending` while any loader has queued keys (`has_pending() == true`), it spawns
+//!   and polls the downstream wave concurrently until all active waves settle.
+//! - **Re-entrant self-loads**: [`DataLoader::dispatch`] drives re-entrant waves on the
+//!   same loader automatically. [`Dispatchable::dispatch_boxed`] dispatches a single wave at
+//!   a time so registry and executor drivers finish polling all sibling loaders and chunks in
+//!   the current wave before launching Wave 2, coalescing re-entrant keys with sibling keys.
+//! - **Coalescing across chunks and siblings**: All sibling loaders in a wave and all
+//!   [`LoaderConfig::max_batch_size`] chunks of a loader are polled before any downstream
+//!   chained wave is started, so keys queued *synchronously within the same poll* across
+//!   chunks or sibling loaders collapse into a single downstream `load_batch` call. A
+//!   downstream wave starts as soon as every active wave is suspended with keys queued, so
+//!   if sibling `load_batch` futures first await independent I/O and only then enqueue
+//!   downstream keys, each one that wakes separately may trigger its own downstream wave.
+//! - **Cancellation and panic safety**: If an outer dispatch future is dropped mid-chain (or
+//!   any `load_batch` panics), every active wave's guard cleans up uncached pending cache
+//!   entries and aborts unresolved slots so waiters never hang or leave poisoned cache state.
+//!
+//! Caller invariants for chained dispatch:
+//!
+//! 1. **Shared registry / dispatcher**: Every loader awaited inside `load_batch` must live
+//!    in the same [`LoaderRegistry`] (or `BatchDispatcher`) driving the wave, unless it is
+//!    the same [`DataLoader`] dispatched via [`DataLoader::dispatch`].
+//! 2. **Acyclic key dependencies**: Dependencies across or within loaders must form a DAG.
+//!    Awaiting a key that is already in flight in the same batch (or a cycle `k1 -> k2 -> k1`)
+//!    cannot resolve and will deadlock.
+//! 3. **Avoid strong `Arc` cycles**: When a [`BatchLoader`] needs a handle to itself or its
+//!    registry, store a `Weak` reference (or break references after request completion) to
+//!    prevent memory leaks.
+//! 4. **Awaited vs. non-awaited secondary loads**: Loads `.await`ed inside `load_batch`
+//!    complete within the same [`LoaderRegistry::dispatch_all`] call and are included in its
+//!    returned count. Non-awaited ("fire-and-forget") loads are only guaranteed to be
+//!    dispatched by a later wave or [`LoaderRegistry::dispatch_until_empty`]; they may be
+//!    swept into a chained wave of the current call if another active wave is still
+//!    suspended when they are queued.
+//!
 //! # Example
 //!
 //! ```
