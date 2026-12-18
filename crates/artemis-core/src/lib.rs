@@ -50,6 +50,7 @@ pub mod instrumentation;
 pub mod introspection;
 pub mod json;
 pub mod local_context;
+pub mod lookahead;
 pub mod map;
 pub mod persisted;
 pub mod resolver;
@@ -97,6 +98,7 @@ pub use json::JsonError;
 pub use local_context::{
     LocalContext, LocalContextTree, LocalContextUpdate, ResolvedListBuilder, ResolvedValue,
 };
+pub use lookahead::{SelectedField, SelectionSetLookahead};
 pub use map::OrderedMap;
 pub use persisted::{
     APOLLO_MANIFEST_FORMAT, APOLLO_MANIFEST_VERSION, APQ_VERSION, ApqConfig, ManifestError,

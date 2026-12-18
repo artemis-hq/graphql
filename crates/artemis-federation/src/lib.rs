@@ -68,6 +68,7 @@ pub mod tracing;
 pub mod transform;
 mod validate;
 
+pub use artemis_core::{SelectedField, SelectionSetLookahead};
 pub use entity::{
     AnyCoercer, AsyncBatchEntityResolver, EntityBatchResult, EntityContext, EntityResolver,
     EntityResolverRegistry, Representation, RepresentationEntityResolver, SyncEntityResolver,

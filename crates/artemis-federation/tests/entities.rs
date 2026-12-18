@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use artemis_core::{FieldError, PathSegment, Value};
 use artemis_federation::{
     EntityBatchResult, EntityContext, EntityResolver, Representation, RepresentationEntityResolver,
-    Subgraph, SubgraphBuilder,
+    SelectedField, SelectionSetLookahead, Subgraph, SubgraphBuilder,
 };
 use common::{reps, run, run_ok};
 
@@ -854,4 +854,202 @@ fn entity_context_exposes_shorthand_aliased_operation() {
         r#"{"ents":[{"id":"1","name":"shorthand"}]}"#
     );
     assert!(ran.load(Ordering::Relaxed));
+}
+
+const LOOKAHEAD_SDL: &str = r#"
+    extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+
+    type Query { ping: Boolean }
+    type Nested { leaf: String }
+
+    type A @key(fields: "id") {
+        id: ID!
+        name: String
+        secretA: String
+        skippedA: String
+        nested: Nested
+    }
+    type B @key(fields: "id") {
+        id: ID!
+        name: String
+        secretB: String
+    }
+
+    interface Node @key(fields: "id") {
+        id: ID!
+        common: String
+    }
+    type N1 implements Node @key(fields: "id") {
+        id: ID!
+        common: String
+        n1: Int
+    }
+    type N2 implements Node @key(fields: "id") {
+        id: ID!
+        common: String
+        n2: Int
+    }
+"#;
+
+fn resolve_lookahead_a(ctx: EntityContext<'_>, rep: Representation) -> Value {
+    let ss = ctx.selection_set();
+    assert_eq!(ss.parent_return_type(), "A");
+    assert_eq!(ss.field_nodes().len(), 2);
+
+    // `A` sees `__typename`, `id`, `name`, `secretA`, and `nested/leaf`,
+    // while excluding `skippedA` (`@skip`) and sibling `B` fields.
+    assert!(ss.contains("__typename"));
+    assert!(ss.contains("id"));
+    assert!(ss.contains("name"));
+    assert!(ss.contains("secretA"));
+    assert!(ss.contains("nested/leaf"));
+    assert!(!ss.contains("skippedA"));
+    assert!(!ss.contains("secretB"));
+    assert!(!ss.contains("n1"));
+
+    let nested_field = ss
+        .immediate_fields()
+        .into_iter()
+        .find(|f| f.name() == "nested")
+        .expect("nested field");
+    assert!(nested_field.selection_set().contains("leaf"));
+
+    // Standalone constructor scoped to `_Entity` union sees across types.
+    let union_ss = SelectionSetLookahead::new(
+        ctx.schema,
+        ctx.field_nodes,
+        "_Entity",
+        ctx.fragments,
+        ctx.variables,
+    );
+    assert!(union_ss.contains_for_type("A", "secretA"));
+    assert!(union_ss.contains_for_type("B", "secretB"));
+    assert!(!union_ss.contains_for_type("B", "secretA"));
+
+    let mut fields = rep.into_fields();
+    fields.insert("name".to_owned(), Value::from("a-name"));
+    if ss.contains("secretA") {
+        fields.insert("secretA".to_owned(), Value::from("a-secret"));
+    }
+    if ss.contains("nested/leaf") {
+        fields.insert(
+            "nested".to_owned(),
+            Value::object([("leaf", Value::from("leaf-val"))]),
+        );
+    }
+    Value::Object(fields)
+}
+
+fn resolve_lookahead_node(ctx: EntityContext<'_>, rep: Representation) -> Value {
+    let ss = ctx.selection_set();
+    assert_eq!(ss.parent_return_type(), "Node");
+    // `Node` sees interface fields plus `N1`/`N2` fragments, excluding `A`/`B`.
+    assert!(ss.contains("common"));
+    assert!(ss.contains("n1"));
+    assert!(ss.contains("n2"));
+    assert!(!ss.contains("secretA"));
+
+    let n1_names: Vec<_> = ss
+        .immediate_fields_for_type("N1")
+        .into_iter()
+        .map(|f| f.name())
+        .collect();
+    assert_eq!(n1_names, vec!["__typename", "common", "n1"]);
+    assert!(ss.contains_for_type("N1", "n1"));
+    assert!(!ss.contains_for_type("N1", "n2"));
+    assert!(ss.contains_for_type("N2", "n2"));
+    assert!(!ss.contains_for_type("N2", "n1"));
+
+    let _: Option<SelectedField<'_>> = ss.immediate_fields().into_iter().next();
+
+    let mut fields = rep.into_fields();
+    fields.insert("__typename".to_owned(), Value::from("N1"));
+    fields.insert("common".to_owned(), Value::from("shared"));
+    fields.insert("n1".to_owned(), Value::Int(11));
+    Value::Object(fields)
+}
+
+#[test]
+fn entity_context_selection_set_lookahead_on_entities() {
+    let subgraph = SubgraphBuilder::new()
+        .add_sdl(LOOKAHEAD_SDL)
+        .sync_entity_resolver("A", |ctx, rep| Ok(resolve_lookahead_a(ctx, rep)))
+        .async_entity_batch_resolver("B", |ctx, reps_in| {
+            let ss = ctx.selection_set();
+            assert_eq!(ss.parent_return_type(), "B");
+            assert!(ss.contains("id"));
+            assert!(ss.contains("secretB"));
+            assert!(!ss.contains("secretA"));
+            assert!(!ss.contains("nested/leaf"));
+            async move {
+                Ok(reps_in
+                    .into_iter()
+                    .map(|rep| {
+                        let mut fields = rep.into_fields();
+                        fields.insert("secretB".to_owned(), Value::from("b-secret"));
+                        Ok(Value::Object(fields).into())
+                    })
+                    .collect())
+            }
+        })
+        .sync_entity_resolver("Node", |ctx, rep| Ok(resolve_lookahead_node(ctx, rep)))
+        .build()
+        .expect("subgraph builds");
+
+    let query = r"
+        query LookaheadEntities(
+            $representations: [_Any!]!
+            $includeA: Boolean!
+            $skipSecretA: Boolean!
+        ) {
+            _entities(representations: $representations) {
+                __typename
+                ... on A {
+                    id
+                    name
+                    skippedA @skip(if: true)
+                    nested { leaf }
+                }
+                ... on B {
+                    id
+                }
+                ... on Node {
+                    common
+                }
+                ... on N1 { n1 }
+            }
+            _entities(representations: $representations) {
+                ...AExtra @include(if: $includeA)
+                ...BExtra
+                ... on N2 { n2 }
+            }
+        }
+        fragment AExtra on A {
+            secretA @skip(if: $skipSecretA)
+        }
+        fragment BExtra on B {
+            secretB
+        }
+    ";
+
+    let vars = r#"{
+        representations: [
+            { __typename: "A", id: "1" },
+            { __typename: "B", id: "2" },
+            { __typename: "Node", id: "3" }
+        ],
+        includeA: true,
+        skipSecretA: false
+    }"#;
+
+    assert_eq!(
+        run_ok(subgraph.schema(), query, Some(vars)),
+        concat!(
+            r#"{"_entities":["#,
+            r#"{"__typename":"A","id":"1","name":"a-name","nested":{"leaf":"leaf-val"},"secretA":"a-secret"},"#,
+            r#"{"__typename":"B","id":"2","secretB":"b-secret"},"#,
+            r#"{"__typename":"N1","common":"shared","n1":11}"#,
+            r#"]}"#,
+        )
+    );
 }

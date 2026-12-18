@@ -6,7 +6,10 @@ mod common;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use artemis_server::{ContextData, OrderedMap, Request, Server, Value, codes};
+use artemis_server::{
+    ContextData, Ctx, OrderedMap, Request, SelectedField, SelectionSetLookahead, Server, Value,
+    codes,
+};
 use common::{data, run, v};
 
 struct Db {
@@ -755,5 +758,127 @@ fn context_data_and_from_ctx_traits() {
             .data(CurrentUser("ada".into()))
         ),
         r#"{"extracted":"us:ada","viaOwnedData":"us:ada","_entities":[{"tag":"us:ada"}]}"#
+    );
+}
+
+#[derive(Clone)]
+struct LookaheadItem {
+    id: &'static str,
+    expensive: Option<&'static str>,
+}
+
+async fn lookahead_query_items(ctx: &Ctx<'_>) -> artemis_server::Result<Vec<Value>> {
+    // Exercises `CtxInner::Owned` via `query_async_fn`.
+    let ss: SelectionSetLookahead<'_> = ctx.selection_set();
+    assert_eq!(ss.parent_return_type(), "Item");
+    assert!(ss.contains("id"));
+    assert!(ss.contains("detail/summary"));
+    assert!(!ss.contains("skippedField"));
+
+    let needs_expensive = ss.contains_any_of(&["detail/summary", "expensive"]);
+    let fields: Vec<SelectedField<'_>> = ss.immediate_fields();
+    let label_field = fields
+        .iter()
+        .find(|f| f.name() == "id")
+        .expect("id selected");
+    assert_eq!(label_field.response_name(), "itemId");
+    assert_eq!(label_field.alias(), Some("itemId"));
+
+    let items = [LookaheadItem {
+        id: "1",
+        expensive: needs_expensive.then_some("computed"),
+    }];
+    Ok(items
+        .into_iter()
+        .map(|it| {
+            let mut entries = vec![("id", Value::from(it.id))];
+            if let Some(exp) = it.expensive {
+                entries.push(("expensive", Value::from(exp)));
+            }
+            Value::object(entries)
+        })
+        .collect())
+}
+
+async fn lookahead_resolve_detail(ctx: &Ctx<'_>) -> artemis_server::Result<Value> {
+    // Exercises `CtxInner::Owned` inside a child `resolver_async_fn`.
+    let ss = ctx.selection_set();
+    assert_eq!(ss.parent_return_type(), "Detail");
+    let summary = if ss.contains("summary") {
+        "full-summary"
+    } else {
+        "unused"
+    };
+    Ok(Value::object([("summary", Value::from(summary))]))
+}
+
+#[test]
+fn ctx_selection_set_works_in_sync_and_async_fn_resolvers() {
+    let server = Server::builder()
+        .sdl(
+            r"
+            type Query {
+                summarySync: Summary!
+                items: [Item!]!
+            }
+            type Summary {
+                title: String!
+                extra: String
+            }
+            type Item {
+                id: ID!
+                expensive: String
+                skippedField: String
+                detail: Detail
+            }
+            type Detail {
+                summary: String!
+                ignored: String
+            }
+            ",
+        )
+        .query("summarySync", |ctx| {
+            // Exercises `CtxInner::Borrowed`.
+            let ss = ctx.selection_set();
+            assert_eq!(ss.parent_return_type(), "Summary");
+            assert!(ss.contains("title"));
+            assert!(!ss.contains("extra"));
+            Ok(Value::object([("title", Value::from("ok"))]))
+        })
+        .query_async_fn("items", lookahead_query_items)
+        .resolver_async_fn("Item", "detail", lookahead_resolve_detail)
+        .build()
+        .expect("server builds");
+
+    let query = r"
+        query ($includeDetail: Boolean!, $skipExtra: Boolean!) {
+            summarySync {
+                title
+                extra @skip(if: $skipExtra)
+            }
+            items {
+                itemId: id
+                skippedField @include(if: false)
+                ...ItemFrag @include(if: $includeDetail)
+            }
+        }
+        fragment ItemFrag on Item {
+            expensive
+            detail {
+                summary
+            }
+        }
+    ";
+
+    let resp = run(
+        &server,
+        Request::new(query)
+            .variable("includeDetail", Value::Boolean(true))
+            .variable("skipExtra", Value::Boolean(true)),
+    );
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.expect("data").to_json_string(),
+        r#"{"summarySync":{"title":"ok"},"items":[{"itemId":"1","expensive":"computed","detail":{"summary":"full-summary"}}]}"#
     );
 }

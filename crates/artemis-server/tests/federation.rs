@@ -11,7 +11,10 @@ use std::future::Future;
 use std::sync::{Arc, Mutex};
 
 use artemis_bench::corpora::federation::PRODUCTS_SDL;
-use artemis_server::{EntityCtx, Error, Representation, Request, Server, Value, codes};
+use artemis_server::{
+    EntityCtx, Error, Representation, Request, SelectedField, SelectionSetLookahead, Server, Value,
+    codes,
+};
 use common::{data, run, v};
 
 fn field<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
@@ -782,4 +785,137 @@ fn entity_ctx_exposes_ast_fields_operation_and_fragments() {
         )
     );
     assert_eq!(checks.load(Ordering::Relaxed), 2);
+}
+
+async fn resolve_gadget_lookahead(
+    ctx: &EntityCtx<'_>,
+    rep: Representation,
+) -> Result<Value, Error> {
+    let ss: SelectionSetLookahead<'_> = ctx.selection_set();
+    assert_eq!(ss.parent_return_type(), "Gadget");
+    assert!(ss.contains("id"));
+    assert!(ss.contains("code"));
+    assert!(!ss.contains("secret"));
+    assert!(!ss.contains("weight"));
+    let id = rep.get("id").cloned().unwrap_or(Value::Null);
+    Ok(Value::object([
+        ("id", id),
+        ("code", Value::from("g-async")),
+    ]))
+}
+
+fn resolve_widget_lookahead(ctx: EntityCtx<'_>, rep: &Representation) -> Value {
+    let ss = ctx.selection_set();
+    assert_eq!(ss.parent_return_type(), "Widget");
+    assert_eq!(ss.field_nodes().len(), 2);
+    assert!(ss.contains("label"));
+    assert!(ss.contains("secret"));
+    assert!(ss.contains("meta/tag"));
+    assert!(!ss.contains("skipped"));
+    assert!(!ss.contains("code"));
+
+    let names: Vec<_> = ss
+        .immediate_fields()
+        .into_iter()
+        .map(|f: SelectedField<'_>| f.name())
+        .collect();
+    assert!(names.contains(&"secret"));
+
+    let id = rep.get("id").cloned().unwrap_or(Value::Null);
+    let mut fields = vec![("id", id), ("label", Value::from("w-sync"))];
+    if ss.contains("secret") {
+        fields.push(("secret", Value::from("projected")));
+    }
+    if ss.contains("meta/tag") {
+        fields.push(("meta", Value::object([("tag", Value::from("meta-tag"))])));
+    }
+    Value::object(fields)
+}
+
+#[test]
+fn entity_ctx_selection_set_works_across_sync_async_and_batch_resolvers() {
+    let server = Server::builder()
+        .sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            type Query { ping: Boolean }
+            type Meta { tag: String }
+            type Widget @key(fields: "id") { id: ID! label: String secret: String skipped: String meta: Meta }
+            type Gadget @key(fields: "id") { id: ID! code: String }
+            type Sprocket @key(fields: "id") { id: ID! weight: Int }
+            "#,
+        )
+        .query("ping", |_| Ok(true))
+        .entity("Widget", |ctx, rep| Ok(resolve_widget_lookahead(ctx, &rep)))
+        .entity_async_fn("Gadget", resolve_gadget_lookahead)
+        .entity_batch("Sprocket", |ctx: EntityCtx<'_>, reps| {
+            let ss = ctx.selection_set();
+            assert_eq!(ss.parent_return_type(), "Sprocket");
+            assert!(ss.contains_for_type("Sprocket", "weight"));
+            assert!(!ss.contains_for_type("Sprocket", "secret"));
+            assert!(ss.immediate_fields_for_type("Widget").is_empty());
+            let include_weight = ss.contains("weight");
+            async move {
+                Ok(reps
+                    .into_iter()
+                    .map(|rep| {
+                        let id = rep.get("id").cloned().unwrap_or(Value::Null);
+                        let mut fields = vec![("id", id)];
+                        if include_weight {
+                            fields.push(("weight", Value::Int(7)));
+                        }
+                        Ok(Value::object(fields))
+                    })
+                    .collect())
+            }
+        })
+        .build()
+        .expect("server builds");
+
+    let query = r"
+        query ($representations: [_Any!]!, $withMeta: Boolean!) {
+            _entities(representations: $representations) {
+                __typename
+                ... on Widget {
+                    id
+                    label
+                    skipped @skip(if: true)
+                    meta @include(if: $withMeta) { tag }
+                }
+                ... on Gadget { id }
+                ... on Sprocket { id weight }
+            }
+            _entities(representations: $representations) {
+                ...WidgetExtra
+                ...GadgetExtra
+            }
+        }
+        fragment WidgetExtra on Widget { secret }
+        fragment GadgetExtra on Gadget { code }
+    ";
+
+    let response = run(
+        &server,
+        Request::new(query)
+            .variable(
+                "representations",
+                v(r#"[
+                    { __typename: "Widget", id: "1" },
+                    { __typename: "Gadget", id: "2" },
+                    { __typename: "Sprocket", id: "3" }
+                ]"#),
+            )
+            .variable("withMeta", Value::Boolean(true)),
+    );
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        response.data.expect("data").to_json_string(),
+        concat!(
+            r#"{"_entities":["#,
+            r#"{"__typename":"Widget","id":"1","label":"w-sync","meta":{"tag":"meta-tag"},"secret":"projected"},"#,
+            r#"{"__typename":"Gadget","id":"2","code":"g-async"},"#,
+            r#"{"__typename":"Sprocket","id":"3","weight":7}"#,
+            r#"]}"#,
+        )
+    );
 }
