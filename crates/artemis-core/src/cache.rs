@@ -231,8 +231,57 @@ pub struct DocumentCacheStats {
     /// Cumulative insertions skipped because the document exceeded the
     /// configured byte limit (`max_document_bytes` or shard `max_bytes`).
     pub rejected_too_large: u64,
-    /// Cumulative insertions declined by the admission filter when full.
+    /// Cumulative insertions declined by the admission filter when full (or
+    /// when configured with zero capacity and the document fits the configured
+    /// byte limits).
     pub rejected_by_admission: u64,
+}
+
+/// Cache-level storage mode for [`cache_insert_gate`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheMode {
+    Disabled,
+    Enabled,
+}
+
+/// Whether a candidate's weight fits within `max_cacheable_bytes`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WeightFit {
+    WithinLimit,
+    ExceedsLimit,
+}
+
+/// Action chosen by [`cache_insert_gate`] before acquiring a shard lock.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CacheGateAction {
+    ProceedToShard,
+    RejectTooLarge,
+    RejectByAdmission,
+}
+
+/// Pure transition table for the cache-level pre-shard insert gate.
+///
+/// Matches `CacheGate(mode, fit)` in `spec/DocumentCacheTable.tla` row for row
+/// across all 4 `(CacheMode, WeightFit)` pairs.
+const fn cache_insert_gate(mode: CacheMode, fit: WeightFit) -> CacheGateAction {
+    match (mode, fit) {
+        (_, WeightFit::ExceedsLimit) => CacheGateAction::RejectTooLarge,
+        (CacheMode::Disabled, WeightFit::WithinLimit) => CacheGateAction::RejectByAdmission,
+        (CacheMode::Enabled, WeightFit::WithinLimit) => CacheGateAction::ProceedToShard,
+    }
+}
+
+/// Explicit storage state of [`DocumentCache`], replacing the implicit
+/// `shards.is_empty()` / `disabled_rejected` combination.
+enum CacheStorage {
+    Disabled {
+        rejected_too_large: AtomicU64,
+        rejected_by_admission: AtomicU64,
+    },
+    Enabled {
+        shard_mask: usize,
+        shards: Box<[CacheShard]>,
+    },
 }
 
 /// Bounded, sharded, concurrent parse & validation cache for GraphQL documents.
@@ -250,14 +299,11 @@ pub struct DocumentCache {
     /// with the shard `RwLock` or `Arc` refcount.
     counters: [CounterStripe; COUNTER_STRIPES],
     config: DocumentCacheConfig,
-    /// Precomputed `config.max_document_bytes.min(config.max_bytes)`.
+    /// Precomputed `config.max_document_bytes.min(config.max_bytes)`, preserved
+    /// even when the cache is disabled so rejections are classified accurately.
     max_cacheable_bytes: usize,
     hasher: FastKeyedHasher,
-    shard_mask: usize,
-    shards: Vec<CacheShard>,
-    /// Fallback counter used only when the cache is configured with zero
-    /// capacity (`shards.is_empty()`).
-    disabled_rejected: AtomicU64,
+    storage: CacheStorage,
 }
 
 impl Default for DocumentCache {
@@ -271,7 +317,7 @@ impl fmt::Debug for DocumentCache {
         let stats = self.stats();
         f.debug_struct("DocumentCache")
             .field("config", &self.config)
-            .field("shards", &self.shards.len())
+            .field("shards", &self.shards().len())
             .field("entries", &stats.entries)
             .field("bytes", &stats.bytes)
             .field("hits", &stats.hits)
@@ -295,11 +341,12 @@ impl DocumentCache {
             return Self {
                 counters,
                 config,
-                max_cacheable_bytes: 0,
+                max_cacheable_bytes,
                 hasher,
-                shard_mask: 0,
-                shards: Vec::new(),
-                disabled_rejected: AtomicU64::new(0),
+                storage: CacheStorage::Disabled {
+                    rejected_too_large: AtomicU64::new(0),
+                    rejected_by_admission: AtomicU64::new(0),
+                },
             };
         }
 
@@ -322,9 +369,10 @@ impl DocumentCache {
             config,
             max_cacheable_bytes,
             hasher,
-            shard_mask: num_shards - 1,
-            shards,
-            disabled_rejected: AtomicU64::new(0),
+            storage: CacheStorage::Enabled {
+                shard_mask: num_shards - 1,
+                shards: shards.into_boxed_slice(),
+            },
         }
     }
 
@@ -339,12 +387,16 @@ impl DocumentCache {
     /// Takes only a shared read lock on one shard and performs no heap
     /// allocations.
     pub fn get(&self, source: &str) -> Option<Arc<ast::Document>> {
-        if self.shards.is_empty() || source.len() > self.max_cacheable_bytes {
+        let CacheStorage::Enabled { shard_mask, shards } = &self.storage else {
+            self.record_miss();
+            return None;
+        };
+        if source.len() > self.max_cacheable_bytes {
             self.record_miss();
             return None;
         }
         let hash = self.hasher.hash_source(source);
-        let shard = self.shard_for(hash);
+        let shard = shard_for(shards, *shard_mask, hash);
         let guard = shard.read();
         if let Some(entry) = guard.find_source(hash, source) {
             entry.record_hit();
@@ -364,12 +416,12 @@ impl DocumentCache {
     /// Takes only a shared read lock on one shard and performs no heap
     /// allocations.
     pub fn get_by_sha256(&self, digest: &[u8; 32]) -> Option<Arc<ast::Document>> {
-        if self.shards.is_empty() {
+        let CacheStorage::Enabled { shard_mask, shards } = &self.storage else {
             self.record_miss();
             return None;
-        }
+        };
         let key_hash = self.hasher.hash_sha256(digest);
-        let shard = self.shard_for(key_hash);
+        let shard = shard_for(shards, *shard_mask, key_hash);
         let guard = shard.read();
         if let Some(entry) = guard.find_sha256(key_hash, digest) {
             entry.record_hit();
@@ -394,22 +446,25 @@ impl DocumentCache {
     /// Check whether `source` is currently cached without recording a hit/miss
     /// or updating eviction frequency metadata.
     pub fn peek(&self, source: &str) -> Option<Arc<ast::Document>> {
-        if self.shards.is_empty() || source.len() > self.max_cacheable_bytes {
+        let CacheStorage::Enabled { shard_mask, shards } = &self.storage else {
+            return None;
+        };
+        if source.len() > self.max_cacheable_bytes {
             return None;
         }
         let hash = self.hasher.hash_source(source);
-        let guard = self.shard_for(hash).read();
+        let guard = shard_for(shards, *shard_mask, hash).read();
         guard.find_source(hash, source).map(|e| Arc::clone(e.doc()))
     }
 
     /// Check whether a SHA-256 digest is currently cached without recording a
     /// hit/miss or updating eviction frequency metadata.
     pub fn peek_by_sha256(&self, digest: &[u8; 32]) -> Option<Arc<ast::Document>> {
-        if self.shards.is_empty() {
+        let CacheStorage::Enabled { shard_mask, shards } = &self.storage else {
             return None;
-        }
+        };
         let key_hash = self.hasher.hash_sha256(digest);
-        let guard = self.shard_for(key_hash).read();
+        let guard = shard_for(shards, *shard_mask, key_hash).read();
         guard
             .find_sha256(key_hash, digest)
             .map(|e| Arc::clone(e.doc()))
@@ -421,10 +476,6 @@ impl DocumentCache {
     /// it exceeded the configured size limits or was declined by the admission
     /// filter when the shard was full.
     pub fn insert(&self, source: impl Into<Arc<str>>, document: Arc<ast::Document>) -> bool {
-        if self.shards.is_empty() {
-            self.disabled_rejected.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
         let source: Arc<str> = source.into();
         let weight = source.len();
         self.insert_by_key(DocumentKey::Source(source), weight, document)
@@ -433,27 +484,14 @@ impl DocumentCache {
     /// Insert a validated document keyed by a borrowed source string, deferring
     /// the `Arc<str>` allocation until the entry is actually admitted.
     fn insert_source_str(&self, source: &str, document: Arc<ast::Document>) -> bool {
-        if self.shards.is_empty() {
-            self.disabled_rejected.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
         let weight = source.len();
-        if weight > self.max_cacheable_bytes {
-            self.shards[0]
-                .rejected_too_large
-                .fetch_add(1, Ordering::Relaxed);
+        let Some((shards, shard_mask)) = self.check_insert_gate(weight) else {
             return false;
-        }
+        };
 
         let key_hash = self.hasher.hash_source(source);
-        let shard = self.shard_for(key_hash);
+        let shard = shard_for(shards, shard_mask, key_hash);
         let mut guard = shard.write();
-        if weight > guard.max_bytes || guard.max_entries == 0 {
-            drop(guard);
-            shard.rejected_too_large.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-
         let outcome = guard.insert_inner(
             InsertKey::BorrowedSource(source),
             key_hash,
@@ -488,29 +526,16 @@ impl DocumentCache {
         weight_bytes: usize,
         document: Arc<ast::Document>,
     ) -> bool {
-        if self.shards.is_empty() {
-            self.disabled_rejected.fetch_add(1, Ordering::Relaxed);
+        let Some((shards, shard_mask)) = self.check_insert_gate(weight_bytes) else {
             return false;
-        }
-        if weight_bytes > self.max_cacheable_bytes {
-            self.shards[0]
-                .rejected_too_large
-                .fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
+        };
 
         let (key_hash, insert_key) = match key {
             DocumentKey::Source(s) => (self.hasher.hash_source(&s), InsertKey::OwnedSource(s)),
             DocumentKey::Sha256(h) => (self.hasher.hash_sha256(&h), InsertKey::Sha256(h)),
         };
-        let shard = self.shard_for(key_hash);
+        let shard = shard_for(shards, shard_mask, key_hash);
         let mut guard = shard.write();
-        if weight_bytes > guard.max_bytes || guard.max_entries == 0 {
-            drop(guard);
-            shard.rejected_too_large.fetch_add(1, Ordering::Relaxed);
-            return false;
-        }
-
         let outcome = guard.insert_inner(insert_key, key_hash, weight_bytes, document);
         drop(guard);
         record_insert_outcome(shard, outcome)
@@ -518,11 +543,11 @@ impl DocumentCache {
 
     /// Remove the entry keyed by `source`, returning its document if present.
     pub fn remove(&self, source: &str) -> Option<Arc<ast::Document>> {
-        if self.shards.is_empty() {
+        let CacheStorage::Enabled { shard_mask, shards } = &self.storage else {
             return None;
-        }
+        };
         let hash = self.hasher.hash_source(source);
-        let shard = self.shard_for(hash);
+        let shard = shard_for(shards, *shard_mask, hash);
         let mut guard = shard.write();
         let slot_idx = guard.find_source_idx(hash, source)?;
         guard.remove_at(slot_idx)
@@ -531,11 +556,11 @@ impl DocumentCache {
     /// Remove the entry keyed by a SHA-256 digest, returning its document if
     /// present.
     pub fn remove_by_sha256(&self, digest: &[u8; 32]) -> Option<Arc<ast::Document>> {
-        if self.shards.is_empty() {
+        let CacheStorage::Enabled { shard_mask, shards } = &self.storage else {
             return None;
-        }
+        };
         let key_hash = self.hasher.hash_sha256(digest);
-        let shard = self.shard_for(key_hash);
+        let shard = shard_for(shards, *shard_mask, key_hash);
         let mut guard = shard.write();
         let slot_idx = guard.find_sha256_idx(key_hash, digest)?;
         guard.remove_at(slot_idx)
@@ -544,14 +569,14 @@ impl DocumentCache {
     /// Remove all cached entries across all shards (cumulative hit/miss
     /// counters are preserved).
     pub fn clear(&self) {
-        for shard in &self.shards {
+        for shard in self.shards() {
             shard.write().clear();
         }
     }
 
     /// Current number of cached documents across all shards.
     pub fn len(&self) -> usize {
-        self.shards.iter().map(|s| s.read().len).sum()
+        self.shards().iter().map(|s| s.read().len).sum()
     }
 
     /// `true` if no documents are currently cached.
@@ -561,7 +586,7 @@ impl DocumentCache {
 
     /// Current total tracked source bytes across all cached documents.
     pub fn bytes(&self) -> usize {
-        self.shards.iter().map(|s| s.read().bytes).sum()
+        self.shards().iter().map(|s| s.read().bytes).sum()
     }
 
     /// Snapshot of current occupancy and cumulative counters across all shards.
@@ -571,21 +596,77 @@ impl DocumentCache {
             out.hits += stripe.hits.load(Ordering::Relaxed);
             out.misses += stripe.misses.load(Ordering::Relaxed);
         }
-        if self.shards.is_empty() {
-            out.rejected_too_large = self.disabled_rejected.load(Ordering::Relaxed);
-            return out;
-        }
-        for shard in &self.shards {
-            let guard = shard.read();
-            out.entries += guard.len;
-            out.bytes += guard.bytes;
-            drop(guard);
-            out.insertions += shard.insertions.load(Ordering::Relaxed);
-            out.evictions += shard.evictions.load(Ordering::Relaxed);
-            out.rejected_too_large += shard.rejected_too_large.load(Ordering::Relaxed);
-            out.rejected_by_admission += shard.rejected_by_admission.load(Ordering::Relaxed);
+        match &self.storage {
+            CacheStorage::Disabled {
+                rejected_too_large,
+                rejected_by_admission,
+            } => {
+                out.rejected_too_large = rejected_too_large.load(Ordering::Relaxed);
+                out.rejected_by_admission = rejected_by_admission.load(Ordering::Relaxed);
+            }
+            CacheStorage::Enabled { shards, .. } => {
+                for shard in shards {
+                    let guard = shard.read();
+                    out.entries += guard.len;
+                    out.bytes += guard.bytes;
+                    drop(guard);
+                    out.insertions += shard.insertions.load(Ordering::Relaxed);
+                    out.evictions += shard.evictions.load(Ordering::Relaxed);
+                    out.rejected_too_large += shard.rejected_too_large.load(Ordering::Relaxed);
+                    out.rejected_by_admission +=
+                        shard.rejected_by_admission.load(Ordering::Relaxed);
+                }
+            }
         }
         out
+    }
+
+    #[inline]
+    fn shards(&self) -> &[CacheShard] {
+        match &self.storage {
+            CacheStorage::Disabled { .. } => &[],
+            CacheStorage::Enabled { shards, .. } => shards,
+        }
+    }
+
+    #[inline]
+    fn check_insert_gate(&self, weight: usize) -> Option<(&[CacheShard], usize)> {
+        let fit = if weight > self.max_cacheable_bytes {
+            WeightFit::ExceedsLimit
+        } else {
+            WeightFit::WithinLimit
+        };
+        match &self.storage {
+            CacheStorage::Disabled {
+                rejected_too_large,
+                rejected_by_admission,
+            } => {
+                match cache_insert_gate(CacheMode::Disabled, fit) {
+                    CacheGateAction::RejectTooLarge => {
+                        rejected_too_large.fetch_add(1, Ordering::Relaxed);
+                    }
+                    CacheGateAction::RejectByAdmission => {
+                        rejected_by_admission.fetch_add(1, Ordering::Relaxed);
+                    }
+                    CacheGateAction::ProceedToShard => {
+                        unreachable!("disabled cache never proceeds to shard")
+                    }
+                }
+                None
+            }
+            CacheStorage::Enabled { shard_mask, shards } => {
+                match cache_insert_gate(CacheMode::Enabled, fit) {
+                    CacheGateAction::ProceedToShard => Some((shards, *shard_mask)),
+                    CacheGateAction::RejectTooLarge => {
+                        shards[0].rejected_too_large.fetch_add(1, Ordering::Relaxed);
+                        None
+                    }
+                    CacheGateAction::RejectByAdmission => {
+                        unreachable!("enabled cache gate never rejects by admission")
+                    }
+                }
+            }
+        }
     }
 
     #[inline]
@@ -601,15 +682,15 @@ impl DocumentCache {
             .misses
             .fetch_add(1, Ordering::Relaxed);
     }
+}
 
-    #[inline]
-    fn shard_for(&self, hash: u64) -> &CacheShard {
-        // Use the top bits for shard routing so the shard index is independent
-        // of the low bits used by the shard's HashMap, doorkeeper, and sketch.
-        #[allow(clippy::cast_possible_truncation)]
-        let idx = ((hash >> 56) as usize) & self.shard_mask;
-        &self.shards[idx]
-    }
+#[inline]
+fn shard_for(shards: &[CacheShard], shard_mask: usize, hash: u64) -> &CacheShard {
+    // Use the top bits for shard routing so the shard index is independent
+    // of the low bits used by the shard's table, doorkeeper, and sketch.
+    #[allow(clippy::cast_possible_truncation)]
+    let idx = ((hash >> 56) as usize) & shard_mask;
+    &shards[idx]
 }
 
 impl Instrumentation for DocumentCache {
@@ -834,6 +915,10 @@ fn record_insert_outcome(shard: &CacheShard, outcome: InsertOutcome) -> bool {
             }
             true
         }
+        InsertOutcome::RejectedTooLarge => {
+            shard.rejected_too_large.fetch_add(1, Ordering::Relaxed);
+            false
+        }
         InsertOutcome::RejectedByAdmission => {
             shard.rejected_by_admission.fetch_add(1, Ordering::Relaxed);
             false
@@ -981,11 +1066,136 @@ impl Entry {
         }
         self.record_hit();
     }
+
+    #[inline]
+    fn update_in_place_with_freq(&mut self, weight: usize, new_doc: Arc<ast::Document>, freq: u8) {
+        match self {
+            Self::Source {
+                doc,
+                weight: cur_weight,
+                meta,
+                ..
+            }
+            | Self::Sha256 {
+                doc,
+                weight: cur_weight,
+                meta,
+                ..
+            } => {
+                *cur_weight = weight;
+                *doc = new_doc;
+                meta.store(VISITED_BIT | freq.clamp(1, MAX_FREQ), Ordering::Relaxed);
+            }
+            Self::Empty => unreachable!("cannot update empty entry"),
+        }
+    }
 }
 
-#[derive(Clone, Copy)]
+/// Explicit phase of a single [`ShardState::insert_inner`] operation.
+///
+/// The resident entry is never removed from `slots` while deciding admission or
+/// sweeping for victims: `CheckingAdmissionResident` and `SweepingResident`
+/// keep it intact until eviction succeeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InsertPhase {
+    Evaluating,
+    CheckingAdmissionAbsent,
+    CheckingAdmissionResident,
+    SweepingAbsent,
+    SweepingResident,
+    Done,
+}
+
+/// Events observed while executing [`ShardState::insert_inner`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InsertEvent {
+    ExceedsMaxBytes,
+    ZeroEntryCap,
+    ResidentFitsInPlace,
+    AbsentFitsCold,
+    ResidentNeedsEviction,
+    AbsentNeedsEviction,
+    CandidateOneShot,
+    CandidateEligible,
+    SweepFailed,
+    SweepSucceeded,
+}
+
+/// Action returned by [`insert_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum InsertAction {
+    RejectTooLarge,
+    RejectByAdmission,
+    UpdateInPlace,
+    AdmitCold,
+    ConsultFilter,
+    SweepAll,
+    SweepExcludingResident,
+    StoreNewAfterEvict,
+    UpdateResidentAfterEvict,
+    Invalid,
+}
+
+/// Pure transition table for [`ShardState::insert_inner`].
+///
+/// Matches `InsertTransition(p, ev)` in `spec/DocumentCacheTable.tla` row for
+/// row across all 60 `(InsertPhase, InsertEvent)` pairs.
+#[expect(clippy::match_same_arms)] // one row per row of the spec's table
+const fn insert_transition(phase: InsertPhase, event: InsertEvent) -> (InsertPhase, InsertAction) {
+    match (phase, event) {
+        (InsertPhase::Evaluating, InsertEvent::ExceedsMaxBytes) => {
+            (InsertPhase::Done, InsertAction::RejectTooLarge)
+        }
+        (InsertPhase::Evaluating, InsertEvent::ZeroEntryCap) => {
+            (InsertPhase::Done, InsertAction::RejectByAdmission)
+        }
+        (InsertPhase::Evaluating, InsertEvent::ResidentFitsInPlace) => {
+            (InsertPhase::Done, InsertAction::UpdateInPlace)
+        }
+        (InsertPhase::Evaluating, InsertEvent::AbsentFitsCold) => {
+            (InsertPhase::Done, InsertAction::AdmitCold)
+        }
+        (InsertPhase::Evaluating, InsertEvent::AbsentNeedsEviction) => (
+            InsertPhase::CheckingAdmissionAbsent,
+            InsertAction::ConsultFilter,
+        ),
+        (InsertPhase::Evaluating, InsertEvent::ResidentNeedsEviction) => (
+            InsertPhase::CheckingAdmissionResident,
+            InsertAction::ConsultFilter,
+        ),
+        (InsertPhase::CheckingAdmissionAbsent, InsertEvent::CandidateOneShot) => {
+            (InsertPhase::Done, InsertAction::RejectByAdmission)
+        }
+        (InsertPhase::CheckingAdmissionAbsent, InsertEvent::CandidateEligible) => {
+            (InsertPhase::SweepingAbsent, InsertAction::SweepAll)
+        }
+        (InsertPhase::CheckingAdmissionResident, InsertEvent::CandidateOneShot) => {
+            (InsertPhase::Done, InsertAction::RejectByAdmission)
+        }
+        (InsertPhase::CheckingAdmissionResident, InsertEvent::CandidateEligible) => (
+            InsertPhase::SweepingResident,
+            InsertAction::SweepExcludingResident,
+        ),
+        (InsertPhase::SweepingAbsent, InsertEvent::SweepFailed) => {
+            (InsertPhase::Done, InsertAction::RejectByAdmission)
+        }
+        (InsertPhase::SweepingAbsent, InsertEvent::SweepSucceeded) => {
+            (InsertPhase::Done, InsertAction::StoreNewAfterEvict)
+        }
+        (InsertPhase::SweepingResident, InsertEvent::SweepFailed) => {
+            (InsertPhase::Done, InsertAction::RejectByAdmission)
+        }
+        (InsertPhase::SweepingResident, InsertEvent::SweepSucceeded) => {
+            (InsertPhase::Done, InsertAction::UpdateResidentAfterEvict)
+        }
+        _ => (InsertPhase::Done, InsertAction::Invalid),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum InsertOutcome {
     Admitted { evicted: usize },
+    RejectedTooLarge,
     RejectedByAdmission,
 }
 
@@ -1215,32 +1425,50 @@ impl ShardState {
         weight: usize,
         doc: Arc<ast::Document>,
     ) -> InsertOutcome {
-        // Fast path: key already resident (for example concurrent misses on the
-        // same document). Update in place if weight still fits.
-        if let Some(slot_idx) = self.find_insert_key_idx(&key, key_hash) {
-            let old_weight = self.slots[slot_idx].weight();
-            if self.bytes - old_weight + weight <= self.max_bytes {
+        let resident = self
+            .find_insert_key_idx(&key, key_hash)
+            .map(|idx| (idx, self.slots[idx].weight()));
+
+        let eval_event = if weight > self.max_bytes {
+            InsertEvent::ExceedsMaxBytes
+        } else if self.max_entries == 0 {
+            InsertEvent::ZeroEntryCap
+        } else if let Some((_, old_weight)) = resident {
+            if self.bytes - old_weight <= self.max_bytes - weight {
+                InsertEvent::ResidentFitsInPlace
+            } else {
+                InsertEvent::ResidentNeedsEviction
+            }
+        } else if self.len < self.max_entries && self.bytes <= self.max_bytes - weight {
+            InsertEvent::AbsentFitsCold
+        } else {
+            InsertEvent::AbsentNeedsEviction
+        };
+
+        let (phase, action) = insert_transition(InsertPhase::Evaluating, eval_event);
+        match action {
+            InsertAction::RejectTooLarge => return InsertOutcome::RejectedTooLarge,
+            InsertAction::RejectByAdmission => return InsertOutcome::RejectedByAdmission,
+            InsertAction::UpdateInPlace => {
+                let (slot_idx, old_weight) = resident.expect("resident slot exists");
                 self.bytes = self.bytes - old_weight + weight;
                 self.slots[slot_idx].update_in_place(weight, doc);
                 return InsertOutcome::Admitted { evicted: 0 };
             }
-            // Updated weight is larger and requires evicting other entries;
-            // remove the old copy first and fall through to normal admission.
-            self.remove_at(slot_idx);
-        }
-
-        // Cold path: free capacity available — admit immediately so the very
-        // first miss populates the cache.
-        if self.len < self.max_entries && self.bytes + weight <= self.max_bytes {
-            if let Some(filter) = &mut self.admission {
-                filter.note_admitted(key_hash);
+            InsertAction::AdmitCold => {
+                if let Some(filter) = &mut self.admission {
+                    filter.note_admitted(key_hash);
+                }
+                self.store_new(key, key_hash, doc, weight, 1);
+                return InsertOutcome::Admitted { evicted: 0 };
             }
-            self.store_new(key, key_hash, doc, weight, 1);
-            return InsertOutcome::Admitted { evicted: 0 };
+            InsertAction::ConsultFilter => {}
+            _ => unreachable!("unexpected action from Evaluating: {action:?}"),
         }
 
-        // Full shard: lazily allocate and consult the TinyLFU doorkeeper +
-        // Count-Min Sketch.
+        // Full shard (or resident weight-increasing update needing room):
+        // lazily allocate and consult the TinyLFU doorkeeper + Count-Min Sketch
+        // while keeping any resident entry intact in `self.slots`.
         let max_entries = self.max_entries;
         let filter = self
             .admission
@@ -1257,28 +1485,96 @@ impl ShardState {
             }
         }
 
-        // Every resident entry has `freq >= 1`, so a one-shot candidate
-        // (`cand_freq <= 1`) can never strictly beat a resident entry. Reject
-        // immediately without sweeping or disturbing the CLOCK hand.
-        if cand_freq <= 1 {
-            return InsertOutcome::RejectedByAdmission;
-        }
-
-        let Some(evicted) = self.evict_for_admission(cand_freq, weight) else {
-            return InsertOutcome::RejectedByAdmission;
+        // For an already-resident key, preserve its live resident frequency so
+        // a hot entry admitted on the cold path is not downgraded to a one-shot
+        // when the TinyLFU filter is lazily allocated later.
+        let eff_freq = match resident {
+            Some((slot_idx, _)) => {
+                let res_freq = self.slots[slot_idx].meta().load(Ordering::Relaxed) & 0x0F;
+                cand_freq.max(res_freq)
+            }
+            None => cand_freq,
         };
-        self.store_new(key, key_hash, doc, weight, cand_freq);
-        InsertOutcome::Admitted { evicted }
+
+        // Every resident entry has `freq >= 1`, so an effective frequency `<= 1`
+        // can never strictly beat a resident entry. Reject immediately without
+        // sweeping, disturbing the CLOCK hand, or removing any resident entry.
+        let admit_event = if eff_freq <= 1 {
+            InsertEvent::CandidateOneShot
+        } else {
+            InsertEvent::CandidateEligible
+        };
+        let (phase, action) = insert_transition(phase, admit_event);
+        let evicted = match action {
+            InsertAction::RejectByAdmission => return InsertOutcome::RejectedByAdmission,
+            InsertAction::SweepAll => self.evict_for_admission(eff_freq, weight, None),
+            InsertAction::SweepExcludingResident => {
+                self.evict_for_admission(eff_freq, weight, resident)
+            }
+            _ => unreachable!("unexpected action from admission gate: {action:?}"),
+        };
+
+        let sweep_event = if evicted.is_some() {
+            InsertEvent::SweepSucceeded
+        } else {
+            InsertEvent::SweepFailed
+        };
+        let (_done, action) = insert_transition(phase, sweep_event);
+        match action {
+            InsertAction::RejectByAdmission => InsertOutcome::RejectedByAdmission,
+            InsertAction::StoreNewAfterEvict => {
+                let evicted = evicted.expect("sweep succeeded");
+                self.store_new(key, key_hash, doc, weight, eff_freq);
+                InsertOutcome::Admitted { evicted }
+            }
+            InsertAction::UpdateResidentAfterEvict => {
+                let evicted = evicted.expect("sweep succeeded");
+                let (_, old_weight) = resident.expect("resident slot exists");
+                // Cluster repair after victim eviction may have relocated the
+                // resident entry, so re-locate it before updating in place.
+                let new_slot_idx = self
+                    .find_insert_key_idx(&key, key_hash)
+                    .expect("resident entry was excluded from eviction and must remain findable");
+                self.bytes = self.bytes - old_weight + weight;
+                self.slots[new_slot_idx].update_in_place_with_freq(weight, doc, eff_freq);
+                InsertOutcome::Admitted { evicted }
+            }
+            _ => unreachable!("unexpected action from sweep outcome: {action:?}"),
+        }
     }
 
     /// Sweep the CLOCK ring (up to 2 full passes: first pass clears `visited`,
     /// second pass collects unvisited victims strictly colder than `cand_freq`)
     /// and evict them if enough slots and bytes can be freed.
-    fn evict_for_admission(&mut self, cand_freq: u8, weight: usize) -> Option<usize> {
+    ///
+    /// When `resident` is `Some((slot_idx, old_weight))`, `slot_idx` is
+    /// excluded from eviction (and its `visited` bit is untouched) so a
+    /// weight-increasing update never evicts itself and remains intact if the
+    /// sweep cannot free enough room.
+    fn evict_for_admission(
+        &mut self,
+        cand_freq: u8,
+        weight: usize,
+        resident: Option<(usize, usize)>,
+    ) -> Option<usize> {
         let ring_len = self.slots.len();
-        if ring_len == 0 {
+        if ring_len == 0 || weight > self.max_bytes {
             return None;
         }
+
+        let (excluded_idx, excluded_weight) = match resident {
+            Some((idx, w)) => (Some(idx), w),
+            None => (None, 0),
+        };
+        let max_bytes_after_weight = self.max_bytes - weight;
+        let has_room = |victim_count: usize, freed_bytes: usize| -> bool {
+            let len_ok = if resident.is_some() {
+                self.len - victim_count <= self.max_entries
+            } else {
+                self.len - victim_count < self.max_entries
+            };
+            len_ok && self.bytes - excluded_weight - freed_bytes <= max_bytes_after_weight
+        };
 
         let mask = ring_len - 1;
         let mut first_victim: Option<usize> = None;
@@ -1287,14 +1583,15 @@ impl ShardState {
         let mut freed_bytes = 0usize;
         let max_steps = ring_len * 2;
         for _ in 0..max_steps {
-            if self.len - victim_count < self.max_entries
-                && self.bytes - freed_bytes + weight <= self.max_bytes
-            {
+            if has_room(victim_count, freed_bytes) {
                 break;
             }
             let idx = self.clock_hand & mask;
             self.clock_hand = (idx + 1) & mask;
 
+            if excluded_idx == Some(idx) {
+                continue;
+            }
             let slot = &self.slots[idx];
             if slot.is_empty() {
                 continue;
@@ -1318,9 +1615,7 @@ impl ShardState {
             }
         }
 
-        if self.len - victim_count >= self.max_entries
-            || self.bytes - freed_bytes + weight > self.max_bytes
-        {
+        if !has_room(victim_count, freed_bytes) {
             return None;
         }
 
@@ -1642,7 +1937,7 @@ mod tests {
         assert!(cache.len() <= cfg.max_entries);
 
         // Verify linear-probing invariant directly on every live entry in shard 0.
-        let guard = cache.shards[0].read();
+        let guard = cache.shards()[0].read();
         let cap = guard.slots.len();
         assert!(cap.is_power_of_two() && guard.len < cap);
         let mask = cap - 1;
@@ -1724,6 +2019,396 @@ mod tests {
         assert!(
             multi_victim > 0,
             "the workload must exercise multi-victim eviction"
+        );
+    }
+
+    #[test]
+    fn dc1a_rejected_one_shot_weight_increase_preserves_resident_entry() {
+        let doc1 = Arc::new(ast::parse("{ a }").into_result().unwrap());
+        let doc2 = Arc::new(ast::parse("{ b }").into_result().unwrap());
+        let doc3 = Arc::new(ast::parse("{ c }").into_result().unwrap());
+
+        let cache = DocumentCache::with_config(
+            DocumentCacheConfig::new()
+                .max_entries(4)
+                .max_bytes(30)
+                .max_document_bytes(30),
+        );
+        let k1 = [1u8; 32];
+        let k2 = [2u8; 32];
+
+        assert!(cache.insert_by_sha256(k1, 10, Arc::clone(&doc1)));
+        assert!(cache.insert_by_sha256(k2, 20, Arc::clone(&doc2)));
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.bytes(), 30);
+
+        // One-shot weight-increasing update on resident `k1`: cannot evict `k2`.
+        assert!(!cache.insert_by_sha256(k1, 20, Arc::clone(&doc3)));
+
+        let kept = cache
+            .peek_by_sha256(&k1)
+            .expect("rejected weight-increasing update must not delete resident k1");
+        assert!(Arc::ptr_eq(&kept, &doc1));
+        assert!(cache.peek_by_sha256(&k2).is_some());
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.bytes(), 30);
+        let stats = cache.stats();
+        assert_eq!(stats.evictions, 0);
+        assert_eq!(stats.rejected_by_admission, 1);
+    }
+
+    #[test]
+    fn dc1b_rejected_sweep_weight_increase_preserves_hot_resident_entry() {
+        let doc1 = Arc::new(ast::parse("{ a }").into_result().unwrap());
+        let doc2 = Arc::new(ast::parse("{ b }").into_result().unwrap());
+        let doc3 = Arc::new(ast::parse("{ c }").into_result().unwrap());
+
+        let cache = DocumentCache::with_config(
+            DocumentCacheConfig::new()
+                .max_entries(4)
+                .max_bytes(30)
+                .max_document_bytes(30),
+        );
+        let k1 = [1u8; 32];
+        let k2 = [2u8; 32];
+
+        assert!(cache.insert_by_sha256(k1, 10, Arc::clone(&doc1)));
+        assert!(cache.insert_by_sha256(k2, 20, Arc::clone(&doc2)));
+        // Saturate k2 to MAX_FREQ so k1 cannot evict it even once k1 passes the doorkeeper.
+        for _ in 0..16 {
+            assert!(cache.get_by_sha256(&k2).is_some());
+        }
+        // Make k1 warm (freq = 4) but still strictly colder than k2 (freq = 15).
+        for _ in 0..3 {
+            assert!(cache.get_by_sha256(&k1).is_some());
+        }
+
+        // First attempt enters doorkeeper / sweeps; second attempt guarantees
+        // cand_freq >= 2 so evict_for_admission sweeps and returns None.
+        assert!(!cache.insert_by_sha256(k1, 20, Arc::clone(&doc3)));
+        assert!(!cache.insert_by_sha256(k1, 20, Arc::clone(&doc3)));
+
+        let kept = cache
+            .peek_by_sha256(&k1)
+            .expect("sweep-rejected weight-increasing update must not delete resident k1");
+        assert!(Arc::ptr_eq(&kept, &doc1));
+        assert!(cache.peek_by_sha256(&k2).is_some());
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.bytes(), 30);
+        let stats = cache.stats();
+        assert_eq!(stats.evictions, 0);
+        assert_eq!(stats.rejected_by_admission, 2);
+    }
+
+    #[test]
+    fn dc2_disabled_cache_separates_too_large_from_admission_rejection() {
+        let doc = Arc::new(ast::parse("{ a }").into_result().unwrap());
+
+        // Case A: max_entries == 0, non-zero byte limits.
+        let zero_entries = DocumentCache::with_config(
+            DocumentCacheConfig::new()
+                .max_entries(0)
+                .max_bytes(100)
+                .max_document_bytes(50),
+        );
+        assert!(!zero_entries.insert("{ a }", Arc::clone(&doc)));
+        assert!(!zero_entries.insert_source_str("{ a }", Arc::clone(&doc)));
+        assert!(!zero_entries.insert_by_sha256([1; 32], 50, Arc::clone(&doc)));
+        assert!(!zero_entries.insert_by_sha256([2; 32], 51, Arc::clone(&doc)));
+        assert!(!zero_entries.insert("a".repeat(60), Arc::clone(&doc)));
+        let stats = zero_entries.stats();
+        assert_eq!(stats.rejected_by_admission, 3);
+        assert_eq!(stats.rejected_too_large, 2);
+
+        // Case B: max_bytes == 0.
+        let zero_bytes = DocumentCache::with_config(
+            DocumentCacheConfig::new()
+                .max_entries(10)
+                .max_bytes(0)
+                .max_document_bytes(50),
+        );
+        assert!(!zero_bytes.insert("{ a }", Arc::clone(&doc)));
+        assert!(!zero_bytes.insert_by_sha256([1; 32], 0, Arc::clone(&doc)));
+        let stats = zero_bytes.stats();
+        assert_eq!(stats.rejected_too_large, 1);
+        assert_eq!(stats.rejected_by_admission, 1);
+
+        // Case C: max_document_bytes == 0.
+        let zero_doc_bytes = DocumentCache::with_config(
+            DocumentCacheConfig::new()
+                .max_entries(10)
+                .max_bytes(100)
+                .max_document_bytes(0),
+        );
+        assert!(!zero_doc_bytes.insert("{ a }", Arc::clone(&doc)));
+        assert!(!zero_doc_bytes.insert_by_sha256([1; 32], 0, Arc::clone(&doc)));
+        let stats = zero_doc_bytes.stats();
+        assert_eq!(stats.rejected_too_large, 1);
+        assert_eq!(stats.rejected_by_admission, 1);
+    }
+
+    #[test]
+    fn cache_insert_gate_agrees_with_spec_on_every_pair() {
+        let modes = [CacheMode::Disabled, CacheMode::Enabled];
+        let fits = [WeightFit::WithinLimit, WeightFit::ExceedsLimit];
+
+        let mut checked = 0usize;
+        for mode in modes {
+            for fit in fits {
+                checked += 1;
+                let expected = match (mode, fit) {
+                    (CacheMode::Disabled, WeightFit::WithinLimit) => {
+                        CacheGateAction::RejectByAdmission
+                    }
+                    (CacheMode::Disabled | CacheMode::Enabled, WeightFit::ExceedsLimit) => {
+                        CacheGateAction::RejectTooLarge
+                    }
+                    (CacheMode::Enabled, WeightFit::WithinLimit) => CacheGateAction::ProceedToShard,
+                };
+                assert_eq!(
+                    cache_insert_gate(mode, fit),
+                    expected,
+                    "mismatch for ({mode:?}, {fit:?})"
+                );
+            }
+        }
+        assert_eq!(checked, 4);
+    }
+
+    #[test]
+    #[expect(clippy::match_same_arms)] // one row per row of the spec's table
+    fn insert_transition_agrees_with_spec_on_every_pair() {
+        let phases = [
+            InsertPhase::Evaluating,
+            InsertPhase::CheckingAdmissionAbsent,
+            InsertPhase::CheckingAdmissionResident,
+            InsertPhase::SweepingAbsent,
+            InsertPhase::SweepingResident,
+            InsertPhase::Done,
+        ];
+        let events = [
+            InsertEvent::ExceedsMaxBytes,
+            InsertEvent::ZeroEntryCap,
+            InsertEvent::ResidentFitsInPlace,
+            InsertEvent::AbsentFitsCold,
+            InsertEvent::ResidentNeedsEviction,
+            InsertEvent::AbsentNeedsEviction,
+            InsertEvent::CandidateOneShot,
+            InsertEvent::CandidateEligible,
+            InsertEvent::SweepFailed,
+            InsertEvent::SweepSucceeded,
+        ];
+
+        let mut checked = 0usize;
+        for phase in phases {
+            for event in events {
+                checked += 1;
+                let expected = match (phase, event) {
+                    (InsertPhase::Evaluating, InsertEvent::ExceedsMaxBytes) => {
+                        (InsertPhase::Done, InsertAction::RejectTooLarge)
+                    }
+                    (InsertPhase::Evaluating, InsertEvent::ZeroEntryCap) => {
+                        (InsertPhase::Done, InsertAction::RejectByAdmission)
+                    }
+                    (InsertPhase::Evaluating, InsertEvent::ResidentFitsInPlace) => {
+                        (InsertPhase::Done, InsertAction::UpdateInPlace)
+                    }
+                    (InsertPhase::Evaluating, InsertEvent::AbsentFitsCold) => {
+                        (InsertPhase::Done, InsertAction::AdmitCold)
+                    }
+                    (InsertPhase::Evaluating, InsertEvent::AbsentNeedsEviction) => (
+                        InsertPhase::CheckingAdmissionAbsent,
+                        InsertAction::ConsultFilter,
+                    ),
+                    (InsertPhase::Evaluating, InsertEvent::ResidentNeedsEviction) => (
+                        InsertPhase::CheckingAdmissionResident,
+                        InsertAction::ConsultFilter,
+                    ),
+                    (InsertPhase::CheckingAdmissionAbsent, InsertEvent::CandidateOneShot) => {
+                        (InsertPhase::Done, InsertAction::RejectByAdmission)
+                    }
+                    (InsertPhase::CheckingAdmissionAbsent, InsertEvent::CandidateEligible) => {
+                        (InsertPhase::SweepingAbsent, InsertAction::SweepAll)
+                    }
+                    (InsertPhase::CheckingAdmissionResident, InsertEvent::CandidateOneShot) => {
+                        (InsertPhase::Done, InsertAction::RejectByAdmission)
+                    }
+                    (InsertPhase::CheckingAdmissionResident, InsertEvent::CandidateEligible) => (
+                        InsertPhase::SweepingResident,
+                        InsertAction::SweepExcludingResident,
+                    ),
+                    (InsertPhase::SweepingAbsent, InsertEvent::SweepFailed) => {
+                        (InsertPhase::Done, InsertAction::RejectByAdmission)
+                    }
+                    (InsertPhase::SweepingAbsent, InsertEvent::SweepSucceeded) => {
+                        (InsertPhase::Done, InsertAction::StoreNewAfterEvict)
+                    }
+                    (InsertPhase::SweepingResident, InsertEvent::SweepFailed) => {
+                        (InsertPhase::Done, InsertAction::RejectByAdmission)
+                    }
+                    (InsertPhase::SweepingResident, InsertEvent::SweepSucceeded) => {
+                        (InsertPhase::Done, InsertAction::UpdateResidentAfterEvict)
+                    }
+                    _ => (InsertPhase::Done, InsertAction::Invalid),
+                };
+                assert_eq!(
+                    insert_transition(phase, event),
+                    expected,
+                    "mismatch for ({phase:?}, {event:?})"
+                );
+            }
+        }
+        assert_eq!(checked, 60);
+    }
+
+    #[test]
+    fn resident_weight_increase_evicts_colder_victims_and_survives_cluster_relocation() {
+        let doc1 = Arc::new(ast::parse("{ a }").into_result().unwrap());
+        let doc2 = Arc::new(ast::parse("{ b }").into_result().unwrap());
+        let doc3 = Arc::new(ast::parse("{ c }").into_result().unwrap());
+        let doc_big = Arc::new(ast::parse("{ big }").into_result().unwrap());
+
+        // Use colliding low-bit hashes (all home = 0) so evicting victims at
+        // slots 0 and 1 forces `repair_after_clear` to relocate the resident
+        // key from slot 2 down to slot 0!
+        let mut state = ShardState::new(3, 3);
+        let k0 = [0u8; 32];
+        let k1 = [1u8; 32];
+        let k2 = [2u8; 32];
+        let h0 = 0x0000_0000_0000_0000_u64;
+        let h1 = 0x0001_0000_0000_0000_u64;
+        let h2 = 0x0002_0000_0000_0000_u64;
+
+        assert_eq!(
+            state.insert_inner(InsertKey::Sha256(k0), h0, 1, Arc::clone(&doc1)),
+            InsertOutcome::Admitted { evicted: 0 }
+        );
+        assert_eq!(
+            state.insert_inner(InsertKey::Sha256(k1), h1, 1, Arc::clone(&doc2)),
+            InsertOutcome::Admitted { evicted: 0 }
+        );
+        assert_eq!(
+            state.insert_inner(InsertKey::Sha256(k2), h2, 1, Arc::clone(&doc3)),
+            InsertOutcome::Admitted { evicted: 0 }
+        );
+        // k2 sits behind k0 and k1 in the same probe cluster; make k2 hot.
+        let k2_slot_before = state.find_sha256_idx(h2, &k2).unwrap();
+        assert_eq!(k2_slot_before, 2);
+        state.slots[k2_slot_before].record_hit();
+        state.slots[k2_slot_before].record_hit();
+
+        // Grow k2 from weight 1 -> weight 3: must evict BOTH k0 and k1, repair
+        // both holes (relocating k2 to slot 0), and update k2 in place.
+        assert_eq!(
+            state.insert_inner(InsertKey::Sha256(k2), h2, 3, Arc::clone(&doc_big)),
+            InsertOutcome::Admitted { evicted: 2 }
+        );
+        assert_table_consistent(&state);
+        assert_eq!(state.len, 1);
+        assert_eq!(state.bytes, 3);
+        assert!(state.find_sha256(h0, &k0).is_none());
+        assert!(state.find_sha256(h1, &k1).is_none());
+        let relocated_idx = state.find_sha256_idx(h2, &k2).expect("k2 still resident");
+        assert_eq!(relocated_idx, 0);
+        assert!(Arc::ptr_eq(state.slots[relocated_idx].doc(), &doc_big));
+        assert_eq!(state.slots[relocated_idx].weight(), 3);
+    }
+
+    #[test]
+    fn shard_insert_inner_rejects_oversized_and_zero_cap_without_mutating_residents() {
+        let doc1 = Arc::new(ast::parse("{ a }").into_result().unwrap());
+        let doc2 = Arc::new(ast::parse("{ b }").into_result().unwrap());
+
+        let mut state = ShardState::new(2, 10);
+        let k1 = [1u8; 32];
+        assert_eq!(
+            state.insert_inner(InsertKey::Sha256(k1), 7, 5, Arc::clone(&doc1)),
+            InsertOutcome::Admitted { evicted: 0 }
+        );
+        // Oversized weight (even usize::MAX) on a resident key must not overflow
+        // or delete k1.
+        assert_eq!(
+            state.insert_inner(InsertKey::Sha256(k1), 7, 11, Arc::clone(&doc2)),
+            InsertOutcome::RejectedTooLarge
+        );
+        assert_eq!(
+            state.insert_inner(InsertKey::Sha256(k1), 7, usize::MAX, Arc::clone(&doc2)),
+            InsertOutcome::RejectedTooLarge
+        );
+        assert_table_consistent(&state);
+        assert_eq!(state.len, 1);
+        assert_eq!(state.bytes, 5);
+        assert!(Arc::ptr_eq(state.find_sha256(7, &k1).unwrap().doc(), &doc1));
+
+        // Zero-entry shard classifies within-byte-limit inserts as RejectedByAdmission
+        // and over-byte-limit inserts as RejectedTooLarge.
+        let mut zero_cap = ShardState::new(0, 10);
+        assert_eq!(
+            zero_cap.insert_inner(InsertKey::Sha256(k1), 7, 5, Arc::clone(&doc1)),
+            InsertOutcome::RejectedByAdmission
+        );
+        assert_eq!(
+            zero_cap.insert_inner(InsertKey::Sha256(k1), 7, 11, Arc::clone(&doc1)),
+            InsertOutcome::RejectedTooLarge
+        );
+    }
+
+    #[test]
+    fn colliding_weight_varying_updates_never_lose_residents_on_rejection() {
+        let doc = Arc::new(ast::parse("{ a }").into_result().unwrap());
+        let mut state = ShardState::new(4, 6);
+        let mut rng = 0xD6E8_FEB8_6659_FD93_u64;
+        let mut rejected_res_updates = 0usize;
+        let mut admitted_res_evict_updates = 0usize;
+
+        for _ in 0..20_000 {
+            rng ^= rng << 13;
+            rng ^= rng >> 7;
+            rng ^= rng << 17;
+            let k = u8::try_from(rng % 8).unwrap();
+            let digest = [k; 32];
+            let key_hash = u64::from(k % 3) | (u64::from(k) << 40);
+            // Vary weight independently of key so resident entries frequently
+            // attempt weight-increasing updates.
+            let weight = usize::try_from((rng >> 16) % 4).unwrap() + 1;
+            let was_resident = state.find_sha256_idx(key_hash, &digest);
+            let old_len = state.len;
+            let old_bytes = state.bytes;
+            let old_weight = was_resident.map(|idx| state.slots[idx].weight());
+
+            let outcome = state.insert_inner(
+                InsertKey::Sha256(digest),
+                key_hash,
+                weight,
+                Arc::clone(&doc),
+            );
+            match outcome {
+                InsertOutcome::RejectedByAdmission | InsertOutcome::RejectedTooLarge => {
+                    assert_eq!(state.len, old_len, "rejection must not drop entries");
+                    assert_eq!(state.bytes, old_bytes, "rejection must not alter bytes");
+                    if let Some(ow) = old_weight {
+                        rejected_res_updates += 1;
+                        let still = state
+                            .find_sha256(key_hash, &digest)
+                            .expect("rejected update must preserve resident entry");
+                        assert_eq!(still.weight(), ow);
+                    }
+                }
+                InsertOutcome::Admitted { evicted } => {
+                    if was_resident.is_some() && evicted > 0 {
+                        admitted_res_evict_updates += 1;
+                    }
+                }
+            }
+            assert_table_consistent(&state);
+        }
+        assert!(
+            rejected_res_updates > 0,
+            "workload must exercise rejected resident weight-increasing updates"
+        );
+        assert!(
+            admitted_res_evict_updates > 0,
+            "workload must exercise evicting resident weight-increasing updates"
         );
     }
 }
