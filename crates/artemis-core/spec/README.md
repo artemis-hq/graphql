@@ -766,6 +766,113 @@ This directory holds TLA+ specifications for the explicit state machines in
   `into_headers` and `Drop`, and `run_initial_body` drains
   `unit.ctx.response_headers` into `ExecutionResponse::headers` when no
   incremental work is pending.
+- [`Timeout.tla`](Timeout.tla) models the three explicit cancellation, timeout,
+  and built-in `std` timer lifecycles in `src/timeout.rs`: `CancelInner` +
+  `CancelGuard` + `CancelledFuture` (`CancelPhase`, `CancelEvent`,
+  `CancelAction`, `cancel_transition`), `TimeoutFuture` (`TimeoutPhase`,
+  `TimeoutEvent`, `TimeoutAction`, `timeout_transition`, plus `CancelSlot` /
+  `CancelHandoff`), and `StdSleep` + `StdTimerSlot` + `StdTimerState`
+  (`SleepPhase`, `SleepEvent`, `SleepAction`, `sleep_transition`).
+  `CancelTransition` (6 pairs), `TimeoutTransition` (18 pairs), and
+  `SleepTransition` (12 pairs) are pinned row by row by
+  `timeout::tests::cancel_transition_agrees_with_spec_on_every_pair`,
+  `timeout::tests::timeout_transition_agrees_with_spec_on_every_pair`, and
+  `timeout::tests::sleep_transition_agrees_with_spec_on_every_pair`. It checks
+  monotonic `is_cancelled()` (`IsCancelledMonotonic`), that a disarmed guard
+  never flips to cancelled after the old deadline (`DisarmedNotCancelled`),
+  no lost deadline wakeup on `CancelledFuture` (`NoLostDeadlineWakeup`),
+  bounded waiter storage with slot reuse and drop unregistration
+  (`WaitersBoundedByLive`), unwind safety on `TimeoutFuture`
+  (`PanicLeavesDoneAndDisposed`), no spurious cancel on normal `Ok(output)`
+  (`NoCancelOnNormalOk`), preservation of cooperative timeout cancellation
+  (`CooperativeTimeoutPreservesCancelled`), cancel-before-inner-drop ordering
+  (`DropCancelsBeforeInnerDrop`), and zero leaked `STD_TIMER.entries` / wakers
+  on `StdSleep` completion or drop (`ReadySleepHasNoEntry`,
+  `DroppedSleepHasNoEntry`). 133 distinct states (depth 7) with
+  `MaxWakerOps = 2` (also checked at `MaxWakerOps = 3`: 164 distinct states,
+  depth 8), all 12 probes reached.
+  [`asis/TimeoutAsIs.tla`](asis/TimeoutAsIs.tla) (182 distinct states, depth 8,
+  all 5 probes reached) models the old code, kept as evidence; it violates:
+  - `DisarmedNotCancelled` and `NoLostDeadlineWakeup` (TO-1): `CancelInner`
+    only tracked `cancelled: AtomicBool`, so `CancelGuard::disarm()` did not
+    prevent `is_cancelled()` from flipping to `true` after `deadline`, and
+    `CancelledFuture` parked in `waiters` with no timer and hung permanently
+    when `deadline` passed without `cancel()`. Reproduced by
+    `timeout::tests::disarmed_cancel_guard_stays_not_cancelled_after_deadline`
+    and `timeout::tests::cancelled_future_wakes_when_deadline_expires_while_armed`.
+  - `WaitersBoundedByLive` (TO-2): `CancelInner::waiters` (`Vec<Waker>`) had
+    no `Drop` unregistration and pushed a duplicate entry on re-poll with a
+    distinct waker. Reproduced by
+    `timeout::tests::cancelled_future_unregisters_on_drop_and_reuses_slot_on_repoll`.
+  - `PanicLeavesDoneAndDisposed`, `NoCancelOnNormalOk`, and
+    `DropCancelsBeforeInnerDrop` (TO-3): `TimeoutFuture::poll` left `state =
+    Running` on caught unwind, checked `guard.is_cancelled()` on `Poll::Ready`
+    and called `guard.cancel()` while returning `Ok(output)`, and declared
+    `inner` before `cancel` in `TimeoutState::Running` so `Drop` dropped
+    `inner` before cancelling. Reproduced by
+    `timeout::tests::timeout_future_caught_panic_transitions_to_done_and_cancels`,
+    `timeout::tests::timeout_future_ready_as_deadline_elapses_disarms_without_cancelling`,
+    and `timeout::tests::timeout_future_drop_cancels_before_dropping_inner`.
+  - `DroppedSleepHasNoEntry` and `ReadySleepHasNoEntry` (TO-4):
+    `StdSleep::poll` set `slot.fired = true` on `Instant::now() >= deadline`,
+    causing `StdSleep::drop` to skip `entries.remove(...)` and leave a dead
+    entry in `STD_TIMER.entries`, and the post-registration recheck returned
+    `Ready` without cleaning up `entries` or `slot.waker`. Reproduced by
+    `timeout::tests::std_sleep_cleans_up_timer_entry_when_polled_expired_before_timer_thread`.
+  Fixed: `CancelInner` uses an atomic 3-state `CancelPhase::{Active, Disarmed,
+  Cancelled}` with a `WaiterSlab` unregistered on `CancelledFuture::drop` and
+  a lazy `StdSleep` when `deadline` is set; `TimeoutFuture` replaces `state`
+  with `Done` before polling, drops `cancel` before `inner` on abort/drop/unwind,
+  and calls `cancel.disarm()` on `Poll::Ready`; `StdSleep` uses `SleepPhase`
+  (`Unregistered | Armed | Done`) with `slot.fired` written exclusively by
+  `std_timer_loop` after popping from `entries`.
+- [`StreamTimeout.tla`](StreamTimeout.tla) models `IncrementalStream` +
+  `StreamTimeout` + `response_stream` (`src/incremental/lifecycle.rs`,
+  `src/incremental/publisher.rs`, `src/incremental/mod.rs`) and the
+  `CancelSlot` / `CancelHandoff` setup lifecycle (`execute_incremental_timed`
+  and `subscribe_timed` in `src/incremental/mod.rs` and
+  `src/subscription.rs`). `StreamTransition(p, ev)` mirrors `stream_transition`
+  across all 24 `(StreamPhase, StreamEvent)` pairs, pinned by
+  `incremental::lifecycle::tests::stream_table_is_pinned`. It checks valid
+  transitions (`NoInvalidTransition`), that `on_request_end` never pairs with
+  a timeout error (`NoTimeoutAfterHookEnded`), that `PublisherPhase::Completed`
+  always yields the real final payload with `CancelPhase::Disarmed`
+  (`CompletedMatchesPayloadAndHook`), that timeout responses pair with
+  `on_request_cancelled` and `PublisherPhase::Cancelled`
+  (`TimeoutPairsWithCancelHook`), that panics end `Failed` + `Cancelled`
+  (`PanicEndsFailedAndCancelled`), the accepted ST-2 wire contract
+  (`TimeoutWireMatchesPhase`: `request_timeout_response()` before initial
+  payload vs `incremental_timeout_response()` with `hasNext: false` and empty
+  `completed` mid-stream), and setup cancel-before-drop / handoff ordering
+  (`SetupTeardownSeesCancelled`, `SetupOkNeverCancels`). 83 distinct states
+  (depth 6), all 10 probes reached.
+  [`asis/StreamTimeoutAsIs.tla`](asis/StreamTimeoutAsIs.tla) (87 distinct
+  states, depth 7, all 6 probes reached) models the old code, kept as evidence;
+  it violates:
+  - `NoTimeoutAfterHookEnded` (ST-1, masking `CompletedMatchesPayloadAndHook`
+    and `TimeoutPairsWithCancelHook`): when wall-clock crossed `budget.deadline`
+    during `owned_hooks.finish(None)` (`on_request_end`),
+    `IncrementalStream::poll_next` saw `t.cancel.is_cancelled() == true` after
+    `out.finish_with(final_payload)`, called `abort_timed_out()`, discarded
+    `shared.payload`, and emitted a timeout response after `on_request_end` had
+    already succeeded. Reproduced by
+    `tests/regressions/implicit_states.rs::stream_timeout_states::st1_deadline_expiring_during_on_request_end_preserves_initial_complete_payload`
+    and `st1_deadline_expiring_during_on_request_end_preserves_last_deferred_payload`.
+  - `SetupTeardownSeesCancelled` and `SetupOkNeverCancels` (ST-3):
+    `execute_incremental_timed` and `subscribe_timed` kept `cancel_slot`
+    outside `TimeoutFuture::new(setup, ...)`, dropping `setup` (in-flight
+    resolvers and `RequestHooks::drop`) before calling `cancel_slot.cancel()`
+    so `cancel.is_cancelled()` returned `false` during teardown under paused
+    time, and cancelling on fallback `Ok` if deadline passed during
+    `on_request_end`. Reproduced by
+    `stream_timeout_states::st3_execute_incremental_setup_timeout_cancels_before_dropping_resolver_and_hooks`
+    and `st3_subscribe_setup_timeout_cancels_before_dropping_resolver_and_hooks`.
+  Fixed: `IncrementalStream` tracks `IncrementalStreamState::{Active { phase,
+  timeout, publisher }, Done}` driven by `stream_transition`, delivers the
+  terminal payload and disarms cancellation whenever `out.finish_with` already
+  deposited `shared.payload`, drops `timeout` before `publisher` on abort,
+  drop, or unwind, and `execute_incremental_timed` / `subscribe_timed` pass
+  `(CancelSlot, CancelHandoff)` into `TimeoutFuture::with_cancel_slot`.
 
 ## Run them
 
@@ -963,6 +1070,33 @@ reached; `asis/ResponseHeadersAsIs.tla` violates `InvalidWriteNeverErasesValid`,
 `NoOrphanedWritesAfterClose`, and `InitialCompletePreservesHeaders` (masking
 `ProbeInitialCompleteDrained`).
 
+The `Timeout` and `StreamTimeout` models run with `TLA_VERSION=0.0.11` (avoiding
+a `tla@0.0.22` typed-tier JIT `ReferenceError: v0 is not defined` crash on specs
+with >16 state variables):
+
+```bash
+TLA_VERSION=0.0.11 node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/Timeout.tla"
+
+TLA_VERSION=0.0.11 node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/asis/TimeoutAsIs.tla"
+
+TLA_VERSION=0.0.11 node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/StreamTimeout.tla"
+
+TLA_VERSION=0.0.11 node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/asis/StreamTimeoutAsIs.tla"
+```
+
+Expected: `Timeout.tla` passes with all 12 probes reached; `asis/TimeoutAsIs.tla`
+violates `DisarmedNotCancelled`, `NoLostDeadlineWakeup`, `WaitersBoundedByLive`,
+`PanicLeavesDoneAndDisposed`, `NoCancelOnNormalOk`, `DropCancelsBeforeInnerDrop`,
+`DroppedSleepHasNoEntry`, and `ReadySleepHasNoEntry` with all 5 probes reached.
+`StreamTimeout.tla` passes with all 10 probes reached; `asis/StreamTimeoutAsIs.tla`
+violates `NoTimeoutAfterHookEnded` (masking `CompletedMatchesPayloadAndHook` and
+`TimeoutPairsWithCancelHook`), `SetupTeardownSeesCancelled`, and
+`SetupOkNeverCancels` with all 6 probes reached.
+
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 5 probes in
 `DispatchDriver.cfg`, all 4 probes in `DefaultCoercion.cfg`, all 4 probes
@@ -1085,6 +1219,19 @@ Any other name in the list is a bug in the code or in the model; drop the
   `src/incremental/exec.rs` change (rerun `ResponseHeaders.tla`,
   `headers::tests`, and
   `tests/regressions/implicit_states.rs::response_headers_states`).
+- `SleepPhase`, `SleepEvent`, `SleepAction`, `sleep_transition`, `StdSleep`,
+  `std_timer_loop`, `CancelPhase`, `CancelEvent`, `CancelAction`,
+  `cancel_transition`, `CancelInner`, `CancelledFuture`, `CancelGuard`,
+  `CancelSlot`, `CancelHandoff`, `TimeoutPhase`, `TimeoutEvent`,
+  `TimeoutAction`, `timeout_transition`, or `TimeoutFuture` in
+  `src/timeout.rs` change (rerun `Timeout.tla` and `timeout::tests`).
+- `StreamPhase`, `StreamEvent`, `StreamAction`, `stream_transition` in
+  `src/incremental/lifecycle.rs`, `StreamTimeout` or `IncrementalStream` in
+  `src/incremental/publisher.rs`, `execute_incremental_timed` /
+  `response_stream` in `src/incremental/mod.rs`, or `subscribe_timed` in
+  `src/subscription.rs` change (rerun `StreamTimeout.tla`, `Publisher.tla`,
+  `incremental::lifecycle::tests::stream_table_is_pinned`, and
+  `tests/regressions/implicit_states.rs::stream_timeout_states`).
 
 ## What they do not cover
 
@@ -1198,3 +1345,15 @@ Any other name in the list is a bug in the code or in the model; drop the
   `MaxOps = 2` (also checked at `MaxOps = 3`: 690 distinct states, depth 6).
   Exact RFC 9110 `tchar` and visible-ASCII / SP / HTAB byte validation and
   multi-header case-insensitive merging are covered by `headers::tests`.
+- `Timeout.tla` models one `CancelledFuture` per `CancelInner` (`MaxWakerOps = 2`,
+  also checked at `MaxWakerOps = 3`: 164 distinct states, depth 8), one
+  `TimeoutFuture`, and one `StdSleep` entry in `STD_TIMER.entries`; multi-waiter
+  concurrency, lock ordering across threads, and real Tokio / `std` wall-clock
+  scheduling are covered by `timeout::tests` and
+  `crates/artemis-server/tests/streaming_and_lifecycle/timeout.rs`.
+- `StreamTimeout.tla` abstracts `publish`'s internal graph (covered by
+  `Publisher.tla`) to initial/subsequent/terminal payload emission and models
+  one timed stream or setup handoff at a time; multi-transport HTTP / multipart
+  / SSE / WebSocket timeout integration is covered by
+  `crates/artemis-axum/tests/http/timeout.rs` and
+  `crates/artemis-server/tests/streaming_and_lifecycle/timeout.rs`.

@@ -113,8 +113,8 @@ use crate::map::OrderedMap;
 use crate::resolver::BoxFuture;
 use crate::subscription::{ResponseStream, StreamResult};
 use crate::timeout::{
-    CancelGuard, Cancellation, TimeoutBudget, TimeoutFuture, Timer, request_timeout_response,
-    resolve_timeout,
+    CancelGuard, CancelHandoff, Cancellation, TimeoutBudget, TimeoutFuture, Timer,
+    request_timeout_response, resolve_timeout,
 };
 use crate::types::Schema;
 use crate::value::Value;
@@ -156,8 +156,7 @@ where
     if let Some(budget) = resolve_timeout(request.deadline, request.timeout) {
         return execute_incremental_timed(schema, request, budget).await;
     }
-    let mut no_cancel = None;
-    execute_incremental_inner(schema, request, None, &mut no_cancel).await
+    execute_incremental_inner(schema, request, None, None).await
 }
 
 #[cold]
@@ -178,45 +177,17 @@ where
         let timer = request.timer.take();
         let (cancel_guard, cancellation) = CancelGuard::new(Some(budget.deadline));
         request.data.insert(cancellation);
-        let setup_budget = budget;
         let setup_timer = timer.clone();
-        // Keep `cancel_guard` inside the setup future when incremental
-        // streaming starts so ownership transfers cleanly to
-        // `IncrementalStream` without disarming or firing it prematurely.
-        let mut cancel_slot = Some(cancel_guard);
+        // Hand the owning `CancelSlot` to `TimeoutFuture` so timeout, drop, or
+        // unwind cancels BEFORE dropping `setup` (resolvers & `RequestHooks`),
+        // while `cancel_handoff` lets the incremental branch claim the guard
+        // for `StreamTimeout` without disarming it.
+        let (cancel_slot, cancel_handoff) = cancel_guard.into_slot();
         let setup =
-            execute_incremental_inner(schema, request, Some((budget, timer)), &mut cancel_slot);
-        let result = TimeoutFuture::new(setup, setup_budget, setup_timer).await;
-        match result {
-            Ok(Ok(stream)) => {
-                // If non-incremental fallback completed normally, disarm the
-                // guard; if incremental, `IncrementalStream` already took it.
-                if let Some(mut guard) = cancel_slot {
-                    if guard.is_cancelled() {
-                        guard.cancel();
-                    } else {
-                        guard.disarm();
-                    }
-                }
-                Ok(stream)
-            }
-            Ok(Err(resp)) => {
-                if let Some(mut guard) = cancel_slot {
-                    if guard.is_cancelled() {
-                        guard.cancel();
-                    } else {
-                        guard.disarm();
-                    }
-                }
-                Err(resp)
-            }
-            Err(_) => {
-                if let Some(mut guard) = cancel_slot {
-                    guard.cancel();
-                }
-                Err(request_timeout_response())
-            }
-        }
+            execute_incremental_inner(schema, request, Some((budget, timer)), Some(cancel_handoff));
+        TimeoutFuture::with_cancel_slot(setup, budget, setup_timer, cancel_slot)
+            .await
+            .unwrap_or_else(|_| Err(request_timeout_response()))
     })
 }
 
@@ -225,7 +196,7 @@ async fn execute_incremental_inner<'s, S>(
     schema: S,
     mut request: ExecutionRequest,
     stream_timeout: Option<(TimeoutBudget, Option<std::sync::Arc<dyn Timer>>)>,
-    cancel_slot: &mut Option<CancelGuard>,
+    cancel_handoff: Option<CancelHandoff>,
 ) -> StreamResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
@@ -245,7 +216,7 @@ where
             request,
             masks,
             stream_timeout,
-            cancel_slot,
+            cancel_handoff,
         ))
         .await;
     }
@@ -280,13 +251,9 @@ where
         let index = prepared.index;
         let variables = prepared.variables;
         let timeout = stream_timeout.and_then(|(budget, timer)| {
-            cancel_slot.take().map(|cancel| StreamTimeout {
-                budget,
-                timer,
-                sleep: None,
-                cancel,
-                emitted_any: false,
-            })
+            cancel_handoff
+                .and_then(CancelHandoff::take)
+                .map(|cancel| StreamTimeout::new(budget, timer, cancel))
         });
         return Ok(response_stream(
             schema,
@@ -337,7 +304,7 @@ async fn execute_incremental_instrumented<'s, S>(
     mut request: ExecutionRequest,
     masks: PhaseMasks,
     stream_timeout: Option<(TimeoutBudget, Option<std::sync::Arc<dyn Timer>>)>,
-    cancel_slot: &mut Option<CancelGuard>,
+    cancel_handoff: Option<CancelHandoff>,
 ) -> StreamResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
@@ -499,13 +466,9 @@ where
             analysis,
         } => {
             let timeout = stream_timeout.and_then(|(budget, timer)| {
-                cancel_slot.take().map(|cancel| StreamTimeout {
-                    budget,
-                    timer,
-                    sleep: None,
-                    cancel,
-                    emitted_any: false,
-                })
+                cancel_handoff
+                    .and_then(CancelHandoff::take)
+                    .map(|cancel| StreamTimeout::new(budget, timer, cancel))
             });
             Ok(response_stream(
                 schema,

@@ -167,3 +167,246 @@ impl RecordPhase {
         self.is_live() || matches!(self, Self::Failed)
     }
 }
+
+/// Explicit lifecycle phase of [`IncrementalStream`](super::publisher::IncrementalStream).
+///
+/// Replaces the implicit `(publisher.is_some(), timeout.emitted_any)` flags so
+/// whether an initial payload has already been yielded (determining
+/// `request_timeout_response` vs `incremental_timeout_response` on timeout) is
+/// a single source of truth.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum StreamPhase {
+    /// No payload has been yielded yet; initial execution is still running.
+    BeforeInitial,
+    /// At least one `hasNext: true` payload has been yielded; deferred/streamed
+    /// follow-up work is running.
+    Streaming,
+    /// Terminal payload, timeout payload, drop, or panic ended the stream.
+    /// All further polls are fused (`Poll::Ready(None)`).
+    Done,
+}
+
+/// Events driving [`stream_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum StreamEvent {
+    /// Timeout budget expired or armed sleep fired before polling the publisher.
+    PreTimeout,
+    /// `publisher.poll` returned `Pending` and deposited a non-terminal payload.
+    PublisherPendingPayload,
+    /// `publisher.poll` returned `Pending` with no payload and budget not expired.
+    PublisherPendingNoPayload,
+    /// `publisher.poll` returned `Pending` with no payload, then budget expired
+    /// or the newly armed sleep was immediately ready.
+    PublisherPendingTimeout,
+    /// `publisher.poll` returned `Ready(())` after `owned_hooks.finish(None)`
+    /// and `out.finish_with(final_payload)` deposited the terminal payload.
+    PublisherFinishedWithPayload,
+    /// `publisher.poll` returned `Ready(())` without calling `finish_with`
+    /// because the cooperative cancellation check aborted before `on_request_end`.
+    PublisherFinishedCancelled,
+    /// `publisher.poll` unwound with a panic.
+    PublisherPanic,
+    /// `IncrementalStream` is being dropped.
+    Drop,
+}
+
+/// Side effect prescribed by [`stream_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum StreamAction {
+    /// Yield the non-terminal payload and stay active in [`StreamPhase::Streaming`].
+    YieldPayload,
+    /// Lazily arm the timeout sleep (if timed) and return `Poll::Pending`.
+    ArmSleepAndPend,
+    /// Disarm the cancellation guard, drop the publisher, and yield the terminal payload.
+    DisarmAndYieldFinal,
+    /// Cancel guard BEFORE dropping publisher, transition `Shared.phase` via
+    /// `Cancel`, and yield `request_timeout_response()`.
+    AbortRequestTimeout,
+    /// Cancel guard BEFORE dropping publisher, transition `Shared.phase` via
+    /// `Cancel`, and yield `incremental_timeout_response()` (`hasNext: false`).
+    AbortIncrementalTimeout,
+    /// Cancel guard BEFORE dropping publisher and transition `Shared.phase` via `Panic`.
+    RecordPanicAndDrop,
+    /// Cancel guard BEFORE dropping publisher and transition `Shared.phase` via `Cancel`/`Panic`.
+    CancelOnDrop,
+    /// Fused post-terminal poll: return `Poll::Ready(None)`.
+    ReturnNone,
+    /// Already `Done`; no cleanup needed.
+    Noop,
+}
+
+/// Pure transition table for `IncrementalStream` (24 `(StreamPhase, StreamEvent)` pairs).
+///
+/// Mirrors `StreamTransition(p, ev)` in `spec/StreamTimeout.tla`.
+pub(crate) const fn stream_transition(
+    phase: StreamPhase,
+    event: StreamEvent,
+) -> (StreamPhase, StreamAction) {
+    use StreamAction as A;
+    use StreamEvent as E;
+    use StreamPhase as P;
+    match (phase, event) {
+        (
+            P::BeforeInitial,
+            E::PreTimeout | E::PublisherPendingTimeout | E::PublisherFinishedCancelled,
+        ) => (P::Done, A::AbortRequestTimeout),
+        (
+            P::Streaming,
+            E::PreTimeout | E::PublisherPendingTimeout | E::PublisherFinishedCancelled,
+        ) => (P::Done, A::AbortIncrementalTimeout),
+        (P::BeforeInitial | P::Streaming, E::PublisherPendingPayload) => {
+            (P::Streaming, A::YieldPayload)
+        }
+        (P::BeforeInitial, E::PublisherPendingNoPayload) => (P::BeforeInitial, A::ArmSleepAndPend),
+        (P::Streaming, E::PublisherPendingNoPayload) => (P::Streaming, A::ArmSleepAndPend),
+        (P::BeforeInitial | P::Streaming, E::PublisherFinishedWithPayload) => {
+            (P::Done, A::DisarmAndYieldFinal)
+        }
+        (P::BeforeInitial | P::Streaming, E::PublisherPanic) => (P::Done, A::RecordPanicAndDrop),
+        (P::BeforeInitial | P::Streaming, E::Drop) => (P::Done, A::CancelOnDrop),
+        (P::Done, E::Drop) => (P::Done, A::Noop),
+        (
+            P::Done,
+            E::PreTimeout
+            | E::PublisherPendingPayload
+            | E::PublisherPendingNoPayload
+            | E::PublisherPendingTimeout
+            | E::PublisherFinishedWithPayload
+            | E::PublisherFinishedCancelled
+            | E::PublisherPanic,
+        ) => (P::Done, A::ReturnNone),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn stream_table_is_pinned() {
+        use StreamAction as A;
+        use StreamEvent as E;
+        use StreamPhase as P;
+
+        let expected = [
+            (
+                P::BeforeInitial,
+                E::PreTimeout,
+                P::Done,
+                A::AbortRequestTimeout,
+            ),
+            (
+                P::BeforeInitial,
+                E::PublisherPendingPayload,
+                P::Streaming,
+                A::YieldPayload,
+            ),
+            (
+                P::BeforeInitial,
+                E::PublisherPendingNoPayload,
+                P::BeforeInitial,
+                A::ArmSleepAndPend,
+            ),
+            (
+                P::BeforeInitial,
+                E::PublisherPendingTimeout,
+                P::Done,
+                A::AbortRequestTimeout,
+            ),
+            (
+                P::BeforeInitial,
+                E::PublisherFinishedWithPayload,
+                P::Done,
+                A::DisarmAndYieldFinal,
+            ),
+            (
+                P::BeforeInitial,
+                E::PublisherFinishedCancelled,
+                P::Done,
+                A::AbortRequestTimeout,
+            ),
+            (
+                P::BeforeInitial,
+                E::PublisherPanic,
+                P::Done,
+                A::RecordPanicAndDrop,
+            ),
+            (P::BeforeInitial, E::Drop, P::Done, A::CancelOnDrop),
+            (
+                P::Streaming,
+                E::PreTimeout,
+                P::Done,
+                A::AbortIncrementalTimeout,
+            ),
+            (
+                P::Streaming,
+                E::PublisherPendingPayload,
+                P::Streaming,
+                A::YieldPayload,
+            ),
+            (
+                P::Streaming,
+                E::PublisherPendingNoPayload,
+                P::Streaming,
+                A::ArmSleepAndPend,
+            ),
+            (
+                P::Streaming,
+                E::PublisherPendingTimeout,
+                P::Done,
+                A::AbortIncrementalTimeout,
+            ),
+            (
+                P::Streaming,
+                E::PublisherFinishedWithPayload,
+                P::Done,
+                A::DisarmAndYieldFinal,
+            ),
+            (
+                P::Streaming,
+                E::PublisherFinishedCancelled,
+                P::Done,
+                A::AbortIncrementalTimeout,
+            ),
+            (
+                P::Streaming,
+                E::PublisherPanic,
+                P::Done,
+                A::RecordPanicAndDrop,
+            ),
+            (P::Streaming, E::Drop, P::Done, A::CancelOnDrop),
+            (P::Done, E::PreTimeout, P::Done, A::ReturnNone),
+            (P::Done, E::PublisherPendingPayload, P::Done, A::ReturnNone),
+            (
+                P::Done,
+                E::PublisherPendingNoPayload,
+                P::Done,
+                A::ReturnNone,
+            ),
+            (P::Done, E::PublisherPendingTimeout, P::Done, A::ReturnNone),
+            (
+                P::Done,
+                E::PublisherFinishedWithPayload,
+                P::Done,
+                A::ReturnNone,
+            ),
+            (
+                P::Done,
+                E::PublisherFinishedCancelled,
+                P::Done,
+                A::ReturnNone,
+            ),
+            (P::Done, E::PublisherPanic, P::Done, A::ReturnNone),
+            (P::Done, E::Drop, P::Done, A::Noop),
+        ];
+        assert_eq!(expected.len(), 3 * 8);
+        for (phase, event, want_phase, want_action) in expected {
+            assert_eq!(
+                stream_transition(phase, event),
+                (want_phase, want_action),
+                "stream_transition({phase:?}, {event:?})"
+            );
+        }
+    }
+}

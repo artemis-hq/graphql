@@ -102,8 +102,8 @@ use crate::map::OrderedMap;
 use crate::resolver::{BoxFuture, RequestData, ResolveContext, ResolverRegistry};
 use crate::sub_plan::{CompiledSubPlan, SourceLocator};
 use crate::timeout::{
-    CancelGuard, Cancellation, TimeoutBudget, TimeoutFuture, Timer, request_timeout_response,
-    resolve_timeout,
+    CancelGuard, CancelHandoff, Cancellation, TimeoutBudget, TimeoutFuture, Timer,
+    request_timeout_response, resolve_timeout,
 };
 use crate::types::Schema;
 use crate::value::Value;
@@ -1419,8 +1419,7 @@ where
     if let Some(budget) = resolve_timeout(request.deadline, request.timeout) {
         return subscribe_timed(schema, request, budget).await;
     }
-    let mut no_cancel = None;
-    subscribe_inner(schema, request, None, None, None, &mut no_cancel).await
+    subscribe_inner(schema, request, None, None, None, None).await
 }
 
 #[cold]
@@ -1443,44 +1442,18 @@ where
         let (cancel_guard, cancellation) = CancelGuard::new(Some(budget.deadline));
         request.data.insert(cancellation);
         let setup_timer = timer.clone();
-        let mut cancel_slot = Some(cancel_guard);
+        let (cancel_slot, cancel_handoff) = cancel_guard.into_slot();
         let setup = subscribe_inner(
             schema,
             request,
             Some((budget, timer.clone())),
             event_timeout,
             timer,
-            &mut cancel_slot,
+            Some(cancel_handoff),
         );
-        let result = TimeoutFuture::new(setup, budget, setup_timer).await;
-        match result {
-            Ok(Ok(stream)) => {
-                if let Some(mut guard) = cancel_slot {
-                    if guard.is_cancelled() {
-                        guard.cancel();
-                    } else {
-                        guard.disarm();
-                    }
-                }
-                Ok(stream)
-            }
-            Ok(Err(resp)) => {
-                if let Some(mut guard) = cancel_slot {
-                    if guard.is_cancelled() {
-                        guard.cancel();
-                    } else {
-                        guard.disarm();
-                    }
-                }
-                Err(resp)
-            }
-            Err(_) => {
-                if let Some(mut guard) = cancel_slot {
-                    guard.cancel();
-                }
-                Err(request_timeout_response())
-            }
-        }
+        TimeoutFuture::with_cancel_slot(setup, budget, setup_timer, cancel_slot)
+            .await
+            .unwrap_or_else(|_| Err(request_timeout_response()))
     })
 }
 
@@ -1491,7 +1464,7 @@ async fn subscribe_inner<'s, S>(
     stream_timeout: Option<(TimeoutBudget, Option<Arc<dyn Timer>>)>,
     event_timeout: Option<Duration>,
     timer: Option<Arc<dyn Timer>>,
-    cancel_slot: &mut Option<CancelGuard>,
+    cancel_handoff: Option<CancelHandoff>,
 ) -> StreamResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
@@ -1514,7 +1487,7 @@ where
             stream_timeout,
             event_timeout,
             timer,
-            cancel_slot,
+            cancel_handoff,
         ))
         .await;
     }
@@ -1545,13 +1518,9 @@ where
                 let index = prepared.index;
                 let variables = prepared.variables;
                 let timeout = stream_timeout.and_then(|(budget, t)| {
-                    cancel_slot.take().map(|cancel| StreamTimeout {
-                        budget,
-                        timer: t,
-                        sleep: None,
-                        cancel,
-                        emitted_any: false,
-                    })
+                    cancel_handoff
+                        .and_then(CancelHandoff::take)
+                        .map(|cancel| StreamTimeout::new(budget, t, cancel))
                 });
                 return Ok(crate::incremental::response_stream(
                     schema,
@@ -1677,7 +1646,7 @@ async fn subscribe_instrumented<'s, S>(
     stream_timeout: Option<(TimeoutBudget, Option<Arc<dyn Timer>>)>,
     event_timeout: Option<Duration>,
     timer: Option<Arc<dyn Timer>>,
-    cancel_slot: &mut Option<CancelGuard>,
+    cancel_handoff: Option<CancelHandoff>,
 ) -> StreamResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
@@ -1909,13 +1878,9 @@ where
             analysis,
         } => {
             let timeout = stream_timeout.and_then(|(budget, t)| {
-                cancel_slot.take().map(|cancel| StreamTimeout {
-                    budget,
-                    timer: t,
-                    sleep: None,
-                    cancel,
-                    emitted_any: false,
-                })
+                cancel_handoff
+                    .and_then(CancelHandoff::take)
+                    .map(|cancel| StreamTimeout::new(budget, t, cancel))
             });
             Ok(crate::incremental::response_stream(
                 schema,
