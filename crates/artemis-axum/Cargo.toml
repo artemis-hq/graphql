@@ -44,19 +44,17 @@ futures-sink = { workspace = true, optional = true }
 http = { workspace = true }
 http-body = { workspace = true }
 http-body-util = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["sync", "time"] }
 tower = { workspace = true }
 
 [dev-dependencies]
 artemis-bench = { workspace = true }
 axum = { workspace = true, features = ["http1", "tokio"] }
-base64 = { workspace = true }
 criterion = { workspace = true }
-futures-util = { workspace = true }
+futures-util = { workspace = true, features = ["sink"] }
 hyper = { workspace = true, features = ["client", "http1"] }
 hyper-util = { workspace = true, features = ["client-legacy", "http1", "tokio"] }
-prost = { workspace = true }
-tokio = { workspace = true, features = ["net", "test-util"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "test-util"] }
 tokio-tungstenite = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 trybuild = { workspace = true }

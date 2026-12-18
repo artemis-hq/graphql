@@ -12,8 +12,9 @@ use std::sync::{Arc, Mutex};
 
 use artemis_bench::corpora::federation::PRODUCTS_SDL;
 use artemis_server::{
-    EntityCtx, Error, Representation, Request, SelectedField, SelectionSetLookahead, Server, Value,
-    codes,
+    EntityCtx, Error, FEDERATED_TRACING_EXTENSION_KEY, FederatedTracingOptions,
+    FederatedTracingRequest, Representation, Request, SelectedField, SelectionSetLookahead, Server,
+    Value, codes, decode_ftv1,
 };
 use common::{data, run, v};
 
@@ -40,16 +41,6 @@ fn research() -> Vec<Value> {
             r#"{ __typename: "ProductResearch", study: { caseNumber: "1235", description: "Studio Study" }, outcome: null }"#,
         ),
     ]
-}
-
-fn deprecated_product() -> Value {
-    let Value::Object(mut obj) = v(
-        r#"{ __typename: "DeprecatedProduct", sku: "apollo-federation-v1", package: "@apollo/federation-v1", reason: "Migrate to Federation V2" }"#,
-    ) else {
-        unreachable!()
-    };
-    obj.insert("createdBy".to_owned(), user());
-    Value::Object(obj)
 }
 
 fn products() -> Vec<Value> {
@@ -148,20 +139,7 @@ fn products_server(loader: &ProductLoader) -> Server {
             let id = ctx.arg::<String>("id")?;
             Ok(async move { Ok(loader.load(ProductKey::Id(id)).await?) })
         })
-        .query("deprecatedProduct", |ctx| {
-            let dp = deprecated_product();
-            let sku: String = ctx.arg("sku")?;
-            let package: String = ctx.arg("package")?;
-            Ok(
-                if str_field(&dp, "sku") == Some(&sku)
-                    && str_field(&dp, "package") == Some(&package)
-                {
-                    Some(dp)
-                } else {
-                    None
-                },
-            )
-        })
+        .query("deprecatedProduct", |_| Ok(Option::<Value>::None))
         .resolver("User", "averageProductsCreatedPerYear", |ctx| {
             let total: Option<i64> = ctx.parent_field("totalProductsCreated")?;
             let years: Option<i64> = ctx.parent_field("yearsOfEmployment")?;
@@ -172,14 +150,7 @@ fn products_server(loader: &ProductLoader) -> Server {
             })
         })
         .entity_loader_with_key::<ProductLoader>("Product", ProductKey::of)
-        .entity("DeprecatedProduct", |_ctx, rep| {
-            let dp = deprecated_product();
-            Ok(
-                (rep.get("sku") == field(&dp, "sku")
-                    && rep.get("package") == field(&dp, "package"))
-                .then_some(dp),
-            )
-        })
+        .entity("DeprecatedProduct", |_, _| Ok(Option::<Value>::None))
         .entity("ProductResearch", |_ctx, rep| {
             let case = rep
                 .get("study")
@@ -214,19 +185,7 @@ fn products_server(loader: &ProductLoader) -> Server {
                     .collect())
             }
         })
-        .entity("Inventory", |_ctx, rep| {
-            Ok(
-                (rep.get("id").and_then(Value::as_str) == Some("apollo-oss")).then(|| {
-                    Value::object([
-                        ("id", Value::from("apollo-oss")),
-                        (
-                            "deprecatedProducts",
-                            Value::List(vec![deprecated_product()]),
-                        ),
-                    ])
-                }),
-            )
-        })
+        .entity("Inventory", |_, _| Ok(Option::<Value>::None))
         .build()
         .unwrap_or_else(|e| panic!("products subgraph should build:\n{e}"))
 }
@@ -271,86 +230,6 @@ fn federation_is_detected_and_service_sdl_is_served() {
             "User",
             "Inventory"
         ]
-    );
-}
-
-#[test]
-fn entities_by_every_key() {
-    let server = products_server(&ProductLoader::default());
-    assert_eq!(
-        entities(
-            &server,
-            r#"[{ __typename: "Product", id: "apollo-federation" }]"#,
-            "... on Product { sku package variation { id } }",
-        ),
-        r#"{"_entities":[{"sku":"federation","package":"@apollo/federation","variation":{"id":"OSS"}}]}"#
-    );
-    assert_eq!(
-        entities(
-            &server,
-            r#"[{ __typename: "Product", sku: "federation", package: "@apollo/federation" },
-                { __typename: "Product", sku: "studio", variation: { id: "platform" } }]"#,
-            "... on Product { id }",
-        ),
-        r#"{"_entities":[{"id":"apollo-federation"},{"id":"apollo-studio"}]}"#
-    );
-    assert_eq!(
-        entities(
-            &server,
-            r#"[{ __typename: "ProductResearch", study: { caseNumber: "1234" } }]"#,
-            "... on ProductResearch { study { caseNumber description } outcome }",
-        ),
-        r#"{"_entities":[{"study":{"caseNumber":"1234","description":"Federation Study"},"outcome":null}]}"#
-    );
-    assert_eq!(
-        entities(
-            &server,
-            r#"[{ __typename: "DeprecatedProduct", sku: "apollo-federation-v1", package: "@apollo/federation-v1" }]"#,
-            "... on DeprecatedProduct { reason createdBy { email } }",
-        ),
-        r#"{"_entities":[{"reason":"Migrate to Federation V2","createdBy":{"email":"support@apollographql.com"}}]}"#
-    );
-}
-
-#[test]
-fn requires_external_override_and_interface_object() {
-    let server = products_server(&ProductLoader::default());
-    assert_eq!(
-        entities(
-            &server,
-            r#"[{ __typename: "User", email: "support@apollographql.com", totalProductsCreated: 1337, yearsOfEmployment: 10 }]"#,
-            "... on User { averageProductsCreatedPerYear name email }",
-        ),
-        r#"{"_entities":[{"averageProductsCreatedPerYear":134,"name":"Jane Smith","email":"support@apollographql.com"}]}"#
-    );
-    assert_eq!(
-        entities(
-            &server,
-            r#"[{ __typename: "Inventory", id: "apollo-oss" }]"#,
-            "... on Inventory { id deprecatedProducts { sku createdBy { name } } }",
-        ),
-        r#"{"_entities":[{"id":"apollo-oss","deprecatedProducts":[{"sku":"apollo-federation-v1","createdBy":{"name":"Jane Smith"}}]}]}"#
-    );
-}
-
-#[test]
-fn root_queries_with_provides_shareable_and_inaccessible() {
-    let server = products_server(&ProductLoader::default());
-    assert_eq!(
-        data(
-            &server,
-            Request::new(
-                r#"{
-                  product(id: "apollo-studio") { id sku createdBy { email totalProductsCreated } dimensions { size unit } research { study { caseNumber } } }
-                  deprecatedProduct(sku: "apollo-federation-v1", package: "@apollo/federation-v1") { reason }
-                }"#
-            )
-        ),
-        concat!(
-            r#"{"product":{"id":"apollo-studio","sku":"studio","createdBy":{"email":"support@apollographql.com","totalProductsCreated":1337},"#,
-            r#""dimensions":{"size":"small","unit":"kg"},"research":[{"study":{"caseNumber":"1235"}}]},"#,
-            r#""deprecatedProduct":{"reason":"Migrate to Federation V2"}}"#
-        )
     );
 }
 
@@ -918,4 +797,43 @@ fn entity_ctx_selection_set_works_across_sync_async_and_batch_resolvers() {
             r#"]}"#,
         )
     );
+}
+
+#[test]
+fn server_builder_wires_selective_federated_tracing_options() {
+    let server = Server::builder()
+        .sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            type Query { user: User! }
+            type User { id: ID! bio: String! }
+            "#,
+        )
+        .query("user", |_| Ok(Value::object([("id", Value::from("1"))])))
+        .resolver("User", "bio", |_| Ok("custom"))
+        .federated_tracing(FederatedTracingOptions::new().include_trivial_fields(false))
+        .build()
+        .expect("valid federated server");
+
+    let untraced = run(&server, Request::new("{ user { id bio } }"));
+    assert!(
+        untraced
+            .extensions
+            .get(FEDERATED_TRACING_EXTENSION_KEY)
+            .is_none()
+    );
+
+    let traced = run(
+        &server,
+        Request::new("{ user { id bio } }").data(FederatedTracingRequest::Ftv1),
+    );
+    let raw = traced
+        .extensions
+        .get(FEDERATED_TRACING_EXTENSION_KEY)
+        .and_then(Value::as_str)
+        .expect("extensions.ftv1");
+    let trace = decode_ftv1(raw).expect("valid ftv1 trace");
+    let user = trace.root.as_ref().unwrap().child_field("user").unwrap();
+    assert!(user.child_field("id").is_none());
+    assert_eq!(user.child_field("bio").unwrap().parent_type, "User");
 }

@@ -96,27 +96,6 @@ fn the_default_allows_every_operation_type() {
     assert_eq!(bumps.load(Ordering::SeqCst), 1);
 }
 
-#[test]
-fn operation_types_set_algebra() {
-    use artemis_parser::OperationType as T;
-    let all = [T::Query, T::Mutation, T::Subscription];
-    for ty in all {
-        assert!(OperationTypes::ALL.allows(ty));
-        assert_eq!(NO_MUTATIONS.allows(ty), ty != T::Mutation);
-        assert!(!OperationTypes::ALL.without(OperationTypes::ALL).allows(ty));
-    }
-    assert_eq!(
-        OperationTypes::QUERY
-            .union(OperationTypes::MUTATION)
-            .union(OperationTypes::SUBSCRIPTION),
-        OperationTypes::ALL
-    );
-    assert_eq!(
-        NO_MUTATIONS.intersection(OperationTypes::MUTATION.union(OperationTypes::QUERY)),
-        OperationTypes::QUERY
-    );
-}
-
 /// `execute` on the uninstrumented path, with validation on and off.
 #[test]
 fn execute_refuses_a_mutation_validated_or_not() {

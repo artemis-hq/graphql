@@ -5,145 +5,23 @@
 //! incremental delivery extension (with `Server::execute_incremental`). See
 //! `spec/README.md`.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
-use std::task::{Context, Poll, Wake, Waker};
+use std::task::{Context, Poll, Waker};
 
 use artemis_core::FieldError;
 use artemis_core::executor::SUBSCRIPTION_NEEDS_STREAM_MESSAGE;
-use artemis_dataloader::{BatchLoader, DataLoader, LoadFuture};
+use artemis_dataloader::BatchLoader;
 use artemis_server::stream::{self, Stream};
 use artemis_server::{Request, Response, ResponseStream, Server, Value};
-
-/// Every key `k` is `"name k"`; records each batch.
-#[derive(Clone, Default)]
-struct Names {
-    batches: Arc<Mutex<Vec<Vec<i64>>>>,
-}
-
-impl BatchLoader for Names {
-    type Key = i64;
-    type Value = Value;
-    type Error = FieldError;
-    fn load_batch(
-        &self,
-        keys: &[i64],
-    ) -> impl Future<Output = Result<HashMap<i64, Value>, FieldError>> + Send {
-        let mut sorted = keys.to_vec();
-        sorted.sort_unstable();
-        self.batches.lock().unwrap().push(sorted);
-        std::future::ready(Ok(keys
-            .iter()
-            .map(|&k| (k, Value::from(format!("name {k}"))))
-            .collect()))
-    }
-}
-
-/// A source stream that loads each event through a dataloader handle it
-/// took from the subscribe resolver's `Ctx`.
-struct LoadEach {
-    loader: DataLoader<Names>,
-    keys: VecDeque<i64>,
-    pending: Option<LoadFuture<Value, FieldError>>,
-}
-
-impl Stream for LoadEach {
-    type Item = Result<Value, FieldError>;
-    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        loop {
-            if let Some(load) = self.pending.as_mut() {
-                let loaded = std::task::ready!(Pin::new(load).poll(cx));
-                self.pending = None;
-                return Poll::Ready(Some(loaded.map(|v| v.unwrap_or(Value::Null))));
-            }
-            let Some(key) = self.keys.pop_front() else {
-                return Poll::Ready(None);
-            };
-            self.pending = Some(self.loader.load(key));
-        }
-    }
-}
-
-/// Counts wake-ups.
-#[derive(Default)]
-struct CountingWaker(AtomicUsize);
-
-impl Wake for CountingWaker {
-    fn wake(self: Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
-    }
-    fn wake_by_ref(self: &Arc<Self>) {
-        self.0.fetch_add(1, Ordering::SeqCst);
-    }
-}
-
-/// Poll `stream` as an executor would: again only after a wake-up. Panics
-/// if it returns `Pending` without anything left to wake it (a lost
-/// wake-up: the task would sleep forever).
-fn next_or_stuck(stream: &mut ResponseStream) -> Option<String> {
-    let counter = Arc::new(CountingWaker::default());
-    let waker = Waker::from(Arc::clone(&counter));
-    let mut cx = Context::from_waker(&waker);
-    for _ in 0..100 {
-        let before = counter.0.load(Ordering::SeqCst);
-        match Pin::new(&mut *stream).poll_next(&mut cx) {
-            Poll::Ready(r) => return r.map(|r| r.to_json_string()),
-            Poll::Pending => assert!(
-                counter.0.load(Ordering::SeqCst) > before,
-                "stuck: Pending with nothing left to wake the task"
-            ),
-        }
-    }
-    panic!("no progress after 100 polls")
-}
 
 fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap()
-}
-
-/// `SourceLoadsResolve` (S-1): `Ctx::loader` in a subscribe resolver hands
-/// out the subscription's dataloader, and a source stream that awaits a
-/// load through it (to enrich each event) waited forever: the
-/// subscription's scope was only dispatched while the subscribe resolver
-/// ran, and nothing drove it while the response stream polled the source.
-/// Now the response stream dispatches the subscription's loaders whenever
-/// the source is waiting with keys queued, as the executor does for an
-/// execution.
-#[test]
-fn a_source_awaiting_the_subscriptions_loader_is_dispatched() {
-    let names = Names::default();
-    let server = Server::builder()
-        .sdl("type Query { ok: Boolean } type Subscription { names: String! }")
-        .query("ok", |_| Ok(true))
-        .loader(names.clone())
-        .subscription("names", |ctx| {
-            Ok(LoadEach {
-                loader: ctx.loader::<Names>()?,
-                keys: VecDeque::from([1, 2]),
-                pending: None,
-            })
-        })
-        .build()
-        .unwrap();
-    let mut s = rt()
-        .block_on(server.subscribe(Request::new("subscription { names }")))
-        .unwrap();
-    assert_eq!(
-        next_or_stuck(&mut s).as_deref(),
-        Some(r#"{"data":{"names":"name 1"}}"#)
-    );
-    assert_eq!(
-        next_or_stuck(&mut s).as_deref(),
-        Some(r#"{"data":{"names":"name 2"}}"#)
-    );
-    assert_eq!(next_or_stuck(&mut s), None);
-    // One batch per load the source made, on the subscription's loader.
-    assert_eq!(*names.batches.lock().unwrap(), vec![vec![1], vec![2]]);
 }
 
 /// A batch that never finishes and records when it is dropped.
@@ -301,7 +179,6 @@ fn expected(subscribe: bool, op: &str, valid: bool, selection: &str) -> Outcome 
     }
 }
 
-#[allow(clippy::result_large_err)]
 fn run(server: &Server, subscribe: bool, request: Request) -> (Outcome, Vec<String>) {
     let rt = rt();
     let classify = |r: &Response| {

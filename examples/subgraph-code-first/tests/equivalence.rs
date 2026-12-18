@@ -11,7 +11,7 @@ use std::sync::Arc;
 #[path = "../../subgraph/tests/support/streaming.rs"]
 mod streaming;
 
-use artemis_example_subgraph::{Inventory, USER_HEADER, Viewer};
+use artemis_example_subgraph::{Inventory, Viewer};
 use artemis_server::Id;
 use artemis_test::{ExpectedError, TestResponse, Tester};
 
@@ -252,7 +252,6 @@ async fn spot_checks_and_service_sdl() {
     assert!(sdl.contains("scalar DateTime"), "{sdl}");
     assert!(sdl.contains("first: Int = 10"), "{sdl}");
     side.tester.assert_subgraph_sdl(&[&sdl]).await;
-    assert!(USER_HEADER.starts_with("x-"));
 }
 
 #[tokio::test]

@@ -1,6 +1,6 @@
 # Known limitations and what is unverified
 
-Artemis has not been released. This page collects, as of milestone 8, what
+Artemis is in alpha (`0.1.0-alpha.2` on crates.io). This page collects what
 is known not to work, what was deliberately left out, and what was written
 without being checked against an external source or tool. The numbers in
 parentheses are the pull requests that describe each item. Some conformance
@@ -67,10 +67,12 @@ repository rather than run as published. Read them with this page in mind.
   (object field arguments), and `OBJECT` locations only (#18). On root
   subscription fields they wrap the per-event resolver, not the subscribe
   (source-stream) resolver.
-- `artemis-schema-first` checks types only syntactically, and nullability
-  leniently. Nested `@key` fields are checked only at the top level. With no
-  schema configured, nothing is checked. There is no output-object derive
-  (#24).
+- `artemis-schema-first` checks names, `@key` fields, argument types, and
+  `SimpleObject` / `InputObject` / `Enum` definitions syntactically against
+  the SDL at compile time (nested `@key` fields are checked only at the top
+  level, and nullability is checked leniently); full semantic verification
+  runs at startup in `ServerBuilder::build`. With no schema configured,
+  nothing is checked at compile time (#24).
 - `artemis-codegenerator` does not reflect directives other than
   federation's, `@deprecated` and `@oneOf` in generated code. It does not
   check types replaced with `map_type`, and its output is rustfmt-like, not

@@ -48,7 +48,7 @@ fn query(server: &Server, query: &str) -> String {
 
 struct App {
     /// How often `Person.friend` was called.
-    friend_calls: AtomicUsize,
+    friend_calls: Arc<AtomicUsize>,
 }
 
 fn ada() -> Person {
@@ -280,122 +280,15 @@ impl behaviour::PersonResolvers for App {
     }
 }
 
-fn behaviour_server() -> (Server, Arc<App>) {
-    let app = Arc::new(App {
-        friend_calls: AtomicUsize::new(0),
-    });
+fn behaviour_server() -> (Server, Arc<AtomicUsize>) {
+    let friend_calls = Arc::new(AtomicUsize::new(0));
     let server = Server::builder()
-        .register(behaviour::register(Shared(Arc::clone(&app))))
+        .register(behaviour::register(App {
+            friend_calls: Arc::clone(&friend_calls),
+        }))
         .build()
         .unwrap();
-    (server, app)
-}
-
-/// The resolvers behind an `Arc`, so the test can read the call count.
-struct Shared(Arc<App>);
-
-impl behaviour::QueryResolvers for Shared {
-    fn search(&self, ctx: &Ctx<'_>, args: QuerySearchArgs) -> Result<Vec<SearchResult>, Error> {
-        self.0.search(ctx, args)
-    }
-    async fn nodes(&self, ctx: &Ctx<'_>) -> Result<Vec<Node>, Error> {
-        self.0.nodes(ctx).await
-    }
-    fn named(&self, ctx: &Ctx<'_>) -> Result<Option<Named>, Error> {
-        self.0.named(ctx)
-    }
-    fn echo(&self, ctx: &Ctx<'_>, args: QueryEchoArgs) -> Result<EchoOutput, Error> {
-        self.0.echo(ctx, args)
-    }
-    fn pick(&self, ctx: &Ctx<'_>, args: QueryPickArgs) -> Result<String, Error> {
-        self.0.pick(ctx, args)
-    }
-    fn matrix(&self, ctx: &Ctx<'_>, args: QueryMatrixArgs) -> Result<Vec<Option<Vec<i32>>>, Error> {
-        self.0.matrix(ctx, args)
-    }
-    fn tree(&self, ctx: &Ctx<'_>, args: QueryTreeArgs) -> Result<Tree, Error> {
-        self.0.tree(ctx, args)
-    }
-    fn r#type(&self, ctx: &Ctx<'_>, args: QueryTypeArgs) -> Result<String, Error> {
-        self.0.r#type(ctx, args)
-    }
-    fn raw(&self, ctx: &Ctx<'_>, args: QueryRawArgs) -> Result<Option<Value>, Error> {
-        self.0.raw(ctx, args)
-    }
-    fn kind(&self, ctx: &Ctx<'_>, args: QueryKindArgs) -> Result<Kind, Error> {
-        self.0.kind(ctx, args)
-    }
-    fn numbers(
-        &self,
-        ctx: &Ctx<'_>,
-        args: QueryNumbersArgs,
-    ) -> Result<impl Stream<Item: StreamItem<i32>> + Send + use<>, Error> {
-        self.0.numbers(ctx, args)
-    }
-    async fn people(
-        &self,
-        ctx: &Ctx<'_>,
-    ) -> Result<impl Stream<Item: StreamItem<Person>> + Send + use<>, Error> {
-        self.0.people(ctx).await
-    }
-}
-
-impl behaviour::MutationResolvers for Shared {
-    fn rename(&self, ctx: &Ctx<'_>, args: MutationRenameArgs) -> Result<Option<Person>, Error> {
-        self.0.rename(ctx, args)
-    }
-}
-
-impl behaviour::SubscriptionResolvers for Shared {
-    fn person(
-        &self,
-        ctx: &Ctx<'_>,
-        args: SubscriptionPersonArgs,
-    ) -> Result<impl Stream<Item: StreamItem<Option<Person>>> + Send + use<>, Error> {
-        self.0.person(ctx, args)
-    }
-
-    fn greetings(
-        &self,
-        ctx: &Ctx<'_>,
-        args: SubscriptionGreetingsArgs,
-    ) -> Result<impl Stream<Item: StreamItem<Person>> + Send + use<>, Error> {
-        self.0.greetings(ctx, args)
-    }
-
-    fn greetings_event(
-        &self,
-        ctx: &Ctx<'_>,
-        event: Person,
-        args: SubscriptionGreetingsArgs,
-    ) -> Result<String, Error> {
-        self.0.greetings_event(ctx, event, args)
-    }
-
-    fn names(
-        &self,
-        ctx: &Ctx<'_>,
-    ) -> Result<impl Stream<Item: StreamItem<Person>> + Send + use<>, Error> {
-        self.0.names(ctx)
-    }
-
-    async fn names_event(&self, ctx: &Ctx<'_>, event: Person) -> Result<String, Error> {
-        self.0.names_event(ctx, event).await
-    }
-}
-
-impl behaviour::PersonResolvers for Shared {
-    fn friend(&self, ctx: &Ctx<'_>, parent: &Person) -> Result<Option<Person>, Error> {
-        self.0.friend(ctx, parent)
-    }
-    async fn posts(
-        &self,
-        ctx: &Ctx<'_>,
-        parent: &Person,
-        args: PersonPostsArgs,
-    ) -> Result<impl Stream<Item: StreamItem<Option<String>>> + Send + use<>, Error> {
-        self.0.posts(ctx, parent, args).await
-    }
+    (server, friend_calls)
 }
 
 #[test]
@@ -431,7 +324,7 @@ fn unions_and_interfaces_resolve_to_their_concrete_types() {
 #[test]
 fn per_type_registrations_compose_as_tuple() {
     let app = Arc::new(App {
-        friend_calls: AtomicUsize::new(0),
+        friend_calls: Arc::new(AtomicUsize::new(0)),
     });
     let server = Server::builder()
         .register((
@@ -454,7 +347,7 @@ fn per_type_registrations_compose_as_tuple() {
 
 #[test]
 fn parents_are_typed_and_property_fields_need_no_resolver() {
-    let (server, app) = behaviour_server();
+    let (server, friend_calls) = behaviour_server();
     assert_eq!(
         query(
             &server,
@@ -462,7 +355,7 @@ fn parents_are_typed_and_property_fields_need_no_resolver() {
         ),
         r#"{"data":{"named":{"greeting":"Hello, Ada","friend":{"name":"friend of Ada","friend":null}}}}"#
     );
-    assert_eq!(app.friend_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(friend_calls.load(Ordering::SeqCst), 2);
     assert_eq!(
         query(
             &server,
@@ -557,7 +450,7 @@ fn async_lists_stream_their_items() {
     let server = Server::builder()
         .incremental_delivery(true)
         .register(behaviour::register(App {
-            friend_calls: AtomicUsize::new(0),
+            friend_calls: Arc::new(AtomicUsize::new(0)),
         }))
         .build()
         .unwrap();

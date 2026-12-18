@@ -827,7 +827,7 @@ fn apply_context_start(
                         HeaderMap::new(),
                     );
                 }
-                let timer = resolve_timer(config);
+                let timer = Some(resolve_timer(config));
                 let inner = hook(*parts, request);
                 ContextStep::Async {
                     method,
@@ -856,16 +856,16 @@ fn attach_transport_timer(config: &GraphQLConfig, request: &mut Request) {
             || request.deadline.is_some()
             || config.server.timeout().is_some())
     {
-        request.timer = crate::timer::transport_timer();
+        request.timer = Some(crate::timer::transport_timer());
     }
 }
 
-fn resolve_timer(config: &GraphQLConfig) -> Option<Arc<dyn Timer>> {
+fn resolve_timer(config: &GraphQLConfig) -> Arc<dyn Timer> {
     config
         .server
         .timer()
         .cloned()
-        .or_else(crate::timer::transport_timer)
+        .unwrap_or_else(crate::timer::transport_timer)
 }
 
 /// Outlined and boxed so `TimeoutFuture` does not bloat untimed requests'
@@ -882,7 +882,7 @@ where
     B::Error: Into<BoxError>,
 {
     let limit = config.body_limit;
-    let timer = resolve_timer(config);
+    let timer = Some(resolve_timer(config));
     Box::pin(async move {
         if budget.is_expired() {
             return Err(GraphQLRejection::request_timeout());

@@ -10,8 +10,8 @@ env:
   RUSTFLAGS: "-D warnings"
 
 jobs:
-  check:
-    name: Format, Clippy, Test & Bench Build
+  lint:
+    name: Format & Clippy
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,52 +29,82 @@ jobs:
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      # Optional features are off in the workspace build above.
-      - name: Run Clippy with optional features
+  test:
+    name: Workspace Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit, integration, and doc tests
+        run: cargo test --workspace
+
+  feature-matrix:
+    name: Feature Matrix (Clippy & Tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      # Optional features are off in the workspace build, and workspace feature
+      # unification turns some features on (e.g. `artemis-axum/ws`,
+      # `artemis-test/ws`). Check every crate's minimal, single-feature, and
+      # full feature sets independently.
+      - name: Run Clippy across feature matrix
         run: |
+          cargo clippy -p artemis-axum --all-targets -- -D warnings
+          cargo clippy -p artemis-axum --all-targets --no-default-features -- -D warnings
+          cargo clippy -p artemis-axum --all-targets --no-default-features --features ws -- -D warnings
+          cargo clippy -p artemis-axum --all-targets --no-default-features --features graphiql -- -D warnings
           cargo clippy -p artemis-axum --all-targets --features graphiql -- -D warnings
           cargo clippy -p artemis-axum --all-targets --features ws -- -D warnings
           cargo clippy -p artemis-axum --all-targets --all-features -- -D warnings
           cargo clippy -p artemis-example-subgraph --all-targets --features graphiql -- -D warnings
+          cargo clippy -p artemis-code-first --all-targets --no-default-features -- -D warnings
+          cargo clippy -p artemis-test --all-targets -- -D warnings
           cargo clippy -p artemis-test --all-targets --features http -- -D warnings
           cargo clippy -p artemis-test --all-targets --features ws -- -D warnings
+          cargo clippy -p artemis-opentelemetry --all-targets -- -D warnings
+          cargo clippy -p artemis-opentelemetry --all-targets --no-default-features -- -D warnings
 
-      # The workspace build unifies `artemis-axum/ws` on (the examples
-      # serve WebSocket); check the default set (SSE only) and no features.
-      - name: Check artemis-axum default and without features
+      # Run `artemis-axum`'s trybuild `ui` suite once under `--all-features`
+      # (covering both `tests/ui` and `tests/ui_ws`), and skip `ui` on the
+      # secondary feature-subset passes so trybuild does not run repeatedly.
+      - name: Run tests across feature matrix
         run: |
-          cargo clippy -p artemis-axum --all-targets -- -D warnings
-          cargo clippy -p artemis-axum --all-targets --no-default-features -- -D warnings
-
-      # Check artemis-code-first without its default `macros` feature.
-      - name: Check artemis-code-first without macros feature
-        run: cargo clippy -p artemis-code-first --all-targets --no-default-features -- -D warnings
-
-      # The workspace build unifies `artemis-test/ws` on (the examples'
-      # tests use it); check that it builds without axum or tokio.
-      - name: Check artemis-test without optional features
-        run: cargo clippy -p artemis-test --all-targets -- -D warnings
-
-      # Verify artemis-opentelemetry builds cleanly on its own (API crate only).
-      - name: Check artemis-opentelemetry standalone
-        run: cargo clippy -p artemis-opentelemetry --all-targets -- -D warnings
-
-      - name: Run unit and integration tests
-        run: cargo test --workspace
-
-      - name: Run doc tests
-        run: cargo test --workspace --doc
-
-      - name: Run tests with optional features
-        run: |
-          cargo test -p artemis-axum --features graphiql
-          cargo test -p artemis-axum
-          cargo test -p artemis-axum --no-default-features
           cargo test -p artemis-axum --all-features
+          cargo test -p artemis-axum --lib --tests -- --exact --skip ui
+          cargo test -p artemis-axum --features graphiql --lib --tests -- --exact --skip ui
+          cargo test -p artemis-axum --no-default-features --lib --tests -- --exact --skip ui
+          cargo test -p artemis-axum --no-default-features --doc
+          cargo test -p artemis-axum --no-default-features --features ws --lib --tests -- --exact --skip ui
+          cargo test -p artemis-axum --no-default-features --features graphiql --lib --tests -- --exact --skip ui
           cargo test -p artemis-code-first --no-default-features
+          cargo test -p artemis-opentelemetry --no-default-features
           cargo test -p artemis-test
           cargo test -p artemis-test --features http
           cargo test -p artemis-test --features ws
+
+  docs-and-benches:
+    name: Docs & Bench Build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
 
       - name: Build documentation
         env:

@@ -1,16 +1,20 @@
 # Performance and profiling
 
-Every crate has a latency and profiling harness under `benches/`. The
-shared, unpublished `artemis-bench` crate (`bench/`) provides the corpora
-(small, medium and large SDLs, query suites, entity batches), a counting
-global allocator and percentile tables. The benches use dev-dependencies
-only, so the runtime crates' dependencies stay the same.
+Each runtime, macro, codegen, and test crate (`artemis-parser`,
+`artemis-core`, `artemis-dataloader`, `artemis-federation`, `artemis-server`,
+`artemis-schema-first`, `artemis-codegenerator`, `artemis-axum`,
+`artemis-opentelemetry`, and `artemis-test`) has a latency and profiling
+harness under `benches/`. The shared, unpublished `artemis-bench` crate
+(`bench/`) provides the corpora (small, medium and large SDLs, query suites,
+entity batches), a counting global allocator and percentile tables. The
+benches use dev-dependencies only, so the runtime crates' dependencies stay
+the same.
 
 | Kind | Benches | Measures |
 |---|---|---|
-| Latency | `core`, `parser`, `server`, `axum`, `dataloader`, `federation`, `generate`, `expand`, `runtime`, `incremental`, `subscription`, `json`, `overhead` | criterion wall-clock with saved baselines |
+| Latency | `core`, `parser`, `server`, `axum`, `dataloader`, `federation`, `tracing`, `generate`, `expand`, `runtime`, `incremental`, `incremental_transport`, `subscription`, `streaming`, `json`, `sha256`, `instrumentation`, `overhead`, `transports` | criterion wall-clock with saved baselines |
 | Allocations | every `*_allocs` bench, plus `allocs` | deterministic alloc count, bytes and peak heap per operation |
-| Tail latency | `tail_latency` (dataloader, server, axum), `subscription_latency` | `hdrhistogram` p50/p95/p99/p99.9 under concurrency |
+| Tail latency & contention | `tail_latency` (dataloader, server, axum, test), `subscription_latency`, `document_cache_contention` | `hdrhistogram` p50/p95/p99/p99.9 and throughput under concurrency |
 
 CI only checks that the benches compile in the profiling profile
 (`cargo check --workspace --benches --profile profiling`). It never runs

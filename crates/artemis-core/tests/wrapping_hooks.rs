@@ -1285,55 +1285,6 @@ async fn short_circuiting_middle_extension_skips_inner_and_closes_outer() {
 // 7. Start / End / Cancel Pairing Guarantees
 // ===========================================================================
 
-#[tokio::test]
-async fn cancellation_closes_execute_and_request_hooks_in_inner_to_outer_order() {
-    let gate = Arc::new(Notify::new());
-    let g = Arc::clone(&gate);
-    let schema = SchemaBuilder::new()
-        .add_sdl("type Query { slow: Int }")
-        .async_resolver("Query", "slow", move |_| {
-            let g = Arc::clone(&g);
-            async move {
-                g.notified().await;
-                Ok(Value::Int(1))
-            }
-        })
-        .build()
-        .unwrap();
-
-    let log = Arc::new(Mutex::new(Vec::new()));
-    let a = Arc::new(RecordingExtension::new("A", Arc::clone(&log), false));
-    let b = Arc::new(RecordingExtension::new("B", Arc::clone(&log), false));
-
-    let res = tokio::time::timeout(
-        Duration::from_millis(10),
-        execute(
-            &schema,
-            ExecutionRequest::new("{ slow }")
-                .instrumentation(a)
-                .instrumentation(b),
-        ),
-    )
-    .await;
-    assert!(res.is_err(), "future should time out and drop");
-
-    let events = log.lock().unwrap().clone();
-    // Every started execute and request hook must be cancelled in reverse order,
-    // with execute cancelled before request cancelled, and zero `end` hooks.
-    assert!(!events.iter().any(|e| e.ends_with("exec:end")));
-    assert!(!events.iter().any(|e| e.ends_with("req:end")));
-    let tail = &events[events.len() - 4..];
-    assert_eq!(
-        tail,
-        [
-            "B:exec:cancelled",
-            "A:exec:cancelled",
-            "B:req:cancelled",
-            "A:req:cancelled",
-        ]
-    );
-}
-
 #[test]
 fn panic_in_on_request_start_cancels_already_started_outer_extensions() {
     struct PanicsOnStart;

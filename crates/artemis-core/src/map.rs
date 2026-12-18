@@ -1471,14 +1471,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn ordered_map_preserves_size() {
-        assert_eq!(
-            std::mem::size_of::<OrderedMap<String, crate::Value>>(),
-            32,
-            "OrderedMap<String, Value> must remain 32 bytes"
-        );
-    }
+    const _: () = assert!(
+        std::mem::size_of::<OrderedMap<String, crate::Value>>() == 32,
+        "OrderedMap<String, Value> must remain 32 bytes"
+    );
 
     #[test]
     fn ordered_map_preserves_mode_invariant_across_insert_remove_and_clear() {

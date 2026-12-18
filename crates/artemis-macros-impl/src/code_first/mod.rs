@@ -19,16 +19,6 @@ pub fn object(attr: TokenStream, item: TokenStream) -> TokenStream {
     object::expand(attr, item)
 }
 
-/// `#[derive(Union)]` (same expansion as [`crate::derive_union`]).
-pub fn derive_union(item: TokenStream) -> TokenStream {
-    crate::derive::union(item)
-}
-
-/// `#[derive(Interface)]` (same expansion as [`crate::derive_interface`]).
-pub fn derive_interface(item: TokenStream) -> TokenStream {
-    crate::derive::interface(item)
-}
-
 /// Path to `artemis_code_first` (`::artemis_code_first` or custom `crate = ...`).
 #[derive(Clone)]
 pub(crate) struct CfCrate(Option<Type>);

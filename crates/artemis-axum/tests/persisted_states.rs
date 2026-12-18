@@ -1,11 +1,8 @@
 //! Regression tests for the findings of `spec/HttpRequest.tla`'s persisted
 //! operations rows (`spec/README.md`, "Persisted operations"): each test
 //! drives the real transport through the counterexample the model checker
-//! printed. P-1 to P-3 failed before the fix. O-1 and O-2, found by the
-//! same model, needed the server's help: they were `#[ignore]`d until the
-//! request carried the operation types a GET may run
-//! (`Request::allowed_operations`) and the executor refused a mutation
-//! after selecting it. Both failed before that fix.
+//! printed. P-1 and P-2 failed before the fix; O-1 and O-2 are covered
+//! exhaustively in `tests/get_mutation_guard.rs`.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -174,16 +171,15 @@ async fn the_extractor_refuses_a_persisted_mutation_over_get() {
         .route("/graphql", get(handler).post(handler))
         .with_state(server);
 
-    for uri in ["/graphql?documentId=bump-op", "/graphql?documentId=bump-op"] {
-        let (status, headers, body) = send_to(app.clone(), get_req(uri)).await;
-        assert_eq!(
-            status,
-            StatusCode::METHOD_NOT_ALLOWED,
-            "{}",
-            body.to_json_string()
-        );
-        assert_eq!(headers.get(ALLOW).unwrap(), "POST");
-    }
+    let (status, headers, body) =
+        send_to(app.clone(), get_req("/graphql?documentId=bump-op")).await;
+    assert_eq!(
+        status,
+        StatusCode::METHOD_NOT_ALLOWED,
+        "{}",
+        body.to_json_string()
+    );
+    assert_eq!(headers.get(ALLOW).unwrap(), "POST");
     let head = Request::head("/graphql?documentId=bump-op")
         .header(ACCEPT, "application/graphql-response+json")
         .body(Body::empty())
@@ -236,88 +232,6 @@ async fn the_extractor_refuses_an_apq_mutation_over_get() {
     );
     assert_eq!(headers.get(ALLOW).unwrap(), "POST");
     assert_eq!(bumps.load(Ordering::SeqCst), 1, "the mutation ran over GET");
-}
-
-/// O-1: the GET mutation check peeks the APQ cache when the request is
-/// decoded and the server resolves the hash again when it executes. A hash
-/// that is registered in between (here while an async context hook awaits;
-/// in production by a concurrent POST, see `tests/get_mutation_race.rs`)
-/// was a mutation executed over GET. Now the server refuses it, and the
-/// answer is the decode-time check's.
-#[tokio::test]
-async fn a_mutation_registered_between_the_check_and_execution_is_not_run_over_get() {
-    let bumps = Arc::new(AtomicUsize::new(0));
-    let server = builder(&bumps).apq(ApqConfig::default()).build().unwrap();
-    let ext = format!(
-        r#"{{"persistedQuery":{{"version":1,"sha256Hash":"{}"}}}}"#,
-        sha256_hex(BUMP.as_bytes())
-    );
-    let register = GraphQL::new(server.clone());
-    let register_body = format!(r#"{{"query":"{BUMP}","extensions":{ext}}}"#);
-    // The hook registers the mutation (as a concurrent POST would) after
-    // the GET passed its check.
-    let service = GraphQL::new(server).context(move |parts, request| {
-        let register = register.clone();
-        let body = register_body.clone();
-        async move {
-            if parts.method == http::Method::GET {
-                let (status, _, _) = send_to(register, post(&body)).await;
-                assert_eq!(status, StatusCode::OK);
-            }
-            Ok(request)
-        }
-    });
-    let (status, _, body) = send_to(
-        service,
-        get_req(&format!("/graphql?extensions={}", encode(&ext))),
-    )
-    .await;
-    // One run: the registering POST. The GET must not run it again.
-    assert_eq!(
-        bumps.load(Ordering::SeqCst),
-        1,
-        "{status} {}",
-        body.to_json_string()
-    );
-    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
-}
-
-/// O-2: a custom `REQUEST`-phase instrumentation that resolves `documentId`
-/// itself (what `Server::handles_persisted_requests` advertises) is opaque
-/// to the transport's GET check, which can only peek the built-in store.
-/// It used to run the mutation; now the server refuses it.
-#[tokio::test]
-async fn a_custom_resolver_does_not_run_a_mutation_over_get() {
-    use artemis_core::{Instrumentation, InstrumentationPhases, RequestAction, RequestContext};
-
-    struct Resolver;
-    impl Instrumentation for Resolver {
-        fn phases(&self) -> InstrumentationPhases {
-            InstrumentationPhases::REQUEST
-        }
-        fn supplies_documents(&self) -> bool {
-            true
-        }
-        fn on_request_start(&self, ctx: &mut RequestContext<'_>) -> RequestAction {
-            if ctx.document_id() == Some("bump-op") {
-                ctx.set_query(BUMP);
-            }
-            RequestAction::Continue
-        }
-    }
-
-    let bumps = Arc::new(AtomicUsize::new(0));
-    let server = builder(&bumps).instrumentation(Resolver).build().unwrap();
-    assert!(server.handles_persisted_requests());
-    let (status, _, body) =
-        send_to(GraphQL::new(server), get_req("/graphql?documentId=bump-op")).await;
-    assert_eq!(
-        bumps.load(Ordering::SeqCst),
-        0,
-        "{status} {}",
-        body.to_json_string()
-    );
-    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
 }
 
 /// The WebSocket transport applies the same rule as HTTP

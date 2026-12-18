@@ -44,7 +44,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use artemis_core::incremental::{ItemStream, item_stream};
 use artemis_core::{
     ExecutionInfo, ExecutionRequest, ExecutionResponse, FieldError, Instrumentation, OrderedMap,
-    SchemaBuilder, Value, execute, subscription,
+    SchemaBuilder, Value, execute,
 };
 use incremental_support::execute_incremental;
 
@@ -572,8 +572,3 @@ async fn instrumentation_sees_one_execution_per_unit() {
 }
 
 use artemis_core::Stream as _;
-
-#[allow(dead_code)]
-fn _iter_is_reexported() -> artemis_core::subscription::Iter<std::vec::IntoIter<i32>> {
-    subscription::iter(vec![1])
-}

@@ -1,6 +1,6 @@
-//! Compile-fail diagnostics for the unified derives imported through
-//! `artemis-code-first` (`SimpleObject`, `InputObject`, `Enum`, `Scalar`) and
-//! the code-first-only derives (`Union`, `Interface`).
+//! Compile-fail diagnostics for the six unified derives imported through
+//! `artemis-code-first` (`SimpleObject`, `InputObject`, `Enum`, `Scalar`,
+//! `Union`, `Interface`).
 #![allow(unused)]
 
 use artemis_code_first::{Enum, InputObject, Interface, Scalar, SimpleObject, Union};

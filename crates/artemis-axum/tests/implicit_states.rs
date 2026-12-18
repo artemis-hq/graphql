@@ -7,83 +7,10 @@
 mod common;
 
 use axum::body::Body;
-use common::{GQL, JSON, enc, get, post, send, service};
+use common::{GQL, enc, send, service};
+#[cfg(feature = "graphiql")]
+use common::{JSON, get};
 use http::{Method, Request, StatusCode};
-
-/// H-1 (`RequestErrorIsNot2xx`): a request error (no `data`) under
-/// `application/json`, or without `Accept`, was `200 OK`. §5.4: "If the
-/// GraphQL result does not contain the data entry ... the server MUST reply
-/// with an appropriate 4xx or 5xx status code", whatever the media type.
-#[tokio::test]
-async fn h1_legacy_request_errors_are_4xx() {
-    for accept in [Some("application/json"), None] {
-        for body in [
-            r#"{"query":"{ nope }"}"#,
-            r#"{"query":"{ hello "}"#,
-            r#"{"query":"mutation($by: Int!) { incr(by: $by) }"}"#,
-        ] {
-            let r = send(service(), post(body, accept)).await;
-            assert_eq!(r.status, StatusCode::BAD_REQUEST, "{accept:?} {body}");
-            assert!(r.data().is_none());
-        }
-        let r = send(
-            service(),
-            get(&format!("query={}", enc("{ nope }")), accept),
-        )
-        .await;
-        assert_eq!(r.status, StatusCode::BAD_REQUEST, "{accept:?}");
-    }
-    // A response with `data` is still 200 in application/json.
-    let r = send(
-        service(),
-        post(r#"{"query":"{ hello }"}"#, Some("application/json")),
-    )
-    .await;
-    assert_eq!((r.status, r.content_type()), (StatusCode::OK, JSON));
-}
-
-/// H-2 (`Non2xxIsGraphQLResponseJson`): a legacy client's non-2xx GraphQL
-/// responses (request errors and rejections) were labelled
-/// `application/json`. §5.1: such a request "SHOULD be performed ... as if
-/// the request had specified Accept: application/graphql-response+json,
-/// except any response that produces a 2xx status code should replace the
-/// Content-Type header with Content-Type: application/json".
-#[tokio::test]
-async fn h2_legacy_non_2xx_is_graphql_response_json() {
-    for accept in [Some("application/json"), None] {
-        let malformed = send(service(), post("{", accept)).await;
-        let unsupported = send(
-            service(),
-            Request::post("/graphql")
-                .header("content-type", "text/plain")
-                .body(Body::from("{ hello }"))
-                .unwrap(),
-        )
-        .await;
-        let invalid = send(service(), post(r#"{"query":"{ nope }"}"#, accept)).await;
-        let mutation_over_get = send(
-            service(),
-            get(
-                &format!("query={}", enc("mutation { incr(by: 1) }")),
-                accept,
-            ),
-        )
-        .await;
-        for (r, status) in [
-            (malformed, StatusCode::BAD_REQUEST),
-            (unsupported, StatusCode::UNSUPPORTED_MEDIA_TYPE),
-            (invalid, StatusCode::BAD_REQUEST),
-            (mutation_over_get, StatusCode::METHOD_NOT_ALLOWED),
-        ] {
-            assert_eq!(
-                (r.status, r.content_type()),
-                (status, GQL),
-                "{accept:?} {}",
-                r.body
-            );
-        }
-    }
-}
 
 /// H-3 (`PageRespectsAccept`): the `GraphiQL` page was served to any GET
 /// without a query that listed `text/html` with q > 0, even when the

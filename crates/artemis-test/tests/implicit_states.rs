@@ -12,8 +12,8 @@ use std::thread;
 use std::time::Duration;
 
 use artemis_core::ExecutionResponse;
+use artemis_server::Server;
 use artemis_server::stream::{self, Stream};
-use artemis_server::{Server, Value};
 use artemis_test::{Tester, block_on, merge_incremental};
 
 fn panic_message(f: impl FnOnce()) -> String {
@@ -264,7 +264,6 @@ fn a_child_announced_with_its_parents_data_is_accepted() {
         merged.to_json_string(),
         r#"{"data":{"a":1,"o":{"x":1,"l":[1,2],"y":2}}}"#
     );
-    let _ = Value::Null;
 }
 
 // ---------------------------------------------------------------------------
@@ -272,9 +271,13 @@ fn a_child_announced_with_its_parents_data_is_accepted() {
 
 #[cfg(feature = "http")]
 mod http_readers {
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
     use super::panic_message;
     use artemis_test::http::HttpTester;
     use axum::Router;
+    use axum::body::{Body, Bytes};
     use axum::http::{StatusCode, header};
     use axum::routing::post;
 
@@ -349,26 +352,46 @@ mod http_readers {
         assert!(message.contains("without `complete`"), "{message}");
     }
 
-    /// E-5: events after `complete` were returned by `SseStream` as more
-    /// responses.
+    /// A body in two frames, split inside a two-byte character.
+    struct Split(Vec<Bytes>);
+
+    impl super::Stream for Split {
+        type Item = Result<Bytes, std::io::Error>;
+
+        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            if self.0.is_empty() {
+                Poll::Ready(None)
+            } else {
+                Poll::Ready(Some(Ok(self.0.remove(0))))
+            }
+        }
+    }
+
+    /// E-3: an event stream frame boundary inside a multi-byte character
+    /// panicked ("a UTF-8 event stream") on a valid stream.
     #[tokio::test]
-    async fn e5_an_event_after_complete_is_reported() {
-        let http = body(
-            200,
-            "text/event-stream",
-            "event: next\ndata: {\"data\":{\"a\":1}}\n\nevent: complete\ndata:\n\nevent: next\ndata: {\"data\":{\"a\":2}}\n\n",
-        );
+    async fn e3_a_character_split_across_frames_is_read() {
+        let event =
+            "event: next\ndata: {\"data\":{\"a\":\"é\"}}\n\nevent: complete\ndata:\n\n".as_bytes();
+        let at = event.iter().position(|&b| b == 0xC3).unwrap() + 1;
+        let (first, second) = event.split_at(at);
+        let first = Bytes::copy_from_slice(first);
+        let second = Bytes::copy_from_slice(second);
+        let http = HttpTester::new(Router::new().route(
+            "/graphql",
+            post(move || {
+                let (first, second) = (first.clone(), second.clone());
+                async move {
+                    (
+                        [(header::CONTENT_TYPE, "text/event-stream")],
+                        Body::from_stream(Split(vec![first, second])),
+                    )
+                }
+            }),
+        ));
         let mut s = http.post("subscription { a }").sse().await;
-        assert!(s.next_response().await.is_some());
-        let r = tokio::spawn(async move { s.next_response().await.is_none() }).await;
-        let message = r
-            .expect_err("accepted an event after `complete`")
-            .into_panic();
-        let message = message
-            .downcast_ref::<String>()
-            .cloned()
-            .unwrap_or_default();
-        assert!(message.contains("after `complete`"), "{message}");
+        s.next_response().await.unwrap().assert_data(r#"{"a":"é"}"#);
+        assert!(s.next_response().await.is_none());
     }
 
     /// E-6 (Bug 1): `SseStream::next_response` returned `None` immediately on
@@ -476,19 +499,12 @@ mod http_readers {
 
 #[cfg(feature = "ws")]
 mod ws_client {
-    use std::pin::Pin;
-    use std::task::{Context, Poll};
     use std::time::Duration;
 
     use artemis_axum::ws::GraphQLWs;
     use artemis_server::{Server, stream};
-    use artemis_test::http::HttpTester;
     use artemis_test::ws::{WsClient, WsMessage};
-    use axum::Router;
-    use axum::body::{Body, Bytes};
     use axum::extract::ws::{CloseFrame, Message};
-    use axum::http::header;
-    use axum::routing::post;
 
     fn ws() -> GraphQLWs {
         GraphQLWs::new(
@@ -637,46 +653,5 @@ mod ws_client {
         // A subsequent `recv()` must still observe the close frame, then `None`.
         assert_eq!(client.recv().await, Some(expected_close));
         assert_eq!(client.recv().await, None);
-    }
-
-    /// A body in two frames, split inside a two-byte character.
-    struct Split(Vec<&'static [u8]>);
-
-    impl futures_core::Stream for Split {
-        type Item = Result<Bytes, std::io::Error>;
-
-        fn poll_next(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            if self.0.is_empty() {
-                Poll::Ready(None)
-            } else {
-                Poll::Ready(Some(Ok(Bytes::from_static(self.0.remove(0)))))
-            }
-        }
-    }
-
-    /// E-3: an event stream frame boundary inside a multi-byte character
-    /// panicked ("a UTF-8 event stream") on a valid stream.
-    #[tokio::test]
-    async fn e3_a_character_split_across_frames_is_read() {
-        let event =
-            "event: next\ndata: {\"data\":{\"a\":\"é\"}}\n\nevent: complete\ndata:\n\n".as_bytes();
-        let at = event.iter().position(|&b| b == 0xC3).unwrap() + 1;
-        let (first, second) = event.split_at(at);
-        let (first, second): (&'static [u8], &'static [u8]) = (
-            Box::leak(first.to_vec().into_boxed_slice()),
-            Box::leak(second.to_vec().into_boxed_slice()),
-        );
-        let http = HttpTester::new(Router::new().route(
-            "/graphql",
-            post(move || async move {
-                (
-                    [(header::CONTENT_TYPE, "text/event-stream")],
-                    Body::from_stream(Split(vec![first, second])),
-                )
-            }),
-        ));
-        let mut s = http.post("subscription { a }").sse().await;
-        s.next_response().await.unwrap().assert_data(r#"{"a":"é"}"#);
-        assert!(s.next_response().await.is_none());
     }
 }

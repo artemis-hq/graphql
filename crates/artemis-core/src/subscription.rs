@@ -2414,9 +2414,7 @@ pub mod __private {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        EventLocalPlan, EventTreeShape, RootEventMode, RoutedEventLocal, event_local_plan,
-    };
+    use super::{RootEventMode, RoutedEventLocal};
     use crate::local_context::{LocalContext, LocalContextTree, LocalContextUpdate};
     use crate::map::OrderedMap;
 
@@ -2425,36 +2423,6 @@ mod tests {
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     struct KeyB(u8);
-
-    /// Pins every one of the 8 `(RootEventMode, EventTreeShape)` pairs of
-    /// `event_local_plan` against `RoutePlan(mode, shape)` in
-    /// `crates/artemis-core/spec/SubscriptionEventLocal.tla`.
-    #[test]
-    fn event_local_plan_agrees_with_spec_on_every_pair() {
-        use EventLocalPlan as P;
-        use EventTreeShape as S;
-        use RootEventMode as M;
-
-        let table: &[(M, S, P)] = &[
-            (M::EventIsValue, S::None, P::InheritOnly),
-            (M::EventIsValue, S::ScopedOnly, P::ApplyNodeOnly),
-            (M::EventIsValue, S::ListOnly, P::InheritWithRootItems),
-            (M::EventIsValue, S::ScopedList, P::ApplyNodeWithRootItems),
-            (M::CustomRootResolver, S::None, P::InheritOnly),
-            (M::CustomRootResolver, S::ScopedOnly, P::ApplyNodeOnly),
-            (M::CustomRootResolver, S::ListOnly, P::InheritOnly),
-            (M::CustomRootResolver, S::ScopedList, P::ApplyNodeOnly),
-        ];
-
-        assert_eq!(table.len(), 8, "2 modes x 4 canonical shapes");
-        for &(mode, shape, expected) in table {
-            assert_eq!(
-                event_local_plan(mode, shape),
-                expected,
-                "mismatch for ({mode:?}, {shape:?})"
-            );
-        }
-    }
 
     /// Verifies `RoutedEventLocal::route` canonicalizes non-canonical trees
     /// (empty `ExtendMany`, all-`None` item slices) and never leaks

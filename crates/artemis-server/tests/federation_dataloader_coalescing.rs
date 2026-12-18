@@ -199,11 +199,9 @@ impl BatchLoader for ExperienceBlockDataLoader {
         let keys = keys.to_vec();
         let blocks = self.blocks.clone();
         async move {
-            // Each experience loads 1,500 child blocks via `load_many_ordered` (`max_batch_size = 200`)
-            // plus a shared root block key so multiple experiences coalesce.
+            // Each experience loads 1,500 child blocks via `load_many_ordered` (`max_batch_size = 200`).
             let mut out = HashMap::with_capacity(keys.len());
-            if keys.len() == 1 {
-                let id = &keys[0];
+            for id in &keys {
                 let child_keys: Vec<String> = (1..=1500).map(|i| format!("child-{i}")).collect();
                 let children = blocks.load_many_ordered(child_keys).await?;
                 let child_vals: Vec<Value> = children
@@ -218,24 +216,6 @@ impl BatchLoader for ExperienceBlockDataLoader {
                         ("blocks", Value::List(child_vals)),
                     ]),
                 );
-            } else {
-                let block_keys: Vec<String> =
-                    keys.iter().map(|k| format!("exp-block-{k}")).collect();
-                let loaded = blocks.load_many(block_keys).await?;
-                for id in keys {
-                    let b = loaded
-                        .get(&format!("exp-block-{id}"))
-                        .cloned()
-                        .unwrap_or(Value::Null);
-                    out.insert(
-                        id.clone(),
-                        Value::object([
-                            ("__typename", Value::from("ExperienceBlock")),
-                            ("id", Value::String(id)),
-                            ("blocks", Value::List(vec![b])),
-                        ]),
-                    );
-                }
             }
             Ok(out)
         }

@@ -57,7 +57,6 @@ impl Drop for StallingBody {
     }
 }
 
-#[cfg(any(feature = "sse", feature = "ws"))]
 #[tokio::test(start_paused = true)]
 async fn http_execution_timeout_returns_504_and_uses_tokio_timer_under_paused_time() {
     use artemis_core::timeout::REQUEST_TIMEOUT_MESSAGE;

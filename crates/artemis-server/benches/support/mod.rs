@@ -6,7 +6,7 @@
 //! application without the framework would. The difference between the two
 //! is the framework's "abstraction tax".
 
-#![allow(dead_code, unreachable_pub, clippy::missing_panics_doc)]
+#![allow(dead_code, unreachable_pub)]
 
 use std::collections::HashMap;
 use std::future::Future;

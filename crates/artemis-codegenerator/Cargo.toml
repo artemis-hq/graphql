@@ -28,7 +28,7 @@ artemis-bench = { workspace = true }
 artemis-dataloader = { workspace = true }
 artemis-server = { workspace = true }
 criterion = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 trybuild = { workspace = true }
 
 [[bench]]

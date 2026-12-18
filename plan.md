@@ -27,13 +27,13 @@ parser and dataloader crates.
 | `artemis-federation` | Subgraph spec: `_service`, `_entities`, federation directives | federation-jvm |
 | `artemis-server` | Schema-first framework: SDL plus resolver registration | DGS / Spring GraphQL |
 | `artemis-macros-impl` | Shared `proc_macro2` expansion logic for Artemis proc-macro crates | — |
-| `artemis-schema-first` | Schema-first proc macros for resolvers, entities and unified derives (`SimpleObject`, `InputObject`, `Enum`, `Scalar`) | DGS annotations |
-| `artemis-code-first` | Code-first schema construction (`Schema`, `SchemaBuilder`, re-exported macros and unified derives) | async-graphql / GraphQL Kotlin |
-| `artemis-code-first-macros` | Code-first proc macros (`#[object]`, `Union`, `Interface`) | — |
+| `artemis-schema-first` | Schema-first proc macros for resolvers, entities and the six unified derives (`SimpleObject`, `InputObject`, `Enum`, `Scalar`, `Union`, `Interface`) | DGS annotations |
+| `artemis-code-first` | Code-first schema construction (`Schema`, `SchemaBuilder`, `#[object]`, and re-exported unified derives) | async-graphql / GraphQL Kotlin |
+| `artemis-code-first-macros` | Code-first proc macro (`#[object]`) | — |
 | `artemis-codegenerator` | `build.rs` codegen from SDL to Rust types and resolver traits | DGS codegen |
-| `artemis-axum` | HTTP transport | Spring MVC / WebFlux layer |
+| `artemis-axum` | HTTP, SSE, WebSocket, and multipart transport | Spring MVC / WebFlux layer |
 | `artemis-opentelemetry` | Optional OpenTelemetry tracing instrumentation (API crate only) | Micrometer / OTel GraphQL instrumentation |
-| `artemis-test` | Test helpers (later) | DGS test utilities |
+| `artemis-test` | In-process test helpers, assertions, federation, streams, and HTTP/SSE/WS clients | DGS test utilities |
 
 ### Dependency graph
 
@@ -61,7 +61,7 @@ A single Cargo workspace:
 ```
 Cargo.toml            # workspace, shared lints, profiling profile, dependency versions
 crates/
-  artemis-parser/     # each crate includes benches/ for its latency & profiling harness
+  artemis-parser/     # runtime, macro, codegen, and test crates include benches/
   artemis-core/
   artemis-dataloader/
   artemis-federation/
@@ -73,9 +73,16 @@ crates/
   artemis-codegenerator/
   artemis-axum/
   artemis-opentelemetry/
+  artemis-test/
 bench/                # internal (publish = false) shared corpora, profiling helpers, cross-crate suites
+conformance/
+  graphql-tla/        # external GraphQL spec conformance adapter
+docs/                 # guides compiled as doc tests
 examples/
-  subgraph/           # a federated subgraph, used as the end-to-end test
+  subgraph/           # a federated subgraph (runtime API), used as the end-to-end test
+  subgraph-macros/    # same subgraph via artemis-schema-first
+  subgraph-codegen/   # same subgraph via artemis-codegenerator
+  subgraph-code-first/ # same subgraph via artemis-code-first
 ```
 
 ## Crate scope
@@ -103,7 +110,7 @@ examples/
 - Instrumentation hooks (tracing, field timing, complexity and depth limits).
 - A dynamic resolver interface (the graphql-java `DataFetcher` equivalent) that
   the server crate and macros target.
-- Later: `@defer` and `@stream`.
+- Incremental delivery (`@defer` and `@stream`).
 
 ### artemis-dataloader
 
@@ -145,7 +152,8 @@ examples/
 - `#[resolver]`-style attributes that generate registration code and argument
   extraction.
 - `#[entity]` for federation reference resolvers.
-- Derives for input objects, enums and scalars.
+- Derives for output objects (`SimpleObject`), input objects, enums, scalars,
+  unions and interfaces.
 - Compile-time checks against the SDL where the schema path is known.
 
 ### artemis-codegenerator
@@ -161,12 +169,13 @@ examples/
 
 - GraphQL-over-HTTP: POST and GET, `application/graphql-response+json`.
 - Subscriptions over WebSocket (`graphql-transport-ws`) and SSE.
-- Multipart incremental delivery once core supports `@defer`.
+- Multipart incremental delivery (`multipart/mixed`) for `@defer` and `@stream`.
 - A GraphiQL or sandbox page behind a feature flag.
 
 ## Performance and profiling harness
 
-Every crate ships with its own latency and profiling harness under `benches/`
+Every runtime, macro, codegen, and test crate ships with its own latency and
+profiling harness under `benches/`
 (using `[dev-dependencies]` only, so runtime dependency boundaries like a
 dependency-free `artemis-parser` and standalone `artemis-dataloader` stay
 intact). A shared internal `bench/` crate (`publish = false`) provides common
@@ -206,8 +215,9 @@ batches), allocation counters, and percentile-reporting helpers.
 | `artemis-server` | Startup SDL load & resolver verification; per-request execution with context, DI, dataloader scoping, dynamic resolver dispatch, custom scalars, and error mapping | Framework latency & allocation delta vs raw `artemis-core` (abstraction tax), p50/p99 |
 | `artemis-schema-first` | Direct macro-expansion benches over representative token streams (resolvers, entities, derives) + `cargo build --timings`; runtime execution of macro-generated code vs hand-written `artemis-server` registrations | Macro expansion latency (µs–ms); runtime overhead delta vs hand-written API |
 | `artemis-codegenerator` | SDL-to-Rust code generation across small, medium, and large schemas; runtime execution through generated resolver traits/types vs dynamic `artemis-server` | Build-time generation latency & memory; runtime overhead delta vs dynamic API |
-| `artemis-axum` | In-process `tower::Service` calls and loopback HTTP concurrency tests: POST JSON, GET query params, `application/graphql-response+json` encoding, error responses, and (later) WS/SSE frame throughput | Latency percentiles (p50/p95/p99/p99.9), req/s, transport/JSON delta vs `artemis-server` |
+| `artemis-axum` | In-process `tower::Service` calls and loopback HTTP concurrency tests: POST JSON, GET query params, `application/graphql-response+json` encoding, error responses, WS/SSE frame throughput, and multipart incremental delivery | Latency percentiles (p50/p95/p99/p99.9), req/s, transport/JSON delta vs `artemis-server` |
 | `artemis-opentelemetry` | Query execution uninstrumented vs OpenTelemetry spans (`FieldSpans::Off`, `Resolvers`, `All`) with no-op SDK provider | Latency (µs) and allocs/field delta vs uninstrumented execution |
+| `artemis-test` | In-process `Tester` / `HttpTester` / `WsClient` harness overhead vs direct `artemis-server` and `artemis-axum` | Harness latency, allocs/op, and tail latency |
 
 ## Milestones
 

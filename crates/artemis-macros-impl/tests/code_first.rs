@@ -462,7 +462,7 @@ fn invalid_directives_at_wrong_sites_are_rejected() {
         "key accepted on parameter:\n{bad_param_dir}"
     );
 
-    let bad_union_dir = code_first::derive_union(quote! {
+    let bad_union_dir = artemis_macros_impl::derive_union(quote! {
         #[graphql(key = "id")]
         enum SearchHit {
             Book(Book),
@@ -474,7 +474,7 @@ fn invalid_directives_at_wrong_sites_are_rejected() {
         "key accepted on Union:\n{bad_union_dir}"
     );
 
-    let bad_iface_dir = code_first::derive_interface(quote! {
+    let bad_iface_dir = artemis_macros_impl::derive_interface(quote! {
         #[graphql(one_of, field(name = "id", ty = "String"))]
         enum Node {
             Book(Book),
@@ -503,7 +503,7 @@ fn default_and_default_sdl_together_are_rejected() {
         "default + default_sdl on param silently accepted:\n{obj_out}"
     );
 
-    let iface_out = code_first::derive_interface(quote! {
+    let iface_out = artemis_macros_impl::derive_interface(quote! {
         #[graphql(field(
             name = "f",
             ty = "i64",
@@ -522,7 +522,7 @@ fn default_and_default_sdl_together_are_rejected() {
 
 #[test]
 fn union_and_interface_errors_emit_fallback_impls() {
-    let u = code_first::derive_union(quote! {
+    let u = artemis_macros_impl::derive_union(quote! {
         enum BadUnion { Unit }
     })
     .to_string();
@@ -537,7 +537,7 @@ fn union_and_interface_errors_emit_fallback_impls() {
     );
     assert!(u.contains("IntoValue"), "missing fallback IntoValue:\n{u}");
 
-    let i = code_first::derive_interface(quote! {
+    let i = artemis_macros_impl::derive_interface(quote! {
         enum BadInterface { Named { id: String } }
     })
     .to_string();

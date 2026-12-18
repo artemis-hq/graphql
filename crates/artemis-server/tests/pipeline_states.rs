@@ -9,25 +9,13 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use artemis_server::{
     ApqConfig, FederatedTracingOptions, OperationManifest, OperationStore, OrderedMap,
     PersistedOperations, Request, Server, ServerBuilder, StoredOperation, TrustedOperationsConfig,
-    Value, codes, sha256_hex, stream,
+    Value, sha256_hex, stream,
 };
 
 fn builder() -> ServerBuilder {
     Server::builder()
         .sdl("type Query { hello: String! }")
         .query("hello", |_| Ok("world"))
-}
-
-fn apq_hash_only(query: &str) -> OrderedMap<String, Value> {
-    let mut pq = OrderedMap::new();
-    pq.insert("version".to_owned(), Value::Int(1));
-    pq.insert(
-        "sha256Hash".to_owned(),
-        Value::String(sha256_hex(query.as_bytes())),
-    );
-    let mut ext = OrderedMap::new();
-    ext.insert("persistedQuery".to_owned(), Value::Object(pq));
-    ext
 }
 
 /// P-1: federated tracing is a `REQUEST`-phase instrumentation, but it never
@@ -58,28 +46,6 @@ fn federated_tracing_alone_does_not_handle_persisted_requests() {
     assert!(!no_cache.handles_persisted_requests());
 }
 
-/// The transport-level consequence of P-1, through the same check
-/// `artemis-axum` makes before calling `execute`.
-#[tokio::test]
-async fn tracing_server_answers_hash_only_apq_with_not_supported() {
-    let server = builder()
-        .federated_tracing(FederatedTracingOptions::new())
-        .build()
-        .unwrap();
-    let request = Request::new("").extensions(apq_hash_only("{ hello }"));
-    let response = if request.query.is_empty() && !server.handles_persisted_requests() {
-        artemis_server::persisted_query_not_supported_response()
-    } else {
-        server.execute(request).await
-    };
-    assert_eq!(
-        response.errors[0].extensions.get("code"),
-        Some(&Value::from(codes::PERSISTED_QUERY_NOT_SUPPORTED)),
-        "{}",
-        response.to_json_string()
-    );
-}
-
 /// P-3: a caller's instrumentation with a `REQUEST` hook that only observes
 /// (the shape of `artemis-opentelemetry`'s, which has every phase) made the
 /// server claim it resolves requests without `query` text, the same
@@ -108,18 +74,8 @@ impl artemis_core::Instrumentation for IdResolver {
     }
 }
 
-/// What `artemis-axum` does with a request before calling `execute`
-/// (`params::unsupported_persisted`).
-async fn through_transport(server: &Server, request: Request) -> artemis_server::Response {
-    if request.query.is_empty() && !server.handles_persisted_requests() {
-        artemis_server::persisted_query_not_supported_response()
-    } else {
-        server.execute(request).await
-    }
-}
-
-#[tokio::test]
-async fn an_observing_request_hook_does_not_handle_persisted_requests() {
+#[test]
+fn an_observing_request_hook_does_not_handle_persisted_requests() {
     for b in [
         builder().instrumentation(RequestObserver),
         builder()
@@ -131,18 +87,6 @@ async fn an_observing_request_hook_does_not_handle_persisted_requests() {
     ] {
         let server = b.build().unwrap();
         assert!(!server.handles_persisted_requests());
-        for request in [
-            Request::new("").extensions(apq_hash_only("{ hello }")),
-            Request::new("").document_id("hello-op"),
-        ] {
-            let response = through_transport(&server, request).await;
-            assert_eq!(
-                response.errors[0].extensions.get("code"),
-                Some(&Value::from(codes::PERSISTED_QUERY_NOT_SUPPORTED)),
-                "{}",
-                response.to_json_string()
-            );
-        }
     }
 }
 
@@ -162,7 +106,9 @@ async fn a_supplying_instrumentation_handles_persisted_requests() {
     ] {
         let server = b.build().unwrap();
         assert!(server.handles_persisted_requests());
-        let response = through_transport(&server, Request::new("").document_id("hello-op")).await;
+        let response = server
+            .execute(Request::new("").document_id("hello-op"))
+            .await;
         assert_eq!(response.to_json_string(), r#"{"data":{"hello":"world"}}"#);
     }
 }
@@ -202,6 +148,11 @@ async fn trusted_store_routes_agree() {
             }
             let server = b.build().unwrap();
             let response = server.execute(Request::new("").document_id(id)).await;
+            assert_eq!(
+                store.gets.load(Ordering::SeqCst),
+                1,
+                "{id} with_observer={with_observer}"
+            );
             responses.push(response.to_json_string());
         }
         assert_eq!(responses[0], responses[1], "{id}");

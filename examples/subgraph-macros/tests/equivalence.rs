@@ -11,7 +11,7 @@ use std::sync::Arc;
 #[path = "../../subgraph/tests/support/streaming.rs"]
 mod streaming;
 
-use artemis_example_subgraph::{Inventory, USER_HEADER, Viewer};
+use artemis_example_subgraph::{Inventory, Viewer};
 use artemis_server::Id;
 use artemis_test::{ExpectedError, TestResponse, Tester};
 
@@ -237,7 +237,6 @@ async fn spot_checks() {
     side.tester
         .assert_subgraph_sdl(&[artemis_example_subgraph::SCHEMA])
         .await;
-    assert!(USER_HEADER.starts_with("x-"));
 }
 
 /// The `stockChanged` subscription over both transports (SSE and

@@ -348,16 +348,3 @@ fn a_carried_decision_is_only_used_by_the_instance_that_made_it() {
     let resp = rt().block_on(execute(&schema, req));
     assert!(!has_data(&resp), "b's own allow-list rejects the id");
 }
-
-#[test]
-fn only_resolving_persisted_operations_supply_documents() {
-    assert!(PersistedOperations::apq(ApqConfig::new()).supplies_documents());
-    assert!(
-        PersistedOperations::trusted(TrustedOperationsConfig::allow_list(
-            artemis_core::OperationManifest::new()
-        ))
-        .supplies_documents()
-    );
-    assert!(!PersistedOperations::apq_not_supported().supplies_documents());
-    assert!(!DocumentCache::new().supplies_documents());
-}

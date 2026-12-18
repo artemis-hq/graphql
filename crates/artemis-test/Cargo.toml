@@ -57,14 +57,14 @@ futures-core = { workspace = true, optional = true }
 futures-sink = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 http-body-util = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["rt"] }
 tower = { workspace = true, optional = true }
 
 [dev-dependencies]
 artemis-bench = { workspace = true }
-artemis-axum = { workspace = true, features = ["sse"] }
+artemis-axum = { workspace = true }
 criterion = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 
 [[bench]]
 name = "overhead"

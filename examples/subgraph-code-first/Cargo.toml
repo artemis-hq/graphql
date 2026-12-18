@@ -19,13 +19,12 @@ artemis-dataloader = { workspace = true }
 artemis-example-subgraph = { path = "../subgraph" }
 artemis-server = { workspace = true }
 axum = { workspace = true, features = ["http1", "tokio"] }
-tokio = { workspace = true, features = ["net", "signal"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
 
 [dev-dependencies]
-artemis-core = { workspace = true }
 artemis-test = { workspace = true, features = ["ws"] }
 bytes = { workspace = true }
-futures-util = { workspace = true }
+futures-util = { workspace = true, features = ["sink"] }
 http = { workspace = true }
 http-body-util = { workspace = true }
 hyper = { workspace = true, features = ["client", "http1"] }

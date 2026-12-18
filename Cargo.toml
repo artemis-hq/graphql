@@ -67,8 +67,9 @@ futures-core = { version = "0.3", default-features = false }
 # through it; axum's `WebSocket` implements it). Already in every axum build
 # through futures-util.
 futures-sink = { version = "0.3", default-features = false }
-# Test and bench WebSocket clients (SinkExt / StreamExt over the client).
-futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+# Shared futures combinators (artemis-server uses `FutureExt`/`StreamExt`
+# only; test/bench WebSocket clients add `sink` on their own dependency).
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tokio-tungstenite = "0.29"
 http = "1"
 http-body = "1"
@@ -94,7 +95,9 @@ base64 = "0.22"
 prost = "0.14"
 criterion = { version = "0.5", features = ["html_reports"] }
 hdrhistogram = "7.5"
-tokio = { version = "1", features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+# Library crates enable only the minimal features they need (`sync`, `time`,
+# or `rt`); dev-dependencies and examples add `rt-multi-thread`, `macros`, etc.
+tokio = { version = "1", default-features = false }
 
 [profile.profiling]
 inherits = "release"

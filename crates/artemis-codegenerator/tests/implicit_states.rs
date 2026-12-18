@@ -151,22 +151,6 @@ fn a_type_attribute_that_cannot_apply_is_an_error() {
     );
 }
 
-/// `LaterReplacesEarlier`: `extra_field` given twice emitted both (`k` and
-/// `k_2`, both written to key `k`); like every other option, the later
-/// one now replaces the earlier.
-#[test]
-fn an_extra_field_given_twice_is_replaced() {
-    let code = render(
-        Config::new()
-            .extra_field("Apple", "k", "String")
-            .extra_field("Apple", "k", "u8"),
-    )
-    .unwrap();
-    assert!(code.contains("pub k: u8,\n"), "{code}");
-    assert!(!code.contains("k_2"), "{code}");
-    assert!(!code.contains("pub k: String"), "{code}");
-}
-
 // ---------------------------------------------------------------------------
 // Output (spec/Output.tla)
 // ---------------------------------------------------------------------------

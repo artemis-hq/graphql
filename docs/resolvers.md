@@ -304,7 +304,8 @@ the `#[resolvers]` impl block when no function body is needed
 (`#[entity(Product, key = "sku", loader = ProductLoader)]` or
 `#[entity(Product, from_representation)]`), or on methods for custom logic
 (`#[entity(Product)]`, `#[entity(Product, batch)]`, or
-`#[entity_key(Product, loader = ProductLoader)]`). The four data-type derives (`SimpleObject`, `InputObject`, `Enum` and `Scalar`)
+`#[entity_key(Product, loader = ProductLoader)]`). The six data-type derives
+(`SimpleObject`, `InputObject`, `Enum`, `Scalar`, `Union` and `Interface`)
 are shared across every Artemis tier — `artemis-code-first` re-exports the exact
 same macros. Each derive emits both the `artemis-server` value conversions and
 `artemis_server::schema` metadata, so a type derived once works in runtime

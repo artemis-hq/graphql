@@ -18,23 +18,21 @@ workspace = true
 
 [features]
 default = ["macros"]
-# Re-export the code-first proc macros (`#[object]`, `Union`, `Interface`) and
-# the unified derives (`SimpleObject`, `InputObject`, `Enum`, `Scalar`).
+# Re-export the code-first `#[object]` macro and the six unified derives
+# (`SimpleObject`, `InputObject`, `Enum`, `Scalar`, `Union`, `Interface`).
 # Disable default features to use the runtime API alone.
 macros = ["dep:artemis-code-first-macros", "dep:artemis-schema-first"]
 
 [dependencies]
 artemis-code-first-macros = { workspace = true, optional = true }
-artemis-core = { workspace = true }
 artemis-parser = { workspace = true }
 artemis-schema-first = { workspace = true, optional = true }
 artemis-server = { workspace = true }
 
 [dev-dependencies]
 artemis-dataloader = { workspace = true }
-artemis-schema-first = { workspace = true }
 artemis-test = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 trybuild = { workspace = true }
 
 [[test]]

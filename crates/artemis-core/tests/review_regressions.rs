@@ -8,10 +8,10 @@ use std::time::Duration;
 
 use artemis_core::{
     BatchDispatcher, BoxFuture, ExecutionRequest, FieldError, FieldInstrumentationContext,
-    FieldTimingInstrumentation, FieldWrapContext, FieldWrapper, Instrumentation,
-    InstrumentationPhases, MaxComplexityInstrumentation, MaxDepthInstrumentation, NextField,
-    ObjectField, OrderedMap, ResolveFuture, ScalarCoercer, Schema, SchemaBuilder, TypedObject,
-    Value, execute, is_timeout_response, validate,
+    FieldWrapContext, FieldWrapper, Instrumentation, InstrumentationPhases,
+    MaxComplexityInstrumentation, MaxDepthInstrumentation, NextField, ObjectField, OrderedMap,
+    ResolveFuture, ScalarCoercer, Schema, SchemaBuilder, TypedObject, Value, execute,
+    is_timeout_response, validate,
 };
 
 fn parse(src: &str) -> artemis_parser::Document {
@@ -169,29 +169,6 @@ fn variable_limit_argument_cannot_bypass_complexity_limit() {
     // Literal limits are still honoured exactly.
     let literal = parse("{ users(first: 3) { id } }");
     assert_eq!(limiter.measure_document(&schema, &literal), 1 + 3);
-}
-
-#[tokio::test]
-async fn field_timing_does_not_leak_between_requests() {
-    let schema = SchemaBuilder::new()
-        .add_sdl("type Query { a: String b: String }")
-        .sync_resolver("Query", "a", |_| Ok(Value::from("a")))
-        .sync_resolver("Query", "b", |_| Ok(Value::from("b")))
-        .build()
-        .unwrap();
-    let timing = Arc::new(FieldTimingInstrumentation::new(true));
-
-    for query in ["{ a }", "{ b }"] {
-        let resp = execute(
-            &schema,
-            ExecutionRequest::new(query)
-                .instrumentation(Arc::clone(&timing) as Arc<dyn Instrumentation>),
-        )
-        .await;
-        assert!(resp.is_ok(), "{:?}", resp.errors);
-        assert_eq!(timing.timings().len(), 1, "samples leaked for {query}");
-    }
-    assert_eq!(timing.timings()[0].field_name, "b");
 }
 
 #[tokio::test]

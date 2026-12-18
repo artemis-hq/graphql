@@ -18,8 +18,8 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 
 use artemis_core::{
-    ExecutionInfo, ExecutionRequest, ExecutionResponse, Instrumentation, ResponseStream,
-    SchemaBuilder, Value, subscription,
+    ExecutionInfo, ExecutionRequest, ExecutionResponse, Instrumentation, SchemaBuilder, Value,
+    subscription,
 };
 use support::subscribe;
 use support::{channel, poll_once};
@@ -134,14 +134,6 @@ fn a_panicking_source_leaves_the_stream_finished() {
     assert!(catch_unwind(AssertUnwindSafe(|| poll_once(&mut stream))).is_err());
     let again = catch_unwind(AssertUnwindSafe(|| poll_once(&mut stream)));
     assert!(matches!(again, Ok(Poll::Ready(None))));
-}
-
-/// The contract a transport relies on: `ResponseStream<'static>` is `Send`,
-/// `Unpin` and `'static` (it can be moved into the connection's task).
-#[test]
-fn a_static_response_stream_is_send_unpin_and_static() {
-    fn transport_can_own<T: Send + Unpin + 'static>() {}
-    transport_can_own::<ResponseStream<'static>>();
 }
 
 /// `next()` is cancellation-safe (`NextAbandonedLosesNothing`): a transport

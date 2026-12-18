@@ -9,7 +9,6 @@
 mod streaming_support;
 
 use std::net::SocketAddr;
-use std::sync::Arc;
 use std::time::Duration;
 
 use artemis_axum::ws::{GraphQLWs, SUBPROTOCOL, close_code};
@@ -370,5 +369,4 @@ async fn a_client_that_stops_reading_stops_the_source() {
     }
     drop(client);
     settle(&probe).await;
-    let _ = Arc::clone(&probe);
 }
