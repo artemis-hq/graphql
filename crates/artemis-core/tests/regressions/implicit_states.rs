@@ -2555,3 +2555,263 @@ mod response_headers_states {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// StreamTimeout / IncrementalStream / setup cancel ordering (ST-1, ST-3)
+// ---------------------------------------------------------------------------
+
+mod stream_timeout_states {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use artemis_core::{
+        BoxFuture, Cancellation, ExecutionRequest, ExecutionResponse, Instrumentation,
+        RequestAction, RequestContext, RequestEndContext, SchemaBuilder, Timer, Value,
+        execute_incremental, is_timeout_response, subscribe,
+    };
+
+    struct TokioTimer;
+    impl Timer for TokioTimer {
+        fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()> {
+            Box::pin(tokio::time::sleep(duration))
+        }
+    }
+
+    struct SlowEndHook {
+        sleep: Duration,
+        events: Arc<Mutex<Vec<&'static str>>>,
+    }
+
+    impl Instrumentation for SlowEndHook {
+        fn on_request_start(&self, _ctx: &mut RequestContext<'_>) -> RequestAction {
+            self.events.lock().unwrap().push("req_start");
+            RequestAction::Continue
+        }
+
+        fn on_request_end(
+            &self,
+            _ctx: &RequestEndContext<'_>,
+            _response: Option<&mut ExecutionResponse>,
+        ) {
+            self.events.lock().unwrap().push("req_end");
+            std::thread::sleep(self.sleep);
+        }
+
+        fn on_request_cancelled(&self, _ctx: &RequestEndContext<'_>) {
+            self.events.lock().unwrap().push("req_cancel");
+        }
+    }
+
+    #[tokio::test]
+    async fn st1_deadline_expiring_during_on_request_end_preserves_initial_complete_payload() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Obj { x: String! } type Query { ok: String! empty: Obj }")
+            .incremental_delivery(true)
+            .sync_resolver("Query", "ok", |_| Ok(Value::from("done")))
+            .sync_resolver("Query", "empty", |_| Ok(Value::Null))
+            .build()
+            .expect("valid schema");
+
+        let hook: Arc<dyn Instrumentation> = Arc::new(SlowEndHook {
+            sleep: Duration::from_millis(55),
+            events: Arc::clone(&events),
+        });
+        let req = ExecutionRequest::new("{ ok empty { ... @defer { x } } }")
+            .instrumentation(hook)
+            .timeout(Some(Duration::from_millis(25)));
+        let mut stream = execute_incremental(&schema, req)
+            .await
+            .expect("stream starts");
+
+        let payload = stream.next().await.expect("final payload");
+        assert!(stream.next().await.is_none());
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["req_start", "req_end"],
+            "on_request_end ran"
+        );
+        assert!(
+            !is_timeout_response(&payload),
+            "ST-1: deadline expiring during on_request_end must NOT discard InitialComplete payload: {payload:?}"
+        );
+        assert_eq!(
+            payload
+                .data
+                .as_ref()
+                .and_then(Value::as_object)
+                .and_then(|o| o.get("ok")),
+            Some(&Value::from("done"))
+        );
+    }
+
+    #[tokio::test]
+    async fn st1_deadline_expiring_during_on_request_end_preserves_last_deferred_payload() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { fast: String! deferred: String! }")
+            .incremental_delivery(true)
+            .sync_resolver("Query", "fast", |_| Ok(Value::from("first")))
+            .async_resolver("Query", "deferred", |_| async {
+                tokio::task::yield_now().await;
+                Ok(Value::from("second"))
+            })
+            .build()
+            .expect("valid schema");
+
+        let hook: Arc<dyn Instrumentation> = Arc::new(SlowEndHook {
+            sleep: Duration::from_millis(55),
+            events: Arc::clone(&events),
+        });
+        let req = ExecutionRequest::new("{ fast ... @defer { deferred } }")
+            .instrumentation(hook)
+            .timeout(Some(Duration::from_millis(25)));
+        let mut stream = execute_incremental(&schema, req)
+            .await
+            .expect("stream starts");
+
+        let first = stream.next().await.expect("initial payload");
+        assert!(!first.is_last());
+        let last = stream.next().await.expect("last deferred payload");
+        assert!(stream.next().await.is_none());
+
+        assert_eq!(*events.lock().unwrap(), vec!["req_start", "req_end"]);
+        assert!(
+            !is_timeout_response(&last),
+            "ST-1: deadline expiring during on_request_end must NOT discard LastPayload: {last:?}"
+        );
+        assert!(last.is_last());
+        let parts = last.incremental.as_ref().expect("incremental parts");
+        assert_eq!(
+            parts.completed.len(),
+            1,
+            "terminal completed entry must be preserved"
+        );
+    }
+
+    struct ObserveCancelOnCancelHook {
+        hook_saw_cancelled: Arc<AtomicBool>,
+    }
+
+    impl Instrumentation for ObserveCancelOnCancelHook {
+        fn on_request_start(&self, _ctx: &mut RequestContext<'_>) -> RequestAction {
+            RequestAction::Continue
+        }
+
+        fn on_request_cancelled(&self, ctx: &RequestEndContext<'_>) {
+            let cancelled = ctx
+                .data()
+                .get::<Cancellation>()
+                .is_some_and(Cancellation::is_cancelled);
+            self.hook_saw_cancelled.store(cancelled, Ordering::SeqCst);
+        }
+    }
+
+    struct DropCancelObserver {
+        cancel: Cancellation,
+        saw_cancelled: Arc<AtomicBool>,
+    }
+
+    impl Drop for DropCancelObserver {
+        fn drop(&mut self) {
+            self.saw_cancelled
+                .store(self.cancel.is_cancelled(), Ordering::SeqCst);
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn st3_execute_incremental_setup_timeout_cancels_before_dropping_resolver_and_hooks() {
+        let resolver_saw_cancelled = Arc::new(AtomicBool::new(false));
+        let hook_saw_cancelled = Arc::new(AtomicBool::new(false));
+        let rsc = Arc::clone(&resolver_saw_cancelled);
+
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { slow: String! }")
+            .incremental_delivery(true)
+            .async_resolver("Query", "slow", move |ctx| {
+                let cancel = ctx.cancellation().expect("cancellation present").clone();
+                let obs = DropCancelObserver {
+                    cancel,
+                    saw_cancelled: Arc::clone(&rsc),
+                };
+                async move {
+                    let _obs = obs;
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    Ok(Value::from("never"))
+                }
+            })
+            .build()
+            .expect("valid schema");
+
+        let hook: Arc<dyn Instrumentation> = Arc::new(ObserveCancelOnCancelHook {
+            hook_saw_cancelled: Arc::clone(&hook_saw_cancelled),
+        });
+        // Non-incremental query runs inside `execute_incremental_timed`'s setup future.
+        let req = ExecutionRequest::new("{ slow }")
+            .instrumentation(hook)
+            .timeout(Some(Duration::from_millis(30)))
+            .timer(TokioTimer);
+        let Err(resp) = execute_incremental(&schema, req).await else {
+            panic!("expected setup timeout");
+        };
+        assert!(is_timeout_response(&resp));
+        assert!(
+            resolver_saw_cancelled.load(Ordering::SeqCst),
+            "ST-3: resolver Drop must observe cancel.is_cancelled() == true on execute_incremental setup timeout"
+        );
+        assert!(
+            hook_saw_cancelled.load(Ordering::SeqCst),
+            "ST-3: on_request_cancelled must observe cancel.is_cancelled() == true on execute_incremental setup timeout"
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn st3_subscribe_setup_timeout_cancels_before_dropping_resolver_and_hooks() {
+        let resolver_saw_cancelled = Arc::new(AtomicBool::new(false));
+        let hook_saw_cancelled = Arc::new(AtomicBool::new(false));
+        let rsc = Arc::clone(&resolver_saw_cancelled);
+
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { ok: Boolean } type Subscription { hang: Int! }")
+            .sync_resolver("Query", "ok", |_| Ok(Value::Boolean(true)))
+            .async_subscription("Subscription", "hang", move |ctx| {
+                let cancel = ctx.cancellation().expect("cancellation present").clone();
+                let obs = DropCancelObserver {
+                    cancel,
+                    saw_cancelled: Arc::clone(&rsc),
+                };
+                async move {
+                    let _obs = obs;
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    Ok(artemis_core::subscription::event_stream(
+                        artemis_core::subscription::iter(std::iter::empty::<
+                            Result<Value, artemis_core::FieldError>,
+                        >()),
+                    ))
+                }
+            })
+            .build()
+            .expect("valid schema");
+
+        let hook: Arc<dyn Instrumentation> = Arc::new(ObserveCancelOnCancelHook {
+            hook_saw_cancelled: Arc::clone(&hook_saw_cancelled),
+        });
+        let req = ExecutionRequest::new("subscription { hang }")
+            .instrumentation(hook)
+            .timeout(Some(Duration::from_millis(30)))
+            .timer(TokioTimer);
+        let Err(resp) = subscribe(&schema, req).await else {
+            panic!("expected subscribe setup timeout");
+        };
+        assert!(is_timeout_response(&resp));
+        assert!(
+            resolver_saw_cancelled.load(Ordering::SeqCst),
+            "ST-3: subscription setup Drop must observe cancel.is_cancelled() == true on timeout"
+        );
+        assert!(
+            hook_saw_cancelled.load(Ordering::SeqCst),
+            "ST-3: on_request_cancelled must observe cancel.is_cancelled() == true on subscribe setup timeout"
+        );
+    }
+}
