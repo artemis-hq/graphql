@@ -578,3 +578,31 @@ fn mixed_and_all_sync_partial_fallbacks_preserve_order_and_never_double_resolve(
     assert_eq!(u_sync_batch.sync_batch_calls.load(Ordering::Relaxed), 2);
     assert_eq!(u_sync_batch.async_batch_calls.load(Ordering::Relaxed), 0);
 }
+
+// ---------------------------------------------------------------------------
+// TR-1 (transform.rs:271-296): `@interfaceObject` on a type definition was
+// dropped when `@key` appeared on a subsequent `extend type` definition.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn interface_object_collected_regardless_of_key_extension_order() {
+    let sdl = r#"
+        extend schema @link(
+            url: "https://specs.apollo.dev/federation/v2.3",
+            import: ["@key", "@interfaceObject"]
+        )
+        type Query { ok: Boolean }
+        type Media @interfaceObject { id: ID! }
+        extend type Media @key(fields: "id") { title: String }
+    "#;
+    let subgraph = SubgraphBuilder::new()
+        .add_sdl(sdl)
+        .entity_resolver_impl("Media", RepresentationEntityResolver)
+        .build()
+        .expect("valid subgraph");
+    let media = subgraph.metadata().entity("Media").expect("Media entity");
+    assert!(
+        media.interface_object,
+        "@interfaceObject on `type Media` must not be lost when `@key` is on a later `extend type Media`"
+    );
+}

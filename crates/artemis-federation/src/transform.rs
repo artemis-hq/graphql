@@ -239,6 +239,7 @@ fn transform_documents(
             .unwrap_or("key");
         let interface_object_name = spec.directive_name(FederationDirective::InterfaceObject);
         let mut entities: OrderedMap<String, EntityType> = OrderedMap::new();
+        let mut interface_objects: Vec<&str> = Vec::new();
         for def in &definitions {
             let (name, kind, directives, fields) = match def {
                 ast::Definition::Type(ast::TypeDefinition::Object(o)) => {
@@ -268,8 +269,11 @@ fn transform_documents(
                     }
                 }
             }
-            let is_interface_object = interface_object_name
-                .is_some_and(|n| directives.iter().any(|d| d.name.as_str() == n));
+            if interface_object_name
+                .is_some_and(|n| directives.iter().any(|d| d.name.as_str() == n))
+            {
+                interface_objects.push(name.as_str());
+            }
             for dir in directives.iter().filter(|d| d.name.as_str() == key_name) {
                 match parse_key(dir, name.as_str()) {
                     Ok(key) => {
@@ -291,7 +295,9 @@ fn transform_documents(
                     Err(d) => diagnostics.push(d),
                 }
             }
-            if is_interface_object && let Some(e) = entities.get_mut(name.as_str()) {
+        }
+        for name in interface_objects {
+            if let Some(e) = entities.get_mut(name) {
                 e.interface_object = true;
             }
         }

@@ -285,6 +285,34 @@ impl StringTable {
         &self.buf[start..end]
     }
 
+    /// Look up an already-interned string without mutating the table.
+    #[inline]
+    pub(crate) fn lookup(&self, s: &str) -> Option<StrId> {
+        if s.is_empty() {
+            return Some(StrId::EMPTY);
+        }
+        let bytes = s.as_bytes();
+        let hash = fnv1a_hash(bytes);
+        let buckets = self.buckets.as_slice();
+        let mask = buckets.len() - 1;
+        let mut slot = hash & mask;
+        loop {
+            let entry = buckets[slot];
+            if entry.is_empty() {
+                return None;
+            }
+            let span = self.spans.get(entry);
+            if span.len as usize == bytes.len() {
+                let start = span.offset as usize;
+                let end = start + span.len as usize;
+                if bytes_eq(&self.buf.as_bytes()[start..end], bytes) {
+                    return Some(entry);
+                }
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
     /// Intern `s` and return its [`StrId`].
     #[inline]
     pub(crate) fn intern(&mut self, s: &str) -> StrId {
@@ -570,9 +598,31 @@ pub(crate) enum NodeId {
     Index(u32),
 }
 
+/// Explicit field-span lifecycle of a [`TraceNode`] (packed into bits 28..=29
+/// of `child_count_and_flags` so `TraceNode` stays one 64-byte cache line).
+///
+/// - [`SpanState::Bare`]: root, list-index node, lazily-created skipped parent
+///   container, or error-only node (`start_time == 0`, `end_time == 0`).
+/// - [`SpanState::Started`]: `TraceTree::start_field` populated schema metadata
+///   and `start_time`; awaiting its matching `end_field`.
+/// - [`SpanState::Ended`]: `TraceTree::end_field` completed the span. Final for
+///   timing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u32)]
+pub(crate) enum SpanState {
+    Bare = 0,
+    Started = 1,
+    Ended = 2,
+}
+
+const SPAN_STATE_SHIFT: u32 = 28;
+const SPAN_STATE_MASK: u32 = 0b11 << SPAN_STATE_SHIFT;
 const FLAG_SEQUENTIAL_INDICES: u32 = 1 << 30;
 const FLAG_INDEXED: u32 = 1 << 31;
-const CHILD_COUNT_MASK: u32 = (1 << 30) - 1;
+const CHILD_COUNT_MASK: u32 = (1 << 28) - 1;
+
+/// Maximum direct children per [`TraceNode`] (28-bit counter).
+pub(crate) const MAX_NODE_CHILDREN: u32 = CHILD_COUNT_MASK;
 
 /// One node stored in a flat arena for `Trace.Node` (exactly 64 bytes — one
 /// cache line).
@@ -592,7 +642,8 @@ pub(crate) struct TraceNode {
     pub(crate) first_child: u32,
     pub(crate) last_child: u32,
     pub(crate) next_sibling: u32,
-    /// Lower 30 bits: child count; bit 30: `sequential_indices`; bit 31: `indexed`.
+    /// Lower 28 bits: child count; bits 28..=29: [`SpanState`];
+    /// bit 30: `sequential_indices`; bit 31: `indexed`.
     child_count_and_flags: u32,
     pub(crate) first_error: u32,
     encoded_len: u32,
@@ -643,6 +694,21 @@ impl TraceNode {
     #[inline]
     pub(crate) const fn mark_indexed(&mut self) {
         self.child_count_and_flags |= FLAG_INDEXED;
+    }
+
+    #[inline]
+    pub(crate) const fn span_state(&self) -> SpanState {
+        match (self.child_count_and_flags & SPAN_STATE_MASK) >> SPAN_STATE_SHIFT {
+            1 => SpanState::Started,
+            2 => SpanState::Ended,
+            _ => SpanState::Bare,
+        }
+    }
+
+    #[inline]
+    pub(crate) const fn set_span_state(&mut self, state: SpanState) {
+        self.child_count_and_flags =
+            (self.child_count_and_flags & !SPAN_STATE_MASK) | ((state as u32) << SPAN_STATE_SHIFT);
     }
 
     #[inline]
