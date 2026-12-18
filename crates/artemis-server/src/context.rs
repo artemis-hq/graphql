@@ -1364,6 +1364,10 @@ impl<'a> EntityCtx<'a> {
     }
 
     /// The primary `_entities` AST field node (first in source order).
+    ///
+    /// The AST is raw: its selection set covers every entity type in the
+    /// request (filter fragments by [`type_name`](Self::type_name)), and
+    /// `@skip`/`@include` are not evaluated. See [`EntityContext::field_node`].
     #[inline]
     pub const fn field_node(&self) -> &'a ast::Field {
         self.inner.field_node

@@ -93,6 +93,14 @@ pub struct EntityContext<'a> {
     /// The `__typename` shared by every representation in the batch.
     pub type_name: &'a str,
     /// The primary `_entities` AST field node (first in source order).
+    ///
+    /// The `field_node`, `field_nodes` and `fragments` AST is the document
+    /// exactly as written: one `_entities` selection set covers every entity
+    /// type in the request, so a resolver that projects fields must keep only
+    /// inline fragments and fragment spreads whose type condition applies to
+    /// [`type_name`](Self::type_name). `@skip`/`@include` directives are not
+    /// evaluated, and variable references are not substituted (see
+    /// [`variables`](Self::variables)).
     pub field_node: &'a ast::Field,
     /// All merged `_entities` AST field nodes contributing to this response field.
     pub field_nodes: &'a [&'a ast::Field],
@@ -126,6 +134,7 @@ impl<'a> EntityContext<'a> {
             response_headers: ctx.response_headers,
         }
     }
+
     /// Set an outgoing HTTP response header, replacing any earlier value for
     /// the same header name.
     #[inline]
