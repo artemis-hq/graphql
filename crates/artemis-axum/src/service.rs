@@ -26,7 +26,10 @@ use crate::extract::{
     query_event,
 };
 use crate::hook::{ContextOutput, marker};
-use crate::lifecycle::{Delivery, Event, Failure, MethodKind, Outcome, Reply, Stage, negotiate};
+use crate::lifecycle::{
+    Delivery, Event, Failure, MethodKind, Outcome, Reply, Stage, TimeoutPolicy,
+    clamp_request_budget, negotiate,
+};
 use crate::params;
 use crate::rejection::GraphQLRejection;
 use crate::response::reclaim_headers;
@@ -69,6 +72,16 @@ struct GraphQLConfig {
     #[cfg(feature = "sse")]
     sse_keep_alive: Option<std::time::Duration>,
     shutdown: Option<crate::Shutdown>,
+}
+
+impl GraphQLConfig {
+    #[inline]
+    fn timeout_policy(&self) -> TimeoutPolicy {
+        TimeoutPolicy {
+            endpoint: self.timeout,
+            server: self.server.timeout(),
+        }
+    }
 }
 
 /// A GraphQL-over-HTTP endpoint for an [`artemis_server::Server`], as a
@@ -483,8 +496,8 @@ impl GraphQL {
     {
         let budget = self
             .config
-            .timeout
-            .or_else(|| self.config.server.timeout())
+            .timeout_policy()
+            .effective_timeout()
             .and_then(|t| resolve_timeout(None, Some(t)));
         let method = MethodKind::of(&parts.method);
         let negotiation = negotiate(
@@ -645,7 +658,7 @@ where
                     method,
                     stage,
                     budget,
-                    config.timeout,
+                    config.timeout_policy(),
                     hooked,
                     HeaderMap::new(),
                 ) {
@@ -741,7 +754,7 @@ where
                     method,
                     stage,
                     budget,
-                    config.timeout,
+                    config.timeout_policy(),
                     hooked,
                     HeaderMap::new(),
                 ) {
@@ -850,20 +863,24 @@ enum ContextStep {
 }
 
 /// Narrow `request.deadline` and `request.timeout` against the active request
-/// budget and endpoint timeout. Never widens or drops an active budget, while
-/// preserving a stricter deadline or timeout set by the context hook.
+/// budget and endpoint/server timeout policy via [`clamp_request_budget`].
+/// Never widens or drops an active budget (including per-event timeouts for
+/// live SSE subscriptions), while preserving a stricter deadline or timeout
+/// set by the context hook.
 #[inline]
 fn apply_request_budget(
     request: &mut Request,
     budget: Option<TimeoutBudget>,
-    config_timeout: Option<Duration>,
+    policy: TimeoutPolicy,
 ) {
-    if let Some(b) = budget {
-        request.deadline = Some(request.deadline.map_or(b.deadline, |d| d.min(b.deadline)));
-        if let Some(t) = config_timeout {
-            request.timeout = Some(request.timeout.map_or(t, |r| r.min(t)));
-        }
-    }
+    let clamped = clamp_request_budget(
+        policy,
+        budget.map(|b| b.deadline),
+        request.deadline,
+        request.timeout,
+    );
+    request.deadline = clamped.deadline;
+    request.timeout = clamped.timeout;
 }
 
 #[inline]
@@ -881,18 +898,19 @@ fn apply_context_start(
         }
         RequestParts::RecycledHeaders(_) => params.into_request(),
     };
+    let policy = config.timeout_policy();
     // GET and HEAD may not run a mutation: the server refuses one it
     // resolves after the check above could see it (a persisted
     // operation registered since, a custom resolver).
     method.restrict(&mut request);
-    apply_request_budget(&mut request, budget, config.timeout);
+    apply_request_budget(&mut request, budget, policy);
     match (&config.context, parts) {
         (None, parts) => ContextStep::Done(
             finish_context(
                 method,
                 stage,
                 budget,
-                config.timeout,
+                policy,
                 ContextResult::Ok(request),
                 HeaderMap::new(),
             ),
@@ -905,7 +923,7 @@ fn apply_context_start(
                     method,
                     stage,
                     budget,
-                    config.timeout,
+                    policy,
                     ContextResult::from(hooked),
                     HeaderMap::new(),
                 ),
@@ -914,7 +932,7 @@ fn apply_context_start(
         }
         (Some(ContextHook::Async(hook)), RequestParts::Full(parts)) => {
             if let Some(b) = budget {
-                let effective = config.timeout.or_else(|| config.server.timeout());
+                let effective = policy.effective_timeout();
                 let rem = resolve_timeout(Some(b.deadline), effective).unwrap_or(b);
                 if rem.is_expired() {
                     return ContextStep::Done(
@@ -922,7 +940,7 @@ fn apply_context_start(
                             method,
                             stage,
                             budget,
-                            config.timeout,
+                            policy,
                             ContextResult::TimedOut,
                             reclaim_headers(parts.headers),
                         ),
@@ -1017,7 +1035,7 @@ fn finish_context(
     method: MethodKind,
     stage: Stage,
     budget: Option<TimeoutBudget>,
-    config_timeout: Option<Duration>,
+    policy: TimeoutPolicy,
     hooked: ContextResult,
     headers: HeaderMap,
 ) -> Result<(Stage, Request), Response> {
@@ -1026,7 +1044,7 @@ fn finish_context(
             let stage = stage.on(Event::Context(true));
             // Again after the hook, which may have replaced the request.
             method.restrict(&mut request);
-            apply_request_budget(&mut request, budget, config_timeout);
+            apply_request_budget(&mut request, budget, policy);
             Ok((stage, request))
         }
         ContextResult::Rejected(response) => {

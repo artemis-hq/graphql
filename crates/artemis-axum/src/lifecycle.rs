@@ -19,6 +19,8 @@
 //! RFC (`rfcs/IncrementalDelivery.md` in the graphql-over-http repository):
 //! a query or mutation whose `@defer` / `@stream` payloads are the parts.
 
+use std::time::{Duration, Instant};
+
 use http::header::ACCEPT;
 use http::{HeaderMap, StatusCode};
 
@@ -479,6 +481,74 @@ impl Stage {
             None => unreachable!("no transition from {self:?} on {event:?}"),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Request timeout budget clamping (spec/RequestTimeout.tla).
+
+/// Configured timeout policy for a [`crate::GraphQL`] endpoint: an optional
+/// per-endpoint override ([`crate::GraphQL::timeout`]) and the server-wide
+/// default ([`artemis_server::Server::timeout`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TimeoutPolicy {
+    pub(crate) endpoint: Option<Duration>,
+    pub(crate) server: Option<Duration>,
+}
+
+impl TimeoutPolicy {
+    /// The effective configured timeout for this endpoint: the per-endpoint
+    /// override when set, otherwise the server default.
+    ///
+    /// Mirrors `EffectiveConfigured` in `spec/RequestTimeout.tla`.
+    #[inline]
+    pub(crate) const fn effective_timeout(self) -> Option<Duration> {
+        match self.endpoint {
+            Some(t) => Some(t),
+            None => self.server,
+        }
+    }
+}
+
+/// Clamped `(deadline, timeout)` pair returned by [`clamp_request_budget`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RequestBudgetClamp {
+    pub(crate) deadline: Option<Instant>,
+    pub(crate) timeout: Option<Duration>,
+}
+
+/// Pure timeout-budget clamping transition for [`crate::GraphQL`]
+/// (`spec/RequestTimeout.tla`: `NarrowDeadline` and `NarrowTimeout`).
+///
+/// - When `budget_deadline` is active (started on HTTP arrival from
+///   `policy.effective_timeout()`), clamps `req_deadline` to
+///   `min(req_deadline, budget_deadline)` so replacing or loosening `Request`
+///   in a context hook never drops or resets the shared request deadline.
+/// - When `policy.effective_timeout()` is active (whether configured on
+///   [`crate::GraphQL::timeout`] or inherited from
+///   [`artemis_server::Server::timeout`]), clamps `req_timeout` to
+///   `min(req_timeout, effective)` so a context hook can never drop or loosen
+///   the per-event timeout of live SSE subscriptions (where `artemis-core`
+///   strips the setup `deadline` after `CreateSourceEventStream` and executes
+///   each event with `event_timeout = exec.timeout`).
+/// - A stricter deadline or timeout set by a context hook is always preserved.
+#[inline]
+pub(crate) fn clamp_request_budget(
+    policy: TimeoutPolicy,
+    budget_deadline: Option<Instant>,
+    req_deadline: Option<Instant>,
+    req_timeout: Option<Duration>,
+) -> RequestBudgetClamp {
+    let deadline = match (budget_deadline, req_deadline) {
+        (Some(b), Some(d)) => Some(d.min(b)),
+        (Some(b), None) => Some(b),
+        (None, d) => d,
+    };
+    let timeout = match (policy.effective_timeout(), req_timeout) {
+        (Some(cap), Some(t)) => Some(t.min(cap)),
+        (Some(cap), None) => Some(cap),
+        (None, t) => t,
+    };
+    RequestBudgetClamp { deadline, timeout }
 }
 
 // ---------------------------------------------------------------------------
@@ -1546,5 +1616,102 @@ mod tests {
         )]);
         resp.data = Some(Value::Null);
         assert_eq!(Event::of_response(&resp), Event::Executed(Outcome::Data));
+    }
+
+    /// Exhaustively pins `TimeoutPolicy::effective_timeout` and
+    /// `clamp_request_budget` against `EffectiveConfigured`, `NarrowDeadline`,
+    /// and `NarrowTimeout` in `spec/RequestTimeout.tla` across every
+    /// combination of `(endpoint, server, budget_deadline, req_deadline, req_timeout)`.
+    #[test]
+    fn timeout_budget_clamp_agrees_with_the_model() {
+        let now = Instant::now();
+        let d_stricter = Duration::from_millis(5);
+        let d_short = Duration::from_millis(25);
+        let d_long = Duration::from_secs(1);
+        let d_looser = Duration::from_secs(10);
+
+        let t_stricter = now + d_stricter;
+        let t_budget = now + d_short;
+        let t_looser = now + d_looser;
+
+        let endpoints = [None, Some(d_short), Some(d_long)];
+        let servers = [None, Some(d_short), Some(d_long)];
+        let budgets = [None, Some(t_budget)];
+        let req_deadlines = [None, Some(t_stricter), Some(t_budget), Some(t_looser)];
+        let req_timeouts = [
+            None,
+            Some(d_stricter),
+            Some(d_short),
+            Some(d_long),
+            Some(d_looser),
+        ];
+
+        let mut rows = 0usize;
+        for endpoint in endpoints {
+            for server in servers {
+                let policy = TimeoutPolicy { endpoint, server };
+                let expected_effective = endpoint.or(server);
+                assert_eq!(
+                    policy.effective_timeout(),
+                    expected_effective,
+                    "effective_timeout({endpoint:?}, {server:?})"
+                );
+
+                for budget_deadline in budgets {
+                    for req_deadline in req_deadlines {
+                        for req_timeout in req_timeouts {
+                            let clamped = clamp_request_budget(
+                                policy,
+                                budget_deadline,
+                                req_deadline,
+                                req_timeout,
+                            );
+
+                            let expected_deadline = match (budget_deadline, req_deadline) {
+                                (Some(b), Some(d)) => Some(d.min(b)),
+                                (Some(b), None) => Some(b),
+                                (None, d) => d,
+                            };
+                            let expected_timeout = match (expected_effective, req_timeout) {
+                                (Some(cap), Some(t)) => Some(t.min(cap)),
+                                (Some(cap), None) => Some(cap),
+                                (None, t) => t,
+                            };
+                            assert_eq!(
+                                clamped,
+                                RequestBudgetClamp {
+                                    deadline: expected_deadline,
+                                    timeout: expected_timeout,
+                                },
+                                "({policy:?}, {budget_deadline:?}, {req_deadline:?}, {req_timeout:?})"
+                            );
+
+                            // Simulated `Server::execution_request_with`:
+                            // `exec.timeout = request.timeout.or(server.timeout())`,
+                            // which becomes `event_timeout` for live SSE subscription events.
+                            let sse_event_timeout = clamped.timeout.or(server);
+                            if let Some(cap) = expected_effective {
+                                let ev = sse_event_timeout
+                                    .expect("active budget must never drop SSE event_timeout");
+                                assert!(
+                                    ev <= cap,
+                                    "hook loosened SSE event_timeout {ev:?} past cap {cap:?} for {policy:?}"
+                                );
+                                if let Some(t) = req_timeout
+                                    && t < cap
+                                {
+                                    assert_eq!(ev, t, "hook tightening must be preserved");
+                                }
+                            } else {
+                                assert_eq!(sse_event_timeout, req_timeout);
+                            }
+
+                            rows += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(rows, 3 * 3 * 2 * 4 * 5);
     }
 }
