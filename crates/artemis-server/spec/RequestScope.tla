@@ -1,221 +1,527 @@
 ---------------------------- MODULE RequestScope ----------------------------
-\* Model of the per-request dataloader wiring of Server::execute
-\* (src/server.rs) composed with artemis-core's DispatchDriver
-\* (crates/artemis-core/spec/DispatchDriver.tla) and artemis-dataloader's
-\* abort-on-last-drop (crates/artemis-dataloader/spec/BatchWaiters.tla).
+\* Model of the explicit RequestScope + thread-local ACTIVE_SCOPE / SPARE_SCOPE
+\* + ScopeOwner / ScopeGuard lifecycle state machine in
+\* crates/artemis-server/src/scope.rs, src/context.rs, src/server.rs, and
+\* src/subscription.rs (the as-is model that surfaced the bugs before this pass
+\* is asis/RequestScopeAsIs.tla).
 \*
-\* Server::execute (server.rs, `execute`):
-\*   1. new_loader_registry(&data): every factory runs once, before execution;
-\*      the registry is fixed afterwards (Ctx::loader only looks loaders up,
-\*      so no loader is ever created lazily during execution).
-\*   2. RequestScope { loaders, .. } goes into the request data and, when the
-\*      registry is not empty, becomes the executor's BatchDispatcher.
-\*      Steps 1-2 are skipped for a request when the server registers no
-\*      loader factory: the registry would be empty (one loader per factory)
-\*      and no dispatcher is set, so the request has no keys to model
-\*      (Ctx::loader then fails exactly as on an empty registry). The
-\*      request's extensions then go into the request data on their own
-\*      (`RequestExtensions`, since PR #57; before, a scope was built for
-\*      them); SubscriptionScope.tla checks that `Ctx::request_extensions`
-\*      sees them either way.
-\*   3. The executor's DispatchDriver starts a wave (dispatch_all: every key
-\*      queued on every loader of *this* registry) whenever the execution tree
-\*      is Pending with has_pending() — the registry's has_pending.
-\*   4. When execution finishes (or the request future is dropped) the scope
-\*      is dropped; a loader whose last handle goes aborts its queued keys.
+\* Pure decision and transition tables (pinned 1-to-1 to src/scope.rs by
+\* scope::tests::*):
+\*   DecideStorage(hasLoaders, preferInData, tlsAlive) -> {"None", "InData", "ThreadLocal"}
+\*   TransitionOwner(phase, event)                     -> {"Idle", "Active", "Released", "Invalid"}
+\*   DecideRecycle(unique, unused, tlsAlive)           -> {"StoreSpare", "Drop"}
+\*   DecideLookup(dataMatch, activeMatch)              -> {"RequestData", "ActiveTls", "Missing"}
 \*
-\* Server::execute_incremental (and Server::subscribe for a query or
-\* mutation with an active @defer / @stream) uses the same scope for the
-\* whole response: steps 1-2 run once, the scope moves into the response
-\* stream, and every execution unit (the initial result, each deferred
-\* grouped field set, each stream batch) loads through it. Step 3 is one
-\* DispatchDriver over all units running at the time (it starts a wave when
-\* all of them are Pending), plus the publisher's wave before a ready
-\* stream resumes (crates/artemis-core/spec/IncrementalDispatch.tla checks
-\* that one: without it a ready stream starved the other units' loads).
-\* Step 4 happens when the publisher returns after the last payload was
-\* taken, or when the stream is dropped (at any point, mid-wave included).
-\*
-\* A request's `kind` is "single" (Server::execute) or "incremental". An
-\* incremental request's initial result finishes into "streaming": the
-\* initial payload was delivered and the scope lives on in the response
-\* stream; a deferred unit then loads "d" through the same registry, which
-\* is only dispatched while the consumer polls (all work runs inside
-\* `poll_next`: `polling`, which the consumer may stop and resume at any
-\* time); the response ends ("done", scope dropped) once "d" resolved.
-\*
-\* Two requests run interleaved on one task. Keys are tagged with the request
-\* whose loader holds them:
-\*   "a"  a field resolver's load (level 1)
-\*   "e"  an entity resolver's load (LoaderEntity, enqueued eagerly)
-\*   "b"  a nested key, enqueued while the wave that resolved "a" completes
-\*        (a resolver awaiting "a" then loads "b", or the batch loader loads
-\*        it on the same registry)
-\*   "x"  a load on a DataLoader that is NOT in the request's registry: a
-\*        handle that escaped another request (moved into a spawned task or
-\*        shared state) or a DataLoader injected as app/request data.
+\* Environment modeled:
+\*   - Two requests (Reqs == {1, 2}) across two servers (Servers == {"S1", "S2"})
+\*     sharing two heap RequestScope objects (Scopes == {1, 2}) on one thread
+\*     plus a concurrent worker thread that can clone Arc<RequestScope>,
+\*     initialize its OnceLock, and drop its clone at any point.
+\*   - Request 1 runs Server::execute on S1 (lazy TLS scope, recycled if unused).
+\*   - Request 2 runs either:
+\*       * Server::execute on S1 or S2 (nested inside R1's poll or sequentially
+\*         after R1 finishes, testing SPARE_SCOPE reuse and owner rebinding),
+\*       * InData execution (Server::execute_incremental / Server::subscribe /
+\*         EventLoaders) on S2 while R1 is polling (RequestData shadows ACTIVE_SCOPE),
+\*       * Direct artemis_core::execute(server_b.schema(), ...) on S2 while R1
+\*         is polling on S1 (no RequestData scope, no ScopeGuard -> blocked by
+\*         ServerId check in DecideLookup).
+\*   - TLS teardown (tlsAlive = FALSE) may occur at any point:
+\*       * New requests fall back to ScopeStorage::InData (DecideStorage).
+\*       * Pre-created TLS futures entering a poll stay Idle (EnterTlsDead).
+\*       * Active ScopeGuards dropping during TLS teardown transition to
+\*         Released without panicking (LeaveTlsDead).
+\*       * Recycling during TLS teardown drops instead of touching SPARE_SCOPE.
+\*   - run_scoped structurally drops the execution future (exec.dispatcher)
+\*     BEFORE ScopeOwner::finish checks Arc::get_mut uniqueness and unusedness.
 EXTENDS Naturals, FiniteSets
 
+Scopes == {1, 2}
+OptScopes == {0, 1, 2}
 Reqs == {1, 2}
-Keys == {"a", "e", "b", "d"}
-
-VARIABLES phase, queued, inflight, awaiting, resolved, foreign, foreignQueued, kind, polling
-
-vars == <<phase, queued, inflight, awaiting, resolved, foreign, foreignQueued, kind, polling>>
-
-Running == {"executing", "streaming"}
-
-TypeOK ==
-    /\ phase \in [Reqs -> {"executing", "streaming", "done", "dropped"}]
-    /\ kind \in [Reqs -> {"single", "incremental"}]
-    /\ polling \in [Reqs -> BOOLEAN]
-    /\ queued \in [Reqs -> SUBSET Keys]
-    /\ inflight \in [Reqs -> SUBSET Keys]
-    /\ awaiting \in [Reqs -> SUBSET Keys]
-    /\ resolved \in [Reqs -> SUBSET Keys]
-    /\ foreign \in [Reqs -> BOOLEAN]
-    /\ foreignQueued \in BOOLEAN
-
-Init ==
-    /\ phase = [r \in Reqs |-> "executing"]
-    /\ queued = [r \in Reqs |-> {}]
-    /\ inflight = [r \in Reqs |-> {}]
-    /\ awaiting = [r \in Reqs |-> {}]
-    /\ resolved = [r \in Reqs |-> {}]
-    /\ foreign = [r \in Reqs |-> FALSE]
-    /\ foreignQueued = FALSE
-    /\ kind \in [Reqs -> {"single", "incremental"}]
-    /\ polling = [r \in Reqs |-> TRUE]
-
-\* A resolver of r loads k from r's own registry (Ctx::loader / EntityCtx).
-\* "d" is a deferred unit's load, after the initial payload was delivered.
-Load(r, k) ==
-    /\ \/ phase[r] = "executing" /\ k \in {"a", "e"}
-       \/ phase[r] = "streaming" /\ k = "d" /\ polling[r]
-    /\ k \notin awaiting[r] \cup resolved[r]
-    /\ queued' = [queued EXCEPT ![r] = @ \cup {k}]
-    /\ awaiting' = [awaiting EXCEPT ![r] = @ \cup {k}]
-    /\ UNCHANGED <<phase, inflight, resolved, foreign, foreignQueued, kind, polling>>
-
-\* A resolver of r awaits a loader outside r's registry.
-LoadForeign(r) ==
-    /\ phase[r] = "executing" /\ ~foreign[r]
-    /\ foreign' = [foreign EXCEPT ![r] = TRUE]
-    /\ foreignQueued' = TRUE
-    /\ UNCHANGED <<phase, queued, inflight, awaiting, resolved, kind, polling>>
-
-\* DispatchDriver: the tree is Pending and r's registry has_pending: one wave
-\* takes every key queued on r's loaders (LoaderRegistry::dispatch_all).
-\* While streaming, the publisher runs only inside the consumer's poll.
-StartWave(r) ==
-    /\ phase[r] \in Running /\ polling[r] /\ inflight[r] = {} /\ queued[r] /= {}
-    /\ inflight' = [inflight EXCEPT ![r] = queued[r]]
-    /\ queued' = [queued EXCEPT ![r] = {}]
-    /\ UNCHANGED <<phase, awaiting, resolved, foreign, foreignQueued, kind, polling>>
-
-\* The wave completes; a resolved "a" produces the nested key "b".
-CompleteWave(r) ==
-    /\ phase[r] \in Running /\ inflight[r] /= {}
-    /\ resolved' = [resolved EXCEPT ![r] = @ \cup inflight[r]]
-    /\ LET nested == IF "a" \in inflight[r] THEN {"b"} ELSE {}
-       IN /\ queued' = [queued EXCEPT ![r] = @ \cup nested]
-          /\ awaiting' = [awaiting EXCEPT ![r] = @ \cup nested]
-    /\ inflight' = [inflight EXCEPT ![r] = {}]
-    /\ UNCHANGED <<phase, foreign, foreignQueued, kind, polling>>
-
-\* Execution completes once nothing it awaits is outstanding. An incremental
-\* request's initial result moves on to streaming with its scope; the
-\* response ends once the deferred unit's load resolved.
-Finish(r) ==
-    /\ phase[r] \in Running /\ polling[r]
-    /\ awaiting[r] \subseteq resolved[r] /\ ~foreign[r] /\ inflight[r] = {}
-    /\ IF phase[r] = "executing" /\ kind[r] = "incremental"
-       THEN /\ phase' = [phase EXCEPT ![r] = "streaming"]
-            /\ UNCHANGED queued
-       ELSE /\ phase[r] = "streaming" => "d" \in resolved[r]
-            /\ phase' = [phase EXCEPT ![r] = "done"]
-            /\ queued' = [queued EXCEPT ![r] = {}]   \* scope dropped: queued keys aborted
-    /\ UNCHANGED <<inflight, awaiting, resolved, foreign, foreignQueued, kind, polling>>
-
-\* The consumer of a response stream stops polling (holds a payload, or is
-\* busy), and polls again later.
-Park(r) ==
-    /\ phase[r] = "streaming" /\ polling[r]
-    /\ polling' = [polling EXCEPT ![r] = FALSE]
-    /\ UNCHANGED <<phase, queued, inflight, awaiting, resolved, foreign, foreignQueued, kind>>
-Resume(r) ==
-    /\ ~polling[r]
-    /\ polling' = [polling EXCEPT ![r] = TRUE]
-    /\ UNCHANGED <<phase, queued, inflight, awaiting, resolved, foreign, foreignQueued, kind>>
-
-\* The request future is dropped mid-flight (client gone, timeout).
-\* (For an incremental request: the response stream is dropped, at any
-\* point after the initial payload too, parked or not.)
-DropRequest(r) ==
-    /\ phase[r] \in Running
-    /\ phase' = [phase EXCEPT ![r] = "dropped"]
-    /\ queued' = [queued EXCEPT ![r] = {}]
-    /\ inflight' = [inflight EXCEPT ![r] = {}]
-    /\ polling' = [polling EXCEPT ![r] = TRUE]
-    /\ UNCHANGED <<awaiting, resolved, foreign, foreignQueued, kind>>
-
-Terminated == (\A r \in Reqs : phase[r] \notin Running) /\ UNCHANGED vars
-\* A request stuck on a foreign loader has no enabled step of its own.
-Stuck == (\E r \in Reqs : phase[r] = "executing" /\ foreign[r]) /\ UNCHANGED vars
-
-Next ==
-    \/ \E r \in Reqs, k \in Keys : Load(r, k)
-    \/ \E r \in Reqs : LoadForeign(r) \/ StartWave(r) \/ CompleteWave(r) \/ Finish(r) \/ DropRequest(r)
-    \/ \E r \in Reqs : Park(r) \/ Resume(r)
-    \/ Terminated \/ Stuck
-
-\* The runtime keeps polling (StartWave, CompleteWave are what the driver and
-\* the batch loader do once the task is polled); the request is never dropped
-\* by fairness. A response stream's consumer may stop polling at any time but
-\* comes back (Resume is weakly fair); what runs inside its polls is strongly
-\* fair, since parking disables it: a consumer that polls infinitely often
-\* gets the deferred load dispatched (one that parks for ever is allowed to,
-\* and then nothing is owed, as with a dropped stream).
-Spec == Init /\ [][Next]_vars
-        /\ \A r \in Reqs : SF_vars(StartWave(r)) /\ WF_vars(CompleteWave(r)) /\ SF_vars(Finish(r))
-                         /\ WF_vars(Resume(r)) /\ SF_vars(Load(r, "d"))
+Servers == {"S1", "S2"}
+Owners == {"UNBOUND", "S1", "S2"}
+InitStates == {"none", "S1", "S2"}
+ReqKinds == {"S1", "S2", "InDataS2", "DirectS2"}
+ReqPhases == {"idle", "ready", "polling", "fut_dropped", "done"}
+OwnerPhases == {"None", "Idle", "Active", "Released"}
+WorkerStates == {"unused", "hold1", "hold2", "dropped"}
+Marks == {
+    "bleed", "poison", "invalid_tx",
+    "reused", "reused_cross", "direct_blocked", "worker_blocked",
+    "indata_nested", "fallback_indata", "enter_dead", "leave_dead",
+    "panic_unwind"
+}
 
 -----------------------------------------------------------------------------
-\* Waves never mix requests: a request's wave holds only its own keys and
-\* only while it is executing (separate registries; the model keys are
-\* per-request by construction, so this checks the bookkeeping).
-WavesBelongToLiveRequests == \A r \in Reqs : inflight[r] /= {} => phase[r] \in Running
-\* The scope is held, with whatever is queued, until the response ends:
-\* nothing is queued or in flight on a finished or dropped request, and a
-\* streaming request keeps the keys its deferred units queued.
-ReleasedAtEnd == \A r \in Reqs : phase[r] \in {"done", "dropped"} => queued[r] = {} /\ inflight[r] = {}
-StreamingOnlyIncremental == \A r \in Reqs : phase[r] = "streaming" => kind[r] = "incremental"
-\* A response that ended normally had its deferred load resolved.
-IncrementalDoneResolvedDeferred ==
-    \A r \in Reqs : (phase[r] = "done" /\ kind[r] = "incremental") => "d" \in resolved[r]
-\* A finished request has nothing it awaited left unresolved.
-DoneMeansResolved == \A r \in Reqs : phase[r] = "done" => awaiting[r] \subseteq resolved[r]
-\* Every load awaited on the request's own registry resolves, unless the
-\* request is dropped (the PR #12 property, lifted to the server).
-OwnLoadsResolve ==
-    \A r \in Reqs, k \in Keys :
-        (k \in awaiting[r]) ~> (k \in resolved[r] \/ phase[r] = "dropped")
-\* Every request finishes or is dropped, unless it awaits a foreign loader.
-RequestsFinish ==
-    \A r \in Reqs : (phase[r] \in Running /\ ~foreign[r])
-        ~> (phase[r] \notin Running \/ foreign[r])
+\* Pure decision and transition tables (exact match with src/scope.rs):
 
-ProbeNestedKeyDispatched == \A r \in Reqs : "b" \notin resolved[r]
-ProbeEntityAndFieldInOneWave == \A r \in Reqs : ~({"a", "e"} \subseteq inflight[r])
-ProbeInterleaved == ~(inflight[1] /= {} /\ inflight[2] /= {})
-ProbeDroppedWithQueued == ~(\E r \in Reqs : phase[r] = "dropped" /\ awaiting[r] \ resolved[r] /= {})
-ProbeDone == \A r \in Reqs : phase[r] /= "done"
-ProbeDeferredLoadResolved == ~(\E r \in Reqs : "d" \in resolved[r])
-ProbeParkedWithQueued == ~(\E r \in Reqs : ~polling[r] /\ queued[r] /= {})
-ProbeDroppedWhileStreaming == ~(\E r \in Reqs : phase[r] = "dropped" /\ "d" \in awaiting[r] \ resolved[r])
-ProbeIncrementalDone == ~(\E r \in Reqs : phase[r] = "done" /\ kind[r] = "incremental")
-\* Accepted limitation: a resolver awaiting a loader outside its registry
-\* is never dispatched by the executor (it waits forever unless the code
-\* dispatches it itself). Reachable, documented on Ctx::loader / app_data.
-ProbeForeignLoaderStuck == ~(\E r \in Reqs : phase[r] = "executing" /\ foreign[r] /\ queued[r] = {} /\ inflight[r] = {})
+\* scope::decide_storage (8 rows)
+DecideStorage(hasLoaders, preferInData, tlsAlive) ==
+    IF ~hasLoaders THEN "None"
+    ELSE IF preferInData \/ ~tlsAlive THEN "InData"
+    ELSE "ThreadLocal"
+
+\* scope::transition_owner (3 x 5 = 15 pairs; "Invalid" = Rust `None`)
+TransitionOwner(p, e) ==
+    CASE p = "Idle"     /\ e = "EnterTlsOk"   -> "Active"
+      [] p = "Idle"     /\ e = "EnterTlsDead" -> "Idle"
+      [] p = "Idle"     /\ e = "Release"      -> "Released"
+      [] p = "Active"   /\ e = "LeaveTlsOk"   -> "Idle"
+      [] p = "Active"   /\ e = "LeaveTlsDead" -> "Released"
+      [] p = "Released" /\ e = "Release"      -> "Released"
+      [] OTHER                                -> "Invalid"
+
+\* scope::decide_recycle (8 rows; caller establishes `unique` via Arc::get_mut FIRST)
+DecideRecycle(unique, unused, tlsAlive) ==
+    IF unique /\ unused /\ tlsAlive THEN "StoreSpare" ELSE "Drop"
+
+\* scope::decide_lookup (3 x 3 = 9 pairs)
+DecideLookup(dataMatch, activeMatch) ==
+    CASE dataMatch = "Owned" -> "RequestData"
+      [] activeMatch = "Owned" -> "ActiveTls"
+      [] OTHER -> "Missing"
+
+-----------------------------------------------------------------------------
+VARIABLES
+    scope,      \* [Scopes -> [init: InitStates, req: {0,1,2}, owner: Owners]]
+    nextScope,  \* model-only allocator cursor in {1, 2, 3}
+    active,     \* OptScopes (SCOPE_TLS.active)
+    spare,      \* OptScopes (SCOPE_TLS.spare)
+    tlsAlive,   \* BOOLEAN (environment: FALSE during thread exit)
+    req,        \* [Reqs -> [phase, kind, ownerPhase, slot, data, disp, prev]]
+    worker,     \* WorkerStates (concurrent Arc<RequestScope> holder)
+    marks       \* SUBSET Marks (fault detectors + scenario probes)
+
+vars == <<scope, nextScope, active, spare, tlsAlive, req, worker, marks>>
+
+ServerOf(k) == IF k = "S1" THEN "S1" ELSE "S2"
+WorkerScope == CASE worker = "hold1" -> 1 [] worker = "hold2" -> 2 [] OTHER -> 0
+CountIn(val, s) == IF val = s THEN 1 ELSE 0
+StrongCount(s) ==
+    CountIn(active, s)
+    + CountIn(spare, s)
+    + CountIn(WorkerScope, s)
+    + CountIn(req[1].slot, s) + CountIn(req[2].slot, s)
+    + CountIn(req[1].data, s) + CountIn(req[2].data, s)
+    + CountIn(req[1].disp, s) + CountIn(req[2].disp, s)
+    + CountIn(req[1].prev, s) + CountIn(req[2].prev, s)
+
+MatchScope(s, srv) ==
+    IF s = 0 THEN "Absent"
+    ELSE IF scope[s].owner = srv THEN "Owned"
+    ELSE "Foreign"
+
+TypeOK ==
+    /\ \A s \in Scopes :
+           /\ scope[s].init \in InitStates
+           /\ scope[s].req \in {0, 1, 2}
+           /\ scope[s].owner \in Owners
+    /\ nextScope \in {1, 2, 3}
+    /\ active \in OptScopes
+    /\ spare \in OptScopes
+    /\ tlsAlive \in BOOLEAN
+    /\ \A r \in Reqs :
+           /\ req[r].phase \in ReqPhases
+           /\ req[r].kind \in ReqKinds
+           /\ req[r].ownerPhase \in OwnerPhases
+           /\ req[r].slot \in OptScopes
+           /\ req[r].data \in OptScopes
+           /\ req[r].disp \in OptScopes
+           /\ req[r].prev \in OptScopes
+    /\ worker \in WorkerStates
+    /\ marks \subseteq Marks
+
+Init ==
+    /\ scope = [s \in Scopes |-> [init |-> "none", req |-> 0, owner |-> "UNBOUND"]]
+    /\ nextScope = 1
+    /\ active = 0
+    /\ spare = 0
+    /\ tlsAlive = TRUE
+    /\ req = [r \in Reqs |-> [
+           phase |-> "idle",
+           kind |-> IF r = 1 THEN "S1" ELSE "S2",
+           ownerPhase |-> "None",
+           slot |-> 0,
+           data |-> 0,
+           disp |-> 0,
+           prev |-> 0
+       ]]
+    /\ worker = "unused"
+    /\ marks = {}
+
+\* Request 1 starts Server::execute on S1 (acquire_scope -> DecideStorage).
+StartReq1Fresh(s) ==
+    /\ req[1].phase = "idle"
+    /\ spare = 0
+    /\ nextScope = s
+    /\ LET st == DecideStorage(TRUE, FALSE, tlsAlive)
+       IN /\ scope' = [scope EXCEPT ![s].owner = "S1"]
+          /\ nextScope' = s + 1
+          /\ req' = [req EXCEPT ![1] = [
+                 phase |-> IF st = "ThreadLocal" THEN "ready" ELSE "polling",
+                 kind |-> "S1",
+                 ownerPhase |-> IF st = "ThreadLocal" THEN "Idle" ELSE "None",
+                 slot |-> IF st = "ThreadLocal" THEN s ELSE 0,
+                 data |-> IF st = "InData" THEN s ELSE 0,
+                 disp |-> s,
+                 prev |-> 0
+             ]]
+          /\ marks' = IF st = "InData" THEN marks \cup {"fallback_indata"} ELSE marks
+    /\ UNCHANGED <<active, spare, tlsAlive, worker>>
+
+\* Request 2 starts Server::execute on S1 or S2 (nested while R1 is polling,
+\* or sequentially after R1 finishes).
+StartReq2ExecuteFromSpare(srv, s) ==
+    /\ req[2].phase = "idle"
+    /\ req[1].phase \in {"polling", "done"}
+    /\ tlsAlive
+    /\ spare = s
+    \* acquire_scope verifies Arc::get_mut + is_unused_mut and rebinds owner.
+    /\ StrongCount(s) = 1
+    /\ scope[s].init = "none"
+    /\ spare' = 0
+    /\ scope' = [scope EXCEPT ![s].owner = srv]
+    /\ req' = [req EXCEPT ![2] = [
+           phase |-> "ready",
+           kind |-> srv,
+           ownerPhase |-> "Idle",
+           slot |-> s,
+           data |-> 0,
+           disp |-> s,
+           prev |-> 0
+       ]]
+    /\ marks' = marks \cup {"reused"} \cup (IF srv = "S2" THEN {"reused_cross"} ELSE {})
+    /\ UNCHANGED <<nextScope, active, tlsAlive, worker>>
+
+StartReq2ExecuteFresh(srv, s) ==
+    /\ req[2].phase = "idle"
+    /\ req[1].phase \in {"polling", "done"}
+    /\ (spare = 0 \/ ~tlsAlive)
+    /\ nextScope = s
+    /\ LET st == DecideStorage(TRUE, FALSE, tlsAlive)
+       IN /\ scope' = [scope EXCEPT ![s].owner = srv]
+          /\ nextScope' = s + 1
+          /\ req' = [req EXCEPT ![2] = [
+                 phase |-> IF st = "ThreadLocal" THEN "ready" ELSE "polling",
+                 kind |-> srv,
+                 ownerPhase |-> IF st = "ThreadLocal" THEN "Idle" ELSE "None",
+                 slot |-> IF st = "ThreadLocal" THEN s ELSE 0,
+                 data |-> IF st = "InData" THEN s ELSE 0,
+                 disp |-> s,
+                 prev |-> 0
+             ]]
+          /\ marks' = IF st = "InData" THEN marks \cup {"fallback_indata"} ELSE marks
+    /\ UNCHANGED <<active, spare, tlsAlive, worker>>
+
+\* Request 2 starts via Server::subscribe / execute_incremental on S2 while R1
+\* is polling (preferInData = TRUE -> ScopeStorage::InData).
+StartReq2InData(s) ==
+    /\ req[2].phase = "idle"
+    /\ req[1].phase = "polling"
+    /\ nextScope = s
+    /\ DecideStorage(TRUE, TRUE, tlsAlive) = "InData"
+    /\ scope' = [scope EXCEPT ![s].owner = "S2"]
+    /\ nextScope' = s + 1
+    /\ req' = [req EXCEPT ![2] = [
+           phase |-> "polling",
+           kind |-> "InDataS2",
+           ownerPhase |-> "None",
+           slot |-> 0,
+           data |-> s,
+           disp |-> s,
+           prev |-> 0
+       ]]
+    /\ UNCHANGED <<active, spare, tlsAlive, worker, marks>>
+
+\* Request 2 starts via direct artemis_core::execute(server_b.schema(), ...)
+\* on S2 while R1 is polling on S1 (no RequestData scope, no ScopeOwner).
+StartReq2Direct ==
+    /\ req[2].phase = "idle"
+    /\ req[1].phase = "polling"
+    /\ req' = [req EXCEPT ![2] = [
+           phase |-> "polling",
+           kind |-> "DirectS2",
+           ownerPhase |-> "None",
+           slot |-> 0,
+           data |-> 0,
+           disp |-> 0,
+           prev |-> 0
+       ]]
+    /\ UNCHANGED <<scope, nextScope, active, spare, tlsAlive, worker, marks>>
+
+\* ScopeOwner::enter (src/scope.rs) when TLS is live: Idle --EnterTlsOk--> Active.
+EnterPollTlsOk(r) ==
+    /\ req[r].phase = "ready"
+    /\ (r = 1 => req[2].phase /= "polling")
+    /\ tlsAlive
+    /\ LET nextP == TransitionOwner(req[r].ownerPhase, "EnterTlsOk")
+       IN /\ req' = [req EXCEPT ![r].phase = "polling",
+                                ![r].ownerPhase = IF nextP = "Invalid" THEN req[r].ownerPhase ELSE nextP,
+                                ![r].prev = active,
+                                ![r].slot = 0]
+          /\ active' = req[r].slot
+          /\ marks' = IF nextP = "Invalid" THEN marks \cup {"invalid_tx"} ELSE marks
+    /\ UNCHANGED <<scope, nextScope, spare, tlsAlive, worker>>
+
+\* ScopeOwner::enter when TLS is already torn down: Idle --EnterTlsDead--> Idle.
+\* Guard is NoOp; scope stays in owner's Idle slot; no panic!
+EnterPollTlsDead(r) ==
+    /\ req[r].phase = "ready"
+    /\ (r = 1 => req[2].phase /= "polling")
+    /\ ~tlsAlive
+    /\ LET nextP == TransitionOwner(req[r].ownerPhase, "EnterTlsDead")
+       IN /\ req' = [req EXCEPT ![r].phase = "polling",
+                                ![r].ownerPhase = IF nextP = "Invalid" THEN req[r].ownerPhase ELSE nextP]
+          /\ marks' = marks \cup {"enter_dead"}
+                            \cup (IF nextP = "Invalid" THEN {"invalid_tx"} ELSE {})
+    /\ UNCHANGED <<scope, nextScope, active, spare, tlsAlive, worker>>
+
+\* Resolver calls ctx.loader() -> loader_at (src/context.rs) using DecideLookup!
+CallLoaderData(r, s) ==
+    /\ req[r].phase = "polling"
+    /\ (r = 1 => req[2].phase /= "polling")
+    /\ req[r].data = s
+    /\ LET srv == ServerOf(req[r].kind)
+           dm == MatchScope(req[r].data, srv)
+           am == IF tlsAlive THEN MatchScope(active, srv) ELSE "Absent"
+       IN /\ DecideLookup(dm, am) = "RequestData"
+          /\ IF scope[s].init = "none" THEN
+                /\ scope' = [scope EXCEPT ![s].init = srv, ![s].req = r]
+                /\ marks' = marks
+                            \cup (IF scope[s].owner /= srv THEN {"poison"} ELSE {})
+                            \cup (IF active /= 0 /\ r = 2 THEN {"indata_nested"} ELSE {})
+             ELSE
+                /\ UNCHANGED scope
+                /\ marks' = marks
+                            \cup (IF scope[s].init /= srv \/ scope[s].req /= r THEN {"bleed"} ELSE {})
+                            \cup (IF active /= 0 /\ r = 2 THEN {"indata_nested"} ELSE {})
+    /\ UNCHANGED <<nextScope, active, spare, tlsAlive, req, worker>>
+
+CallLoaderTls(r, s) ==
+    /\ req[r].phase = "polling"
+    /\ (r = 1 => req[2].phase /= "polling")
+    /\ tlsAlive
+    /\ active = s
+    /\ LET srv == ServerOf(req[r].kind)
+           dm == MatchScope(req[r].data, srv)
+           am == MatchScope(active, srv)
+       IN /\ DecideLookup(dm, am) = "ActiveTls"
+          /\ IF scope[s].init = "none" THEN
+                /\ scope' = [scope EXCEPT ![s].init = srv, ![s].req = r]
+                /\ marks' = marks \cup (IF scope[s].owner /= srv THEN {"poison"} ELSE {})
+             ELSE
+                /\ UNCHANGED scope
+                /\ marks' = marks \cup (IF scope[s].init /= srv \/ scope[s].req /= r THEN {"bleed"} ELSE {})
+    /\ UNCHANGED <<nextScope, active, spare, tlsAlive, req, worker>>
+
+CallLoaderMissing(r) ==
+    /\ req[r].phase = "polling"
+    /\ (r = 1 => req[2].phase /= "polling")
+    /\ LET srv == ServerOf(req[r].kind)
+           dm == MatchScope(req[r].data, srv)
+           am == IF tlsAlive THEN MatchScope(active, srv) ELSE "Absent"
+       IN /\ DecideLookup(dm, am) = "Missing"
+          /\ marks' = marks \cup (IF req[r].kind = "DirectS2" /\ active /= 0 THEN {"direct_blocked"} ELSE {})
+    /\ UNCHANGED <<scope, nextScope, active, spare, tlsAlive, req, worker>>
+
+\* ScopeGuard::drop on Poll::Pending (yield) for a TLS-backed request.
+YieldPollTlsOk(r) ==
+    /\ req[r].phase = "polling"
+    /\ req[r].ownerPhase = "Active"
+    /\ (r = 1 => req[2].phase /= "polling")
+    /\ tlsAlive
+    /\ LET nextP == TransitionOwner("Active", "LeaveTlsOk")
+       IN /\ req' = [req EXCEPT ![r].phase = "ready",
+                                ![r].ownerPhase = nextP,
+                                ![r].slot = active,
+                                ![r].prev = 0]
+          /\ active' = req[r].prev
+    /\ UNCHANGED <<scope, nextScope, spare, tlsAlive, worker, marks>>
+
+\* ScopeGuard::drop on Poll::Ready or panic unwind, followed structurally by
+\* dropping `fut` (exec.dispatcher) inside `run_scoped` BEFORE ScopeOwner::finish.
+CompletePollTlsOk(r) ==
+    /\ req[r].phase = "polling"
+    /\ req[r].ownerPhase = "Active"
+    /\ (r = 1 => req[2].phase /= "polling")
+    /\ tlsAlive
+    /\ LET nextP == TransitionOwner("Active", "LeaveTlsOk")
+       IN /\ req' = [req EXCEPT ![r].phase = "fut_dropped",
+                                ![r].ownerPhase = nextP,
+                                ![r].slot = active,
+                                ![r].prev = 0,
+                                ![r].disp = 0]
+          /\ active' = req[r].prev
+          /\ marks' = IF req[r].prev /= 0 THEN marks \cup {"panic_unwind"} ELSE marks
+    /\ UNCHANGED <<scope, nextScope, spare, tlsAlive, worker>>
+
+\* ScopeGuard::drop when TLS died while the request was Active:
+\* Active --LeaveTlsDead--> Released (no panic!).
+LeavePollTlsDead(r) ==
+    /\ req[r].phase = "polling"
+    /\ req[r].ownerPhase = "Active"
+    /\ (r = 1 => req[2].phase /= "polling")
+    /\ ~tlsAlive
+    /\ LET nextP == TransitionOwner("Active", "LeaveTlsDead")
+       IN /\ req' = [req EXCEPT ![r].phase = "fut_dropped",
+                                ![r].ownerPhase = nextP,
+                                ![r].slot = 0,
+                                ![r].prev = 0,
+                                ![r].disp = 0]
+          /\ marks' = marks \cup {"leave_dead"}
+    /\ UNCHANGED <<scope, nextScope, active, spare, tlsAlive, worker>>
+
+\* Request that entered with NoOp guard (EnterTlsDead) finishes and drops `fut`.
+CompleteNoOpPoll(r) ==
+    /\ req[r].phase = "polling"
+    /\ req[r].ownerPhase = "Idle"
+    /\ (r = 1 => req[2].phase /= "polling")
+    /\ req' = [req EXCEPT ![r].phase = "fut_dropped", ![r].disp = 0]
+    /\ UNCHANGED <<scope, nextScope, active, spare, tlsAlive, worker, marks>>
+
+\* Non-TLS request (InData or Direct) finishes and drops its data/dispatcher.
+CompleteNonTls(r) ==
+    /\ req[r].phase = "polling"
+    /\ req[r].ownerPhase = "None"
+    /\ (r = 1 => req[2].phase /= "polling")
+    /\ req' = [req EXCEPT ![r].phase = "done", ![r].data = 0, ![r].disp = 0]
+    /\ UNCHANGED <<scope, nextScope, active, spare, tlsAlive, worker, marks>>
+
+\* Cancelled TLS-backed future dropped while yielded ("ready"):
+\* run_scoped drops `fut` (disp) FIRST, then ScopeOwner::drop runs FinishOwner.
+CancelReady(r) ==
+    /\ req[r].phase = "ready"
+    /\ req' = [req EXCEPT ![r].phase = "fut_dropped", ![r].disp = 0]
+    /\ UNCHANGED <<scope, nextScope, active, spare, tlsAlive, worker, marks>>
+
+\* ScopeOwner::finish / Drop (src/scope.rs):
+\* 1. TransitionOwner(ownerPhase, "Release") -> "Released"
+\* 2. Atomic Arc::get_mut checks uniqueness FIRST, then is_unused_mut under &mut!
+\* 3. DecideRecycle(unique, unused, tlsAlive): StoreSpare unbinds owner -> UNBOUND.
+FinishOwnerWithScope(r, s) ==
+    /\ req[r].phase = "fut_dropped"
+    /\ req[r].slot = s
+    /\ LET nextP == TransitionOwner(req[r].ownerPhase, "Release")
+           unique == StrongCount(s) = 1
+           unused == scope[s].init = "none"
+           action == DecideRecycle(unique, unused, tlsAlive)
+       IN /\ req' = [req EXCEPT ![r].phase = "done",
+                                ![r].ownerPhase = IF nextP = "Invalid" THEN req[r].ownerPhase ELSE nextP,
+                                ![r].slot = 0]
+          /\ spare' = IF action = "StoreSpare" THEN s ELSE spare
+          /\ scope' = IF action = "StoreSpare"
+                      THEN [scope EXCEPT ![s].owner = "UNBOUND"]
+                      ELSE scope
+          /\ marks' = marks
+                      \cup (IF nextP = "Invalid" THEN {"invalid_tx"} ELSE {})
+                      \cup (IF ~unique /\ unused THEN {"worker_blocked"} ELSE {})
+    /\ UNCHANGED <<nextScope, active, tlsAlive, worker>>
+
+FinishOwnerEmpty(r) ==
+    /\ req[r].phase = "fut_dropped"
+    /\ req[r].slot = 0
+    /\ LET nextP == TransitionOwner(req[r].ownerPhase, "Release")
+       IN /\ req' = [req EXCEPT ![r].phase = "done",
+                                ![r].ownerPhase = IF nextP = "Invalid" THEN req[r].ownerPhase ELSE nextP]
+          /\ marks' = IF nextP = "Invalid" THEN marks \cup {"invalid_tx"} ELSE marks
+    /\ UNCHANGED <<scope, nextScope, active, spare, tlsAlive, worker>>
+
+\* Hostile environment: concurrent worker clones Request 1's Arc<RequestScope>,
+\* initializes OnceLock, and drops its clone at arbitrary interleavings.
+WorkerClone ==
+    /\ worker = "unused"
+    /\ req[1].disp /= 0
+    /\ worker' = IF req[1].disp = 1 THEN "hold1" ELSE "hold2"
+    /\ UNCHANGED <<scope, nextScope, active, spare, tlsAlive, req, marks>>
+
+WorkerInit(s) ==
+    /\ WorkerScope = s
+    /\ scope[s].init = "none"
+    /\ scope' = [scope EXCEPT ![s].init = "S1", ![s].req = 1]
+    /\ UNCHANGED <<nextScope, active, spare, tlsAlive, req, worker, marks>>
+
+WorkerDrop ==
+    /\ worker \in {"hold1", "hold2"}
+    /\ worker' = "dropped"
+    /\ UNCHANGED <<scope, nextScope, active, spare, tlsAlive, req, marks>>
+
+\* Hostile environment: thread begins TLS teardown (destroying SCOPE_TLS).
+ThreadExitTls ==
+    /\ tlsAlive
+    /\ tlsAlive' = FALSE
+    /\ active' = 0
+    /\ spare' = 0
+    /\ UNCHANGED <<scope, nextScope, req, worker, marks>>
+
+Terminated ==
+    /\ req[1].phase = "done" /\ req[2].phase = "done" /\ worker \notin {"hold1", "hold2"}
+    /\ UNCHANGED vars
+
+Next ==
+    \/ \E s \in Scopes : StartReq1Fresh(s) \/ StartReq2InData(s) \/ WorkerInit(s)
+    \/ \E srv \in Servers, s \in Scopes :
+           StartReq2ExecuteFromSpare(srv, s) \/ StartReq2ExecuteFresh(srv, s)
+    \/ StartReq2Direct
+    \/ \E r \in Reqs, s \in Scopes :
+           CallLoaderData(r, s) \/ CallLoaderTls(r, s) \/ FinishOwnerWithScope(r, s)
+    \/ \E r \in Reqs :
+           EnterPollTlsOk(r) \/ EnterPollTlsDead(r) \/ CallLoaderMissing(r)
+           \/ YieldPollTlsOk(r) \/ CompletePollTlsOk(r) \/ LeavePollTlsDead(r)
+           \/ CompleteNoOpPoll(r) \/ CompleteNonTls(r)
+           \/ CancelReady(r) \/ FinishOwnerEmpty(r)
+    \/ WorkerClone \/ WorkerDrop
+    \/ ThreadExitTls
+    \/ Terminated
+
+Spec == Init /\ [][Next]_vars
+
+-----------------------------------------------------------------------------
+\* Safety invariants (ALL must hold in every reachable state):
+
+NoInvalidTransition == "invalid_tx" \notin marks
+
+\* SPARE_SCOPE never holds an initialized or server-bound RequestScope.
+SpareScopeAlwaysUnused ==
+    \A s \in Scopes : spare = s => (scope[s].init = "none" /\ scope[s].owner = "UNBOUND")
+
+\* SPARE_SCOPE always holds a uniquely owned Arc (no concurrent worker holds it).
+SpareScopeUnique ==
+    \A s \in Scopes : spare = s => (StrongCount(s) = 1 /\ WorkerScope /= s)
+
+\* No request ever reads loaders initialized by a different server or request.
+NoCrossServerOrRequestBleed == "bleed" \notin marks
+
+\* No server ever initializes a scope owned by a different server.
+NoScopePoisoning == "poison" \notin marks
+
+\* ACTIVE_SCOPE is empty once all requests finish while TLS is live.
+ActiveEmptyWhenAllDone ==
+    (req[1].phase = "done" /\ req[2].phase = "done" /\ tlsAlive) => active = 0
+
+\* Every finished request holds no scope slot, RequestData scope, or dispatcher,
+\* and any TLS-backed request's ScopeOwner reached terminal Released.
+CleanReleaseAtDone ==
+    \A r \in Reqs :
+        req[r].phase = "done" =>
+            /\ req[r].slot = 0
+            /\ req[r].data = 0
+            /\ req[r].disp = 0
+            /\ req[r].prev = 0
+            /\ req[r].ownerPhase \in {"None", "Released"}
+
+-----------------------------------------------------------------------------
+\* Reachability probes (most specific first; ALL must be REACHABLE):
+ProbeRecycledCrossServer == "reused_cross" \notin marks
+ProbeRecycledSameServer == "reused" \notin marks
+ProbeDirectCrossServerBlocked == "direct_blocked" \notin marks
+ProbeInDataNestedInsideActive == "indata_nested" \notin marks
+ProbeWorkerBlockedRecycle == "worker_blocked" \notin marks
+ProbeTlsFallbackToInData == "fallback_indata" \notin marks
+ProbeEnterWhileTlsDead == "enter_dead" \notin marks
+ProbeLeaveWhileTlsDead == "leave_dead" \notin marks
+ProbeNestedExecuteUnwind == "panic_unwind" \notin marks
+ProbeOwnerActive == \A r \in Reqs : req[r].ownerPhase /= "Active"
+ProbeOwnerIdle == \A r \in Reqs : req[r].ownerPhase /= "Idle"
+ProbeOwnerReleased == \A r \in Reqs : req[r].ownerPhase /= "Released"
 =============================================================================

@@ -137,38 +137,72 @@ TLA+ specifications for the state machines in `artemis-server`.
   runs the persisted decision twice (`__resolve_for_server`, then
   `on_request_start` on the full route), so a custom store's `get` is
   called twice per request where the full route calls it once.
-- [`RequestScope.tla`](RequestScope.tla) models the per-request dataloader
-  wiring of `Server::execute` (`src/server.rs`, `RequestScope` in
-  `src/context.rs`) composed with `artemis-core`'s `DispatchDriver` and
-  `artemis-dataloader`'s abort-on-last-drop: two requests interleaved on one
-  task, each with a fresh registry; field and entity loads (enqueued eagerly
-  by `LoaderEntity`) in one wave; a nested key enqueued while a wave
-  completes; a request future dropped mid-flight; a load on a loader outside
-  the request's registry. It checks that waves only run for live requests,
-  that a finished request has nothing it awaited unresolved, that every load
-  on the request's own registry resolves unless the request is dropped
-  (`OwnLoadsResolve`, the property PR #12 established for the dataloader,
-  lifted to the server) and that requests finish. It found no bug; the code
-  was not changed. Its probe `ProbeForeignLoaderStuck` shows the one way a
-  request can wait forever: a resolver awaiting a `DataLoader` that is not in
-  the request's registry (injected as app or request data, kept from another
-  request, or used by a spawned task after the request ended). That is
-  accepted and documented on `Ctx::loader`.
-  Since the incremental delivery pass (after PR #39) the model also covers `Server::execute_incremental`
-  (`@defer` / `@stream`): each request is `single` or `incremental`; an
-  incremental request's initial result moves on to `streaming` with its
-  scope held by the response stream, a deferred unit then loads through
-  the same registry, dispatched only while the consumer polls (it may stop
-  and resume polling at any time), and the scope is released when the
-  response ends or the stream is dropped (parked or not, mid-wave
-  included). Added properties: `ReleasedAtEnd` (nothing queued or in
-  flight on a finished or dropped request), `StreamingOnlyIncremental`,
-  `IncrementalDoneResolvedDeferred`; `OwnLoadsResolve` and
-  `RequestsFinish` now cover the deferred load (a consumer that polls
-  infinitely often gets it dispatched: strong fairness on what runs inside
-  its polls). 35,344 distinct states, all 10 probes reached; no bug. The
-  publisher's own wave before a ready stream resumes is
-  `artemis-core/spec/IncrementalDispatch.tla`'s (bug I-6 there).
+- [`RequestScope.tla`](RequestScope.tla) models the explicit `RequestScope` +
+  thread-local `ACTIVE_SCOPE` / `SPARE_SCOPE` + `ScopeOwner` / `ScopeGuard`
+  lifecycle state machine in `src/scope.rs`, `src/context.rs`, `src/server.rs`,
+  and `src/subscription.rs`.
+  The lifecycle is governed by four pure tables in `src/scope.rs`:
+  - `decide_storage(has_loaders, prefer_in_data, tls_alive)` (`DecideStorage`
+    in `RequestScope.tla`): `None`, `InData` (streaming/incremental/event or
+    `Server::execute` fallback when TLS is already destroyed), or `ThreadLocal`.
+  - `transition_owner(phase, event)` (`TransitionOwner`): `Idle`, `Active`,
+    `Released` driven by `EnterTlsOk`, `EnterTlsDead`, `LeaveTlsOk`,
+    `LeaveTlsDead`, and `Release`.
+  - `decide_recycle(unique, unused, tls_alive)` (`DecideRecycle`): `StoreSpare`
+    only after `Arc::get_mut` proves exclusivity (Acquire ordering,
+    `strong_count == 1 && weak_count == 0`) and `OnceLock::get_mut().is_none()`
+    holds under `&mut RequestScope`, unbinding `owner` to `ServerId::UNBOUND`.
+  - `decide_lookup(data_match, active_match)` (`DecideLookup`): `RequestData`,
+    `ActiveTls`, or `Missing`, requiring `RequestScope::owner == shared.server_id`
+    on both slots.
+  The model runs two requests across two servers (`S1`, `S2`) sharing two heap
+  `RequestScope` instances on one thread plus a concurrent worker thread that
+  can clone `Arc<RequestScope>`, initialize its `OnceLock`, and drop its clone
+  at arbitrary interleavings, plus thread-local teardown (`tlsAlive = FALSE`)
+  at any point. Request 2 can execute via `Server::execute` (nested or
+  sequential, reusing `SPARE_SCOPE` across servers), `InData` (streaming /
+  subscription event nested inside `ACTIVE_SCOPE`), or direct
+  `artemis_core::execute` on `S2` while `S1` is polling.
+  It checks `NoInvalidTransition`, `SpareScopeAlwaysUnused`,
+  `SpareScopeUnique`, `NoCrossServerOrRequestBleed`, `NoScopePoisoning`,
+  `ActiveEmptyWhenAllDone`, and `CleanReleaseAtDone`. 4,224 distinct states
+  (depth 16), all 12 probes reached; no property violated.
+  Pinned to `src/scope.rs` by `scope::tests::decide_storage_agrees_with_the_model`
+  (8 rows), `transition_owner_agrees_with_the_model_on_every_pair` (15 pairs),
+  `decide_recycle_agrees_with_the_model` (8 rows), and
+  `decide_lookup_agrees_with_the_model` (9 pairs).
+  The as-is model before this pass is [`asis/RequestScopeAsIs.tla`](asis/RequestScopeAsIs.tla)
+  (3,700 distinct states, depth 15, all 5 probes reached), which reports:
+  - `SpareScopeAlwaysUnused` (RS-1): `recycle_scope` checked
+    `scope.is_unused()` before `Arc::strong_count(&scope) == 1` (which also
+    uses `Ordering::Relaxed` and ignores `Weak` refs). A concurrent `Arc`
+    holder could initialize `OnceLock` and drop its clone in between, placing
+    an initialized `RequestScope` into `SPARE_SCOPE` for the next request.
+    Reproduced by `context::scope_bug_tests::recycle_scope_never_recycles_concurrently_initialized_scope`
+    and `recycle_scope_does_not_recycle_while_weak_ref_exists`.
+  - `NoCrossServerOrRequestBleed` and `NoScopePoisoning` (RS-2): `RequestScope`
+    carried no owning `ServerId`, so a direct
+    `artemis_core::execute(server_b.schema(), ...)` inside Server A's
+    `Server::execute` read Server A's `ACTIVE_SCOPE` with Server B's loader
+    index — silently bleeding Server A's cached loaders, poisoning an
+    uninitialized scope with Server B's `ScopedLoaders`, or panicking out of
+    bounds on `ls[idx]` / `debug_assert_eq!(idx, 0)`.
+    Reproduced by `tests/core_features/request_scope_states.rs`
+    (`direct_core_execute_on_second_server_does_not_bleed_active_scope`,
+    `direct_core_execute_on_second_server_does_not_poison_uninit_active_scope`,
+    `direct_core_execute_with_more_loaders_does_not_panic_oob`).
+  - Structural LIFO drop-order coupling (RS-3): `Server::execute` relied on
+    declaring `RecycleScope` one line before `fut` so `exec.dispatcher` dropped
+    before recycling. Fixed structurally by `scope::run_scoped`, which drops
+    `fut` in an inner block before calling `owner.finish()`.
+  - `NoTlsTeardownPanic` (RS-4): `take_spare_scope`, `ScopeGuard::enter`, and
+    `loader_at` called `.with(...)` instead of `.try_with(...)`, aborting the
+    process (`AccessError`) if a request ran or was polled during thread-local
+    destruction. Fixed by combining TLS into one `SCOPE_TLS` using `try_with`
+    everywhere and falling back to `ScopeStorage::InData` on new requests
+    during TLS teardown. Reproduced by `tests/core_features/request_scope_states.rs`
+    (`execute_during_tls_destruction_does_not_panic`,
+    `polling_precreated_execute_future_during_tls_destruction_does_not_panic`).
 - [`SubscriptionScope.tla`](SubscriptionScope.tla) models the dataloader
   scopes of `Server::subscribe` (`execution_request` and `EventLoaders`,
   `src/server.rs` and `src/subscription.rs`) composed with `artemis-core`'s
@@ -244,6 +278,9 @@ npx --yes tla@0.0.11 -continue \
 npx --yes tla@0.0.11 -continue crates/artemis-server/spec/RequestScope.tla \
   | grep "is violated" | sort | uniq -c
 
+npx --yes tla@0.0.11 -continue crates/artemis-server/spec/asis/RequestScopeAsIs.tla \
+  | grep "is violated" | sort | uniq -c
+
 npx --yes tla@0.0.11 -continue crates/artemis-server/spec/Pipeline.tla \
   | grep "violated" | sort | uniq -c
 
@@ -265,14 +302,16 @@ npx --yes tla@0.0.11 -continue \
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 13 probes in
-`Build.cfg`, all 11 in `BuildSubscriptions.cfg`, all 10 in `RequestScope.cfg`, all 16 in
+`Build.cfg`, all 11 in `BuildSubscriptions.cfg`, all 12 in `RequestScope.cfg`, all 16 in
 `Pipeline.cfg` and all 8 in `SubscriptionScope.cfg` must appear; the as-is configuration of `SubscriptionScope` stops at its
 temporal violation, so it lists fewer). Any other name in
 the list is a bug in the code or in the model; drop the `grep` to see its
 shortest counterexample trace. A temporal violation prints `Temporal property
 ... was violated`. `asis/BuildAsIs.tla` is expected to list
 `NoNoiseOnIncompleteSdl`, `FederationDisabledIsTrue`, `UnknownDirectiveIsTrue`,
-`ServesWhatTheSdlIs` and `EntityLoaderVerified`; `asis/PipelineAsIs.cfg`
+`ServesWhatTheSdlIs` and `EntityLoaderVerified`; `asis/RequestScopeAsIs.tla`
+is expected to list `SpareScopeAlwaysUnused`, `NoCrossServerOrRequestBleed`,
+`NoScopePoisoning` and `NoTlsTeardownPanic` (and all 5 probes); `asis/PipelineAsIs.cfg`
 and `asis/PipelineRequestHooksAsIs.cfg` list `QuerylessNotMisanswered` and
 `HandlesPersistedIsTrue`. `Build.tla` takes two to four minutes (124,416
 distinct states: every combination of inputs including incremental-delivery
@@ -281,8 +320,8 @@ registered correctly); `asis/BuildAsIs.tla` takes one to three minutes (82,944
 distinct states). `BuildSubscriptions.cfg` holds the entity and wiring
 inputs to two and one cases and varies the subscription registration over
 all five cases (51,840 distinct states, under a minute); every input at once
-does not finish in 30 minutes. `RequestScope.tla` takes seconds (35,344
-distinct states), `Pipeline.tla` seconds (5,366) and
+does not finish in 30 minutes. `RequestScope.tla` takes ~1 second (4,224
+distinct states; `asis/RequestScopeAsIs.tla` 3,700 distinct states), `Pipeline.tla` seconds (5,366) and
 `SubscriptionScope.tla` explores 106,508 in about a minute.
 
 ## Rerun when
@@ -309,14 +348,13 @@ distinct states), `Pipeline.tla` seconds (5,366) and
 - `SubscriptionScope.tla`: `Server::subscribe`, `execution_request`,
   `EventLoaders`, `EventScope` use in `artemis-core`'s `execute_event`, the
   response stream's `NextEvent`, or what a `RequestScope` holds change.
-- `RequestScope.tla`: `Server::execute`, `Server::execute_incremental`
-  (or where the incremental response stream keeps or drops its scope),
-  `Server::subscribe` or
-  `EventLoaders` (per-event scopes), `Shared::new_loader_registry`,
-  `RequestScope`'s `BatchDispatcher` impl, `LoaderEntity`, or `Ctx::loader`
-  change; loaders become creatable during execution; or `artemis-core`'s
-  `DispatchDriver` / `artemis-dataloader`'s drop behaviour change (rerun their
-  own specs too).
+- `RequestScope.tla`: `decide_storage`, `transition_owner`, `decide_recycle`,
+  `decide_lookup`, `ScopeOwner`, `ScopeGuard`, `acquire_scope`,
+  `recycle_scope`, `run_scoped`, or `ServerId` in `src/scope.rs` change;
+  `loader_at` in `src/context.rs`, `Server::execute` / `execution_request_with`
+  in `src/server.rs`, or `EventLoaders` in `src/subscription.rs` change; a new
+  writer touches `SCOPE_TLS`; or `artemis-core`'s `DispatchDriver` /
+  `artemis-dataloader`'s drop behaviour change (rerun their own specs too).
 
 ## What they do not cover
 
@@ -344,14 +382,16 @@ distinct states), `Pipeline.tla` seconds (5,366) and
   wirings are not checked against the schema's directives, since its linked
   directives are unknown: an undeclared wiring is reported once the other
   problems are fixed.
-- `RequestScope.tla` abstracts the executor to "a wave starts when the tree
-  is pending with keys queued" (`DispatchDriver.tla` checks that driver
-  exhaustively) and uses two requests and three keys. It does not model
-  resolver or mapper panics (nothing in the stack catches unwinds; a panic
-  aborts the request future) or chains of nested waves longer than one. An
-  incremental request has one deferred unit with one load; how the
-  publisher interleaves several units and streams is `Publisher.tla`'s and
-  `IncrementalDispatch.tla`'s in `artemis-core`.
+- `RequestScope.tla` bounds the world to two requests, two servers (`S1`, `S2`),
+  two heap `RequestScope` objects, one thread-local stack, and one concurrent
+  worker thread cloning Request 1's `Arc<RequestScope>`. It does not model
+  batch wave dispatch interleavings inside `artemis-core` (`DispatchDriver.tla`,
+  `Publisher.tla`, and `IncrementalDispatch.tla` cover those) or weak-memory
+  reordering directly (the Rust code relies on `Arc::get_mut`'s Acquire fence
+  before reading `OnceLock::get_mut()`). Calling `artemis_core::execute`
+  directly on the *same* server (`S1`) while `S1`'s `Server::execute` is active
+  on the same thread shares `S1`'s `ServerId` and is outside the `Server::execute`
+  entry point.
 - `SubscriptionScope.tla` abstracts an event's execution to "loads one key
   through its own registry, from cache or in a wave" and the source to one
   load before each event; waves are atomic (the driver is

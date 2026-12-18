@@ -30,10 +30,11 @@ use artemis_core::{
 };
 use futures_util::{FutureExt, StreamExt};
 
-use crate::context::{Ctx, RequestScope, Shared};
+use crate::context::{Ctx, Shared};
 use crate::error::Error;
 use crate::handler::AsyncCtxFn;
 use crate::local::{IntoResolvedValue, WithLocal};
+use crate::scope::{RequestScope, ServerId};
 use crate::server::ServerInner;
 
 /// A boxed source stream of `T` events: `Send`, `'static`, each item an event
@@ -261,13 +262,21 @@ where
 }
 
 /// The per-event scope of a server with dataloaders: a fresh lazy scope (and
-/// batch dispatcher) for every event.
-pub(crate) struct EventLoaders;
+/// batch dispatcher) for every event, bound to the owning server.
+pub(crate) struct EventLoaders {
+    server_id: ServerId,
+}
+
+impl EventLoaders {
+    pub(crate) const fn new(server_id: ServerId) -> Self {
+        Self { server_id }
+    }
+}
 
 impl EventScope for EventLoaders {
     fn event_context(&self, subscription_data: &RequestData) -> EventContext {
         let mut data = subscription_data.clone();
-        let scope = Arc::new(RequestScope::new());
+        let scope = Arc::new(RequestScope::new(self.server_id));
         data.insert_arc(Arc::clone(&scope));
         EventContext {
             data,
