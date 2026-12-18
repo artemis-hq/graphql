@@ -359,3 +359,344 @@ async fn a_carried_decision_is_only_used_by_the_instance_that_made_it() {
     let resp = execute(&schema, req).await;
     assert!(!has_data(&resp), "b's own allow-list rejects the id");
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests for `spec/asis/PersistedOperationsAsIs.tla` findings
+// (PO-1..PO-4).
+// ---------------------------------------------------------------------------
+
+/// PO-1 (`NotSupportedRejectsDocIdWithQuery`): `PersistedOperations::apq_not_supported`
+/// previously guarded on `!matches!(pq_ext, Absent) || (!has_query && doc_id.is_some())`,
+/// silently ignoring `documentId` and executing `query` when both were sent.
+#[tokio::test]
+async fn po1_apq_not_supported_rejects_query_with_document_id() {
+    let schema = schema();
+    let persisted = Arc::new(PersistedOperations::apq_not_supported());
+
+    // Hook route
+    let resp = execute(
+        &schema,
+        request(QUERY, Some(&"some-op".to_owned()), &OrderedMap::new())
+            .instrumentation(Arc::clone(&persisted) as Arc<dyn Instrumentation>),
+    )
+    .await;
+    assert!(
+        resp.data.is_none(),
+        "query + documentId must be rejected by apq_not_supported, got {}",
+        resp.to_json_string()
+    );
+    assert_eq!(
+        resp.errors[0].extensions.get("code"),
+        Some(&Value::from(
+            artemis_core::codes::PERSISTED_QUERY_NOT_SUPPORTED
+        ))
+    );
+
+    // Server fast route must agree
+    let server_resp = run_server_route(
+        &schema,
+        &persisted,
+        QUERY,
+        Some(&"some-op".to_owned()),
+        &OrderedMap::new(),
+    )
+    .await;
+    assert_eq!(resp.to_json_string(), server_resp.to_json_string());
+}
+
+/// PO-2 (`TrustedEntryNeverDuplicatedInApq`): in `trusted_and_apq`, a
+/// registration request (`query` + matching `sha256Hash`) whose ID is already
+/// in the trusted manifest previously skipped `trusted.lookup(id)`, re-parsing,
+/// re-validating, leaving a cold manifest slot cold, and duplicating the entry
+/// into the evictable APQ cache.
+#[tokio::test]
+async fn po2_trusted_and_apq_registration_uses_trusted_manifest_without_apq_duplication() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct ParseCounter(AtomicUsize);
+    impl Instrumentation for ParseCounter {
+        fn phases(&self) -> artemis_core::InstrumentationPhases {
+            artemis_core::InstrumentationPhases::PARSE
+        }
+        fn on_parse_start(&self, _source: &str) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    let schema = schema();
+    let mut manifest = artemis_core::OperationManifest::new();
+    let hash = manifest.insert_hashed(QUERY);
+    let persisted = Arc::new(
+        PersistedOperations::trusted_and_apq(
+            TrustedOperationsConfig::permissive(manifest),
+            ApqConfig::new(),
+        )
+        .expect("permissive + apq"),
+    );
+    let counter = Arc::new(ParseCounter(AtomicUsize::new(0)));
+
+    // 1. Cold registration matching a trusted manifest entry warms the
+    //    un-evictable manifest slot and does NOT duplicate into APQ.
+    let reg1 = execute(
+        &schema,
+        request(QUERY, None, &pq_ext(&hash))
+            .instrumentation(Arc::clone(&persisted) as Arc<dyn Instrumentation>)
+            .instrumentation(Arc::clone(&counter) as Arc<dyn Instrumentation>),
+    )
+    .await;
+    assert!(has_data(&reg1), "{:?}", reg1.errors);
+    assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        persisted.apq_cache().unwrap().stats().entries,
+        0,
+        "trusted manifest entry must not be duplicated into the evictable APQ cache"
+    );
+    assert!(
+        matches!(
+            persisted.peek_operation(Some(&hash), &OrderedMap::new()),
+            Some(artemis_core::StoredOperation::Validated(_))
+        ),
+        "cold registration matching trusted manifest must warm the manifest slot"
+    );
+
+    // 2. Subsequent registration for the same trusted entry hits the warm
+    //    manifest slot with ZERO re-parse and ZERO APQ insertion.
+    let reg2 = execute(
+        &schema,
+        request(QUERY, None, &pq_ext(&hash))
+            .instrumentation(Arc::clone(&persisted) as Arc<dyn Instrumentation>)
+            .instrumentation(Arc::clone(&counter) as Arc<dyn Instrumentation>),
+    )
+    .await;
+    assert!(has_data(&reg2), "{:?}", reg2.errors);
+    assert_eq!(
+        counter.0.load(Ordering::SeqCst),
+        1,
+        "warm trusted manifest entry must not be re-parsed on registration request"
+    );
+    assert_eq!(persisted.apq_cache().unwrap().stats().entries, 0);
+}
+
+/// PO-3 (`ManifestCacheOnlyWhenFullyValid`): `PersistedOperations::wrap_validate`
+/// previously latched the permanent manifest `OnceLock` (and admitted APQ) as
+/// soon as `next.run(ctx)` passed, BEFORE outer validators ran. If an outer
+/// validator rejected the first request, the `OnceLock` was permanently latched
+/// as validated even though validation failed.
+#[tokio::test]
+async fn po3_outer_validator_rejection_does_not_latch_manifest_or_admit_apq() {
+    use artemis_core::{
+        GraphQLError, InstrumentationPhases, NextValidate, ValidateContext, ValidateResult,
+        ValidationCacheability,
+    };
+
+    struct OuterReject;
+    impl Instrumentation for OuterReject {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::VALIDATE
+        }
+        fn validation_cacheability(&self) -> ValidationCacheability {
+            ValidationCacheability::DocumentOnly
+        }
+        fn wrap_validate<'a>(
+            &'a self,
+            ctx: ValidateContext<'a>,
+            next: NextValidate<'a>,
+        ) -> ValidateResult {
+            let mut res = next.run(ctx);
+            res.errors.push(GraphQLError::new("rejected by outer"));
+            res
+        }
+    }
+
+    let schema = schema();
+    let mut manifest = artemis_core::OperationManifest::new();
+    manifest.insert("op", QUERY);
+    let persisted = Arc::new(
+        PersistedOperations::trusted_and_apq(
+            TrustedOperationsConfig::permissive(manifest),
+            ApqConfig::new(),
+        )
+        .expect("permissive + apq"),
+    );
+
+    // 1. Cold manifest entry rejected by an outer validator.
+    let resp = execute(
+        &schema,
+        request("", Some(&"op".to_owned()), &OrderedMap::new())
+            .instrumentation(Arc::new(OuterReject) as Arc<dyn Instrumentation>)
+            .instrumentation(Arc::clone(&persisted) as Arc<dyn Instrumentation>),
+    )
+    .await;
+    assert!(!has_data(&resp));
+    assert!(
+        matches!(
+            persisted.peek_operation(Some("op"), &OrderedMap::new()),
+            Some(artemis_core::StoredOperation::Source(_))
+        ),
+        "rejected manifest entry must NOT permanently latch OnceLock as Validated"
+    );
+    assert!(
+        matches!(
+            persisted.__resolve_for_server("", Some("op"), &OrderedMap::new()),
+            ServerPersistedResolution::NeedsFullPipeline(_)
+        ),
+        "rejected manifest entry must NOT resolve as ValidatedSharedHit"
+    );
+
+    // 2. APQ registration rejected by an outer validator must NOT admit into APQ.
+    let q2 = "{ deep { hello } }";
+    let h2 = sha256_hex(q2.as_bytes());
+    let reg = execute(
+        &schema,
+        request(q2, None, &pq_ext(&h2))
+            .instrumentation(Arc::new(OuterReject) as Arc<dyn Instrumentation>)
+            .instrumentation(Arc::clone(&persisted) as Arc<dyn Instrumentation>),
+    )
+    .await;
+    assert!(!has_data(&reg));
+    assert_eq!(
+        persisted.apq_cache().unwrap().stats().entries,
+        0,
+        "rejected APQ registration must NOT be admitted into APQ cache"
+    );
+}
+
+/// PO-4 (`NoStaleCarriedDecision`, `NoApqCachePoisoning`, `AllowListRejectsQueryBody`):
+/// when `PersistedDecision::attach` carries a pre-resolved decision into a
+/// request and an outer `on_request_start` hook mutates `query`, `document_id`,
+/// or `extensions` before `PersistedOperations::on_request_start`, `decide_request`
+/// must re-decide instead of consuming the stale `CarriedDecision`.
+#[tokio::test]
+#[expect(clippy::too_many_lines)]
+async fn po4_carried_decision_invalidated_when_outer_hook_mutates_request() {
+    use artemis_core::{InstrumentationPhases, RequestAction, RequestContext};
+
+    struct MutateQuery(&'static str);
+    impl Instrumentation for MutateQuery {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::REQUEST
+        }
+        fn on_request_start(&self, ctx: &mut RequestContext<'_>) -> RequestAction {
+            ctx.set_query(self.0);
+            RequestAction::Continue
+        }
+    }
+
+    struct MutateDocId(Option<&'static str>);
+    impl Instrumentation for MutateDocId {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::REQUEST
+        }
+        fn on_request_start(&self, ctx: &mut RequestContext<'_>) -> RequestAction {
+            ctx.set_document_id(self.0.map(str::to_owned));
+            RequestAction::Continue
+        }
+    }
+
+    struct StripPersistedExt;
+    impl Instrumentation for StripPersistedExt {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::REQUEST
+        }
+        fn on_request_start(&self, ctx: &mut RequestContext<'_>) -> RequestAction {
+            ctx.extensions_mut().shift_remove("persistedQuery");
+            RequestAction::Continue
+        }
+    }
+
+    let schema = schema();
+
+    // Case A: APQ cache poisoning prevention.
+    // Pre-resolve APQ registration for `QUERY` with `sha256(QUERY)`.
+    // Outer hook rewrites `query` to `{ deep { hello } }`.
+    // Re-deciding must reject with PERSISTED_QUERY_HASH_MISMATCH and NEVER
+    // poison APQ for `sha256(QUERY)` with `{ deep { hello } }`!
+    let apq = Arc::new(PersistedOperations::apq(ApqConfig::new()));
+    let hash_a = sha256_hex(QUERY.as_bytes());
+    let ServerPersistedResolution::NeedsFullPipeline(decision) =
+        apq.__resolve_for_server(QUERY, None, &pq_ext(&hash_a))
+    else {
+        panic!("expected NeedsFullPipeline for cold APQ registration");
+    };
+    let mut req = request(QUERY, None, &pq_ext(&hash_a))
+        .instrumentation(Arc::new(MutateQuery("{ deep { hello } }")) as Arc<dyn Instrumentation>)
+        .instrumentation(Arc::clone(&apq) as Arc<dyn Instrumentation>);
+    decision.attach(&mut req);
+    let resp = execute(&schema, req).await;
+    assert!(
+        resp.data.is_none(),
+        "mutated APQ registration must fail hash check, got {}",
+        resp.to_json_string()
+    );
+    assert_eq!(
+        resp.errors[0].extensions.get("code"),
+        Some(&Value::from(
+            artemis_core::codes::PERSISTED_QUERY_HASH_MISMATCH
+        ))
+    );
+    assert_eq!(
+        apq.apq_cache().unwrap().stats().entries,
+        0,
+        "mutated query must NEVER poison the APQ cache under the original hash"
+    );
+
+    // Case B: Allow-list bypass prevention.
+    // Pre-resolve cold manifest entry `op1`; outer hook injects an arbitrary query.
+    let mut manifest = artemis_core::OperationManifest::new();
+    manifest.insert("op1", QUERY);
+    manifest.insert("op2", "{ deep { hello } }");
+    let allow = Arc::new(PersistedOperations::trusted(
+        TrustedOperationsConfig::allow_list(manifest),
+    ));
+    let ServerPersistedResolution::NeedsFullPipeline(decision) =
+        allow.__resolve_for_server("", Some("op1"), &OrderedMap::new())
+    else {
+        panic!("expected NeedsFullPipeline for cold manifest entry");
+    };
+    let mut req = request("", Some(&"op1".to_owned()), &OrderedMap::new())
+        .instrumentation(Arc::new(MutateQuery("{ deep { hello } }")) as Arc<dyn Instrumentation>)
+        .instrumentation(Arc::clone(&allow) as Arc<dyn Instrumentation>);
+    decision.attach(&mut req);
+    let resp = execute(&schema, req).await;
+    assert!(resp.data.is_none());
+    assert_eq!(
+        resp.errors[0].extensions.get("code"),
+        Some(&Value::from(artemis_core::codes::PERSISTED_QUERY_ONLY))
+    );
+
+    // Case C: Mutated `document_id` resolves the new operation, not the stale one.
+    let ServerPersistedResolution::NeedsFullPipeline(decision) =
+        allow.__resolve_for_server("", Some("op1"), &OrderedMap::new())
+    else {
+        panic!("expected NeedsFullPipeline for cold manifest entry");
+    };
+    let mut req = request("", Some(&"op1".to_owned()), &OrderedMap::new())
+        .instrumentation(Arc::new(MutateDocId(Some("op2"))) as Arc<dyn Instrumentation>)
+        .instrumentation(Arc::clone(&allow) as Arc<dyn Instrumentation>);
+    decision.attach(&mut req);
+    let resp = execute(&schema, req).await;
+    assert_eq!(
+        resp.to_json_string(),
+        r#"{"data":{"deep":{"hello":"hi"}}}"#,
+        "must resolve mutated documentId 'op2', not stale 'op1'"
+    );
+
+    // Case D: Mutated `extensions.persistedQuery` invalidates carried APQ decision.
+    let apq2 = Arc::new(PersistedOperations::apq(ApqConfig::new()));
+    let ServerPersistedResolution::NeedsFullPipeline(decision) =
+        apq2.__resolve_for_server(QUERY, None, &pq_ext(&hash_a))
+    else {
+        panic!("expected NeedsFullPipeline for cold APQ registration");
+    };
+    let mut req = request(QUERY, None, &pq_ext(&hash_a))
+        .instrumentation(Arc::new(StripPersistedExt) as Arc<dyn Instrumentation>)
+        .instrumentation(Arc::clone(&apq2) as Arc<dyn Instrumentation>);
+    decision.attach(&mut req);
+    let resp = execute(&schema, req).await;
+    assert!(has_data(&resp), "{:?}", resp.errors);
+    assert_eq!(
+        apq2.apq_cache().unwrap().stats().entries,
+        0,
+        "stripping extensions.persistedQuery must prevent stale APQ registration"
+    );
+}

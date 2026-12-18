@@ -36,9 +36,11 @@
 //! validation hooks and the built-in `ExecutionRequest::max_depth` guard still
 //! run on every persisted hit.
 
+use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use artemis_parser as ast;
@@ -789,8 +791,8 @@ enum TrustedRuntime {
     Manifest {
         manifest: OperationManifest,
         /// Server-local, fixed-size, un-evictable validated AST cache indexed
-        /// 1:1 with `manifest.entries`. Populated on first valid execution.
-        validated: Box<[OnceLock<CachedManifestEntry>]>,
+        /// 1:1 with `manifest.entries`. Populated once full validation succeeds.
+        validated: Arc<[OnceLock<CachedManifestEntry>]>,
     },
     Custom(Arc<dyn OperationStore>),
 }
@@ -803,7 +805,7 @@ impl TrustedRuntime {
                 slots.resize_with(manifest.len(), OnceLock::new);
                 Self::Manifest {
                     manifest,
-                    validated: slots.into_boxed_slice(),
+                    validated: Arc::from(slots),
                 }
             }
             TrustedStoreBackend::Custom(store) => Self::Custom(store),
@@ -850,13 +852,57 @@ impl TrustedRuntime {
         }
     }
 
-    fn cache_manifest_doc(&self, index: usize, doc: Arc<ast::Document>) {
-        if let Self::Manifest { validated, .. } = self
-            && let Some(slot) = validated.get(index)
-        {
+    /// Look up `id` during an APQ registration request (`query` + verified
+    /// matching `sha256Hash`), returning a hit only when the stored operation's
+    /// body matches `query` (or is a custom pre-validated AST).
+    fn lookup_matching_registration(&self, id: &str, query: &str) -> Option<TrustedHit> {
+        match self {
+            Self::Manifest {
+                manifest,
+                validated,
+            } => {
+                let idx = manifest.index_of(id)?;
+                if manifest.entries[idx].body.as_ref() != query {
+                    return None;
+                }
+                if let Some(entry) = validated[idx].get() {
+                    Some(TrustedHit::ManifestValidated {
+                        doc: Arc::clone(&entry.doc),
+                        parse_hit: Arc::clone(&entry.parse_hit),
+                    })
+                } else {
+                    Some(TrustedHit::ManifestCold {
+                        index: idx,
+                        body: Arc::clone(&manifest.entries[idx].body),
+                    })
+                }
+            }
+            Self::Custom(store) => match store.get(id)? {
+                StoredOperation::Validated(doc) => Some(TrustedHit::Validated(doc)),
+                StoredOperation::Source(body) if body.as_ref() == query => {
+                    Some(TrustedHit::CustomSource(body))
+                }
+                StoredOperation::Source(_) => None,
+            },
+        }
+    }
+
+    fn cache_manifest_doc_in_slots(
+        validated: &[OnceLock<CachedManifestEntry>],
+        index: usize,
+        doc: Arc<ast::Document>,
+    ) {
+        if let Some(slot) = validated.get(index) {
             let inst: Arc<dyn Instrumentation> = Arc::new(PreValidatedDoc(Arc::clone(&doc)));
             let parse_hit: Arc<[Arc<dyn Instrumentation>]> = Arc::from([inst]);
             let _ = slot.set(CachedManifestEntry { doc, parse_hit });
+        }
+    }
+
+    fn manifest_validated_slots(&self) -> Option<&Arc<[OnceLock<CachedManifestEntry>]>> {
+        match self {
+            Self::Manifest { validated, .. } => Some(validated),
+            Self::Custom(_) => None,
         }
     }
 }
@@ -874,6 +920,18 @@ enum TrustedHit {
     CustomSource(Arc<str>),
 }
 
+impl TrustedHit {
+    #[inline]
+    const fn match_kind(&self) -> TrustedMatchKind {
+        match self {
+            Self::ManifestValidated { .. } => TrustedMatchKind::ManifestValidated,
+            Self::ManifestCold { .. } => TrustedMatchKind::ManifestCold,
+            Self::Validated(_) => TrustedMatchKind::CustomValidated,
+            Self::CustomSource(_) => TrustedMatchKind::CustomSource,
+        }
+    }
+}
+
 /// Deferred APQ admission metadata (boxed inside [`PersistedState`] so the
 /// common `ValidatedHit` variant stays 16 bytes instead of 48 bytes).
 struct PendingApqRegistration {
@@ -887,12 +945,23 @@ enum PersistedState {
     /// Hit in the APQ cache or trusted store with a validated AST ready to
     /// execute without parsing or built-in validation.
     ValidatedHit(Arc<ast::Document>),
-    /// APQ registration (`query` + verified `sha256Hash`) waiting for
+    /// APQ registration (`query` + verified `sha256Hash`) waiting for full
     /// validation and built-in depth checks to succeed before admission.
     PendingApqRegister(Box<PendingApqRegistration>),
     /// First execution of a trusted manifest entry; store its validated AST in
-    /// the un-evictable `OnceLock` slot once validation succeeds.
+    /// the un-evictable `OnceLock` slot once full validation succeeds.
     PendingManifestCache { index: usize },
+}
+
+impl PersistedState {
+    #[inline]
+    const fn kind(&self) -> PersistedStateKind {
+        match self {
+            Self::ValidatedHit(_) => PersistedStateKind::ValidatedHit,
+            Self::PendingApqRegister(_) => PersistedStateKind::PendingApqRegister,
+            Self::PendingManifestCache { .. } => PersistedStateKind::PendingManifestCache,
+        }
+    }
 }
 
 enum PersistedExt<'a> {
@@ -902,7 +971,51 @@ enum PersistedExt<'a> {
     V1 { id: &'a str },
 }
 
+impl PersistedExt<'_> {
+    #[inline]
+    const fn kind(&self) -> PersistedExtKind {
+        match self {
+            Self::Absent => PersistedExtKind::Absent,
+            Self::V1 { .. } => PersistedExtKind::V1,
+            Self::UnsupportedVersion => PersistedExtKind::UnsupportedVersion,
+            Self::Malformed => PersistedExtKind::Malformed,
+        }
+    }
+}
+
+#[derive(PartialEq, Eq)]
+enum OwnedPersistedExt {
+    Absent,
+    UnsupportedVersion,
+    Malformed,
+    V1(Box<str>),
+}
+
+impl OwnedPersistedExt {
+    fn from_borrowed(ext: &PersistedExt<'_>) -> Self {
+        match ext {
+            PersistedExt::Absent => Self::Absent,
+            PersistedExt::UnsupportedVersion => Self::UnsupportedVersion,
+            PersistedExt::Malformed => Self::Malformed,
+            PersistedExt::V1 { id } => Self::V1(Box::from(*id)),
+        }
+    }
+
+    fn matches(&self, ext: &PersistedExt<'_>) -> bool {
+        match (self, ext) {
+            (Self::Absent, PersistedExt::Absent)
+            | (Self::UnsupportedVersion, PersistedExt::UnsupportedVersion)
+            | (Self::Malformed, PersistedExt::Malformed) => true,
+            (Self::V1(expected), PersistedExt::V1 { id }) => expected.as_ref() == *id,
+            _ => false,
+        }
+    }
+}
+
 fn parse_persisted_query_ext(extensions: &OrderedMap<String, Value>) -> PersistedExt<'_> {
+    if extensions.is_empty() {
+        return PersistedExt::Absent;
+    }
     let Some(pq_val) = extensions.get("persistedQuery") else {
         return PersistedExt::Absent;
     };
@@ -927,6 +1040,387 @@ fn strip_sha256_prefix(id: &str) -> Option<&str> {
     decode_hex(hex).map(|_| hex)
 }
 
+// ---------------------------------------------------------------------------
+// Explicit mode & pure decision / lifecycle transition tables
+// (model-checked in `spec/PersistedOperations.tla` and pinned row-for-row
+// by `persisted::state_machine_tests`).
+// ---------------------------------------------------------------------------
+
+/// Explicit operational mode of [`PersistedOperations`], replacing the old
+/// 4-field boolean/option matrix (24 representable states) with the 5 valid
+/// configurations so illegal combinations are unrepresentable.
+enum PersistedMode {
+    ApqOnly(Arc<DocumentCache>),
+    ApqNotSupported,
+    TrustedAllowList(TrustedRuntime),
+    TrustedPermissive(TrustedRuntime),
+    TrustedPermissiveWithApq {
+        trusted: TrustedRuntime,
+        apq: Arc<DocumentCache>,
+    },
+}
+
+impl PersistedMode {
+    #[inline]
+    const fn kind(&self) -> PersistedModeKind {
+        match self {
+            Self::ApqOnly(_) => PersistedModeKind::ApqOnly,
+            Self::ApqNotSupported => PersistedModeKind::ApqNotSupported,
+            Self::TrustedAllowList(_) => PersistedModeKind::TrustedAllowList,
+            Self::TrustedPermissive(_) => PersistedModeKind::TrustedPermissive,
+            Self::TrustedPermissiveWithApq { .. } => PersistedModeKind::TrustedPermissiveWithApq,
+        }
+    }
+}
+
+/// Discriminant of [`PersistedMode`], mirrored in `spec/PersistedOperations.tla`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PersistedModeKind {
+    ApqOnly,
+    ApqNotSupported,
+    TrustedAllowList,
+    TrustedPermissive,
+    TrustedPermissiveWithApq,
+}
+
+/// Shape of `extensions.persistedQuery`, mirrored in `spec/PersistedOperations.tla`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PersistedExtKind {
+    Absent,
+    V1,
+    UnsupportedVersion,
+    Malformed,
+}
+
+/// Immediate rejection response chosen by [`decide_request_plan`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PersistedRejection {
+    NotSupported,
+    Only,
+    AmbiguousId,
+    CannotSendIdAndBody,
+    UnsupportedVersion,
+    HashMismatch,
+    NotFound,
+    NotInList,
+}
+
+impl PersistedRejection {
+    fn into_response(self) -> ExecutionResponse {
+        match self {
+            Self::NotSupported => persisted_query_not_supported_response(),
+            Self::Only => persisted_query_only_response(),
+            Self::AmbiguousId => ambiguous_id_response(),
+            Self::CannotSendIdAndBody => cannot_send_id_and_body_response(),
+            Self::UnsupportedVersion => unsupported_version_response(),
+            Self::HashMismatch => hash_mismatch_response(),
+            Self::NotFound => persisted_query_not_found_response(),
+            Self::NotInList => persisted_query_not_in_list_response(),
+        }
+    }
+}
+
+/// Pure decision plan returned by [`decide_request_plan`], mirrored in
+/// `DecideRequestPlan` of `spec/PersistedOperations.tla`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RequestPlan {
+    Continue,
+    Reject(PersistedRejection),
+    LookupTrustedDocId,
+    LookupTrustedPqId,
+    LookupApq,
+    LookupTrustedThenApq,
+    RegisterApq,
+    RegisterTrustedOrApq,
+}
+
+/// Pure 80-row request decision table (`5 modes × 2 has_query × 2 has_doc_id ×
+/// 4 pq_ext` shapes; `DecideRequestPlan` in `spec/PersistedOperations.tla`).
+#[expect(clippy::match_same_arms)] // one row per logical cell of the spec's table
+pub(crate) const fn decide_request_plan(
+    mode: PersistedModeKind,
+    has_query: bool,
+    has_doc_id: bool,
+    pq_ext: PersistedExtKind,
+) -> RequestPlan {
+    use PersistedExtKind as E;
+    use PersistedModeKind as M;
+    use PersistedRejection as R;
+    use RequestPlan as P;
+
+    match (mode, has_query, has_doc_id, pq_ext) {
+        // Explicit `PersistedQueryNotSupported`: plain queries pass through;
+        // ANY persisted identifier (`extensions.persistedQuery` or `documentId`,
+        // with or without `query`) is rejected with `PERSISTED_QUERY_NOT_SUPPORTED`.
+        (M::ApqNotSupported, _, false, E::Absent) => P::Continue,
+        (M::ApqNotSupported, _, _, _) => P::Reject(R::NotSupported),
+
+        // Strict allow-list: ANY request carrying a query body is rejected
+        // before inspecting identifiers or the store.
+        (M::TrustedAllowList, true, _, _) => P::Reject(R::Only),
+        (M::TrustedAllowList, false, true, E::Absent) => P::LookupTrustedDocId,
+        (M::TrustedAllowList, false, true, _) => P::Reject(R::AmbiguousId),
+        (M::TrustedAllowList, false, false, E::Absent) => P::Reject(R::Only),
+        (M::TrustedAllowList, false, false, E::V1) => P::LookupTrustedPqId,
+        (M::TrustedAllowList, false, false, E::UnsupportedVersion) => {
+            P::Reject(R::UnsupportedVersion)
+        }
+        (M::TrustedAllowList, false, false, E::Malformed) => P::Reject(R::NotInList),
+
+        // APQ only: arbitrary queries allowed; bare `documentId` unsupported;
+        // `extensions.persistedQuery` resolves/registers via APQ.
+        (M::ApqOnly, _, true, E::V1 | E::UnsupportedVersion | E::Malformed) => {
+            P::Reject(R::AmbiguousId)
+        }
+        (M::ApqOnly, true, true, E::Absent) => P::Reject(R::CannotSendIdAndBody),
+        (M::ApqOnly, false, true, E::Absent) => P::Reject(R::NotSupported),
+        (M::ApqOnly, _, false, E::Absent) => P::Continue,
+        (M::ApqOnly, _, false, E::UnsupportedVersion) => P::Reject(R::UnsupportedVersion),
+        (M::ApqOnly, true, false, E::Malformed) => P::Reject(R::HashMismatch),
+        (M::ApqOnly, false, false, E::Malformed) => P::Reject(R::NotFound),
+        (M::ApqOnly, false, false, E::V1) => P::LookupApq,
+        (M::ApqOnly, true, false, E::V1) => P::RegisterApq,
+
+        // Permissive trusted store without APQ: arbitrary queries allowed;
+        // trusted IDs resolve via `documentId` or hash-only `persistedQuery`;
+        // sending ID + body is rejected.
+        (M::TrustedPermissive, _, true, E::V1 | E::UnsupportedVersion | E::Malformed) => {
+            P::Reject(R::AmbiguousId)
+        }
+        (M::TrustedPermissive, true, true, E::Absent) => P::Reject(R::CannotSendIdAndBody),
+        (M::TrustedPermissive, false, true, E::Absent) => P::LookupTrustedDocId,
+        (M::TrustedPermissive, _, false, E::Absent) => P::Continue,
+        (M::TrustedPermissive, _, false, E::UnsupportedVersion) => P::Reject(R::UnsupportedVersion),
+        (M::TrustedPermissive, true, false, E::Malformed) => P::Reject(R::CannotSendIdAndBody),
+        (M::TrustedPermissive, false, false, E::Malformed) => P::Reject(R::NotInList),
+        (M::TrustedPermissive, false, false, E::V1) => P::LookupTrustedPqId,
+        (M::TrustedPermissive, true, false, E::V1) => P::Reject(R::CannotSendIdAndBody),
+
+        // Permissive trusted store + APQ fallback: trusted store takes
+        // precedence on both hash-only lookups and matching registrations.
+        (M::TrustedPermissiveWithApq, _, true, E::V1 | E::UnsupportedVersion | E::Malformed) => {
+            P::Reject(R::AmbiguousId)
+        }
+        (M::TrustedPermissiveWithApq, true, true, E::Absent) => P::Reject(R::CannotSendIdAndBody),
+        (M::TrustedPermissiveWithApq, false, true, E::Absent) => P::LookupTrustedDocId,
+        (M::TrustedPermissiveWithApq, _, false, E::Absent) => P::Continue,
+        (M::TrustedPermissiveWithApq, _, false, E::UnsupportedVersion) => {
+            P::Reject(R::UnsupportedVersion)
+        }
+        (M::TrustedPermissiveWithApq, true, false, E::Malformed) => P::Reject(R::HashMismatch),
+        (M::TrustedPermissiveWithApq, false, false, E::Malformed) => P::Reject(R::NotFound),
+        (M::TrustedPermissiveWithApq, false, false, E::V1) => P::LookupTrustedThenApq,
+        (M::TrustedPermissiveWithApq, true, false, E::V1) => P::RegisterTrustedOrApq,
+    }
+}
+
+/// Kind of trusted-store match observed during a verified registration request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TrustedMatchKind {
+    None,
+    ManifestValidated,
+    ManifestCold,
+    CustomValidated,
+    CustomSource,
+}
+
+/// Pure outcome of resolving a `RegisterApq` or `RegisterTrustedOrApq` request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RegistrationOutcome {
+    HashMismatch,
+    UseManifestValidated,
+    WarmManifestSlot,
+    UseCustomValidated,
+    ContinueWithoutApq,
+    UseApqHit,
+    PendingApqRegister,
+}
+
+/// Pure 20-row registration resolution table (`ResolveRegistrationPlan` in
+/// `spec/PersistedOperations.tla`).
+pub(crate) const fn resolve_registration_plan(
+    hash_matches: bool,
+    trusted: TrustedMatchKind,
+    apq_hit: bool,
+) -> RegistrationOutcome {
+    use RegistrationOutcome as O;
+    use TrustedMatchKind as T;
+    if !hash_matches {
+        return O::HashMismatch;
+    }
+    match (trusted, apq_hit) {
+        (T::ManifestValidated, _) => O::UseManifestValidated,
+        (T::ManifestCold, _) => O::WarmManifestSlot,
+        (T::CustomValidated, _) => O::UseCustomValidated,
+        (T::CustomSource, _) => O::ContinueWithoutApq,
+        (T::None, true) => O::UseApqHit,
+        (T::None, false) => O::PendingApqRegister,
+    }
+}
+
+/// Pure action for consuming a [`CarriedDecision`] (`CarriedDecisionAction` in
+/// `spec/PersistedOperations.tla`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CarriedAction {
+    Reuse,
+    DiscardAndReDecide,
+    ReDecide,
+}
+
+/// Pure 8-row `CarriedDecision` reuse table (`CarriedDecisionAction` in
+/// `spec/PersistedOperations.tla`).
+pub(crate) const fn carried_decision_action(
+    present: bool,
+    owner_matches: bool,
+    fingerprint_matches: bool,
+) -> CarriedAction {
+    match (present, owner_matches, fingerprint_matches) {
+        (true, true, true) => CarriedAction::Reuse,
+        (true, true, false) => CarriedAction::DiscardAndReDecide,
+        _ => CarriedAction::ReDecide,
+    }
+}
+
+/// Discriminant of [`PersistedState`], mirrored in `spec/PersistedOperations.tla`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PersistedStateKind {
+    ValidatedHit,
+    PendingApqRegister,
+    PendingManifestCache,
+}
+
+/// Action taken inside `PersistedOperations::wrap_validate` after `next.run(ctx)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ValidateStageAction {
+    None,
+    StageApq,
+    StageManifest,
+}
+
+/// Pure 12-row validation staging table (`ValidateStageAction` in
+/// `spec/PersistedOperations.tla`).
+pub(crate) const fn validate_stage_action(
+    inner_ok: bool,
+    within_max_depth: bool,
+    state: PersistedStateKind,
+) -> ValidateStageAction {
+    match (inner_ok, within_max_depth, state) {
+        (true, true, PersistedStateKind::PendingApqRegister) => ValidateStageAction::StageApq,
+        (true, true, PersistedStateKind::PendingManifestCache) => {
+            ValidateStageAction::StageManifest
+        }
+        _ => ValidateStageAction::None,
+    }
+}
+
+/// Final commit decision executed at the end of `run_validate_chain` once all
+/// outer validators and `on_validate_end` hooks have completed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ValidateCommitAction {
+    Discard,
+    CommitApq,
+    CommitManifest,
+}
+
+/// Pure 6-row validation commit table (`ValidateCommitAction` in
+/// `spec/PersistedOperations.tla`).
+pub(crate) const fn validate_commit_action(
+    outer_chain_ok: bool,
+    staged: ValidateStageAction,
+) -> ValidateCommitAction {
+    match (outer_chain_ok, staged) {
+        (true, ValidateStageAction::StageApq) => ValidateCommitAction::CommitApq,
+        (true, ValidateStageAction::StageManifest) => ValidateCommitAction::CommitManifest,
+        _ => ValidateCommitAction::Discard,
+    }
+}
+
+/// One pending cache/manifest admission staged by
+/// [`PersistedOperations::wrap_validate`] and committed by `run_validate_chain`
+/// only after the entire validation chain (including outer validators) passes.
+enum DeferredPersistedCommit {
+    Apq {
+        cache: Arc<DocumentCache>,
+        digest: [u8; 32],
+        source_bytes: usize,
+        doc: Arc<ast::Document>,
+    },
+    Manifest {
+        validated: Arc<[OnceLock<CachedManifestEntry>]>,
+        index: usize,
+        doc: Arc<ast::Document>,
+    },
+}
+
+impl DeferredPersistedCommit {
+    fn stage_action(&self) -> ValidateStageAction {
+        match self {
+            Self::Apq { .. } => ValidateStageAction::StageApq,
+            Self::Manifest { .. } => ValidateStageAction::StageManifest,
+        }
+    }
+
+    fn commit(self) {
+        match self {
+            Self::Apq {
+                cache,
+                digest,
+                source_bytes,
+                doc,
+            } => {
+                cache.insert_by_sha256(digest, source_bytes, doc);
+            }
+            Self::Manifest {
+                validated,
+                index,
+                doc,
+            } => {
+                TrustedRuntime::cache_manifest_doc_in_slots(&validated, index, doc);
+            }
+        }
+    }
+}
+
+/// Stack-allocated collector threaded through [`ValidateContext`] so
+/// `PersistedOperations::wrap_validate` defers APQ and manifest `OnceLock`
+/// admission until the entire validate chain succeeds with zero heap
+/// allocations on the common 0- or 1-commit path.
+#[derive(Default)]
+pub(crate) struct DeferredValidateCommits {
+    first: Cell<Option<DeferredPersistedCommit>>,
+    extra: RefCell<Vec<DeferredPersistedCommit>>,
+}
+
+impl DeferredValidateCommits {
+    fn push(&self, item: DeferredPersistedCommit) {
+        if let Some(prev) = self.first.replace(Some(item)) {
+            let latest = self.first.replace(Some(prev)).expect("just stored");
+            self.extra.borrow_mut().push(latest);
+        }
+    }
+
+    pub(crate) fn finish(self, chain_ok: bool) {
+        if let Some(item) = self.first.into_inner() {
+            Self::apply(chain_ok, item);
+        }
+        for item in self.extra.into_inner() {
+            Self::apply(chain_ok, item);
+        }
+    }
+
+    fn apply(chain_ok: bool, item: DeferredPersistedCommit) {
+        match validate_commit_action(chain_ok, item.stage_action()) {
+            ValidateCommitAction::CommitApq | ValidateCommitAction::CommitManifest => item.commit(),
+            ValidateCommitAction::Discard => {}
+        }
+    }
+}
+
+fn next_owner_id() -> u64 {
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Persisted operations [`Instrumentation`] supporting Automatic Persisted
 /// Queries (APQ), trusted operation stores (with allow-list or permissive
 /// mode), or an explicit `PersistedQueryNotSupported` responder.
@@ -935,20 +1429,15 @@ fn strip_sha256_prefix(id: &str) -> Option<&str> {
 /// validated ASTs cached in APQ or trusted manifest slots are validated against
 /// that schema.
 pub struct PersistedOperations {
-    trusted: Option<TrustedRuntime>,
-    allow_arbitrary: bool,
-    apq: Option<Arc<DocumentCache>>,
-    explicit_not_supported: bool,
+    mode: PersistedMode,
+    owner_id: u64,
 }
 
 impl fmt::Debug for PersistedOperations {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PersistedOperations")
-            .field("trusted", &self.trusted.is_some())
-            .field("allow_arbitrary", &self.allow_arbitrary)
-            .field("apq", &self.apq.is_some())
-            .field("explicit_not_supported", &self.explicit_not_supported)
-            .finish()
+            .field("mode", &self.mode.kind())
+            .finish_non_exhaustive()
     }
 }
 
@@ -956,37 +1445,37 @@ impl PersistedOperations {
     /// Enable Automatic Persisted Queries (APQ) only.
     pub fn apq(config: ApqConfig) -> Self {
         Self {
-            trusted: None,
-            allow_arbitrary: true,
-            apq: Some(config.build_cache()),
-            explicit_not_supported: false,
+            mode: PersistedMode::ApqOnly(config.build_cache()),
+            owner_id: next_owner_id(),
         }
     }
 
     /// Explicitly answer `PersistedQueryNotSupported`
     /// (`PERSISTED_QUERY_NOT_SUPPORTED`) to any request carrying
-    /// `extensions.persistedQuery` (or a hash-only `documentId`), while letting
-    /// normal queries pass through unchanged.
+    /// `extensions.persistedQuery` or `documentId`, while letting normal
+    /// queries pass through unchanged.
     ///
     /// Useful for subgraphs behind an Apollo Router with APQ enabled that want
     /// the router to disable subgraph APQ and retry with plain query strings.
     pub const fn apq_not_supported() -> Self {
         Self {
-            trusted: None,
-            allow_arbitrary: true,
-            apq: None,
-            explicit_not_supported: true,
+            mode: PersistedMode::ApqNotSupported,
+            owner_id: 0,
         }
     }
 
     /// Enable a trusted operation store (in allow-list or permissive mode)
     /// without APQ.
     pub fn trusted(config: TrustedOperationsConfig) -> Self {
+        let runtime = TrustedRuntime::from_backend(config.backend);
+        let mode = if config.allow_arbitrary {
+            PersistedMode::TrustedPermissive(runtime)
+        } else {
+            PersistedMode::TrustedAllowList(runtime)
+        };
         Self {
-            trusted: Some(TrustedRuntime::from_backend(config.backend)),
-            allow_arbitrary: config.allow_arbitrary,
-            apq: None,
-            explicit_not_supported: false,
+            mode,
+            owner_id: next_owner_id(),
         }
     }
 
@@ -1006,10 +1495,11 @@ impl PersistedOperations {
             );
         }
         Ok(Self {
-            trusted: Some(TrustedRuntime::from_backend(trusted.backend)),
-            allow_arbitrary: true,
-            apq: Some(apq.build_cache()),
-            explicit_not_supported: false,
+            mode: PersistedMode::TrustedPermissiveWithApq {
+                trusted: TrustedRuntime::from_backend(trusted.backend),
+                apq: apq.build_cache(),
+            },
+            owner_id: next_owner_id(),
         })
     }
 
@@ -1017,25 +1507,42 @@ impl PersistedOperations {
     /// enabled.
     #[inline]
     pub const fn apq_cache(&self) -> Option<&Arc<DocumentCache>> {
-        self.apq.as_ref()
+        match &self.mode {
+            PersistedMode::ApqOnly(apq) | PersistedMode::TrustedPermissiveWithApq { apq, .. } => {
+                Some(apq)
+            }
+            PersistedMode::ApqNotSupported
+            | PersistedMode::TrustedAllowList(_)
+            | PersistedMode::TrustedPermissive(_) => None,
+        }
+    }
+
+    #[inline]
+    const fn trusted_runtime(&self) -> Option<&TrustedRuntime> {
+        match &self.mode {
+            PersistedMode::TrustedAllowList(trusted)
+            | PersistedMode::TrustedPermissive(trusted)
+            | PersistedMode::TrustedPermissiveWithApq { trusted, .. } => Some(trusted),
+            PersistedMode::ApqOnly(_) | PersistedMode::ApqNotSupported => None,
+        }
     }
 
     /// `true` if Automatic Persisted Queries (APQ) are enabled.
     #[inline]
     pub const fn has_apq(&self) -> bool {
-        self.apq.is_some()
+        self.apq_cache().is_some()
     }
 
     /// `true` if a trusted operation store is configured.
     #[inline]
     pub const fn has_trusted_store(&self) -> bool {
-        self.trusted.is_some()
+        self.trusted_runtime().is_some()
     }
 
     /// `true` if strict allow-list mode is active.
     #[inline]
     pub const fn is_allow_list(&self) -> bool {
-        self.trusted.is_some() && !self.allow_arbitrary
+        matches!(self.mode, PersistedMode::TrustedAllowList(_))
     }
 
     /// Non-mutating lookup of a persisted operation identified by `document_id`
@@ -1064,7 +1571,7 @@ impl PersistedOperations {
             if let Some(op) = self.peek_trusted(id) {
                 return Some(op);
             }
-            if let Some(apq) = &self.apq
+            if let Some(apq) = self.apq_cache()
                 && let Some(digest) = decode_hex(id)
                 && let Some(doc) = apq.peek_by_sha256(&digest)
             {
@@ -1075,7 +1582,7 @@ impl PersistedOperations {
     }
 
     fn peek_trusted(&self, id: &str) -> Option<StoredOperation> {
-        let trusted = self.trusted.as_ref()?;
+        let trusted = self.trusted_runtime()?;
         match trusted.lookup(id)? {
             TrustedHit::ManifestValidated { doc, .. } | TrustedHit::Validated(doc) => {
                 Some(StoredOperation::Validated(doc))
@@ -1102,8 +1609,9 @@ impl PersistedOperations {
         extensions: &OrderedMap<String, Value>,
     ) -> ServerPersistedResolution {
         // Decide once: a request that needs the full pipeline carries this
-        // decision to `on_request_start`, which reuses it instead of hashing
-        // the query or calling the `OperationStore` again.
+        // decision (and a fingerprint of the inputs it was decided on) to
+        // `on_request_start`, which reuses it iff those inputs were not
+        // mutated by an outer `on_request_start` hook.
         match self.decide_parts(query, document_id, extensions) {
             StartAction::Continue => ServerPersistedResolution::PlainQuery,
             StartAction::Respond(resp) => ServerPersistedResolution::Respond(resp),
@@ -1115,37 +1623,41 @@ impl PersistedOperations {
             }
             action @ (StartAction::SetState(_) | StartAction::SetQueryAndState { .. }) => {
                 ServerPersistedResolution::NeedsFullPipeline(PersistedDecision {
-                    owner: self.id(),
+                    owner: self.owner_id,
+                    fingerprint: CarriedFingerprint::capture(query, document_id, extensions),
                     action,
                 })
             }
         }
     }
 
-    /// Identity of this instance while it is alive (a carried decision is
-    /// only reused by the instance that made it).
-    #[inline]
-    fn id(&self) -> usize {
-        std::ptr::from_ref(self).addr()
-    }
-
     /// The decision for this request: the one `__resolve_for_server` made
-    /// and carried in the request's data, or a fresh one.
+    /// and carried in the request's data (if it belongs to this instance and
+    /// the request inputs have not changed), or a fresh one.
     fn decide_request(&self, ctx: &RequestContext<'_>) -> StartAction {
-        let carried = ctx
-            .data()
-            .get::<CarriedDecision>()
-            .filter(|c| c.owner == self.id())
-            .and_then(|c| {
-                c.action
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .take()
+        if let Some(carried) = ctx.data().get::<CarriedDecision>() {
+            let owner_matches = self.owner_id != 0 && carried.owner == self.owner_id;
+            let mut slot = carried
+                .slot
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let present = slot.is_some();
+            let fp_matches = slot.as_ref().is_some_and(|(fp, _)| {
+                fp.matches(ctx.query(), ctx.document_id(), ctx.extensions())
             });
-        match carried {
-            Some(action) => action,
-            None => self.decide_parts(ctx.query(), ctx.document_id(), ctx.extensions()),
+            match carried_decision_action(present, owner_matches, fp_matches) {
+                CarriedAction::Reuse => {
+                    if let Some((_, action)) = slot.take() {
+                        return action;
+                    }
+                }
+                CarriedAction::DiscardAndReDecide => {
+                    let _ = slot.take();
+                }
+                CarriedAction::ReDecide => {}
+            }
         }
+        self.decide_parts(ctx.query(), ctx.document_id(), ctx.extensions())
     }
 
     fn apply_trusted_hit(hit: TrustedHit) -> StartAction {
@@ -1165,7 +1677,73 @@ impl PersistedOperations {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    fn resolve_registration(
+        query: &str,
+        id: &str,
+        trusted: Option<&TrustedRuntime>,
+        apq: &DocumentCache,
+    ) -> StartAction {
+        let Some(provided_digest) = decode_hex(id) else {
+            return StartAction::Respond(PersistedRejection::HashMismatch.into_response());
+        };
+        let computed = sha256(query.as_bytes());
+        let hash_matches = ct_eq_digest(&provided_digest, &computed);
+        if !hash_matches {
+            debug_assert_eq!(
+                resolve_registration_plan(false, TrustedMatchKind::None, false),
+                RegistrationOutcome::HashMismatch
+            );
+            return StartAction::Respond(PersistedRejection::HashMismatch.into_response());
+        }
+
+        let trusted_hit = trusted.and_then(|t| t.lookup_matching_registration(id, query));
+        let trusted_kind = trusted_hit
+            .as_ref()
+            .map_or(TrustedMatchKind::None, TrustedHit::match_kind);
+        let apq_doc = if matches!(trusted_kind, TrustedMatchKind::None) {
+            apq.get_by_sha256(&provided_digest)
+        } else {
+            None
+        };
+
+        match resolve_registration_plan(true, trusted_kind, apq_doc.is_some()) {
+            RegistrationOutcome::HashMismatch => {
+                StartAction::Respond(PersistedRejection::HashMismatch.into_response())
+            }
+            RegistrationOutcome::UseManifestValidated => {
+                let Some(TrustedHit::ManifestValidated { doc, parse_hit }) = trusted_hit else {
+                    unreachable!("ManifestValidated guaranteed by trusted_kind")
+                };
+                StartAction::ValidatedManifestHit { doc, parse_hit }
+            }
+            RegistrationOutcome::WarmManifestSlot => {
+                let Some(TrustedHit::ManifestCold { index, .. }) = trusted_hit else {
+                    unreachable!("ManifestCold guaranteed by trusted_kind")
+                };
+                StartAction::SetState(PersistedState::PendingManifestCache { index })
+            }
+            RegistrationOutcome::UseCustomValidated => {
+                let Some(TrustedHit::Validated(doc)) = trusted_hit else {
+                    unreachable!("CustomValidated guaranteed by trusted_kind")
+                };
+                StartAction::ValidatedDocHit(doc)
+            }
+            RegistrationOutcome::ContinueWithoutApq => StartAction::Continue,
+            RegistrationOutcome::UseApqHit => {
+                let Some(doc) = apq_doc else {
+                    unreachable!("apq_doc guaranteed by apq_hit")
+                };
+                StartAction::ValidatedDocHit(doc)
+            }
+            RegistrationOutcome::PendingApqRegister => StartAction::SetState(
+                PersistedState::PendingApqRegister(Box::new(PendingApqRegistration {
+                    digest: provided_digest,
+                    source_bytes: query.len(),
+                })),
+            ),
+        }
+    }
+
     fn decide_parts(
         &self,
         query: &str,
@@ -1174,135 +1752,73 @@ impl PersistedOperations {
     ) -> StartAction {
         let has_query = !query.is_empty();
         let doc_id = document_id.filter(|id| !id.is_empty());
-        let pq_ext = if extensions.is_empty() {
-            PersistedExt::Absent
-        } else {
-            parse_persisted_query_ext(extensions)
-        };
+        let pq_ext = parse_persisted_query_ext(extensions);
 
-        // 0. Explicit `PersistedQueryNotSupported` responder.
-        if self.explicit_not_supported {
-            if !matches!(pq_ext, PersistedExt::Absent) || (!has_query && doc_id.is_some()) {
-                return StartAction::Respond(persisted_query_not_supported_response());
-            }
-            return StartAction::Continue;
-        }
-
-        // 1. Strict allow-list mode: reject ANY request carrying a query body
-        //    before parsing, hashing, or inspecting the store.
-        if !self.allow_arbitrary {
-            if has_query {
-                return StartAction::Respond(persisted_query_only_response());
-            }
-            if doc_id.is_some() && !matches!(pq_ext, PersistedExt::Absent) {
-                return StartAction::Respond(ambiguous_id_response());
-            }
-            let id = if let Some(id) = doc_id {
-                id
-            } else {
-                match pq_ext {
-                    PersistedExt::V1 { id } => id,
-                    PersistedExt::UnsupportedVersion => {
-                        return StartAction::Respond(unsupported_version_response());
-                    }
-                    PersistedExt::Malformed => {
-                        return StartAction::Respond(persisted_query_not_in_list_response());
-                    }
-                    PersistedExt::Absent => {
-                        return StartAction::Respond(persisted_query_only_response());
-                    }
-                }
-            };
-            let Some(trusted) = &self.trusted else {
-                return StartAction::Respond(persisted_query_not_in_list_response());
-            };
-            return match trusted.lookup(id) {
-                Some(hit) => Self::apply_trusted_hit(hit),
-                None => StartAction::Respond(persisted_query_not_in_list_response()),
-            };
-        }
-
-        // 2. Permissive trusted store and/or APQ mode.
-        if doc_id.is_some() && !matches!(pq_ext, PersistedExt::Absent) {
-            return StartAction::Respond(ambiguous_id_response());
-        }
-
-        // 2a. GraphQL-over-HTTP Appendix A `documentId`.
-        if let Some(id) = doc_id {
-            if has_query {
-                return StartAction::Respond(cannot_send_id_and_body_response());
-            }
-            if let Some(trusted) = &self.trusted {
-                return match trusted.lookup(id) {
+        match decide_request_plan(self.mode.kind(), has_query, doc_id.is_some(), pq_ext.kind()) {
+            RequestPlan::Continue => StartAction::Continue,
+            RequestPlan::Reject(rej) => StartAction::Respond(rej.into_response()),
+            RequestPlan::LookupTrustedDocId => {
+                let id = doc_id.expect("doc_id present");
+                let trusted = self.trusted_runtime().expect("trusted mode");
+                match trusted.lookup(id) {
                     Some(hit) => Self::apply_trusted_hit(hit),
-                    None => StartAction::Respond(persisted_query_not_in_list_response()),
-                };
-            }
-            // APQ-only server without a trusted store does not resolve bare `documentId`.
-            return StartAction::Respond(persisted_query_not_supported_response());
-        }
-
-        // 2b. Apollo `extensions.persistedQuery`.
-        match pq_ext {
-            PersistedExt::Absent => StartAction::Continue,
-            PersistedExt::UnsupportedVersion => {
-                StartAction::Respond(unsupported_version_response())
-            }
-            PersistedExt::Malformed => {
-                if self.apq.is_some() {
-                    if has_query {
-                        StartAction::Respond(hash_mismatch_response())
-                    } else {
-                        StartAction::Respond(persisted_query_not_found_response())
-                    }
-                } else if has_query {
-                    StartAction::Respond(cannot_send_id_and_body_response())
-                } else {
-                    StartAction::Respond(persisted_query_not_in_list_response())
+                    None => StartAction::Respond(PersistedRejection::NotInList.into_response()),
                 }
             }
-            PersistedExt::V1 { id } => {
-                if !has_query {
-                    // Hash/ID-only lookup: check un-evictable trusted store first.
-                    if let Some(trusted) = &self.trusted
-                        && let Some(hit) = trusted.lookup(id)
-                    {
-                        return Self::apply_trusted_hit(hit);
-                    }
-                    // Fall back to bounded APQ cache if enabled.
-                    if let Some(apq) = &self.apq {
-                        if let Some(digest) = decode_hex(id)
-                            && let Some(doc) = apq.get_by_sha256(&digest)
-                        {
-                            return StartAction::ValidatedDocHit(doc);
-                        }
-                        return StartAction::Respond(persisted_query_not_found_response());
-                    }
-                    return StartAction::Respond(persisted_query_not_in_list_response());
-                }
-
-                // Both `query` and `extensions.persistedQuery` were sent.
-                let Some(apq) = &self.apq else {
-                    return StartAction::Respond(cannot_send_id_and_body_response());
+            RequestPlan::LookupTrustedPqId => {
+                let PersistedExt::V1 { id } = pq_ext else {
+                    unreachable!("V1 guaranteed by decide_request_plan")
                 };
-                let Some(provided_digest) = decode_hex(id) else {
-                    return StartAction::Respond(hash_mismatch_response());
-                };
-                let computed = sha256(query.as_bytes());
-                if !ct_eq_digest(&provided_digest, &computed) {
-                    return StartAction::Respond(hash_mismatch_response());
+                let trusted = self.trusted_runtime().expect("trusted mode");
+                match trusted.lookup(id) {
+                    Some(hit) => Self::apply_trusted_hit(hit),
+                    None => StartAction::Respond(PersistedRejection::NotInList.into_response()),
                 }
-                // Already registered and validated in the APQ cache: reuse directly.
-                if let Some(doc) = apq.get_by_sha256(&provided_digest) {
+            }
+            RequestPlan::LookupApq => {
+                let PersistedExt::V1 { id } = pq_ext else {
+                    unreachable!("V1 guaranteed by decide_request_plan")
+                };
+                let apq = self.apq_cache().expect("apq mode");
+                if let Some(digest) = decode_hex(id)
+                    && let Some(doc) = apq.get_by_sha256(&digest)
+                {
                     return StartAction::ValidatedDocHit(doc);
                 }
-                // Defer APQ admission until `wrap_validate` succeeds.
-                StartAction::SetState(PersistedState::PendingApqRegister(Box::new(
-                    PendingApqRegistration {
-                        digest: provided_digest,
-                        source_bytes: query.len(),
-                    },
-                )))
+                StartAction::Respond(PersistedRejection::NotFound.into_response())
+            }
+            RequestPlan::LookupTrustedThenApq => {
+                let PersistedExt::V1 { id } = pq_ext else {
+                    unreachable!("V1 guaranteed by decide_request_plan")
+                };
+                let PersistedMode::TrustedPermissiveWithApq { trusted, apq } = &self.mode else {
+                    unreachable!("TrustedPermissiveWithApq guaranteed by decide_request_plan")
+                };
+                if let Some(hit) = trusted.lookup(id) {
+                    return Self::apply_trusted_hit(hit);
+                }
+                if let Some(digest) = decode_hex(id)
+                    && let Some(doc) = apq.get_by_sha256(&digest)
+                {
+                    return StartAction::ValidatedDocHit(doc);
+                }
+                StartAction::Respond(PersistedRejection::NotFound.into_response())
+            }
+            RequestPlan::RegisterApq => {
+                let PersistedExt::V1 { id } = pq_ext else {
+                    unreachable!("V1 guaranteed by decide_request_plan")
+                };
+                let apq = self.apq_cache().expect("apq mode");
+                Self::resolve_registration(query, id, None, apq)
+            }
+            RequestPlan::RegisterTrustedOrApq => {
+                let PersistedExt::V1 { id } = pq_ext else {
+                    unreachable!("V1 guaranteed by decide_request_plan")
+                };
+                let PersistedMode::TrustedPermissiveWithApq { trusted, apq } = &self.mode else {
+                    unreachable!("TrustedPermissiveWithApq guaranteed by decide_request_plan")
+                };
+                Self::resolve_registration(query, id, Some(trusted), apq)
             }
         }
     }
@@ -1329,11 +1845,51 @@ pub enum ServerPersistedResolution {
     NeedsFullPipeline(PersistedDecision),
 }
 
+/// Snapshot of the three request inputs (`query`, normalized `document_id`, and
+/// `extensions.persistedQuery`) on which a [`PersistedDecision`] was computed.
+struct CarriedFingerprint {
+    query: Box<str>,
+    document_id: Option<Box<str>>,
+    pq_ext: OwnedPersistedExt,
+}
+
+impl CarriedFingerprint {
+    fn capture(
+        query: &str,
+        document_id: Option<&str>,
+        extensions: &OrderedMap<String, Value>,
+    ) -> Self {
+        let pq_ext = parse_persisted_query_ext(extensions);
+        Self {
+            query: Box::from(query),
+            document_id: document_id.filter(|id| !id.is_empty()).map(Box::from),
+            pq_ext: OwnedPersistedExt::from_borrowed(&pq_ext),
+        }
+    }
+
+    fn matches(
+        &self,
+        query: &str,
+        document_id: Option<&str>,
+        extensions: &OrderedMap<String, Value>,
+    ) -> bool {
+        if self.query.as_ref() != query {
+            return false;
+        }
+        if self.document_id.as_deref() != document_id.filter(|id| !id.is_empty()) {
+            return false;
+        }
+        let ext = parse_persisted_query_ext(extensions);
+        self.pq_ext.matches(&ext)
+    }
+}
+
 /// A decision [`PersistedOperations::__resolve_for_server`] already made for a
 /// request that needs the full pipeline.
 #[doc(hidden)]
 pub struct PersistedDecision {
-    owner: usize,
+    owner: u64,
+    fingerprint: CarriedFingerprint,
     action: StartAction,
 }
 
@@ -1343,16 +1899,16 @@ impl PersistedDecision {
     pub fn attach(self, request: &mut crate::ExecutionRequest) {
         request.data.insert(CarriedDecision {
             owner: self.owner,
-            action: std::sync::Mutex::new(Some(self.action)),
+            slot: std::sync::Mutex::new(Some((self.fingerprint, self.action))),
         });
     }
 }
 
-/// [`PersistedDecision`] in a request's [`crate::RequestData`], taken by the
-/// first `on_request_start` of its owner.
+/// [`PersistedDecision`] in a request's [`crate::RequestData`], consumed by
+/// the first `on_request_start` of its owner when the request inputs match.
 struct CarriedDecision {
-    owner: usize,
-    action: std::sync::Mutex<Option<StartAction>>,
+    owner: u64,
+    slot: std::sync::Mutex<Option<(CarriedFingerprint, StartAction)>>,
 }
 
 enum StartAction {
@@ -1377,7 +1933,7 @@ impl Instrumentation for PersistedOperations {
             .union(InstrumentationPhases::VALIDATE)
     }
 
-    /// `PerRequest`: the validate hook never rejects, but it admits this
+    /// `PerRequest`: the validate hook never rejects, but it stages this
     /// request's pending APQ registration or manifest slot
     /// (`PersistedState`), so it must run even when an outer parse cache
     /// served the document (`spec/PersistedApq.tla`, `RegistrationSticks`).
@@ -1388,7 +1944,7 @@ impl Instrumentation for PersistedOperations {
     /// `true` when this instance resolves hashes or ids (APQ or a trusted
     /// store); `false` for [`Self::apq_not_supported`].
     fn supplies_documents(&self) -> bool {
-        self.apq.is_some() || self.trusted.is_some()
+        !matches!(self.mode, PersistedMode::ApqNotSupported)
     }
 
     fn on_request_start(&self, ctx: &mut RequestContext<'_>) -> RequestAction {
@@ -1426,34 +1982,44 @@ impl Instrumentation for PersistedOperations {
         next: NextValidate<'a>,
     ) -> ValidateResult {
         let result = next.run(ctx);
-        if !result.is_ok() {
-            return result;
-        }
         let Some(state) = ctx.state::<PersistedState>() else {
             return result;
         };
         let Some(doc) = ctx.document_arc() else {
             return result;
         };
-        // Also ensure the document obeys the built-in `max_depth` guard before
-        // registering it in APQ or caching it in the manifest slot.
-        if let Some(limit) = ctx.max_depth()
-            && measure_document_depth(ctx.document, false) > limit
-        {
-            return result;
-        }
-        match state {
-            PersistedState::PendingApqRegister(pending) => {
-                if let Some(apq) = &self.apq {
-                    apq.insert_by_sha256(pending.digest, pending.source_bytes, Arc::clone(doc));
+        let within_max_depth = ctx
+            .max_depth()
+            .is_none_or(|limit| measure_document_depth(ctx.document, false) <= limit);
+
+        match validate_stage_action(result.is_ok(), within_max_depth, state.kind()) {
+            ValidateStageAction::None => {}
+            ValidateStageAction::StageApq => {
+                if let PersistedState::PendingApqRegister(pending) = state
+                    && let Some(apq) = self.apq_cache()
+                {
+                    ctx.deferred_commits.push(DeferredPersistedCommit::Apq {
+                        cache: Arc::clone(apq),
+                        digest: pending.digest,
+                        source_bytes: pending.source_bytes,
+                        doc: Arc::clone(doc),
+                    });
                 }
             }
-            PersistedState::PendingManifestCache { index } => {
-                if let Some(trusted) = &self.trusted {
-                    trusted.cache_manifest_doc(*index, Arc::clone(doc));
+            ValidateStageAction::StageManifest => {
+                if let PersistedState::PendingManifestCache { index } = state
+                    && let Some(validated) = self
+                        .trusted_runtime()
+                        .and_then(TrustedRuntime::manifest_validated_slots)
+                {
+                    ctx.deferred_commits
+                        .push(DeferredPersistedCommit::Manifest {
+                            validated: Arc::clone(validated),
+                            index: *index,
+                            doc: Arc::clone(doc),
+                        });
                 }
             }
-            PersistedState::ValidatedHit(_) => {}
         }
         result
     }
@@ -1492,5 +2058,297 @@ mod arc_unwrap_tests {
         assert_eq!(Arc::as_ptr(&stored_dyn).cast::<()>(), dyn_ptr);
         assert_eq!(Arc::strong_count(&concrete), 2);
         assert_eq!(Arc::strong_count(&dyn_arc), 2);
+    }
+}
+
+#[cfg(test)]
+mod state_machine_tests {
+    use super::*;
+
+    const ALL_MODES: [PersistedModeKind; 5] = [
+        PersistedModeKind::ApqOnly,
+        PersistedModeKind::ApqNotSupported,
+        PersistedModeKind::TrustedAllowList,
+        PersistedModeKind::TrustedPermissive,
+        PersistedModeKind::TrustedPermissiveWithApq,
+    ];
+
+    const ALL_EXTS: [PersistedExtKind; 4] = [
+        PersistedExtKind::Absent,
+        PersistedExtKind::V1,
+        PersistedExtKind::UnsupportedVersion,
+        PersistedExtKind::Malformed,
+    ];
+
+    const ALL_TRUSTED_MATCHES: [TrustedMatchKind; 5] = [
+        TrustedMatchKind::None,
+        TrustedMatchKind::ManifestValidated,
+        TrustedMatchKind::ManifestCold,
+        TrustedMatchKind::CustomValidated,
+        TrustedMatchKind::CustomSource,
+    ];
+
+    const ALL_STATES: [PersistedStateKind; 3] = [
+        PersistedStateKind::ValidatedHit,
+        PersistedStateKind::PendingApqRegister,
+        PersistedStateKind::PendingManifestCache,
+    ];
+
+    const ALL_STAGED: [ValidateStageAction; 3] = [
+        ValidateStageAction::None,
+        ValidateStageAction::StageApq,
+        ValidateStageAction::StageManifest,
+    ];
+
+    /// Exhaustive 80-row pinning test matching `DecideRequestPlan` in
+    /// `spec/PersistedOperations.tla`.
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn decide_request_plan_agrees_with_spec_on_every_row() {
+        use PersistedExtKind as E;
+        use PersistedModeKind as M;
+        use PersistedRejection as R;
+        use RequestPlan as P;
+
+        let mut checked = 0usize;
+        for mode in ALL_MODES {
+            for has_query in [false, true] {
+                for has_doc_id in [false, true] {
+                    for pq_ext in ALL_EXTS {
+                        let expected = match mode {
+                            M::ApqNotSupported => {
+                                if !has_doc_id && matches!(pq_ext, E::Absent) {
+                                    P::Continue
+                                } else {
+                                    P::Reject(R::NotSupported)
+                                }
+                            }
+                            M::TrustedAllowList => {
+                                if has_query {
+                                    P::Reject(R::Only)
+                                } else if has_doc_id && !matches!(pq_ext, E::Absent) {
+                                    P::Reject(R::AmbiguousId)
+                                } else if has_doc_id {
+                                    P::LookupTrustedDocId
+                                } else {
+                                    match pq_ext {
+                                        E::Absent => P::Reject(R::Only),
+                                        E::V1 => P::LookupTrustedPqId,
+                                        E::UnsupportedVersion => P::Reject(R::UnsupportedVersion),
+                                        E::Malformed => P::Reject(R::NotInList),
+                                    }
+                                }
+                            }
+                            M::ApqOnly => {
+                                if has_doc_id && !matches!(pq_ext, E::Absent) {
+                                    P::Reject(R::AmbiguousId)
+                                } else if has_doc_id {
+                                    if has_query {
+                                        P::Reject(R::CannotSendIdAndBody)
+                                    } else {
+                                        P::Reject(R::NotSupported)
+                                    }
+                                } else {
+                                    match pq_ext {
+                                        E::Absent => P::Continue,
+                                        E::UnsupportedVersion => P::Reject(R::UnsupportedVersion),
+                                        E::Malformed => {
+                                            if has_query {
+                                                P::Reject(R::HashMismatch)
+                                            } else {
+                                                P::Reject(R::NotFound)
+                                            }
+                                        }
+                                        E::V1 => {
+                                            if has_query {
+                                                P::RegisterApq
+                                            } else {
+                                                P::LookupApq
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            M::TrustedPermissive => {
+                                if has_doc_id && !matches!(pq_ext, E::Absent) {
+                                    P::Reject(R::AmbiguousId)
+                                } else if has_doc_id {
+                                    if has_query {
+                                        P::Reject(R::CannotSendIdAndBody)
+                                    } else {
+                                        P::LookupTrustedDocId
+                                    }
+                                } else {
+                                    match pq_ext {
+                                        E::Absent => P::Continue,
+                                        E::UnsupportedVersion => P::Reject(R::UnsupportedVersion),
+                                        E::Malformed => {
+                                            if has_query {
+                                                P::Reject(R::CannotSendIdAndBody)
+                                            } else {
+                                                P::Reject(R::NotInList)
+                                            }
+                                        }
+                                        E::V1 => {
+                                            if has_query {
+                                                P::Reject(R::CannotSendIdAndBody)
+                                            } else {
+                                                P::LookupTrustedPqId
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            M::TrustedPermissiveWithApq => {
+                                if has_doc_id && !matches!(pq_ext, E::Absent) {
+                                    P::Reject(R::AmbiguousId)
+                                } else if has_doc_id {
+                                    if has_query {
+                                        P::Reject(R::CannotSendIdAndBody)
+                                    } else {
+                                        P::LookupTrustedDocId
+                                    }
+                                } else {
+                                    match pq_ext {
+                                        E::Absent => P::Continue,
+                                        E::UnsupportedVersion => P::Reject(R::UnsupportedVersion),
+                                        E::Malformed => {
+                                            if has_query {
+                                                P::Reject(R::HashMismatch)
+                                            } else {
+                                                P::Reject(R::NotFound)
+                                            }
+                                        }
+                                        E::V1 => {
+                                            if has_query {
+                                                P::RegisterTrustedOrApq
+                                            } else {
+                                                P::LookupTrustedThenApq
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        assert_eq!(
+                            decide_request_plan(mode, has_query, has_doc_id, pq_ext),
+                            expected,
+                            "mismatch for ({mode:?}, has_query={has_query}, has_doc_id={has_doc_id}, {pq_ext:?})"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 80);
+    }
+
+    /// Exhaustive 20-row pinning test matching `ResolveRegistrationPlan` in
+    /// `spec/PersistedOperations.tla`.
+    #[test]
+    fn resolve_registration_plan_agrees_with_spec_on_every_row() {
+        use RegistrationOutcome as O;
+        use TrustedMatchKind as T;
+
+        let mut checked = 0usize;
+        for hash_matches in [false, true] {
+            for trusted in ALL_TRUSTED_MATCHES {
+                for apq_hit in [false, true] {
+                    let expected = if hash_matches {
+                        match (trusted, apq_hit) {
+                            (T::ManifestValidated, _) => O::UseManifestValidated,
+                            (T::ManifestCold, _) => O::WarmManifestSlot,
+                            (T::CustomValidated, _) => O::UseCustomValidated,
+                            (T::CustomSource, _) => O::ContinueWithoutApq,
+                            (T::None, true) => O::UseApqHit,
+                            (T::None, false) => O::PendingApqRegister,
+                        }
+                    } else {
+                        O::HashMismatch
+                    };
+                    assert_eq!(
+                        resolve_registration_plan(hash_matches, trusted, apq_hit),
+                        expected,
+                        "mismatch for (hash_matches={hash_matches}, {trusted:?}, apq_hit={apq_hit})"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 20);
+    }
+
+    /// Exhaustive 8-row pinning test matching `CarriedDecisionAction` in
+    /// `spec/PersistedOperations.tla`.
+    #[test]
+    fn carried_decision_action_agrees_with_spec_on_every_row() {
+        let mut checked = 0usize;
+        for present in [false, true] {
+            for owner_matches in [false, true] {
+                for fingerprint_matches in [false, true] {
+                    let expected = match (present, owner_matches, fingerprint_matches) {
+                        (true, true, true) => CarriedAction::Reuse,
+                        (true, true, false) => CarriedAction::DiscardAndReDecide,
+                        _ => CarriedAction::ReDecide,
+                    };
+                    assert_eq!(
+                        carried_decision_action(present, owner_matches, fingerprint_matches),
+                        expected,
+                        "mismatch for (present={present}, owner={owner_matches}, fp={fingerprint_matches})"
+                    );
+                    checked += 1;
+                }
+            }
+        }
+        assert_eq!(checked, 8);
+    }
+
+    /// Exhaustive 12-row and 6-row pinning tests matching `ValidateStageAction`
+    /// and `ValidateCommitAction` in `spec/PersistedOperations.tla`.
+    #[test]
+    fn validate_stage_and_commit_tables_agree_with_spec_on_every_row() {
+        let mut stage_checked = 0usize;
+        for inner_ok in [false, true] {
+            for within_max_depth in [false, true] {
+                for state in ALL_STATES {
+                    let expected = match (inner_ok, within_max_depth, state) {
+                        (true, true, PersistedStateKind::PendingApqRegister) => {
+                            ValidateStageAction::StageApq
+                        }
+                        (true, true, PersistedStateKind::PendingManifestCache) => {
+                            ValidateStageAction::StageManifest
+                        }
+                        _ => ValidateStageAction::None,
+                    };
+                    assert_eq!(
+                        validate_stage_action(inner_ok, within_max_depth, state),
+                        expected,
+                        "stage mismatch for (inner_ok={inner_ok}, depth={within_max_depth}, {state:?})"
+                    );
+                    stage_checked += 1;
+                }
+            }
+        }
+        assert_eq!(stage_checked, 12);
+
+        let mut commit_checked = 0usize;
+        for outer_chain_ok in [false, true] {
+            for staged in ALL_STAGED {
+                let expected = match (outer_chain_ok, staged) {
+                    (true, ValidateStageAction::StageApq) => ValidateCommitAction::CommitApq,
+                    (true, ValidateStageAction::StageManifest) => {
+                        ValidateCommitAction::CommitManifest
+                    }
+                    _ => ValidateCommitAction::Discard,
+                };
+                assert_eq!(
+                    validate_commit_action(outer_chain_ok, staged),
+                    expected,
+                    "commit mismatch for (outer_chain_ok={outer_chain_ok}, {staged:?})"
+                );
+                commit_checked += 1;
+            }
+        }
+        assert_eq!(commit_checked, 6);
     }
 }

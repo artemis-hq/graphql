@@ -442,6 +442,59 @@ This directory holds TLA+ specifications for the explicit state machines in
   route are checked to agree exhaustively by
   `persisted_states::server_route_and_hook_route_agree_on_every_request_shape`
   (5 configurations, warm and cold, every request shape), not by a model.
+- [`PersistedOperations.tla`](PersistedOperations.tla) models
+  `PersistedOperations`'s explicit 5-variant `PersistedMode` enum, pure
+  decision and lifecycle tables (`decide_request_plan`,
+  `resolve_registration_plan`, `carried_decision_action`,
+  `validate_stage_action`, `validate_commit_action`), `CarriedDecision` +
+  `CarriedFingerprint` reuse across hostile outer `on_request_start`
+  mutations, and deferred validation commit (`DeferredValidateCommits` in
+  `src/persisted.rs` and `run_validate_chain` in
+  `src/instrumentation/runners.rs`) across `TrustedRuntime::Manifest`
+  `OnceLock` slots and bounded APQ caches. Every table is mirrored row-for-row
+  and exhaustively pinned by `persisted::state_machine_tests::*` (80 + 20 + 8
+  + 12 + 6 = 126 rows). It checks that `apq_not_supported` rejects
+  `documentId` even when `query` is present
+  (`NotSupportedRejectsDocIdWithQuery`), trusted manifest entries are never
+  duplicated into APQ (`TrustedEntryNeverDuplicatedInApq`) and warm manifest
+  registrations hit the manifest directly
+  (`WarmManifestRegistrationHitsManifest`), manifest `OnceLock` slots and APQ
+  entries are admitted only after the entire validate chain (including outer
+  validators) and `max_depth` pass (`ManifestCacheOnlyWhenFullyValid`,
+  `ApqOnlyWhenFullyValid`), `CarriedDecision` is never reused after outer hook
+  mutations or by a different owner (`NoStaleCarriedDecision`), APQ cannot be
+  poisoned under a mismatched hash (`NoApqCachePoisoning`), and strict
+  allow-list mode never executes a query body (`AllowListRejectsQueryBody`).
+  53,145 distinct states (depth 8) with `MaxRequests = 2`, all 9 probes
+  reached.
+  [`asis/PersistedOperationsAsIs.tla`](asis/PersistedOperationsAsIs.tla)
+  (34,972 distinct states, depth 9, all 6 probes reached) models the old
+  4-field struct (`trusted`, `allow_arbitrary`, `apq`,
+  `explicit_not_supported`; 24 representable combinations for 5 valid modes)
+  and direct `wrap_validate` admission, kept as evidence; it violates:
+  - `NotSupportedRejectsDocIdWithQuery` (PO-1): `explicit_not_supported`
+    guarded on `!matches!(pq_ext, Absent) || (!has_query && doc_id.is_some())`,
+    silently ignoring `documentId` and executing `query` when both were sent.
+    Reproduced by `tests/hooks/persisted_states.rs::po1_apq_not_supported_rejects_query_with_document_id`.
+  - `TrustedEntryNeverDuplicatedInApq` (PO-2): `trusted_and_apq` registrations
+    skipped `trusted`, re-parsing warm manifest entries, leaving cold manifest
+    slots cold, and duplicating entries into the evictable APQ cache.
+    Reproduced by `tests/hooks/persisted_states.rs::po2_trusted_and_apq_registration_uses_trusted_manifest_without_apq_duplication`.
+  - `ManifestCacheOnlyWhenFullyValid` (PO-3): `wrap_validate` latched the
+    permanent manifest `OnceLock` (and inserted into APQ) as soon as
+    `next.run(ctx)` passed, before outer validators ran; an outer validator
+    rejection left `OnceLock` permanently latched. Reproduced by
+    `tests/hooks/persisted_states.rs::po3_outer_validator_rejection_does_not_latch_manifest_or_admit_apq`.
+  - `NoStaleCarriedDecision` and `NoApqCachePoisoning` (PO-4): `decide_request`
+    blindly consumed a `CarriedDecision` even after an outer
+    `on_request_start` hook mutated `query`, `document_id`, or `extensions`,
+    enabling APQ cache poisoning and allow-list bypass. Reproduced by
+    `tests/hooks/persisted_states.rs::po4_carried_decision_invalidated_when_outer_hook_mutates_request`.
+  Fixed: `PersistedMode` makes illegal combinations unrepresentable, all five
+  decisions go through pure `const fn` tables, `CarriedDecision` captures a
+  `CarriedFingerprint` and monotonic `owner_id`, and `wrap_validate` stages
+  commits into `DeferredValidateCommits` flushed by `run_validate_chain` only
+  when `result.is_ok()`.
 - [`DocumentCacheTable.tla`](DocumentCacheTable.tla) models one shard of
   `DocumentCache` (`ShardState` + `CacheStorage`, `src/cache.rs`): the
   cache-level pre-shard gate (`CacheGate(mode, fit)`, exact 4-row table of
@@ -1447,6 +1500,22 @@ Expected: `DetachedListWork.tla` passes with all 13 probes reached;
 `ErrorOrderMatchesListIndex`, and `MixedWavesCoalesced` with all 8 probes
 reached.
 
+The `PersistedOperations` models run with `check.mjs`:
+
+```bash
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/PersistedOperations.tla"
+
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/asis/PersistedOperationsAsIs.tla"
+```
+
+Expected: `PersistedOperations.tla` passes with all 9 probes reached;
+`asis/PersistedOperationsAsIs.tla` violates
+`NotSupportedRejectsDocIdWithQuery`, `TrustedEntryNeverDuplicatedInApq`,
+`ManifestCacheOnlyWhenFullyValid`, `NoStaleCarriedDecision`, and
+`NoApqCachePoisoning` with all 6 probes reached.
+
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 9 probes in
 `DispatchDriver.cfg`, all 4 probes in `DefaultCoercion.cfg`, all 4 probes
@@ -1623,6 +1692,14 @@ Any other name in the list is a bug in the code or in the model; drop the
   `PendingObjectFields` / `DISCARDED_SLOT` in `src/executor/fields.rs` change
   (rerun `DetachedListWork.tla`, `executor::complete::tests`, and
   `tests/incremental/stream_items_states.rs`).
+- `PersistedMode`, `PersistedModeKind`, `decide_request_plan`,
+  `resolve_registration_plan`, `carried_decision_action`,
+  `validate_stage_action`, `validate_commit_action`, `CarriedDecision`,
+  `CarriedFingerprint`, `DeferredValidateCommits`, or `PersistedOperations`
+  hooks in `src/persisted.rs` or `run_validate_chain` in
+  `src/instrumentation/runners.rs` change (rerun `PersistedOperations.tla`,
+  `PersistedApq.tla`, `persisted::state_machine_tests`, and
+  `tests/hooks/persisted_states.rs`).
 
 ## What they do not cover
 
@@ -1679,8 +1756,16 @@ Any other name in the list is a bug in the code or in the model; drop the
   and `tests/implicit_states.rs::parse_validation::outer_arc_make_mut_on_unique_validated_doc_reattributes_to_outer`).
 - `PersistedApq.tla` models one document, one validator and three hook
   positions, not trusted-document manifests (covered by
-  `tests/persisted_states.rs`) or concurrent registrations (each is one
-  `insert` under the store's lock).
+  `PersistedOperations.tla` and `tests/hooks/persisted_states.rs`) or
+  concurrent registrations (each is one `insert` under the store's lock).
+- `PersistedOperations.tla` models two documents (`docA` in the trusted
+  manifest, `docB` arbitrary), `MaxRequests = 2` sequential requests, one
+  `OuterMutateRequest` step per pre-resolved request, and abstracts inner vs
+  outer validators to boolean predicates (`env.innerOk`, `env.outerOk`,
+  `env.shallow`). Multi-hook parse/validate cacheability ordering is covered
+  by `PersistedApq.tla` and `ParseValidation.tla`, and exact fast-route vs
+  hook-route equivalence across all 5 modes is covered by
+  `tests/hooks/persisted_states.rs::server_route_and_hook_route_agree_on_every_request_shape`.
 - `DocumentCacheTable.tla` is one shard with three keys (`Weights = {1, 2}`,
   `MaxEntries = 3`, `MaxBytes = 3`, `MaxFreq = 2`) plus empty-table
   disabled-cache checks; shard selection, the `get` read path's atomics, the
