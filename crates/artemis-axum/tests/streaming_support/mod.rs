@@ -35,6 +35,11 @@ impl Probe {
         self.pulled.load(Ordering::SeqCst)
     }
 
+    /// Register a `feed` subscription sender.
+    pub fn add_feed(&self, tx: mpsc::UnboundedSender<i64>) {
+        self.feeds.lock().unwrap().push(tx);
+    }
+
     /// Send `n` to every open `feed` subscription; the number reached.
     pub fn publish(&self, n: i64) -> usize {
         let mut feeds = self.feeds.lock().unwrap();

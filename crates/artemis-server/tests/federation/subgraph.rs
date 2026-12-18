@@ -1,0 +1,837 @@
+//! Federation through the server: the Apollo subgraph-compatibility
+//! `products` subgraph (the schema ported in `artemis-federation`'s
+//! `subgraph_compatibility` tests, shared via `artemis-bench`'s corpora),
+//! registered with the server's runtime API, with `Product` entities served
+//! by a dataloader.
+
+use std::collections::HashMap;
+use std::future::Future;
+use std::sync::{Arc, Mutex};
+
+use crate::common::{data, run, v};
+use artemis_bench::corpora::federation::PRODUCTS_SDL;
+use artemis_server::{
+    EntityCtx, Error, FEDERATED_TRACING_EXTENSION_KEY, FederatedTracingOptions,
+    FederatedTracingRequest, Representation, Request, SelectedField, SelectionSetLookahead, Server,
+    Value, codes, decode_ftv1,
+};
+
+fn field<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
+    value.as_object().and_then(|o| o.get(name))
+}
+
+fn str_field<'a>(value: &'a Value, name: &str) -> Option<&'a str> {
+    field(value, name).and_then(Value::as_str)
+}
+
+fn user() -> Value {
+    v(
+        r#"{ __typename: "User", email: "support@apollographql.com", name: "Jane Smith", totalProductsCreated: 1337 }"#,
+    )
+}
+
+fn research() -> Vec<Value> {
+    vec![
+        v(
+            r#"{ __typename: "ProductResearch", study: { caseNumber: "1234", description: "Federation Study" }, outcome: null }"#,
+        ),
+        v(
+            r#"{ __typename: "ProductResearch", study: { caseNumber: "1235", description: "Studio Study" }, outcome: null }"#,
+        ),
+    ]
+}
+
+fn products() -> Vec<Value> {
+    let research = research();
+    [
+        r#"{ __typename: "Product", id: "apollo-federation", sku: "federation", package: "@apollo/federation",
+             variation: { id: "OSS" }, dimensions: { size: "small", weight: 1.0, unit: "kg" }, notes: "Notes" }"#,
+        r#"{ __typename: "Product", id: "apollo-studio", sku: "studio", package: "",
+             variation: { id: "platform" }, dimensions: { size: "small", weight: 1.0, unit: "kg" }, notes: "Notes" }"#,
+    ]
+    .into_iter()
+    .zip(research)
+    .map(|(src, r)| {
+        let Value::Object(mut obj) = v(src) else {
+            unreachable!()
+        };
+        obj.insert("createdBy".to_owned(), user());
+        obj.insert("research".to_owned(), Value::List(vec![r]));
+        Value::Object(obj)
+    })
+    .collect()
+}
+
+/// A product lookup by any of `Product`'s three keys.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+enum ProductKey {
+    Id(String),
+    SkuPackage(String, String),
+    SkuVariation(String, String),
+}
+
+impl ProductKey {
+    fn of(rep: &Representation) -> Option<Self> {
+        let s = |name: &str| rep.get(name).and_then(Value::as_str).map(str::to_owned);
+        if let Some(id) = s("id") {
+            return Some(Self::Id(id));
+        }
+        let sku = s("sku")?;
+        if let Some(package) = s("package") {
+            return Some(Self::SkuPackage(sku, package));
+        }
+        let variation = rep
+            .get("variation")
+            .and_then(|v| str_field(v, "id"))?
+            .to_owned();
+        Some(Self::SkuVariation(sku, variation))
+    }
+
+    fn matches(&self, p: &Value) -> bool {
+        match self {
+            Self::Id(id) => str_field(p, "id") == Some(id),
+            Self::SkuPackage(sku, package) => {
+                str_field(p, "sku") == Some(sku) && str_field(p, "package") == Some(package)
+            }
+            Self::SkuVariation(sku, variation) => {
+                str_field(p, "sku") == Some(sku)
+                    && field(p, "variation").and_then(|v| str_field(v, "id")) == Some(variation)
+            }
+        }
+    }
+}
+
+/// Batch loader over the product "database", recording every batch.
+#[derive(Clone, Default)]
+struct ProductLoader {
+    batches: Arc<Mutex<Vec<usize>>>,
+}
+
+impl artemis_dataloader::BatchLoader for ProductLoader {
+    type Key = ProductKey;
+    type Value = Value;
+    type Error = std::convert::Infallible;
+    fn load_batch(
+        &self,
+        keys: &[ProductKey],
+    ) -> impl Future<Output = Result<HashMap<ProductKey, Value>, Self::Error>> + Send {
+        self.batches.lock().unwrap().push(keys.len());
+        let all = products();
+        std::future::ready(Ok(keys
+            .iter()
+            .filter_map(|k| {
+                all.iter()
+                    .find(|p| k.matches(p))
+                    .map(|p| (k.clone(), p.clone()))
+            })
+            .collect()))
+    }
+}
+
+fn products_server(loader: &ProductLoader) -> Server {
+    Server::builder()
+        .sdl_named("products.graphql", PRODUCTS_SDL)
+        .loader(loader.clone())
+        .query("product", |ctx| {
+            let loader = ctx.loader::<ProductLoader>()?;
+            let id = ctx.arg::<String>("id")?;
+            Ok(async move { Ok(loader.load(ProductKey::Id(id)).await?) })
+        })
+        .query("deprecatedProduct", |_| Ok(Option::<Value>::None))
+        .resolver("User", "averageProductsCreatedPerYear", |ctx| {
+            let total: Option<i64> = ctx.parent_field("totalProductsCreated")?;
+            let years: Option<i64> = ctx.parent_field("yearsOfEmployment")?;
+            #[allow(clippy::cast_precision_loss, clippy::cast_possible_truncation)]
+            Ok(match (total, years) {
+                (Some(t), Some(y)) if y != 0 => Some((t as f64 / y as f64).round() as i64),
+                _ => None,
+            })
+        })
+        .entity_loader_with_key::<ProductLoader>("Product", ProductKey::of)
+        .entity("DeprecatedProduct", |_, _| Ok(Option::<Value>::None))
+        .entity("ProductResearch", |_ctx, rep| {
+            let case = rep
+                .get("study")
+                .and_then(|s| str_field(s, "caseNumber"))
+                .map(str::to_owned);
+            Ok(research().into_iter().find(|r| {
+                field(r, "study").and_then(|s| str_field(s, "caseNumber")) == case.as_deref()
+            }))
+        })
+        .entity_batch("User", |ctx: EntityCtx<'_>, reps: Vec<Representation>| {
+            assert_eq!(ctx.type_name(), "User");
+            async move {
+                Ok(reps
+                    .into_iter()
+                    .map(|rep| {
+                        let email = rep.get("email").cloned().ok_or_else(|| {
+                            Error::new("User representation without email")
+                                .with_code(codes::BAD_USER_INPUT)
+                        })?;
+                        let mut out = v(r#"{ name: "Jane Smith", totalProductsCreated: 1337 }"#);
+                        let Value::Object(map) = &mut out else {
+                            unreachable!()
+                        };
+                        map.insert("email".to_owned(), email);
+                        for f in ["totalProductsCreated", "yearsOfEmployment"] {
+                            if let Some(val) = rep.get(f).filter(|v| !v.is_null()) {
+                                map.insert(f.to_owned(), val.clone());
+                            }
+                        }
+                        Ok(out)
+                    })
+                    .collect())
+            }
+        })
+        .entity("Inventory", |_, _| Ok(Option::<Value>::None))
+        .build()
+        .unwrap_or_else(|e| panic!("products subgraph should build:\n{e}"))
+}
+
+const ENTITIES: &str =
+    "query($representations: [_Any!]!) { _entities(representations: $representations) { ";
+
+fn entities(server: &Server, representations: &str, selection: &str) -> String {
+    data(
+        server,
+        Request::new(format!("{ENTITIES}{selection} }} }}"))
+            .variable("representations", v(representations)),
+    )
+}
+
+#[test]
+fn federation_is_detected_and_service_sdl_is_served() {
+    let server = products_server(&ProductLoader::default());
+    assert!(server.is_federated());
+    let sdl = server.service_sdl().expect("subgraph sdl");
+    let response = data(&server, Request::new("{ _service { sdl } }"));
+    assert_eq!(
+        response,
+        Value::object([("_service", Value::object([("sdl", Value::from(sdl))]))]).to_json_string()
+    );
+    for directive in [
+        r#"@key(fields: "sku variation { id }")"#,
+        r#"@provides(fields: "totalProductsCreated")"#,
+        r#"@requires(fields: "totalProductsCreated yearsOfEmployment")"#,
+        "type Inventory @interfaceObject",
+        r#"@composeDirective(name: "@custom")"#,
+    ] {
+        assert!(sdl.contains(directive), "missing {directive}");
+    }
+    let meta = server.federation_metadata().unwrap();
+    assert_eq!(
+        meta.entities.keys().collect::<Vec<_>>(),
+        [
+            "Product",
+            "DeprecatedProduct",
+            "ProductResearch",
+            "User",
+            "Inventory"
+        ]
+    );
+}
+
+#[test]
+fn mixed_batches_route_per_type_through_one_loader_batch() {
+    let loader = ProductLoader::default();
+    let server = products_server(&loader);
+    let json = entities(
+        &server,
+        r#"[
+          { __typename: "Product", id: "apollo-studio" },
+          { __typename: "User", email: "support@apollographql.com", totalProductsCreated: 10, yearsOfEmployment: 5 },
+          { __typename: "Product", sku: "federation", package: "@apollo/federation" },
+          { __typename: "ProductResearch", study: { caseNumber: "1235" } },
+          { __typename: "Product", id: "does-not-exist" },
+          { __typename: "Product", sku: "federation", variation: { id: "OSS" } },
+          { __typename: "Product", id: "apollo-studio" }
+        ]"#,
+        "__typename ... on Product { id } ... on User { averageProductsCreatedPerYear } ... on ProductResearch { study { description } }",
+    );
+    assert_eq!(
+        json,
+        concat!(
+            r#"{"_entities":[{"__typename":"Product","id":"apollo-studio"},"#,
+            r#"{"__typename":"User","averageProductsCreatedPerYear":2},"#,
+            r#"{"__typename":"Product","id":"apollo-federation"},"#,
+            r#"{"__typename":"ProductResearch","study":{"description":"Studio Study"}},"#,
+            "null,",
+            r#"{"__typename":"Product","id":"apollo-federation"},"#,
+            r#"{"__typename":"Product","id":"apollo-studio"}]}"#
+        )
+    );
+    // Five Product representations, four distinct keys, one loader batch.
+    assert_eq!(loader.batches.lock().unwrap().clone(), [4]);
+}
+
+#[test]
+fn entity_loader_cache_is_shared_with_field_resolvers_in_a_request() {
+    let loader = ProductLoader::default();
+    let server = products_server(&loader);
+    let response = run(
+        &server,
+        Request::new(
+            r#"query($r: [_Any!]!) {
+                a: product(id: "apollo-federation") { sku }
+                _entities(representations: $r) { ... on Product { sku } }
+            }"#,
+        )
+        .variable(
+            "r",
+            v(r#"[{ __typename: "Product", id: "apollo-federation" }]"#),
+        ),
+    );
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    // `product` and `_entities` both load `Id("apollo-federation")` on the
+    // same level: one batch with one key.
+    assert_eq!(loader.batches.lock().unwrap().clone(), [1]);
+}
+
+#[test]
+fn bad_representations_fail_per_item() {
+    let server = products_server(&ProductLoader::default());
+    let response = run(
+        &server,
+        Request::new(format!(
+            "{ENTITIES}... on Product {{ id }} ... on User {{ name }} }} }}"
+        ))
+        .variable(
+            "representations",
+            v(r#"[{ __typename: "Product", nope: 1 }, { __typename: "User" }, { __typename: "Product", id: "apollo-studio" }]"#),
+        ),
+    );
+    assert_eq!(
+        response.data.unwrap().to_json_string(),
+        r#"{"_entities":[null,null,{"id":"apollo-studio"}]}"#
+    );
+    let errors: Vec<_> = response
+        .errors
+        .iter()
+        .map(|e| {
+            (
+                e.message.as_str(),
+                e.path.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                e.extensions.get("code").and_then(Value::as_str),
+            )
+        })
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            (
+                "representation of Product does not contain its key fields",
+                vec!["_entities".to_owned(), "0".to_owned()],
+                Some(codes::BAD_USER_INPUT)
+            ),
+            (
+                "User representation without email",
+                vec!["_entities".to_owned(), "1".to_owned()],
+                Some(codes::BAD_USER_INPUT)
+            ),
+        ]
+    );
+}
+
+#[derive(Clone)]
+struct IntIdLoader;
+
+impl artemis_dataloader::BatchLoader for IntIdLoader {
+    type Key = i64;
+    type Value = Value;
+    type Error = std::convert::Infallible;
+    fn load_batch(
+        &self,
+        keys: &[i64],
+    ) -> impl Future<Output = Result<HashMap<i64, Value>, Self::Error>> + Send {
+        std::future::ready(Ok(keys
+            .iter()
+            .filter(|&&k| k > 0)
+            .map(|&k| {
+                (
+                    k,
+                    Value::object([
+                        ("id", Value::Int(k)),
+                        ("label", Value::from(format!("item-{k}"))),
+                    ]),
+                )
+            })
+            .collect()))
+    }
+}
+
+#[test]
+fn entity_loader_by_name_converts_via_from_value_and_errors_per_item() {
+    let server = Server::builder()
+        .sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            type Query { ok: Boolean }
+            type Item @key(fields: "id") { id: Int! label: String! }
+            "#,
+        )
+        .loader(IntIdLoader)
+        .query("ok", |_| Ok(true))
+        .entity_loader::<IntIdLoader>("Item", "id")
+        .build()
+        .expect("server builds");
+
+    let response = run(
+        &server,
+        Request::new(format!("{ENTITIES}... on Item {{ id label }} }} }}")).variable(
+            "representations",
+            v(r#"[
+                { __typename: "Item", id: 1 },
+                { __typename: "Item" },
+                { __typename: "Item", id: "not-an-int" },
+                { __typename: "Item", id: 0 },
+                { __typename: "Item", id: 2 }
+            ]"#),
+        ),
+    );
+    assert_eq!(
+        response.data.unwrap().to_json_string(),
+        r#"{"_entities":[{"id":1,"label":"item-1"},null,null,null,{"id":2,"label":"item-2"}]}"#
+    );
+    let errors: Vec<_> = response
+        .errors
+        .iter()
+        .map(|e| {
+            (
+                e.message.as_str(),
+                e.path.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                e.extensions.get("code").and_then(Value::as_str),
+            )
+        })
+        .collect();
+    assert_eq!(
+        errors,
+        [
+            (
+                "representation of Item does not contain its key fields",
+                vec!["_entities".to_owned(), "1".to_owned()],
+                Some(codes::BAD_USER_INPUT),
+            ),
+            (
+                "representation of Item does not contain its key fields",
+                vec!["_entities".to_owned(), "2".to_owned()],
+                Some(codes::BAD_USER_INPUT),
+            ),
+        ]
+    );
+}
+
+#[test]
+fn multi_sdl_merges_federation_links_in_server_builder() {
+    let platform_globals = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key", "@shareable"])
+        scalar DateTime
+    "#;
+    let service_sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.7", import: ["@key", "@external", "@requires"])
+        type Query { ping: String! }
+        type Account @key(fields: "id") {
+            id: ID!
+            createdAt: DateTime @shareable
+            email: String @external
+            greeting: String @requires(fields: "email")
+        }
+    "#;
+
+    let server = Server::builder()
+        .sdl_named("platform-globals.graphqls", platform_globals)
+        .sdl_named("subgraph.graphqls", service_sdl)
+        .query("ping", |_| Ok("pong"))
+        .entity("Account", |_ctx, rep| {
+            let id = rep.get("id").cloned().unwrap_or(Value::Null);
+            let email = rep.get("email").cloned().unwrap_or(Value::Null);
+            Ok(Value::object([
+                ("id", id),
+                ("email", email),
+                ("createdAt", Value::from("2026-01-01T00:00:00Z")),
+            ]))
+        })
+        .resolver("Account", "greeting", |ctx| {
+            let email: Option<String> = ctx.parent_field("email")?;
+            Ok(format!("hello {}", email.unwrap_or_default()))
+        })
+        .build()
+        .unwrap_or_else(|e| panic!("multi-SDL federated server should build:\n{e}"));
+
+    assert!(server.is_federated());
+    let sdl = server.service_sdl().expect("service sdl");
+    assert_eq!(
+        sdl.matches("https://specs.apollo.dev/federation/").count(),
+        1,
+        "{sdl}"
+    );
+    assert!(
+        sdl.contains(
+            r#"extend schema @link(url: "https://specs.apollo.dev/federation/v2.7", import: ["@key", "@shareable", "@external", "@requires"])"#
+        ),
+        "{sdl}"
+    );
+    assert_eq!(sdl.matches("extend schema").count(), 1, "{sdl}");
+
+    let json = entities(
+        &server,
+        r#"[{ __typename: "Account", id: "1", email: "ada@example.com" }]"#,
+        "... on Account { id createdAt greeting }",
+    );
+    assert_eq!(
+        json,
+        r#"{"_entities":[{"id":"1","createdAt":"2026-01-01T00:00:00Z","greeting":"hello ada@example.com"}]}"#
+    );
+}
+
+fn assert_entity_ctx_copy<T: Clone + Copy>() {}
+
+fn collect_selected_fields_for_type(
+    set: &artemis_parser::SelectionSet,
+    target_type: &str,
+    fragments: &HashMap<String, &artemis_parser::FragmentDefinition>,
+    out: &mut Vec<String>,
+) {
+    for sel in &set.selections {
+        match sel {
+            artemis_parser::Selection::Field(f) => out.push(f.name.as_str().to_owned()),
+            artemis_parser::Selection::InlineFragment(inline) => {
+                if inline
+                    .type_condition
+                    .as_ref()
+                    .is_none_or(|tc| tc.as_str() == target_type)
+                {
+                    collect_selected_fields_for_type(
+                        &inline.selection_set,
+                        target_type,
+                        fragments,
+                        out,
+                    );
+                }
+            }
+            artemis_parser::Selection::FragmentSpread(spread) => {
+                if let Some(frag) = fragments.get(spread.name.as_str())
+                    && frag.type_condition.as_str() == target_type
+                {
+                    collect_selected_fields_for_type(
+                        &frag.selection_set,
+                        target_type,
+                        fragments,
+                        out,
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn assert_server_merged_entities_ast(ctx: &EntityCtx<'_>) {
+    assert_eq!(ctx.field_node().name.as_str(), "_entities");
+    assert_eq!(ctx.field_nodes().len(), 2);
+    assert!(std::ptr::eq(ctx.field_node(), ctx.field_nodes()[0]));
+    assert!(std::ptr::eq(
+        ctx.field_node(),
+        ctx.entity_context().field_node
+    ));
+    assert!(std::ptr::eq(
+        ctx.operation(),
+        ctx.entity_context().operation
+    ));
+    assert!(std::ptr::eq(
+        ctx.fragments(),
+        ctx.entity_context().fragments
+    ));
+
+    let op = ctx.operation();
+    assert_eq!(op.operation_type, artemis_parser::OperationType::Query);
+    assert!(!op.shorthand);
+    assert_eq!(
+        op.name.as_ref().map(artemis_parser::Name::as_str),
+        Some("LoadWidgets")
+    );
+
+    let fragments = ctx.fragments();
+    assert_eq!(fragments.len(), 2);
+    assert!(fragments.contains_key("WidgetExtra"));
+    assert!(fragments.contains_key("GadgetExtra"));
+}
+
+async fn resolve_gadget(ctx: &EntityCtx<'_>, rep: Representation) -> Result<Value, Error> {
+    assert_eq!(ctx.type_name(), "Gadget");
+    assert_server_merged_entities_ast(ctx);
+    let id = rep.get("id").cloned().unwrap_or(Value::Null);
+    Ok(Value::object([
+        ("id", id),
+        ("code", Value::from("g-async")),
+    ]))
+}
+
+#[test]
+fn entity_ctx_exposes_ast_fields_operation_and_fragments() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    assert_entity_ctx_copy::<EntityCtx<'_>>();
+
+    let checks = Arc::new(AtomicUsize::new(0));
+    let w_checks = Arc::clone(&checks);
+    let s_checks = Arc::clone(&checks);
+
+    let server = Server::builder()
+        .sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            type Query { ping: Boolean }
+            type Widget @key(fields: "id") { id: ID! label: String secret: String }
+            type Gadget @key(fields: "id") { id: ID! code: String }
+            type Sprocket @key(fields: "id") { id: ID! weight: Int }
+            "#,
+        )
+        .query("ping", |_| Ok(true))
+        .entity("Widget", move |ctx, rep| {
+            assert_eq!(ctx.type_name(), "Widget");
+            assert_server_merged_entities_ast(&ctx);
+            w_checks.fetch_add(1, Ordering::Relaxed);
+
+            let mut selected = Vec::new();
+            for node in ctx.field_nodes() {
+                if let Some(ss) = &node.selection_set {
+                    collect_selected_fields_for_type(ss, "Widget", ctx.fragments(), &mut selected);
+                }
+            }
+            let id = rep.get("id").cloned().unwrap_or(Value::Null);
+            let mut obj = vec![("id", id), ("label", Value::from("w-sync"))];
+            if selected.iter().any(|name| name == "secret") {
+                obj.push(("secret", Value::from("projected")));
+            }
+            Ok(Value::object(obj))
+        })
+        .entity_async_fn("Gadget", resolve_gadget)
+        .entity_batch("Sprocket", move |ctx: EntityCtx<'_>, reps| {
+            assert_eq!(ctx.type_name(), "Sprocket");
+            assert_server_merged_entities_ast(&ctx);
+            s_checks.fetch_add(1, Ordering::Relaxed);
+            async move {
+                Ok(reps
+                    .into_iter()
+                    .map(|rep| {
+                        let id = rep.get("id").cloned().unwrap_or(Value::Null);
+                        Ok(Value::object([("id", id), ("weight", Value::Int(7))]))
+                    })
+                    .collect())
+            }
+        })
+        .build()
+        .expect("server builds");
+
+    let query = r"
+        query LoadWidgets($representations: [_Any!]!) {
+            _entities(representations: $representations) {
+                __typename
+                ... on Widget { id label }
+                ... on Gadget { id }
+                ... on Sprocket { id weight }
+            }
+            _entities(representations: $representations) {
+                ...WidgetExtra
+                ...GadgetExtra
+            }
+        }
+        fragment WidgetExtra on Widget { secret }
+        fragment GadgetExtra on Gadget { code }
+    ";
+
+    let response = run(
+        &server,
+        Request::new(query).variable(
+            "representations",
+            v(r#"[
+                { __typename: "Widget", id: "1" },
+                { __typename: "Gadget", id: "2" },
+                { __typename: "Sprocket", id: "3" }
+            ]"#),
+        ),
+    );
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        response.data.unwrap().to_json_string(),
+        concat!(
+            r#"{"_entities":["#,
+            r#"{"__typename":"Widget","id":"1","label":"w-sync","secret":"projected"},"#,
+            r#"{"__typename":"Gadget","id":"2","code":"g-async"},"#,
+            r#"{"__typename":"Sprocket","id":"3","weight":7}"#,
+            r#"]}"#,
+        )
+    );
+    assert_eq!(checks.load(Ordering::Relaxed), 2);
+}
+
+async fn resolve_gadget_lookahead(
+    ctx: &EntityCtx<'_>,
+    rep: Representation,
+) -> Result<Value, Error> {
+    let ss: SelectionSetLookahead<'_> = ctx.selection_set();
+    assert_eq!(ss.parent_return_type(), "Gadget");
+    assert!(ss.contains("id"));
+    assert!(ss.contains("code"));
+    assert!(!ss.contains("secret"));
+    assert!(!ss.contains("weight"));
+    let id = rep.get("id").cloned().unwrap_or(Value::Null);
+    Ok(Value::object([
+        ("id", id),
+        ("code", Value::from("g-async")),
+    ]))
+}
+
+fn resolve_widget_lookahead(ctx: EntityCtx<'_>, rep: &Representation) -> Value {
+    let ss = ctx.selection_set();
+    assert_eq!(ss.parent_return_type(), "Widget");
+    assert_eq!(ss.field_nodes().len(), 2);
+    assert!(ss.contains("label"));
+    assert!(ss.contains("secret"));
+    assert!(ss.contains("meta/tag"));
+    assert!(!ss.contains("skipped"));
+    assert!(!ss.contains("code"));
+
+    let names: Vec<_> = ss
+        .immediate_fields()
+        .into_iter()
+        .map(|f: SelectedField<'_>| f.name())
+        .collect();
+    assert!(names.contains(&"secret"));
+
+    let id = rep.get("id").cloned().unwrap_or(Value::Null);
+    let mut fields = vec![("id", id), ("label", Value::from("w-sync"))];
+    if ss.contains("secret") {
+        fields.push(("secret", Value::from("projected")));
+    }
+    if ss.contains("meta/tag") {
+        fields.push(("meta", Value::object([("tag", Value::from("meta-tag"))])));
+    }
+    Value::object(fields)
+}
+
+#[test]
+fn entity_ctx_selection_set_works_across_sync_async_and_batch_resolvers() {
+    let server = Server::builder()
+        .sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            type Query { ping: Boolean }
+            type Meta { tag: String }
+            type Widget @key(fields: "id") { id: ID! label: String secret: String skipped: String meta: Meta }
+            type Gadget @key(fields: "id") { id: ID! code: String }
+            type Sprocket @key(fields: "id") { id: ID! weight: Int }
+            "#,
+        )
+        .query("ping", |_| Ok(true))
+        .entity("Widget", |ctx, rep| Ok(resolve_widget_lookahead(ctx, &rep)))
+        .entity_async_fn("Gadget", resolve_gadget_lookahead)
+        .entity_batch("Sprocket", |ctx: EntityCtx<'_>, reps| {
+            let ss = ctx.selection_set();
+            assert_eq!(ss.parent_return_type(), "Sprocket");
+            assert!(ss.contains_for_type("Sprocket", "weight"));
+            assert!(!ss.contains_for_type("Sprocket", "secret"));
+            assert!(ss.immediate_fields_for_type("Widget").is_empty());
+            let include_weight = ss.contains("weight");
+            async move {
+                Ok(reps
+                    .into_iter()
+                    .map(|rep| {
+                        let id = rep.get("id").cloned().unwrap_or(Value::Null);
+                        let mut fields = vec![("id", id)];
+                        if include_weight {
+                            fields.push(("weight", Value::Int(7)));
+                        }
+                        Ok(Value::object(fields))
+                    })
+                    .collect())
+            }
+        })
+        .build()
+        .expect("server builds");
+
+    let query = r"
+        query ($representations: [_Any!]!, $withMeta: Boolean!) {
+            _entities(representations: $representations) {
+                __typename
+                ... on Widget {
+                    id
+                    label
+                    skipped @skip(if: true)
+                    meta @include(if: $withMeta) { tag }
+                }
+                ... on Gadget { id }
+                ... on Sprocket { id weight }
+            }
+            _entities(representations: $representations) {
+                ...WidgetExtra
+                ...GadgetExtra
+            }
+        }
+        fragment WidgetExtra on Widget { secret }
+        fragment GadgetExtra on Gadget { code }
+    ";
+
+    let response = run(
+        &server,
+        Request::new(query)
+            .variable(
+                "representations",
+                v(r#"[
+                    { __typename: "Widget", id: "1" },
+                    { __typename: "Gadget", id: "2" },
+                    { __typename: "Sprocket", id: "3" }
+                ]"#),
+            )
+            .variable("withMeta", Value::Boolean(true)),
+    );
+    assert!(response.errors.is_empty(), "{:?}", response.errors);
+    assert_eq!(
+        response.data.expect("data").to_json_string(),
+        concat!(
+            r#"{"_entities":["#,
+            r#"{"__typename":"Widget","id":"1","label":"w-sync","meta":{"tag":"meta-tag"},"secret":"projected"},"#,
+            r#"{"__typename":"Gadget","id":"2","code":"g-async"},"#,
+            r#"{"__typename":"Sprocket","id":"3","weight":7}"#,
+            r#"]}"#,
+        )
+    );
+}
+
+#[test]
+fn server_builder_wires_selective_federated_tracing_options() {
+    let server = Server::builder()
+        .sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            type Query { user: User! }
+            type User { id: ID! bio: String! }
+            "#,
+        )
+        .query("user", |_| Ok(Value::object([("id", Value::from("1"))])))
+        .resolver("User", "bio", |_| Ok("custom"))
+        .federated_tracing(FederatedTracingOptions::new().include_trivial_fields(false))
+        .build()
+        .expect("valid federated server");
+
+    let untraced = run(&server, Request::new("{ user { id bio } }"));
+    assert!(
+        untraced
+            .extensions
+            .get(FEDERATED_TRACING_EXTENSION_KEY)
+            .is_none()
+    );
+
+    let traced = run(
+        &server,
+        Request::new("{ user { id bio } }").data(FederatedTracingRequest::Ftv1),
+    );
+    let raw = traced
+        .extensions
+        .get(FEDERATED_TRACING_EXTENSION_KEY)
+        .and_then(Value::as_str)
+        .expect("extensions.ftv1");
+    let trace = decode_ftv1(raw).expect("valid ftv1 trace");
+    let user = trace.root.as_ref().unwrap().child_field("user").unwrap();
+    assert!(user.child_field("id").is_none());
+    assert_eq!(user.child_field("bio").unwrap().parent_type, "User");
+}

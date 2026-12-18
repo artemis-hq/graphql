@@ -59,6 +59,15 @@ tokio-tungstenite = { workspace = true }
 tower = { workspace = true, features = ["util"] }
 trybuild = { workspace = true }
 
+[[test]]
+name = "sse"
+required-features = ["sse"]
+
+[[test]]
+name = "ws"
+path = "tests/ws/main.rs"
+required-features = ["ws"]
+
 [[bench]]
 name = "axum"
 harness = false

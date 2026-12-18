@@ -37,7 +37,7 @@ artemis-server = { workspace = true }
 axum = { workspace = true }
 criterion = { workspace = true }
 opentelemetry_sdk = { workspace = true }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "test-util"] }
 tower = { workspace = true, features = ["util"] }
 
 [[bench]]

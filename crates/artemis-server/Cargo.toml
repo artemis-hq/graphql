@@ -32,7 +32,7 @@ artemis-bench = { workspace = true }
 artemis-schema-first = { path = "../artemis-schema-first" }
 artemis-test = { workspace = true }
 criterion = { workspace = true }
-tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "test-util"] }
 trybuild = { workspace = true }
 
 [[bench]]
