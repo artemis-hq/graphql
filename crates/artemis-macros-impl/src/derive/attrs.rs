@@ -287,7 +287,9 @@ pub(super) fn reject_generics(generics: &syn::Generics, derive: &str, errors: &m
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Trait {
     FromValue,
+    BoxFromValue,
     IntoValue,
+    BoxIntoValue,
     TypedObject,
     AsFieldValue,
     TakeFieldValue,
@@ -318,9 +320,25 @@ pub(super) fn fallback(
                     }
                 }
             },
+            Trait::BoxFromValue => quote! {
+                #[automatically_derived]
+                impl #impl_generics #krate::FromValue for ::std::boxed::Box<#ident #ty_generics> #where_clause {
+                    fn from_value(_: &#krate::Value) -> ::core::result::Result<Self, #krate::Error> {
+                        ::core::unreachable!()
+                    }
+                }
+            },
             Trait::IntoValue => quote! {
                 #[automatically_derived]
                 impl #impl_generics #krate::IntoValue for #ident #ty_generics #where_clause {
+                    fn into_value(self) -> #krate::Value {
+                        ::core::unreachable!()
+                    }
+                }
+            },
+            Trait::BoxIntoValue => quote! {
+                #[automatically_derived]
+                impl #impl_generics #krate::IntoValue for ::std::boxed::Box<#ident #ty_generics> #where_clause {
                     fn into_value(self) -> #krate::Value {
                         ::core::unreachable!()
                     }
@@ -476,6 +494,7 @@ fn emit_member_into_arms(
     members: &[MemberVariant<'_>],
     meta: MetaPath<'_>,
     server: CratePath<'_>,
+    any_unchecked: bool,
     out: &mut TokenStream,
 ) {
     let cs = Span::call_site();
@@ -498,16 +517,29 @@ fn emit_member_into_arms(
                 emit::ident(a, "__artemis_inner", cs);
             });
             emit::punct(tup, ',', Spacing::Alone, cs);
-            emit::punct(tup, '<', Spacing::Alone, cs);
-            m.inner_ty.to_tokens(tup);
-            emit::ident(tup, "as", cs);
-            meta.emit(tup, cs);
-            emit::colon2(tup, cs);
-            emit::ident(tup, "GraphQLType", cs);
-            emit::punct(tup, '>', Spacing::Alone, cs);
-            emit::colon2(tup, cs);
-            emit::ident(tup, "type_name", cs);
-            emit::group(tup, Delimiter::Parenthesis, cs, |_| {});
+            let emit_type_name = |dst: &mut TokenStream| {
+                emit::punct(dst, '<', Spacing::Alone, cs);
+                m.inner_ty.to_tokens(dst);
+                emit::ident(dst, "as", cs);
+                meta.emit(dst, cs);
+                emit::colon2(dst, cs);
+                emit::ident(dst, "GraphQLType", cs);
+                emit::punct(dst, '>', Spacing::Alone, cs);
+                emit::colon2(dst, cs);
+                emit::ident(dst, "type_name", cs);
+                emit::group(dst, Delimiter::Parenthesis, cs, |_| {});
+            };
+            if !any_unchecked {
+                emit_type_name(tup);
+            } else if m.unchecked {
+                quote! {
+                    ::core::option::Option::<::std::borrow::Cow<'static, str>>::None
+                }
+                .to_tokens(tup);
+            } else {
+                emit::path(tup, &["core", "option", "Option", "Some"], cs);
+                emit::group(tup, Delimiter::Parenthesis, cs, emit_type_name);
+            }
         });
         emit::punct(out, ',', Spacing::Alone, cs);
     }
@@ -520,8 +552,24 @@ pub(super) fn emit_abstract_into_value_body(
 ) -> TokenStream {
     if members.is_empty() {
         quote!(match self {})
+    } else if members.iter().any(|m| m.unchecked) {
+        let into_arms = lazy(|out| emit_member_into_arms(members, meta, server, true, out));
+        quote! {
+            let (mut __artemis_value, __artemis_typename) = match self {
+                #into_arms
+            };
+            if let ::core::option::Option::Some(__artemis_typename) = __artemis_typename {
+                if let #server::Value::Object(ref mut __artemis_map) = __artemis_value {
+                    __artemis_map.insert(
+                        ::std::string::String::from("__typename"),
+                        #server::Value::String(__artemis_typename.into_owned()),
+                    );
+                }
+            }
+            __artemis_value
+        }
     } else {
-        let into_arms = lazy(|out| emit_member_into_arms(members, meta, server, out));
+        let into_arms = lazy(|out| emit_member_into_arms(members, meta, server, false, out));
         quote! {
             let (mut __artemis_value, __artemis_typename) = match self {
                 #into_arms

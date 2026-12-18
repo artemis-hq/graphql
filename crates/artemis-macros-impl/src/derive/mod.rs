@@ -17,6 +17,8 @@ mod input_object;
 mod interface;
 mod scalar;
 mod simple_object;
+#[cfg(test)]
+mod tests;
 mod union;
 
 use proc_macro2::TokenStream;

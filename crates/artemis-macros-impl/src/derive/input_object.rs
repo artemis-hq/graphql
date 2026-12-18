@@ -13,7 +13,7 @@ use crate::check;
 use crate::diag::Errors;
 use crate::emit::{self, CratePath, lazy};
 use crate::meta::{
-    DirectiveMask, Directives, MetaPath, emit_default_expr_to_ast, emit_opt_desc, emit_type_fn,
+    ArgDefault, DirectiveMask, Directives, MetaPath, emit_opt_desc, emit_type_fn,
     extract_doc_comment, ident_name, parse_rename_rule, push_syn_err,
 };
 use crate::names::{RenameRule, did_you_mean, strip_raw_owned};
@@ -24,10 +24,109 @@ use crate::types::Shape;
 // InputObject
 // ---------------------------------------------------------------------------
 
+/// Explicit per-field default state for `#[derive(InputObject)]`.
+///
+/// `default` (`Default::default()`), `default = <expr>`, and
+/// `default_sdl = "..."` are mutually exclusive: combining a Rust fallback
+/// with `default_sdl` would let runtime deserialization (`FromValue`) and
+/// SDL metadata (`GraphQLType::register`) disagree.
+pub(super) enum FieldDefault {
+    Trait,
+    Explicit(ArgDefault),
+}
+
+/// An incoming default-related option on an `InputObject` field.
+pub(super) enum FieldDefaultEvent {
+    Trait,
+    Expr(Expr),
+    Sdl(LitStr),
+}
+
+impl FieldDefault {
+    /// Transition the per-field default state on `default`, `default = <expr>`,
+    /// or `default_sdl = "..."`, reporting duplicates and cross-form conflicts
+    /// on `span` without aborting remaining attribute parsing.
+    pub(super) fn apply(
+        slot: &mut Option<(Self, Span)>,
+        event: FieldDefaultEvent,
+        span: Span,
+        errors: &mut Errors,
+    ) {
+        match (&slot, event) {
+            (None, FieldDefaultEvent::Trait) => {
+                *slot = Some((Self::Trait, span));
+            }
+            (None, FieldDefaultEvent::Expr(expr)) => {
+                let mut arg = None;
+                match ArgDefault::set_expr(&mut arg, expr, span) {
+                    Ok(()) => {
+                        *slot = Some((Self::Explicit(arg.expect("set_expr populates slot")), span));
+                    }
+                    Err(e) => push_syn_err(errors, e),
+                }
+            }
+            (None, FieldDefaultEvent::Sdl(lit)) => {
+                if let Err(e) = crate::meta::validate_const_value(&lit) {
+                    push_syn_err(errors, e);
+                }
+                // Record `Sdl` even if validation failed so subsequent
+                // duplicate `default_sdl`, conflicting `default`, or `skip`
+                // diagnostics still fire.
+                *slot = Some((Self::Explicit(ArgDefault::Sdl(lit)), span));
+            }
+            (
+                Some((Self::Trait | Self::Explicit(ArgDefault::Expr(_)), _)),
+                FieldDefaultEvent::Trait | FieldDefaultEvent::Expr(_),
+            ) => {
+                errors.at(
+                    span,
+                    "`default` is given twice: keep `default` (for `Default::default()`) or `default = <expr>`",
+                );
+            }
+            (Some((Self::Explicit(ArgDefault::Sdl(_)), _)), FieldDefaultEvent::Sdl(_)) => {
+                errors.at(span, "`default_sdl` cannot be specified more than once");
+            }
+            (
+                Some((Self::Explicit(ArgDefault::Sdl(_)), _)),
+                FieldDefaultEvent::Trait | FieldDefaultEvent::Expr(_),
+            )
+            | (
+                Some((Self::Trait | Self::Explicit(ArgDefault::Expr(_)), _)),
+                FieldDefaultEvent::Sdl(_),
+            ) => {
+                errors.at(
+                    span,
+                    "`default` and `default_sdl` cannot be combined; keep one",
+                );
+            }
+        }
+    }
+
+    pub(super) const fn has_runtime_default(&self) -> bool {
+        matches!(self, Self::Trait | Self::Explicit(ArgDefault::Expr(_)))
+    }
+
+    pub(super) const fn skip_conflict_message(&self) -> &'static str {
+        match self {
+            Self::Trait | Self::Explicit(ArgDefault::Expr(_)) => {
+                "`skip` fields always use `Default::default()`; remove `default`"
+            }
+            Self::Explicit(ArgDefault::Sdl(_)) => {
+                "`skip` fields are not read from the input; remove `default_sdl`"
+            }
+        }
+    }
+}
+
 /// `#[derive(InputObject)]`.
 #[expect(clippy::too_many_lines, clippy::items_after_statements)]
 pub(crate) fn input_object(item: TokenStream) -> TokenStream {
-    const FALLBACK_TRAITS: &[Trait] = &[Trait::FromValue, Trait::GraphQLType, Trait::InputType];
+    const FALLBACK_TRAITS: &[Trait] = &[
+        Trait::FromValue,
+        Trait::BoxFromValue,
+        Trait::GraphQLType,
+        Trait::InputType,
+    ];
     const CONTAINER_ALLOWED: &[&str] = &[
         "name",
         "rename_all",
@@ -111,167 +210,138 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
         name_override.unwrap_or_else(|| (ident_name(&s.ident), s.ident.span()));
     let container_desc = extract_doc_comment(&s.attrs);
 
-    let Fields::Named(named) = &s.fields else {
+    let named = if let Fields::Named(named) = &s.fields {
+        Some(named)
+    } else {
         errors.spanned(
             &s.fields,
             "`InputObject` needs named fields: each one is an input field of the same name (camelCased)",
         );
-        return finish_errors(
-            &errors,
-            fallback(krate, &s.ident, &s.generics, FALLBACK_TRAITS),
-        );
+        None
     };
 
     let rule = rename_all.unwrap_or(RenameRule::CamelCase);
 
-    enum DefaultKind {
-        None,
-        Trait,
-        Expr(Box<Expr>),
-    }
     struct F<'a> {
         ident: &'a syn::Ident,
         ty: &'a Type,
         name: String,
         span: Span,
         desc: Option<String>,
-        default: DefaultKind,
-        default_sdl: Option<LitStr>,
+        default: Option<FieldDefault>,
         skip: bool,
         unchecked: bool,
         directives: Directives,
     }
 
-    let mut fields = Vec::with_capacity(named.named.len());
-    for field in &named.named {
-        let ident = field.ident.as_ref().expect("named field");
-        let mut f_name: Option<(String, Span, Span)> = None;
-        let mut default = DefaultKind::None;
-        let mut default_sdl: Option<(LitStr, Span)> = None;
-        let mut skip = false;
-        let mut unchecked: Option<Span> = None;
-        let mut f_dirs = Directives::default();
+    let mut fields = Vec::with_capacity(named.map_or(0, |n| n.named.len()));
+    if let Some(named) = named {
+        for field in &named.named {
+            let ident = field.ident.as_ref().expect("named field");
+            let mut f_name: Option<(String, Span, Span)> = None;
+            let mut default: Option<(FieldDefault, Span)> = None;
+            let mut skip = false;
+            let mut unchecked: Option<Span> = None;
+            let mut f_dirs = Directives::default();
 
-        for_each_graphql_attr(&field.attrs, &mut errors, |meta, errors| {
-            if meta.path.is_ident("name") {
-                let lit: LitStr = meta.value()?.parse()?;
-                if !check_dup(f_name.is_some(), meta.path.span(), "name", errors) {
-                    f_name = Some((lit.value(), lit.span(), meta.path.span()));
-                }
-            } else if meta.path.is_ident("default") {
-                let was_set = !matches!(default, DefaultKind::None);
-                if meta.input.peek(Token![=]) {
-                    let expr: Expr = meta.value()?.parse()?;
-                    if was_set {
-                        errors.at(
-                            meta.path.span(),
-                            "`default` is given twice: keep `default` (for `Default::default()`) or `default = <expr>`",
-                        );
+            for_each_graphql_attr(&field.attrs, &mut errors, |meta, errors| {
+                if meta.path.is_ident("name") {
+                    let lit: LitStr = meta.value()?.parse()?;
+                    if !check_dup(f_name.is_some(), meta.path.span(), "name", errors) {
+                        f_name = Some((lit.value(), lit.span(), meta.path.span()));
+                    }
+                } else if meta.path.is_ident("default") {
+                    let event = if meta.input.peek(Token![=]) {
+                        FieldDefaultEvent::Expr(meta.value()?.parse()?)
                     } else {
-                        default = DefaultKind::Expr(Box::new(expr));
-                    }
-                } else if was_set {
-                    errors.at(
+                        FieldDefaultEvent::Trait
+                    };
+                    FieldDefault::apply(&mut default, event, meta.path.span(), errors);
+                } else if meta.path.is_ident("default_sdl") {
+                    let lit: LitStr = meta.value()?.parse()?;
+                    FieldDefault::apply(
+                        &mut default,
+                        FieldDefaultEvent::Sdl(lit),
                         meta.path.span(),
-                        "`default` is given twice: keep `default` (for `Default::default()`) or `default = <expr>`",
+                        errors,
                     );
-                } else {
-                    default = DefaultKind::Trait;
-                }
-            } else if meta.path.is_ident("default_sdl") {
-                let lit: LitStr = meta.value()?.parse()?;
-                if !check_dup(
-                    default_sdl.is_some(),
-                    meta.path.span(),
-                    "default_sdl",
-                    errors,
-                ) {
-                    if let Err(e) = crate::meta::validate_const_value(&lit) {
-                        push_syn_err(errors, e);
+                } else if meta.path.is_ident("skip") {
+                    if !check_dup(skip, meta.path.span(), "skip", errors) {
+                        skip = true;
                     }
-                    default_sdl = Some((lit, meta.path.span()));
+                } else if meta.path.is_ident("unchecked") {
+                    if !check_dup(unchecked.is_some(), meta.path.span(), "unchecked", errors) {
+                        unchecked = Some(meta.path.span());
+                    }
+                } else if !f_dirs.try_parse_meta_masked(meta, DirectiveMask::INPUT_VALUE)? {
+                    report_unknown_attr(
+                        meta,
+                        "#[graphql] on an input field",
+                        FIELD_ALLOWED,
+                        errors,
+                    );
                 }
-            } else if meta.path.is_ident("skip") {
-                if !check_dup(skip, meta.path.span(), "skip", errors) {
-                    skip = true;
-                }
-            } else if meta.path.is_ident("unchecked") {
-                if !check_dup(unchecked.is_some(), meta.path.span(), "unchecked", errors) {
-                    unchecked = Some(meta.path.span());
-                }
-            } else if !f_dirs.try_parse_meta_masked(meta, DirectiveMask::INPUT_VALUE)? {
-                report_unknown_attr(meta, "#[graphql] on an input field", FIELD_ALLOWED, errors);
-            }
-            Ok(())
-        });
+                Ok(())
+            });
 
-        let name_key_span = f_name.as_ref().map(|(_, _, k)| *k);
-        let (name, span) = match f_name {
-            Some((n, s, _)) => (n, s),
-            None => (
-                rule.apply_owned(strip_raw_owned(ident.to_string())),
-                ident.span(),
-            ),
-        };
-        if skip {
-            if !matches!(default, DefaultKind::None) {
-                errors.at(
-                    span,
-                    "`skip` fields always use `Default::default()`; remove `default`",
-                );
-            }
-            if let Some((_, key_span)) = &default_sdl {
-                errors.at(
-                    *key_span,
-                    "`skip` fields are not read from the input; remove `default_sdl`",
-                );
-            }
-            if let Some(key_span) = name_key_span {
-                errors.at(
-                    key_span,
-                    "`skip` fields are not read from the input; remove `name`",
-                );
-            }
-            if let Some(unchecked_span) = unchecked {
-                errors.at(
-                    unchecked_span,
-                    "`skip` fields are not read from the input; remove `unchecked`",
-                );
-            }
-            if !f_dirs.items.is_empty() {
-                errors.at(
+            let name_key_span = f_name.as_ref().map(|(_, _, k)| *k);
+            let (name, span) = match f_name {
+                Some((n, s, _)) => (n, s),
+                None => (
+                    rule.apply_owned(strip_raw_owned(ident.to_string())),
                     ident.span(),
-                    "`skip` fields are hidden from GraphQL; remove field directives",
-                );
+                ),
+            };
+            if skip {
+                if let Some((def, def_span)) = &default {
+                    errors.at(*def_span, def.skip_conflict_message());
+                }
+                if let Some(key_span) = name_key_span {
+                    errors.at(
+                        key_span,
+                        "`skip` fields are not read from the input; remove `name`",
+                    );
+                }
+                if let Some(unchecked_span) = unchecked {
+                    errors.at(
+                        unchecked_span,
+                        "`skip` fields are not read from the input; remove `unchecked`",
+                    );
+                }
+                if !f_dirs.items.is_empty() {
+                    errors.at(
+                        ident.span(),
+                        "`skip` fields are hidden from GraphQL; remove field directives",
+                    );
+                }
+            } else {
+                f_dirs.add_rust_deprecated(&field.attrs);
+                if let Some(prev) = fields
+                    .iter()
+                    .find(|prev: &&F<'_>| !prev.skip && prev.name == name)
+                {
+                    errors.at(
+                        span,
+                        format!(
+                            "`{name}` is already the GraphQL name of field `{}`",
+                            prev.ident
+                        ),
+                    );
+                }
             }
-        } else {
-            f_dirs.add_rust_deprecated(&field.attrs);
-            if let Some(prev) = fields
-                .iter()
-                .find(|prev: &&F<'_>| !prev.skip && prev.name == name)
-            {
-                errors.at(
-                    span,
-                    format!(
-                        "`{name}` is already the GraphQL name of field `{}`",
-                        prev.ident
-                    ),
-                );
-            }
-        }
 
-        fields.push(F {
-            ident,
-            ty: &field.ty,
-            name,
-            span,
-            desc: extract_doc_comment(&field.attrs),
-            default,
-            default_sdl: default_sdl.map(|(lit, _)| lit),
-            skip,
-            unchecked: unchecked.is_some(),
-            directives: f_dirs,
-        });
+            fields.push(F {
+                ident,
+                ty: &field.ty,
+                name,
+                span,
+                desc: extract_doc_comment(&field.attrs),
+                default: default.map(|(def, _)| def),
+                skip,
+                unchecked: unchecked.is_some(),
+                directives: f_dirs,
+            });
+        }
     }
 
     let loaded = load_schema_source(schema_source, name_span, &mut errors);
@@ -285,6 +355,7 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
             "InputObject",
             &mut errors,
         )
+        && named.is_some()
     {
         for f in fields.iter().filter(|f| !f.skip) {
             match info.input_field(&f.name) {
@@ -301,7 +372,10 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
                         &schema.index,
                         &i.ty,
                         &Shape::of(f.ty),
-                        i.has_default || !matches!(f.default, DefaultKind::None),
+                        i.has_default
+                            || f.default
+                                .as_ref()
+                                .is_some_and(FieldDefault::has_runtime_default),
                     ) {
                         errors.spanned(f.ty, format!("input field `{type_name}.{}`: {e}", f.name));
                     } else if !f.unchecked {
@@ -353,10 +427,14 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
             } else {
                 krate.emit(out, cs);
                 emit::colon2(out, cs);
-                let helper = if matches!(f.default, DefaultKind::None) {
-                    "input_field"
-                } else {
+                let helper = if f
+                    .default
+                    .as_ref()
+                    .is_some_and(FieldDefault::has_runtime_default)
+                {
                     "input_field_or_else"
+                } else {
+                    "input_field"
                 };
                 emit::ident(out, helper, cs);
                 emit::colon2(out, cs);
@@ -370,15 +448,15 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
                     emit::punct(a, ',', Spacing::Alone, cs);
                     emit::str_lit(a, &f.name, cs);
                     match &f.default {
-                        DefaultKind::None => {}
-                        DefaultKind::Trait => {
+                        None | Some(FieldDefault::Explicit(ArgDefault::Sdl(_))) => {}
+                        Some(FieldDefault::Trait) => {
                             emit::punct(a, ',', Spacing::Alone, cs);
                             emit::punct(a, '|', Spacing::Joint, cs);
                             emit::punct(a, '|', Spacing::Alone, cs);
                             emit::path(a, &["core", "default", "Default", "default"], cs);
                             emit::empty_parens(a, &empty, cs);
                         }
-                        DefaultKind::Expr(expr) => {
+                        Some(FieldDefault::Explicit(ArgDefault::Expr(expr))) => {
                             emit::punct(a, ',', Spacing::Alone, cs);
                             emit::punct(a, '|', Spacing::Joint, cs);
                             emit::punct(a, '|', Spacing::Alone, cs);
@@ -422,21 +500,8 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
                     emit_type_fn(meta, "input_type_ref", f.ty, None, false, n);
                 });
                 emit_opt_desc(f.desc.as_deref(), a);
-                if let Some(sdl) = &f.default_sdl {
-                    emit::punct(a, '.', Spacing::Alone, cs);
-                    emit::ident(a, "default_value", cs);
-                    emit::group(a, Delimiter::Parenthesis, cs, |d| {
-                        meta.emit(d, cs);
-                        emit::colon2(d, cs);
-                        emit::ident(d, "parse_const_value", cs);
-                        emit::group(d, Delimiter::Parenthesis, cs, |s| sdl.to_tokens(s));
-                    });
-                } else if let DefaultKind::Expr(expr) = &f.default {
-                    emit::punct(a, '.', Spacing::Alone, cs);
-                    emit::ident(a, "default_value", cs);
-                    emit::group(a, Delimiter::Parenthesis, cs, |d| {
-                        emit_default_expr_to_ast(expr, meta, krate, d);
-                    });
+                if let Some(FieldDefault::Explicit(arg_def)) = &f.default {
+                    arg_def.emit_call(meta, krate, a);
                 }
                 f.directives.emit_calls(meta, a);
             });
