@@ -7,7 +7,7 @@ use std::sync::Arc;
 use artemis_core::json::{self, TopLevel};
 use artemis_core::{LocalContext, OperationTypes, OrderedMap, RequestData, StoredOperation, Value};
 use artemis_parser::{Definition, Document, Lexer, OperationType, TokenKind};
-use artemis_server::{DocumentCache, Request, Server};
+use artemis_server::{DEFAULT_PARSE_OPTIONS, DocumentCache, ParseOptions, Request, Server};
 use http::HeaderMap;
 use http::header::CONTENT_TYPE;
 
@@ -506,15 +506,23 @@ pub(crate) fn selects_mutation_for(
     server: Option<&Server>,
 ) -> Option<bool> {
     let cache = server.and_then(|s| s.document_cache().map(Arc::as_ref));
+    let parse_options = server.map_or(DEFAULT_PARSE_OPTIONS, Server::parse_options);
     if !query.is_empty() || !has_persisted_identifier(document_id, extensions) {
-        return Some(selects_mutation(query, operation_name, cache));
+        return Some(selects_mutation(
+            query,
+            operation_name,
+            cache,
+            parse_options,
+        ));
     }
     let Some(persisted) = server?.persisted_operations() else {
         return Some(false);
     };
     Some(match persisted.peek_operation(document_id, extensions) {
         Some(StoredOperation::Validated(doc)) => document_selects_mutation(&doc, operation_name),
-        Some(StoredOperation::Source(src)) => selects_mutation(&src, operation_name, cache),
+        Some(StoredOperation::Source(src)) => {
+            selects_mutation(&src, operation_name, cache, parse_options)
+        }
         None => false,
     })
 }
@@ -541,6 +549,7 @@ pub(crate) fn selects_mutation(
     query: &str,
     operation_name: Option<&str>,
     cache: Option<&DocumentCache>,
+    parse_options: ParseOptions,
 ) -> bool {
     // The server parses the document again to execute it, so parse it here
     // only when it may hold a mutation at all (and reuse a cached AST when
@@ -551,7 +560,8 @@ pub(crate) fn selects_mutation(
     if let Some(doc) = cache.and_then(|c| c.peek(query)) {
         return document_selects_mutation(&doc, operation_name);
     }
-    let Ok(document) = artemis_parser::parse(query).into_result() else {
+    let Ok(document) = artemis_parser::parse_with_options(query, parse_options).into_result()
+    else {
         return false;
     };
     document_selects_mutation(&document, operation_name)

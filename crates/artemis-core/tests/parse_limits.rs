@@ -1,11 +1,12 @@
 //! Tests for default and configurable request parse limits in `artemis-core`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use artemis_core::{
     DEFAULT_MAX_COMMENTS, DEFAULT_MAX_SOURCE_LENGTH, DEFAULT_MAX_TOKENS, DEFAULT_PARSE_OPTIONS,
-    DocumentCache, ExecutionRequest, Instrumentation, ParseOptions, Schema, SchemaBuilder, Value,
-    execute, execute_incremental, subscribe, subscription,
+    DocumentCache, ExecutionRequest, Instrumentation, InstrumentationPhases, NextParse,
+    ParseContext, ParseOptions, ParseResult, Schema, SchemaBuilder, Value, execute,
+    execute_incremental, subscribe, subscription,
 };
 
 fn build_schema() -> Schema {
@@ -253,4 +254,124 @@ async fn parse_options_enforce_on_document_cache_miss_and_do_not_run_on_cache_hi
         panic!("instrumented execute_incremental must enforce parse_options on cache miss");
     };
     assert!(inc_err.data.is_none() && !inc_err.errors.is_empty());
+}
+
+#[tokio::test]
+async fn parse_context_exposes_configured_parse_options() {
+    #[derive(Default)]
+    struct RecordParseOptions(Mutex<Vec<ParseOptions>>);
+
+    impl Instrumentation for RecordParseOptions {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::PARSE
+        }
+
+        fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+            self.0.lock().unwrap().push(ctx.parse_options());
+            next.run(ctx)
+        }
+    }
+
+    let schema = build_schema();
+    let recorder = Arc::new(RecordParseOptions::default());
+    let recorder_inst: Arc<dyn Instrumentation> = Arc::clone(&recorder) as Arc<dyn Instrumentation>;
+
+    let default_resp = execute(
+        &schema,
+        ExecutionRequest::new("{ a }").instrumentation(Arc::clone(&recorder_inst)),
+    )
+    .await;
+    assert!(default_resp.is_ok(), "{:?}", default_resp.errors);
+
+    let custom = ParseOptions {
+        max_tokens: Some(42),
+        max_nesting_depth: 16,
+        max_source_bytes: Some(512),
+        ..DEFAULT_PARSE_OPTIONS
+    };
+    let custom_resp = execute(
+        &schema,
+        ExecutionRequest::new("{ a }")
+            .parse_options(custom)
+            .instrumentation(recorder_inst),
+    )
+    .await;
+    assert!(custom_resp.is_ok(), "{:?}", custom_resp.errors);
+
+    let seen = recorder.0.lock().unwrap().clone();
+    assert_eq!(seen, vec![DEFAULT_PARSE_OPTIONS, custom]);
+}
+
+#[tokio::test]
+async fn parse_options_max_nesting_depth_and_max_source_bytes_with_document_cache() {
+    let schema = build_schema();
+
+    for use_cache in [false, true] {
+        let cache = use_cache.then(|| Arc::new(DocumentCache::new()));
+
+        let with_cache = |req: ExecutionRequest| match &cache {
+            Some(c) => req.instrumentation(Arc::clone(c) as Arc<dyn Instrumentation>),
+            None => req,
+        };
+
+        // `max_nesting_depth`: `{ echo(x: [1]) }` has parser nesting depth 2
+        // (selection set depth 1, list value depth 2); `[[1]]` hits depth 3.
+        let depth_limit = ParseOptions {
+            max_nesting_depth: 2,
+            ..DEFAULT_PARSE_OPTIONS
+        };
+        let ok_depth = execute(
+            &schema,
+            with_cache(ExecutionRequest::new("{ echo(x: [1]) }").parse_options(depth_limit)),
+        )
+        .await;
+        assert!(ok_depth.is_ok(), "{:?}", ok_depth.errors);
+
+        let deep_query = "{ echo(x: [[1]]) }";
+        let err_depth = execute(
+            &schema,
+            with_cache(ExecutionRequest::new(deep_query).parse_options(depth_limit)),
+        )
+        .await;
+        assert!(err_depth.data.is_none() && !err_depth.errors.is_empty());
+        assert!(
+            err_depth.errors[0]
+                .message
+                .contains("maximum parser nesting depth of 2 exceeded"),
+            "got: {:?}",
+            err_depth.errors
+        );
+        if let Some(c) = &cache {
+            assert!(c.peek(deep_query).is_none());
+        }
+
+        // `max_source_bytes`: accepts within byte cap, rejects above it without caching.
+        let byte_limit = ParseOptions {
+            max_source_bytes: Some(10),
+            ..DEFAULT_PARSE_OPTIONS
+        };
+        let ok_bytes = execute(
+            &schema,
+            with_cache(ExecutionRequest::new("{ a }").parse_options(byte_limit)),
+        )
+        .await;
+        assert!(ok_bytes.is_ok(), "{:?}", ok_bytes.errors);
+
+        let long_query = "{ a        }";
+        assert!(long_query.len() > 10);
+        let err_bytes = execute(
+            &schema,
+            with_cache(ExecutionRequest::new(long_query).parse_options(byte_limit)),
+        )
+        .await;
+        assert!(err_bytes.data.is_none() && !err_bytes.errors.is_empty());
+        assert!(
+            err_bytes.errors[0].message.contains("bytes"),
+            "got: {:?}",
+            err_bytes.errors
+        );
+        if let Some(c) = &cache {
+            assert!(c.peek(long_query).is_none());
+        }
+    }
 }

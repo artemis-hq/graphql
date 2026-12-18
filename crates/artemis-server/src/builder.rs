@@ -13,11 +13,12 @@ use std::time::Duration;
 use artemis_core::incremental::ListStreamResolver;
 use artemis_core::{
     ApqConfig, CACHE_CONTROL_DIRECTIVE_NAME, CACHE_CONTROL_DIRECTIVE_SDL,
-    CacheControlInstrumentation, CacheControlOptions, DEFAULT_MAX_DEPTH, DocumentCache,
-    DocumentCacheConfig, FieldResolver, FnTypeResolver, Instrumentation, PersistedOperations,
-    RequestData, ResolveContext, ResolveFuture, ResolverRegistry, ScalarCoercer, Schema,
-    SchemaBuilder, Stream, SubscriptionResolver, Timer, TrustedOperationsConfig, TypeDef,
-    TypeResolver, Value, is_builtin_scalar, is_introspection_type,
+    CacheControlInstrumentation, CacheControlOptions, DEFAULT_MAX_DEPTH, DEFAULT_PARSE_OPTIONS,
+    DocumentCache, DocumentCacheConfig, FieldResolver, FnTypeResolver, Instrumentation,
+    ParseOptions, PersistedOperations, RequestData, ResolveContext, ResolveFuture,
+    ResolverRegistry, ScalarCoercer, Schema, SchemaBuilder, Stream, SubscriptionResolver, Timer,
+    TrustedOperationsConfig, TypeDef, TypeResolver, Value, is_builtin_scalar,
+    is_introspection_type,
 };
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig};
 use artemis_federation::{
@@ -313,6 +314,18 @@ impl Default for MaxDepthSetting {
     }
 }
 
+/// Wrapper so `#[derive(Default)]` on [`ServerBuilder`] defaults
+/// `parse_options` to [`DEFAULT_PARSE_OPTIONS`] instead of
+/// [`ParseOptions::default`] (which leaves source length, token count, and
+/// comment count unbounded).
+struct ParseOptionsSetting(ParseOptions);
+
+impl Default for ParseOptionsSetting {
+    fn default() -> Self {
+        Self(DEFAULT_PARSE_OPTIONS)
+    }
+}
+
 /// How [`ServerBuilder`] configures the built-in [`DocumentCache`].
 #[derive(Default)]
 enum DocumentCacheSetting {
@@ -405,6 +418,7 @@ pub struct ServerBuilder {
     apq: Option<ApqConfig>,
     trusted_operations: Option<TrustedOperationsConfig>,
     persisted_operations: Option<Arc<PersistedOperations>>,
+    parse_options: ParseOptionsSetting,
     max_depth: MaxDepthSetting,
     incremental_delivery: bool,
     timeout: Option<Duration>,
@@ -1613,6 +1627,27 @@ impl ServerBuilder {
         self
     }
 
+    /// Configure the parser limits and grammar options used when parsing
+    /// incoming request documents (default [`DEFAULT_PARSE_OPTIONS`]).
+    ///
+    /// By default, request parsing bounds `max_source_bytes`
+    /// ([`crate::DEFAULT_MAX_SOURCE_LENGTH`]), `max_tokens`
+    /// ([`crate::DEFAULT_MAX_TOKENS`]), `max_comments`
+    /// ([`crate::DEFAULT_MAX_COMMENTS`]), and `max_nesting_depth` (`256`).
+    ///
+    /// Configured options are enforced across [`Server::execute`],
+    /// [`Server::subscribe`], and [`Server::execute_incremental`], both with
+    /// and without [`DocumentCache`] (cache misses enforce the configured
+    /// limits and rejected documents are never cached; cache hits serve the
+    /// already-parsed AST without re-parsing).
+    ///
+    /// Pass [`ParseOptions::default()`] to lift the default request caps, or
+    /// `ParseOptions { ..DEFAULT_PARSE_OPTIONS }` to adjust individual fields.
+    pub fn parse_options(mut self, options: ParseOptions) -> Self {
+        self.parse_options = ParseOptionsSetting(options);
+        self
+    }
+
     /// Set a server-wide execution timeout (default `None`: no timeout).
     ///
     /// When a request exceeds this duration, Artemis aborts in-flight work as
@@ -1683,7 +1718,7 @@ impl ServerBuilder {
     /// persisted operations / APQ pre-populating entries via
     /// [`DocumentCache::insert_by_sha256`]) or inspecting
     /// [`DocumentCache::stats`]. Do not share one `DocumentCache` across
-    /// servers with different schemas.
+    /// servers with different schemas or `parse_options`.
     pub fn shared_document_cache(mut self, cache: Arc<DocumentCache>) -> Self {
         self.document_cache = DocumentCacheSetting::Shared(cache);
         self
@@ -2562,6 +2597,7 @@ impl ServerBuilder {
             document_cache,
             persisted_operations,
             pipeline,
+            parse_options: self.parse_options.0,
             max_depth: self.max_depth.0,
             timeout: self.timeout,
             timer: self.timer,

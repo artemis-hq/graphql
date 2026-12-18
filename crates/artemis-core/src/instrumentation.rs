@@ -1141,6 +1141,7 @@ pub struct ParseContext<'a> {
     /// Request `extensions` map.
     pub extensions: &'a OrderedMap<String, Value>,
     pub(crate) request_state: Option<&'a (dyn Any + Send + Sync)>,
+    pub(crate) parse_options: &'a ast::ParseOptions,
 }
 
 impl<'a> ParseContext<'a> {
@@ -1149,6 +1150,13 @@ impl<'a> ParseContext<'a> {
     #[inline]
     pub fn state<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
         self.request_state.and_then(|s| s.downcast_ref::<T>())
+    }
+
+    /// The parser limits and grammar options ([`crate::ExecutionRequest::parse_options`])
+    /// configured for this request.
+    #[inline]
+    pub const fn parse_options(&self) -> ast::ParseOptions {
+        *self.parse_options
     }
 }
 
@@ -2615,6 +2623,7 @@ pub(crate) fn run_parse_chain<'a>(
         data: &request.data,
         extensions: &request.extensions,
         request_state: None,
+        parse_options: &request.parse_options,
     };
     let res = NextParse {
         instrumentations: request.effective_instrumentations(),
