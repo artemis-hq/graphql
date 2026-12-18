@@ -7,7 +7,7 @@ use std::sync::Arc;
 use artemis_core::json::{self, TopLevel};
 use artemis_core::{LocalContext, OperationTypes, OrderedMap, RequestData, StoredOperation, Value};
 use artemis_parser::{Definition, Document, Lexer, OperationType, TokenKind};
-use artemis_server::{DocumentCache, Request, Server};
+use artemis_server::{DEFAULT_PARSE_OPTIONS, DocumentCache, ParseOptions, Request, Server};
 use http::HeaderMap;
 use http::header::CONTENT_TYPE;
 
@@ -490,7 +490,10 @@ fn percent_decode_from(
 /// is no `server` to look it up in yet (the [`crate::GraphQLRequest`]
 /// extractor, which finishes the check in `execute`).
 ///
-/// Inline `query` text is checked as written. A persisted operation is
+/// Inline `query` text is checked as written, parsed with the server's
+/// [`Server::parse_options`] ([`DEFAULT_PARSE_OPTIONS`] without a
+/// `server`, as in the extractor: a document those limits reject but the
+/// server accepts is still refused at execution). A persisted operation is
 /// peeked in the server's store without touching its statistics; the
 /// server resolves it again when it executes, so a store that changes in
 /// between (an APQ registration by a concurrent request) or a custom
@@ -506,15 +509,23 @@ pub(crate) fn selects_mutation_for(
     server: Option<&Server>,
 ) -> Option<bool> {
     let cache = server.and_then(|s| s.document_cache().map(Arc::as_ref));
+    let parse_options = server.map_or(DEFAULT_PARSE_OPTIONS, Server::parse_options);
     if !query.is_empty() || !has_persisted_identifier(document_id, extensions) {
-        return Some(selects_mutation(query, operation_name, cache));
+        return Some(selects_mutation(
+            query,
+            operation_name,
+            cache,
+            parse_options,
+        ));
     }
     let Some(persisted) = server?.persisted_operations() else {
         return Some(false);
     };
     Some(match persisted.peek_operation(document_id, extensions) {
         Some(StoredOperation::Validated(doc)) => document_selects_mutation(&doc, operation_name),
-        Some(StoredOperation::Source(src)) => selects_mutation(&src, operation_name, cache),
+        Some(StoredOperation::Source(src)) => {
+            selects_mutation(&src, operation_name, cache, parse_options)
+        }
         None => false,
     })
 }
@@ -541,17 +552,19 @@ pub(crate) fn selects_mutation(
     query: &str,
     operation_name: Option<&str>,
     cache: Option<&DocumentCache>,
+    parse_options: ParseOptions,
 ) -> bool {
     // The server parses the document again to execute it, so parse it here
     // only when it may hold a mutation at all (and reuse a cached AST when
     // available so repeat GET requests do not re-parse).
-    if !may_define_mutation(query) {
+    if !may_define_mutation(query, parse_options) {
         return false;
     }
     if let Some(doc) = cache.and_then(|c| c.peek(query)) {
         return document_selects_mutation(&doc, operation_name);
     }
-    let Ok(document) = artemis_parser::parse(query).into_result() else {
+    let Ok(document) = artemis_parser::parse_with_options(query, parse_options).into_result()
+    else {
         return false;
     };
     document_selects_mutation(&document, operation_name)
@@ -581,17 +594,37 @@ fn document_selects_mutation(document: &Document, operation_name: Option<&str>) 
 /// the parser's own lexer (strings, block strings and comments skipped
 /// exactly as the parser skips them); a lexical error or an unbalanced `}`
 /// answers `true`, leaving the decision to the parser.
-fn may_define_mutation(query: &str) -> bool {
+///
+/// The scan honors `parse_options` so it never does more work than the
+/// parse it guards: a source over `max_source_bytes` cannot parse (answers
+/// `false` without lexing), and once more than `max_tokens` tokens have
+/// been read the scan stops and answers `true`, leaving the parser to
+/// abort at the same cap.
+fn may_define_mutation(query: &str, parse_options: ParseOptions) -> bool {
+    if parse_options
+        .max_source_bytes
+        .is_some_and(|limit| query.len() > limit)
+    {
+        return false;
+    }
     // Cheaper still: the keyword's letters must be there.
     if !query.contains("mutation") {
         return false;
     }
+    let token_limit = parse_options.max_tokens.unwrap_or(usize::MAX);
     let mut lexer = Lexer::new(query);
     let mut depth = 0usize;
+    let mut tokens = 0usize;
     loop {
         let Ok(token) = lexer.next_token() else {
             return true;
         };
+        if token.kind != TokenKind::Eof {
+            tokens = tokens.saturating_add(1);
+            if tokens > token_limit {
+                return true;
+            }
+        }
         match token.kind {
             TokenKind::Eof => return false,
             TokenKind::BraceL => depth += 1,
@@ -607,7 +640,31 @@ fn may_define_mutation(query: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::from_json_body;
+    use super::{DEFAULT_PARSE_OPTIONS, ParseOptions, from_json_body, may_define_mutation};
+
+    #[test]
+    fn mutation_prescan_honors_parse_options() {
+        let defaults = DEFAULT_PARSE_OPTIONS;
+        assert!(may_define_mutation("mutation { bump }", defaults));
+        assert!(!may_define_mutation("{ mutation }", defaults));
+
+        // Over `max_source_bytes`: the parse cannot succeed, so no lexing.
+        let bytes = ParseOptions {
+            max_source_bytes: Some(8),
+            ..DEFAULT_PARSE_OPTIONS
+        };
+        assert!(!may_define_mutation("mutation { bump }", bytes));
+
+        // Over `max_tokens` before the keyword: the scan stops early and
+        // defers to the parser (which aborts at the same cap).
+        let tokens = ParseOptions {
+            max_tokens: Some(4),
+            ..DEFAULT_PARSE_OPTIONS
+        };
+        assert!(may_define_mutation("{ a b c d } mutation { bump }", tokens));
+        // Within the cap the scan still answers precisely.
+        assert!(!may_define_mutation("{ mutation }", tokens));
+    }
 
     #[test]
     fn repeated_keys_keep_first_order_and_last_value() {

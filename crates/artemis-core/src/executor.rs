@@ -815,7 +815,7 @@ impl ExecutionRequest {
     /// [`ExecutionRequest::query`] (default [`DEFAULT_PARSE_OPTIONS`]).
     ///
     /// Exceeding any configured limit (`max_source_bytes`, `max_tokens`,
-    /// `max_comments`, `max_depth`) aborts parsing and returns a normal GraphQL
+    /// `max_comments`, `max_nesting_depth`) aborts parsing and returns a normal GraphQL
     /// request error before validation or execution.
     pub fn parse_options(mut self, options: ast::ParseOptions) -> Self {
         self.parse_options = options;

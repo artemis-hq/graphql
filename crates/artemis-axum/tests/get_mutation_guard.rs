@@ -13,7 +13,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use artemis_axum::{GraphQL, GraphQLRequest, GraphQLResponse};
 use artemis_core::{Instrumentation, InstrumentationPhases, RequestAction, RequestContext};
 use artemis_server::{
-    ApqConfig, OperationTypes, Request as GqlRequest, Server, Value, codes, sha256_hex, stream,
+    ApqConfig, DEFAULT_PARSE_OPTIONS, OperationTypes, ParseOptions, Request as GqlRequest, Server,
+    Value, codes, sha256_hex, stream,
 };
 use axum::Router;
 use axum::body::{Body, Bytes};
@@ -472,4 +473,36 @@ async fn registering_posts_race_polling_gets() {
         ROUNDS,
         "a GET ran a mutation ({not_found} misses)"
     );
+}
+
+#[tokio::test]
+async fn get_mutation_check_respects_server_parse_options() {
+    let bumps = Arc::new(AtomicUsize::new(0));
+    let bumps_clone = Arc::clone(&bumps);
+    let server = Server::builder()
+        .sdl("type Query { hello: String! } type Mutation { bump: Int! }")
+        .query("hello", |_| Ok("hi"))
+        .mutation("bump", move |_| {
+            let n = bumps_clone.fetch_add(1, Ordering::SeqCst) + 1;
+            Ok(i64::try_from(n).unwrap())
+        })
+        .parse_options(ParseOptions {
+            max_tokens: Some(3),
+            ..DEFAULT_PARSE_OPTIONS
+        })
+        .build()
+        .unwrap();
+    let service = GraphQL::new(server);
+
+    // `mutation { bump }` has 4 tokens: exceeds `max_tokens: Some(3)`, so the
+    // GET pre-check treats it as unparsable and server execution reports the
+    // GraphQL parse limit error (`400 Bad Request`), rather than `405`.
+    let sent = send(service, req("GET", EARLY, GQL)).await;
+    assert_eq!(sent.status, StatusCode::BAD_REQUEST);
+    let body = String::from_utf8_lossy(&sent.body);
+    assert!(
+        body.contains("tokens"),
+        "expected token limit error, got: {body}"
+    );
+    assert_eq!(bumps.load(Ordering::SeqCst), 0);
 }

@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 use artemis_core::persisted::ServerPersistedResolution;
 use artemis_core::{
     DocumentCache, ExecutionRequest, ExecutionResponse, Instrumentation, LocalContext,
-    OperationTypes, OrderedMap, PersistedOperations, RequestData, Schema, TimeoutBudget, Timer,
-    Value, execute, request_timeout_response, resolve_timeout,
+    OperationTypes, OrderedMap, ParseOptions, PersistedOperations, RequestData, Schema,
+    TimeoutBudget, Timer, Value, execute, request_timeout_response, resolve_timeout,
 };
 use artemis_federation::{Subgraph, SubgraphMetadata};
 
@@ -312,6 +312,7 @@ pub(crate) struct ServerInner {
     /// What `instrumentations` is made of (`spec/Pipeline.tla`): the one
     /// value every route decision and pipeline query reads.
     pub(crate) pipeline: Pipeline,
+    pub(crate) parse_options: ParseOptions,
     pub(crate) max_depth: Option<usize>,
     pub(crate) timeout: Option<Duration>,
     pub(crate) timer: Option<Arc<dyn Timer>>,
@@ -636,6 +637,7 @@ impl Server {
             None
         };
         exec.data = data;
+        exec.parse_options = self.inner.parse_options;
         exec.max_depth = self.inner.max_depth;
         exec.allowed_operations = allowed_operations;
         exec.timeout = timeout.or(self.inner.timeout);
@@ -702,6 +704,13 @@ impl Server {
     /// (`None` if disabled via [`ServerBuilder::max_depth`]).
     pub fn max_depth(&self) -> Option<usize> {
         self.inner.max_depth
+    }
+
+    /// Parser limits and grammar options enforced on every request (default
+    /// [`crate::DEFAULT_PARSE_OPTIONS`]; configure via
+    /// [`ServerBuilder::parse_options`]).
+    pub fn parse_options(&self) -> ParseOptions {
+        self.inner.parse_options
     }
 
     /// Server-wide execution timeout (`None` unless configured via
