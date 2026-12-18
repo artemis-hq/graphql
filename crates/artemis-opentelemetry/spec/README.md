@@ -5,6 +5,56 @@ This directory holds TLA+ specifications for the explicit state machines in
 (or inputs) and one transition function in the Rust code, pinned to the
 model's table by a unit test.
 
+- [`ParentContext.tla`](ParentContext.tla) models parent context extraction
+  and resolution (`ParentTraceContext::extract`, `extract_with`,
+  `extract_from_ambient`, and `resolve_parent_context` in
+  `src/propagation.rs`), feeding into `on_request_start`, together with
+  `TracedRequest`'s RAII span ownership (`SharedSpanGuard` in
+  `src/lifecycle.rs`, used by `src/instrumentation.rs`). Every decision and
+  transition mirrors a pure `const fn` in `src/lifecycle.rs` pinned by an
+  exhaustive unit test:
+  - `ResolveSource` -> `parent_context_source` (4 inputs,
+    `lifecycle::tests::parent_context_source_agrees_with_spec_on_every_input`):
+    `ParentTraceContext` beats raw `Context`, which beats ambient
+    `Context::current()` (preserving active spans, `is_telemetry_suppressed()`,
+    and baggage/custom values without discarding ambient context when no valid
+    span is active).
+  - `ExtractDecision` -> `extract_decision` (8 inputs,
+    `lifecycle::tests::extract_decision_agrees_with_spec_on_every_input`):
+    when `extracted` and `ambient` share the same valid `SpanContext`,
+    `ProbeEmpty` attaches an empty `Context::new()` and probes
+    `propagator.extract_with_context(&Context::new(), extractor)` (handling
+    `NoopTextMapPropagator`, which ignores `cx` and returns
+    `Context::current()`), so a carrier repeating the ambient span is still
+    accepted with propagator-added values while an empty carrier still returns
+    `None`.
+  - `SpanTransition` -> `span_transition` (6 pairs,
+    `lifecycle::tests::span_transition_agrees_with_spec_on_every_pair`),
+    driven atomically by `SharedSpanGuard` on `TracedRequest` and in `Drop`.
+  It checks `AmbientSuppressionPreserved`, `AmbientValuesPreserved`,
+  `ExtractConsistentWithCarrier`, `EmptyCarrierReturnsNone`,
+  `PrecedenceRespected`, `RequestSpanEndedOnce`, `NoDoubleEnd`,
+  `DroppedWithoutHookIsCancelled`, `OutcomeNotCorrupted`, and
+  `SpanPhaseEndedIsFinal`. 8,544 distinct states (`MaxHookCalls = 2`;
+  11,376 states with `MaxHookCalls = 3`).
+  [`asis/ParentContextAsIs.tla`](asis/ParentContextAsIs.tla) is the code
+  before this pass: `resolve_parent_context` returned `Context::new()` when
+  ambient had no valid span (violating `AmbientSuppressionPreserved` and
+  `AmbientValuesPreserved`), `extract_from_ambient` checked
+  `extracted_sc != ambient_sc` while `extract`'s W3C fallback did not
+  (violating `ExtractConsistentWithCarrier`), and `TracedRequest` held a bare
+  `Context` with no `Drop` impl and synthesized fresh `SpanGuard`s per close
+  hook (violating `RequestSpanEndedOnce`, `DroppedWithoutHookIsCancelled`,
+  `NoDoubleEnd`, and `OutcomeNotCorrupted`). Reproduced by
+  `tests/implicit_states.rs` and `tests/global_propagator.rs`:
+  - `ambient_telemetry_suppression_without_span_is_preserved`,
+  - `ambient_context_values_without_span_are_preserved`,
+  - `extract_with_accepts_carrier_even_when_matching_ambient_span`,
+  - `extract_via_registered_global_propagator_preserves_ambient_values_and_ignores_ambient_span`
+    (case 4 in `tests/global_propagator.rs`),
+  - `traced_request_dropped_without_close_hook_ends_span_as_cancelled`,
+  - `duplicate_request_close_hooks_end_request_span_at_most_once`.
+
 - [`SpanLifecycle.tla`](SpanLifecycle.tla) models every span the
   instrumentation starts below the request span, and the request span's
   close: `graphql.parse` / `graphql.validate` (around a synchronous
@@ -134,16 +184,16 @@ to be reported as violated; any other name is a bug in the code or in the
 model.
 
 ```bash
-for spec in SpanLifecycle RequestTrace OperationMetadata Traceparent; do
-  npx --yes tla@0.0.11 -continue crates/artemis-opentelemetry/spec/$spec.tla \
+for spec in ParentContext SpanLifecycle RequestTrace OperationMetadata Traceparent; do
+  npx --yes tla@0.0.22 -continue crates/artemis-opentelemetry/spec/$spec.tla \
     | grep "is violated" | sort | uniq -c
 done
 # As-is models (violate their properties on purpose):
-for spec in SpanLifecycleAsIs RequestTraceAsIs OperationMetadataAsIs TraceparentAsIs; do
-  npx --yes tla@0.0.11 -continue crates/artemis-opentelemetry/spec/asis/$spec.tla \
+for spec in ParentContextAsIs SpanLifecycleAsIs RequestTraceAsIs OperationMetadataAsIs TraceparentAsIs; do
+  npx --yes tla@0.0.22 -continue crates/artemis-opentelemetry/spec/asis/$spec.tla \
     | grep "is violated" | sort | uniq -c
 done
-npx --yes tla@0.0.11 -continue \
+npx --yes tla@0.0.22 -continue \
   -config "$PWD/crates/artemis-opentelemetry/spec/asis/RequestTraceAsIsShutdown.cfg" \
   crates/artemis-opentelemetry/spec/asis/RequestTraceAsIs.tla \
   | grep "is violated" | sort | uniq -c
@@ -151,6 +201,11 @@ npx --yes tla@0.0.11 -continue \
 
 ## When to re-run
 
+- `parent_context_source`, `extract_decision`, `SharedSpanGuard`
+  (`src/lifecycle.rs`), `ParentTraceContext::extract*`,
+  `resolve_parent_context` (`src/propagation.rs`), or `TracedRequest`'s
+  `on_request_end` / `on_request_cancelled` / `Drop` wiring change
+  (`ParentContext.tla`).
 - `span_transition`, `SpanGuard` or `SpanHandle` (`src/lifecycle.rs`)
   change, a hook starts a span without creating its guard in the same step,
   or a new span site is added (`SpanLifecycle.tla`).
@@ -165,6 +220,11 @@ npx --yes tla@0.0.11 -continue \
 
 ## What they do not cover
 
+- `ParentContext.tla` bounds hostile duplicate close-hook calls to
+  `MaxHookCalls = 2` (also checked at `3` with the same result) and models
+  sequential interleavings of `on_request_end` / `on_request_cancelled` /
+  `Drop`; atomic visibility of `SharedSpanGuard::phase` under concurrent
+  threads relies on `AtomicU8::compare_exchange_weak` (`AcqRel`/`Acquire`).
 - `SpanLifecycle.tla` models one span site per behaviour; sibling fields
   are independent sites (their only interaction, a sibling's panic dropping
   an unpolled future, is the environment's `Abandon` before the first
