@@ -6,6 +6,17 @@ the workspace shares one version. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `artemis-core`: public `ComplexityConfig`, `compute_query_complexity`, and
+  `compute_document_complexity` for scoring query complexity outside
+  validation. With coerced variables, `first`/`last`/`limit: $n` resolve to
+  the actual value and `@skip`/`@include` are evaluated, so a
+  `wrap_execute` instrumentation can warn on (or reject) expensive queries
+  per request. `MaxComplexityInstrumentation` delegates to the same scorer
+  and gains `with_config` / `config`. `ExecutionInfo::operation` exposes the
+  operation selected for execution.
+
 ## [0.1.0-alpha.2] - 2026-12-17
 
 ### Added
