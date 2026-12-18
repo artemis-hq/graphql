@@ -417,6 +417,12 @@ pub struct ExecutionInfo<'a> {
     pub operation_name: Option<&'a str>,
     /// Operation type (`query`, `mutation`, `subscription`).
     pub operation_type: ast::OperationType,
+    /// The operation definition selected for execution (resolved from
+    /// `document` and `operation_name` by the executor).
+    ///
+    /// Pass it to [`compute_query_complexity`] together with
+    /// [`ExecuteContext::variables`] to score the executing operation.
+    pub operation: &'a ast::OperationDefinition,
     pub(crate) data: &'a RequestData,
     pub(crate) extensions: &'a OrderedMap<String, Value>,
     pub(crate) request_state: Option<&'a (dyn Any + Send + Sync)>,
@@ -440,25 +446,6 @@ impl<'a> ExecutionInfo<'a> {
     #[inline]
     pub fn state<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
         self.request_state.and_then(|s| s.downcast_ref::<T>())
-    }
-
-    /// Resolve the selected [`ast::OperationDefinition`] from `self.document`
-    /// and `self.operation_name`.
-    pub fn operation(&self) -> Option<&'a ast::OperationDefinition> {
-        let mut ops = self
-            .document
-            .definitions
-            .iter()
-            .filter_map(|def| match def {
-                ast::Definition::Operation(op) => Some(op),
-                _ => None,
-            });
-        if let Some(name) = self.operation_name {
-            ops.find(|op| op.name.as_ref().is_some_and(|n| n.as_str() == name))
-        } else {
-            let first = ops.next()?;
-            ops.next().is_none().then_some(first)
-        }
     }
 }
 
@@ -3598,8 +3585,9 @@ pub struct ComplexityConfig {
     /// `limit`) is supplied via a variable that cannot be resolved to a
     /// positive integer (default `100`).
     ///
-    /// Also acts as a floor against [`Self::default_list_multiplier`] when
-    /// resolving fallback variable multipliers.
+    /// The fallback actually charged is
+    /// `variable_list_multiplier.max(default_list_multiplier)`, so a
+    /// variable-backed limit is never cheaper than an unlimited list field.
     pub variable_list_multiplier: usize,
 }
 
@@ -3674,6 +3662,38 @@ impl ComplexityConfig {
 /// overflow on large multipliers or limits. Fragment spreads, inline fragments,
 /// and cyclic fragments are handled iteratively without unbounded recursion
 /// (cyclic fragments with positive cost saturate to `usize::MAX`).
+///
+/// Fragment definitions are looked up in `document`, so `operation` should be
+/// one of `document`'s operations. Inside
+/// [`Instrumentation::wrap_execute`], pass [`ExecutionInfo::operation`] and
+/// [`ExecuteContext::variables`].
+///
+/// # Example
+///
+/// ```
+/// use artemis_core::{ComplexityConfig, OrderedMap, SchemaBuilder, Value, compute_query_complexity};
+///
+/// let schema = SchemaBuilder::new()
+///     .add_sdl("type Query { users(first: Int): [User!]! } type User { id: ID! name: String! }")
+///     .build()
+///     .unwrap();
+/// let document = artemis_parser::parse("query($n: Int) { users(first: $n) { id name } }").document;
+/// let artemis_parser::Definition::Operation(operation) = &document.definitions[0] else {
+///     unreachable!()
+/// };
+/// let config = ComplexityConfig::new();
+///
+/// // Static mode: `$n` is charged `variable_list_multiplier` (100).
+/// assert_eq!(compute_query_complexity(&schema, &document, operation, None, &config), 1 + 100 * 2);
+///
+/// // Execution-time mode: `$n` resolves to 5.
+/// let mut vars = OrderedMap::new();
+/// vars.insert("n".to_owned(), Value::Int(5));
+/// assert_eq!(
+///     compute_query_complexity(&schema, &document, operation, Some(&vars), &config),
+///     1 + 5 * 2
+/// );
+/// ```
 #[allow(clippy::trivially_copy_pass_by_ref)]
 pub fn compute_query_complexity(
     schema: &Schema,

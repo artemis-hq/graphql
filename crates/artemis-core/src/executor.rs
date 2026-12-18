@@ -3577,6 +3577,7 @@ pub(crate) async fn execute_operation_with_phases<'a>(
             document,
             operation_name: env.operation_name,
             operation_type: operation.operation_type,
+            operation,
             data: env.data,
             extensions: env.extensions,
             request_state: None,

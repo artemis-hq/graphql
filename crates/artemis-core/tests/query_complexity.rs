@@ -710,13 +710,10 @@ impl Instrumentation for WarningComplexityInstrumentation {
         ctx: ExecuteContext<'a>,
         next: NextExecute<'a>,
     ) -> ExecuteAction<'a> {
-        let Some(op) = ctx.info.operation() else {
-            return ExecuteAction::Continue(ctx, next);
-        };
         let complexity = compute_query_complexity(
             ctx.info.schema,
             ctx.info.document,
-            op,
+            ctx.info.operation,
             Some(ctx.variables),
             &self.config,
         );
@@ -866,4 +863,98 @@ async fn non_blocking_wrap_execute_attaches_warning_extension_above_soft_limit()
             .and_then(|o| o.get("complexity")),
         Some(&Value::Int(17))
     );
+}
+
+/// Records the operation name the executor hands to `wrap_execute` through
+/// `ExecutionInfo::operation`, along with its complexity under the coerced
+/// variables.
+#[derive(Default)]
+struct OperationRecorder {
+    seen: std::sync::Mutex<Vec<(Option<String>, usize)>>,
+}
+
+impl Instrumentation for OperationRecorder {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::EXECUTE
+    }
+
+    fn wrap_execute<'a>(
+        &'a self,
+        ctx: ExecuteContext<'a>,
+        next: NextExecute<'a>,
+    ) -> ExecuteAction<'a> {
+        let complexity = compute_query_complexity(
+            ctx.info.schema,
+            ctx.info.document,
+            ctx.info.operation,
+            Some(ctx.variables),
+            &ComplexityConfig::new(),
+        );
+        self.seen.lock().unwrap().push((
+            ctx.info
+                .operation
+                .name
+                .as_ref()
+                .map(|n| n.as_str().to_owned()),
+            complexity,
+        ));
+        ExecuteAction::Continue(ctx, next)
+    }
+}
+
+#[tokio::test]
+async fn execution_info_operation_is_selected_operation_on_incremental_path() {
+    let schema = SchemaBuilder::new()
+        .add_sdl(
+            r"
+            type Query { ping: String! users(first: Int): [User!]! }
+            type User { id: ID! name: String! }
+            ",
+        )
+        .incremental_delivery(true)
+        .sync_resolver("Query", "ping", |_| Ok(Value::from("pong")))
+        .sync_resolver("Query", "users", |_| {
+            Ok(Value::List(vec![Value::object([
+                ("id", Value::from("u0")),
+                ("name", Value::from("User 0")),
+            ])]))
+        })
+        .build()
+        .expect("valid schema");
+    let recorder = std::sync::Arc::new(OperationRecorder::default());
+
+    let query = r"
+        query First { ping }
+        query Second($n: Int!) { ping ... @defer { users(first: $n) { id name } } }
+    ";
+    let mut stream = artemis_core::execute_incremental(
+        &schema,
+        ExecutionRequest::new(query)
+            .operation_name("Second")
+            .variable("n", Value::Int(4))
+            .instrumentation(
+                std::sync::Arc::clone(&recorder) as std::sync::Arc<dyn Instrumentation>
+            ),
+    )
+    .await
+    .expect("incremental stream");
+    let drained = tokio::time::timeout(Duration::from_secs(5), async {
+        let mut count = 0usize;
+        while let Some(payload) = stream.next().await {
+            assert_eq!(payload.errors, []);
+            count += 1;
+        }
+        count
+    })
+    .await
+    .expect("incremental stream must finish");
+    assert!(drained >= 2, "expected initial + deferred payloads");
+
+    let seen = recorder.seen.lock().unwrap().clone();
+    assert!(!seen.is_empty(), "wrap_execute must run");
+    // ping (1) + users (1) + 4 * (id + name) = 10, for every execution unit.
+    for (name, complexity) in seen {
+        assert_eq!(name.as_deref(), Some("Second"));
+        assert_eq!(complexity, 10);
+    }
 }

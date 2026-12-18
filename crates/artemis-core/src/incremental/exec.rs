@@ -607,6 +607,7 @@ impl<'a> Unit<'a> {
             document: self.op.document,
             operation_name: self.op.operation_name,
             operation_type: self.op.operation.operation_type,
+            operation: self.op.operation,
             data: self.op.data,
             extensions: self.op.extensions,
             request_state: None,

@@ -82,6 +82,15 @@ a literal multiplies its children's cost. One given as a variable is charged
 `with_variable_list_multiplier` (100 by default), so a client cannot get
 around the limit by moving the page size into a variable.
 
+To score the operation that is actually executing, for example to attach a
+warning instead of rejecting the request, call
+`artemis_core::compute_query_complexity` from `Instrumentation::wrap_execute`
+with `ctx.info.operation` and `Some(ctx.variables)`. With variables, a limit
+given as `$n` is charged its real value (or the
+`ComplexityConfig::variable_list_multiplier` fallback when it is missing or
+not a positive integer), and `@skip`/`@include` are evaluated. With `None`,
+it scores the operation exactly as `MaxComplexityInstrumentation` does.
+
 ## Transport limits
 
 `artemis-axum` limits what reaches the server:
