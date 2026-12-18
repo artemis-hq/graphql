@@ -31,6 +31,90 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+/// Maximum HTTP header name length accepted by `http::HeaderName` (`(1 << 15) - 1`).
+const MAX_HEADER_NAME_LEN: usize = 32_767;
+
+/// Return `true` if `name` is a valid HTTP header field name (non-empty
+/// RFC 9110 `token = 1*tchar` within `http::HeaderName`'s length limit).
+#[inline]
+pub(crate) fn is_valid_header_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= MAX_HEADER_NAME_LEN
+        && name.bytes().all(|b| {
+            b.is_ascii_alphanumeric()
+                || matches!(
+                    b,
+                    b'!' | b'#'
+                        | b'$'
+                        | b'%'
+                        | b'&'
+                        | b'\''
+                        | b'*'
+                        | b'+'
+                        | b'-'
+                        | b'.'
+                        | b'^'
+                        | b'_'
+                        | b'`'
+                        | b'|'
+                        | b'~'
+                )
+        })
+}
+
+/// Return `true` if `value` is a valid HTTP header field value for
+/// `http::HeaderValue::from_str` (visible ASCII `0x21..=0x7E`, SP `0x20`, or
+/// HTAB `0x09`; no CR/LF/NUL/CTL/DEL or non-ASCII bytes).
+#[inline]
+pub(crate) fn is_valid_header_value(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b == b'\t' || (0x20..=0x7E).contains(&b))
+}
+
+#[inline]
+fn validate_header(name: &str, value: &str) -> HeaderValidity {
+    if is_valid_header_name(name) && is_valid_header_value(value) {
+        HeaderValidity::Valid
+    } else {
+        HeaderValidity::Invalid
+    }
+}
+
+/// Whether a header `(name, value)` pair passes HTTP field validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeaderValidity {
+    Valid,
+    Invalid,
+}
+
+/// Pure decision for mutating a [`ResponseHeaders`] collection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeaderWriteAction {
+    /// Retain unrelated entries and push a [`HeaderOp::Set`] entry.
+    ReplaceAndPush,
+    /// Push a [`HeaderOp::Append`] entry without removing existing entries.
+    PushAppend,
+    /// Reject invalid header name or value without mutating or allocating.
+    Reject,
+}
+
+/// Pure 4-row decision table for [`ResponseHeaders::insert`] /
+/// [`ResponseHeaders::append`].
+///
+/// Pinned to `EntryDecision(op, valid)` in `spec/ResponseHeaders.tla`.
+#[inline]
+pub(crate) const fn header_entry_decision(
+    op: HeaderOp,
+    validity: HeaderValidity,
+) -> HeaderWriteAction {
+    match (op, validity) {
+        (HeaderOp::Set, HeaderValidity::Valid) => HeaderWriteAction::ReplaceAndPush,
+        (HeaderOp::Append, HeaderValidity::Valid) => HeaderWriteAction::PushAppend,
+        (HeaderOp::Set | HeaderOp::Append, HeaderValidity::Invalid) => HeaderWriteAction::Reject,
+    }
+}
+
 /// How a [`ResponseHeader`] should be applied to an outgoing transport response.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HeaderOp {
@@ -133,6 +217,10 @@ impl ResponseHeaders {
 
     /// Set a header, replacing any prior entries in this collection with the
     /// same ASCII case-insensitive name and marking it [`HeaderOp::Set`].
+    ///
+    /// Invalid HTTP header names or values (non-`tchar` names, CR/LF/NUL/CTL,
+    /// DEL, or non-ASCII values) are ignored without allocating or erasing
+    /// prior valid entries for `name`.
     pub fn insert(
         &mut self,
         name: impl Into<Cow<'static, str>>,
@@ -140,32 +228,50 @@ impl ResponseHeaders {
     ) {
         let name = name.into();
         let value = value.into();
-        let vec = self
-            .entries
-            .get_or_insert_with(|| Box::new(Vec::with_capacity(2)));
-        vec.retain(|h| !h.name.eq_ignore_ascii_case(&name));
-        vec.push(ResponseHeader {
-            name,
-            value,
-            op: HeaderOp::Set,
-        });
+        match header_entry_decision(HeaderOp::Set, validate_header(&name, &value)) {
+            HeaderWriteAction::ReplaceAndPush => {
+                let vec = self
+                    .entries
+                    .get_or_insert_with(|| Box::new(Vec::with_capacity(2)));
+                vec.retain(|h| !h.name.eq_ignore_ascii_case(&name));
+                vec.push(ResponseHeader {
+                    name,
+                    value,
+                    op: HeaderOp::Set,
+                });
+            }
+            HeaderWriteAction::PushAppend => unreachable!("Set never produces PushAppend"),
+            HeaderWriteAction::Reject => {}
+        }
     }
 
     /// Append a header value without removing prior entries for the same name,
     /// marking it [`HeaderOp::Append`].
+    ///
+    /// Invalid HTTP header names or values are ignored without allocating.
     pub fn append(
         &mut self,
         name: impl Into<Cow<'static, str>>,
         value: impl Into<Cow<'static, str>>,
     ) {
-        let vec = self
-            .entries
-            .get_or_insert_with(|| Box::new(Vec::with_capacity(2)));
-        vec.push(ResponseHeader {
-            name: name.into(),
-            value: value.into(),
-            op: HeaderOp::Append,
-        });
+        let name = name.into();
+        let value = value.into();
+        match header_entry_decision(HeaderOp::Append, validate_header(&name, &value)) {
+            HeaderWriteAction::PushAppend => {
+                let vec = self
+                    .entries
+                    .get_or_insert_with(|| Box::new(Vec::with_capacity(2)));
+                vec.push(ResponseHeader {
+                    name,
+                    value,
+                    op: HeaderOp::Append,
+                });
+            }
+            HeaderWriteAction::ReplaceAndPush => {
+                unreachable!("Append never produces ReplaceAndPush")
+            }
+            HeaderWriteAction::Reject => {}
+        }
     }
 
     /// Return the first value recorded for `name` (ASCII case-insensitive).
@@ -253,11 +359,140 @@ impl<'a> IntoIterator for &'a ResponseHeaders {
     }
 }
 
+/// Lifecycle phase of a [`ResponseHeaderSink`] and its
+/// [`ResponseHeadersHandle`] clones.
+///
+/// Model-checked in `spec/ResponseHeaders.tla`; [`sink_transition`] is pinned
+/// to that spec's transition table on every `(SinkPhase, SinkEvent)` pair.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SinkPhase {
+    /// No backing storage allocated and no handle issued (`OnceLock` empty).
+    Unallocated,
+    /// Shared backing storage is open and accepting valid writes.
+    Open,
+    /// Sink was drained (`into_headers`) or dropped; terminal absorbing phase.
+    Closed,
+}
+
+/// Event observed by a [`ResponseHeaderSink`] / [`ResponseHeadersHandle`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SinkEvent {
+    SinkWriteValid,
+    SinkWriteInvalid,
+    AcquireHandle,
+    HandleWriteValid,
+    HandleWriteInvalid,
+    Drain,
+    DropSink,
+}
+
+/// Side effect to perform after [`sink_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SinkAction {
+    /// Lazily allocate `Open(ResponseHeaders)` and write the valid header.
+    InitAndWrite,
+    /// Lazily allocate `Open(ResponseHeaders)` and clone a handle.
+    InitHandle,
+    /// Write the valid header into the existing `Open(ResponseHeaders)`.
+    Write,
+    /// Clone a handle to the existing `Open(ResponseHeaders)`.
+    CloneHandle,
+    /// Return an empty `ResponseHeaders` without allocating or locking.
+    DrainEmpty,
+    /// Move `ResponseHeaders` out and transition shared storage to `Closed`.
+    DrainAndClose,
+    /// Drop any buffered headers and transition shared storage to `Closed`.
+    CloseAndDrop,
+    /// Drop an unallocated sink without allocating.
+    CloseUnallocated,
+    /// No-op (invalid write, or write after `Closed`).
+    Ignore,
+}
+
+/// Pure 21-row transition table of [`ResponseHeaderSink`] /
+/// [`ResponseHeadersHandle`].
+///
+/// Every `(phase, event)` pair is decided here; matches `SinkTransition(p, ev)`
+/// in `spec/ResponseHeaders.tla`.
+pub(crate) const fn sink_transition(phase: SinkPhase, event: SinkEvent) -> (SinkPhase, SinkAction) {
+    use SinkAction as A;
+    use SinkEvent as E;
+    use SinkPhase as P;
+    match (phase, event) {
+        (P::Unallocated, E::SinkWriteValid) => (P::Open, A::InitAndWrite),
+        (P::Unallocated, E::SinkWriteInvalid) => (P::Unallocated, A::Ignore),
+        (P::Unallocated, E::AcquireHandle) => (P::Open, A::InitHandle),
+        (P::Unallocated, E::HandleWriteValid | E::HandleWriteInvalid) => {
+            (P::Unallocated, A::Ignore)
+        }
+        (P::Unallocated, E::Drain) => (P::Closed, A::DrainEmpty),
+        (P::Unallocated, E::DropSink) => (P::Closed, A::CloseUnallocated),
+
+        (P::Open, E::SinkWriteValid | E::HandleWriteValid) => (P::Open, A::Write),
+        (P::Open, E::SinkWriteInvalid | E::HandleWriteInvalid) => (P::Open, A::Ignore),
+        (P::Open, E::AcquireHandle) => (P::Open, A::CloneHandle),
+        (P::Open, E::Drain) => (P::Closed, A::DrainAndClose),
+        (P::Open, E::DropSink) => (P::Closed, A::CloseAndDrop),
+
+        (
+            P::Closed,
+            E::SinkWriteValid
+            | E::SinkWriteInvalid
+            | E::AcquireHandle
+            | E::HandleWriteValid
+            | E::HandleWriteInvalid
+            | E::Drain
+            | E::DropSink,
+        ) => (P::Closed, A::Ignore),
+    }
+}
+
+/// Shared backing state inside `Arc<Mutex<SinkStorage>>`.
+///
+/// Once the owning [`ResponseHeaderSink`] is drained or dropped while any
+/// [`ResponseHeadersHandle`] clone remains alive, the state transitions to
+/// [`SinkStorage::Closed`] so subsequent handle writes become zero-allocation
+/// no-ops instead of accumulating unobserved headers.
+#[derive(Debug)]
+enum SinkStorage {
+    Open(ResponseHeaders),
+    Closed,
+}
+
+impl SinkStorage {
+    #[inline]
+    const fn phase(&self) -> SinkPhase {
+        match self {
+            Self::Open(_) => SinkPhase::Open,
+            Self::Closed => SinkPhase::Closed,
+        }
+    }
+
+    #[inline]
+    fn is_empty(&self) -> bool {
+        match self {
+            Self::Open(headers) => headers.is_empty(),
+            Self::Closed => true,
+        }
+    }
+
+    #[inline]
+    fn write_valid(&mut self, op: HeaderOp, name: Cow<'static, str>, value: Cow<'static, str>) {
+        if let Self::Open(headers) = self {
+            match op {
+                HeaderOp::Set => headers.insert(name, value),
+                HeaderOp::Append => headers.append(name, value),
+            }
+        }
+    }
+}
+
 /// Lock shared header storage. Every critical section is a single `Vec`
-/// update, so a lock poisoned by a panicking resolver elsewhere still holds
-/// consistent headers and is recovered rather than panicking again.
+/// update or phase transition, so a lock poisoned by a panicking resolver
+/// elsewhere still holds consistent headers and is recovered rather than
+/// panicking again.
 #[inline]
-fn lock(shared: &Mutex<ResponseHeaders>) -> MutexGuard<'_, ResponseHeaders> {
+fn lock(shared: &Mutex<SinkStorage>) -> MutexGuard<'_, SinkStorage> {
     shared.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -269,17 +504,42 @@ fn lock(shared: &Mutex<ResponseHeaders>) -> MutexGuard<'_, ResponseHeaders> {
 /// (or `Ctx::response_headers` in `artemis-server`) when an `async move`
 /// resolver needs to attach response headers after an `.await`.
 #[derive(Debug, Clone)]
-pub struct ResponseHeadersHandle(Arc<Mutex<ResponseHeaders>>);
+pub struct ResponseHeadersHandle(Arc<Mutex<SinkStorage>>);
 
 impl ResponseHeadersHandle {
+    fn write(&self, op: HeaderOp, name: Cow<'static, str>, value: Cow<'static, str>) {
+        let event = match validate_header(&name, &value) {
+            HeaderValidity::Valid => SinkEvent::HandleWriteValid,
+            HeaderValidity::Invalid => SinkEvent::HandleWriteInvalid,
+        };
+        if event == SinkEvent::HandleWriteInvalid {
+            debug_assert_eq!(
+                sink_transition(SinkPhase::Open, event).1,
+                SinkAction::Ignore
+            );
+            return;
+        }
+        let mut guard = lock(&self.0);
+        let (_, action) = sink_transition(guard.phase(), event);
+        if action == SinkAction::Write {
+            guard.write_valid(op, name, value);
+        }
+    }
+
     /// Set a response header (replacing any earlier value for the same name).
+    ///
+    /// Invalid header names/values and writes after the owning execution has
+    /// finished or been cancelled are ignored without allocating.
     pub fn insert(&self, name: impl Into<Cow<'static, str>>, value: impl Into<Cow<'static, str>>) {
-        lock(&self.0).insert(name, value);
+        self.write(HeaderOp::Set, name.into(), value.into());
     }
 
     /// Append a response header value without replacing earlier values.
+    ///
+    /// Invalid header names/values and writes after the owning execution has
+    /// finished or been cancelled are ignored without allocating.
     pub fn append(&self, name: impl Into<Cow<'static, str>>, value: impl Into<Cow<'static, str>>) {
-        lock(&self.0).append(name, value);
+        self.write(HeaderOp::Append, name.into(), value.into());
     }
 }
 
@@ -288,12 +548,12 @@ impl ResponseHeadersHandle {
 ///
 /// The executor owns one sink per execution and exposes it via
 /// [`ResolveContext::response_headers`](crate::ResolveContext::response_headers).
-/// Backing storage is allocated lazily on the first header write or
+/// Backing storage is allocated lazily on the first valid header write or
 /// [`ResponseHeaderSink::handle`] call, keeping the common zero-header path
 /// completely allocation-free and lock-free.
 #[derive(Debug, Default)]
 pub struct ResponseHeaderSink {
-    shared: OnceLock<Arc<Mutex<ResponseHeaders>>>,
+    shared: OnceLock<Arc<Mutex<SinkStorage>>>,
 }
 
 impl ResponseHeaderSink {
@@ -306,24 +566,58 @@ impl ResponseHeaderSink {
     }
 
     #[inline]
-    fn shared(&self) -> &Arc<Mutex<ResponseHeaders>> {
+    fn phase(&self) -> SinkPhase {
+        if self.shared.get().is_some() {
+            SinkPhase::Open
+        } else {
+            SinkPhase::Unallocated
+        }
+    }
+
+    #[inline]
+    fn shared(&self) -> &Arc<Mutex<SinkStorage>> {
         self.shared
-            .get_or_init(|| Arc::new(Mutex::new(ResponseHeaders::new())))
+            .get_or_init(|| Arc::new(Mutex::new(SinkStorage::Open(ResponseHeaders::new()))))
+    }
+
+    fn write(&self, op: HeaderOp, name: Cow<'static, str>, value: Cow<'static, str>) {
+        let event = match validate_header(&name, &value) {
+            HeaderValidity::Valid => SinkEvent::SinkWriteValid,
+            HeaderValidity::Invalid => SinkEvent::SinkWriteInvalid,
+        };
+        let (_, action) = sink_transition(self.phase(), event);
+        match action {
+            SinkAction::InitAndWrite | SinkAction::Write => {
+                lock(self.shared()).write_valid(op, name, value);
+            }
+            SinkAction::Ignore => {}
+            _ => unreachable!("unexpected SinkAction for sink write: {action:?}"),
+        }
     }
 
     /// Set a response header (replacing any earlier value for the same name).
+    ///
+    /// Invalid HTTP header names or values are ignored without allocating or
+    /// erasing prior valid headers.
     pub fn insert(&self, name: impl Into<Cow<'static, str>>, value: impl Into<Cow<'static, str>>) {
-        lock(self.shared()).insert(name, value);
+        self.write(HeaderOp::Set, name.into(), value.into());
     }
 
     /// Append a response header value without replacing earlier values.
+    ///
+    /// Invalid HTTP header names or values are ignored without allocating.
     pub fn append(&self, name: impl Into<Cow<'static, str>>, value: impl Into<Cow<'static, str>>) {
-        lock(self.shared()).append(name, value);
+        self.write(HeaderOp::Append, name.into(), value.into());
     }
 
     /// Return a cloneable `'static` handle to this sink for moving into
     /// `async move` resolver futures.
     pub fn handle(&self) -> ResponseHeadersHandle {
+        let (_, action) = sink_transition(self.phase(), SinkEvent::AcquireHandle);
+        debug_assert!(matches!(
+            action,
+            SinkAction::InitHandle | SinkAction::CloneHandle
+        ));
         ResponseHeadersHandle(Arc::clone(self.shared()))
     }
 
@@ -335,14 +629,45 @@ impl ResponseHeaderSink {
 
     /// Consume the sink and return all recorded response headers (zero
     /// allocations and zero locks when empty).
+    ///
+    /// Any outstanding [`ResponseHeadersHandle`] clones transition to the
+    /// `Closed` phase so subsequent late writes become no-ops.
     #[inline]
-    pub fn into_headers(self) -> ResponseHeaders {
-        let Some(arc) = self.shared.into_inner() else {
-            return ResponseHeaders::new();
-        };
-        match Arc::try_unwrap(arc) {
-            Ok(mutex) => mutex.into_inner().unwrap_or_else(PoisonError::into_inner),
-            Err(arc) => std::mem::take(&mut *lock(&arc)),
+    pub fn into_headers(mut self) -> ResponseHeaders {
+        let (_, action) = sink_transition(self.phase(), SinkEvent::Drain);
+        match action {
+            SinkAction::DrainEmpty => ResponseHeaders::new(),
+            SinkAction::DrainAndClose => {
+                let Some(arc) = self.shared.take() else {
+                    return ResponseHeaders::new();
+                };
+                let storage = match Arc::try_unwrap(arc) {
+                    Ok(mutex) => mutex.into_inner().unwrap_or_else(PoisonError::into_inner),
+                    Err(arc) => {
+                        let mut guard = lock(&arc);
+                        std::mem::replace(&mut *guard, SinkStorage::Closed)
+                    }
+                };
+                match storage {
+                    SinkStorage::Open(headers) => headers,
+                    SinkStorage::Closed => ResponseHeaders::new(),
+                }
+            }
+            _ => unreachable!("unexpected SinkAction for drain: {action:?}"),
+        }
+    }
+}
+
+impl Drop for ResponseHeaderSink {
+    #[inline]
+    fn drop(&mut self) {
+        let (_, action) = sink_transition(self.phase(), SinkEvent::DropSink);
+        if action == SinkAction::CloseAndDrop
+            && let Some(arc) = self.shared.take()
+            && Arc::strong_count(&arc) > 1
+        {
+            let mut guard = lock(&arc);
+            *guard = SinkStorage::Closed;
         }
     }
 }
@@ -422,5 +747,149 @@ mod tests {
             a.get_all("vary").collect::<Vec<_>>(),
             vec!["Accept", "Origin"]
         );
+    }
+
+    #[test]
+    fn handle_writes_after_into_headers_or_drop_do_not_leave_orphaned_headers() {
+        // 1. After `into_headers()`, an outliving handle must NOT store unobserved entries.
+        let sink = ResponseHeaderSink::new();
+        sink.insert("x-before", "1");
+        let handle = sink.handle();
+        let drained = sink.into_headers();
+        assert_eq!(drained.get("x-before"), Some("1"));
+
+        handle.insert("x-after-drain", "2");
+        handle.append("x-after-drain", "3");
+        assert!(
+            lock(&handle.0).is_empty(),
+            "handle writes after into_headers must not accumulate orphaned headers"
+        );
+
+        // 2. After dropping sink without `into_headers()`, buffered entries are dropped
+        //    and subsequent handle writes must NOT store unobserved entries.
+        let sink2 = ResponseHeaderSink::new();
+        sink2.insert("x-dropped", "1");
+        let handle2 = sink2.handle();
+        drop(sink2);
+        handle2.insert("x-after-drop", "2");
+        assert!(
+            lock(&handle2.0).is_empty(),
+            "dropping sink must close shared storage and reject subsequent handle writes"
+        );
+        assert_eq!(lock(&handle2.0).phase(), SinkPhase::Closed);
+    }
+
+    #[test]
+    fn invalid_writes_do_not_allocate_and_boundary_validation_matches_rfc9110() {
+        let sink = ResponseHeaderSink::new();
+        sink.insert("bad name", "val");
+        sink.append("x-hdr", "bad\r\nval");
+        assert!(
+            sink.shared.get().is_none(),
+            "invalid writes on unallocated sink must not initialize OnceLock"
+        );
+        assert!(sink.is_empty());
+
+        let mut headers = ResponseHeaders::new();
+        headers.insert("", "ok");
+        headers.insert("x-bad", "\x00");
+        headers.insert("x-bad", "\x7f");
+        headers.insert("x-bad", "non-ascii-\u{00e9}");
+        headers.insert("x".repeat(MAX_HEADER_NAME_LEN + 1), "ok");
+        assert!(headers.entries.is_none());
+
+        // Valid RFC 9110 tchar name + empty/HTAB/SP/visible-ASCII value.
+        assert!(is_valid_header_name("!#$%&'*+-.^_`|~09AZaz"));
+        assert!(!is_valid_header_name(""));
+        assert!(!is_valid_header_name("x:y"));
+        assert!(!is_valid_header_name("x y"));
+        assert!(is_valid_header_value(""));
+        assert!(is_valid_header_value("a\tb ~!"));
+        assert!(!is_valid_header_value("a\r\nb"));
+        assert!(!is_valid_header_value("a\nb"));
+        assert!(!is_valid_header_value("a\0b"));
+        assert!(!is_valid_header_value("a\x7fb"));
+        assert!(!is_valid_header_value("café"));
+
+        headers.insert("x-empty", "");
+        headers.append("x-tab", "a\tb");
+        assert_eq!(headers.get("x-empty"), Some(""));
+        assert_eq!(headers.get("x-tab"), Some("a\tb"));
+    }
+
+    #[test]
+    fn header_entry_decision_agrees_with_spec_on_every_pair() {
+        use HeaderOp as O;
+        use HeaderValidity as V;
+        use HeaderWriteAction as A;
+
+        let table = [
+            ((O::Set, V::Valid), A::ReplaceAndPush),
+            ((O::Append, V::Valid), A::PushAppend),
+            ((O::Set, V::Invalid), A::Reject),
+            ((O::Append, V::Invalid), A::Reject),
+        ];
+        assert_eq!(table.len(), 4);
+        for ((op, validity), expected) in table {
+            assert_eq!(
+                header_entry_decision(op, validity),
+                expected,
+                "mismatch for ({op:?}, {validity:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn sink_transition_agrees_with_spec_on_every_pair() {
+        use SinkAction as A;
+        use SinkEvent as E;
+        use SinkPhase as P;
+
+        let table = [
+            (
+                (P::Unallocated, E::SinkWriteValid),
+                (P::Open, A::InitAndWrite),
+            ),
+            (
+                (P::Unallocated, E::SinkWriteInvalid),
+                (P::Unallocated, A::Ignore),
+            ),
+            ((P::Unallocated, E::AcquireHandle), (P::Open, A::InitHandle)),
+            (
+                (P::Unallocated, E::HandleWriteValid),
+                (P::Unallocated, A::Ignore),
+            ),
+            (
+                (P::Unallocated, E::HandleWriteInvalid),
+                (P::Unallocated, A::Ignore),
+            ),
+            ((P::Unallocated, E::Drain), (P::Closed, A::DrainEmpty)),
+            (
+                (P::Unallocated, E::DropSink),
+                (P::Closed, A::CloseUnallocated),
+            ),
+            ((P::Open, E::SinkWriteValid), (P::Open, A::Write)),
+            ((P::Open, E::SinkWriteInvalid), (P::Open, A::Ignore)),
+            ((P::Open, E::AcquireHandle), (P::Open, A::CloneHandle)),
+            ((P::Open, E::HandleWriteValid), (P::Open, A::Write)),
+            ((P::Open, E::HandleWriteInvalid), (P::Open, A::Ignore)),
+            ((P::Open, E::Drain), (P::Closed, A::DrainAndClose)),
+            ((P::Open, E::DropSink), (P::Closed, A::CloseAndDrop)),
+            ((P::Closed, E::SinkWriteValid), (P::Closed, A::Ignore)),
+            ((P::Closed, E::SinkWriteInvalid), (P::Closed, A::Ignore)),
+            ((P::Closed, E::AcquireHandle), (P::Closed, A::Ignore)),
+            ((P::Closed, E::HandleWriteValid), (P::Closed, A::Ignore)),
+            ((P::Closed, E::HandleWriteInvalid), (P::Closed, A::Ignore)),
+            ((P::Closed, E::Drain), (P::Closed, A::Ignore)),
+            ((P::Closed, E::DropSink), (P::Closed, A::Ignore)),
+        ];
+        assert_eq!(table.len(), 21);
+        for ((phase, event), expected) in table {
+            assert_eq!(
+                sink_transition(phase, event),
+                expected,
+                "mismatch for ({phase:?}, {event:?})"
+            );
+        }
     }
 }

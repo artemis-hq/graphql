@@ -564,10 +564,19 @@ struct Unit<'a> {
     op: &'a OpCtx<'a>,
     ctx: ExecCtx<'a>,
     records: Mutex<Vec<NewRecord<'a>>>,
+    is_followup: bool,
 }
 
 impl<'a> Unit<'a> {
     fn new(op: &'a OpCtx<'a>) -> Self {
+        Self::with_kind(op, false)
+    }
+
+    fn new_followup(op: &'a OpCtx<'a>) -> Self {
+        Self::with_kind(op, true)
+    }
+
+    fn with_kind(op: &'a OpCtx<'a>, is_followup: bool) -> Self {
         Self {
             op,
             ctx: ExecCtx {
@@ -597,6 +606,7 @@ impl<'a> Unit<'a> {
                 cancellation: op.data.get::<Cancellation>(),
             },
             records: Mutex::new(Vec::new()),
+            is_followup,
         }
     }
 
@@ -611,6 +621,7 @@ impl<'a> Unit<'a> {
             data: self.op.data,
             extensions: self.op.extensions,
             request_state: None,
+            is_incremental_followup: self.is_followup,
         }
     }
 
@@ -625,15 +636,18 @@ impl<'a> Unit<'a> {
         err.into_graphql_error(self.ctx.location(node.span), path)
     }
 
-    /// Finish the unit: its errors and the records still reachable from
-    /// `root` (the unit's data, rooted at `root_path`; for a stream batch the
-    /// items, starting at list index `item_offset`).
-    fn finish(
+    /// Finish the unit, returning its errors, drained response headers, and
+    /// reachable records.
+    fn finish_with_headers(
         self,
         root_path: &[PathSegment],
         root: Option<&Value>,
         item_offset: Option<usize>,
-    ) -> (Vec<GraphQLError>, Vec<NewRecord<'a>>) {
+    ) -> (
+        Vec<GraphQLError>,
+        crate::ResponseHeaders,
+        Vec<NewRecord<'a>>,
+    ) {
         let mut records = self
             .records
             .into_inner()
@@ -643,8 +657,34 @@ impl<'a> Unit<'a> {
                 root.is_some_and(|data| reachable(data, &r.path()[root_path.len()..], item_offset))
             });
         }
-        (self.ctx.errors.into_errors(), records)
+        (
+            self.ctx.errors.into_errors(),
+            self.ctx.response_headers.into_headers(),
+            records,
+        )
     }
+
+    /// Finish the unit: its errors and the records still reachable from
+    /// `root` (the unit's data, rooted at `root_path`; for a stream batch the
+    /// items, starting at list index `item_offset`).
+    fn finish(
+        self,
+        root_path: &[PathSegment],
+        root: Option<&Value>,
+        item_offset: Option<usize>,
+    ) -> (Vec<GraphQLError>, Vec<NewRecord<'a>>) {
+        let (errors, _headers, records) = self.finish_with_headers(root_path, root, item_offset);
+        (errors, records)
+    }
+}
+
+/// `true` iff `records` discovered by `run_initial_body` will produce at least
+/// one follow-up incremental payload (`Graph::has_next() == true`).
+#[inline]
+fn has_pending_incremental(records: &[NewRecord<'_>]) -> bool {
+    records
+        .iter()
+        .any(|r| matches!(r, NewRecord::Group(_) | NewRecord::Stream(_)))
 }
 
 /// `true` if `rel` leads from `root` to a non-null value (the first segment
@@ -795,8 +835,27 @@ async fn run_initial_body<'a>(unit: Unit<'a>, root_value: &'a Value) -> InitialD
         Ok(map) => Value::Object(map),
         Err(NullBubble) => Value::Null,
     };
-    let (errors, records) = unit.finish(&[], Some(&data), None);
-    let response = ExecutionResponse::new(Some(data), errors);
+    let (errors, headers, records) = unit.finish_with_headers(&[], Some(&data), None);
+    let has_pending = has_pending_incremental(&records);
+    let incremental = (has_pending && !op.execute_instrumentations.is_empty()).then(|| {
+        Box::new(crate::incremental::IncrementalParts {
+            pending: Vec::new(),
+            incremental: Vec::new(),
+            completed: Vec::new(),
+            has_next: true,
+        })
+    });
+    let response = ExecutionResponse {
+        data: Some(data),
+        errors,
+        extensions: OrderedMap::new(),
+        incremental,
+        headers: if has_pending {
+            crate::ResponseHeaders::new()
+        } else {
+            headers
+        },
+    };
     InitialDone { response, records }
 }
 
@@ -1217,7 +1276,7 @@ async fn run_group_uninstrumented<'a>(op: &'a OpCtx<'a>, record: GroupRecord<'a>
 /// Execute a deferred grouped field set with `EXECUTE` instrumentation hooks.
 #[cold]
 async fn run_group_instrumented<'a>(op: &'a OpCtx<'a>, record: GroupRecord<'a>) -> GroupDone<'a> {
-    let unit = Unit::new(op);
+    let unit = Unit::new_followup(op);
     let exec_ctx = ExecuteContext {
         info: unit.info(),
         variables: op.variables,
@@ -1781,7 +1840,7 @@ async fn run_stream_batch_instrumented<'a>(
     op: &'a OpCtx<'a>,
     record: Box<StreamRecord<'a>>,
 ) -> StreamDone<'a> {
-    let unit = Unit::new(op);
+    let unit = Unit::new_followup(op);
     let exec_ctx = ExecuteContext {
         info: unit.info(),
         variables: op.variables,

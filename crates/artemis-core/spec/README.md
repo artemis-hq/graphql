@@ -656,6 +656,116 @@ This directory holds TLA+ specifications for the explicit state machines in
     `@stream` queries to bypass directive wirings (including authorization
     guards and result transforms). Reproduced by
     `crates/artemis-server/tests/implicit_states.rs::directive_wiring_on_list_stream_is_not_bypassed_under_stream`.
+- [`CacheControl.tla`](CacheControl.tla) models `CacheControlInstrumentation`
+  (`CacheControlPhase`, `CacheControlEvent`, `CacheControlAction`,
+  `cache_control_transition`, `CacheControlSessions`, `HeaderMergePhase`,
+  `HeaderMergeEvent`, `HeaderMergeAction`, `header_merge_transition`,
+  `HeaderEmitAction`, `header_emit_decision` in `src/cache_control.rs`) and
+  incremental execution unit signaling (`ExecutionInfo::is_incremental_followup`
+  in `src/instrumentation/mod.rs`, `run_initial_body` / `run_group_instrumented`
+  / `run_stream_batch_instrumented` in `src/incremental/exec.rs`, and
+  `PayloadBuilder::initial` in `src/incremental/wire.rs`). `SessionTransition`
+  is pinned across all 12 `(CacheControlPhase, CacheControlEvent)` pairs by
+  `cache_control::tests::cache_control_transition_agrees_with_spec_on_every_pair`,
+  `HeaderMergeTransition` across all 6 `(HeaderMergePhase, HeaderMergeEvent)`
+  pairs by `header_merge_transition_agrees_with_spec_on_every_pair`, and
+  `HeaderEmitDecision` across all 12 `(HeaderMergePhase, bool, bool)` triples by
+  `header_emit_decision_agrees_with_spec_on_every_triple`. Previously,
+  `CacheControlState` stored one unkeyed `active: AtomicBool` (`Relaxed`) and
+  one shared `Mutex<CacheControlTracker>` per request, `run_initial` invoked
+  `on_execute_end` before `PayloadBuilder::initial` set `response.incremental`,
+  abstract `wrap_field` `.map(...)` wrote after `.await` without checking
+  session liveness, and header merging inspected only `headers.get(...)` (entry
+  0). It checks per-`ExecutionId` session lifetime (`SessionIffRunning`),
+  suppression of `Cache-Control` headers and `extensions.cacheControl` on
+  incremental multi-payload initial and follow-up units
+  (`NoHeaderOnIncrementalInitial`, `NoExtOnIncrementalUnits`), absence of
+  cross-execution hint contamination (`NoForeignHints`), preservation of
+  appended custom `Cache-Control` headers (`CustomHeaderNeverWiped`),
+  restriction across all plugin-form entries (`MultiEntryRestrictsAll`),
+  rejection of post-cancel abstract field completions
+  (`NoPostCancelAbstractWrite`), and exact outcomes across single,
+  `InitialComplete`, and concurrent query executions (`SingleResponseExact`,
+  `InitialCompleteExact`, `ConcurrentQueriesExact`). 333 distinct states
+  (depth 11), all 11 probes reached.
+  [`asis/CacheControlAsIs.tla`](asis/CacheControlAsIs.tla) (397 distinct
+  states, depth 12) models the old code, kept as evidence; it violates:
+  - `NoHeaderOnIncrementalInitial` and `NoExtOnIncrementalUnits` (CC-1/CC-2):
+    `run_initial_body` returned `response.incremental = None` before
+    `on_execute_end` ran (and `run_group_instrumented` /
+    `run_stream_batch_instrumented` also saw `incremental = None`), making
+    `cache_control.rs:773` dead and emitting `Cache-Control` headers from
+    initial fields alone while ignoring `PRIVATE` / `maxAge: 0` deferred
+    fields (masking `NoExtOnIncrementalUnits` and `ProbeIncrementalEnded`).
+    Reproduced by
+    `tests/regressions/implicit_states.rs::cache_control_states::incremental_defer_suppresses_cache_control_header_and_extensions`.
+  - `NoForeignHints` (CC-3): concurrent incremental units and overlapping
+    executions sharing one unkeyed `CacheControlState` clobbered each other's
+    `active` flag, `overall_max_age`, `overall_scope`, and `hints`. Reproduced
+    by `cache_control_states::concurrent_incremental_units_do_not_emit_or_corrupt_cache_control`
+    and `cache_control::tests::concurrent_executions_and_late_abstract_wrap_field_are_isolated`.
+  - `CustomHeaderNeverWiped` (CC-4) and `MultiEntryRestrictsAll` (CC-5):
+    `response.headers.get("cache-control")` checked only entry 0, wiping an
+    appended `no-store` or ignoring a stricter appended `max-age=0, private` /
+    `max-age=10, private`. Reproduced by
+    `cache_control_states::multi_entry_cache_control_header_preserves_custom_and_restricts_all_entries`.
+  - `NoPostCancelAbstractWrite` (CC-6): abstract `wrap_field` `.map(...)`
+    wrote into `state.tracker()` after `.await` without checking whether the
+    `ExecutionId` session was still recording. Reproduced by
+    `cache_control::tests::concurrent_executions_and_late_abstract_wrap_field_are_isolated`.
+  Fixed: `CacheControlState` keys sessions by `ExecutionId` under one `Mutex`
+  driven by `cache_control_transition`, `on_execute_end` folds all
+  `get_all("cache-control")` entries via `header_merge_transition` and
+  `header_emit_decision`, `ExecutionInfo::is_incremental_followup()` skips
+  follow-up units at start time, and `run_initial_body` marks pending
+  incremental responses before `on_execute_end`.
+- [`ResponseHeaders.tla`](ResponseHeaders.tla) models `ResponseHeaders`,
+  `ResponseHeaderSink`, and `ResponseHeadersHandle` (`HeaderValidity`,
+  `HeaderWriteAction`, `header_entry_decision`, `SinkPhase`, `SinkEvent`,
+  `SinkAction`, `sink_transition`, `SinkStorage` in `src/headers.rs`) together
+  with `run_initial_body`'s header draining in `src/incremental/exec.rs`.
+  `EntryDecision(op, valid)` is pinned on all 4 `(HeaderOp, HeaderValidity)`
+  pairs by `headers::tests::header_entry_decision_agrees_with_spec_on_every_pair`
+  and `SinkTransition(p, ev)` is pinned on all 21 `(SinkPhase, SinkEvent)`
+  pairs by `headers::tests::sink_transition_agrees_with_spec_on_every_pair`.
+  It checks that invalid header names/values never enter `ResponseHeaders`
+  (`NoInvalidEntriesStored`), an invalid `Set` never erases a prior valid
+  header (`InvalidWriteNeverErasesValid`), draining or dropping a sink closes
+  shared storage so outliving handles never accumulate orphaned headers
+  (`NoOrphanedWritesAfterClose`, `ClosedStaysClosed`), `FinalPayload::InitialComplete`
+  preserves resolver headers (`InitialCompletePreservesHeaders`) while
+  multi-payload `InitialWithPending` drops them (`InitialPendingDropsHeaders`),
+  invalid writes never allocate backing storage (`InvalidWriteDoesNotAllocate`),
+  and backing storage matches `SinkPhase` (`StorageMatchesPhase`). 258 distinct
+  states (depth 5) with `MaxOps = 2` (also checked with `MaxOps = 3`: 690
+  distinct states, depth 6), all 9 probes reached.
+  [`asis/ResponseHeadersAsIs.tla`](asis/ResponseHeadersAsIs.tla) (271 distinct
+  states, depth 5) models the old code, kept as evidence; it violates:
+  - `InvalidWriteNeverErasesValid`, `NoInvalidEntriesStored`, and
+    `InvalidWriteDoesNotAllocate` (RH-1/RH-2): `ResponseHeaders::insert` called
+    `vec.retain(...)` without checking RFC 9110 header name/value validity, so
+    an invalid `Set` (e.g. CRLF injection) erased a prior valid `Cache-Control:
+    no-store` before `artemis-axum` later skipped the invalid entry, and
+    invalid writes allocated backing storage. Reproduced by
+    `tests/regressions/implicit_states.rs::response_headers_states::invalid_set_header_does_not_erase_prior_valid_header`
+    and `headers::tests::invalid_writes_do_not_allocate_and_boundary_validation_matches_rfc9110`.
+  - `NoOrphanedWritesAfterClose` (RH-3): `ResponseHeaderSink::into_headers`
+    fell back to `std::mem::take` when a `ResponseHeadersHandle` outlived the
+    sink (and `Drop` left shared storage open), allowing late handle writes to
+    allocate unobserved headers. Reproduced by
+    `headers::tests::handle_writes_after_into_headers_or_drop_do_not_leave_orphaned_headers`.
+  - `InitialCompletePreservesHeaders` (RH-4, masking
+    `ProbeInitialCompleteDrained`): `run_initial_body` discarded
+    `unit.ctx.response_headers`, dropping resolver headers even on
+    `FinalPayload::InitialComplete` and hiding `Cache-Control: no-store` from
+    `CacheControlInstrumentation::on_execute_end`. Reproduced by
+    `response_headers_states::incremental_initial_complete_preserves_resolver_headers_and_no_store`.
+  Fixed: `ResponseHeaders::insert`/`append` validate RFC 9110 `tchar` names and
+  visible ASCII + SP/HTAB values before mutating or allocating,
+  `ResponseHeaderSink` stores `SinkStorage::{Open, Closed}` and closes on both
+  `into_headers` and `Drop`, and `run_initial_body` drains
+  `unit.ctx.response_headers` into `ExecutionResponse::headers` when no
+  incremental work is pending.
 
 ## Run them
 
@@ -827,6 +937,32 @@ Expected: `ResolverRegistry.tla` passes with all 9 probes reached;
 `SameRegistryOverrideEffective`, `RequestOverridePrecedence`, and
 `DirectiveWiringNotBypassed` with all 5 probes reached.
 
+The `CacheControl` and `ResponseHeaders` models run the same way:
+
+```bash
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/CacheControl.tla"
+
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/asis/CacheControlAsIs.tla"
+
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/ResponseHeaders.tla"
+
+node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-core/spec/asis/ResponseHeadersAsIs.tla"
+```
+
+Expected: `CacheControl.tla` passes with all 11 probes reached;
+`asis/CacheControlAsIs.tla` violates `NoHeaderOnIncrementalInitial` (masking
+`NoExtOnIncrementalUnits` and `ProbeIncrementalEnded`), `NoForeignHints`,
+`NoPostCancelAbstractWrite`, `CustomHeaderNeverWiped`, and
+`MultiEntryRestrictsAll`. `ResponseHeaders.tla` passes with all 9 probes
+reached; `asis/ResponseHeadersAsIs.tla` violates `InvalidWriteNeverErasesValid`,
+`NoInvalidEntriesStored`, `InvalidWriteDoesNotAllocate`,
+`NoOrphanedWritesAfterClose`, and `InitialCompletePreservesHeaders` (masking
+`ProbeInitialCompleteDrained`).
+
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 5 probes in
 `DispatchDriver.cfg`, all 4 probes in `DefaultCoercion.cfg`, all 4 probes
@@ -932,6 +1068,23 @@ Any other name in the list is a bug in the code or in the model; drop the
   `resolver::resolver_registry_state_tests`,
   `tests/implicit_states.rs::resolver_registry`, and
   `crates/artemis-server/tests/implicit_states.rs`).
+- `CacheControlPhase`, `CacheControlEvent`, `CacheControlAction`,
+  `cache_control_transition`, `CacheControlSessions`, `HeaderMergePhase`,
+  `HeaderMergeEvent`, `HeaderMergeAction`, `header_merge_transition`,
+  `HeaderEmitAction`, `header_emit_decision`, or `CacheControlInstrumentation`
+  hooks in `src/cache_control.rs`, `ExecutionInfo::is_incremental_followup` in
+  `src/instrumentation/mod.rs`, `run_initial_body` / `run_group_instrumented` /
+  `run_stream_batch_instrumented` in `src/incremental/exec.rs`, or
+  `PayloadBuilder::initial` in `src/incremental/wire.rs` change (rerun
+  `CacheControl.tla`, `cache_control::tests`, and
+  `tests/regressions/implicit_states.rs::cache_control_states`).
+- `HeaderValidity`, `HeaderWriteAction`, `header_entry_decision`, `SinkPhase`,
+  `SinkEvent`, `SinkAction`, `sink_transition`, `SinkStorage`,
+  `ResponseHeaders`, `ResponseHeaderSink`, or `ResponseHeadersHandle` in
+  `src/headers.rs`, or `run_initial_body` header draining in
+  `src/incremental/exec.rs` change (rerun `ResponseHeaders.tla`,
+  `headers::tests`, and
+  `tests/regressions/implicit_states.rs::response_headers_states`).
 
 ## What they do not cover
 
@@ -1034,3 +1187,14 @@ Any other name in the list is a bug in the code or in the model; drop the
   559 states). It abstracts directive wiring to a single wrap step;
   multi-directive wrap order is covered by
   `crates/artemis-server/tests/scalars_directives.rs`.
+- `CacheControl.tla` bounds concurrent units to 3 (`Units = {1, 2, 3}`),
+  `maxAge` values to `{0, 10, 60}`, and existing resolver `Cache-Control`
+  headers to five representative 0–2 entry shapes; full `@cacheControl`
+  directive precedence, `_entities` concrete resolution, and HTTP transport
+  integration are covered by `crates/artemis-server/tests/persisted_and_cache/cache_control.rs`
+  and `crates/artemis-axum/tests/http/response_headers.rs`.
+- `ResponseHeaders.tla` models a single header name (distinct header names are
+  independent in `Vec<ResponseHeader>`), one `ResponseHeadersHandle` clone, and
+  `MaxOps = 2` (also checked at `MaxOps = 3`: 690 distinct states, depth 6).
+  Exact RFC 9110 `tchar` and visible-ASCII / SP / HTAB byte validation and
+  multi-header case-insensitive merging are covered by `headers::tests`.
