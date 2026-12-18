@@ -112,8 +112,8 @@ impl ComplexityConfig {
 ///
 /// Fragment definitions are looked up in `document`, so `operation` should be
 /// one of `document`'s operations. Inside
-/// [`Instrumentation::wrap_execute`], pass [`ExecutionInfo::operation`] and
-/// [`ExecuteContext::variables`].
+/// [`Instrumentation::wrap_execute`], pass [`super::ExecutionInfo::operation`] and
+/// [`super::ExecuteContext::variables`].
 ///
 /// # Example
 ///

@@ -57,7 +57,7 @@ pub const DEFAULT_PARSE_OPTIONS: ast::ParseOptions = ast::ParseOptions {
 
 /// Request parameters for executing a GraphQL document against a [`Schema`].
 pub struct ExecutionRequest {
-    /// GraphQL document source text (ignored when calling [`execute_document`] directly).
+    /// GraphQL document source text (ignored when calling [`super::execute_document`] directly).
     pub query: String,
     /// Optional persisted document identifier (GraphQL-over-HTTP Appendix A
     /// `documentId`, for example `"sha256:<hex>"` or a custom operation ID).
@@ -122,7 +122,7 @@ pub struct ExecutionRequest {
     /// (validation and its hooks, the depth guard, any resolver), an
     /// operation of a type outside this set is refused with a request error
     /// coded [`codes::OPERATION_NOT_ALLOWED`]. Every entry point checks it:
-    /// [`execute`], [`execute_document`], [`crate::subscribe`] and
+    /// [`super::execute`], [`super::execute_document`], [`crate::subscribe`] and
     /// [`crate::execute_incremental`], whatever document a hook resolved or
     /// a cache supplied, with validation on or off. Instrumentation hooks
     /// cannot change it. A transport sets it for requests that must not
