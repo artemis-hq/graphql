@@ -1771,3 +1771,96 @@ async fn selective_tracing_concurrent_async_resolvers_with_trivial_siblings() {
     assert!(fast_detail.start_time <= fast_detail.end_time);
     assert!(fast_detail.end_time <= t_fast.duration_ns);
 }
+
+#[tokio::test]
+async fn should_trace_field_state_routes_correctly_alongside_other_stateful_field_instrumentations()
+{
+    // Another field-observing instrumentation that always returns its own
+    // per-field state forces the executor onto its multi-state (`Many`)
+    // routing path; each layer must get back exactly the state it returned.
+    struct Stateful {
+        mismatches: Arc<AtomicUsize>,
+        ends: Arc<AtomicUsize>,
+    }
+
+    impl artemis_core::Instrumentation for Stateful {
+        fn phases(&self) -> artemis_core::InstrumentationPhases {
+            artemis_core::InstrumentationPhases::FIELD
+        }
+
+        fn on_field_start(
+            &self,
+            ctx: &artemis_core::FieldInstrumentationContext<'_>,
+        ) -> Option<Box<dyn std::any::Any + Send>> {
+            Some(Box::new(ctx.path.len()))
+        }
+
+        fn on_field_end(
+            &self,
+            ctx: &artemis_core::FieldInstrumentationContext<'_>,
+            state: Option<Box<dyn std::any::Any + Send>>,
+            _result: Result<&Value, &artemis_core::GraphQLError>,
+        ) {
+            self.ends.fetch_add(1, Ordering::Relaxed);
+            let ok = state
+                .and_then(|s| s.downcast::<usize>().ok())
+                .is_some_and(|depth| *depth == ctx.path.len());
+            if !ok {
+                self.mismatches.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let subgraph = selective_subgraph();
+    let query = r#"{ user(id: "1") { id name bio profile { tagline computedScore } } }"#;
+
+    for tracer_first in [true, false] {
+        let mismatches = Arc::new(AtomicUsize::new(0));
+        let ends = Arc::new(AtomicUsize::new(0));
+        let stateful = Arc::new(Stateful {
+            mismatches: Arc::clone(&mismatches),
+            ends: Arc::clone(&ends),
+        });
+        let tracer = Arc::new(FederatedTracingInstrumentation::with_options(
+            FederatedTracingOptions::new()
+                .should_trace_field(|ctx| ctx.parent_type.name != "SelProfile"),
+        ));
+        let req = ExecutionRequest::new(query).data(ftv1_headers());
+        let req = if tracer_first {
+            req.instrumentation(tracer).instrumentation(stateful)
+        } else {
+            req.instrumentation(stateful).instrumentation(tracer)
+        };
+        let resp = execute(subgraph.schema(), req).await;
+        assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+        assert_eq!(
+            mismatches.load(Ordering::Relaxed),
+            0,
+            "tracer_first={tracer_first}"
+        );
+        assert_eq!(
+            ends.load(Ordering::Relaxed),
+            7,
+            "tracer_first={tracer_first}"
+        );
+
+        let trace = decode_ftv1(&resp);
+        let user = find_field(trace.root.as_ref().unwrap(), "user");
+        assert_eq!(user.parent_type, "Query");
+        assert!(user.start_time <= user.end_time);
+        for name in ["id", "name", "bio"] {
+            let node = find_field(user, name);
+            assert_eq!(node.parent_type, "SelUser", "{name}");
+            assert!(node.start_time <= node.end_time, "{name}");
+            assert!(node.end_time <= trace.duration_ns, "{name}");
+        }
+        let profile = find_field(user, "profile");
+        assert_eq!(profile.parent_type, "SelUser");
+        assert!(profile.start_time <= profile.end_time);
+        assert!(
+            profile.child.is_empty(),
+            "SelProfile fields are filtered: {:?}",
+            profile.child
+        );
+    }
+}
