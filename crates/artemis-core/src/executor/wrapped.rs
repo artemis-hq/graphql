@@ -7,7 +7,7 @@ use artemis_parser as ast;
 use super::EMPTY_ARGS;
 use super::compile::{CollectedField, CompiledSelection, LeafKind, SlotHints};
 use super::complete::{complete_value_step, finish_resolved_saved_async, push_non_null_error};
-use super::fields::{DISCARDED_SLOT, FieldStep, is_valid_leaf_fast};
+use super::fields::{FieldStep, is_valid_leaf_fast};
 use super::path::{
     ExecCtx, ExecPath, FieldNodes, FieldOutcome, InstStates, NullBubble, PathNode, RootFieldLocal,
     StepResult, ValueInput, any_wrapper_wraps_field,
@@ -16,7 +16,7 @@ use crate::coerce::{coerce_argument_values, serialize_leaf_value_owned};
 use crate::dispatch::JoinAll;
 use crate::error::{GraphQLError, PathSegment, SourceLocation};
 use crate::instrumentation::{
-    DeferredFieldEnds, DynFieldBase, FieldWrapContext, run_field_layer_root,
+    DeferredFieldEnds, DynFieldBase, FieldLayerStep, FieldWrapContext, run_field_layer_root,
 };
 use crate::introspection::resolve_introspection_field;
 use crate::local_context::{LocalContext, LocalContextTree, ResolvedValue};
@@ -35,6 +35,11 @@ pub(crate) struct WrappedFieldBase<'a> {
 }
 
 impl DynFieldBase for WrappedFieldBase<'_> {
+    #[inline]
+    fn is_always_sync(&self) -> bool {
+        self.resolver.is_none()
+    }
+
     fn resolve<'b>(&'b mut self, wctx: FieldWrapContext<'b>) -> ResolveFuture<'b> {
         if self.is_introspection
             && let Some(intro_val) = resolve_introspection_field(
@@ -97,6 +102,196 @@ impl DynFieldBase for WrappedFieldBase<'_> {
             crate::resolver::default_field_resolver_owned(parent, self.field_name)
                 .map(|v| ResolvedValue::with_local_updates(v, local_tree)),
         )
+    }
+}
+
+/// Explicit slot target for a pending wrapped field, replacing the
+/// `DISCARDED_SLOT = usize::MAX` sentinel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResultSlot {
+    /// Reserved slot index inside the owning object's `OrderedMap`.
+    Active(usize),
+    /// Owning object already bubbled a non-null error; ignore any value
+    /// produced when this pending field finishes.
+    Discarded,
+}
+
+/// Explicit path-slice location for a pending field in
+/// [`finish_wrapped_list_async_tail`], replacing the `usize::MAX` sentinel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ListFieldPath {
+    /// Borrows [`FirstPendingListField::first_sync_path_slice`].
+    FirstSync,
+    /// Index into the tail's `flat_paths` buffer (`idx * stride..`).
+    TailFlat(usize),
+}
+
+/// Explicit object accumulator for wrapped execution: once any non-null field
+/// bubbles, transitions monotonically to `Bubbled` (dropping the map
+/// immediately) and every subsequent slot reservation yields
+/// [`ResultSlot::Discarded`].
+enum ObjectResult {
+    Building(OrderedMap<String, Value>),
+    Bubbled,
+}
+
+impl ObjectResult {
+    #[inline]
+    fn with_capacity(cap: usize) -> Self {
+        Self::Building(OrderedMap::with_capacity(cap))
+    }
+
+    #[inline]
+    fn push_value(&mut self, name: &str, val: Value) {
+        if let Self::Building(map) = self {
+            map.push_unique(name.to_owned(), val);
+        }
+    }
+
+    #[inline]
+    fn reserve_slot(&mut self, name: &str) -> ResultSlot {
+        match self {
+            Self::Building(map) => {
+                let s = map.len();
+                map.push_unique(name.to_owned(), Value::Null);
+                ResultSlot::Active(s)
+            }
+            Self::Bubbled => ResultSlot::Discarded,
+        }
+    }
+
+    #[inline]
+    fn set_slot(&mut self, slot: ResultSlot, val: Value) {
+        if let (Self::Building(map), ResultSlot::Active(slot_idx)) = (self, slot) {
+            map.set_value_at(slot_idx, val);
+        }
+    }
+
+    #[inline]
+    fn bubble(&mut self) {
+        *self = Self::Bubbled;
+    }
+
+    #[inline]
+    fn into_object_result(self) -> Result<Value, NullBubble> {
+        match self {
+            Self::Building(map) => Ok(Value::Object(map)),
+            Self::Bubbled => Err(NullBubble),
+        }
+    }
+
+    #[inline]
+    fn into_list_item(self, item_non_null: bool, list_bubbled: &mut bool) -> Value {
+        match self {
+            Self::Building(map) => Value::Object(map),
+            Self::Bubbled => {
+                if item_non_null {
+                    *list_bubbled = true;
+                }
+                Value::Null
+            }
+        }
+    }
+}
+
+/// Explicit phase of wrapped object-list execution
+/// ([`execute_list_objects_wrapped`] + [`finish_wrapped_list_async_tail`]),
+/// pinned row-for-row to `WrappedListTransition` in `spec/WrappedField.tla`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WrappedListPhase {
+    /// Scanning items and fields synchronously with reusable per-field buffers.
+    SyncScan,
+    /// First async field suspended; scanning remaining items and fields into
+    /// tail buffers and `pending_resolves`.
+    AsyncTail,
+    /// Polling queued `pending_resolves` (and initial `pending_comps`).
+    Polling,
+    /// Completing pending resolved values and any follow-up `pending_comps`.
+    Completing,
+    /// List execution completed cleanly (`Ok(Value::List)` or `Err(NullBubble)`).
+    Done,
+    /// Cooperative cancellation (`ctx.is_cancelled()`) aborted execution early.
+    Cancelled,
+}
+
+/// Event driving [`wrapped_list_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WrappedListEvent {
+    /// Cooperative cancellation check observed `ctx.is_cancelled() == true`.
+    Cancel,
+    /// One field resolved synchronously (`FieldLayerStep::Ready` or bypass default).
+    FieldReady,
+    /// One field suspended (`FieldLayerStep::Pending`).
+    FieldPending,
+    /// All items and fields have been scanned.
+    ScanExhausted,
+    /// `poll_resolves_and_comps` completed all queued resolves and initial comps.
+    PollFinished,
+    /// Pending completions finished (or none were queued).
+    CompsFinished,
+}
+
+/// Action returned by [`wrapped_list_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WrappedListAction {
+    /// Keep scanning fields/items in the current phase.
+    Continue,
+    /// Hand off from `SyncScan` to `finish_wrapped_list_async_tail`.
+    EnterAsyncTail,
+    /// Enqueue a pending field during `AsyncTail` and continue scanning.
+    QueuePending,
+    /// Await `poll_resolves_and_comps`.
+    StartPolling,
+    /// Run pending value / child completions.
+    StartCompleting,
+    /// Return the finished list result.
+    Finish,
+    /// Return `Err(NullBubble)` immediately without starting further work.
+    AbortCancelled,
+    /// Event not valid in this phase.
+    Invalid,
+}
+
+/// Pure transition table of wrapped object-list execution (`spec/WrappedField.tla`).
+///
+/// Pinned on all 36 `(WrappedListPhase, WrappedListEvent)` pairs by
+/// `executor::wrapped::tests::wrapped_list_transition_agrees_with_spec_on_every_pair`.
+#[expect(clippy::match_same_arms)] // one arm per row of the TLA+ transition table
+#[inline]
+pub(crate) const fn wrapped_list_transition(
+    phase: WrappedListPhase,
+    event: WrappedListEvent,
+) -> (WrappedListPhase, WrappedListAction) {
+    use WrappedListAction as A;
+    use WrappedListEvent as E;
+    use WrappedListPhase as P;
+    match (phase, event) {
+        (P::SyncScan, E::Cancel) => (P::Cancelled, A::AbortCancelled),
+        (P::SyncScan, E::FieldReady) => (P::SyncScan, A::Continue),
+        (P::SyncScan, E::FieldPending) => (P::AsyncTail, A::EnterAsyncTail),
+        (P::SyncScan, E::ScanExhausted) => (P::Completing, A::StartCompleting),
+        (P::SyncScan, E::PollFinished | E::CompsFinished) => (P::SyncScan, A::Invalid),
+
+        (P::AsyncTail, E::Cancel) => (P::Cancelled, A::AbortCancelled),
+        (P::AsyncTail, E::FieldReady) => (P::AsyncTail, A::Continue),
+        (P::AsyncTail, E::FieldPending) => (P::AsyncTail, A::QueuePending),
+        (P::AsyncTail, E::ScanExhausted) => (P::Polling, A::StartPolling),
+        (P::AsyncTail, E::PollFinished | E::CompsFinished) => (P::AsyncTail, A::Invalid),
+
+        (P::Polling, E::Cancel) => (P::Cancelled, A::AbortCancelled),
+        (P::Polling, E::PollFinished) => (P::Completing, A::StartCompleting),
+        (P::Polling, E::FieldReady | E::FieldPending | E::ScanExhausted | E::CompsFinished) => {
+            (P::Polling, A::Invalid)
+        }
+
+        (P::Completing, E::Cancel) => (P::Cancelled, A::AbortCancelled),
+        (P::Completing, E::CompsFinished) => (P::Done, A::Finish),
+        (P::Completing, E::FieldReady | E::FieldPending | E::ScanExhausted | E::PollFinished) => {
+            (P::Completing, A::Invalid)
+        }
+
+        (P::Done, _) => (P::Done, A::Invalid),
+        (P::Cancelled, _) => (P::Cancelled, A::Invalid),
     }
 }
 
@@ -217,8 +412,7 @@ fn resolve_coerced_args<'r>(
     field_path_slice: &[PathSegment],
     coerced_args: Option<&'r [CoercedFieldArgs]>,
     empty_args: &'r OrderedMap<String, Value>,
-    result_map: &mut OrderedMap<String, Value>,
-    bubbled: &mut bool,
+    result: &mut ObjectResult,
 ) -> Option<&'r OrderedMap<String, Value>> {
     if site.field_def.arguments.is_empty() {
         return Some(empty_args);
@@ -238,9 +432,9 @@ fn resolve_coerced_args<'r>(
             }
             ctx.push_error(err);
             if site.field_def.ty.is_non_null() {
-                *bubbled = true;
-            } else if !*bubbled {
-                result_map.push_unique(site.response_name.to_owned(), Value::Null);
+                result.bubble();
+            } else {
+                result.push_value(site.response_name, Value::Null);
             }
             None
         }
@@ -259,7 +453,10 @@ async fn poll_resolves_and_comps(
     Option<Vec<FieldOutcome>>,
 ) {
     if pending_resolves.is_empty() {
-        return (Vec::new(), None);
+        if pending_comps.is_empty() {
+            return (Vec::new(), None);
+        }
+        return (Vec::new(), Some(JoinAll::new(pending_comps).await));
     }
     if pending_comps.is_empty() {
         let mut res_join = JoinAll::new(pending_resolves);
@@ -293,20 +490,15 @@ async fn poll_resolves_and_comps(
 
 #[inline]
 fn apply_object_comp_outcomes(
-    result_map: &mut OrderedMap<String, Value>,
-    bubbled: &mut bool,
-    slots: Vec<usize>,
+    result: &mut ObjectResult,
+    slots: Vec<ResultSlot>,
     outcomes: Vec<FieldOutcome>,
 ) {
-    for (slot_idx, outcome) in slots.into_iter().zip(outcomes) {
+    for (slot, outcome) in slots.into_iter().zip(outcomes) {
         match outcome {
-            FieldOutcome::Value(val) => {
-                if !*bubbled && slot_idx != DISCARDED_SLOT {
-                    result_map.set_value_at(slot_idx, val);
-                }
-            }
+            FieldOutcome::Value(val) => result.set_slot(slot, val),
             FieldOutcome::Omit => {}
-            FieldOutcome::NullBubble => *bubbled = true,
+            FieldOutcome::NullBubble => result.bubble(),
         }
     }
 }
@@ -347,13 +539,12 @@ fn build_wrapped_object_entries<'a>(
     (flat_paths, entries, stride, any_args)
 }
 
-type PendingObjectResolveMeta<'a> = (usize, usize, Option<PendingFieldEnd<'a>>);
+type PendingObjectResolveMeta<'a> = (ResultSlot, usize, Option<PendingFieldEnd<'a>>);
 type ResolvedFieldResult = Result<ResolvedValue, crate::error::FieldError>;
 
 struct WrappedObjectState<'a, 'b> {
-    result_map: &'b mut OrderedMap<String, Value>,
-    bubbled: &'b mut bool,
-    pending_comp_slots: &'b mut Vec<usize>,
+    result: &'b mut ObjectResult,
+    pending_comp_slots: &'b mut Vec<ResultSlot>,
     pending_comps: &'b mut Vec<BoxFuture<'a, FieldOutcome>>,
 }
 
@@ -365,9 +556,12 @@ fn complete_wrapped_object_pending<'a>(
     entries: &[WrappedFieldEntry<'a>],
     pending: (Vec<PendingObjectResolveMeta<'a>>, Vec<ResolvedFieldResult>),
     state: &mut WrappedObjectState<'a, '_>,
-) {
+) -> Result<(), NullBubble> {
     let (pending_resolve_meta, resolved_vals) = pending;
-    for ((slot_idx, idx, end), res) in pending_resolve_meta.into_iter().zip(resolved_vals) {
+    for ((slot, idx, end), res) in pending_resolve_meta.into_iter().zip(resolved_vals) {
+        if ctx.is_cancelled() {
+            return Err(NullBubble);
+        }
         debug_assert!(
             end.is_none(),
             "every field end ran when its field completed"
@@ -379,9 +573,7 @@ fn complete_wrapped_object_pending<'a>(
                 if !matches!(entry.leaf_kind, LeafKind::NotLeaf)
                     && is_valid_leaf_fast(entry.leaf_kind, &rv.value) =>
             {
-                if !*state.bubbled && slot_idx != DISCARDED_SLOT {
-                    state.result_map.set_value_at(slot_idx, rv.value);
-                }
+                state.result.set_slot(slot, rv.value);
             }
             res => {
                 let parent_node = PathNode::Saved(saved_parent_path.as_slice());
@@ -400,20 +592,19 @@ fn complete_wrapped_object_pending<'a>(
                 match complete_wrapped_field_result(ctx, target, &mut field_path, owned_local, res)
                 {
                     StepResult::Ready(FieldOutcome::Value(val)) => {
-                        if !*state.bubbled && slot_idx != DISCARDED_SLOT {
-                            state.result_map.set_value_at(slot_idx, val);
-                        }
+                        state.result.set_slot(slot, val);
                     }
                     StepResult::Ready(FieldOutcome::Omit) => {}
-                    StepResult::Ready(FieldOutcome::NullBubble) => *state.bubbled = true,
+                    StepResult::Ready(FieldOutcome::NullBubble) => state.result.bubble(),
                     StepResult::Pending(fut) => {
-                        state.pending_comp_slots.push(slot_idx);
+                        state.pending_comp_slots.push(slot);
                         state.pending_comps.push(fut);
                     }
                 }
             }
         }
     }
+    Ok(())
 }
 
 /// Object-level field-wrapper execution path for concurrent selection sets:
@@ -444,15 +635,14 @@ pub(super) fn execute_compiled_fields_wrapped<'a>(
         build_wrapped_object_entries(ctx, collected, saved_parent_path.as_slice());
 
     StepResult::Pending(Box::pin(async move {
-        let mut bubbled = false;
         let coerced_args =
             coerce_args_for_fields(ctx, &entries, any_args, |e| (e.field_def, e.nodes.first()));
 
         let empty_args = EMPTY_ARGS;
-        let mut result_map = OrderedMap::with_capacity(n);
-        let mut pending_comp_slots: Vec<usize> = Vec::new();
+        let mut result = ObjectResult::with_capacity(n);
+        let mut pending_comp_slots: Vec<ResultSlot> = Vec::new();
         let mut pending_comps: Vec<BoxFuture<'a, FieldOutcome>> = Vec::new();
-        let mut pending_resolve_meta: Vec<(usize, usize, Option<PendingFieldEnd<'a>>)> = Vec::new();
+        let mut pending_resolve_meta: Vec<PendingObjectResolveMeta<'a>> = Vec::new();
 
         let resolved_vals = {
             let mut pending_resolves: Vec<
@@ -478,8 +668,7 @@ pub(super) fn execute_compiled_fields_wrapped<'a>(
                     field_path_slice,
                     coerced_args.as_deref(),
                     &empty_args,
-                    &mut result_map,
-                    &mut bubbled,
+                    &mut result,
                 ) else {
                     continue;
                 };
@@ -518,15 +707,13 @@ pub(super) fn execute_compiled_fields_wrapped<'a>(
                     wrap_ctx,
                     &mut entry.base,
                 ) {
-                    (ResolveFuture::Ready(Ok(rv)), _)
+                    FieldLayerStep::Ready(Ok(rv))
                         if !matches!(entry.leaf_kind, LeafKind::NotLeaf)
                             && is_valid_leaf_fast(entry.leaf_kind, &rv.value) =>
                     {
-                        if !bubbled {
-                            result_map.push_unique(entry.response_name.to_owned(), rv.value);
-                        }
+                        result.push_value(entry.response_name, rv.value);
                     }
-                    (ResolveFuture::Ready(res), _) => {
+                    FieldLayerStep::Ready(res) => {
                         let parent_node = PathNode::Saved(saved_parent_path.as_slice());
                         let mut field_path =
                             ExecPath::Lazy(PathNode::Field(&parent_node, entry.response_name));
@@ -548,34 +735,19 @@ pub(super) fn execute_compiled_fields_wrapped<'a>(
                             res,
                         ) {
                             StepResult::Ready(FieldOutcome::Value(val)) => {
-                                if !bubbled {
-                                    result_map.push_unique(entry.response_name.to_owned(), val);
-                                }
+                                result.push_value(entry.response_name, val);
                             }
                             StepResult::Ready(FieldOutcome::Omit) => {}
-                            StepResult::Ready(FieldOutcome::NullBubble) => bubbled = true,
+                            StepResult::Ready(FieldOutcome::NullBubble) => result.bubble(),
                             StepResult::Pending(fut) => {
-                                let slot_idx = if bubbled {
-                                    DISCARDED_SLOT
-                                } else {
-                                    let s = result_map.len();
-                                    result_map
-                                        .push_unique(entry.response_name.to_owned(), Value::Null);
-                                    s
-                                };
-                                pending_comp_slots.push(slot_idx);
+                                let slot = result.reserve_slot(entry.response_name);
+                                pending_comp_slots.push(slot);
                                 pending_comps.push(fut);
                             }
                         }
                     }
-                    (ResolveFuture::Pending(fut), deferred) => {
-                        let slot_idx = if bubbled {
-                            DISCARDED_SLOT
-                        } else {
-                            let s = result_map.len();
-                            result_map.push_unique(entry.response_name.to_owned(), Value::Null);
-                            s
-                        };
+                    FieldLayerStep::Pending { fut, deferred } => {
+                        let slot = result.reserve_slot(entry.response_name);
                         let end = deferred.map(|ends| PendingFieldEnd {
                             ends,
                             location: entry.location,
@@ -583,54 +755,60 @@ pub(super) fn execute_compiled_fields_wrapped<'a>(
                             response_name: entry.response_name,
                             has_custom_resolver,
                         });
-                        pending_resolve_meta.push((slot_idx, idx, end));
+                        pending_resolve_meta.push((slot, idx, end));
                         pending_resolves.push(fut);
                     }
                 }
             }
 
-            // Each field's deferred `on_field_end` runs in the poll that
-            // completes that field's resolver: a field's end is observed when
-            // it completes, not when its slowest sibling does
-            // (tests/field_end_states.rs).
-            let end_field = |i: usize, res: &Result<ResolvedValue, crate::error::FieldError>| {
-                let (_, idx, end) = &mut pending_resolve_meta[i];
-                if let Some(end) = end.take() {
-                    let field_path_slice = &flat_paths[*idx * stride..(*idx + 1) * stride];
-                    end.ends.finish(
-                        ctx.instrumentations,
-                        ctx.request_states,
-                        ctx.field_cb_mask,
-                        end.location,
-                        ctx.execution_id,
-                        object_type,
-                        end.field_def,
-                        end.response_name,
-                        end.has_custom_resolver,
-                        field_path_slice,
-                        ctx.data,
-                        &owned_local,
-                        ctx.extensions,
-                        res,
-                    );
-                }
-            };
-            let take_comps = if pending_resolves.is_empty() {
+            if pending_resolves.is_empty() {
                 Vec::new()
             } else {
-                std::mem::take(&mut pending_comps)
-            };
-            let (resolved, comp_out) =
-                poll_resolves_and_comps(pending_resolves, take_comps, end_field).await;
-            if let Some(outcomes) = comp_out {
-                apply_object_comp_outcomes(
-                    &mut result_map,
-                    &mut bubbled,
-                    std::mem::take(&mut pending_comp_slots),
-                    outcomes,
-                );
+                if ctx.is_cancelled() {
+                    return Err(NullBubble);
+                }
+                // Each field's deferred `on_field_end` runs in the poll that
+                // completes that field's resolver: a field's end is observed when
+                // it completes, not when its slowest sibling does
+                // (tests/field_end_states.rs).
+                let end_field =
+                    |i: usize, res: &Result<ResolvedValue, crate::error::FieldError>| {
+                        let (_, idx, end) = &mut pending_resolve_meta[i];
+                        if let Some(end) = end.take() {
+                            let field_path_slice = &flat_paths[*idx * stride..(*idx + 1) * stride];
+                            end.ends.finish(
+                                ctx.instrumentations,
+                                ctx.request_states,
+                                ctx.field_cb_mask,
+                                end.location,
+                                ctx.execution_id,
+                                object_type,
+                                end.field_def,
+                                end.response_name,
+                                end.has_custom_resolver,
+                                field_path_slice,
+                                ctx.data,
+                                &owned_local,
+                                ctx.extensions,
+                                res,
+                            );
+                        }
+                    };
+                let (resolved, comp_out) = poll_resolves_and_comps(
+                    pending_resolves,
+                    std::mem::take(&mut pending_comps),
+                    end_field,
+                )
+                .await;
+                if let Some(outcomes) = comp_out {
+                    apply_object_comp_outcomes(
+                        &mut result,
+                        std::mem::take(&mut pending_comp_slots),
+                        outcomes,
+                    );
+                }
+                resolved
             }
-            resolved
         };
 
         complete_wrapped_object_pending(
@@ -641,23 +819,21 @@ pub(super) fn execute_compiled_fields_wrapped<'a>(
             &entries,
             (pending_resolve_meta, resolved_vals),
             &mut WrappedObjectState {
-                result_map: &mut result_map,
-                bubbled: &mut bubbled,
+                result: &mut result,
                 pending_comp_slots: &mut pending_comp_slots,
                 pending_comps: &mut pending_comps,
             },
-        );
+        )?;
 
         if !pending_comps.is_empty() {
+            if ctx.is_cancelled() {
+                return Err(NullBubble);
+            }
             let outcomes = JoinAll::new(pending_comps).await;
-            apply_object_comp_outcomes(&mut result_map, &mut bubbled, pending_comp_slots, outcomes);
+            apply_object_comp_outcomes(&mut result, pending_comp_slots, outcomes);
         }
 
-        if bubbled {
-            Err(NullBubble)
-        } else {
-            Ok(Value::Object(result_map))
-        }
+        result.into_object_result()
     }))
 }
 
@@ -710,9 +886,8 @@ fn map_get_hinted<'m>(
 struct WrappedListItemAcc<'a, 'b> {
     item_idx: usize,
     item_local: &'b LocalContext,
-    result_map: &'b mut OrderedMap<String, Value>,
-    item_bubbled: &'b mut bool,
-    pending_comp_meta: &'b mut Vec<(usize, usize)>,
+    item_result: &'b mut ObjectResult,
+    pending_comp_meta: &'b mut Vec<(usize, ResultSlot)>,
     pending_comps: &'b mut Vec<BoxFuture<'a, FieldOutcome>>,
 }
 
@@ -730,11 +905,8 @@ fn apply_wrapped_list_ready<'a>(
         && !matches!(tpl.leaf_kind, LeafKind::NotLeaf)
         && is_valid_leaf_fast(tpl.leaf_kind, &rv.value)
     {
-        if !*acc.item_bubbled {
-            let Ok(rv) = res else { unreachable!() };
-            acc.result_map
-                .push_unique(tpl.response_name.to_owned(), rv.value);
-        }
+        let Ok(rv) = res else { unreachable!() };
+        acc.item_result.push_value(tpl.response_name, rv.value);
         return;
     }
     let list_node = PathNode::Saved(list_borrowed);
@@ -752,25 +924,15 @@ fn apply_wrapped_list_ready<'a>(
     };
     match complete_wrapped_field_result(ctx, target, &mut field_path, acc.item_local, res) {
         StepResult::Ready(FieldOutcome::Value(val)) => {
-            if !*acc.item_bubbled {
-                acc.result_map
-                    .push_unique(tpl.response_name.to_owned(), val);
-            }
+            acc.item_result.push_value(tpl.response_name, val);
         }
         StepResult::Ready(FieldOutcome::Omit) => {}
         StepResult::Ready(FieldOutcome::NullBubble) => {
-            *acc.item_bubbled = true;
+            acc.item_result.bubble();
         }
         StepResult::Pending(fut) => {
-            let slot_idx = if *acc.item_bubbled {
-                DISCARDED_SLOT
-            } else {
-                let s = acc.result_map.len();
-                acc.result_map
-                    .push_unique(tpl.response_name.to_owned(), Value::Null);
-                s
-            };
-            acc.pending_comp_meta.push((acc.item_idx, slot_idx));
+            let slot = acc.item_result.reserve_slot(tpl.response_name);
+            acc.pending_comp_meta.push((acc.item_idx, slot));
             acc.pending_comps.push(fut);
         }
     }
@@ -812,14 +974,14 @@ fn apply_list_comp_outcomes(
     out: &mut [Value],
     item_non_null: bool,
     list_bubbled: &mut bool,
-    comp_meta: Vec<(usize, usize)>,
+    comp_meta: Vec<(usize, ResultSlot)>,
     outcomes: Vec<FieldOutcome>,
 ) {
-    for ((item_idx, slot_idx), outcome) in comp_meta.into_iter().zip(outcomes) {
+    for ((item_idx, slot), outcome) in comp_meta.into_iter().zip(outcomes) {
         match outcome {
             FieldOutcome::Value(val) => {
-                if slot_idx != DISCARDED_SLOT
-                    && let Value::Object(map) = &mut out[item_idx]
+                if let (ResultSlot::Active(slot_idx), Value::Object(map)) =
+                    (slot, &mut out[item_idx])
                 {
                     map.set_value_at(slot_idx, val);
                 }
@@ -938,19 +1100,30 @@ fn build_remaining_list_buffers<'a>(
 struct WrappedListOut<'a, 'b> {
     out: &'b mut [Value],
     list_bubbled: &'b mut bool,
-    pending_comp_meta: &'b mut Vec<(usize, usize)>,
+    pending_comp_meta: &'b mut Vec<(usize, ResultSlot)>,
     pending_comps: &'b mut Vec<BoxFuture<'a, FieldOutcome>>,
 }
 
+type PendingListResolveMeta<'a> = (
+    usize,
+    ResultSlot,
+    usize,
+    ListFieldPath,
+    Option<PendingFieldEnd<'a>>,
+);
+
 fn complete_wrapped_list_pending<'a>(
     env: &WrappedListTailEnv<'a, '_>,
-    pending_resolve_meta: Vec<(usize, usize, usize, usize, Option<PendingFieldEnd<'a>>)>,
+    pending_resolve_meta: Vec<PendingListResolveMeta<'a>>,
     resolved_vals: Vec<Result<ResolvedValue, crate::error::FieldError>>,
     state: &mut WrappedListOut<'a, '_>,
-) {
-    for ((r_item_idx, slot_idx, rf_idx, _, end), res) in
+) -> Result<(), NullBubble> {
+    for ((r_item_idx, slot, rf_idx, _, end), res) in
         pending_resolve_meta.into_iter().zip(resolved_vals)
     {
+        if env.ctx.is_cancelled() {
+            return Err(NullBubble);
+        }
         debug_assert!(
             end.is_none(),
             "every field end ran when its field completed"
@@ -962,8 +1135,8 @@ fn complete_wrapped_list_pending<'a>(
                 if !matches!(rtpl.leaf_kind, LeafKind::NotLeaf)
                     && is_valid_leaf_fast(rtpl.leaf_kind, &rv.value) =>
             {
-                if slot_idx != DISCARDED_SLOT
-                    && let Value::Object(map) = &mut state.out[r_item_idx]
+                if let (ResultSlot::Active(slot_idx), Value::Object(map)) =
+                    (slot, &mut state.out[r_item_idx])
                 {
                     map.set_value_at(slot_idx, rv.value);
                 }
@@ -996,8 +1169,8 @@ fn complete_wrapped_list_pending<'a>(
                     res,
                 ) {
                     StepResult::Ready(FieldOutcome::Value(val)) => {
-                        if slot_idx != DISCARDED_SLOT
-                            && let Value::Object(map) = &mut state.out[r_item_idx]
+                        if let (ResultSlot::Active(slot_idx), Value::Object(map)) =
+                            (slot, &mut state.out[r_item_idx])
                         {
                             map.set_value_at(slot_idx, val);
                         }
@@ -1010,25 +1183,25 @@ fn complete_wrapped_list_pending<'a>(
                         }
                     }
                     StepResult::Pending(fut) => {
-                        state.pending_comp_meta.push((r_item_idx, slot_idx));
+                        state.pending_comp_meta.push((r_item_idx, slot));
                         state.pending_comps.push(fut);
                     }
                 }
             }
         }
     }
+    Ok(())
 }
 
 /// First async field encountered while iterating a wrapped object list.
 struct FirstPendingListField<'r, 'a> {
     item_idx: usize,
     f_idx: usize,
-    slot_idx: usize,
+    slot: ResultSlot,
     fut: BoxFuture<'r, Result<ResolvedValue, crate::error::FieldError>>,
     end: Option<PendingFieldEnd<'a>>,
     first_sync_path_slice: &'r [PathSegment],
-    result_map: OrderedMap<String, Value>,
-    item_bubbled: bool,
+    item_result: ObjectResult,
 }
 
 /// Shared immutable context for [`finish_wrapped_list_async_tail`].
@@ -1044,20 +1217,29 @@ struct WrappedListTailEnv<'a, 'b> {
     owned_local: &'b LocalContext,
 }
 
-#[expect(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn finish_wrapped_list_async_tail<'a>(
     env: WrappedListTailEnv<'a, '_>,
+    mut phase: WrappedListPhase,
     first: FirstPendingListField<'_, 'a>,
     hints: &mut [usize],
     mut out: Vec<Value>,
     mut list_bubbled: bool,
-    mut pending_comp_meta: Vec<(usize, usize)>,
+    mut pending_comp_meta: Vec<(usize, ResultSlot)>,
     mut pending_comps: Vec<BoxFuture<'a, FieldOutcome>>,
 ) -> Result<Value, NullBubble> {
+    debug_assert_eq!(phase, WrappedListPhase::AsyncTail);
     let ctx = env.ctx;
     let meta = env.meta;
     let n = env.templates.len();
     let empty_args = EMPTY_ARGS;
+
+    if ctx.is_cancelled() {
+        let (next_phase, action) = wrapped_list_transition(phase, WrappedListEvent::Cancel);
+        debug_assert_eq!(next_phase, WrappedListPhase::Cancelled);
+        debug_assert_eq!(action, WrappedListAction::AbortCancelled);
+        return Err(NullBubble);
+    }
 
     let (flat_paths, mut bases, rem_total) = build_remaining_list_buffers(
         ctx,
@@ -1069,9 +1251,7 @@ async fn finish_wrapped_list_async_tail<'a>(
         first.f_idx,
     );
 
-    // Sentinel flat_idx meaning `first.first_sync_path_slice`.
-    let first_sync_path: usize = usize::MAX;
-    let mut pending_resolve_meta: Vec<(usize, usize, usize, usize, Option<PendingFieldEnd<'a>>)> =
+    let mut pending_resolve_meta: Vec<PendingListResolveMeta<'a>> =
         Vec::with_capacity(rem_total.min(64) + 1);
 
     let resolved_vals = {
@@ -1080,21 +1260,26 @@ async fn finish_wrapped_list_async_tail<'a>(
         > = Vec::with_capacity(rem_total.min(64) + 1);
         pending_resolve_meta.push((
             first.item_idx,
-            first.slot_idx,
+            first.slot,
             first.f_idx,
-            first_sync_path,
+            ListFieldPath::FirstSync,
             first.end,
         ));
         pending_resolves.push(first.fut);
 
         let mut base_cursor = 0usize;
         let mut bases_iter = bases.iter_mut();
-        let mut cur_result_map = Some(first.result_map);
-        let mut cur_item_bubbled = first.item_bubbled;
+        let mut cur_item_result = Some(first.item_result);
 
         for (cur_item_idx, cur_parent_val) in
             env.parent_items.iter().enumerate().skip(first.item_idx)
         {
+            if ctx.is_cancelled() {
+                let (next_phase, action) = wrapped_list_transition(phase, WrappedListEvent::Cancel);
+                debug_assert_eq!(next_phase, WrappedListPhase::Cancelled);
+                debug_assert_eq!(action, WrappedListAction::AbortCancelled);
+                return Err(NullBubble);
+            }
             let start_f = if cur_item_idx == first.item_idx {
                 first.f_idx + 1
             } else {
@@ -1122,17 +1307,18 @@ async fn finish_wrapped_list_async_tail<'a>(
                 .and_then(|v| v.get(cur_item_idx))
                 .and_then(Option::as_ref)
                 .unwrap_or(env.owned_local);
-            let mut rmap = cur_result_map
+            let mut item_result = cur_item_result
                 .take()
-                .unwrap_or_else(|| OrderedMap::with_capacity(n));
-            let mut ibubbled = if cur_item_idx == first.item_idx {
-                cur_item_bubbled
-            } else {
-                false
-            };
-            cur_item_bubbled = false;
+                .unwrap_or_else(|| ObjectResult::with_capacity(n));
 
             for (cf_idx, ctpl) in env.templates.iter().enumerate().skip(start_f) {
+                if ctx.is_cancelled() {
+                    let (next_phase, action) =
+                        wrapped_list_transition(phase, WrappedListEvent::Cancel);
+                    debug_assert_eq!(next_phase, WrappedListPhase::Cancelled);
+                    debug_assert_eq!(action, WrappedListAction::AbortCancelled);
+                    return Err(NullBubble);
+                }
                 let Some(cfield_def) = ctpl.field_def else {
                     continue;
                 };
@@ -1140,8 +1326,7 @@ async fn finish_wrapped_list_async_tail<'a>(
                     let mut acc = WrappedListItemAcc {
                         item_idx: cur_item_idx,
                         item_local: cur_item_local,
-                        result_map: &mut rmap,
-                        item_bubbled: &mut ibubbled,
+                        item_result: &mut item_result,
                         pending_comp_meta: &mut pending_comp_meta,
                         pending_comps: &mut pending_comps,
                     };
@@ -1154,6 +1339,10 @@ async fn finish_wrapped_list_async_tail<'a>(
                         &mut hints[cf_idx],
                         &mut acc,
                     );
+                    let (next_phase, action) =
+                        wrapped_list_transition(phase, WrappedListEvent::FieldReady);
+                    debug_assert_eq!(action, WrappedListAction::Continue);
+                    phase = next_phase;
                     continue;
                 }
 
@@ -1175,8 +1364,7 @@ async fn finish_wrapped_list_async_tail<'a>(
                     field_path_slice,
                     env.coerced_args,
                     &empty_args,
-                    &mut rmap,
-                    &mut ibubbled,
+                    &mut item_result,
                 ) else {
                     continue;
                 };
@@ -1216,12 +1404,15 @@ async fn finish_wrapped_list_async_tail<'a>(
                     cwrap_ctx,
                     cbase,
                 ) {
-                    (ResolveFuture::Ready(res), _) => {
+                    FieldLayerStep::Ready(res) => {
+                        let (next_phase, action) =
+                            wrapped_list_transition(phase, WrappedListEvent::FieldReady);
+                        debug_assert_eq!(action, WrappedListAction::Continue);
+                        phase = next_phase;
                         let mut acc = WrappedListItemAcc {
                             item_idx: cur_item_idx,
                             item_local: cur_item_local,
-                            result_map: &mut rmap,
-                            item_bubbled: &mut ibubbled,
+                            item_result: &mut item_result,
                             pending_comp_meta: &mut pending_comp_meta,
                             pending_comps: &mut pending_comps,
                         };
@@ -1235,14 +1426,12 @@ async fn finish_wrapped_list_async_tail<'a>(
                             &mut acc,
                         );
                     }
-                    (ResolveFuture::Pending(fut), deferred) => {
-                        let slot_idx = if ibubbled {
-                            DISCARDED_SLOT
-                        } else {
-                            let s = rmap.len();
-                            rmap.push_unique(ctpl.response_name.to_owned(), Value::Null);
-                            s
-                        };
+                    FieldLayerStep::Pending { fut, deferred } => {
+                        let (next_phase, action) =
+                            wrapped_list_transition(phase, WrappedListEvent::FieldPending);
+                        debug_assert_eq!(action, WrappedListAction::QueuePending);
+                        phase = next_phase;
+                        let slot = item_result.reserve_slot(ctpl.response_name);
                         let end = deferred.map(|ends| PendingFieldEnd {
                             ends,
                             location: ctpl.location,
@@ -1250,31 +1439,41 @@ async fn finish_wrapped_list_async_tail<'a>(
                             response_name: ctpl.response_name,
                             has_custom_resolver: chas_custom,
                         });
-                        pending_resolve_meta.push((cur_item_idx, slot_idx, cf_idx, flat_idx, end));
+                        pending_resolve_meta.push((
+                            cur_item_idx,
+                            slot,
+                            cf_idx,
+                            ListFieldPath::TailFlat(flat_idx),
+                            end,
+                        ));
                         pending_resolves.push(fut);
                     }
                 }
             }
 
-            if ibubbled {
-                if meta.item_non_null {
-                    list_bubbled = true;
-                }
-                out.push(Value::Null);
-            } else {
-                out.push(Value::Object(rmap));
-            }
+            out.push(item_result.into_list_item(meta.item_non_null, &mut list_bubbled));
         }
         debug_assert_eq!(base_cursor, rem_total);
         debug_assert!(bases_iter.next().is_none());
 
+        if ctx.is_cancelled() {
+            let (next_phase, action) = wrapped_list_transition(phase, WrappedListEvent::Cancel);
+            debug_assert_eq!(next_phase, WrappedListPhase::Cancelled);
+            debug_assert_eq!(action, WrappedListAction::AbortCancelled);
+            return Err(NullBubble);
+        }
+        let (next_phase, action) = wrapped_list_transition(phase, WrappedListEvent::ScanExhausted);
+        debug_assert_eq!(action, WrappedListAction::StartPolling);
+        phase = next_phase;
+
         let end_field = |i: usize, res: &Result<ResolvedValue, crate::error::FieldError>| {
-            let (e_item_idx, _, _, flat_idx, end) = &mut pending_resolve_meta[i];
+            let (e_item_idx, _, _, path_loc, end) = &mut pending_resolve_meta[i];
             if let Some(end) = end.take() {
-                let field_path_slice: &[PathSegment] = if *flat_idx == first_sync_path {
-                    first.first_sync_path_slice
-                } else {
-                    &flat_paths[*flat_idx * env.stride..(*flat_idx + 1) * env.stride]
+                let field_path_slice: &[PathSegment] = match *path_loc {
+                    ListFieldPath::FirstSync => first.first_sync_path_slice,
+                    ListFieldPath::TailFlat(flat_idx) => {
+                        &flat_paths[flat_idx * env.stride..(flat_idx + 1) * env.stride]
+                    }
                 };
                 let e_item_local = env
                     .resolved_item_locals
@@ -1317,6 +1516,16 @@ async fn finish_wrapped_list_async_tail<'a>(
         resolved
     };
 
+    if ctx.is_cancelled() {
+        let (next_phase, action) = wrapped_list_transition(phase, WrappedListEvent::Cancel);
+        debug_assert_eq!(next_phase, WrappedListPhase::Cancelled);
+        debug_assert_eq!(action, WrappedListAction::AbortCancelled);
+        return Err(NullBubble);
+    }
+    let (next_phase, action) = wrapped_list_transition(phase, WrappedListEvent::PollFinished);
+    debug_assert_eq!(action, WrappedListAction::StartCompleting);
+    phase = next_phase;
+
     complete_wrapped_list_pending(
         &env,
         pending_resolve_meta,
@@ -1327,9 +1536,15 @@ async fn finish_wrapped_list_async_tail<'a>(
             pending_comp_meta: &mut pending_comp_meta,
             pending_comps: &mut pending_comps,
         },
-    );
+    )?;
 
     if !pending_comps.is_empty() {
+        if ctx.is_cancelled() {
+            let (next_phase, action) = wrapped_list_transition(phase, WrappedListEvent::Cancel);
+            debug_assert_eq!(next_phase, WrappedListPhase::Cancelled);
+            debug_assert_eq!(action, WrappedListAction::AbortCancelled);
+            return Err(NullBubble);
+        }
         let outcomes = JoinAll::new(pending_comps).await;
         apply_list_comp_outcomes(
             &mut out,
@@ -1339,6 +1554,10 @@ async fn finish_wrapped_list_async_tail<'a>(
             outcomes,
         );
     }
+
+    let (done_phase, done_action) = wrapped_list_transition(phase, WrappedListEvent::CompsFinished);
+    debug_assert_eq!(done_phase, WrappedListPhase::Done);
+    debug_assert_eq!(done_action, WrappedListAction::Finish);
 
     if list_bubbled {
         Err(NullBubble)
@@ -1388,6 +1607,14 @@ pub(super) fn execute_list_objects_wrapped<'a>(
         build_wrapped_field_templates(ctx, meta.item_obj, collected, path.field_depth() + 1);
 
     StepResult::Pending(Box::pin(async move {
+        let mut phase = WrappedListPhase::SyncScan;
+        if ctx.is_cancelled() {
+            let (next_phase, action) = wrapped_list_transition(phase, WrappedListEvent::Cancel);
+            debug_assert_eq!(next_phase, WrappedListPhase::Cancelled);
+            debug_assert_eq!(action, WrappedListAction::AbortCancelled);
+            return Err(NullBubble);
+        }
+
         // Coerce each field's arguments ONCE for the whole list; if a field's
         // arguments fail coercion, record its error per non-null item below.
         let coerced_args = coerce_args_for_fields(ctx, &templates, any_args, |t| {
@@ -1424,10 +1651,16 @@ pub(super) fn execute_list_objects_wrapped<'a>(
 
         let mut out: Vec<Value> = Vec::with_capacity(len);
         let mut list_bubbled = false;
-        let mut pending_comp_meta: Vec<(usize, usize)> = Vec::new();
+        let mut pending_comp_meta: Vec<(usize, ResultSlot)> = Vec::new();
         let mut pending_comps: Vec<BoxFuture<'a, FieldOutcome>> = Vec::new();
 
         for (item_idx, parent_val) in parent_items.iter().enumerate() {
+            if ctx.is_cancelled() {
+                let (next_phase, action) = wrapped_list_transition(phase, WrappedListEvent::Cancel);
+                debug_assert_eq!(next_phase, WrappedListPhase::Cancelled);
+                debug_assert_eq!(action, WrappedListAction::AbortCancelled);
+                return Err(NullBubble);
+            }
             if parent_val.is_null() {
                 if meta.item_non_null {
                     let list_node = PathNode::Saved(list_borrowed);
@@ -1450,10 +1683,16 @@ pub(super) fn execute_list_objects_wrapped<'a>(
                 .and_then(|v| v.get(item_idx))
                 .and_then(Option::as_ref)
                 .unwrap_or(&owned_local);
-            let mut result_map = OrderedMap::with_capacity(n);
-            let mut item_bubbled = false;
+            let mut item_result = ObjectResult::with_capacity(n);
 
             for (f_idx, tpl) in templates.iter().enumerate() {
+                if ctx.is_cancelled() {
+                    let (next_phase, action) =
+                        wrapped_list_transition(phase, WrappedListEvent::Cancel);
+                    debug_assert_eq!(next_phase, WrappedListPhase::Cancelled);
+                    debug_assert_eq!(action, WrappedListAction::AbortCancelled);
+                    return Err(NullBubble);
+                }
                 let Some(field_def) = tpl.field_def else {
                     continue;
                 };
@@ -1462,8 +1701,7 @@ pub(super) fn execute_list_objects_wrapped<'a>(
                     let mut acc = WrappedListItemAcc {
                         item_idx,
                         item_local,
-                        result_map: &mut result_map,
-                        item_bubbled: &mut item_bubbled,
+                        item_result: &mut item_result,
                         pending_comp_meta: &mut pending_comp_meta,
                         pending_comps: &mut pending_comps,
                     };
@@ -1476,6 +1714,10 @@ pub(super) fn execute_list_objects_wrapped<'a>(
                         &mut hints[f_idx],
                         &mut acc,
                     );
+                    let (next_phase, action) =
+                        wrapped_list_transition(phase, WrappedListEvent::FieldReady);
+                    debug_assert_eq!(action, WrappedListAction::Continue);
+                    phase = next_phase;
                     continue;
                 }
 
@@ -1491,8 +1733,7 @@ pub(super) fn execute_list_objects_wrapped<'a>(
                     &sync_paths[f_idx],
                     coerced_args.as_deref(),
                     &empty_args,
-                    &mut result_map,
-                    &mut item_bubbled,
+                    &mut item_result,
                 ) else {
                     continue;
                 };
@@ -1533,12 +1774,15 @@ pub(super) fn execute_list_objects_wrapped<'a>(
                     wrap_ctx,
                     base,
                 ) {
-                    (ResolveFuture::Ready(res), _) => {
+                    FieldLayerStep::Ready(res) => {
+                        let (next_phase, action) =
+                            wrapped_list_transition(phase, WrappedListEvent::FieldReady);
+                        debug_assert_eq!(action, WrappedListAction::Continue);
+                        phase = next_phase;
                         let mut acc = WrappedListItemAcc {
                             item_idx,
                             item_local,
-                            result_map: &mut result_map,
-                            item_bubbled: &mut item_bubbled,
+                            item_result: &mut item_result,
                             pending_comp_meta: &mut pending_comp_meta,
                             pending_comps: &mut pending_comps,
                         };
@@ -1552,19 +1796,19 @@ pub(super) fn execute_list_objects_wrapped<'a>(
                             &mut acc,
                         );
                     }
-                    (ResolveFuture::Pending(first_fut), first_deferred) => {
+                    FieldLayerStep::Pending {
+                        fut: first_fut,
+                        deferred: first_deferred,
+                    } => {
+                        let (next_phase, action) =
+                            wrapped_list_transition(phase, WrappedListEvent::FieldPending);
+                        debug_assert_eq!(action, WrappedListAction::EnterAsyncTail);
                         // First async field encountered: keep `sync_paths[f_idx]`
                         // and `sync_bases[f_idx]` borrowed by `first_fut`,
                         // allocate `flat_paths` / `bases` only for the
                         // remaining fields, drive all pending fields
                         // concurrently, and return directly.
-                        let first_slot_idx = if item_bubbled {
-                            DISCARDED_SLOT
-                        } else {
-                            let s = result_map.len();
-                            result_map.push_unique(tpl.response_name.to_owned(), Value::Null);
-                            s
-                        };
+                        let first_slot = item_result.reserve_slot(tpl.response_name);
                         let first_end = first_deferred.map(|ends| PendingFieldEnd {
                             ends,
                             location: tpl.location,
@@ -1584,15 +1828,15 @@ pub(super) fn execute_list_objects_wrapped<'a>(
                                 resolved_item_locals: resolved_item_locals.as_deref(),
                                 owned_local: &owned_local,
                             },
+                            next_phase,
                             FirstPendingListField {
                                 item_idx,
                                 f_idx,
-                                slot_idx: first_slot_idx,
+                                slot: first_slot,
                                 fut: first_fut,
                                 end: first_end,
                                 first_sync_path_slice: &sync_paths[f_idx],
-                                result_map,
-                                item_bubbled,
+                                item_result,
                             },
                             hints,
                             out,
@@ -1605,17 +1849,20 @@ pub(super) fn execute_list_objects_wrapped<'a>(
                 }
             }
 
-            if item_bubbled {
-                if meta.item_non_null {
-                    list_bubbled = true;
-                }
-                out.push(Value::Null);
-            } else {
-                out.push(Value::Object(result_map));
-            }
+            out.push(item_result.into_list_item(meta.item_non_null, &mut list_bubbled));
         }
 
+        let (next_phase, action) = wrapped_list_transition(phase, WrappedListEvent::ScanExhausted);
+        debug_assert_eq!(action, WrappedListAction::StartCompleting);
+        phase = next_phase;
+
         if !pending_comps.is_empty() {
+            if ctx.is_cancelled() {
+                let (next_phase, action) = wrapped_list_transition(phase, WrappedListEvent::Cancel);
+                debug_assert_eq!(next_phase, WrappedListPhase::Cancelled);
+                debug_assert_eq!(action, WrappedListAction::AbortCancelled);
+                return Err(NullBubble);
+            }
             let outcomes = JoinAll::new(pending_comps).await;
             apply_list_comp_outcomes(
                 &mut out,
@@ -1625,6 +1872,11 @@ pub(super) fn execute_list_objects_wrapped<'a>(
                 outcomes,
             );
         }
+
+        let (done_phase, done_action) =
+            wrapped_list_transition(phase, WrappedListEvent::CompsFinished);
+        debug_assert_eq!(done_phase, WrappedListPhase::Done);
+        debug_assert_eq!(done_action, WrappedListAction::Finish);
 
         if list_bubbled {
             Err(NullBubble)
@@ -1717,6 +1969,7 @@ fn complete_wrapped_field_result<'a>(
 
 #[cold]
 #[inline(never)]
+#[expect(clippy::too_many_lines)]
 pub(super) fn execute_field_wrapped<'a>(
     ctx: &'a ExecCtx<'a>,
     call: WrappedFieldCall<'a, '_>,
@@ -1744,6 +1997,9 @@ pub(super) fn execute_field_wrapped<'a>(
     let resolver = cf.resolver;
     let location = ctx.location(field_node.span);
     FieldStep::PendingFuture(Box::pin(async move {
+        if ctx.is_cancelled() {
+            return FieldOutcome::NullBubble;
+        }
         let rctx = ResolveContext {
             schema: ctx.schema,
             parent: &owned_parent,
@@ -1776,7 +2032,7 @@ pub(super) fn execute_field_wrapped<'a>(
             resolver,
             root_field_local: ctx.root_field_local,
         };
-        let (fut, deferred) = run_field_layer_root(
+        let field_result = match run_field_layer_root(
             ctx.instrumentations,
             ctx.request_states,
             ctx.field_mask,
@@ -1784,25 +2040,33 @@ pub(super) fn execute_field_wrapped<'a>(
             location,
             wrap_ctx,
             &mut base,
-        );
-        let field_result = fut.await;
-        if let Some(deferred) = deferred {
-            deferred.finish(
-                ctx.instrumentations,
-                ctx.request_states,
-                ctx.field_cb_mask,
-                location,
-                ctx.execution_id,
-                parent_type,
-                field_def,
-                response_name,
-                has_custom_resolver,
-                &owned_path,
-                ctx.data,
-                &owned_local,
-                ctx.extensions,
-                &field_result,
-            );
+        ) {
+            FieldLayerStep::Ready(res) => res,
+            FieldLayerStep::Pending { fut, deferred } => {
+                let res = fut.await;
+                if let Some(deferred) = deferred {
+                    deferred.finish(
+                        ctx.instrumentations,
+                        ctx.request_states,
+                        ctx.field_cb_mask,
+                        location,
+                        ctx.execution_id,
+                        parent_type,
+                        field_def,
+                        response_name,
+                        has_custom_resolver,
+                        &owned_path,
+                        ctx.data,
+                        &owned_local,
+                        ctx.extensions,
+                        &res,
+                    );
+                }
+                res
+            }
+        };
+        if ctx.is_cancelled() {
+            return FieldOutcome::NullBubble;
         }
         finish_resolved_saved_async(
             ctx,
@@ -1820,4 +2084,122 @@ pub(super) fn execute_field_wrapped<'a>(
         )
         .await
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ObjectResult, ResultSlot, WrappedListAction, WrappedListEvent, WrappedListPhase,
+        wrapped_list_transition,
+    };
+    use crate::value::Value;
+
+    /// Pins [`wrapped_list_transition`] row-for-row against `WrappedListTransition`
+    /// in `crates/artemis-core/spec/WrappedField.tla` across all 36 `(phase, event)`
+    /// pairs.
+    #[test]
+    fn wrapped_list_transition_agrees_with_spec_on_every_pair() {
+        use WrappedListAction as A;
+        use WrappedListEvent as E;
+        use WrappedListPhase as P;
+
+        let expected = [
+            // SyncScan
+            ((P::SyncScan, E::Cancel), (P::Cancelled, A::AbortCancelled)),
+            ((P::SyncScan, E::FieldReady), (P::SyncScan, A::Continue)),
+            (
+                (P::SyncScan, E::FieldPending),
+                (P::AsyncTail, A::EnterAsyncTail),
+            ),
+            (
+                (P::SyncScan, E::ScanExhausted),
+                (P::Completing, A::StartCompleting),
+            ),
+            ((P::SyncScan, E::PollFinished), (P::SyncScan, A::Invalid)),
+            ((P::SyncScan, E::CompsFinished), (P::SyncScan, A::Invalid)),
+            // AsyncTail
+            ((P::AsyncTail, E::Cancel), (P::Cancelled, A::AbortCancelled)),
+            ((P::AsyncTail, E::FieldReady), (P::AsyncTail, A::Continue)),
+            (
+                (P::AsyncTail, E::FieldPending),
+                (P::AsyncTail, A::QueuePending),
+            ),
+            (
+                (P::AsyncTail, E::ScanExhausted),
+                (P::Polling, A::StartPolling),
+            ),
+            ((P::AsyncTail, E::PollFinished), (P::AsyncTail, A::Invalid)),
+            ((P::AsyncTail, E::CompsFinished), (P::AsyncTail, A::Invalid)),
+            // Polling
+            ((P::Polling, E::Cancel), (P::Cancelled, A::AbortCancelled)),
+            ((P::Polling, E::FieldReady), (P::Polling, A::Invalid)),
+            ((P::Polling, E::FieldPending), (P::Polling, A::Invalid)),
+            ((P::Polling, E::ScanExhausted), (P::Polling, A::Invalid)),
+            (
+                (P::Polling, E::PollFinished),
+                (P::Completing, A::StartCompleting),
+            ),
+            ((P::Polling, E::CompsFinished), (P::Polling, A::Invalid)),
+            // Completing
+            (
+                (P::Completing, E::Cancel),
+                (P::Cancelled, A::AbortCancelled),
+            ),
+            ((P::Completing, E::FieldReady), (P::Completing, A::Invalid)),
+            (
+                (P::Completing, E::FieldPending),
+                (P::Completing, A::Invalid),
+            ),
+            (
+                (P::Completing, E::ScanExhausted),
+                (P::Completing, A::Invalid),
+            ),
+            (
+                (P::Completing, E::PollFinished),
+                (P::Completing, A::Invalid),
+            ),
+            ((P::Completing, E::CompsFinished), (P::Done, A::Finish)),
+            // Done
+            ((P::Done, E::Cancel), (P::Done, A::Invalid)),
+            ((P::Done, E::FieldReady), (P::Done, A::Invalid)),
+            ((P::Done, E::FieldPending), (P::Done, A::Invalid)),
+            ((P::Done, E::ScanExhausted), (P::Done, A::Invalid)),
+            ((P::Done, E::PollFinished), (P::Done, A::Invalid)),
+            ((P::Done, E::CompsFinished), (P::Done, A::Invalid)),
+            // Cancelled
+            ((P::Cancelled, E::Cancel), (P::Cancelled, A::Invalid)),
+            ((P::Cancelled, E::FieldReady), (P::Cancelled, A::Invalid)),
+            ((P::Cancelled, E::FieldPending), (P::Cancelled, A::Invalid)),
+            ((P::Cancelled, E::ScanExhausted), (P::Cancelled, A::Invalid)),
+            ((P::Cancelled, E::PollFinished), (P::Cancelled, A::Invalid)),
+            ((P::Cancelled, E::CompsFinished), (P::Cancelled, A::Invalid)),
+        ];
+
+        assert_eq!(expected.len(), 36);
+        for ((phase, event), want) in expected {
+            assert_eq!(
+                wrapped_list_transition(phase, event),
+                want,
+                "pair=({phase:?}, {event:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn object_result_bubble_is_monotonic_and_discards_later_slots() {
+        let mut obj = ObjectResult::with_capacity(2);
+        let s0 = obj.reserve_slot("a");
+        assert_eq!(s0, ResultSlot::Active(0));
+
+        obj.bubble();
+        let s1 = obj.reserve_slot("b");
+        assert_eq!(s1, ResultSlot::Discarded);
+
+        // Neither writing to an earlier Active slot nor a Discarded slot panics
+        // or resurrects the bubbled object.
+        obj.set_slot(s0, Value::Int(1));
+        obj.set_slot(s1, Value::Int(2));
+        obj.push_value("c", Value::Int(3));
+        assert!(obj.into_object_result().is_err());
+    }
 }

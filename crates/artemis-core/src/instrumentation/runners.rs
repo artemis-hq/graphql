@@ -19,7 +19,7 @@ use crate::error::{PathSegment, SourceLocation};
 use crate::executor::{ExecutionRequest, ExecutionResponse};
 use crate::local_context::{LocalContext, ResolvedValue};
 use crate::map::OrderedMap;
-use crate::resolver::{RequestData, ResolveFuture};
+use crate::resolver::{BoxFuture, RequestData, ResolveFuture};
 use crate::subscription::EventStream;
 use crate::types::{FieldDef, ObjectType, Schema};
 use crate::value::Value;
@@ -801,8 +801,104 @@ pub(crate) fn field_depth_of_path(path: &[PathSegment]) -> usize {
         .count()
 }
 
-/// Deferred `on_field_end` state returned by [`run_field_layer_root`] when the
-/// outermost field wrapper (or underlying resolver) yields a
+/// Dispatch decision for [`NextField::resolve`], pinned to `NextFieldDispatch`
+/// in `spec/WrappedField.tla`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum NextFieldDispatch {
+    /// No remaining `FIELD` instrumentations at `>= index`: call `base.resolve(ctx)`
+    /// directly with zero wrapper overhead.
+    DirectBase,
+    /// Remaining `FIELD` instrumentations have no `on_field_start`/`on_field_end`
+    /// callbacks at `>= index`: run the layer eagerly (zero allocation on sync).
+    EagerLayer,
+    /// Remaining `FIELD` instrumentations have callbacks, no inner matching
+    /// `FieldWrapper`, and `base.is_always_sync()`: run the layer eagerly so
+    /// `on_field_start` and `on_field_end` both complete synchronously before
+    /// returning `ResolveFuture::Ready` (zero allocation, never leaks).
+    EagerSyncLayer,
+    /// Remaining `FIELD` instrumentations have callbacks and may suspend
+    /// (custom resolver or inner matching `FieldWrapper`): defer
+    /// `on_field_start` + resolution until first poll so dropping an unpolled
+    /// `ResolveFuture` never leaks `on_field_start` without `on_field_end`.
+    LazyAsyncLayer,
+}
+
+/// Pure decision table for [`NextField::resolve`] (`spec/WrappedField.tla`).
+///
+/// Pinned on all 8 `(has_remaining_field, has_inner_callbacks, inner_may_suspend)`
+/// triples by `instrumentation::runners::tests::next_field_dispatch_agrees_with_spec_on_every_triple`.
+#[inline]
+pub(crate) const fn next_field_dispatch(
+    has_remaining_field: bool,
+    has_inner_callbacks: bool,
+    inner_may_suspend: bool,
+) -> NextFieldDispatch {
+    match (has_remaining_field, has_inner_callbacks, inner_may_suspend) {
+        (false, _, _) => NextFieldDispatch::DirectBase,
+        (true, false, _) => NextFieldDispatch::EagerLayer,
+        (true, true, false) => NextFieldDispatch::EagerSyncLayer,
+        (true, true, true) => NextFieldDispatch::LazyAsyncLayer,
+    }
+}
+
+/// Return `true` when any active `FIELD` instrumentation at slot `>= start_index`
+/// exposes a [`crate::FieldWrapper`] whose `wraps_field` predicate matches.
+#[expect(clippy::too_many_arguments)]
+pub(super) fn has_matching_inner_wrapper(
+    instrumentations: &[Arc<dyn Instrumentation>],
+    states: &RequestStates,
+    field_mask: u64,
+    start_index: usize,
+    parent_type: &ObjectType,
+    field_def: &FieldDef,
+    has_custom_resolver: bool,
+    depth: usize,
+) -> bool {
+    let total = instrumentations.len();
+    let mut idx = next_slot_with_phase(
+        instrumentations,
+        states,
+        field_mask,
+        start_index,
+        InstrumentationPhases::FIELD,
+    );
+    while idx < total {
+        if instrumentations[idx]
+            .field_wrapper()
+            .is_some_and(|w| w.wraps_field(parent_type, field_def, has_custom_resolver, depth))
+        {
+            return true;
+        }
+        idx = next_slot_with_phase(
+            instrumentations,
+            states,
+            field_mask,
+            idx + 1,
+            InstrumentationPhases::FIELD,
+        );
+    }
+    false
+}
+
+/// Explicit outcome of entering one layer of the field-wrapper hook chain.
+///
+/// Makes `(Ready, Some(DeferredFieldEnds))` unrepresentable: synchronous
+/// results always run their layer's `on_field_end` hooks before returning
+/// [`FieldLayerStep::Ready`].
+pub(crate) enum FieldLayerStep<'a> {
+    /// Layer completed synchronously; all `on_field_start` hooks entered in
+    /// this layer have already been paired with `on_field_end`.
+    Ready(Result<ResolvedValue, crate::error::FieldError>),
+    /// Layer suspended; `deferred` carries any `on_field_start` hooks from
+    /// this layer whose `on_field_end` must fire when `fut` resolves.
+    Pending {
+        fut: BoxFuture<'a, Result<ResolvedValue, crate::error::FieldError>>,
+        deferred: Option<DeferredFieldEnds>,
+    },
+}
+
+/// Deferred `on_field_end` state returned inside [`FieldLayerStep::Pending`]
+/// when the outermost field wrapper (or underlying resolver) yields a
 /// [`ResolveFuture::Pending`], allowing the executor to run `on_field_end`
 /// after awaiting without wrapping the future in an extra `Box::pin`.
 pub(crate) struct DeferredFieldEnds {
@@ -883,7 +979,7 @@ pub(super) struct FieldLayer<'a> {
 fn run_field_layer_split<'a>(
     layer: FieldLayer<'a>,
     mut ctx: FieldWrapContext<'a>,
-) -> (ResolveFuture<'a>, Option<DeferredFieldEnds>) {
+) -> FieldLayerStep<'a> {
     let FieldLayer {
         instrumentations,
         states,
@@ -902,7 +998,13 @@ fn run_field_layer_split<'a>(
     );
     let total = instrumentations.len();
     if idx >= total {
-        return (base.resolve(ctx), None);
+        return match base.resolve(ctx) {
+            ResolveFuture::Ready(res) => FieldLayerStep::Ready(res),
+            ResolveFuture::Pending(fut) => FieldLayerStep::Pending {
+                fut,
+                deferred: None,
+            },
+        };
     }
 
     if field_cb_mask == 0 && total <= 64 {
@@ -910,7 +1012,7 @@ fn run_field_layer_split<'a>(
         let field_def = ctx.resolve.field_def;
         let has_custom_resolver = ctx.has_custom_resolver;
         let depth = field_depth_of_path(ctx.resolve.path);
-        loop {
+        let fut = loop {
             let inst = &instrumentations[idx];
             if let Some(wrapper) = inst
                 .field_wrapper()
@@ -926,7 +1028,7 @@ fn run_field_layer_split<'a>(
                     location,
                     base,
                 };
-                return (wrapper.wrap_field(ctx, next), None);
+                break wrapper.wrap_field(ctx, next);
             }
             let next_idx = next_slot_with_phase(
                 instrumentations,
@@ -936,10 +1038,17 @@ fn run_field_layer_split<'a>(
                 InstrumentationPhases::FIELD,
             );
             if next_idx >= total {
-                return (base.resolve(ctx), None);
+                break base.resolve(ctx);
             }
             idx = next_idx;
-        }
+        };
+        return match fut {
+            ResolveFuture::Ready(res) => FieldLayerStep::Ready(res),
+            ResolveFuture::Pending(fut) => FieldLayerStep::Pending {
+                fut,
+                deferred: None,
+            },
+        };
     }
 
     let execution_id = ctx.execution_id;
@@ -1014,7 +1123,13 @@ fn run_field_layer_split<'a>(
     };
 
     if matches!(field_states, crate::executor::InstStates::None) {
-        return (fut, None);
+        return match fut {
+            ResolveFuture::Ready(res) => FieldLayerStep::Ready(res),
+            ResolveFuture::Pending(fut) => FieldLayerStep::Pending {
+                fut,
+                deferred: None,
+            },
+        };
     }
 
     let deferred = DeferredFieldEnds {
@@ -1040,16 +1155,18 @@ fn run_field_layer_split<'a>(
                 extensions,
                 &res,
             );
-            (ResolveFuture::Ready(res), None)
+            FieldLayerStep::Ready(res)
         }
-        ResolveFuture::Pending(pending) => (ResolveFuture::Pending(pending), Some(deferred)),
+        ResolveFuture::Pending(fut) => FieldLayerStep::Pending {
+            fut,
+            deferred: Some(deferred),
+        },
     }
 }
 
 /// Top-level entry into the field-wrapper hook chain. When the returned
-/// [`ResolveFuture`] is [`ResolveFuture::Pending`] and `DeferredFieldEnds` is
-/// `Some`, the caller must pass the resolved value to
-/// [`DeferredFieldEnds::finish`].
+/// [`FieldLayerStep`] is [`FieldLayerStep::Pending`] with `deferred: Some(_)`,
+/// the caller must pass the resolved value to [`DeferredFieldEnds::finish`].
 pub(crate) fn run_field_layer_root<'a>(
     instrumentations: &'a [Arc<dyn Instrumentation>],
     states: &'a RequestStates,
@@ -1058,7 +1175,7 @@ pub(crate) fn run_field_layer_root<'a>(
     location: Option<SourceLocation>,
     ctx: FieldWrapContext<'a>,
     base: &'a mut (dyn DynFieldBase + 'a),
-) -> (ResolveFuture<'a>, Option<DeferredFieldEnds>) {
+) -> FieldLayerStep<'a> {
     run_field_layer_split(
         FieldLayer {
             instrumentations,
@@ -1073,12 +1190,32 @@ pub(crate) fn run_field_layer_root<'a>(
     )
 }
 
-/// Run one layer of the field hook chain when at least one instrumentation
-/// provides a [`FieldWrapper`].
-pub(super) fn run_field_layer<'a>(
+/// Run an inner field layer eagerly when no inner `on_field_start` can be
+/// leaked across an unpolled `ResolveFuture::Pending` (either no inner field
+/// callbacks exist, or the inner chain is statically synchronous).
+pub(super) fn run_field_layer_eager<'a>(
     layer: FieldLayer<'a>,
     ctx: FieldWrapContext<'a>,
 ) -> ResolveFuture<'a> {
+    match run_field_layer_split(layer, ctx) {
+        FieldLayerStep::Ready(res) => ResolveFuture::Ready(res),
+        FieldLayerStep::Pending { fut, deferred } => {
+            debug_assert!(
+                deferred.is_none(),
+                "eager inner field layer must never leave deferred on_field_end hooks"
+            );
+            ResolveFuture::Pending(fut)
+        }
+    }
+}
+
+/// Run an inner field layer lazily inside an `async` future so inner
+/// `on_field_start` hooks only fire once polled, and `on_field_end` runs inside
+/// the same future without an extra `.map(...)` `Box::pin`.
+pub(super) async fn run_field_layer_async<'a>(
+    layer: FieldLayer<'a>,
+    ctx: FieldWrapContext<'a>,
+) -> Result<ResolvedValue, crate::error::FieldError> {
     let instrumentations = layer.instrumentations;
     let states = layer.states;
     let field_cb_mask = layer.field_cb_mask;
@@ -1093,27 +1230,59 @@ pub(super) fn run_field_layer<'a>(
     let local_context = ctx.resolve.local_context;
     let extensions = ctx.extensions;
 
-    let (fut, deferred) = run_field_layer_split(layer, ctx);
-    match deferred {
-        None => fut,
-        Some(deferred) => fut.map(move |res| {
-            deferred.finish(
-                instrumentations,
-                states,
-                field_cb_mask,
-                location,
-                execution_id,
-                parent_type,
-                field_def,
-                response_name,
-                has_custom_resolver,
-                path,
-                data,
-                local_context,
-                extensions,
-                &res,
-            );
+    match run_field_layer_split(layer, ctx) {
+        FieldLayerStep::Ready(res) => res,
+        FieldLayerStep::Pending { fut, deferred } => {
+            let res = fut.await;
+            if let Some(deferred) = deferred {
+                deferred.finish(
+                    instrumentations,
+                    states,
+                    field_cb_mask,
+                    location,
+                    execution_id,
+                    parent_type,
+                    field_def,
+                    response_name,
+                    has_custom_resolver,
+                    path,
+                    data,
+                    local_context,
+                    extensions,
+                    &res,
+                );
+            }
             res
-        }),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{NextFieldDispatch, next_field_dispatch};
+
+    /// Pins [`next_field_dispatch`] row-for-row against `NextFieldDispatch` in
+    /// `crates/artemis-core/spec/WrappedField.tla` across all 8 input triples.
+    #[test]
+    fn next_field_dispatch_agrees_with_spec_on_every_triple() {
+        use NextFieldDispatch as D;
+        let expected = [
+            ((false, false, false), D::DirectBase),
+            ((false, false, true), D::DirectBase),
+            ((false, true, false), D::DirectBase),
+            ((false, true, true), D::DirectBase),
+            ((true, false, false), D::EagerLayer),
+            ((true, false, true), D::EagerLayer),
+            ((true, true, false), D::EagerSyncLayer),
+            ((true, true, true), D::LazyAsyncLayer),
+        ];
+        assert_eq!(expected.len(), 8);
+        for ((rem, cbs, may_susp), want) in expected {
+            assert_eq!(
+                next_field_dispatch(rem, cbs, may_susp),
+                want,
+                "triple=({rem}, {cbs}, {may_susp})"
+            );
+        }
     }
 }

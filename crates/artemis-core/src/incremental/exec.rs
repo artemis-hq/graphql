@@ -39,8 +39,8 @@ use crate::incremental::plan::{
     build_plan, collect_tagged, directive_label,
 };
 use crate::instrumentation::{
-    ExecuteContext, ExecutionId, ExecutionInfo, FieldInstrumentationContext, FieldWrapContext,
-    Instrumentation, RequestStates, run_execute_chain, run_field_layer_root,
+    ExecuteContext, ExecutionId, ExecutionInfo, FieldInstrumentationContext, FieldLayerStep,
+    FieldWrapContext, Instrumentation, RequestStates, run_execute_chain, run_field_layer_root,
 };
 use crate::local_context::{LocalContext, LocalContextTree, ResolvedListBuilder, ResolvedValue};
 use crate::map::OrderedMap;
@@ -3023,7 +3023,7 @@ async fn spine_field<'x, 'a: 'x>(
                 root_field_local: None,
             };
             let location = ctx.location(node.span);
-            let (fut, deferred) = run_field_layer_root(
+            let res = match run_field_layer_root(
                 ctx.instrumentations,
                 ctx.request_states,
                 ctx.field_mask,
@@ -3031,26 +3031,31 @@ async fn spine_field<'x, 'a: 'x>(
                 location,
                 wrap_ctx,
                 &mut base,
-            );
-            let res = fut.await;
-            if let Some(deferred) = deferred {
-                deferred.finish(
-                    ctx.instrumentations,
-                    ctx.request_states,
-                    ctx.field_cb_mask,
-                    location,
-                    ctx.execution_id,
-                    parent_type,
-                    field_def,
-                    key,
-                    has_custom_resolver,
-                    &path,
-                    ctx.data,
-                    local,
-                    ctx.extensions,
-                    &res,
-                );
-            }
+            ) {
+                FieldLayerStep::Ready(res) => res,
+                FieldLayerStep::Pending { fut, deferred } => {
+                    let res = fut.await;
+                    if let Some(deferred) = deferred {
+                        deferred.finish(
+                            ctx.instrumentations,
+                            ctx.request_states,
+                            ctx.field_cb_mask,
+                            location,
+                            ctx.execution_id,
+                            parent_type,
+                            field_def,
+                            key,
+                            has_custom_resolver,
+                            &path,
+                            ctx.data,
+                            local,
+                            ctx.extensions,
+                            &res,
+                        );
+                    }
+                    res
+                }
+            };
             res.map(Resolved::Value)
         } else if let Some(resolver) = custom_resolver {
             match resolver.resolve(rctx) {
