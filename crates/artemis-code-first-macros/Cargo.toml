@@ -1,6 +1,6 @@
 [package]
 name = "artemis-code-first-macros"
-description = "Proc macros for artemis-code-first (#[object], Union, Interface); an implementation detail re-exported by artemis-code-first"
+description = "Proc macro (#[object]) for artemis-code-first; an implementation detail re-exported by artemis-code-first"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

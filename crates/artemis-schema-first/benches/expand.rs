@@ -161,18 +161,10 @@ fn bench_code_first(c: &mut Criterion) {
         b.iter(|| black_box(artemis_macros_impl::derive_enum(cf_enum.clone())));
     });
     group.bench_function("union", |b| {
-        b.iter(|| {
-            black_box(artemis_macros_impl::code_first::derive_union(
-                cf_union.clone(),
-            ))
-        });
+        b.iter(|| black_box(artemis_macros_impl::derive_union(cf_union.clone())));
     });
     group.bench_function("interface", |b| {
-        b.iter(|| {
-            black_box(artemis_macros_impl::code_first::derive_interface(
-                cf_iface.clone(),
-            ))
-        });
+        b.iter(|| black_box(artemis_macros_impl::derive_interface(cf_iface.clone())));
     });
     group.finish();
 }

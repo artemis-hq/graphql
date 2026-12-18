@@ -1206,6 +1206,7 @@ enum Kind {
   type
 }
 "#)
+        .scalar("Json", artemis_server::FromValue::from_value, artemis_server::FromValue::from_value)
         .property_field("Person", "greeting")
 }
 

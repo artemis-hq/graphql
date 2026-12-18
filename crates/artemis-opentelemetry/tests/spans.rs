@@ -942,14 +942,22 @@ async fn noop_tracer_skips_field_work_and_exposes_request_trace_context() {
     assert!(saw_req_ctx.load(Ordering::SeqCst));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn timeout_marks_request_and_execute_spans_cancelled() {
     use std::time::Duration;
+
+    struct TokioTimer;
+    impl artemis_core::Timer for TokioTimer {
+        fn sleep(&self, duration: Duration) -> artemis_core::BoxFuture<'static, ()> {
+            Box::pin(tokio::time::sleep(duration))
+        }
+    }
 
     let (provider, exporter) = test_tracer();
     let server = Server::builder()
         .sdl("type Query { slow: String! }")
         .timeout(Some(Duration::from_millis(25)))
+        .timer(TokioTimer)
         .query("slow", |_| async {
             tokio::time::sleep(Duration::from_secs(10)).await;
             Ok("never")

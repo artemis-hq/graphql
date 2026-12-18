@@ -27,7 +27,7 @@ artemis-test = { workspace = true }
 base64 = { workspace = true }
 criterion = { workspace = true }
 prost = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 
 [[bench]]
 name = "federation"

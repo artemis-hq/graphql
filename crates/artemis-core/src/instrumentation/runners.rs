@@ -1,0 +1,1114 @@
+//! Internal lifecycle guards and phase runners for [`Instrumentation`].
+
+use std::cell::Cell;
+use std::ops::Deref;
+use std::sync::Arc;
+
+use artemis_parser as ast;
+
+use super::{
+    DynExecuteBase, DynFieldBase, ExecuteAction, ExecuteContext, ExecutionId, ExecutionInfo,
+    FieldInstrumentationContext, FieldWrapContext, FnExecuteBase, FnSubscribeBase, Instrumentation,
+    InstrumentationPhases, NextExecute, NextField, NextParse, NextSubscribe, NextValidate,
+    OwnedInstrumentations, ParseContext, ParseResult, ParseValidationState, RequestAction,
+    RequestContext, RequestEndContext, RequestRefOverrides, RequestStates, SubscribeContext,
+    ValidateContext, ValidateResult, next_slot_with_phase, slot_has_field_callbacks,
+    slot_has_phase,
+};
+use crate::error::{PathSegment, SourceLocation};
+use crate::executor::{ExecutionRequest, ExecutionResponse};
+use crate::local_context::{LocalContext, ResolvedValue};
+use crate::map::OrderedMap;
+use crate::resolver::{RequestData, ResolveFuture};
+use crate::subscription::EventStream;
+use crate::types::{FieldDef, ObjectType, Schema};
+use crate::value::Value;
+
+// ---------------------------------------------------------------------------
+// Internal lifecycle guards and phase runners
+// ---------------------------------------------------------------------------
+
+/// Phase of one hook guard closing the hooks it opened (`on_request_start` /
+/// `on_execute_start` ran): every one of them gets exactly one of the end
+/// and cancelled hooks, whichever hook panics.
+///
+/// Model-checked in `spec/HookClose.tla`; [`close_transition`] is pinned to
+/// that spec's transition table by a unit test. [`close_hooks`] is the only
+/// code that runs a close loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClosePhase {
+    /// Hooks are open; nothing closed yet.
+    Open,
+    /// Calling the end hook of each remaining hook, innermost first.
+    Ending,
+    /// Calling the cancelled hook of each remaining hook, innermost first.
+    Cancelling,
+    /// Every hook was closed.
+    Closed,
+}
+
+/// Event driving a [`ClosePhase`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloseEvent {
+    /// The request or execution completed with a response.
+    Finish,
+    /// The guard was dropped (future or stream dropped, unwind through it).
+    Cancel,
+    /// The close hook just called panicked (the panic was caught).
+    HookPanicked,
+    /// No open hook remains.
+    Drained,
+}
+
+/// What a [`close_transition`] asks the guard to do next.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CloseAction {
+    /// Call the end hook of every hook still open.
+    EndRest,
+    /// Call the cancelled hook of every hook still open.
+    CancelRest,
+    /// Nothing.
+    Nothing,
+}
+
+/// Pure transition function of a hook guard's close (`spec/HookClose.tla`).
+///
+/// A close hook that panics is closed (it was called once); the hooks outer
+/// to it are cancelled rather than ended, as for any other unwind.
+#[expect(clippy::match_same_arms)] // one row per row of the spec's table
+pub(crate) const fn close_transition(
+    phase: ClosePhase,
+    event: CloseEvent,
+) -> (ClosePhase, CloseAction) {
+    use CloseAction as A;
+    use CloseEvent as E;
+    use ClosePhase as P;
+    match (phase, event) {
+        (P::Open, E::Finish) => (P::Ending, A::EndRest),
+        (P::Open, E::Cancel) => (P::Cancelling, A::CancelRest),
+        (P::Open, E::HookPanicked) => (P::Open, A::Nothing),
+        (P::Ending | P::Cancelling, E::HookPanicked) => (P::Cancelling, A::CancelRest),
+        (P::Open | P::Ending | P::Cancelling, E::Drained) => (P::Closed, A::Nothing),
+        (P::Ending, E::Finish | E::Cancel) => (P::Ending, A::Nothing),
+        (P::Cancelling, E::Finish | E::Cancel) => (P::Cancelling, A::Nothing),
+        (P::Closed, _) => (P::Closed, A::Nothing),
+    }
+}
+
+/// How [`close_hooks`] closes one hook.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HookClose {
+    /// Call `on_request_end` / `on_execute_end`.
+    End,
+    /// Call `on_request_cancelled` / `on_execute_cancelled`.
+    Cancelled,
+}
+
+/// Close each slot of `slots` (already filtered and in close order) once,
+/// driven by [`close_transition`] from `Open` with `event` (`Finish` or
+/// `Cancel`).
+///
+/// Each hook is called under `catch_unwind`: a panicking close hook does not
+/// leave the outer hooks unclosed or close a hook twice. The first panic is
+/// resumed once every hook is closed. The caller disarms its own guard before
+/// calling this, so the guard's `Drop` never closes these slots again.
+pub(crate) fn close_hooks(
+    event: CloseEvent,
+    slots: impl Iterator<Item = usize>,
+    mut close: impl FnMut(usize, HookClose),
+) {
+    let mut phase = close_transition(ClosePhase::Open, event).0;
+    let mut payload = None;
+    for i in slots {
+        let how = if matches!(phase, ClosePhase::Ending) {
+            HookClose::End
+        } else {
+            HookClose::Cancelled
+        };
+        if let Err(p) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| close(i, how))) {
+            phase = close_transition(phase, CloseEvent::HookPanicked).0;
+            payload.get_or_insert(p);
+        }
+    }
+    debug_assert_eq!(
+        close_transition(phase, CloseEvent::Drained).0,
+        ClosePhase::Closed
+    );
+    if let Some(p) = payload {
+        std::panic::resume_unwind(p);
+    }
+}
+
+/// Close the request hooks of slots `0..started` that `is_open` accepts, in
+/// reverse (onion) order, through [`close_hooks`].
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn close_request_hooks(
+    schema: &Schema,
+    data: &RequestData,
+    extensions: &OrderedMap<String, Value>,
+    instrumentations: &[Arc<dyn Instrumentation>],
+    states: &RequestStates,
+    started: usize,
+    is_open: impl Fn(usize) -> bool,
+    event: CloseEvent,
+    mut response: Option<&mut ExecutionResponse>,
+) {
+    close_hooks(
+        event,
+        (0..started).rev().filter(|&i| is_open(i)),
+        |i, how| {
+            let ctx = RequestEndContext {
+                schema,
+                data,
+                extensions,
+                state: states.get(i),
+            };
+            match how {
+                HookClose::End => instrumentations[i].on_request_end(&ctx, response.as_deref_mut()),
+                HookClose::Cancelled => instrumentations[i].on_request_cancelled(&ctx),
+            }
+        },
+    );
+}
+
+/// Runs `on_request_start` for every instrumentation in registration order and
+/// tracks how many entered so `on_request_end` / `on_request_cancelled` close
+/// them in reverse (onion) order.
+pub(crate) struct RequestHooks<'a> {
+    schema: &'a Schema,
+    data: &'a RequestData,
+    extensions: &'a OrderedMap<String, Value>,
+    instrumentations: &'a [Arc<dyn Instrumentation>],
+    states: &'a RequestStates,
+    request_mask: u64,
+    started: usize,
+}
+
+impl<'a> RequestHooks<'a> {
+    pub(crate) fn new(
+        schema: &'a Schema,
+        data: &'a RequestData,
+        extensions: &'a OrderedMap<String, Value>,
+        instrumentations: &'a [Arc<dyn Instrumentation>],
+        states: &'a RequestStates,
+        request_mask: u64,
+        started: usize,
+    ) -> Self {
+        Self {
+            schema,
+            data,
+            extensions,
+            instrumentations,
+            states,
+            request_mask,
+            started,
+        }
+    }
+
+    pub(crate) fn finish(self, response: Option<&mut ExecutionResponse>) {
+        // Disarm first: `close_hooks` closes each hook exactly once even if
+        // one of them panics.
+        let this = std::mem::ManuallyDrop::new(self);
+        this.close(CloseEvent::Finish, response);
+    }
+
+    fn close(&self, event: CloseEvent, response: Option<&mut ExecutionResponse>) {
+        close_request_hooks(
+            self.schema,
+            self.data,
+            self.extensions,
+            self.instrumentations,
+            self.states,
+            self.started,
+            |i| {
+                slot_has_phase(
+                    self.instrumentations,
+                    self.states,
+                    self.request_mask,
+                    i,
+                    InstrumentationPhases::REQUEST,
+                )
+            },
+            event,
+            response,
+        );
+    }
+
+    pub(crate) fn disarm(self) {
+        std::mem::forget(self);
+    }
+}
+
+impl Drop for RequestHooks<'_> {
+    fn drop(&mut self) {
+        self.close(CloseEvent::Cancel, None);
+    }
+}
+
+/// Owned counterpart of [`RequestHooks`] for streaming responses
+/// ([`crate::ResponseStream`] from `subscribe` and `execute_incremental`) that
+/// outlive the setup call.
+pub(crate) struct OwnedRequestHooks<S: Deref<Target = Schema>> {
+    schema: S,
+    data: RequestData,
+    extensions: OrderedMap<String, Value>,
+    instrumentations: OwnedInstrumentations,
+    states: RequestStates,
+    request_mask: u64,
+    started: usize,
+    closed: bool,
+}
+
+impl<S: Deref<Target = Schema>> OwnedRequestHooks<S> {
+    pub(crate) fn new(
+        schema: S,
+        data: RequestData,
+        extensions: OrderedMap<String, Value>,
+        instrumentations: OwnedInstrumentations,
+        states: RequestStates,
+        request_mask: u64,
+        started: usize,
+    ) -> Self {
+        Self {
+            schema,
+            data,
+            extensions,
+            instrumentations,
+            states,
+            request_mask,
+            started,
+            closed: false,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn schema(&self) -> &Schema {
+        &self.schema
+    }
+
+    #[inline]
+    pub(crate) fn data(&self) -> &RequestData {
+        &self.data
+    }
+
+    #[inline]
+    pub(crate) fn extensions(&self) -> &OrderedMap<String, Value> {
+        &self.extensions
+    }
+
+    #[inline]
+    pub(crate) fn instrumentations(&self) -> &[Arc<dyn Instrumentation>] {
+        self.instrumentations.as_slice()
+    }
+
+    #[inline]
+    pub(crate) fn states(&self) -> &RequestStates {
+        &self.states
+    }
+
+    pub(crate) fn finish(mut self, response: Option<&mut ExecutionResponse>) {
+        self.close(CloseEvent::Finish, response);
+    }
+
+    fn close(&mut self, event: CloseEvent, response: Option<&mut ExecutionResponse>) {
+        if self.closed {
+            return;
+        }
+        self.closed = true;
+        let insts = self.instrumentations.as_slice();
+        close_request_hooks(
+            &self.schema,
+            &self.data,
+            &self.extensions,
+            insts,
+            &self.states,
+            self.started,
+            |i| {
+                slot_has_phase(
+                    insts,
+                    &self.states,
+                    self.request_mask,
+                    i,
+                    InstrumentationPhases::REQUEST,
+                )
+            },
+            event,
+            response,
+        );
+    }
+}
+
+impl<S: Deref<Target = Schema>> Drop for OwnedRequestHooks<S> {
+    fn drop(&mut self) {
+        self.close(CloseEvent::Cancel, None);
+    }
+}
+
+/// Drop guard protecting the `on_request_start` loop itself: if instrumentation
+/// `i` panics inside `on_request_start`, active instrumentations in `0..i`
+/// receive `on_request_cancelled` in reverse order.
+struct RequestStartGuard<'a> {
+    ctx: Option<RequestContext<'a>>,
+    instrumentations: &'a [Arc<dyn Instrumentation>],
+    request_mask: u64,
+    started: usize,
+}
+
+impl Drop for RequestStartGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(ctx) = &self.ctx {
+            close_started(
+                ctx,
+                self.instrumentations,
+                self.request_mask,
+                self.started,
+                CloseEvent::Cancel,
+                None,
+            );
+        }
+    }
+}
+
+/// Close the hooks of `0..started` that returned `Continue` from
+/// `on_request_start` (during the start loop: a panic there, or a
+/// `RequestAction::Respond`).
+fn close_started(
+    ctx: &RequestContext<'_>,
+    instrumentations: &[Arc<dyn Instrumentation>],
+    request_mask: u64,
+    started: usize,
+    event: CloseEvent,
+    response: Option<&mut ExecutionResponse>,
+) {
+    close_request_hooks(
+        ctx.schema,
+        ctx.data.get(),
+        ctx.extensions.get(),
+        instrumentations,
+        &ctx.states,
+        started,
+        |i| {
+            ctx.states.is_active(i)
+                && slot_has_phase(
+                    instrumentations,
+                    &RequestStates::EMPTY,
+                    request_mask,
+                    i,
+                    InstrumentationPhases::REQUEST,
+                )
+        },
+        event,
+        response,
+    );
+}
+
+/// Run `on_request_start` across `request`'s effective instrumentations for an
+/// owned [`ExecutionRequest`]. Returns `Ok(started)` if none short-circuited
+/// (with `states` recording which instrumentations are active), or
+/// `Err(response)` if one short-circuited (after running `on_request_end` for
+/// the active outer instrumentations that already entered).
+pub(crate) fn start_request_mut(
+    schema: &Schema,
+    request: &mut ExecutionRequest,
+    states: &mut RequestStates,
+    request_mask: u64,
+) -> Result<usize, ExecutionResponse> {
+    // Borrow `request`'s instrumentation slice immutably alongside disjoint
+    // mutable borrows of the remaining request fields so instrumentations stay
+    // in place on `request` even if a hook panics and unwinds.
+    let (instrumentations, ctx) = request.split_for_request_start(schema);
+    let total = instrumentations.len();
+    let mut guard = RequestStartGuard {
+        ctx: Some(ctx),
+        instrumentations,
+        request_mask,
+        started: 0,
+    };
+    for i in 0..total {
+        if !slot_has_phase(
+            instrumentations,
+            &RequestStates::EMPTY,
+            request_mask,
+            i,
+            InstrumentationPhases::REQUEST,
+        ) {
+            guard
+                .ctx
+                .as_mut()
+                .expect("ctx present")
+                .states
+                .mark_active(i);
+            guard.started = i + 1;
+            continue;
+        }
+        let ctx = guard.ctx.as_mut().expect("ctx present");
+        ctx.index = i;
+        match instrumentations[i].on_request_start(ctx) {
+            RequestAction::Continue => {
+                ctx.states.mark_active(i);
+                guard.started = i + 1;
+            }
+            RequestAction::Skip => {
+                guard.started = i + 1;
+            }
+            RequestAction::Respond(mut resp) => {
+                let entered = guard.started;
+                // Disarm before closing so a panic inside `on_request_end`
+                // doesn't double-close with `on_request_cancelled`.
+                guard.started = 0;
+                let ctx = guard.ctx.as_ref().expect("ctx present");
+                close_started(
+                    ctx,
+                    instrumentations,
+                    request_mask,
+                    entered,
+                    CloseEvent::Finish,
+                    Some(&mut resp),
+                );
+                return Err(resp);
+            }
+        }
+    }
+    let entered = guard.started;
+    guard.started = 0;
+    *states = guard.ctx.take().expect("ctx present").states;
+    Ok(entered)
+}
+
+/// Run `on_request_start` across `instrumentations` for a borrowed
+/// [`ExecutionRequest`] (used by [`crate::execute_document`]).
+pub(crate) fn start_request_ref<'a>(
+    schema: &'a Schema,
+    request: &'a ExecutionRequest,
+    instrumentations: &'a [Arc<dyn Instrumentation>],
+    request_mask: u64,
+) -> Result<(usize, RequestStates, RequestRefOverrides), ExecutionResponse> {
+    let total = instrumentations.len();
+    let mut guard = RequestStartGuard {
+        ctx: Some(RequestContext::from_ref(schema, request, total)),
+        instrumentations,
+        request_mask,
+        started: 0,
+    };
+    for i in 0..total {
+        if !slot_has_phase(
+            instrumentations,
+            &RequestStates::EMPTY,
+            request_mask,
+            i,
+            InstrumentationPhases::REQUEST,
+        ) {
+            guard
+                .ctx
+                .as_mut()
+                .expect("ctx present")
+                .states
+                .mark_active(i);
+            guard.started = i + 1;
+            continue;
+        }
+        let ctx = guard.ctx.as_mut().expect("ctx present");
+        ctx.index = i;
+        match instrumentations[i].on_request_start(ctx) {
+            RequestAction::Continue => {
+                ctx.states.mark_active(i);
+                guard.started = i + 1;
+            }
+            RequestAction::Skip => {
+                guard.started = i + 1;
+            }
+            RequestAction::Respond(mut resp) => {
+                let entered = guard.started;
+                guard.started = 0;
+                let ctx = guard.ctx.as_ref().expect("ctx present");
+                close_started(
+                    ctx,
+                    instrumentations,
+                    request_mask,
+                    entered,
+                    CloseEvent::Finish,
+                    Some(&mut resp),
+                );
+                return Err(resp);
+            }
+        }
+    }
+    let entered = guard.started;
+    guard.started = 0;
+    let (states, overrides) = guard.ctx.take().expect("ctx present").into_ref_parts();
+    Ok((entered, states, overrides))
+}
+
+/// Run the parse hook chain (`on_parse_start` / `wrap_parse` / `on_parse_end`),
+/// returning the parse result together with the index of the layer that vouched
+/// for the final document as validated (`Some(idx)` iff `result.result.is_ok()`
+/// and `result.validated`).
+pub(crate) fn run_parse_chain<'a>(
+    schema: &'a Schema,
+    request: &'a ExecutionRequest,
+    states: &'a RequestStates,
+    parse_mask: u64,
+) -> (ParseResult, Option<usize>) {
+    let validation = Cell::new(ParseValidationState::Unvalidated);
+    let ctx = ParseContext {
+        schema,
+        source: &request.query,
+        operation_name: request.operation_name.as_deref(),
+        data: &request.data,
+        extensions: &request.extensions,
+        request_state: None,
+        parse_options: &request.parse_options,
+    };
+    let res = NextParse {
+        instrumentations: request.effective_instrumentations(),
+        states,
+        index: 0,
+        parse_mask,
+        parse_options: &request.parse_options,
+        validation: &validation,
+    }
+    .run(ctx);
+    let validated_by = validation.into_inner().validated_by();
+    debug_assert_eq!(validated_by.is_some(), res.result.is_ok() && res.validated);
+    (res, validated_by)
+}
+
+/// Run the validation hook chain (`on_validate_start` / `wrap_validate` /
+/// `on_validate_end`). When `validated_by` is `Some(cache_idx)`, the built-in
+/// validator and inner [`ValidationCacheability::DocumentOnly`] hooks are
+/// skipped while outer and [`ValidationCacheability::PerRequest`] hooks still
+/// run.
+#[expect(clippy::too_many_arguments)]
+pub(crate) fn run_validate_chain<'a>(
+    schema: &'a Schema,
+    document: &'a ast::Document,
+    document_arc: Option<&'a Arc<ast::Document>>,
+    source: Option<&'a str>,
+    operation_name: Option<&'a str>,
+    data: &'a RequestData,
+    extensions: &'a OrderedMap<String, Value>,
+    max_depth: Option<usize>,
+    instrumentations: &'a [Arc<dyn Instrumentation>],
+    states: &'a RequestStates,
+    validate_mask: u64,
+    validated_by: Option<usize>,
+) -> ValidateResult {
+    let ctx = ValidateContext {
+        schema,
+        document,
+        source,
+        operation_name,
+        data,
+        extensions,
+        document_arc,
+        request_state: None,
+        already_validated: validated_by.is_some(),
+        max_depth,
+    };
+    NextValidate {
+        instrumentations,
+        states,
+        index: 0,
+        validate_mask,
+        validated_by,
+    }
+    .run(ctx)
+}
+
+/// Run the subscribe hook chain (`wrap_subscribe`).
+pub(crate) async fn run_subscribe_chain<F, Fut>(
+    instrumentations: &[Arc<dyn Instrumentation>],
+    states: &RequestStates,
+    subscribe_mask: u64,
+    ctx: SubscribeContext<'_>,
+    base: F,
+) -> Result<EventStream, ExecutionResponse>
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: Future<Output = Result<EventStream, ExecutionResponse>> + Send,
+{
+    let mut base_holder = FnSubscribeBase(Some(base));
+    NextSubscribe {
+        instrumentations,
+        states,
+        index: 0,
+        subscribe_mask,
+        base: &mut base_holder,
+    }
+    .run(ctx)
+    .await
+}
+
+/// Execute-level hook guard covering a contiguous slice `start_index..end_index`
+/// of instrumentations. Constructing it enters nothing; each `enter(i)` runs
+/// `on_execute_start` for `i`; `finish` runs `on_execute_end` in reverse order
+/// `(start_index..end_index).rev()` and disarms; `Drop` runs
+/// `on_execute_cancelled` in reverse order.
+pub(crate) struct ExecuteHooksRange<'a> {
+    pub(crate) info: ExecutionInfo<'a>,
+    instrumentations: &'a [Arc<dyn Instrumentation>],
+    states: &'a RequestStates,
+    execute_mask: u64,
+    start_index: usize,
+    end_index: usize,
+}
+
+impl<'a> ExecuteHooksRange<'a> {
+    pub(crate) fn new(
+        info: ExecutionInfo<'a>,
+        instrumentations: &'a [Arc<dyn Instrumentation>],
+        states: &'a RequestStates,
+        start_index: usize,
+        execute_mask: u64,
+    ) -> Self {
+        Self {
+            info,
+            instrumentations,
+            states,
+            execute_mask,
+            start_index,
+            end_index: start_index,
+        }
+    }
+
+    pub(crate) fn enter(&mut self, index: usize) {
+        self.info.request_state = self.states.get(index);
+        self.instrumentations[index].on_execute_start(&self.info);
+        self.end_index = index + 1;
+    }
+
+    pub(crate) fn finish(self, response: &mut ExecutionResponse) {
+        // Disarm first: `close_hooks` closes each hook exactly once even if
+        // one of them panics.
+        let mut this = std::mem::ManuallyDrop::new(self);
+        this.close(CloseEvent::Finish, Some(response));
+    }
+
+    fn close(&mut self, event: CloseEvent, mut response: Option<&mut ExecutionResponse>) {
+        let (start, end) = (self.start_index, self.end_index);
+        self.end_index = start;
+        let (insts, states, mask) = (self.instrumentations, self.states, self.execute_mask);
+        let info = &mut self.info;
+        close_hooks(
+            event,
+            (start..end).rev().filter(|&i| {
+                slot_has_phase(insts, states, mask, i, InstrumentationPhases::EXECUTE)
+            }),
+            |i, how| {
+                info.request_state = states.get(i);
+                match how {
+                    HookClose::End => {
+                        if let Some(resp) = response.as_deref_mut() {
+                            insts[i].on_execute_end(info, resp);
+                        }
+                    }
+                    HookClose::Cancelled => insts[i].on_execute_cancelled(info),
+                }
+            },
+        );
+    }
+}
+
+impl Drop for ExecuteHooksRange<'_> {
+    fn drop(&mut self) {
+        self.close(CloseEvent::Cancel, None);
+    }
+}
+
+/// Run the execute hook chain (`on_execute_start` / `wrap_execute` /
+/// `on_execute_end` / `on_execute_cancelled`) with zero `BoxFuture` allocation
+/// when every instrumentation returns [`ExecuteAction::Continue`] or
+/// [`ExecuteAction::Respond`].
+pub(crate) async fn run_execute_chain<F, Fut>(
+    instrumentations: &[Arc<dyn Instrumentation>],
+    states: &RequestStates,
+    execute_mask: u64,
+    ctx: ExecuteContext<'_>,
+    base: F,
+) -> ExecutionResponse
+where
+    F: FnOnce() -> Fut + Send,
+    Fut: Future<Output = ExecutionResponse> + Send,
+{
+    let mut guard = ExecuteHooksRange::new(ctx.info, instrumentations, states, 0, execute_mask);
+    let mut base_holder = FnExecuteBase(Some(base));
+    {
+        let mut inner_ctx = ctx;
+        let mut base_ref: &mut dyn DynExecuteBase<'_> = &mut base_holder;
+        let mut i = next_slot_with_phase(
+            instrumentations,
+            states,
+            execute_mask,
+            0,
+            InstrumentationPhases::EXECUTE,
+        );
+        while i < instrumentations.len() {
+            guard.enter(i);
+            inner_ctx.info.request_state = states.get(i);
+            let next = NextExecute {
+                instrumentations,
+                states,
+                index: i + 1,
+                execute_mask,
+                base: base_ref,
+            };
+            match instrumentations[i].wrap_execute(inner_ctx, next) {
+                ExecuteAction::Continue(returned_ctx, returned_next) => {
+                    inner_ctx = returned_ctx;
+                    base_ref = returned_next.base;
+                }
+                ExecuteAction::Respond(mut resp) => {
+                    guard.finish(&mut resp);
+                    return resp;
+                }
+                ExecuteAction::Future(fut) => {
+                    let mut resp = fut.await;
+                    guard.finish(&mut resp);
+                    return resp;
+                }
+            }
+            i = next_slot_with_phase(
+                instrumentations,
+                states,
+                execute_mask,
+                i + 1,
+                InstrumentationPhases::EXECUTE,
+            );
+        }
+    }
+    let f = base_holder
+        .0
+        .take()
+        .expect("base closure not consumed when all wrappers continued");
+    drop(base_holder);
+    let mut resp = f().await;
+    guard.finish(&mut resp);
+    resp
+}
+
+/// Count the GraphQL field nesting depth of a response path (ignoring list
+/// indices, matching [`MaxDepthInstrumentation`]: `{ a }` has depth 1,
+/// `{ a { b } }` and `{ items { b } }` have depth 2).
+#[inline]
+pub(crate) fn field_depth_of_path(path: &[PathSegment]) -> usize {
+    path.iter()
+        .filter(|seg| matches!(seg, PathSegment::Field(_)))
+        .count()
+}
+
+/// Deferred `on_field_end` state returned by [`run_field_layer_root`] when the
+/// outermost field wrapper (or underlying resolver) yields a
+/// [`ResolveFuture::Pending`], allowing the executor to run `on_field_end`
+/// after awaiting without wrapping the future in an extra `Box::pin`.
+pub(crate) struct DeferredFieldEnds {
+    start_index: usize,
+    entered_end: usize,
+    field_states: crate::executor::InstStates,
+}
+
+impl DeferredFieldEnds {
+    #[expect(clippy::too_many_arguments)]
+    pub(crate) fn finish<'a>(
+        self,
+        instrumentations: &[Arc<dyn Instrumentation>],
+        states: &'a RequestStates,
+        field_cb_mask: u64,
+        location: Option<SourceLocation>,
+        execution_id: ExecutionId,
+        parent_type: &'a ObjectType,
+        field_def: &'a FieldDef,
+        response_name: &'a str,
+        has_custom_resolver: bool,
+        path: &'a [PathSegment],
+        data: &'a RequestData,
+        local_context: &'a LocalContext,
+        extensions: &'a OrderedMap<String, Value>,
+        res: &Result<ResolvedValue, crate::error::FieldError>,
+    ) {
+        let mut end_ctx = FieldInstrumentationContext {
+            execution_id,
+            parent_type,
+            field_def,
+            response_name,
+            path,
+            has_custom_resolver,
+            data,
+            local_context,
+            extensions,
+            request_state: None,
+        };
+        match res {
+            Ok(val) => self.field_states.end_range(
+                instrumentations,
+                field_cb_mask,
+                states,
+                self.start_index,
+                self.entered_end,
+                &mut end_ctx,
+                Ok(&val.value),
+            ),
+            Err(err) => {
+                let gql_err = err.clone().into_graphql_error(location, path.to_vec());
+                self.field_states.end_range(
+                    instrumentations,
+                    field_cb_mask,
+                    states,
+                    self.start_index,
+                    self.entered_end,
+                    &mut end_ctx,
+                    Err(&gql_err),
+                );
+            }
+        }
+    }
+}
+
+/// Borrowed state for a single layer in the field-wrapper hook chain.
+pub(super) struct FieldLayer<'a> {
+    pub(super) instrumentations: &'a [Arc<dyn Instrumentation>],
+    pub(super) states: &'a RequestStates,
+    pub(super) start_index: usize,
+    pub(super) field_mask: u64,
+    pub(super) field_cb_mask: u64,
+    pub(super) location: Option<SourceLocation>,
+    pub(super) base: &'a mut (dyn DynFieldBase + 'a),
+}
+
+#[expect(clippy::too_many_lines)]
+fn run_field_layer_split<'a>(
+    layer: FieldLayer<'a>,
+    mut ctx: FieldWrapContext<'a>,
+) -> (ResolveFuture<'a>, Option<DeferredFieldEnds>) {
+    let FieldLayer {
+        instrumentations,
+        states,
+        start_index,
+        field_mask,
+        field_cb_mask,
+        location,
+        base,
+    } = layer;
+    let mut idx = next_slot_with_phase(
+        instrumentations,
+        states,
+        field_mask,
+        start_index,
+        InstrumentationPhases::FIELD,
+    );
+    let total = instrumentations.len();
+    if idx >= total {
+        return (base.resolve(ctx), None);
+    }
+
+    if field_cb_mask == 0 && total <= 64 {
+        let parent_type = ctx.resolve.parent_type;
+        let field_def = ctx.resolve.field_def;
+        let has_custom_resolver = ctx.has_custom_resolver;
+        let depth = field_depth_of_path(ctx.resolve.path);
+        loop {
+            let inst = &instrumentations[idx];
+            if let Some(wrapper) = inst
+                .field_wrapper()
+                .filter(|w| w.wraps_field(parent_type, field_def, has_custom_resolver, depth))
+            {
+                ctx.request_state = states.get(idx);
+                let next = NextField {
+                    instrumentations,
+                    states,
+                    index: idx + 1,
+                    field_mask,
+                    field_cb_mask: 0,
+                    location,
+                    base,
+                };
+                return (wrapper.wrap_field(ctx, next), None);
+            }
+            let next_idx = next_slot_with_phase(
+                instrumentations,
+                states,
+                field_mask,
+                idx + 1,
+                InstrumentationPhases::FIELD,
+            );
+            if next_idx >= total {
+                return (base.resolve(ctx), None);
+            }
+            idx = next_idx;
+        }
+    }
+
+    let execution_id = ctx.execution_id;
+    let parent_type = ctx.resolve.parent_type;
+    let field_def = ctx.resolve.field_def;
+    let response_name = ctx.response_name;
+    let has_custom_resolver = ctx.has_custom_resolver;
+    let path = ctx.resolve.path;
+    let data = ctx.resolve.data;
+    let local_context = ctx.resolve.local_context;
+    let extensions = ctx.extensions;
+    let depth = field_depth_of_path(path);
+
+    let mut start_ctx = FieldInstrumentationContext {
+        execution_id,
+        parent_type,
+        field_def,
+        response_name,
+        path,
+        has_custom_resolver,
+        data,
+        local_context,
+        extensions,
+        request_state: None,
+    };
+
+    let mut field_states = crate::executor::InstStates::None;
+    let entered_end;
+    let fut = loop {
+        let inst = &instrumentations[idx];
+        let req_state = states.get(idx);
+        if slot_has_field_callbacks(instrumentations, states, field_cb_mask, idx) {
+            if matches!(field_states, crate::executor::InstStates::None) {
+                field_states = crate::executor::InstStates::AllNone;
+            }
+            start_ctx.request_state = req_state;
+            if let Some(state) = inst.on_field_start(&start_ctx) {
+                field_states.push_state(idx, total, state);
+            }
+        }
+
+        if let Some(wrapper) = inst
+            .field_wrapper()
+            .filter(|w| w.wraps_field(parent_type, field_def, has_custom_resolver, depth))
+        {
+            entered_end = idx + 1;
+            ctx.request_state = req_state;
+            let next = NextField {
+                instrumentations,
+                states,
+                index: idx + 1,
+                field_mask,
+                field_cb_mask,
+                location,
+                base,
+            };
+            break wrapper.wrap_field(ctx, next);
+        }
+
+        let next_idx = next_slot_with_phase(
+            instrumentations,
+            states,
+            field_mask,
+            idx + 1,
+            InstrumentationPhases::FIELD,
+        );
+        if next_idx >= total {
+            entered_end = idx + 1;
+            break base.resolve(ctx);
+        }
+        idx = next_idx;
+    };
+
+    if matches!(field_states, crate::executor::InstStates::None) {
+        return (fut, None);
+    }
+
+    let deferred = DeferredFieldEnds {
+        start_index,
+        entered_end,
+        field_states,
+    };
+    match fut {
+        ResolveFuture::Ready(res) => {
+            deferred.finish(
+                instrumentations,
+                states,
+                field_cb_mask,
+                location,
+                execution_id,
+                parent_type,
+                field_def,
+                response_name,
+                has_custom_resolver,
+                path,
+                data,
+                local_context,
+                extensions,
+                &res,
+            );
+            (ResolveFuture::Ready(res), None)
+        }
+        ResolveFuture::Pending(pending) => (ResolveFuture::Pending(pending), Some(deferred)),
+    }
+}
+
+/// Top-level entry into the field-wrapper hook chain. When the returned
+/// [`ResolveFuture`] is [`ResolveFuture::Pending`] and `DeferredFieldEnds` is
+/// `Some`, the caller must pass the resolved value to
+/// [`DeferredFieldEnds::finish`].
+pub(crate) fn run_field_layer_root<'a>(
+    instrumentations: &'a [Arc<dyn Instrumentation>],
+    states: &'a RequestStates,
+    field_mask: u64,
+    field_cb_mask: u64,
+    location: Option<SourceLocation>,
+    ctx: FieldWrapContext<'a>,
+    base: &'a mut (dyn DynFieldBase + 'a),
+) -> (ResolveFuture<'a>, Option<DeferredFieldEnds>) {
+    run_field_layer_split(
+        FieldLayer {
+            instrumentations,
+            states,
+            start_index: 0,
+            field_mask,
+            field_cb_mask,
+            location,
+            base,
+        },
+        ctx,
+    )
+}
+
+/// Run one layer of the field hook chain when at least one instrumentation
+/// provides a [`FieldWrapper`].
+pub(super) fn run_field_layer<'a>(
+    layer: FieldLayer<'a>,
+    ctx: FieldWrapContext<'a>,
+) -> ResolveFuture<'a> {
+    let instrumentations = layer.instrumentations;
+    let states = layer.states;
+    let field_cb_mask = layer.field_cb_mask;
+    let location = layer.location;
+    let execution_id = ctx.execution_id;
+    let parent_type = ctx.resolve.parent_type;
+    let field_def = ctx.resolve.field_def;
+    let response_name = ctx.response_name;
+    let has_custom_resolver = ctx.has_custom_resolver;
+    let path = ctx.resolve.path;
+    let data = ctx.resolve.data;
+    let local_context = ctx.resolve.local_context;
+    let extensions = ctx.extensions;
+
+    let (fut, deferred) = run_field_layer_split(layer, ctx);
+    match deferred {
+        None => fut,
+        Some(deferred) => fut.map(move |res| {
+            deferred.finish(
+                instrumentations,
+                states,
+                field_cb_mask,
+                location,
+                execution_id,
+                parent_type,
+                field_def,
+                response_name,
+                has_custom_resolver,
+                path,
+                data,
+                local_context,
+                extensions,
+                &res,
+            );
+            res
+        }),
+    }
+}

@@ -158,10 +158,10 @@ fn main() {
         artemis_macros_impl::derive_enum(cf_enum.clone())
     });
     measure_item("code_first/union", &mut rows, &mut sizes, || {
-        artemis_macros_impl::code_first::derive_union(cf_union.clone())
+        artemis_macros_impl::derive_union(cf_union.clone())
     });
     measure_item("code_first/interface", &mut rows, &mut sizes, || {
-        artemis_macros_impl::code_first::derive_interface(cf_iface.clone())
+        artemis_macros_impl::derive_interface(cf_iface.clone())
     });
 
     // SDL parse & index across small (library), medium (~35 KB) and large (~215 KB).

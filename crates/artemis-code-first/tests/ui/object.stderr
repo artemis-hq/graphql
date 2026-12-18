@@ -59,3 +59,21 @@ error: an #[entity_key] function returns the loader key `K` (or `Option<K>` to r
    |
 95 |     async fn async_key(sku: String) -> Result<String, Error> {
    |                                        ^^^^^^
+
+error: a resolver method must declare a return type (or specify `#[graphql(ty = "...")]`)
+   --> tests/ui/object.rs:104:8
+    |
+104 |     fn omitted_return() {}
+    |        ^^^^^^^^^^^^^^
+
+error: a resolver method returning `()` has no GraphQL output type; return a GraphQL type or specify `#[graphql(ty = "...")]`
+   --> tests/ui/object.rs:106:27
+    |
+106 |     fn explicit_unit() -> () {}
+    |                           ^^
+
+error: a resolver method returning `()` has no GraphQL output type; return a GraphQL type or specify `#[graphql(ty = "...")]`
+   --> tests/ui/object.rs:108:34
+    |
+108 |     fn fallible_unit() -> Result<(), Error> {
+    |                                  ^^

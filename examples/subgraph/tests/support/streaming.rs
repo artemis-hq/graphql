@@ -308,3 +308,60 @@ pub(crate) async fn transcript(build: Build) -> Vec<String> {
     t.push(ws.recv().await);
     t
 }
+
+/// Assert that a [`transcript`] matches the pinned reference transcript of the
+/// hand-written subgraph (all 23 entries: SSE request error, multipart and SSE
+/// incremental delivery, WebSocket `connection_ack`, restock mutations, SSE and
+/// WS subscription events, ill-typed WS error, and graceful shutdown close frame).
+pub(crate) fn assert_expected_transcript(t: &[String]) {
+    let expected = [
+        // A request error over SSE: 200, one `next` with the error, `complete`.
+        "200 OK text/event-stream; charset=utf-8",
+        "event: next\ndata: {\"errors\":[{\"message\":\"ID cannot represent a non-string and non-integer value\",\"locations\":[{\"line\":1,\"column\":34}]}]}\n\n",
+        "event: complete\ndata:\n\n",
+        // Incremental delivery: the initial payload (the first streamed
+        // item, the deferred fragment pending), then each later item of the
+        // async list in a payload of its own as the resolver's stream
+        // yields it (the second beside the deferred fragment), then the
+        // stream's end; as multipart/mixed parts, then as SSE.
+        "200 OK multipart/mixed; boundary=\"-\"",
+        "\r\n---\r\nContent-Type: application/json; charset=utf-8\r\n\r\n{\"data\":{\"product\":{\"sku\":\"apollo-1\"},\"products\":[{\"sku\":\"apollo-1\"}]},\"pending\":[{\"id\":\"0\",\"path\":[\"products\"]},{\"id\":\"1\",\"path\":[\"product\"],\"label\":\"where\"}],\"hasNext\":true}\r\n---\r\nContent-Type: application/json; charset=utf-8\r\n\r\n{\"incremental\":[{\"id\":\"0\",\"items\":[{\"sku\":\"artemis-1\"}]}],\"hasNext\":true}\r\n---\r\nContent-Type: application/json; charset=utf-8\r\n\r\n{\"incremental\":[{\"id\":\"1\",\"data\":{\"warehouse\":{\"city\":\"Houston\"}}},{\"id\":\"0\",\"items\":[{\"sku\":\"artemis-2\"}]}],\"completed\":[{\"id\":\"1\"}],\"hasNext\":true}\r\n---\r\nContent-Type: application/json; charset=utf-8\r\n\r\n{\"completed\":[{\"id\":\"0\"}],\"hasNext\":false}\r\n-----\r\n",
+        "200 OK text/event-stream; charset=utf-8",
+        "event: next\ndata: {\"data\":{\"product\":{\"sku\":\"apollo-1\"},\"products\":[{\"sku\":\"apollo-1\"}]},\"pending\":[{\"id\":\"0\",\"path\":[\"products\"]},{\"id\":\"1\",\"path\":[\"product\"],\"label\":\"where\"}],\"hasNext\":true}\n\n",
+        "event: next\ndata: {\"incremental\":[{\"id\":\"0\",\"items\":[{\"sku\":\"artemis-1\"}]}],\"hasNext\":true}\n\n",
+        "event: next\ndata: {\"incremental\":[{\"id\":\"1\",\"data\":{\"warehouse\":{\"city\":\"Houston\"}}},{\"id\":\"0\",\"items\":[{\"sku\":\"artemis-2\"}]}],\"completed\":[{\"id\":\"1\"}],\"hasNext\":true}\n\n",
+        "event: next\ndata: {\"completed\":[{\"id\":\"0\"}],\"hasNext\":false}\n\n",
+        "event: complete\ndata:\n\n",
+        "200 OK text/event-stream; charset=utf-8",
+        r#"{"type":"connection_ack"}"#,
+        r#"{"data":{"restock":{"sku":"artemis-2","stock":5}}}"#,
+        r#"{"data":{"restock":{"sku":"apollo-1","stock":5}}}"#,
+        "",
+        "event: next\ndata: {\"data\":{\"stockChanged\":{\"sku\":\"artemis-2\",\"name\":\"Space Launch System\",\"stock\":5,\"warehouse\":{\"city\":\"Cape Canaveral\"}}}}\n\n",
+        "event: next\ndata: {\"data\":{\"stockChanged\":{\"sku\":\"apollo-1\",\"name\":\"Lunar Module\",\"stock\":5,\"warehouse\":{\"city\":\"Houston\"}}}}\n\n",
+        r#"{"id":"a","type":"next","payload":{"data":{"stockChanged":{"sku":"apollo-1","name":"Lunar Module","stock":5}}}}"#,
+        r#"{"id":"b","type":"complete"}"#,
+        r#"{"id":"b","type":"next","payload":{"data":{"me":{"id":"ada"}}}}"#,
+        "",
+        "close 1001 Server shutting down",
+    ];
+    for (i, (got, want)) in t.iter().zip(expected).enumerate() {
+        if want.is_empty() {
+            continue; // checked below
+        }
+        assert_eq!(got, want, "line {i}");
+    }
+    assert_eq!(t.len(), expected.len(), "{t:#?}");
+    // The unknown SKU's restock: a mapped domain error, no event.
+    assert!(t[15].contains("NOT_FOUND"), "{}", t[15]);
+    assert!(
+        t[15].contains(r#"no product with SKU \"nope\""#),
+        "{}",
+        t[15]
+    );
+    // The ill-typed subscription over WebSocket: an `error` message.
+    assert_eq!(
+        t[21],
+        r#"{"id":"c","type":"error","payload":[{"message":"ID cannot represent a non-string and non-integer value","locations":[{"line":1,"column":34}]}]}"#
+    );
+}

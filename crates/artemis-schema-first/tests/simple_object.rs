@@ -690,6 +690,14 @@ fn typed_outputs_and_parents_work_identically_in_closures_and_macros() {
             "{label}: containers"
         );
 
+        // `Result::Err` path on `Result<SimpleObject, Error>`.
+        let res = block_on(server.execute(Request::new("{ fallibleProduct(ok: false) { sku } }")));
+        assert_eq!(res.errors.len(), 1, "{label}: fallibleProduct error count");
+        assert_eq!(
+            res.errors[0].message, "boom",
+            "{label}: fallibleProduct error"
+        );
+
         // Unions and interfaces resolve concrete type from `TypedObject::type_name()`.
         let res = query_json(
             server,

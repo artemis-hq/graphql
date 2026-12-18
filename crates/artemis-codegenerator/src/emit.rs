@@ -484,6 +484,9 @@ impl Emitter<'_> {
                 c.push(title);
                 c.end_line();
                 c.open_fmt(format_args!("pub mod {module} {{"));
+                if i == 0 {
+                    c.line("#[allow(unused_imports)]");
+                }
                 c.line("use super::*;");
             } else {
                 c.line(SECTION_RULE);

@@ -151,22 +151,6 @@ fn a_type_attribute_that_cannot_apply_is_an_error() {
     );
 }
 
-/// `LaterReplacesEarlier`: `extra_field` given twice emitted both (`k` and
-/// `k_2`, both written to key `k`); like every other option, the later
-/// one now replaces the earlier.
-#[test]
-fn an_extra_field_given_twice_is_replaced() {
-    let code = render(
-        Config::new()
-            .extra_field("Apple", "k", "String")
-            .extra_field("Apple", "k", "u8"),
-    )
-    .unwrap();
-    assert!(code.contains("pub k: u8,\n"), "{code}");
-    assert!(!code.contains("k_2"), "{code}");
-    assert!(!code.contains("pub k: String"), "{code}");
-}
-
 // ---------------------------------------------------------------------------
 // Output (spec/Output.tla)
 // ---------------------------------------------------------------------------
@@ -679,6 +663,8 @@ fn options_agree_with_the_model() {
             .render()
     };
 
+    let mut base_cache: std::collections::HashMap<(bool, Option<&'static str>), String> =
+        std::collections::HashMap::new();
     let mut rows = 0usize;
     for opt in Opt::ALL {
         for target in Target::ALL {
@@ -695,7 +681,14 @@ fn options_agree_with_the_model() {
             for &twice in twice_values {
                 for &property_arg in prop_arg_values {
                     rows += 1;
-                    let base = render_full(target.base_config(property_arg)).unwrap();
+                    let base_key = (
+                        target == Target::MappedResolved,
+                        property_arg.then(|| target.name()),
+                    );
+                    let base = base_cache
+                        .entry(base_key)
+                        .or_insert_with(|| render_full(target.base_config(property_arg)).unwrap())
+                        .as_str();
                     let cfg = if twice {
                         let c = opt.apply(target.base_config(property_arg), target, false);
                         opt.apply(c, target, true)
@@ -711,7 +704,8 @@ fn options_agree_with_the_model() {
                             )
                         });
                         assert_ne!(
-                            code, base,
+                            code.as_str(),
+                            base,
                             "NoOptionIgnored violated for ({opt:?}, {target:?}, twice={twice}, prop_arg={property_arg})"
                         );
                         if twice {

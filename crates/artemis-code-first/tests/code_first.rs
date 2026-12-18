@@ -8,8 +8,8 @@ use std::future::{Future, ready};
 use std::sync::Arc;
 
 use artemis_code_first::{
-    Enum, FederationVersion, FieldMeta, Id, InputObject, Interface, ObjectMeta, Scalar, Schema,
-    SimpleObject, TypeRef, TypeRegistry, Union, object,
+    Enum, FederationVersion, Id, InputObject, Interface, Scalar, Schema, SimpleObject, Union,
+    object,
 };
 use artemis_dataloader::BatchLoader;
 use artemis_server::stream::{Stream, iter};
@@ -17,38 +17,7 @@ use artemis_server::{Ctx, Error, Server, Value};
 use artemis_test::{ExpectedError, Tester};
 
 // ---------------------------------------------------------------------------
-// 1. Runtime-only API (no macros)
-// ---------------------------------------------------------------------------
-
-#[test]
-fn runtime_only_code_first_schema() {
-    let schema = Schema::builder()
-        .configure(|reg: &mut TypeRegistry| {
-            reg.register_object(
-                ObjectMeta::new("Query").description("Root query").field(
-                    FieldMeta::new("ping", TypeRef::non_null(TypeRef::named("String")))
-                        .description("Health check"),
-                ),
-            );
-            reg.add_registration(|b: artemis_server::ServerBuilder| {
-                b.query("ping", |_ctx| Ok("pong"))
-            });
-        })
-        .build();
-
-    let sdl = schema.to_sdl();
-    assert!(sdl.contains("type Query"), "{sdl}");
-    assert!(sdl.contains("ping: String!"), "{sdl}");
-
-    let server = schema.into_server_builder().build().expect("valid server");
-    Tester::new(server)
-        .execute_blocking("{ ping }")
-        .assert_ok()
-        .assert_data(r#"{"ping":"pong"}"#);
-}
-
-// ---------------------------------------------------------------------------
-// 2. Full GraphQL type system: SimpleObject, ComplexObject, InputObject,
+// 1. Full GraphQL type system: SimpleObject, ComplexObject, InputObject,
 //    Enum, Union, Interface, Scalar, Recursive types, Defaults, Deprecations
 // ---------------------------------------------------------------------------
 

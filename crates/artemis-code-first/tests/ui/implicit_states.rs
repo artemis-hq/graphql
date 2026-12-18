@@ -48,8 +48,16 @@ struct ExtTarget;
 #[object(extends, name = "Product", desc = "silently dropped before")]
 impl ExtTarget {}
 
-// 3. `#[object(subscription)]` rejects `implements`, `#[entity]`, `#[graphql(stream)]`,
-//    and federation entity directives.
+#[derive(SimpleObject, Clone)]
+struct ComplexDescTarget {
+    id: String,
+}
+
+#[object(complex, desc = "silently dropped on complex")]
+impl ComplexDescTarget {}
+
+// 3. `#[object(subscription)]` rejects `implements`, `#[entity]` (item or method),
+//    `#[graphql(stream)]`, and federation entity directives.
 struct BadSub;
 
 #[object(subscription, implements = "Node", key = "id")]
@@ -58,6 +66,11 @@ impl BadSub {
     #[graphql(stream)]
     fn ticks() -> impl Stream<Item = i64> + Send + 'static {
         iter(0..1)
+    }
+
+    #[entity]
+    fn load(id: String) -> Product {
+        Product { sku: id }
     }
 }
 
@@ -84,6 +97,9 @@ impl BadMethods {
     #[graphql(skip, bogus)]
     fn skip_with_err() {}
 
+    #[graphql(skip, name = "x")]
+    fn skip_with_name() {}
+
     #[subscription]
     #[graphql(skip)]
     fn skip_with_sub() {}
@@ -91,6 +107,12 @@ impl BadMethods {
     #[entity]
     #[graphql(skip)]
     fn skip_with_entity(sku: String) -> Product {
+        Product { sku }
+    }
+
+    #[entity]
+    #[entity(batch)]
+    fn duplicate_entity(sku: String) -> Product {
         Product { sku }
     }
 

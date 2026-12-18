@@ -1,0 +1,26 @@
+extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+
+scalar Timestamp
+
+enum Status {
+  ACTIVE
+  ARCHIVED
+}
+
+input Filter {
+  status: Status = ACTIVE
+}
+
+interface Node {
+  id: ID!
+}
+
+type Item implements Node @key(fields: "id") {
+  id: ID!
+  updatedAt: Timestamp
+  status: Status!
+}
+
+type Query {
+  item(filter: Filter): Node
+}

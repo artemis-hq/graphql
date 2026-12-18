@@ -11,29 +11,17 @@ use artemis_server::Timer;
 /// request does not provide a custom timer. You can also pass `TokioTimer`
 /// directly to [`artemis_server::ServerBuilder::timer`] (for example when
 /// testing `Server::execute` directly under `tokio::time::pause()`).
-#[cfg(any(feature = "sse", feature = "ws"))]
 #[derive(Debug, Clone, Copy, Default)]
 pub struct TokioTimer;
 
-#[cfg(any(feature = "sse", feature = "ws"))]
 impl Timer for TokioTimer {
     fn sleep(&self, duration: std::time::Duration) -> artemis_core::BoxFuture<'static, ()> {
         Box::pin(tokio::time::sleep(duration))
     }
 }
 
-/// Shared `TokioTimer` handle when tokio is enabled (`sse` or `ws` feature),
-/// or `None` when built with `--no-default-features` (falling back to
-/// `artemis-core`'s built-in `std` timer).
-#[allow(clippy::unnecessary_wraps)]
-pub(crate) fn transport_timer() -> Option<Arc<dyn Timer>> {
-    #[cfg(any(feature = "sse", feature = "ws"))]
-    {
-        static SHARED: std::sync::OnceLock<Arc<dyn Timer>> = std::sync::OnceLock::new();
-        Some(Arc::clone(SHARED.get_or_init(|| Arc::new(TokioTimer))))
-    }
-    #[cfg(not(any(feature = "sse", feature = "ws")))]
-    {
-        None
-    }
+/// Shared [`TokioTimer`] handle.
+pub(crate) fn transport_timer() -> Arc<dyn Timer> {
+    static SHARED: std::sync::OnceLock<Arc<dyn Timer>> = std::sync::OnceLock::new();
+    Arc::clone(SHARED.get_or_init(|| Arc::new(TokioTimer)))
 }

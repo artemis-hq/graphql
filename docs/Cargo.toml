@@ -26,4 +26,4 @@ artemis-test = { workspace = true, features = ["ws"] }
 axum = { workspace = true, features = ["http1", "tokio"] }
 opentelemetry = { workspace = true }
 opentelemetry_sdk = { workspace = true }
-tokio = { workspace = true, features = ["net"] }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time", "net"] }

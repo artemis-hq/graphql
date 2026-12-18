@@ -9,8 +9,6 @@ repository.workspace = true
 readme = "README.md"
 keywords = ["graphql", "macros"]
 categories = ["development-tools::procedural-macro-helpers"]
-# The benches need the unpublished `artemis-bench` crate.
-exclude = ["benches/"]
 
 [lints]
 workspace = true

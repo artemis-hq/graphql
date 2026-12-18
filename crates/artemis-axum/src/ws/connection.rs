@@ -1407,7 +1407,7 @@ fn subscribe(config: &Config, mut request: Request) -> OpState {
             || request.deadline.is_some()
             || config.server.timeout().is_some())
     {
-        request.timer = crate::timer::transport_timer();
+        request.timer = Some(crate::timer::transport_timer());
     }
     let server = config.server.clone();
     OpState::Subscribing(Box::pin(async move { server.subscribe(request).await }))

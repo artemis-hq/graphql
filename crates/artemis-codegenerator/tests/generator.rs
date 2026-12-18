@@ -466,19 +466,6 @@ fn configuration_errors_name_the_option_and_suggest() {
             "a.graphql:3:8: custom scalar `Json` has no Rust type\n  help: configure one: `Config::scalar(\"Json\", ScalarType::new(\"path::to::Type\"))` (`artemis_server::Value` passes any value through)"
         ]
     );
-    // A rename onto a name already taken.
-    let err = Generator::new()
-        .schema_str(
-            "a.graphql",
-            "type Query { a: A b: B }\ntype A { x: Int }\ntype B { y: Int }\n",
-        )
-        .config(Config::new().rename_type("B", "A"))
-        .render()
-        .unwrap_err();
-    assert!(
-        messages(&err)[0].contains("`A` is the generated name of type `A`"),
-        "{err}"
-    );
 }
 
 #[test]

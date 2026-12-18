@@ -198,5 +198,4 @@ pub use response::GraphQLResponse;
 pub use service::DEFAULT_SSE_KEEP_ALIVE;
 pub use service::{DEFAULT_BODY_LIMIT, GraphQL};
 pub use shutdown::Shutdown;
-#[cfg(any(feature = "sse", feature = "ws"))]
 pub use timer::TokioTimer;

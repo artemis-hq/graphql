@@ -23,9 +23,9 @@ that graphql-java, java-dataloader, federation-jvm and DGS play on the JVM.
 | [`artemis-dataloader`](crates/artemis-dataloader) | Runtime-agnostic batching and caching with explicit dispatch (std only) |
 | [`artemis-federation`](crates/artemis-federation) | Apollo Federation 2 subgraph support: `@link`, the federation directives, `_service` and `_entities` |
 | [`artemis-server`](crates/artemis-server) | The shared server runtime: schema loading, resolver registration with startup checks, context, per-request dataloaders, entities, scalars, directives and error mapping |
-| [`artemis-schema-first`](crates/artemis-schema-first) | Schema-first proc macros (`#[resolvers]`, `#[entity]`) and the unified data-type derives (`SimpleObject`, `InputObject`, `Enum`, `Scalar`), checked against the SDL at compile time |
-| [`artemis-code-first`](crates/artemis-code-first) | Code-first schema construction: `#[object]`, `Union`, `Interface`, re-exports of the unified derives (`SimpleObject`, `InputObject`, `Enum`, `Scalar`), and runtime `Schema` / `TypeRegistry` |
-| [`artemis-code-first-macros`](crates/artemis-code-first-macros) | Code-first proc macros (`#[object]`, `Union`, `Interface`); a lockstep implementation detail re-exported by `artemis-code-first` |
+| [`artemis-schema-first`](crates/artemis-schema-first) | Schema-first proc macros (`#[resolvers]`, `#[entity]`) and the six unified data-type derives (`SimpleObject`, `InputObject`, `Enum`, `Scalar`, `Union`, `Interface`), checked against the SDL at compile time |
+| [`artemis-code-first`](crates/artemis-code-first) | Code-first schema construction: `#[object]`, re-exports of the six unified derives (`SimpleObject`, `InputObject`, `Enum`, `Scalar`, `Union`, `Interface`), and runtime `Schema` / `TypeRegistry` |
+| [`artemis-code-first-macros`](crates/artemis-code-first-macros) | Code-first proc macro (`#[object]`); a lockstep implementation detail re-exported by `artemis-code-first` |
 | [`artemis-macros-impl`](crates/artemis-macros-impl) | Shared proc-macro expansion logic (a lockstep implementation detail of `artemis-schema-first` and `artemis-code-first-macros`) |
 | [`artemis-codegenerator`](crates/artemis-codegenerator) | `build.rs` code generation: Rust types and resolver traits from SDL |
 | [`artemis-axum`](crates/artemis-axum) | Transports on axum: GraphQL over HTTP, SSE, WebSocket (`graphql-transport-ws`), multipart incremental delivery |
@@ -105,7 +105,7 @@ Then [getting started](docs/getting-started.md) goes further.
 
 ## Four ways to write a subgraph
 
-All four generate the same `ServerBuilder` calls and share **one set of data-type derives** (`SimpleObject`, `InputObject`, `Enum`, `Scalar` — canonically exported by `artemis-schema-first` and re-exported by `artemis-code-first`). A type that derives `SimpleObject` (or `InputObject`, `Enum`, `Scalar`) once emits both value conversions and `artemis_server::schema` metadata, so it can be returned from runtime closures and `#[resolvers]` functions, bound in codegen with `Config::map_type`, and registered directly in a `artemis_code_first::Schema` without duplicating structs. `examples/subgraph`, `examples/subgraph-macros`, `examples/subgraph-codegen` and `examples/subgraph-code-first` all share the same domain types and dataloaders from `examples/subgraph`, and their tests check that all four answer every request identically.
+All four generate the same `ServerBuilder` calls and share **one set of six data-type derives** (`SimpleObject`, `InputObject`, `Enum`, `Scalar`, `Union`, `Interface` — canonically exported by `artemis-schema-first` and re-exported by `artemis-code-first`). A type that derives `SimpleObject` (or `InputObject`, `Enum`, `Scalar`, `Union`, `Interface`) once emits both value conversions and `artemis_server::schema` metadata, so it can be returned from runtime closures and `#[resolvers]` functions, bound in codegen with `Config::map_type`, and registered directly in a `artemis_code_first::Schema` without duplicating structs. `examples/subgraph`, `examples/subgraph-macros`, `examples/subgraph-codegen` and `examples/subgraph-code-first` all share the same domain types and dataloaders from `examples/subgraph`, and their tests check that all four answer every request identically.
 
 1. **The runtime API.** Closures registered with `ServerBuilder` (`query`,
    `resolver`, `entity_loader`, …), returning typed `SimpleObject` structs
@@ -113,19 +113,19 @@ All four generate the same `ServerBuilder` calls and share **one set of data-typ
    Checked against the SDL at startup.
 2. **Schema-first macros (`artemis-schema-first`).** `#[resolvers]` on an
    `impl` block with typed arguments and typed parents (`#[parent] p: &T`),
-   plus the unified derives (`SimpleObject`, `InputObject`, `Enum`, `Scalar`).
-   Checked at compile time when `[package.metadata.artemis] schema` points at
-   the SDL.
+   plus the six unified derives (`SimpleObject`, `InputObject`, `Enum`,
+   `Scalar`, `Union`, `Interface`). Checked at compile time when
+   `[package.metadata.artemis] schema` points at the SDL.
 3. **Code generation (`artemis-codegenerator`).** `build.rs` generates
    types and one resolver trait per type from SDL (or binds existing
    `SimpleObject` domain structs via `Config::map_type`), so a missing or
    mistyped resolver does not compile.
 4. **Code-first (`artemis-code-first`).** Define objects (`#[object]`),
-   unions (`Union`), interfaces (`Interface`), federation directives and
-   resolvers in Rust alongside the same `SimpleObject`, `InputObject`, `Enum`
-   and `Scalar` derives (emitting AST and registrations for `ServerBuilder`,
-   with `.to_sdl()` export, `#[object(extends)]` and `.external_type::<T>()`
-   for hybrid subgraphs).
+   federation directives and resolvers in Rust alongside the six unified
+   derives (`SimpleObject`, `InputObject`, `Enum`, `Scalar`, `Union`,
+   `Interface`), emitting AST and registrations for `ServerBuilder`, with
+   `.to_sdl()` export, `#[object(extends)]` and `.external_type::<T>()`
+   for hybrid subgraphs.
 
 See [schema-first resolvers](docs/resolvers.md) and
 [code-first schemas](docs/code-first.md).
@@ -134,10 +134,11 @@ See [schema-first resolvers](docs/resolvers.md) and
 
 | Crate | Feature | Default | Adds |
 |---|---|---|---|
-| `artemis-code-first` | `macros` | **on** | re-exports `#[object]`, `Union`, `Interface` and the unified derives (`SimpleObject`, `InputObject`, `Enum`, `Scalar`) |
-| `artemis-axum` | `sse` | **on** | GraphQL over SSE on the `GraphQL` service (adds tokio's timer) |
+| `artemis-code-first` | `macros` | **on** | re-exports `#[object]` and the six unified derives (`SimpleObject`, `InputObject`, `Enum`, `Scalar`, `Union`, `Interface`) |
+| `artemis-axum` | `sse` | **on** | GraphQL over SSE on the `GraphQL` service (adds the SSE response body and keep-alive loop; `TokioTimer` is always available) |
 | `artemis-axum` | `ws` | off | `artemis_axum::ws`: `graphql-transport-ws` (adds axum's WebSocket stack) |
 | `artemis-axum` | `graphiql` | off | a GraphiQL page for browsers (loaded from a CDN) |
+| `artemis-opentelemetry` | `http` | **on** | `extract_from_headers` / `extract_from_header_map` helpers for `http::HeaderMap` |
 | `artemis-test` | `http` | off | `artemis_test::http`: in-process HTTP, SSE and multipart |
 | `artemis-test` | `ws` | off | `artemis_test::ws`: an in-memory WebSocket client (implies `http`) |
 

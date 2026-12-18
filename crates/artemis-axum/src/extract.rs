@@ -385,7 +385,7 @@ impl GraphQLRequest {
                         || self.request.deadline.is_some()
                         || server.timeout().is_some())
                 {
-                    self.request.timer = crate::timer::transport_timer();
+                    self.request.timer = Some(crate::timer::transport_timer());
                 }
                 let response = if params::unsupported_persisted(&self.request, server) {
                     persisted_query_not_supported_response()

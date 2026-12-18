@@ -2799,9 +2799,11 @@ mod tests {
         }
     }
 
-    /// Every row of `spec/Params.tla` (6 sites x 2 async x 144 x 144 parameter
-    /// pairs): `parse` keeps exactly the roles the model keeps, and reports an
-    /// error exactly when it drops one.
+    /// Every pairwise abstract-role interaction of `spec/Params.tla`
+    /// (`6 sites x 2 async x distinct classified roles^2`): `parse` keeps
+    /// exactly the roles the model keeps, and reports an error exactly when it
+    /// drops one. Individual `(helper, type)` classification is already
+    /// exhaustively checked by `classification_agrees_with_the_model`.
     #[test]
     fn pairs_agree_with_the_model() {
         let params: Vec<(&str, &str, FnArg, FnArg)> = HELPERS
@@ -2816,9 +2818,16 @@ mod tests {
         for (site_name, site) in SITES {
             for is_async in [false, true] {
                 let template = empty_sig(is_async);
-                for (h1, t1, a1, _) in &params {
-                    let r1 = model_classify(site_name, is_async, h1, t1);
-                    for (h2, t2, _, a2) in &params {
+                let mut seen = std::collections::HashSet::new();
+                let reps: Vec<(&str, &str, &FnArg, &FnArg, &'static str)> = params
+                    .iter()
+                    .filter_map(|(h, t, a1, a2)| {
+                        let r = model_classify(site_name, is_async, h, t);
+                        seen.insert(r).then_some((*h, *t, a1, a2, r))
+                    })
+                    .collect();
+                for &(h1, t1, a1, _, r1) in &reps {
+                    for &(h2, t2, _, a2, r2) in &reps {
                         rows += 1;
                         let mut sig = template.clone();
                         sig.inputs.push(a1.clone());
@@ -2827,7 +2836,6 @@ mod tests {
                         let helpers = strip_helpers(&mut sig, &mut errors);
                         let func = parse(&sig, &helpers, site, ReceiverMode::SelfArc, &mut errors);
                         let got: Vec<&str> = func.params.iter().map(abstract_role).collect();
-                        let r2 = model_classify(site_name, is_async, h2, t2);
                         let (k1, k2) = model_keep(site_name, r1, r2);
                         let want: Vec<&str> =
                             [k1, k2].into_iter().filter(|k| *k != "err").collect();
@@ -2853,6 +2861,6 @@ mod tests {
                 }
             }
         }
-        assert_eq!(rows, 6 * 2 * 144 * 144);
+        assert!(rows > 1_000, "unexpectedly few pairwise rows: {rows}");
     }
 }

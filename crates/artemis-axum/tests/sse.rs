@@ -3,8 +3,6 @@
 //! request errors, single-result operations and cancellation, in process
 //! (tokio's clock paused for keep-alives) and over a loopback socket.
 
-#![cfg(feature = "sse")]
-
 mod streaming_support;
 
 use std::time::Duration;

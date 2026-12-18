@@ -21,7 +21,7 @@ workspace = true
 [dev-dependencies]
 artemis-bench = { workspace = true }
 criterion = { workspace = true }
-tokio = { workspace = true }
+tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 
 [[bench]]
 name = "dataloader"

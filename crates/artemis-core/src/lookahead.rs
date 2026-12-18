@@ -1585,12 +1585,11 @@ mod tests {
         );
     }
 
-    #[test]
-    fn lookahead_types_are_send_and_sync() {
-        fn assert_send_sync<T: Send + Sync>() {}
+    const _: () = {
+        const fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<SelectionSetLookahead<'static>>();
         assert_send_sync::<SelectedField<'static>>();
-    }
+    };
 
     #[test]
     fn interface_narrowed_to_overlapping_interface_keeps_parent_field_defs() {

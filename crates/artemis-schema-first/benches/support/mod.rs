@@ -6,7 +6,6 @@
 #![allow(
     dead_code,
     unreachable_pub,
-    clippy::missing_panics_doc,
     clippy::unnecessary_wraps,
     clippy::unused_async,
     clippy::unused_async_trait_impl

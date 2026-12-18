@@ -149,7 +149,7 @@ First alpha prerelease on crates.io (`MIT OR Apache-2.0`).
   extraction, federation helpers, deterministic stream collection, an
   incremental payload merge, a dependency-free `block_on`, and in-process
   HTTP, SSE, multipart and WebSocket clients that check the protocols they
-  read (features `axum`, `ws`).
+  read (features `http`, `ws`).
 - Guides under `docs/`, compiled as doc tests, and a README per crate.
 - Package metadata for publishing (`MIT OR Apache-2.0`), a documentation
   build and a 1.88 MSRV check in CI.

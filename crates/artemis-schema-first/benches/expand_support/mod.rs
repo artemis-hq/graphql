@@ -2,7 +2,7 @@
 //! `expand` (latency) and `expand_allocs` (deterministic allocations and
 //! emitted-code size) benches.
 
-#![allow(dead_code, unreachable_pub, clippy::missing_panics_doc)]
+#![allow(dead_code, unreachable_pub)]
 
 use std::path::PathBuf;
 

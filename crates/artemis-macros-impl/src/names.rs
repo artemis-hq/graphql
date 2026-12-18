@@ -5,7 +5,7 @@
 //!
 //! | Rust | GraphQL | Function |
 //! |---|---|---|
-//! | `fn updated_since` / `updated_since: i64` | `updatedSince` (field, argument, input field) | [`to_camel_case`] |
+//! | `fn updated_since` / `updated_since: i64` | `updatedSince` (field, argument, input field) | [`RenameRule::CamelCase`] |
 //! | `enum Status { InStock }` | `IN_STOCK` (enum value) | [`RenameRule::ScreamingSnakeCase`] |
 //!
 //! Every name can be overridden with an attribute, and derives accept a
@@ -140,7 +140,7 @@ pub(crate) fn strip_raw_owned(ident: String) -> String {
     }
 }
 
-/// [`to_camel_case`] taking ownership of `ident` to avoid re-allocating when
+/// [`RenameRule::CamelCase`] taking ownership of `ident` to avoid re-allocating when
 /// it is already camelCase.
 pub(crate) fn to_camel_case_owned(ident: String) -> String {
     RenameRule::CamelCase.apply_owned(ident)
@@ -317,20 +317,6 @@ fn words(ident: &str) -> Vec<&str> {
         out.push(&part[start..]);
     }
     out
-}
-
-/// The default GraphQL name of a Rust field, function or parameter:
-/// `snake_case` → `camelCase`.
-///
-/// ```
-/// use artemis_macros_impl::names::to_camel_case;
-/// assert_eq!(to_camel_case("updated_since"), "updatedSince");
-/// assert_eq!(to_camel_case("sku"), "sku");
-/// assert_eq!(to_camel_case("r#type"), "type");
-/// assert_eq!(to_camel_case("first_10_items"), "first10Items");
-/// ```
-pub fn to_camel_case(ident: &str) -> String {
-    RenameRule::CamelCase.apply(ident)
 }
 
 /// The candidate closest to `name` (edit distance, case-insensitive), if

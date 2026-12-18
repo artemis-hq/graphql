@@ -1,7 +1,5 @@
 //! Shared fixtures: a small server and in-process HTTP helpers.
 
-#![allow(dead_code, unreachable_pub)]
-
 use std::fmt::Write as _;
 
 use artemis_axum::GraphQL;
@@ -11,13 +9,13 @@ use axum::body::Body;
 use http::{HeaderMap, Method, Request, StatusCode};
 use tower::ServiceExt;
 
-pub const GQL: &str = "application/graphql-response+json; charset=utf-8";
-pub const JSON: &str = "application/json; charset=utf-8";
+pub(crate) const GQL: &str = "application/graphql-response+json; charset=utf-8";
+pub(crate) const JSON: &str = "application/json; charset=utf-8";
 
 /// The `x-user` header value, attached by context hooks.
-pub struct User(pub String);
+pub(crate) struct User(pub(crate) String);
 
-pub fn server() -> Server {
+pub(crate) fn server() -> Server {
     Server::builder()
         .sdl(
             r#"
@@ -54,36 +52,36 @@ pub fn server() -> Server {
         .expect("valid server")
 }
 
-pub fn service() -> GraphQL {
+pub(crate) fn service() -> GraphQL {
     GraphQL::new(server())
 }
 
 /// A decoded HTTP response.
 #[derive(Debug)]
-pub struct Reply {
-    pub status: StatusCode,
-    pub headers: HeaderMap,
-    pub body: String,
+pub(crate) struct Reply {
+    pub(crate) status: StatusCode,
+    pub(crate) headers: HeaderMap,
+    pub(crate) body: String,
 }
 
 impl Reply {
-    pub fn content_type(&self) -> &str {
+    pub(crate) fn content_type(&self) -> &str {
         self.headers
             .get("content-type")
             .map_or("", |v| v.to_str().unwrap())
     }
 
-    pub fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         json::parse(&self.body).unwrap_or_else(|e| panic!("{e}: {}", self.body))
     }
 
     /// `data` (absent → `None`).
-    pub fn data(&self) -> Option<Value> {
+    pub(crate) fn data(&self) -> Option<Value> {
         self.json().as_object().unwrap().get("data").cloned()
     }
 
     /// The `errors[].message`s.
-    pub fn error_messages(&self) -> Vec<String> {
+    pub(crate) fn error_messages(&self) -> Vec<String> {
         self.json()
             .as_object()
             .unwrap()
@@ -106,7 +104,7 @@ impl Reply {
     /// Assert a well-formed GraphQL error response with one error
     /// containing `needle`.
     #[track_caller]
-    pub fn assert_error(&self, status: StatusCode, needle: &str) {
+    pub(crate) fn assert_error(&self, status: StatusCode, needle: &str) {
         assert_eq!(self.status, status, "{}", self.body);
         assert!(self.data().is_none(), "{}", self.body);
         let messages = self.error_messages();
@@ -117,7 +115,7 @@ impl Reply {
     }
 }
 
-pub async fn send<S>(svc: S, request: Request<Body>) -> Reply
+pub(crate) async fn send<S>(svc: S, request: Request<Body>) -> Reply
 where
     S: tower::Service<Request<Body>, Response = axum::response::Response>,
     S::Error: std::fmt::Debug,
@@ -135,8 +133,34 @@ where
     }
 }
 
+/// Send `request` and parse the full response body as JSON.
+pub(crate) async fn send_json<S>(svc: S, request: Request<Body>) -> (StatusCode, HeaderMap, Value)
+where
+    S: tower::Service<Request<Body>, Response = axum::response::Response>,
+    S::Error: std::fmt::Debug,
+{
+    let reply = send(svc, request).await;
+    let body = reply.json();
+    (reply.status, reply.headers, body)
+}
+
+/// Send `request` and return the status, `content-type` header, and streaming body.
+pub(crate) async fn send_stream<S>(svc: S, request: Request<Body>) -> (StatusCode, String, Body)
+where
+    S: tower::Service<Request<Body>, Response = axum::response::Response>,
+    S::Error: std::fmt::Debug,
+{
+    let response = svc.oneshot(request).await.expect("infallible");
+    let (parts, body) = response.into_parts();
+    let content_type = parts
+        .headers
+        .get("content-type")
+        .map_or(String::new(), |v| v.to_str().unwrap().to_owned());
+    (parts.status, content_type, body)
+}
+
 /// A POST with an `application/json` body and optional `Accept`.
-pub fn post(body: &str, accept: Option<&str>) -> Request<Body> {
+pub(crate) fn post(body: &str, accept: Option<&str>) -> Request<Body> {
     let mut b = Request::post("/graphql").header("content-type", "application/json");
     if let Some(a) = accept {
         b = b.header("accept", a);
@@ -145,7 +169,7 @@ pub fn post(body: &str, accept: Option<&str>) -> Request<Body> {
 }
 
 /// A GET with a raw query string and optional `Accept`.
-pub fn get(query_string: &str, accept: Option<&str>) -> Request<Body> {
+pub(crate) fn get(query_string: &str, accept: Option<&str>) -> Request<Body> {
     let mut b = Request::builder()
         .method(Method::GET)
         .uri(format!("/graphql?{query_string}"));
@@ -156,7 +180,7 @@ pub fn get(query_string: &str, accept: Option<&str>) -> Request<Body> {
 }
 
 /// Percent-encode a query-string component.
-pub fn enc(s: &str) -> String {
+pub(crate) fn enc(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
@@ -168,10 +192,10 @@ pub fn enc(s: &str) -> String {
     out
 }
 
-pub async fn post_reply(body: &str, accept: Option<&str>) -> Reply {
+pub(crate) async fn post_reply(body: &str, accept: Option<&str>) -> Reply {
     send(service(), post(body, accept)).await
 }
 
-pub async fn get_reply(query_string: &str, accept: Option<&str>) -> Reply {
+pub(crate) async fn get_reply(query_string: &str, accept: Option<&str>) -> Reply {
     send(service(), get(query_string, accept)).await
 }

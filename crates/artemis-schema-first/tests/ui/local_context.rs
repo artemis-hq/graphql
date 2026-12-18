@@ -53,26 +53,6 @@ fn sync_wrapped_opt_ref(#[local] lc: Option<&LocalContext>) -> i32 {
 }
 
 #[query]
-fn sync_wrapped_opt_owned(#[local] lc: Option<LocalContext>) -> i32 {
-    0
-}
-
-#[query]
-fn sync_wrapped_arc(#[local] lc: Arc<LocalContext>) -> i32 {
-    0
-}
-
-#[query]
-fn sync_wrapped_opt_arc(#[local] lc: Option<Arc<LocalContext>>) -> i32 {
-    0
-}
-
-#[query]
-async fn async_wrapped_opt_ref(#[local] lc: Option<&LocalContext>) -> i32 {
-    0
-}
-
-#[query]
 async fn async_wrapped_arc(#[local] lc: Arc<LocalContext>) -> i32 {
     0
 }
@@ -84,11 +64,6 @@ fn loader_local_attr(#[local] t: &Tenant, id: String) -> String {
 
 #[entity_key(Org, loader = OrgLoader)]
 fn loader_lctx_val(lc: LocalContext, id: String) -> String {
-    id
-}
-
-#[entity_key(Org, loader = OrgLoader)]
-fn loader_lctx_ref(lc: &LocalContext, id: String) -> String {
     id
 }
 

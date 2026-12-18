@@ -9,9 +9,9 @@ and `artemis-schema-first` in a hybrid subgraph.
 Like every layer of Artemis, the runtime API (`GraphQLType`, `OutputType`,
 `InputType`, `TypeRegistry`, `Schema`, with shared schema metadata
 living in `artemis_server::schema`) comes first: under the default `macros`
-feature, this crate re-exports `#[object]`, `Union` and `Interface` alongside
-the unified `SimpleObject`, `InputObject`, `Enum` and `Scalar` derives from
-`artemis-schema-first`.
+feature, this crate re-exports `#[object]` alongside all six unified derives
+(`SimpleObject`, `InputObject`, `Enum`, `Scalar`, `Union` and `Interface`)
+from `artemis-schema-first`.
 
 Part of [Artemis](https://github.com/artemis-hq/graphql), a Rust GraphQL
 stack for federation subgraphs. See the

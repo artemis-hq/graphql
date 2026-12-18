@@ -26,12 +26,13 @@ crates.io before it is uploaded:
 four examples are `publish = false`.
 
 Dev-dependency cycles are broken with versionless path dependencies, which
-`cargo package` drops. These are `artemis-server` / `artemis-federation` →
-`artemis-test`. Keep them versionless. A versioned dev-dependency on a crate
-that is published later makes the earlier crate fail to package.
-(`artemis-server` does not depend on `artemis-schema-first`, so
-`artemis-server` publishes first and `artemis-schema-first`'s dev-dependency
-on `artemis-server` stays versioned.)
+`cargo package` drops. These are `artemis-server` → `artemis-schema-first` and
+`artemis-server` / `artemis-federation` → `artemis-test`. Keep them
+versionless. A versioned dev-dependency on a crate that is published later
+makes the earlier crate fail to package. (`artemis-server` publishes before
+`artemis-schema-first`, so `artemis-server`'s dev-dependency on
+`artemis-schema-first` is versionless while `artemis-schema-first`'s
+dev-dependency on `artemis-server` stays versioned.)
 
 ## Steps
 
