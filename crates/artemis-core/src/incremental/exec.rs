@@ -516,6 +516,334 @@ impl Drop for StreamBatchHandoff<'_> {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Explicit initial/group execute handoff across `wrap_execute` `.await`
+// (model-checked in crates/artemis-core/spec/IncrementalExecuteHandoff.tla)
+// ---------------------------------------------------------------------------
+
+/// Which incremental execution unit is crossing `run_execute_chain`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExecuteUnitKind {
+    /// Root operation initial result (`run_initial`).
+    Initial,
+    /// Deferred grouped field set (`run_group_instrumented`).
+    Group,
+}
+
+/// Abstract lifecycle phase of [`IncrementalExecuteHandoff`], used by
+/// [`execute_handoff_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExecuteHandoffPhase {
+    /// Before the base execution future has started polling.
+    Pending,
+    /// The base execution future started polling and has not finished yet (or
+    /// was cancelled/unwound before storing its records).
+    Running,
+    /// The base execution future completed and deposited its discovered
+    /// `Vec<NewRecord>`.
+    Completed,
+    /// Post-`run_execute_chain` collection (or outer future drop) has consumed
+    /// the handoff state.
+    Collected,
+}
+
+/// Whether the final `ExecutionResponse::data` returned by `run_execute_chain`
+/// is a GraphQL object (`Some(Value::Object(_))`) or not (`None`,
+/// `Some(Value::Null)`, or any other non-object `Value`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExecuteResponseDataKind {
+    /// `Some(Value::Object(_))`.
+    Object,
+    /// `None`, `Some(Value::Null)`, or any non-object `Some(Value::_)`.
+    NonObject,
+}
+
+impl ExecuteResponseDataKind {
+    #[inline]
+    const fn of(data: Option<&Value>) -> Self {
+        match data {
+            Some(Value::Object(_)) => Self::Object,
+            _ => Self::NonObject,
+        }
+    }
+}
+
+/// Event driving [`execute_handoff_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExecuteHandoffEvent {
+    /// Base execution future entered its first poll.
+    BodyStart,
+    /// Base execution body finished and deposits `Vec<NewRecord>`.
+    BodyFinish,
+    /// `run_execute_chain` returned and the unit reconciles records and
+    /// response shape against the final `ExecutionResponse::data`.
+    Collect {
+        unit: ExecuteUnitKind,
+        data: ExecuteResponseDataKind,
+    },
+    /// The outer `run_initial` / `run_group_instrumented` future was dropped
+    /// before `Collect` ran.
+    OuterDrop,
+}
+
+/// Pure decision returned by [`execute_handoff_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExecuteHandoffAction {
+    /// Mark the body as actively executing (`Pending -> Running`).
+    MarkRunning,
+    /// Store discovered `Vec<NewRecord>` into `Completed`.
+    StoreRecords,
+    /// `wrap_execute` short-circuited without polling the body: deliver empty
+    /// records (failing a `Group` with `None` data when `fail_group` is set).
+    CollectShortCircuited { fail_group: bool },
+    /// `wrap_execute` started polling the body and cancelled/dropped it (or
+    /// caught an unwind) before completion: deliver empty records (failing a
+    /// `Group` with `None` data when `fail_group` is set).
+    CollectCancelled { fail_group: bool },
+    /// Body completed and final `response.data` is `Some(Value::Object(_))`:
+    /// re-filter stored `Vec<NewRecord>` against the final `response.data` so
+    /// only records reachable with matching JSON value kinds survive.
+    CollectFilterRecords,
+    /// Body completed, but `wrap_execute` replaced/cleared `response.data` to
+    /// `None`, `Some(Value::Null)`, or a non-object value: drop all stored
+    /// records (and any live `ItemStream`s) and fail a `Group` when
+    /// `fail_group` is set.
+    CollectDropRecords { fail_group: bool },
+    /// Outer future dropped: drop whatever the current state owns.
+    DropOwned,
+}
+
+/// Pure 28-pair transition table for the [`IncrementalExecuteHandoff`] state
+/// machine, matching `HandoffTransition(phase, ev)` in
+/// `crates/artemis-core/spec/IncrementalExecuteHandoff.tla`.
+/// Returns `None` for impossible `(ExecuteHandoffPhase, ExecuteHandoffEvent)` pairs.
+pub(crate) const fn execute_handoff_transition(
+    phase: ExecuteHandoffPhase,
+    event: ExecuteHandoffEvent,
+) -> Option<(ExecuteHandoffPhase, ExecuteHandoffAction)> {
+    use ExecuteHandoffAction as A;
+    use ExecuteHandoffEvent as E;
+    use ExecuteHandoffPhase as P;
+    use ExecuteResponseDataKind as D;
+    use ExecuteUnitKind as U;
+
+    Some(match (phase, event) {
+        (P::Pending, E::BodyStart) => (P::Running, A::MarkRunning),
+        (P::Pending, E::Collect { unit, data }) => (
+            P::Collected,
+            A::CollectShortCircuited {
+                fail_group: matches!((unit, data), (U::Group, D::NonObject)),
+            },
+        ),
+        (P::Running, E::BodyFinish) => (P::Completed, A::StoreRecords),
+        (P::Running, E::Collect { unit, data }) => (
+            P::Collected,
+            A::CollectCancelled {
+                fail_group: matches!((unit, data), (U::Group, D::NonObject)),
+            },
+        ),
+        (
+            P::Completed,
+            E::Collect {
+                data: D::Object, ..
+            },
+        ) => (P::Collected, A::CollectFilterRecords),
+        (
+            P::Completed,
+            E::Collect {
+                unit,
+                data: D::NonObject,
+            },
+        ) => (
+            P::Collected,
+            A::CollectDropRecords {
+                fail_group: matches!(unit, U::Group),
+            },
+        ),
+        (P::Pending | P::Running | P::Completed, E::OuterDrop) => (P::Collected, A::DropOwned),
+        _ => return None,
+    })
+}
+
+/// Inner payload of [`IncrementalExecuteHandoff`], separated so
+/// [`IncrementalExecuteHandoff`] can implement [`Drop`] while moving owned
+/// payloads out of `self.0`.
+enum ExecuteHandoffState<'a> {
+    Pending,
+    Running,
+    Completed(Vec<NewRecord<'a>>),
+    Collected,
+}
+
+/// Explicit single-owner handoff state for `run_initial` and
+/// `run_group_instrumented` across `run_execute_chain(...).await`.
+struct IncrementalExecuteHandoff<'a>(ExecuteHandoffState<'a>);
+
+impl<'a> IncrementalExecuteHandoff<'a> {
+    const fn pending() -> Self {
+        Self(ExecuteHandoffState::Pending)
+    }
+
+    const fn phase(&self) -> ExecuteHandoffPhase {
+        match &self.0 {
+            ExecuteHandoffState::Pending => ExecuteHandoffPhase::Pending,
+            ExecuteHandoffState::Running => ExecuteHandoffPhase::Running,
+            ExecuteHandoffState::Completed(_) => ExecuteHandoffPhase::Completed,
+            ExecuteHandoffState::Collected => ExecuteHandoffPhase::Collected,
+        }
+    }
+
+    fn mark_running(&mut self) {
+        let phase = self.phase();
+        let (next_phase, action) =
+            execute_handoff_transition(phase, ExecuteHandoffEvent::BodyStart)
+                .unwrap_or_else(|| panic!("invalid execute handoff: {phase:?} on BodyStart"));
+        debug_assert_eq!(next_phase, ExecuteHandoffPhase::Running);
+        debug_assert_eq!(action, ExecuteHandoffAction::MarkRunning);
+        self.0 = ExecuteHandoffState::Running;
+    }
+
+    fn store_records(&mut self, records: Vec<NewRecord<'a>>) {
+        let phase = self.phase();
+        let (next_phase, action) =
+            execute_handoff_transition(phase, ExecuteHandoffEvent::BodyFinish)
+                .unwrap_or_else(|| panic!("invalid execute handoff: {phase:?} on BodyFinish"));
+        debug_assert_eq!(next_phase, ExecuteHandoffPhase::Completed);
+        debug_assert_eq!(action, ExecuteHandoffAction::StoreRecords);
+        self.0 = ExecuteHandoffState::Completed(records);
+    }
+
+    fn collect_initial(mut self, response: &mut ExecutionResponse) -> Vec<NewRecord<'a>> {
+        let phase = self.phase();
+        let data_kind = ExecuteResponseDataKind::of(response.data.as_ref());
+        let (next_phase, action) = execute_handoff_transition(
+            phase,
+            ExecuteHandoffEvent::Collect {
+                unit: ExecuteUnitKind::Initial,
+                data: data_kind,
+            },
+        )
+        .unwrap_or_else(|| {
+            panic!("invalid execute handoff: {phase:?} on Collect(Initial, {data_kind:?})")
+        });
+        debug_assert_eq!(next_phase, ExecuteHandoffPhase::Collected);
+        // Clear any placeholder `IncrementalParts { has_next: true }` set by
+        // `run_initial_body` for `on_execute_end` (e.g. `CacheControlInstrumentation`).
+        // `publish` builds the real `IncrementalParts` via `PayloadBuilder::initial`
+        // iff `graph.has_next()` is true; otherwise `InitialComplete` must have
+        // `incremental == None`.
+        response.incremental = None;
+        match (
+            std::mem::replace(&mut self.0, ExecuteHandoffState::Collected),
+            action,
+        ) {
+            (
+                ExecuteHandoffState::Completed(mut records),
+                ExecuteHandoffAction::CollectFilterRecords,
+            ) => {
+                filter_reachable_records(&mut records, &[], response.data.as_ref(), None);
+                records
+            }
+            (
+                ExecuteHandoffState::Completed(records),
+                ExecuteHandoffAction::CollectDropRecords { fail_group },
+            ) => {
+                debug_assert!(!fail_group);
+                drop(records);
+                Vec::new()
+            }
+            (
+                ExecuteHandoffState::Pending,
+                ExecuteHandoffAction::CollectShortCircuited { fail_group },
+            )
+            | (
+                ExecuteHandoffState::Running,
+                ExecuteHandoffAction::CollectCancelled { fail_group },
+            ) => {
+                debug_assert!(!fail_group);
+                Vec::new()
+            }
+            _ => unreachable!("phase and action verified by execute_handoff_transition"),
+        }
+    }
+
+    fn collect_group(
+        mut self,
+        root_path: &[PathSegment],
+        data: Option<Value>,
+    ) -> (Option<OrderedMap<String, Value>>, Vec<NewRecord<'a>>) {
+        let phase = self.phase();
+        let data_kind = ExecuteResponseDataKind::of(data.as_ref());
+        let (next_phase, action) = execute_handoff_transition(
+            phase,
+            ExecuteHandoffEvent::Collect {
+                unit: ExecuteUnitKind::Group,
+                data: data_kind,
+            },
+        )
+        .unwrap_or_else(|| {
+            panic!("invalid execute handoff: {phase:?} on Collect(Group, {data_kind:?})")
+        });
+        debug_assert_eq!(next_phase, ExecuteHandoffPhase::Collected);
+        match (
+            std::mem::replace(&mut self.0, ExecuteHandoffState::Collected),
+            action,
+        ) {
+            (
+                ExecuteHandoffState::Completed(mut records),
+                ExecuteHandoffAction::CollectFilterRecords,
+            ) => {
+                filter_reachable_records(&mut records, root_path, data.as_ref(), None);
+                let Some(Value::Object(map)) = data else {
+                    unreachable!("CollectFilterRecords requires Value::Object data");
+                };
+                (Some(map), records)
+            }
+            (
+                ExecuteHandoffState::Completed(records),
+                ExecuteHandoffAction::CollectDropRecords { fail_group },
+            ) => {
+                debug_assert!(fail_group);
+                drop(records);
+                (None, Vec::new())
+            }
+            (
+                ExecuteHandoffState::Pending,
+                ExecuteHandoffAction::CollectShortCircuited { fail_group },
+            )
+            | (
+                ExecuteHandoffState::Running,
+                ExecuteHandoffAction::CollectCancelled { fail_group },
+            ) => {
+                let obj = if fail_group {
+                    None
+                } else {
+                    match data {
+                        Some(Value::Object(map)) => Some(map),
+                        _ => unreachable!("!fail_group requires Value::Object data"),
+                    }
+                };
+                (obj, Vec::new())
+            }
+            _ => unreachable!("phase and action verified by execute_handoff_transition"),
+        }
+    }
+}
+
+impl Drop for IncrementalExecuteHandoff<'_> {
+    fn drop(&mut self) {
+        let phase = self.phase();
+        if phase != ExecuteHandoffPhase::Collected {
+            let (next_phase, action) =
+                execute_handoff_transition(phase, ExecuteHandoffEvent::OuterDrop)
+                    .unwrap_or_else(|| panic!("invalid execute handoff: {phase:?} on OuterDrop"));
+            debug_assert_eq!(next_phase, ExecuteHandoffPhase::Collected);
+            debug_assert_eq!(action, ExecuteHandoffAction::DropOwned);
+            self.0 = ExecuteHandoffState::Collected;
+        }
+    }
+}
+
 /// A stream discovered by a unit: a `@stream` list field past its
 /// `initialCount`.
 pub(crate) struct StreamRecord<'a> {
@@ -652,11 +980,7 @@ impl<'a> Unit<'a> {
             .records
             .into_inner()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if !records.is_empty() {
-            records.retain(|r| {
-                root.is_some_and(|data| reachable(data, &r.path()[root_path.len()..], item_offset))
-            });
-        }
+        filter_reachable_records(&mut records, root_path, root, item_offset);
         (
             self.ctx.errors.into_errors(),
             self.ctx.response_headers.into_headers(),
@@ -687,9 +1011,52 @@ fn has_pending_incremental(records: &[NewRecord<'_>]) -> bool {
         .any(|r| matches!(r, NewRecord::Group(_) | NewRecord::Stream(_)))
 }
 
-/// `true` if `rel` leads from `root` to a non-null value (the first segment
-/// indexes stream items from `item_offset` when set).
-fn reachable(root: &Value, rel: &[PathSegment], item_offset: Option<usize>) -> bool {
+/// Filter `records` in place, retaining only records whose path is reachable
+/// from `root` (rooted at `root_path`, with optional list `item_offset`) and
+/// resolves to a matching GraphQL container kind (`Value::Object` for deferred
+/// fragments/groups, `Value::List` for streams). Unreachable records (and any
+/// live `ItemStream`s they own) are dropped immediately.
+fn filter_reachable_records(
+    records: &mut Vec<NewRecord<'_>>,
+    root_path: &[PathSegment],
+    root: Option<&Value>,
+    item_offset: Option<usize>,
+) {
+    if records.is_empty() {
+        return;
+    }
+    let Some(data) = root else {
+        records.clear();
+        return;
+    };
+    records.retain(|r| record_reachable(data, r, root_path, item_offset));
+}
+
+fn record_reachable(
+    root: &Value,
+    record: &NewRecord<'_>,
+    root_path: &[PathSegment],
+    item_offset: Option<usize>,
+) -> bool {
+    let Some(rel) = record.path().get(root_path.len()..) else {
+        return false;
+    };
+    let Some(target) = resolve_path(root, rel, item_offset) else {
+        return false;
+    };
+    match record {
+        NewRecord::Fragment(_) | NewRecord::Group(_) => matches!(target, Value::Object(_)),
+        NewRecord::Stream(_) => matches!(target, Value::List(_)),
+    }
+}
+
+/// Resolve `rel` from `root` (the first segment indexes stream items from
+/// `item_offset` when set).
+fn resolve_path<'v>(
+    root: &'v Value,
+    rel: &[PathSegment],
+    item_offset: Option<usize>,
+) -> Option<&'v Value> {
     let mut cur = root;
     for (i, seg) in rel.iter().enumerate() {
         let next = match (seg, cur) {
@@ -703,12 +1070,9 @@ fn reachable(root: &Value, rel: &[PathSegment], item_offset: Option<usize>) -> b
             }
             _ => None,
         };
-        match next {
-            Some(v) => cur = v,
-            None => return false,
-        }
+        cur = next?;
     }
-    !cur.is_null()
+    Some(cur)
 }
 
 fn with_field(path: &[PathSegment], name: &str) -> Vec<PathSegment> {
@@ -788,25 +1152,31 @@ pub(crate) async fn run_initial<'a>(op: &'a OpCtx<'a>, root_value: &'a Value) ->
         info: unit.info(),
         variables: op.variables,
     };
-    let records_slot = Mutex::new(Vec::new());
-    let records_ref = &records_slot;
-    let response = run_execute_chain(
+    let handoff = Mutex::new(IncrementalExecuteHandoff::pending());
+    let handoff_ref = &handoff;
+    let mut response = run_execute_chain(
         op.execute_instrumentations,
         op.request_states,
         op.execute_mask,
         exec_ctx,
         move || async move {
-            let done = run_initial_body(unit, root_value).await;
-            *records_ref
+            handoff_ref
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = done.records;
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .mark_running();
+            let done = run_initial_body(unit, root_value).await;
+            handoff_ref
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .store_records(done.records);
             done.response
         },
     )
     .await;
-    let records = records_slot
+    let records = handoff
         .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .collect_initial(&mut response);
     InitialDone { response, records }
 }
 
@@ -864,9 +1234,10 @@ pub(crate) struct GroupDone<'a> {
     /// Path of the group's parent object, returned from `GroupRecord` so
     /// `Graph` never clones it up front.
     pub(crate) path: Vec<PathSegment>,
-    /// The fields' data, or `None` if a null bubbled to the fragment
-    /// boundary (the fragments fail with `errors`).
-    pub(crate) data: Option<Value>,
+    /// The fields' object data, or `None` if a null bubbled to the fragment
+    /// boundary (or `wrap_execute` returned non-object data; the fragments fail
+    /// with `errors`).
+    pub(crate) data: Option<OrderedMap<String, Value>>,
     pub(crate) errors: Vec<GraphQLError>,
     pub(crate) extensions: OrderedMap<String, Value>,
     pub(crate) records: Vec<NewRecord<'a>>,
@@ -950,7 +1321,7 @@ pub(crate) fn start_group_step<'a>(
                 }
             }
         }
-        let data = (!bubbled).then(|| Value::Object(OrderedMap::from_unique_entries(entries)));
+        let data = (!bubbled).then(|| OrderedMap::from_unique_entries(entries));
         return StepResult::Ready(GroupDone {
             path: record.path,
             data,
@@ -1008,7 +1379,7 @@ pub(crate) fn start_group_step<'a>(
                         let data = (!field_def.ty.is_non_null()).then(|| {
                             let mut map = OrderedMap::with_capacity(1);
                             map.push_unique(key.to_owned(), Value::Null);
-                            Value::Object(map)
+                            map
                         });
                         return StepResult::Ready(GroupDone {
                             path: record.path,
@@ -1130,7 +1501,7 @@ fn finish_single_leaf_group<'a>(
     let data = outcome.map(|v| {
         let mut map = OrderedMap::with_capacity(1);
         map.push_unique(key.to_owned(), v);
-        Value::Object(map)
+        map
     });
     GroupDone {
         path,
@@ -1291,8 +1662,8 @@ async fn run_group_instrumented<'a>(op: &'a OpCtx<'a>, record: GroupRecord<'a>) 
         defer_map,
         ..
     } = record;
-    let records_slot = Mutex::new(Vec::new());
-    let records_ref = &records_slot;
+    let handoff = Mutex::new(IncrementalExecuteHandoff::pending());
+    let handoff_ref = &handoff;
     let path_ref = &path;
     let response = run_execute_chain(
         op.execute_instrumentations,
@@ -1300,6 +1671,10 @@ async fn run_group_instrumented<'a>(op: &'a OpCtx<'a>, record: GroupRecord<'a>) 
         op.execute_mask,
         exec_ctx,
         move || async move {
+            handoff_ref
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .mark_running();
             let result = match execute_fields_step(
                 &unit,
                 parent_type,
@@ -1316,19 +1691,21 @@ async fn run_group_instrumented<'a>(op: &'a OpCtx<'a>, record: GroupRecord<'a>) 
             };
             let data = result.ok().map(Value::Object);
             let (errors, records) = unit.finish(path_ref, data.as_ref(), None);
-            *records_ref
+            handoff_ref
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = records;
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .store_records(records);
             ExecutionResponse::new(data, errors)
         },
     )
     .await;
-    let records = records_slot
+    let (data, records) = handoff
         .into_inner()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .collect_group(&path, response.data);
     GroupDone {
         path,
-        data: response.data,
+        data,
         errors: response.errors,
         extensions: response.extensions,
         records,
@@ -1362,6 +1739,10 @@ async fn run_group_body<'a>(unit: Unit<'a>, record: GroupRecord<'a>) -> GroupDon
     };
     let data = result.ok().map(Value::Object);
     let (errors, records) = unit.finish(&path, data.as_ref(), None);
+    let data = match data {
+        Some(Value::Object(map)) => Some(map),
+        _ => None,
+    };
     GroupDone {
         path,
         data,
@@ -3499,5 +3880,129 @@ mod tests {
         let real = LocalContextTree::scoped(LocalContextUpdate::extend(7u32));
         let locals_real = canonicalize_single_item_local(Some(Box::new(real)));
         assert!(matches!(locals_real.as_deref(), Some([Some(_)])));
+    }
+
+    /// Exhaustive 28-pair pinning test asserting `execute_handoff_transition`
+    /// agrees row-for-row with `HandoffTransition(phase, ev)` in
+    /// `crates/artemis-core/spec/IncrementalExecuteHandoff.tla`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn execute_handoff_transition_agrees_with_spec_on_every_pair() {
+        use ExecuteHandoffAction as A;
+        use ExecuteHandoffEvent as E;
+        use ExecuteHandoffPhase as P;
+        use ExecuteResponseDataKind as D;
+        use ExecuteUnitKind as U;
+
+        let phases = [P::Pending, P::Running, P::Completed, P::Collected];
+        let events = [
+            E::BodyStart,
+            E::BodyFinish,
+            E::Collect {
+                unit: U::Initial,
+                data: D::Object,
+            },
+            E::Collect {
+                unit: U::Initial,
+                data: D::NonObject,
+            },
+            E::Collect {
+                unit: U::Group,
+                data: D::Object,
+            },
+            E::Collect {
+                unit: U::Group,
+                data: D::NonObject,
+            },
+            E::OuterDrop,
+        ];
+
+        let expected = |p: P, e: E| -> Option<(P, A)> {
+            match (p, e) {
+                (P::Pending, E::BodyStart) => Some((P::Running, A::MarkRunning)),
+                (
+                    P::Pending,
+                    E::Collect {
+                        unit: U::Initial,
+                        data: D::Object | D::NonObject,
+                    }
+                    | E::Collect {
+                        unit: U::Group,
+                        data: D::Object,
+                    },
+                ) => Some((P::Collected, A::CollectShortCircuited { fail_group: false })),
+                (
+                    P::Pending,
+                    E::Collect {
+                        unit: U::Group,
+                        data: D::NonObject,
+                    },
+                ) => Some((P::Collected, A::CollectShortCircuited { fail_group: true })),
+
+                (P::Running, E::BodyFinish) => Some((P::Completed, A::StoreRecords)),
+                (
+                    P::Running,
+                    E::Collect {
+                        unit: U::Initial,
+                        data: D::Object | D::NonObject,
+                    }
+                    | E::Collect {
+                        unit: U::Group,
+                        data: D::Object,
+                    },
+                ) => Some((P::Collected, A::CollectCancelled { fail_group: false })),
+                (
+                    P::Running,
+                    E::Collect {
+                        unit: U::Group,
+                        data: D::NonObject,
+                    },
+                ) => Some((P::Collected, A::CollectCancelled { fail_group: true })),
+
+                (
+                    P::Completed,
+                    E::Collect {
+                        unit: U::Initial | U::Group,
+                        data: D::Object,
+                    },
+                ) => Some((P::Collected, A::CollectFilterRecords)),
+                (
+                    P::Completed,
+                    E::Collect {
+                        unit: U::Initial,
+                        data: D::NonObject,
+                    },
+                ) => Some((P::Collected, A::CollectDropRecords { fail_group: false })),
+                (
+                    P::Completed,
+                    E::Collect {
+                        unit: U::Group,
+                        data: D::NonObject,
+                    },
+                ) => Some((P::Collected, A::CollectDropRecords { fail_group: true })),
+
+                (P::Pending | P::Running | P::Completed, E::OuterDrop) => {
+                    Some((P::Collected, A::DropOwned))
+                }
+
+                (P::Pending, E::BodyFinish)
+                | (P::Running, E::BodyStart)
+                | (P::Completed, E::BodyStart | E::BodyFinish)
+                | (P::Collected, _) => None,
+            }
+        };
+
+        let mut checked = 0usize;
+        for &p in &phases {
+            for &e in &events {
+                assert_eq!(
+                    execute_handoff_transition(p, e),
+                    expected(p, e),
+                    "mismatch for ({p:?}, {e:?})"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 28);
     }
 }

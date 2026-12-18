@@ -79,6 +79,8 @@ mod fast_path {
 
     #[path = "defer.rs"]
     mod defer;
+    #[path = "execute_handoff.rs"]
+    mod execute_handoff;
     #[path = "states.rs"]
     mod states;
     #[path = "stream.rs"]
@@ -124,6 +126,8 @@ mod on_general {
 
     #[path = "defer.rs"]
     mod defer;
+    #[path = "execute_handoff.rs"]
+    mod execute_handoff;
     #[path = "states.rs"]
     mod states;
     #[path = "stream.rs"]
