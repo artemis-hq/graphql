@@ -387,3 +387,188 @@ async fn ws_query_times_out_and_drops_resolver() {
     let _ = client.recv().await;
     let _ = driver.await;
 }
+
+/// T-1 (`spec/RequestTimeout.tla`, `EndpointTimeoutNeverDropped`): a sync or
+/// async context hook that constructs a fresh `artemis_server::Request` must
+/// not silently drop `GraphQL::timeout`.
+#[tokio::test(start_paused = true)]
+async fn context_hook_replacing_request_preserves_endpoint_timeout() {
+    let server = Server::builder()
+        .sdl("type Query { slow: String! }")
+        .query("slow", |_| async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok("never")
+        })
+        .build()
+        .unwrap();
+
+    // Sync context hook replacing `Request`.
+    let sync_svc = GraphQL::new(server.clone())
+        .timeout(Some(Duration::from_millis(25)))
+        .context(|_parts, req| Ok(artemis_server::Request::new(req.query)));
+    let r = send(sync_svc, post(r#"{"query":"{ slow }"}"#, Some(GQL))).await;
+    assert_eq!(
+        r.status,
+        StatusCode::GATEWAY_TIMEOUT,
+        "sync body: {}",
+        r.body
+    );
+    assert_eq!(r.content_type(), GQL);
+    assert!(
+        r.body.contains(codes::REQUEST_TIMEOUT),
+        "sync body: {}",
+        r.body
+    );
+
+    // Async context hook replacing `Request`.
+    let async_svc = GraphQL::new(server)
+        .timeout(Some(Duration::from_millis(25)))
+        .context(|_parts, req| async move {
+            tokio::task::yield_now().await;
+            Ok(artemis_server::Request::new(req.query))
+        });
+    let r = send(async_svc, post(r#"{"query":"{ slow }"}"#, Some(GQL))).await;
+    assert_eq!(
+        r.status,
+        StatusCode::GATEWAY_TIMEOUT,
+        "async body: {}",
+        r.body
+    );
+    assert_eq!(r.content_type(), GQL);
+    assert!(
+        r.body.contains(codes::REQUEST_TIMEOUT),
+        "async body: {}",
+        r.body
+    );
+}
+
+/// T-2 (`spec/RequestTimeout.tla`, `SharedDeadlineNeverReset`): an async
+/// context hook replacing `Request` must keep the shared request deadline
+/// started at request arrival rather than resetting `Server::timeout` from
+/// scratch.
+#[tokio::test]
+async fn async_context_hook_replacing_request_preserves_shared_server_deadline() {
+    let server = Server::builder()
+        .sdl("type Query { work: String! }")
+        .timeout(Some(Duration::from_millis(60)))
+        .query("work", |_| async {
+            tokio::time::sleep(Duration::from_millis(45)).await;
+            Ok("done")
+        })
+        .build()
+        .unwrap();
+
+    let svc = GraphQL::new(server).context(|_parts, req| async move {
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        Ok(artemis_server::Request::new(req.query))
+    });
+
+    // 30ms context + 45ms resolver = 75ms > 60ms shared deadline -> 504.
+    let r = send(svc, post(r#"{"query":"{ work }"}"#, Some(GQL))).await;
+    assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "body: {}", r.body);
+    assert!(r.body.contains(codes::REQUEST_TIMEOUT), "body: {}", r.body);
+}
+
+/// A context hook may tighten an endpoint timeout, but cannot loosen it past
+/// `GraphQL::timeout`.
+#[tokio::test(start_paused = true)]
+async fn context_hook_can_tighten_but_not_loosen_endpoint_timeout() {
+    let server = Server::builder()
+        .sdl("type Query { slow: String! }")
+        .query("slow", |_| async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok("never")
+        })
+        .build()
+        .unwrap();
+
+    // Trying to loosen endpoint timeout from 25ms to 10s by replacing Request.
+    let svc = GraphQL::new(server.clone())
+        .timeout(Some(Duration::from_millis(25)))
+        .context(|_parts, req| {
+            Ok(artemis_server::Request::new(req.query).timeout(Duration::from_secs(10)))
+        });
+    let r = send(svc, post(r#"{"query":"{ slow }"}"#, Some(GQL))).await;
+    assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "body: {}", r.body);
+    assert!(r.body.contains(codes::REQUEST_TIMEOUT));
+
+    // Tightening from 10s to 25ms still works.
+    let svc = GraphQL::new(server)
+        .timeout(Some(Duration::from_secs(10)))
+        .context(|_parts, req| Ok(req.timeout(Duration::from_millis(25))));
+    let r = send(svc, post(r#"{"query":"{ slow }"}"#, Some(GQL))).await;
+    assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT, "body: {}", r.body);
+    assert!(r.body.contains(codes::REQUEST_TIMEOUT));
+}
+
+/// SSE timeout protocol and `on_response` semantics (`spec/RequestTimeout.tla`):
+/// - Pre-execution async context hook timeout -> `504 application/graphql-response+json`,
+///   no stream opened, `on_response` does not run.
+/// - Execution timeout during `Server::subscribe` -> `200 text/event-stream` with
+///   a single `next` carrying `REQUEST_TIMEOUT` + `complete`, `on_response` does not run.
+/// - Execution timeout on a single response -> `504 application/graphql-response+json`,
+///   `on_response` DOES run.
+#[cfg(feature = "sse")]
+#[tokio::test(start_paused = true)]
+async fn sse_and_single_timeout_protocol_and_on_response_semantics() {
+    let on_response_ran = Arc::new(AtomicBool::new(false));
+    let server = Server::builder()
+        .sdl("type Query { slow: String! }")
+        .timeout(Some(Duration::from_millis(25)))
+        .query("slow", |_| async {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok("never")
+        })
+        .build()
+        .unwrap();
+
+    // 1. SSE async context hook timeout -> 504 gql, on_response NOT called.
+    let flag = Arc::clone(&on_response_ran);
+    let svc = GraphQL::new(server.clone())
+        .context(|_parts, req| async move {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            Ok(req)
+        })
+        .on_response(move |_gql, _http| {
+            flag.store(true, Ordering::SeqCst);
+        });
+    let r = send(
+        svc,
+        post(r#"{"query":"{ slow }"}"#, Some("text/event-stream")),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(r.content_type(), GQL);
+    assert!(r.body.contains(codes::REQUEST_TIMEOUT));
+    assert!(!on_response_ran.load(Ordering::SeqCst));
+
+    // 2. SSE execution timeout -> 200 text/event-stream with REQUEST_TIMEOUT + complete,
+    //    on_response NOT called.
+    let flag = Arc::clone(&on_response_ran);
+    let svc = GraphQL::new(server.clone()).on_response(move |_gql, _http| {
+        flag.store(true, Ordering::SeqCst);
+    });
+    let r = send(
+        svc,
+        post(r#"{"query":"{ slow }"}"#, Some("text/event-stream")),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert_eq!(r.content_type(), "text/event-stream; charset=utf-8");
+    assert!(r.body.contains(codes::REQUEST_TIMEOUT));
+    assert!(r.body.contains("event: complete\ndata:\n\n"));
+    assert!(!on_response_ran.load(Ordering::SeqCst));
+
+    // 3. Single execution timeout -> 504 gql, on_response IS called.
+    let flag = Arc::clone(&on_response_ran);
+    let svc = GraphQL::new(server).on_response(move |_gql, http| {
+        flag.store(true, Ordering::SeqCst);
+        http.headers_mut()
+            .insert("x-saw-timeout", http::HeaderValue::from_static("1"));
+    });
+    let r = send(svc, post(r#"{"query":"{ slow }"}"#, Some(GQL))).await;
+    assert_eq!(r.status, StatusCode::GATEWAY_TIMEOUT);
+    assert_eq!(r.content_type(), GQL);
+    assert_eq!(r.headers["x-saw-timeout"], "1");
+    assert!(on_response_ran.load(Ordering::SeqCst));
+}

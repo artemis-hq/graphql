@@ -115,14 +115,28 @@ streaming transports. "§" is the
     `tests/persisted_states.rs`
     `an_apq_retry_under_multipart_is_labelled_graphql_response_json`.
 
+  - Timeouts (`Failure::RequestTimeout`, `Event::ContextTimedOut`,
+    `Reply::ContextTimeout`, `Outcome::Timeout`): `ReadBody` may reject with
+    `408 Request Timeout` (`application/graphql-response+json`, `~executed`),
+    `Context` may time out with `Event::ContextTimedOut` ->
+    `Reply::ContextTimeout` (`504 Gateway Timeout`,
+    `application/graphql-response+json`, `~executed`, never streamed), and
+    `Executing` may finish with `Outcome::Timeout` (`504` for single and
+    pre-stream multipart responses; `200 text/event-stream` carrying a single
+    `next` with `REQUEST_TIMEOUT` + `complete` for SSE). Checked by
+    `RequestTimeoutIs408`, `ContextTimeoutIs504`, `ExecutionTimeoutIs504`,
+    and 6 timeout probes (`ProbeRequestTimeout408`, `ProbeContextTimeout504`,
+    `ProbeContextTimeoutSse`, `ProbeExecTimeout504`,
+    `ProbeMultipartTimeout504`, `ProbeSseExecTimeout`).
+
   Pinned by `lifecycle::tests::transition_agrees_with_the_model_on_every_pair`
-  (all 41 × 31 `(Stage, Event)` pairs, 108 defined),
+  (all 45 × 35 `(Stage, Event)` pairs, 124 defined),
   `lifecycle::tests::reply_table_agrees_with_the_model` (every `Reply`,
   `Cache-Control` included) and
   `lifecycle::tests::outcome_agrees_with_the_three_scans_on_every_error_sequence`
-  (PR #57 collapsed PR #53's three scans of the errors into one; it
-  classifies every sequence of up to three error codes, with and without
-  `data`, as the three scans did).
+  (exhaustive over every sequence of up to three error codes across
+  `OPERATION_NOT_ALLOWED`, persisted codes, `REQUEST_TIMEOUT`, and plain errors,
+  with and without `data`).
 - [`asis/HttpRequestPersistedAsIs.cfg`](asis/HttpRequestPersistedAsIs.cfg)
   (`Fixed = FALSE`): `HttpRequest.tla` for the code as PRs #52, #53 and #57
   left it. It reports:
@@ -363,12 +377,74 @@ streaming transports. "§" is the
     `Response` with `OPERATION_NOT_ALLOWED_CODE` (`mutation_over_get_response`),
     so `reply()`, `status()`, `content_format()`, and `IntoResponse` always
     derive from the single source of truth `(&self.response, self.format)`.
-    Pinned by `response::tests::response_reply_table_matches_model`.
-  - Checked (3,900 distinct states, depth 6, all 11 probes reached):
+    Also models `Outcome::Timeout` (`504 Gateway Timeout`) and custom
+    `ResponseHeaders` / `protect_cache_control` (`response.rs`):
+    transport-owned headers (`Content-Type`, `Allow`, `Content-Length`,
+    `Content-Encoding`, `Transfer-Encoding`) are always protected, while
+    `Cache-Control` is protected when `reply.cache_control().is_some()`
+    (`apqRetry`, `notInList`) and custom `Cache-Control` propagates otherwise
+    (except canonical `405` refusals). Pinned by
+    `response::tests::response_reply_table_matches_model`.
+  - Checked (13,448 distinct states, depth 6, all 16 probes reached):
     `NoMutationOverSafeMethod`, `SafePartsRestricted`,
     `StatusMatchesResponse`, `TwoTrackParity`, `RewrapPreservesStatus`,
-    `DataIs2xx`, `RequestErrorIs400`, `AllowIff405`,
-    `RefusedBodyMatchesStatus`, `NoStaleRefusedField`.
+    `DataIs2xx`, `RequestErrorIs400`, `TimeoutIs504`, `AllowIff405`,
+    `RefusedBodyMatchesStatus`, `TransportHeadersProtected`,
+    `PersistedCacheControlProtected`,
+    `CustomCacheControlHonoredWhenUnprotected`, `NoStaleRefusedField`.
+- [`RequestTimeout.tla`](RequestTimeout.tla) (`RequestTimeout.cfg`,
+  `Fixed = TRUE`, 3,633 distinct states, depth 5, all 13 probes reached)
+  models HTTP request timeout budget propagation across `prepare_request`,
+  POST body reads, sync/async context hooks (including replacing, tightening,
+  or loosening `Request`), delivery-specific execution timeouts (`single`,
+  `sse`, `multipart`), and `GraphQL::on_response` (`src/service.rs`,
+  `src/lifecycle.rs`). Checks `EndpointTimeoutNeverDropped`,
+  `SharedDeadlineNeverReset`, `LifecycleReplyMatchesHttp`,
+  `PreExecutionTimeoutNeverStreamed`, `ContextTimeoutIs504Gql`,
+  `SseExecutionTimeoutStreams`, `OnResponseOnlyOnSingleExecutedHttp`,
+  `HookTightenHonored`, and `Finishes`.
+  - [`asis/RequestTimeoutAsIs.cfg`](asis/RequestTimeoutAsIs.cfg)
+    (`Fixed = FALSE`) models the code before `finish_context` re-applied the
+    request budget and before `Event::ContextTimedOut` / `Reply::ContextTimeout`
+    existed. It reports:
+    - `EndpointTimeoutNeverDropped` (T-1, 3 steps): a sync or async context
+      hook returning `Ok(Request::new(...))` silently dropped `GraphQL::timeout`
+      when `Server::timeout` was `None`. Reproduced by `tests/http/timeout.rs`
+      `context_hook_replacing_request_preserves_endpoint_timeout`.
+    - `SharedDeadlineNeverReset` (T-2, 3–4 steps): replacing `Request` in a
+      context hook dropped `budget.deadline`, resetting `Server::timeout` from
+      scratch instead of sharing the deadline across body read + context hook +
+      execution (or letting a hook loosen `GraphQL::timeout`). Reproduced by
+      `tests/http/timeout.rs`
+      `async_context_hook_replacing_request_preserves_shared_server_deadline`
+      and `context_hook_can_tighten_but_not_loosen_endpoint_timeout`.
+    - `LifecycleReplyMatchesHttp` (T-3, 3 steps): an async context hook timeout
+      fabricated `Err(timeout_http_response())` and fed `Event::Context(false)`
+      into `lifecycle::transition`, recording terminal `Reply::Hook` while
+      emitting a transport `504 application/graphql-response+json` bypassing the
+      transition table. Fixed by explicit `ContextResult::{Ok, Rejected, TimedOut}`,
+      `Event::ContextTimedOut`, `Reply::ContextTimeout`, and `apply_request_budget`
+      in `finish_context`.
+- [`ResponseBuf.tla`](ResponseBuf.tla) (`ResponseBuf.cfg`, `Fixed = TRUE`,
+  89 distinct states at `MaxCalls = 2`, 133 at `MaxCalls = 3`, depth 11, all 6
+  probes reached) models the thread-local `RESPONSE_BUF: RefCell<Option<BytesMut>>`
+  slab in `encode_response_bytes` (`src/response.rs`) across small-slab,
+  oversized-growth, chunk-0/chunk-1 overflow, re-entrant fallback, and caught
+  mid-serialization panics. Checks `NoCorruptedOutput`, `IdleSlabIsEmpty`,
+  `IdleSlabBounded`, and `BorrowedIffWriting`.
+  - [`asis/ResponseBufAsIs.cfg`](asis/ResponseBufAsIs.cfg) (`Fixed = FALSE`)
+    models `encode_response_bytes` before `SlabGuard`. It reports
+    `IdleSlabIsEmpty` (4 steps), `IdleSlabBounded` (5 steps), and
+    `NoCorruptedOutput` (7 steps): a panic inside `write_json_bytes` (e.g., a
+    user `TypedObject::to_value_object()` panicking after `JsonSink` flushed
+    chunk 0) unwound `RefMut` without clearing `RESPONSE_BUF` or dropping
+    oversized capacity, prepending partial JSON garbage onto every subsequent
+    response encoded on that worker thread. Reproduced by
+    `tests/http/implicit_states.rs`
+    `response_buf::b1_caught_serialization_panic_does_not_corrupt_next_response`
+    and pinned by `response::tests::response_buf_slab_guard_cleans_up_after_panic`.
+    Fixed by an explicit RAII `SlabGuard` whose `Drop` unconditionally calls
+    `buf.clear()` and drops allocations exceeding `RESPONSE_SLAB_MAX_RETAIN`.
 - [`asis/ExtractorResponseAsIs.cfg`](asis/ExtractorResponseAsIs.cfg)
   (`Fixed = FALSE`, 5,216 distinct states, depth 6) models the code before
   those two machines were made explicit. It reports:
@@ -611,7 +687,7 @@ Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by
 ```bash
 cd crates/artemis-axum/spec
 npx --yes tla@0.0.11 HttpRequest.tla | grep -E "violated|distinct states found"   # rules: none
-for p in $(grep -o "Probe[A-Za-z]*" HttpRequestProbes.cfg | sort -u); do        # each: 1
+for p in $(grep -o "Probe[A-Za-z0-9]*" HttpRequestProbes.cfg | grep -v '^Probes$' | sort -u); do  # each: 1
   printf '%s ' $p; npx --yes tla@0.0.11 -config HttpRequestProbes.cfg -inv $p HttpRequest.tla | grep -c "is violated"
 done
 for inv in NoMutationOverSafeMethod EmptyQueryIsRequestError NotSupportedOnlyForIdentifiers; do
@@ -640,6 +716,12 @@ npx --yes tla@0.0.11 -config "$PWD/MultipartBodyNoRefCheck.cfg" MultipartBody.tl
 npx --yes tla@0.0.11 -continue ExtractorResponse.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue -config "$PWD/asis/ExtractorResponseAsIs.cfg" ExtractorResponse.tla \
   | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue RequestTimeout.tla | grep "violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue -config "$PWD/asis/RequestTimeoutAsIs.cfg" RequestTimeout.tla \
+  | grep "violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue ResponseBuf.tla | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue -config "$PWD/asis/ResponseBufAsIs.cfg" ResponseBuf.tla \
+  | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue ShutdownWait.tla | grep "violated" | sort | uniq -c
 # WsOpTable: rules (no violation), liveness (none), as-is (PanicIsolated),
 # shared-waker socket (ReadNoticed), then each probe (each "is violated").
@@ -655,10 +737,11 @@ done
 ```
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
-listed: each proves the model reaches that outcome (all 29 in
+listed: each proves the model reaches that outcome (all 35 in
 `HttpRequestProbes.cfg`, one run each, all 10 in `Negotiation.cfg`, all 4 in `SseResponse.cfg`,
 all 13 in `WsConnection.cfg`, all 7 in `WsDriver.cfg`, all 9 in
-`MultipartBody.cfg`, all 11 in `ExtractorResponse.cfg`). `MultipartBodyNoRefCheck.cfg`
+`MultipartBody.cfg`, all 16 in `ExtractorResponse.cfg`, all 13 in
+`RequestTimeout.cfg`, all 6 in `ResponseBuf.cfg`). `MultipartBodyNoRefCheck.cfg`
 is expected to list `FramesIntact`. The checker reports
 only the first invariant a state violates, in `.cfg` order, so rules come
 before probes there. Any other name is a bug in
@@ -668,14 +751,18 @@ violated`. The as-is models are expected to list `RequestErrorIsNot2xx`,
 `Non2xxIsGraphQLResponseJson`, `PageRespectsAccept`,
 `PageOnlyWithoutQuery`, `HeadIsServed` (`HttpRequestAsIs`) and
 `ChoiceIsHighest`, `PageRespectsAccept` (`NegotiationAsIs`),
-`PeerCloseAnswered`, `ControlBounded` (`WsDriverAsIs`) and the temporal
+`PeerCloseAnswered`, `ControlBounded` (`WsDriverAsIs`),
+`EndpointTimeoutNeverDropped`, `SharedDeadlineNeverReset`,
+`LifecycleReplyMatchesHttp` (`RequestTimeoutAsIs`),
+`IdleSlabIsEmpty`, `IdleSlabBounded`, `NoCorruptedOutput` (`ResponseBufAsIs`),
+and the temporal
 `ShutdownEnds` (`SseResponseAsIs`, and `MultipartBodyAsIs.cfg`). Distinct states: `HttpRequest.tla`
-1,879,594 (262,000 before the persisted-operation dimensions; about a
-minute; the as-is configuration 1,876,122 without its three rules,
-`HttpRequestOpenEnv.cfg` 2,138,154; the
+2,211,874 (`HttpRequestOpenEnv.cfg` 2,508,970; the
 probes are in their own configuration because a probe found at depth 2
 would stop the run before the rules are checked), `Negotiation.tla` 262,144, `SseResponse.tla` 550 (as-is 508),
-`WsConnection.tla` 4,691, `WsDriver.tla` 153,768 (as-is
+`RequestTimeout.tla` 3,633, `ResponseBuf.tla` 89 (`MaxCalls = 2`; 133 at `MaxCalls = 3`),
+`ExtractorResponse.tla` 13,448,
+`WsConnection.tla` 4,693, `WsDriver.tla` 150,236 (as-is
 223,194; a few seconds each, with 4 client messages and 3 keep-alive
 ticks), `ShutdownWait.tla` 116, `WsOpTable.tla` 174,118,858 with
 `WsOpTable.cfg` (about 15 minutes and a few GB of heap, hence
@@ -711,7 +798,14 @@ probe. The others take seconds.
   or the part framing changes.
 - `ExtractorResponse.tla`: `ExtractStage`, `GraphQLRequest::from_request` /
   `request_mut` / `into_parts` / `execute`, `mutation_over_get_response`, or
-  `GraphQLResponse`'s fields / `reply` / `IntoResponse` change.
+  `GraphQLResponse`'s fields / `reply` / `IntoResponse` / `apply_response_headers`
+  change.
+- `RequestTimeout.tla`: `prepare_request`, `read_body_with_timeout_boxed`,
+  `apply_context_start`, `apply_request_budget`, `finish_context`,
+  `timeout_context_hook_boxed`, `execute_sse_boxed`, `execute_multipart_boxed`,
+  `finish_executed`, or `Event::ContextTimedOut` / `Reply::ContextTimeout` change.
+- `ResponseBuf.tla`: `encode_response_bytes`, `SlabGuard`, `RESPONSE_BUF`, or
+  `RESPONSE_SLAB_*` retention/overflow thresholds change.
 - `WsConnection.tla`: `ws::lifecycle` tables, the order of work in
   `connection.rs`'s poll loop, or when operations are polled (only once
   the socket is ready) change.

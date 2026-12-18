@@ -291,3 +291,77 @@ mod extractor_response {
         );
     }
 }
+
+mod response_buf {
+    use std::any::Any;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Arc;
+
+    use artemis_axum::{GraphQLResponse, ResponseFormat};
+    use artemis_core::{ObjectField, OrderedMap, TypedObject, Value};
+    use artemis_server::Response as GqlResponse;
+    use axum::response::IntoResponse;
+    use http_body_util::BodyExt;
+
+    struct PanickingTypedObject;
+
+    impl TypedObject for PanickingTypedObject {
+        fn type_name(&self) -> &'static str {
+            "Panicking"
+        }
+
+        fn field(&self, _name: &str) -> Option<ObjectField<'_>> {
+            None
+        }
+
+        fn to_value_object(&self) -> OrderedMap<String, Value> {
+            panic!("intentional TypedObject serialization panic");
+        }
+
+        fn as_any(&self) -> &(dyn Any + Send + Sync) {
+            self
+        }
+
+        fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+            self
+        }
+    }
+
+    /// B-1 (`spec/ResponseBuf.tla`, `NoCorruptedOutput` / `IdleSlabIsEmpty`):
+    /// a caught panic inside `write_json_bytes` (after `JsonSink` flushes at
+    /// least one 2 KiB chunk into `RESPONSE_BUF`) must not leave partial JSON
+    /// bytes in the thread-local slab to corrupt subsequent responses encoded
+    /// on the same worker thread.
+    #[tokio::test]
+    async fn b1_caught_serialization_panic_does_not_corrupt_next_response() {
+        // Leading > 2 KiB string forces `JsonSink` to flush chunk 0 into
+        // `RESPONSE_BUF` before visiting `Value::Typed(PanickingTypedObject)`.
+        let pad = "a".repeat(3000);
+        let panicking_data = Value::object([
+            ("pad", Value::from(pad)),
+            (
+                "boom",
+                Value::Typed(Arc::new(PanickingTypedObject) as Arc<dyn TypedObject>),
+            ),
+        ]);
+        let panicking_resp = GqlResponse::new(Some(panicking_data), Vec::new());
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = GraphQLResponse::new(panicking_resp, ResponseFormat::GraphQLResponseJson)
+                .into_response();
+        }));
+        assert!(
+            panicked.is_err(),
+            "expected TypedObject serialization to panic"
+        );
+
+        // Next response encoded on the exact same thread must produce clean JSON.
+        let clean = GqlResponse::new(Some(Value::object([("ok", Value::from(true))])), Vec::new());
+        let http = GraphQLResponse::new(clean, ResponseFormat::GraphQLResponseJson).into_response();
+        let body = http.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            std::str::from_utf8(&body).unwrap(),
+            r#"{"data":{"ok":true}}"#
+        );
+    }
+}

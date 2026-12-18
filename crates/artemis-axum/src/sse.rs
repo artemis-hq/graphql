@@ -301,3 +301,45 @@ pub(crate) fn response(
     *response.headers_mut() = headers;
     response
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Pins every pair of the 4 × 6 `(Stage, Event)` transition table
+    /// to `spec/SseResponse.tla`.
+    #[test]
+    #[allow(clippy::match_same_arms)]
+    fn transition_agrees_with_the_model_on_every_pair() {
+        use Event as E;
+        use Stage as S;
+        let stages = [S::Opening, S::Streaming, S::Done, S::Aborted];
+        let events = [
+            E::Polled,
+            E::Response,
+            E::KeepAlive,
+            E::Ended,
+            E::Shutdown,
+            E::Dropped,
+        ];
+        let spec = |s: Stage, e: Event| -> Option<(Stage, Write)> {
+            match (s, e) {
+                (S::Opening, E::Polled) => Some((S::Streaming, Write::Comment)),
+                (S::Streaming, E::Response) => Some((S::Streaming, Write::Next)),
+                (S::Streaming, E::KeepAlive) => Some((S::Streaming, Write::Comment)),
+                (S::Streaming, E::Ended | E::Shutdown) => Some((S::Done, Write::Complete)),
+                (S::Opening | S::Streaming, E::Dropped) => Some((S::Aborted, Write::Nothing)),
+                (S::Done, E::Dropped) => Some((S::Done, Write::Nothing)),
+                _ => None,
+            }
+        };
+        let mut defined = 0;
+        for s in stages {
+            for e in events {
+                assert_eq!(transition(s, e), spec(s, e), "({s:?}, {e:?})");
+                defined += usize::from(spec(s, e).is_some());
+            }
+        }
+        assert_eq!(defined, 8);
+    }
+}

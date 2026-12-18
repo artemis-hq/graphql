@@ -309,4 +309,41 @@ mod tests {
             }
         }
     }
+
+    /// Pins the slab buffer rows of `spec/MultipartBody.tla` (`WritePart`):
+    /// reclaiming when no frame is kept, allocating a fresh slab (at least
+    /// `PART_SLAB_MIN` once two parts were sent) when a frame is kept,
+    /// reusing spare capacity, and never mutating kept frames (`FramesIntact`).
+    #[test]
+    fn part_buffer_rows() {
+        let part =
+            |n: usize| GraphQLResponseBody::from_errors(vec![GraphQLError::new("x".repeat(n))]);
+        let mut buf = BytesMut::new();
+        let mut hint = 0;
+        let mut emitted = 0;
+
+        let first = part_into(&mut buf, &mut hint, &mut emitted, &part(10));
+        let slab = first.as_ptr();
+        let first_copy = first.to_vec();
+        assert!(first.len() + buf.capacity() < PART_SLAB_MIN);
+
+        drop(first);
+        let second = part_into(&mut buf, &mut hint, &mut emitted, &part(10));
+        assert_eq!(second.as_ptr(), slab);
+        assert_eq!(second.to_vec(), first_copy);
+
+        let third = part_into(&mut buf, &mut hint, &mut emitted, &part(10));
+        assert_ne!(third.as_ptr(), second.as_ptr());
+        assert!(third.len() + buf.capacity() >= PART_SLAB_MIN);
+
+        let fourth = part_into(&mut buf, &mut hint, &mut emitted, &part(10));
+        assert_eq!(fourth.as_ptr(), third.as_ptr().wrapping_add(third.len()));
+
+        let big = part_into(&mut buf, &mut hint, &mut emitted, &part(9000));
+        assert!(big.ends_with(format!("{}\"}}]}}", "x".repeat(9000)).as_bytes()));
+
+        for frame in [&second, &third, &fourth] {
+            assert_eq!(frame.to_vec(), first_copy);
+        }
+    }
 }
