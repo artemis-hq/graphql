@@ -15,7 +15,7 @@ use crate::diag::Errors;
 use crate::emit::{self, CratePath, lazy};
 use crate::meta::{
     ArgDefault, DirectiveMask, Directives, MetaPath, emit_implements_calls, emit_opt_desc,
-    emit_type_fn, extract_doc_comment, ident_name,
+    emit_type_fn, extract_doc_comment, ident_name, push_syn_err,
 };
 use crate::names::did_you_mean;
 use crate::sdl::{Kind, SchemaSource};
@@ -46,7 +46,12 @@ struct InterfaceField {
 /// `#[derive(Interface)]`.
 #[expect(clippy::too_many_lines)]
 pub(crate) fn interface(item: TokenStream) -> TokenStream {
-    const FALLBACK_TRAITS: &[Trait] = &[Trait::IntoValue, Trait::GraphQLType, Trait::OutputType];
+    const FALLBACK_TRAITS: &[Trait] = &[
+        Trait::IntoValue,
+        Trait::BoxIntoValue,
+        Trait::GraphQLType,
+        Trait::OutputType,
+    ];
 
     let mut errors = Errors::default();
     let e: ItemEnum = match syn::parse2::<Item>(item) {
@@ -98,27 +103,33 @@ pub(crate) fn interface(item: TokenStream) -> TokenStream {
             let mut f_args: Vec<InterfaceArg> = Vec::new();
             let mut f_dirs = Directives::default();
 
-            meta.parse_nested_meta(|nested| {
+            if let Err(e) = meta.parse_nested_meta(|nested| {
                 if nested.path.is_ident("name") {
                     let s: LitStr = nested.value()?.parse()?;
                     if f_name.is_some() {
-                        return Err(nested.error("`name` cannot be specified more than once"));
+                        errors.spanned(&nested.path, "`name` cannot be specified more than once");
+                    } else {
+                        f_name = Some(s);
                     }
-                    f_name = Some(s);
                     Ok(())
                 } else if nested.path.is_ident("ty") {
                     let s: LitStr = nested.value()?.parse()?;
                     if f_ty.is_some() {
-                        return Err(nested.error("`ty` cannot be specified more than once"));
+                        errors.spanned(&nested.path, "`ty` cannot be specified more than once");
+                    } else {
+                        match s.parse() {
+                            Ok(ty) => f_ty = Some(ty),
+                            Err(e) => push_syn_err(errors, e),
+                        }
                     }
-                    f_ty = Some(s.parse()?);
                     Ok(())
                 } else if nested.path.is_ident("desc") {
                     let s: LitStr = nested.value()?.parse()?;
                     if f_desc.is_some() {
-                        return Err(nested.error("`desc` cannot be specified more than once"));
+                        errors.spanned(&nested.path, "`desc` cannot be specified more than once");
+                    } else {
+                        f_desc = Some(s.value());
                     }
-                    f_desc = Some(s.value());
                     Ok(())
                 } else if nested.path.is_ident("arg") {
                     let mut a_name: Option<LitStr> = None;
@@ -127,72 +138,122 @@ pub(crate) fn interface(item: TokenStream) -> TokenStream {
                     let mut a_default: Option<ArgDefault> = None;
                     let mut a_dirs = Directives::default();
 
-                    nested.parse_nested_meta(|am| {
+                    if let Err(e) = nested.parse_nested_meta(|am| {
                         if am.path.is_ident("name") {
                             let s: LitStr = am.value()?.parse()?;
                             if a_name.is_some() {
-                                return Err(am.error("`name` cannot be specified more than once"));
+                                errors
+                                    .spanned(&am.path, "`name` cannot be specified more than once");
+                            } else {
+                                a_name = Some(s);
                             }
-                            a_name = Some(s);
                             Ok(())
                         } else if am.path.is_ident("ty") {
                             let s: LitStr = am.value()?.parse()?;
                             if a_ty.is_some() {
-                                return Err(am.error("`ty` cannot be specified more than once"));
+                                errors.spanned(&am.path, "`ty` cannot be specified more than once");
+                            } else {
+                                match s.parse() {
+                                    Ok(ty) => a_ty = Some(ty),
+                                    Err(e) => push_syn_err(errors, e),
+                                }
                             }
-                            a_ty = Some(s.parse()?);
                             Ok(())
                         } else if am.path.is_ident("desc") {
                             let s: LitStr = am.value()?.parse()?;
                             if a_desc.is_some() {
-                                return Err(am.error("`desc` cannot be specified more than once"));
+                                errors
+                                    .spanned(&am.path, "`desc` cannot be specified more than once");
+                            } else {
+                                a_desc = Some(s.value());
                             }
-                            a_desc = Some(s.value());
                             Ok(())
                         } else if am.path.is_ident("default") {
                             let expr: Expr = am.value()?.parse()?;
-                            ArgDefault::set_expr(&mut a_default, expr, am.path.span())
+                            if let Err(e) =
+                                ArgDefault::set_expr(&mut a_default, expr, am.path.span())
+                            {
+                                push_syn_err(errors, e);
+                            }
+                            Ok(())
                         } else if am.path.is_ident("default_sdl") {
                             let lit: LitStr = am.value()?.parse()?;
-                            ArgDefault::set_sdl(&mut a_default, lit, am.path.span())
+                            if let Err(e) = ArgDefault::set_sdl(&mut a_default, lit, am.path.span())
+                            {
+                                push_syn_err(errors, e);
+                            }
+                            Ok(())
                         } else if a_dirs.try_parse_meta_masked(&am, DirectiveMask::INPUT_VALUE)? {
                             Ok(())
                         } else {
-                            Err(am.error("unknown attribute inside `arg(...)`"))
+                            skip_meta_rest(&am);
+                            errors.spanned(&am.path, "unknown attribute inside `arg(...)`");
+                            Ok(())
                         }
-                    })?;
+                    }) {
+                        push_syn_err(errors, e);
+                    }
 
-                    let a_name = a_name
-                        .ok_or_else(|| nested.error("`arg(...)` requires `name = \"...\"`"))?;
-                    let a_ty =
-                        a_ty.ok_or_else(|| nested.error("`arg(...)` requires `ty = \"...\"`"))?;
-                    f_args.push(InterfaceArg {
-                        name_span: a_name.span(),
-                        name: a_name.value(),
-                        ty: a_ty,
-                        desc: a_desc,
-                        default: a_default,
-                        directives: a_dirs,
-                    });
+                    if a_name.is_none() {
+                        errors.spanned(&nested.path, "`arg(...)` requires `name = \"...\"`");
+                    }
+                    if a_ty.is_none() {
+                        errors.spanned(&nested.path, "`arg(...)` requires `ty = \"...\"`");
+                    }
+                    if let (Some(a_name), Some(a_ty)) = (a_name, a_ty) {
+                        let name = a_name.value();
+                        if f_args.iter().any(|prev| prev.name == name) {
+                            errors.at(
+                                a_name.span(),
+                                format!("duplicate argument `{name}` on interface field"),
+                            );
+                        } else {
+                            f_args.push(InterfaceArg {
+                                name_span: a_name.span(),
+                                name,
+                                ty: a_ty,
+                                desc: a_desc,
+                                default: a_default,
+                                directives: a_dirs,
+                            });
+                        }
+                    }
                     Ok(())
                 } else if f_dirs.try_parse_meta_masked(&nested, DirectiveMask::FIELD)? {
                     Ok(())
                 } else {
-                    Err(nested.error("unknown attribute inside `field(...)`"))
+                    skip_meta_rest(&nested);
+                    errors.spanned(&nested.path, "unknown attribute inside `field(...)`");
+                    Ok(())
                 }
-            })?;
+            }) {
+                push_syn_err(errors, e);
+            }
 
-            let f_name =
-                f_name.ok_or_else(|| meta.error("`field(...)` requires `name = \"...\"`"))?;
-            let f_ty = f_ty.ok_or_else(|| meta.error("`field(...)` requires `ty = \"...\"`"))?;
-            iface_fields.push(InterfaceField {
-                name_span: f_name.span(),
-                name: f_name.value(),
-                ty: f_ty,
-                desc: f_desc,
-                args: f_args,
-                directives: f_dirs,
-            });
+            if f_name.is_none() {
+                errors.spanned(&meta.path, "`field(...)` requires `name = \"...\"`");
+            }
+            if f_ty.is_none() {
+                errors.spanned(&meta.path, "`field(...)` requires `ty = \"...\"`");
+            }
+            if let (Some(f_name), Some(f_ty)) = (f_name, f_ty) {
+                let name = f_name.value();
+                if iface_fields.iter().any(|prev| prev.name == name) {
+                    errors.at(
+                        f_name.span(),
+                        format!("duplicate field `{name}` on `Interface`"),
+                    );
+                } else {
+                    iface_fields.push(InterfaceField {
+                        name_span: f_name.span(),
+                        name,
+                        ty: f_ty,
+                        desc: f_desc,
+                        args: f_args,
+                        directives: f_dirs,
+                    });
+                }
+            }
         } else if directives.try_parse_meta_masked(meta, DirectiveMask::INTERFACE)? {
             // handled
         } else {
@@ -348,7 +409,7 @@ pub(crate) fn interface(item: TokenStream) -> TokenStream {
 
     let register_members = lazy(|out| {
         let cs = Span::call_site();
-        for m in &members {
+        for m in members.iter().filter(|m| !m.unchecked) {
             emit_type_fn(
                 meta,
                 "register_output",

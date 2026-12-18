@@ -20,6 +20,56 @@ use crate::sdl::{Kind, SchemaSource};
 // Scalar
 // ---------------------------------------------------------------------------
 
+/// Explicit coercer configuration for `#[derive(Scalar)]`.
+pub(super) enum ScalarCoercer {
+    Identity,
+    Custom {
+        serialize: Box<Expr>,
+        parse: Box<Expr>,
+    },
+}
+
+/// Outcome of validating the `serialize` / `parse` pair on `#[derive(Scalar)]`.
+pub(super) struct ScalarCoercerDecision {
+    pub(super) coercer: Option<ScalarCoercer>,
+    pub(super) emit_register_scalar_fallback: bool,
+}
+
+/// Decide the coercer state from `(serialize, parse)` (both or neither).
+pub(super) fn decide_scalar_coercer(
+    serialize: Option<(Expr, Span)>,
+    parse: Option<(Expr, Span)>,
+    errors: &mut Errors,
+) -> ScalarCoercerDecision {
+    match (serialize, parse) {
+        (None, None) => ScalarCoercerDecision {
+            coercer: Some(ScalarCoercer::Identity),
+            emit_register_scalar_fallback: false,
+        },
+        (Some((serialize, _)), Some((parse, _))) => ScalarCoercerDecision {
+            coercer: Some(ScalarCoercer::Custom {
+                serialize: Box::new(serialize),
+                parse: Box::new(parse),
+            }),
+            emit_register_scalar_fallback: true,
+        },
+        (Some((_, span)), None) => {
+            errors.at(span, "`serialize` needs `parse` too (both or neither)");
+            ScalarCoercerDecision {
+                coercer: None,
+                emit_register_scalar_fallback: true,
+            }
+        }
+        (None, Some((_, span))) => {
+            errors.at(span, "`parse` needs `serialize` too (both or neither)");
+            ScalarCoercerDecision {
+                coercer: None,
+                emit_register_scalar_fallback: true,
+            }
+        }
+    }
+}
+
 /// `#[derive(Scalar)]`.
 #[expect(clippy::too_many_lines)]
 pub(crate) fn scalar(item: TokenStream) -> TokenStream {
@@ -105,13 +155,12 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
     let (type_name, name_span) =
         name_override.unwrap_or_else(|| (ident_name(&s.ident), s.ident.span()));
     let container_desc = extract_doc_comment(&s.attrs);
-    let has_coercer_attr = serialize.is_some() || parse.is_some();
 
-    let (inner_ty, construct) = match &s.fields {
-        Fields::Unnamed(f) if f.unnamed.len() == 1 => (&f.unnamed[0].ty, None),
+    let inner = match &s.fields {
+        Fields::Unnamed(f) if f.unnamed.len() == 1 => Some((&f.unnamed[0].ty, None)),
         Fields::Named(f) if f.named.len() == 1 => {
             let id = f.named[0].ident.as_ref().expect("named");
-            (&f.named[0].ty, Some(id))
+            Some((&f.named[0].ty, Some(id)))
         }
         other => {
             errors.spanned(
@@ -122,43 +171,42 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
                 },
                 "`Scalar` wraps exactly one value: `struct Sku(String);` converts through `String`",
             );
-            return finish_errors(&errors, scalar_fallback(krate, &s, has_coercer_attr));
+            None
         }
     };
 
-    match (&serialize, &parse) {
-        (Some((_, span)), None) => {
-            errors.at(*span, "`serialize` needs `parse` too (both or neither)");
-        }
-        (None, Some((_, span))) => {
-            errors.at(*span, "`parse` needs `serialize` too (both or neither)");
-        }
-        _ => {}
-    }
+    let coercer_decision = decide_scalar_coercer(serialize, parse, &mut errors);
 
-    let loaded = load_schema_source(schema_source, name_span, &mut errors);
-    if let Some(schema) = &loaded.schema
-        && sdl_type(
-            schema,
-            &type_name,
-            name_span,
-            Kind::Scalar,
-            "Scalar",
-            &mut errors,
-        )
-        .is_some()
-        && crate::sdl::SchemaIndex::is_builtin_scalar(&type_name)
-        && serialize.is_some()
-    {
+    let is_builtin = crate::sdl::SchemaIndex::is_builtin_scalar(&type_name);
+    if is_builtin {
         errors.at(
             name_span,
             format!("`{type_name}` is a built-in scalar; its coercion cannot be replaced"),
         );
     }
 
-    if !errors.is_empty() {
-        return finish_errors(&errors, scalar_fallback(krate, &s, has_coercer_attr));
+    let loaded = load_schema_source(schema_source, name_span, &mut errors);
+    if !is_builtin && let Some(schema) = &loaded.schema {
+        sdl_type(
+            schema,
+            &type_name,
+            name_span,
+            Kind::Scalar,
+            "Scalar",
+            &mut errors,
+        );
     }
+
+    if !errors.is_empty() {
+        return finish_errors(
+            &errors,
+            scalar_fallback(krate, &s, coercer_decision.emit_register_scalar_fallback),
+        );
+    }
+    let (inner_ty, construct) = inner.expect("errors is non-empty when inner is None");
+    let coercer = coercer_decision
+        .coercer
+        .expect("errors is non-empty when coercer is None");
 
     let ident = &s.ident;
     let access = lazy(|out| match construct {
@@ -183,7 +231,11 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
         }
     });
     let register = lazy(|out| {
-        if let (Some((ser, _)), Some((par, _))) = (&serialize, &parse) {
+        if let ScalarCoercer::Custom {
+            serialize: ser,
+            parse: par,
+        } = &coercer
+        {
             let vis = &s.vis;
             let name = LitStr::new(&type_name, Span::call_site());
             let doc = format!(
@@ -202,21 +254,27 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
     });
 
     let meta = MetaPath::ServerSchema(krate);
-    let register_coercer = if let (Some((ser, _)), Some((par, _))) = (&serialize, &parse) {
-        quote! {
-            __artemis_registry.add_registration(|__artemis_builder: #krate::ServerBuilder| {
-                __artemis_builder.scalar(#type_name, #ser, #par)
-            });
+    let register_coercer = match &coercer {
+        ScalarCoercer::Custom {
+            serialize: ser,
+            parse: par,
+        } => {
+            quote! {
+                __artemis_registry.add_registration(|__artemis_builder: #krate::ServerBuilder| {
+                    __artemis_builder.scalar(#type_name, #ser, #par)
+                });
+            }
         }
-    } else {
-        quote! {
-            __artemis_registry.add_registration(|__artemis_builder: #krate::ServerBuilder| {
-                __artemis_builder.scalar(
-                    #type_name,
-                    |__artemis_value: &#krate::Value| ::core::result::Result::<_, #krate::Error>::Ok(__artemis_value.clone()),
-                    |__artemis_value: &#krate::Value| ::core::result::Result::<_, #krate::Error>::Ok(__artemis_value.clone()),
-                )
-            });
+        ScalarCoercer::Identity => {
+            quote! {
+                __artemis_registry.add_registration(|__artemis_builder: #krate::ServerBuilder| {
+                    __artemis_builder.scalar(
+                        #type_name,
+                        |__artemis_value: &#krate::Value| ::core::result::Result::<_, #krate::Error>::Ok(__artemis_value.clone()),
+                        |__artemis_value: &#krate::Value| ::core::result::Result::<_, #krate::Error>::Ok(__artemis_value.clone()),
+                    )
+                });
+            }
         }
     };
     let container_desc_call = lazy(|out| emit_opt_desc(container_desc.as_deref(), out));

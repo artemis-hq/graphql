@@ -26,7 +26,12 @@ use crate::sdl::{Kind, SchemaSource};
 /// `#[derive(Union)]`.
 #[expect(clippy::too_many_lines)]
 pub(crate) fn union(item: TokenStream) -> TokenStream {
-    const FALLBACK_TRAITS: &[Trait] = &[Trait::IntoValue, Trait::GraphQLType, Trait::OutputType];
+    const FALLBACK_TRAITS: &[Trait] = &[
+        Trait::IntoValue,
+        Trait::BoxIntoValue,
+        Trait::GraphQLType,
+        Trait::OutputType,
+    ];
 
     let mut errors = Errors::default();
     let e: ItemEnum = match syn::parse2::<Item>(item) {
@@ -128,7 +133,7 @@ pub(crate) fn union(item: TokenStream) -> TokenStream {
     let into_value_body = emit_abstract_into_value_body(&members, meta, krate);
 
     let register_members = lazy(|out| {
-        for m in &members {
+        for m in members.iter().filter(|m| !m.unchecked) {
             emit_type_fn(
                 meta,
                 "register_output",
@@ -142,7 +147,7 @@ pub(crate) fn union(item: TokenStream) -> TokenStream {
 
     let member_calls = lazy(|out| {
         let cs = Span::call_site();
-        for m in &members {
+        for m in members.iter().filter(|m| !m.unchecked) {
             emit::punct(out, '.', Spacing::Alone, cs);
             emit::ident(out, "member", cs);
             emit::group(out, Delimiter::Parenthesis, cs, |a| {

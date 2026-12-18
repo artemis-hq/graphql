@@ -32,6 +32,7 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
     const FALLBACK_TRAITS: &[Trait] = &[
         Trait::TypedObject,
         Trait::IntoValue,
+        Trait::BoxIntoValue,
         Trait::AsFieldValue,
         Trait::GraphQLType,
         Trait::OutputType,
@@ -145,15 +146,14 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
         name_override.unwrap_or_else(|| (ident_name(&s.ident), s.ident.span()));
     let container_desc = extract_doc_comment(&s.attrs);
 
-    let Fields::Named(named) = &s.fields else {
+    let named = if let Fields::Named(named) = &s.fields {
+        Some(named)
+    } else {
         errors.spanned(
             &s.fields,
             "`SimpleObject` needs named fields: each visible field is a GraphQL field of the same name (camelCased)",
         );
-        return finish_errors(
-            &errors,
-            fallback(krate, &s.ident, &s.generics, FALLBACK_TRAITS),
-        );
+        None
     };
 
     let rule = rename_all.unwrap_or(RenameRule::CamelCase);
@@ -169,101 +169,108 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
         directives: Directives,
     }
 
-    let mut fields = Vec::with_capacity(named.named.len());
-    for field in &named.named {
-        let ident = field.ident.as_ref().expect("named field");
-        let mut f_name: Option<(String, Span, Span)> = None;
-        let mut skip = false;
-        let mut unchecked: Option<Span> = None;
-        let mut f_dirs = Directives::default();
+    let mut fields = Vec::with_capacity(named.map_or(0, |n| n.named.len()));
+    if let Some(named) = named {
+        for field in &named.named {
+            let ident = field.ident.as_ref().expect("named field");
+            let mut f_name: Option<(String, Span, Span)> = None;
+            let mut skip = false;
+            let mut unchecked: Option<Span> = None;
+            let mut f_dirs = Directives::default();
 
-        for_each_graphql_attr(&field.attrs, &mut errors, |meta, errors| {
-            if meta.path.is_ident("name") {
-                let lit: LitStr = meta.value()?.parse()?;
-                if !check_dup(f_name.is_some(), meta.path.span(), "name", errors) {
-                    f_name = Some((lit.value(), lit.span(), meta.path.span()));
+            for_each_graphql_attr(&field.attrs, &mut errors, |meta, errors| {
+                if meta.path.is_ident("name") {
+                    let lit: LitStr = meta.value()?.parse()?;
+                    if !check_dup(f_name.is_some(), meta.path.span(), "name", errors) {
+                        f_name = Some((lit.value(), lit.span(), meta.path.span()));
+                    }
+                } else if meta.path.is_ident("skip") {
+                    if !check_dup(skip, meta.path.span(), "skip", errors) {
+                        skip = true;
+                    }
+                } else if meta.path.is_ident("unchecked") {
+                    if !check_dup(unchecked.is_some(), meta.path.span(), "unchecked", errors) {
+                        unchecked = Some(meta.path.span());
+                    }
+                } else if !f_dirs.try_parse_meta_masked(meta, DirectiveMask::FIELD)? {
+                    report_unknown_attr(
+                        meta,
+                        "#[graphql] on an output field",
+                        FIELD_ALLOWED,
+                        errors,
+                    );
                 }
-            } else if meta.path.is_ident("skip") {
-                if !check_dup(skip, meta.path.span(), "skip", errors) {
-                    skip = true;
-                }
-            } else if meta.path.is_ident("unchecked") {
-                if !check_dup(unchecked.is_some(), meta.path.span(), "unchecked", errors) {
-                    unchecked = Some(meta.path.span());
-                }
-            } else if !f_dirs.try_parse_meta_masked(meta, DirectiveMask::FIELD)? {
-                report_unknown_attr(meta, "#[graphql] on an output field", FIELD_ALLOWED, errors);
-            }
-            Ok(())
-        });
+                Ok(())
+            });
 
-        if skip {
-            if let Some((_, _, key_span)) = f_name {
-                errors.at(
-                    key_span,
-                    "`skip` fields are hidden from GraphQL; remove `name`",
-                );
+            if skip {
+                if let Some((_, _, key_span)) = f_name {
+                    errors.at(
+                        key_span,
+                        "`skip` fields are hidden from GraphQL; remove `name`",
+                    );
+                }
+                if let Some(unchecked_span) = unchecked {
+                    errors.at(
+                        unchecked_span,
+                        "`skip` fields are hidden from GraphQL; remove `unchecked`",
+                    );
+                }
+                if !f_dirs.items.is_empty() {
+                    errors.at(
+                        ident.span(),
+                        "`skip` fields are hidden from GraphQL; remove field directives",
+                    );
+                }
+            } else {
+                f_dirs.add_rust_deprecated(&field.attrs);
             }
-            if let Some(unchecked_span) = unchecked {
-                errors.at(
-                    unchecked_span,
-                    "`skip` fields are hidden from GraphQL; remove `unchecked`",
-                );
-            }
-            if !f_dirs.items.is_empty() {
-                errors.at(
+
+            let (name, span) = match f_name {
+                Some((n, s, _)) => (n, s),
+                None => (
+                    rule.apply_owned(strip_raw_owned(ident.to_string())),
                     ident.span(),
-                    "`skip` fields are hidden from GraphQL; remove field directives",
+                ),
+            };
+
+            if !skip
+                && let Some(prev) = fields
+                    .iter()
+                    .find(|prev: &&F<'_>| !prev.skip && prev.name == name)
+            {
+                errors.at(
+                    span,
+                    format!(
+                        "`{name}` is already the GraphQL name of field `{}`",
+                        prev.ident
+                    ),
                 );
             }
-        } else {
-            f_dirs.add_rust_deprecated(&field.attrs);
-        }
 
-        let (name, span) = match f_name {
-            Some((n, s, _)) => (n, s),
-            None => (
-                rule.apply_owned(strip_raw_owned(ident.to_string())),
-                ident.span(),
-            ),
-        };
-
-        if !skip
-            && let Some(prev) = fields
-                .iter()
-                .find(|prev: &&F<'_>| !prev.skip && prev.name == name)
-        {
-            errors.at(
+            fields.push(F {
+                ident,
+                ty: &field.ty,
+                name,
                 span,
-                format!(
-                    "`{name}` is already the GraphQL name of field `{}`",
-                    prev.ident
-                ),
-            );
+                desc: extract_doc_comment(&field.attrs),
+                skip,
+                unchecked: unchecked.is_some(),
+                directives: f_dirs,
+            });
         }
 
-        fields.push(F {
-            ident,
-            ty: &field.ty,
-            name,
-            span,
-            desc: extract_doc_comment(&field.attrs),
-            skip,
-            unchecked: unchecked.is_some(),
-            directives: f_dirs,
-        });
-    }
-
-    // Check `resolvers` against visible struct fields (independent of SDL).
-    for (rname, rspan) in &resolved_fields {
-        if let Some(f) = fields.iter().find(|f| !f.skip && f.name == *rname) {
-            errors.at(
-                *rspan,
-                format!(
-                    "field `{rname}` is both a visible field on the struct (`{}`) and listed in `resolvers`; mark the struct field `#[graphql(skip)]` or remove `{rname}` from `resolvers`",
-                    f.ident
-                ),
-            );
+        // Check `resolvers` against visible struct fields (independent of SDL).
+        for (rname, rspan) in &resolved_fields {
+            if let Some(f) = fields.iter().find(|f| !f.skip && f.name == *rname) {
+                errors.at(
+                    *rspan,
+                    format!(
+                        "field `{rname}` is both a visible field on the struct (`{}`) and listed in `resolvers`; mark the struct field `#[graphql(skip)]` or remove `{rname}` from `resolvers`",
+                        f.ident
+                    ),
+                );
+            }
         }
     }
 
@@ -290,58 +297,60 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
                 );
             }
         }
-        for f in fields.iter().filter(|f| !f.skip) {
-            match info.field(&f.name) {
-                None => errors.at(
-                    f.span,
-                    format!(
-                        "object type `{type_name}` has no field `{}`{}; mark Rust-only fields with `#[graphql(skip)]`",
-                        f.name,
-                        did_you_mean(&f.name, info.fields.iter().map(|s| s.name.as_str()))
+        if named.is_some() {
+            for f in fields.iter().filter(|f| !f.skip) {
+                match info.field(&f.name) {
+                    None => errors.at(
+                        f.span,
+                        format!(
+                            "object type `{type_name}` has no field `{}`{}; mark Rust-only fields with `#[graphql(skip)]`",
+                            f.name,
+                            did_you_mean(&f.name, info.fields.iter().map(|s| s.name.as_str()))
+                        ),
                     ),
-                ),
-                Some(sdl_field) => {
-                    if !sdl_field.args.is_empty() {
-                        errors.at(
-                            f.span,
-                            format!(
-                                "field `{type_name}.{}` takes arguments in the schema, so a struct field cannot serve it; mark it `#[graphql(skip)]` and register a field resolver",
-                                f.name
-                            ),
-                        );
-                    } else if let Err(e) =
-                        check::output(&schema.index, &sdl_field.ty, &Shape::of(f.ty))
-                    {
-                        errors.spanned(f.ty, format!("field `{type_name}.{}`: {e}", f.name));
-                    } else if !f.unchecked {
-                        let coord = format!("field `{type_name}.{}`", f.name);
-                        check::emit_output_assert(
-                            krate,
-                            &schema.index,
-                            sdl_field.ty.as_ast(),
-                            f.ty,
-                            &coord,
-                            &mut sdl_asserts,
-                        );
+                    Some(sdl_field) => {
+                        if !sdl_field.args.is_empty() {
+                            errors.at(
+                                f.span,
+                                format!(
+                                    "field `{type_name}.{}` takes arguments in the schema, so a struct field cannot serve it; mark it `#[graphql(skip)]` and register a field resolver",
+                                    f.name
+                                ),
+                            );
+                        } else if let Err(e) =
+                            check::output(&schema.index, &sdl_field.ty, &Shape::of(f.ty))
+                        {
+                            errors.spanned(f.ty, format!("field `{type_name}.{}`: {e}", f.name));
+                        } else if !f.unchecked {
+                            let coord = format!("field `{type_name}.{}`", f.name);
+                            check::emit_output_assert(
+                                krate,
+                                &schema.index,
+                                sdl_field.ty.as_ast(),
+                                f.ty,
+                                &coord,
+                                &mut sdl_asserts,
+                            );
+                        }
                     }
                 }
             }
-        }
-        for sdl_field in info
-            .fields
-            .iter()
-            .filter(|f| f.args.is_empty() && !f.is_external)
-        {
-            let on_struct = fields.iter().any(|f| !f.skip && f.name == sdl_field.name);
-            let declared_resolved = resolved_fields.iter().any(|(n, _)| *n == sdl_field.name);
-            if !on_struct && !declared_resolved {
-                errors.at(
-                    s.ident.span(),
-                    format!(
-                        "object type `{type_name}` has field `{}: {}` and the struct has no field for it; add the field, or declare it as resolved with `#[graphql(resolvers = \"{}\")]`",
-                        sdl_field.name, sdl_field.ty, sdl_field.name
-                    ),
-                );
+            for sdl_field in info
+                .fields
+                .iter()
+                .filter(|f| f.args.is_empty() && !f.is_external)
+            {
+                let on_struct = fields.iter().any(|f| !f.skip && f.name == sdl_field.name);
+                let declared_resolved = resolved_fields.iter().any(|(n, _)| *n == sdl_field.name);
+                if !on_struct && !declared_resolved {
+                    errors.at(
+                        s.ident.span(),
+                        format!(
+                            "object type `{type_name}` has field `{}: {}` and the struct has no field for it; add the field, or declare it as resolved with `#[graphql(resolvers = \"{}\")]`",
+                            sdl_field.name, sdl_field.ty, sdl_field.name
+                        ),
+                    );
+                }
             }
         }
     }

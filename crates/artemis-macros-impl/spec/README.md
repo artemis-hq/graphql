@@ -75,7 +75,9 @@ lookups.
   `prepare_method` in `src/code_first/object.rs`), 3-way `Receiver`
   consistency (`needs_arc_this` vs `emit_closure_arg`), mutually exclusive
   `ArgDefault` (`default` vs `default_sdl` in `src/meta.rs`,
-  `src/code_first/object.rs`, `src/code_first/derives.rs`), and internal
+  `src/code_first/object.rs`, `src/derive/interface.rs`), `InputObject`
+  `FieldDefault` (`default` / `default = <expr>` / `default_sdl` + `skip`
+  key-span tracking in `src/derive/input_object.rs`), and internal
   deprecation tracking in `Directives::add_rust_deprecated` + site-specific
   `DirectiveMask` (`OBJECT`, `SUBSCRIPTION`, `FIELD`, `INPUT_VALUE`, `UNION`,
   `INTERFACE`). Rules: `desc` is never silently dropped on `complex`/`extends`
@@ -90,13 +92,16 @@ lookups.
   (`StreamNotSilentlyDropped`), `Arc::clone(&__artemis_this)` is never emitted
   without a binding (`ArcCloneHasBinding`, `ComplexNeverSelfArc`,
   `ComplexEntityNoSelf`, `ParentOnlyOnComplexField`), `default` and
-  `default_sdl` are mutually exclusive (`DefaultAndDefaultSdlMutuallyExclusive`),
+  `default_sdl` are mutually exclusive (`DefaultAndDefaultSdlMutuallyExclusive`,
+  `InputDefaultMutuallyExclusive`), `InputObject` runtime and SDL defaults
+  never diverge (`InputRuntimeAndSdlDefaultsAgree`), `skip` + `default`
+  reports on the `default` key span (`InputSkipRejectsDefaultOnKeySpan`),
   and at most one `@deprecated` directive is added (`AtMostOneDeprecation`).
   Pinned by `code_first::object::tests::container_decision_table_agrees_with_model`
   (192 rows), `code_first::object::tests::method_decision_table_agrees_with_model`
-  (192 rows), `func::tests::receiver_decision_table_agrees_with_the_model` (72
-  rows), `meta::tests`, `crates/artemis-macros-impl/tests/code_first.rs`, and
-  `crates/artemis-code-first/tests/ui/implicit_states.rs`.
+  (192 rows), `derive::tests::input_object_field_default_table_agrees_with_model`
+  (32 rows), `func::tests::receiver_decision_table_agrees_with_the_model` (72
+  rows), `meta::tests`, and `crates/artemis-code-first/tests/ui/implicit_states.rs`.
 - [`SchemaSource.tla`](SchemaSource.tla): where a macro gets its schema
   and how long it believes it. `decide_source` (`src/sdl.rs`) over the
   origin (`schema = ..` or `[package.metadata.artemis]`),
@@ -114,8 +119,8 @@ lookups.
   read exactly when the model reads it).
 - [`Expansion.tla`](Expansion.tla): what one invocation reports and emits
   when something is wrong, per kind (free function, `#[resolvers]` method,
-  unified derive, code-first `#[object]` method, code-first `Union` /
-  `Interface` derive) and set of problems (arguments that do not parse, an
+  the six unified derives in `src/derive/*.rs`, and code-first `#[object]`
+  method) and set of problems (arguments that do not parse, an
   unknown key, a wrong target, a wrong parameter or field, a schema that
   cannot load, a mismatch with the SDL, a stream-returning function returning
   nothing), for each marker (field, subscribe and list-stream resolver).
@@ -123,16 +128,8 @@ lookups.
   reported in the same build, nothing is invented from arguments that did
   not parse, the emitted item has no parameter attributes left, and the
   `register_*` function / `Registration` impl / (placeholder) `FromValue`
-  and `IntoValue` impls are always emitted, so the macro's errors are the
-  only ones. Pinned by `tests/implicit_states.rs`
-  `outcomes_agree_with_the_model` (each kind x each single problem; the
-  `fn` and `method` rows run with both `#[query]` and `#[subscription]`,
-  whose new paths, a subscribe resolver site and a plan refusing a unit
-  return, go through the same `function` / `resolvers` code), and now
-  with `#[query(stream)]` too, including its plan refusing a unit return
-  (`PlanErrorsReported`). `subscription_and_another_marker_on_one_method`
-  checks `#[subscription]` with `#[query]` or `#[resolver]` on one method
-  (one marker per method). A second table, `StreamHint`, is the
+  and `IntoValue` (including `Box<Self>`) impls are always emitted, so the
+  macro's errors are the only ones. A second table, `StreamHint`, is the
   diagnostic of a field resolver (no `stream`) returning `impl Stream`
   (PR #37's M-1, `decide_stream_hint` in `src/item.rs`), by what its field
   is: a list field is told to add `stream`, a field of the subscription
@@ -142,9 +139,23 @@ lookups.
   parse) it says nothing (`NoSpuriousTargetError`). Rules: the hint never
   points the wrong way (`HintAddStreamOnlyForLists`,
   `HintOneValueOnlyForSingles`, `HintSpecificWhenKnown`) and adds no second
-  error (`HintOneErrorOnSubscriptionRoot`). Pinned by
-  `item::tests::stream_hint_agrees_with_the_model` and, through the
-  expansion, `stream_hints_agree_with_the_model`.
+  error (`HintOneErrorOnSubscriptionRoot`). A third table, `derive_recovery`,
+  covers the unified derive sub-lifecycles across `src/derive/*.rs`: `Scalar`
+  coercer pairing (`decide_scalar_coercer`) and unconditional built-in scalar
+  rejection without early returns (`DeriveBuiltinScalarAlwaysRejected`,
+  `DeriveScalarCoercerPairingAlwaysReported`), `SimpleObject` / `InputObject`
+  non-named field recovery into `load_schema_source` / `sdl_type`
+  (`DeriveSchemaErrAlwaysReported`, `DeriveContainerSdlAlwaysReported`),
+  `Interface` nested `field(...)` / `arg(...)` error recovery and duplicate
+  name detection (`DeriveInterfaceLaterAttrNotDropped`,
+  `DeriveInterfaceDuplicatesRejected`), `fallback()` `Box<Self>` parity
+  (`DeriveFallbackMatchesBoxImpls`), and `#[graphql(unchecked)]` consistency
+  across `SimpleObject`, `InputObject`, `Union`, and `Interface`
+  (`DeriveUncheckedDoesNotRequireGraphQLType`). Pinned by
+  `derive::tests::scalar_coercer_decision_table_agrees_with_model` (4 rows),
+  `derive::tests::scalar_expansion_table_agrees_with_model` (32 rows),
+  `derive::tests::interface_meta_recovery_table_agrees_with_model` (16 rows),
+  and the unit tests in `derive::tests`.
 - [`InputFields.tla`](InputFields.tla): `check::input`, whether a Rust
   type can receive an argument or input field, against what reaches it at
   run time (after artemis-core's coercion fills SDL defaults). Unchanged;
@@ -213,6 +224,28 @@ The as-is models in [`asis/`](asis/) are the code before this pass (PR
   (dual `default` + `default_sdl` silently dropping `default`), and
   `AtMostOneDeprecation` (`Directives::add_rust_deprecated` not checking for
   an existing `Directive::Deprecated`).
+- `asis/InputObjectDefaultsAsIs.tla` captures the `InputObject` regression
+  after PRs #148/#160: violates `DefaultAndDefaultSdlMutuallyExclusive` and
+  `RuntimeAndSdlDefaultsAgree` (independent `default: DefaultKind` and
+  `default_sdl: Option` allowed `default` / `default = <expr>` + `default_sdl`
+  with runtime `FromValue` and SDL `GraphQLType::register` diverging) and
+  `SkipDefaultSpanOnKey` (`skip` + `default` spanned on field ident / `name`
+  literal instead of the `default` key).
+- `asis/DeriveRecoveryAsIs.tla` captures the unified derive regressions in
+  `src/derive/*.rs`: violates `BuiltinScalarAlwaysRejected` (`scalar.rs` only
+  rejected built-in scalar names when both `loaded.schema` and `serialize`
+  were present), `ScalarCoercerPairingAlwaysReported` and
+  `ScalarSchemaErrAlwaysReported` (early return on bad field count),
+  `StructSchemaErrAlwaysReported` and `StructContainerSdlAlwaysReported`
+  (early return on non-named fields in `simple_object.rs` and
+  `input_object.rs`), `LaterAttrNotDroppedOnNestedErr` (`?` inside
+  `interface.rs` `parse_nested_meta` aborting later attributes in the same
+  `#[graphql(...)]`), `DuplicateInterfaceFieldRejected` and
+  `DuplicateInterfaceArgRejected` (missing duplicate detection in
+  `interface.rs`), `FallbackMatchesBoxImpls` (`attrs.rs` `fallback()` omitted
+  `Box<Self>` impls), and `UncheckedDoesNotRequireGraphQLType` (`union.rs` /
+  `interface.rs` `#[graphql(unchecked)]` variants still emitted
+  `GraphQLType` / `OutputType` calls in `IntoValue` and `register`).
 
 Every violation is reproduced by a test that fails on the pre-fix code:
 `tests/implicit_states.rs` (11 tests), `sdl::tests::
@@ -240,8 +273,8 @@ each `.cfg` must appear). Any other name is a bug in the code or in the
 model; drop the `grep` to see its shortest counterexample. A temporal
 violation prints `Temporal property ... was violated`. The as-is models
 (`asis/*AsIs.tla`) are expected to list the rules above. Sizes: AttrArgs
-3,224 rows, Params 172,872, ObjectAttrs 3,097, SchemaSource 6,611 states
-(3 edits), Expansion 1,114, InputFields 16, EntityJoin 416; each runs in
+3,224 rows, Params 248,904, ObjectAttrs 3,129, SchemaSource 6,611 states
+(3 edits), Expansion 1,562, InputFields 16, EntityJoin 416; each runs in
 seconds.
 
 ## Rerun when
@@ -259,14 +292,16 @@ seconds.
   `Representation` become `Copy` (or `EntityCtx` stops being).
 - `ObjectAttrs.tla`: `decide_container`, `decide_method`, `prepare_method`
   (`src/code_first/object.rs`), `ArgDefault`, `DirectiveMask`, or
-  `Directives::add_rust_deprecated` (`src/meta.rs`), or `Union` / `Interface`
-  (`src/code_first/derives.rs`) change.
+  `Directives::add_rust_deprecated` (`src/meta.rs`), `FieldDefault`
+  (`src/derive/input_object.rs`), or `Union` / `Interface`
+  (`src/derive/{union,interface}.rs`) change.
 - `SchemaSource.tla`: `decide_source`, `crate_schema`, `load_cached` or
   `Loaded::tracking` (`src/sdl.rs`) change; a new schema origin is
   added; Cargo starts or stops fingerprinting `[package.metadata]`.
 - `Expansion.tla`: `function` / `resolvers` / `plan_registration`
-  (`src/item.rs`) or `finish` / `fallback` (`src/derive.rs`) change how
-  errors short-circuit; `decide_stream_hint` / `misplaced_stream` change.
+  (`src/item.rs`), `decide_stream_hint` / `misplaced_stream`, or any unified
+  derive (`src/derive/{simple_object,input_object,enumeration,scalar,union,interface,attrs}.rs`)
+  changes how errors short-circuit, emit fallbacks, or handle `unchecked`.
 - `InputFields.tla`: `check::input` or `input_field` /
   `input_field_or_else` / `FromValue::absent` change, or artemis-core's
   input coercion stops filling defaults.

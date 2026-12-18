@@ -29,10 +29,10 @@ error: use `crate` instead of `server_crate`
    |           ^^^^^^^^^^^^
 
 error: `skip` fields always use `Default::default()`; remove `default`
-  --> tests/ui/derives.rs:29:5
+  --> tests/ui/derives.rs:28:21
    |
-29 |     skipped_default: i64,
-   |     ^^^^^^^^^^^^^^^
+28 |     #[graphql(skip, default = 1)]
+   |                     ^^^^^^^
 
 error: `skip` fields are not read from the input; remove `default_sdl`
   --> tests/ui/derives.rs:30:21

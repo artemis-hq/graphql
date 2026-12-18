@@ -1,21 +1,26 @@
 --------------------------- MODULE ObjectAttrs -----------------------------
 \* Explicit state machines for `#[object]` container & method classification,
-\* `Func` 3-way `Receiver`, `ArgDefault` (`default` vs `default_sdl`), and
-\* `Directives` deprecation tracking:
+\* `Func` 3-way `Receiver`, `ArgDefault` (`default` vs `default_sdl`),
+\* `InputObject` `FieldDefault` (`default` / `default = <expr>` / `default_sdl`
+\* + `skip`), and `Directives` deprecation tracking:
 \*   - `src/code_first/object.rs` (`decide_container`, `decide_method`,
 \*     `prepare_method`)
-\*   - `src/code_first/derives.rs` (`Union`, `Interface`)
+\*   - `src/derive/input_object.rs` (`FieldDefault`, `FieldDefaultEvent`)
+\*   - `src/derive/{union,interface}.rs` (`Union`, `Interface`)
 \*   - `src/func.rs` (`Receiver`, `ReceiverMode`, `decide_receiver`)
 \*   - `src/meta.rs` (`ArgDefault`, `DirectiveMask`, `Directives::add_rust_deprecated`)
 \*
-\* The pre-refactor as-is model is `asis/ObjectAttrsAsIs.tla`.
+\* The pre-refactor as-is models are `asis/ObjectAttrsAsIs.tla` and
+\* `asis/InputObjectDefaultsAsIs.tla`.
 \* Pinned row by row by unit tests in `code_first::object::tests`,
+\* `derive::tests::input_object_field_default_table_agrees_with_model`,
 \* `func::tests::receiver_decision_table_agrees_with_model`, and `meta::tests`.
 EXTENDS Integers, FiniteSets
 
 ObjectModes == {"object", "complex", "extends", "subscription"}
 MethodSites == {"resolver", "stream", "subscription", "entity_single", "entity_batch", "entity_loader"}
 ReceiverVals == {"none", "self_arc", "parent"}
+FieldDefaultVals == {"none", "trait", "expr", "sdl"}
 
 VARIABLES
     table,
@@ -31,7 +36,10 @@ VARIABLES
     rReceiver, rNeedsArcThis, rEmitsArcClone, rErr,
     \* Table 4: ArgDefault & Directives::add_rust_deprecated
     aHasDefault, aHasDefaultSdl, aHasExplicitDep, aHasRustDep, aDirectCallAddRustDep,
-    aErr, aDefaultEmitted, aDepCount
+    aErr, aDefaultEmitted, aDepCount,
+    \* Table 5: InputObject FieldDefault (`FieldDefault::apply` + `skip` span)
+    iCur, iEvent, iSkip,
+    iNext, iApplyErr, iSkipErr, iErr, iRuntimeDefault, iSdlDefault, iDefaultErrSpan
 
 vars == <<
     table,
@@ -43,7 +51,9 @@ vars == <<
     rObjMode, rSite, rHasSelf, rIsSharedRef,
     rReceiver, rNeedsArcThis, rEmitsArcClone, rErr,
     aHasDefault, aHasDefaultSdl, aHasExplicitDep, aHasRustDep, aDirectCallAddRustDep,
-    aErr, aDefaultEmitted, aDepCount
+    aErr, aDefaultEmitted, aDepCount,
+    iCur, iEvent, iSkip,
+    iNext, iApplyErr, iSkipErr, iErr, iRuntimeDefault, iSdlDefault, iDefaultErrSpan
 >>
 
 \* ---------------------------------------------------------------------------
@@ -134,8 +144,31 @@ ArgDepOut ==
         defEmitted |-> defEmitted,
         depCount |-> depCount]
 
+\* ---------------------------------------------------------------------------
+\* Table 5: InputObject FieldDefault (`FieldDefault::apply` + `skip` span)
+\* ---------------------------------------------------------------------------
+InputDefaultOut ==
+    LET applyErr == iCur # "none" /\ iEvent # "none"
+        nxt == IF iCur = "none" THEN iEvent ELSE iCur
+        skipErr == iSkip /\ nxt # "none"
+        err == applyErr \/ skipErr
+        rt == IF iSkip THEN "trait"
+              ELSE IF nxt \in {"trait", "expr"} THEN nxt
+              ELSE "none"
+        sdl == IF iSkip THEN "none"
+               ELSE IF nxt \in {"expr", "sdl"} THEN nxt
+               ELSE "none"
+        errSpan == IF skipErr THEN "default_key" ELSE "none"
+    IN [next |-> nxt,
+        applyErr |-> applyErr,
+        skipErr |-> skipErr,
+        err |-> err,
+        rt |-> rt,
+        sdl |-> sdl,
+        errSpan |-> errSpan]
+
 Init ==
-    /\ table \in {"container", "method", "receiver", "argdep"}
+    /\ table \in {"container", "method", "receiver", "argdep", "input_default"}
     /\ IF table = "container"
        THEN /\ cMode \in ObjectModes
             /\ cModeCount \in 0..2
@@ -205,6 +238,19 @@ Init ==
     /\ aDefaultEmitted = ArgDepOut.defEmitted
     /\ aDepCount = ArgDepOut.depCount
 
+    /\ IF table = "input_default"
+       THEN /\ iCur \in FieldDefaultVals
+            /\ iEvent \in FieldDefaultVals
+            /\ iSkip \in BOOLEAN
+       ELSE /\ iCur = "none" /\ iEvent = "none" /\ iSkip = FALSE
+    /\ iNext = InputDefaultOut.next
+    /\ iApplyErr = InputDefaultOut.applyErr
+    /\ iSkipErr = InputDefaultOut.skipErr
+    /\ iErr = InputDefaultOut.err
+    /\ iRuntimeDefault = InputDefaultOut.rt
+    /\ iSdlDefault = InputDefaultOut.sdl
+    /\ iDefaultErrSpan = InputDefaultOut.errSpan
+
 Next == UNCHANGED vars
 Spec == Init /\ [][Next]_vars
 
@@ -213,6 +259,9 @@ Spec == Init /\ [][Next]_vars
 
 TypeOK ==
     /\ rReceiver \in ReceiverVals
+    /\ iCur \in FieldDefaultVals
+    /\ iEvent \in FieldDefaultVals
+    /\ iNext \in FieldDefaultVals
 
 \* Container rules
 DescNotSilentlyDropped == (table = "container" /\ cDesc /\ ~cErr) => cDescEmitted
@@ -239,6 +288,15 @@ ParentOnlyOnComplexField == (table = "receiver" /\ rReceiver = "parent") => (rOb
 DefaultAndDefaultSdlMutuallyExclusive == (table = "argdep" /\ aHasDefault /\ aHasDefaultSdl) => aErr
 AtMostOneDeprecation == (table = "argdep") => (aDepCount <= 1)
 
+\* InputObject FieldDefault rules
+InputDefaultMutuallyExclusive == (table = "input_default" /\ iCur # "none" /\ iEvent # "none") => iApplyErr
+InputRuntimeAndSdlDefaultsAgree ==
+    (table = "input_default" /\ ~iErr /\ ~iSkip) =>
+        (/\ (iRuntimeDefault = "expr" => iSdlDefault = "expr")
+         /\ (iSdlDefault = "sdl" => iRuntimeDefault = "none"))
+InputSkipRejectsDefaultOnKeySpan ==
+    (table = "input_default" /\ iSkip /\ iNext # "none") => (iSkipErr /\ iDefaultErrSpan = "default_key")
+
 \* Reachability probes (every probe must be REACHABLE)
 ProbeContainerOk == ~(table = "container" /\ ~cErr /\ cMode = "object")
 ProbeContainerComplexOk == ~(table = "container" /\ ~cErr /\ cMode = "complex")
@@ -253,4 +311,10 @@ ProbeReceiverComplexEntityRejected == ~(table = "receiver" /\ rObjMode = "comple
 ProbeArgDefaultExpr == ~(table = "argdep" /\ aDefaultEmitted = "expr")
 ProbeArgDefaultSdl == ~(table = "argdep" /\ aDefaultEmitted = "sdl")
 ProbeArgDefaultConflict == ~(table = "argdep" /\ aErr)
+ProbeInputDefaultNone == ~(table = "input_default" /\ ~iErr /\ ~iSkip /\ iNext = "none")
+ProbeInputDefaultTrait == ~(table = "input_default" /\ ~iErr /\ ~iSkip /\ iNext = "trait")
+ProbeInputDefaultExpr == ~(table = "input_default" /\ ~iErr /\ ~iSkip /\ iNext = "expr")
+ProbeInputDefaultSdl == ~(table = "input_default" /\ ~iErr /\ ~iSkip /\ iNext = "sdl")
+ProbeInputDefaultConflict == ~(table = "input_default" /\ iApplyErr /\ iCur = "trait" /\ iEvent = "sdl")
+ProbeInputSkipDefaultErr == ~(table = "input_default" /\ iSkipErr /\ iDefaultErrSpan = "default_key")
 =============================================================================
