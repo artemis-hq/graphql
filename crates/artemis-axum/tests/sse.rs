@@ -516,6 +516,77 @@ mod lifecycle {
             assert_eq!(probe.pulled(), n + 1);
         }
     }
+
+    /// `WsFrameBufAsIs` `SerPanicContained` / `IdleBufIsEmpty`: a panic inside
+    /// `write_json_bytes` during SSE framing must be caught symmetrically with
+    /// `stream.poll_next` panics, clean the framing buffer, emit a clean
+    /// `Internal server error` `next` event, and finish with `complete`.
+    #[tokio::test]
+    async fn a_serialization_panic_ends_the_event_stream_cleanly() {
+        use std::any::Any;
+        use std::sync::Arc;
+
+        use artemis_core::{ObjectField, OrderedMap, TypedObject, Value};
+        use artemis_server::Server;
+
+        struct PanickingTyped;
+        impl TypedObject for PanickingTyped {
+            fn type_name(&self) -> &'static str {
+                "PanickingTyped"
+            }
+            fn field(&self, _name: &str) -> Option<ObjectField<'_>> {
+                None
+            }
+            fn to_value_object(&self) -> OrderedMap<String, Value> {
+                panic!("boom during SSE serialization");
+            }
+            fn as_any(&self) -> &(dyn Any + Send + Sync) {
+                self
+            }
+            fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+                self
+            }
+        }
+
+        let server = Server::builder()
+            .sdl("scalar Json type Query { ok: Int } type Subscription { boom: Json! }")
+            .query("ok", |_| Ok(1))
+            .subscription("boom", |_| {
+                let good = Value::object([("step", Value::from(1))]);
+                let bad = Value::object([
+                    ("pad", Value::from("a".repeat(3000))),
+                    (
+                        "boom",
+                        Value::Typed(Arc::new(PanickingTyped) as Arc<dyn TypedObject>),
+                    ),
+                ]);
+                let after = Value::object([("step", Value::from(3))]);
+                Ok(artemis_server::stream::iter(vec![good, bad, after]))
+            })
+            .build()
+            .expect("valid server");
+
+        let mut reply = Reply::of(
+            GraphQL::new(server),
+            post(r#"{"query":"subscription { boom }"}"#, "text/event-stream"),
+        )
+        .await;
+        assert_eq!(reply.status, StatusCode::OK);
+        assert_eq!(reply.frame().await.as_deref(), Some(":\n\n"));
+        assert_eq!(
+            reply.frame().await.as_deref(),
+            Some("event: next\ndata: {\"data\":{\"boom\":{\"step\":1}}}\n\n")
+        );
+        assert_eq!(
+            reply.frame().await.as_deref(),
+            Some("event: next\ndata: {\"errors\":[{\"message\":\"Internal server error\"}]}\n\n")
+        );
+        assert_eq!(
+            reply.frame().await.as_deref(),
+            Some("event: complete\ndata:\n\n")
+        );
+        assert_eq!(reply.frame().await, None);
+    }
 }
 
 mod loopback {

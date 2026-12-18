@@ -27,7 +27,6 @@ use artemis_server::{
     persisted_query_not_supported_response,
 };
 use axum::extract::ws::{CloseFrame, Message, Utf8Bytes};
-use bytes::BytesMut;
 use futures_core::Stream;
 use futures_sink::Sink;
 use http::request::Parts;
@@ -36,6 +35,7 @@ use tokio::time::{Instant, Interval, MissedTickBehavior, Sleep};
 use super::lifecycle::{Action, CloseKind, Event, OpEvent, OpStage, Phase};
 use super::message::{self, ClientMessage, Invalid, OperationFrames};
 use super::{Config, ConnectionData, ConnectionInit, ConnectionRejection, InitHook};
+use crate::frame_buf::FrameBuf;
 use crate::params::Params;
 
 /// Control replies (`pong`, `connection_ack`, refusals) queued before the
@@ -222,21 +222,8 @@ impl OpSlot {
         self.frames.id()
     }
 
-    fn poll(
-        &mut self,
-        cx: &mut Context<'_>,
-        frame_buf: &mut BytesMut,
-        frame_hint: &mut u32,
-        slab_cap: &mut u32,
-    ) -> OpOutput {
-        poll_op_parts(
-            &mut self.state,
-            &self.frames,
-            cx,
-            frame_buf,
-            frame_hint,
-            slab_cap,
-        )
+    fn poll(&mut self, cx: &mut Context<'_>, frame_buf: &mut FrameBuf) -> OpOutput {
+        poll_op_parts(&mut self.state, &self.frames, cx, frame_buf)
     }
 }
 
@@ -244,12 +231,10 @@ fn poll_op_parts(
     state: &mut OpState,
     frames: &OperationFrames,
     cx: &mut Context<'_>,
-    frame_buf: &mut BytesMut,
-    frame_hint: &mut u32,
-    slab_cap: &mut u32,
+    frame_buf: &mut FrameBuf,
 ) -> OpOutput {
     let result = std::panic::catch_unwind(AssertUnwindSafe(|| {
-        poll_op_inner(state, frames, cx, frame_buf, frame_hint, slab_cap)
+        poll_op_inner(state, frames, cx, frame_buf)
     }));
     if let Ok(output) = result {
         output
@@ -267,9 +252,7 @@ fn poll_op_inner(
     state: &mut OpState,
     frames: &OperationFrames,
     cx: &mut Context<'_>,
-    frame_buf: &mut BytesMut,
-    frame_hint: &mut u32,
-    slab_cap: &mut u32,
+    frame_buf: &mut FrameBuf,
 ) -> OpOutput {
     if let OpState::ImmediateError(errors) = state {
         let errors = std::mem::replace(errors, Box::new([]));
@@ -295,10 +278,8 @@ fn poll_op_inner(
         unreachable!("state transitioned to Streaming above");
     };
     match Pin::new(stream).poll_next(cx) {
-        Poll::Ready(Some(response)) => {
-            OpOutput::Next(frames.next_into(&response, frame_buf, frame_hint, slab_cap))
-        }
-        Poll::Ready(None) => OpOutput::Complete(frames.complete_into(frame_buf, slab_cap)),
+        Poll::Ready(Some(response)) => OpOutput::Next(frames.next_into(&response, frame_buf)),
+        Poll::Ready(None) => OpOutput::Complete(frames.complete_into(frame_buf)),
         Poll::Pending => OpOutput::Pending,
     }
 }
@@ -679,14 +660,9 @@ pub(super) struct Connection<S, E> {
     /// Control replies, written before operation frames.
     control: ControlQueue,
     /// Reusable slab for encoding operation frames without per-frame heap
-    /// allocation; starts empty so idle connections allocate nothing.
-    frame_buf: BytesMut,
-    /// Largest frame written so far; packs with flags and avoids re-walking
-    /// `json_size_hint` per frame.
-    frame_hint: u32,
-    /// Capacity of the current `frame_buf` slab, used to rewind it to offset 0
-    /// once all prior frames from the slab have been dropped.
-    frame_slab_cap: u32,
+    /// allocation (`spec/WsFrameBuf.tla`); starts empty and is released on
+    /// connection teardown.
+    frame_buf: FrameBuf,
     needs_flush: bool,
     _error: PhantomData<fn() -> E>,
 }
@@ -723,9 +699,7 @@ where
             },
             shutdown,
             control: ControlQueue::Empty,
-            frame_buf: BytesMut::new(),
-            frame_hint: 0,
-            frame_slab_cap: 0,
+            frame_buf: FrameBuf::new(),
             needs_flush: false,
             _error: PhantomData,
         }
@@ -806,10 +780,11 @@ where
         self.teardown_state(old);
     }
 
-    /// Release every active operation, timer, hook, and shutdown wait owned by
-    /// the state being left.
+    /// Release every active operation, timer, hook, framing slab, and shutdown
+    /// wait owned by the state being left.
     fn teardown_state(&mut self, old: ConnState) {
         self.shutdown = None;
+        self.frame_buf.release();
         match old {
             ConnState::Ready(mut ready) => ready.ops.clear(&self.wake),
             ConnState::Initialising { hook, .. } => drop_isolated(hook),
@@ -1022,12 +997,8 @@ where
         // of the slab does not get partially written and force a fresh slab.
         if let ConnState::Ready(ready) = &self.state
             && !ready.ops.is_empty()
-            && self.frame_slab_cap > 0
         {
-            let slab = self.frame_slab_cap as usize;
-            if self.frame_buf.capacity() < slab {
-                let _ = self.frame_buf.try_reclaim(slab);
-            }
+            self.frame_buf.rewind();
         }
 
         while *budget > 0 {
@@ -1072,14 +1043,8 @@ where
             let ConnState::Ready(ready) = &mut self.state else {
                 unreachable!("state is Ready");
             };
-            let Some(text) = poll_next_op(
-                &mut ready.ops,
-                &self.wake,
-                cx,
-                &mut self.frame_buf,
-                &mut self.frame_hint,
-                &mut self.frame_slab_cap,
-            ) else {
+            let Some(text) = poll_next_op(&mut ready.ops, &self.wake, cx, &mut self.frame_buf)
+            else {
                 break;
             };
             if Pin::new(&mut self.socket)
@@ -1419,15 +1384,13 @@ fn poll_next_op(
     ops: &mut OpTable,
     wake: &ConnWake,
     cx: &mut Context<'_>,
-    frame_buf: &mut BytesMut,
-    frame_hint: &mut u32,
-    frame_slab_cap: &mut u32,
+    frame_buf: &mut FrameBuf,
 ) -> Option<Utf8Bytes> {
     match ops {
         OpTable::Empty => None,
         OpTable::One(op) => {
             debug_assert!(op.stage.may_send());
-            match op.poll(cx, frame_buf, frame_hint, frame_slab_cap) {
+            match op.poll(cx, frame_buf) {
                 OpOutput::Next(text) => {
                     op.stage = op.stage.on(OpEvent::Next);
                     Some(text)
@@ -1465,14 +1428,7 @@ fn poll_next_op(
                 waker_arc.queued.store(false, Ordering::SeqCst);
                 let op_waker = Waker::from(Arc::clone(waker_arc));
                 let mut op_cx = Context::from_waker(&op_waker);
-                let output = poll_op_parts(
-                    &mut op.state,
-                    &op.frames,
-                    &mut op_cx,
-                    frame_buf,
-                    frame_hint,
-                    frame_slab_cap,
-                );
+                let output = poll_op_parts(&mut op.state, &op.frames, &mut op_cx, frame_buf);
                 match output {
                     OpOutput::Next(text) => {
                         op.stage = op.stage.on(OpEvent::Next);
@@ -1587,5 +1543,79 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn teardown_state_releases_frame_buf() {
+        use crate::frame_buf::Stage as BufStage;
+
+        struct DummySocket;
+        impl Stream for DummySocket {
+            type Item = Result<Message, ()>;
+            fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                Poll::Pending
+            }
+        }
+        impl Sink<Message> for DummySocket {
+            type Error = ();
+            fn poll_ready(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Pending
+            }
+            fn start_send(self: Pin<&mut Self>, _item: Message) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Pending
+            }
+            fn poll_close(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Pending
+            }
+        }
+
+        let server = artemis_server::Server::builder()
+            .sdl("type Query { ok: Int }")
+            .query("ok", |_| Ok(1))
+            .build()
+            .expect("valid server");
+        let config = Arc::new(Config {
+            server,
+            init: None,
+            on_operation: None,
+            init_timeout: Duration::from_secs(5),
+            keep_alive: None,
+            max_operations: 8,
+            max_message_size: 64 * 1024,
+            shutdown: None,
+        });
+        let mut conn = Connection::new(config, None, DummySocket);
+
+        // Encode a frame so `frame_buf` holds an active bounded slab.
+        let frames = OperationFrames::new("1");
+        let resp = GraphQLResponseBody::new(Some(Value::object([("ok", Value::from(1))])), vec![]);
+        let _ = frames.next_into(&resp, &mut conn.frame_buf);
+        assert_eq!(conn.frame_buf.stage(), BufStage::Ready);
+        assert!(conn.frame_buf.slab_cap() > 0);
+        assert!(conn.frame_buf.hint() > 0);
+
+        // Entering Closing invokes `teardown_state`, releasing `frame_buf`.
+        conn.enter_closing(CloseKind::BadRequest, None);
+        assert_eq!(conn.frame_buf.stage(), BufStage::Released);
+        assert_eq!(conn.frame_buf.capacity(), 0);
+        assert_eq!(conn.frame_buf.slab_cap(), 0);
+        assert_eq!(conn.frame_buf.hint(), 0);
+
+        // Entering Closed invokes `teardown_state` again; idempotent in Released.
+        conn.enter_closed();
+        assert_eq!(conn.frame_buf.stage(), BufStage::Released);
+        assert_eq!(conn.frame_buf.capacity(), 0);
     }
 }
