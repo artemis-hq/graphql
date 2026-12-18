@@ -40,7 +40,7 @@ use crate::incremental::plan::{
 };
 use crate::instrumentation::{
     ExecuteContext, ExecutionId, ExecutionInfo, FieldInstrumentationContext, FieldWrapContext,
-    Instrumentation, RequestStates, field_base, run_execute_chain, run_field_layer_root,
+    Instrumentation, RequestStates, run_execute_chain, run_field_layer_root,
 };
 use crate::local_context::{LocalContext, LocalContextTree, ResolvedListBuilder, ResolvedValue};
 use crate::map::OrderedMap;
@@ -2576,16 +2576,12 @@ async fn spine_field<'x, 'a: 'x>(
                 extensions: ctx.extensions,
                 request_state: None,
             };
-            let mut base = field_base(move |wctx: FieldWrapContext<'_>| {
-                if let Some(resolver) = custom_resolver {
-                    resolver.resolve(wctx.resolve)
-                } else {
-                    ResolveFuture::ready_value(crate::resolver::default_field_resolver(
-                        wctx.resolve.parent,
-                        field_name,
-                    ))
-                }
-            });
+            let mut base = crate::executor::WrappedFieldBase {
+                field_name,
+                is_introspection: false,
+                resolver: custom_resolver,
+                root_field_local: None,
+            };
             let location = ctx.location(node.span);
             let (fut, deferred) = run_field_layer_root(
                 ctx.instrumentations,

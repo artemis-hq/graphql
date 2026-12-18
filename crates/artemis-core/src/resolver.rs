@@ -361,6 +361,32 @@ impl<'a> ResolveContext<'a> {
         self.errors
             .push_field_error(error, self.field_node.span, path);
     }
+
+    /// Create a view of this context with `parent` replaced by a shorter-lived
+    /// reference.
+    #[inline]
+    pub(crate) fn reborrow_with_parent<'p>(&self, parent: &'p Value) -> ResolveContext<'p>
+    where
+        'a: 'p,
+    {
+        ResolveContext {
+            schema: self.schema,
+            parent,
+            parent_type: self.parent_type,
+            field_def: self.field_def,
+            field_node: self.field_node,
+            field_nodes: self.field_nodes,
+            arguments: self.arguments,
+            variables: self.variables,
+            path: self.path,
+            data: self.data,
+            local_context: self.local_context,
+            operation: self.operation,
+            fragments: self.fragments,
+            errors: self.errors,
+            response_headers: self.response_headers,
+        }
+    }
 }
 
 /// Owned AST field-node list for [`OwnedResolveContext`], staying
@@ -837,6 +863,23 @@ pub fn default_field_resolver(parent: &Value, field_name: &str) -> Result<Value,
             .field(field_name)
             .map_or(Value::Null, ObjectField::into_value)),
         _ => Ok(Value::Null),
+    }
+}
+
+/// [`default_field_resolver`] for an owned `parent` (as handed to
+/// [`NextField::resolve_with_parent`](crate::NextField::resolve_with_parent)):
+/// moves the field value out of an owned object instead of deep-cloning it.
+#[inline]
+pub(crate) fn default_field_resolver_owned(
+    parent: Value,
+    field_name: &str,
+) -> Result<Value, FieldError> {
+    match parent {
+        Value::Object(mut map) => match map.take_owned(field_name, Value::Null) {
+            Ok(v) => Ok(v),
+            Err(_) => Ok(map.get(field_name).cloned().unwrap_or(Value::Null)),
+        },
+        other => default_field_resolver(&other, field_name),
     }
 }
 
@@ -1685,5 +1728,45 @@ mod resolver_registry_state_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod default_field_resolver_owned_tests {
+    use super::*;
+
+    #[test]
+    fn owned_lookup_matches_borrowed_lookup() {
+        let nested = Value::object([("label", Value::from("L"))]);
+        let parent = Value::object([("title", Value::from("T")), ("details", nested.clone())]);
+        for name in ["title", "details", "missing"] {
+            assert_eq!(
+                default_field_resolver_owned(parent.clone(), name).unwrap(),
+                default_field_resolver(&parent, name).unwrap(),
+                "field {name}"
+            );
+        }
+        assert_eq!(
+            default_field_resolver_owned(Value::from(1), "title").unwrap(),
+            Value::Null
+        );
+        assert_eq!(
+            default_field_resolver_owned(Value::Null, "x").unwrap(),
+            Value::Null
+        );
+    }
+
+    #[test]
+    fn owned_lookup_falls_back_for_shared_object_views() {
+        let data: Arc<[(String, Value)]> = Arc::from([
+            ("a".to_owned(), Value::from(1)),
+            ("b".to_owned(), Value::from(2)),
+        ]);
+        let parent = Value::Object(OrderedMap::from_shared_slice(Arc::clone(&data), 0, 2));
+        assert_eq!(
+            default_field_resolver_owned(parent, "b").unwrap(),
+            Value::from(2)
+        );
+        assert_eq!(Arc::strong_count(&data), 1);
     }
 }

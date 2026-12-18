@@ -1914,28 +1914,39 @@ impl<'a> FieldWrapContext<'a> {
     pub fn state<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
         self.request_state.and_then(|s| s.downcast_ref::<T>())
     }
+
+    /// Create a view of this context with `resolve.parent` replaced by a
+    /// shorter-lived reference.
+    #[inline]
+    pub(crate) fn reborrow_with_parent<'p>(&self, parent: &'p Value) -> FieldWrapContext<'p>
+    where
+        'a: 'p,
+    {
+        FieldWrapContext {
+            execution_id: self.execution_id,
+            response_name: self.response_name,
+            has_custom_resolver: self.has_custom_resolver,
+            resolve: self.resolve.reborrow_with_parent(parent),
+            extensions: self.extensions,
+            request_state: self.request_state,
+        }
+    }
 }
 
-pub(crate) trait DynFieldBase<'a>: Send {
-    fn resolve(&mut self, ctx: FieldWrapContext<'a>) -> ResolveFuture<'a>;
-}
+pub(crate) trait DynFieldBase: Send {
+    fn resolve<'b>(&'b mut self, ctx: FieldWrapContext<'b>) -> ResolveFuture<'b>;
 
-pub(crate) struct FnFieldBase<F>(pub(crate) Option<F>);
-
-pub(crate) fn field_base<'a, F>(f: F) -> FnFieldBase<F>
-where
-    F: FnOnce(FieldWrapContext<'a>) -> ResolveFuture<'a> + Send + 'a,
-{
-    FnFieldBase(Some(f))
-}
-
-impl<'a, F> DynFieldBase<'a> for FnFieldBase<F>
-where
-    F: FnOnce(FieldWrapContext<'a>) -> ResolveFuture<'a> + Send + 'a,
-{
-    fn resolve(&mut self, ctx: FieldWrapContext<'a>) -> ResolveFuture<'a> {
-        let f = self.0.take().expect("NextField::resolve called once");
-        f(ctx)
+    fn resolve_with_parent<'b>(
+        &'b mut self,
+        ctx: FieldWrapContext<'b>,
+        parent: Value,
+    ) -> ResolveFuture<'b> {
+        let this = self;
+        ResolveFuture::Pending(Box::pin(async move {
+            let parent = parent;
+            let ctx = ctx.reborrow_with_parent(&parent);
+            this.resolve(ctx).await
+        }))
     }
 }
 
@@ -1949,7 +1960,7 @@ pub struct NextField<'a> {
     field_mask: u64,
     field_cb_mask: u64,
     location: Option<SourceLocation>,
-    base: &'a mut dyn DynFieldBase<'a>,
+    base: &'a mut (dyn DynFieldBase + 'a),
 }
 
 impl<'a> NextField<'a> {
@@ -1972,6 +1983,58 @@ impl<'a> NextField<'a> {
             self.base,
         )
     }
+
+    /// Invoke the next field wrapper or the underlying field resolver using an
+    /// owned `parent` [`Value`] in place of `ctx.resolve.parent`.
+    ///
+    /// This lets a [`FieldWrapper`] asynchronously load or construct a
+    /// replacement parent (for example hydrating a lazy reference stub via a
+    /// `DataLoader`) and delegate execution to all downstream [`FieldWrapper`]s,
+    /// `on_field_start` / `on_field_end` hooks, and the underlying resolver
+    /// (custom [`FieldResolver`](crate::FieldResolver), introspection, or
+    /// default property lookup) with `ctx.resolve.parent` pointing at the
+    /// replacement [`Value`].
+    ///
+    /// When no downstream `FIELD` instrumentations remain and the underlying
+    /// resolver is synchronous (default property lookup, introspection, or a
+    /// detached [`FieldResolver`](crate::FieldResolver)), resolution completes
+    /// directly without boxing an extra wrapper future.
+    #[inline]
+    pub fn resolve_with_parent(
+        self,
+        ctx: FieldWrapContext<'a>,
+        parent: Value,
+    ) -> ResolveFuture<'a> {
+        if self.instrumentations.len() <= 64
+            && (self.index >= 64 || (self.field_mask & (!0u64 << self.index)) == 0)
+        {
+            return self.base.resolve_with_parent(ctx, parent);
+        }
+        let Self {
+            instrumentations,
+            states,
+            index,
+            field_mask,
+            field_cb_mask,
+            location,
+            base,
+        } = self;
+        ResolveFuture::Pending(Box::pin(async move {
+            let parent = parent;
+            let ctx = ctx.reborrow_with_parent(&parent);
+            run_field_layer(
+                instrumentations,
+                states,
+                index,
+                field_mask,
+                field_cb_mask,
+                location,
+                ctx,
+                &mut *base,
+            )
+            .await
+        }))
+    }
 }
 
 /// Field-level resolver interceptor returned by [`Instrumentation::field_wrapper`].
@@ -1979,7 +2042,8 @@ impl<'a> NextField<'a> {
 /// Implementing this trait and returning `Some(self)` from
 /// [`Instrumentation::field_wrapper`] lets an instrumentation run code before a field
 /// resolves, short-circuit with a [`Value`] or [`FieldError`](crate::FieldError), replace the
-/// resolver, or transform its result synchronously or asynchronously.
+/// resolver or its parent [`Value`] (via [`NextField::resolve_with_parent`]), or transform
+/// its result synchronously or asynchronously.
 ///
 /// Instrumentations that only observe fields (`on_field_start` / `on_field_end`) do
 /// not implement `FieldWrapper` and keep the executor on its fast
@@ -2859,7 +2923,7 @@ fn run_field_layer_split<'a>(
     field_cb_mask: u64,
     location: Option<SourceLocation>,
     mut ctx: FieldWrapContext<'a>,
-    base: &'a mut dyn DynFieldBase<'a>,
+    base: &'a mut (dyn DynFieldBase + 'a),
 ) -> (ResolveFuture<'a>, Option<DeferredFieldEnds>) {
     let mut idx = next_slot_with_phase(
         instrumentations,
@@ -3026,7 +3090,7 @@ pub(crate) fn run_field_layer_root<'a>(
     field_cb_mask: u64,
     location: Option<SourceLocation>,
     ctx: FieldWrapContext<'a>,
-    base: &'a mut dyn DynFieldBase<'a>,
+    base: &'a mut (dyn DynFieldBase + 'a),
 ) -> (ResolveFuture<'a>, Option<DeferredFieldEnds>) {
     run_field_layer_split(
         instrumentations,
@@ -3051,7 +3115,7 @@ pub(crate) fn run_field_layer<'a>(
     field_cb_mask: u64,
     location: Option<SourceLocation>,
     ctx: FieldWrapContext<'a>,
-    base: &'a mut dyn DynFieldBase<'a>,
+    base: &'a mut (dyn DynFieldBase + 'a),
 ) -> ResolveFuture<'a> {
     let execution_id = ctx.execution_id;
     let parent_type = ctx.resolve.parent_type;

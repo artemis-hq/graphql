@@ -9288,15 +9288,15 @@ fn typed_default_field<'p>(obj: &'p dyn TypedObject, field_name: &str) -> ValueI
     }
 }
 
-struct WrappedFieldBase<'a> {
-    field_name: &'a str,
-    is_introspection: bool,
-    resolver: Option<&'a Arc<dyn FieldResolver>>,
-    root_field_local: Option<RootFieldLocal<'a>>,
+pub(crate) struct WrappedFieldBase<'a> {
+    pub(crate) field_name: &'a str,
+    pub(crate) is_introspection: bool,
+    pub(crate) resolver: Option<&'a Arc<dyn FieldResolver>>,
+    pub(crate) root_field_local: Option<RootFieldLocal<'a>>,
 }
 
-impl<'b, 'a: 'b> DynFieldBase<'b> for WrappedFieldBase<'a> {
-    fn resolve(&mut self, wctx: FieldWrapContext<'b>) -> ResolveFuture<'b> {
+impl DynFieldBase for WrappedFieldBase<'_> {
+    fn resolve<'b>(&'b mut self, wctx: FieldWrapContext<'b>) -> ResolveFuture<'b> {
         if self.is_introspection
             && let Some(intro_val) = resolve_introspection_field(
                 wctx.resolve.schema,
@@ -9319,6 +9319,43 @@ impl<'b, 'a: 'b> DynFieldBase<'b> for WrappedFieldBase<'a> {
             });
         ResolveFuture::Ready(
             crate::resolver::default_field_resolver(wctx.resolve.parent, self.field_name)
+                .map(|v| ResolvedValue::with_local_updates(v, local_tree)),
+        )
+    }
+
+    fn resolve_with_parent<'b>(
+        &'b mut self,
+        wctx: FieldWrapContext<'b>,
+        parent: Value,
+    ) -> ResolveFuture<'b> {
+        if self.is_introspection
+            && let Some(intro_val) = resolve_introspection_field(
+                wctx.resolve.schema,
+                &wctx.resolve.parent_type.name,
+                self.field_name,
+                &parent,
+                wctx.resolve.arguments,
+            )
+        {
+            return ResolveFuture::ready_value(Ok(intro_val));
+        }
+        if let Some(resolver) = self.resolver {
+            let rctx = wctx.resolve.reborrow_with_parent(&parent);
+            if let Some(fut) = resolver.resolve_detached_borrowed(rctx) {
+                return fut;
+            }
+            return ResolveFuture::Pending(Box::pin(async move {
+                let parent = parent;
+                let rctx = wctx.resolve.reborrow_with_parent(&parent);
+                resolver.resolve(rctx).await
+            }));
+        }
+        let local_tree =
+            RootFieldLocal::for_default_field(self.root_field_local, self.field_name, || {
+                wctx.resolve.path.len()
+            });
+        ResolveFuture::Ready(
+            crate::resolver::default_field_resolver_owned(parent, self.field_name)
                 .map(|v| ResolvedValue::with_local_updates(v, local_tree)),
         )
     }
