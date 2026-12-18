@@ -7,9 +7,13 @@ use super::compile::{
     collect_compiled_fields, has_any_custom_resolver, is_all_leaves, precompile_object_children,
     with_sub_selection_sets,
 };
-use super::complete::{complete_value_step, push_non_null_error};
+use super::complete::{
+    DetachedBatchOutcome, DetachedDispatchStrategy, DetachedWorkShape, complete_value_step,
+    detached_dispatch_strategy, merge_detached_and_pending_in_index_order, push_non_null_error,
+    run_pure_detached_items, run_single_detached_item,
+};
 use super::fields::{
-    FieldStep, HybridStep, PendingDetachedField, PendingListDetached, complete_detached_field_step,
+    FieldStep, HybridStep, PendingDetachedField, PendingListDetached,
     execute_compiled_fields_hybrid_owned_raw, execute_compiled_fields_hybrid_typed_raw,
     execute_compiled_fields_step, execute_field_step,
 };
@@ -20,7 +24,6 @@ use crate::coerce::serialize_leaf_value_owned;
 use crate::dispatch::JoinAll;
 use crate::error::{GraphQLError, PathSegment};
 use crate::local_context::{LocalContext, LocalContextTree, ResolvedValue};
-use crate::map::OrderedMap;
 use crate::resolver::{BorrowedPathSeg, BoxFuture, SAVED_PATH_INLINE_CAP, SavedPath};
 use crate::types::{ObjectType, TypeDef, TypeRef, is_introspection_type};
 use crate::value::Value;
@@ -275,6 +278,22 @@ pub(super) enum PendingStreamItems<'a> {
 
 impl<'a> PendingStreamItems<'a> {
     #[inline]
+    pub(super) fn shape(&self) -> DetachedWorkShape {
+        match self {
+            Self::None => DetachedWorkShape::SyncOnly,
+            Self::One { .. } | Self::Many { .. } => DetachedWorkShape::PendingOnly,
+            Self::OneDetached { .. } => DetachedWorkShape::OneDetached,
+            Self::ManyDetached { futs, .. } => {
+                if futs.is_empty() {
+                    DetachedWorkShape::ManyPureDetached
+                } else {
+                    DetachedWorkShape::Mixed
+                }
+            }
+        }
+    }
+
+    #[inline]
     fn push(&mut self, slot: usize, fut: BoxFuture<'a, Result<Value, NullBubble>>) {
         match std::mem::replace(self, Self::None) {
             Self::None => *self = Self::One { slot, fut },
@@ -465,7 +484,14 @@ pub(super) fn complete_stream_items_inner<'a>(
             // Every item is completed even after a non-null one failed, as
             // the general executor does (its errors are reported).
             let mut first_failed: Option<usize> = None;
+            let has_cancel = ctx.cancellation.is_some();
             for (i, slot) in raw.iter_mut().enumerate() {
+                if has_cancel && i.trailing_zeros() >= 6 && ctx.is_cancelled() {
+                    return StreamItemsStep::Ready(StreamItemsCompleted {
+                        items: Vec::new(),
+                        failed_at: Some(start_index),
+                    });
+                }
                 let item = std::mem::replace(slot, Value::Null);
                 let abs_idx = start_index + i;
                 if item.is_null() {
@@ -522,6 +548,12 @@ pub(super) fn complete_stream_items_inner<'a>(
                 matches!(mode, OwnedParentMode::HybridCustomAndDefault) && !ctx.has_field_hooks;
             let raw_len = raw.len();
             for (i, slot) in raw.iter_mut().enumerate() {
+                if ctx.is_cancelled() {
+                    return StreamItemsStep::Ready(StreamItemsCompleted {
+                        items: Vec::new(),
+                        failed_at: Some(start_index),
+                    });
+                }
                 let item = std::mem::replace(slot, Value::Null);
                 let item_local_owned = item_locals
                     .as_mut()
@@ -637,6 +669,12 @@ pub(super) fn complete_stream_items_inner<'a>(
             let mut first_failed: Option<usize> = None;
             let mut pending = PendingStreamItems::None;
             for (i, slot) in raw.iter_mut().enumerate() {
+                if ctx.is_cancelled() {
+                    return StreamItemsStep::Ready(StreamItemsCompleted {
+                        items: Vec::new(),
+                        failed_at: Some(start_index),
+                    });
+                }
                 let item = std::mem::replace(slot, Value::Null);
                 let item_tree = item_locals
                     .as_mut()
@@ -703,192 +741,105 @@ pub(super) async fn await_stream_items_pending(
         pending,
     } = pending;
     let mut fail_rel = first_failed;
-    match pending {
-        PendingStreamItems::None => {}
-        PendingStreamItems::One { slot, fut } => match fut.await {
-            Ok(val) => raw[slot] = val,
-            Err(NullBubble) => {
-                if fail_on_bubble {
-                    fail_rel = Some(fail_rel.map_or(slot, |cur| cur.min(slot)));
-                } else {
-                    raw[slot] = Value::Null;
+    let cancelled_completed = |start_index| StreamItemsCompleted {
+        items: Vec::new(),
+        failed_at: Some(start_index),
+    };
+    let apply_item = |raw: &mut [Value],
+                      fail_rel: &mut Option<usize>,
+                      slot_i: usize,
+                      res: Result<Value, NullBubble>| match res {
+        Ok(val) => raw[slot_i] = val,
+        Err(NullBubble) => {
+            if fail_on_bubble {
+                *fail_rel = Some((*fail_rel).map_or(slot_i, |cur| cur.min(slot_i)));
+            } else {
+                raw[slot_i] = Value::Null;
+            }
+        }
+    };
+
+    match detached_dispatch_strategy(pending.shape()) {
+        DetachedDispatchStrategy::Immediate => {}
+        DetachedDispatchStrategy::AwaitPending => match pending {
+            PendingStreamItems::One { slot, fut } => {
+                let res = fut.await;
+                if ctx.is_cancelled() {
+                    return cancelled_completed(start_index);
                 }
+                apply_item(&mut raw, &mut fail_rel, slot, res);
+            }
+            PendingStreamItems::Many { slots, futs } => {
+                let results = JoinAll::new(futs).await;
+                if ctx.is_cancelled() {
+                    return cancelled_completed(start_index);
+                }
+                for (slot_i, res) in slots.into_iter().zip(results) {
+                    apply_item(&mut raw, &mut fail_rel, slot_i, res);
+                }
+            }
+            PendingStreamItems::None
+            | PendingStreamItems::OneDetached { .. }
+            | PendingStreamItems::ManyDetached { .. } => {
+                unreachable!("AwaitPending only matches One or Many");
             }
         },
-        PendingStreamItems::OneDetached { fut, mut meta } => {
-            let res = fut.await;
-            let mut no_buf = None;
-            let outcome = match complete_detached_field_step(ctx, &meta, res, &mut no_buf) {
-                StepResult::Ready(o) => o,
-                StepResult::Pending(child_fut) => {
-                    drop(no_buf);
-                    child_fut.await
+        DetachedDispatchStrategy::TwoStageDetached => match pending {
+            PendingStreamItems::OneDetached { fut, meta } => {
+                let list_idx = meta.list_idx;
+                let res = run_single_detached_item(ctx, meta, fut).await;
+                if ctx.is_cancelled() {
+                    return cancelled_completed(start_index);
                 }
+                apply_item(&mut raw, &mut fail_rel, list_idx, res);
+            }
+            PendingStreamItems::ManyDetached {
+                detached_futs,
+                detached_meta,
+                ..
+            } => {
+                let outcome =
+                    run_pure_detached_items(ctx, detached_futs, detached_meta, |list_idx, res| {
+                        apply_item(&mut raw, &mut fail_rel, list_idx, res);
+                    })
+                    .await;
+                if outcome == DetachedBatchOutcome::Cancelled {
+                    return cancelled_completed(start_index);
+                }
+            }
+            PendingStreamItems::None
+            | PendingStreamItems::One { .. }
+            | PendingStreamItems::Many { .. } => {
+                unreachable!("TwoStageDetached only matches OneDetached or pure ManyDetached");
+            }
+        },
+        DetachedDispatchStrategy::MergedIndexOrder => {
+            let PendingStreamItems::ManyDetached {
+                detached_futs,
+                detached_meta,
+                slots,
+                futs,
+            } = pending
+            else {
+                unreachable!("MergedIndexOrder only matches mixed ManyDetached");
             };
-            match outcome {
-                Ok(val) => {
-                    if meta.bubbled {
-                        if fail_on_bubble {
-                            fail_rel =
-                                Some(fail_rel.map_or(meta.list_idx, |cur| cur.min(meta.list_idx)));
-                        } else {
-                            raw[meta.list_idx] = Value::Null;
-                        }
-                    } else {
-                        meta.result_map.set_value_at(meta.slot_idx, val);
-                        raw[meta.list_idx] = Value::Object(meta.result_map);
-                    }
-                }
-                Err(NullBubble) => {
-                    if fail_on_bubble {
-                        fail_rel =
-                            Some(fail_rel.map_or(meta.list_idx, |cur| cur.min(meta.list_idx)));
-                    } else {
-                        raw[meta.list_idx] = Value::Null;
-                    }
-                }
+            let (merged_slots, merged_futs) = merge_detached_and_pending_in_index_order(
+                ctx,
+                detached_futs,
+                detached_meta,
+                slots,
+                futs,
+            );
+            let results = JoinAll::new(merged_futs).await;
+            if ctx.is_cancelled() {
+                return cancelled_completed(start_index);
             }
-        }
-        PendingStreamItems::ManyDetached {
-            detached_futs,
-            mut detached_meta,
-            slots,
-            futs,
-        } => {
-            let resolved = if futs.is_empty() {
-                JoinAll::new(detached_futs).await
-            } else {
-                let mut det_join = JoinAll::new(detached_futs);
-                let mut pen_join = JoinAll::new(futs);
-                let mut det_out = None;
-                let mut pen_out = None;
-                std::future::poll_fn(|cx| {
-                    if det_out.is_none()
-                        && let std::task::Poll::Ready(v) =
-                            std::pin::Pin::new(&mut det_join).poll(cx)
-                    {
-                        det_out = Some(v);
-                    }
-                    if pen_out.is_none()
-                        && let std::task::Poll::Ready(v) =
-                            std::pin::Pin::new(&mut pen_join).poll(cx)
-                    {
-                        pen_out = Some(v);
-                    }
-                    if det_out.is_some() && pen_out.is_some() {
-                        std::task::Poll::Ready(())
-                    } else {
-                        std::task::Poll::Pending
-                    }
-                })
-                .await;
-                for (slot_i, res) in slots.into_iter().zip(pen_out.unwrap()) {
-                    match res {
-                        Ok(val) => raw[slot_i] = val,
-                        Err(NullBubble) => {
-                            if fail_on_bubble {
-                                fail_rel = Some(fail_rel.map_or(slot_i, |cur| cur.min(slot_i)));
-                            } else {
-                                raw[slot_i] = Value::Null;
-                            }
-                        }
-                    }
-                }
-                det_out.unwrap()
-            };
-
-            let total_detached = detached_meta.len();
-            let mut child_meta: Vec<(usize, OrderedMap<String, Value>, bool, usize)> = Vec::new();
-            let mut child_futs: Vec<BoxFuture<'_, Result<Value, NullBubble>>> = Vec::new();
-            let mut shared_path_buf: Option<ActivePathBuf<'_>> = None;
-
-            for (i, (mut meta, res)) in detached_meta.drain(..).zip(resolved).enumerate() {
-                match complete_detached_field_step(ctx, &meta, res, &mut shared_path_buf) {
-                    StepResult::Ready(Ok(val)) => {
-                        if meta.bubbled {
-                            if fail_on_bubble {
-                                fail_rel = Some(
-                                    fail_rel.map_or(meta.list_idx, |cur| cur.min(meta.list_idx)),
-                                );
-                            } else {
-                                raw[meta.list_idx] = Value::Null;
-                            }
-                        } else {
-                            meta.result_map.set_value_at(meta.slot_idx, val);
-                            raw[meta.list_idx] = Value::Object(meta.result_map);
-                        }
-                    }
-                    StepResult::Ready(Err(NullBubble)) => {
-                        if fail_on_bubble {
-                            fail_rel =
-                                Some(fail_rel.map_or(meta.list_idx, |cur| cur.min(meta.list_idx)));
-                        } else {
-                            raw[meta.list_idx] = Value::Null;
-                        }
-                    }
-                    StepResult::Pending(child_fut) => {
-                        if child_futs.is_empty() && total_detached - i > 1 {
-                            child_meta.reserve(total_detached - i);
-                            child_futs.reserve(total_detached - i);
-                        }
-                        child_meta.push((
-                            meta.list_idx,
-                            meta.result_map,
-                            meta.bubbled,
-                            meta.slot_idx,
-                        ));
-                        child_futs.push(child_fut);
-                    }
-                }
-            }
-            drop(shared_path_buf);
-
-            if !child_futs.is_empty() {
-                let child_outcomes = JoinAll::new(child_futs).await;
-                for ((list_idx, mut result_map, item_bubbled, slot_idx), outcome) in
-                    child_meta.into_iter().zip(child_outcomes)
-                {
-                    match outcome {
-                        Ok(val) => {
-                            if item_bubbled {
-                                if fail_on_bubble {
-                                    fail_rel =
-                                        Some(fail_rel.map_or(list_idx, |cur| cur.min(list_idx)));
-                                } else {
-                                    raw[list_idx] = Value::Null;
-                                }
-                            } else {
-                                result_map.set_value_at(slot_idx, val);
-                                raw[list_idx] = Value::Object(result_map);
-                            }
-                        }
-                        Err(NullBubble) => {
-                            if fail_on_bubble {
-                                fail_rel = Some(fail_rel.map_or(list_idx, |cur| cur.min(list_idx)));
-                            } else {
-                                raw[list_idx] = Value::Null;
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        PendingStreamItems::Many { slots, futs } => {
-            let results = JoinAll::new(futs).await;
-            for (slot_i, res) in slots.into_iter().zip(results) {
-                match res {
-                    Ok(val) => raw[slot_i] = val,
-                    Err(NullBubble) => {
-                        if fail_on_bubble {
-                            fail_rel = Some(fail_rel.map_or(slot_i, |cur| cur.min(slot_i)));
-                        } else {
-                            raw[slot_i] = Value::Null;
-                        }
-                    }
-                }
+            for (slot_i, res) in merged_slots.into_iter().zip(results) {
+                apply_item(&mut raw, &mut fail_rel, slot_i, res);
             }
         }
     }
+
     if let Some(fail_i) = fail_rel {
         raw.truncate(fail_i);
         StreamItemsCompleted {

@@ -13,6 +13,7 @@ mod fast_path_regressions;
 mod harness;
 mod null_propagation_siblings;
 mod random;
+mod stream_items_states;
 mod validation;
 
 #[allow(clippy::result_large_err)]

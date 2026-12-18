@@ -211,6 +211,9 @@ pub(super) async fn finish_resolved_saved_async<'a>(
                     Err(&gql_err),
                 );
             }
+            if ctx.is_cancelled() {
+                return FieldOutcome::NullBubble;
+            }
             ctx.push_error(gql_err);
             if field_def.ty.is_non_null() {
                 FieldOutcome::NullBubble
@@ -243,6 +246,10 @@ pub(super) async fn finish_resolved_saved_async<'a>(
                     &mut inst_ctx,
                     Ok(&raw_value),
                 );
+            }
+
+            if ctx.is_cancelled() {
+                return FieldOutcome::NullBubble;
             }
 
             // Leaf scalar / enum fast path (avoids entering `complete_value_step` & path setup).
@@ -609,6 +616,181 @@ struct ObjectListPlan<'a, 'c> {
     list_has_field_work: bool,
 }
 
+/// Classification of pending work accumulated across a list or stream batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DetachedWorkShape {
+    /// No pending futures at all (all items completed synchronously).
+    SyncOnly,
+    /// Only boxed `Pending` item futures (1 or many), zero detached items.
+    PendingOnly,
+    /// Exactly 1 detached item and zero boxed `Pending` items.
+    OneDetached,
+    /// Multiple detached items and zero boxed `Pending` items.
+    ManyPureDetached,
+    /// Both detached item(s) and boxed `Pending` item(s).
+    Mixed,
+}
+
+/// Dispatch strategy mandated by [`detached_dispatch_strategy`] for a given
+/// [`DetachedWorkShape`]. Shared by `complete.rs` and `stream_items.rs` so
+/// list and streamed-item execution never diverge on error ordering or wave
+/// coalescing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DetachedDispatchStrategy {
+    /// Return immediately without boxing or polling.
+    Immediate,
+    /// Await boxed pending future(s) directly (1 or `JoinAll`).
+    AwaitPending,
+    /// Two-stage flat detached execution (Stage 1 `fut`/`JoinAll(detached)` ->
+    /// cancellation guard -> Stage 2 `complete_detached_field_step` -> Stage 2
+    /// `child_fut`/`JoinAll(child_futs)`).
+    TwoStageDetached,
+    /// Merge detached items (each running Stage 1 -> cancel check -> Stage 2)
+    /// and boxed pending items in list-index order into one `JoinAll`.
+    MergedIndexOrder,
+}
+
+/// Pure dispatch table from [`DetachedWorkShape`] to [`DetachedDispatchStrategy`].
+///
+/// Mirrored row-for-row by `DispatchStrategy(shape)` in
+/// `crates/artemis-core/spec/DetachedListWork.tla`.
+#[inline]
+pub(super) const fn detached_dispatch_strategy(
+    shape: DetachedWorkShape,
+) -> DetachedDispatchStrategy {
+    match shape {
+        DetachedWorkShape::SyncOnly => DetachedDispatchStrategy::Immediate,
+        DetachedWorkShape::PendingOnly => DetachedDispatchStrategy::AwaitPending,
+        DetachedWorkShape::OneDetached | DetachedWorkShape::ManyPureDetached => {
+            DetachedDispatchStrategy::TwoStageDetached
+        }
+        DetachedWorkShape::Mixed => DetachedDispatchStrategy::MergedIndexOrder,
+    }
+}
+
+/// Explicit lifecycle phase for two-stage detached item completion.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DetachedStagePhase {
+    /// Awaiting Stage 1 detached resolver future(s).
+    AwaitingStage1,
+    /// Stage 1 finished without cancellation; running Stage 2
+    /// (`complete_detached_field_step`) across resolved detached item(s).
+    CompletingStage2,
+    /// Stage 2 produced async child future(s) (`child_futs`) to await.
+    AwaitingStage2Children,
+    /// Completed normally (with optional non-null bubble / `first_failed`).
+    Completed,
+    /// Aborted cooperatively because `ctx.is_cancelled()` latched before Stage 2
+    /// or before awaiting Stage 2 child futures.
+    Cancelled,
+}
+
+/// Events driving [`detached_stage_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DetachedStageEvent {
+    /// Stage 1 detached future(s) resolved while `ctx.is_cancelled() == false`.
+    Stage1Resolved,
+    /// Cooperative cancellation (`ctx.is_cancelled() == true`) was observed at a
+    /// stage boundary or before an item's Stage 2 step.
+    CancelledObserved,
+    /// Every Stage 2 `complete_detached_field_step` finished synchronously
+    /// (zero `child_futs`) while `ctx.is_cancelled() == false`.
+    Stage2AllSync,
+    /// Stage 2 spawned pending `child_futs` while `ctx.is_cancelled() == false`.
+    Stage2HasChildren,
+    /// Stage 2 `child_futs` resolved while `ctx.is_cancelled() == false`.
+    Stage2ChildrenResolved,
+}
+
+/// Exact next action mandated by [`detached_stage_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DetachedStageAction {
+    /// Proceed to Stage 2 (`complete_detached_field_step`).
+    RunStage2Step,
+    /// Proceed to Stage 2 child await (`child_fut.await` or `JoinAll(child_futs)`).
+    AwaitChildren,
+    /// Finalize list / stream batch results.
+    FinalizeOk,
+    /// Abort immediately without executing further Stage 2 work or child futures.
+    AbortCancelled,
+    /// Invalid `(DetachedStagePhase, DetachedStageEvent)` transition.
+    Invalid,
+}
+
+/// Pure transition table for two-stage detached list / stream-item execution.
+///
+/// Mirrored row-for-row across all 25 `(DetachedStagePhase, DetachedStageEvent)`
+/// pairs by `StageTransition(phase, ev)` in
+/// `crates/artemis-core/spec/DetachedListWork.tla`.
+#[inline]
+#[expect(clippy::match_same_arms)]
+pub(super) const fn detached_stage_transition(
+    phase: DetachedStagePhase,
+    event: DetachedStageEvent,
+) -> (DetachedStagePhase, DetachedStageAction) {
+    match (phase, event) {
+        (DetachedStagePhase::AwaitingStage1, DetachedStageEvent::Stage1Resolved) => (
+            DetachedStagePhase::CompletingStage2,
+            DetachedStageAction::RunStage2Step,
+        ),
+        (DetachedStagePhase::AwaitingStage1, DetachedStageEvent::CancelledObserved) => (
+            DetachedStagePhase::Cancelled,
+            DetachedStageAction::AbortCancelled,
+        ),
+        (DetachedStagePhase::AwaitingStage1, _) => (
+            DetachedStagePhase::AwaitingStage1,
+            DetachedStageAction::Invalid,
+        ),
+
+        (DetachedStagePhase::CompletingStage2, DetachedStageEvent::CancelledObserved) => (
+            DetachedStagePhase::Cancelled,
+            DetachedStageAction::AbortCancelled,
+        ),
+        (DetachedStagePhase::CompletingStage2, DetachedStageEvent::Stage2AllSync) => (
+            DetachedStagePhase::Completed,
+            DetachedStageAction::FinalizeOk,
+        ),
+        (DetachedStagePhase::CompletingStage2, DetachedStageEvent::Stage2HasChildren) => (
+            DetachedStagePhase::AwaitingStage2Children,
+            DetachedStageAction::AwaitChildren,
+        ),
+        (DetachedStagePhase::CompletingStage2, _) => (
+            DetachedStagePhase::CompletingStage2,
+            DetachedStageAction::Invalid,
+        ),
+
+        (DetachedStagePhase::AwaitingStage2Children, DetachedStageEvent::CancelledObserved) => (
+            DetachedStagePhase::Cancelled,
+            DetachedStageAction::AbortCancelled,
+        ),
+        (
+            DetachedStagePhase::AwaitingStage2Children,
+            DetachedStageEvent::Stage2ChildrenResolved,
+        ) => (
+            DetachedStagePhase::Completed,
+            DetachedStageAction::FinalizeOk,
+        ),
+        (DetachedStagePhase::AwaitingStage2Children, _) => (
+            DetachedStagePhase::AwaitingStage2Children,
+            DetachedStageAction::Invalid,
+        ),
+
+        (DetachedStagePhase::Completed, _) => {
+            (DetachedStagePhase::Completed, DetachedStageAction::Invalid)
+        }
+        (DetachedStagePhase::Cancelled, _) => {
+            (DetachedStagePhase::Cancelled, DetachedStageAction::Invalid)
+        }
+    }
+}
+
+/// Terminal outcome of [`run_pure_detached_items`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DetachedBatchOutcome {
+    Completed,
+    Cancelled,
+}
+
 /// Pending detached + boxed work accumulated while completing a list of objects.
 struct DetachedListWork<'a> {
     items: Vec<Value>,
@@ -618,6 +800,19 @@ struct DetachedListWork<'a> {
     detached_meta: Vec<PendingListDetached<'a>>,
     pending_slots: Vec<usize>,
     pending_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>>,
+}
+
+impl DetachedListWork<'_> {
+    #[inline]
+    fn shape(&self) -> DetachedWorkShape {
+        match (self.detached_futs.len(), self.pending_futs.is_empty()) {
+            (0, true) => DetachedWorkShape::SyncOnly,
+            (0, false) => DetachedWorkShape::PendingOnly,
+            (1, true) => DetachedWorkShape::OneDetached,
+            (_, true) => DetachedWorkShape::ManyPureDetached,
+            (_, false) => DetachedWorkShape::Mixed,
+        }
+    }
 }
 
 /// Complete a list value, collecting object sub-selection fields ONCE across
@@ -1903,24 +2098,250 @@ fn complete_borrowed_object_list<'a>(
     )
 }
 
-/// Cold fallback for lists that mix 1-detached items with multi-pending items:
-/// merges both into a single list-index-ordered [`JoinAll`] so error order
-/// matches [`finalize_list_results`] regardless of parent representation.
+/// Apply a resolved detached field outcome to its parent item object, guarding
+/// `DISCARDED_SLOT` via `item_bubbled`.
+#[inline]
+pub(super) fn finish_detached_item_object(
+    mut result_map: OrderedMap<String, Value>,
+    item_bubbled: bool,
+    slot_idx: usize,
+    outcome: Result<Value, NullBubble>,
+) -> Result<Value, NullBubble> {
+    match outcome {
+        Ok(val) => {
+            if item_bubbled {
+                Err(NullBubble)
+            } else {
+                debug_assert!(
+                    slot_idx < result_map.len(),
+                    "detached item slot_idx out of range"
+                );
+                result_map.set_value_at(slot_idx, val);
+                Ok(Value::Object(result_map))
+            }
+        }
+        Err(NullBubble) => Err(NullBubble),
+    }
+}
+
+/// Run a single detached item through its explicit two-stage lifecycle
+/// (`AwaitingStage1 -> CompletingStage2 -> AwaitingStage2Children -> Completed | Cancelled`),
+/// driven by [`detached_stage_transition`].
+pub(super) async fn run_single_detached_item<'a>(
+    ctx: &'a ExecCtx<'a>,
+    meta: PendingListDetached<'a>,
+    fut: BoxFuture<'a, Result<ResolvedValue, crate::error::FieldError>>,
+) -> Result<Value, NullBubble> {
+    let mut phase = DetachedStagePhase::AwaitingStage1;
+    let res = fut.await;
+
+    let stage1_ev = if ctx.is_cancelled() {
+        DetachedStageEvent::CancelledObserved
+    } else {
+        DetachedStageEvent::Stage1Resolved
+    };
+    let (next_phase, action) = detached_stage_transition(phase, stage1_ev);
+    phase = next_phase;
+    match action {
+        DetachedStageAction::RunStage2Step => {}
+        DetachedStageAction::AbortCancelled => return Err(NullBubble),
+        DetachedStageAction::AwaitChildren
+        | DetachedStageAction::FinalizeOk
+        | DetachedStageAction::Invalid => {
+            unreachable!("AwaitingStage1 only yields RunStage2Step or AbortCancelled");
+        }
+    }
+
+    let mut path_buf: Option<ActivePathBuf<'a>> = None;
+    let step = complete_detached_field_step(ctx, &meta, res, &mut path_buf);
+    drop(path_buf);
+
+    let outcome = match step {
+        StepResult::Ready(o) => {
+            let ev = if ctx.is_cancelled() {
+                DetachedStageEvent::CancelledObserved
+            } else {
+                DetachedStageEvent::Stage2AllSync
+            };
+            let (_next_phase, action) = detached_stage_transition(phase, ev);
+            match action {
+                DetachedStageAction::FinalizeOk => o,
+                DetachedStageAction::AbortCancelled => return Err(NullBubble),
+                DetachedStageAction::RunStage2Step
+                | DetachedStageAction::AwaitChildren
+                | DetachedStageAction::Invalid => {
+                    unreachable!("CompletingStage2/Ready only yields FinalizeOk or AbortCancelled");
+                }
+            }
+        }
+        StepResult::Pending(child_fut) => {
+            let ev = if ctx.is_cancelled() {
+                DetachedStageEvent::CancelledObserved
+            } else {
+                DetachedStageEvent::Stage2HasChildren
+            };
+            let (next_phase, action) = detached_stage_transition(phase, ev);
+            phase = next_phase;
+            match action {
+                DetachedStageAction::AwaitChildren => {}
+                DetachedStageAction::AbortCancelled => return Err(NullBubble),
+                DetachedStageAction::RunStage2Step
+                | DetachedStageAction::FinalizeOk
+                | DetachedStageAction::Invalid => {
+                    unreachable!(
+                        "CompletingStage2/Pending only yields AwaitChildren or AbortCancelled"
+                    );
+                }
+            }
+            let child_res = child_fut.await;
+            let done_ev = if ctx.is_cancelled() {
+                DetachedStageEvent::CancelledObserved
+            } else {
+                DetachedStageEvent::Stage2ChildrenResolved
+            };
+            let (_final_phase, action) = detached_stage_transition(phase, done_ev);
+            match action {
+                DetachedStageAction::FinalizeOk => child_res,
+                DetachedStageAction::AbortCancelled => return Err(NullBubble),
+                DetachedStageAction::RunStage2Step
+                | DetachedStageAction::AwaitChildren
+                | DetachedStageAction::Invalid => {
+                    unreachable!("AwaitingStage2Children only yields FinalizeOk or AbortCancelled");
+                }
+            }
+        }
+    };
+
+    finish_detached_item_object(meta.result_map, meta.bubbled, meta.slot_idx, outcome)
+}
+
+/// Run a pure-detached batch of items through its explicit two-stage lifecycle
+/// (`Stage 1 JoinAll(detached_futs) -> cancel guard -> Stage 2
+/// complete_detached_field_step -> Stage 2 JoinAll(child_futs)`), invoking
+/// `on_item(list_idx, outcome)` for each finished item.
+pub(super) async fn run_pure_detached_items<'a, F>(
+    ctx: &'a ExecCtx<'a>,
+    mut detached_futs: Vec<BoxFuture<'a, Result<ResolvedValue, crate::error::FieldError>>>,
+    mut detached_meta: Vec<PendingListDetached<'a>>,
+    mut on_item: F,
+) -> DetachedBatchOutcome
+where
+    F: FnMut(usize, Result<Value, NullBubble>),
+{
+    let mut phase = DetachedStagePhase::AwaitingStage1;
+    let resolved = if detached_futs.len() == 1 {
+        vec![detached_futs.pop().expect("len == 1").await]
+    } else {
+        JoinAll::new(detached_futs).await
+    };
+
+    let stage1_ev = if ctx.is_cancelled() {
+        DetachedStageEvent::CancelledObserved
+    } else {
+        DetachedStageEvent::Stage1Resolved
+    };
+    let (next_phase, action) = detached_stage_transition(phase, stage1_ev);
+    phase = next_phase;
+    match action {
+        DetachedStageAction::RunStage2Step => {}
+        DetachedStageAction::AbortCancelled => return DetachedBatchOutcome::Cancelled,
+        DetachedStageAction::AwaitChildren
+        | DetachedStageAction::FinalizeOk
+        | DetachedStageAction::Invalid => {
+            unreachable!("AwaitingStage1 only yields RunStage2Step or AbortCancelled");
+        }
+    }
+
+    let total_detached = detached_meta.len();
+    let mut child_meta: Vec<(usize, OrderedMap<String, Value>, bool, usize)> = Vec::new();
+    let mut child_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>> = Vec::new();
+    let mut shared_path_buf: Option<ActivePathBuf<'a>> = None;
+
+    for (i, (meta, res)) in detached_meta.drain(..).zip(resolved).enumerate() {
+        if ctx.is_cancelled() {
+            let (_next_phase, cancel_action) =
+                detached_stage_transition(phase, DetachedStageEvent::CancelledObserved);
+            debug_assert_eq!(cancel_action, DetachedStageAction::AbortCancelled);
+            return DetachedBatchOutcome::Cancelled;
+        }
+        match complete_detached_field_step(ctx, &meta, res, &mut shared_path_buf) {
+            StepResult::Ready(outcome) => {
+                let item_res = finish_detached_item_object(
+                    meta.result_map,
+                    meta.bubbled,
+                    meta.slot_idx,
+                    outcome,
+                );
+                on_item(meta.list_idx, item_res);
+            }
+            StepResult::Pending(fut) => {
+                if child_futs.is_empty() && total_detached - i > 1 {
+                    child_meta.reserve(total_detached - i);
+                    child_futs.reserve(total_detached - i);
+                }
+                child_meta.push((meta.list_idx, meta.result_map, meta.bubbled, meta.slot_idx));
+                child_futs.push(fut);
+            }
+        }
+    }
+    drop(shared_path_buf);
+
+    let stage2_ev = if ctx.is_cancelled() {
+        DetachedStageEvent::CancelledObserved
+    } else if child_futs.is_empty() {
+        DetachedStageEvent::Stage2AllSync
+    } else {
+        DetachedStageEvent::Stage2HasChildren
+    };
+    let (next_phase, action) = detached_stage_transition(phase, stage2_ev);
+    phase = next_phase;
+    match action {
+        DetachedStageAction::FinalizeOk => return DetachedBatchOutcome::Completed,
+        DetachedStageAction::AbortCancelled => return DetachedBatchOutcome::Cancelled,
+        DetachedStageAction::AwaitChildren => {}
+        DetachedStageAction::RunStage2Step | DetachedStageAction::Invalid => {
+            unreachable!("CompletingStage2 yields FinalizeOk, AwaitChildren, or AbortCancelled");
+        }
+    }
+
+    let child_outcomes = JoinAll::new(child_futs).await;
+    let done_ev = if ctx.is_cancelled() {
+        DetachedStageEvent::CancelledObserved
+    } else {
+        DetachedStageEvent::Stage2ChildrenResolved
+    };
+    let (_final_phase, done_action) = detached_stage_transition(phase, done_ev);
+    match done_action {
+        DetachedStageAction::FinalizeOk => {}
+        DetachedStageAction::AbortCancelled => return DetachedBatchOutcome::Cancelled,
+        DetachedStageAction::RunStage2Step
+        | DetachedStageAction::AwaitChildren
+        | DetachedStageAction::Invalid => {
+            unreachable!("AwaitingStage2Children yields FinalizeOk or AbortCancelled");
+        }
+    }
+
+    for ((list_idx, result_map, item_bubbled, slot_idx), outcome) in
+        child_meta.into_iter().zip(child_outcomes)
+    {
+        let item_res = finish_detached_item_object(result_map, item_bubbled, slot_idx, outcome);
+        on_item(list_idx, item_res);
+    }
+    DetachedBatchOutcome::Completed
+}
+
+/// Merge detached items and multi-pending items into a single list-index-ordered
+/// `(slots, futs)` pair so error ordering and Stage-2 `DataLoader` wave
+/// coalescing match across `complete.rs` and `stream_items.rs`.
 #[cold]
 #[inline(never)]
-fn finalize_list_mixed_detached<'a>(
+pub(super) fn merge_detached_and_pending_in_index_order<'a>(
     ctx: &'a ExecCtx<'a>,
-    work: DetachedListWork<'a>,
-) -> StepResult<'a, Result<Value, NullBubble>> {
-    let DetachedListWork {
-        items,
-        bubbled,
-        item_non_null,
-        detached_futs,
-        detached_meta,
-        pending_slots,
-        pending_futs,
-    } = work;
+    detached_futs: Vec<BoxFuture<'a, Result<ResolvedValue, crate::error::FieldError>>>,
+    detached_meta: Vec<PendingListDetached<'a>>,
+    pending_slots: Vec<usize>,
+    pending_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>>,
+) -> (Vec<usize>, Vec<BoxFuture<'a, Result<Value, NullBubble>>>) {
     let total = detached_futs.len() + pending_futs.len();
     let mut merged_slots = Vec::with_capacity(total);
     let mut merged_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>> = Vec::with_capacity(total);
@@ -1935,29 +2356,9 @@ fn finalize_list_mixed_detached<'a>(
             (None, _) => false,
         };
         if take_det {
-            let (mut meta, fut) = det_iter.next().expect("peeked Some");
+            let (meta, fut) = det_iter.next().expect("peeked Some");
             merged_slots.push(meta.list_idx);
-            merged_futs.push(Box::pin(async move {
-                let res = fut.await;
-                let mut path_buf: Option<ActivePathBuf<'a>> = None;
-                let step = complete_detached_field_step(ctx, &meta, res, &mut path_buf);
-                drop(path_buf);
-                let outcome = match step {
-                    StepResult::Ready(r) => r,
-                    StepResult::Pending(child_fut) => child_fut.await,
-                };
-                match outcome {
-                    Ok(val) => {
-                        if meta.bubbled {
-                            Err(NullBubble)
-                        } else {
-                            meta.result_map.set_value_at(meta.slot_idx, val);
-                            Ok(Value::Object(meta.result_map))
-                        }
-                    }
-                    Err(NullBubble) => Err(NullBubble),
-                }
-            }));
+            merged_futs.push(Box::pin(run_single_detached_item(ctx, meta, fut)));
         } else {
             let (slot, fut) = pen_iter.next().expect("peeked Some");
             merged_slots.push(slot);
@@ -1965,7 +2366,57 @@ fn finalize_list_mixed_detached<'a>(
         }
     }
 
-    finalize_list_results(items, bubbled, item_non_null, merged_slots, merged_futs)
+    (merged_slots, merged_futs)
+}
+
+/// Cold fallback for lists that mix 1-detached items with multi-pending items:
+/// merges both into a single list-index-ordered [`JoinAll`] so error order and
+/// Stage-2 wave coalescing match [`finalize_list_results`] regardless of parent
+/// representation.
+#[cold]
+#[inline(never)]
+fn finalize_list_mixed_detached<'a>(
+    ctx: &'a ExecCtx<'a>,
+    work: DetachedListWork<'a>,
+) -> StepResult<'a, Result<Value, NullBubble>> {
+    let DetachedListWork {
+        mut items,
+        mut bubbled,
+        item_non_null,
+        detached_futs,
+        detached_meta,
+        pending_slots,
+        pending_futs,
+    } = work;
+    let (merged_slots, merged_futs) = merge_detached_and_pending_in_index_order(
+        ctx,
+        detached_futs,
+        detached_meta,
+        pending_slots,
+        pending_futs,
+    );
+
+    StepResult::Pending(Box::pin(async move {
+        let completed = JoinAll::new(merged_futs).await;
+        if ctx.is_cancelled() {
+            return Err(NullBubble);
+        }
+        for (slot, res) in merged_slots.into_iter().zip(completed) {
+            match res {
+                Ok(val) => items[slot] = val,
+                Err(NullBubble) => {
+                    if item_non_null {
+                        bubbled = true;
+                    }
+                }
+            }
+        }
+        if bubbled {
+            Err(NullBubble)
+        } else {
+            Ok(Value::List(items))
+        }
+    }))
 }
 
 #[inline(never)]
@@ -1973,89 +2424,55 @@ fn finalize_list_detached<'a>(
     ctx: &'a ExecCtx<'a>,
     work: DetachedListWork<'a>,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
-    if !work.pending_futs.is_empty() {
-        return finalize_list_mixed_detached(ctx, work);
-    }
-    let DetachedListWork {
-        mut items,
-        mut bubbled,
-        item_non_null,
-        mut detached_futs,
-        mut detached_meta,
-        ..
-    } = work;
-    StepResult::Pending(Box::pin(async move {
-        let resolved = if detached_futs.len() == 1 {
-            vec![detached_futs.pop().expect("len == 1").await]
-        } else {
-            JoinAll::new(detached_futs).await
-        };
-
-        let total_detached = detached_meta.len();
-        let mut child_meta: Vec<(usize, OrderedMap<String, Value>, bool, usize)> = Vec::new();
-        let mut child_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>> = Vec::new();
-        let mut shared_path_buf: Option<ActivePathBuf<'a>> = None;
-
-        for (i, (mut meta, res)) in detached_meta.drain(..).zip(resolved).enumerate() {
-            match complete_detached_field_step(ctx, &meta, res, &mut shared_path_buf) {
-                StepResult::Ready(Ok(val)) => {
-                    if meta.bubbled {
-                        if item_non_null {
-                            bubbled = true;
-                        }
-                    } else {
-                        meta.result_map.set_value_at(meta.slot_idx, val);
-                        items[meta.list_idx] = Value::Object(meta.result_map);
-                    }
-                }
-                StepResult::Ready(Err(NullBubble)) => {
-                    if item_non_null {
-                        bubbled = true;
-                    }
-                }
-                StepResult::Pending(fut) => {
-                    if child_futs.is_empty() && total_detached - i > 1 {
-                        child_meta.reserve(total_detached - i);
-                        child_futs.reserve(total_detached - i);
-                    }
-                    child_meta.push((meta.list_idx, meta.result_map, meta.bubbled, meta.slot_idx));
-                    child_futs.push(fut);
-                }
-            }
-        }
-        drop(shared_path_buf);
-
-        if !child_futs.is_empty() {
-            let child_outcomes = JoinAll::new(child_futs).await;
-            for ((list_idx, mut result_map, item_bubbled, slot_idx), outcome) in
-                child_meta.into_iter().zip(child_outcomes)
-            {
-                match outcome {
-                    Ok(val) => {
-                        if item_bubbled {
-                            if item_non_null {
-                                bubbled = true;
-                            }
-                        } else {
-                            result_map.set_value_at(slot_idx, val);
-                            items[list_idx] = Value::Object(result_map);
-                        }
-                    }
-                    Err(NullBubble) => {
-                        if item_non_null {
-                            bubbled = true;
-                        }
-                    }
-                }
-            }
-        }
-
-        if bubbled {
+    match detached_dispatch_strategy(work.shape()) {
+        DetachedDispatchStrategy::Immediate => StepResult::Ready(if work.bubbled {
             Err(NullBubble)
         } else {
-            Ok(Value::List(items))
+            Ok(Value::List(work.items))
+        }),
+        DetachedDispatchStrategy::AwaitPending => finalize_list_results(
+            work.items,
+            work.bubbled,
+            work.item_non_null,
+            work.pending_slots,
+            work.pending_futs,
+        ),
+        DetachedDispatchStrategy::MergedIndexOrder => finalize_list_mixed_detached(ctx, work),
+        DetachedDispatchStrategy::TwoStageDetached => {
+            let DetachedListWork {
+                mut items,
+                mut bubbled,
+                item_non_null,
+                detached_futs,
+                detached_meta,
+                ..
+            } = work;
+            StepResult::Pending(Box::pin(async move {
+                let outcome =
+                    run_pure_detached_items(ctx, detached_futs, detached_meta, |list_idx, res| {
+                        match res {
+                            Ok(val) => items[list_idx] = val,
+                            Err(NullBubble) => {
+                                if item_non_null {
+                                    bubbled = true;
+                                }
+                            }
+                        }
+                    })
+                    .await;
+                match outcome {
+                    DetachedBatchOutcome::Cancelled => Err(NullBubble),
+                    DetachedBatchOutcome::Completed => {
+                        if bubbled {
+                            Err(NullBubble)
+                        } else {
+                            Ok(Value::List(items))
+                        }
+                    }
+                }
+            }))
         }
-    }))
+    }
 }
 
 #[inline]
@@ -2116,4 +2533,131 @@ pub(super) fn finalize_list_results(
             Ok(Value::List(out))
         }
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DetachedDispatchStrategy, DetachedStageAction, DetachedStageEvent, DetachedStagePhase,
+        DetachedWorkShape, detached_dispatch_strategy, detached_stage_transition,
+        finish_detached_item_object,
+    };
+    use crate::executor::fields::DISCARDED_SLOT;
+    use crate::executor::path::NullBubble;
+    use crate::map::OrderedMap;
+    use crate::value::Value;
+
+    /// Pins every row of `detached_dispatch_strategy` against
+    /// `DispatchStrategy(shape)` in `crates/artemis-core/spec/DetachedListWork.tla`.
+    #[test]
+    fn detached_dispatch_strategy_agrees_with_spec_on_every_shape() {
+        let table = [
+            (
+                DetachedWorkShape::SyncOnly,
+                DetachedDispatchStrategy::Immediate,
+            ),
+            (
+                DetachedWorkShape::PendingOnly,
+                DetachedDispatchStrategy::AwaitPending,
+            ),
+            (
+                DetachedWorkShape::OneDetached,
+                DetachedDispatchStrategy::TwoStageDetached,
+            ),
+            (
+                DetachedWorkShape::ManyPureDetached,
+                DetachedDispatchStrategy::TwoStageDetached,
+            ),
+            (
+                DetachedWorkShape::Mixed,
+                DetachedDispatchStrategy::MergedIndexOrder,
+            ),
+        ];
+        assert_eq!(table.len(), 5);
+        for (shape, expected) in table {
+            assert_eq!(
+                detached_dispatch_strategy(shape),
+                expected,
+                "mismatch for shape {shape:?}"
+            );
+        }
+    }
+
+    /// Pins every `(DetachedStagePhase, DetachedStageEvent)` pair (25/25) of
+    /// `detached_stage_transition` against `StageTransition(phase, ev)` in
+    /// `crates/artemis-core/spec/DetachedListWork.tla`.
+    #[test]
+    #[expect(clippy::match_same_arms)]
+    fn detached_stage_transition_agrees_with_spec_on_every_pair() {
+        use DetachedStageAction as A;
+        use DetachedStageEvent as E;
+        use DetachedStagePhase as P;
+
+        let all_phases = [
+            P::AwaitingStage1,
+            P::CompletingStage2,
+            P::AwaitingStage2Children,
+            P::Completed,
+            P::Cancelled,
+        ];
+        let all_events = [
+            E::Stage1Resolved,
+            E::CancelledObserved,
+            E::Stage2AllSync,
+            E::Stage2HasChildren,
+            E::Stage2ChildrenResolved,
+        ];
+
+        let mut checked = 0usize;
+        for &phase in &all_phases {
+            for &event in &all_events {
+                let expected = match (phase, event) {
+                    (P::AwaitingStage1, E::Stage1Resolved) => {
+                        (P::CompletingStage2, A::RunStage2Step)
+                    }
+                    (P::AwaitingStage1, E::CancelledObserved) => (P::Cancelled, A::AbortCancelled),
+                    (P::AwaitingStage1, _) => (P::AwaitingStage1, A::Invalid),
+
+                    (P::CompletingStage2, E::CancelledObserved) => {
+                        (P::Cancelled, A::AbortCancelled)
+                    }
+                    (P::CompletingStage2, E::Stage2AllSync) => (P::Completed, A::FinalizeOk),
+                    (P::CompletingStage2, E::Stage2HasChildren) => {
+                        (P::AwaitingStage2Children, A::AwaitChildren)
+                    }
+                    (P::CompletingStage2, _) => (P::CompletingStage2, A::Invalid),
+
+                    (P::AwaitingStage2Children, E::CancelledObserved) => {
+                        (P::Cancelled, A::AbortCancelled)
+                    }
+                    (P::AwaitingStage2Children, E::Stage2ChildrenResolved) => {
+                        (P::Completed, A::FinalizeOk)
+                    }
+                    (P::AwaitingStage2Children, _) => (P::AwaitingStage2Children, A::Invalid),
+
+                    (P::Completed, _) => (P::Completed, A::Invalid),
+                    (P::Cancelled, _) => (P::Cancelled, A::Invalid),
+                };
+                assert_eq!(
+                    detached_stage_transition(phase, event),
+                    expected,
+                    "mismatch for ({phase:?}, {event:?})"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 25);
+    }
+
+    /// Confirms `finish_detached_item_object` never indexes `DISCARDED_SLOT`
+    /// when `item_bubbled == true`.
+    #[test]
+    fn finish_detached_item_object_guards_discarded_slot() {
+        let mut map = OrderedMap::new();
+        map.insert("id".to_owned(), Value::from("1"));
+        assert!(matches!(
+            finish_detached_item_object(map, true, DISCARDED_SLOT, Ok(Value::from("ok"))),
+            Err(NullBubble)
+        ));
+    }
 }
