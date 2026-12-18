@@ -2257,7 +2257,11 @@ async fn create_source_event_stream<'d>(
         match resolver.subscribe(ctx) {
             SubscribeFuture::Ready(result) => result,
             SubscribeFuture::Pending(fut) => match &request.dispatcher {
-                Some(dispatcher) => DispatchDriver::new(fut, Arc::clone(dispatcher)).await,
+                Some(dispatcher) => {
+                    DispatchDriver::new(fut, Arc::clone(dispatcher))
+                        .with_cancellation(request.data.get::<Cancellation>().cloned())
+                        .await
+                }
                 None => fut.await,
             },
         }

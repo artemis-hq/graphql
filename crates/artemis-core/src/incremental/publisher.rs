@@ -875,7 +875,7 @@ pub(crate) async fn publish<'a>(
     root_value: &'a Value,
     dispatcher: Option<Arc<dyn BatchDispatcher>>,
     out: &Emitter,
-) -> FinalPayload {
+) -> Option<FinalPayload> {
     let cancellation = op.data.get::<Cancellation>();
     let initial = drive(
         std::pin::pin!(run_initial(op, root_value)),
@@ -886,7 +886,7 @@ pub(crate) async fn publish<'a>(
     let mut graph = Graph::default();
     graph.add_records(initial.records, Owner::Delivered);
     if !graph.has_next() {
-        return FinalPayload::InitialComplete(initial.response);
+        return Some(FinalPayload::InitialComplete(initial.response));
     }
     let payload = std::mem::take(&mut graph.payload).initial(initial.response, true);
     out.emit_with(PublisherEvent::InitialWithPending, payload)
@@ -897,6 +897,13 @@ pub(crate) async fn publish<'a>(
     let mut resume_buf: Vec<usize> = Vec::new();
     let mut done_buf: Vec<Done<'a>> = Vec::new();
     loop {
+        // Cooperative cancellation check (CD-2): do not start a top-of-loop
+        // dataloader wave or resume new stream batches once cancelled; exit
+        // cleanly so `response_stream` / `IncrementalStream` aborts with a
+        // timeout response without running `on_request_end`.
+        if cancellation.is_some_and(Cancellation::is_cancelled) {
+            return None;
+        }
         // A stream with a ready item resumes right away, so the units
         // waiting on loads are never all pending at once and the driver
         // below would never start their wave: run it here, before the
@@ -908,6 +915,9 @@ pub(crate) async fn publish<'a>(
             && let Some(d) = dispatcher.as_ref()
             && d.has_pending()
         {
+            if cancellation.is_some_and(Cancellation::is_cancelled) {
+                return None;
+            }
             // Drive chained / re-entrant follow-up waves too: a `load_batch`
             // awaiting another loader would otherwise never see its keys
             // dispatched by a one-shot dispatcher and hang this loop.
@@ -959,7 +969,7 @@ pub(crate) async fn publish<'a>(
         if graph.payload.has_entries() || !has_next {
             let payload = std::mem::take(&mut graph.payload).subsequent(has_next);
             if !has_next {
-                return FinalPayload::LastPayload(payload);
+                return Some(FinalPayload::LastPayload(payload));
             }
             out.emit_with(PublisherEvent::Payload, payload).await;
             continue;

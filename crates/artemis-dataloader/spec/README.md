@@ -12,6 +12,7 @@ both together.
 | `BatchWaiters.tla` | a batch from queued to settled; each future's entry in the batch's waiter list | `batch_transition` (`BatchNext`, `BatchFx`), `waiter_transition` (`WaiterNext`, `WaiterFx`) | `batch_transition`, `waiter_transition` in `src/lifecycle.rs` |
 | `ChunkedDispatch.tla` | chunked `dispatch_chunked()` storage mode (`Unified` vs `Chunked` vs `Settled`) and prefix flush across chunk groups | `chunk_dispatch_transition` (`ChunkDispatchNext`, `ChunkDispatchFx`) | `chunk_dispatch_transition_agrees_with_the_model_on_every_pair` |
 | `LoadManyFuture.tla` | single-enum lifecycle of `LoadManyFuture` (`LoadManyState`) and `LoadManyOrderedFuture` (`LoadManyOrderedState`), including cached errors and `aborted()` unwinds | single-enum state (`Ready`, pending variants, `Completed`) in `src/slot.rs` | regression tests in `tests/implicit_states.rs` |
+| `WaveDispatch.tla` | chained / re-entrant wave-driver loop shared by `DataLoader::dispatch` (`LoaderWaves`) and `LoaderRegistry::dispatch_all` (`DispatchAllFuture` + `ActiveDispatches`) | `wave_transition` (`WaveTransition`) | `lifecycle::tests::wave_transition_agrees_with_spec_on_every_pair` |
 
 `KeyCache.tla` covers callers doing `load`, `prime`, `prime_overwrite`,
 `clear` and `clear_all` in any order (`caching = true`) while up to two
@@ -98,6 +99,43 @@ violates:
 
 All five are reproduced by `tests/implicit_states.rs`.
 
+`WaveDispatch.tla` covers the explicit wave-driver loop (`WavePhase`,
+`WaveEvent`, `WaveAction`, `wave_transition` in `src/lifecycle.rs`) shared by
+`DataLoader::dispatch` (`LoaderWaves` in `src/loader.rs`) and
+`LoaderRegistry::dispatch_all` (`DispatchAllFuture` in `src/registry.rs` +
+`ActiveDispatches` / `WavePass` in `src/join.rs`), including re-entrant and
+chained wave spawning, inline-to-spilled promotion, empty (`Ready(0)`) waves
+racing with progressing (`Ready(n > 0)`) waves, anti-spin `YieldAndWake`, and
+caught panics during `poll_pass`. `WaveTransition(p, ev)` is pinned across all
+21 `(WavePhase, WaveEvent)` pairs by
+`lifecycle::tests::wave_transition_agrees_with_spec_on_every_pair`. 871
+distinct states (depth 27) with `MaxWaves = 3`, `MaxEmptyStalls = 1`,
+`MaxChainedKeys = 2`, `MaxLoopSteps = 4` (also checked at `MaxWaves = 4`,
+`MaxEmptyStalls = 2`: 2,088 distinct states, depth 29); all 7 probes reached,
+`EventuallyDone` holds. `asis/WaveDispatchAsIs.tla` (162 distinct states,
+depth 8) models the old loops before the refactor, kept as evidence; it
+violates:
+
+- `NoSpuriousYieldAfterProgress` (WD-1): `loader.rs` and `registry.rs` declared
+  `saw_empty_wave` outside `loop`, latching it across `any_progressed` passes
+  so newly queued chained/re-entrant keys in Pass 2 spuriously yielded via
+  `wake_by_ref()` instead of dispatching in the same poll. Reproduced by
+  `tests/implicit_states.rs::wd1_loader_dispatch_does_not_spuriously_yield_after_mixed_empty_and_progress_pass`
+  and `wd1_registry_dispatch_all_does_not_spuriously_yield_after_mixed_empty_and_progress_pass`.
+  Fixed: `wave_transition` clears `AfterEmptyWave -> Polling` on
+  `WaveEvent::PassProgressed`.
+- `ActiveNeverEmpty` and `PanicLeavesCompletedAndDisposed` (WD-2):
+  `ActiveDispatches::poll_pass` left `Inline`/`Spilled` empty until `finish()`
+  ran, and on a caught panic left `Active` with sibling wave futures alive
+  instead of dropping them during unwind and marking `Completed`. Reproduced by
+  `join::tests::wd2_active_dispatches_caught_panic_transitions_to_completed_and_drops_siblings`.
+  Fixed: `ActiveDispatches::poll_pass` replaces `self` with `Completed` before
+  polling, returns `WavePass::AllDone(total)` directly when finished (removing
+  `finish()`), and restores active storage only when at least one wave remains
+  pending. `LoaderRegistry` storage was also unified into
+  `RegistryStorage::{Small, Indexed}` (removing `indexed: bool` and
+  `RegistryKey::Indexed`).
+
 ## Run them
 
 Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by `npx`.
@@ -114,12 +152,19 @@ npx --yes tla@0.0.15 -continue crates/artemis-dataloader/spec/ChunkedDispatch.tl
 
 npx --yes tla@0.0.15 -continue crates/artemis-dataloader/spec/LoadManyFuture.tla \
   | grep "is violated" | sort | uniq -c
+
+TLA_VERSION=0.0.11 node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-dataloader/spec/WaveDispatch.tla"
+
+TLA_VERSION=0.0.11 node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
+  "$PWD/crates/artemis-dataloader/spec/asis/WaveDispatchAsIs.tla"
 ```
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all nine in
 `KeyCache.cfg`, all fifteen in `BatchWaiters.cfg`, all seven in
-`ChunkedDispatch.cfg`, and all four in `LoadManyFuture.cfg` must appear). Any
+`ChunkedDispatch.cfg`, all four in `LoadManyFuture.cfg`, and all seven in
+`WaveDispatch.cfg` must appear). Any
 other name in the list is a bug in the code or in the model; drop the `grep` to
 see its trace. `BatchWaiters.tla` also checks the temporal property
 `EveryFutureFinishes`; a violation prints `Temporal properties were violated`.
@@ -161,6 +206,14 @@ see its trace. `BatchWaiters.tla` also checks the temporal property
   `load_many_cached_warm`, `load_many_ordered_cached_cold`, or
   `load_many_ordered_cached_warm` change.
 
+`WaveDispatch.tla`:
+
+- `WavePhase`, `WaveEvent`, `WaveAction`, or `wave_transition` in
+  `src/lifecycle.rs` change;
+- `LoaderWaves` or `DataLoader::dispatch` in `src/loader.rs`,
+  `WavePass` or `ActiveDispatches` in `src/join.rs`, or `DispatchAllFuture`
+  in `src/registry.rs` change.
+
 ## What they do not cover
 
 - `KeyCache.tla`: `caching = false`, `max_batch_size` chunking, and panics
@@ -181,3 +234,9 @@ see its trace. `BatchWaiters.tla` also checks the temporal property
 - `LoadManyFuture.tla`: 2 keys (19 distinct states, depth 4), abstracting the
   specific single-batch vs multi-batch storage variants into a single `Pending`
   state; waiter registration details are covered by `BatchWaiters.tla`.
+- `WaveDispatch.tla`: abstracts `INLINE_JOIN_CAP = 4` to spill at `MaxWaves`
+  (`MaxWaves = 3`, `MaxEmptyStalls = 1`, `MaxChainedKeys = 2`,
+  `MaxLoopSteps = 4`: 871 distinct states, depth 27; also checked at
+  `MaxWaves = 4`, `MaxEmptyStalls = 2`: 2,088 distinct states, depth 29).
+  Per-batch key caching and waiter wakeups are covered by `KeyCache.tla`,
+  `BatchWaiters.tla`, and `ChunkedDispatch.tla`.
