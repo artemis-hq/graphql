@@ -122,3 +122,63 @@ async fn bodies_are_the_framed_payloads_whatever_the_consumer_keeps() {
         }
     }
 }
+
+/// `WsFrameBufAsIs` `SerPanicContained` / `IdleBufIsEmpty`: a panic inside
+/// `write_json_bytes` during multipart framing must be caught symmetrically with
+/// `stream.poll_next` panics, clean `buf`, emit a clean `Internal server error`
+/// part, and terminate with the close delimiter.
+#[tokio::test]
+async fn a_serialization_panic_ends_multipart_cleanly() {
+    use std::any::Any;
+    use std::sync::Arc;
+
+    use artemis_core::{ObjectField, OrderedMap, TypedObject};
+
+    struct PanickingTyped;
+    impl TypedObject for PanickingTyped {
+        fn type_name(&self) -> &'static str {
+            "PanickingTyped"
+        }
+        fn field(&self, _name: &str) -> Option<ObjectField<'_>> {
+            None
+        }
+        fn to_value_object(&self) -> OrderedMap<String, Value> {
+            panic!("boom during multipart serialization");
+        }
+        fn as_any(&self) -> &(dyn Any + Send + Sync) {
+            self
+        }
+        fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+            self
+        }
+    }
+
+    let srv = Server::builder()
+        .sdl("scalar Json type Query { hello: String! boom: Json! }")
+        .incremental_delivery(true)
+        .query("hello", |_| Ok("world"))
+        .query("boom", |_| {
+            Ok(Value::object([
+                ("pad", Value::from("a".repeat(3000))),
+                (
+                    "boom",
+                    Value::Typed(Arc::new(PanickingTyped) as Arc<dyn TypedObject>),
+                ),
+            ]))
+        })
+        .build()
+        .expect("valid server");
+
+    let response = GraphQL::new(srv)
+        .oneshot(post("{ hello ... @defer { boom } }"))
+        .await
+        .unwrap();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let text = std::str::from_utf8(&bytes).unwrap();
+    let expected_body = format!(
+        "{PART}{{\"data\":{{\"hello\":\"world\"}},\"pending\":[{{\"id\":\"0\",\"path\":[]}}],\"hasNext\":true}}\
+         {PART}{{\"errors\":[{{\"message\":\"Internal server error\"}}]}}\
+         {CLOSE}"
+    );
+    assert_eq!(text, expected_body);
+}

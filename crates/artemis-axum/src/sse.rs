@@ -42,11 +42,13 @@ use artemis_server::stream::Stream;
 use artemis_server::{Response as GraphQLResponseBody, ResponseStream};
 use axum::body::Body;
 use axum::response::Response;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use http::header::{CACHE_CONTROL, CONTENT_TYPE};
 use http::{HeaderMap, HeaderValue, StatusCode};
 use http_body::Frame;
 use tokio::time::{Instant, Interval, MissedTickBehavior};
+
+use crate::frame_buf::{FrameBuf, ReservePolicy};
 
 /// `Content-Type` of an event stream.
 pub(crate) const EVENT_STREAM_CONTENT_TYPE: &str = "text/event-stream; charset=utf-8";
@@ -132,28 +134,27 @@ impl Stage {
 }
 
 /// `event: next\ndata: <response>\n\n`. The serializer escapes every
-/// control character, so the JSON is one line. Writes into `buf` and splits
-/// off an immutable `Bytes` frame so subsequent frames reuse the buffer once
-/// the previous frame is dropped. `frame_hint` avoids walking the response
-/// tree with `json_size_hint` on every frame after the first.
-pub(crate) fn next_event_into(
-    buf: &mut BytesMut,
-    frame_hint: &mut u32,
-    response: &GraphQLResponseBody,
-) -> Bytes {
-    let needed = if *frame_hint == 0 {
-        20 + response.json_size_hint()
-    } else {
-        *frame_hint as usize
-    };
-    buf.reserve(needed);
-    buf.extend_from_slice(b"event: next\ndata: ");
-    response.write_json_bytes(|chunk| buf.extend_from_slice(chunk));
-    buf.extend_from_slice(b"\n\n");
-    let frame = buf.split().freeze();
-    let len = u32::try_from(frame.len()).unwrap_or(u32::MAX);
-    *frame_hint = (*frame_hint).max(len);
-    frame
+/// control character, so the JSON is one line. Writes into `frame_buf` and
+/// splits off an immutable `Bytes` frame so subsequent frames reuse the slab
+/// once the previous frame is dropped; `FrameBuf` bounds the size hint and
+/// retained slab and cleans up on panic unwind.
+pub(crate) fn next_event_into(frame_buf: &mut FrameBuf, response: &GraphQLResponseBody) -> Bytes {
+    frame_buf.write_frame(
+        ReservePolicy::Exact,
+        true,
+        |hint| {
+            if hint == 0 {
+                20 + response.json_size_hint()
+            } else {
+                hint as usize
+            }
+        },
+        |buf| {
+            buf.extend_from_slice(b"event: next\ndata: ");
+            response.write_json_bytes(|chunk| buf.extend_from_slice(chunk));
+            buf.extend_from_slice(b"\n\n");
+        },
+    )
 }
 
 /// Keep-alive timer state for an event stream: avoids storing a ~144-byte
@@ -167,14 +168,11 @@ enum KeepAlive {
 /// The response body: the response stream as events.
 struct EventStreamBody {
     stage: Stage,
-    /// Largest frame written so far; packs into `stage`'s padding and avoids
-    /// re-walking `json_size_hint` per frame.
-    frame_hint: u32,
     stream: ResponseStream,
     keep_alive: KeepAlive,
     shutdown: Option<Box<crate::shutdown::ShutdownWait>>,
-    /// Reusable framing buffer; starts empty so idle streams allocate nothing.
-    buf: BytesMut,
+    /// Reusable framing buffer; starts empty and is released on completion or drop.
+    frame_buf: FrameBuf,
 }
 
 impl EventStreamBody {
@@ -184,17 +182,32 @@ impl EventStreamBody {
         match write {
             Write::Nothing => None,
             Write::Comment => Some(Bytes::from_static(COMMENT)),
-            Write::Next => {
-                response.map(|r| next_event_into(&mut self.buf, &mut self.frame_hint, r))
-            }
+            Write::Next => response.map(|r| self.encode_next(r)),
             Write::Complete => {
                 self.stream = ResponseStream::finished();
                 self.keep_alive = KeepAlive::Off;
                 self.shutdown = None;
-                self.buf = BytesMut::new();
+                self.frame_buf.release();
                 Some(Bytes::from_static(COMPLETE))
             }
         }
+    }
+
+    /// Encode one `next` event, catching a mid-serialization panic (e.g. a user
+    /// `TypedObject::to_value_object()`) symmetrically with [`Self::poll_response`]:
+    /// finishes the stream and emits a clean terminal `Internal server error`
+    /// event into the already-cleaned framing buffer.
+    fn encode_next(&mut self, response: &GraphQLResponseBody) -> Bytes {
+        if let Ok(frame) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            next_event_into(&mut self.frame_buf, response)
+        })) {
+            return frame;
+        }
+        let old = std::mem::replace(&mut self.stream, ResponseStream::finished());
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(move || drop(old)));
+        let err =
+            GraphQLResponseBody::from_errors(vec![GraphQLError::new("Internal server error")]);
+        next_event_into(&mut self.frame_buf, &err)
     }
 
     /// Poll the response stream, turning a panic into a last response
@@ -208,7 +221,8 @@ impl EventStreamBody {
         })) {
             return poll;
         }
-        self.stream = ResponseStream::finished();
+        let old = std::mem::replace(&mut self.stream, ResponseStream::finished());
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(move || drop(old)));
         Poll::Ready(Some(GraphQLResponseBody::from_errors(vec![
             GraphQLError::new("Internal server error"),
         ])))
@@ -272,6 +286,7 @@ impl Drop for EventStreamBody {
         if let Some((stage, _)) = transition(self.stage, Event::Dropped) {
             self.stage = stage;
         }
+        self.frame_buf.release();
     }
 }
 
@@ -287,8 +302,7 @@ pub(crate) fn response(
         stream,
         keep_alive: keep_alive.map_or(KeepAlive::Off, KeepAlive::Pending),
         shutdown: shutdown.map(|s| Box::new(s.wait())),
-        buf: BytesMut::new(),
-        frame_hint: 0,
+        frame_buf: FrameBuf::new(),
     };
     let mut response = Response::new(Body::new(body));
     *response.status_mut() = StatusCode::OK;
@@ -341,5 +355,71 @@ mod tests {
             }
         }
         assert_eq!(defined, 8);
+    }
+
+    #[test]
+    fn next_event_into_bounds_oversized_hint_and_cleans_up_on_panic() {
+        use std::any::Any;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::sync::Arc;
+
+        use artemis_core::{ObjectField, OrderedMap, TypedObject, Value};
+
+        use crate::frame_buf::FRAME_SLAB_MAX_RETAIN;
+
+        struct PanickingTyped;
+        impl TypedObject for PanickingTyped {
+            fn type_name(&self) -> &'static str {
+                "PanickingTyped"
+            }
+            fn field(&self, _name: &str) -> Option<ObjectField<'_>> {
+                None
+            }
+            fn to_value_object(&self) -> OrderedMap<String, Value> {
+                panic!("sse panic");
+            }
+            fn as_any(&self) -> &(dyn Any + Send + Sync) {
+                self
+            }
+            fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+                self
+            }
+        }
+
+        let mut frame_buf = FrameBuf::new();
+        let ok = GraphQLResponseBody::new(Some(Value::object([("a", Value::from(1))])), vec![]);
+        let first = next_event_into(&mut frame_buf, &ok);
+        assert_eq!(&first[..], b"event: next\ndata: {\"data\":{\"a\":1}}\n\n");
+
+        // Mid-serialization panic leaves `frame_buf` empty and clean.
+        let bad = GraphQLResponseBody::new(
+            Some(Value::object([
+                ("pad", Value::from("a".repeat(3000))),
+                (
+                    "boom",
+                    Value::Typed(Arc::new(PanickingTyped) as Arc<dyn TypedObject>),
+                ),
+            ])),
+            vec![],
+        );
+        assert!(catch_unwind(AssertUnwindSafe(|| next_event_into(&mut frame_buf, &bad))).is_err());
+        assert_eq!(frame_buf.len(), 0);
+        assert!(frame_buf.capacity() <= FRAME_SLAB_MAX_RETAIN);
+
+        let after = next_event_into(&mut frame_buf, &ok);
+        assert_eq!(&after[..], b"event: next\ndata: {\"data\":{\"a\":1}}\n\n");
+
+        // Oversized event does not retain oversized slab or unbounded hint.
+        let big = GraphQLResponseBody::new(
+            Some(Value::object([(
+                "blob",
+                Value::from("x".repeat(FRAME_SLAB_MAX_RETAIN + 8192)),
+            )])),
+            vec![],
+        );
+        let big_frame = next_event_into(&mut frame_buf, &big);
+        assert!(big_frame.len() > FRAME_SLAB_MAX_RETAIN);
+        assert!((frame_buf.hint() as usize) <= FRAME_SLAB_MAX_RETAIN);
+        assert!(frame_buf.capacity() <= FRAME_SLAB_MAX_RETAIN);
     }
 }

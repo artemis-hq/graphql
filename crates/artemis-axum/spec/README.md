@@ -445,6 +445,57 @@ streaming transports. "§" is the
     and pinned by `response::tests::response_buf_slab_guard_cleans_up_after_panic`.
     Fixed by an explicit RAII `SlabGuard` whose `Drop` unconditionally calls
     `buf.clear()` and drops allocations exceeding `RESPONSE_SLAB_MAX_RETAIN`.
+- [`WsFrameBuf.tla`](WsFrameBuf.tla) (`WsFrameBuf.cfg`, 411 distinct states at
+  `MaxFrames = 2`, 863 at `MaxFrames = 3`, depth 11 / 13, all 12 probes
+  reached) models the explicit [`FrameBuf`](../src/frame_buf.rs) framing slab
+  buffer state machine (`Stage::{Empty, Ready, Writing, Released}`,
+  `Event::{BeginWrite, Commit, Abort, Rewind, Release}`,
+  `frame_buf::transition`) shared by WebSocket (`Connection::frame_buf`,
+  `OperationFrames::{next_into, complete_into}`), SSE (`EventStreamBody`), and
+  `multipart/mixed` (`MultipartBody`). Checks `NoCorruptedFrame`,
+  `IdleBufIsEmpty`, `IdleSlabBounded`, `HintBounded`, `SlabCapBounded`,
+  `TeardownReleasesBuf`, `SerPanicContained`, `ReserveChecksSpareCap`, and
+  `StageMatchesBuffer`. Pinned exhaustively on all 4 × 7 `(Stage, Event)` pairs
+  by `frame_buf::tests::transition_table_agrees_with_model_on_every_pair`.
+  Mutating `SerializePanic` to omit `buf.clear()` immediately violates
+  `IdleBufIsEmpty` and `NoCorruptedFrame`.
+  - [`asis/WsFrameBufAsIs.tla`](asis/WsFrameBufAsIs.tla)
+    (`asis/WsFrameBufAsIs.cfg`, 236 distinct states, depth 10) models the
+    framing slab buffers before `FrameBuf`. It violates all 8 safety
+    invariants:
+    - `NoCorruptedFrame` / `IdleBufIsEmpty` (5 / 3 steps, WS): `poll_op_inner`
+      called `frames.next_into` inside `poll_op_parts`'s `catch_unwind`; a
+      panic in `write_json_bytes` (e.g. a user `TypedObject::to_value_object()`)
+      unwound after writing `{"id":"<op1>","type":"next","payload":` and chunks
+      into `frame_buf`, leaving `frame_buf.len() > 0` while keeping the
+      connection open, so the next surviving operation's `next_into` /
+      `complete_into` prepended `<op1>`'s partial JSON onto `<op2>`'s frame.
+      Reproduced by `tests/ws/inline.rs`
+      `a_serialization_panic_in_one_op_does_not_corrupt_the_next_op_frame`.
+    - `HintBounded`, `SlabCapBounded`, `IdleSlabBounded`,
+      `TeardownReleasesBuf`, `ReserveChecksSpareCap`: `frame_hint` and WS
+      `frame_slab_cap` grew monotonically without bound, oversized slabs were
+      retained, WS `teardown_state` never released `frame_buf`, and
+      `reserve_slab` / `part_into` checked total `buf.capacity() >= needed`
+      instead of spare capacity. Reproduced by
+      `ws::message::tests::oversized_frame_does_not_pin_unbounded_hint_or_slab`,
+      `ws::connection::tests::teardown_state_releases_frame_buf`,
+      `sse::tests::next_event_into_bounds_oversized_hint_and_cleans_up_on_panic`,
+      `multipart::tests::part_into_bounds_oversized_hint_and_cleans_up_on_panic`,
+      and `frame_buf::tests::*`.
+    - `SerPanicContained` (3 steps, SSE & Multipart): `next_event_into` and
+      `part_into` ran `write_json_bytes` outside `catch_unwind` and without an
+      unwind guard, so serialization panics escaped `poll_frame` instead of
+      matching `poll_response` / `poll_payload` by cleaning `buf`, emitting a
+      terminal `Internal server error` frame, and ending cleanly. Reproduced by
+      `tests/sse.rs` `a_serialization_panic_ends_the_event_stream_cleanly` and
+      `tests/http/multipart_slabs.rs`
+      `a_serialization_panic_ends_multipart_cleanly`.
+    Fixed by unifying the framing slab lifecycle into `src/frame_buf.rs`
+    (`FrameBuf`, `FrameWriteGuard` RAII cleanup, 64 KiB `FRAME_SLAB_MAX_RETAIN`
+    cap on hints/slabs, one-shot overflow for upfront oversized frames,
+    spare-capacity checks, `release()` on teardown, and `catch_unwind` in
+    `EventStreamBody::encode_next` / `MultipartBody::encode_part`).
 - [`asis/ExtractorResponseAsIs.cfg`](asis/ExtractorResponseAsIs.cfg)
   (`Fixed = FALSE`, 5,216 distinct states, depth 6) models the code before
   those two machines were made explicit. It reports:
@@ -722,6 +773,8 @@ npx --yes tla@0.0.11 -continue -config "$PWD/asis/RequestTimeoutAsIs.cfg" Reques
 npx --yes tla@0.0.11 -continue ResponseBuf.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue -config "$PWD/asis/ResponseBufAsIs.cfg" ResponseBuf.tla \
   | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue WsFrameBuf.tla | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue asis/WsFrameBufAsIs.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue ShutdownWait.tla | grep "violated" | sort | uniq -c
 # WsOpTable: rules (no violation), liveness (none), as-is (PanicIsolated),
 # shared-waker socket (ReadNoticed), then each probe (each "is violated").
@@ -741,7 +794,7 @@ listed: each proves the model reaches that outcome (all 35 in
 `HttpRequestProbes.cfg`, one run each, all 10 in `Negotiation.cfg`, all 4 in `SseResponse.cfg`,
 all 13 in `WsConnection.cfg`, all 7 in `WsDriver.cfg`, all 9 in
 `MultipartBody.cfg`, all 16 in `ExtractorResponse.cfg`, all 13 in
-`RequestTimeout.cfg`, all 6 in `ResponseBuf.cfg`). `MultipartBodyNoRefCheck.cfg`
+`RequestTimeout.cfg`, all 6 in `ResponseBuf.cfg`, all 12 in `WsFrameBuf.cfg`). `MultipartBodyNoRefCheck.cfg`
 is expected to list `FramesIntact`. The checker reports
 only the first invariant a state violates, in `.cfg` order, so rules come
 before probes there. Any other name is a bug in
@@ -755,12 +808,16 @@ violated`. The as-is models are expected to list `RequestErrorIsNot2xx`,
 `EndpointTimeoutNeverDropped`, `SharedDeadlineNeverReset`,
 `LifecycleReplyMatchesHttp` (`RequestTimeoutAsIs`),
 `IdleSlabIsEmpty`, `IdleSlabBounded`, `NoCorruptedOutput` (`ResponseBufAsIs`),
+`NoCorruptedFrame`, `IdleBufIsEmpty`, `IdleSlabBounded`, `HintBounded`,
+`SlabCapBounded`, `TeardownReleasesBuf`, `SerPanicContained`,
+`ReserveChecksSpareCap` (`WsFrameBufAsIs`),
 and the temporal
 `ShutdownEnds` (`SseResponseAsIs`, and `MultipartBodyAsIs.cfg`). Distinct states: `HttpRequest.tla`
 2,211,874 (`HttpRequestOpenEnv.cfg` 2,508,970; the
 probes are in their own configuration because a probe found at depth 2
 would stop the run before the rules are checked), `Negotiation.tla` 262,144, `SseResponse.tla` 550 (as-is 508),
 `RequestTimeout.tla` 3,633, `ResponseBuf.tla` 89 (`MaxCalls = 2`; 133 at `MaxCalls = 3`),
+`WsFrameBuf.tla` 411 (`MaxFrames = 2`; 863 at `MaxFrames = 3`; as-is 236),
 `ExtractorResponse.tla` 13,448,
 `WsConnection.tla` 4,693, `WsDriver.tla` 150,236 (as-is
 223,194; a few seconds each, with 4 client messages and 3 keep-alive
@@ -806,6 +863,11 @@ probe. The others take seconds.
   `finish_executed`, or `Event::ContextTimedOut` / `Reply::ContextTimeout` change.
 - `ResponseBuf.tla`: `encode_response_bytes`, `SlabGuard`, `RESPONSE_BUF`, or
   `RESPONSE_SLAB_*` retention/overflow thresholds change.
+- `WsFrameBuf.tla`: `frame_buf::{Stage, Event, Action, transition, FrameBuf,
+  FrameWriteGuard, FRAME_SLAB_MAX_RETAIN}`, WS `OperationFrames::{next_into,
+  complete_into}` / `Connection::{poll_write, teardown_state}`, or SSE /
+  Multipart framing panic handling (`EventStreamBody::encode_next`,
+  `MultipartBody::encode_part`) change.
 - `WsConnection.tla`: `ws::lifecycle` tables, the order of work in
   `connection.rs`'s poll loop, or when operations are polled (only once
   the socket is ready) change.
@@ -918,10 +980,14 @@ probe. The others take seconds.
 - **Sockets for `GraphQLWs::serve`** must keep the read waker apart from
   the write waker (see `WsOpTableSharedWaker.cfg`); axum's WebSocket does.
   Documented on `serve`.
-- **Panics.** A panic in an operation's source becomes an `error`
-  ("Internal server error") for that operation, a panic in the init hook
-  closes with `4500`, a panic in an SSE stream ends it with a `next`
-  carrying the error, then `complete`.
+- **Panics.** A panic in an operation's source or mid-serialization
+  (`write_json_bytes`) becomes an `error` ("Internal server error") for that
+  operation, a panic in the init hook closes with `4500`, a panic in an SSE
+  stream or its serialization ends it with a `next` carrying the error, then
+  `complete`, and a panic in a `multipart/mixed` stream or its serialization
+  ends it with an error part, then the close delimiter. `FrameBuf`'s RAII
+  `FrameWriteGuard` clears partial bytes on unwind so no dirty prefix leaks
+  into a subsequent frame.
 
 ## What they do not cover
 
@@ -946,11 +1012,11 @@ probe. The others take seconds.
   temporal properties on two ids, two operations, three client messages
   that may all wait in the socket, one stall (`WsOpTableLiveness.cfg`);
   `ID_INDEX_THRESHOLD` is 2 instead of 8. The unit walk covers the real
-  threshold. The frame buffer is not modelled: every path that writes into
-  it (`next_into`, `complete_into`) splits all of it off before
-  returning, and a panic can only come from the stream's `poll_next`,
-  before anything is written, so no bytes of one operation can lead
-  another's frame.
+  threshold. The per-connection framing slab buffer (and its SSE / multipart
+  twins) is modelled separately in `WsFrameBuf.tla` (after
+  `asis/WsFrameBufAsIs.tla` uncovered cross-operation frame corruption on
+  caught mid-serialization panics inside `write_json_bytes`, previously
+  assumed impossible here).
 - One request at a time: the service holds no mutable state shared between
   requests (`poll_ready` is always ready; `call` clones an `Arc`'d
   configuration), so there is no cross-request machine to model.

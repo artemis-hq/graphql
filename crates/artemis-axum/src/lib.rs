@@ -173,6 +173,7 @@
 
 mod extract;
 mod format;
+mod frame_buf;
 #[cfg(feature = "graphiql")]
 pub mod graphiql;
 mod hook;

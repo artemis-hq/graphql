@@ -12,8 +12,8 @@ use artemis_core::json::{self, TopLevel};
 use artemis_core::{GraphQLError, OrderedMap, Value};
 use artemis_server::Response;
 use axum::extract::ws::Utf8Bytes;
-use bytes::BytesMut;
 
+use crate::frame_buf::{FrameBuf, ReservePolicy};
 use crate::params::{Params, has_persisted_identifier};
 
 /// A message a client may send (PROTOCOL.md "Message types": the ones
@@ -334,13 +334,6 @@ fn record_or_null(value: Value, name: &str) -> Result<OrderedMap<String, Value>,
 // ---------------------------------------------------------------------------
 // Encoding.
 
-/// Minimum slab size reserved when growing a connection's reusable WS frame
-/// buffer, amortizing allocation across pipelined small frames.
-const FRAME_SLAB_MIN: usize = 4096;
-
-/// Upper bound when amortizing pipelined large frames into one slab.
-const LARGE_FRAME_SLAB_MAX: usize = 64 * 1024;
-
 const NEXT_SUFFIX: &str = r#"next","payload":"#;
 
 fn with_payload(kind: &str, payload: &OrderedMap<String, Value>) -> Utf8Bytes {
@@ -470,29 +463,28 @@ impl OperationFrames {
         &self.buf.as_bytes()[..self.next_head_len as usize - NEXT_SUFFIX.len()]
     }
 
-    /// `{"id":…,"type":"next","payload":<response>}` written into `buf`.
-    /// `frame_hint` records the largest frame written so far so subsequent
-    /// frames skip walking the response tree with `json_size_hint`.
-    pub(crate) fn next_into(
-        &self,
-        response: &Response,
-        buf: &mut BytesMut,
-        frame_hint: &mut u32,
-        slab_cap: &mut u32,
-    ) -> Utf8Bytes {
+    /// `{"id":…,"type":"next","payload":<response>}` written into `frame_buf`.
+    /// `frame_buf` records a bounded size hint so subsequent frames skip
+    /// walking the response tree with `json_size_hint`, and cleans up on
+    /// panic unwind via [`crate::frame_buf::FrameBuf`].
+    pub(crate) fn next_into(&self, response: &Response, frame_buf: &mut FrameBuf) -> Utf8Bytes {
         let head = self.next_head();
-        let needed = if *frame_hint == 0 {
-            head.len() + 1 + response.json_size_hint()
-        } else {
-            *frame_hint as usize
-        };
-        reserve_slab(buf, needed, slab_cap);
-        buf.extend_from_slice(head);
-        response.write_json_bytes(|chunk| buf.extend_from_slice(chunk));
-        buf.extend_from_slice(b"}");
-        let bytes = buf.split().freeze();
-        let len = u32::try_from(bytes.len()).unwrap_or(u32::MAX);
-        *frame_hint = (*frame_hint).max(len);
+        let bytes = frame_buf.write_frame(
+            ReservePolicy::WsAmortized,
+            true,
+            |hint| {
+                if hint == 0 {
+                    head.len() + 1 + response.json_size_hint()
+                } else {
+                    hint as usize
+                }
+            },
+            |buf| {
+                buf.extend_from_slice(head);
+                response.write_json_bytes(|chunk| buf.extend_from_slice(chunk));
+                buf.extend_from_slice(b"}");
+            },
+        );
         Utf8Bytes::try_from(bytes).expect("JSON frame is valid UTF-8")
     }
 
@@ -513,73 +505,43 @@ impl OperationFrames {
         Utf8Bytes::from(out)
     }
 
-    /// `{"id":…,"type":"complete"}` written into `buf`.
-    pub(crate) fn complete_into(&self, buf: &mut BytesMut, slab_cap: &mut u32) -> Utf8Bytes {
+    /// `{"id":…,"type":"complete"}` written into `frame_buf`.
+    pub(crate) fn complete_into(&self, frame_buf: &mut FrameBuf) -> Utf8Bytes {
         let head = self.type_head();
         let needed = head.len() + 10;
-        reserve_slab(buf, needed, slab_cap);
-        buf.extend_from_slice(head);
-        buf.extend_from_slice(br#"complete"}"#);
-        Utf8Bytes::try_from(buf.split().freeze()).expect("JSON frame is valid UTF-8")
+        let bytes = frame_buf.write_frame(
+            ReservePolicy::WsAmortized,
+            false,
+            |_| needed,
+            |buf| {
+                buf.extend_from_slice(head);
+                buf.extend_from_slice(br#"complete"}"#);
+            },
+        );
+        Utf8Bytes::try_from(bytes).expect("JSON frame is valid UTF-8")
     }
-}
-
-/// Ensure `buf` has space for `needed` bytes, reclaiming the existing slab
-/// first if all prior frames from it have been dropped, and amortizing new
-/// slabs across multiple frames when previous frames are still in flight.
-fn reserve_slab(buf: &mut BytesMut, needed: usize, slab_cap: &mut u32) {
-    if buf.capacity() >= needed {
-        return;
-    }
-    let current_slab = *slab_cap as usize;
-    if current_slab >= needed && buf.try_reclaim(current_slab) {
-        return;
-    }
-    if buf.try_reclaim(needed) {
-        return;
-    }
-    let target = if current_slab > 0 {
-        // Prior frames from the current slab are still in flight: grow the
-        // slab (capped at `LARGE_FRAME_SLAB_MAX`) so sustained bursts fit in
-        // one slab and then rewind cleanly via `try_reclaim`.
-        current_slab
-            .saturating_mul(2)
-            .min(LARGE_FRAME_SLAB_MAX)
-            .max(needed)
-    } else if needed > FRAME_SLAB_MIN {
-        needed
-            .saturating_mul(4)
-            .min(LARGE_FRAME_SLAB_MAX)
-            .max(needed)
-    } else {
-        FRAME_SLAB_MIN
-    };
-    buf.reserve(target);
-    *slab_cap = u32::try_from(buf.capacity()).unwrap_or(u32::MAX);
 }
 
 #[cfg(test)]
 mod tests {
     use artemis_core::{GraphQLError, Value};
     use artemis_server::Response;
-    use bytes::BytesMut;
 
     use super::OperationFrames;
+    use crate::frame_buf::{FRAME_SLAB_MAX_RETAIN, FrameBuf};
 
     #[test]
     fn operation_frames_roundtrips_plain_and_escaped_ids() {
         for id in ["1", "op-42", r#"a"b\c"#, "line\nbreak", "\x00ctrl", "café"] {
             let frames = OperationFrames::new(id);
             assert_eq!(frames.id(), id, "id mismatch for {id:?}");
-            let mut buf = BytesMut::new();
-            let mut hint = 0u32;
-            let mut slab_cap = 0u32;
+            let mut frame_buf = FrameBuf::new();
 
             let resp = Response::new(
                 Some(Value::object([("ok", Value::Boolean(true))])),
                 Vec::new(),
             );
-            let next = frames.next_into(&resp, &mut buf, &mut hint, &mut slab_cap);
+            let next = frames.next_into(&resp, &mut frame_buf);
             let encoded_id = Value::String(id.to_owned()).to_json_string();
             assert_eq!(
                 next.as_str(),
@@ -588,7 +550,7 @@ mod tests {
                 )
             );
 
-            let complete = frames.complete_into(&mut buf, &mut slab_cap);
+            let complete = frames.complete_into(&mut frame_buf);
             assert_eq!(
                 complete.as_str(),
                 format!(r#"{{"id":{encoded_id},"type":"complete"}}"#)
@@ -600,5 +562,36 @@ mod tests {
                 format!(r#"{{"id":{encoded_id},"type":"error","payload":[{{"message":"boom"}}]}}"#)
             );
         }
+    }
+
+    #[test]
+    fn oversized_frame_does_not_pin_unbounded_hint_or_slab() {
+        let frames = OperationFrames::new("big");
+        let mut frame_buf = FrameBuf::new();
+
+        let big = Response::new(
+            Some(Value::object([(
+                "blob",
+                Value::from("x".repeat(FRAME_SLAB_MAX_RETAIN + 16_384)),
+            )])),
+            Vec::new(),
+        );
+        let big_frame = frames.next_into(&big, &mut frame_buf);
+        assert!(big_frame.len() > FRAME_SLAB_MAX_RETAIN);
+        assert!(
+            (frame_buf.hint() as usize) <= FRAME_SLAB_MAX_RETAIN,
+            "frame_hint {} exceeded retention cap {FRAME_SLAB_MAX_RETAIN}",
+            frame_buf.hint()
+        );
+        assert!(
+            (frame_buf.slab_cap() as usize) <= FRAME_SLAB_MAX_RETAIN,
+            "slab_cap {} exceeded retention cap {FRAME_SLAB_MAX_RETAIN}",
+            frame_buf.slab_cap()
+        );
+        assert!(
+            frame_buf.capacity() <= FRAME_SLAB_MAX_RETAIN,
+            "retained buf capacity {} exceeded retention cap {FRAME_SLAB_MAX_RETAIN}",
+            frame_buf.capacity()
+        );
     }
 }

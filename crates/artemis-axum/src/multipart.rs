@@ -52,10 +52,12 @@ use artemis_server::stream::Stream;
 use artemis_server::{Response as GraphQLResponseBody, ResponseStream};
 use axum::body::Body;
 use axum::response::Response;
-use bytes::{Bytes, BytesMut};
+use bytes::Bytes;
 use http::header::CONTENT_TYPE;
 use http::{HeaderMap, HeaderValue, StatusCode};
 use http_body::Frame;
+
+use crate::frame_buf::{FrameBuf, ReservePolicy};
 
 /// `Content-Type` of a multipart response.
 pub(crate) const MULTIPART_CONTENT_TYPE: &str = "multipart/mixed; boundary=\"-\"";
@@ -126,36 +128,30 @@ impl Stage {
     }
 }
 
-/// Minimum slab size reserved when a consumer retains previous parts in flight
-/// (e.g. HTTP/2 pipelining or `BodyExt::collect`), amortizing allocations past
-/// the first two parts without growing 1-2 part responses or streaming bodies
-/// that reclaim their single buffer.
-const PART_SLAB_MIN: usize = 4096;
-
 /// One part: the delimiter, its headers and the payload's JSON.
 fn part_into(
-    buf: &mut BytesMut,
-    frame_hint: &mut u32,
+    frame_buf: &mut FrameBuf,
     parts_emitted: &mut u8,
     response: &GraphQLResponseBody,
 ) -> Bytes {
-    let needed = if *frame_hint == 0 {
-        PART_HEAD.len() + response.json_size_hint()
-    } else {
-        *frame_hint as usize
-    };
-    if buf.capacity() < needed && !buf.try_reclaim(needed) {
-        let reserve = if *parts_emitted >= 2 {
-            needed.max(PART_SLAB_MIN)
-        } else {
-            needed
-        };
-        buf.reserve(reserve);
-    }
-    buf.extend_from_slice(PART_HEAD);
-    response.write_json_bytes(|chunk| buf.extend_from_slice(chunk));
-    let frame = buf.split().freeze();
-    *frame_hint = (*frame_hint).max(u32::try_from(frame.len()).unwrap_or(u32::MAX));
+    let emitted = *parts_emitted;
+    let frame = frame_buf.write_frame(
+        ReservePolicy::Multipart {
+            parts_emitted: emitted,
+        },
+        true,
+        |hint| {
+            if hint == 0 {
+                PART_HEAD.len() + response.json_size_hint()
+            } else {
+                hint as usize
+            }
+        },
+        |buf| {
+            buf.extend_from_slice(PART_HEAD);
+            response.write_json_bytes(|chunk| buf.extend_from_slice(chunk));
+        },
+    );
     *parts_emitted = parts_emitted.saturating_add(1);
     frame
 }
@@ -163,10 +159,9 @@ fn part_into(
 struct MultipartBody {
     stage: Stage,
     parts_emitted: u8,
-    frame_hint: u32,
     stream: ResponseStream,
     shutdown: Option<Box<crate::shutdown::ShutdownWait>>,
-    buf: BytesMut,
+    frame_buf: FrameBuf,
 }
 
 impl MultipartBody {
@@ -175,21 +170,31 @@ impl MultipartBody {
         self.stage = stage;
         match write {
             Write::Nothing => None,
-            Write::Part => response.map(|r| {
-                part_into(
-                    &mut self.buf,
-                    &mut self.frame_hint,
-                    &mut self.parts_emitted,
-                    r,
-                )
-            }),
+            Write::Part => response.map(|r| self.encode_part(r)),
             Write::Close => {
                 self.stream = ResponseStream::finished();
                 self.shutdown = None;
-                self.buf = BytesMut::new();
+                self.frame_buf.release();
                 Some(Bytes::from_static(CLOSE))
             }
         }
+    }
+
+    /// Encode one part, catching a mid-serialization panic (e.g. a user
+    /// `TypedObject::to_value_object()`) symmetrically with [`Self::poll_payload`]:
+    /// finishes the stream and emits a clean terminal `Internal server error`
+    /// part into the already-cleaned framing buffer.
+    fn encode_part(&mut self, response: &GraphQLResponseBody) -> Bytes {
+        if let Ok(frame) = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            part_into(&mut self.frame_buf, &mut self.parts_emitted, response)
+        })) {
+            return frame;
+        }
+        let old = std::mem::replace(&mut self.stream, ResponseStream::finished());
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(move || drop(old)));
+        let err =
+            GraphQLResponseBody::from_errors(vec![GraphQLError::new("Internal server error")]);
+        part_into(&mut self.frame_buf, &mut self.parts_emitted, &err)
     }
 
     /// Poll the response stream, turning a panic into a last payload
@@ -203,7 +208,8 @@ impl MultipartBody {
         })) {
             return poll;
         }
-        self.stream = ResponseStream::finished();
+        let old = std::mem::replace(&mut self.stream, ResponseStream::finished());
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(move || drop(old)));
         Poll::Ready(Some(GraphQLResponseBody::from_errors(vec![
             GraphQLError::new("Internal server error"),
         ])))
@@ -250,6 +256,7 @@ impl Drop for MultipartBody {
         if let Some((stage, _)) = transition(self.stage, Event::Dropped) {
             self.stage = stage;
         }
+        self.frame_buf.release();
     }
 }
 
@@ -259,10 +266,9 @@ pub(crate) fn response(stream: ResponseStream, shutdown: Option<&crate::Shutdown
     let body = MultipartBody {
         stage: Stage::Streaming,
         parts_emitted: 0,
-        frame_hint: 0,
         stream,
         shutdown: shutdown.map(|s| Box::new(s.wait())),
-        buf: BytesMut::new(),
+        frame_buf: FrameBuf::new(),
     };
     let mut response = Response::new(Body::new(body));
     *response.status_mut() = StatusCode::OK;
@@ -312,38 +318,116 @@ mod tests {
 
     /// Pins the slab buffer rows of `spec/MultipartBody.tla` (`WritePart`):
     /// reclaiming when no frame is kept, allocating a fresh slab (at least
-    /// `PART_SLAB_MIN` once two parts were sent) when a frame is kept,
+    /// `MULTIPART_SLAB_MIN` once two parts were sent) when a frame is kept,
     /// reusing spare capacity, and never mutating kept frames (`FramesIntact`).
     #[test]
     fn part_buffer_rows() {
+        const PART_SLAB_MIN: usize = 4096;
         let part =
             |n: usize| GraphQLResponseBody::from_errors(vec![GraphQLError::new("x".repeat(n))]);
-        let mut buf = BytesMut::new();
-        let mut hint = 0;
+        let mut buf = FrameBuf::new();
         let mut emitted = 0;
 
-        let first = part_into(&mut buf, &mut hint, &mut emitted, &part(10));
+        let first = part_into(&mut buf, &mut emitted, &part(10));
         let slab = first.as_ptr();
         let first_copy = first.to_vec();
         assert!(first.len() + buf.capacity() < PART_SLAB_MIN);
 
         drop(first);
-        let second = part_into(&mut buf, &mut hint, &mut emitted, &part(10));
+        let second = part_into(&mut buf, &mut emitted, &part(10));
         assert_eq!(second.as_ptr(), slab);
         assert_eq!(second.to_vec(), first_copy);
 
-        let third = part_into(&mut buf, &mut hint, &mut emitted, &part(10));
+        let third = part_into(&mut buf, &mut emitted, &part(10));
         assert_ne!(third.as_ptr(), second.as_ptr());
         assert!(third.len() + buf.capacity() >= PART_SLAB_MIN);
 
-        let fourth = part_into(&mut buf, &mut hint, &mut emitted, &part(10));
+        let fourth = part_into(&mut buf, &mut emitted, &part(10));
         assert_eq!(fourth.as_ptr(), third.as_ptr().wrapping_add(third.len()));
 
-        let big = part_into(&mut buf, &mut hint, &mut emitted, &part(9000));
+        let big = part_into(&mut buf, &mut emitted, &part(9000));
         assert!(big.ends_with(format!("{}\"}}]}}", "x".repeat(9000)).as_bytes()));
 
         for frame in [&second, &third, &fourth] {
             assert_eq!(frame.to_vec(), first_copy);
         }
+    }
+
+    #[test]
+    fn part_into_bounds_oversized_hint_and_cleans_up_on_panic() {
+        use std::any::Any;
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+        use std::sync::Arc;
+
+        use artemis_core::{ObjectField, OrderedMap, TypedObject, Value};
+
+        use crate::frame_buf::FRAME_SLAB_MAX_RETAIN;
+
+        struct PanickingTyped;
+        impl TypedObject for PanickingTyped {
+            fn type_name(&self) -> &'static str {
+                "PanickingTyped"
+            }
+            fn field(&self, _name: &str) -> Option<ObjectField<'_>> {
+                None
+            }
+            fn to_value_object(&self) -> OrderedMap<String, Value> {
+                panic!("multipart panic");
+            }
+            fn as_any(&self) -> &(dyn Any + Send + Sync) {
+                self
+            }
+            fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+                self
+            }
+        }
+
+        let mut frame_buf = FrameBuf::new();
+        let mut emitted = 0u8;
+        let ok = GraphQLResponseBody::new(Some(Value::object([("a", Value::from(1))])), vec![]);
+        let _ = part_into(&mut frame_buf, &mut emitted, &ok);
+        assert_eq!(emitted, 1);
+
+        let bad = GraphQLResponseBody::new(
+            Some(Value::object([
+                ("pad", Value::from("a".repeat(3000))),
+                (
+                    "boom",
+                    Value::Typed(Arc::new(PanickingTyped) as Arc<dyn TypedObject>),
+                ),
+            ])),
+            vec![],
+        );
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| part_into(
+                &mut frame_buf,
+                &mut emitted,
+                &bad
+            )))
+            .is_err()
+        );
+        assert_eq!(emitted, 1);
+        assert_eq!(frame_buf.len(), 0);
+        assert!(frame_buf.capacity() <= FRAME_SLAB_MAX_RETAIN);
+
+        let clean = part_into(&mut frame_buf, &mut emitted, &ok);
+        assert_eq!(emitted, 2);
+        assert_eq!(
+            &clean[..],
+            b"\r\n---\r\nContent-Type: application/json; charset=utf-8\r\n\r\n{\"data\":{\"a\":1}}"
+        );
+
+        // Oversized part does not retain oversized slab or unbounded hint.
+        let big = GraphQLResponseBody::new(
+            Some(Value::object([(
+                "blob",
+                Value::from("x".repeat(FRAME_SLAB_MAX_RETAIN + 8192)),
+            )])),
+            vec![],
+        );
+        let big_frame = part_into(&mut frame_buf, &mut emitted, &big);
+        assert!(big_frame.len() > FRAME_SLAB_MAX_RETAIN);
+        assert!((frame_buf.hint() as usize) <= FRAME_SLAB_MAX_RETAIN);
+        assert!(frame_buf.capacity() <= FRAME_SLAB_MAX_RETAIN);
     }
 }
