@@ -1950,22 +1950,6 @@ pub(crate) trait DynFieldBase: Send {
     }
 }
 
-impl<T: DynFieldBase + ?Sized> DynFieldBase for &mut T {
-    #[inline]
-    fn resolve<'b>(&'b mut self, ctx: FieldWrapContext<'b>) -> ResolveFuture<'b> {
-        (**self).resolve(ctx)
-    }
-
-    #[inline]
-    fn resolve_with_parent<'b>(
-        &'b mut self,
-        ctx: FieldWrapContext<'b>,
-        parent: Value,
-    ) -> ResolveFuture<'b> {
-        (**self).resolve_with_parent(ctx, parent)
-    }
-}
-
 /// Continuation invoking the next [`FieldWrapper`] or the underlying field
 /// resolver (custom resolver, introspection resolver, or default property
 /// lookup).
@@ -2033,7 +2017,7 @@ impl<'a> NextField<'a> {
             field_mask,
             field_cb_mask,
             location,
-            mut base,
+            base,
         } = self;
         ResolveFuture::Pending(Box::pin(async move {
             let parent = parent;
@@ -2046,7 +2030,7 @@ impl<'a> NextField<'a> {
                 field_cb_mask,
                 location,
                 ctx,
-                &mut base,
+                &mut *base,
             )
             .await
         }))

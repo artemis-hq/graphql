@@ -797,3 +797,45 @@ async fn resolve_with_parent_preserves_field_start_end_hooks_and_error_paths() {
         ]
     );
 }
+
+#[tokio::test]
+async fn resolve_with_parent_moves_nested_object_out_of_owned_parent() {
+    // The owned default-property path moves `details` out of the hydrated
+    // parent instead of deep-cloning it; sibling fields and nested child
+    // selections must still resolve against intact values.
+    let schema = block_schema();
+    let (registry, dispatcher, batch_calls, total_keys) = make_loader_env();
+    let wrap_calls = Arc::new(AtomicUsize::new(0));
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new("{ block(id: 7) { details { label extra } title blockId } }")
+            .data_arc(registry)
+            .dispatcher(dispatcher)
+            .instrumentation(Arc::new(BlockHydrationInstrumentation::new(Arc::clone(
+                &wrap_calls,
+            )))),
+    )
+    .await;
+
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data,
+        Some(Value::object([(
+            "block",
+            Value::object([
+                (
+                    "details",
+                    Value::object([
+                        ("label", Value::from("Label #7")),
+                        ("extra", Value::from("Extra #7")),
+                    ]),
+                ),
+                ("title", Value::from("Hydrated #7")),
+                ("blockId", Value::Int(7)),
+            ]),
+        )]))
+    );
+    assert_eq!(wrap_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(total_keys.load(Ordering::SeqCst), 1);
+}

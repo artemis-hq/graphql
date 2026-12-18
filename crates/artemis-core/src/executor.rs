@@ -9355,7 +9355,7 @@ impl DynFieldBase for WrappedFieldBase<'_> {
                 wctx.resolve.path.len()
             });
         ResolveFuture::Ready(
-            crate::resolver::default_field_resolver(&parent, self.field_name)
+            crate::resolver::default_field_resolver_owned(parent, self.field_name)
                 .map(|v| ResolvedValue::with_local_updates(v, local_tree)),
         )
     }

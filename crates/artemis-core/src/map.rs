@@ -1245,6 +1245,31 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
         self.find_index(key).is_some()
     }
 
+    /// Move the value for `key` out of an owned (`Linear` / `Hashed`) map,
+    /// leaving `placeholder` in its slot, without materializing or cloning
+    /// any other entry.
+    ///
+    /// Returns `Err(placeholder)` when the key is absent or the map is a
+    /// shared view (`SharedSlice` / `Projected`), so the caller can fall back
+    /// to a borrowed lookup.
+    #[inline]
+    pub(crate) fn take_owned<Q>(&mut self, key: &Q, placeholder: V) -> Result<V, V>
+    where
+        K: Borrow<Q>,
+        Q: Hash + Eq + ?Sized,
+    {
+        if !matches!(self.repr, MapRepr::Linear(_) | MapRepr::Hashed(_)) {
+            return Err(placeholder);
+        }
+        let Some(pos) = self.find_index(key) else {
+            return Err(placeholder);
+        };
+        Ok(std::mem::replace(
+            &mut self.as_mut_slice_owned()[pos].1,
+            placeholder,
+        ))
+    }
+
     /// Remove a key-value pair preserving the order of remaining entries.
     pub fn shift_remove<Q>(&mut self, key: &Q) -> Option<V>
     where
@@ -1365,6 +1390,44 @@ impl<K: Eq + Hash, V> FromIterator<(K, V)> for OrderedMap<K, V> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn take_owned_moves_value_out_of_linear_and_hashed_maps() {
+        let mut linear: OrderedMap<String, Vec<u8>> = OrderedMap::new();
+        linear.insert("a".to_owned(), vec![1]);
+        linear.insert("b".to_owned(), vec![2]);
+        assert!(matches!(linear.repr, MapRepr::Linear(_)));
+        assert_eq!(linear.take_owned("b", Vec::new()), Ok(vec![2]));
+        assert_eq!(linear.get("b"), Some(&Vec::new()));
+        assert_eq!(linear.get("a"), Some(&vec![1]));
+        assert_eq!(linear.take_owned("missing", vec![9]), Err(vec![9]));
+
+        let mut hashed: OrderedMap<String, Vec<u8>> = OrderedMap::new();
+        for i in 0..=INDEX_THRESHOLD {
+            hashed.insert(format!("k{i}"), vec![u8::try_from(i).unwrap()]);
+        }
+        assert!(matches!(hashed.repr, MapRepr::Hashed(_)));
+        assert_eq!(hashed.take_owned("k3", Vec::new()), Ok(vec![3]));
+        assert_eq!(hashed.get("k3"), Some(&Vec::new()));
+        assert_eq!(hashed.len(), INDEX_THRESHOLD + 1);
+        assert_mode_invariant(&hashed);
+    }
+
+    #[test]
+    fn take_owned_declines_shared_views_without_materializing() {
+        let data: Arc<[(String, i32)]> = Arc::from([("a".to_owned(), 1), ("b".to_owned(), 2)]);
+        let mut shared = OrderedMap::from_shared_slice(Arc::clone(&data), 0, 2);
+        assert_eq!(shared.take_owned("a", 0), Err(0));
+        assert!(matches!(shared.repr, MapRepr::SharedSlice { .. }));
+        assert_eq!(shared.get("a"), Some(&1));
+
+        let mut indices = [0u8; PROJECTED_INLINE_CAP];
+        indices[0] = 1;
+        let mut projected = OrderedMap::from_projected(data, indices, 1);
+        assert_eq!(projected.take_owned("b", 0), Err(0));
+        assert!(matches!(projected.repr, MapRepr::Projected { .. }));
+        assert_eq!(projected.get("b"), Some(&2));
+    }
 
     fn assert_mode_invariant<K: Eq + Hash, V>(map: &OrderedMap<K, V>) {
         match &map.repr {
