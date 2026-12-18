@@ -1692,7 +1692,10 @@ impl ServerBuilder {
     /// Enable Apollo federated inline tracing (`ftv1`, off by default) with
     /// the given [`FederatedTracingOptions`] (use
     /// [`FederatedTracingOptions::new`] for defaults, or configure error
-    /// masking / a custom activation predicate).
+    /// masking, selective field filtering via
+    /// [`FederatedTracingOptions::include_trivial_fields`] /
+    /// [`FederatedTracingOptions::should_trace_field`], or a custom request
+    /// activation predicate).
     ///
     /// When enabled, requests carrying [`artemis_federation::FederatedTracingRequest::Ftv1`]
     /// in their request context return a base64-encoded protobuf `Trace` in

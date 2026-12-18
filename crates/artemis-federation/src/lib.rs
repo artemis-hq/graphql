@@ -87,6 +87,7 @@ pub use tracing::{
     ErrorTransformFn, FEDERATED_TRACING_EXTENSION_KEY, FEDERATED_TRACING_HEADER_NAME,
     FEDERATED_TRACING_HEADER_VALUE, FederatedTracingErrorPolicy, FederatedTracingInstrumentation,
     FederatedTracingOptions, FederatedTracingRequest, Ftv1DecodeError, Ftv1Error, Ftv1Location,
-    Ftv1Node, Ftv1NodeId, Ftv1Timestamp, Ftv1Trace, ShouldTraceFn, decode_ftv1, decode_ftv1_bytes,
+    Ftv1Node, Ftv1NodeId, Ftv1Timestamp, Ftv1Trace, ShouldTraceFieldFn, ShouldTraceFn, decode_ftv1,
+    decode_ftv1_bytes,
 };
 pub use transform::TransformedSubgraph;

@@ -4,6 +4,7 @@
 //! `google/protobuf/timestamp.proto`.
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use artemis_core::{
@@ -1052,4 +1053,814 @@ async fn public_decoder_round_trips_queries_lists_aliases_errors_and_entities() 
         .expect("_entities.1");
     assert_eq!(err1.errors.len(), 1);
     assert_eq!(err1.errors[0].message, "product lookup failed");
+}
+
+// ---------------------------------------------------------------------------
+// Selective tracing (`include_trivial_fields` & `should_trace_field`)
+// ---------------------------------------------------------------------------
+
+const SELECTIVE_SDL: &str = r#"
+    extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+
+    type Query {
+        user(id: ID!): SelUser
+        boomHolder: SelBoomHolder
+        coercionHolder: SelCoercionHolder
+        holder: SelHolder
+        wrapped: SelWrapped
+        nullableFail: String
+    }
+
+    type SelUser {
+        id: ID!
+        name: String!
+        bio: String!
+        profile: SelProfile!
+        items: [SelItem!]!
+    }
+
+    type SelProfile {
+        tagline: String!
+        computedScore: Int!
+    }
+
+    type SelItem {
+        id: Int!
+        label: String!
+        enriched: String!
+    }
+
+    type SelBoomHolder {
+        ok: String!
+        requiredNull: String!
+    }
+
+    type SelCoercionHolder {
+        ok: String!
+        badInt: Int!
+    }
+
+    type SelHolder {
+        nested: SelNested
+    }
+
+    type SelNested {
+        ok: String!
+        badNull: String!
+    }
+
+    type SelWrapped {
+        ok: String!
+        failWrapped: String
+    }
+
+    type SelProduct @key(fields: "upc") {
+        upc: String!
+        name: String!
+    }
+"#;
+
+fn selective_subgraph() -> artemis_federation::Subgraph {
+    SubgraphBuilder::new()
+        .add_sdl(SELECTIVE_SDL)
+        .sync_resolver("Query", "user", |ctx| {
+            let id = ctx.arg_value("id").and_then(Value::as_str).unwrap_or("0");
+            Ok(Value::object([
+                ("id", Value::from(id)),
+                ("name", Value::from("Ada")),
+                (
+                    "profile",
+                    Value::object([("tagline", Value::from("Coder"))]),
+                ),
+                (
+                    "items",
+                    Value::List(vec![
+                        Value::object([("id", Value::Int(1)), ("label", Value::from("first"))]),
+                        Value::object([("id", Value::Int(2)), ("label", Value::from("second"))]),
+                    ]),
+                ),
+            ]))
+        })
+        .sync_resolver("SelUser", "bio", |_| Ok(Value::from("Custom bio")))
+        .sync_resolver("SelProfile", "computedScore", |_| Ok(Value::Int(99)))
+        .sync_resolver("SelItem", "enriched", |ctx| {
+            let label = ctx
+                .parent
+                .as_object()
+                .and_then(|o| o.get("label"))
+                .and_then(Value::as_str)
+                .unwrap_or("?");
+            Ok(Value::String(format!("enriched:{label}")))
+        })
+        .sync_resolver("Query", "boomHolder", |_| {
+            Ok(Value::object([
+                ("ok", Value::from("fine")),
+                ("requiredNull", Value::Null),
+            ]))
+        })
+        .sync_resolver("Query", "coercionHolder", |_| {
+            Ok(Value::object([
+                ("ok", Value::from("fine")),
+                ("badInt", Value::from("not-an-int")),
+            ]))
+        })
+        .sync_resolver("Query", "holder", |_| {
+            Ok(Value::object([(
+                "nested",
+                Value::object([("ok", Value::from("fine")), ("badNull", Value::Null)]),
+            )]))
+        })
+        .sync_resolver("Query", "wrapped", |_| {
+            Ok(Value::object([
+                ("ok", Value::from("fine")),
+                ("failWrapped", Value::from("ignored")),
+            ]))
+        })
+        .sync_resolver("Query", "nullableFail", |_| {
+            Err(FieldError::new("nullable exploded"))
+        })
+        .sync_entity_resolver("SelProduct", |_ctx, rep| {
+            let upc = rep.get("upc").and_then(Value::as_str).unwrap_or("");
+            if upc == "bad" {
+                return Err(FieldError::new("entity lookup failed"));
+            }
+            Ok(Value::object([
+                ("upc", Value::from(upc)),
+                ("name", Value::String(format!("Product {upc}"))),
+            ]))
+        })
+        .build()
+        .expect("valid selective subgraph")
+}
+
+fn find_field_opt<'a>(node: &'a ProtoNode, response_name: &str) -> Option<&'a ProtoNode> {
+    node.child
+        .iter()
+        .find(|c| matches!(&c.id, Some(ProtoNodeId::ResponseName(n)) if n == response_name))
+}
+
+#[test]
+fn options_default_and_debug_include_selective_fields() {
+    let default_dbg = format!("{:?}", FederatedTracingOptions::default());
+    assert!(
+        default_dbg.contains("include_trivial_fields: true"),
+        "{default_dbg}"
+    );
+    assert!(
+        default_dbg.contains("custom_should_trace: false"),
+        "{default_dbg}"
+    );
+    assert!(
+        default_dbg.contains("custom_should_trace_field: false"),
+        "{default_dbg}"
+    );
+
+    let custom_dbg = format!(
+        "{:?}",
+        FederatedTracingOptions::new()
+            .include_trivial_fields(false)
+            .should_trace_field(|_| true)
+    );
+    assert!(
+        custom_dbg.contains("include_trivial_fields: false"),
+        "{custom_dbg}"
+    );
+    assert!(
+        custom_dbg.contains("custom_should_trace_field: true"),
+        "{custom_dbg}"
+    );
+}
+
+#[tokio::test]
+async fn include_trivial_fields_false_omits_trivial_leaves_and_reconstructs_nested_custom_paths() {
+    let subgraph = selective_subgraph();
+    let tracer = Arc::new(FederatedTracingInstrumentation::with_options(
+        FederatedTracingOptions::new().include_trivial_fields(false),
+    ));
+
+    // 1. Mix of custom resolvers and trivial leaves, including nested custom resolvers
+    // beneath skipped trivial object (`profile`) and list (`items` -> `0`/`1`) parents.
+    let resp = execute(
+        subgraph.schema(),
+        ExecutionRequest::new(
+            r#"{
+                member: user(id: "1") {
+                    __typename
+                    id
+                    fullName: name
+                    bio
+                    profile {
+                        tagline
+                        score: computedScore
+                    }
+                    items {
+                        id
+                        label
+                        enriched
+                    }
+                }
+            }"#,
+        )
+        .data(ftv1_headers())
+        .instrumentation(tracer.clone()),
+    )
+    .await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+
+    let trace = decode_ftv1(&resp);
+    let root = trace.root.expect("root");
+    assert_eq!(root.child.len(), 1);
+
+    let member = find_field(&root, "member");
+    assert_eq!(member.original_field_name, "user");
+    assert_eq!(member.parent_type, "Query");
+    assert_eq!(member.r#type, "SelUser");
+    assert!(member.start_time <= member.end_time);
+    assert!(member.end_time <= trace.duration_ns);
+
+    // Trivial leaves & introspection on `SelUser` are omitted.
+    assert!(find_field_opt(member, "__typename").is_none());
+    assert!(find_field_opt(member, "id").is_none());
+    assert!(find_field_opt(member, "fullName").is_none());
+
+    // Direct custom field on `SelUser`.
+    let bio = find_field(member, "bio");
+    assert_eq!(bio.parent_type, "SelUser");
+    assert_eq!(bio.r#type, "String!");
+    assert!(bio.start_time <= bio.end_time);
+    assert!(bio.end_time <= trace.duration_ns);
+
+    // Lazily created trivial parent object `profile` has bare container metadata.
+    let profile = find_field(member, "profile");
+    assert_eq!(profile.parent_type, "");
+    assert_eq!(profile.r#type, "");
+    assert_eq!(profile.original_field_name, "");
+    assert_eq!(profile.start_time, 0);
+    assert_eq!(profile.end_time, 0);
+    assert!(find_field_opt(profile, "tagline").is_none());
+
+    let score = find_field(profile, "score");
+    assert_eq!(score.original_field_name, "computedScore");
+    assert_eq!(score.parent_type, "SelProfile");
+    assert_eq!(score.r#type, "Int!");
+    assert!(score.start_time <= score.end_time);
+    assert!(score.end_time <= trace.duration_ns);
+
+    // Lazily created trivial list `items` and index containers `0`, `1`.
+    let items = find_field(member, "items");
+    assert_eq!(items.parent_type, "");
+    assert_eq!(items.r#type, "");
+    assert_eq!(items.start_time, 0);
+    assert_eq!(items.end_time, 0);
+    assert_eq!(items.child.len(), 2);
+
+    for idx in 0..2 {
+        let item = find_index(items, idx);
+        assert_eq!(item.id, Some(ProtoNodeId::Index(idx)));
+        assert_eq!(item.parent_type, "");
+        assert_eq!(item.r#type, "");
+        assert_eq!(item.start_time, 0);
+        assert_eq!(item.end_time, 0);
+        assert!(find_field_opt(item, "id").is_none());
+        assert!(find_field_opt(item, "label").is_none());
+        assert_eq!(item.child.len(), 1);
+        let enriched = find_field(item, "enriched");
+        assert_eq!(enriched.parent_type, "SelItem");
+        assert_eq!(enriched.r#type, "String!");
+        assert!(enriched.start_time <= enriched.end_time);
+        assert!(enriched.end_time <= trace.duration_ns);
+    }
+
+    // 2. When a custom parent only has trivial descendants, no container nodes are created.
+    let trivial_only = execute(
+        subgraph.schema(),
+        ExecutionRequest::new(r#"{ user(id: "1") { id profile { tagline } items { id label } } }"#)
+            .data(ftv1_headers())
+            .instrumentation(tracer),
+    )
+    .await;
+    assert!(trivial_only.errors.is_empty(), "{:?}", trivial_only.errors);
+    let trivial_trace = decode_ftv1(&trivial_only);
+    let user = find_field(trivial_trace.root.as_ref().unwrap(), "user");
+    assert!(
+        user.child.is_empty(),
+        "expected no child nodes for trivial descendants, got {:?}",
+        user.child
+    );
+}
+
+#[tokio::test]
+async fn include_trivial_fields_false_records_errors_on_trivial_and_coerced_fields() {
+    let subgraph = selective_subgraph();
+    let tracer = Arc::new(FederatedTracingInstrumentation::with_options(
+        FederatedTracingOptions::new().include_trivial_fields(false),
+    ));
+
+    // Trivial non-null error (`requiredNull`) + trivial scalar coercion error (`badInt`)
+    // + trivial error beneath a skipped trivial parent (`holder.nested.badNull`).
+    let resp = execute(
+        subgraph.schema(),
+        ExecutionRequest::new(
+            "{ boomHolder { ok requiredNull } coercionHolder { ok badInt } holder { nested { ok badNull } } }",
+        )
+        .data(ftv1_headers())
+        .instrumentation(tracer),
+    )
+    .await;
+    assert_eq!(resp.errors.len(), 3, "{:?}", resp.errors);
+
+    let trace = decode_ftv1(&resp);
+    let root = trace.root.expect("root");
+
+    let boom = find_field(&root, "boomHolder");
+    assert!(find_field_opt(boom, "ok").is_none());
+    let req_null = find_field(boom, "requiredNull");
+    assert_eq!(req_null.error.len(), 1);
+    assert!(req_null.error[0].message.contains("Cannot return null"));
+
+    let coercion = find_field(&root, "coercionHolder");
+    assert!(find_field_opt(coercion, "ok").is_none());
+    let bad_int = find_field(coercion, "badInt");
+    assert_eq!(bad_int.error.len(), 1);
+
+    let holder = find_field(&root, "holder");
+    let nested = find_field(holder, "nested");
+    assert!(find_field_opt(nested, "ok").is_none());
+    let bad_null = find_field(nested, "badNull");
+    assert_eq!(bad_null.error.len(), 1);
+    assert!(bad_null.error[0].message.contains("Cannot return null"));
+}
+
+#[tokio::test]
+async fn include_trivial_fields_false_records_errors_on_wrapped_and_entity_fields() {
+    struct FailTrivialWrapper;
+
+    impl artemis_core::FieldWrapper for FailTrivialWrapper {
+        fn wraps_field(
+            &self,
+            _parent_type: &artemis_core::ObjectType,
+            field_def: &artemis_core::FieldDef,
+            _has_custom_resolver: bool,
+            _depth: usize,
+        ) -> bool {
+            field_def.name == "failWrapped"
+        }
+
+        fn wrap_field<'a>(
+            &'a self,
+            _ctx: artemis_core::FieldWrapContext<'a>,
+            _next: artemis_core::NextField<'a>,
+        ) -> artemis_core::ResolveFuture<'a> {
+            artemis_core::ResolveFuture::Ready(Err(FieldError::new("wrapped trivial failed")))
+        }
+    }
+
+    struct FailTrivialInst;
+
+    impl artemis_core::Instrumentation for FailTrivialInst {
+        fn phases(&self) -> artemis_core::InstrumentationPhases {
+            artemis_core::InstrumentationPhases::FIELD
+        }
+
+        fn field_wrapper(&self) -> Option<&dyn artemis_core::FieldWrapper> {
+            Some(&FailTrivialWrapper)
+        }
+
+        fn has_field_callbacks(&self) -> bool {
+            false
+        }
+    }
+
+    let subgraph = selective_subgraph();
+    let tracer = Arc::new(FederatedTracingInstrumentation::with_options(
+        FederatedTracingOptions::new().include_trivial_fields(false),
+    ));
+
+    // 1. Trivial field failing via `FieldWrapper` still records error at exact path.
+    let wrapped_resp = execute(
+        subgraph.schema(),
+        ExecutionRequest::new("{ wrapped { ok failWrapped } }")
+            .data(ftv1_headers())
+            .instrumentation(tracer.clone())
+            .instrumentation(Arc::new(FailTrivialInst)),
+    )
+    .await;
+    assert_eq!(wrapped_resp.errors.len(), 1);
+    let wrapped_trace = decode_ftv1(&wrapped_resp);
+    let wrapped = find_field(wrapped_trace.root.as_ref().unwrap(), "wrapped");
+    assert!(find_field_opt(wrapped, "ok").is_none());
+    let fail_wrapped = find_field(wrapped, "failWrapped");
+    assert_eq!(fail_wrapped.error.len(), 1);
+    assert_eq!(fail_wrapped.error[0].message, "wrapped trivial failed");
+
+    // 2. `_entities` with mixed success (only trivial fields) and failure: only failed
+    // index node `1` is created; indices `0` and `2` are omitted.
+    let reps = Value::List(vec![
+        Value::object([
+            ("__typename", Value::from("SelProduct")),
+            ("upc", Value::from("1")),
+        ]),
+        Value::object([
+            ("__typename", Value::from("SelProduct")),
+            ("upc", Value::from("bad")),
+        ]),
+        Value::object([
+            ("__typename", Value::from("SelProduct")),
+            ("upc", Value::from("3")),
+        ]),
+    ]);
+    let ent_resp = execute(
+        subgraph.schema(),
+        ExecutionRequest::new(
+            "query($reps: [_Any!]!) { _entities(representations: $reps) { ... on SelProduct { upc name } } }",
+        )
+        .variable("reps", reps)
+        .data(ftv1_headers())
+        .instrumentation(tracer),
+    )
+    .await;
+    assert_eq!(ent_resp.errors.len(), 1);
+    let ent_trace = decode_ftv1(&ent_resp);
+    let entities = find_field(ent_trace.root.as_ref().unwrap(), "_entities");
+    assert_eq!(entities.child.len(), 1);
+    let e1 = find_index(entities, 1);
+    assert_eq!(e1.error.len(), 1);
+    assert_eq!(e1.error[0].message, "entity lookup failed");
+}
+
+#[tokio::test]
+async fn should_trace_field_records_or_drops_errors_on_filtered_fields() {
+    let subgraph = selective_subgraph();
+
+    // 1. Custom resolver failing while skipped by `should_trace_field`: error still recorded.
+    let skip_all_tracer = Arc::new(FederatedTracingInstrumentation::with_options(
+        FederatedTracingOptions::new().should_trace_field(|_| false),
+    ));
+    let fail_resp = execute(
+        subgraph.schema(),
+        ExecutionRequest::new("{ nullableFail }")
+            .data(ftv1_headers())
+            .instrumentation(skip_all_tracer),
+    )
+    .await;
+    assert_eq!(fail_resp.errors.len(), 1);
+    let fail_trace = decode_ftv1(&fail_resp);
+    let failed_node = find_field(fail_trace.root.as_ref().unwrap(), "nullableFail");
+    assert_eq!(failed_node.error.len(), 1);
+    assert_eq!(failed_node.error[0].message, "nullable exploded");
+
+    // 2. Same query when `transform_errors` drops the error produces no phantom child node.
+    let drop_tracer = Arc::new(FederatedTracingInstrumentation::with_options(
+        FederatedTracingOptions::new()
+            .should_trace_field(|_| false)
+            .transform_errors(|_| None),
+    ));
+    let dropped_resp = execute(
+        subgraph.schema(),
+        ExecutionRequest::new("{ nullableFail }")
+            .data(ftv1_headers())
+            .instrumentation(drop_tracer),
+    )
+    .await;
+    let dropped_trace = decode_ftv1(&dropped_resp);
+    assert!(
+        dropped_trace.root.unwrap().child.is_empty(),
+        "dropped error on skipped field must not create a phantom node"
+    );
+}
+
+#[tokio::test]
+async fn should_trace_field_predicate_runs_once_per_field_and_composes_with_include_trivial_fields()
+{
+    let subgraph = selective_subgraph();
+
+    // 1. Predicate selecting only fields on `SelUser` (with default `include_trivial_fields = true`).
+    let user_only = Arc::new(FederatedTracingInstrumentation::with_options(
+        FederatedTracingOptions::new().should_trace_field(|ctx| ctx.parent_type.name == "SelUser"),
+    ));
+    let resp = execute(
+        subgraph.schema(),
+        ExecutionRequest::new(r#"{ user(id: "1") { id name profile { tagline } } }"#)
+            .data(ftv1_headers())
+            .instrumentation(user_only),
+    )
+    .await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    let trace = decode_ftv1(&resp);
+    let user = find_field(trace.root.as_ref().unwrap(), "user");
+    // `Query.user` was filtered out by predicate and created lazily as container for `SelUser` fields.
+    assert_eq!(user.parent_type, "");
+    assert_eq!(user.start_time, 0);
+    assert_eq!(user.end_time, 0);
+    assert_eq!(find_field(user, "id").parent_type, "SelUser");
+    assert_eq!(find_field(user, "name").parent_type, "SelUser");
+    let profile = find_field(user, "profile");
+    assert_eq!(profile.parent_type, "SelUser");
+    assert_eq!(profile.child, Vec::new());
+
+    // 2. Predicate runs once per field (in `on_field_start`, never re-invoked in `on_field_end`).
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let alternating = Arc::new(FederatedTracingInstrumentation::with_options(
+        FederatedTracingOptions::new().should_trace_field(move |_| {
+            calls_cb.fetch_add(1, Ordering::Relaxed).is_multiple_of(2)
+        }),
+    ));
+    let alt_resp = execute(
+        subgraph.schema(),
+        ExecutionRequest::new(r#"{ user(id: "1") { id name bio } }"#)
+            .data(ftv1_headers())
+            .instrumentation(alternating),
+    )
+    .await;
+    assert!(alt_resp.errors.is_empty(), "{:?}", alt_resp.errors);
+    assert_eq!(
+        calls.load(Ordering::Relaxed),
+        4,
+        "predicate must run exactly once per executed field"
+    );
+    let alt_trace = decode_ftv1(&alt_resp);
+    let alt_root = alt_trace.root.expect("root");
+    let alt_user = find_field(&alt_root, "user");
+    assert_eq!(alt_user.parent_type, "Query");
+    assert!(alt_user.start_time <= alt_user.end_time);
+    assert!(alt_user.end_time <= alt_trace.duration_ns);
+    // Call 0 (`user`) -> true; Call 1 (`id`) -> false; Call 2 (`name`) -> true; Call 3 (`bio`) -> false.
+    assert!(find_field_opt(alt_user, "id").is_none());
+    assert_eq!(find_field(alt_user, "name").parent_type, "SelUser");
+    assert!(find_field_opt(alt_user, "bio").is_none());
+
+    // 3. Combined `.include_trivial_fields(false).should_trace_field(...)` skips trivial fields
+    // before invoking the predicate.
+    let saw_trivial = Arc::new(AtomicBool::new(false));
+    let saw_trivial_cb = Arc::clone(&saw_trivial);
+    let custom_calls = Arc::new(AtomicUsize::new(0));
+    let custom_calls_cb = Arc::clone(&custom_calls);
+    let combined = Arc::new(FederatedTracingInstrumentation::with_options(
+        FederatedTracingOptions::new()
+            .include_trivial_fields(false)
+            .should_trace_field(move |ctx| {
+                if !ctx.has_custom_resolver {
+                    saw_trivial_cb.store(true, Ordering::Relaxed);
+                }
+                custom_calls_cb.fetch_add(1, Ordering::Relaxed);
+                ctx.field_def.name != "bio"
+            }),
+    ));
+    let comb_resp = execute(
+        subgraph.schema(),
+        ExecutionRequest::new(r#"{ user(id: "1") { id name bio profile { computedScore } } }"#)
+            .data(ftv1_headers())
+            .instrumentation(combined),
+    )
+    .await;
+    assert!(comb_resp.errors.is_empty(), "{:?}", comb_resp.errors);
+    assert!(
+        !saw_trivial.load(Ordering::Relaxed),
+        "predicate must not be invoked on trivial fields when include_trivial_fields(false)"
+    );
+    // Custom resolvers: `Query.user`, `SelUser.bio`, `SelProfile.computedScore` = 3 calls.
+    assert_eq!(custom_calls.load(Ordering::Relaxed), 3);
+    let comb_trace = decode_ftv1(&comb_resp);
+    let comb_user = find_field(comb_trace.root.as_ref().unwrap(), "user");
+    assert!(find_field_opt(comb_user, "bio").is_none());
+    assert!(find_field_opt(comb_user, "id").is_none());
+    let comb_profile = find_field(comb_user, "profile");
+    assert_eq!(
+        find_field(comb_profile, "computedScore").parent_type,
+        "SelProfile"
+    );
+}
+
+#[tokio::test]
+async fn selective_tracing_zero_overhead_when_header_absent() {
+    let subgraph = selective_subgraph();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let tracer = Arc::new(FederatedTracingInstrumentation::with_options(
+        FederatedTracingOptions::new()
+            .include_trivial_fields(false)
+            .should_trace_field(move |_| {
+                calls_cb.fetch_add(1, Ordering::Relaxed);
+                true
+            }),
+    ));
+
+    let resp = execute(
+        subgraph.schema(),
+        ExecutionRequest::new(r#"{ user(id: "1") { id name bio profile { computedScore } } }"#)
+            .instrumentation(tracer),
+    )
+    .await;
+    assert!(resp.is_ok(), "{:?}", resp.errors);
+    assert!(
+        resp.extensions
+            .get(FEDERATED_TRACING_EXTENSION_KEY)
+            .is_none()
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+}
+
+#[tokio::test]
+async fn selective_tracing_subscription_short_circuit_still_emits_no_trace() {
+    let subgraph = test_subgraph();
+    for options in [
+        FederatedTracingOptions::new().include_trivial_fields(false),
+        FederatedTracingOptions::new().should_trace_field(|_| false),
+    ] {
+        let mut stream = subscribe(
+            subgraph.schema(),
+            ExecutionRequest::new("subscription { ticks }")
+                .data(ftv1_headers())
+                .instrumentation(Arc::new(ShortCircuitSubscribe))
+                .instrumentation(Arc::new(FederatedTracingInstrumentation::with_options(
+                    options,
+                ))),
+        )
+        .await
+        .expect("subscribed");
+
+        let event = stream.next().await.expect("event");
+        assert_eq!(event.data, Some(Value::object([("ticks", Value::Int(7))])));
+        assert!(
+            !event
+                .extensions
+                .contains_key(FEDERATED_TRACING_EXTENSION_KEY)
+        );
+        let failed = stream.next().await.expect("source error response");
+        assert_eq!(failed.errors[0].message, "source broke");
+        assert!(
+            !failed
+                .extensions
+                .contains_key(FEDERATED_TRACING_EXTENSION_KEY)
+        );
+        assert!(stream.next().await.is_none());
+    }
+}
+
+#[tokio::test]
+async fn selective_tracing_concurrent_async_resolvers_with_trivial_siblings() {
+    let subgraph = SubgraphBuilder::new()
+        .add_sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            type Query { slow: Box! fast: Box! }
+            type Box { id: ID! label: String! detail: String! }
+            "#,
+        )
+        .async_resolver("Query", "slow", |_| async {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            Ok(Value::object([
+                ("id", Value::from("s1")),
+                ("label", Value::from("Slow")),
+            ]))
+        })
+        .async_resolver("Query", "fast", |_| async {
+            Ok(Value::object([
+                ("id", Value::from("f1")),
+                ("label", Value::from("Fast")),
+            ]))
+        })
+        .async_resolver("Box", "detail", |ctx| {
+            let label = ctx
+                .parent
+                .as_object()
+                .and_then(|o| o.get("label"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            async move { Ok(Value::String(format!("detail:{label}"))) }
+        })
+        .build()
+        .unwrap();
+
+    let tracer = Arc::new(FederatedTracingInstrumentation::with_options(
+        FederatedTracingOptions::new().include_trivial_fields(false),
+    ));
+    let (r_slow, r_fast) = tokio::join!(
+        execute(
+            subgraph.schema(),
+            ExecutionRequest::new("{ slow { id label detail } }")
+                .data(ftv1_headers())
+                .instrumentation(tracer.clone()),
+        ),
+        execute(
+            subgraph.schema(),
+            ExecutionRequest::new("{ fast { id label detail } }")
+                .data(ftv1_headers())
+                .instrumentation(tracer),
+        ),
+    );
+
+    let t_slow = decode_ftv1(&r_slow);
+    let slow_box = find_field(t_slow.root.as_ref().unwrap(), "slow");
+    assert!(find_field_opt(slow_box, "id").is_none());
+    assert!(find_field_opt(slow_box, "label").is_none());
+    let slow_detail = find_field(slow_box, "detail");
+    assert_eq!(slow_detail.parent_type, "Box");
+    assert!(slow_detail.start_time <= slow_detail.end_time);
+    assert!(slow_detail.end_time <= t_slow.duration_ns);
+    assert!(t_slow.duration_ns >= 10_000_000);
+
+    let t_fast = decode_ftv1(&r_fast);
+    let fast_box = find_field(t_fast.root.as_ref().unwrap(), "fast");
+    assert!(find_field_opt(fast_box, "id").is_none());
+    assert!(find_field_opt(fast_box, "label").is_none());
+    let fast_detail = find_field(fast_box, "detail");
+    assert_eq!(fast_detail.parent_type, "Box");
+    assert!(fast_detail.start_time <= fast_detail.end_time);
+    assert!(fast_detail.end_time <= t_fast.duration_ns);
+}
+
+#[tokio::test]
+async fn should_trace_field_state_routes_correctly_alongside_other_stateful_field_instrumentations()
+{
+    // Another field-observing instrumentation that always returns its own
+    // per-field state forces the executor onto its multi-state (`Many`)
+    // routing path; each layer must get back exactly the state it returned.
+    struct Stateful {
+        mismatches: Arc<AtomicUsize>,
+        ends: Arc<AtomicUsize>,
+    }
+
+    impl artemis_core::Instrumentation for Stateful {
+        fn phases(&self) -> artemis_core::InstrumentationPhases {
+            artemis_core::InstrumentationPhases::FIELD
+        }
+
+        fn on_field_start(
+            &self,
+            ctx: &artemis_core::FieldInstrumentationContext<'_>,
+        ) -> Option<Box<dyn std::any::Any + Send>> {
+            Some(Box::new(ctx.path.len()))
+        }
+
+        fn on_field_end(
+            &self,
+            ctx: &artemis_core::FieldInstrumentationContext<'_>,
+            state: Option<Box<dyn std::any::Any + Send>>,
+            _result: Result<&Value, &artemis_core::GraphQLError>,
+        ) {
+            self.ends.fetch_add(1, Ordering::Relaxed);
+            let ok = state
+                .and_then(|s| s.downcast::<usize>().ok())
+                .is_some_and(|depth| *depth == ctx.path.len());
+            if !ok {
+                self.mismatches.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+
+    let subgraph = selective_subgraph();
+    let query = r#"{ user(id: "1") { id name bio profile { tagline computedScore } } }"#;
+
+    for tracer_first in [true, false] {
+        let mismatches = Arc::new(AtomicUsize::new(0));
+        let ends = Arc::new(AtomicUsize::new(0));
+        let stateful = Arc::new(Stateful {
+            mismatches: Arc::clone(&mismatches),
+            ends: Arc::clone(&ends),
+        });
+        let tracer = Arc::new(FederatedTracingInstrumentation::with_options(
+            FederatedTracingOptions::new()
+                .should_trace_field(|ctx| ctx.parent_type.name != "SelProfile"),
+        ));
+        let req = ExecutionRequest::new(query).data(ftv1_headers());
+        let req = if tracer_first {
+            req.instrumentation(tracer).instrumentation(stateful)
+        } else {
+            req.instrumentation(stateful).instrumentation(tracer)
+        };
+        let resp = execute(subgraph.schema(), req).await;
+        assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+        assert_eq!(
+            mismatches.load(Ordering::Relaxed),
+            0,
+            "tracer_first={tracer_first}"
+        );
+        assert_eq!(
+            ends.load(Ordering::Relaxed),
+            7,
+            "tracer_first={tracer_first}"
+        );
+
+        let trace = decode_ftv1(&resp);
+        let user = find_field(trace.root.as_ref().unwrap(), "user");
+        assert_eq!(user.parent_type, "Query");
+        assert!(user.start_time <= user.end_time);
+        for name in ["id", "name", "bio"] {
+            let node = find_field(user, name);
+            assert_eq!(node.parent_type, "SelUser", "{name}");
+            assert!(node.start_time <= node.end_time, "{name}");
+            assert!(node.end_time <= trace.duration_ns, "{name}");
+        }
+        let profile = find_field(user, "profile");
+        assert_eq!(profile.parent_type, "SelUser");
+        assert!(profile.start_time <= profile.end_time);
+        assert!(
+            profile.child.is_empty(),
+            "SelProfile fields are filtered: {:?}",
+            profile.child
+        );
+    }
 }

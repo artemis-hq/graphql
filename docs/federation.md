@@ -144,7 +144,8 @@ Apollo Router and Gateway request subgraph field-level traces by sending the
 HTTP header `apollo-federation-include-trace: ftv1`. Enable inline tracing on
 a server with a single builder call,
 `ServerBuilder::federated_tracing(FederatedTracingOptions::new())` (configure
-`FederatedTracingOptions` for error masking or a custom activation predicate):
+`FederatedTracingOptions` for error masking, selective field tracing, or a
+custom activation predicate):
 
 ```rust
 use artemis_server::{
@@ -203,6 +204,15 @@ assert!(plain.extensions.get(FEDERATED_TRACING_EXTENSION_KEY).is_none());
   propagation errors, and per-representation `_entities` errors are attached to
   their exact path node (including list-index nodes); parse, validation, and
   depth-limit errors before execution are attached to the root node.
+- **Selective field tracing.** Large fan-out subgraphs can shrink traces with
+  `FederatedTracingOptions::include_trivial_fields(false)` (default `true`),
+  which omits successful fields without a custom resolver (default property
+  lookups and built-in introspection), matching `federation-jvm`'s
+  `includeTrivialFields`. `should_trace_field(|ctx| ...)` adds a per-field
+  predicate over `FieldInstrumentationContext`, run once per field and only
+  on traced requests. Custom-resolved fields under skipped parents keep their
+  exact path through bare container nodes (no type or timing), and errors on
+  skipped fields are still recorded at their response paths.
 - **Subscriptions and `@defer`/`@stream`.** Inline `ftv1` traces belong to
   single subgraph HTTP responses. Active `@defer`/`@stream` incremental
   responses and subscriptions emit no `extensions.ftv1` (matching Apollo
