@@ -4,6 +4,7 @@
 //! returns results in the original representation order.
 
 use std::borrow::Cow;
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use artemis_core::{
     RequestData, ResolveContext, ResolveFuture, ResolvedListBuilder, ResolvedValue,
     ResponseHeaderSink, ResponseHeadersHandle, ScalarCoercer, Schema, Value,
 };
+use artemis_parser as ast;
 
 use crate::metadata::{EntityKind, SubgraphMetadata};
 
@@ -90,6 +92,22 @@ pub struct EntityContext<'a> {
     pub schema: &'a Schema,
     /// The `__typename` shared by every representation in the batch.
     pub type_name: &'a str,
+    /// The primary `_entities` AST field node (first in source order).
+    ///
+    /// The `field_node`, `field_nodes` and `fragments` AST is the document
+    /// exactly as written: one `_entities` selection set covers every entity
+    /// type in the request, so a resolver that projects fields must keep only
+    /// inline fragments and fragment spreads whose type condition applies to
+    /// [`type_name`](Self::type_name). `@skip`/`@include` directives are not
+    /// evaluated, and variable references are not substituted (see
+    /// [`variables`](Self::variables)).
+    pub field_node: &'a ast::Field,
+    /// All merged `_entities` AST field nodes contributing to this response field.
+    pub field_nodes: &'a [&'a ast::Field],
+    /// The operation definition being executed.
+    pub operation: &'a ast::OperationDefinition,
+    /// Named fragment definitions in the document.
+    pub fragments: &'a HashMap<String, &'a ast::FragmentDefinition>,
     /// Request-scoped data (auth, a dataloader registry, ...).
     pub data: &'a RequestData,
     /// Subtree-scoped local context inherited by `_entities`.
@@ -101,6 +119,22 @@ pub struct EntityContext<'a> {
 }
 
 impl<'a> EntityContext<'a> {
+    #[inline]
+    const fn from_resolve(ctx: &ResolveContext<'a>, type_name: &'a str) -> Self {
+        Self {
+            schema: ctx.schema,
+            type_name,
+            field_node: ctx.field_node,
+            field_nodes: ctx.field_nodes,
+            operation: ctx.operation,
+            fragments: ctx.fragments,
+            data: ctx.data,
+            local_context: ctx.local_context,
+            variables: ctx.variables,
+            response_headers: ctx.response_headers,
+        }
+    }
+
     /// Set an outgoing HTTP response header, replacing any earlier value for
     /// the same header name.
     #[inline]
@@ -1220,14 +1254,7 @@ impl EntitiesResolver {
         batch: Batch<'a>,
     ) -> ResolveFuture<'a> {
         let n = reps.len();
-        let ectx = EntityContext {
-            schema: ctx.schema,
-            type_name: batch.entity.type_name,
-            data: ctx.data,
-            local_context: ctx.local_context,
-            variables: ctx.variables,
-            response_headers: ctx.response_headers,
-        };
+        let ectx = EntityContext::from_resolve(&ctx, batch.entity.type_name);
         if batch.resolver.is_sync_per_item() {
             return Self::resolve_one_sync_per_item(ctx, reps, batch, ectx);
         }
@@ -1451,14 +1478,7 @@ impl EntitiesResolver {
         let n = reps.len();
         let mut pending = Vec::with_capacity(batches.len());
         for batch in batches {
-            let ectx = EntityContext {
-                schema: ctx.schema,
-                type_name: batch.entity.type_name,
-                data: ctx.data,
-                local_context: ctx.local_context,
-                variables: ctx.variables,
-                response_headers: ctx.response_headers,
-            };
+            let ectx = EntityContext::from_resolve(&ctx, batch.entity.type_name);
             dispatch_batch_into_pending(&mut reps, batch, ectx, &mut pending);
         }
         drop(reps);
@@ -1477,14 +1497,7 @@ impl EntitiesResolver {
                 dispatch_step(DispatchState::Init, DispatchEvent::StartSyncPerItem),
                 Some(DispatchState::SyncPerItem)
             );
-            let ectx = EntityContext {
-                schema: ctx.schema,
-                type_name: batch.entity.type_name,
-                data: ctx.data,
-                local_context: ctx.local_context,
-                variables: ctx.variables,
-                response_headers: ctx.response_headers,
-            };
+            let ectx = EntityContext::from_resolve(&ctx, batch.entity.type_name);
             let entity = batch.entity;
             match batch.indices {
                 BatchIndices::Contiguous(len) => {
@@ -1584,14 +1597,7 @@ impl EntitiesResolver {
             rem_reps,
         ));
         for batch in remaining_batches {
-            let batch_ectx = EntityContext {
-                schema: ctx.schema,
-                type_name: batch.entity.type_name,
-                data: ctx.data,
-                local_context: ctx.local_context,
-                variables: ctx.variables,
-                response_headers: ctx.response_headers,
-            };
+            let batch_ectx = EntityContext::from_resolve(&ctx, batch.entity.type_name);
             dispatch_batch_into_pending(reps, batch, batch_ectx, &mut pending);
         }
         Self::finish_many_batches(ctx, list, pending)

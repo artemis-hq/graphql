@@ -37,6 +37,7 @@ use artemis_core::{
 };
 use artemis_dataloader::{BatchLoader, DataLoader};
 use artemis_federation::EntityContext;
+use artemis_parser as ast;
 
 use crate::error::{Error, ErrorPolicy};
 use crate::loaders::{LoaderFactory, LoaderKey, ScopedLoader};
@@ -1360,6 +1361,35 @@ impl<'a> EntityCtx<'a> {
     #[inline]
     pub fn variables(&self) -> &'a OrderedMap<String, Value> {
         self.inner.variables
+    }
+
+    /// The primary `_entities` AST field node (first in source order).
+    ///
+    /// The AST is raw: its selection set covers every entity type in the
+    /// request (filter fragments by [`type_name`](Self::type_name)), and
+    /// `@skip`/`@include` are not evaluated. See [`EntityContext::field_node`].
+    #[inline]
+    pub const fn field_node(&self) -> &'a ast::Field {
+        self.inner.field_node
+    }
+
+    /// All merged `_entities` AST field nodes contributing to this response
+    /// field.
+    #[inline]
+    pub const fn field_nodes(&self) -> &'a [&'a ast::Field] {
+        self.inner.field_nodes
+    }
+
+    /// The operation definition being executed.
+    #[inline]
+    pub const fn operation(&self) -> &'a ast::OperationDefinition {
+        self.inner.operation
+    }
+
+    /// Named fragment definitions in the document.
+    #[inline]
+    pub const fn fragments(&self) -> &'a HashMap<String, &'a ast::FragmentDefinition> {
+        self.inner.fragments
     }
 
     /// The underlying `artemis-federation` context.
