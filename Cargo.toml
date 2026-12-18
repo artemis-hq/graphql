@@ -9,7 +9,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 edition = "2024"
 # The oldest toolchain CI checks (the `msrv` job): let-chains need 1.88.
 rust-version = "1.88"
@@ -39,22 +39,22 @@ return_self_not_must_use = "allow"
 # Published crates carry a version so that `cargo package` keeps them; the
 # unpublished `artemis-bench` and the dev-only uses of `artemis-test` stay
 # path-only (cargo drops versionless dev-dependencies from the package).
-artemis-axum = { path = "crates/artemis-axum", version = "0.1.0-alpha.2" }
+artemis-axum = { path = "crates/artemis-axum", version = "0.1.0-alpha.3" }
 artemis-bench = { path = "bench" }
-artemis-code-first = { path = "crates/artemis-code-first", version = "0.1.0-alpha.2" }
+artemis-code-first = { path = "crates/artemis-code-first", version = "0.1.0-alpha.3" }
 # Exact: artemis-code-first-macros is released in lockstep with artemis-code-first.
-artemis-code-first-macros = { path = "crates/artemis-code-first-macros", version = "=0.1.0-alpha.2" }
-artemis-codegenerator = { path = "crates/artemis-codegenerator", version = "0.1.0-alpha.2" }
-artemis-core = { path = "crates/artemis-core", version = "0.1.0-alpha.2" }
-artemis-dataloader = { path = "crates/artemis-dataloader", version = "0.1.0-alpha.2" }
-artemis-federation = { path = "crates/artemis-federation", version = "0.1.0-alpha.2" }
+artemis-code-first-macros = { path = "crates/artemis-code-first-macros", version = "=0.1.0-alpha.3" }
+artemis-codegenerator = { path = "crates/artemis-codegenerator", version = "0.1.0-alpha.3" }
+artemis-core = { path = "crates/artemis-core", version = "0.1.0-alpha.3" }
+artemis-dataloader = { path = "crates/artemis-dataloader", version = "0.1.0-alpha.3" }
+artemis-federation = { path = "crates/artemis-federation", version = "0.1.0-alpha.3" }
 # Exact: artemis-macros-impl is an implementation detail released in
 # lockstep with the proc-macro crates, with no stability promise of its own.
-artemis-macros-impl = { path = "crates/artemis-macros-impl", version = "=0.1.0-alpha.2" }
-artemis-opentelemetry = { path = "crates/artemis-opentelemetry", version = "0.1.0-alpha.2" }
-artemis-parser = { path = "crates/artemis-parser", version = "0.1.0-alpha.2" }
-artemis-schema-first = { path = "crates/artemis-schema-first", version = "0.1.0-alpha.2" }
-artemis-server = { path = "crates/artemis-server", version = "0.1.0-alpha.2" }
+artemis-macros-impl = { path = "crates/artemis-macros-impl", version = "=0.1.0-alpha.3" }
+artemis-opentelemetry = { path = "crates/artemis-opentelemetry", version = "0.1.0-alpha.3" }
+artemis-parser = { path = "crates/artemis-parser", version = "0.1.0-alpha.3" }
+artemis-schema-first = { path = "crates/artemis-schema-first", version = "0.1.0-alpha.3" }
+artemis-server = { path = "crates/artemis-server", version = "0.1.0-alpha.3" }
 artemis-test = { path = "crates/artemis-test" }
 # HTTP transport (artemis-axum). axum's default features pull in serde-based
 # extractors we do not use; enable only what each crate needs.

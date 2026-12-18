@@ -6,8 +6,38 @@ the workspace shares one version. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.3] - 2026-12-18
+
 ### Added
 
+- `artemis-federation`, `artemis-server`: expose borrowed `_entities` AST
+  fields (`field_node`, `field_nodes`, `operation`, and `fragments`, matching
+  `ResolveContext`) on `EntityContext` and matching getters on `EntityCtx`.
+- `artemis-core`, `artemis-federation`, `artemis-server`: lazy,
+  zero-allocation `SelectionSetLookahead` and `SelectedField` helpers
+  supporting `@skip`/`@include`, recursive named and inline fragment
+  expansion with cycle guards, duplicate field merging, schema-aware
+  interface/union narrowing, `contains` (with `*`/`?`/`**` globs),
+  `contains_any_of`, `contains_for_type`, `immediate_fields`, and
+  `immediate_fields_for_type`, wired via `.selection_set()` onto
+  `ResolveContext`, `OwnedResolveContext`, `EntityContext`, `Ctx`, and
+  `EntityCtx`.
+- `artemis-federation`, `artemis-server`: selective field filtering for
+  `ftv1` federated tracing via `FederatedTracingOptions::include_trivial_fields`
+  and `FederatedTracingOptions::should_trace_field` (`ShouldTraceFieldFn`),
+  skipping trivial or filtered fields with zero `TraceTree` mutations on
+  success while preserving errors at exact response paths and subscription
+  state transitions.
+- `artemis-core`: `NextField::resolve_with_parent` for `FieldWrapper`
+  implementations to asynchronously construct or hydrate an owned `Value` and
+  pass it as `ctx.resolve.parent` to downstream wrappers, field hooks, and
+  resolvers (including `@defer` spine fields), plus moving owned parent
+  properties without deep cloning via `OrderedMap::take_owned`.
+- `artemis-server`, `artemis-core`: `ARGUMENT_DEFINITION` support in
+  `DirectiveWiring` (`DirectiveTarget::ArgumentDefinition`,
+  `DirectiveSite::argument`, `Type.field(arg:)` coordinates, and
+  deterministic `Object -> Argument -> Field -> FieldResolver` entry order),
+  plus `ResolveContext::with_arguments` for argument rewriting.
 - `artemis-core`: public `ComplexityConfig`, `compute_query_complexity`, and
   `compute_document_complexity` for scoring query complexity outside
   validation. With coerced variables, `first`/`last`/`limit: $n` resolve to
@@ -16,6 +46,69 @@ the workspace shares one version. The format follows
   per request. `MaxComplexityInstrumentation` delegates to the same scorer
   and gains `with_config` / `config`. `ExecutionInfo::operation` exposes the
   operation selected for execution.
+- `artemis-server`, `artemis-core`, `artemis-axum`: `ServerBuilder::parse_options`
+  and `Server::parse_options` (re-exporting `ParseOptions`,
+  `DEFAULT_PARSE_OPTIONS`, `DEFAULT_MAX_TOKENS`, `DEFAULT_MAX_COMMENTS`, and
+  `DEFAULT_MAX_SOURCE_LENGTH` from `artemis-server`) and
+  `ParseContext::parse_options`, enforcing configured parse limits across
+  `execute`, `prepare_persisted_execute`, `subscribe`, `execute_incremental`,
+  `DocumentCache` misses, and `artemis-axum`'s GET mutation pre-scan.
+
+### Changed
+
+- Workspace dependencies and packaging: trimmed published default feature
+  sets (`artemis-axum` enables only `tokio` `["sync", "time"]` with
+  unconditional `TokioTimer`; `artemis-test`'s `ws` feature enables only
+  `tokio` `["rt"]`; `artemis-server` enables only `futures-util` `["std"]`),
+  removed dead proc-macro definitions in `artemis-code-first-macros`, and
+  modularized `artemis-core`, `artemis-server`, and `artemis-macros-impl`
+  internals.
+
+### Fixed
+
+- `artemis-dataloader`, `artemis-core`: support chained (`LoaderA -> LoaderB`)
+  and re-entrant (`LoaderA -> LoaderA`) dataloader dispatch waves across
+  `LoaderRegistry::dispatch_all`, `DataLoader::dispatch`, `DispatchDriver`,
+  and incremental resume paths without deadlocking; honor `Cancellation`
+  across chained dispatch, incremental resume, and subscription setup; make
+  wave-loop state transitions explicit, panic-safe, and TLA+ model-checked.
+- `artemis-macros-impl`: reject conflicting `default` and `default_sdl` on
+  `InputObject` fields, unconditionally reject built-in GraphQL scalar names
+  in `#[derive(Scalar)]`, report duplicate field/argument names and
+  accumulate nested attribute errors in `#[derive(Interface)]`, emit
+  `Box<Self>` fallback impls on macro error recovery, and omit `GraphQLType`
+  bounds on `#[graphql(unchecked)]` `Union`/`Interface` variants.
+- `artemis-federation`: make `ftv1` selective field filtering and `TraceTree`
+  span states explicit (`Bare | Started | Ended`), preventing duplicate
+  `on_field_end` overwrites, bare-node timing, torn `index_children` state,
+  and unsafe mutex-poison recovery; fix order-sensitive `@interfaceObject` +
+  `extend type @key` schema collection.
+- `artemis-axum`: preserve `GraphQL::timeout` and `Server::timeout` request
+  budgets across context hooks so hooks can tighten but never drop or loosen
+  deadlines; route context-hook timeouts through the HTTP/SSE lifecycle
+  (`504 application/graphql-response+json`); guard thread-local
+  `RESPONSE_BUF` with an RAII `SlabGuard` so caught panics never corrupt
+  subsequent responses or retain oversized buffers.
+- `artemis-core`: prevent `CacheControlInstrumentation` from leaking public
+  `Cache-Control` headers or extensions on incremental `@defer`/`@stream`
+  responses, isolate concurrent executions by `ExecutionId`, preserve
+  stricter/custom multi-entry `Cache-Control` directives (such as `no-store`),
+  validate RFC 9110 header names and values before mutating `ResponseHeaders`,
+  close shared `ResponseHeaderSink` storage when dropped or consumed, and
+  preserve resolver headers on `InitialComplete`.
+- `artemis-server`: make `RequestScope` TLS, owner binding, and recycling an
+  explicit TLA+-verified state machine — fixing a `recycle_scope` TOCTOU race
+  with `Arc::get_mut`, preventing cross-server TLS bleed/poisoning via
+  per-server `ServerId` tagging and bounds checks, guaranteeing execution
+  future drop before scope recycling, and using `try_with` with `InData`
+  fallback so TLS teardown never panics.
+- `artemis-core`: make `TimeoutFuture`, `Cancellation`, `StdSleep`, and
+  `IncrementalStream` timeout lifecycles explicit and TLA+-verified — fixing
+  disarmed-guard cancellation checks, waking `CancelledFuture` on deadline
+  expiry, replacing unbounded `Waker` retention with a reusable `WaiterSlab`,
+  pruning cancelled `StdSleep` entries, preserving already-completed final
+  incremental payloads on deadline race, and cancelling before dropping timed
+  setup futures.
 
 ## [0.1.0-alpha.2] - 2026-12-17
 
@@ -305,6 +398,7 @@ First alpha prerelease on crates.io (`MIT OR Apache-2.0`).
 
 See [docs/known-limitations.md](docs/known-limitations.md).
 
-[Unreleased]: https://github.com/artemis-hq/graphql/compare/v0.1.0-alpha.2...HEAD
+[Unreleased]: https://github.com/artemis-hq/graphql/compare/v0.1.0-alpha.3...HEAD
+[0.1.0-alpha.3]: https://github.com/artemis-hq/graphql/compare/v0.1.0-alpha.2...v0.1.0-alpha.3
 [0.1.0-alpha.2]: https://github.com/artemis-hq/graphql/compare/v0.1.0-alpha.1...v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/artemis-hq/graphql/releases/tag/v0.1.0-alpha.1
