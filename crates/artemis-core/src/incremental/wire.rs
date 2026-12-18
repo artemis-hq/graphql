@@ -182,6 +182,7 @@ impl PayloadBuilder {
         for (k, v) in self.extensions {
             initial.extensions.insert(k, v);
         }
+        initial.headers.clear();
         initial.incremental = Some(Box::new(IncrementalParts {
             pending: self.pending,
             incremental: Vec::new(),

@@ -71,7 +71,7 @@
 //! [Apollo Cache Control]: https://www.apollographql.com/docs/apollo-server/performance/caching/
 
 use std::borrow::Cow;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use artemis_parser as ast;
@@ -79,8 +79,8 @@ use artemis_parser as ast;
 use crate::error::PathSegment;
 use crate::executor::ExecutionResponse;
 use crate::instrumentation::{
-    ExecutionInfo, FieldWrapContext, FieldWrapper, Instrumentation, InstrumentationPhases,
-    NextField, RequestAction, RequestContext, ValidationCacheability,
+    ExecutionId, ExecutionInfo, FieldWrapContext, FieldWrapper, Instrumentation,
+    InstrumentationPhases, NextField, RequestAction, RequestContext, ValidationCacheability,
 };
 use crate::map::OrderedMap;
 use crate::resolver::{RequestData, ResolveFuture, default_type_resolver};
@@ -447,12 +447,6 @@ struct CacheControlTracker {
 }
 
 impl CacheControlTracker {
-    fn reset(&mut self) {
-        self.overall_max_age = None;
-        self.overall_scope = CacheControlScope::Public;
-        self.hints.clear();
-    }
-
     #[inline]
     fn restrict(&mut self, max_age: Option<u64>, scope: Option<CacheControlScope>) {
         if let Some(ma) = max_age {
@@ -483,30 +477,306 @@ impl CacheControlTracker {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Explicit CacheControl session & Cache-Control header merge state machines
+// (model-checked in crates/artemis-core/spec/CacheControl.tla)
+// ---------------------------------------------------------------------------
+
+/// Lifecycle phase of one execution's [`CacheControlInstrumentation`] session.
+///
+/// Model-checked in `spec/CacheControl.tla`; [`cache_control_transition`] is
+/// pinned to that spec's transition table on all 12
+/// `(CacheControlPhase, CacheControlEvent)` pairs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CacheControlPhase {
+    /// No active recording session exists for this [`ExecutionId`].
+    Absent,
+    /// Actively recording field cache hints for this [`ExecutionId`].
+    Recording,
+}
+
+/// Event observed for one [`ExecutionId`] by [`CacheControlInstrumentation`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CacheControlEvent {
+    /// `on_execute_start` for a trackable query (not a mutation, subscription,
+    /// or follow-up incremental unit).
+    ExecuteStartTrackable,
+    /// `on_execute_start` for a non-query or follow-up incremental unit.
+    ExecuteStartIgnored,
+    /// Field resolution (sync/concrete or post-`.await` abstract completion).
+    RecordField,
+    /// `on_execute_end` with `response.incremental.is_none() && response.data.is_some()`.
+    ExecuteEndEligible,
+    /// `on_execute_end` with `response.incremental.is_some() || response.data.is_none()`.
+    ExecuteEndSuppressed,
+    /// `on_execute_cancelled`.
+    ExecuteCancelled,
+}
+
+/// Side effect to apply on the session after [`cache_control_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CacheControlAction {
+    /// Open (or reset) a fresh session for this [`ExecutionId`].
+    Open,
+    /// Record field policy/hints into this [`ExecutionId`]'s session.
+    Record,
+    /// Remove this [`ExecutionId`]'s session and emit headers / extensions.
+    Emit,
+    /// Remove this [`ExecutionId`]'s session without emitting.
+    Discard,
+    /// No-op (execution is not being tracked, or already ended/cancelled).
+    Ignore,
+}
+
+/// Pure 12-row transition table of one execution's cache-control session.
+///
+/// Matches `SessionTransition(p, ev)` in `spec/CacheControl.tla`.
+pub(crate) const fn cache_control_transition(
+    phase: CacheControlPhase,
+    event: CacheControlEvent,
+) -> (CacheControlPhase, CacheControlAction) {
+    use CacheControlAction as A;
+    use CacheControlEvent as E;
+    use CacheControlPhase as P;
+    match (phase, event) {
+        (P::Absent | P::Recording, E::ExecuteStartTrackable) => (P::Recording, A::Open),
+        (P::Recording, E::ExecuteStartIgnored | E::ExecuteEndSuppressed | E::ExecuteCancelled) => {
+            (P::Absent, A::Discard)
+        }
+        (P::Recording, E::RecordField) => (P::Recording, A::Record),
+        (P::Recording, E::ExecuteEndEligible) => (P::Absent, A::Emit),
+        (
+            P::Absent,
+            E::ExecuteStartIgnored
+            | E::RecordField
+            | E::ExecuteEndEligible
+            | E::ExecuteEndSuppressed
+            | E::ExecuteCancelled,
+        ) => (P::Absent, A::Ignore),
+    }
+}
+
+/// Accumulation phase while scanning all existing `Cache-Control` response
+/// header entries on [`ExecutionResponse::headers`].
+///
+/// Model-checked in `spec/CacheControl.tla`; [`header_merge_transition`] and
+/// [`header_emit_decision`] are pinned to that spec on every pair / triple.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeaderMergePhase {
+    /// No existing `Cache-Control` header entry seen yet.
+    NoExisting,
+    /// One or more existing `Cache-Control` entries seen, all in this plugin's
+    /// `max-age=<N>, public|private` form.
+    Mergeable,
+    /// At least one existing `Cache-Control` entry had a non-plugin form (such
+    /// as `no-store`); absorbing state that leaves all existing entries untouched.
+    Custom,
+}
+
+/// Classification of one existing `Cache-Control` header entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeaderMergeEvent {
+    /// Parsed as `max-age=<N>, public|private`.
+    PluginForm,
+    /// Any other `Cache-Control` directive/value (e.g. `no-store`).
+    NonPluginForm,
+}
+
+/// Side effect while folding existing `Cache-Control` entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeaderMergeAction {
+    /// Restrict accumulated `(max_age, scope)` with the parsed plugin-form entry.
+    Restrict,
+    /// Leave all existing headers untouched.
+    Preserve,
+}
+
+/// Pure 6-row transition table for folding existing `Cache-Control` header
+/// entries. Matches `HeaderMergeTransition(p, ev)` in `spec/CacheControl.tla`.
+pub(crate) const fn header_merge_transition(
+    phase: HeaderMergePhase,
+    event: HeaderMergeEvent,
+) -> (HeaderMergePhase, HeaderMergeAction) {
+    use HeaderMergeAction as A;
+    use HeaderMergeEvent as E;
+    use HeaderMergePhase as P;
+    match (phase, event) {
+        (P::NoExisting | P::Mergeable, E::PluginForm) => (P::Mergeable, A::Restrict),
+        (P::NoExisting | P::Mergeable | P::Custom, E::NonPluginForm)
+        | (P::Custom, E::PluginForm) => (P::Custom, A::Preserve),
+    }
+}
+
+/// Final header-emission action chosen after folding all existing
+/// `Cache-Control` entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeaderEmitAction {
+    /// Replace all existing `Cache-Control` entries (if any) with the merged
+    /// `max-age=<N>, public|private` value.
+    WriteMerged,
+    /// Remove existing plugin-form `Cache-Control` entries because the merged
+    /// policy restricted `max_age` to `0` and `allow_zero_max_age` is `false`.
+    RemoveExisting,
+    /// Leave `response.headers` untouched.
+    LeaveUntouched,
+}
+
+/// Pure 12-row decision table for emitting or clearing `Cache-Control`.
+///
+/// Matches `HeaderEmitDecision(phase, isZero, allowZero)` in
+/// `spec/CacheControl.tla`.
+pub(crate) const fn header_emit_decision(
+    phase: HeaderMergePhase,
+    max_age_is_zero: bool,
+    allow_zero_max_age: bool,
+) -> HeaderEmitAction {
+    use HeaderEmitAction as A;
+    use HeaderMergePhase as P;
+    match (phase, max_age_is_zero, allow_zero_max_age) {
+        (P::Custom, _, _) | (P::NoExisting, true, false) => A::LeaveUntouched,
+        (P::NoExisting | P::Mergeable, false, _) | (P::NoExisting | P::Mergeable, true, true) => {
+            A::WriteMerged
+        }
+        (P::Mergeable, true, false) => A::RemoveExisting,
+    }
+}
+
+/// Zero-`HashMap` inline storage for the common 0–1 active execution case,
+/// promoting to a `HashMap` keyed by [`ExecutionId`] when multiple executions
+/// overlap within the same request.
+#[derive(Default)]
+enum CacheControlSessions {
+    #[default]
+    Empty,
+    One(ExecutionId, CacheControlTracker),
+    Many(HashMap<ExecutionId, CacheControlTracker>),
+}
+
+impl CacheControlSessions {
+    #[inline]
+    fn phase(&self, id: ExecutionId) -> CacheControlPhase {
+        let present = match self {
+            Self::Empty => false,
+            Self::One(cur, _) => *cur == id,
+            Self::Many(map) => map.contains_key(&id),
+        };
+        if present {
+            CacheControlPhase::Recording
+        } else {
+            CacheControlPhase::Absent
+        }
+    }
+
+    #[inline]
+    fn open(&mut self, id: ExecutionId) {
+        match std::mem::take(self) {
+            Self::Empty => {
+                *self = Self::One(id, CacheControlTracker::default());
+            }
+            Self::One(cur, tracker) => {
+                if cur == id {
+                    *self = Self::One(id, CacheControlTracker::default());
+                } else {
+                    let mut map = HashMap::with_capacity(4);
+                    map.insert(cur, tracker);
+                    map.insert(id, CacheControlTracker::default());
+                    *self = Self::Many(map);
+                }
+            }
+            Self::Many(mut map) => {
+                map.insert(id, CacheControlTracker::default());
+                *self = Self::Many(map);
+            }
+        }
+    }
+
+    #[inline]
+    fn get_mut(&mut self, id: ExecutionId) -> Option<&mut CacheControlTracker> {
+        match self {
+            Self::Empty => None,
+            Self::One(cur, tracker) => (*cur == id).then_some(tracker),
+            Self::Many(map) => map.get_mut(&id),
+        }
+    }
+
+    #[inline]
+    fn remove(&mut self, id: ExecutionId) -> Option<CacheControlTracker> {
+        match self {
+            Self::Empty => None,
+            Self::One(cur, _) => {
+                if *cur == id {
+                    match std::mem::take(self) {
+                        Self::One(_, tracker) => Some(tracker),
+                        _ => unreachable!(),
+                    }
+                } else {
+                    None
+                }
+            }
+            Self::Many(map) => map.remove(&id),
+        }
+    }
+}
+
 struct CacheControlState {
-    active: AtomicBool,
-    tracker: Mutex<CacheControlTracker>,
+    sessions: Mutex<CacheControlSessions>,
 }
 
 impl CacheControlState {
     fn new() -> Self {
         Self {
-            active: AtomicBool::new(false),
-            tracker: Mutex::new(CacheControlTracker::default()),
+            sessions: Mutex::new(CacheControlSessions::Empty),
+        }
+    }
+
+    /// Lock session storage. Every critical section is a handful of field or
+    /// map writes, so a lock poisoned by an unrelated panic is recovered rather
+    /// than propagated into the request.
+    #[inline]
+    fn lock(&self) -> MutexGuard<'_, CacheControlSessions> {
+        self.sessions.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    #[inline]
+    fn is_recording(&self, id: ExecutionId) -> bool {
+        self.lock().phase(id) == CacheControlPhase::Recording
+    }
+
+    #[inline]
+    fn apply_lifecycle(
+        &self,
+        id: ExecutionId,
+        event: CacheControlEvent,
+    ) -> Option<CacheControlTracker> {
+        let mut sessions = self.lock();
+        let (_, action) = cache_control_transition(sessions.phase(id), event);
+        match action {
+            CacheControlAction::Open => {
+                sessions.open(id);
+                None
+            }
+            CacheControlAction::Emit => sessions.remove(id),
+            CacheControlAction::Discard => {
+                sessions.remove(id);
+                None
+            }
+            CacheControlAction::Ignore => None,
+            CacheControlAction::Record => {
+                unreachable!("apply_lifecycle does not accept RecordField")
+            }
         }
     }
 
     #[inline]
-    fn is_active(&self) -> bool {
-        self.active.load(Ordering::Relaxed)
-    }
-
-    /// Lock the tracker. A panic elsewhere never leaves it half-updated
-    /// (every critical section is a handful of field writes), so a poisoned
-    /// lock is recovered rather than propagated into the request.
-    #[inline]
-    fn tracker(&self) -> MutexGuard<'_, CacheControlTracker> {
-        self.tracker.lock().unwrap_or_else(PoisonError::into_inner)
+    fn record_with(&self, id: ExecutionId, f: impl FnOnce(&mut CacheControlTracker)) {
+        let mut sessions = self.lock();
+        let (_, action) =
+            cache_control_transition(sessions.phase(id), CacheControlEvent::RecordField);
+        if action == CacheControlAction::Record
+            && let Some(tracker) = sessions.get_mut(id)
+        {
+            f(tracker);
+        }
     }
 }
 
@@ -644,7 +914,8 @@ impl FieldWrapper for CacheControlInstrumentation {
         let Some(state) = ctx.state::<CacheControlState>() else {
             return next.resolve(ctx);
         };
-        if !state.is_active() {
+        let execution_id = ctx.execution_id;
+        if !state.is_recording(execution_id) {
             return next.resolve(ctx);
         }
 
@@ -662,9 +933,9 @@ impl FieldWrapper for CacheControlInstrumentation {
             Some(TypeDef::Scalar(_) | TypeDef::Enum(_)) => {
                 let policy = field_policy(field_dir, None, is_root, options.default_max_age);
                 if policy != FieldPolicy::default() {
-                    state
-                        .tracker()
-                        .record(policy, options.include_extension, || path.to_vec());
+                    state.record_with(execution_id, |tracker| {
+                        tracker.record(policy, options.include_extension, || path.to_vec());
+                    });
                 }
                 next.resolve(ctx)
             }
@@ -675,9 +946,9 @@ impl FieldWrapper for CacheControlInstrumentation {
                 let policy =
                     field_policy(field_dir, Some(type_dir), is_root, options.default_max_age);
                 if policy != FieldPolicy::default() {
-                    state
-                        .tracker()
-                        .record(policy, options.include_extension, || path.to_vec());
+                    state.record_with(execution_id, |tracker| {
+                        tracker.record(policy, options.include_extension, || path.to_vec());
+                    });
                 }
                 next.resolve(ctx)
             }
@@ -700,11 +971,15 @@ impl FieldWrapper for CacheControlInstrumentation {
                     .and_then(Value::as_list);
                 next.resolve(ctx).map(move |res| {
                     // A failed field still restricts by its static hints.
+                    // Re-check session phase for `execution_id` under the lock so
+                    // late completions after end/cancellation are ignored.
                     let (reps, value) = match &res {
                         Ok(resolved) => (representations, &resolved.value),
                         Err(_) => (None, &Value::Null),
                     };
-                    field.record_value(&mut state.tracker(), reps, path, value);
+                    state.record_with(execution_id, |tracker| {
+                        field.record_value(tracker, reps, path, value);
+                    });
                     res
                 })
             }
@@ -747,17 +1022,19 @@ impl Instrumentation for CacheControlInstrumentation {
         let Some(state) = info.state::<CacheControlState>() else {
             return;
         };
-        if info.operation_type == ast::OperationType::Query {
-            state.tracker().reset();
-            state.active.store(true, Ordering::Relaxed);
+        let event = if info.operation_type == ast::OperationType::Query
+            && !info.is_incremental_followup()
+        {
+            CacheControlEvent::ExecuteStartTrackable
         } else {
-            state.active.store(false, Ordering::Relaxed);
-        }
+            CacheControlEvent::ExecuteStartIgnored
+        };
+        let _ = state.apply_lifecycle(info.execution_id, event);
     }
 
     fn on_execute_cancelled(&self, info: &ExecutionInfo<'_>) {
         if let Some(state) = info.state::<CacheControlState>() {
-            state.active.store(false, Ordering::Relaxed);
+            let _ = state.apply_lifecycle(info.execution_id, CacheControlEvent::ExecuteCancelled);
         }
     }
 
@@ -765,57 +1042,62 @@ impl Instrumentation for CacheControlInstrumentation {
         let Some(state) = info.state::<CacheControlState>() else {
             return;
         };
-        if !state.active.swap(false, Ordering::Relaxed) {
-            return;
-        }
         // Incremental streaming payloads and error-only responses without data
         // are not single cacheable responses.
-        if response.incremental.is_some() || response.data.is_none() {
-            return;
-        }
-
-        let (overall_max_age, overall_scope, hints) = {
-            let mut tracker = state.tracker();
-            (
-                tracker.overall_max_age,
-                tracker.overall_scope,
-                std::mem::take(&mut tracker.hints),
-            )
+        let event = if response.incremental.is_some() || response.data.is_none() {
+            CacheControlEvent::ExecuteEndSuppressed
+        } else {
+            CacheControlEvent::ExecuteEndEligible
         };
+        let Some(tracker) = state.apply_lifecycle(info.execution_id, event) else {
+            return;
+        };
+
+        let CacheControlTracker {
+            overall_max_age,
+            overall_scope,
+            hints,
+        } = tracker;
 
         if self.options.set_http_header
             && response.errors.is_empty()
             && let Some(mut max_age) = overall_max_age
         {
-            // As in Apollo Server: a `Cache-Control` value this plugin could
-            // have produced (set by a resolver or another instrumentation)
-            // further restricts the computed policy; any other value is left
-            // untouched.
+            // As in Apollo Server: fold EVERY existing `Cache-Control` entry.
+            // If all existing entries have this plugin's `max-age=<N>, public|private`
+            // form, the strictest policy wins; if any entry has another form
+            // (for example `no-store`), all existing entries are left untouched.
             let mut scope = overall_scope;
-            let existing = response.headers.get(CACHE_CONTROL_HEADER_NAME);
-            let mergeable = match existing {
-                None => true,
-                Some(value) => match parse_cache_control_header(value) {
-                    Some(policy) => {
-                        max_age = max_age.min(policy.max_age);
-                        if policy.scope == CacheControlScope::Private {
-                            scope = CacheControlScope::Private;
-                        }
-                        true
+            let mut merge_phase = HeaderMergePhase::NoExisting;
+            for value in response.headers.get_all(CACHE_CONTROL_HEADER_NAME) {
+                let parsed = parse_cache_control_header(value);
+                let merge_event = if parsed.is_some() {
+                    HeaderMergeEvent::PluginForm
+                } else {
+                    HeaderMergeEvent::NonPluginForm
+                };
+                let (next_phase, action) = header_merge_transition(merge_phase, merge_event);
+                merge_phase = next_phase;
+                if action == HeaderMergeAction::Restrict
+                    && let Some(policy) = parsed
+                {
+                    max_age = max_age.min(policy.max_age);
+                    if policy.scope == CacheControlScope::Private {
+                        scope = CacheControlScope::Private;
                     }
-                    None => false,
-                },
-            };
-            let has_existing = existing.is_some();
-            if mergeable {
-                if max_age > 0 || self.options.allow_zero_max_age {
+                }
+            }
+            match header_emit_decision(merge_phase, max_age == 0, self.options.allow_zero_max_age) {
+                HeaderEmitAction::WriteMerged => {
                     let policy = CachePolicy { max_age, scope };
                     response
                         .headers
                         .insert(CACHE_CONTROL_HEADER_NAME, policy.to_header_value());
-                } else if has_existing {
+                }
+                HeaderEmitAction::RemoveExisting => {
                     response.headers.remove(CACHE_CONTROL_HEADER_NAME);
                 }
+                HeaderEmitAction::LeaveUntouched => {}
             }
         }
 
@@ -829,6 +1111,305 @@ impl Instrumentation for CacheControlInstrumentation {
             response
                 .extensions
                 .insert(CACHE_CONTROL_EXTENSION_KEY.to_owned(), Value::Object(cc));
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    use crate::error::{ErrorSink, FieldError};
+    use crate::executor::ExecutionRequest;
+    use crate::headers::ResponseHeaderSink;
+    use crate::instrumentation::{
+        DynFieldBase, ExecutionId, ExecutionInfo, FieldWrapContext, PhaseMasks,
+        run_field_layer_root, start_request_ref,
+    };
+    use crate::local_context::{LocalContext, ResolvedValue};
+    use crate::resolver::ResolveContext;
+    use crate::schema_builder::SchemaBuilder;
+    use artemis_parser::parse;
+
+    struct PendingOnceBase(Option<Result<ResolvedValue, FieldError>>);
+
+    impl DynFieldBase for PendingOnceBase {
+        fn resolve<'b>(&'b mut self, _ctx: FieldWrapContext<'b>) -> ResolveFuture<'b> {
+            let val = self.0.take().expect("resolved once");
+            ResolveFuture::Pending(Box::pin(async move {
+                tokio::task::yield_now().await;
+                val
+            }))
+        }
+
+        fn resolve_with_parent<'b>(
+            &'b mut self,
+            ctx: FieldWrapContext<'b>,
+            _parent: Value,
+        ) -> ResolveFuture<'b> {
+            self.resolve(ctx)
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn concurrent_executions_and_late_abstract_wrap_field_are_isolated() {
+        let schema = SchemaBuilder::new()
+            .add_sdl(CACHE_CONTROL_DIRECTIVE_SDL)
+            .add_sdl(
+                r"
+                interface Node { id: ID! }
+                type SecretNode implements Node @cacheControl(maxAge: 10, scope: PRIVATE) {
+                    id: ID!
+                }
+                type Query {
+                    pubField: String! @cacheControl(maxAge: 60)
+                    node: Node
+                }
+                ",
+            )
+            .build()
+            .expect("valid schema");
+
+        let doc = parse("{ pubField node { id } }").document;
+        let ast::Definition::Operation(ref op) = doc.definitions[0] else {
+            panic!("expected operation");
+        };
+        let query_type = schema.query_type();
+        let pub_field_def = schema
+            .get_object_field_def(query_type, "pubField")
+            .expect("pubField");
+        let node_field_def = schema
+            .get_object_field_def(query_type, "node")
+            .expect("node");
+        let ast::Selection::Field(pub_node) = &op.selection_set.selections[0] else {
+            panic!("expected field");
+        };
+        let ast::Selection::Field(node_node) = &op.selection_set.selections[1] else {
+            panic!("expected field");
+        };
+
+        let cc = Arc::new(CacheControlInstrumentation::with_options(
+            CacheControlOptions::new().include_extension(true),
+        ));
+        let insts: [Arc<dyn Instrumentation>; 1] = [Arc::clone(&cc) as Arc<dyn Instrumentation>];
+        let req = ExecutionRequest::new("{ pubField node { id } }");
+        let masks = PhaseMasks::from_slice(&insts);
+        let Ok((_, states, _)) = start_request_ref(&schema, &req, &insts, masks.request) else {
+            panic!("unexpected short-circuit");
+        };
+        let req_state = states.get(0);
+
+        let data = RequestData::new();
+        let exts = OrderedMap::new();
+        let vars = OrderedMap::new();
+        let args = OrderedMap::new();
+        let frags = std::collections::HashMap::new();
+        let local = LocalContext::default();
+        let errors = ErrorSink::new(None);
+        let headers = ResponseHeaderSink::new();
+        let parent = Value::Null;
+
+        let exec1 = ExecutionId::next();
+        let exec2 = ExecutionId::next();
+
+        let make_info = |id: ExecutionId| ExecutionInfo {
+            execution_id: id,
+            schema: &schema,
+            document: &doc,
+            operation_name: None,
+            operation_type: ast::OperationType::Query,
+            operation: op,
+            data: &data,
+            extensions: &exts,
+            request_state: req_state,
+            is_incremental_followup: false,
+        };
+
+        // Start exec1 and launch an abstract field future (`node`) that has not resolved yet.
+        let info1 = make_info(exec1);
+        cc.on_execute_start(&info1);
+
+        let node_path = vec![PathSegment::Field("node".to_owned())];
+        let node_nodes = [node_node];
+        let mut node_base = PendingOnceBase(Some(Ok(ResolvedValue::new(Value::object([
+            ("__typename", Value::from("SecretNode")),
+            ("id", Value::from("1")),
+        ])))));
+        let wrap_ctx1 = FieldWrapContext {
+            execution_id: exec1,
+            response_name: "node",
+            has_custom_resolver: false,
+            resolve: ResolveContext {
+                schema: &schema,
+                parent: &parent,
+                parent_type: query_type,
+                field_def: node_field_def,
+                field_node: node_node,
+                field_nodes: &node_nodes,
+                arguments: &args,
+                variables: &vars,
+                path: &node_path,
+                data: &data,
+                local_context: &local,
+                operation: op,
+                fragments: &frags,
+                errors: &errors,
+                response_headers: &headers,
+            },
+            extensions: &exts,
+            request_state: req_state,
+        };
+        let (late_fut, _) =
+            run_field_layer_root(&insts, &states, 1, 0, None, wrap_ctx1, &mut node_base);
+
+        // Cancel exec1 BEFORE the abstract future resolves, then start exec2!
+        cc.on_execute_cancelled(&info1);
+
+        let info2 = make_info(exec2);
+        cc.on_execute_start(&info2);
+
+        // Now resolve exec1's late abstract future (SecretNode: maxAge 10, PRIVATE).
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap();
+        let _ = rt.block_on(late_fut);
+
+        // Resolve exec2's own field (`pubField`: maxAge 60, PUBLIC).
+        let pub_path = vec![PathSegment::Field("pubField".to_owned())];
+        let pub_nodes = [pub_node];
+        let mut pub_base = PendingOnceBase(Some(Ok(ResolvedValue::new(Value::from("ok")))));
+        let wrap_ctx2 = FieldWrapContext {
+            execution_id: exec2,
+            response_name: "pubField",
+            has_custom_resolver: false,
+            resolve: ResolveContext {
+                schema: &schema,
+                parent: &parent,
+                parent_type: query_type,
+                field_def: pub_field_def,
+                field_node: pub_node,
+                field_nodes: &pub_nodes,
+                arguments: &args,
+                variables: &vars,
+                path: &pub_path,
+                data: &data,
+                local_context: &local,
+                operation: op,
+                fragments: &frags,
+                errors: &errors,
+                response_headers: &headers,
+            },
+            extensions: &exts,
+            request_state: req_state,
+        };
+        let (fut2, _) = run_field_layer_root(&insts, &states, 1, 0, None, wrap_ctx2, &mut pub_base);
+        let _ = rt.block_on(fut2);
+
+        let mut resp2 = ExecutionResponse::new(Some(Value::Object(OrderedMap::new())), Vec::new());
+        cc.on_execute_end(&info2, &mut resp2);
+
+        // exec2 must get ONLY its own policy (`max-age=60, public`), NOT exec1's stale `max-age=10, private`!
+        assert_eq!(
+            resp2.headers.get(CACHE_CONTROL_HEADER_NAME),
+            Some("max-age=60, public"),
+            "cancelled exec1's late abstract wrap_field must not contaminate exec2"
+        );
+    }
+
+    #[test]
+    fn cache_control_transition_agrees_with_spec_on_every_pair() {
+        use CacheControlAction as A;
+        use CacheControlEvent as E;
+        use CacheControlPhase as P;
+
+        let table = [
+            (
+                (P::Absent, E::ExecuteStartTrackable),
+                (P::Recording, A::Open),
+            ),
+            ((P::Absent, E::ExecuteStartIgnored), (P::Absent, A::Ignore)),
+            ((P::Absent, E::RecordField), (P::Absent, A::Ignore)),
+            ((P::Absent, E::ExecuteEndEligible), (P::Absent, A::Ignore)),
+            ((P::Absent, E::ExecuteEndSuppressed), (P::Absent, A::Ignore)),
+            ((P::Absent, E::ExecuteCancelled), (P::Absent, A::Ignore)),
+            (
+                (P::Recording, E::ExecuteStartTrackable),
+                (P::Recording, A::Open),
+            ),
+            (
+                (P::Recording, E::ExecuteStartIgnored),
+                (P::Absent, A::Discard),
+            ),
+            ((P::Recording, E::RecordField), (P::Recording, A::Record)),
+            ((P::Recording, E::ExecuteEndEligible), (P::Absent, A::Emit)),
+            (
+                (P::Recording, E::ExecuteEndSuppressed),
+                (P::Absent, A::Discard),
+            ),
+            ((P::Recording, E::ExecuteCancelled), (P::Absent, A::Discard)),
+        ];
+        assert_eq!(table.len(), 12);
+        for ((phase, event), expected) in table {
+            assert_eq!(
+                cache_control_transition(phase, event),
+                expected,
+                "mismatch for ({phase:?}, {event:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn header_merge_transition_agrees_with_spec_on_every_pair() {
+        use HeaderMergeAction as A;
+        use HeaderMergeEvent as E;
+        use HeaderMergePhase as P;
+
+        let table = [
+            ((P::NoExisting, E::PluginForm), (P::Mergeable, A::Restrict)),
+            ((P::NoExisting, E::NonPluginForm), (P::Custom, A::Preserve)),
+            ((P::Mergeable, E::PluginForm), (P::Mergeable, A::Restrict)),
+            ((P::Mergeable, E::NonPluginForm), (P::Custom, A::Preserve)),
+            ((P::Custom, E::PluginForm), (P::Custom, A::Preserve)),
+            ((P::Custom, E::NonPluginForm), (P::Custom, A::Preserve)),
+        ];
+        assert_eq!(table.len(), 6);
+        for ((phase, event), expected) in table {
+            assert_eq!(
+                header_merge_transition(phase, event),
+                expected,
+                "mismatch for ({phase:?}, {event:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn header_emit_decision_agrees_with_spec_on_every_triple() {
+        use HeaderEmitAction as A;
+        use HeaderMergePhase as P;
+
+        let table = [
+            ((P::NoExisting, false, false), A::WriteMerged),
+            ((P::NoExisting, false, true), A::WriteMerged),
+            ((P::NoExisting, true, false), A::LeaveUntouched),
+            ((P::NoExisting, true, true), A::WriteMerged),
+            ((P::Mergeable, false, false), A::WriteMerged),
+            ((P::Mergeable, false, true), A::WriteMerged),
+            ((P::Mergeable, true, false), A::RemoveExisting),
+            ((P::Mergeable, true, true), A::WriteMerged),
+            ((P::Custom, false, false), A::LeaveUntouched),
+            ((P::Custom, false, true), A::LeaveUntouched),
+            ((P::Custom, true, false), A::LeaveUntouched),
+            ((P::Custom, true, true), A::LeaveUntouched),
+        ];
+        assert_eq!(table.len(), 12);
+        for ((phase, is_zero, allow_zero), expected) in table {
+            assert_eq!(
+                header_emit_decision(phase, is_zero, allow_zero),
+                expected,
+                "mismatch for ({phase:?}, is_zero={is_zero}, allow_zero={allow_zero})"
+            );
         }
     }
 }

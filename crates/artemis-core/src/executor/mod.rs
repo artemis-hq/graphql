@@ -1437,6 +1437,7 @@ pub(crate) async fn execute_operation_with_phases<'a>(
             data: env.data,
             extensions: env.extensions,
             request_state: None,
+            is_incremental_followup: false,
         },
         env.instrumentations,
         env.request_states,

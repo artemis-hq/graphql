@@ -442,9 +442,17 @@ pub struct ExecutionInfo<'a> {
     pub(crate) data: &'a RequestData,
     pub(crate) extensions: &'a OrderedMap<String, Value>,
     pub(crate) request_state: Option<&'a (dyn Any + Send + Sync)>,
+    pub(crate) is_incremental_followup: bool,
 }
 
 impl<'a> ExecutionInfo<'a> {
+    /// `true` when this execution is a follow-up incremental unit (deferred
+    /// grouped field set or streamed list batch) rather than a single or
+    /// initial execution.
+    #[inline]
+    pub(crate) const fn is_incremental_followup(&self) -> bool {
+        self.is_incremental_followup
+    }
     /// Request-scoped context data attached to the [`ExecutionRequest`].
     #[inline]
     pub const fn data(&self) -> &'a RequestData {
