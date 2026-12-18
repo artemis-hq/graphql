@@ -1864,8 +1864,11 @@ mod join_all_sum_tests {
             type Key = i64;
             type Value = i64;
             type Error = std::convert::Infallible;
-            async fn load_batch(&self, _keys: &[i64]) -> Result<HashMap<i64, i64>, Self::Error> {
-                panic!("boom in loader 1 batch")
+            fn load_batch(
+                &self,
+                _keys: &[i64],
+            ) -> impl Future<Output = Result<HashMap<i64, i64>, Self::Error>> + Send {
+                std::future::poll_fn(|_| panic!("boom in loader 1 batch"))
             }
         }
 
