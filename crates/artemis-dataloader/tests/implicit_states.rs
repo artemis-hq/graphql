@@ -1489,11 +1489,20 @@ impl std::hash::Hash for PanicCloneKey {
 impl Clone for PanicCloneKey {
     fn clone(&self) -> Self {
         if let Some(counter) = &self.fail_on_clone {
-            let prev = counter.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| {
-                Some(v.saturating_sub(1))
-            });
+            let mut cur = counter.load(Ordering::SeqCst);
+            let prev = loop {
+                match counter.compare_exchange(
+                    cur,
+                    cur.saturating_sub(1),
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(v) => break v,
+                    Err(actual) => cur = actual,
+                }
+            };
             assert!(
-                prev != Ok(1),
+                prev != 1,
                 "boom in PanicCloneKey::clone for key {}",
                 self.id
             );
