@@ -269,9 +269,14 @@ impl GraphQL {
     /// When a timeout is active (either configured here or on [`Server`]), the
     /// deadline starts as soon as the HTTP request arrives and is shared across
     /// reading the POST body (`408 Request Timeout` on expiry), running an
-    /// async context hook (`504 Gateway Timeout`), and executing the operation
-    /// (`504 Gateway Timeout` for single responses; terminal timeout payload
-    /// for in-flight `multipart/mixed` streams).
+    /// async context hook (`504 Gateway Timeout`, without opening any stream or
+    /// running [`GraphQL::on_response`]), and executing the operation
+    /// (`504 Gateway Timeout` for single responses and pre-stream
+    /// `multipart/mixed`; terminal `hasNext: false` timeout payload for
+    /// in-flight `multipart/mixed` streams; a `200 text/event-stream` `next`
+    /// error event followed by `complete` for SSE requests). A context hook may
+    /// tighten the timeout on the returned [`Request`], but replacing the
+    /// request cannot drop or loosen the active endpoint or server budget.
     ///
     /// Pass `None` to fall back to [`Server::timeout`].
     #[must_use]
@@ -629,9 +634,21 @@ where
                 Ok((stage, request)) => (stage, request, headers),
                 Err(response) => return response,
             },
-            ContextStep::Async { method, stage, fut } => {
+            ContextStep::Async {
+                method,
+                stage,
+                budget,
+                fut,
+            } => {
                 let hooked = fut.await;
-                match finish_context(method, stage, hooked) {
+                match finish_context(
+                    method,
+                    stage,
+                    budget,
+                    config.timeout,
+                    hooked,
+                    HeaderMap::new(),
+                ) {
                     Ok((stage, request)) => (stage, request, HeaderMap::new()),
                     Err(response) => return response,
                 }
@@ -713,9 +730,21 @@ where
                 Ok((stage, request)) => (stage, request, headers),
                 Err(response) => return Ok(response),
             },
-            ContextStep::Async { method, stage, fut } => {
+            ContextStep::Async {
+                method,
+                stage,
+                budget,
+                fut,
+            } => {
                 let hooked = fut.await;
-                match finish_context(method, stage, hooked) {
+                match finish_context(
+                    method,
+                    stage,
+                    budget,
+                    config.timeout,
+                    hooked,
+                    HeaderMap::new(),
+                ) {
                     Ok((stage, request)) => (stage, request, HeaderMap::new()),
                     Err(response) => return Ok(response),
                 }
@@ -771,6 +800,42 @@ fn decode_post_body(
     finish_decoding(stage, decoded.map(GetParams::Checked))
 }
 
+/// Outcome of running the context hook (or its timeout guard).
+enum ContextResult {
+    Ok(Request),
+    Rejected(Response),
+    TimedOut,
+}
+
+impl From<Result<Request, Response>> for ContextResult {
+    #[inline]
+    fn from(res: Result<Request, Response>) -> Self {
+        match res {
+            Ok(req) => Self::Ok(req),
+            Err(resp) => Self::Rejected(resp),
+        }
+    }
+}
+
+/// Async context hook future: untimed hooks poll their future directly without
+/// an extra box; timed hooks race against the request deadline.
+enum ContextAsyncFuture {
+    Untimed(BoxFuture<Result<Request, Response>>),
+    Timed(BoxFuture<ContextResult>),
+}
+
+impl Future for ContextAsyncFuture {
+    type Output = ContextResult;
+
+    #[inline]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        match self.get_mut() {
+            Self::Untimed(fut) => fut.as_mut().poll(cx).map(ContextResult::from),
+            Self::Timed(fut) => fut.as_mut().poll(cx),
+        }
+    }
+}
+
 // `Done` is the common synchronous path and is unpacked immediately before any
 // `.await`, so boxing it would add an unnecessary allocation on every request.
 #[allow(clippy::large_enum_variant)]
@@ -779,8 +844,26 @@ enum ContextStep {
     Async {
         method: MethodKind,
         stage: Stage,
-        fut: BoxFuture<Result<Request, Response>>,
+        budget: Option<TimeoutBudget>,
+        fut: ContextAsyncFuture,
     },
+}
+
+/// Narrow `request.deadline` and `request.timeout` against the active request
+/// budget and endpoint timeout. Never widens or drops an active budget, while
+/// preserving a stricter deadline or timeout set by the context hook.
+#[inline]
+fn apply_request_budget(
+    request: &mut Request,
+    budget: Option<TimeoutBudget>,
+    config_timeout: Option<Duration>,
+) {
+    if let Some(b) = budget {
+        request.deadline = Some(request.deadline.map_or(b.deadline, |d| d.min(b.deadline)));
+        if let Some(t) = config_timeout {
+            request.timeout = Some(request.timeout.map_or(t, |r| r.min(t)));
+        }
+    }
 }
 
 #[inline]
@@ -802,20 +885,32 @@ fn apply_context_start(
     // resolves after the check above could see it (a persisted
     // operation registered since, a custom resolver).
     method.restrict(&mut request);
-    if let Some(b) = budget {
-        request.deadline = Some(b.deadline);
-        if config.timeout.is_some() {
-            request.timeout = config.timeout;
-        }
-    }
+    apply_request_budget(&mut request, budget, config.timeout);
     match (&config.context, parts) {
         (None, parts) => ContextStep::Done(
-            finish_context(method, stage, Ok(request)),
+            finish_context(
+                method,
+                stage,
+                budget,
+                config.timeout,
+                ContextResult::Ok(request),
+                HeaderMap::new(),
+            ),
             parts.into_headers(),
         ),
         (Some(ContextHook::Sync(hook)), RequestParts::Full(parts)) => {
             let hooked = hook(*parts, request);
-            ContextStep::Done(finish_context(method, stage, hooked), HeaderMap::new())
+            ContextStep::Done(
+                finish_context(
+                    method,
+                    stage,
+                    budget,
+                    config.timeout,
+                    ContextResult::from(hooked),
+                    HeaderMap::new(),
+                ),
+                HeaderMap::new(),
+            )
         }
         (Some(ContextHook::Async(hook)), RequestParts::Full(parts)) => {
             if let Some(b) = budget {
@@ -823,7 +918,14 @@ fn apply_context_start(
                 let rem = resolve_timeout(Some(b.deadline), effective).unwrap_or(b);
                 if rem.is_expired() {
                     return ContextStep::Done(
-                        finish_context(method, stage, Err(timeout_http_response())),
+                        finish_context(
+                            method,
+                            stage,
+                            budget,
+                            config.timeout,
+                            ContextResult::TimedOut,
+                            reclaim_headers(parts.headers),
+                        ),
                         HeaderMap::new(),
                     );
                 }
@@ -832,13 +934,15 @@ fn apply_context_start(
                 ContextStep::Async {
                     method,
                     stage,
-                    fut: timeout_context_hook_boxed(inner, rem, timer),
+                    budget,
+                    fut: ContextAsyncFuture::Timed(timeout_context_hook_boxed(inner, rem, timer)),
                 }
             } else {
                 ContextStep::Async {
                     method,
                     stage,
-                    fut: hook(*parts, request),
+                    budget,
+                    fut: ContextAsyncFuture::Untimed(hook(*parts, request)),
                 }
             }
         }
@@ -899,39 +1003,48 @@ fn timeout_context_hook_boxed(
     inner: BoxFuture<Result<Request, Response>>,
     budget: TimeoutBudget,
     timer: Option<Arc<dyn Timer>>,
-) -> BoxFuture<Result<Request, Response>> {
+) -> BoxFuture<ContextResult> {
     Box::pin(async move {
         match TimeoutFuture::new(inner, budget, timer).await {
-            Ok(res) => res,
-            Err(_) => Err(timeout_http_response()),
+            Ok(res) => ContextResult::from(res),
+            Err(_) => ContextResult::TimedOut,
         }
     })
-}
-
-/// A `504 Gateway Timeout` GraphQL error response for an aborted async context
-/// hook.
-#[cold]
-fn timeout_http_response() -> Response {
-    crate::response::reply_response(
-        Reply::Executed {
-            format: crate::format::ResponseFormat::GraphQLResponseJson,
-            outcome: Outcome::Timeout,
-        },
-        &request_timeout_response(),
-    )
 }
 
 #[inline]
 fn finish_context(
     method: MethodKind,
     stage: Stage,
-    hooked: Result<Request, Response>,
+    budget: Option<TimeoutBudget>,
+    config_timeout: Option<Duration>,
+    hooked: ContextResult,
+    headers: HeaderMap,
 ) -> Result<(Stage, Request), Response> {
-    let stage = stage.on(Event::Context(hooked.is_ok()));
-    let mut request = hooked?;
-    // Again after the hook, which may have replaced the request.
-    method.restrict(&mut request);
-    Ok((stage, request))
+    match hooked {
+        ContextResult::Ok(mut request) => {
+            let stage = stage.on(Event::Context(true));
+            // Again after the hook, which may have replaced the request.
+            method.restrict(&mut request);
+            apply_request_budget(&mut request, budget, config_timeout);
+            Ok((stage, request))
+        }
+        ContextResult::Rejected(response) => {
+            let _ = stage.on(Event::Context(false));
+            Err(response)
+        }
+        ContextResult::TimedOut => {
+            let Stage::Done(reply @ Reply::ContextTimeout) = stage.on(Event::ContextTimedOut)
+            else {
+                unreachable!("context timeout must end in Reply::ContextTimeout");
+            };
+            Err(crate::response::reply_response_with_headers(
+                reply,
+                &request_timeout_response(),
+                headers,
+            ))
+        }
+    }
 }
 
 async fn run_decoded_service(

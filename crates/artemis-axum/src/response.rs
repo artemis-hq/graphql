@@ -111,6 +111,24 @@ fn encode_response_owned(response: &artemis_server::Response) -> Bytes {
     Bytes::from(buf.into_boxed_slice())
 }
 
+/// RAII guard for the thread-local [`RESPONSE_BUF`] slab (`spec/ResponseBuf.tla`):
+/// guarantees on every exit path — normal slab split, overflow return, and
+/// panic unwind — that the retained slab is left empty (`len() == 0`) and
+/// bounded by [`RESPONSE_SLAB_MAX_RETAIN`].
+struct SlabGuard<'a> {
+    buf: &'a mut BytesMut,
+}
+
+impl Drop for SlabGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        self.buf.clear();
+        if self.buf.capacity() > RESPONSE_SLAB_MAX_RETAIN {
+            *self.buf = BytesMut::new();
+        }
+    }
+}
+
 /// Encode `response` into immutable [`Bytes`] using a per-thread reusable
 /// `BytesMut` slab: small and medium responses avoid both `json_size_hint()`
 /// (for <= 2 KiB) and per-request heap allocation / `realloc`, while oversized
@@ -121,9 +139,11 @@ fn encode_response_bytes(response: &artemis_server::Response) -> Bytes {
         let Ok(mut guard) = cell.try_borrow_mut() else {
             return encode_response_owned(response);
         };
-        let buf = guard.get_or_insert_with(BytesMut::new);
-        if buf.capacity() < RESPONSE_SLAB_RECLAIM_AT {
-            let _ = buf.try_reclaim(RESPONSE_SLAB_CAP);
+        let slab = SlabGuard {
+            buf: guard.get_or_insert_with(BytesMut::new),
+        };
+        if slab.buf.capacity() < RESPONSE_SLAB_RECLAIM_AT {
+            let _ = slab.buf.try_reclaim(RESPONSE_SLAB_CAP);
         }
         let mut chunk_idx = 0u32;
         let mut overflow: Option<Vec<u8>> = None;
@@ -135,10 +155,11 @@ fn encode_response_bytes(response: &artemis_server::Response) -> Bytes {
             if chunk_idx == 0 {
                 chunk_idx = 1;
                 if chunk.len() < SINGLE_CHUNK_LIMIT {
-                    if buf.capacity() < chunk.len() && !buf.try_reclaim(RESPONSE_SLAB_CAP) {
-                        *buf = BytesMut::with_capacity(RESPONSE_SLAB_CAP.max(chunk.len()));
+                    if slab.buf.capacity() < chunk.len() && !slab.buf.try_reclaim(RESPONSE_SLAB_CAP)
+                    {
+                        *slab.buf = BytesMut::with_capacity(RESPONSE_SLAB_CAP.max(chunk.len()));
                     }
-                    buf.extend_from_slice(chunk);
+                    slab.buf.extend_from_slice(chunk);
                     return;
                 }
                 let est = response.json_size_hint().max(chunk.len());
@@ -148,38 +169,34 @@ fn encode_response_bytes(response: &artemis_server::Response) -> Bytes {
                     overflow = Some(vec);
                     return;
                 }
-                if buf.capacity() < est && !buf.try_reclaim(RESPONSE_SLAB_CAP.max(est)) {
-                    *buf = BytesMut::with_capacity(RESPONSE_SLAB_CAP.max(est));
+                if slab.buf.capacity() < est && !slab.buf.try_reclaim(RESPONSE_SLAB_CAP.max(est)) {
+                    *slab.buf = BytesMut::with_capacity(RESPONSE_SLAB_CAP.max(est));
                 }
-                buf.extend_from_slice(chunk);
+                slab.buf.extend_from_slice(chunk);
             } else {
                 chunk_idx = chunk_idx.saturating_add(1);
                 if chunk_idx == 2 {
                     let est = response.json_size_hint();
-                    let needed = est.max(buf.len() + chunk.len());
+                    let needed = est.max(slab.buf.len() + chunk.len());
                     if needed > RESPONSE_SLAB_MAX_RETAIN {
                         let mut vec = Vec::with_capacity(needed);
-                        vec.extend_from_slice(buf);
-                        buf.clear();
+                        vec.extend_from_slice(slab.buf);
+                        slab.buf.clear();
                         vec.extend_from_slice(chunk);
                         overflow = Some(vec);
                         return;
                     }
-                    if buf.capacity() < needed {
-                        buf.reserve(needed - buf.len());
+                    if slab.buf.capacity() < needed {
+                        slab.buf.reserve(needed - slab.buf.len());
                     }
                 }
-                buf.extend_from_slice(chunk);
+                slab.buf.extend_from_slice(chunk);
             }
         });
         if let Some(vec) = overflow {
             return Bytes::from(vec.into_boxed_slice());
         }
-        let out = buf.split().freeze();
-        if buf.capacity() > RESPONSE_SLAB_MAX_RETAIN {
-            *buf = BytesMut::new();
-        }
-        out
+        slab.buf.split().freeze()
     })
 }
 
@@ -300,16 +317,24 @@ pub(crate) fn json_response_bytes_with_headers(
 
 #[cfg(test)]
 mod tests {
-    use artemis_core::{GraphQLError, Value, codes};
+    use std::any::Any;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Arc;
+
+    use artemis_core::{GraphQLError, ObjectField, OrderedMap, TypedObject, Value, codes};
     use http::StatusCode;
-    use http::header::{ALLOW, CACHE_CONTROL, CONTENT_TYPE};
+    use http::header::{
+        ALLOW, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, TRANSFER_ENCODING,
+    };
 
     use super::*;
     use crate::lifecycle::PERSISTED_ERROR_CACHE_CONTROL;
 
-    /// Pins `GraphQLResponse::status`, `content_format`, and `IntoResponse`
-    /// to `spec/ExtractorResponse.tla` for every `(respKind, respFormat)` pair.
+    /// Pins `GraphQLResponse::status`, `content_format`, `IntoResponse`, and
+    /// custom `ResponseHeaders` / `protect_cache_control` to
+    /// `spec/ExtractorResponse.tla` for every `(respKind, respFormat)` pair.
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn response_reply_table_matches_model() {
         let with_code =
             |code: &str| GraphQLError::new("err").with_extension("code", Value::from(code));
@@ -349,6 +374,14 @@ mod tests {
                 false,
                 None,
                 Some(PERSISTED_ERROR_CACHE_CONTROL),
+            ),
+            (
+                "timeout",
+                artemis_server::Response::from_errors(vec![with_code(codes::REQUEST_TIMEOUT)]),
+                StatusCode::GATEWAY_TIMEOUT,
+                false,
+                None,
+                None,
             ),
             (
                 "opNotAllowed",
@@ -399,7 +432,142 @@ mod tests {
                     *expected_cache,
                     "cache {name} {format:?}"
                 );
+
+                // Custom ResponseHeaders + protect_cache_control pinning.
+                let with_custom = body
+                    .clone()
+                    .with_header("content-type", "text/plain")
+                    .with_header("allow", "DELETE")
+                    .with_header("content-length", "999999")
+                    .with_header("content-encoding", "gzip")
+                    .with_header("transfer-encoding", "chunked")
+                    .with_header("cache-control", "max-age=60, public")
+                    .with_header("x-custom", "kept");
+                let http_custom = GraphQLResponse::new(with_custom, format).into_response();
+                assert_eq!(
+                    http_custom.headers().get(CONTENT_TYPE).unwrap(),
+                    expected_format.header_value(),
+                    "protected ct {name} {format:?}"
+                );
+                assert_eq!(
+                    http_custom
+                        .headers()
+                        .get(ALLOW)
+                        .and_then(|v| v.to_str().ok()),
+                    *expected_allow,
+                    "protected allow {name} {format:?}"
+                );
+                assert!(http_custom.headers().get(CONTENT_LENGTH).is_none());
+                assert!(http_custom.headers().get(CONTENT_ENCODING).is_none());
+                assert!(http_custom.headers().get(TRANSFER_ENCODING).is_none());
+                let expected_custom_cache = if *expected_status == StatusCode::METHOD_NOT_ALLOWED {
+                    None
+                } else if expected_cache.is_some() {
+                    *expected_cache
+                } else {
+                    Some("max-age=60, public")
+                };
+                assert_eq!(
+                    http_custom
+                        .headers()
+                        .get(CACHE_CONTROL)
+                        .and_then(|v| v.to_str().ok()),
+                    expected_custom_cache,
+                    "custom cache {name} {format:?}"
+                );
+                let expected_other = if *expected_status == StatusCode::METHOD_NOT_ALLOWED {
+                    None
+                } else {
+                    Some("kept")
+                };
+                assert_eq!(
+                    http_custom
+                        .headers()
+                        .get("x-custom")
+                        .and_then(|v| v.to_str().ok()),
+                    expected_other,
+                    "custom x-custom {name} {format:?}"
+                );
             }
         }
+    }
+
+    struct PanickingTyped;
+    impl TypedObject for PanickingTyped {
+        fn type_name(&self) -> &'static str {
+            "PanickingTyped"
+        }
+        fn field(&self, _name: &str) -> Option<ObjectField<'_>> {
+            None
+        }
+        fn to_value_object(&self) -> OrderedMap<String, Value> {
+            panic!("boom during serialization");
+        }
+        fn as_any(&self) -> &(dyn Any + Send + Sync) {
+            self
+        }
+        fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+            self
+        }
+    }
+
+    /// Pins `SlabGuard` (`spec/ResponseBuf.tla`): a mid-serialization panic
+    /// (both within the slab and after oversized growth) leaves `RESPONSE_BUF`
+    /// empty (`len == 0`) and bounded (`capacity <= RESPONSE_SLAB_MAX_RETAIN`),
+    /// and never corrupts the next encoded response.
+    #[test]
+    fn response_buf_slab_guard_cleans_up_after_panic() {
+        let panicking = artemis_server::Response::new(
+            Some(Value::object([
+                ("pad", Value::from("a".repeat(3000))),
+                (
+                    "boom",
+                    Value::Typed(Arc::new(PanickingTyped) as Arc<dyn TypedObject>),
+                ),
+            ])),
+            Vec::new(),
+        );
+        assert!(catch_unwind(AssertUnwindSafe(|| encode_response_bytes(&panicking))).is_err());
+
+        RESPONSE_BUF.with(|cell| {
+            let guard = cell.borrow();
+            let buf = guard.as_ref().expect("slab initialized");
+            assert_eq!(buf.len(), 0, "slab must be empty after unwind");
+            assert!(
+                buf.capacity() <= RESPONSE_SLAB_MAX_RETAIN,
+                "slab capacity {} exceeds max retain {}",
+                buf.capacity(),
+                RESPONSE_SLAB_MAX_RETAIN
+            );
+        });
+
+        let clean = artemis_server::Response::new(
+            Some(Value::object([("ok", Value::from(true))])),
+            Vec::new(),
+        );
+        assert_eq!(
+            encode_response_bytes(&clean).as_ref(),
+            br#"{"data":{"ok":true}}"#
+        );
+
+        // Oversized slab capacity also dropped on panic unwind.
+        let oversized_panic = catch_unwind(AssertUnwindSafe(|| {
+            RESPONSE_BUF.with(|cell| {
+                let mut guard = cell.borrow_mut();
+                let slab = SlabGuard {
+                    buf: guard.get_or_insert_with(BytesMut::new),
+                };
+                slab.buf.reserve(RESPONSE_SLAB_MAX_RETAIN + 4096);
+                slab.buf.extend_from_slice(b"partial-oversized");
+                panic!("unwind while oversized");
+            });
+        }));
+        assert!(oversized_panic.is_err());
+        RESPONSE_BUF.with(|cell| {
+            let guard = cell.borrow();
+            let buf = guard.as_ref().expect("slab present");
+            assert_eq!(buf.len(), 0);
+            assert!(buf.capacity() <= RESPONSE_SLAB_MAX_RETAIN);
+        });
     }
 }

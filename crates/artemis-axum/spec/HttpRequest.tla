@@ -20,7 +20,9 @@
 \*   CheckingContentType(f) --ContentType(ok)--> ReadingBody(f) |
 \*     Done(Rejected(UnsupportedMediaType))
 \*   ReadingBody(f) --BodyDecoded(ok | failure)--> Decoded(f) | Done(Rejected(failure))
+\*     (including Failure::RequestTimeout -> 408)
 \*   Decoded(f) --Context(ok)--> Executing(f) | Done(Hook)
+\*   Decoded(f) --ContextTimedOut--> Done(ContextTimeout)   (504)
 \*   Executing(Single(f)) --Executed(outcome)--> Done(Executed(f, outcome))
 \*   Executing(EventStream) --Streamed--> Done(EventStream)
 \*   Executing(Multipart) --Streamed--> Done(Multipart)
@@ -48,13 +50,13 @@
 \* in between (an APQ registration by a concurrent request) or lets a
 \* custom resolver the transport cannot peek resolve to a mutation.
 \*
-\* The execution outcome is one of four (`Outcome` in lifecycle.rs, one
-\* classification of the response's errors in response.rs): `data`; a
+\* The execution outcome is one of five (`Outcome` in lifecycle.rs, one
+\* classification of the response's errors in lifecycle.rs): `data`; a
 \* request error; an APQ retry signal (PERSISTED_QUERY_NOT_FOUND /
 \* PERSISTED_QUERY_NOT_SUPPORTED: 200 and `Cache-Control: private,
 \* no-cache, must-revalidate`, as Apollo Server and Router send them); a
 \* trusted-store miss (PERSISTED_QUERY_NOT_IN_LIST: 400, the same
-\* `Cache-Control`).
+\* `Cache-Control`); or an execution timeout (REQUEST_TIMEOUT: 504).
 \*
 \* `Fixed = FALSE` (asis/HttpRequestPersistedAsIs.cfg) is the code as PRs
 \* #52, #53 and #57 left it: an empty `query` counted as a persisted
@@ -112,10 +114,10 @@ Seen == [
                                   \* "refused": a mutation the server selected and refused)
     contentType : {Unset, "json", "other"},
     declared    : {Unset, "none", "small", "large"},  \* Content-Length vs limit
-    actual      : {Unset, "small", "large"},          \* bytes the body yields
+    actual      : {Unset, "small", "large", "timeout"}, \* bytes the body yields (or 408 timeout)
     bodyOk      : {Unset, "yes", "no"},   \* JSON parses into well-formed params
-    hook        : {Unset, "none", "accept", "reject"},
-    outcome     : {Unset, "data", "requestError", "apqRetry", "notInList", "refused"}
+    hook        : {Unset, "none", "accept", "reject", "timeout"},
+    outcome     : {Unset, "data", "requestError", "apqRetry", "notInList", "timeout", "refused"}
 ]
 NothingSeen == [paramsOk |-> Unset, selects |-> Unset, contentType |-> Unset,
                 declared |-> Unset, actual |-> Unset, bodyOk |-> Unset,
@@ -138,9 +140,10 @@ vars == <<in, seen, stage, fmt, reply, status, ctype, allow, cache, executed>>
 
 Stages == {"received", "decodingQuery", "checkingContentType", "readingBody",
            "decoded", "executing", "done"}
-Replies == {"page", "hook", "notAcceptable", "methodNotAllowed", "mutationOverGet",
-            "unsupportedMediaType", "payloadTooLarge", "badRequest", "data", "noData",
-            "apqRetry", "notInList", "eventStream", "multipart"}
+Replies == {"page", "hook", "contextTimeout", "notAcceptable", "methodNotAllowed",
+            "mutationOverGet", "unsupportedMediaType", "payloadTooLarge",
+            "requestTimeout", "badRequest", "data", "noData", "apqRetry",
+            "notInList", "timeout", "eventStream", "multipart"}
 
 TypeOK ==
     /\ in \in Heads
@@ -148,7 +151,7 @@ TypeOK ==
     /\ stage \in Stages
     /\ fmt \in Formats \cup {"none"}
     /\ reply \in Replies \cup {"none"}
-    /\ status \in {0, 200, 400, 401, 405, 406, 413, 415}
+    /\ status \in {0, 200, 400, 401, 405, 406, 408, 413, 415, 504}
     /\ ctype \in {"gql", "json", "html", "sse", "multipart", "custom", "none"}
     /\ allow \in {"none", "POST", "GET, HEAD, POST"}
     /\ cache \in {"none", "noCache"}
@@ -176,16 +179,19 @@ CacheOf(r) == IF r \in {"apqRetry", "notInList"} THEN "noCache" ELSE "none"
 Respond(r, f) ==
     CASE r = "page"                 -> <<200, "html", "none">>
       [] r = "hook"                 -> <<401, "custom", "none">>
+      [] r = "contextTimeout"       -> <<504, "gql", "none">>
       [] r = "notAcceptable"        -> <<406, "json", "none">>
       [] r = "methodNotAllowed"     -> <<405, "gql", "GET, HEAD, POST">>
       [] r = "mutationOverGet"      -> <<405, "gql", "POST">>
       [] r = "unsupportedMediaType" -> <<415, "gql", "none">>
       [] r = "payloadTooLarge"      -> <<413, "gql", "none">>
+      [] r = "requestTimeout"       -> <<408, "gql", "none">>
       [] r = "badRequest"           -> <<400, "gql", "none">>
       [] r = "data"                 -> <<200, f, "none">>
       [] r = "noData"               -> <<400, "gql", "none">>
       [] r = "apqRetry"             -> <<200, f, "none">>
       [] r = "notInList"            -> <<400, "gql", "none">>
+      [] r = "timeout"              -> <<504, "gql", "none">>
       [] r = "eventStream"          -> <<200, "sse", "none">>
       [] r = "multipart"            -> <<200, "multipart", "none">>
 
@@ -289,23 +295,27 @@ CheckContentType ==
     /\ UNCHANGED <<in, fmt, executed>>
 
 \* (ReadingBody(f), BodyDecoded(r)): service.rs read_body (declared length,
-\* then Limited) and params::from_json_body; body_event.
+\* then Limited / optional request timeout) and params::from_json_body; body_event.
 ReadBody ==
     /\ stage = "readingBody"
-    /\ \E d \in {"none", "small", "large"}, a \in {"small", "large"}, ok \in {"yes", "no"} :
-         /\ \E c \in {"text", "empty", "id"} :
-              seen' = [seen EXCEPT !.declared = d, !.actual = a, !.bodyOk = ok, !.carries = c]
+    /\ \E d \in {"none", "small", "large"}, a \in {"small", "large", "timeout"},
+          ok \in {"yes", "no"}, c \in {"text", "empty", "id"} :
+         /\ (a = "timeout" => (in.entry = "service" /\ d /= "large" /\ ok = "no" /\ c = "text"))
+         /\ seen' = [seen EXCEPT !.declared = d, !.actual = a, !.bodyOk = ok, !.carries = c]
          /\ IF d = "large" \/ a = "large" THEN Finish("payloadTooLarge")
+            ELSE IF a = "timeout" THEN Finish("requestTimeout")
             ELSE IF ok = "no" THEN Finish("badRequest")
             ELSE Goto("decoded")
     /\ UNCHANGED <<in, fmt, executed>>
 
-\* (Decoded(f), Context(ok))
+\* (Decoded(f), Context(ok) | ContextTimedOut)
 Context ==
     /\ stage = "decoded"
-    /\ \E h \in (IF in.entry = "extractor" THEN {"none"} ELSE {"none", "accept", "reject"}) :
+    /\ \E h \in (IF in.entry = "extractor" THEN {"none"} ELSE {"none", "accept", "reject", "timeout"}) :
          /\ seen' = [seen EXCEPT !.hook = h]
-         /\ IF h = "reject" THEN Finish("hook") ELSE Goto("executing")
+         /\ IF h = "reject" THEN Finish("hook")
+            ELSE IF h = "timeout" THEN Finish("contextTimeout")
+            ELSE Goto("executing")
     /\ UNCHANGED <<in, fmt, executed>>
 
 \* What the request executes, and with what outcome. The transport answers
@@ -341,9 +351,10 @@ Outcomes(op) ==
                                       THEN {"apqRetry", "notInList", "requestError"}
                                       ELSE {"requestError"})
            [] op = "subscription" -> {"requestError"}
-           [] OTHER               -> {"data", "requestError"}
+           [] OTHER               -> {"data", "requestError", "timeout"}
 ReplyOf(o) == CASE o = "data" -> "data" [] o = "requestError" -> "noData"
                 [] o = "apqRetry" -> "apqRetry" [] o = "notInList" -> "notInList"
+                [] o = "timeout" -> "timeout"
 
 \* The server's operation guard: a GET's (or HEAD's) request may not run a
 \* mutation, so one the server selects is refused before anything runs, on
@@ -378,7 +389,7 @@ Stream ==
     /\ fmt = "sse"
     /\ \E op \in Resolves :
          IF Refuses(op) THEN Refuse
-         ELSE \E o \in (Outcomes(op) \cup (IF op = "subscription" THEN {"data"} ELSE {})) :
+         ELSE \E o \in (Outcomes(op) \cup (IF op = "subscription" THEN {"data", "timeout"} ELSE {})) :
          /\ seen' = [seen EXCEPT !.outcome = o, !.operation = op]
          /\ Finish("eventStream")
     /\ executed' = TRUE
@@ -521,9 +532,21 @@ MultipartRespectsAccept == (Done /\ ctype = "multipart")
                                => (MixedQ > 0 /\ MixedQ >= MaxQ /\ MixedQ > SseQ)
 \* A multipart response always carries data: request errors are not parts.
 MultipartHasData == (Done /\ ctype = "multipart") => seen.outcome = "data"
+\* Request timeouts: 408 for slow POST body read, 504 for async context hook
+\* timeout (never streamed), 504 for single/multipart pre-stream execution
+\* timeout (SSE execution timeouts stream as 200 text/event-stream).
+RequestTimeoutIs408 ==
+    (Done /\ reply = "requestTimeout")
+        => (status = 408 /\ ctype = "gql" /\ allow = "none" /\ cache = "none" /\ ~executed)
+ContextTimeoutIs504 ==
+    (Done /\ reply = "contextTimeout")
+        => (status = 504 /\ ctype = "gql" /\ allow = "none" /\ cache = "none" /\ ~executed)
+ExecutionTimeoutIs504 ==
+    (Done /\ GraphQLBody /\ executed /\ seen.outcome = "timeout")
+        => (status = 504 /\ ctype = "gql" /\ allow = "none" /\ cache = "none")
 \* Malformed requests are rejected before any stream, with their status.
 MalformedIsNotStreamed == (Done /\ ~executed) => ctype \notin {"sse", "multipart"}
-ExecutesOnlyWellFormed == executed => (WellFormed /\ seen.hook /= "reject")
+ExecutesOnlyWellFormed == executed => (WellFormed /\ seen.hook \notin {"reject", "timeout"})
 \* The stage is Done exactly when a reply is decided; Done is final.
 ReplyIffDone == (stage = "done") <=> (reply /= "none")
 DoneIsFinal == [][stage = "done" => UNCHANGED vars]_vars
@@ -570,4 +593,11 @@ ProbeLateRefusalMultipart == ~(Done /\ seen.outcome = "refused" /\ fmt = "multip
 ProbeLateRefusalCustom == ~(Done /\ seen.outcome = "refused" /\ in.persisted = "custom")
 ProbeSubscriptionStreamsOverGet ==
     ~(Done /\ Safe /\ ctype = "sse" /\ seen.operation = "subscription" /\ seen.carries = "id")
+\* Request, context-hook, and execution timeouts.
+ProbeRequestTimeout408 == ~(Done /\ reply = "requestTimeout" /\ status = 408 /\ ~executed)
+ProbeContextTimeout504 == ~(Done /\ reply = "contextTimeout" /\ status = 504 /\ fmt \in {"gql", "json"})
+ProbeContextTimeoutSse == ~(Done /\ reply = "contextTimeout" /\ status = 504 /\ fmt = "sse" /\ ctype = "gql")
+ProbeExecTimeout504 == ~(Done /\ executed /\ seen.outcome = "timeout" /\ status = 504 /\ fmt \in {"gql", "json"})
+ProbeMultipartTimeout504 == ~(Done /\ executed /\ fmt = "multipart" /\ seen.outcome = "timeout" /\ status = 504 /\ ctype = "gql")
+ProbeSseExecTimeout == ~(Done /\ executed /\ fmt = "sse" /\ seen.outcome = "timeout" /\ status = 200 /\ ctype = "sse")
 =============================================================================

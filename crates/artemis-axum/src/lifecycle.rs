@@ -225,6 +225,9 @@ pub(crate) enum Reply {
     Rejected(Failure),
     /// The context hook's own response, sent as is.
     Hook,
+    /// The async context hook exceeded the request timeout: `504 Gateway
+    /// Timeout` in `application/graphql-response+json`, before execution.
+    ContextTimeout,
     /// The executed GraphQL response.
     Executed {
         format: ResponseFormat,
@@ -261,7 +264,8 @@ impl Reply {
             Self::Executed {
                 outcome: Outcome::Timeout,
                 ..
-            } => Some(StatusCode::GATEWAY_TIMEOUT),
+            }
+            | Self::ContextTimeout => Some(StatusCode::GATEWAY_TIMEOUT),
             Self::Rejected(failure) => Some(failure.status()),
             Self::Hook => None,
         }
@@ -280,7 +284,8 @@ impl Reply {
             Self::Executed {
                 outcome: Outcome::RequestError | Outcome::PersistedNotInList | Outcome::Timeout,
                 ..
-            } => Some(ResponseFormat::GraphQLResponseJson),
+            }
+            | Self::ContextTimeout => Some(ResponseFormat::GraphQLResponseJson),
             Self::Rejected(failure) => Some(failure.format()),
             Self::Page | Self::EventStream | Self::Multipart | Self::Hook => None,
         }
@@ -342,6 +347,9 @@ pub(crate) enum Event {
     BodyDecoded(Result<(), Failure>),
     /// From `Decoded`: whether the context hook (if any) accepted it.
     Context(bool),
+    /// From `Decoded`: the request timeout expired before or during an async
+    /// context hook.
+    ContextTimedOut,
     /// From `Executing` a single response (or a multipart request's
     /// request error): what the response is.
     Executed(Outcome),
@@ -426,6 +434,7 @@ pub(crate) const fn transition(stage: Stage, event: Event) -> Option<Stage> {
         }
         (S::Decoded(f), E::Context(true)) => S::Executing(f),
         (S::Decoded(_), E::Context(false)) => S::Done(Reply::Hook),
+        (S::Decoded(_), E::ContextTimedOut) => S::Done(Reply::ContextTimeout),
         (S::Executing(Delivery::Single(format)), E::Executed(outcome)) => {
             S::Done(Reply::Executed { format, outcome })
         }
@@ -846,9 +855,619 @@ pub(crate) fn parse_q(value: &str) -> Option<u16> {
 #[cfg(test)]
 mod tests {
     use artemis_core::{GraphQLError, Value, codes};
-    use http::{HeaderMap, HeaderValue, header::ACCEPT};
+    use http::{HeaderMap, HeaderValue, StatusCode, header::ACCEPT};
 
-    use super::{Event, Outcome, common_accept, scan_accept, scan_ranges};
+    use super::*;
+    use ResponseFormat::{GraphQLResponseJson as Gql, Json};
+
+    fn methods() -> [MethodKind; 3] {
+        [MethodKind::Safe, MethodKind::Post, MethodKind::Other]
+    }
+
+    fn formats() -> [ResponseFormat; 2] {
+        [Gql, Json]
+    }
+
+    fn failures() -> [Failure; 7] {
+        [
+            Failure::NotAcceptable,
+            Failure::MethodNotAllowed,
+            Failure::MutationOverGet,
+            Failure::UnsupportedMediaType,
+            Failure::PayloadTooLarge,
+            Failure::RequestTimeout,
+            Failure::BadRequest,
+        ]
+    }
+
+    fn deliveries() -> [Delivery; 4] {
+        [
+            Delivery::Single(Gql),
+            Delivery::Single(Json),
+            Delivery::EventStream,
+            Delivery::Multipart,
+        ]
+    }
+
+    fn outcomes() -> [Outcome; 5] {
+        [
+            Outcome::Data,
+            Outcome::RequestError,
+            Outcome::PersistedRetry,
+            Outcome::PersistedNotInList,
+            Outcome::Timeout,
+        ]
+    }
+
+    fn replies() -> Vec<Reply> {
+        let mut r = vec![
+            Reply::Page,
+            Reply::Hook,
+            Reply::ContextTimeout,
+            Reply::EventStream,
+            Reply::Multipart,
+        ];
+        r.extend(failures().map(Reply::Rejected));
+        for format in formats() {
+            for outcome in outcomes() {
+                r.push(Reply::Executed { format, outcome });
+            }
+        }
+        r
+    }
+
+    fn stages() -> Vec<Stage> {
+        let mut s: Vec<Stage> = methods().map(Stage::Received).to_vec();
+        for d in deliveries() {
+            s.extend([
+                Stage::DecodingQuery(d),
+                Stage::CheckingContentType(d),
+                Stage::ReadingBody(d),
+                Stage::Decoded(d),
+                Stage::Executing(d),
+            ]);
+        }
+        s.extend(replies().into_iter().map(Stage::Done));
+        s
+    }
+
+    fn events() -> Vec<Event> {
+        let mut e = vec![
+            Event::Negotiated(Negotiation::Page),
+            Event::Negotiated(Negotiation::NotAcceptable),
+            Event::Negotiated(Negotiation::EventStream),
+            Event::Negotiated(Negotiation::Multipart),
+            Event::QueryDecoded(Selection::Query),
+            Event::QueryDecoded(Selection::Mutation),
+            Event::ContentType(true),
+            Event::ContentType(false),
+            Event::BodyDecoded(Ok(())),
+            Event::Context(true),
+            Event::Context(false),
+            Event::ContextTimedOut,
+            Event::Streamed,
+            Event::Refused,
+        ];
+        e.extend(outcomes().map(Event::Executed));
+        e.extend(formats().map(|f| Event::Negotiated(Negotiation::Format(f))));
+        e.extend(failures().map(|f| Event::QueryDecoded(Selection::Failed(f))));
+        e.extend(failures().map(|f| Event::BodyDecoded(Err(f))));
+        e
+    }
+
+    /// Pins every `(Stage, Event)` pair of `transition` to `spec/HttpRequest.tla`.
+    #[test]
+    fn transition_agrees_with_the_model_on_every_pair() {
+        use Event as E;
+        use Stage as S;
+        let spec = |s: Stage, e: Event| -> Option<Stage> {
+            let done = |r| Some(S::Done(r));
+            let reject = |f| done(Reply::Rejected(f));
+            match (s, e) {
+                (S::Received(m), E::Negotiated(n)) => {
+                    let delivery = match n {
+                        Negotiation::Page if m == MethodKind::Safe => return done(Reply::Page),
+                        Negotiation::Page => return None,
+                        Negotiation::NotAcceptable => return reject(Failure::NotAcceptable),
+                        Negotiation::Format(f) => Delivery::Single(f),
+                        Negotiation::EventStream => Delivery::EventStream,
+                        Negotiation::Multipart => Delivery::Multipart,
+                    };
+                    match m {
+                        MethodKind::Safe => Some(S::DecodingQuery(delivery)),
+                        MethodKind::Post => Some(S::CheckingContentType(delivery)),
+                        MethodKind::Other => reject(Failure::MethodNotAllowed),
+                    }
+                }
+                (S::DecodingQuery(f), E::QueryDecoded(sel)) => match sel {
+                    Selection::Query => Some(S::Decoded(f)),
+                    Selection::Mutation => reject(Failure::MutationOverGet),
+                    Selection::Failed(x) => reject(x),
+                },
+                (S::CheckingContentType(f), E::ContentType(true)) => Some(S::ReadingBody(f)),
+                (S::CheckingContentType(_), E::ContentType(false)) => {
+                    reject(Failure::UnsupportedMediaType)
+                }
+                (S::ReadingBody(f), E::BodyDecoded(Ok(()))) => Some(S::Decoded(f)),
+                (S::ReadingBody(_), E::BodyDecoded(Err(x))) => reject(x),
+                (S::Decoded(f), E::Context(true)) => Some(S::Executing(f)),
+                (S::Decoded(_), E::Context(false)) => done(Reply::Hook),
+                (S::Decoded(_), E::ContextTimedOut) => done(Reply::ContextTimeout),
+                (S::Executing(Delivery::Single(format)), E::Executed(outcome)) => {
+                    done(Reply::Executed { format, outcome })
+                }
+                (S::Executing(_), E::Refused) => reject(Failure::MutationOverGet),
+                (S::Executing(Delivery::EventStream), E::Streamed) => done(Reply::EventStream),
+                (S::Executing(Delivery::Multipart), E::Streamed) => done(Reply::Multipart),
+                (
+                    S::Executing(Delivery::Multipart),
+                    E::Executed(
+                        outcome @ (Outcome::RequestError
+                        | Outcome::PersistedRetry
+                        | Outcome::PersistedNotInList
+                        | Outcome::Timeout),
+                    ),
+                ) => done(Reply::Executed {
+                    format: Gql,
+                    outcome,
+                }),
+                _ => None,
+            }
+        };
+        let all_stages = stages();
+        let all_events = events();
+        let mut defined = 0;
+        for &s in &all_stages {
+            for &e in &all_events {
+                let expected = spec(s, e);
+                assert_eq!(transition(s, e), expected, "({s:?}, {e:?})");
+                defined += usize::from(expected.is_some());
+            }
+        }
+        assert_eq!(all_stages.len(), 45);
+        assert_eq!(all_events.len(), 35);
+        assert_eq!(defined, 124);
+    }
+
+    /// Pins every `Reply` row (`status`, `format`, `allow`, `cache_control`)
+    /// to `Respond` and `CacheOf` in `spec/HttpRequest.tla`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn reply_table_agrees_with_the_model() {
+        use Failure as F;
+        use Outcome::{
+            Data, PersistedNotInList as NotInList, PersistedRetry as Retry, RequestError, Timeout,
+        };
+        use StatusCode as C;
+        const NC: Option<&str> = Some(PERSISTED_ERROR_CACHE_CONTROL);
+        let rows = [
+            (Reply::Page, Some(C::OK), None, None, None),
+            (Reply::Hook, None, None, None, None),
+            (
+                Reply::ContextTimeout,
+                Some(C::GATEWAY_TIMEOUT),
+                Some(Gql),
+                None,
+                None,
+            ),
+            (Reply::EventStream, Some(C::OK), None, None, None),
+            (Reply::Multipart, Some(C::OK), None, None, None),
+            (
+                Reply::Rejected(F::NotAcceptable),
+                Some(C::NOT_ACCEPTABLE),
+                Some(Json),
+                None,
+                None,
+            ),
+            (
+                Reply::Rejected(F::MethodNotAllowed),
+                Some(C::METHOD_NOT_ALLOWED),
+                Some(Gql),
+                Some("GET, HEAD, POST"),
+                None,
+            ),
+            (
+                Reply::Rejected(F::MutationOverGet),
+                Some(C::METHOD_NOT_ALLOWED),
+                Some(Gql),
+                Some("POST"),
+                None,
+            ),
+            (
+                Reply::Rejected(F::UnsupportedMediaType),
+                Some(C::UNSUPPORTED_MEDIA_TYPE),
+                Some(Gql),
+                None,
+                None,
+            ),
+            (
+                Reply::Rejected(F::PayloadTooLarge),
+                Some(C::PAYLOAD_TOO_LARGE),
+                Some(Gql),
+                None,
+                None,
+            ),
+            (
+                Reply::Rejected(F::RequestTimeout),
+                Some(C::REQUEST_TIMEOUT),
+                Some(Gql),
+                None,
+                None,
+            ),
+            (
+                Reply::Rejected(F::BadRequest),
+                Some(C::BAD_REQUEST),
+                Some(Gql),
+                None,
+                None,
+            ),
+            (
+                Reply::Executed {
+                    format: Gql,
+                    outcome: Data,
+                },
+                Some(C::OK),
+                Some(Gql),
+                None,
+                None,
+            ),
+            (
+                Reply::Executed {
+                    format: Gql,
+                    outcome: RequestError,
+                },
+                Some(C::BAD_REQUEST),
+                Some(Gql),
+                None,
+                None,
+            ),
+            (
+                Reply::Executed {
+                    format: Gql,
+                    outcome: Retry,
+                },
+                Some(C::OK),
+                Some(Gql),
+                None,
+                NC,
+            ),
+            (
+                Reply::Executed {
+                    format: Gql,
+                    outcome: NotInList,
+                },
+                Some(C::BAD_REQUEST),
+                Some(Gql),
+                None,
+                NC,
+            ),
+            (
+                Reply::Executed {
+                    format: Gql,
+                    outcome: Timeout,
+                },
+                Some(C::GATEWAY_TIMEOUT),
+                Some(Gql),
+                None,
+                None,
+            ),
+            (
+                Reply::Executed {
+                    format: Json,
+                    outcome: Data,
+                },
+                Some(C::OK),
+                Some(Json),
+                None,
+                None,
+            ),
+            (
+                Reply::Executed {
+                    format: Json,
+                    outcome: RequestError,
+                },
+                Some(C::BAD_REQUEST),
+                Some(Gql),
+                None,
+                None,
+            ),
+            (
+                Reply::Executed {
+                    format: Json,
+                    outcome: Retry,
+                },
+                Some(C::OK),
+                Some(Json),
+                None,
+                NC,
+            ),
+            (
+                Reply::Executed {
+                    format: Json,
+                    outcome: NotInList,
+                },
+                Some(C::BAD_REQUEST),
+                Some(Gql),
+                None,
+                NC,
+            ),
+            (
+                Reply::Executed {
+                    format: Json,
+                    outcome: Timeout,
+                },
+                Some(C::GATEWAY_TIMEOUT),
+                Some(Gql),
+                None,
+                None,
+            ),
+        ];
+        for (reply, status, format, allow, cache) in rows {
+            assert_eq!(reply.status(), status, "{reply:?}");
+            assert_eq!(reply.format(), format, "{reply:?}");
+            assert_eq!(reply.allow(), allow, "{reply:?}");
+            assert_eq!(reply.cache_control(), cache, "{reply:?}");
+        }
+        assert_eq!(replies().len(), rows.len());
+    }
+
+    /// Exhaustively pins `Event::of_response`'s single-pass error-code
+    /// precedence (`data` > `OPERATION_NOT_ALLOWED` > `PERSISTED_QUERY_NOT_FOUND`
+    /// | `PERSISTED_QUERY_NOT_SUPPORTED` > `REQUEST_TIMEOUT` >
+    /// `PERSISTED_QUERY_NOT_IN_LIST` > `RequestError`) across every sequence of
+    /// up to three error codes.
+    #[test]
+    fn outcome_agrees_with_the_three_scans_on_every_error_sequence() {
+        let all_codes = [
+            None,
+            Some("OTHER"),
+            Some(codes::OPERATION_NOT_ALLOWED),
+            Some(codes::PERSISTED_QUERY_NOT_FOUND),
+            Some(codes::PERSISTED_QUERY_NOT_SUPPORTED),
+            Some(codes::REQUEST_TIMEOUT),
+            Some(codes::PERSISTED_QUERY_NOT_IN_LIST),
+        ];
+        let error = |code: Option<&str>| {
+            let mut e = GraphQLError::new("e");
+            if let Some(code) = code {
+                e.extensions
+                    .insert("code".to_owned(), Value::String(code.to_owned()));
+            }
+            e
+        };
+        let mut sequences: Vec<Vec<Option<&str>>> = vec![vec![]];
+        for len in 1..=3 {
+            let prev: Vec<_> = sequences
+                .iter()
+                .filter(|s| s.len() == len - 1)
+                .cloned()
+                .collect();
+            for seq in prev {
+                for c in all_codes {
+                    let mut s = seq.clone();
+                    s.push(c);
+                    sequences.push(s);
+                }
+            }
+        }
+        for seq in &sequences {
+            for has_data in [false, true] {
+                let mut response =
+                    artemis_server::Response::from_errors(seq.iter().map(|c| error(*c)).collect());
+                if has_data {
+                    response.data = Some(Value::Null);
+                }
+                let has = |set: &[&str]| seq.iter().any(|c| c.is_some_and(|c| set.contains(&c)));
+                let expected = if has_data {
+                    Event::Executed(Outcome::Data)
+                } else if has(&[codes::OPERATION_NOT_ALLOWED]) {
+                    Event::Refused
+                } else if has(&[
+                    codes::PERSISTED_QUERY_NOT_FOUND,
+                    codes::PERSISTED_QUERY_NOT_SUPPORTED,
+                ]) {
+                    Event::Executed(Outcome::PersistedRetry)
+                } else if has(&[codes::REQUEST_TIMEOUT]) {
+                    Event::Executed(Outcome::Timeout)
+                } else if has(&[codes::PERSISTED_QUERY_NOT_IN_LIST]) {
+                    Event::Executed(Outcome::PersistedNotInList)
+                } else {
+                    Event::Executed(Outcome::RequestError)
+                };
+                assert_eq!(
+                    Event::of_response(&response),
+                    expected,
+                    "{seq:?} has_data={has_data}"
+                );
+            }
+        }
+        assert_eq!(sequences.len(), 1 + 7 + 49 + 343);
+    }
+
+    /// Pins `decide` / `negotiate` against every row of `spec/Negotiation.tla`
+    /// (all 262,144 combinations of 7 ranges × unrelated × 3 feature flags,
+    /// in two header orders).
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn negotiation_agrees_with_the_model() {
+        const Q: [i8; 4] = [-1, 0, 1, 2];
+        let qv = |q: i8| ["0", "0.5", "1"][usize::try_from(q).unwrap()];
+        let spec = |r: [i8; 7], other: bool, candidate: bool, sse_on: bool, mixed_on: bool| {
+            let [gql_r, json_r, app_r, any_r, html_r, sse_r, mixed_r] = r;
+            let m = |exact: i8, top: i8| -> (i8, u8) {
+                if exact >= 0 {
+                    (exact, 3)
+                } else if top >= 0 {
+                    (top, 2)
+                } else if any_r >= 0 {
+                    (any_r, 1)
+                } else {
+                    (0, 0)
+                }
+            };
+            let (gql, json) = (m(gql_r, app_r), m(json_r, app_r));
+            let seen_any = r.iter().any(|&q| q >= 0) || other;
+            let sse = if sse_on { sse_r.max(0) } else { 0 };
+            let mixed = if mixed_on { mixed_r.max(0) } else { 0 };
+            let page = candidate
+                && html_r > 0
+                && html_r >= gql.0
+                && html_r >= json.0
+                && html_r >= sse
+                && html_r >= mixed;
+            let stream = sse > 0 && sse >= gql.0 && sse >= json.0 && sse >= mixed;
+            let multipart = mixed > 0 && mixed >= gql.0 && mixed >= json.0;
+            let format = if !seen_any {
+                Some(Json)
+            } else if gql.0 == 0 && json.0 == 0 {
+                None
+            } else if gql > json {
+                Some(Gql)
+            } else if json > gql {
+                Some(Json)
+            } else if gql.1 == 3 {
+                Some(Gql)
+            } else {
+                Some(Json)
+            };
+            if page {
+                Negotiation::Page
+            } else if stream {
+                Negotiation::EventStream
+            } else if multipart {
+                Negotiation::Multipart
+            } else {
+                format.map_or(Negotiation::NotAcceptable, Negotiation::Format)
+            }
+        };
+        let names = [
+            "application/graphql-response+json",
+            "application/json",
+            "application/*",
+            "*/*",
+            "text/html",
+            "text/event-stream",
+            "multipart/mixed",
+        ];
+        let mut rows = 0;
+        let mut ranges: Vec<String> = Vec::with_capacity(8);
+        for code in 0..4usize.pow(7) {
+            let mut r = [0i8; 7];
+            let mut c = code;
+            for slot in &mut r {
+                *slot = Q[c % 4];
+                c /= 4;
+            }
+            for other in [false, true] {
+                ranges.clear();
+                ranges.extend(
+                    names
+                        .iter()
+                        .zip(r)
+                        .filter(|(_, q)| *q >= 0)
+                        .map(|(n, q)| format!("{n};q={}", qv(q))),
+                );
+                if other {
+                    ranges.push("application/xml".to_owned());
+                }
+                for order in [false, true] {
+                    if order {
+                        ranges.reverse();
+                    }
+                    let mut headers = HeaderMap::new();
+                    if !ranges.is_empty() {
+                        headers.insert(ACCEPT, ranges.join(", ").parse().unwrap());
+                    }
+                    let scanned = scan_accept(&headers);
+                    for flags in 0..8u8 {
+                        let (candidate, sse_on, mixed_on) =
+                            (flags & 1 != 0, flags & 2 != 0, flags & 4 != 0);
+                        let expected = spec(r, other, candidate, sse_on, mixed_on);
+                        assert_eq!(
+                            decide(scanned, candidate, sse_on, mixed_on),
+                            expected,
+                            "{ranges:?} candidate={candidate} sse={sse_on} multipart={mixed_on}"
+                        );
+                    }
+                }
+                rows += 8;
+            }
+        }
+        assert_eq!(rows, 2 * 4usize.pow(7) * 8);
+    }
+
+    fn negotiate_strs(accept: &[&str], candidate: bool) -> Negotiation {
+        let mut headers = HeaderMap::new();
+        for a in accept {
+            headers.append(ACCEPT, a.parse().unwrap());
+        }
+        negotiate(&headers, candidate, true, true)
+    }
+
+    /// Header syntax the model abstracts away: several headers, parameters,
+    /// case, charsets, malformed ranges and q-values.
+    #[test]
+    fn negotiation_parses_headers() {
+        use Negotiation::{EventStream as Sse, Format as F, Multipart, NotAcceptable as No, Page};
+        for (accept, expected) in [
+            (&[][..], F(Json)),
+            (&[""], F(Json)),
+            (
+                &[
+                    "application/json",
+                    "application/graphql-response+json;q=0.5",
+                ],
+                F(Json),
+            ),
+            (&["APPLICATION/JSON; Charset=UTF-8"], F(Json)),
+            (&["application/json; charset=latin1"], No),
+            (&["application/json;charset=latin1, */*"], F(Gql)),
+            (&["application/json;q=2"], No),
+            (&["application/json;q=1.0"], F(Json)),
+            (&["application/json;q=0.0001"], No),
+            (&["garbage, application/json"], F(Json)),
+            (&["application/xml, text/*"], No),
+            (&["application/json; version=2"], F(Json)),
+            (&["application/json;q=0, application/json"], No),
+            (&["text/html"], Page),
+            (&["text/*"], No),
+            (&["text/html;q=0, application/json"], F(Json)),
+            (
+                &["text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"],
+                Page,
+            ),
+            (&["text/event-stream"], Sse),
+            (&["Text/Event-Stream; charset=utf-8"], Sse),
+            (&["text/event-stream; charset=latin1"], No),
+            (&["text/event-stream", "application/json"], Sse),
+            (&["text/event-stream;q=0.5, application/json"], F(Json)),
+            (&["text/event-stream;q=0, */*"], F(Json)),
+            (&["text/event-stream, text/html"], Page),
+            (&["multipart/mixed"], Multipart),
+            (
+                &["multipart/mixed;deferSpec=20220824, application/json"],
+                Multipart,
+            ),
+            (&["multipart/mixed;q=0.5, application/json"], F(Json)),
+            (&["multipart/*, */*"], F(Json)),
+            (&["Multipart/Mixed; charset=utf-8"], Multipart),
+            (
+                &["multipart/mixed; charset=latin1, application/json"],
+                F(Json),
+            ),
+            (&["multipart/mixed, text/event-stream"], Sse),
+            (&["multipart/mixed, text/event-stream;q=0.5"], Multipart),
+        ] {
+            assert_eq!(negotiate_strs(accept, true), expected, "{accept:?}");
+        }
+        assert_eq!(negotiate_strs(&["text/html"], false), No);
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, "text/event-stream".parse().unwrap());
+        assert_eq!(negotiate(&headers, false, false, false), No);
+        let mut headers = HeaderMap::new();
+        headers.insert(ACCEPT, "multipart/mixed".parse().unwrap());
+        assert_eq!(negotiate(&headers, false, true, false), No);
+    }
 
     #[test]
     fn common_accept_matches_scan_ranges() {
