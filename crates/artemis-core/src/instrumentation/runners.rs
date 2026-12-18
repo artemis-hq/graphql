@@ -593,6 +593,7 @@ pub(crate) fn run_validate_chain<'a>(
     validate_mask: u64,
     validated_by: Option<usize>,
 ) -> ValidateResult {
+    let deferred_commits = crate::persisted::DeferredValidateCommits::default();
     let ctx = ValidateContext {
         schema,
         document,
@@ -604,15 +605,18 @@ pub(crate) fn run_validate_chain<'a>(
         request_state: None,
         already_validated: validated_by.is_some(),
         max_depth,
+        deferred_commits: &deferred_commits,
     };
-    NextValidate {
+    let result = NextValidate {
         instrumentations,
         states,
         index: 0,
         validate_mask,
         validated_by,
     }
-    .run(ctx)
+    .run(ctx);
+    deferred_commits.finish(result.is_ok());
+    result
 }
 
 /// Run the subscribe hook chain (`wrap_subscribe`).

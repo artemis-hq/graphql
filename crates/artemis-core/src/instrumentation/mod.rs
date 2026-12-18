@@ -1495,6 +1495,7 @@ pub struct ValidateContext<'a> {
     pub(crate) request_state: Option<&'a (dyn Any + Send + Sync)>,
     pub(crate) already_validated: bool,
     pub(crate) max_depth: Option<usize>,
+    pub(crate) deferred_commits: &'a crate::persisted::DeferredValidateCommits,
 }
 
 impl<'a> ValidateContext<'a> {
