@@ -14,11 +14,16 @@
 //!   switch and prefix flush.
 //! - [`wave_transition`]: the chained / re-entrant wave-driver loop shared by
 //!   `DataLoader::dispatch` and `LoaderRegistry::dispatch_all` ([`WavePhase`]).
+//! - [`pending_queue_transition`]: the pending-queue lifecycle
+//!   ([`PendingQueuePhase`]) coupling `pending_keys`, `pending_batch`,
+//!   `pending_may_have_dups`, and `has_pending` across enqueues, unwind /
+//!   cached-error rollbacks, evictions, dispatches, and loader drops.
 //!
 //! The batch and waiter machines are model-checked together in
 //! `spec/BatchWaiters.tla`, chunked dispatch coordination is model-checked
-//! in `spec/ChunkedDispatch.tla`, and wave-loop dispatch is model-checked in
-//! `spec/WaveDispatch.tla`. `cargo test -p artemis-dataloader lifecycle`
+//! in `spec/ChunkedDispatch.tla`, wave-loop dispatch is model-checked in
+//! `spec/WaveDispatch.tla`, and pending-queue coordination is model-checked in
+//! `spec/PendingQueue.tla`. `cargo test -p artemis-dataloader lifecycle`
 //! checks that the transition tables agree with their specs on every pair.
 
 /// Where a key is in its lifecycle, as far as the cache can tell.
@@ -365,9 +370,150 @@ pub(crate) const fn wave_transition(
     }
 }
 
+/// Explicit lifecycle phase of `LoaderState`'s pending queue (`PendingQueue` in
+/// `src/loader.rs`), coupling `pending_keys`, `pending_batch`,
+/// `pending_may_have_dups`, and `LoaderInner::has_pending`.
+///
+/// Matches `PendingQueueTransition(p, ev)` in `spec/PendingQueue.tla`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingQueuePhase {
+    /// No keys queued, no open `PendingBatch`, `may_have_dups == false`, and
+    /// `has_pending == false`.
+    Empty,
+    /// At least one key is queued (`keys.len() >= 1`), `batch` is open, and
+    /// `has_pending == true`.
+    Open,
+}
+
+/// Events acting on `LoaderState`'s pending queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingQueueEvent {
+    /// Push a key into the pending queue (opening a batch if `Empty`).
+    EnqueueKey,
+    /// Roll back an unwound or cached-error-short-circuited enqueue whose
+    /// pre-call queue length was `0` (closing any newly-opened batch).
+    RollbackToEmpty,
+    /// Roll back an unwound or cached-error-short-circuited enqueue whose
+    /// pre-call queue length was `> 0` (keeping prior keys and open batch).
+    RollbackKeepOpen,
+    /// Mark `may_have_dups = true` (eviction of a queued key or uncached
+    /// no-dedup enqueue).
+    MarkDups,
+    /// `dispatch_once` drains the pending queue to start a batch.
+    Drain,
+    /// `LoaderInner::drop` tears down the last handle to the loader.
+    LoaderDropped,
+}
+
+/// Side effect prescribed by [`pending_queue_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PendingQueueEffect {
+    /// No state change required.
+    Nothing,
+    /// Allocate a fresh `PendingBatch` (and register it in `BatchTable` when
+    /// caching), transition `Empty -> Open` with the first key, and store
+    /// `has_pending = true`.
+    OpenBatchAndSetHasPending,
+    /// Append the key to the already-open `keys` vector (`has_pending` is
+    /// already `true`).
+    AppendToOpen,
+    /// Remove rolled-back keys from `index`, pop any newly-pushed cached batch
+    /// from `BatchTable`, transition `Open -> Empty`, and store
+    /// `has_pending = false`.
+    CloseAndClearHasPending,
+    /// Remove rolled-back keys from `index`, truncate `keys` back to its
+    /// pre-call length, and restore `may_have_dups` to its pre-call value.
+    TruncateOpen,
+    /// Set `may_have_dups = true` on the open queue.
+    MarkMayHaveDups,
+    /// Take `(keys, batch, may_have_dups)`, transition `Open -> Empty`, and
+    /// store `has_pending = false`.
+    DrainAndClearHasPending,
+    /// Take `batch`, transition `Open -> Empty`, store `has_pending = false`,
+    /// and abort unresolved slots via [`batch_transition`].
+    AbortAndClearHasPending,
+}
+
+/// Pure transition table for `LoaderState`'s pending queue (12
+/// `(PendingQueuePhase, PendingQueueEvent)` pairs).
+///
+/// Mirrors `PendingQueueTransition(p, ev)` in `spec/PendingQueue.tla`.
+#[inline]
+pub(crate) const fn pending_queue_transition(
+    phase: PendingQueuePhase,
+    event: PendingQueueEvent,
+) -> Option<(PendingQueuePhase, PendingQueueEffect)> {
+    use PendingQueueEffect as Fx;
+    use PendingQueueEvent as E;
+    use PendingQueuePhase as P;
+
+    match (phase, event) {
+        (P::Empty, E::EnqueueKey) => Some((P::Open, Fx::OpenBatchAndSetHasPending)),
+        (P::Empty, E::RollbackToEmpty | E::MarkDups | E::Drain | E::LoaderDropped) => {
+            Some((P::Empty, Fx::Nothing))
+        }
+        (P::Empty, E::RollbackKeepOpen) => None,
+        (P::Open, E::EnqueueKey) => Some((P::Open, Fx::AppendToOpen)),
+        (P::Open, E::RollbackToEmpty) => Some((P::Empty, Fx::CloseAndClearHasPending)),
+        (P::Open, E::RollbackKeepOpen) => Some((P::Open, Fx::TruncateOpen)),
+        (P::Open, E::MarkDups) => Some((P::Open, Fx::MarkMayHaveDups)),
+        (P::Open, E::Drain) => Some((P::Empty, Fx::DrainAndClearHasPending)),
+        (P::Open, E::LoaderDropped) => Some((P::Empty, Fx::AbortAndClearHasPending)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Pins every `(PendingQueuePhase, PendingQueueEvent)` pair (12 rows) of
+    /// `pending_queue_transition` to `PendingQueueTransition(p, ev)` in
+    /// `spec/PendingQueue.tla`.
+    #[test]
+    fn pending_queue_transition_agrees_with_spec_on_every_pair() {
+        use PendingQueueEffect as Fx;
+        use PendingQueueEvent as E;
+        use PendingQueuePhase as P;
+
+        let phases = [P::Empty, P::Open];
+        let events = [
+            E::EnqueueKey,
+            E::RollbackToEmpty,
+            E::RollbackKeepOpen,
+            E::MarkDups,
+            E::Drain,
+            E::LoaderDropped,
+        ];
+
+        let expected = |p: P, e: E| -> Option<(P, Fx)> {
+            match (p, e) {
+                (P::Empty, E::EnqueueKey) => Some((P::Open, Fx::OpenBatchAndSetHasPending)),
+                (P::Empty, E::RollbackToEmpty | E::MarkDups | E::Drain | E::LoaderDropped) => {
+                    Some((P::Empty, Fx::Nothing))
+                }
+                (P::Empty, E::RollbackKeepOpen) => None,
+                (P::Open, E::EnqueueKey) => Some((P::Open, Fx::AppendToOpen)),
+                (P::Open, E::RollbackToEmpty) => Some((P::Empty, Fx::CloseAndClearHasPending)),
+                (P::Open, E::RollbackKeepOpen) => Some((P::Open, Fx::TruncateOpen)),
+                (P::Open, E::MarkDups) => Some((P::Open, Fx::MarkMayHaveDups)),
+                (P::Open, E::Drain) => Some((P::Empty, Fx::DrainAndClearHasPending)),
+                (P::Open, E::LoaderDropped) => Some((P::Empty, Fx::AbortAndClearHasPending)),
+            }
+        };
+
+        let mut checked = 0;
+        for &p in &phases {
+            for &e in &events {
+                assert_eq!(
+                    pending_queue_transition(p, e),
+                    expected(p, e),
+                    "mismatch on ({p:?}, {e:?})"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 12);
+    }
 
     /// Pins every `(WavePhase, WaveEvent)` pair (21 rows) of `wave_transition`
     /// to `WaveTransition(p, ev)` in `spec/WaveDispatch.tla`.

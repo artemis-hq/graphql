@@ -13,6 +13,7 @@ both together.
 | `ChunkedDispatch.tla` | chunked `dispatch_chunked()` storage mode (`Unified` vs `Chunked` vs `Settled`) and prefix flush across chunk groups | `chunk_dispatch_transition` (`ChunkDispatchNext`, `ChunkDispatchFx`) | `chunk_dispatch_transition_agrees_with_the_model_on_every_pair` |
 | `LoadManyFuture.tla` | single-enum lifecycle of `LoadManyFuture` (`LoadManyState`) and `LoadManyOrderedFuture` (`LoadManyOrderedState`), including cached errors and `aborted()` unwinds | single-enum state (`Ready`, pending variants, `Completed`) in `src/slot.rs` | regression tests in `tests/implicit_states.rs` |
 | `WaveDispatch.tla` | chained / re-entrant wave-driver loop shared by `DataLoader::dispatch` (`LoaderWaves`) and `LoaderRegistry::dispatch_all` (`DispatchAllFuture` + `ActiveDispatches`) | `wave_transition` (`WaveTransition`) | `lifecycle::tests::wave_transition_agrees_with_spec_on_every_pair` |
+| `PendingQueue.tla` | `LoaderState` pending queue (`PendingQueue::{Empty, Open}` + `PendingTx` rollback guard) across cached, uncached-dedup, and uncached-no-dedup modes and unwinds | `pending_queue_transition` (`PendingQueueTransition`) | `lifecycle::tests::pending_queue_transition_agrees_with_spec_on_every_pair` |
 
 `KeyCache.tla` covers callers doing `load`, `prime`, `prime_overwrite`,
 `clear` and `clear_all` in any order (`caching = true`) while up to two
@@ -136,6 +137,64 @@ violates:
   `RegistryStorage::{Small, Indexed}` (removing `indexed: bool` and
   `RegistryKey::Indexed`).
 
+`PendingQueue.tla` covers the explicit `LoaderState::pending` state machine
+(`PendingQueuePhase`, `PendingQueueEvent`, `PendingQueueEffect`,
+`pending_queue_transition` in `src/lifecycle.rs`, and `PendingQueue::{Empty,
+Open}` + `PendingTx` in `src/loader.rs`) across all three `KeyIndex` modes
+(`Cached`, `UncachedDedup`, `Uncached`), panics in user `iter.next()` /
+`K::clone()` / `K::hash()` / `K::eq()` recovered via `PoisonError::into_inner`,
+synchronous cached-error early returns, `clear` / `clear_all` evictions,
+`dispatch_once`, and `LoaderInner::drop`. `PendingQueueTransition(p, ev)` is
+pinned across all 12 `(PendingQueuePhase, PendingQueueEvent)` pairs by
+`lifecycle::tests::pending_queue_transition_agrees_with_spec_on_every_pair`.
+1,691 distinct states (depth 13) with `Keys = {k1, k2}`, `MaxOps = 4` (also
+checked at `MaxOps = 5`: 3,349 distinct states, depth 14); all 8 probes
+reached, `TxEventuallyCompletes` holds. `asis/PendingQueueAsIs.tla` (492
+distinct states, depth 5) models the old separate `pending_keys` /
+`pending_batch` / `has_pending` / `pending_may_have_dups` fields before the
+refactor, kept as evidence; it violates:
+
+- `PendingKeysImpliesBatch` and `NeverWedged` (PQ-1):
+  `load_many_uncached_no_dedup` and `load_many_ordered_uncached_no_dedup`
+  pushed into `pending_keys` inside the `for key in iter` loop and called
+  `ensure_uncached_batch` only after the loop, so an unwind on element >= 2
+  left `pending_keys` non-empty with `pending_batch == None` and
+  `has_pending == false`, leaking orphaned keys into the next batch.
+  Reproduced by
+  `tests/implicit_states.rs::pq1_uncached_no_dedup_load_many_and_ordered_unwind_leaves_no_orphans`.
+- `PendingBatchImpliesKeys`, `PendingKeysImpliesHasPending`, and `NeverWedged`
+  (PQ-2): `enqueue_locked`, `load_many_cached_cold`,
+  `load_many_cached_warm_miss`, `load_many_uncached_dedup` (cold),
+  `load_many_ordered_cached_cold`, and `load_many_ordered_cached_warm` called
+  `ensure_*_batch` (setting `pending_batch = Some` and `has_pending = true`)
+  before `K::clone()`. A panic on the first key's `clone()` left an empty
+  `pending_batch` with `has_pending = true`; the next `dispatch_once` cleared
+  `has_pending = false` without taking `pending_batch`, permanently wedging
+  subsequent `load()` calls because `ensure_*_batch` only stored
+  `has_pending = true` when `pending_batch` was `None`. Reproduced by
+  `tests/implicit_states.rs::pq2_clone_panic_before_push_does_not_leave_stale_batch_or_wedge_loader`.
+- `DupFlagCoversDuplicates` (PQ-3): `load_many_cached_warm_miss`,
+  `load_many_uncached_dedup` (warm), and `load_many_ordered_cached_warm`
+  pushed `key.clone()` to `pending_keys` before inserting into `cache` /
+  `pending_index`, so a panic on the second `key.clone()` or `Hash`/`Eq` left
+  the key in `pending_keys` absent from `index` with
+  `pending_may_have_dups == false`; a subsequent `load(k)` queued a duplicate
+  key and resolved to `Ok(None)`. Reproduced by
+  `tests/implicit_states.rs::pq3_warm_miss_second_clone_panic_does_not_corrupt_dup_flag_or_return_none`.
+- `CachedErrorNoPartialEnqueue` (PQ-4): `load_many_cached_warm` and
+  `load_many_ordered_cached_warm` with `cache_errors = true` enqueued misses
+  before encountering a cached error and returned `Ready(Err(err))` without
+  rolling back those misses from `pending_keys`, `cache`, `batches`, and
+  `has_pending`. Reproduced by
+  `tests/implicit_states.rs::pq4_cached_error_early_return_rolls_back_earlier_misses`.
+
+Fixed: replaced `pending_keys` / `pending_batch` / `pending_may_have_dups`
+with `PendingQueue::{Empty, Open { batch, keys, may_have_dups }}` governed by
+`pending_queue_transition`, cloned keys and claimed vacant map entries before
+mutating `PendingQueue`, and wrapped `load_many` / `load_many_ordered` in the
+zero-allocation RAII rollback guard `PendingTx` (backed by
+`BatchTable::pop_last`).
+
 ## Run them
 
 Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by `npx`.
@@ -158,13 +217,19 @@ TLA_VERSION=0.0.11 node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
 
 TLA_VERSION=0.0.11 node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
   "$PWD/crates/artemis-dataloader/spec/asis/WaveDispatchAsIs.tla"
+
+node <skill>/scripts/check.mjs \
+  "$PWD/crates/artemis-dataloader/spec/PendingQueue.tla"
+
+node <skill>/scripts/check.mjs \
+  "$PWD/crates/artemis-dataloader/spec/asis/PendingQueueAsIs.tla"
 ```
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all nine in
 `KeyCache.cfg`, all fifteen in `BatchWaiters.cfg`, all seven in
-`ChunkedDispatch.cfg`, all four in `LoadManyFuture.cfg`, and all seven in
-`WaveDispatch.cfg` must appear). Any
+`ChunkedDispatch.cfg`, all four in `LoadManyFuture.cfg`, all seven in
+`WaveDispatch.cfg`, and all eight in `PendingQueue.cfg` must appear). Any
 other name in the list is a bug in the code or in the model; drop the `grep` to
 see its trace. `BatchWaiters.tla` also checks the temporal property
 `EveryFutureFinishes`; a violation prints `Temporal properties were violated`.
@@ -214,6 +279,14 @@ see its trace. `BatchWaiters.tla` also checks the temporal property
   `WavePass` or `ActiveDispatches` in `src/join.rs`, or `DispatchAllFuture`
   in `src/registry.rs` change.
 
+`PendingQueue.tla`:
+
+- `PendingQueuePhase`, `PendingQueueEvent`, `PendingQueueEffect`, or
+  `pending_queue_transition` in `src/lifecycle.rs` change;
+- `PendingQueue`, `PendingTx`, `BatchTable::pop_last`, `enqueue_locked`,
+  `load_many*`, `load_many_ordered*`, `clear`, `clear_all`, `prime_overwrite`,
+  `dispatch_once`, or `LoaderInner::drop` in `src/loader.rs` change.
+
 ## What they do not cover
 
 - `KeyCache.tla`: `caching = false`, `max_batch_size` chunking, and panics
@@ -240,3 +313,10 @@ see its trace. `BatchWaiters.tla` also checks the temporal property
   `MaxWaves = 4`, `MaxEmptyStalls = 2`: 2,088 distinct states, depth 29).
   Per-batch key caching and waiter wakeups are covered by `KeyCache.tla`,
   `BatchWaiters.tla`, and `ChunkedDispatch.tla`.
+- `PendingQueue.tla`: 2 keys (`Keys = {k1, k2}`), queue bound 3, `MaxOps = 4`
+  (1,691 distinct states, depth 13; also checked at `MaxOps = 5`: 3,349
+  distinct states, depth 14). Models all three `KeyIndex` modes and unwind /
+  cached-error rollbacks under the mutex, abstracting post-dispatch in-flight
+  resolution (covered by `KeyCache.tla`, `BatchWaiters.tla`, and
+  `ChunkedDispatch.tla`) and assuming `K::hash()`/`K::eq()` do not double-panic
+  while removing rolled-back keys during an active unwind.

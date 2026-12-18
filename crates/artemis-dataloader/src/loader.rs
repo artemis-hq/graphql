@@ -13,8 +13,9 @@ use crate::hash::{FastBuildHasher, FastHashMap};
 use crate::join::WavePass;
 use crate::lifecycle::{
     BatchEffect, BatchEvent, BatchPhase, ChunkDispatchEffect, ChunkDispatchEvent,
-    ChunkDispatchPhase, Eviction, KeyPhase, WaveAction, WaveEvent, WavePhase, batch_transition,
-    chunk_dispatch_transition, transition, wave_transition,
+    ChunkDispatchPhase, Eviction, KeyPhase, PendingQueueEffect, PendingQueueEvent,
+    PendingQueuePhase, WaveAction, WaveEvent, WavePhase, batch_transition,
+    chunk_dispatch_transition, pending_queue_transition, transition, wave_transition,
 };
 use crate::slot::{
     Batch, ChunkLayout, LoadFuture, LoadManyFuture, LoadManyOrderedFuture, LoadManyOrderedState,
@@ -188,6 +189,20 @@ impl<V, E> BatchTable<V, E> {
         }
     }
 
+    /// Undo the most recent [`BatchTable::push`] when rolling back a batch
+    /// newly opened inside a failed or short-circuited enqueue transaction.
+    fn pop_last(&mut self, expected_id: u32) {
+        if self.extra.pop().is_some() {
+            debug_assert_eq!(
+                self.base_id + u32::try_from(self.extra.len() + 1).unwrap_or(0),
+                expected_id
+            );
+        } else {
+            debug_assert_eq!(self.base_id, expected_id);
+            self.first = None;
+        }
+    }
+
     fn clear_keeping(&mut self, pending: Option<&mut PendingBatch<V, E>>, epoch: u64) {
         let count = usize::from(self.first.is_some()) + self.extra.len();
         let released = next_slot_idx(count);
@@ -235,6 +250,371 @@ impl<K> KeyIndex<K> {
     }
 }
 
+/// Explicit pending-queue state replacing the separate `pending_keys`,
+/// `pending_batch`, and `pending_may_have_dups` fields on [`LoaderState`].
+///
+/// Governed by [`pending_queue_transition`] (`spec/PendingQueue.tla`):
+/// - [`Empty`](Self::Empty): zero keys queued, no open batch,
+///   `may_have_dups == false`, and `LoaderInner::has_pending == false`.
+/// - [`Open`](Self::Open): at least one key queued (`!keys.is_empty()`),
+///   an open [`PendingBatch`], `may_have_dups`, and
+///   `LoaderInner::has_pending == true`.
+enum PendingQueue<K, V, E> {
+    Empty,
+    Open {
+        batch: PendingBatch<V, E>,
+        keys: Vec<K>,
+        may_have_dups: bool,
+    },
+}
+
+impl<K, V, E> PendingQueue<K, V, E> {
+    #[inline]
+    const fn phase(&self) -> PendingQueuePhase {
+        match self {
+            Self::Empty => PendingQueuePhase::Empty,
+            Self::Open { .. } => PendingQueuePhase::Open,
+        }
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::Open { keys, .. } => keys.len(),
+        }
+    }
+
+    #[inline]
+    const fn may_have_dups(&self) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::Open { may_have_dups, .. } => *may_have_dups,
+        }
+    }
+
+    #[inline]
+    fn open_batch(&self) -> Option<&PendingBatch<V, E>> {
+        match self {
+            Self::Empty => None,
+            Self::Open { batch, .. } => Some(batch),
+        }
+    }
+
+    #[inline]
+    fn open_batch_mut(&mut self) -> Option<&mut PendingBatch<V, E>> {
+        match self {
+            Self::Empty => None,
+            Self::Open { batch, .. } => Some(batch),
+        }
+    }
+
+    #[inline]
+    fn keys_mut(&mut self) -> Option<&mut Vec<K>> {
+        match self {
+            Self::Empty => None,
+            Self::Open { keys, .. } => Some(keys),
+        }
+    }
+
+    #[inline]
+    fn reserve_if_open(&mut self, additional: usize) {
+        if let Self::Open { keys, .. } = self {
+            keys.reserve(additional);
+        }
+    }
+
+    #[inline]
+    fn mark_may_have_dups(&mut self) {
+        let (_, effect) = pending_queue_transition(self.phase(), PendingQueueEvent::MarkDups)
+            .expect("MarkDups is valid in every PendingQueuePhase");
+        if effect == PendingQueueEffect::MarkMayHaveDups
+            && let Self::Open { may_have_dups, .. } = self
+        {
+            *may_have_dups = true;
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn open_cached(
+        &mut self,
+        key: K,
+        batches: &mut BatchTable<V, E>,
+        cache_mutation_epoch: u64,
+        chunk_layout: ChunkLayout,
+        has_pending: &AtomicBool,
+        initial_cap: usize,
+    ) {
+        let b = Arc::new(Batch::new(chunk_layout));
+        let id = batches.push(Arc::clone(&b));
+        let mut keys = Vec::with_capacity(initial_cap.max(1));
+        keys.push(key);
+        *self = Self::Open {
+            batch: PendingBatch {
+                id,
+                epoch: cache_mutation_epoch,
+                batch: b,
+            },
+            keys,
+            may_have_dups: false,
+        };
+        has_pending.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn push_cached(
+        &mut self,
+        key: K,
+        batches: &mut BatchTable<V, E>,
+        cache_mutation_epoch: u64,
+        chunk_layout: ChunkLayout,
+        has_pending: &AtomicBool,
+        initial_cap: usize,
+    ) -> (u32, &Arc<Batch<V, E>>) {
+        let (_, effect) = pending_queue_transition(self.phase(), PendingQueueEvent::EnqueueKey)
+            .expect("EnqueueKey is valid in every PendingQueuePhase");
+        match effect {
+            PendingQueueEffect::OpenBatchAndSetHasPending => {
+                self.open_cached(
+                    key,
+                    batches,
+                    cache_mutation_epoch,
+                    chunk_layout,
+                    has_pending,
+                    initial_cap,
+                );
+            }
+            PendingQueueEffect::AppendToOpen => {
+                if let Self::Open { keys, .. } = self {
+                    keys.push(key);
+                }
+            }
+            _ => unreachable!("EnqueueKey only opens or appends"),
+        }
+        let Self::Open { batch, .. } = self else {
+            unreachable!("PendingQueue is Open after push_cached");
+        };
+        (batch.id, &batch.batch)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn open_uncached(
+        &mut self,
+        key: K,
+        mark_dups: bool,
+        initial_cap: usize,
+        chunk_layout: ChunkLayout,
+        has_pending: &AtomicBool,
+    ) {
+        let mut keys = Vec::with_capacity(initial_cap.max(1));
+        keys.push(key);
+        *self = Self::Open {
+            batch: PendingBatch {
+                id: 0,
+                epoch: 0,
+                batch: Arc::new(Batch::new(chunk_layout)),
+            },
+            keys,
+            may_have_dups: mark_dups,
+        };
+        has_pending.store(true, Ordering::Release);
+    }
+
+    #[inline]
+    fn push_uncached(
+        &mut self,
+        key: K,
+        mark_dups: bool,
+        initial_cap: usize,
+        chunk_layout: ChunkLayout,
+        has_pending: &AtomicBool,
+    ) -> &Arc<Batch<V, E>> {
+        let (batch, _) =
+            self.push_uncached_and_get_keys(key, mark_dups, initial_cap, chunk_layout, has_pending);
+        batch
+    }
+
+    #[inline]
+    fn push_uncached_and_get_keys(
+        &mut self,
+        key: K,
+        mark_dups: bool,
+        initial_cap: usize,
+        chunk_layout: ChunkLayout,
+        has_pending: &AtomicBool,
+    ) -> (&Arc<Batch<V, E>>, &mut Vec<K>) {
+        let (_, effect) = pending_queue_transition(self.phase(), PendingQueueEvent::EnqueueKey)
+            .expect("EnqueueKey is valid in every PendingQueuePhase");
+        match effect {
+            PendingQueueEffect::OpenBatchAndSetHasPending => {
+                self.open_uncached(key, mark_dups, initial_cap, chunk_layout, has_pending);
+            }
+            PendingQueueEffect::AppendToOpen => {
+                if let Self::Open {
+                    keys,
+                    may_have_dups,
+                    ..
+                } = self
+                {
+                    if mark_dups {
+                        *may_have_dups = true;
+                    }
+                    keys.push(key);
+                }
+            }
+            _ => unreachable!("EnqueueKey only opens or appends"),
+        }
+        let Self::Open { batch, keys, .. } = self else {
+            unreachable!("PendingQueue is Open after push_uncached_and_get_keys");
+        };
+        (&batch.batch, keys)
+    }
+
+    #[inline]
+    fn drain(&mut self, has_pending: &AtomicBool) -> Option<(Vec<K>, PendingBatch<V, E>, bool)> {
+        let (_, effect) = pending_queue_transition(self.phase(), PendingQueueEvent::Drain)
+            .expect("Drain is valid in every PendingQueuePhase");
+        match effect {
+            PendingQueueEffect::Nothing => None,
+            PendingQueueEffect::DrainAndClearHasPending => {
+                let Self::Open {
+                    batch,
+                    keys,
+                    may_have_dups,
+                } = std::mem::replace(self, Self::Empty)
+                else {
+                    unreachable!("DrainAndClearHasPending only occurs in Open phase");
+                };
+                has_pending.store(false, Ordering::Release);
+                Some((keys, batch, may_have_dups))
+            }
+            _ => unreachable!("Drain only does Nothing or DrainAndClearHasPending"),
+        }
+    }
+
+    #[inline]
+    fn drop_for_loader(&mut self, has_pending: &AtomicBool) -> Option<PendingBatch<V, E>> {
+        let (_, effect) = pending_queue_transition(self.phase(), PendingQueueEvent::LoaderDropped)
+            .expect("LoaderDropped is valid in every PendingQueuePhase");
+        match effect {
+            PendingQueueEffect::Nothing => None,
+            PendingQueueEffect::AbortAndClearHasPending => {
+                let Self::Open { batch, .. } = std::mem::replace(self, Self::Empty) else {
+                    unreachable!("AbortAndClearHasPending only occurs in Open phase");
+                };
+                has_pending.store(false, Ordering::Release);
+                Some(batch)
+            }
+            _ => unreachable!("LoaderDropped only does Nothing or AbortAndClearHasPending"),
+        }
+    }
+}
+
+/// Zero-allocation RAII transaction guard ensuring multi-key enqueues
+/// (`load_many`, `load_many_ordered`) are atomic across unwinds (`iter.next()`,
+/// `K::clone()`, `K::hash()`, `K::eq()`, `V::clone()`, overflow) and
+/// synchronous cached-error early returns.
+struct PendingTx<'a, K: Eq + Hash, V, E> {
+    state: &'a mut LoaderState<K, V, E>,
+    has_pending: &'a AtomicBool,
+    initial_len: usize,
+    initial_may_have_dups: bool,
+    committed: bool,
+}
+
+impl<'a, K: Eq + Hash, V, E> PendingTx<'a, K, V, E> {
+    #[inline]
+    fn begin(state: &'a mut LoaderState<K, V, E>, has_pending: &'a AtomicBool) -> Self {
+        let initial_len = state.pending.len();
+        let initial_may_have_dups = state.pending.may_have_dups();
+        Self {
+            state,
+            has_pending,
+            initial_len,
+            initial_may_have_dups,
+            committed: false,
+        }
+    }
+
+    #[inline]
+    fn commit(mut self) {
+        self.committed = true;
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn rollback(&mut self) {
+        if self.state.pending.len() <= self.initial_len {
+            if self.initial_len == 0 {
+                let (_, effect) = pending_queue_transition(
+                    self.state.pending.phase(),
+                    PendingQueueEvent::RollbackToEmpty,
+                )
+                .expect("RollbackToEmpty is valid in every phase");
+                debug_assert_eq!(effect, PendingQueueEffect::Nothing);
+            }
+            return;
+        }
+
+        let event = if self.initial_len == 0 {
+            PendingQueueEvent::RollbackToEmpty
+        } else {
+            PendingQueueEvent::RollbackKeepOpen
+        };
+        let (_, effect) = pending_queue_transition(self.state.pending.phase(), event)
+            .expect("rollback event valid on non-empty Open queue");
+
+        if let PendingQueue::Open { keys, .. } = &mut self.state.pending {
+            match &mut self.state.index {
+                KeyIndex::Cached(cache) => {
+                    for key in keys.drain(self.initial_len..) {
+                        cache.remove(&key);
+                    }
+                }
+                KeyIndex::UncachedDedup(pending_index) => {
+                    for key in keys.drain(self.initial_len..) {
+                        pending_index.remove(&key);
+                    }
+                }
+                KeyIndex::Uncached => {
+                    keys.truncate(self.initial_len);
+                }
+            }
+        }
+
+        match effect {
+            PendingQueueEffect::CloseAndClearHasPending => {
+                let PendingQueue::Open { batch, .. } =
+                    std::mem::replace(&mut self.state.pending, PendingQueue::Empty)
+                else {
+                    unreachable!("CloseAndClearHasPending only occurs in Open phase");
+                };
+                if matches!(self.state.index, KeyIndex::Cached(_)) {
+                    self.state.batches.pop_last(batch.id);
+                }
+                self.has_pending.store(false, Ordering::Release);
+            }
+            PendingQueueEffect::TruncateOpen => {
+                if let PendingQueue::Open { may_have_dups, .. } = &mut self.state.pending {
+                    *may_have_dups = self.initial_may_have_dups;
+                }
+            }
+            _ => unreachable!("Open rollback only closes or truncates"),
+        }
+    }
+}
+
+impl<K: Eq + Hash, V, E> Drop for PendingTx<'_, K, V, E> {
+    #[inline]
+    fn drop(&mut self) {
+        if !self.committed {
+            self.rollback();
+        }
+    }
+}
+
 struct LoaderState<K, V, E> {
     /// Mode-specific lookup table (`cache` when caching, `pending_index` when
     /// uncached+dedup, empty when uncached+non-dedup).
@@ -245,11 +625,8 @@ struct LoaderState<K, V, E> {
     /// whenever priming is not used, keeping `cache` entries 8 bytes and drop-free
     /// while preserving single-lookup inline reads for primed keys.
     primed: FastHashMap<K, Option<V>>,
-    pending_keys: Vec<K>,
-    pending_batch: Option<PendingBatch<V, E>>,
-    /// True if `pending_keys` may contain duplicate keys (either deduplication is
-    /// disabled or a pending key was cleared from the cache before dispatch).
-    pending_may_have_dups: bool,
+    /// Explicit pending-queue state (`Empty` vs `Open { batch, keys, may_have_dups }`).
+    pending: PendingQueue<K, V, E>,
     /// Monotonically incremented whenever a batch-backed `CacheEntry` is removed
     /// or overwritten. Written only by [`LoaderState::entry_evicted`] and `clear_all`.
     cache_mutation_epoch: u64,
@@ -269,9 +646,7 @@ impl<K, V, E> LoaderState<K, V, E> {
             index,
             batches: BatchTable::new(),
             primed: HashMap::with_hasher(hasher),
-            pending_keys: Vec::new(),
-            pending_batch: None,
-            pending_may_have_dups: false,
+            pending: PendingQueue::Empty,
             cache_mutation_epoch: 0,
         }
     }
@@ -284,7 +659,7 @@ impl<K, V, E> LoaderState<K, V, E> {
         }
         match entry {
             None => KeyPhase::Absent,
-            Some(e) => match &self.pending_batch {
+            Some(e) => match self.pending.open_batch() {
                 Some(pb) if pb.id == e.batch_id => KeyPhase::Queued,
                 _ => KeyPhase::Dispatched,
             },
@@ -293,7 +668,7 @@ impl<K, V, E> LoaderState<K, V, E> {
 
     /// Account for one key's entry leaving the cache. Every per-key eviction
     /// goes through here, so [`transition`] alone decides what happens to
-    /// `cache_mutation_epoch` and `pending_may_have_dups`.
+    /// `cache_mutation_epoch` and `pending.may_have_dups`.
     #[inline]
     fn entry_evicted(&mut self, evicted: Option<CacheEntry>, was_primed: bool, eviction: Eviction) {
         let (_, effects) = transition(self.phase_of(evicted, was_primed), eviction);
@@ -301,81 +676,9 @@ impl<K, V, E> LoaderState<K, V, E> {
             self.cache_mutation_epoch = self.cache_mutation_epoch.wrapping_add(1);
         }
         if effects.mark_dups {
-            self.pending_may_have_dups = true;
+            self.pending.mark_may_have_dups();
         }
     }
-}
-
-#[cold]
-#[inline(never)]
-fn init_cached_batch<V, E>(
-    pending_batch: &mut Option<PendingBatch<V, E>>,
-    batches: &mut BatchTable<V, E>,
-    cache_mutation_epoch: u64,
-    chunk_layout: ChunkLayout,
-    has_pending: &AtomicBool,
-) {
-    let b = Arc::new(Batch::new(chunk_layout));
-    let id = batches.push(Arc::clone(&b));
-    *pending_batch = Some(PendingBatch {
-        id,
-        epoch: cache_mutation_epoch,
-        batch: b,
-    });
-    has_pending.store(true, Ordering::Release);
-}
-
-#[inline]
-fn ensure_cached_batch<'a, V, E>(
-    pending_batch: &'a mut Option<PendingBatch<V, E>>,
-    batches: &mut BatchTable<V, E>,
-    cache_mutation_epoch: u64,
-    chunk_layout: ChunkLayout,
-    has_pending: &AtomicBool,
-) -> (u32, &'a Arc<Batch<V, E>>) {
-    if pending_batch.is_none() {
-        init_cached_batch(
-            pending_batch,
-            batches,
-            cache_mutation_epoch,
-            chunk_layout,
-            has_pending,
-        );
-    }
-    let pb = pending_batch
-        .as_ref()
-        .expect("pending_batch initialized above");
-    (pb.id, &pb.batch)
-}
-
-#[cold]
-#[inline(never)]
-fn init_uncached_batch<V, E>(
-    pending_batch: &mut Option<PendingBatch<V, E>>,
-    chunk_layout: ChunkLayout,
-    has_pending: &AtomicBool,
-) {
-    *pending_batch = Some(PendingBatch {
-        id: 0,
-        epoch: 0,
-        batch: Arc::new(Batch::new(chunk_layout)),
-    });
-    has_pending.store(true, Ordering::Release);
-}
-
-#[inline]
-fn ensure_uncached_batch<'a, V, E>(
-    pending_batch: &'a mut Option<PendingBatch<V, E>>,
-    chunk_layout: ChunkLayout,
-    has_pending: &AtomicBool,
-) -> &'a Arc<Batch<V, E>> {
-    if pending_batch.is_none() {
-        init_uncached_batch(pending_batch, chunk_layout, has_pending);
-    }
-    &pending_batch
-        .as_ref()
-        .expect("pending_batch initialized above")
-        .batch
 }
 
 struct LoaderInner<L: BatchLoader> {
@@ -394,7 +697,7 @@ impl<L: BatchLoader> Drop for LoaderInner<L> {
             .state
             .get_mut()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(pending) = state.pending_batch.take() {
+        if let Some(pending) = state.pending.drop_for_loader(&self.has_pending) {
             let (_, effect) = batch_transition(BatchPhase::Queued, BatchEvent::LoaderDropped);
             if effect == BatchEffect::Abort {
                 pending.batch.abort_unresolved();
@@ -437,7 +740,7 @@ where
         f.debug_struct("DataLoader")
             .field("config", &self.inner.config)
             .field("cache_len", &cache_len)
-            .field("pending_len", &state.pending_keys.len())
+            .field("pending_len", &state.pending.len())
             .finish_non_exhaustive()
     }
 }
@@ -503,7 +806,8 @@ where
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
+        let tx = PendingTx::begin(&mut state_guard, &self.inner.has_pending);
+        let state = &mut *tx.state;
 
         let chunk_layout = self.inner.config.chunk_layout();
         let many_state = match &mut state.index {
@@ -511,12 +815,11 @@ where
                 if cache.is_empty() && state.primed.is_empty() {
                     load_many_cached_cold(
                         cache,
-                        &mut state.pending_keys,
-                        &mut state.pending_batch,
+                        &mut state.pending,
                         &mut state.batches,
                         state.cache_mutation_epoch,
                         chunk_layout,
-                        &self.inner.has_pending,
+                        tx.has_pending,
                         iter,
                         lower,
                     )
@@ -524,12 +827,11 @@ where
                     load_many_cached_warm(
                         cache,
                         &state.primed,
-                        &mut state.pending_keys,
-                        &mut state.pending_batch,
+                        &mut state.pending,
                         &mut state.batches,
                         state.cache_mutation_epoch,
                         chunk_layout,
-                        &self.inner.has_pending,
+                        tx.has_pending,
                         iter,
                         lower,
                     )
@@ -537,23 +839,24 @@ where
             }
             KeyIndex::UncachedDedup(pending_index) => load_many_uncached_dedup(
                 pending_index,
-                &mut state.pending_keys,
-                &mut state.pending_batch,
+                &mut state.pending,
                 chunk_layout,
-                &self.inner.has_pending,
+                tx.has_pending,
                 iter,
                 lower,
             ),
             KeyIndex::Uncached => load_many_uncached_no_dedup(
-                &mut state.pending_keys,
-                &mut state.pending_batch,
-                &mut state.pending_may_have_dups,
+                &mut state.pending,
                 chunk_layout,
-                &self.inner.has_pending,
+                tx.has_pending,
                 iter,
                 lower,
             ),
         };
+
+        if !matches!(many_state, LoadManyState::Ready(Err(_))) {
+            tx.commit();
+        }
 
         LoadManyFuture::new(many_state)
     }
@@ -572,7 +875,8 @@ where
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let state = &mut *state_guard;
+        let tx = PendingTx::begin(&mut state_guard, &self.inner.has_pending);
+        let state = &mut *tx.state;
 
         let chunk_layout = self.inner.config.chunk_layout();
         let ordered_state = match &mut state.index {
@@ -580,12 +884,11 @@ where
                 if cache.is_empty() && state.primed.is_empty() {
                     load_many_ordered_cached_cold(
                         cache,
-                        &mut state.pending_keys,
-                        &mut state.pending_batch,
+                        &mut state.pending,
                         &mut state.batches,
                         state.cache_mutation_epoch,
                         chunk_layout,
-                        &self.inner.has_pending,
+                        tx.has_pending,
                         iter,
                         lower,
                     )
@@ -593,12 +896,11 @@ where
                     load_many_ordered_cached_warm(
                         cache,
                         &state.primed,
-                        &mut state.pending_keys,
-                        &mut state.pending_batch,
+                        &mut state.pending,
                         &mut state.batches,
                         state.cache_mutation_epoch,
                         chunk_layout,
-                        &self.inner.has_pending,
+                        tx.has_pending,
                         iter,
                         lower,
                     )
@@ -606,23 +908,24 @@ where
             }
             KeyIndex::UncachedDedup(pending_index) => load_many_ordered_uncached_dedup(
                 pending_index,
-                &mut state.pending_keys,
-                &mut state.pending_batch,
+                &mut state.pending,
                 chunk_layout,
-                &self.inner.has_pending,
+                tx.has_pending,
                 iter,
                 lower,
             ),
             KeyIndex::Uncached => load_many_ordered_uncached_no_dedup(
-                &mut state.pending_keys,
-                &mut state.pending_batch,
-                &mut state.pending_may_have_dups,
+                &mut state.pending,
                 chunk_layout,
-                &self.inner.has_pending,
+                tx.has_pending,
                 iter,
                 lower,
             ),
         };
+
+        if !matches!(ordered_state, LoadManyOrderedState::Ready(Err(_))) {
+            tx.commit();
+        }
 
         LoadManyOrderedFuture::new(ordered_state)
     }
@@ -640,13 +943,14 @@ where
                 {
                     return LoadFuture::ready(Ok(val.clone()));
                 }
-                if cache.capacity() == 0 {
-                    reserve_initial_cached(cache, &mut state.pending_keys);
+                let initial_cap = usize::from(cache.capacity() == 0) * 32;
+                if initial_cap > 0 {
+                    reserve_initial_cached(cache);
                 }
                 match cache.entry(key) {
                     Entry::Occupied(occ) => {
                         let entry = *occ.get();
-                        if let Some(pb) = &state.pending_batch
+                        if let Some(pb) = state.pending.open_batch()
                             && pb.id == entry.batch_id
                         {
                             LoadFuture::pending(Arc::clone(&pb.batch), entry.slot_idx)
@@ -660,20 +964,27 @@ where
                         }
                     }
                     Entry::Vacant(vac) => {
-                        let slot_idx = next_slot_idx(state.pending_keys.len());
-                        let (batch_id, batch_ref) = ensure_cached_batch(
-                            &mut state.pending_batch,
+                        let slot_idx = next_slot_idx(state.pending.len());
+                        // Clone BEFORE opening the batch so a panicking `K::clone()`
+                        // leaves `PendingQueue`, `BatchTable`, `cache`, and `has_pending`
+                        // completely untouched.
+                        let key_for_pending = vac.key().clone();
+                        let (batch_id, batch_ref) = state.pending.push_cached(
+                            key_for_pending,
                             &mut state.batches,
                             state.cache_mutation_epoch,
                             self.inner.config.chunk_layout(),
                             &self.inner.has_pending,
+                            initial_cap,
                         );
                         let batch = Arc::clone(batch_ref);
-                        state.pending_keys.push(vac.key().clone());
                         vac.insert(CacheEntry::batch(batch_id, slot_idx));
                         let len = cache.len();
-                        if len >= 28 && len == cache.capacity() {
-                            grow_cached_4x(cache, &mut state.pending_keys, len);
+                        if len >= 28
+                            && len == cache.capacity()
+                            && let Some(pending_keys) = state.pending.keys_mut()
+                        {
+                            grow_cached_4x(cache, pending_keys, len);
                         }
                         LoadFuture::pending(batch, slot_idx)
                     }
@@ -681,45 +992,53 @@ where
             }
             KeyIndex::UncachedDedup(pending_index) => {
                 let chunk_layout = self.inner.config.chunk_layout();
-                if pending_index.capacity() == 0 {
-                    reserve_initial_uncached_dedup(pending_index, &mut state.pending_keys);
+                let initial_cap = usize::from(pending_index.capacity() == 0) * 32;
+                if initial_cap > 0 {
+                    reserve_initial_uncached_dedup(pending_index);
                 }
                 match pending_index.entry(key) {
                     Entry::Occupied(occ) => {
                         let slot_idx = *occ.get();
-                        let batch = ensure_uncached_batch(
-                            &mut state.pending_batch,
-                            chunk_layout,
-                            &self.inner.has_pending,
-                        );
-                        LoadFuture::pending(Arc::clone(batch), slot_idx)
+                        let pb = state
+                            .pending
+                            .open_batch()
+                            .expect("pending batch must be open when pending_index is occupied");
+                        LoadFuture::pending(Arc::clone(&pb.batch), slot_idx)
                     }
                     Entry::Vacant(vac) => {
-                        let slot_idx = next_slot_idx(state.pending_keys.len());
-                        let batch = Arc::clone(ensure_uncached_batch(
-                            &mut state.pending_batch,
+                        let slot_idx = next_slot_idx(state.pending.len());
+                        // Clone BEFORE opening the batch so a panicking `K::clone()`
+                        // leaves `PendingQueue`, `pending_index`, and `has_pending`
+                        // completely untouched.
+                        let key_for_pending = vac.key().clone();
+                        let batch = Arc::clone(state.pending.push_uncached(
+                            key_for_pending,
+                            false,
+                            initial_cap,
                             chunk_layout,
                             &self.inner.has_pending,
                         ));
-                        state.pending_keys.push(vac.key().clone());
                         vac.insert(slot_idx);
                         let len = pending_index.len();
-                        if len >= 28 && len == pending_index.capacity() {
-                            grow_uncached_dedup_4x(pending_index, &mut state.pending_keys, len);
+                        if len >= 28
+                            && len == pending_index.capacity()
+                            && let Some(pending_keys) = state.pending.keys_mut()
+                        {
+                            grow_uncached_dedup_4x(pending_index, pending_keys, len);
                         }
                         LoadFuture::pending(batch, slot_idx)
                     }
                 }
             }
             KeyIndex::Uncached => {
-                let slot_idx = next_slot_idx(state.pending_keys.len());
-                let batch = Arc::clone(ensure_uncached_batch(
-                    &mut state.pending_batch,
+                let slot_idx = next_slot_idx(state.pending.len());
+                let batch = Arc::clone(state.pending.push_uncached(
+                    key,
+                    true,
+                    0,
                     self.inner.config.chunk_layout(),
                     &self.inner.has_pending,
                 ));
-                state.pending_may_have_dups = true;
-                state.pending_keys.push(key);
                 LoadFuture::pending(batch, slot_idx)
             }
         }
@@ -857,9 +1176,7 @@ where
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let state = &mut *state_guard;
-        if !state.pending_keys.is_empty() {
-            state.pending_may_have_dups = true;
-        }
+        state.pending.mark_may_have_dups();
         let had_cache = state.index.cache().is_some_and(|c| !c.is_empty());
         if had_cache || !state.primed.is_empty() {
             state.cache_mutation_epoch = state.cache_mutation_epoch.wrapping_add(1);
@@ -869,7 +1186,7 @@ where
             state.primed.clear();
         }
         let pending = if self.inner.config.caching {
-            state.pending_batch.as_mut()
+            state.pending.open_batch_mut()
         } else {
             None
         };
@@ -904,7 +1221,7 @@ where
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        state.pending_keys.len()
+        state.pending.len()
     }
 
     /// Dispatch all currently queued keys to the underlying [`BatchLoader`].
@@ -1007,22 +1324,18 @@ where
                 .state
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            if state.pending_keys.is_empty() {
-                self.inner.has_pending.store(false, Ordering::Release);
+            let Some((
+                keys,
+                PendingBatch {
+                    id: batch_id,
+                    epoch: batch_epoch,
+                    batch,
+                },
+                may_have_dups,
+            )) = state.pending.drain(&self.inner.has_pending)
+            else {
                 return 0;
-            }
-            let keys = std::mem::take(&mut state.pending_keys);
-            let PendingBatch {
-                id: batch_id,
-                epoch: batch_epoch,
-                batch,
-            } = state
-                .pending_batch
-                .take()
-                .expect("pending_batch must exist when pending_keys is non-empty");
-            self.inner.has_pending.store(false, Ordering::Release);
-            let may_have_dups = state.pending_may_have_dups;
-            state.pending_may_have_dups = false;
+            };
             let pending_index = match &mut state.index {
                 KeyIndex::UncachedDedup(map) if !map.is_empty() => {
                     let hasher = *map.hasher();
@@ -1089,17 +1402,11 @@ where
 
 #[cold]
 #[inline(never)]
-fn reserve_initial_cached<K: Eq + Hash>(
-    cache: &mut FastHashMap<K, CacheEntry>,
-    pending_keys: &mut Vec<K>,
-) {
+fn reserve_initial_cached<K: Eq + Hash>(cache: &mut FastHashMap<K, CacheEntry>) {
     // 32 buckets (cap 28) is 544 bytes with 8-byte CacheEntry — avoids an immediate
-    // 16 -> 32 rehash for batches larger than 14 keys. Match `pending_keys` to 32
-    // so neither structure grows before key #29.
+    // 16 -> 32 rehash for batches larger than 14 keys. `PendingQueue::push_cached`
+    // opens `keys` with capacity 32 so neither structure grows before key #29.
     cache.reserve(28);
-    if pending_keys.capacity() == 0 {
-        pending_keys.reserve(32);
-    }
 }
 
 #[cold]
@@ -1127,14 +1434,8 @@ fn grow_cached_4x<K: Eq + Hash>(
 
 #[cold]
 #[inline(never)]
-fn reserve_initial_uncached_dedup<K: Eq + Hash>(
-    pending_index: &mut FastHashMap<K, u32>,
-    pending_keys: &mut Vec<K>,
-) {
+fn reserve_initial_uncached_dedup<K: Eq + Hash>(pending_index: &mut FastHashMap<K, u32>) {
     pending_index.reserve(28);
-    if pending_keys.capacity() == 0 {
-        pending_keys.reserve(32);
-    }
 }
 
 #[cold]
@@ -1217,8 +1518,7 @@ impl<K, V, E> LoadManyAcc<K, V, E> {
 #[allow(clippy::too_many_arguments)]
 fn load_many_cached_cold<K, V, E, I>(
     cache: &mut FastHashMap<K, CacheEntry>,
-    pending_keys: &mut Vec<K>,
-    pending_batch: &mut Option<PendingBatch<V, E>>,
+    pending: &mut PendingQueue<K, V, E>,
     batches: &mut BatchTable<V, E>,
     cache_mutation_epoch: u64,
     chunk_layout: ChunkLayout,
@@ -1230,13 +1530,14 @@ where
     K: Eq + Hash + Clone,
     I: Iterator<Item = K>,
 {
-    let start_slot = next_slot_idx(pending_keys.len());
+    let start_slot = next_slot_idx(pending.len());
     let mut keys_vec = Vec::with_capacity(lower.min(64));
-    if lower > 0 {
-        cache.reserve(lower.min(28));
-        pending_keys.reserve(lower.min(28));
+    let init_cap = lower.min(28);
+    if init_cap > 0 {
+        cache.reserve(init_cap);
+        pending.reserve_if_open(init_cap);
     }
-    let mut batch: Option<(u32, Arc<Batch<V, E>>)> = None;
+    let mut batch: Option<Arc<Batch<V, E>>> = None;
     let mut seen = 0usize;
     let mut unique = 0usize;
     for key in iter {
@@ -1245,34 +1546,37 @@ where
         // enqueued earlier in this `load_many` call and is already in `keys_vec`.
         if let Entry::Vacant(vac) = cache.entry(key) {
             unique += 1;
-            let slot_idx = next_slot_idx(pending_keys.len());
-            let (batch_id, _) = batch.get_or_insert_with(|| {
-                let (id, b) = ensure_cached_batch(
-                    pending_batch,
-                    batches,
-                    cache_mutation_epoch,
-                    chunk_layout,
-                    has_pending,
-                );
-                (id, Arc::clone(b))
-            });
+            let slot_idx = next_slot_idx(pending.len());
+            // Clone BEFORE opening/mutating `pending` so a panicking `K::clone()`
+            // leaves the queue unchanged before `PendingTx` rolls back prior keys.
+            let key_for_keys_vec = vac.key().clone();
             let key_for_pending = vac.key().clone();
-            pending_keys.push(vac.key().clone());
-            vac.insert(CacheEntry::batch(*batch_id, slot_idx));
-            keys_vec.push(key_for_pending);
+            let (batch_id, batch_ref) = pending.push_cached(
+                key_for_pending,
+                batches,
+                cache_mutation_epoch,
+                chunk_layout,
+                has_pending,
+                init_cap,
+            );
+            if batch.is_none() {
+                batch = Some(Arc::clone(batch_ref));
+            }
+            vac.insert(CacheEntry::batch(batch_id, slot_idx));
+            keys_vec.push(key_for_keys_vec);
             // Adaptively reserve right at the initial 28-entry capacity boundary
             // (before key #29 would trigger a throwaway 32 -> 64 rehash) for large
             // mostly-unique batches without over-allocating high-duplication inputs.
             if seen == 28 && unique >= 25 && lower > 28 {
                 let remaining = lower - 28;
-                pending_keys.reserve(remaining);
+                pending.reserve_if_open(remaining);
                 cache.reserve(remaining);
                 keys_vec.reserve(remaining);
             }
         }
     }
     match batch {
-        Some((_, batch)) => LoadManyState::SingleContiguous {
+        Some(batch) => LoadManyState::SingleContiguous {
             batch,
             start_slot,
             keys: keys_vec,
@@ -1287,8 +1591,7 @@ where
 #[allow(clippy::too_many_arguments)]
 fn load_many_cached_warm_miss<K, V, E>(
     cache: &mut FastHashMap<K, CacheEntry>,
-    pending_keys: &mut Vec<K>,
-    pending_batch: &mut Option<PendingBatch<V, E>>,
+    pending: &mut PendingQueue<K, V, E>,
     batches: &mut BatchTable<V, E>,
     cache_mutation_epoch: u64,
     chunk_layout: ChunkLayout,
@@ -1296,27 +1599,50 @@ fn load_many_cached_warm_miss<K, V, E>(
     key: K,
     lower: usize,
     reserved_miss: &mut bool,
-    pending: &mut LoadManyAcc<K, V, E>,
+    pending_acc: &mut LoadManyAcc<K, V, E>,
 ) where
     K: Eq + Hash + Clone,
 {
-    if !*reserved_miss && lower > 1 {
+    let remaining_hint = if !*reserved_miss && lower > 1 {
         *reserved_miss = true;
-        let remaining_hint = lower.saturating_sub(1);
-        pending_keys.reserve(remaining_hint);
-        cache.reserve(remaining_hint);
+        let hint = lower.saturating_sub(1);
+        pending.reserve_if_open(hint);
+        cache.reserve(hint);
+        hint
+    } else {
+        0
+    };
+    let slot_idx = next_slot_idx(pending.len());
+    // Clone both copies and look up the vacant bucket BEFORE pushing to
+    // `pending` so neither a panicking `K::clone()` nor a panicking `Hash`/`Eq`
+    // can ever leave a key in `pending` absent from `cache`.
+    let key_for_pending = key.clone();
+    let key_for_cache = key.clone();
+    match cache.entry(key_for_cache) {
+        Entry::Vacant(vac) => {
+            let (batch_id, batch_ref) = pending.push_cached(
+                key_for_pending,
+                batches,
+                cache_mutation_epoch,
+                chunk_layout,
+                has_pending,
+                remaining_hint,
+            );
+            vac.insert(CacheEntry::batch(batch_id, slot_idx));
+            pending_acc.push_batch_slot(key, batch_ref, slot_idx, lower);
+        }
+        Entry::Occupied(occ) => {
+            let entry = *occ.get();
+            if let Some(pb) = pending.open_batch()
+                && pb.id == entry.batch_id
+            {
+                pending_acc.push_batch_slot(key, &pb.batch, entry.slot_idx, lower);
+            } else {
+                let batch = batches.get(entry.batch_id);
+                pending_acc.push_batch_slot(key, batch, entry.slot_idx, lower);
+            }
+        }
     }
-    let slot_idx = next_slot_idx(pending_keys.len());
-    let (batch_id, batch_ref) = ensure_cached_batch(
-        pending_batch,
-        batches,
-        cache_mutation_epoch,
-        chunk_layout,
-        has_pending,
-    );
-    pending_keys.push(key.clone());
-    cache.insert(key.clone(), CacheEntry::batch(batch_id, slot_idx));
-    pending.push_batch_slot(key, batch_ref, slot_idx, lower);
 }
 
 #[inline]
@@ -1324,8 +1650,7 @@ fn load_many_cached_warm_miss<K, V, E>(
 fn load_many_cached_warm<K, V, E, I>(
     cache: &mut FastHashMap<K, CacheEntry>,
     primed: &FastHashMap<K, Option<V>>,
-    pending_keys: &mut Vec<K>,
-    pending_batch: &mut Option<PendingBatch<V, E>>,
+    pending: &mut PendingQueue<K, V, E>,
     batches: &mut BatchTable<V, E>,
     cache_mutation_epoch: u64,
     chunk_layout: ChunkLayout,
@@ -1340,7 +1665,7 @@ where
     I: Iterator<Item = K>,
 {
     let mut results = HashMap::new();
-    let mut pending = LoadManyAcc::Empty;
+    let mut pending_acc = LoadManyAcc::Empty;
     let mut results_reserved = false;
     let mut reserved_miss = false;
     let has_primed = !primed.is_empty();
@@ -1363,8 +1688,7 @@ where
             }
             load_many_cached_warm_miss(
                 cache,
-                pending_keys,
-                pending_batch,
+                pending,
                 batches,
                 cache_mutation_epoch,
                 chunk_layout,
@@ -1372,7 +1696,7 @@ where
                 key,
                 lower,
                 &mut reserved_miss,
-                &mut pending,
+                &mut pending_acc,
             );
             break;
         }
@@ -1390,10 +1714,10 @@ where
             continue;
         }
         if let Some(&entry) = cache.get(&key) {
-            if let Some(pb) = &*pending_batch
+            if let Some(pb) = pending.open_batch()
                 && pb.id == entry.batch_id
             {
-                pending.push_batch_slot(key, &pb.batch, entry.slot_idx, lower);
+                pending_acc.push_batch_slot(key, &pb.batch, entry.slot_idx, lower);
             } else {
                 let batch = batches.get(entry.batch_id);
                 if let Some(res) = batch.try_read_fast(entry.slot_idx) {
@@ -1411,7 +1735,7 @@ where
                         }
                     }
                 } else {
-                    pending.push_batch_slot(key, batch, entry.slot_idx, lower);
+                    pending_acc.push_batch_slot(key, batch, entry.slot_idx, lower);
                 }
             }
             continue;
@@ -1419,8 +1743,7 @@ where
 
         load_many_cached_warm_miss(
             cache,
-            pending_keys,
-            pending_batch,
+            pending,
             batches,
             cache_mutation_epoch,
             chunk_layout,
@@ -1428,18 +1751,17 @@ where
             key,
             lower,
             &mut reserved_miss,
-            &mut pending,
+            &mut pending_acc,
         );
     }
 
-    pending.into_state(results)
+    pending_acc.into_state(results)
 }
 
 #[inline]
 fn load_many_uncached_dedup<K, V, E, I>(
     pending_index: &mut FastHashMap<K, u32>,
-    pending_keys: &mut Vec<K>,
-    pending_batch: &mut Option<PendingBatch<V, E>>,
+    pending: &mut PendingQueue<K, V, E>,
     chunk_layout: ChunkLayout,
     has_pending: &AtomicBool,
     iter: I,
@@ -1450,11 +1772,11 @@ where
     I: Iterator<Item = K>,
 {
     if lower > 0 {
-        pending_keys.reserve(lower);
+        pending.reserve_if_open(lower);
         pending_index.reserve(lower);
     }
     if pending_index.is_empty() {
-        let start_slot = next_slot_idx(pending_keys.len());
+        let start_slot = next_slot_idx(pending.len());
         let mut keys_vec = Vec::with_capacity(lower.min(64));
         let mut batch: Option<Arc<Batch<V, E>>> = None;
         let mut seen = 0usize;
@@ -1463,18 +1785,18 @@ where
             seen += 1;
             if let Entry::Vacant(vac) = pending_index.entry(key) {
                 unique += 1;
-                let slot_idx = next_slot_idx(pending_keys.len());
-                batch.get_or_insert_with(|| {
-                    Arc::clone(ensure_uncached_batch(
-                        pending_batch,
-                        chunk_layout,
-                        has_pending,
-                    ))
-                });
+                let slot_idx = next_slot_idx(pending.len());
+                // Clone BEFORE opening/pushing so a panicking `K::clone()`
+                // leaves the queue unchanged.
+                let key_for_keys_vec = vac.key().clone();
                 let key_for_pending = vac.key().clone();
-                pending_keys.push(vac.key().clone());
+                let batch_ref =
+                    pending.push_uncached(key_for_pending, false, lower, chunk_layout, has_pending);
+                if batch.is_none() {
+                    batch = Some(Arc::clone(batch_ref));
+                }
                 vac.insert(slot_idx);
-                keys_vec.push(key_for_pending);
+                keys_vec.push(key_for_keys_vec);
                 if seen == 28 && unique >= 25 && lower > 64 {
                     keys_vec.reserve(lower - 28);
                 }
@@ -1491,71 +1813,87 @@ where
         };
     }
 
+    let open_batch = Arc::clone(
+        &pending
+            .open_batch()
+            .expect("pending batch must be open when pending_index is non-empty")
+            .batch,
+    );
     let mut entries = Vec::with_capacity(lower);
-    let mut batch: Option<Arc<Batch<V, E>>> = None;
     for key in iter {
         let slot_idx = if let Some(&idx) = pending_index.get(&key) {
             idx
         } else {
-            let idx = next_slot_idx(pending_keys.len());
-            pending_keys.push(key.clone());
-            pending_index.insert(key.clone(), idx);
-            idx
+            let idx = next_slot_idx(pending.len());
+            // Clone both copies and claim the vacant slot BEFORE pushing to
+            // `pending` so neither `K::clone()` nor `Hash`/`Eq` panics can
+            // desynchronize `pending` and `pending_index`.
+            let key_for_pending = key.clone();
+            let key_for_index = key.clone();
+            match pending_index.entry(key_for_index) {
+                Entry::Occupied(occ) => *occ.get(),
+                Entry::Vacant(vac) => {
+                    pending.push_uncached(key_for_pending, false, lower, chunk_layout, has_pending);
+                    vac.insert(idx);
+                    idx
+                }
+            }
         };
-        batch.get_or_insert_with(|| {
-            Arc::clone(ensure_uncached_batch(
-                pending_batch,
-                chunk_layout,
-                has_pending,
-            ))
-        });
         entries.push((key, slot_idx));
     }
-    match batch {
-        Some(batch) => LoadManyState::SingleIndexed {
-            batch,
+    if entries.is_empty() {
+        LoadManyState::Ready(Ok(HashMap::new()))
+    } else {
+        LoadManyState::SingleIndexed {
+            batch: open_batch,
             entries,
             waiter: SlotWaiter::UNREGISTERED,
             results: HashMap::new(),
-        },
-        None => LoadManyState::Ready(Ok(HashMap::new())),
+        }
     }
 }
 
 #[inline]
 fn load_many_uncached_no_dedup<K, V, E, I>(
-    pending_keys: &mut Vec<K>,
-    pending_batch: &mut Option<PendingBatch<V, E>>,
-    pending_may_have_dups: &mut bool,
+    pending: &mut PendingQueue<K, V, E>,
     chunk_layout: ChunkLayout,
     has_pending: &AtomicBool,
-    iter: I,
+    mut iter: I,
     lower: usize,
 ) -> LoadManyState<K, V, E>
 where
     K: Eq + Hash + Clone,
     I: Iterator<Item = K>,
 {
-    if lower > 0 {
-        pending_keys.reserve(lower);
-    }
-    let start_slot = next_slot_idx(pending_keys.len());
+    let Some(first) = iter.next() else {
+        return LoadManyState::Ready(Ok(HashMap::new()));
+    };
+    let start_slot = next_slot_idx(pending.len());
     let mut keys_vec = Vec::with_capacity(lower);
+    let first_for_pending = first.clone();
+    let (batch_ref, pending_keys) = pending.push_uncached_and_get_keys(
+        first_for_pending,
+        true,
+        lower,
+        chunk_layout,
+        has_pending,
+    );
+    let batch = Arc::clone(batch_ref);
+    if lower > 1 {
+        pending_keys.reserve(lower - 1);
+    }
+    keys_vec.push(first);
     for key in iter {
-        *pending_may_have_dups = true;
-        pending_keys.push(key.clone());
+        let _ = next_slot_idx(pending_keys.len());
+        let key_for_pending = key.clone();
+        pending_keys.push(key_for_pending);
         keys_vec.push(key);
     }
-    if keys_vec.is_empty() {
-        LoadManyState::Ready(Ok(HashMap::new()))
-    } else {
-        let batch_ref = ensure_uncached_batch(pending_batch, chunk_layout, has_pending);
-        LoadManyState::SingleContiguous {
-            batch: Arc::clone(batch_ref),
-            start_slot,
-            keys: keys_vec,
-            waiter: SlotWaiter::UNREGISTERED,
-        }
+    LoadManyState::SingleContiguous {
+        batch,
+        start_slot,
+        keys: keys_vec,
+        waiter: SlotWaiter::UNREGISTERED,
     }
 }
 
@@ -1789,8 +2127,7 @@ impl<V, E> OrderedAcc<V, E> {
 #[allow(clippy::too_many_arguments)]
 fn load_many_ordered_cached_cold<K, V, E, I>(
     cache: &mut FastHashMap<K, CacheEntry>,
-    pending_keys: &mut Vec<K>,
-    pending_batch: &mut Option<PendingBatch<V, E>>,
+    pending: &mut PendingQueue<K, V, E>,
     batches: &mut BatchTable<V, E>,
     cache_mutation_epoch: u64,
     chunk_layout: ChunkLayout,
@@ -1802,16 +2139,16 @@ where
     K: Eq + Hash + Clone,
     I: Iterator<Item = K>,
 {
-    let start_slot = next_slot_idx(pending_keys.len());
-    if lower > 0 {
-        // Reserve directly for small/medium batches (<= 112 keys) to eliminate
-        // throwaway rehashes/reallocs; for larger inputs reserve 28 and expand
-        // adaptively once uniqueness is observed.
-        let init = if lower <= 112 { lower } else { 28 };
+    let start_slot = next_slot_idx(pending.len());
+    // Reserve directly for small/medium batches (<= 112 keys) to eliminate
+    // throwaway rehashes/reallocs; for larger inputs reserve 28 and expand
+    // adaptively once uniqueness is observed.
+    let init = if lower <= 112 { lower } else { 28 };
+    if init > 0 {
         cache.reserve(init);
-        pending_keys.reserve(init);
+        pending.reserve_if_open(init);
     }
-    let mut batch: Option<(u32, Arc<Batch<V, E>>)> = None;
+    let mut batch: Option<Arc<Batch<V, E>>> = None;
     let mut contiguous_len = 0u32;
     let mut slots: Option<Vec<u32>> = None;
     let mut seen = 0usize;
@@ -1822,22 +2159,24 @@ where
             Entry::Occupied(occ) => occ.get().slot_idx,
             Entry::Vacant(vac) => {
                 unique += 1;
-                let idx = next_slot_idx(pending_keys.len());
-                let (batch_id, _) = batch.get_or_insert_with(|| {
-                    let (id, b) = ensure_cached_batch(
-                        pending_batch,
-                        batches,
-                        cache_mutation_epoch,
-                        chunk_layout,
-                        has_pending,
-                    );
-                    (id, Arc::clone(b))
-                });
-                pending_keys.push(vac.key().clone());
-                vac.insert(CacheEntry::batch(*batch_id, idx));
+                let idx = next_slot_idx(pending.len());
+                // Clone BEFORE opening/mutating `pending`.
+                let key_for_pending = vac.key().clone();
+                let (batch_id, batch_ref) = pending.push_cached(
+                    key_for_pending,
+                    batches,
+                    cache_mutation_epoch,
+                    chunk_layout,
+                    has_pending,
+                    init,
+                );
+                if batch.is_none() {
+                    batch = Some(Arc::clone(batch_ref));
+                }
+                vac.insert(CacheEntry::batch(batch_id, idx));
                 if seen == 28 && unique >= 25 && lower > 112 {
                     let remaining = lower - 28;
-                    pending_keys.reserve(remaining);
+                    pending.reserve_if_open(remaining);
                     cache.reserve(remaining);
                 }
                 idx
@@ -1858,13 +2197,13 @@ where
     }
     match (batch, slots) {
         (None, _) => LoadManyOrderedState::Ready(Ok(Vec::new())),
-        (Some((_, batch)), None) => LoadManyOrderedState::SingleContiguous {
+        (Some(batch), None) => LoadManyOrderedState::SingleContiguous {
             batch,
             start_slot,
             len: contiguous_len,
             waiter: SlotWaiter::UNREGISTERED,
         },
-        (Some((_, batch)), Some(slots)) => LoadManyOrderedState::SingleSlots {
+        (Some(batch), Some(slots)) => LoadManyOrderedState::SingleSlots {
             batch,
             slots,
             waiter: SlotWaiter::UNREGISTERED,
@@ -1877,8 +2216,7 @@ where
 fn load_many_ordered_cached_warm<K, V, E, I>(
     cache: &mut FastHashMap<K, CacheEntry>,
     primed: &FastHashMap<K, Option<V>>,
-    pending_keys: &mut Vec<K>,
-    pending_batch: &mut Option<PendingBatch<V, E>>,
+    pending: &mut PendingQueue<K, V, E>,
     batches: &mut BatchTable<V, E>,
     cache_mutation_epoch: u64,
     chunk_layout: ChunkLayout,
@@ -1901,7 +2239,7 @@ where
             continue;
         }
         if let Some(&entry) = cache.get(&key) {
-            if let Some(pb) = &*pending_batch
+            if let Some(pb) = pending.open_batch()
                 && pb.id == entry.batch_id
             {
                 acc.push_pending(&pb.batch, entry.slot_idx, lower);
@@ -1918,22 +2256,42 @@ where
             }
             continue;
         }
-        if !reserved_miss && lower > 1 {
+        let cap_hint = if !reserved_miss && lower > 1 {
             reserved_miss = true;
-            pending_keys.reserve(lower);
+            pending.reserve_if_open(lower);
             cache.reserve(lower);
+            lower
+        } else {
+            0
+        };
+        let slot_idx = next_slot_idx(pending.len());
+        // Clone and look up the vacant bucket BEFORE opening/mutating `pending`.
+        let key_for_pending = key.clone();
+        match cache.entry(key) {
+            Entry::Vacant(vac) => {
+                let (batch_id, batch_ref) = pending.push_cached(
+                    key_for_pending,
+                    batches,
+                    cache_mutation_epoch,
+                    chunk_layout,
+                    has_pending,
+                    cap_hint,
+                );
+                vac.insert(CacheEntry::batch(batch_id, slot_idx));
+                acc.push_pending(batch_ref, slot_idx, lower);
+            }
+            Entry::Occupied(occ) => {
+                let entry = *occ.get();
+                if let Some(pb) = pending.open_batch()
+                    && pb.id == entry.batch_id
+                {
+                    acc.push_pending(&pb.batch, entry.slot_idx, lower);
+                } else {
+                    let batch = batches.get(entry.batch_id);
+                    acc.push_pending(batch, entry.slot_idx, lower);
+                }
+            }
         }
-        let slot_idx = next_slot_idx(pending_keys.len());
-        let (batch_id, batch_ref) = ensure_cached_batch(
-            pending_batch,
-            batches,
-            cache_mutation_epoch,
-            chunk_layout,
-            has_pending,
-        );
-        pending_keys.push(key.clone());
-        cache.insert(key, CacheEntry::batch(batch_id, slot_idx));
-        acc.push_pending(batch_ref, slot_idx, lower);
     }
     acc.into_state()
 }
@@ -1941,8 +2299,7 @@ where
 #[inline]
 fn load_many_ordered_uncached_dedup<K, V, E, I>(
     pending_index: &mut FastHashMap<K, u32>,
-    pending_keys: &mut Vec<K>,
-    pending_batch: &mut Option<PendingBatch<V, E>>,
+    pending: &mut PendingQueue<K, V, E>,
     chunk_layout: ChunkLayout,
     has_pending: &AtomicBool,
     iter: I,
@@ -1953,21 +2310,28 @@ where
     I: Iterator<Item = K>,
 {
     if lower > 0 {
-        pending_keys.reserve(lower);
+        pending.reserve_if_open(lower);
         pending_index.reserve(lower);
     }
     let mut acc = OrderedAcc::Ready(Vec::new());
     for key in iter {
-        let slot_idx = match pending_index.entry(key) {
-            Entry::Occupied(occ) => *occ.get(),
+        let (batch_ref, slot_idx) = match pending_index.entry(key) {
+            Entry::Occupied(occ) => {
+                let idx = *occ.get();
+                let pb = pending
+                    .open_batch()
+                    .expect("pending batch must be open when pending_index is occupied");
+                (&pb.batch, idx)
+            }
             Entry::Vacant(vac) => {
-                let idx = next_slot_idx(pending_keys.len());
-                pending_keys.push(vac.key().clone());
+                let idx = next_slot_idx(pending.len());
+                let key_for_pending = vac.key().clone();
+                let batch_ref =
+                    pending.push_uncached(key_for_pending, false, lower, chunk_layout, has_pending);
                 vac.insert(idx);
-                idx
+                (batch_ref, idx)
             }
         };
-        let batch_ref = ensure_uncached_batch(pending_batch, chunk_layout, has_pending);
         acc.push_pending(batch_ref, slot_idx, lower);
     }
     acc.into_state()
@@ -1975,38 +2339,37 @@ where
 
 #[inline]
 fn load_many_ordered_uncached_no_dedup<K, V, E, I>(
-    pending_keys: &mut Vec<K>,
-    pending_batch: &mut Option<PendingBatch<V, E>>,
-    pending_may_have_dups: &mut bool,
+    pending: &mut PendingQueue<K, V, E>,
     chunk_layout: ChunkLayout,
     has_pending: &AtomicBool,
-    iter: I,
+    mut iter: I,
     lower: usize,
 ) -> LoadManyOrderedState<V, E>
 where
     K: Eq + Hash + Clone,
     I: Iterator<Item = K>,
 {
-    if lower > 0 {
-        pending_keys.reserve(lower);
+    let Some(first) = iter.next() else {
+        return LoadManyOrderedState::Ready(Ok(Vec::new()));
+    };
+    let start_slot = next_slot_idx(pending.len());
+    let (batch_ref, pending_keys) =
+        pending.push_uncached_and_get_keys(first, true, lower, chunk_layout, has_pending);
+    let batch = Arc::clone(batch_ref);
+    if lower > 1 {
+        pending_keys.reserve(lower - 1);
     }
-    let start_slot = next_slot_idx(pending_keys.len());
-    let mut count = 0u32;
+    let mut count = 1u32;
     for key in iter {
-        *pending_may_have_dups = true;
+        let _ = next_slot_idx(pending_keys.len());
         pending_keys.push(key);
         count += 1;
     }
-    if count == 0 {
-        LoadManyOrderedState::Ready(Ok(Vec::new()))
-    } else {
-        let batch_ref = ensure_uncached_batch(pending_batch, chunk_layout, has_pending);
-        LoadManyOrderedState::SingleContiguous {
-            batch: Arc::clone(batch_ref),
-            start_slot,
-            len: count,
-            waiter: SlotWaiter::UNREGISTERED,
-        }
+    LoadManyOrderedState::SingleContiguous {
+        batch,
+        start_slot,
+        len: count,
+        waiter: SlotWaiter::UNREGISTERED,
     }
 }
 
