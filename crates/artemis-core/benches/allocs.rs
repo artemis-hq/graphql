@@ -26,7 +26,7 @@ use artemis_dataloader::{DataLoader, LoaderRegistry};
 use artemis_parser::{Definition, parse};
 
 use support::core_fixtures::{
-    FastBatchLoader, RegistryDispatcher, SMALL_FRAG_QUERY, build_dl_schema, deep_frag_query,
+    ItemBatchLoader, RegistryDispatcher, SMALL_FRAG_QUERY, build_dl_schema, deep_frag_query,
     deep_plain_query,
 };
 
@@ -191,8 +191,7 @@ fn main() {
 
     // 1 root field + 100 * 2 item fields = 201 resolved fields
     let (_, r) = measure_allocs(|| {
-        let reg =
-            Arc::new(LoaderRegistry::new().loader(DataLoader::new(FastBatchLoader::new("item"))));
+        let reg = Arc::new(LoaderRegistry::new().loader(DataLoader::new(ItemBatchLoader)));
         let dl_req = ExecutionRequest::new("")
             .validate(false)
             .data_arc(Arc::clone(&reg))

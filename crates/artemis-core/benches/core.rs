@@ -29,7 +29,7 @@ use artemis_parser::parse;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
 use support::core_fixtures::{
-    FastBatchLoader, RegistryDispatcher, SMALL_FRAG_QUERY, build_dl_schema, deep_frag_query,
+    ItemBatchLoader, RegistryDispatcher, SMALL_FRAG_QUERY, build_dl_schema, deep_frag_query,
     deep_plain_query,
 };
 
@@ -298,9 +298,7 @@ fn bench_execution(c: &mut Criterion) {
 
     group.bench_function("list_100_dataloader_batched", |b| {
         b.iter(|| {
-            let reg = Arc::new(
-                LoaderRegistry::new().loader(DataLoader::new(FastBatchLoader::new("item"))),
-            );
+            let reg = Arc::new(LoaderRegistry::new().loader(DataLoader::new(ItemBatchLoader)));
             let req = ExecutionRequest::new("")
                 .validate(false)
                 .data_arc(Arc::clone(&reg))

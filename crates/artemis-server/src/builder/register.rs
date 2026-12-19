@@ -29,6 +29,8 @@ use crate::local::IntoResolvedValue;
 use crate::scalar::FnScalar;
 #[cfg(doc)]
 use crate::server::Server;
+#[cfg(doc)]
+use crate::subscription::IntoEvent;
 use crate::value::FromValue;
 
 #[cfg(doc)]

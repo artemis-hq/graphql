@@ -10,7 +10,7 @@ use artemis_core::{
 };
 use artemis_dataloader::{DataLoader, LoaderRegistry};
 
-use super::core_fixtures::{FastBatchLoader, RegistryDispatcher};
+use super::core_fixtures::{LabelBatchLoader, RegistryDispatcher};
 
 pub(crate) const SDL: &str = r"
 type Item { id: ID! name: String! }
@@ -138,7 +138,7 @@ pub(crate) fn schema(incremental: bool) -> Schema {
                 .unwrap_or(0);
             let reg = ctx.data_arc::<LoaderRegistry>().unwrap();
             async move {
-                let loader = reg.get::<FastBatchLoader>().unwrap();
+                let loader = reg.get::<LabelBatchLoader>().unwrap();
                 let v = loader
                     .load(id)
                     .await
@@ -158,8 +158,7 @@ pub(crate) fn request(query: &str, root_value: &Value) -> ExecutionRequest {
 }
 
 pub(crate) fn dl_request(query: &str, root_value: &Value) -> ExecutionRequest {
-    let reg =
-        Arc::new(LoaderRegistry::new().loader(DataLoader::new(FastBatchLoader::new("label"))));
+    let reg = Arc::new(LoaderRegistry::new().loader(DataLoader::new(LabelBatchLoader)));
     let mut req = ExecutionRequest::new(query)
         .data_arc(Arc::clone(&reg))
         .dispatcher(Arc::new(RegistryDispatcher(reg)));

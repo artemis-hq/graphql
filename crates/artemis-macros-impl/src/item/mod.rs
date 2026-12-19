@@ -1091,10 +1091,10 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
     let mut seen = CoordIndex::with_capacity(item_entity_attrs.len() + prepared.len());
     let item_registered =
         process_item_entity_attrs(item_entity_attrs, args_ok, &cx, &mut seen, &mut errors);
-    let analyzed = process_marked_methods(&imp, prepared, args_ok, &cx, &mut seen, &mut errors);
+    let mut analyzed = process_marked_methods(&imp, prepared, args_ok, &cx, &mut seen, &mut errors);
 
     let self_ty = &imp.self_ty;
-    let sdl_asserts = check::replace_self(analyzed.sdl_asserts.clone(), self_ty);
+    let sdl_asserts = check::replace_self(std::mem::take(&mut analyzed.sdl_asserts), self_ty);
     let krate = cx.krate;
     let body = lazy(|out| {
         emit_resolvers_body(

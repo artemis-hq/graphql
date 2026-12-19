@@ -20,33 +20,33 @@ impl BatchDispatcher for RegistryDispatcher {
     }
 }
 
-pub(crate) struct FastBatchLoader {
-    pub(crate) prefix: &'static str,
+/// Define an always-ready loader mapping key `k` to `format!($format, k)`.
+///
+/// The prefix is part of a constant format string rather than a loader field:
+/// loaders run inside measured closures, and `format!` sizes its buffer from
+/// the literal text, so a runtime prefix would change the reported bytes.
+macro_rules! fast_batch_loader {
+    ($name:ident, $format:literal) => {
+        pub(crate) struct $name;
+
+        impl BatchLoader for $name {
+            type Key = i64;
+            type Value = String;
+            type Error = String;
+
+            fn load_batch(
+                &self,
+                keys: &[i64],
+            ) -> impl std::future::Future<Output = Result<HashMap<i64, Self::Value>, Self::Error>> + Send
+            {
+                std::future::ready(Ok(keys.iter().map(|&k| (k, format!($format, k))).collect()))
+            }
+        }
+    };
 }
 
-impl FastBatchLoader {
-    pub(crate) const fn new(prefix: &'static str) -> Self {
-        Self { prefix }
-    }
-}
-
-impl BatchLoader for FastBatchLoader {
-    type Key = i64;
-    type Value = String;
-    type Error = String;
-
-    fn load_batch(
-        &self,
-        keys: &[i64],
-    ) -> impl std::future::Future<Output = Result<HashMap<i64, Self::Value>, Self::Error>> + Send
-    {
-        let prefix = self.prefix;
-        std::future::ready(Ok(keys
-            .iter()
-            .map(|&k| (k, format!("{prefix}-{k}")))
-            .collect()))
-    }
-}
+fast_batch_loader!(ItemBatchLoader, "item-{}");
+fast_batch_loader!(LabelBatchLoader, "label-{}");
 
 pub(crate) const SMALL_FRAG_QUERY: &str = "\
     { tree(depth: 3) { ...NodeOuter } }\n\
@@ -106,7 +106,7 @@ pub(crate) fn build_dl_schema(list_len: i64) -> Schema {
                 .unwrap_or(0);
             let reg = ctx.data_arc::<LoaderRegistry>().unwrap();
             async move {
-                let loader = reg.get::<FastBatchLoader>().unwrap();
+                let loader = reg.get::<ItemBatchLoader>().unwrap();
                 let v = loader
                     .load(id)
                     .await

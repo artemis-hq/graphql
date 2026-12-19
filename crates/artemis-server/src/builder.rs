@@ -19,7 +19,11 @@ use artemis_core::{
     DocumentCacheConfig, FieldResolver, Instrumentation, ParseOptions, PersistedOperations,
     ResolverRegistry, SchemaBuilder, Stream, SubscriptionResolver, Timer, TrustedOperationsConfig,
 };
+#[cfg(doc)]
+use artemis_core::{CACHE_CONTROL_DIRECTIVE_SDL, CacheControlInstrumentation};
 use artemis_dataloader::BatchLoader;
+#[cfg(doc)]
+use artemis_dataloader::DataLoader;
 use artemis_federation::{EntityResolver, FederatedTracingOptions};
 use artemis_parser::{self as ast, OperationType};
 

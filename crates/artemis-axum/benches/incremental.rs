@@ -18,13 +18,26 @@ mod support;
 use std::hint::black_box;
 
 use artemis_axum::GraphQL;
+use artemis_server::Value;
 use axum::body::Body;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use http::Request;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
-use support::incremental::{post_request, server};
+use support::incremental::server;
+
+/// Runs inside the measured closures, so it stays separate from
+/// `support::incremental::post_request`, which builds its body differently:
+/// sharing one would shift this benchmark's or `incremental_allocs`' baseline.
+fn post(query: &str, accept: &'static str) -> Request<Body> {
+    let body = Value::object([("query", Value::from(query))]).to_json_string();
+    Request::post("/graphql")
+        .header("content-type", "application/json")
+        .header("accept", accept)
+        .body(Body::from(body))
+        .unwrap()
+}
 
 async fn roundtrip(service: &GraphQL, request: Request<Body>) -> usize {
     let response = service.clone().oneshot(request).await.unwrap();
@@ -45,20 +58,10 @@ fn bench_http(c: &mut Criterion) {
 
     let mut group = c.benchmark_group("http_defer");
     group.bench_function("merged_json", |b| {
-        b.iter(|| {
-            rt.block_on(roundtrip(
-                &service,
-                post_request(deferred, "application/json"),
-            ))
-        });
+        b.iter(|| rt.block_on(roundtrip(&service, post(deferred, "application/json"))));
     });
     group.bench_function("multipart", |b| {
-        b.iter(|| {
-            rt.block_on(roundtrip(
-                &service,
-                post_request(deferred, "multipart/mixed"),
-            ))
-        });
+        b.iter(|| rt.block_on(roundtrip(&service, post(deferred, "multipart/mixed"))));
     });
     group.finish();
 
@@ -67,7 +70,7 @@ fn bench_http(c: &mut Criterion) {
         group.throughput(Throughput::Elements(n));
         let query = format!("{{ numbers(n: {n}) @stream(initialCount: 0) }}");
         group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {
-            b.iter(|| rt.block_on(roundtrip(&service, post_request(&query, "multipart/mixed"))));
+            b.iter(|| rt.block_on(roundtrip(&service, post(&query, "multipart/mixed"))));
         });
     }
     group.finish();
