@@ -2,7 +2,7 @@
 
 //! Criterion latency & throughput benchmarks for `artemis-core`.
 //!
-//! Workloads follow `plan.md`:
+//! Workloads:
 //! - Schema build & validation (small, medium, large SDLs)
 //! - Document validation (valid & invalid)
 //! - Query execution (wide/deep fan-out, list-heavy, introspection, null
@@ -30,7 +30,7 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 
 use support::core_fixtures::{
     ItemBatchLoader, RegistryDispatcher, SMALL_FRAG_QUERY, build_dl_schema, deep_frag_query,
-    deep_plain_query,
+    deep_plain_query, with_directive_decls,
 };
 
 fn build_exec_schema(list_len: usize, async_resolvers: bool) -> Schema {
@@ -125,15 +125,16 @@ fn build_exec_schema(list_len: usize, async_resolvers: bool) -> Schema {
 }
 
 fn bench_schema_build(c: &mut Criterion) {
-    let medium_sdl = graphql::medium_sdl();
-    let large_sdl = graphql::large_sdl();
+    let small_sdl = with_directive_decls(graphql::SMALL_SDL);
+    let medium_sdl = with_directive_decls(&graphql::medium_sdl());
+    let large_sdl = with_directive_decls(&graphql::large_sdl());
     let medium_ast = artemis_parser::parse_type_system(&medium_sdl)
         .into_result()
         .expect("valid medium SDL AST");
 
     let mut group = c.benchmark_group("schema_build");
     for (name, sdl) in [
-        ("small_sdl", graphql::SMALL_SDL),
+        ("small_sdl", small_sdl.as_str()),
         ("medium_sdl", medium_sdl.as_str()),
         ("large_sdl", large_sdl.as_str()),
     ] {
@@ -150,7 +151,7 @@ fn bench_schema_build(c: &mut Criterion) {
 }
 
 fn bench_validation(c: &mut Criterion) {
-    let medium_sdl = graphql::medium_sdl();
+    let medium_sdl = with_directive_decls(&graphql::medium_sdl());
     let schema = Schema::from_sdl(&medium_sdl).expect("valid medium schema");
 
     let valid_intro = parse(graphql::INTROSPECTION_QUERY).into_result().unwrap();
@@ -222,7 +223,7 @@ fn bench_execution(c: &mut Criterion) {
 
     let sync_schema = build_exec_schema(100, false);
     let async_schema = build_exec_schema(100, true);
-    let medium_schema = Schema::from_sdl(&graphql::medium_sdl()).unwrap();
+    let medium_schema = Schema::from_sdl(&with_directive_decls(&graphql::medium_sdl())).unwrap();
 
     let list_doc = parse("{ items { id title score active detail { label } } }")
         .into_result()
@@ -412,7 +413,7 @@ fn bench_serialize(c: &mut Criterion) {
         .unwrap();
 
     let sync_schema = build_exec_schema(100, false);
-    let medium_schema = Schema::from_sdl(&graphql::medium_sdl()).unwrap();
+    let medium_schema = Schema::from_sdl(&with_directive_decls(&graphql::medium_sdl())).unwrap();
     let list_doc = parse("{ items { id title score active detail { label } } }")
         .into_result()
         .unwrap();

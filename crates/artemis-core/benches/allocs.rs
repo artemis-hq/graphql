@@ -27,7 +27,7 @@ use artemis_parser::{Definition, parse};
 
 use support::core_fixtures::{
     ItemBatchLoader, RegistryDispatcher, SMALL_FRAG_QUERY, build_dl_schema, deep_frag_query,
-    deep_plain_query,
+    deep_plain_query, with_directive_decls,
 };
 
 #[global_allocator]
@@ -125,7 +125,8 @@ fn main() {
         .build()
         .unwrap();
 
-    let medium_sdl = graphql::medium_sdl();
+    let small_sdl = with_directive_decls(graphql::SMALL_SDL);
+    let medium_sdl = with_directive_decls(&graphql::medium_sdl());
     let medium_schema = Schema::from_sdl(&medium_sdl).expect("valid medium schema");
     let list_schema = build_list_schema(100, false);
     let async_list_schema = build_list_schema(100, true);
@@ -144,7 +145,7 @@ fn main() {
     let mut rows = Vec::new();
 
     let (_, r) =
-        measure_allocs(|| black_box(Schema::from_sdl(black_box(graphql::SMALL_SDL)).unwrap()));
+        measure_allocs(|| black_box(Schema::from_sdl(black_box(small_sdl.as_str())).unwrap()));
     rows.push(("schema_build small_sdl", 1, r));
 
     let (_, r) = measure_allocs(|| black_box(Schema::from_sdl(black_box(&medium_sdl)).unwrap()));
