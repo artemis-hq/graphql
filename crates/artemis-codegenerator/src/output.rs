@@ -42,14 +42,20 @@ pub(crate) enum Event {
 }
 
 /// The transition function: the only place the step changes.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn advance(step: Step, event: Event) -> Step {
     match (step, event) {
         (Step::Compare, Event::Same) => Step::Done { written: false },
-        (Step::Compare, _) => Step::WriteTemp,
+        (Step::Compare, Event::Different | Event::Ok | Event::Err) => Step::WriteTemp,
         (Step::WriteTemp, Event::Ok) => Step::Rename,
         (Step::Rename, Event::Ok) => Step::Done { written: true },
-        (Step::WriteTemp | Step::Rename, _) => Step::Failed,
-        (done @ (Step::Done { .. } | Step::Failed), _) => done,
+        (Step::WriteTemp | Step::Rename, Event::Same | Event::Different | Event::Err) => {
+            Step::Failed
+        }
+        (
+            done @ (Step::Done { .. } | Step::Failed),
+            Event::Same | Event::Different | Event::Ok | Event::Err,
+        ) => done,
     }
 }
 

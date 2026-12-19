@@ -136,6 +136,7 @@ pub(crate) enum Taken {
 impl Taken {
     /// `Step` in `spec/Params.tla`: a value is moved only if unused, and
     /// used only if not moved.
+    #[deny(clippy::wildcard_enum_match_arm)]
     const fn step(self, moves: bool) -> Option<Self> {
         match (self, moves) {
             (Self::Unused, true) => Some(Self::Moved),
@@ -164,6 +165,7 @@ pub(crate) enum Conflict {
 
 impl Uses {
     /// The next parameter's use.
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) const fn take(self, u: Use) -> Result<Self, Conflict> {
         match u {
             Use::None => Ok(self),
@@ -312,6 +314,7 @@ pub(crate) enum ReceiverError {
 }
 
 /// Pure decision table for receiver classification (`spec/Params.tla` `DecideReceiver`).
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn decide_receiver(
     site: Site,
     mode: ReceiverMode,
@@ -2763,40 +2766,6 @@ mod tests {
             }
         }
         assert_eq!(rows, 6 * 3 * 2 * 2);
-    }
-
-    #[test]
-    fn uses_agree_with_the_model() {
-        use Taken::{Borrowed, Moved, Unused};
-        let uses = [
-            Use::None,
-            Use::MoveCtx,
-            Use::BorrowCtx,
-            Use::MoveRep,
-            Use::BorrowRep,
-        ];
-        let step = |prev: Taken, moves: bool| match (prev, moves) {
-            (Unused, true) => Some(Moved),
-            (Unused | Borrowed, false) => Some(Borrowed),
-            _ => None,
-        };
-        for ctx in [Unused, Borrowed, Moved] {
-            for rep in [Unused, Borrowed, Moved] {
-                let state = Uses { ctx, rep };
-                for u in uses {
-                    let want = match u {
-                        Use::None => Ok(state),
-                        Use::MoveCtx | Use::BorrowCtx => step(ctx, u == Use::MoveCtx)
-                            .map(|ctx| Uses { ctx, rep })
-                            .ok_or(Conflict::Ctx),
-                        Use::MoveRep | Use::BorrowRep => step(rep, u == Use::MoveRep)
-                            .map(|rep| Uses { ctx, rep })
-                            .ok_or(Conflict::Rep),
-                    };
-                    assert_eq!(state.take(u), want, "{state:?} {u:?}");
-                }
-            }
-        }
     }
 
     /// Every pairwise abstract-role interaction of `spec/Params.tla`

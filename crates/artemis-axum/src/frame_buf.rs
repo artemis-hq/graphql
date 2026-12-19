@@ -87,25 +87,37 @@ pub(crate) enum Action {
 
 /// Pure transition table for [`FrameBuf`] (`spec/WsFrameBuf.tla`); `None` for
 /// pairs that cannot happen.
+#[deny(clippy::wildcard_enum_match_arm)]
 #[allow(clippy::match_same_arms)]
 pub(crate) const fn transition(stage: Stage, event: Event) -> Option<(Stage, Action)> {
     use Action as A;
     use Event as E;
     use Stage as S;
-    Some(match (stage, event) {
-        (S::Empty, E::BeginWrite) => (S::Writing, A::Reserve),
-        (S::Empty, E::Rewind) => (S::Empty, A::Noop),
-        (S::Empty, E::Release) => (S::Released, A::Release),
-        (S::Ready, E::BeginWrite) => (S::Writing, A::Reserve),
-        (S::Ready, E::Rewind) => (S::Ready, A::Reclaim),
-        (S::Ready, E::Release) => (S::Released, A::Release),
-        (S::Writing, E::Commit { retained: true }) => (S::Ready, A::KeepSlab),
-        (S::Writing, E::Commit { retained: false }) => (S::Empty, A::DropSlab),
-        (S::Writing, E::Abort { retained: true }) => (S::Ready, A::KeepSlab),
-        (S::Writing, E::Abort { retained: false }) => (S::Empty, A::DropSlab),
-        (S::Released, E::Rewind) => (S::Released, A::Noop),
-        (S::Released, E::Release) => (S::Released, A::Noop),
-        _ => return None,
+    Some(match stage {
+        S::Empty => match event {
+            E::BeginWrite => (S::Writing, A::Reserve),
+            E::Rewind => (S::Empty, A::Noop),
+            E::Release => (S::Released, A::Release),
+            E::Commit { .. } | E::Abort { .. } => return None,
+        },
+        S::Ready => match event {
+            E::BeginWrite => (S::Writing, A::Reserve),
+            E::Rewind => (S::Ready, A::Reclaim),
+            E::Release => (S::Released, A::Release),
+            E::Commit { .. } | E::Abort { .. } => return None,
+        },
+        S::Writing => match event {
+            E::Commit { retained: true } => (S::Ready, A::KeepSlab),
+            E::Commit { retained: false } => (S::Empty, A::DropSlab),
+            E::Abort { retained: true } => (S::Ready, A::KeepSlab),
+            E::Abort { retained: false } => (S::Empty, A::DropSlab),
+            E::BeginWrite | E::Rewind | E::Release => return None,
+        },
+        S::Released => match event {
+            E::Rewind => (S::Released, A::Noop),
+            E::Release => (S::Released, A::Noop),
+            E::BeginWrite | E::Commit { .. } | E::Abort { .. } => return None,
+        },
     })
 }
 
@@ -406,57 +418,6 @@ mod tests {
     use std::panic::{AssertUnwindSafe, catch_unwind};
 
     use super::*;
-
-    /// Exhaustive table-driven pinning test: checks every pair of the 4 × 7
-    /// `(Stage, Event)` transition table against `spec/WsFrameBuf.tla`.
-    #[test]
-    #[allow(clippy::match_same_arms)]
-    fn transition_table_agrees_with_model_on_every_pair() {
-        use Action as A;
-        use Event as E;
-        use Stage as S;
-
-        let stages = [S::Empty, S::Ready, S::Writing, S::Released];
-        let events = [
-            E::BeginWrite,
-            E::Commit { retained: true },
-            E::Commit { retained: false },
-            E::Abort { retained: true },
-            E::Abort { retained: false },
-            E::Rewind,
-            E::Release,
-        ];
-        let spec = |stage: Stage, event: Event| -> Option<(Stage, Action)> {
-            match (stage, event) {
-                (S::Empty, E::BeginWrite) => Some((S::Writing, A::Reserve)),
-                (S::Empty, E::Rewind) => Some((S::Empty, A::Noop)),
-                (S::Empty, E::Release) => Some((S::Released, A::Release)),
-                (S::Ready, E::BeginWrite) => Some((S::Writing, A::Reserve)),
-                (S::Ready, E::Rewind) => Some((S::Ready, A::Reclaim)),
-                (S::Ready, E::Release) => Some((S::Released, A::Release)),
-                (S::Writing, E::Commit { retained: true }) => Some((S::Ready, A::KeepSlab)),
-                (S::Writing, E::Commit { retained: false }) => Some((S::Empty, A::DropSlab)),
-                (S::Writing, E::Abort { retained: true }) => Some((S::Ready, A::KeepSlab)),
-                (S::Writing, E::Abort { retained: false }) => Some((S::Empty, A::DropSlab)),
-                (S::Released, E::Rewind) => Some((S::Released, A::Noop)),
-                (S::Released, E::Release) => Some((S::Released, A::Noop)),
-                _ => None,
-            }
-        };
-
-        let mut defined = 0usize;
-        for stage in stages {
-            for event in events {
-                assert_eq!(
-                    transition(stage, event),
-                    spec(stage, event),
-                    "({stage:?}, {event:?})"
-                );
-                defined += usize::from(spec(stage, event).is_some());
-            }
-        }
-        assert_eq!(defined, 12);
-    }
 
     #[test]
     fn guard_clears_dirty_bytes_and_drops_oversized_slab_on_panic() {

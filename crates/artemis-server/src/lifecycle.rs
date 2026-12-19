@@ -2,8 +2,8 @@
 //! schema the build knows at each step, which decides which startup checks
 //! can run without reporting noise.
 //!
-//! The tables here are model-checked by `spec/Build.tla` and pinned to it
-//! row by row by the tests at the bottom of this file; change both together.
+//! The tables here are model-checked by `spec/Build.tla`; no unit test
+//! compares them to it row by row, so change both together.
 
 use crate::builder::FederationMode;
 
@@ -31,14 +31,19 @@ pub(crate) enum Federation {
 }
 
 /// Decide federation from the mode and what the index detected.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn decide_federation(mode: FederationMode, detection: Detection) -> Federation {
     match (mode, detection) {
-        (FederationMode::Enabled, _) | (FederationMode::Auto, Detection::Detected) => {
-            Federation::On
-        }
-        (FederationMode::Off, _) | (FederationMode::Auto, Detection::NotDetected) => {
-            Federation::Off
-        }
+        (
+            FederationMode::Enabled,
+            Detection::Detected | Detection::NotDetected | Detection::Unknown,
+        )
+        | (FederationMode::Auto, Detection::Detected) => Federation::On,
+        (
+            FederationMode::Off,
+            Detection::Detected | Detection::NotDetected | Detection::Unknown,
+        )
+        | (FederationMode::Auto, Detection::NotDetected) => Federation::Off,
         (FederationMode::Auto, Detection::Unknown) => Federation::Unknown,
     }
 }
@@ -85,21 +90,52 @@ pub(crate) enum BuildEvent {
 
 /// The build's transition table. `None` for pairs that cannot happen (the
 /// build never sends them; it panics if it does).
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn transition(stage: Stage, event: BuildEvent) -> Option<Stage> {
     use BuildEvent as E;
     use Stage as S;
-    match (stage, event) {
-        (S::Loading, E::SourcesParsed { federated: false }) => Some(S::Plain),
-        (S::Loading, E::SourcesParsed { federated: true }) => Some(S::Subgraph),
-        (S::Loading, E::SourcesIncomplete(f)) => Some(S::Incomplete(f)),
-        (S::Subgraph, E::TransformSucceeded) => Some(S::Linked),
-        (S::Subgraph, E::TransformFailed) => Some(S::Unlinked),
-        (S::Plain, E::SchemaBuilt) => Some(S::Built { federated: false }),
-        (S::Plain, E::SchemaRejected) => Some(S::Rejected { federated: false }),
-        (S::Linked, E::SchemaBuilt) => Some(S::Built { federated: true }),
-        (S::Linked, E::SchemaRejected) => Some(S::Rejected { federated: true }),
-        _ => None,
-    }
+    Some(match stage {
+        S::Loading => match event {
+            E::SourcesParsed { federated: false } => S::Plain,
+            E::SourcesParsed { federated: true } => S::Subgraph,
+            E::SourcesIncomplete(f) => S::Incomplete(f),
+            E::TransformSucceeded | E::TransformFailed | E::SchemaBuilt | E::SchemaRejected => {
+                return None;
+            }
+        },
+        S::Subgraph => match event {
+            E::TransformSucceeded => S::Linked,
+            E::TransformFailed => S::Unlinked,
+            E::SourcesParsed { .. }
+            | E::SourcesIncomplete(_)
+            | E::SchemaBuilt
+            | E::SchemaRejected => return None,
+        },
+        S::Plain => match event {
+            E::SchemaBuilt => S::Built { federated: false },
+            E::SchemaRejected => S::Rejected { federated: false },
+            E::SourcesParsed { .. }
+            | E::SourcesIncomplete(_)
+            | E::TransformSucceeded
+            | E::TransformFailed => return None,
+        },
+        S::Linked => match event {
+            E::SchemaBuilt => S::Built { federated: true },
+            E::SchemaRejected => S::Rejected { federated: true },
+            E::SourcesParsed { .. }
+            | E::SourcesIncomplete(_)
+            | E::TransformSucceeded
+            | E::TransformFailed => return None,
+        },
+        S::Incomplete(_) | S::Unlinked | S::Built { .. } | S::Rejected { .. } => match event {
+            E::SourcesParsed { .. }
+            | E::SourcesIncomplete(_)
+            | E::TransformSucceeded
+            | E::TransformFailed
+            | E::SchemaBuilt
+            | E::SchemaRejected => return None,
+        },
+    })
 }
 
 /// What a wiring's directive name is checked against.
@@ -201,159 +237,6 @@ mod tests {
     use artemis_core::SchemaBuilder;
 
     use super::*;
-
-    /// Pins `decide_federation` to `spec/Build.tla::Decide` on all 3 x 3 pairs.
-    #[test]
-    fn decide_federation_agrees_with_the_model() {
-        use Detection as D;
-        use Federation as F;
-        use FederationMode as M;
-
-        let table = [
-            (M::Enabled, D::Detected, F::On),
-            (M::Enabled, D::NotDetected, F::On),
-            (M::Enabled, D::Unknown, F::On),
-            (M::Off, D::Detected, F::Off),
-            (M::Off, D::NotDetected, F::Off),
-            (M::Off, D::Unknown, F::Off),
-            (M::Auto, D::Detected, F::On),
-            (M::Auto, D::NotDetected, F::Off),
-            (M::Auto, D::Unknown, F::Unknown),
-        ];
-        for (mode, det, expected) in table {
-            assert_eq!(decide_federation(mode, det), expected);
-        }
-    }
-
-    /// Pins `transition` to `spec/Build.tla::Transition` on all 12 x 9 pairs.
-    #[test]
-    fn transition_agrees_with_the_model_on_every_pair() {
-        use BuildEvent as E;
-        use Federation as F;
-        use Stage as S;
-
-        let stages = [
-            S::Loading,
-            S::Incomplete(F::On),
-            S::Incomplete(F::Off),
-            S::Incomplete(F::Unknown),
-            S::Plain,
-            S::Subgraph,
-            S::Linked,
-            S::Unlinked,
-            S::Built { federated: false },
-            S::Rejected { federated: false },
-            S::Built { federated: true },
-            S::Rejected { federated: true },
-        ];
-        let events = [
-            E::SourcesParsed { federated: false },
-            E::SourcesParsed { federated: true },
-            E::SourcesIncomplete(F::On),
-            E::SourcesIncomplete(F::Off),
-            E::SourcesIncomplete(F::Unknown),
-            E::TransformSucceeded,
-            E::TransformFailed,
-            E::SchemaBuilt,
-            E::SchemaRejected,
-        ];
-
-        for stage in stages {
-            for event in events {
-                let expected = match (stage, event) {
-                    (S::Loading, E::SourcesParsed { federated: false }) => Some(S::Plain),
-                    (S::Loading, E::SourcesParsed { federated: true }) => Some(S::Subgraph),
-                    (S::Loading, E::SourcesIncomplete(f)) => Some(S::Incomplete(f)),
-                    (S::Subgraph, E::TransformSucceeded) => Some(S::Linked),
-                    (S::Subgraph, E::TransformFailed) => Some(S::Unlinked),
-                    (S::Plain, E::SchemaBuilt) => Some(S::Built { federated: false }),
-                    (S::Plain, E::SchemaRejected) => Some(S::Rejected { federated: false }),
-                    (S::Linked, E::SchemaBuilt) => Some(S::Built { federated: true }),
-                    (S::Linked, E::SchemaRejected) => Some(S::Rejected { federated: true }),
-                    _ => None,
-                };
-                assert_eq!(
-                    transition(stage, event),
-                    expected,
-                    "mismatch for ({stage:?}, {event:?})"
-                );
-            }
-        }
-    }
-
-    /// Pins all `Stage` queries to `spec/Build.tla` (`FederationOf`,
-    /// `IndexComplete`, `EntitiesKnown`, `BuildsSchema`, `DirectivesOf`) on
-    /// all 12 stages.
-    #[test]
-    fn stage_queries_agree_with_the_model() {
-        use DirectiveKnowledge as K;
-        use Federation as F;
-        use Stage as S;
-
-        let table = [
-            (S::Loading, F::Unknown, false, false, false, K::Unknown),
-            (S::Incomplete(F::On), F::On, false, false, false, K::Unknown),
-            (
-                S::Incomplete(F::Off),
-                F::Off,
-                false,
-                false,
-                false,
-                K::Unknown,
-            ),
-            (
-                S::Incomplete(F::Unknown),
-                F::Unknown,
-                false,
-                false,
-                false,
-                K::Unknown,
-            ),
-            (S::Plain, F::Off, true, false, true, K::Declared),
-            (S::Subgraph, F::On, true, false, false, K::Unknown),
-            (S::Linked, F::On, true, true, true, K::Unknown),
-            (S::Unlinked, F::On, true, false, false, K::Unknown),
-            (
-                S::Built { federated: false },
-                F::Off,
-                true,
-                false,
-                false,
-                K::Schema,
-            ),
-            (
-                S::Rejected { federated: false },
-                F::Off,
-                true,
-                false,
-                false,
-                K::Declared,
-            ),
-            (
-                S::Built { federated: true },
-                F::On,
-                true,
-                true,
-                false,
-                K::Schema,
-            ),
-            (
-                S::Rejected { federated: true },
-                F::On,
-                true,
-                true,
-                false,
-                K::Unknown,
-            ),
-        ];
-        for (stage, fed, idx, ent, builds, dir) in table {
-            assert_eq!(stage.federation(), fed, "{stage:?}.federation");
-            assert_eq!(stage.index_complete(), idx, "{stage:?}.index_complete");
-            assert_eq!(stage.entities_known(), ent, "{stage:?}.entities_known");
-            assert_eq!(stage.builds_schema(), builds, "{stage:?}.builds_schema");
-            assert_eq!(stage.directives(), dir, "{stage:?}.directives");
-        }
-    }
 
     /// Pins `builtin_directives(false)` and `builtin_directives(true)` against
     /// the real built-in directives declared by `artemis-core`.

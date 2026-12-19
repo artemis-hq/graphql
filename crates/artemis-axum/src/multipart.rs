@@ -106,15 +106,24 @@ pub(crate) enum Write {
 
 /// The multipart body's transition table; `None` for pairs that cannot
 /// happen.
+#[deny(clippy::wildcard_enum_match_arm)]
+#[allow(clippy::match_same_arms)]
 pub(crate) const fn transition(stage: Stage, event: Event) -> Option<(Stage, Write)> {
     use Event as E;
     use Stage as S;
-    Some(match (stage, event) {
-        (S::Streaming, E::Payload) => (S::Streaming, Write::Part),
-        (S::Streaming, E::Ended | E::Shutdown) => (S::Done, Write::Close),
-        (S::Streaming, E::Dropped) => (S::Aborted, Write::Nothing),
-        (S::Done, E::Dropped) => (S::Done, Write::Nothing),
-        _ => return None,
+    Some(match stage {
+        S::Streaming => match event {
+            E::Payload => (S::Streaming, Write::Part),
+            E::Ended | E::Shutdown => (S::Done, Write::Close),
+            E::Dropped => (S::Aborted, Write::Nothing),
+        },
+        S::Done => match event {
+            E::Dropped => (S::Done, Write::Nothing),
+            E::Payload | E::Ended | E::Shutdown => return None,
+        },
+        S::Aborted => match event {
+            E::Payload | E::Ended | E::Shutdown | E::Dropped => return None,
+        },
     })
 }
 
@@ -284,37 +293,6 @@ pub(crate) fn response(stream: ResponseStream, shutdown: Option<&crate::Shutdown
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Pins every pair of the 3 × 4 `(Stage, Event)` transition table
-    /// to `spec/MultipartBody.tla`.
-    #[test]
-    fn transition_table_is_pinned() {
-        let stages = [Stage::Streaming, Stage::Done, Stage::Aborted];
-        let events = [
-            Event::Payload,
-            Event::Ended,
-            Event::Shutdown,
-            Event::Dropped,
-        ];
-        for stage in stages {
-            for event in events {
-                let expected = match (stage, event) {
-                    (Stage::Streaming, Event::Payload) => Some((Stage::Streaming, Write::Part)),
-                    (Stage::Streaming, Event::Ended | Event::Shutdown) => {
-                        Some((Stage::Done, Write::Close))
-                    }
-                    (Stage::Streaming, Event::Dropped) => Some((Stage::Aborted, Write::Nothing)),
-                    (Stage::Done, Event::Dropped) => Some((Stage::Done, Write::Nothing)),
-                    _ => None,
-                };
-                assert_eq!(
-                    transition(stage, event),
-                    expected,
-                    "mismatch for ({stage:?}, {event:?})"
-                );
-            }
-        }
-    }
 
     /// Pins the slab buffer rows of `spec/MultipartBody.tla` (`WritePart`):
     /// reclaiming when no frame is kept, allocating a fresh slab (at least

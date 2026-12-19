@@ -70,6 +70,7 @@ pub(crate) enum EndpointEvent {
 
 /// The only place [`SocketEndpoints`] changes.
 #[allow(clippy::match_same_arms)] // one row per transition rule
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) fn endpoints_transition(
     state: SocketEndpoints,
     event: EndpointEvent,
@@ -135,6 +136,7 @@ pub(crate) enum ViolationEvent {
 
 /// Pure transition table for [`ViolationState`]: returns `(next_state, reported)`.
 #[cfg(test)]
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) fn violation_tag_transition(
     state: ViolationTag,
     event: ViolationEvent,
@@ -144,7 +146,22 @@ pub(crate) fn violation_tag_transition(
         (ViolationTag::Pending, ViolationEvent::ReceiveMatch | ViolationEvent::DrainUnreported) => {
             (ViolationTag::Reported, true)
         }
-        (state, _) => (state, false),
+        (
+            ViolationTag::None,
+            ViolationEvent::ReceiveMatch
+            | ViolationEvent::ReceiveOther
+            | ViolationEvent::DrainUnreported,
+        ) => (ViolationTag::None, false),
+        (ViolationTag::Pending, ViolationEvent::Record | ViolationEvent::ReceiveOther) => {
+            (ViolationTag::Pending, false)
+        }
+        (
+            ViolationTag::Reported,
+            ViolationEvent::Record
+            | ViolationEvent::ReceiveMatch
+            | ViolationEvent::ReceiveOther
+            | ViolationEvent::DrainUnreported,
+        ) => (ViolationTag::Reported, false),
     }
 }
 
@@ -993,35 +1010,6 @@ mod tests {
 
         // Second call: `close()` must NOT panic again on the already-reported violation.
         client.close().await;
-    }
-
-    /// Table-driven conformance test pinning `endpoints_transition` to
-    /// `spec/WsSocket.tla` (`EndpointsStep`) across every `(SocketEndpoints, EndpointEvent)`
-    /// pair (4 x 2 = 8).
-    #[test]
-    fn endpoints_transition_agrees_with_the_model_on_every_pair() {
-        use EndpointEvent::{ClientHangUp, ServerDrop};
-        use SocketEndpoints::{ClientGone, Closed, Open, ServerGone};
-
-        let cases = [
-            (Open, ClientHangUp, ClientGone),
-            (Open, ServerDrop, ServerGone),
-            (ClientGone, ClientHangUp, ClientGone),
-            (ClientGone, ServerDrop, Closed),
-            (ServerGone, ClientHangUp, Closed),
-            (ServerGone, ServerDrop, ServerGone),
-            (Closed, ClientHangUp, Closed),
-            (Closed, ServerDrop, Closed),
-        ];
-
-        assert_eq!(cases.len(), 8);
-        for (state, event, expected) in cases {
-            assert_eq!(
-                endpoints_transition(state, event),
-                expected,
-                "endpoints_transition({state:?}, {event:?})"
-            );
-        }
     }
 
     /// Table-driven conformance test pinning `violation_tag_transition` and

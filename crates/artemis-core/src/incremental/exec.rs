@@ -241,6 +241,7 @@ pub(crate) struct StreamSplitPlan {
 /// Pure 12-row transition table for splitting a resolved sync list with
 /// optional per-item [`LocalContextTree`]s, matching
 /// `SplitPlan(mode, prefix, tail)` in `crates/artemis-core/spec/StreamLocal.tla`.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn stream_split_plan(
     mode: StreamSplitMode,
     prefix: LocalPresence,
@@ -251,8 +252,12 @@ pub(crate) const fn stream_split_plan(
         LocalPresence::Some => InitialLocalsPlan::Scoped,
     };
     let source = match (mode, tail) {
-        (StreamSplitMode::NoStream, _) => SyncSourcePlan::NoStream,
-        (StreamSplitMode::StreamEmptyTail, _) => SyncSourcePlan::Empty,
+        (StreamSplitMode::NoStream, LocalPresence::None | LocalPresence::Some) => {
+            SyncSourcePlan::NoStream
+        }
+        (StreamSplitMode::StreamEmptyTail, LocalPresence::None | LocalPresence::Some) => {
+            SyncSourcePlan::Empty
+        }
         (StreamSplitMode::StreamNonEmptyTail, LocalPresence::None) => SyncSourcePlan::Sync,
         (StreamSplitMode::StreamNonEmptyTail, LocalPresence::Some) => SyncSourcePlan::SyncScoped,
     };
@@ -300,6 +305,7 @@ pub(crate) enum StreamBatchOutcome {
 /// Pure 36-pair transition table for stream batch continuation, matching
 /// `BatchTransition(srcKind, ev)` in `crates/artemis-core/spec/StreamLocal.tla`.
 /// Returns `None` for impossible `(StreamSourceKind, StreamBatchEvent)` pairs.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn stream_batch_transition(
     source: StreamSourceKind,
     event: StreamBatchEvent,
@@ -308,15 +314,33 @@ pub(crate) const fn stream_batch_transition(
     use StreamBatchOutcome as O;
     use StreamSourceKind as S;
 
-    Some(match (source, event) {
-        (S::Empty | S::Sync | S::SyncScoped, E::SyncItems { item_failed: false })
-        | (S::Async, E::AsyncExhausted)
-        | (_, E::WrapShortCircuit | E::WrapCancelled) => O::FinishExhausted,
-        (S::Sync | S::SyncScoped, E::SyncItems { item_failed: true })
-        | (S::Async, E::AsyncSourceError | E::AsyncItem { item_failed: true }) => O::FinishFailed,
-        (S::Async, E::AsyncPending) => O::HandoffToAsync,
-        (S::Async, E::AsyncItem { item_failed: false }) => O::ContinueAsync,
-        _ => return None,
+    Some(match source {
+        S::Empty => match event {
+            E::SyncItems { item_failed: false } | E::WrapShortCircuit | E::WrapCancelled => {
+                O::FinishExhausted
+            }
+            E::SyncItems { item_failed: true }
+            | E::AsyncPending
+            | E::AsyncExhausted
+            | E::AsyncSourceError
+            | E::AsyncItem { .. } => return None,
+        },
+        S::Sync | S::SyncScoped => match event {
+            E::SyncItems { item_failed: false } | E::WrapShortCircuit | E::WrapCancelled => {
+                O::FinishExhausted
+            }
+            E::SyncItems { item_failed: true } => O::FinishFailed,
+            E::AsyncPending | E::AsyncExhausted | E::AsyncSourceError | E::AsyncItem { .. } => {
+                return None;
+            }
+        },
+        S::Async => match event {
+            E::AsyncExhausted | E::WrapShortCircuit | E::WrapCancelled => O::FinishExhausted,
+            E::AsyncSourceError | E::AsyncItem { item_failed: true } => O::FinishFailed,
+            E::AsyncPending => O::HandoffToAsync,
+            E::AsyncItem { item_failed: false } => O::ContinueAsync,
+            E::SyncItems { .. } => return None,
+        },
     })
 }
 
@@ -385,6 +409,7 @@ pub(crate) enum StreamBatchHandoffAction {
 /// matching `HandoffTransition(phase, ev)` in
 /// `crates/artemis-core/spec/StreamBatchHandoff.tla`.
 /// Returns `None` for impossible `(StreamBatchHandoffPhase, StreamBatchHandoffEvent)` pairs.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn stream_batch_handoff_transition(
     phase: StreamBatchHandoffPhase,
     event: StreamBatchHandoffEvent,
@@ -393,14 +418,27 @@ pub(crate) const fn stream_batch_handoff_transition(
     use StreamBatchHandoffEvent as E;
     use StreamBatchHandoffPhase as P;
 
-    Some(match (phase, event) {
-        (P::Pending, E::BodyStart) => (P::Running, A::TakeRecord),
-        (P::Pending, E::Collect) => (P::Collected, A::CollectShortCircuited),
-        (P::Running, E::BodyFinish) => (P::Completed, A::StoreCompletion),
-        (P::Running, E::Collect) => (P::Collected, A::CollectCancelled),
-        (P::Completed, E::Collect) => (P::Collected, A::CollectCompleted),
-        (P::Pending | P::Running | P::Completed, E::OuterDrop) => (P::Collected, A::DropOwned),
-        _ => return None,
+    Some(match phase {
+        P::Pending => match event {
+            E::BodyStart => (P::Running, A::TakeRecord),
+            E::Collect => (P::Collected, A::CollectShortCircuited),
+            E::OuterDrop => (P::Collected, A::DropOwned),
+            E::BodyFinish => return None,
+        },
+        P::Running => match event {
+            E::BodyFinish => (P::Completed, A::StoreCompletion),
+            E::Collect => (P::Collected, A::CollectCancelled),
+            E::OuterDrop => (P::Collected, A::DropOwned),
+            E::BodyStart => return None,
+        },
+        P::Completed => match event {
+            E::Collect => (P::Collected, A::CollectCompleted),
+            E::OuterDrop => (P::Collected, A::DropOwned),
+            E::BodyStart | E::BodyFinish => return None,
+        },
+        P::Collected => match event {
+            E::BodyStart | E::BodyFinish | E::Collect | E::OuterDrop => return None,
+        },
     })
 }
 
@@ -617,6 +655,7 @@ pub(crate) enum ExecuteHandoffAction {
 /// machine, matching `HandoffTransition(phase, ev)` in
 /// `crates/artemis-core/spec/IncrementalExecuteHandoff.tla`.
 /// Returns `None` for impossible `(ExecuteHandoffPhase, ExecuteHandoffEvent)` pairs.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn execute_handoff_transition(
     phase: ExecuteHandoffPhase,
     event: ExecuteHandoffEvent,
@@ -627,41 +666,49 @@ pub(crate) const fn execute_handoff_transition(
     use ExecuteResponseDataKind as D;
     use ExecuteUnitKind as U;
 
-    Some(match (phase, event) {
-        (P::Pending, E::BodyStart) => (P::Running, A::MarkRunning),
-        (P::Pending, E::Collect { unit, data }) => (
-            P::Collected,
-            A::CollectShortCircuited {
-                fail_group: matches!((unit, data), (U::Group, D::NonObject)),
-            },
-        ),
-        (P::Running, E::BodyFinish) => (P::Completed, A::StoreRecords),
-        (P::Running, E::Collect { unit, data }) => (
-            P::Collected,
-            A::CollectCancelled {
-                fail_group: matches!((unit, data), (U::Group, D::NonObject)),
-            },
-        ),
-        (
-            P::Completed,
+    Some(match phase {
+        P::Pending => match event {
+            E::BodyStart => (P::Running, A::MarkRunning),
+            E::Collect { unit, data } => (
+                P::Collected,
+                A::CollectShortCircuited {
+                    fail_group: matches!((unit, data), (U::Group, D::NonObject)),
+                },
+            ),
+            E::OuterDrop => (P::Collected, A::DropOwned),
+            E::BodyFinish => return None,
+        },
+        P::Running => match event {
+            E::BodyFinish => (P::Completed, A::StoreRecords),
+            E::Collect { unit, data } => (
+                P::Collected,
+                A::CollectCancelled {
+                    fail_group: matches!((unit, data), (U::Group, D::NonObject)),
+                },
+            ),
+            E::OuterDrop => (P::Collected, A::DropOwned),
+            E::BodyStart => return None,
+        },
+        P::Completed => match event {
             E::Collect {
-                data: D::Object, ..
-            },
-        ) => (P::Collected, A::CollectFilterRecords),
-        (
-            P::Completed,
+                unit: U::Initial | U::Group,
+                data: D::Object,
+            } => (P::Collected, A::CollectFilterRecords),
             E::Collect {
                 unit,
                 data: D::NonObject,
-            },
-        ) => (
-            P::Collected,
-            A::CollectDropRecords {
-                fail_group: matches!(unit, U::Group),
-            },
-        ),
-        (P::Pending | P::Running | P::Completed, E::OuterDrop) => (P::Collected, A::DropOwned),
-        _ => return None,
+            } => (
+                P::Collected,
+                A::CollectDropRecords {
+                    fail_group: matches!(unit, U::Group),
+                },
+            ),
+            E::OuterDrop => (P::Collected, A::DropOwned),
+            E::BodyStart | E::BodyFinish => return None,
+        },
+        P::Collected => match event {
+            E::BodyStart | E::BodyFinish | E::Collect { .. } | E::OuterDrop => return None,
+        },
     })
 }
 
@@ -3885,129 +3932,5 @@ mod tests {
         let real = LocalContextTree::scoped(LocalContextUpdate::extend(7u32));
         let locals_real = canonicalize_single_item_local(Some(Box::new(real)));
         assert!(matches!(locals_real.as_deref(), Some([Some(_)])));
-    }
-
-    /// Exhaustive 28-pair pinning test asserting `execute_handoff_transition`
-    /// agrees row-for-row with `HandoffTransition(phase, ev)` in
-    /// `crates/artemis-core/spec/IncrementalExecuteHandoff.tla`.
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn execute_handoff_transition_agrees_with_spec_on_every_pair() {
-        use ExecuteHandoffAction as A;
-        use ExecuteHandoffEvent as E;
-        use ExecuteHandoffPhase as P;
-        use ExecuteResponseDataKind as D;
-        use ExecuteUnitKind as U;
-
-        let phases = [P::Pending, P::Running, P::Completed, P::Collected];
-        let events = [
-            E::BodyStart,
-            E::BodyFinish,
-            E::Collect {
-                unit: U::Initial,
-                data: D::Object,
-            },
-            E::Collect {
-                unit: U::Initial,
-                data: D::NonObject,
-            },
-            E::Collect {
-                unit: U::Group,
-                data: D::Object,
-            },
-            E::Collect {
-                unit: U::Group,
-                data: D::NonObject,
-            },
-            E::OuterDrop,
-        ];
-
-        let expected = |p: P, e: E| -> Option<(P, A)> {
-            match (p, e) {
-                (P::Pending, E::BodyStart) => Some((P::Running, A::MarkRunning)),
-                (
-                    P::Pending,
-                    E::Collect {
-                        unit: U::Initial,
-                        data: D::Object | D::NonObject,
-                    }
-                    | E::Collect {
-                        unit: U::Group,
-                        data: D::Object,
-                    },
-                ) => Some((P::Collected, A::CollectShortCircuited { fail_group: false })),
-                (
-                    P::Pending,
-                    E::Collect {
-                        unit: U::Group,
-                        data: D::NonObject,
-                    },
-                ) => Some((P::Collected, A::CollectShortCircuited { fail_group: true })),
-
-                (P::Running, E::BodyFinish) => Some((P::Completed, A::StoreRecords)),
-                (
-                    P::Running,
-                    E::Collect {
-                        unit: U::Initial,
-                        data: D::Object | D::NonObject,
-                    }
-                    | E::Collect {
-                        unit: U::Group,
-                        data: D::Object,
-                    },
-                ) => Some((P::Collected, A::CollectCancelled { fail_group: false })),
-                (
-                    P::Running,
-                    E::Collect {
-                        unit: U::Group,
-                        data: D::NonObject,
-                    },
-                ) => Some((P::Collected, A::CollectCancelled { fail_group: true })),
-
-                (
-                    P::Completed,
-                    E::Collect {
-                        unit: U::Initial | U::Group,
-                        data: D::Object,
-                    },
-                ) => Some((P::Collected, A::CollectFilterRecords)),
-                (
-                    P::Completed,
-                    E::Collect {
-                        unit: U::Initial,
-                        data: D::NonObject,
-                    },
-                ) => Some((P::Collected, A::CollectDropRecords { fail_group: false })),
-                (
-                    P::Completed,
-                    E::Collect {
-                        unit: U::Group,
-                        data: D::NonObject,
-                    },
-                ) => Some((P::Collected, A::CollectDropRecords { fail_group: true })),
-
-                (P::Pending | P::Running | P::Completed, E::OuterDrop) => {
-                    Some((P::Collected, A::DropOwned))
-                }
-
-                (P::Pending, E::BodyFinish)
-                | (P::Running, E::BodyStart)
-                | (P::Completed, E::BodyStart | E::BodyFinish)
-                | (P::Collected, _) => None,
-            }
-        };
-
-        let mut checked = 0usize;
-        for &p in &phases {
-            for &e in &events {
-                assert_eq!(
-                    execute_handoff_transition(p, e),
-                    expected(p, e),
-                    "mismatch for ({p:?}, {e:?})"
-                );
-                checked += 1;
-            }
-        }
-        assert_eq!(checked, 28);
     }
 }

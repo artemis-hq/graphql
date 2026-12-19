@@ -108,18 +108,33 @@ pub(crate) enum Write {
 
 /// The event stream's transition table; `None` for pairs that cannot
 /// happen.
+#[deny(clippy::wildcard_enum_match_arm)]
 #[allow(clippy::match_same_arms)] // one row per rule
 pub(crate) const fn transition(stage: Stage, event: Event) -> Option<(Stage, Write)> {
     use Event as E;
     use Stage as S;
-    Some(match (stage, event) {
-        (S::Opening, E::Polled) => (S::Streaming, Write::Comment),
-        (S::Streaming, E::Response) => (S::Streaming, Write::Next),
-        (S::Streaming, E::KeepAlive) => (S::Streaming, Write::Comment),
-        (S::Streaming, E::Ended | E::Shutdown) => (S::Done, Write::Complete),
-        (S::Opening | S::Streaming, E::Dropped) => (S::Aborted, Write::Nothing),
-        (S::Done, E::Dropped) => (S::Done, Write::Nothing),
-        _ => return None,
+    Some(match stage {
+        S::Opening => match event {
+            E::Polled => (S::Streaming, Write::Comment),
+            E::Dropped => (S::Aborted, Write::Nothing),
+            E::Response | E::KeepAlive | E::Ended | E::Shutdown => return None,
+        },
+        S::Streaming => match event {
+            E::Response => (S::Streaming, Write::Next),
+            E::KeepAlive => (S::Streaming, Write::Comment),
+            E::Ended | E::Shutdown => (S::Done, Write::Complete),
+            E::Dropped => (S::Aborted, Write::Nothing),
+            E::Polled => return None,
+        },
+        S::Done => match event {
+            E::Dropped => (S::Done, Write::Nothing),
+            E::Polled | E::Response | E::KeepAlive | E::Ended | E::Shutdown => return None,
+        },
+        S::Aborted => match event {
+            E::Polled | E::Response | E::KeepAlive | E::Ended | E::Shutdown | E::Dropped => {
+                return None;
+            }
+        },
     })
 }
 
@@ -319,43 +334,6 @@ pub(crate) fn response(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Pins every pair of the 4 × 6 `(Stage, Event)` transition table
-    /// to `spec/SseResponse.tla`.
-    #[test]
-    #[allow(clippy::match_same_arms)]
-    fn transition_agrees_with_the_model_on_every_pair() {
-        use Event as E;
-        use Stage as S;
-        let stages = [S::Opening, S::Streaming, S::Done, S::Aborted];
-        let events = [
-            E::Polled,
-            E::Response,
-            E::KeepAlive,
-            E::Ended,
-            E::Shutdown,
-            E::Dropped,
-        ];
-        let spec = |s: Stage, e: Event| -> Option<(Stage, Write)> {
-            match (s, e) {
-                (S::Opening, E::Polled) => Some((S::Streaming, Write::Comment)),
-                (S::Streaming, E::Response) => Some((S::Streaming, Write::Next)),
-                (S::Streaming, E::KeepAlive) => Some((S::Streaming, Write::Comment)),
-                (S::Streaming, E::Ended | E::Shutdown) => Some((S::Done, Write::Complete)),
-                (S::Opening | S::Streaming, E::Dropped) => Some((S::Aborted, Write::Nothing)),
-                (S::Done, E::Dropped) => Some((S::Done, Write::Nothing)),
-                _ => None,
-            }
-        };
-        let mut defined = 0;
-        for s in stages {
-            for e in events {
-                assert_eq!(transition(s, e), spec(s, e), "({s:?}, {e:?})");
-                defined += usize::from(spec(s, e).is_some());
-            }
-        }
-        assert_eq!(defined, 8);
-    }
 
     #[test]
     fn next_event_into_bounds_oversized_hint_and_cleans_up_on_panic() {

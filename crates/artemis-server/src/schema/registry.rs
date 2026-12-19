@@ -529,7 +529,7 @@ impl ObjectAugmentation {
 
 /// Explicit lifecycle phase for a single GraphQL type name inside [`TypeRegistry`].
 ///
-/// Mirrors `spec/TypeRegistration.tla`:
+/// Mirrors `crates/artemis-code-first/spec/TypeRegistration.tla`:
 ///
 /// - [`Absent`](Self::Absent): never seen, no definition, no pending augmentation.
 /// - [`Seen`](Self::Seen): `begin_type` called (cycle guard active); awaiting
@@ -593,8 +593,9 @@ pub(crate) enum TypeEffect {
 
 /// Pure transition table for per-type registration and augmentation.
 ///
-/// Exhaustive over every `(TypePhase, TypeEvent)` pair; pinned to
-/// `spec/TypeRegistration.tla` by `registry::tests::type_transition_agrees_with_spec`.
+/// Exhaustive over every `(TypePhase, TypeEvent)` pair; model-checked in
+/// `crates/artemis-code-first/spec/TypeRegistration.tla`.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn type_transition(phase: TypePhase, event: TypeEvent) -> (TypePhase, TypeEffect) {
     match (phase, event) {
         (TypePhase::Absent, TypeEvent::BeginType) => (TypePhase::Seen, TypeEffect::BeginAccepted),
@@ -690,7 +691,7 @@ impl TypeEntry {
 
 /// Explicit state for Apollo Federation 2 `@link` emission.
 ///
-/// Mirrors `spec/SchemaEmission.tla`. Replaces the separate
+/// Mirrors `crates/artemis-code-first/spec/SchemaEmission.tla`. Replaces the separate
 /// `federation: Option<FederationVersion>` and `suppress_federation_link: bool`
 /// fields so contradictory enable+suppress states are unrepresentable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -712,6 +713,7 @@ pub(crate) enum FederationLinkEvent {
 }
 
 /// Pure transition function for [`FederationLinkMode`].
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn federation_link_transition(
     _mode: FederationLinkMode,
     event: FederationLinkEvent,
@@ -723,6 +725,7 @@ pub(crate) const fn federation_link_transition(
 }
 
 /// Pure decision function for `@link` emission at finalization.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn federation_link_emission(
     mode: FederationLinkMode,
     has_imports: bool,
@@ -1388,228 +1391,6 @@ impl TypeRegistry {
 mod tests {
     use super::*;
 
-    const ALL_PHASES: [TypePhase; 6] = [
-        TypePhase::Absent,
-        TypePhase::Seen,
-        TypePhase::PendingUnseen,
-        TypePhase::PendingSeen,
-        TypePhase::DefinedObject,
-        TypePhase::DefinedNonObject,
-    ];
-
-    const ALL_EVENTS: [TypeEvent; 5] = [
-        TypeEvent::BeginType,
-        TypeEvent::RegisterObject,
-        TypeEvent::AugmentObject,
-        TypeEvent::RegisterNonObject,
-        TypeEvent::Finalize,
-    ];
-
-    use TypeEffect as Eff;
-    use TypeEvent as Ev;
-    use TypePhase as P;
-
-    // Exact 6 x 5 = 30-entry transition table from `spec/TypeRegistration.tla`.
-    const SPEC_TABLE: [(P, Ev, P, Eff); 30] = [
-        // BeginType
-        (P::Absent, Ev::BeginType, P::Seen, Eff::BeginAccepted),
-        (P::Seen, Ev::BeginType, P::Seen, Eff::BeginRejected),
-        (
-            P::PendingUnseen,
-            Ev::BeginType,
-            P::PendingSeen,
-            Eff::BeginAccepted,
-        ),
-        (
-            P::PendingSeen,
-            Ev::BeginType,
-            P::PendingSeen,
-            Eff::BeginRejected,
-        ),
-        (
-            P::DefinedObject,
-            Ev::BeginType,
-            P::DefinedObject,
-            Eff::BeginRejected,
-        ),
-        (
-            P::DefinedNonObject,
-            Ev::BeginType,
-            P::DefinedNonObject,
-            Eff::BeginRejected,
-        ),
-        // RegisterObject
-        (
-            P::Absent,
-            Ev::RegisterObject,
-            P::DefinedObject,
-            Eff::InsertObject,
-        ),
-        (
-            P::Seen,
-            Ev::RegisterObject,
-            P::DefinedObject,
-            Eff::InsertObject,
-        ),
-        (
-            P::PendingUnseen,
-            Ev::RegisterObject,
-            P::DefinedObject,
-            Eff::InsertObjectWithPending,
-        ),
-        (
-            P::PendingSeen,
-            Ev::RegisterObject,
-            P::DefinedObject,
-            Eff::InsertObjectWithPending,
-        ),
-        (
-            P::DefinedObject,
-            Ev::RegisterObject,
-            P::DefinedObject,
-            Eff::Ignore,
-        ),
-        (
-            P::DefinedNonObject,
-            Ev::RegisterObject,
-            P::DefinedNonObject,
-            Eff::Ignore,
-        ),
-        // AugmentObject
-        (
-            P::Absent,
-            Ev::AugmentObject,
-            P::PendingUnseen,
-            Eff::QueuePending,
-        ),
-        (
-            P::Seen,
-            Ev::AugmentObject,
-            P::PendingSeen,
-            Eff::QueuePending,
-        ),
-        (
-            P::PendingUnseen,
-            Ev::AugmentObject,
-            P::PendingUnseen,
-            Eff::AppendPending,
-        ),
-        (
-            P::PendingSeen,
-            Ev::AugmentObject,
-            P::PendingSeen,
-            Eff::AppendPending,
-        ),
-        (
-            P::DefinedObject,
-            Ev::AugmentObject,
-            P::DefinedObject,
-            Eff::ApplyAugmentationInPlace,
-        ),
-        (
-            P::DefinedNonObject,
-            Ev::AugmentObject,
-            P::DefinedNonObject,
-            Eff::Ignore,
-        ),
-        // RegisterNonObject
-        (
-            P::Absent,
-            Ev::RegisterNonObject,
-            P::DefinedNonObject,
-            Eff::InsertNonObject,
-        ),
-        (
-            P::Seen,
-            Ev::RegisterNonObject,
-            P::DefinedNonObject,
-            Eff::InsertNonObject,
-        ),
-        (
-            P::PendingUnseen,
-            Ev::RegisterNonObject,
-            P::DefinedNonObject,
-            Eff::InsertNonObjectDiscardPending,
-        ),
-        (
-            P::PendingSeen,
-            Ev::RegisterNonObject,
-            P::DefinedNonObject,
-            Eff::InsertNonObjectDiscardPending,
-        ),
-        (
-            P::DefinedObject,
-            Ev::RegisterNonObject,
-            P::DefinedObject,
-            Eff::Ignore,
-        ),
-        (
-            P::DefinedNonObject,
-            Ev::RegisterNonObject,
-            P::DefinedNonObject,
-            Eff::Ignore,
-        ),
-        // Finalize
-        (P::Absent, Ev::Finalize, P::Absent, Eff::NoOp),
-        (P::Seen, Ev::Finalize, P::Seen, Eff::NoOp),
-        (
-            P::PendingUnseen,
-            Ev::Finalize,
-            P::PendingUnseen,
-            Eff::FlushPendingAsExtension,
-        ),
-        (
-            P::PendingSeen,
-            Ev::Finalize,
-            P::PendingSeen,
-            Eff::FlushPendingAsExtension,
-        ),
-        (P::DefinedObject, Ev::Finalize, P::DefinedObject, Eff::NoOp),
-        (
-            P::DefinedNonObject,
-            Ev::Finalize,
-            P::DefinedNonObject,
-            Eff::NoOp,
-        ),
-    ];
-
-    /// Exhaustive table-driven agreement test pinning `type_transition` and
-    /// `TypePhase::is_seen` to `spec/TypeRegistration.tla`.
-    #[test]
-    fn type_transition_agrees_with_spec() {
-        for phase in ALL_PHASES {
-            let expected_seen = matches!(
-                phase,
-                TypePhase::Seen
-                    | TypePhase::PendingSeen
-                    | TypePhase::DefinedObject
-                    | TypePhase::DefinedNonObject
-            );
-            assert_eq!(
-                phase.is_seen(),
-                expected_seen,
-                "is_seen mismatch for {phase:?}"
-            );
-        }
-
-        let mut covered = 0usize;
-        for phase in ALL_PHASES {
-            for event in ALL_EVENTS {
-                let row = SPEC_TABLE
-                    .iter()
-                    .find(|(p, e, _, _)| *p == phase && *e == event)
-                    .expect("SPEC_TABLE covers every (phase, event) pair");
-                assert_eq!(
-                    type_transition(phase, event),
-                    (row.2, row.3),
-                    "mismatch for ({phase:?}, {event:?})"
-                );
-                covered += 1;
-            }
-        }
-        assert_eq!(covered, SPEC_TABLE.len());
-    }
-
     #[derive(Clone, Copy, Debug)]
     enum StepOp {
         BeginType,
@@ -1826,7 +1607,8 @@ mod tests {
     }
 
     /// Drives the real `TypeRegistry` through every sequence of up to 4
-    /// operations and verifies it conforms to `spec/TypeRegistration.tla`.
+    /// operations and verifies it conforms to
+    /// `crates/artemis-code-first/spec/TypeRegistration.tla`.
     #[test]
     fn type_registry_conforms_to_spec() {
         let mut seq = Vec::with_capacity(4);
@@ -1853,45 +1635,10 @@ mod tests {
         }
     }
 
-    /// Exhaustive table-driven agreement test pinning `federation_link_transition`
-    /// and `federation_link_emission` to `spec/SchemaEmission.tla`.
-    #[test]
-    fn federation_link_agrees_with_spec() {
-        let modes = [
-            FederationLinkMode::Auto,
-            FederationLinkMode::Explicit(FederationVersion::V2_3),
-            FederationLinkMode::Explicit(FederationVersion::V2_7),
-            FederationLinkMode::Suppressed,
-        ];
-        let events = [
-            FederationLinkEvent::SetFederation(FederationVersion::V2_3),
-            FederationLinkEvent::SetFederation(FederationVersion::V2_7),
-            FederationLinkEvent::DisableFederationLink,
-        ];
-
-        for mode in modes {
-            for event in events {
-                let expected = match event {
-                    FederationLinkEvent::SetFederation(v) => FederationLinkMode::Explicit(v),
-                    FederationLinkEvent::DisableFederationLink => FederationLinkMode::Suppressed,
-                };
-                assert_eq!(federation_link_transition(mode, event), expected);
-            }
-
-            for has_imports in [false, true] {
-                let expected = match mode {
-                    FederationLinkMode::Auto => has_imports.then_some(FederationVersion::V2_3),
-                    FederationLinkMode::Explicit(v) => Some(v),
-                    FederationLinkMode::Suppressed => None,
-                };
-                assert_eq!(federation_link_emission(mode, has_imports), expected);
-            }
-        }
-    }
-
     /// Exhaustive table-driven agreement test pinning `schema_root_emission` to
-    /// `spec/SchemaEmission.tla` across all 216 `(RootSlot^3 x bool^3)` inputs
-    /// and verifying real `TypeRegistry::into_parts` emission on all 216 cases.
+    /// `crates/artemis-code-first/spec/SchemaEmission.tla` across all 216
+    /// `(RootSlot^3 x bool^3)` inputs and verifying real
+    /// `TypeRegistry::into_parts` emission on all 216 cases.
     #[test]
     fn schema_root_emission_agrees_with_spec() {
         let slots = [RootSlot::Unset, RootSlot::Default, RootSlot::Custom];

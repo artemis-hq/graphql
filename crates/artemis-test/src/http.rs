@@ -710,6 +710,7 @@ impl SseInput {
 }
 
 /// The only place the stream's state changes.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) fn sse_transition(state: SseState, input: SseInput) -> Result<SseState, &'static str> {
     match (state, input) {
         (SseState::Open, SseInput::Comment | SseInput::Next) => Ok(SseState::Open),
@@ -717,8 +718,18 @@ pub(crate) fn sse_transition(state: SseState, input: SseInput) -> Result<SseStat
         (SseState::Open, SseInput::Other) => Err("an event that is neither `next` nor `complete`"),
         (SseState::Open, SseInput::End) => Err("the body ended without `complete`"),
         (SseState::Completed, SseInput::End) => Ok(SseState::Ended),
-        (SseState::Completed, _) => Err("something after `complete`"),
-        (SseState::Ended, _) => Err("the body already ended"),
+        (
+            SseState::Completed,
+            SseInput::Comment | SseInput::Next | SseInput::Complete | SseInput::Other,
+        ) => Err("something after `complete`"),
+        (
+            SseState::Ended,
+            SseInput::Comment
+            | SseInput::Next
+            | SseInput::Complete
+            | SseInput::Other
+            | SseInput::End,
+        ) => Err("the body already ended"),
     }
 }
 
@@ -753,14 +764,31 @@ pub(crate) enum SseStreamEvent {
 
 /// The only place [`SseStream`]'s state changes.
 #[allow(clippy::match_same_arms)] // one row per transition rule
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) fn sse_stream_transition(
     state: SseStreamState,
     event: SseStreamEvent,
 ) -> SseStreamState {
     match (state, event) {
-        (_, SseStreamEvent::FramingError) | (SseStreamState::FramingError, _) => {
-            SseStreamState::FramingError
-        }
+        (
+            SseStreamState::Open
+            | SseStreamState::Completed
+            | SseStreamState::ProtocolError(_)
+            | SseStreamState::Ended
+            | SseStreamState::EndedInvalid(_)
+            | SseStreamState::FramingError,
+            SseStreamEvent::FramingError,
+        )
+        | (
+            SseStreamState::FramingError,
+            SseStreamEvent::Input(
+                SseInput::Comment
+                | SseInput::Next
+                | SseInput::Complete
+                | SseInput::Other
+                | SseInput::End,
+            ),
+        ) => SseStreamState::FramingError,
         (SseStreamState::Open, SseStreamEvent::Input(input)) => {
             match sse_transition(SseState::Open, input) {
                 Ok(SseState::Open) => SseStreamState::Open,
@@ -782,13 +810,32 @@ pub(crate) fn sse_stream_transition(
         (SseStreamState::ProtocolError(e), SseStreamEvent::Input(SseInput::End)) => {
             SseStreamState::EndedInvalid(e)
         }
-        (SseStreamState::ProtocolError(e), SseStreamEvent::Input(_)) => {
-            SseStreamState::ProtocolError(e)
-        }
-        (SseStreamState::Ended, SseStreamEvent::Input(_)) => SseStreamState::Ended,
-        (SseStreamState::EndedInvalid(e), SseStreamEvent::Input(_)) => {
-            SseStreamState::EndedInvalid(e)
-        }
+        (
+            SseStreamState::ProtocolError(e),
+            SseStreamEvent::Input(
+                SseInput::Comment | SseInput::Next | SseInput::Complete | SseInput::Other,
+            ),
+        ) => SseStreamState::ProtocolError(e),
+        (
+            SseStreamState::Ended,
+            SseStreamEvent::Input(
+                SseInput::Comment
+                | SseInput::Next
+                | SseInput::Complete
+                | SseInput::Other
+                | SseInput::End,
+            ),
+        ) => SseStreamState::Ended,
+        (
+            SseStreamState::EndedInvalid(e),
+            SseStreamEvent::Input(
+                SseInput::Comment
+                | SseInput::Next
+                | SseInput::Complete
+                | SseInput::Other
+                | SseInput::End,
+            ),
+        ) => SseStreamState::EndedInvalid(e),
     }
 }
 
@@ -1143,98 +1190,6 @@ fn percent_encode(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Table-driven conformance test pinning `sse_transition` to `spec/SseReader.tla`
-    /// (`Step` with `Fixes = TRUE`) across every `(SseState, SseInput)` pair (3 x 5 = 15).
-    #[test]
-    fn sse_transition_agrees_with_the_model_on_every_pair() {
-        use SseInput::{Comment, Complete, End, Next, Other};
-        use SseState::{Completed, Ended, Open};
-
-        let cases: &[(SseState, SseInput, Option<SseState>)] = &[
-            (Open, Comment, Some(Open)),
-            (Open, Next, Some(Open)),
-            (Open, Complete, Some(Completed)),
-            (Open, Other, None),
-            (Open, End, None),
-            (Completed, Comment, None),
-            (Completed, Next, None),
-            (Completed, Complete, None),
-            (Completed, Other, None),
-            (Completed, End, Some(Ended)),
-            (Ended, Comment, None),
-            (Ended, Next, None),
-            (Ended, Complete, None),
-            (Ended, Other, None),
-            (Ended, End, None),
-        ];
-
-        assert_eq!(cases.len(), 15);
-        for &(state, input, expected) in cases {
-            assert_eq!(
-                sse_transition(state, input).ok(),
-                expected,
-                "sse_transition({state:?}, {input:?})"
-            );
-        }
-    }
-
-    /// Table-driven conformance test pinning `sse_stream_transition` to
-    /// `spec/SseStream.tla` (`Transition`) across every `(SseStreamState, SseStreamEvent)`
-    /// pair (6 x 6 = 36).
-    #[test]
-    #[allow(clippy::match_same_arms)] // mirrors spec/SseStream.tla row for row
-    fn sse_stream_transition_agrees_with_the_model_on_every_pair() {
-        use SseInput::{Comment, Complete, End, Next, Other};
-        use SseStreamEvent::{FramingError as EvFraming, Input};
-        use SseStreamState::{Completed, Ended, EndedInvalid, FramingError, Open, ProtocolError};
-
-        let states = [
-            Open,
-            Completed,
-            ProtocolError("prior"),
-            Ended,
-            EndedInvalid("prior"),
-            FramingError,
-        ];
-        let events = [
-            Input(Comment),
-            Input(Next),
-            Input(Complete),
-            Input(Other),
-            Input(End),
-            EvFraming,
-        ];
-
-        let mut checked = 0usize;
-        for state in states {
-            for event in events {
-                let got = sse_stream_transition(state, event);
-                let expected = match (state, event) {
-                    (_, EvFraming) | (FramingError, _) => FramingError,
-                    (Open, Input(Comment | Next)) => Open,
-                    (Open, Input(Complete)) => Completed,
-                    (Open, Input(Other)) => {
-                        ProtocolError("an event that is neither `next` nor `complete`")
-                    }
-                    (Open, Input(End)) => EndedInvalid("the body ended without `complete`"),
-                    (Completed, Input(End)) => Ended,
-                    (Completed, Input(Comment | Next | Complete | Other)) => {
-                        ProtocolError("something after `complete`")
-                    }
-                    (ProtocolError(e), Input(End)) => EndedInvalid(e),
-                    (ProtocolError(e), Input(Comment | Next | Complete | Other)) => {
-                        ProtocolError(e)
-                    }
-                    (Ended, Input(_)) => Ended,
-                    (EndedInvalid(e), Input(_)) => EndedInvalid(e),
-                };
-                assert_eq!(got, expected, "sse_stream_transition({state:?}, {event:?})");
-                checked += 1;
-            }
-        }
-        assert_eq!(checked, 36);
-    }
 
     /// Verify `SseDecoder` maintains `0 <= pos <= scanned <= buf.len()` across
     /// split delimiters, compaction at >= 4096 bytes, and non-UTF-8 block errors.

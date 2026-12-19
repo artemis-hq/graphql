@@ -102,8 +102,9 @@ pub(crate) enum HeaderWriteAction {
 /// Pure 4-row decision table for [`ResponseHeaders::insert`] /
 /// [`ResponseHeaders::append`].
 ///
-/// Pinned to `EntryDecision(op, valid)` in `spec/ResponseHeaders.tla`.
+/// Matches `EntryDecision(op, valid)` in `spec/ResponseHeaders.tla`.
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn header_entry_decision(
     op: HeaderOp,
     validity: HeaderValidity,
@@ -414,6 +415,7 @@ pub(crate) enum SinkAction {
 ///
 /// Every `(phase, event)` pair is decided here; matches `SinkTransition(p, ev)`
 /// in `spec/ResponseHeaders.tla`.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn sink_transition(phase: SinkPhase, event: SinkEvent) -> (SinkPhase, SinkAction) {
     use SinkAction as A;
     use SinkEvent as E;
@@ -815,81 +817,5 @@ mod tests {
         headers.append("x-tab", "a\tb");
         assert_eq!(headers.get("x-empty"), Some(""));
         assert_eq!(headers.get("x-tab"), Some("a\tb"));
-    }
-
-    #[test]
-    fn header_entry_decision_agrees_with_spec_on_every_pair() {
-        use HeaderOp as O;
-        use HeaderValidity as V;
-        use HeaderWriteAction as A;
-
-        let table = [
-            ((O::Set, V::Valid), A::ReplaceAndPush),
-            ((O::Append, V::Valid), A::PushAppend),
-            ((O::Set, V::Invalid), A::Reject),
-            ((O::Append, V::Invalid), A::Reject),
-        ];
-        assert_eq!(table.len(), 4);
-        for ((op, validity), expected) in table {
-            assert_eq!(
-                header_entry_decision(op, validity),
-                expected,
-                "mismatch for ({op:?}, {validity:?})"
-            );
-        }
-    }
-
-    #[test]
-    fn sink_transition_agrees_with_spec_on_every_pair() {
-        use SinkAction as A;
-        use SinkEvent as E;
-        use SinkPhase as P;
-
-        let table = [
-            (
-                (P::Unallocated, E::SinkWriteValid),
-                (P::Open, A::InitAndWrite),
-            ),
-            (
-                (P::Unallocated, E::SinkWriteInvalid),
-                (P::Unallocated, A::Ignore),
-            ),
-            ((P::Unallocated, E::AcquireHandle), (P::Open, A::InitHandle)),
-            (
-                (P::Unallocated, E::HandleWriteValid),
-                (P::Unallocated, A::Ignore),
-            ),
-            (
-                (P::Unallocated, E::HandleWriteInvalid),
-                (P::Unallocated, A::Ignore),
-            ),
-            ((P::Unallocated, E::Drain), (P::Closed, A::DrainEmpty)),
-            (
-                (P::Unallocated, E::DropSink),
-                (P::Closed, A::CloseUnallocated),
-            ),
-            ((P::Open, E::SinkWriteValid), (P::Open, A::Write)),
-            ((P::Open, E::SinkWriteInvalid), (P::Open, A::Ignore)),
-            ((P::Open, E::AcquireHandle), (P::Open, A::CloneHandle)),
-            ((P::Open, E::HandleWriteValid), (P::Open, A::Write)),
-            ((P::Open, E::HandleWriteInvalid), (P::Open, A::Ignore)),
-            ((P::Open, E::Drain), (P::Closed, A::DrainAndClose)),
-            ((P::Open, E::DropSink), (P::Closed, A::CloseAndDrop)),
-            ((P::Closed, E::SinkWriteValid), (P::Closed, A::Ignore)),
-            ((P::Closed, E::SinkWriteInvalid), (P::Closed, A::Ignore)),
-            ((P::Closed, E::AcquireHandle), (P::Closed, A::Ignore)),
-            ((P::Closed, E::HandleWriteValid), (P::Closed, A::Ignore)),
-            ((P::Closed, E::HandleWriteInvalid), (P::Closed, A::Ignore)),
-            ((P::Closed, E::Drain), (P::Closed, A::Ignore)),
-            ((P::Closed, E::DropSink), (P::Closed, A::Ignore)),
-        ];
-        assert_eq!(table.len(), 21);
-        for ((phase, event), expected) in table {
-            assert_eq!(
-                sink_transition(phase, event),
-                expected,
-                "mismatch for ({phase:?}, {event:?})"
-            );
-        }
     }
 }

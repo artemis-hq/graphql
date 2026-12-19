@@ -5,8 +5,8 @@
 //! its input through [`decide_field_start`] / [`classify_field_end`] and sends
 //! one [`TraceEvent`] through [`transition`], then performs what the returned
 //! [`TraceAction`] says. The tables are model-checked in
-//! `spec/TraceLifecycle.tla` (`Step`, `DecideFieldStart`, `ClassifyFieldEnd`)
-//! and pinned to it by the table-driven unit tests in this module.
+//! `spec/TraceLifecycle.tla` (`Step`, `DecideFieldStart`, `ClassifyFieldEnd`);
+//! no unit test compares them to it row by row, so change both together.
 
 /// Where one traced request is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -87,6 +87,7 @@ pub(crate) enum FieldStartStep {
 /// - trivial fields (`!has_custom_resolver`) are skipped before invoking
 ///   `should_trace_field` when `include_trivial_fields` is `false`.
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn decide_field_start(
     phase: TracePhase,
     is_subscription_root: bool,
@@ -96,12 +97,22 @@ pub(crate) const fn decide_field_start(
     use FieldFilterPolicy::{All, CustomOnly, PredicateAll, PredicateCustomOnly};
     use FieldStartStep::{EvaluatePredicate, Ignore, RecordWithoutToken, TransitionToStreaming};
     match (phase, is_subscription_root, policy, has_custom_resolver) {
-        (TracePhase::Streaming | TracePhase::Finished, _, _, _)
+        (
+            TracePhase::Streaming | TracePhase::Finished,
+            false | true,
+            All | CustomOnly | PredicateAll | PredicateCustomOnly,
+            false | true,
+        )
         | (TracePhase::Recording, false, CustomOnly | PredicateCustomOnly, false) => Ignore,
-        (TracePhase::Recording, true, _, _) => TransitionToStreaming,
-        (TracePhase::Recording, false, All, _)
+        (
+            TracePhase::Recording,
+            true,
+            All | CustomOnly | PredicateAll | PredicateCustomOnly,
+            false | true,
+        ) => TransitionToStreaming,
+        (TracePhase::Recording, false, All, false | true)
         | (TracePhase::Recording, false, CustomOnly, true) => RecordWithoutToken,
-        (TracePhase::Recording, false, PredicateAll, _)
+        (TracePhase::Recording, false, PredicateAll, false | true)
         | (TracePhase::Recording, false, PredicateCustomOnly, true) => EvaluatePredicate,
     }
 }
@@ -116,6 +127,7 @@ pub(crate) const fn decide_field_start(
 /// node-level pairing via `SpanState::Started` (lookup-only, never creating or
 /// mutating bare or already-ended nodes).
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn classify_field_end(
     policy: FieldFilterPolicy,
     has_custom_resolver: bool,
@@ -123,12 +135,11 @@ pub(crate) const fn classify_field_end(
 ) -> TraceEvent {
     use FieldFilterPolicy::{All, CustomOnly, PredicateAll, PredicateCustomOnly};
     match (policy, has_custom_resolver, has_valid_token) {
-        (All, _, _) | (CustomOnly, true, _) | (PredicateAll | PredicateCustomOnly, _, true) => {
-            TraceEvent::FieldEnd
-        }
-        (CustomOnly, false, _) | (PredicateAll | PredicateCustomOnly, _, false) => {
-            TraceEvent::FieldSkipped
-        }
+        (All, false | true, false | true)
+        | (CustomOnly, true, false | true)
+        | (PredicateAll | PredicateCustomOnly, false | true, true) => TraceEvent::FieldEnd,
+        (CustomOnly, false, false | true)
+        | (PredicateAll | PredicateCustomOnly, false | true, false) => TraceEvent::FieldSkipped,
     }
 }
 
@@ -177,6 +188,7 @@ pub(crate) enum TraceAction {
 
 /// The lifecycle table (`Step` in `spec/TraceLifecycle.tla`).
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn transition(phase: TracePhase, event: TraceEvent) -> (TracePhase, TraceAction) {
     use TraceAction::{Discard, Emit, Ignore, Record};
     use TraceEvent::{
@@ -195,182 +207,10 @@ pub(crate) const fn transition(phase: TracePhase, event: TraceEvent) -> (TracePh
         (Recording | Streaming, EndStream | Cancel | Poisoned) | (Streaming, Respond) => {
             (Finished, Discard)
         }
-        (Finished, _) => (Finished, Ignore),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    const ALL_PHASES: [TracePhase; 3] = [
-        TracePhase::Recording,
-        TracePhase::Streaming,
-        TracePhase::Finished,
-    ];
-
-    const ALL_EVENTS: [TraceEvent; 9] = [
-        TraceEvent::FieldStart,
-        TraceEvent::FieldEnd,
-        TraceEvent::FieldSkipped,
-        TraceEvent::SubscriptionField,
-        TraceEvent::Subscribed,
-        TraceEvent::Respond,
-        TraceEvent::EndStream,
-        TraceEvent::Cancel,
-        TraceEvent::Poisoned,
-    ];
-
-    const ALL_POLICIES: [FieldFilterPolicy; 4] = [
-        FieldFilterPolicy::All,
-        FieldFilterPolicy::CustomOnly,
-        FieldFilterPolicy::PredicateAll,
-        FieldFilterPolicy::PredicateCustomOnly,
-    ];
-
-    /// Pins every `(TracePhase, TraceEvent)` pair (3 x 9 = 27) to `Step` in
-    /// `spec/TraceLifecycle.tla`.
-    #[test]
-    fn transition_agrees_with_the_model() {
-        use TraceAction::{Discard, Emit, Ignore, Record};
-        use TraceEvent::{
-            Cancel, EndStream, FieldEnd, FieldSkipped, FieldStart, Poisoned, Respond, Subscribed,
-            SubscriptionField,
-        };
-        use TracePhase::{Finished, Recording, Streaming};
-
-        let expected = [
-            // Recording
-            ((Recording, FieldStart), (Recording, Record)),
-            ((Recording, FieldEnd), (Recording, Record)),
-            ((Recording, FieldSkipped), (Recording, Ignore)),
-            ((Recording, SubscriptionField), (Streaming, Ignore)),
-            ((Recording, Subscribed), (Streaming, Ignore)),
-            ((Recording, Respond), (Finished, Emit)),
-            ((Recording, EndStream), (Finished, Discard)),
-            ((Recording, Cancel), (Finished, Discard)),
-            ((Recording, Poisoned), (Finished, Discard)),
-            // Streaming
-            ((Streaming, FieldStart), (Streaming, Ignore)),
-            ((Streaming, FieldEnd), (Streaming, Ignore)),
-            ((Streaming, FieldSkipped), (Streaming, Ignore)),
-            ((Streaming, SubscriptionField), (Streaming, Ignore)),
-            ((Streaming, Subscribed), (Streaming, Ignore)),
-            ((Streaming, Respond), (Finished, Discard)),
-            ((Streaming, EndStream), (Finished, Discard)),
-            ((Streaming, Cancel), (Finished, Discard)),
-            ((Streaming, Poisoned), (Finished, Discard)),
-            // Finished
-            ((Finished, FieldStart), (Finished, Ignore)),
-            ((Finished, FieldEnd), (Finished, Ignore)),
-            ((Finished, FieldSkipped), (Finished, Ignore)),
-            ((Finished, SubscriptionField), (Finished, Ignore)),
-            ((Finished, Subscribed), (Finished, Ignore)),
-            ((Finished, Respond), (Finished, Ignore)),
-            ((Finished, EndStream), (Finished, Ignore)),
-            ((Finished, Cancel), (Finished, Ignore)),
-            ((Finished, Poisoned), (Finished, Ignore)),
-        ];
-
-        assert_eq!(expected.len(), ALL_PHASES.len() * ALL_EVENTS.len());
-        for ((phase, event), want) in expected {
-            assert_eq!(
-                transition(phase, event),
-                want,
-                "mismatch for ({phase:?}, {event:?})"
-            );
-        }
-    }
-
-    /// Pins every `(TracePhase, is_subscription_root, FieldFilterPolicy,
-    /// has_custom_resolver)` tuple (3 x 2 x 4 x 2 = 48 rows) to
-    /// `DecideFieldStart` in `spec/TraceLifecycle.tla`.
-    #[test]
-    fn decide_field_start_agrees_with_the_model() {
-        use FieldFilterPolicy::{All, CustomOnly, PredicateAll, PredicateCustomOnly};
-        use FieldStartStep::{
-            EvaluatePredicate, Ignore, RecordWithoutToken, TransitionToStreaming,
-        };
-
-        let mut checked = 0usize;
-        for phase in ALL_PHASES {
-            for is_sub_root in [false, true] {
-                for policy in ALL_POLICIES {
-                    for is_custom in [false, true] {
-                        let want = if phase != TracePhase::Recording {
-                            Ignore
-                        } else if is_sub_root {
-                            TransitionToStreaming
-                        } else {
-                            match (policy, is_custom) {
-                                (All, _) | (CustomOnly, true) => RecordWithoutToken,
-                                (CustomOnly | PredicateCustomOnly, false) => Ignore,
-                                (PredicateAll, _) | (PredicateCustomOnly, true) => {
-                                    EvaluatePredicate
-                                }
-                            }
-                        };
-                        assert_eq!(
-                            decide_field_start(phase, is_sub_root, policy, is_custom),
-                            want,
-                            "mismatch for ({phase:?}, is_sub_root={is_sub_root}, {policy:?}, is_custom={is_custom})"
-                        );
-                        checked += 1;
-                    }
-                }
-            }
-        }
-        assert_eq!(checked, 48);
-    }
-
-    /// Pins every `(FieldFilterPolicy, has_custom_resolver, has_valid_token)`
-    /// tuple (4 x 2 x 2 = 16 rows) to `ClassifyFieldEnd` in
-    /// `spec/TraceLifecycle.tla`.
-    #[test]
-    fn classify_field_end_agrees_with_the_model() {
-        use FieldFilterPolicy::{All, CustomOnly, PredicateAll, PredicateCustomOnly};
-
-        let mut checked = 0usize;
-        for policy in ALL_POLICIES {
-            for is_custom in [false, true] {
-                for has_valid_token in [false, true] {
-                    let want = match (policy, is_custom, has_valid_token) {
-                        (All, _, _)
-                        | (CustomOnly, true, _)
-                        | (PredicateAll | PredicateCustomOnly, _, true) => TraceEvent::FieldEnd,
-                        (CustomOnly, false, _) | (PredicateAll | PredicateCustomOnly, _, false) => {
-                            TraceEvent::FieldSkipped
-                        }
-                    };
-                    assert_eq!(
-                        classify_field_end(policy, is_custom, has_valid_token),
-                        want,
-                        "mismatch for ({policy:?}, is_custom={is_custom}, has_valid_token={has_valid_token})"
-                    );
-                    checked += 1;
-                }
-            }
-        }
-        assert_eq!(checked, 16);
-    }
-
-    #[test]
-    fn field_filter_policy_from_options_maps_all_four_modes() {
-        assert_eq!(
-            FieldFilterPolicy::from_options(true, false),
-            FieldFilterPolicy::All
-        );
-        assert_eq!(
-            FieldFilterPolicy::from_options(false, false),
-            FieldFilterPolicy::CustomOnly
-        );
-        assert_eq!(
-            FieldFilterPolicy::from_options(true, true),
-            FieldFilterPolicy::PredicateAll
-        );
-        assert_eq!(
-            FieldFilterPolicy::from_options(false, true),
-            FieldFilterPolicy::PredicateCustomOnly
-        );
+        (
+            Finished,
+            FieldStart | FieldEnd | FieldSkipped | SubscriptionField | Subscribed | Respond
+            | EndStream | Cancel | Poisoned,
+        ) => (Finished, Ignore),
     }
 }

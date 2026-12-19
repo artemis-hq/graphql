@@ -50,202 +50,78 @@ impl ToTokens for MetaPath<'_> {
 }
 
 /// Which directives are valid at a given GraphQL schema site.
-#[allow(clippy::struct_excessive_bools)]
-#[derive(Clone, Copy)]
-pub(crate) struct DirectiveMask {
-    pub(crate) deprecation: bool,
-    pub(crate) key: bool,
-    pub(crate) shareable: bool,
-    pub(crate) external: bool,
-    pub(crate) requires: bool,
-    pub(crate) provides: bool,
-    pub(crate) override_from: bool,
-    pub(crate) inaccessible: bool,
-    pub(crate) tag: bool,
-    pub(crate) interface_object: bool,
-    pub(crate) one_of: bool,
-    pub(crate) specified_by: bool,
-    pub(crate) raw: bool,
-}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DirectiveMask(u16);
 
 impl DirectiveMask {
-    pub(crate) const OBJECT: Self = Self {
-        deprecation: false,
-        key: true,
-        shareable: true,
-        external: false,
-        requires: false,
-        provides: false,
-        override_from: false,
-        inaccessible: true,
-        tag: true,
-        interface_object: true,
-        one_of: false,
-        specified_by: false,
-        raw: true,
-    };
+    const DEPRECATION: u16 = 1 << 0;
+    const KEY: u16 = 1 << 1;
+    const SHAREABLE: u16 = 1 << 2;
+    const EXTERNAL: u16 = 1 << 3;
+    const REQUIRES: u16 = 1 << 4;
+    const PROVIDES: u16 = 1 << 5;
+    const OVERRIDE_FROM: u16 = 1 << 6;
+    const INACCESSIBLE: u16 = 1 << 7;
+    const TAG: u16 = 1 << 8;
+    const INTERFACE_OBJECT: u16 = 1 << 9;
+    const ONE_OF: u16 = 1 << 10;
+    const SPECIFIED_BY: u16 = 1 << 11;
+    const RAW: u16 = 1 << 12;
 
-    pub(crate) const FIELD: Self = Self {
-        deprecation: true,
-        key: false,
-        shareable: true,
-        external: true,
-        requires: true,
-        provides: true,
-        override_from: true,
-        inaccessible: true,
-        tag: true,
-        interface_object: false,
-        one_of: false,
-        specified_by: false,
-        raw: true,
-    };
+    const COMMON: u16 = Self::INACCESSIBLE | Self::TAG | Self::RAW;
 
-    pub(crate) const INPUT_OBJECT: Self = Self {
-        deprecation: false,
-        key: false,
-        shareable: false,
-        external: false,
-        requires: false,
-        provides: false,
-        override_from: false,
-        inaccessible: true,
-        tag: true,
-        interface_object: false,
-        one_of: true,
-        specified_by: false,
-        raw: true,
-    };
+    pub(crate) const OBJECT: Self =
+        Self(Self::COMMON | Self::KEY | Self::SHAREABLE | Self::INTERFACE_OBJECT);
 
-    pub(crate) const INPUT_VALUE: Self = Self {
-        deprecation: true,
-        key: false,
-        shareable: false,
-        external: false,
-        requires: false,
-        provides: false,
-        override_from: false,
-        inaccessible: true,
-        tag: true,
-        interface_object: false,
-        one_of: false,
-        specified_by: false,
-        raw: true,
-    };
+    pub(crate) const FIELD: Self = Self(
+        Self::COMMON
+            | Self::DEPRECATION
+            | Self::SHAREABLE
+            | Self::EXTERNAL
+            | Self::REQUIRES
+            | Self::PROVIDES
+            | Self::OVERRIDE_FROM,
+    );
 
-    pub(crate) const ENUM: Self = Self {
-        deprecation: false,
-        key: false,
-        shareable: false,
-        external: false,
-        requires: false,
-        provides: false,
-        override_from: false,
-        inaccessible: true,
-        tag: true,
-        interface_object: false,
-        one_of: false,
-        specified_by: false,
-        raw: true,
-    };
+    pub(crate) const INPUT_OBJECT: Self = Self(Self::COMMON | Self::ONE_OF);
 
-    pub(crate) const ENUM_VALUE: Self = Self {
-        deprecation: true,
-        key: false,
-        shareable: false,
-        external: false,
-        requires: false,
-        provides: false,
-        override_from: false,
-        inaccessible: true,
-        tag: true,
-        interface_object: false,
-        one_of: false,
-        specified_by: false,
-        raw: true,
-    };
+    pub(crate) const INPUT_VALUE: Self = Self(Self::COMMON | Self::DEPRECATION);
 
-    pub(crate) const SCALAR: Self = Self {
-        deprecation: false,
-        key: false,
-        shareable: false,
-        external: false,
-        requires: false,
-        provides: false,
-        override_from: false,
-        inaccessible: true,
-        tag: true,
-        interface_object: false,
-        one_of: false,
-        specified_by: true,
-        raw: true,
-    };
+    pub(crate) const ENUM: Self = Self(Self::COMMON);
 
-    pub(crate) const SUBSCRIPTION: Self = Self {
-        deprecation: false,
-        key: false,
-        shareable: false,
-        external: false,
-        requires: false,
-        provides: false,
-        override_from: false,
-        inaccessible: true,
-        tag: true,
-        interface_object: false,
-        one_of: false,
-        specified_by: false,
-        raw: true,
-    };
+    pub(crate) const ENUM_VALUE: Self = Self(Self::COMMON | Self::DEPRECATION);
 
-    pub(crate) const UNION: Self = Self {
-        deprecation: false,
-        key: false,
-        shareable: false,
-        external: false,
-        requires: false,
-        provides: false,
-        override_from: false,
-        inaccessible: true,
-        tag: true,
-        interface_object: false,
-        one_of: false,
-        specified_by: false,
-        raw: true,
-    };
+    pub(crate) const SCALAR: Self = Self(Self::COMMON | Self::SPECIFIED_BY);
 
-    pub(crate) const INTERFACE: Self = Self {
-        deprecation: false,
-        key: true,
-        shareable: false,
-        external: false,
-        requires: false,
-        provides: false,
-        override_from: false,
-        inaccessible: true,
-        tag: true,
-        interface_object: false,
-        one_of: false,
-        specified_by: false,
-        raw: true,
-    };
+    pub(crate) const SUBSCRIPTION: Self = Self(Self::COMMON);
+
+    pub(crate) const UNION: Self = Self(Self::COMMON);
+
+    pub(crate) const INTERFACE: Self = Self(Self::COMMON | Self::KEY);
+
+    #[inline]
+    const fn has(self, bit: u16) -> bool {
+        (self.0 & bit) != 0
+    }
 
     /// Whether this mask permits a parsed [`Directive`].
-    pub(crate) const fn allows(&self, d: &Directive) -> bool {
-        match d {
-            Directive::Deprecated(_) => self.deprecation,
-            Directive::Key { .. } => self.key,
-            Directive::Shareable => self.shareable,
-            Directive::External => self.external,
-            Directive::Requires(_) => self.requires,
-            Directive::Provides(_) => self.provides,
-            Directive::OverrideFrom { .. } => self.override_from,
-            Directive::Inaccessible => self.inaccessible,
-            Directive::Tag(_) => self.tag,
-            Directive::InterfaceObject => self.interface_object,
-            Directive::OneOf => self.one_of,
-            Directive::SpecifiedBy(_) => self.specified_by,
-            Directive::Raw(_) => self.raw,
-        }
+    pub(crate) const fn allows(self, d: &Directive) -> bool {
+        let bit = match d {
+            Directive::Deprecated(_) => Self::DEPRECATION,
+            Directive::Key { .. } => Self::KEY,
+            Directive::Shareable => Self::SHAREABLE,
+            Directive::External => Self::EXTERNAL,
+            Directive::Requires(_) => Self::REQUIRES,
+            Directive::Provides(_) => Self::PROVIDES,
+            Directive::OverrideFrom { .. } => Self::OVERRIDE_FROM,
+            Directive::Inaccessible => Self::INACCESSIBLE,
+            Directive::Tag(_) => Self::TAG,
+            Directive::InterfaceObject => Self::INTERFACE_OBJECT,
+            Directive::OneOf => Self::ONE_OF,
+            Directive::SpecifiedBy(_) => Self::SPECIFIED_BY,
+            Directive::Raw(_) => Self::RAW,
+        };
+        self.has(bit)
     }
 }
 
@@ -549,7 +425,7 @@ impl Directives {
         let Some(id) = meta.path.get_ident() else {
             return Ok(false);
         };
-        if mask.deprecation && id == "deprecation" {
+        if mask.has(DirectiveMask::DEPRECATION) && id == "deprecation" {
             let reason = if meta.input.peek(syn::Token![=]) {
                 let s: LitStr = meta.value()?.parse()?;
                 Some(s.value())
@@ -561,7 +437,7 @@ impl Directives {
             }
             self.items.push(Directive::Deprecated(reason));
             Ok(true)
-        } else if mask.key && id == "key" {
+        } else if mask.has(DirectiveMask::KEY) && id == "key" {
             if meta.input.peek(syn::Token![=]) {
                 let fields: LitStr = meta.value()?.parse()?;
                 self.items.push(Directive::Key {
@@ -597,23 +473,23 @@ impl Directives {
                 self.items.push(Directive::Key { fields, resolvable });
             }
             Ok(true)
-        } else if mask.shareable && id == "shareable" {
+        } else if mask.has(DirectiveMask::SHAREABLE) && id == "shareable" {
             self.reject_duplicate(meta, "shareable", |d| matches!(d, Directive::Shareable))?;
             self.items.push(Directive::Shareable);
             Ok(true)
-        } else if mask.external && id == "external" {
+        } else if mask.has(DirectiveMask::EXTERNAL) && id == "external" {
             self.reject_duplicate(meta, "external", |d| matches!(d, Directive::External))?;
             self.items.push(Directive::External);
             Ok(true)
-        } else if mask.requires && id == "requires" {
+        } else if mask.has(DirectiveMask::REQUIRES) && id == "requires" {
             self.reject_duplicate(meta, "requires", |d| matches!(d, Directive::Requires(_)))?;
             self.items.push(Directive::Requires(meta.value()?.parse()?));
             Ok(true)
-        } else if mask.provides && id == "provides" {
+        } else if mask.has(DirectiveMask::PROVIDES) && id == "provides" {
             self.reject_duplicate(meta, "provides", |d| matches!(d, Directive::Provides(_)))?;
             self.items.push(Directive::Provides(meta.value()?.parse()?));
             Ok(true)
-        } else if mask.override_from && id == "override_from" {
+        } else if mask.has(DirectiveMask::OVERRIDE_FROM) && id == "override_from" {
             self.reject_duplicate(meta, "override_from", |d| {
                 matches!(d, Directive::OverrideFrom { .. })
             })?;
@@ -648,33 +524,33 @@ impl Directives {
                 self.items.push(Directive::OverrideFrom { from, label });
             }
             Ok(true)
-        } else if mask.inaccessible && id == "inaccessible" {
+        } else if mask.has(DirectiveMask::INACCESSIBLE) && id == "inaccessible" {
             self.reject_duplicate(meta, "inaccessible", |d| {
                 matches!(d, Directive::Inaccessible)
             })?;
             self.items.push(Directive::Inaccessible);
             Ok(true)
-        } else if mask.tag && id == "tag" {
+        } else if mask.has(DirectiveMask::TAG) && id == "tag" {
             self.items.push(Directive::Tag(meta.value()?.parse()?));
             Ok(true)
-        } else if mask.interface_object && id == "interface_object" {
+        } else if mask.has(DirectiveMask::INTERFACE_OBJECT) && id == "interface_object" {
             self.reject_duplicate(meta, "interface_object", |d| {
                 matches!(d, Directive::InterfaceObject)
             })?;
             self.items.push(Directive::InterfaceObject);
             Ok(true)
-        } else if mask.one_of && id == "one_of" {
+        } else if mask.has(DirectiveMask::ONE_OF) && id == "one_of" {
             self.reject_duplicate(meta, "one_of", |d| matches!(d, Directive::OneOf))?;
             self.items.push(Directive::OneOf);
             Ok(true)
-        } else if mask.specified_by && id == "specified_by" {
+        } else if mask.has(DirectiveMask::SPECIFIED_BY) && id == "specified_by" {
             self.reject_duplicate(meta, "specified_by", |d| {
                 matches!(d, Directive::SpecifiedBy(_))
             })?;
             self.items
                 .push(Directive::SpecifiedBy(meta.value()?.parse()?));
             Ok(true)
-        } else if mask.raw && id == "directive" {
+        } else if mask.has(DirectiveMask::RAW) && id == "directive" {
             let lit: LitStr = meta.value()?.parse()?;
             validate_raw_directive(&lit)?;
             self.items.push(Directive::Raw(lit));

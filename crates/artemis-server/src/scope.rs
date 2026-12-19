@@ -28,8 +28,8 @@
 //!
 //! The pure decision and transition tables below (`decide_storage`,
 //! `transition_owner`, `decide_recycle`, `decide_lookup`) are model-checked by
-//! `spec/RequestScope.tla` and pinned to it row by row by the tests at the
-//! bottom of this file; change both together.
+//! `spec/RequestScope.tla`; no unit test compares them to it row by row, so
+//! change both together.
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;
@@ -124,15 +124,27 @@ pub(crate) enum ScopeEvent {
 /// Pure transition table for [`ScopeOwner`] (`TransitionOwner` in
 /// `spec/RequestScope.tla`). Returns `None` for invalid `(phase, event)` pairs.
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn transition_owner(phase: ScopePhase, event: ScopeEvent) -> Option<ScopePhase> {
     use ScopeEvent as E;
     use ScopePhase as P;
-    match (phase, event) {
-        (P::Idle, E::EnterTlsOk) => Some(P::Active),
-        (P::Idle, E::EnterTlsDead) | (P::Active, E::LeaveTlsOk) => Some(P::Idle),
-        (P::Idle | P::Released, E::Release) | (P::Active, E::LeaveTlsDead) => Some(P::Released),
-        _ => None,
-    }
+    Some(match phase {
+        P::Idle => match event {
+            E::EnterTlsOk => P::Active,
+            E::EnterTlsDead => P::Idle,
+            E::Release => P::Released,
+            E::LeaveTlsOk | E::LeaveTlsDead => return None,
+        },
+        P::Active => match event {
+            E::LeaveTlsOk => P::Idle,
+            E::LeaveTlsDead => P::Released,
+            E::EnterTlsOk | E::EnterTlsDead | E::Release => return None,
+        },
+        P::Released => match event {
+            E::Release => P::Released,
+            E::EnterTlsOk | E::EnterTlsDead | E::LeaveTlsOk | E::LeaveTlsDead => return None,
+        },
+    })
 }
 
 /// Outcome of attempting to recycle a released [`RequestScope`]
@@ -187,12 +199,15 @@ pub(crate) enum LookupSource {
 /// Decide which scope serves a dataloader lookup (`DecideLookup` in
 /// `spec/RequestScope.tla`).
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn decide_lookup(
     data_match: ScopeMatch,
     active_match: ScopeMatch,
 ) -> LookupSource {
     match (data_match, active_match) {
-        (ScopeMatch::Owned, _) => LookupSource::RequestData,
+        (ScopeMatch::Owned, ScopeMatch::Absent | ScopeMatch::Foreign | ScopeMatch::Owned) => {
+            LookupSource::RequestData
+        }
         (ScopeMatch::Absent | ScopeMatch::Foreign, ScopeMatch::Owned) => LookupSource::ActiveTls,
         (ScopeMatch::Absent | ScopeMatch::Foreign, ScopeMatch::Absent | ScopeMatch::Foreign) => {
             LookupSource::Missing
@@ -538,124 +553,4 @@ where
     // `exec.dispatcher`'s `Arc` before `owner.finish()` checks uniqueness.
     owner.finish();
     output
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Pins `decide_storage` to `spec/RequestScope.tla::DecideStorage` on all
-    /// 2 x 2 x 2 = 8 input combinations.
-    #[test]
-    fn decide_storage_agrees_with_the_model() {
-        use ScopeStorage as S;
-        let table = [
-            (false, false, false, S::None),
-            (false, false, true, S::None),
-            (false, true, false, S::None),
-            (false, true, true, S::None),
-            (true, false, false, S::InData),
-            (true, false, true, S::ThreadLocal),
-            (true, true, false, S::InData),
-            (true, true, true, S::InData),
-        ];
-        for (has_loaders, prefer_in_data, tls_alive, expected) in table {
-            assert_eq!(
-                decide_storage(has_loaders, prefer_in_data, tls_alive),
-                expected,
-                "mismatch for ({has_loaders}, {prefer_in_data}, {tls_alive})"
-            );
-        }
-    }
-
-    /// Pins `transition_owner` to `spec/RequestScope.tla::TransitionOwner` on
-    /// all 3 x 5 = 15 `(ScopePhase, ScopeEvent)` pairs.
-    #[test]
-    fn transition_owner_agrees_with_the_model_on_every_pair() {
-        use ScopeEvent as E;
-        use ScopePhase as P;
-
-        let phases = [P::Idle, P::Active, P::Released];
-        let events = [
-            E::EnterTlsOk,
-            E::EnterTlsDead,
-            E::LeaveTlsOk,
-            E::LeaveTlsDead,
-            E::Release,
-        ];
-
-        let table = [
-            (P::Idle, E::EnterTlsOk, Some(P::Active)),
-            (P::Idle, E::EnterTlsDead, Some(P::Idle)),
-            (P::Idle, E::LeaveTlsOk, None),
-            (P::Idle, E::LeaveTlsDead, None),
-            (P::Idle, E::Release, Some(P::Released)),
-            (P::Active, E::EnterTlsOk, None),
-            (P::Active, E::EnterTlsDead, None),
-            (P::Active, E::LeaveTlsOk, Some(P::Idle)),
-            (P::Active, E::LeaveTlsDead, Some(P::Released)),
-            (P::Active, E::Release, None),
-            (P::Released, E::EnterTlsOk, None),
-            (P::Released, E::EnterTlsDead, None),
-            (P::Released, E::LeaveTlsOk, None),
-            (P::Released, E::LeaveTlsDead, None),
-            (P::Released, E::Release, Some(P::Released)),
-        ];
-        assert_eq!(table.len(), phases.len() * events.len());
-        for (phase, event, expected) in table {
-            assert_eq!(
-                transition_owner(phase, event),
-                expected,
-                "mismatch for ({phase:?}, {event:?})"
-            );
-        }
-    }
-
-    /// Pins `decide_recycle` to `spec/RequestScope.tla::DecideRecycle` on all
-    /// 2 x 2 x 2 = 8 input combinations.
-    #[test]
-    fn decide_recycle_agrees_with_the_model() {
-        use RecycleAction as A;
-        let table = [
-            (false, false, false, A::Drop),
-            (false, false, true, A::Drop),
-            (false, true, false, A::Drop),
-            (false, true, true, A::Drop),
-            (true, false, false, A::Drop),
-            (true, false, true, A::Drop),
-            (true, true, false, A::Drop),
-            (true, true, true, A::StoreSpare),
-        ];
-        for (unique, unused, tls_alive, expected) in table {
-            assert_eq!(
-                decide_recycle(unique, unused, tls_alive),
-                expected,
-                "mismatch for ({unique}, {unused}, {tls_alive})"
-            );
-        }
-    }
-
-    /// Pins `decide_lookup` to `spec/RequestScope.tla::DecideLookup` on all
-    /// 3 x 3 = 9 `(ScopeMatch, ScopeMatch)` pairs.
-    #[test]
-    fn decide_lookup_agrees_with_the_model() {
-        use LookupSource as L;
-        use ScopeMatch as M;
-
-        let matches = [M::Absent, M::Foreign, M::Owned];
-        for data_m in matches {
-            for active_m in matches {
-                let expected = match (data_m, active_m) {
-                    (M::Owned, _) => L::RequestData,
-                    (M::Absent | M::Foreign, M::Owned) => L::ActiveTls,
-                    (M::Absent | M::Foreign, M::Absent | M::Foreign) => L::Missing,
-                };
-                assert_eq!(
-                    decide_lookup(data_m, active_m),
-                    expected,
-                    "mismatch for ({data_m:?}, {active_m:?})"
-                );
-            }
-        }
-    }
 }

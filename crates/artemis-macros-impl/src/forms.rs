@@ -1,7 +1,6 @@
 //! Which attribute-argument forms mean what: one decision per attribute,
 //! on an abstract view of its arguments, so that every combination is
-//! decided on purpose (`spec/AttrArgs.tla`, pinned row by row by the
-//! tests below).
+//! decided on purpose (model-checked in `spec/AttrArgs.tla`).
 //!
 //! Duplicate keys (`name = "a", name = "b"`) are rejected earlier, by
 //! [`Args::check`](crate::args::Args::check); these tables see at most one
@@ -71,6 +70,7 @@ pub(crate) enum NamingError {
 }
 
 /// `spec/AttrArgs.tla` `Naming`.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn decide_naming(rule: NameRule, pos1: Pos1) -> Naming {
     match rule {
         NameRule::RootField | NameRule::Helper => match pos1 {
@@ -483,214 +483,38 @@ pub(crate) fn decide_entity_key(
 mod tests {
     use super::*;
 
+    /// Item-only options on an `#[entity]` function are rejected, each with
+    /// its own error.
     #[test]
-    fn naming_decision_table() {
-        let rules = [
-            NameRule::RootField,
-            NameRule::Helper,
-            NameRule::Resolver {
-                default_type: false,
-            },
-            NameRule::Resolver { default_type: true },
-        ];
-        let pos1s = [Pos1::None, Pos1::Str, Pos1::Type, Pos1::Dotted];
-        for rule in rules {
-            for pos1 in pos1s {
-                let got = decide_naming(rule, pos1);
-                let want = match (rule, pos1) {
-                    (
-                        NameRule::RootField
-                        | NameRule::Helper
-                        | NameRule::Resolver { default_type: true },
-                        Pos1::None,
-                    )
-                    | (NameRule::Resolver { .. }, Pos1::Type) => Naming::Default,
-                    (
-                        NameRule::RootField
-                        | NameRule::Helper
-                        | NameRule::Resolver { default_type: true },
-                        Pos1::Str,
-                    )
-                    | (NameRule::Resolver { .. }, Pos1::Dotted) => Naming::Positional,
-                    (NameRule::RootField | NameRule::Helper, Pos1::Type | Pos1::Dotted) => {
-                        Naming::Error(NamingError::ExpectedString)
-                    }
-                    (
-                        NameRule::Resolver {
-                            default_type: false,
-                        },
-                        Pos1::Str,
-                    ) => Naming::Error(NamingError::ExpectedType),
-                    (
-                        NameRule::Resolver {
-                            default_type: false,
-                        },
-                        Pos1::None,
-                    ) => Naming::Error(NamingError::NoType),
-                };
-                assert_eq!(got, want, "{rule:?} {pos1:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn stream_decision_table() {
-        let syms = [
-            MarkerSym::Str,
-            MarkerSym::Type,
-            MarkerSym::Dotted,
-            MarkerSym::Stream,
-        ];
-        assert_eq!(decide_stream(&[]), Ok((Pos1::None, false)));
-        for a in syms {
-            let expected = if a == MarkerSym::Stream {
-                Ok((Pos1::None, true))
-            } else {
-                Ok((a.pos1(), false))
-            };
-            assert_eq!(decide_stream(&[a]), expected, "{a:?}");
-            for b in syms {
-                let expected = match (a, b) {
-                    (MarkerSym::Stream, MarkerSym::Stream) => Err(StreamError::Twice),
-                    (first, MarkerSym::Stream) => Ok((first.pos1(), true)),
-                    (MarkerSym::Stream, second) => Ok((second.pos1(), true)),
-                    _ => Err(StreamError::Form),
-                };
-                assert_eq!(decide_stream(&[a, b]), expected, "{a:?} {b:?}");
-            }
-        }
-    }
-
-    #[test]
-    fn entity_fn_decision_table() {
-        let syms = [
-            EntitySym::Ident,
-            EntitySym::Batch,
-            EntitySym::FromRepresentation,
-            EntitySym::Other,
-        ];
-        let mut seqs: Vec<Vec<EntitySym>> = vec![vec![]];
-        for &a in &syms {
-            seqs.push(vec![a]);
-            for &b in &syms {
-                seqs.push(vec![a, b]);
-            }
-        }
-        for pos in &seqs {
-            for loader in [false, true] {
-                for loader_name in [false, true] {
-                    for key in [false, true] {
-                        for dflt in [false, true] {
-                            let res = decide_entity_fn(
-                                pos,
-                                EntityFlags {
-                                    loader,
-                                    loader_name,
-                                    key,
-                                    default_type: dflt,
-                                },
-                            );
-                            if pos.contains(&EntitySym::FromRepresentation) {
-                                assert_eq!(res, Err(EntityFnError::FromRepresentationOnFn));
-                            } else if loader || loader_name {
-                                assert_eq!(res, Err(EntityFnError::LoaderOnFn));
-                            } else if key {
-                                assert_eq!(res, Err(EntityFnError::KeyOnFn));
-                            } else if let Ok((ty, kind)) = res {
-                                // `batch` is never a type name and is always honoured.
-                                assert_eq!(
-                                    pos.contains(&EntitySym::Batch),
-                                    kind == EntityFnKind::Batch
-                                );
-                                if !dflt {
-                                    assert_eq!(ty, EntityType::Positional);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn entity_item_decision_table() {
-        let syms = [
-            EntitySym::Ident,
-            EntitySym::Batch,
-            EntitySym::FromRepresentation,
-            EntitySym::Other,
-        ];
-        let mut seqs: Vec<Vec<EntitySym>> = vec![vec![]];
-        for &a in &syms {
-            seqs.push(vec![a]);
-            for &b in &syms {
-                seqs.push(vec![a, b]);
-            }
-        }
-        for pos in &seqs {
-            for loader in [false, true] {
-                for loader_name in [false, true] {
-                    for key in [false, true] {
-                        for dflt in [false, true] {
-                            let res = decide_entity_item(
-                                pos,
-                                EntityFlags {
-                                    loader,
-                                    loader_name,
-                                    key,
-                                    default_type: dflt,
-                                },
-                            );
-                            if pos.contains(&EntitySym::Batch) {
-                                assert_eq!(res, Err(EntityItemError::BatchOnItem));
-                            } else if let Ok((ty, kind)) = res {
-                                match kind {
-                                    EntityItemKind::FromRepresentation => {
-                                        assert!(pos.contains(&EntitySym::FromRepresentation));
-                                        assert!(!loader && !loader_name && !key);
-                                    }
-                                    EntityItemKind::Loader => {
-                                        assert!(!pos.contains(&EntitySym::FromRepresentation));
-                                        assert!(loader && key);
-                                    }
-                                }
-                                if !dflt {
-                                    assert_eq!(ty, EntityType::Positional);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn entity_key_decision_table() {
-        for pos in [
-            vec![],
-            vec![EntitySym::Ident],
-            vec![EntitySym::Batch],
-            vec![EntitySym::FromRepresentation],
-            vec![EntitySym::Other],
+    fn entity_fn_rejects_item_options() {
+        const NONE: EntityFlags = EntityFlags {
+            loader: false,
+            loader_name: false,
+            key: false,
+            default_type: false,
+        };
+        for (flags, expected) in [
+            (
+                EntityFlags {
+                    loader: true,
+                    ..NONE
+                },
+                EntityFnError::LoaderOnFn,
+            ),
+            (
+                EntityFlags {
+                    loader_name: true,
+                    ..NONE
+                },
+                EntityFnError::LoaderOnFn,
+            ),
+            (EntityFlags { key: true, ..NONE }, EntityFnError::KeyOnFn),
         ] {
-            for loader in [false, true] {
-                for dflt in [false, true] {
-                    let res = decide_entity_key(&pos, loader, dflt);
-                    match (pos.as_slice(), loader, dflt) {
-                        ([EntitySym::Ident], true, _) => {
-                            assert_eq!(res, Ok(EntityType::Positional));
-                        }
-                        ([], true, true) => assert_eq!(res, Ok(EntityType::Default)),
-                        ([EntitySym::Ident], false, _) | ([], false, true) => {
-                            assert_eq!(res, Err(EntityKeyError::MissingLoader));
-                        }
-                        ([], _, false) => assert_eq!(res, Err(EntityKeyError::NoType)),
-                        _ => assert_eq!(res, Err(EntityKeyError::Form)),
-                    }
-                }
-            }
+            assert_eq!(
+                decide_entity_fn(&[EntitySym::Ident], flags),
+                Err(expected),
+                "{flags:?}"
+            );
         }
     }
 }

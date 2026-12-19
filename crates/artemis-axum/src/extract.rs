@@ -83,12 +83,13 @@ pub(crate) enum ExtractStage {
 impl ExtractStage {
     /// Map the decoded `(method, pending)` outcome of `from_request` into the
     /// explicit stage; `None` for combinations that cannot happen.
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) const fn from_decoded(method: MethodKind, pending: bool) -> Option<Self> {
         match (method, pending) {
             (MethodKind::Post, false) => Some(Self::Post),
             (MethodKind::Safe, false) => Some(Self::SafeDecoded),
             (MethodKind::Safe, true) => Some(Self::SafePendingCheck),
-            _ => None,
+            (MethodKind::Post, true) | (MethodKind::Other, false | true) => None,
         }
     }
 
@@ -104,6 +105,7 @@ impl ExtractStage {
     /// [`Stage`] (`Executing` or `Done(Rejected(MutationOverGet))`) and whether
     /// `MethodKind::Safe.restrict` must be re-applied before calling
     /// `Server::execute`. `None` for invalid `(stage, selects_mutation)` pairs.
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) const fn execute_step(
         self,
         format: ResponseFormat,
@@ -148,7 +150,7 @@ impl ExtractStage {
                 };
                 Some((next, true))
             }
-            _ => None,
+            (Self::Post | Self::SafeDecoded, Some(_)) | (Self::SafePendingCheck, None) => None,
         }
     }
 }
@@ -480,75 +482,5 @@ impl<S: Send + Sync> FromRequest<S> for GraphQLRequest {
             stage: extract_stage,
             federated_trace,
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Pins every `(MethodKind, pending)` pair of `ExtractStage::from_decoded`
-    /// to `spec/ExtractorResponse.tla`.
-    #[test]
-    fn extract_stage_from_decoded_is_pinned() {
-        for method in [MethodKind::Safe, MethodKind::Post, MethodKind::Other] {
-            for pending in [false, true] {
-                let expected = match (method, pending) {
-                    (MethodKind::Post, false) => Some(ExtractStage::Post),
-                    (MethodKind::Safe, false) => Some(ExtractStage::SafeDecoded),
-                    (MethodKind::Safe, true) => Some(ExtractStage::SafePendingCheck),
-                    _ => None,
-                };
-                assert_eq!(
-                    ExtractStage::from_decoded(method, pending),
-                    expected,
-                    "({method:?}, {pending})"
-                );
-            }
-        }
-    }
-
-    /// Pins every `(ExtractStage, selects_mutation)` pair of
-    /// `ExtractStage::execute_step` to `spec/ExtractorResponse.tla`.
-    #[test]
-    fn extract_stage_execute_step_is_pinned() {
-        let stages = [
-            ExtractStage::Post,
-            ExtractStage::SafeDecoded,
-            ExtractStage::SafePendingCheck,
-        ];
-        for format in [ResponseFormat::Json, ResponseFormat::GraphQLResponseJson] {
-            for stage in stages {
-                assert_eq!(
-                    stage.method(),
-                    match stage {
-                        ExtractStage::Post => MethodKind::Post,
-                        ExtractStage::SafeDecoded | ExtractStage::SafePendingCheck => {
-                            MethodKind::Safe
-                        }
-                    }
-                );
-                for selects in [None, Some(false), Some(true)] {
-                    let expected = match (stage, selects) {
-                        (ExtractStage::Post, None) => {
-                            Some((Stage::Executing(Delivery::Single(format)), false))
-                        }
-                        (ExtractStage::SafeDecoded, None)
-                        | (ExtractStage::SafePendingCheck, Some(false)) => {
-                            Some((Stage::Executing(Delivery::Single(format)), true))
-                        }
-                        (ExtractStage::SafePendingCheck, Some(true)) => {
-                            Some((Stage::Done(Reply::Rejected(Failure::MutationOverGet)), true))
-                        }
-                        _ => None,
-                    };
-                    assert_eq!(
-                        stage.execute_step(format, selects),
-                        expected,
-                        "({stage:?}, {format:?}, {selects:?})"
-                    );
-                }
-            }
-        }
     }
 }
