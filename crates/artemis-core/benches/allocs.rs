@@ -18,41 +18,17 @@ use std::sync::Arc;
 use artemis_bench::alloc::{CountingAllocator, measure_allocs, print_alloc_table};
 use artemis_bench::corpora::graphql;
 use artemis_core::{
-    BatchDispatcher, BoxFuture, DocumentCache, ExecutionRequest, FieldError,
-    FieldTimingInstrumentation, Instrumentation, MaxComplexityInstrumentation,
-    MaxDepthInstrumentation, OrderedMap, Schema, SchemaBuilder, Value, collect_fields, execute,
-    execute_document, subscribe, validate,
+    DocumentCache, ExecutionRequest, FieldTimingInstrumentation, Instrumentation,
+    MaxComplexityInstrumentation, MaxDepthInstrumentation, OrderedMap, Schema, SchemaBuilder,
+    Value, collect_fields, execute, execute_document, subscribe, validate,
 };
-use artemis_dataloader::{BatchLoader, DataLoader, LoaderRegistry};
+use artemis_dataloader::{DataLoader, LoaderRegistry};
 use artemis_parser::{Definition, parse};
 
-struct RegistryDispatcher(Arc<LoaderRegistry>);
-
-impl BatchDispatcher for RegistryDispatcher {
-    fn has_pending(&self) -> bool {
-        self.0.has_pending()
-    }
-
-    fn dispatch(&self) -> BoxFuture<'_, usize> {
-        Box::pin(self.0.dispatch_all())
-    }
-}
-
-struct FastBatchLoader;
-
-impl BatchLoader for FastBatchLoader {
-    type Key = i64;
-    type Value = String;
-    type Error = String;
-
-    fn load_batch(
-        &self,
-        keys: &[i64],
-    ) -> impl std::future::Future<Output = Result<HashMap<i64, Self::Value>, Self::Error>> + Send
-    {
-        std::future::ready(Ok(keys.iter().map(|&k| (k, format!("item-{k}"))).collect()))
-    }
-}
+use support::core_fixtures::{
+    ItemBatchLoader, RegistryDispatcher, SMALL_FRAG_QUERY, build_dl_schema, deep_frag_query,
+    deep_plain_query,
+};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
@@ -142,36 +118,6 @@ fn build_tree_schema() -> Schema {
         .expect("valid tree schema")
 }
 
-fn deep_plain_query(depth: usize) -> String {
-    use std::fmt::Write as _;
-    let mut s = format!("{{ tree(depth: {depth}) {{ ");
-    for _ in 0..depth.saturating_sub(2) {
-        s.push_str("id child { ");
-    }
-    s.push_str("id");
-    for _ in 0..depth.saturating_sub(2) {
-        s.push_str(" }");
-    }
-    let _ = write!(s, " }} }}");
-    s
-}
-
-fn deep_frag_query(num_frags: usize) -> String {
-    use std::fmt::Write as _;
-    let depth = num_frags * 2;
-    let mut s = format!("{{ tree(depth: {depth}) {{ id ...F0 }} }}\n");
-    for i in 0..num_frags.saturating_sub(1) {
-        let _ = writeln!(
-            s,
-            "fragment F{i} on Node {{ child {{ id child {{ ...F{} }} }} }}",
-            i + 1
-        );
-    }
-    let last = num_frags.saturating_sub(1);
-    let _ = writeln!(s, "fragment F{last} on Node {{ child {{ id }} }}");
-    s
-}
-
 #[allow(clippy::too_many_lines)]
 fn main() {
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -184,40 +130,7 @@ fn main() {
     let list_schema = build_list_schema(100, false);
     let async_list_schema = build_list_schema(100, true);
 
-    let dl_schema = SchemaBuilder::new()
-        .add_sdl(
-            r"
-            type Query { items: [Item!]! }
-            type Item { id: Int! label: String! }
-            ",
-        )
-        .sync_resolver("Query", "items", |_| {
-            Ok(Value::List(
-                (0..100_i64)
-                    .map(|i| Value::object([("id", Value::Int(i))]))
-                    .collect(),
-            ))
-        })
-        .async_resolver("Item", "label", |ctx| {
-            let id = ctx
-                .parent
-                .as_object()
-                .and_then(|o| o.get("id"))
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            let reg = ctx.data_arc::<LoaderRegistry>().unwrap();
-            async move {
-                let loader = reg.get::<FastBatchLoader>().unwrap();
-                let v = loader
-                    .load(id)
-                    .await
-                    .map_err(FieldError::new)?
-                    .unwrap_or_default();
-                Ok(Value::String(v))
-            }
-        })
-        .build()
-        .unwrap();
+    let dl_schema = build_dl_schema(100);
 
     let intro_doc = parse(graphql::INTROSPECTION_QUERY).into_result().unwrap();
     let list_doc = parse("{ items { id title score active } }")
@@ -278,7 +191,7 @@ fn main() {
 
     // 1 root field + 100 * 2 item fields = 201 resolved fields
     let (_, r) = measure_allocs(|| {
-        let reg = Arc::new(LoaderRegistry::new().loader(DataLoader::new(FastBatchLoader)));
+        let reg = Arc::new(LoaderRegistry::new().loader(DataLoader::new(ItemBatchLoader)));
         let dl_req = ExecutionRequest::new("")
             .validate(false)
             .data_arc(Arc::clone(&reg))
@@ -412,11 +325,6 @@ fn main() {
     let deep_plain_doc = parse(&deep_plain_src).into_result().unwrap();
     let deep_frag_src = deep_frag_query(20);
     let deep_frag_doc = parse(&deep_frag_src).into_result().unwrap();
-    let small_frag_src = "\
-        { tree(depth: 3) { ...NodeOuter } }\n\
-        fragment NodeOuter on Node { id child { ...NodeMid } }\n\
-        fragment NodeMid on Node { id child { ...NodeLeaf } }\n\
-        fragment NodeLeaf on Node { id label }\n";
 
     let (_, r) =
         measure_allocs(|| black_box(validate(black_box(&tree_schema), black_box(&deep_frag_doc))));
@@ -486,7 +394,7 @@ fn main() {
     let doc_cache: Arc<dyn Instrumentation> = Arc::new(DocumentCache::new());
     let warm_small = rt.block_on(execute(
         &tree_schema,
-        ExecutionRequest::new(small_frag_src).instrumentation(Arc::clone(&doc_cache)),
+        ExecutionRequest::new(SMALL_FRAG_QUERY).instrumentation(Arc::clone(&doc_cache)),
     ));
     assert!(warm_small.is_ok(), "{:?}", warm_small.errors);
     let warm_deep = rt.block_on(execute(
@@ -495,7 +403,7 @@ fn main() {
     ));
     assert!(warm_deep.is_ok(), "{:?}", warm_deep.errors);
     let (_, r) = measure_allocs(|| {
-        let creq = ExecutionRequest::new(small_frag_src).instrumentation(Arc::clone(&doc_cache));
+        let creq = ExecutionRequest::new(SMALL_FRAG_QUERY).instrumentation(Arc::clone(&doc_cache));
         rt.block_on(async { black_box(execute(&tree_schema, creq).await) })
     });
     rows.push(("execute cache_hit_fragments_3", 1, r));

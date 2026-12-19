@@ -12,48 +12,26 @@
 //! Run with:
 //! `cargo bench -p artemis-core --bench core`
 
+mod support;
+
 use std::collections::HashMap;
 use std::hint::black_box;
 use std::sync::Arc;
 
 use artemis_bench::corpora::graphql;
 use artemis_core::{
-    BatchDispatcher, BoxFuture, DocumentCache, ExecutionRequest, FieldError,
-    FieldTimingInstrumentation, Instrumentation, MaxComplexityInstrumentation,
-    MaxDepthInstrumentation, Schema, SchemaBuilder, Value, collect_fields, execute,
-    execute_document, validate,
+    DocumentCache, ExecutionRequest, FieldError, FieldTimingInstrumentation, Instrumentation,
+    MaxComplexityInstrumentation, MaxDepthInstrumentation, Schema, SchemaBuilder, Value,
+    collect_fields, execute, execute_document, validate,
 };
-use artemis_dataloader::{BatchLoader, DataLoader, LoaderRegistry};
+use artemis_dataloader::{DataLoader, LoaderRegistry};
 use artemis_parser::parse;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
-struct RegistryDispatcher(Arc<LoaderRegistry>);
-
-impl BatchDispatcher for RegistryDispatcher {
-    fn has_pending(&self) -> bool {
-        self.0.has_pending()
-    }
-
-    fn dispatch(&self) -> BoxFuture<'_, usize> {
-        Box::pin(self.0.dispatch_all())
-    }
-}
-
-struct FastBatchLoader;
-
-impl BatchLoader for FastBatchLoader {
-    type Key = i64;
-    type Value = String;
-    type Error = String;
-
-    fn load_batch(
-        &self,
-        keys: &[i64],
-    ) -> impl std::future::Future<Output = Result<HashMap<i64, Self::Value>, Self::Error>> + Send
-    {
-        std::future::ready(Ok(keys.iter().map(|&k| (k, format!("item-{k}"))).collect()))
-    }
-}
+use support::core_fixtures::{
+    ItemBatchLoader, RegistryDispatcher, SMALL_FRAG_QUERY, build_dl_schema, deep_frag_query,
+    deep_plain_query,
+};
 
 fn build_exec_schema(list_len: usize, async_resolvers: bool) -> Schema {
     let sdl = r"
@@ -144,36 +122,6 @@ fn build_exec_schema(list_len: usize, async_resolvers: bool) -> Schema {
     }
 
     builder.build().expect("valid exec schema")
-}
-
-fn deep_plain_query(depth: usize) -> String {
-    use std::fmt::Write as _;
-    let mut s = format!("{{ tree(depth: {depth}) {{ ");
-    for _ in 0..depth.saturating_sub(2) {
-        s.push_str("id child { ");
-    }
-    s.push_str("id");
-    for _ in 0..depth.saturating_sub(2) {
-        s.push_str(" }");
-    }
-    let _ = write!(s, " }} }}");
-    s
-}
-
-fn deep_frag_query(num_frags: usize) -> String {
-    use std::fmt::Write as _;
-    let depth = num_frags * 2;
-    let mut s = format!("{{ tree(depth: {depth}) {{ id ...F0 }} }}\n");
-    for i in 0..num_frags.saturating_sub(1) {
-        let _ = writeln!(
-            s,
-            "fragment F{i} on Node {{ child {{ id child {{ ...F{} }} }} }}",
-            i + 1
-        );
-    }
-    let last = num_frags.saturating_sub(1);
-    let _ = writeln!(s, "fragment F{last} on Node {{ child {{ id }} }}");
-    s
 }
 
 fn bench_schema_build(c: &mut Criterion) {
@@ -345,45 +293,12 @@ fn bench_execution(c: &mut Criterion) {
     });
 
     // DataLoader-batched execution over 100 list items
-    let dl_schema = SchemaBuilder::new()
-        .add_sdl(
-            r"
-            type Query { items: [Item!]! }
-            type Item { id: Int! label: String! }
-            ",
-        )
-        .sync_resolver("Query", "items", |_| {
-            Ok(Value::List(
-                (0..100_i64)
-                    .map(|i| Value::object([("id", Value::Int(i))]))
-                    .collect(),
-            ))
-        })
-        .async_resolver("Item", "label", |ctx| {
-            let id = ctx
-                .parent
-                .as_object()
-                .and_then(|o| o.get("id"))
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            let reg = ctx.data_arc::<LoaderRegistry>().unwrap();
-            async move {
-                let loader = reg.get::<FastBatchLoader>().unwrap();
-                let v = loader
-                    .load(id)
-                    .await
-                    .map_err(FieldError::new)?
-                    .unwrap_or_default();
-                Ok(Value::String(v))
-            }
-        })
-        .build()
-        .unwrap();
+    let dl_schema = build_dl_schema(100);
     let dl_doc = parse("{ items { id label } }").into_result().unwrap();
 
     group.bench_function("list_100_dataloader_batched", |b| {
         b.iter(|| {
-            let reg = Arc::new(LoaderRegistry::new().loader(DataLoader::new(FastBatchLoader)));
+            let reg = Arc::new(LoaderRegistry::new().loader(DataLoader::new(ItemBatchLoader)));
             let req = ExecutionRequest::new("")
                 .validate(false)
                 .data_arc(Arc::clone(&reg))
@@ -415,14 +330,9 @@ fn bench_execution(c: &mut Criterion) {
 
     // Document-cache hit workloads where `measure_operation_depth` runs on every hit.
     let cache: Arc<dyn Instrumentation> = Arc::new(DocumentCache::new());
-    let small_frag_src = "\
-        { tree(depth: 3) { ...NodeOuter } }\n\
-        fragment NodeOuter on Node { id child { ...NodeMid } }\n\
-        fragment NodeMid on Node { id child { ...NodeLeaf } }\n\
-        fragment NodeLeaf on Node { id label }\n";
     let warm_small = rt.block_on(execute(
         &sync_schema,
-        ExecutionRequest::new(small_frag_src).instrumentation(Arc::clone(&cache)),
+        ExecutionRequest::new(SMALL_FRAG_QUERY).instrumentation(Arc::clone(&cache)),
     ));
     assert!(warm_small.is_ok(), "{:?}", warm_small.errors);
     let warm_deep = rt.block_on(execute(
@@ -432,7 +342,7 @@ fn bench_execution(c: &mut Criterion) {
     assert!(warm_deep.is_ok(), "{:?}", warm_deep.errors);
     group.bench_function("cache_hit_fragments_3", |b| {
         b.iter(|| {
-            let req = ExecutionRequest::new(small_frag_src).instrumentation(Arc::clone(&cache));
+            let req = ExecutionRequest::new(SMALL_FRAG_QUERY).instrumentation(Arc::clone(&cache));
             rt.block_on(async { black_box(execute(&sync_schema, req).await) })
         });
     });

@@ -13,33 +13,23 @@
 //! Run with:
 //! `cargo bench -p artemis-axum --bench incremental`
 
+mod support;
+
 use std::hint::black_box;
 
 use artemis_axum::GraphQL;
-use artemis_server::{Server, Value, stream};
+use artemis_server::Value;
 use axum::body::Body;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use http::Request;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
-const SDL: &str = "type Query { hello: String! slow: String! numbers(n: Int!): [Int!]! }";
+use support::incremental::server;
 
-fn service() -> GraphQL {
-    let server = Server::builder()
-        .sdl(SDL)
-        .incremental_delivery(true)
-        .query("hello", |_| Ok("world"))
-        .query("slow", |_| Ok("later"))
-        .query("numbers", |ctx| {
-            let n: i64 = ctx.arg("n")?;
-            Ok(stream::iter(0..n))
-        })
-        .build()
-        .expect("valid server");
-    GraphQL::new(server)
-}
-
+/// Runs inside the measured closures, so it stays separate from
+/// `support::incremental::post_request`, which builds its body differently:
+/// sharing one would shift this benchmark's or `incremental_allocs`' baseline.
 fn post(query: &str, accept: &'static str) -> Request<Body> {
     let body = Value::object([("query", Value::from(query))]).to_json_string();
     Request::post("/graphql")
@@ -63,7 +53,7 @@ fn rt() -> tokio::runtime::Runtime {
 
 fn bench_http(c: &mut Criterion) {
     let rt = rt();
-    let service = service();
+    let service = GraphQL::new(server());
     let deferred = "{ hello ... @defer { slow } }";
 
     let mut group = c.benchmark_group("http_defer");

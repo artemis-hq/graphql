@@ -239,3 +239,29 @@ pub async fn direct_all(server: &Server, query: &str, encode: bool) -> usize {
     }
     n
 }
+
+/// Drain every non-`complete` SSE event for `query` in process.
+pub async fn sse_all(http: &GraphQL, query: &str) -> usize {
+    let mut sse = sse_open(http, query).await;
+    let mut n = 0;
+    while let Some(event) = sse.event().await {
+        if !event.starts_with(b"event: complete") {
+            n += 1;
+        }
+    }
+    n
+}
+
+/// Drain every non-`complete` WebSocket frame for `query` in process.
+pub async fn ws_all(ws: &GraphQLWs, query: &str) -> usize {
+    let client = ws_connect(ws, 64).await;
+    client.send_text(&subscribe("1", query));
+    let mut n = 0;
+    loop {
+        let frame = ws_text(&client).await;
+        if is_complete(frame.to_text().unwrap()) {
+            return n;
+        }
+        n += 1;
+    }
+}

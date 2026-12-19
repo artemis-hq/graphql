@@ -22,188 +22,17 @@
 //! Run with:
 //! `cargo bench -p artemis-core --bench incremental`
 
-use std::collections::HashMap;
-use std::hint::black_box;
-use std::sync::Arc;
+mod support;
 
-use artemis_core::incremental::item_stream;
-use artemis_core::{
-    BatchDispatcher, BoxFuture, ExecutionRequest, FieldError, Schema, SchemaBuilder, Value,
-    execute, execute_incremental, subscription,
-};
-use artemis_dataloader::{BatchLoader, DataLoader, LoaderRegistry};
+use std::hint::black_box;
+
+use artemis_core::{Value, execute, execute_incremental};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
-const SDL: &str = r"
-type Item { id: ID! name: String! }
-type DlItem { id: Int! label: String! }
-type Nested { value: String! next: Nested }
-type Bag { f0: String! f1: String! f2: String! f3: String! f4: String! f5: String! f6: String! f7: String! }
-type Query {
-  hello: String!
-  items: [Item!]!
-  asyncItems(n: Int!): [Item!]!
-  dlItems: [DlItem!]!
-  asyncDlItems(n: Int!): [DlItem!]!
-  nested: Nested
-  bag: Bag!
-}
-";
-
-struct RegistryDispatcher(Arc<LoaderRegistry>);
-
-impl BatchDispatcher for RegistryDispatcher {
-    fn has_pending(&self) -> bool {
-        self.0.has_pending()
-    }
-
-    fn dispatch(&self) -> BoxFuture<'_, usize> {
-        Box::pin(self.0.dispatch_all())
-    }
-}
-
-struct FastBatchLoader;
-
-impl BatchLoader for FastBatchLoader {
-    type Key = i64;
-    type Value = String;
-    type Error = String;
-
-    fn load_batch(
-        &self,
-        keys: &[i64],
-    ) -> impl std::future::Future<Output = Result<HashMap<i64, Self::Value>, Self::Error>> + Send
-    {
-        std::future::ready(Ok(keys
-            .iter()
-            .map(|&k| (k, format!("label-{k}")))
-            .collect()))
-    }
-}
-
-fn item(i: usize) -> Value {
-    Value::object([
-        ("id", Value::String(i.to_string())),
-        ("name", Value::String(format!("item {i}"))),
-    ])
-}
-
-fn dl_item(i: usize) -> Value {
-    Value::object([("id", Value::Int(i64::try_from(i).unwrap_or(0)))])
-}
-
-fn bag_value() -> Value {
-    Value::object([
-        ("f0", Value::from("v0")),
-        ("f1", Value::from("v1")),
-        ("f2", Value::from("v2")),
-        ("f3", Value::from("v3")),
-        ("f4", Value::from("v4")),
-        ("f5", Value::from("v5")),
-        ("f6", Value::from("v6")),
-        ("f7", Value::from("v7")),
-    ])
-}
-
-fn schema(incremental: bool) -> Schema {
-    SchemaBuilder::new()
-        .add_sdl(SDL)
-        .incremental_delivery(incremental)
-        .sync_list_stream("Query", "asyncItems", |ctx| {
-            let n = ctx
-                .arg_value("n")
-                .and_then(Value::as_i64)
-                .unwrap_or_default();
-            let n = usize::try_from(n).unwrap_or_default();
-            Ok(item_stream(subscription::iter((0..n).map(|i| Ok(item(i))))))
-        })
-        .sync_list_stream("Query", "asyncDlItems", |ctx| {
-            let n = ctx
-                .arg_value("n")
-                .and_then(Value::as_i64)
-                .unwrap_or_default();
-            let n = usize::try_from(n).unwrap_or_default();
-            Ok(item_stream(subscription::iter(
-                (0..n).map(|i| Ok(dl_item(i))),
-            )))
-        })
-        .async_resolver("DlItem", "label", |ctx| {
-            let id = ctx
-                .parent
-                .as_object()
-                .and_then(|o| o.get("id"))
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            let reg = ctx.data_arc::<LoaderRegistry>().unwrap();
-            async move {
-                let loader = reg.get::<FastBatchLoader>().unwrap();
-                let v = loader
-                    .load(id)
-                    .await
-                    .map_err(FieldError::new)?
-                    .unwrap_or_default();
-                Ok(Value::String(v))
-            }
-        })
-        .build()
-        .expect("schema")
-}
-
-fn nested(depth: usize) -> Value {
-    let mut value = Value::Null;
-    for d in (0..depth).rev() {
-        value = Value::object([("value", Value::String(format!("v{d}"))), ("next", value)]);
-    }
-    value
-}
-
-fn root(items: usize, depth: usize) -> Value {
-    Value::object([
-        ("hello", Value::from("world")),
-        ("items", Value::List((0..items).map(item).collect())),
-        ("nested", nested(depth)),
-    ])
-}
-
-fn dl_root(items: usize) -> Value {
-    Value::object([("dlItems", Value::List((0..items).map(dl_item).collect()))])
-}
-
-fn bag_root() -> Value {
-    Value::object([("bag", bag_value())])
-}
-
-fn dl_request(query: &str, root_value: &Value) -> ExecutionRequest {
-    let reg = Arc::new(LoaderRegistry::new().loader(DataLoader::new(FastBatchLoader)));
-    let mut req = ExecutionRequest::new(query)
-        .data_arc(Arc::clone(&reg))
-        .dispatcher(Arc::new(RegistryDispatcher(reg)));
-    req.root_value = root_value.clone();
-    req
-}
-
-fn request(query: &str, root_value: &Value) -> ExecutionRequest {
-    let mut request = ExecutionRequest::new(query);
-    request.root_value = root_value.clone();
-    request
-}
-
-async fn drain(schema: &Schema, request: ExecutionRequest) -> usize {
-    match execute_incremental(schema, request).await {
-        Ok(mut stream) => {
-            let mut n = 0;
-            while let Some(payload) = stream.next().await {
-                black_box(payload);
-                n += 1;
-            }
-            n
-        }
-        Err(response) => {
-            black_box(response);
-            0
-        }
-    }
-}
+use support::incremental_fixtures::{
+    DEFERRED_QUERY, IF_FALSE_QUERY, PLAIN_QUERY, SHARED_DEDUP, SIBLINGS_DEFER, SIBLINGS_PLAIN,
+    bag_root, dl_request, dl_root, drain, nested_defer_query, request, root, schema,
+};
 
 fn rt() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
@@ -216,21 +45,19 @@ fn bench_unused(c: &mut Criterion) {
     let off = schema(false);
     let on = schema(true);
     let root = root(100, 0);
-    let plain = "{ hello items { id name } }";
-    let if_false = "{ hello ... @defer(if: false) { items @stream(if: false) { id name } } }";
 
     let mut group = c.benchmark_group("unused");
     group.bench_function("option_off", |b| {
-        b.iter(|| rt.block_on(execute(&off, request(plain, &root))));
+        b.iter(|| rt.block_on(execute(&off, request(PLAIN_QUERY, &root))));
     });
     group.bench_function("option_on", |b| {
-        b.iter(|| rt.block_on(execute(&on, request(plain, &root))));
+        b.iter(|| rt.block_on(execute(&on, request(PLAIN_QUERY, &root))));
     });
     group.bench_function("execute_incremental", |b| {
-        b.iter(|| rt.block_on(drain(&on, request(plain, &root))));
+        b.iter(|| rt.block_on(drain(&on, request(PLAIN_QUERY, &root))));
     });
     group.bench_function("if_false", |b| {
-        b.iter(|| rt.block_on(drain(&on, request(if_false, &root))));
+        b.iter(|| rt.block_on(drain(&on, request(IF_FALSE_QUERY, &root))));
     });
     group.finish();
 }
@@ -239,17 +66,15 @@ fn bench_first_payload(c: &mut Criterion) {
     let rt = rt();
     let on = schema(true);
     let root = root(100, 0);
-    let plain = "{ hello items { id name } }";
-    let deferred = "{ hello ... @defer { items { id name } } }";
 
     let mut group = c.benchmark_group("first_payload");
     group.bench_function("execute", |b| {
-        b.iter(|| rt.block_on(execute(&on, request(plain, &root))));
+        b.iter(|| rt.block_on(execute(&on, request(PLAIN_QUERY, &root))));
     });
     group.bench_function("defer", |b| {
         b.iter(|| {
             rt.block_on(async {
-                let mut stream = execute_incremental(&on, request(deferred, &root))
+                let mut stream = execute_incremental(&on, request(DEFERRED_QUERY, &root))
                     .await
                     .unwrap();
                 black_box(stream.next().await)
@@ -257,7 +82,7 @@ fn bench_first_payload(c: &mut Criterion) {
         });
     });
     group.bench_function("defer_all", |b| {
-        b.iter(|| rt.block_on(drain(&on, request(deferred, &root))));
+        b.iter(|| rt.block_on(drain(&on, request(DEFERRED_QUERY, &root))));
     });
     group.finish();
 }
@@ -294,33 +119,15 @@ fn bench_defer_shapes(c: &mut Criterion) {
     let on = schema(true);
     let root = bag_root();
 
-    let siblings_plain = "{ bag { f0 f1 f2 f3 f4 f5 f6 f7 } }";
-    let siblings_defer = "{ bag { \
-        ... @defer(label: \"d0\") { f0 } \
-        ... @defer(label: \"d1\") { f1 } \
-        ... @defer(label: \"d2\") { f2 } \
-        ... @defer(label: \"d3\") { f3 } \
-        ... @defer(label: \"d4\") { f4 } \
-        ... @defer(label: \"d5\") { f5 } \
-        ... @defer(label: \"d6\") { f6 } \
-        ... @defer(label: \"d7\") { f7 } \
-    } }";
-    let shared_dedup = "{ bag { \
-        f0 \
-        ... @defer(label: \"a\") { f0 f1 f2 f3 } \
-        ... @defer(label: \"b\") { f2 f3 f4 f5 } \
-        ... @defer(label: \"c\") { f4 f5 f6 f7 } \
-    } }";
-
     let mut group = c.benchmark_group("defer_shapes");
     group.bench_function("siblings_8_plain", |b| {
-        b.iter(|| rt.block_on(execute(&on, request(siblings_plain, &root))));
+        b.iter(|| rt.block_on(execute(&on, request(SIBLINGS_PLAIN, &root))));
     });
     group.bench_function("siblings_8", |b| {
-        b.iter(|| rt.block_on(drain(&on, request(siblings_defer, &root))));
+        b.iter(|| rt.block_on(drain(&on, request(SIBLINGS_DEFER, &root))));
     });
     group.bench_function("shared_dedup", |b| {
-        b.iter(|| rt.block_on(drain(&on, request(shared_dedup, &root))));
+        b.iter(|| rt.block_on(drain(&on, request(SHARED_DEDUP, &root))));
     });
     group.finish();
 }
@@ -364,11 +171,7 @@ fn bench_nested_defer(c: &mut Criterion) {
     let mut group = c.benchmark_group("nested_defer");
     for depth in [1_usize, 4, 16] {
         let root = root(0, depth);
-        let mut selection = String::from("value");
-        for _ in 1..depth {
-            selection = format!("value ... @defer {{ next {{ {selection} }} }}");
-        }
-        let query = format!("{{ hello ... @defer {{ nested {{ {selection} }} }} }}");
+        let query = nested_defer_query(depth);
         group.bench_with_input(BenchmarkId::from_parameter(depth), &depth, |b, _| {
             b.iter(|| rt.block_on(drain(&on, request(&query, &root))));
         });

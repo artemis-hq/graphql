@@ -1,0 +1,120 @@
+//! Shared dataloader, query, and schema fixtures for `core` and `allocs`
+//! benchmarks (also reused by `incremental_fixtures`).
+
+use std::collections::HashMap;
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use artemis_core::{BatchDispatcher, BoxFuture, FieldError, Schema, SchemaBuilder, Value};
+use artemis_dataloader::{BatchLoader, LoaderRegistry};
+
+pub(crate) struct RegistryDispatcher(pub(crate) Arc<LoaderRegistry>);
+
+impl BatchDispatcher for RegistryDispatcher {
+    fn has_pending(&self) -> bool {
+        self.0.has_pending()
+    }
+
+    fn dispatch(&self) -> BoxFuture<'_, usize> {
+        Box::pin(self.0.dispatch_all())
+    }
+}
+
+/// Define an always-ready loader mapping key `k` to `format!($format, k)`.
+///
+/// The prefix is part of a constant format string rather than a loader field:
+/// loaders run inside measured closures, and `format!` sizes its buffer from
+/// the literal text, so a runtime prefix would change the reported bytes.
+macro_rules! fast_batch_loader {
+    ($name:ident, $format:literal) => {
+        pub(crate) struct $name;
+
+        impl BatchLoader for $name {
+            type Key = i64;
+            type Value = String;
+            type Error = String;
+
+            fn load_batch(
+                &self,
+                keys: &[i64],
+            ) -> impl std::future::Future<Output = Result<HashMap<i64, Self::Value>, Self::Error>> + Send
+            {
+                std::future::ready(Ok(keys.iter().map(|&k| (k, format!($format, k))).collect()))
+            }
+        }
+    };
+}
+
+fast_batch_loader!(ItemBatchLoader, "item-{}");
+fast_batch_loader!(LabelBatchLoader, "label-{}");
+
+pub(crate) const SMALL_FRAG_QUERY: &str = "\
+    { tree(depth: 3) { ...NodeOuter } }\n\
+    fragment NodeOuter on Node { id child { ...NodeMid } }\n\
+    fragment NodeMid on Node { id child { ...NodeLeaf } }\n\
+    fragment NodeLeaf on Node { id label }\n";
+
+pub(crate) fn deep_plain_query(depth: usize) -> String {
+    let mut s = format!("{{ tree(depth: {depth}) {{ ");
+    for _ in 0..depth.saturating_sub(2) {
+        s.push_str("id child { ");
+    }
+    s.push_str("id");
+    for _ in 0..depth.saturating_sub(2) {
+        s.push_str(" }");
+    }
+    let _ = write!(s, " }} }}");
+    s
+}
+
+pub(crate) fn deep_frag_query(num_frags: usize) -> String {
+    let depth = num_frags * 2;
+    let mut s = format!("{{ tree(depth: {depth}) {{ id ...F0 }} }}\n");
+    for i in 0..num_frags.saturating_sub(1) {
+        let _ = writeln!(
+            s,
+            "fragment F{i} on Node {{ child {{ id child {{ ...F{} }} }} }}",
+            i + 1
+        );
+    }
+    let last = num_frags.saturating_sub(1);
+    let _ = writeln!(s, "fragment F{last} on Node {{ child {{ id }} }}");
+    s
+}
+
+pub(crate) fn build_dl_schema(list_len: i64) -> Schema {
+    SchemaBuilder::new()
+        .add_sdl(
+            r"
+            type Query { items: [Item!]! }
+            type Item { id: Int! label: String! }
+            ",
+        )
+        .sync_resolver("Query", "items", move |_| {
+            Ok(Value::List(
+                (0..list_len)
+                    .map(|i| Value::object([("id", Value::Int(i))]))
+                    .collect(),
+            ))
+        })
+        .async_resolver("Item", "label", |ctx| {
+            let id = ctx
+                .parent
+                .as_object()
+                .and_then(|o| o.get("id"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            let reg = ctx.data_arc::<LoaderRegistry>().unwrap();
+            async move {
+                let loader = reg.get::<ItemBatchLoader>().unwrap();
+                let v = loader
+                    .load(id)
+                    .await
+                    .map_err(FieldError::new)?
+                    .unwrap_or_default();
+                Ok(Value::String(v))
+            }
+        })
+        .build()
+        .expect("valid dataloader schema")
+}

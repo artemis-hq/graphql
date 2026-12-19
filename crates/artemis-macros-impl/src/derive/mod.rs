@@ -16,6 +16,7 @@ mod enumeration;
 mod input_object;
 mod interface;
 mod scalar;
+mod shared;
 mod simple_object;
 #[cfg(test)]
 mod tests;

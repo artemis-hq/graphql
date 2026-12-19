@@ -16,6 +16,8 @@
 
 #![allow(dead_code, unreachable_pub)]
 
+pub mod incremental;
+
 use artemis_axum::GraphQL;
 use artemis_core::{OrderedMap, Value, json};
 use artemis_server::{Error, Request, Response, Server};
