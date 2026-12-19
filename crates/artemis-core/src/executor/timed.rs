@@ -109,7 +109,6 @@ pub(crate) enum TimedExecuteAction {
 ///
 /// Mirrors `TimedExecuteTransition(p, ev)` in `spec/TimedExecute.tla` row for row.
 #[deny(clippy::wildcard_enum_match_arm)]
-#[expect(clippy::match_same_arms)] // one row per row of the spec's table
 pub(crate) const fn timed_execute_transition(
     phase: TimedExecutePhase,
     event: TimedExecuteEvent,
@@ -117,44 +116,45 @@ pub(crate) const fn timed_execute_transition(
     use TimedExecuteAction as A;
     use TimedExecuteEvent as E;
     use TimedExecutePhase as P;
-    match (phase, event) {
-        (P::Parsing, E::ParseOk) => (P::Preparing, A::ContinueToPrepare),
-        (P::Parsing, E::RequestError) => (P::Done, A::CommitRequestError),
-        (P::Parsing, E::Cancelled) => (P::Done, A::AbortTimeout),
-        (P::Parsing, E::PrepareOk | E::ExecuteReady | E::RequestEnd | E::StreamHandoff) => {
-            (P::Parsing, A::Invalid)
-        }
-
-        (P::Preparing, E::PrepareOk) => (P::Executing, A::ContinueToExecute),
-        (P::Preparing, E::RequestError) => (P::Done, A::CommitRequestError),
-        (P::Preparing, E::StreamHandoff) => (P::Done, A::HandoffStream),
-        (P::Preparing, E::Cancelled) => (P::Done, A::AbortTimeout),
-        (P::Preparing, E::ParseOk | E::ExecuteReady | E::RequestEnd) => (P::Preparing, A::Invalid),
-
-        (P::Executing, E::ExecuteReady) => (P::ExecuteCommitted, A::CommitExecute),
-        (P::Executing, E::Cancelled) => (P::Done, A::AbortTimeout),
-        (
-            P::Executing,
-            E::ParseOk | E::PrepareOk | E::RequestError | E::RequestEnd | E::StreamHandoff,
-        ) => (P::Executing, A::Invalid),
-
-        (P::ExecuteCommitted, E::RequestEnd) => (P::Done, A::FinishRequest),
-        (P::ExecuteCommitted, E::Cancelled) => (P::ExecuteCommitted, A::IgnoreCancel),
-        (
-            P::ExecuteCommitted,
-            E::ParseOk | E::PrepareOk | E::RequestError | E::ExecuteReady | E::StreamHandoff,
-        ) => (P::ExecuteCommitted, A::Invalid),
-
-        (P::Done, E::Cancelled) => (P::Done, A::IgnoreCancel),
-        (
-            P::Done,
+    match phase {
+        P::Parsing => match event {
+            E::ParseOk => (P::Preparing, A::ContinueToPrepare),
+            E::RequestError => (P::Done, A::CommitRequestError),
+            E::Cancelled => (P::Done, A::AbortTimeout),
+            E::PrepareOk | E::ExecuteReady | E::RequestEnd | E::StreamHandoff => {
+                (P::Parsing, A::Invalid)
+            }
+        },
+        P::Preparing => match event {
+            E::PrepareOk => (P::Executing, A::ContinueToExecute),
+            E::RequestError => (P::Done, A::CommitRequestError),
+            E::StreamHandoff => (P::Done, A::HandoffStream),
+            E::Cancelled => (P::Done, A::AbortTimeout),
+            E::ParseOk | E::ExecuteReady | E::RequestEnd => (P::Preparing, A::Invalid),
+        },
+        P::Executing => match event {
+            E::ExecuteReady => (P::ExecuteCommitted, A::CommitExecute),
+            E::Cancelled => (P::Done, A::AbortTimeout),
+            E::ParseOk | E::PrepareOk | E::RequestError | E::RequestEnd | E::StreamHandoff => {
+                (P::Executing, A::Invalid)
+            }
+        },
+        P::ExecuteCommitted => match event {
+            E::RequestEnd => (P::Done, A::FinishRequest),
+            E::Cancelled => (P::ExecuteCommitted, A::IgnoreCancel),
+            E::ParseOk | E::PrepareOk | E::RequestError | E::ExecuteReady | E::StreamHandoff => {
+                (P::ExecuteCommitted, A::Invalid)
+            }
+        },
+        P::Done => match event {
+            E::Cancelled => (P::Done, A::IgnoreCancel),
             E::ParseOk
             | E::PrepareOk
             | E::RequestError
             | E::ExecuteReady
             | E::RequestEnd
-            | E::StreamHandoff,
-        ) => (P::Done, A::Invalid),
+            | E::StreamHandoff => (P::Done, A::Invalid),
+        },
     }
 }
 

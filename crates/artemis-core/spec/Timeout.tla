@@ -7,15 +7,14 @@
 \*
 \* `CancelTransition(p, ev)` (6 pairs), `TimeoutTransition(p, ev)` (18 pairs),
 \* and `SleepTransition(p, ev)` (12 pairs) mirror the Rust `const fn` tables in
-\* `src/timeout.rs` row for row and are pinned by table-driven unit tests in
-\* `timeout::tests`.
+\* `src/timeout.rs` row for row.
 EXTENDS Naturals
 
 Modes == {"Cancel", "TimeoutFuture", "StdSleep"}
 MaxWakerOps == 2
 
 \* ---------------------------------------------------------------------------
-\* Pure transition tables (pinned in `timeout::tests`).
+\* Pure transition tables.
 
 CancelTransition(p, ev) ==
     CASE p = "Active"    /\ ev = "Cancel" -> [ph |-> "Cancelled", act |-> "WakeWaiters"]

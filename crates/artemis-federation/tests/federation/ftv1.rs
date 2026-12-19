@@ -803,7 +803,7 @@ async fn concurrent_requests_with_async_resolvers_do_not_bleed() {
 }
 
 // ---------------------------------------------------------------------------
-// Implicit-state regressions (spec/README.md, TraceLifecycleAsIs.tla).
+// Implicit-state regressions (spec/README.md, spec/TraceLifecycle.tla).
 // ---------------------------------------------------------------------------
 
 /// Answers `wrap_subscribe` itself, without calling the inner layers, with a

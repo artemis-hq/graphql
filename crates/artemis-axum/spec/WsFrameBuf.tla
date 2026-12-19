@@ -10,9 +10,7 @@
 \*     `MultipartBody::{frame_buf, encode_part}`, `part_into`,
 \*     `on` (`Write::Close` -> `frame_buf.release()`).
 \*
-\* Explicit transition table (`frame_buf::transition(Stage, Event)`), pinned
-\* exhaustively on all 4 x 7 pairs by
-\* `frame_buf::tests::transition_table_agrees_with_model_on_every_pair`:
+\* Mirrors `frame_buf::transition(Stage, Event)` in `src/frame_buf.rs`:
 \*   Empty    --BeginWrite-->             Writing   (Reserve)
 \*   Empty    --Rewind-->                 Empty     (Noop)
 \*   Empty    --Release-->                Released  (Release)

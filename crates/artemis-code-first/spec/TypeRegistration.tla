@@ -17,9 +17,8 @@
 \* queued augmentations are deferred until the augmentation is actually emitted
 \* (merged into DefinedObject or flushed as `extend type` at Finalize).
 \*
-\* Pinned to the code by:
-\*   - registry::tests::type_transition_agrees_with_spec (all 30 pairs)
-\*   - registry::tests::type_registry_conforms_to_spec (real TypeRegistry exhaustively)
+\* Pinned to the code by `registry::tests::type_registry_conforms_to_spec`
+\* (real TypeRegistry exhaustively).
 EXTENDS Naturals
 
 CONSTANTS MaxSteps

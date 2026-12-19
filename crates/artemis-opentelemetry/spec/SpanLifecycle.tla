@@ -10,9 +10,7 @@
 \*
 \* Every span is owned by a `SpanGuard` (src/lifecycle.rs) created in the
 \* step that starts it, and its phase changes only through
-\* Transition(phase, event), the exact table of `span_transition`, pinned on
-\* all 6 (SpanPhase, SpanEvent) pairs by
-\* `lifecycle::tests::span_transition_agrees_with_spec_on_every_pair`.
+\* Transition(phase, event), the exact 6-pair table of `span_transition`.
 \*
 \* Environment: the inner call may
 \* return Ready (ok or error), return Pending, or unwind; a pending future may

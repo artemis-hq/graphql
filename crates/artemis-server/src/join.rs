@@ -92,14 +92,22 @@ pub(crate) const fn join_transition(
     use JoinAction as A;
     use JoinEvent as E;
     use JoinPhase as P;
-    match (phase, event) {
-        (P::Running, E::PollEntered) => Some((P::Polling, A::PollSlots)),
-        (P::Running | P::Completed, E::Dropped) => Some((P::Completed, A::Dispose)),
-        (P::Polling, E::PassPending) => Some((P::Running, A::RestorePending)),
-        (P::Polling, E::PassAllReady) => Some((P::Completed, A::FinishReady)),
-        (P::Polling, E::PassPanicked) => Some((P::Completed, A::UnwindCompleted)),
-        (P::Completed, E::PollEntered) => Some((P::Completed, A::Trap)),
-        (P::Running | P::Completed, E::PassPending | E::PassAllReady | E::PassPanicked)
-        | (P::Polling, E::PollEntered | E::Dropped) => None,
+    match phase {
+        P::Running => match event {
+            E::PollEntered => Some((P::Polling, A::PollSlots)),
+            E::Dropped => Some((P::Completed, A::Dispose)),
+            E::PassPending | E::PassAllReady | E::PassPanicked => None,
+        },
+        P::Polling => match event {
+            E::PassPending => Some((P::Running, A::RestorePending)),
+            E::PassAllReady => Some((P::Completed, A::FinishReady)),
+            E::PassPanicked => Some((P::Completed, A::UnwindCompleted)),
+            E::PollEntered | E::Dropped => None,
+        },
+        P::Completed => match event {
+            E::PollEntered => Some((P::Completed, A::Trap)),
+            E::Dropped => Some((P::Completed, A::Dispose)),
+            E::PassPending | E::PassAllReady | E::PassPanicked => None,
+        },
     }
 }

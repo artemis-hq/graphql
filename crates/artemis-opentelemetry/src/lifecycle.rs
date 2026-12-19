@@ -182,14 +182,16 @@ pub(crate) enum SpanAction {
 /// `spec/SpanLifecycle.tla`.
 #[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn span_transition(phase: SpanPhase, event: SpanEvent) -> (SpanPhase, SpanAction) {
-    match (phase, event) {
-        (SpanPhase::Open, SpanEvent::Completed | SpanEvent::Failed) => {
-            (SpanPhase::Ended, SpanAction::End)
-        }
-        (SpanPhase::Open, SpanEvent::Abandoned) => (SpanPhase::Ended, SpanAction::EndCancelled),
-        (SpanPhase::Ended, SpanEvent::Completed | SpanEvent::Failed | SpanEvent::Abandoned) => {
-            (SpanPhase::Ended, SpanAction::Ignore)
-        }
+    match phase {
+        SpanPhase::Open => match event {
+            SpanEvent::Completed | SpanEvent::Failed => (SpanPhase::Ended, SpanAction::End),
+            SpanEvent::Abandoned => (SpanPhase::Ended, SpanAction::EndCancelled),
+        },
+        SpanPhase::Ended => match event {
+            SpanEvent::Completed | SpanEvent::Failed | SpanEvent::Abandoned => {
+                (SpanPhase::Ended, SpanAction::Ignore)
+            }
+        },
     }
 }
 

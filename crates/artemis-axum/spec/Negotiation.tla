@@ -29,8 +29,6 @@
 \* GraphQL::sse(true); the GraphQLRequest extractor never streams).
 \* `mixedOn` is whether multipart responses may be served
 \* (GraphQL::multipart(true); never for the extractor).
-\* Pinned row by row by lifecycle::tests::negotiation_agrees_with_the_model,
-\* which builds a real header for each of the 2 x 4^7 x 8 rows.
 EXTENDS Integers
 
 QR == -1..2

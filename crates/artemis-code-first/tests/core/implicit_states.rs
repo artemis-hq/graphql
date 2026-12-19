@@ -1,7 +1,7 @@
 //! Regression tests for implicit-state bugs in [`TypeRegistry`].
 //!
-//! Each test reproduces a counterexample trace found by the as-is TLA+ models
-//! in `spec/asis/TypeRegistrationAsIs.tla` and `spec/asis/SchemaEmissionAsIs.tla`.
+//! Each test reproduces a counterexample trace from the TLA+ models in
+//! `spec/TypeRegistration.tla` and `spec/SchemaEmission.tla`.
 
 use artemis_code_first::{
     DirectiveMeta, EnumMeta, EnumValueMeta, FederationVersion, FieldMeta, ObjectMeta, Schema,

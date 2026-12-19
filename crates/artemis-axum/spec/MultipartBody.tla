@@ -11,8 +11,6 @@
 \*                                       was triggered
 \*   Streaming --Dropped-->  Aborted     the client went away
 \*   Done --Dropped--> Done
-\* Pinned by multipart::tests::transition_table_is_pinned (every pair of
-\* the 3 x 4 table).
 \*
 \* The body is polled by hyper only when it can take another frame. The
 \* response stream (Server::execute_incremental's) yields the initial

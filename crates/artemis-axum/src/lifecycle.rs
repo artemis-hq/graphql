@@ -482,41 +482,53 @@ pub(crate) const fn transition(stage: Stage, event: Event) -> Option<Stage> {
             | E::Streamed
             | E::Refused => return None,
         },
-        S::Executing(delivery) => match (delivery, event) {
-            (Delivery::Single(format), E::Executed(outcome)) => {
-                S::Done(Reply::Executed { format, outcome })
-            }
-            // The server's late refusal answers as the decode-time check.
-            (Delivery::Single(_) | Delivery::EventStream | Delivery::Multipart, E::Refused) => {
-                S::Done(Reply::Rejected(Failure::MutationOverGet))
-            }
-            (Delivery::EventStream, E::Streamed) => S::Done(Reply::EventStream),
-            (Delivery::Multipart, E::Streamed) => S::Done(Reply::Multipart),
-            // A request error or timeout: one GraphQL response (it has no payloads).
-            (
-                Delivery::Multipart,
-                E::Executed(
-                    outcome @ (Outcome::RequestError
+        S::Executing(delivery) => match delivery {
+            Delivery::Single(format) => match event {
+                E::Executed(outcome) => S::Done(Reply::Executed { format, outcome }),
+                // The server's late refusal answers as the decode-time check.
+                E::Refused => S::Done(Reply::Rejected(Failure::MutationOverGet)),
+                E::Streamed
+                | E::Negotiated(_)
+                | E::QueryDecoded(_)
+                | E::ContentType(_)
+                | E::BodyDecoded(_)
+                | E::Context(_)
+                | E::ContextTimedOut => return None,
+            },
+            Delivery::EventStream => match event {
+                E::Streamed => S::Done(Reply::EventStream),
+                // The server's late refusal answers as the decode-time check.
+                E::Refused => S::Done(Reply::Rejected(Failure::MutationOverGet)),
+                E::Executed(_)
+                | E::Negotiated(_)
+                | E::QueryDecoded(_)
+                | E::ContentType(_)
+                | E::BodyDecoded(_)
+                | E::Context(_)
+                | E::ContextTimedOut => return None,
+            },
+            Delivery::Multipart => match event {
+                E::Streamed => S::Done(Reply::Multipart),
+                // The server's late refusal answers as the decode-time check.
+                E::Refused => S::Done(Reply::Rejected(Failure::MutationOverGet)),
+                // A request error or timeout: one GraphQL response (it has no payloads).
+                E::Executed(outcome) => match outcome {
+                    Outcome::RequestError
                     | Outcome::PersistedRetry
                     | Outcome::PersistedNotInList
-                    | Outcome::Timeout),
-                ),
-            ) => S::Done(Reply::Executed {
-                format: ResponseFormat::GraphQLResponseJson,
-                outcome,
-            }),
-            (Delivery::Multipart, E::Executed(Outcome::Data))
-            | (Delivery::Single(_), E::Streamed)
-            | (Delivery::EventStream, E::Executed(_))
-            | (
-                Delivery::Single(_) | Delivery::EventStream | Delivery::Multipart,
+                    | Outcome::Timeout => S::Done(Reply::Executed {
+                        format: ResponseFormat::GraphQLResponseJson,
+                        outcome,
+                    }),
+                    Outcome::Data => return None,
+                },
                 E::Negotiated(_)
                 | E::QueryDecoded(_)
                 | E::ContentType(_)
                 | E::BodyDecoded(_)
                 | E::Context(_)
-                | E::ContextTimedOut,
-            ) => return None,
+                | E::ContextTimedOut => return None,
+            },
         },
         S::Done(_) => match event {
             E::Negotiated(_)

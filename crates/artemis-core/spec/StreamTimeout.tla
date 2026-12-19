@@ -6,8 +6,7 @@
 \* `subscribe_timed` in `src/incremental/mod.rs` and `src/subscription.rs`).
 \*
 \* `StreamTransition(p, ev)` mirrors `stream_transition` (24 pairs) in
-\* `src/incremental/lifecycle.rs` row for row and is pinned by
-\* `incremental::lifecycle::tests::stream_table_is_pinned`.
+\* `src/incremental/lifecycle.rs` row for row.
 EXTENDS Naturals
 
 Modes == {"Setup", "StreamInitialComplete", "StreamMultiPayload"}

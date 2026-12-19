@@ -469,12 +469,12 @@ impl<F: Future + Unpin> Future for CatchUnwindFuture<F> {
     }
 }
 
-/// Regression test for `StreamBatchHandoffAsIs` (`NoPanic` violation):
+/// Regression test for `spec/StreamBatchHandoff.tla` (`NoPanic` violation):
 /// an async `wrap_execute` hook polls `next.run(ctx)` once on a pending async
 /// `@stream` batch (past taking `StreamRecord`), drops the inner future on
 /// `Poll::Pending`, and returns a fallback `ExecutionResponse`.
 ///
-/// As-is: `run_stream_batch_instrumented` saw `(record_in: None, out_slot: None)`
+/// Before the fix: `run_stream_batch_instrumented` saw `(record_in: None, out_slot: None)`
 /// and panicked with `"stream record still present after short-circuit"`.
 #[tokio::test]
 async fn wrap_execute_cancelling_pending_async_stream_batch_does_not_panic() {
@@ -557,7 +557,7 @@ async fn wrap_execute_cancelling_pending_async_stream_batch_does_not_panic() {
     );
 }
 
-/// Regression test for `StreamBatchHandoffAsIs` (`NoPanic` violation) on both
+/// Regression test for `spec/StreamBatchHandoff.tla` (`NoPanic` violation) on both
 /// `StreamSource::Sync` and `StreamSource::SyncScoped` batches whose item field
 /// resolver suspends: polling `next.run(ctx)` once takes `StreamRecord`,
 /// suspends on the async item resolver, and dropping the inner future must not
@@ -661,7 +661,7 @@ async fn wrap_execute_cancelling_pending_sync_stream_batch_does_not_panic() {
     }
 }
 
-/// Regression test for `StreamBatchHandoffAsIs` (`NoPanic` violation) when a
+/// Regression test for `spec/StreamBatchHandoff.tla` (`NoPanic` violation) when a
 /// `wrap_execute` middleware catches a panic unwind from `run_stream_batch_body`
 /// and returns a fallback `ExecutionResponse`.
 #[tokio::test]
@@ -1012,7 +1012,7 @@ async fn dropping_stream_while_wrap_execute_awaits_after_body_drops_item_stream(
 
 // ---------------------------------------------------------------------------
 // Publisher terminal emission & `OwnedRequestHooks` lifecycle
-// (`spec/Publisher.tla`, `spec/asis/PublisherHooksAsIs.tla`)
+// (`spec/Publisher.tla`)
 // ---------------------------------------------------------------------------
 
 /// Records request & execute lifecycle events in exact call order, plus whether
@@ -1092,7 +1092,7 @@ impl artemis_core::Instrumentation for RequestHookRecorder {
     }
 }
 
-/// Regression test for `PublisherHooksAsIs` (`NoCancelAfterLastPayload` /
+/// Regression test for `spec/Publisher.tla` (`NoCancelAfterLastPayload` /
 /// `HooksEndedWhenLastReceived` on `InitialComplete`):
 /// when an incremental query finishes completely in the initial payload
 /// (e.g. `@defer` on a null parent, or `@stream(initialCount: ...)` where all
@@ -1141,7 +1141,7 @@ async fn dropping_stream_after_initial_complete_runs_on_request_end() {
     }
 }
 
-/// Regression test for `PublisherHooksAsIs` (`NoCancelAfterLastPayload` /
+/// Regression test for `spec/Publisher.tla` (`NoCancelAfterLastPayload` /
 /// `HooksEndedWhenLastReceived` on `LastPayload`):
 /// when a multi-payload `@defer` or `@stream` response yields its terminal
 /// payload (`hasNext: false` / `is_last()`) and the consumer breaks and drops

@@ -49,7 +49,7 @@ fn test_schema() -> Schema {
         .expect("valid schema")
 }
 
-/// Trace (`ParseValidationAsIs.tla`, `UnvalidatedRunsBuiltInValidation`):
+/// Trace (`spec/ParseValidation.tla`, `UnvalidatedRunsBuiltInValidation`):
 /// Hook 0 delegates to hook 1 which returns `ParseResult::validated(doc_a)`
 /// (latching `validated_by = Some(1)`), and hook 0 then downgrades or
 /// replaces it with `ParseResult::parsed(invalid_doc)` (`validated: false`).
@@ -124,7 +124,7 @@ async fn outer_downgrade_to_parsed_runs_builtin_validation() {
     );
 }
 
-/// Trace (`ParseValidationAsIs.tla`, `UnvalidatedRunsCycleGuard`):
+/// Trace (`spec/ParseValidation.tla`, `UnvalidatedRunsCycleGuard`):
 /// Under `request.validate(false)`, an outer hook downgrades inner's
 /// `ParseResult::validated(valid_doc)` to `ParseResult::parsed(cyclic_doc)`.
 /// `fragment_cycles::cycle_through_field` must NOT be skipped.
@@ -156,7 +156,7 @@ async fn outer_downgrade_to_parsed_runs_fragment_cycle_guard_when_unvalidated() 
     );
 }
 
-/// Trace (`ParseValidationAsIs.tla`, `AttributedValidatorExact` /
+/// Trace (`spec/ParseValidation.tla`, `AttributedValidatorExact` /
 /// `ValidationHookDispatchExact`):
 /// Hook 0 delegates to hook 1 (`PerRequest` validate), which returns
 /// `ParseResult::validated(doc_a)`. Hook 0 then swaps it for
@@ -214,7 +214,7 @@ async fn outer_swap_validated_doc_reattributes_validator_and_runs_inner_per_requ
     );
 }
 
-/// Trace (`ParseValidationAsIs.tla`, `AttributedValidatorExact`):
+/// Trace (`spec/ParseValidation.tla`, `AttributedValidatorExact`):
 /// Three-layer chain: hook 2 returns `validated(doc_a)`, hook 1 downgrades
 /// to `parsed(doc_a)`, hook 0 upgrades back to `validated(doc_a)`.
 /// Attribution must be hook 0, not hook 2.
@@ -333,7 +333,7 @@ impl Instrumentation for InnerPerReq {
     }
 }
 
-/// Trace (`ParseValidationAsIs.tla`, `ErrorNeverLatchesValidated`):
+/// Trace (`spec/ParseValidation.tla`, `ErrorNeverLatchesValidated`):
 /// Inner returns `ParseResult { result: Err(...), validated: true }` (public
 /// fields allow constructing this), and outer recovers by returning
 /// `ParseResult::parsed(invalid_doc)` (or `ParseResult::validated(valid_doc)`).

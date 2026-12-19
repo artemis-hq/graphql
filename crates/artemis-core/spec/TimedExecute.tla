@@ -16,14 +16,13 @@
 \* `CancelGuard`, and `TimeoutFuture` (`src/timeout.rs`).
 \*
 \* `TimedExecuteTransition(p, ev)` mirrors `timed_execute_transition` (35 pairs)
-\* row for row and is pinned by
-\* `executor::timed::tests::timed_execute_transition_agrees_with_spec_on_every_pair`.
+\* row for row.
 EXTENDS Naturals
 
 Entries == {"Execute", "ExecuteDoc", "IncrementalSingle", "SubscribeSingle"}
 
 \* ---------------------------------------------------------------------------
-\* Pure transition table (35 pairs, pinned in `executor::timed::tests`).
+\* Pure transition table (35 pairs).
 
 TimedExecuteTransition(p, ev) ==
     CASE p = "Parsing" /\ ev = "ParseOk"

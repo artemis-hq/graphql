@@ -33,9 +33,9 @@
 \* `FromCtx` impl returns `ctx.context_data()`).
 \*
 \* Pinned by func::tests::classification_agrees_with_the_model (every
-\* site x is_async x helper x type), func::tests::uses_agree_with_the_model
-\* (every state x use), func::tests::pairs_agree_with_the_model (every
-\* parameter row), and func::tests::receiver_decision_table_agrees_with_the_model
+\* site x is_async x helper x type), func::tests::pairs_agree_with_the_model
+\* (every parameter row), and
+\* func::tests::receiver_decision_table_agrees_with_the_model
 \* (every site x receiver_mode x has_receiver x is_shared_ref row).
 \*
 \* rustc type errors on a role's own extraction (e.g. `#[arg] x: Ctx<'_>`,

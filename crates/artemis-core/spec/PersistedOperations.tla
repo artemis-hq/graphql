@@ -4,7 +4,8 @@
 \* (crates/artemis-core/src/instrumentation/runners.rs).
 \*
 \* Mirrors the five pure `const fn` tables in `src/persisted.rs` row-for-row
-\* (each exhaustively pinned by `persisted::state_machine_tests::*`):
+\* (`DecideRequestPlan` is exhaustively pinned by
+\* `persisted::state_machine_tests::decide_request_plan_agrees_with_spec_on_every_row`):
 \*   - `DecideRequestPlan`        <-> `decide_request_plan` (80 rows)
 \*   - `ResolveRegistrationPlan`  <-> `resolve_registration_plan` (20 rows)
 \*   - `CarriedDecisionAction`    <-> `carried_decision_action` (8 rows)

@@ -1,6 +1,6 @@
 //! Regression tests for the findings of the implicit-state pass (see
-//! `spec/README.md`). Each test drives the public API through the trace of a
-//! model in `spec/asis/` and failed before the fix.
+//! `spec/README.md`). Each test drives the public API through a trace
+//! from the TLA+ models in `spec/` and failed before the fix.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -62,12 +62,12 @@ fn incoming_parent(flags: &str) -> ParentTraceContext {
     parse_traceparent(&format!("00-{TRACE_ID}-{PARENT_ID}-{flags}")).expect("valid traceparent")
 }
 
-// --- Traceparent (spec/asis/TraceparentAsIs.tla: `AcceptsOnlyValid`) --------
+// --- Traceparent (spec/Traceparent.tla: `AcceptsOnlyValid`) ----------------
 
 #[test]
 fn traceparent_rejects_fields_of_the_wrong_length_or_with_a_sign() {
     for header in [
-        // short trace-id and parent-id (the shortest trace of the as-is model)
+        // short trace-id and parent-id (the shortest counterexample trace)
         "00-abc-def-01",
         &format!("00-{}-{PARENT_ID}-01", &TRACE_ID[1..]),
         &format!("00-{TRACE_ID}-{}-01", &PARENT_ID[1..]),
@@ -127,7 +127,7 @@ fn traceparent_keeps_accepting_every_valid_form() {
     }
 }
 
-// --- Span lifecycle (spec/asis/SpanLifecycleAsIs.tla) ----------------------
+// --- Span lifecycle (spec/SpanLifecycle.tla) -------------------------------
 
 fn panicking_server(
     provider: &SdkTracerProvider,
@@ -242,7 +242,7 @@ async fn a_panic_under_a_default_field_span_ends_it_as_cancelled() {
     assert!(cancelled(find_span(&spans, "Plain.value")));
 }
 
-// --- Request trace mode (spec/asis/RequestTraceAsIs.tla) -------------------
+// --- Request trace mode (spec/RequestTrace.tla) ----------------------------
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Seen {
@@ -290,7 +290,7 @@ fn observing_server(
         .expect("valid server")
 }
 
-/// Trace (`RequestTraceAsIsShutdown.cfg`): tracer "shutdown", parent
+/// Trace (`spec/RequestTrace.tla`): tracer "shutdown", parent
 /// "sampled", `RequestStart` (skip), Execute. The caller's trace context was
 /// lost: resolvers saw no span, while `RequestTraceContext` held the parent.
 #[tokio::test]
@@ -329,7 +329,7 @@ async fn a_shut_down_tracer_still_propagates_the_incoming_trace() {
     }
 }
 
-/// Trace (`RequestTraceAsIs.cfg`): tracer "recording", parent
+/// Trace (`spec/RequestTrace.tla`): tracer "recording", parent
 /// "suppressedSpan", `RequestStart` (traced), Execute. The SDK gives a
 /// suppressed parent an empty span, and `request_cx = parent.with_span(..)`
 /// hid the caller's span from resolvers.
@@ -469,9 +469,9 @@ async fn field_spans_of_both_routes_are_children_of_the_execute_span() {
 }
 
 // --- Parent context resolution & TracedRequest span ownership --------------
-// (spec/asis/ParentContextAsIs.tla)
+// (spec/ParentContext.tla)
 
-/// Trace (`ParentContextAsIs.tla`: `AmbientSuppressionPreserved`):
+/// Trace (`spec/ParentContext.tla`: `AmbientSuppressionPreserved`):
 /// ambient `Context::current()` has `is_telemetry_suppressed() == true` with
 /// no active valid span, and no `ParentTraceContext`/`Context` is in
 /// `RequestData`. `resolve_parent_context` discarded it and returned
@@ -572,7 +572,7 @@ async fn ambient_telemetry_suppression_without_span_is_preserved() {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct AmbientTag(&'static str);
 
-/// Trace (`ParentContextAsIs.tla`: `AmbientValuesPreserved`):
+/// Trace (`spec/ParentContext.tla`: `AmbientValuesPreserved`):
 /// ambient `Context::current()` carries custom values / baggage with no active
 /// valid span. `resolve_parent_context` replaced it with `Context::new()`,
 /// wiping out the ambient values inside resolvers and `RequestTraceContext`.
@@ -637,7 +637,7 @@ impl TextMapPropagator for AlwaysTaggingW3cPropagator {
     }
 }
 
-/// Trace (`ParentContextAsIs.tla`: `ExtractConsistentWithCarrier`):
+/// Trace (`spec/ParentContext.tla`: `ExtractConsistentWithCarrier`):
 /// ambient `Context::current()` already holds the same remote `SpanContext` as
 /// the incoming `traceparent` header. `extract_from_ambient` checked
 /// `extracted_sc != ambient_sc` and returned `None` (making `extract_with`
@@ -828,7 +828,7 @@ where
     }
 }
 
-/// Trace (`ParentContextAsIs.tla`: `RequestSpanEndedOnce` &
+/// Trace (`spec/ParentContext.tla`: `RequestSpanEndedOnce` &
 /// `DroppedWithoutHookIsCancelled`): `TracedRequest` is stored in request state
 /// during `on_request_start` and then dropped without `on_request_end` or
 /// `on_request_cancelled` firing (here because a wrapping instrumentation
@@ -913,7 +913,7 @@ where
     }
 }
 
-/// Trace (`ParentContextAsIs.tla`: `NoDoubleEnd` & `OutcomeNotCorrupted`):
+/// Trace (`spec/ParentContext.tla`: `NoDoubleEnd` & `OutcomeNotCorrupted`):
 /// calling `on_request_end` twice or `on_request_cancelled` after
 /// `on_request_end` must not call `span.end()` more than once or overwrite the
 /// completed span with `graphql.cancelled = true`.

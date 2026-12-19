@@ -712,24 +712,26 @@ impl SseInput {
 /// The only place the stream's state changes.
 #[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) fn sse_transition(state: SseState, input: SseInput) -> Result<SseState, &'static str> {
-    match (state, input) {
-        (SseState::Open, SseInput::Comment | SseInput::Next) => Ok(SseState::Open),
-        (SseState::Open, SseInput::Complete) => Ok(SseState::Completed),
-        (SseState::Open, SseInput::Other) => Err("an event that is neither `next` nor `complete`"),
-        (SseState::Open, SseInput::End) => Err("the body ended without `complete`"),
-        (SseState::Completed, SseInput::End) => Ok(SseState::Ended),
-        (
-            SseState::Completed,
-            SseInput::Comment | SseInput::Next | SseInput::Complete | SseInput::Other,
-        ) => Err("something after `complete`"),
-        (
-            SseState::Ended,
+    match state {
+        SseState::Open => match input {
+            SseInput::Comment | SseInput::Next => Ok(SseState::Open),
+            SseInput::Complete => Ok(SseState::Completed),
+            SseInput::Other => Err("an event that is neither `next` nor `complete`"),
+            SseInput::End => Err("the body ended without `complete`"),
+        },
+        SseState::Completed => match input {
+            SseInput::End => Ok(SseState::Ended),
+            SseInput::Comment | SseInput::Next | SseInput::Complete | SseInput::Other => {
+                Err("something after `complete`")
+            }
+        },
+        SseState::Ended => match input {
             SseInput::Comment
             | SseInput::Next
             | SseInput::Complete
             | SseInput::Other
-            | SseInput::End,
-        ) => Err("the body already ended"),
+            | SseInput::End => Err("the body already ended"),
+        },
     }
 }
 
@@ -763,79 +765,51 @@ pub(crate) enum SseStreamEvent {
 }
 
 /// The only place [`SseStream`]'s state changes.
-#[allow(clippy::match_same_arms)] // one row per transition rule
 #[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) fn sse_stream_transition(
     state: SseStreamState,
     event: SseStreamEvent,
 ) -> SseStreamState {
-    match (state, event) {
-        (
+    match event {
+        SseStreamEvent::FramingError => match state {
             SseStreamState::Open
             | SseStreamState::Completed
             | SseStreamState::ProtocolError(_)
             | SseStreamState::Ended
             | SseStreamState::EndedInvalid(_)
-            | SseStreamState::FramingError,
-            SseStreamEvent::FramingError,
-        )
-        | (
-            SseStreamState::FramingError,
-            SseStreamEvent::Input(
-                SseInput::Comment
-                | SseInput::Next
-                | SseInput::Complete
-                | SseInput::Other
-                | SseInput::End,
-            ),
-        ) => SseStreamState::FramingError,
-        (SseStreamState::Open, SseStreamEvent::Input(input)) => {
-            match sse_transition(SseState::Open, input) {
+            | SseStreamState::FramingError => SseStreamState::FramingError,
+        },
+        SseStreamEvent::Input(input) => match state {
+            SseStreamState::Open => match sse_transition(SseState::Open, input) {
                 Ok(SseState::Open) => SseStreamState::Open,
                 Ok(SseState::Completed) => SseStreamState::Completed,
                 Ok(SseState::Ended) => SseStreamState::Ended,
                 Err(e) if input == SseInput::End => SseStreamState::EndedInvalid(e),
                 Err(e) => SseStreamState::ProtocolError(e),
-            }
-        }
-        (SseStreamState::Completed, SseStreamEvent::Input(input)) => {
-            match sse_transition(SseState::Completed, input) {
-                Ok(SseState::Ended) => SseStreamState::Ended,
+            },
+            SseStreamState::Completed => match sse_transition(SseState::Completed, input) {
                 Ok(SseState::Open) => SseStreamState::Open,
                 Ok(SseState::Completed) => SseStreamState::Completed,
+                Ok(SseState::Ended) => SseStreamState::Ended,
                 Err(e) if input == SseInput::End => SseStreamState::EndedInvalid(e),
                 Err(e) => SseStreamState::ProtocolError(e),
-            }
-        }
-        (SseStreamState::ProtocolError(e), SseStreamEvent::Input(SseInput::End)) => {
-            SseStreamState::EndedInvalid(e)
-        }
-        (
-            SseStreamState::ProtocolError(e),
-            SseStreamEvent::Input(
-                SseInput::Comment | SseInput::Next | SseInput::Complete | SseInput::Other,
-            ),
-        ) => SseStreamState::ProtocolError(e),
-        (
-            SseStreamState::Ended,
-            SseStreamEvent::Input(
+            },
+            SseStreamState::ProtocolError(e) => match input {
+                SseInput::End => SseStreamState::EndedInvalid(e),
+                SseInput::Comment | SseInput::Next | SseInput::Complete | SseInput::Other => {
+                    SseStreamState::ProtocolError(e)
+                }
+            },
+            state @ (SseStreamState::Ended
+            | SseStreamState::EndedInvalid(_)
+            | SseStreamState::FramingError) => match input {
                 SseInput::Comment
                 | SseInput::Next
                 | SseInput::Complete
                 | SseInput::Other
-                | SseInput::End,
-            ),
-        ) => SseStreamState::Ended,
-        (
-            SseStreamState::EndedInvalid(e),
-            SseStreamEvent::Input(
-                SseInput::Comment
-                | SseInput::Next
-                | SseInput::Complete
-                | SseInput::Other
-                | SseInput::End,
-            ),
-        ) => SseStreamState::EndedInvalid(e),
+                | SseInput::End => state,
+            },
+        },
     }
 }
 

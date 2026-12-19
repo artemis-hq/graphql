@@ -2,7 +2,7 @@
 
 //! Criterion latency benchmarks for `artemis-server`.
 //!
-//! Workloads follow `plan.md` and are each measured twice — through the
+//! Each workload is measured twice — through the
 //! server and through hand-wired `artemis-core` / `artemis-federation` on
 //! the same SDL and resolver logic — so the difference is the framework's
 //! abstraction tax:

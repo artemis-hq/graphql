@@ -109,10 +109,15 @@ pub(crate) const fn header_entry_decision(
     op: HeaderOp,
     validity: HeaderValidity,
 ) -> HeaderWriteAction {
-    match (op, validity) {
-        (HeaderOp::Set, HeaderValidity::Valid) => HeaderWriteAction::ReplaceAndPush,
-        (HeaderOp::Append, HeaderValidity::Valid) => HeaderWriteAction::PushAppend,
-        (HeaderOp::Set | HeaderOp::Append, HeaderValidity::Invalid) => HeaderWriteAction::Reject,
+    match op {
+        HeaderOp::Set => match validity {
+            HeaderValidity::Valid => HeaderWriteAction::ReplaceAndPush,
+            HeaderValidity::Invalid => HeaderWriteAction::Reject,
+        },
+        HeaderOp::Append => match validity {
+            HeaderValidity::Valid => HeaderWriteAction::PushAppend,
+            HeaderValidity::Invalid => HeaderWriteAction::Reject,
+        },
     }
 }
 
@@ -420,32 +425,32 @@ pub(crate) const fn sink_transition(phase: SinkPhase, event: SinkEvent) -> (Sink
     use SinkAction as A;
     use SinkEvent as E;
     use SinkPhase as P;
-    match (phase, event) {
-        (P::Unallocated, E::SinkWriteValid) => (P::Open, A::InitAndWrite),
-        (P::Unallocated, E::SinkWriteInvalid) => (P::Unallocated, A::Ignore),
-        (P::Unallocated, E::AcquireHandle) => (P::Open, A::InitHandle),
-        (P::Unallocated, E::HandleWriteValid | E::HandleWriteInvalid) => {
-            (P::Unallocated, A::Ignore)
-        }
-        (P::Unallocated, E::Drain) => (P::Closed, A::DrainEmpty),
-        (P::Unallocated, E::DropSink) => (P::Closed, A::CloseUnallocated),
-
-        (P::Open, E::SinkWriteValid | E::HandleWriteValid) => (P::Open, A::Write),
-        (P::Open, E::SinkWriteInvalid | E::HandleWriteInvalid) => (P::Open, A::Ignore),
-        (P::Open, E::AcquireHandle) => (P::Open, A::CloneHandle),
-        (P::Open, E::Drain) => (P::Closed, A::DrainAndClose),
-        (P::Open, E::DropSink) => (P::Closed, A::CloseAndDrop),
-
-        (
-            P::Closed,
+    match phase {
+        P::Unallocated => match event {
+            E::SinkWriteValid => (P::Open, A::InitAndWrite),
+            E::AcquireHandle => (P::Open, A::InitHandle),
+            E::SinkWriteInvalid | E::HandleWriteValid | E::HandleWriteInvalid => {
+                (P::Unallocated, A::Ignore)
+            }
+            E::Drain => (P::Closed, A::DrainEmpty),
+            E::DropSink => (P::Closed, A::CloseUnallocated),
+        },
+        P::Open => match event {
+            E::SinkWriteValid | E::HandleWriteValid => (P::Open, A::Write),
+            E::SinkWriteInvalid | E::HandleWriteInvalid => (P::Open, A::Ignore),
+            E::AcquireHandle => (P::Open, A::CloneHandle),
+            E::Drain => (P::Closed, A::DrainAndClose),
+            E::DropSink => (P::Closed, A::CloseAndDrop),
+        },
+        P::Closed => match event {
             E::SinkWriteValid
             | E::SinkWriteInvalid
             | E::AcquireHandle
             | E::HandleWriteValid
             | E::HandleWriteInvalid
             | E::Drain
-            | E::DropSink,
-        ) => (P::Closed, A::Ignore),
+            | E::DropSink => (P::Closed, A::Ignore),
+        },
     }
 }
 

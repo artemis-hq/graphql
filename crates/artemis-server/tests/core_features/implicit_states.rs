@@ -1,7 +1,7 @@
 //! Regression tests for the bugs the `ServerBuilder::build` model found
-//! (`spec/asis/BuildAsIs.tla`), one per violated property; each failed
-//! before the build's lifecycle was made explicit (`src/lifecycle.rs`,
-//! `spec/Build.tla`). See `spec/README.md`.
+//! (`spec/Build.tla`), one per violated property; each failed before the
+//! build's lifecycle was made explicit (`src/lifecycle.rs`). See
+//! `spec/README.md`.
 
 use std::collections::HashMap;
 use std::future::Future;
@@ -258,7 +258,7 @@ fn collect_server_incremental(server: &Server, query: &str) -> Vec<ExecutionResp
     })
 }
 
-/// `DirectiveWiringNotBypassed` (`ResolverRegistryAsIs.tla`): wrapping a
+/// `DirectiveWiringNotBypassed` (`artemis-core/spec/ResolverRegistry.tla`): wrapping a
 /// `FieldKind::ListStream` field with a `DirectiveWiring` (`apply_wirings`)
 /// calls `registry.register_field(t, f, wrapped)`. Because `register_field`
 /// previously left `list_streams` untouched, `@stream` queries bypassed both

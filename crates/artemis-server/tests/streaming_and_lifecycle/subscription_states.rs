@@ -1,5 +1,5 @@
 //! Regression tests for what the subscription models found
-//! (`artemis-core/spec/asis/SubscriptionStreamAsIs.tla` and
+//! (`artemis-core/spec/SubscriptionStream.tla` and
 //! `spec/RequestScope.tla`), one per violated property, plus the operation
 //! dispatch table of `Server::execute` and `Server::subscribe`, and its
 //! incremental delivery extension (with `Server::execute_incremental`). See

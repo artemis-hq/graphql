@@ -48,6 +48,28 @@ macro_rules! fast_batch_loader {
 fast_batch_loader!(ItemBatchLoader, "item-{}");
 fast_batch_loader!(LabelBatchLoader, "label-{}");
 
+/// Directive declarations for the Apollo Federation v2 directives applied by
+/// the shared `artemis_bench::corpora::graphql` SDLs (`SMALL_SDL`,
+/// `medium_sdl`, `large_sdl`). `artemis-federation`'s `SubgraphBuilder`
+/// supplies these via `@link`; plain `artemis-core` validates applied
+/// directives against explicit definitions, so the core benches prepend them.
+const FEDERATION_DIRECTIVE_DECLS: &str = "\
+directive @link(url: String!, import: [String]) repeatable on SCHEMA
+directive @key(fields: String!, resolvable: Boolean = true) repeatable on OBJECT | INTERFACE
+directive @shareable repeatable on FIELD_DEFINITION | OBJECT
+directive @tag(name: String!) repeatable on FIELD_DEFINITION | OBJECT | INTERFACE | UNION | ARGUMENT_DEFINITION | SCALAR | ENUM | ENUM_VALUE | INPUT_OBJECT | INPUT_FIELD_DEFINITION
+
+";
+
+/// Prepends standard directive declarations for Federation v2 directives used
+/// in the shared benchmark SDL corpora so `Schema::from_sdl` validates them.
+pub(crate) fn with_directive_decls(sdl: &str) -> String {
+    let mut out = String::with_capacity(FEDERATION_DIRECTIVE_DECLS.len() + sdl.len());
+    out.push_str(FEDERATION_DIRECTIVE_DECLS);
+    out.push_str(sdl);
+    out
+}
+
 pub(crate) const SMALL_FRAG_QUERY: &str = "\
     { tree(depth: 3) { ...NodeOuter } }\n\
     fragment NodeOuter on Node { id child { ...NodeMid } }\n\

@@ -4,9 +4,8 @@
 \* `pending_queue_transition` in `crates/artemis-dataloader/src/lifecycle.rs`.
 \*
 \* `PendingQueueTransition(p, ev)` below is the exact 12-pair transition table
-\* of `pending_queue_transition`, pinned across every
-\* `(PendingQueuePhase, PendingQueueEvent)` pair by
-\* `lifecycle::tests::pending_queue_transition_agrees_with_spec_on_every_pair`.
+\* of `pending_queue_transition` across every
+\* `(PendingQueuePhase, PendingQueueEvent)` pair.
 \*
 \* Models:
 \*   - All three `KeyIndex` modes (`cached`, `uncached_dedup`, `uncached_no_dedup`)

@@ -8,7 +8,6 @@
 \*   - CheckHit        <-> sdl::check_cached_hit   (6 rows)
 \*   - VerifyReadStamp <-> sdl::verify_read_stamp  (8 rows)
 \*   - TransitionSlot  <-> sdl::transition_slot    (12 rows)
-\* Pinned by sdl::tests::cache_state_machine_tables_agree_with_model.
 \*
 \* Models two concurrent proc-macro worker threads accessing the same cache
 \* slot while the filesystem undergoes valid edits, invalid edits, deletion,

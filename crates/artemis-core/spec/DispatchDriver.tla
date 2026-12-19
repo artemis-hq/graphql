@@ -5,11 +5,9 @@
 \* plus caught-panic unwinding).
 \*
 \* `Transition(p, ev)` is the exact 28-pair transition table of
-\* `driver_transition`, pinned by
-\* `dispatch::tests::driver_transition_agrees_with_spec_on_every_pair`.
+\* `driver_transition`.
 \* `WaveTransition(p, ev)` is the exact 21-pair transition table of
-\* `wave_transition`, pinned by
-\* `dispatch::tests::wave_transition_agrees_with_spec_on_every_pair`.
+\* `wave_transition`.
 \*
 \* Accepted design note (CD-1):
 \* When `cancelled = TRUE` (wall-clock deadline elapsed), both `DispatchDriver`

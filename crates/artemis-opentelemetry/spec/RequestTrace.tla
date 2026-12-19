@@ -9,8 +9,7 @@
 \* none after Skip; every execute closed before the request).
 \*
 \* Decide(t, p) is `request_mode` over its four inputs (span valid, span
-\* recording, parent valid, parent suppressed), pinned on all 16 by
-\* `lifecycle::tests::request_mode_agrees_with_spec_on_every_input`:
+\* recording, parent valid, parent suppressed; 16 inputs):
 \*   traced       the request span is valid or recording: the span tree;
 \*   passThrough  it is neither, but the parent carries a valid span or
 \*                suppression: no spans, `wrap_execute` / `wrap_subscribe`

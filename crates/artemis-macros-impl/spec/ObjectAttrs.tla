@@ -10,9 +10,9 @@
 \*   - `src/func.rs` (`Receiver`, `ReceiverMode`, `decide_receiver`)
 \*   - `src/meta.rs` (`ArgDefault`, `DirectiveMask`, `Directives::add_rust_deprecated`)
 \*
-\* Pinned row by row by unit tests in `code_first::object::tests`,
-\* `derive::tests::input_object_field_default_table_agrees_with_model`, and
-\* `meta::tests`.
+\* `FieldDefault` is pinned row by row by
+\* `derive::tests::input_object_field_default_table_agrees_with_model`;
+\* regression tests live in `code_first::object::tests` and `meta::tests`.
 EXTENDS Integers, FiniteSets
 
 ObjectModes == {"object", "complex", "extends", "subscription"}

@@ -13,10 +13,6 @@
 \*     for `Fragment`/`Group` and `Value::List` for `Stream`)
 \*   - `GroupDone::data: Option<OrderedMap<String, Value>>` (making non-object
 \*     settled group data unrepresentable at the type level).
-\*
-\* The 28-pair pure transition table is pinned row-for-row against the Rust
-\* implementation by:
-\*   `incremental::exec::tests::execute_handoff_transition_agrees_with_spec_on_every_pair`
 EXTENDS FiniteSets
 
 UnitKinds == {"Initial", "Group"}

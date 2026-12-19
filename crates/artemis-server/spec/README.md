@@ -40,10 +40,7 @@ TLA+ specifications for the state machines in `artemis-server`.
   gets no subscription diagnostic and a server that builds subscribes every
   root subscription field (`SubscriptionOkIsQuiet`, `OkSubscribes`),
   that no step is an undefined transition, and that the build finishes.
-  Pinned by `lifecycle::tests::decide_federation_agrees_with_the_model`
-  (9 rows), `lifecycle::tests::transition_agrees_with_the_model_on_every_pair`
-  (all 12 × 9 `(Stage, BuildEvent)` pairs) and
-  `lifecycle::tests::stage_queries_agree_with_the_model` (12 stages), plus
+  Built-in directive lists are pinned by
   `lifecycle::tests::builtin_directives_match_core` (both `incremental_delivery`
   modes).
 - [`Pipeline.tla`](Pipeline.tla) models a built server's instrumentation
@@ -130,10 +127,7 @@ TLA+ specifications for the state machines in `artemis-server`.
   `SpareScopeUnique`, `NoCrossServerOrRequestBleed`, `NoScopePoisoning`,
   `ActiveEmptyWhenAllDone`, and `CleanReleaseAtDone`. 4,224 distinct states
   (depth 16), all 12 probes reached; no property violated.
-  Pinned to `src/scope.rs` by `scope::tests::decide_storage_agrees_with_the_model`
-  (8 rows), `transition_owner_agrees_with_the_model_on_every_pair` (15 pairs),
-  `decide_recycle_agrees_with_the_model` (8 rows), and
-  `decide_lookup_agrees_with_the_model` (9 pairs). Regression tests for RS-1
+  Regression tests for RS-1
   through RS-4 live in `context::scope_bug_tests` and
   `tests/core_features/request_scope_states.rs`.
 - [`JoinAllFutures.tla`](JoinAllFutures.tla) models the shared explicit
@@ -160,10 +154,8 @@ TLA+ specifications for the state machines in `artemis-server`.
   `CompletedFreesStorage`, `SelfStateMatchesPhase`, `CompletedIsTerminal`,
   and `EventuallyCompleted`. 332 distinct states (depth 13), all 12 probes
   reached; no property violated.
-  Pinned to `src/join.rs` by
-  `join::tests::join_transition_agrees_with_spec_on_every_pair` (all
-  3 × 5 = 15 `(JoinPhase, JoinEvent)` pairs). Regression tests live in
-  `context::join_all_sum_tests` and `entity::join_all_tests`.
+  Regression tests live in `context::join_all_sum_tests` and
+  `entity::join_all_tests`.
 - [`SubscriptionScope.tla`](SubscriptionScope.tla) models the dataloader
   scopes of `Server::subscribe` (`execution_request` and `EventLoaders`,
   `src/server.rs` and `src/subscription.rs`) composed with `artemis-core`'s

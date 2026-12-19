@@ -4,8 +4,7 @@
 \* crates/artemis-server/src/scope.rs, src/context.rs, src/server.rs, and
 \* src/subscription.rs.
 \*
-\* Pure decision and transition tables (pinned 1-to-1 to src/scope.rs by
-\* scope::tests::*):
+\* Pure decision and transition tables mirroring `src/scope.rs` 1-to-1:
 \*   DecideStorage(hasLoaders, preferInData, tlsAlive) -> {"None", "InData", "ThreadLocal"}
 \*   TransitionOwner(phase, event)                     -> {"Idle", "Active", "Released", "Invalid"}
 \*   DecideRecycle(unique, unused, tlsAlive)           -> {"StoreSpare", "Drop"}

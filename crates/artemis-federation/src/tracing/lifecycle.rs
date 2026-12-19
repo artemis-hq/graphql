@@ -96,24 +96,32 @@ pub(crate) const fn decide_field_start(
 ) -> FieldStartStep {
     use FieldFilterPolicy::{All, CustomOnly, PredicateAll, PredicateCustomOnly};
     use FieldStartStep::{EvaluatePredicate, Ignore, RecordWithoutToken, TransitionToStreaming};
-    match (phase, is_subscription_root, policy, has_custom_resolver) {
-        (
-            TracePhase::Streaming | TracePhase::Finished,
-            false | true,
-            All | CustomOnly | PredicateAll | PredicateCustomOnly,
-            false | true,
-        )
-        | (TracePhase::Recording, false, CustomOnly | PredicateCustomOnly, false) => Ignore,
-        (
-            TracePhase::Recording,
-            true,
-            All | CustomOnly | PredicateAll | PredicateCustomOnly,
-            false | true,
-        ) => TransitionToStreaming,
-        (TracePhase::Recording, false, All, false | true)
-        | (TracePhase::Recording, false, CustomOnly, true) => RecordWithoutToken,
-        (TracePhase::Recording, false, PredicateAll, false | true)
-        | (TracePhase::Recording, false, PredicateCustomOnly, true) => EvaluatePredicate,
+    match phase {
+        TracePhase::Streaming | TracePhase::Finished => Ignore,
+        TracePhase::Recording => {
+            if is_subscription_root {
+                TransitionToStreaming
+            } else {
+                match policy {
+                    All => RecordWithoutToken,
+                    CustomOnly => {
+                        if has_custom_resolver {
+                            RecordWithoutToken
+                        } else {
+                            Ignore
+                        }
+                    }
+                    PredicateAll => EvaluatePredicate,
+                    PredicateCustomOnly => {
+                        if has_custom_resolver {
+                            EvaluatePredicate
+                        } else {
+                            Ignore
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
@@ -134,12 +142,22 @@ pub(crate) const fn classify_field_end(
     has_valid_token: bool,
 ) -> TraceEvent {
     use FieldFilterPolicy::{All, CustomOnly, PredicateAll, PredicateCustomOnly};
-    match (policy, has_custom_resolver, has_valid_token) {
-        (All, false | true, false | true)
-        | (CustomOnly, true, false | true)
-        | (PredicateAll | PredicateCustomOnly, false | true, true) => TraceEvent::FieldEnd,
-        (CustomOnly, false, false | true)
-        | (PredicateAll | PredicateCustomOnly, false | true, false) => TraceEvent::FieldSkipped,
+    match policy {
+        All => TraceEvent::FieldEnd,
+        CustomOnly => {
+            if has_custom_resolver {
+                TraceEvent::FieldEnd
+            } else {
+                TraceEvent::FieldSkipped
+            }
+        }
+        PredicateAll | PredicateCustomOnly => {
+            if has_valid_token {
+                TraceEvent::FieldEnd
+            } else {
+                TraceEvent::FieldSkipped
+            }
+        }
     }
 }
 
@@ -196,21 +214,23 @@ pub(crate) const fn transition(phase: TracePhase, event: TraceEvent) -> (TracePh
         SubscriptionField,
     };
     use TracePhase::{Finished, Recording, Streaming};
-    match (phase, event) {
-        (Recording, FieldStart | FieldEnd) => (Recording, Record),
-        (Recording, FieldSkipped) => (Recording, Ignore),
-        (Recording, SubscriptionField | Subscribed)
-        | (Streaming, FieldStart | FieldEnd | FieldSkipped | SubscriptionField | Subscribed) => {
-            (Streaming, Ignore)
-        }
-        (Recording, Respond) => (Finished, Emit),
-        (Recording | Streaming, EndStream | Cancel | Poisoned) | (Streaming, Respond) => {
-            (Finished, Discard)
-        }
-        (
-            Finished,
+    match phase {
+        Recording => match event {
+            FieldStart | FieldEnd => (Recording, Record),
+            FieldSkipped => (Recording, Ignore),
+            SubscriptionField | Subscribed => (Streaming, Ignore),
+            Respond => (Finished, Emit),
+            EndStream | Cancel | Poisoned => (Finished, Discard),
+        },
+        Streaming => match event {
+            FieldStart | FieldEnd | FieldSkipped | SubscriptionField | Subscribed => {
+                (Streaming, Ignore)
+            }
+            Respond | EndStream | Cancel | Poisoned => (Finished, Discard),
+        },
+        Finished => match event {
             FieldStart | FieldEnd | FieldSkipped | SubscriptionField | Subscribed | Respond
-            | EndStream | Cancel | Poisoned,
-        ) => (Finished, Ignore),
+            | EndStream | Cancel | Poisoned => (Finished, Ignore),
+        },
     }
 }

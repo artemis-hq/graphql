@@ -85,11 +85,20 @@ impl ExtractStage {
     /// explicit stage; `None` for combinations that cannot happen.
     #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) const fn from_decoded(method: MethodKind, pending: bool) -> Option<Self> {
-        match (method, pending) {
-            (MethodKind::Post, false) => Some(Self::Post),
-            (MethodKind::Safe, false) => Some(Self::SafeDecoded),
-            (MethodKind::Safe, true) => Some(Self::SafePendingCheck),
-            (MethodKind::Post, true) | (MethodKind::Other, false | true) => None,
+        match method {
+            MethodKind::Post => {
+                if pending {
+                    None
+                } else {
+                    Some(Self::Post)
+                }
+            }
+            MethodKind::Safe => Some(if pending {
+                Self::SafePendingCheck
+            } else {
+                Self::SafeDecoded
+            }),
+            MethodKind::Other => None,
         }
     }
 
@@ -112,45 +121,56 @@ impl ExtractStage {
         selects_mutation: Option<bool>,
     ) -> Option<(Stage, bool)> {
         let delivery = Delivery::Single(format);
-        match (self, selects_mutation) {
-            (Self::Post, None) => {
-                let Some(next) =
-                    crate::lifecycle::transition(Stage::Decoded(delivery), Event::Context(true))
-                else {
-                    return None;
-                };
-                Some((next, false))
-            }
-            (Self::SafeDecoded, None) => {
-                let Some(next) =
-                    crate::lifecycle::transition(Stage::Decoded(delivery), Event::Context(true))
-                else {
-                    return None;
-                };
-                Some((next, true))
-            }
-            (Self::SafePendingCheck, Some(true)) => {
-                let Some(next) = crate::lifecycle::transition(
-                    Stage::DecodingQuery(delivery),
-                    Event::QueryDecoded(Selection::Mutation),
-                ) else {
-                    return None;
-                };
-                Some((next, true))
-            }
-            (Self::SafePendingCheck, Some(false)) => {
-                let Some(decoded) = crate::lifecycle::transition(
-                    Stage::DecodingQuery(delivery),
-                    Event::QueryDecoded(Selection::Query),
-                ) else {
-                    return None;
-                };
-                let Some(next) = crate::lifecycle::transition(decoded, Event::Context(true)) else {
-                    return None;
-                };
-                Some((next, true))
-            }
-            (Self::Post | Self::SafeDecoded, Some(_)) | (Self::SafePendingCheck, None) => None,
+        match selects_mutation {
+            None => match self {
+                Self::Post => {
+                    let Some(next) = crate::lifecycle::transition(
+                        Stage::Decoded(delivery),
+                        Event::Context(true),
+                    ) else {
+                        return None;
+                    };
+                    Some((next, false))
+                }
+                Self::SafeDecoded => {
+                    let Some(next) = crate::lifecycle::transition(
+                        Stage::Decoded(delivery),
+                        Event::Context(true),
+                    ) else {
+                        return None;
+                    };
+                    Some((next, true))
+                }
+                Self::SafePendingCheck => None,
+            },
+            Some(true) => match self {
+                Self::SafePendingCheck => {
+                    let Some(next) = crate::lifecycle::transition(
+                        Stage::DecodingQuery(delivery),
+                        Event::QueryDecoded(Selection::Mutation),
+                    ) else {
+                        return None;
+                    };
+                    Some((next, true))
+                }
+                Self::Post | Self::SafeDecoded => None,
+            },
+            Some(false) => match self {
+                Self::SafePendingCheck => {
+                    let Some(decoded) = crate::lifecycle::transition(
+                        Stage::DecodingQuery(delivery),
+                        Event::QueryDecoded(Selection::Query),
+                    ) else {
+                        return None;
+                    };
+                    let Some(next) = crate::lifecycle::transition(decoded, Event::Context(true))
+                    else {
+                        return None;
+                    };
+                    Some((next, true))
+                }
+                Self::Post | Self::SafeDecoded => None,
+            },
         }
     }
 }

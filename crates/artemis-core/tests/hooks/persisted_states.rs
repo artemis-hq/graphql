@@ -32,7 +32,7 @@ fn has_data(resp: &ExecutionResponse) -> bool {
     resp.errors.is_empty() && resp.data.is_some()
 }
 
-/// Trace (asis/PersistedApqAsIs.cfg, RegistrationSticks): instrumentation
+/// Trace (`spec/PersistedApq.tla`, `RegistrationSticks`): instrumentation
 /// order `[DocumentCache, PersistedOperations]`. A plain query fills the
 /// cache; the registration (`query` + hash) is served by the outer cache, so
 /// the `DocumentOnly` persisted validate hook is skipped and the document is
@@ -361,7 +361,7 @@ async fn a_carried_decision_is_only_used_by_the_instance_that_made_it() {
 }
 
 // ---------------------------------------------------------------------------
-// Regression tests for `spec/asis/PersistedOperationsAsIs.tla` findings
+// Regression tests for `spec/PersistedOperations.tla` findings
 // (PO-1..PO-4).
 // ---------------------------------------------------------------------------
 

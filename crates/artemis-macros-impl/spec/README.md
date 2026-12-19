@@ -34,11 +34,6 @@ lookups.
   markers that take `stream` stream (`StreamOnlyWhereItStreams`), no
   `name = "..."` key on naming attributes (`NoNameKey`), no key is given twice,
   no two variants share a name.
-  Pinned by `forms::tests::naming_decision_table`,
-  `forms::tests::stream_decision_table`,
-  `forms::tests::entity_fn_decision_table`,
-  `forms::tests::entity_item_decision_table`,
-  `forms::tests::entity_key_decision_table`.
 - [`Params.tla`](Params.tla): parameter classification (`role` in
   `src/func.rs`), site admission (`Site::admits`, including `&Representation`
   on `Site::EntityKey`), move/borrow tracking (`Uses::take`), registration
@@ -66,7 +61,6 @@ lookups.
   owned (`ExtractIsOwned`: extraction runs before the call or the `async`
   future, so `Role::Extract` never borrows). Pinned by
   `func::tests::classification_agrees_with_the_model` (6 x 2 x 8 x 18),
-  `func::tests::uses_agree_with_the_model` (every state x use),
   `func::tests::pairs_agree_with_the_model` (all 248,832 rows through the
   real `parse`), and `func::tests::receiver_decision_table_agrees_with_the_model`
   (all 72 receiver rows through both `decide_receiver` and `func::parse`).
@@ -97,11 +91,10 @@ lookups.
   never diverge (`InputRuntimeAndSdlDefaultsAgree`), `skip` + `default`
   reports on the `default` key span (`InputSkipRejectsDefaultOnKeySpan`),
   and at most one `@deprecated` directive is added (`AtMostOneDeprecation`).
-  Pinned by `code_first::object::tests::container_decision_table_agrees_with_model`
-  (192 rows), `code_first::object::tests::method_decision_table_agrees_with_model`
-  (192 rows), `derive::tests::input_object_field_default_table_agrees_with_model`
-  (32 rows), `func::tests::receiver_decision_table_agrees_with_the_model` (72
-  rows), `meta::tests`, and `crates/artemis-code-first/tests/ui/implicit_states.rs`.
+  Pinned by `derive::tests::input_object_field_default_table_agrees_with_model`
+  (32 rows) and `func::tests::receiver_decision_table_agrees_with_the_model`
+  (72 rows), alongside `code_first::object::tests`, `meta::tests`, and
+  `crates/artemis-code-first/tests/ui/implicit_states.rs`.
 - [`SchemaSource.tla`](SchemaSource.tla): where a macro gets its schema
   and how long it believes it. `decide_source` (`src/sdl.rs`) over the
   origin (`schema = ..` or `[package.metadata.artemis]`),
@@ -134,10 +127,8 @@ lookups.
   unavailable stamp is never cached), `EmptySlotHasNoPayload`,
   `NoFalseHitOnMissingOrUnreadable` (missing/unreadable files never get a
   hit), and `NoStaleEntryRetainedOnError` (errors evict the observed stale
-  `Ready` slot without clobbering newer concurrent commits). Pinned by
-  `sdl::tests::cache_state_machine_tables_agree_with_model` (6 + 8 + 12
-  rows) and the concurrency/TOCTOU/sentinel/error/poison/eviction tests in
-  `sdl::tests`.
+  `Ready` slot without clobbering newer concurrent commits). Covered by the
+  concurrency/TOCTOU/sentinel/error/poison/eviction tests in `sdl::tests`.
 - [`Expansion.tla`](Expansion.tla): what one invocation reports and emits
   when something is wrong, per kind (free function, `#[resolvers]` method,
   the six unified derives in `src/derive/*.rs`, and code-first `#[object]`
@@ -173,7 +164,6 @@ lookups.
   (`DeriveFallbackMatchesBoxImpls`), and `#[graphql(unchecked)]` consistency
   across `SimpleObject`, `InputObject`, `Union`, and `Interface`
   (`DeriveUncheckedDoesNotRequireGraphQLType`). Pinned by
-  `derive::tests::scalar_coercer_decision_table_agrees_with_model` (4 rows),
   `derive::tests::scalar_expansion_table_agrees_with_model` (32 rows),
   `derive::tests::interface_meta_recovery_table_agrees_with_model` (16 rows),
   and the unit tests in `derive::tests`.

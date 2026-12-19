@@ -325,31 +325,35 @@ impl<T: Copy> RootState<T> {
 
     #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) fn transition(self, event: RootEvent<T>) -> Self {
-        match (self, event) {
-            (Self::Implicit { roots } | Self::Explicit { roots }, RootEvent::SchemaDef) => {
-                Self::Explicit { roots }
-            }
-            (Self::Implicit { mut roots }, RootEvent::Bind(op, ty)) => {
-                roots[op_index(op)] = Some(ty);
-                Self::Implicit { roots }
-            }
-            (Self::Explicit { mut roots }, RootEvent::Bind(op, ty)) => {
-                roots[op_index(op)] = Some(ty);
-                Self::Explicit { roots }
-            }
-            (Self::Implicit { mut roots }, RootEvent::Finish(defaults)) => {
-                for i in 0..3 {
-                    if roots[i].is_none() {
-                        roots[i] = defaults[i];
-                    }
+        match self {
+            Self::Implicit { mut roots } => match event {
+                RootEvent::SchemaDef => Self::Explicit { roots },
+                RootEvent::Bind(op, ty) => {
+                    roots[op_index(op)] = Some(ty);
+                    Self::Implicit { roots }
                 }
-                Self::Resolved { roots }
-            }
-            (Self::Explicit { roots }, RootEvent::Finish(_))
-            | (
-                Self::Resolved { roots },
-                RootEvent::SchemaDef | RootEvent::Bind(_, _) | RootEvent::Finish(_),
-            ) => Self::Resolved { roots },
+                RootEvent::Finish(defaults) => {
+                    for i in 0..3 {
+                        if roots[i].is_none() {
+                            roots[i] = defaults[i];
+                        }
+                    }
+                    Self::Resolved { roots }
+                }
+            },
+            Self::Explicit { mut roots } => match event {
+                RootEvent::SchemaDef => Self::Explicit { roots },
+                RootEvent::Bind(op, ty) => {
+                    roots[op_index(op)] = Some(ty);
+                    Self::Explicit { roots }
+                }
+                RootEvent::Finish(_) => Self::Resolved { roots },
+            },
+            Self::Resolved { roots } => match event {
+                RootEvent::SchemaDef | RootEvent::Bind(_, _) | RootEvent::Finish(_) => {
+                    Self::Resolved { roots }
+                }
+            },
         }
     }
 

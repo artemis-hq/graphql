@@ -12,8 +12,8 @@ unit test that pins them, or the tests that cover the behaviour.
 | `BatchWaiters.tla` | a batch from queued to settled; each future's entry in the batch's waiter list | `batch_transition` (`BatchNext`, `BatchFx`), `waiter_transition` (`WaiterNext`, `WaiterFx`) | regression tests in `tests/suite/implicit_states.rs` |
 | `ChunkedDispatch.tla` | chunked `dispatch_chunked()` storage mode (`Unified` vs `Chunked` vs `Settled`) and prefix flush across chunk groups | `chunk_dispatch_transition` (`ChunkDispatchNext`, `ChunkDispatchFx`) | regression tests in `tests/suite/implicit_states.rs` |
 | `LoadManyFuture.tla` | single-enum lifecycle of `LoadManyFuture` (`LoadManyState`) and `LoadManyOrderedFuture` (`LoadManyOrderedState`), including cached errors and `aborted()` unwinds | single-enum state (`Ready`, pending variants, `Completed`) in `src/slot.rs` | regression tests in `tests/suite/implicit_states.rs` |
-| `WaveDispatch.tla` | chained / re-entrant wave-driver loop shared by `DataLoader::dispatch` (`LoaderWaves`) and `LoaderRegistry::dispatch_all` (`DispatchAllFuture` + `ActiveDispatches`) | `wave_transition` (`WaveTransition`) | `lifecycle::tests::wave_transition_agrees_with_spec_on_every_pair` |
-| `PendingQueue.tla` | `LoaderState` pending queue (`PendingQueue::{Empty, Open}` + `PendingTx` rollback guard) across cached, uncached-dedup, and uncached-no-dedup modes and unwinds | `pending_queue_transition` (`PendingQueueTransition`) | `lifecycle::tests::pending_queue_transition_agrees_with_spec_on_every_pair` |
+| `WaveDispatch.tla` | chained / re-entrant wave-driver loop shared by `DataLoader::dispatch` (`LoaderWaves`) and `LoaderRegistry::dispatch_all` (`DispatchAllFuture` + `ActiveDispatches`) | `wave_transition` (`WaveTransition`) | regression tests in `tests/suite/implicit_states.rs` |
+| `PendingQueue.tla` | `LoaderState` pending queue (`PendingQueue::{Empty, Open}` + `PendingTx` rollback guard) across cached, uncached-dedup, and uncached-no-dedup modes and unwinds | `pending_queue_transition` (`PendingQueueTransition`) | regression tests in `tests/suite/implicit_states.rs` |
 
 `KeyCache.tla` covers callers doing `load`, `prime`, `prime_overwrite`,
 `clear` and `clear_all` in any order (`caching = true`) while up to two
@@ -55,9 +55,8 @@ waiter, chunked-dispatch, and load-many violations are in
 `ActiveDispatches` / `WavePass` in `src/join.rs`), including re-entrant and
 chained wave spawning, inline-to-spilled promotion, empty (`Ready(0)`) waves
 racing with progressing (`Ready(n > 0)`) waves, anti-spin `YieldAndWake`, and
-caught panics during `poll_pass`. `WaveTransition(p, ev)` is pinned across all
-21 `(WavePhase, WaveEvent)` pairs by
-`lifecycle::tests::wave_transition_agrees_with_spec_on_every_pair`. 871
+caught panics during `poll_pass`. `WaveTransition(p, ev)` mirrors
+`wave_transition` across all 21 `(WavePhase, WaveEvent)` pairs. 871
 distinct states (depth 27) with `MaxWaves = 3`, `MaxEmptyStalls = 1`,
 `MaxChainedKeys = 2`, `MaxLoopSteps = 4` (also checked at `MaxWaves = 4`,
 `MaxEmptyStalls = 2`: 2,088 distinct states, depth 29); all 7 probes reached,
@@ -70,9 +69,9 @@ Open}` + `PendingTx` in `src/loader.rs`) across all three `KeyIndex` modes
 (`Cached`, `UncachedDedup`, `Uncached`), panics in user `iter.next()` /
 `K::clone()` / `K::hash()` / `K::eq()` recovered via `PoisonError::into_inner`,
 synchronous cached-error early returns, `clear` / `clear_all` evictions,
-`dispatch_once`, and `LoaderInner::drop`. `PendingQueueTransition(p, ev)` is
-pinned across all 12 `(PendingQueuePhase, PendingQueueEvent)` pairs by
-`lifecycle::tests::pending_queue_transition_agrees_with_spec_on_every_pair`.
+`dispatch_once`, and `LoaderInner::drop`. `PendingQueueTransition(p, ev)`
+mirrors `pending_queue_transition` across all 12 `(PendingQueuePhase,
+PendingQueueEvent)` pairs.
 1,691 distinct states (depth 13) with `Keys = {k1, k2}`, `MaxOps = 4` (also
 checked at `MaxOps = 5`: 3,349 distinct states, depth 14); all 8 probes
 reached, `TxEventuallyCompletes` holds. Historical pre-refactor models are

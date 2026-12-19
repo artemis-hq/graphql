@@ -137,17 +137,24 @@ pub(crate) const fn batch_transition(
     use BatchEffect::{Abort, Nothing};
     use BatchEvent::{Cancel, Dispatch, LoaderDropped, Settle};
     use BatchPhase::{InFlight, Queued, Settled};
-    match (phase, event) {
-        (Queued, LoaderDropped) | (InFlight, Cancel) => (Settled, Abort),
-        (InFlight, Settle) | (Settled, Dispatch | Settle | Cancel | LoaderDropped) => {
-            (Settled, Nothing)
-        }
-        // A queued batch is neither settled nor cancelled by a dispatch that
-        // never took it.
-        (Queued, Settle | Cancel) => (Queued, Nothing),
-        // An in-flight batch is no longer the loader's, and `dispatch()`
-        // borrows the loader, so it cannot be dropped under it.
-        (Queued, Dispatch) | (InFlight, Dispatch | LoaderDropped) => (InFlight, Nothing),
+    match phase {
+        Queued => match event {
+            Dispatch => (InFlight, Nothing),
+            // A queued batch is neither settled nor cancelled by a dispatch that
+            // never took it.
+            Settle | Cancel => (Queued, Nothing),
+            LoaderDropped => (Settled, Abort),
+        },
+        InFlight => match event {
+            // An in-flight batch is no longer the loader's, and `dispatch()`
+            // borrows the loader, so it cannot be dropped under it.
+            Dispatch | LoaderDropped => (InFlight, Nothing),
+            Settle => (Settled, Nothing),
+            Cancel => (Settled, Abort),
+        },
+        Settled => match event {
+            Dispatch | Settle | Cancel | LoaderDropped => (Settled, Nothing),
+        },
     }
 }
 
@@ -201,10 +208,20 @@ pub(crate) const fn waiter_transition(
     use WaiterEffect::{Nothing, Register, Unregister};
     use WaiterEvent::{Drop, Finish, Park};
     use WaiterPhase::{Registered, RegisteredOnPublished, Unregistered};
-    match (phase, event) {
-        (Unregistered | Registered | RegisteredOnPublished, Park) => (Registered, Register),
-        (Unregistered, Finish | Drop) | (RegisteredOnPublished, Finish) => (Unregistered, Nothing),
-        (Registered, Finish | Drop) | (RegisteredOnPublished, Drop) => (Unregistered, Unregister),
+    match phase {
+        Unregistered => match event {
+            Park => (Registered, Register),
+            Finish | Drop => (Unregistered, Nothing),
+        },
+        Registered => match event {
+            Park => (Registered, Register),
+            Finish | Drop => (Unregistered, Unregister),
+        },
+        RegisteredOnPublished => match event {
+            Park => (Registered, Register),
+            Finish => (Unregistered, Nothing),
+            Drop => (Unregistered, Unregister),
+        },
     }
 }
 
@@ -282,16 +299,21 @@ pub(crate) const fn chunk_dispatch_transition(
     };
     use ChunkDispatchEvent::{AllGroupsDone, ChunkErr, ChunkOk, ChunkPending};
     use ChunkDispatchPhase::{Chunked, Settled, Unified};
-    match (phase, event) {
-        (Unified, ChunkOk) => (Unified, BufferUnified),
-        (Unified, ChunkErr) => (Chunked, InitFlushAndPublishChunk),
-        (Unified, ChunkPending) => (Chunked, InitAndFlush),
-        (Unified, AllGroupsDone) => (Settled, PublishAllUnified),
-        (Chunked, ChunkOk | ChunkErr) => (Chunked, PublishChunk),
-        (Chunked, ChunkPending) => (Chunked, Nothing),
-        (Chunked, AllGroupsDone) | (Settled, ChunkOk | ChunkErr | ChunkPending | AllGroupsDone) => {
-            (Settled, Nothing)
-        }
+    match phase {
+        Unified => match event {
+            ChunkOk => (Unified, BufferUnified),
+            ChunkErr => (Chunked, InitFlushAndPublishChunk),
+            ChunkPending => (Chunked, InitAndFlush),
+            AllGroupsDone => (Settled, PublishAllUnified),
+        },
+        Chunked => match event {
+            ChunkOk | ChunkErr => (Chunked, PublishChunk),
+            ChunkPending => (Chunked, Nothing),
+            AllGroupsDone => (Settled, Nothing),
+        },
+        Settled => match event {
+            ChunkOk | ChunkErr | ChunkPending | AllGroupsDone => (Settled, Nothing),
+        },
     }
 }
 
@@ -363,28 +385,31 @@ pub(crate) const fn wave_transition(
     use WaveEvent as E;
     use WavePhase as P;
 
-    match (phase, event) {
-        (P::Polling | P::AfterEmptyWave, E::PollEntered | E::PassProgressed) => {
-            Some((P::Polling, A::PollPass))
-        }
-        (P::Polling | P::AfterEmptyWave, E::PassAllDone) => Some((P::Done, A::ReturnReady)),
-        (P::Polling | P::AfterEmptyWave, E::PassEmptyOnly) => {
-            Some((P::AfterEmptyWave, A::CheckPending))
-        }
-        (P::Polling | P::AfterEmptyWave, E::PassQuiet) => Some((phase, A::CheckPending)),
-        (P::Polling, E::PendingKeys) => Some((P::Polling, A::SpawnChained)),
-        (P::AfterEmptyWave, E::PendingKeys) => Some((P::Polling, A::YieldAndWake)),
-        (P::Polling | P::AfterEmptyWave, E::NoPendingKeys) => Some((P::Polling, A::ReturnPending)),
-        (
-            P::Done,
+    match phase {
+        P::Polling => match event {
+            E::PollEntered | E::PassProgressed => Some((P::Polling, A::PollPass)),
+            E::PassAllDone => Some((P::Done, A::ReturnReady)),
+            E::PassEmptyOnly => Some((P::AfterEmptyWave, A::CheckPending)),
+            E::PassQuiet => Some((P::Polling, A::CheckPending)),
+            E::PendingKeys => Some((P::Polling, A::SpawnChained)),
+            E::NoPendingKeys => Some((P::Polling, A::ReturnPending)),
+        },
+        P::AfterEmptyWave => match event {
+            E::PollEntered | E::PassProgressed => Some((P::Polling, A::PollPass)),
+            E::PassAllDone => Some((P::Done, A::ReturnReady)),
+            E::PassEmptyOnly | E::PassQuiet => Some((P::AfterEmptyWave, A::CheckPending)),
+            E::PendingKeys => Some((P::Polling, A::YieldAndWake)),
+            E::NoPendingKeys => Some((P::Polling, A::ReturnPending)),
+        },
+        P::Done => match event {
             E::PollEntered
             | E::PassAllDone
             | E::PassProgressed
             | E::PassEmptyOnly
             | E::PassQuiet
             | E::PendingKeys
-            | E::NoPendingKeys,
-        ) => None,
+            | E::NoPendingKeys => None,
+        },
     }
 }
 
@@ -466,17 +491,21 @@ pub(crate) const fn pending_queue_transition(
     use PendingQueueEvent as E;
     use PendingQueuePhase as P;
 
-    match (phase, event) {
-        (P::Empty, E::EnqueueKey) => Some((P::Open, Fx::OpenBatchAndSetHasPending)),
-        (P::Empty, E::RollbackToEmpty | E::MarkDups | E::Drain | E::LoaderDropped) => {
-            Some((P::Empty, Fx::Nothing))
-        }
-        (P::Empty, E::RollbackKeepOpen) => None,
-        (P::Open, E::EnqueueKey) => Some((P::Open, Fx::AppendToOpen)),
-        (P::Open, E::RollbackToEmpty) => Some((P::Empty, Fx::CloseAndClearHasPending)),
-        (P::Open, E::RollbackKeepOpen) => Some((P::Open, Fx::TruncateOpen)),
-        (P::Open, E::MarkDups) => Some((P::Open, Fx::MarkMayHaveDups)),
-        (P::Open, E::Drain) => Some((P::Empty, Fx::DrainAndClearHasPending)),
-        (P::Open, E::LoaderDropped) => Some((P::Empty, Fx::AbortAndClearHasPending)),
+    match phase {
+        P::Empty => match event {
+            E::EnqueueKey => Some((P::Open, Fx::OpenBatchAndSetHasPending)),
+            E::RollbackToEmpty | E::MarkDups | E::Drain | E::LoaderDropped => {
+                Some((P::Empty, Fx::Nothing))
+            }
+            E::RollbackKeepOpen => None,
+        },
+        P::Open => match event {
+            E::EnqueueKey => Some((P::Open, Fx::AppendToOpen)),
+            E::RollbackToEmpty => Some((P::Empty, Fx::CloseAndClearHasPending)),
+            E::RollbackKeepOpen => Some((P::Open, Fx::TruncateOpen)),
+            E::MarkDups => Some((P::Open, Fx::MarkMayHaveDups)),
+            E::Drain => Some((P::Empty, Fx::DrainAndClearHasPending)),
+            E::LoaderDropped => Some((P::Empty, Fx::AbortAndClearHasPending)),
+        },
     }
 }

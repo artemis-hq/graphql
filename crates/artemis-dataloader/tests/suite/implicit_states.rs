@@ -1,5 +1,5 @@
 //! Regression tests for the bugs found by model-checking the batch / waiter
-//! lifecycle (`spec/asis/BatchWaitersAsIs.tla`). Each test drives the real
+//! lifecycle (`spec/BatchWaiters.tla`). Each test drives the real
 //! loader through the shortest counterexample trace the checker printed.
 
 use std::collections::HashMap;
@@ -295,7 +295,7 @@ fn panicking_clone_waker() -> Waker {
 
 /// BW-3 (`CountMatchesHolders`, `ParkedWaiterPresent`, `EveryFutureFinishes`).
 ///
-/// Trace (`spec/asis/BatchWaitersSharedParkAsIs.tla`): two futures park on the
+/// Trace (`spec/BatchWaiters.tla`): two futures park on the
 /// same shared waiter entry (`count = 2`). One re-parks with a different waker
 /// whose `Waker::clone` panics inside `insert_waiter`, then unwinds and drops.
 /// The old entry's count must not have been decremented before `insert_waiter`
@@ -705,8 +705,8 @@ fn dropping_a_loader_after_dispatch_keeps_results() {
 }
 
 // ---------------------------------------------------------------------------
-// Regression tests for chunked dispatch coordination (`ChunkedDispatchAsIs.tla`)
-// and multi-field future states (`LoadManyFutureAsIs.tla`).
+// Regression tests for chunked dispatch coordination (`spec/ChunkedDispatch.tla`)
+// and multi-field future states (`spec/LoadManyFuture.tla`).
 // ---------------------------------------------------------------------------
 
 #[derive(Clone, Copy)]
@@ -804,7 +804,7 @@ fn chunked_dispatch_group1_pending_then_panic_preserves_succeeded_group0() {
     expect_abort_panic(&mut futs[6], noop);
 }
 
-/// CD-2 / CD-3 shortest counterexample trace (`ChunkedDispatchAsIs.tla`, 9 states):
+/// CD-2 / CD-3 shortest counterexample trace (`spec/ChunkedDispatch.tla`, 9 states):
 ///
 /// Group 0 (chunks 0..4) succeeds synchronously; group 1 chunk 4 returns `Err`
 /// (publishing chunk 4), then chunk 5 panics inside `poll_group_slots`.
@@ -1444,7 +1444,7 @@ fn wd1_registry_dispatch_all_does_not_spuriously_yield_after_mixed_empty_and_pro
 
 // ---------------------------------------------------------------------------
 // Regression tests for `LoaderState` pending-queue state machine
-// (`spec/asis/PendingQueueAsIs.tla` -> `spec/PendingQueue.tla`).
+// (`spec/PendingQueue.tla`).
 // ---------------------------------------------------------------------------
 
 /// A key whose `Clone` panics when its shared countdown hits 0.
@@ -1573,7 +1573,7 @@ impl<T> Iterator for PanicOnSecondIter<T> {
 
 /// PQ-1 (`PendingKeysImpliesBatch`, `NeverWedged`):
 ///
-/// Trace (`spec/asis/PendingQueueAsIs.tla`): in `uncached + no-dedup` mode,
+/// Trace (`spec/PendingQueue.tla`): in `uncached + no-dedup` mode,
 /// `load_many` / `load_many_ordered` unwinds on element 2 (`iter.next()` or
 /// `K::clone()`). The loader must roll back the partial enqueue so
 /// `pending_keys` is empty, `has_pending()` is false, and a later `load(k2)`
@@ -1670,7 +1670,7 @@ fn pq1_uncached_no_dedup_load_many_and_ordered_unwind_leaves_no_orphans() {
 
 /// PQ-2 (`PendingBatchImpliesKeys`, `PendingKeysImpliesHasPending`, `NeverWedged`):
 ///
-/// Trace (`spec/asis/PendingQueueAsIs.tla`): `load(k1)` / `load_many([k1])` /
+/// Trace (`spec/PendingQueue.tla`): `load(k1)` / `load_many([k1])` /
 /// `load_many_ordered([k1])` panics in `K::clone()` on the first key when the
 /// queue was empty. Previously `ensure_*_batch` had already set
 /// `pending_batch = Some` and `has_pending = true`; then `dispatch()` cleared
@@ -1752,7 +1752,7 @@ fn pq2_clone_panic_before_push_does_not_leave_stale_batch_or_wedge_loader() {
 
 /// PQ-3 (`DupFlagCoversDuplicates`):
 ///
-/// Trace (`spec/asis/PendingQueueAsIs.tla`): in `load_many_cached_warm_miss`
+/// Trace (`spec/PendingQueue.tla`): in `load_many_cached_warm_miss`
 /// and `load_many_uncached_dedup` (warm path), pushing `key.clone()` into
 /// `pending_keys` before `cache.insert(key.clone(), ..)` /
 /// `pending_index.insert(key.clone(), ..)` unwinds on the 2nd clone. Previously
@@ -1830,7 +1830,7 @@ fn pq3_warm_miss_second_clone_panic_does_not_corrupt_dup_flag_or_return_none() {
 
 /// PQ-4 (`CachedErrorNoPartialEnqueue`):
 ///
-/// Trace (`spec/asis/PendingQueueAsIs.tla`): when `cache_errors = true` and
+/// Trace (`spec/PendingQueue.tla`): when `cache_errors = true` and
 /// key 20 already holds a cached error, calling `load_many([k_miss, 20])` or
 /// `load_many_ordered([k_miss, 20])` returns an immediate `Err` and must roll
 /// back `k_miss` from `pending_keys`, `cache`, and any newly-opened

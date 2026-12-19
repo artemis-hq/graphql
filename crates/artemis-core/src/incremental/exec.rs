@@ -251,15 +251,17 @@ pub(crate) const fn stream_split_plan(
         LocalPresence::None => InitialLocalsPlan::None,
         LocalPresence::Some => InitialLocalsPlan::Scoped,
     };
-    let source = match (mode, tail) {
-        (StreamSplitMode::NoStream, LocalPresence::None | LocalPresence::Some) => {
-            SyncSourcePlan::NoStream
-        }
-        (StreamSplitMode::StreamEmptyTail, LocalPresence::None | LocalPresence::Some) => {
-            SyncSourcePlan::Empty
-        }
-        (StreamSplitMode::StreamNonEmptyTail, LocalPresence::None) => SyncSourcePlan::Sync,
-        (StreamSplitMode::StreamNonEmptyTail, LocalPresence::Some) => SyncSourcePlan::SyncScoped,
+    let source = match mode {
+        StreamSplitMode::NoStream => match tail {
+            LocalPresence::None | LocalPresence::Some => SyncSourcePlan::NoStream,
+        },
+        StreamSplitMode::StreamEmptyTail => match tail {
+            LocalPresence::None | LocalPresence::Some => SyncSourcePlan::Empty,
+        },
+        StreamSplitMode::StreamNonEmptyTail => match tail {
+            LocalPresence::None => SyncSourcePlan::Sync,
+            LocalPresence::Some => SyncSourcePlan::SyncScoped,
+        },
     };
     StreamSplitPlan {
         initial_locals,

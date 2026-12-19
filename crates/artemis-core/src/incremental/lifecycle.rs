@@ -281,35 +281,36 @@ pub(crate) const fn stream_transition(
     use StreamAction as A;
     use StreamEvent as E;
     use StreamPhase as P;
-    match (phase, event) {
-        (
-            P::BeforeInitial,
-            E::PreTimeout | E::PublisherPendingTimeout | E::PublisherFinishedCancelled,
-        ) => (P::Done, A::AbortRequestTimeout),
-        (
-            P::Streaming,
-            E::PreTimeout | E::PublisherPendingTimeout | E::PublisherFinishedCancelled,
-        ) => (P::Done, A::AbortIncrementalTimeout),
-        (P::BeforeInitial | P::Streaming, E::PublisherPendingPayload) => {
-            (P::Streaming, A::YieldPayload)
-        }
-        (P::BeforeInitial, E::PublisherPendingNoPayload) => (P::BeforeInitial, A::ArmSleepAndPend),
-        (P::Streaming, E::PublisherPendingNoPayload) => (P::Streaming, A::ArmSleepAndPend),
-        (P::BeforeInitial | P::Streaming, E::PublisherFinishedWithPayload) => {
-            (P::Done, A::DisarmAndYieldFinal)
-        }
-        (P::BeforeInitial | P::Streaming, E::PublisherPanic) => (P::Done, A::RecordPanicAndDrop),
-        (P::BeforeInitial | P::Streaming, E::Drop) => (P::Done, A::CancelOnDrop),
-        (P::Done, E::Drop) => (P::Done, A::Noop),
-        (
-            P::Done,
+    match phase {
+        P::BeforeInitial => match event {
+            E::PreTimeout | E::PublisherPendingTimeout | E::PublisherFinishedCancelled => {
+                (P::Done, A::AbortRequestTimeout)
+            }
+            E::PublisherPendingPayload => (P::Streaming, A::YieldPayload),
+            E::PublisherPendingNoPayload => (P::BeforeInitial, A::ArmSleepAndPend),
+            E::PublisherFinishedWithPayload => (P::Done, A::DisarmAndYieldFinal),
+            E::PublisherPanic => (P::Done, A::RecordPanicAndDrop),
+            E::Drop => (P::Done, A::CancelOnDrop),
+        },
+        P::Streaming => match event {
+            E::PreTimeout | E::PublisherPendingTimeout | E::PublisherFinishedCancelled => {
+                (P::Done, A::AbortIncrementalTimeout)
+            }
+            E::PublisherPendingPayload => (P::Streaming, A::YieldPayload),
+            E::PublisherPendingNoPayload => (P::Streaming, A::ArmSleepAndPend),
+            E::PublisherFinishedWithPayload => (P::Done, A::DisarmAndYieldFinal),
+            E::PublisherPanic => (P::Done, A::RecordPanicAndDrop),
+            E::Drop => (P::Done, A::CancelOnDrop),
+        },
+        P::Done => match event {
+            E::Drop => (P::Done, A::Noop),
             E::PreTimeout
             | E::PublisherPendingPayload
             | E::PublisherPendingNoPayload
             | E::PublisherPendingTimeout
             | E::PublisherFinishedWithPayload
             | E::PublisherFinishedCancelled
-            | E::PublisherPanic,
-        ) => (P::Done, A::ReturnNone),
+            | E::PublisherPanic => (P::Done, A::ReturnNone),
+        },
     }
 }

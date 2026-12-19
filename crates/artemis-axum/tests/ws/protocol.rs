@@ -301,7 +301,7 @@ mod ping_pong {
         .await;
     }
 
-    /// Regression (`spec/asis/WsDriverAsIs.tla`, `ControlBounded`): a
+    /// Regression (`spec/WsDriver.tla`, `ControlBounded`): a
     /// client that stopped reading got a keep-alive `ping` queued every
     /// interval, forever. A `ping` is no longer queued while the previous
     /// one is unsent.

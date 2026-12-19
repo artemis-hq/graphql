@@ -1,7 +1,6 @@
 //! Regression and conformance tests for the `LocalContextUpdate` /
 //! `LocalContextTree` / `ResolvedValue` state machine (`local_context.rs`),
-//! corresponding to `crates/artemis-core/spec/LocalContextTree.tla` and
-//! `crates/artemis-core/spec/asis/LocalContextTreeAsIs.tla`.
+//! corresponding to `crates/artemis-core/spec/LocalContextTree.tla`.
 
 use std::sync::Arc;
 

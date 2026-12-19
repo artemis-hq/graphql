@@ -123,7 +123,7 @@ async fn bodies_are_the_framed_payloads_whatever_the_consumer_keeps() {
     }
 }
 
-/// `WsFrameBufAsIs` `SerPanicContained` / `IdleBufIsEmpty`: a panic inside
+/// `spec/WsFrameBuf.tla` `SerPanicContained` / `IdleBufIsEmpty`: a panic inside
 /// `write_json_bytes` during multipart framing must be caught symmetrically with
 /// `stream.poll_next` panics, clean `buf`, emit a clean `Internal server error`
 /// part, and terminate with the close delimiter.

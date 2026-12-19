@@ -10,9 +10,7 @@
 \* which includes any registered default root object (`Query`, `Mutation`,
 \* `Subscription`) whenever a custom root triggers an explicit `schema { ... }`.
 \*
-\* Pinned to the code by:
-\*   - registry::tests::federation_link_agrees_with_spec
-\*   - registry::tests::schema_root_emission_agrees_with_spec
+\* Pinned to the code by `registry::tests::schema_root_emission_agrees_with_spec`.
 EXTENDS Naturals
 
 CONSTANTS MaxSteps

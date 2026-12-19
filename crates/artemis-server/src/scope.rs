@@ -7,7 +7,7 @@
 //! cells (`ACTIVE_SCOPE`, `SPARE_SCOPE`), `ScopeGuard { slot, prev, active }`,
 //! `RecycleScope(Option<Arc<RequestScope>>)`, a `scope_in_data: bool` flag,
 //! and LIFO drop-order coupling between local variables in `Server::execute`.
-//! That design had four bugs surfaced by `spec/asis/RequestScopeAsIs.tla`:
+//! That design had four bugs modelled in `spec/RequestScope.tla`:
 //!
 //! 1. **TOCTOU & Relaxed ordering in `recycle_scope`**: checking
 //!    `scope.is_unused()` before `Arc::strong_count(&scope) == 1` allowed a
@@ -204,14 +204,16 @@ pub(crate) const fn decide_lookup(
     data_match: ScopeMatch,
     active_match: ScopeMatch,
 ) -> LookupSource {
-    match (data_match, active_match) {
-        (ScopeMatch::Owned, ScopeMatch::Absent | ScopeMatch::Foreign | ScopeMatch::Owned) => {
-            LookupSource::RequestData
-        }
-        (ScopeMatch::Absent | ScopeMatch::Foreign, ScopeMatch::Owned) => LookupSource::ActiveTls,
-        (ScopeMatch::Absent | ScopeMatch::Foreign, ScopeMatch::Absent | ScopeMatch::Foreign) => {
-            LookupSource::Missing
-        }
+    match data_match {
+        ScopeMatch::Owned => match active_match {
+            ScopeMatch::Absent | ScopeMatch::Foreign | ScopeMatch::Owned => {
+                LookupSource::RequestData
+            }
+        },
+        ScopeMatch::Absent | ScopeMatch::Foreign => match active_match {
+            ScopeMatch::Owned => LookupSource::ActiveTls,
+            ScopeMatch::Absent | ScopeMatch::Foreign => LookupSource::Missing,
+        },
     }
 }
 

@@ -49,10 +49,7 @@ TLA+ specifications for the state machines in `artemis-federation`.
   (`AppendOnlyWhenFullContiguousOne`), that `JoinOne` is used only for single
   batches (`JoinOneOnlyForOne`), that `BatchIndices::Contiguous` matches
   prefix routing (`IndicesKindAccurate`), and that the call finishes. 20,325
-  distinct states. Pinned by `entity::tests::dispatch_agrees_with_the_model`
-  (all 35 `(DispatchState, DispatchEvent)` pairs) and
-  `entity::tests::settle_agrees_with_the_model` (all 16
-  `(EntityKind, SlotEvent)` pairs).
+  distinct states.
 - [`TraceLifecycle.tla`](TraceLifecycle.tla) models one request's Apollo
   federated trace (`ftv1`, `src/tracing/mod.rs` and `src/tracing/lifecycle.rs`)
   from `on_request_start` to `on_request_end` / `on_request_cancelled`, for a
@@ -77,13 +74,7 @@ TLA+ specifications for the state machines in `artemis-federation`.
   `PredicateSkipsSubscriptions`), that a poisoned mutex fails closed
   (`PoisonedNeverEmits`), that a closed request's trace is `Finished` and
   stays so, and that it is always released (`Releases`). 4,838 distinct
-  states, `MaxEvents = 2`. Pinned by
-  `tracing::lifecycle::tests::transition_agrees_with_the_model` (all 3 x 9 =
-  27 pairs),
-  `tracing::lifecycle::tests::decide_field_start_agrees_with_the_model` (all
-  48 rows), and
-  `tracing::lifecycle::tests::classify_field_end_agrees_with_the_model` (all
-  16 rows).
+  states, `MaxEvents = 2`.
 - [`TraceTree.tla`](TraceTree.tla) models the trace tree (`TraceTree` in
   `src/tracing/mod.rs` + `SpanState` in `src/tracing/proto.rs`) under the
   field events core delivers for `{ a l { x y } }` over a list of two items,
