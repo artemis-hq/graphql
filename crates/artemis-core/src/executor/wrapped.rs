@@ -478,14 +478,16 @@ async fn poll_resolves_and_comps(
         {
             comp_out = Some(v);
         }
-        if res_out.is_some() && comp_out.is_some() {
-            std::task::Poll::Ready(())
-        } else {
-            std::task::Poll::Pending
+        match (res_out.take(), comp_out.take()) {
+            (Some(res), Some(comp)) => std::task::Poll::Ready((res, Some(comp))),
+            (res, comp) => {
+                res_out = res;
+                comp_out = comp;
+                std::task::Poll::Pending
+            }
         }
     })
-    .await;
-    (res_out.unwrap(), comp_out)
+    .await
 }
 
 #[inline]

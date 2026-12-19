@@ -341,7 +341,10 @@ impl<'s> ErrorSink<'s> {
 
     /// Record a fully-formed [`GraphQLError`].
     pub fn push(&self, error: GraphQLError) {
-        let mut guard = self.errors.lock().expect("execution error mutex poisoned");
+        let mut guard = self
+            .errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.push(error);
         self.count.store(guard.len(), Ordering::Release);
     }
@@ -373,7 +376,10 @@ impl<'s> ErrorSink<'s> {
     #[cold]
     #[inline(never)]
     pub(crate) fn truncate_and_drain(&self, from: usize) -> Vec<GraphQLError> {
-        let mut guard = self.errors.lock().expect("execution error mutex poisoned");
+        let mut guard = self
+            .errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let drained = if from < guard.len() {
             guard.drain(from..).collect()
         } else {
@@ -390,7 +396,10 @@ impl<'s> ErrorSink<'s> {
         if errors.is_empty() {
             return;
         }
-        let mut guard = self.errors.lock().expect("execution error mutex poisoned");
+        let mut guard = self
+            .errors
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.extend(errors);
         self.count.store(guard.len(), Ordering::Release);
     }
@@ -404,6 +413,38 @@ impl<'s> ErrorSink<'s> {
     pub fn into_errors(self) -> Vec<GraphQLError> {
         self.errors
             .into_inner()
-            .expect("execution error mutex poisoned")
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn error_sink_recovers_after_mutex_poison() {
+        let sink = ErrorSink::new(None);
+        sink.push(GraphQLError::new("before"));
+
+        let poisoned = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = sink.errors.lock().unwrap();
+            panic!("intentional poison");
+        }));
+        assert!(poisoned.is_err());
+        assert!(sink.errors.is_poisoned());
+
+        sink.push(GraphQLError::new("after"));
+        assert_eq!(sink.len(), 2);
+
+        sink.extend(vec![GraphQLError::new("ext1"), GraphQLError::new("ext2")]);
+        assert_eq!(sink.len(), 4);
+
+        let drained = sink.truncate_and_drain(2);
+        let drained_msgs: Vec<&str> = drained.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(drained_msgs, vec!["ext1", "ext2"]);
+        assert_eq!(sink.len(), 2);
+
+        let remaining: Vec<String> = sink.into_errors().into_iter().map(|e| e.message).collect();
+        assert_eq!(remaining, vec!["before", "after"]);
     }
 }

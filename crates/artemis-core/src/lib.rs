@@ -56,6 +56,7 @@ pub mod persisted;
 pub mod resolver;
 pub mod schema_builder;
 pub mod sha256;
+mod stream_setup;
 mod sub_plan;
 pub mod subscription;
 pub mod timeout;

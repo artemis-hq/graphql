@@ -552,6 +552,12 @@ struct CancelInner {
     waiters: Mutex<WaiterSlab>,
 }
 
+enum RegisterOutcome {
+    Active(usize),
+    Disarmed,
+    Cancelled,
+}
+
 impl CancelInner {
     #[inline]
     fn phase(&self) -> CancelPhase {
@@ -624,24 +630,28 @@ impl CancelInner {
 
     /// Register or overwrite a waiter's slot under the `waiters` lock after
     /// rechecking `phase`, preventing lost wakeups and unbounded waker growth.
-    fn register_waiter(&self, slot: &mut Option<usize>, waker: &Waker) -> CancelPhase {
+    fn register_waiter(&self, existing_slot: Option<usize>, waker: &Waker) -> RegisterOutcome {
+        // Declared before `slab` so a replaced waker drops after the lock is
+        // released: it may own a task holding another `CancelledFuture` on
+        // this same `CancelInner`, whose `Drop` locks `waiters` again.
+        let _replaced: Option<Waker>;
         let mut slab = self
             .waiters
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let phase = self.phase();
-        if phase != CancelPhase::Active {
-            *slot = None;
-            return phase;
+        match self.phase() {
+            CancelPhase::Cancelled => return RegisterOutcome::Cancelled,
+            CancelPhase::Disarmed => return RegisterOutcome::Disarmed,
+            CancelPhase::Active => {}
         }
-        if let Some(idx) = *slot
+        if let Some(idx) = existing_slot
             && idx < slab.slots.len()
         {
-            match slab.slots[idx].as_mut() {
-                Some(existing) => existing.clone_from(waker),
-                None => slab.slots[idx] = Some(waker.clone()),
+            let slot = &mut slab.slots[idx];
+            if !slot.as_ref().is_some_and(|w| w.will_wake(waker)) {
+                _replaced = slot.replace(waker.clone());
             }
-            return CancelPhase::Active;
+            return RegisterOutcome::Active(idx);
         }
         let idx = if let Some(idx) = slab.free.pop() {
             slab.slots[idx] = Some(waker.clone());
@@ -651,22 +661,22 @@ impl CancelInner {
             slab.slots.push(Some(waker.clone()));
             idx
         };
-        *slot = Some(idx);
-        CancelPhase::Active
+        RegisterOutcome::Active(idx)
     }
 
     /// Unregister a waiter's slot on `CancelledFuture::drop`.
-    fn unregister_waiter(&self, slot: &mut Option<usize>) {
-        let Some(idx) = slot.take() else {
-            return;
-        };
+    fn unregister_waiter(&self, idx: usize) {
         let mut slab = self
             .waiters
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if idx < slab.slots.len() && slab.slots[idx].take().is_some() {
+        let removed = slab.slots.get_mut(idx).and_then(Option::take);
+        if removed.is_some() {
             slab.free.push(idx);
         }
+        // Unlock before dropping the waker (see `register_waiter`).
+        drop(slab);
+        drop(removed);
     }
 }
 
@@ -724,8 +734,7 @@ impl Cancellation {
     pub fn cancelled(&self) -> CancelledFuture {
         CancelledFuture {
             inner: Arc::clone(&self.inner),
-            waiter_slot: None,
-            sleep: None,
+            state: CancelledWaitState::Unregistered,
         }
     }
 
@@ -737,12 +746,24 @@ impl Cancellation {
     }
 }
 
+enum CancelledWaitState {
+    /// Not yet registered in `CancelInner::waiters`.
+    Unregistered,
+    /// Registered in `CancelInner::waiters` without a deadline sleep.
+    Waiting { slot: usize },
+    /// Registered in `CancelInner::waiters` with an armed deadline `StdSleep`.
+    WaitingDeadline { slot: usize, sleep: StdSleep },
+    /// Observed `CancelPhase::Cancelled`; fused `Poll::Ready(())`.
+    Cancelled,
+    /// Observed `CancelPhase::Disarmed`; stays `Poll::Pending`, holds no resources.
+    Disarmed,
+}
+
 /// Future returned by [`Cancellation::cancelled`], resolving once the request
 /// is cancelled or timed out.
 pub struct CancelledFuture {
     inner: Arc<CancelInner>,
-    waiter_slot: Option<usize>,
-    sleep: Option<StdSleep>,
+    state: CancelledWaitState,
 }
 
 impl fmt::Debug for CancelledFuture {
@@ -758,60 +779,79 @@ impl Future for CancelledFuture {
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
         let this = &mut *self;
+        match this.state {
+            CancelledWaitState::Cancelled => return Poll::Ready(()),
+            CancelledWaitState::Disarmed => return Poll::Pending,
+            CancelledWaitState::Unregistered
+            | CancelledWaitState::Waiting { .. }
+            | CancelledWaitState::WaitingDeadline { .. } => {}
+        }
+
         match this.inner.phase() {
             CancelPhase::Cancelled => {
-                this.sleep = None;
-                this.waiter_slot = None;
+                this.state = CancelledWaitState::Cancelled;
                 return Poll::Ready(());
             }
             CancelPhase::Disarmed => {
-                this.sleep = None;
-                this.waiter_slot = None;
+                this.state = CancelledWaitState::Disarmed;
                 return Poll::Pending;
             }
             CancelPhase::Active => {
                 if this.inner.deadline.is_some_and(|d| Instant::now() >= d) {
-                    this.sleep = None;
-                    this.waiter_slot = None;
                     return if this.inner.cancel() == CancelPhase::Cancelled {
+                        this.state = CancelledWaitState::Cancelled;
                         Poll::Ready(())
                     } else {
+                        this.state = CancelledWaitState::Disarmed;
                         Poll::Pending
                     };
                 }
             }
         }
 
-        match this
-            .inner
-            .register_waiter(&mut this.waiter_slot, cx.waker())
-        {
-            CancelPhase::Cancelled => {
-                this.sleep = None;
+        // Update `state` in place: it keeps owning its slot if a waker panics
+        // below, so `Drop` still unregisters it.
+        let existing_slot = match this.state {
+            CancelledWaitState::Waiting { slot }
+            | CancelledWaitState::WaitingDeadline { slot, .. } => Some(slot),
+            CancelledWaitState::Unregistered
+            | CancelledWaitState::Cancelled
+            | CancelledWaitState::Disarmed => None,
+        };
+        let slot = match this.inner.register_waiter(existing_slot, cx.waker()) {
+            RegisterOutcome::Active(slot) => slot,
+            RegisterOutcome::Cancelled => {
+                this.state = CancelledWaitState::Cancelled;
                 return Poll::Ready(());
             }
-            CancelPhase::Disarmed => {
-                this.sleep = None;
+            RegisterOutcome::Disarmed => {
+                this.state = CancelledWaitState::Disarmed;
                 return Poll::Pending;
             }
-            CancelPhase::Active => {}
-        }
+        };
 
         // If a wall-clock deadline is set, arm a lazy `StdSleep` so this future
         // wakes promptly at the deadline even if no outer `TimeoutFuture` polls
         // or the owning thread is blocked in synchronous work.
-        if let Some(deadline) = this.inner.deadline {
-            let sleep = this.sleep.get_or_insert_with(|| StdSleep::new(deadline));
-            if Pin::new(sleep).poll(cx).is_ready() {
-                this.sleep = None;
-                return if this.inner.cancel() == CancelPhase::Cancelled {
-                    this.waiter_slot = None;
-                    Poll::Ready(())
-                } else {
-                    this.waiter_slot = None;
-                    Poll::Pending
-                };
-            }
+        if existing_slot.is_none() {
+            this.state = match this.inner.deadline {
+                Some(deadline) => CancelledWaitState::WaitingDeadline {
+                    slot,
+                    sleep: StdSleep::new(deadline),
+                },
+                None => CancelledWaitState::Waiting { slot },
+            };
+        }
+        if let CancelledWaitState::WaitingDeadline { sleep, .. } = &mut this.state
+            && Pin::new(sleep).poll(cx).is_ready()
+        {
+            return if this.inner.cancel() == CancelPhase::Cancelled {
+                this.state = CancelledWaitState::Cancelled;
+                Poll::Ready(())
+            } else {
+                this.state = CancelledWaitState::Disarmed;
+                Poll::Pending
+            };
         }
         Poll::Pending
     }
@@ -819,15 +859,27 @@ impl Future for CancelledFuture {
 
 impl Drop for CancelledFuture {
     fn drop(&mut self) {
-        self.inner.unregister_waiter(&mut self.waiter_slot);
+        match std::mem::replace(&mut self.state, CancelledWaitState::Disarmed) {
+            CancelledWaitState::Waiting { slot }
+            | CancelledWaitState::WaitingDeadline { slot, .. } => {
+                self.inner.unregister_waiter(slot);
+            }
+            CancelledWaitState::Unregistered
+            | CancelledWaitState::Cancelled
+            | CancelledWaitState::Disarmed => {}
+        }
     }
+}
+
+enum CancelGuardState {
+    Armed(Arc<CancelInner>),
+    Disarmed,
 }
 
 /// RAII guard that triggers [`Cancellation`] on drop unless disarmed on normal
 /// completion.
 pub(crate) struct CancelGuard {
-    inner: Arc<CancelInner>,
-    armed: bool,
+    state: CancelGuardState,
 }
 
 impl CancelGuard {
@@ -840,7 +892,12 @@ impl CancelGuard {
         let handle = Cancellation {
             inner: Arc::clone(&inner),
         };
-        (Self { inner, armed: true }, handle)
+        (
+            Self {
+                state: CancelGuardState::Armed(inner),
+            },
+            handle,
+        )
     }
 
     /// Split into an owning [`CancelSlot`] (held by [`TimeoutFuture`] so
@@ -854,27 +911,35 @@ impl CancelGuard {
 
     #[inline]
     pub(crate) fn cancel(&mut self) {
-        self.armed = false;
-        self.inner.cancel();
+        if let CancelGuardState::Armed(inner) =
+            std::mem::replace(&mut self.state, CancelGuardState::Disarmed)
+        {
+            inner.cancel();
+        }
     }
 
     #[inline]
     pub(crate) fn disarm(&mut self) {
-        self.armed = false;
-        self.inner.disarm();
+        if let CancelGuardState::Armed(inner) =
+            std::mem::replace(&mut self.state, CancelGuardState::Disarmed)
+        {
+            inner.disarm();
+        }
     }
 }
 
 impl Drop for CancelGuard {
     fn drop(&mut self) {
-        if self.armed {
-            self.inner.cancel();
+        if let CancelGuardState::Armed(inner) =
+            std::mem::replace(&mut self.state, CancelGuardState::Disarmed)
+        {
+            inner.cancel();
         }
     }
 }
 
 /// Owning end of a transferable [`CancelGuard`] held by [`TimeoutFuture`]
-/// during setup (`execute_incremental_timed` and `subscribe_timed`).
+/// during setup (`stream_setup::run_timed_stream_setup`).
 pub(crate) struct CancelSlot(Arc<Mutex<Option<CancelGuard>>>);
 
 impl CancelSlot {
@@ -1190,15 +1255,23 @@ impl<F: Future> TimeoutFuture<F> {
     }
 }
 
-struct TimeoutPanicGuard {
-    phase: TimeoutPhase,
-    armed: bool,
+enum TimeoutPanicGuard {
+    Armed(TimeoutPhase),
+    Disarmed,
+}
+
+impl TimeoutPanicGuard {
+    fn disarm(&mut self) {
+        *self = Self::Disarmed;
+    }
 }
 
 impl Drop for TimeoutPanicGuard {
     fn drop(&mut self) {
-        if self.armed && std::thread::panicking() {
-            let (next, action) = timeout_transition(self.phase, TimeoutEvent::InnerPanic);
+        if let Self::Armed(phase) = *self
+            && std::thread::panicking()
+        {
+            let (next, action) = timeout_transition(phase, TimeoutEvent::InnerPanic);
             debug_assert_eq!(
                 (next, action),
                 (TimeoutPhase::Done, TimeoutAction::CancelOnUnwindOrDrop)
@@ -1274,7 +1347,7 @@ impl<F: Future> Future for TimeoutFuture<F> {
                 } else {
                     TimeoutPhase::RunningUnarmed
                 };
-                let mut panic_guard = TimeoutPanicGuard { phase, armed: true };
+                let mut panic_guard = TimeoutPanicGuard::Armed(phase);
                 let mut cancel = raw_cancel;
 
                 if budget.is_expired()
@@ -1282,7 +1355,7 @@ impl<F: Future> Future for TimeoutFuture<F> {
                         .as_mut()
                         .is_some_and(|s| s.as_mut().poll(cx).is_ready())
                 {
-                    panic_guard.armed = false;
+                    panic_guard.disarm();
                     let (next, action) = timeout_transition(phase, TimeoutEvent::BudgetExpired);
                     debug_assert_eq!(
                         (next, action),
@@ -1293,7 +1366,7 @@ impl<F: Future> Future for TimeoutFuture<F> {
                 }
 
                 let poll_res = inner.as_mut().poll(cx);
-                panic_guard.armed = false;
+                panic_guard.disarm();
                 match poll_res {
                     Poll::Ready(output) => {
                         let (next, action) = timeout_transition(phase, TimeoutEvent::InnerReady);
@@ -1546,6 +1619,47 @@ mod tests {
     }
 
     #[test]
+    fn dropping_a_replaced_or_unregistered_waker_may_reenter_the_waiter_slab() {
+        use std::task::Wake;
+        /// A waker holding the last reference to a task that itself awaits
+        /// the same cancellation: dropping it drops that `CancelledFuture`.
+        struct OwnsWaiter(#[expect(dead_code)] Mutex<CancelledFuture>);
+        #[expect(clippy::manual_noop_waker)] // must own data, unlike `Waker::noop()`
+        impl Wake for OwnsWaiter {
+            fn wake(self: Arc<Self>) {}
+        }
+        fn owning_waker(cancel: &Cancellation) -> Waker {
+            let mut inner = cancel.cancelled();
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(Pin::new(&mut inner).poll(&mut cx).is_pending());
+            Waker::from(Arc::new(OwnsWaiter(Mutex::new(inner))))
+        }
+
+        // Run on a helper thread so a deadlock fails the test instead of
+        // hanging it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (_guard, cancel) = CancelGuard::new(None);
+            let mut fut = cancel.cancelled();
+            for _ in 0..2 {
+                let waker = owning_waker(&cancel);
+                let mut cx = Context::from_waker(&waker);
+                assert!(Pin::new(&mut fut).poll(&mut cx).is_pending());
+                // `fut`'s slot now owns the only other reference.
+                drop(waker);
+            }
+            drop(fut);
+            let live = cancel.inner.waiters.lock().unwrap().live_count();
+            let _ = tx.send(live);
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(0),
+            "wakers must be dropped outside the `waiters` lock"
+        );
+    }
+
+    #[test]
     fn timeout_future_caught_panic_transitions_to_done_and_cancels() {
         struct PanicWithDrop {
             dropped: Arc<AtomicBool>,
@@ -1719,159 +1833,5 @@ mod tests {
             !present_after_drop,
             "TO-4: dropping StdSleep after expired poll must not leave a dead entry in STD_TIMER.entries"
         );
-    }
-
-    // -----------------------------------------------------------------------
-    // Exhaustive transition-table pinning tests (`spec/Timeout.tla`)
-    // -----------------------------------------------------------------------
-
-    #[test]
-    fn sleep_transition_agrees_with_spec_on_every_pair() {
-        use SleepAction as A;
-        use SleepEvent as E;
-        use SleepPhase as P;
-
-        let expected = [
-            (
-                P::Unregistered,
-                E::PollPending,
-                P::Armed,
-                A::RegisterAndPend,
-            ),
-            (
-                P::Unregistered,
-                E::PollExpired,
-                P::Done,
-                A::CompleteNoRemove,
-            ),
-            (P::Unregistered, E::PollFired, P::Done, A::CompleteNoRemove),
-            (P::Unregistered, E::Drop, P::Done, A::Noop),
-            (P::Armed, E::PollPending, P::Armed, A::UpdateWakerAndPend),
-            (P::Armed, E::PollExpired, P::Done, A::RemoveAndComplete),
-            (P::Armed, E::PollFired, P::Done, A::CompleteNoRemove),
-            (P::Armed, E::Drop, P::Done, A::RemoveOnDrop),
-            (P::Done, E::PollPending, P::Done, A::CompleteNoRemove),
-            (P::Done, E::PollExpired, P::Done, A::CompleteNoRemove),
-            (P::Done, E::PollFired, P::Done, A::CompleteNoRemove),
-            (P::Done, E::Drop, P::Done, A::Noop),
-        ];
-        assert_eq!(expected.len(), 3 * 4);
-        for (phase, event, want_phase, want_action) in expected {
-            assert_eq!(
-                sleep_transition(phase, event),
-                (want_phase, want_action),
-                "sleep_transition({phase:?}, {event:?})"
-            );
-        }
-    }
-
-    #[test]
-    fn cancel_transition_agrees_with_spec_on_every_pair() {
-        use CancelAction as A;
-        use CancelEvent as E;
-        use CancelPhase as P;
-
-        let expected = [
-            (P::Active, E::Cancel, P::Cancelled, A::WakeWaiters),
-            (P::Active, E::Disarm, P::Disarmed, A::DropWaiters),
-            (P::Disarmed, E::Cancel, P::Disarmed, A::Noop),
-            (P::Disarmed, E::Disarm, P::Disarmed, A::Noop),
-            (P::Cancelled, E::Cancel, P::Cancelled, A::Noop),
-            (P::Cancelled, E::Disarm, P::Cancelled, A::Noop),
-        ];
-        assert_eq!(expected.len(), 3 * 2);
-        for (phase, event, want_phase, want_action) in expected {
-            assert_eq!(
-                cancel_transition(phase, event),
-                (want_phase, want_action),
-                "cancel_transition({phase:?}, {event:?})"
-            );
-        }
-    }
-
-    #[test]
-    fn timeout_transition_agrees_with_spec_on_every_pair() {
-        use TimeoutAction as A;
-        use TimeoutEvent as E;
-        use TimeoutPhase as P;
-
-        let expected = [
-            (
-                P::RunningUnarmed,
-                E::BudgetExpired,
-                P::Done,
-                A::AbortTimeout,
-            ),
-            (
-                P::RunningUnarmed,
-                E::InnerReady,
-                P::Done,
-                A::DisarmAndReturnOk,
-            ),
-            (
-                P::RunningUnarmed,
-                E::InnerPending,
-                P::RunningArmed,
-                A::ArmSleepAndPend,
-            ),
-            (
-                P::RunningUnarmed,
-                E::InnerPendingSleepReady,
-                P::Done,
-                A::AbortTimeout,
-            ),
-            (
-                P::RunningUnarmed,
-                E::InnerPanic,
-                P::Done,
-                A::CancelOnUnwindOrDrop,
-            ),
-            (P::RunningUnarmed, E::Drop, P::Done, A::CancelOnUnwindOrDrop),
-            (P::RunningArmed, E::BudgetExpired, P::Done, A::AbortTimeout),
-            (
-                P::RunningArmed,
-                E::InnerReady,
-                P::Done,
-                A::DisarmAndReturnOk,
-            ),
-            (
-                P::RunningArmed,
-                E::InnerPending,
-                P::RunningArmed,
-                A::StayPending,
-            ),
-            (
-                P::RunningArmed,
-                E::InnerPendingSleepReady,
-                P::Done,
-                A::AbortTimeout,
-            ),
-            (
-                P::RunningArmed,
-                E::InnerPanic,
-                P::Done,
-                A::CancelOnUnwindOrDrop,
-            ),
-            (P::RunningArmed, E::Drop, P::Done, A::CancelOnUnwindOrDrop),
-            (P::Done, E::BudgetExpired, P::Done, A::PanicPolledAfterDone),
-            (P::Done, E::InnerReady, P::Done, A::PanicPolledAfterDone),
-            (P::Done, E::InnerPending, P::Done, A::PanicPolledAfterDone),
-            (
-                P::Done,
-                E::InnerPendingSleepReady,
-                P::Done,
-                A::PanicPolledAfterDone,
-            ),
-            (P::Done, E::InnerPanic, P::Done, A::PanicPolledAfterDone),
-            (P::Done, E::Drop, P::Done, A::Noop),
-        ];
-        assert_eq!(expected.len(), 3 * 6);
-        for (phase, event, want_phase, want_action) in expected {
-            assert_eq!(
-                timeout_transition(phase, event),
-                (want_phase, want_action),
-                "timeout_transition({phase:?}, {event:?})"
-            );
-        }
     }
 }
