@@ -1,6 +1,6 @@
 //! Regression tests for the `RequestScope` + thread-local `ACTIVE_SCOPE` /
 //! `SPARE_SCOPE` / `ScopeGuard` / `RecycleScope` state machine
-//! (`spec/RequestScope.tla`, `spec/asis/RequestScopeAsIs.tla`).
+//! (`spec/RequestScope.tla`).
 
 use std::cell::RefCell;
 use std::collections::HashMap;

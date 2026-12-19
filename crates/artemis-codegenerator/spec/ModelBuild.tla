@@ -2,8 +2,7 @@
 \* Explicit state machine for `Model::build` federation detection and root
 \* resolution (crates/artemis-codegenerator/src/model.rs `FederationMode`,
 \* `RootState`, `RootEvent`, `detect_federation`, `Model::build`). Pinned by
-\* `model::tests::root_state_transitions_agree_with_the_model`,
-\* `model::tests::model_build_agrees_with_the_model_across_all_orders`, and
+\* `model::tests::model_build_agrees_with_the_model_across_all_orders` and
 \* `tests/suite/implicit_states.rs`.
 \*
 \* Three structural properties:

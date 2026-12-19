@@ -1,5 +1,5 @@
 //! Regression tests for `FieldTimingInstrumentation` shared by concurrent executions
-//! (`spec/asis/FieldTimingAsIs.tla`: `NoForeignSamples`, `NoLostSamples`).
+//! (`spec/FieldTiming.tla`: `NoForeignSamples`, `NoLostSamples`).
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

@@ -1,6 +1,6 @@
 //! Shared workloads for the `artemis-axum` harnesses.
 //!
-//! Every workload is one GraphQL-over-HTTP request (plan.md: POST JSON, GET
+//! Every workload is one GraphQL-over-HTTP request (POST JSON, GET
 //! query parameters, `application/graphql-response+json` encoding, error
 //! responses), runnable three ways on the same server:
 //!

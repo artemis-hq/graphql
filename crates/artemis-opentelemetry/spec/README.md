@@ -11,16 +11,13 @@ model's table; the unit test that pins the two is named where there is one.
   `src/propagation.rs`), feeding into `on_request_start`, together with
   `TracedRequest`'s RAII span ownership (`SharedSpanGuard` in
   `src/lifecycle.rs`, used by `src/instrumentation.rs`). Every decision and
-  transition mirrors a pure `const fn` in `src/lifecycle.rs` pinned by an
-  exhaustive unit test:
-  - `ResolveSource` -> `parent_context_source` (4 inputs,
-    `lifecycle::tests::parent_context_source_agrees_with_spec_on_every_input`):
+  transition mirrors a pure `const fn` in `src/lifecycle.rs`:
+  - `ResolveSource` -> `parent_context_source` (4 inputs):
     `ParentTraceContext` beats raw `Context`, which beats ambient
     `Context::current()` (preserving active spans, `is_telemetry_suppressed()`,
     and baggage/custom values without discarding ambient context when no valid
     span is active).
-  - `ExtractDecision` -> `extract_decision` (8 inputs,
-    `lifecycle::tests::extract_decision_agrees_with_spec_on_every_input`):
+  - `ExtractDecision` -> `extract_decision` (8 inputs):
     when `extracted` and `ambient` share the same valid `SpanContext`,
     `ProbeEmpty` attaches an empty `Context::new()` and probes
     `propagator.extract_with_context(&Context::new(), extractor)` (handling
@@ -28,8 +25,7 @@ model's table; the unit test that pins the two is named where there is one.
     `Context::current()`), so a carrier repeating the ambient span is still
     accepted with propagator-added values while an empty carrier still returns
     `None`.
-  - `SpanTransition` -> `span_transition` (6 pairs,
-    `lifecycle::tests::span_transition_agrees_with_spec_on_every_pair`),
+  - `SpanTransition` -> `span_transition` (6 pairs),
     driven atomically by `SharedSpanGuard` on `TracedRequest` and in `Drop`.
   It checks `AmbientSuppressionPreserved`, `AmbientValuesPreserved`,
   `ExtractConsistentWithCarrier`, `EmptyCarrierReturnsNone`,
@@ -51,9 +47,8 @@ model's table; the unit test that pins the two is named where there is one.
   returns Pending or unwinds; a pending future completes, unwinds in a poll,
   or is dropped at any point, including before its first poll. Every span
   is owned by a `SpanGuard` (`src/lifecycle.rs`) created in the step that
-  starts it. `Transition(p, e)` is `span_transition`, pinned on all 6
-  `(SpanPhase, SpanEvent)` pairs by
-  `lifecycle::tests::span_transition_agrees_with_spec_on_every_pair`. It
+  starts it. `Transition(p, e)` mirrors `span_transition` across all 6
+  `(SpanPhase, SpanEvent)` pairs. It
   checks that every started span is ended exactly once (`EndedOnce`,
   `NoDoubleEnd`, `EndedIsFinal`), that `graphql.cancelled` is set exactly on
   abandoned work (`CancelledIffAbandoned`), that the status matches the
@@ -73,8 +68,7 @@ model's table; the unit test that pins the two is named where there is one.
   picks the tracer (recording SDK, unsampled SDK, no-op, shut-down SDK) and
   the incoming parent (absent or malformed, valid and sampled, valid and
   unsampled, suppressed, suppressed with a valid span). `Decide` is
-  `request_mode` (`src/lifecycle.rs`) over its four inputs, pinned on all
-  16 by `lifecycle::tests::request_mode_agrees_with_spec_on_every_input`:
+  `request_mode` (`src/lifecycle.rs`) over its four inputs (16 rows):
   `traced` (the request span is valid or recording), `passThrough` (it is
   neither, but the parent carries a valid span or suppression: no spans,
   and `wrap_execute` / `wrap_subscribe` attach the parent context itself),

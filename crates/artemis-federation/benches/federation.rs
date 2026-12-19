@@ -2,7 +2,7 @@
 
 //! Criterion latency benchmarks for `artemis-federation`.
 //!
-//! Workloads follow `plan.md`:
+//! Workloads:
 //! - Subgraph schema transformation (startup): `transform` alone and the full
 //!   `SubgraphBuilder::build` (transform + core schema build + federation
 //!   validation) for the compatibility `products` schema and the medium SDL

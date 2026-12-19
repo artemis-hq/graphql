@@ -7,7 +7,7 @@
 //! cells (`ACTIVE_SCOPE`, `SPARE_SCOPE`), `ScopeGuard { slot, prev, active }`,
 //! `RecycleScope(Option<Arc<RequestScope>>)`, a `scope_in_data: bool` flag,
 //! and LIFO drop-order coupling between local variables in `Server::execute`.
-//! That design had four bugs surfaced by `spec/asis/RequestScopeAsIs.tla`:
+//! That design had four bugs modelled in `spec/RequestScope.tla`:
 //!
 //! 1. **TOCTOU & Relaxed ordering in `recycle_scope`**: checking
 //!    `scope.is_unused()` before `Arc::strong_count(&scope) == 1` allowed a

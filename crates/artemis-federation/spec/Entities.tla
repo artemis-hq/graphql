@@ -24,11 +24,6 @@
 \*               the batch result into a SlotEvent. A returned __typename must
 \*               be a possible type of the representation's type, or the slot
 \*               fails.
-\*
-\* Pinned to the code by entity::tests::dispatch_agrees_with_the_model (all 35
-\* (DispatchState, DispatchEvent) pairs) and
-\* entity::tests::settle_agrees_with_the_model (all 16 (EntityKind, SlotEvent)
-\* pairs).
 EXTENDS Naturals, FiniteSets
 
 CONSTANTS Slots

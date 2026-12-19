@@ -1082,8 +1082,8 @@ mod tests {
             .collect()
     }
 
-    /// Reproduces TF-1 (`TraceFilteringAsIs::NoUnstartedFieldEnd`,
-    /// `TraceTreeAsIs::NoBareNodeTimed` / `NoDanglingBareNode`):
+    /// Reproduces TF-1 (`spec/TraceLifecycle.tla`: `NoUnstartedFieldEnd`,
+    /// `spec/TraceTree.tla`: `NoBareNodeTimed` / `NoDanglingBareNode`):
     /// calling `end_field` on an unstarted path (or an existing bare container
     /// node) must NOT create a bare node or stamp `end_time` onto a bare node.
     #[test]
@@ -1126,8 +1126,8 @@ mod tests {
         );
     }
 
-    /// Reproduces TF-2 (`TraceFilteringAsIs::NoDoubleFieldEnd`,
-    /// `TraceTreeAsIs::EndOnItsNode`): a second `end_field` on an already-ended
+    /// Reproduces TF-2 (`spec/TraceLifecycle.tla`: `NoDoubleFieldEnd`,
+    /// `spec/TraceTree.tla`: `EndOnItsNode`): a second `end_field` on an already-ended
     /// field must not overwrite its `end_time`.
     #[test]
     fn duplicate_end_field_does_not_overwrite_end_time() {
@@ -1153,7 +1153,7 @@ mod tests {
         );
     }
 
-    /// Reproduces TT-1 (`TraceTreeAsIs::NoDuplicateIndexedChild` / poison
+    /// Reproduces TT-1 (`spec/TraceTree.tla`: `NoDuplicateIndexedChild` / poison
     /// recovery): if `TraceState::tree` is poisoned by a panic while holding
     /// the lock, subsequent lifecycle steps must fail closed (transition to
     /// `Finished` and return `None`) rather than exposing torn `TraceTree`

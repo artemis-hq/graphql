@@ -436,7 +436,7 @@ mod lifecycle {
         drop(probe);
     }
 
-    /// Regression (`spec/asis/SseResponseAsIs.tla`, `ShutdownEnds`): an
+    /// Regression (`spec/SseResponse.tla`, `ShutdownEnds`): an
     /// open event stream had no way to end but its source, so
     /// `axum::serve`'s graceful shutdown, which waits for in-flight
     /// responses, waited forever. A triggered [`Shutdown`] now ends it with
@@ -517,7 +517,7 @@ mod lifecycle {
         }
     }
 
-    /// `WsFrameBufAsIs` `SerPanicContained` / `IdleBufIsEmpty`: a panic inside
+    /// `spec/WsFrameBuf.tla` `SerPanicContained` / `IdleBufIsEmpty`: a panic inside
     /// `write_json_bytes` during SSE framing must be caught symmetrically with
     /// `stream.poll_next` panics, clean the framing buffer, emit a clean
     /// `Internal server error` `next` event, and finish with `complete`.
@@ -639,7 +639,7 @@ mod loopback {
         panic!("the source was not released after the client disconnected");
     }
 
-    /// Regression (`spec/asis/SseResponseAsIs.tla`, `ShutdownEnds`), over
+    /// Regression (`spec/SseResponse.tla`, `ShutdownEnds`), over
     /// a real server: `axum::serve`'s graceful shutdown finishes although
     /// a subscription's event stream is open, once the [`Shutdown`] given
     /// to the service is triggered from the same signal.

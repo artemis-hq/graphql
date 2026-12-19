@@ -573,7 +573,7 @@ async fn sse_and_single_timeout_protocol_and_on_response_semantics() {
     assert!(on_response_ran.load(Ordering::SeqCst));
 }
 
-/// T-4 (`spec/asis/SseTimeoutBudgetAsIs.tla`, `HookNeverLoosensServerTimeoutForSseEvents`):
+/// T-4 (`spec/RequestTimeout.tla`, `HookNeverLoosensServerTimeoutForSseEvents`):
 /// when `Server::timeout` is configured without `GraphQL::timeout`, a sync or
 /// async context hook setting a longer `Request::timeout` must NOT loosen the
 /// per-event timeout of live SSE subscription events (where `artemis-core`

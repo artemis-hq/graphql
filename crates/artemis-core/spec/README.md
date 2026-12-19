@@ -39,11 +39,9 @@ This directory holds TLA+ specifications for the explicit state machines in
   wakeups), cooperative `Cancellation` across every timed entry point
   (`executor/mod.rs`, `incremental/publisher.rs`, and
   `subscription.rs:2260`), and caught-panic unwinding. `Transition(p, ev)` is
-  the exact 28-pair transition table of `driver_transition`, pinned by
-  `dispatch::tests::driver_transition_agrees_with_spec_on_every_pair`;
+  the exact 28-pair transition table of `driver_transition`;
   `WaveTransition(p, ev)` is the exact 21-pair transition table of
-  `wave_transition`, pinned by
-  `dispatch::tests::wave_transition_agrees_with_spec_on_every_pair`.
+  `wave_transition`.
   `ChainedStorage::{Primary, Chained, Done}` keeps the common unchained path
   allocation-free while making empty-active and done-with-futures states
   unrepresentable. It checks transition validity (`NoInvalidTransition`),
@@ -270,9 +268,10 @@ This directory holds TLA+ specifications for the explicit state machines in
   mutations, and deferred validation commit (`DeferredValidateCommits` in
   `src/persisted.rs` and `run_validate_chain` in
   `src/instrumentation/runners.rs`) across `TrustedRuntime::Manifest`
-  `OnceLock` slots and bounded APQ caches. Every table is mirrored row-for-row
-  and exhaustively pinned by `persisted::state_machine_tests::*` (80 + 20 + 8
-  + 12 + 6 = 126 rows). It checks that `apq_not_supported` rejects
+  `OnceLock` slots and bounded APQ caches. All five tables are mirrored
+  row-for-row (80 + 20 + 8 + 12 + 6 = 126 rows), and `decide_request_plan`
+  (80 rows) is exhaustively pinned by
+  `persisted::state_machine_tests::decide_request_plan_agrees_with_spec_on_every_row`. It checks that `apq_not_supported` rejects
   `documentId` even when `query` is present
   (`NotSupportedRejectsDocIdWithQuery`), trusted manifest entries are never
   duplicated into APQ (`TrustedEntryNeverDuplicatedInApq`) and warm manifest
@@ -289,11 +288,9 @@ This directory holds TLA+ specifications for the explicit state machines in
 - [`DocumentCacheTable.tla`](DocumentCacheTable.tla) models one shard of
   `DocumentCache` (`ShardState` + `CacheStorage`, `src/cache.rs`): the
   cache-level pre-shard gate (`CacheGate(mode, fit)`, exact 4-row table of
-  `cache_insert_gate`, pinned by
-  `cache::tests::cache_insert_gate_agrees_with_spec_on_every_pair`), the
-  explicit shard insert/update admission state machine
-  (`InsertTransition(p, ev)`, exact 60-pair table of `insert_transition`,
-  pinned by `cache::tests::insert_transition_agrees_with_spec_on_every_pair`),
+  `cache_insert_gate`), the explicit shard insert/update admission state
+  machine (`InsertTransition(p, ev)`, exact 60-pair table of
+  `insert_transition`),
   the open-addressing table that is also the CLOCK ring, its growth, cluster
   repair after a removal, single- and multi-victim CLOCK eviction (excluding
   a resident key during a weight-increasing update so it never self-evicts or
@@ -392,8 +389,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   across `run_execute_chain(...).await` in `run_initial` and
   `run_group_instrumented` (`src/incremental/exec.rs`,
   `src/incremental/publisher.rs`). `HandoffTransition(p, ev)` is the exact
-  28-pair transition table of `execute_handoff_transition`, pinned row-for-row
-  by `incremental::exec::tests::execute_handoff_transition_agrees_with_spec_on_every_pair`.
+  28-pair transition table of `execute_handoff_transition`.
   `IncrementalExecuteHandoff` (`Pending | Running | Completed(Vec<NewRecord>) |
   Collected`, with `Drop` driving `OuterDrop`) replaces the raw
   `records_slot: Mutex<Vec<NewRecord>>` side-channel, `filter_reachable_records`
@@ -468,12 +464,11 @@ This directory holds TLA+ specifications for the explicit state machines in
   in `src/instrumentation/`, `run_initial_body` / `run_group_instrumented`
   / `run_stream_batch_instrumented` in `src/incremental/exec.rs`, and
   `PayloadBuilder::initial` in `src/incremental/wire.rs`). `SessionTransition`
-  is pinned across all 12 `(CacheControlPhase, CacheControlEvent)` pairs by
-  `cache_control::tests::cache_control_transition_agrees_with_spec_on_every_pair`,
-  `HeaderMergeTransition` across all 6 `(HeaderMergePhase, HeaderMergeEvent)`
-  pairs by `header_merge_transition_agrees_with_spec_on_every_pair`, and
-  `HeaderEmitDecision` across all 12 `(HeaderMergePhase, bool, bool)` triples by
-  `header_emit_decision_agrees_with_spec_on_every_triple`. Previously,
+  mirrors `cache_control_transition` across all 12 `(CacheControlPhase,
+  CacheControlEvent)` pairs, `HeaderMergeTransition` mirrors
+  `header_merge_transition` across all 6 `(HeaderMergePhase, HeaderMergeEvent)`
+  pairs, and `HeaderEmitDecision` mirrors `header_emit_decision` across all 12
+  `(HeaderMergePhase, bool, bool)` triples. Previously,
   `CacheControlState` stored one unkeyed `active: AtomicBool` (`Relaxed`) and
   one shared `Mutex<CacheControlTracker>` per request, `run_initial` invoked
   `on_execute_end` before `PayloadBuilder::initial` set `response.incremental`,
@@ -497,10 +492,9 @@ This directory holds TLA+ specifications for the explicit state machines in
   `HeaderWriteAction`, `header_entry_decision`, `SinkPhase`, `SinkEvent`,
   `SinkAction`, `sink_transition`, `SinkStorage` in `src/headers.rs`) together
   with `run_initial_body`'s header draining in `src/incremental/exec.rs`.
-  `EntryDecision(op, valid)` is pinned on all 4 `(HeaderOp, HeaderValidity)`
-  pairs by `headers::tests::header_entry_decision_agrees_with_spec_on_every_pair`
-  and `SinkTransition(p, ev)` is pinned on all 21 `(SinkPhase, SinkEvent)`
-  pairs by `headers::tests::sink_transition_agrees_with_spec_on_every_pair`.
+  `EntryDecision(op, valid)` mirrors `header_entry_decision` across all 4
+  `(HeaderOp, HeaderValidity)` pairs and `SinkTransition(p, ev)` mirrors
+  `sink_transition` across all 21 `(SinkPhase, SinkEvent)` pairs.
   It checks that invalid header names/values never enter `ResponseHeaders`
   (`NoInvalidEntriesStored`), an invalid `Set` never erases a prior valid
   header (`InvalidWriteNeverErasesValid`), draining or dropping a sink closes
@@ -541,8 +535,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   `CancelSlot` / `CancelHandoff` setup lifecycle (`execute_incremental_timed`
   and `subscribe_timed` in `src/incremental/mod.rs` and
   `src/subscription.rs`). `StreamTransition(p, ev)` mirrors `stream_transition`
-  across all 24 `(StreamPhase, StreamEvent)` pairs, pinned by
-  `incremental::lifecycle::tests::stream_table_is_pinned`. It checks valid
+  across all 24 `(StreamPhase, StreamEvent)` pairs. It checks valid
   transitions (`NoInvalidTransition`), that `on_request_end` never pairs with
   a timeout error (`NoTimeoutAfterHookEnded`), that `PublisherPhase::Completed`
   always yields the real final payload with `CancelPhase::Disarmed`
@@ -571,8 +564,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   (`src/executor/mod.rs`) and nested `NextExecute::run`
   (`src/instrumentation/`). `TimedExecuteTransition(p, ev)` mirrors
   `timed_execute_transition` across all 35 `(TimedExecutePhase,
-  TimedExecuteEvent)` pairs, pinned by
-  `executor::timed::tests::timed_execute_transition_agrees_with_spec_on_every_pair`.
+  TimedExecuteEvent)` pairs.
   It checks valid transitions (`NoInvalidTransition`), hook closing
   (`HooksClosedWhenDone`), absence of execute/request and nested-execute
   split-brain (`NoSplitBrainHooks`, `NoNestedExecSplitBrain`,
@@ -704,10 +696,8 @@ code or in the model.
   instrumentation order changes (rerun `PersistedApq.tla`);
 - `CacheStorage`, `cache_insert_gate`, `InsertPhase`, `InsertEvent`,
   `InsertAction`, `insert_transition`, `ShardState`, or `DocumentCache`
-  insert/stats paths in `src/cache.rs` change (rerun `DocumentCacheTable.tla`,
-  `cache::tests::cache_insert_gate_agrees_with_spec_on_every_pair`,
-  `cache::tests::insert_transition_agrees_with_spec_on_every_pair`, and
-  `cache::tests`).
+  insert/stats paths in `src/cache.rs` change (rerun `DocumentCacheTable.tla`
+  and `cache::tests`).
 - `tree_transition_plan`, `LocalContextUpdate`, `LocalContextTree`,
   `ResolvedValue::with_update` / `wrap_update` in `src/local_context.rs`, or
   `WithLocal::into_resolve_output` / `with_update` in
@@ -733,9 +723,7 @@ code or in the model.
   `run_initial`, `run_initial_body`, `run_group_instrumented`, or `GroupDone`
   in `src/incremental/exec.rs`, or `Graph::group_done` / `publish` initial
   emission in `src/incremental/publisher.rs` change (rerun
-  `IncrementalExecuteHandoff.tla`,
-  `incremental::exec::tests::execute_handoff_transition_agrees_with_spec_on_every_pair`,
-  and `tests/incremental/execute_handoff.rs`).
+  `IncrementalExecuteHandoff.tla` and `tests/incremental/execute_handoff.rs`).
 - `RootEventMode`, `EventTreeShape`, `EventLocalPlan`, `event_local_plan`,
   `RoutedEventLocal`, `Subscription::execute_event_direct`,
   `Subscription::execute_event_with_hooks`, or `SubscriptionRunner` in
@@ -780,8 +768,7 @@ code or in the model.
   `src/incremental/publisher.rs`, `execute_incremental_timed` /
   `response_stream` in `src/incremental/mod.rs`, or `subscribe_timed` in
   `src/subscription.rs` change (rerun `StreamTimeout.tla`, `Publisher.tla`,
-  `incremental::lifecycle::tests::stream_table_is_pinned`, and
-  `tests/incremental/stream_timeout_states.rs`).
+  and `tests/incremental/stream_timeout_states.rs`).
 - `TimedExecutePhase`, `TimedExecuteEvent`, `TimedExecuteAction`,
   `timed_execute_transition`, `ExecuteCommit`, `ExecuteOutcome`, or
   `TimedExecuteTracker` in `src/executor/timed.rs`, `execute_inner` /
@@ -791,9 +778,8 @@ code or in the model.
   `NextExecute::run` in `src/instrumentation/`,
   `execute_incremental_inner` / `execute_incremental_instrumented` in
   `src/incremental/mod.rs`, or `subscribe_inner` / `subscribe_instrumented` in
-  `src/subscription.rs` change (rerun `TimedExecute.tla`,
-  `executor::timed::tests::timed_execute_transition_agrees_with_spec_on_every_pair`,
-  and `tests/hooks/timed_execute_states.rs`).
+  `src/subscription.rs` change (rerun `TimedExecute.tla` and
+  `tests/hooks/timed_execute_states.rs`).
 - `DetachedWorkShape`, `DetachedDispatchStrategy`,
   `detached_dispatch_strategy`, `DetachedStagePhase`, `DetachedStageEvent`,
   `DetachedStageAction`, `detached_stage_transition`,

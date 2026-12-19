@@ -1,7 +1,6 @@
-//! Regression tests for what the subscription response-stream model found
-//! (`spec/asis/SubscriptionStreamAsIs.tla`), one per violated property, and
-//! the stream contract transports rely on (`spec/SubscriptionStream.tla`).
-//! See `spec/README.md`.
+//! Regression tests for the subscription response-stream lifecycle and
+//! the stream contract transports rely on (`spec/SubscriptionStream.tla`),
+//! one per violated property. See `spec/README.md`.
 
 use std::future::Future as _;
 use std::panic::{AssertUnwindSafe, catch_unwind};

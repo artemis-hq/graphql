@@ -3,16 +3,11 @@
 \* src/lifecycle.rs) and `TracedRequest` RAII span ownership
 \* (src/instrumentation.rs, src/lifecycle.rs).
 \*
-\* Mirrors the exact pure decision and transition tables in `src/lifecycle.rs`,
-\* each pinned by an exhaustive table-driven unit test:
-\* - `ResolveSource`  -> `lifecycle::parent_context_source`
-\*                       (`parent_context_source_agrees_with_spec_on_every_input`, 4 inputs)
-\* - `ExtractDecision` -> `lifecycle::extract_decision`
-\*                       (`extract_decision_agrees_with_spec_on_every_input`, 8 inputs)
-\* - `RequestMode`    -> `lifecycle::request_mode`
-\*                       (`request_mode_agrees_with_spec_on_every_input`, 16 inputs)
-\* - `SpanTransition` -> `lifecycle::span_transition`
-\*                       (`span_transition_agrees_with_spec_on_every_pair`, 6 pairs)
+\* Mirrors the exact pure decision and transition tables in `src/lifecycle.rs`:
+\* - `ResolveSource`  -> `lifecycle::parent_context_source` (4 inputs)
+\* - `ExtractDecision` -> `lifecycle::extract_decision` (8 inputs)
+\* - `RequestMode`    -> `lifecycle::request_mode` (16 inputs)
+\* - `SpanTransition` -> `lifecycle::span_transition` (6 pairs)
 \*
 \* The environment is hostile (including `NoopTextMapPropagator` returning
 \* `Context::current()`, carrier repeating the ambient `SpanContext`, ambient

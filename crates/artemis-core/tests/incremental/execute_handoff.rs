@@ -1,6 +1,6 @@
 //! Regression tests for `IncrementalExecuteHandoff` (`run_initial` and
 //! `run_group_instrumented` across `wrap_execute`), reproducing the bugs found
-//! by `spec/asis/IncrementalExecuteHandoffAsIs.tla`:
+//! by `spec/IncrementalExecuteHandoff.tla`:
 //! - `NoPendingWithoutObjectData` / `InitialHasNextMatchesPending`
 //! - `GroupSettleRequiresObjectData`
 //! - `AllDeliveredRecordsReachable`

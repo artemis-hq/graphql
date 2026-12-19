@@ -38,7 +38,7 @@ fn assert_link_usage_error(sdl: &str, needle: &str) {
 }
 
 // ---------------------------------------------------------------------------
-// L-1 (LinkResolutionAsIs.tla, NoIgnoredSpecLink): a federation @link written
+// L-1 (spec/LinkResolution.tla, NoIgnoredSpecLink): a federation @link written
 // with a directive name other than the link directive was skipped silently,
 // and the subgraph was built as federation v1 (its renamed @key was ignored).
 // ---------------------------------------------------------------------------
@@ -72,7 +72,7 @@ fn federation_link_without_the_link_directive_is_an_error() {
 }
 
 // ---------------------------------------------------------------------------
-// L-2 (LinkResolutionAsIs.tla, LinkNameMatchesNamespace): the link directive
+// L-2 (spec/LinkResolution.tla, LinkNameMatchesNamespace): the link directive
 // took the name of whichever application linked the link spec, ignoring its
 // `as:`, so the link directive and the link spec's namespace disagreed.
 // ---------------------------------------------------------------------------
@@ -123,7 +123,7 @@ fn consistently_renamed_link_directive_still_works() {
 }
 
 // ---------------------------------------------------------------------------
-// E-1 (EntitiesAsIs.tla, ResultTypeMatches): a batch result was slotted back
+// E-1 (spec/Entities.tla, ResultTypeMatches): a batch result was slotted back
 // without checking that its __typename is a possible type of the
 // representation's type, so a representation of one entity resolved as
 // another.
@@ -194,7 +194,7 @@ fn interface_entity_resolves_only_to_its_implementations() {
 }
 
 // ---------------------------------------------------------------------------
-// D-1 (EntitiesDispatchAsIs.tla, NoDispatchPanic): a custom EntityResolver
+// D-1 (spec/Entities.tla, NoDispatchPanic): a custom EntityResolver
 // returning `is_sync_per_item() == true` while `resolve_entity_sync` returns
 // `Err(rep)` panicked at `.expect("is_sync_per_item resolver must return Ok")`
 // instead of falling back to `resolve_entities_sync` / `resolve_entities`.
@@ -376,7 +376,7 @@ fn partial_sync_per_item_fallback_resolves_each_item_once() {
 }
 
 // ---------------------------------------------------------------------------
-// D-2 (EntitiesDispatchAsIs.tla, SyncPerItemConsistent): a resolver with
+// D-2 (spec/Entities.tla, SyncPerItemConsistent): a resolver with
 // `is_sync_per_item() == true` and `resolve_entity_sync -> Ok` (leaving
 // `resolve_entities_sync` default) was silently bypassed in mixed sync+async
 // `resolve_many_batches` and routed through async `resolve_entities`.

@@ -1,9 +1,8 @@
 //! Regression tests from the independent pass over the inline-polled
 //! WebSocket connection (PR #38: operations polled by the connection task
 //! itself, no task per operation). Each test pins a scenario of
-//! `spec/WsOpTable.tla` / `spec/asis/WsOpTableAsIs.cfg` or
-//! `spec/ShutdownWait.tla` against the real connection, over the in-memory
-//! socket with tokio's clock paused.
+//! `spec/WsOpTable.tla` or `spec/ShutdownWait.tla` against the real
+//! connection, over the in-memory socket with tokio's clock paused.
 
 use std::any::Any;
 use std::pin::Pin;
@@ -74,7 +73,7 @@ fn server() -> (Server, Arc<Probe>) {
     (server, probe)
 }
 
-/// `WsOpTableAsIs` `PanicIsolated` (P-1): a source whose `Drop` panics, dropped
+/// `spec/WsOpTable.tla` `PanicIsolated` (P-1): a source whose `Drop` panics, dropped
 /// on the client's `complete`. With a task per operation (PR #36) the drop
 /// ran inside that task's cancellation, where tokio catches it; polled
 /// inline (PR #38) it unwound through the connection task, which died
@@ -142,7 +141,7 @@ impl TypedObject for PanickingTyped {
     }
 }
 
-/// `WsFrameBufAsIs` `NoCorruptedFrame` / `IdleBufIsEmpty`: a caught panic
+/// `spec/WsFrameBuf.tla` `NoCorruptedFrame` / `IdleBufIsEmpty`: a caught panic
 /// inside `write_json_bytes` (after `OperationFrames::next_into` wrote
 /// `{"id":"boom","type":"next","payload":` and a 2 KiB+ chunk into the
 /// per-connection `frame_buf`) must not leave leftover bytes in `frame_buf`

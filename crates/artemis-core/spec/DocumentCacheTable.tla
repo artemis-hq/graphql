@@ -1,11 +1,9 @@
 --------------------------- MODULE DocumentCacheTable ---------------------------
 \* One shard of `DocumentCache` (src/cache.rs, `ShardState` + `CacheStorage`):
-\* - Cache-level pre-shard gate `CacheGate(mode, fit)` (`cache_insert_gate`,
-\*   pinned across all 4 pairs by
-\*   `cache::tests::cache_insert_gate_agrees_with_spec_on_every_pair`).
+\* - Cache-level pre-shard gate `CacheGate(mode, fit)` (mirrors
+\*   `cache_insert_gate`, 4 pairs).
 \* - Explicit shard insert/update admission state machine
-\*   `InsertTransition(p, ev)` (`insert_transition`, pinned across all 60 pairs
-\*   by `cache::tests::insert_transition_agrees_with_spec_on_every_pair`).
+\*   `InsertTransition(p, ev)` (mirrors `insert_transition`, 60 pairs).
 \* - Flat open-addressing linear-probing table that is also the CLOCK ring,
 \*   resized by `ensure_capacity_for_one_more`, with cluster repair after
 \*   removal (`repair_after_clear`), single- and multi-victim CLOCK eviction

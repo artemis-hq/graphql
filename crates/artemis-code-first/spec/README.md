@@ -24,9 +24,8 @@ TLA+ specifications for the state machines in `artemis-code-first`.
   unemitted directive (`NoPhantomFederationImport`), structural coherence
   between phase and data (`PhaseCoherent`), and monotonicity of `seen` and
   defined phases (`SeenMonotonic`, `DefinedSticky`). Pinned to the code by
-  `registry::tests::type_transition_agrees_with_spec` (all 30 `(phase, event)`
-  pairs) and `registry::tests::type_registry_conforms_to_spec` (all 2,801
-  sequences of up to 4 real `TypeRegistry` operations).
+  `registry::tests::type_registry_conforms_to_spec` (all 2,801 sequences of up
+  to 4 real `TypeRegistry` operations).
 - [`SchemaEmission.tla`](SchemaEmission.tla) models the schema-level emission
   lifecycle in `crates/artemis-server/src/schema/registry.rs`: `FederationLinkMode` (`Auto`,
   `Explicit(version)`, `Suppressed`, replacing separate `federation` and
@@ -42,7 +41,6 @@ TLA+ specifications for the state machines in `artemis-code-first`.
   (`SchemaDefIffCustomRoot`), and whenever `schema { ... }` is emitted every
   registered default root object is preserved alongside custom roots
   (`SchemaDefPreservesRegisteredRoots`). Pinned to the code by
-  `registry::tests::federation_link_agrees_with_spec` and
   `registry::tests::schema_root_emission_agrees_with_spec` (all 216
   `(RootSlot^3 x bool^3)` combinations against both the pure function and real
   `TypeRegistry::into_parts`).

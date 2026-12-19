@@ -15,10 +15,6 @@
 \* `entities_known`, `builds_schema`, `directives` = FederationOf,
 \* IndexComplete, EntitiesKnown, BuildsSchema, DirectivesOf).
 \*
-\* Pinned to the code by lifecycle::tests::decide_federation_agrees_with_the_model
-\* (9 rows), transition_agrees_with_the_model_on_every_pair (12 x 9 pairs) and
-\* stage_queries_agree_with_the_model (12 stages).
-\*
 \* Inputs are abstracted: two sources, a federation
 \* marker in the second, the mode, and one registration of each
 \* schema-dependent kind. The second source also declares the subscription

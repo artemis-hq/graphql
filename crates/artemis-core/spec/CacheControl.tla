@@ -2,8 +2,7 @@
 \* Explicit model of CacheControlInstrumentation (src/cache_control.rs) and
 \* incremental execution units (src/incremental/exec.rs, incremental/wire.rs).
 \*
-\* Three pure transition tables match the Rust code row-for-row and are pinned
-\* on every pair/triple by unit tests in `cache_control::tests`:
+\* Three pure transition tables mirror `src/cache_control.rs` row-for-row:
 \*   1. `SessionTransition(p, ev)`      <-> `cache_control_transition` (12 pairs)
 \*   2. `HeaderMergeTransition(p, ev)`  <-> `header_merge_transition`  (6 pairs)
 \*   3. `HeaderEmitDecision(p, z, az)`  <-> `header_emit_decision`     (12 triples)

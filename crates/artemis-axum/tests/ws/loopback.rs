@@ -263,7 +263,7 @@ async fn client_complete_and_disconnects_release_sources() {
     settle(&probe).await;
 }
 
-/// Regression (`spec/asis/WsDriverAsIs.tla`, `PeerCloseAnswered`): a
+/// Regression (`spec/WsDriver.tla`, `PeerCloseAnswered`): a
 /// client's close frame was never answered — the connection dropped the
 /// socket at once, before the reply axum's WebSocket had queued was
 /// flushed, so the client saw `ResetWithoutClosingHandshake` (a browser, an

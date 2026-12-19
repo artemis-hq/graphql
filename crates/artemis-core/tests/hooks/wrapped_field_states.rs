@@ -1,6 +1,6 @@
 //! Regression tests for the field-wrapper onion chain (`NextField::resolve`,
 //! `DeferredFieldEnds`) and wrapped object/list cooperative cancellation &
-//! sync-to-async tail (`spec/WrappedField.tla`, `spec/asis/WrappedFieldAsIs.tla`).
+//! sync-to-async tail (`spec/WrappedField.tla`).
 
 use std::any::Any;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -120,7 +120,7 @@ impl Instrumentation for DropUnpolledWrapper {
 // WF-1: Unpolled NextField::resolve future must not leak inner on_field_start
 // ---------------------------------------------------------------------------
 
-/// Trace (`asis/WrappedFieldAsIs.tla`, `NoUnpolledInnerStartLeak`):
+/// Trace (`spec/WrappedField.tla`, `NoUnpolledInnerStartLeak`):
 /// `OuterObs::on_field_start` -> `OuterWrap` calls `next.resolve(ctx)` (async
 /// inner resolver) -> drops returned `ResolveFuture::Pending` without polling
 /// -> returns fallback -> `OuterObs::on_field_end` runs while
@@ -209,7 +209,7 @@ impl Instrumentation for CountingPassThroughWrapper {
     }
 }
 
-/// Trace (`asis/WrappedFieldAsIs.tla`, `NoWrappedListSyncWorkWhenCancelled`):
+/// Trace (`spec/WrappedField.tla`, `NoWrappedListSyncWorkWhenCancelled`):
 /// `execute_list_objects_wrapped` does not check `ctx.is_cancelled()` in its
 /// item/field loops; after the timeout expires on item 0 field 0, it keeps
 /// invoking `FieldWrapper::wrap_field`, `on_field_start`, and resolvers for
@@ -285,7 +285,7 @@ async fn wf2_wrapped_list_sync_loop_stops_on_cooperative_cancellation() {
     );
 }
 
-/// Trace (`asis/WrappedFieldAsIs.tla`, `NoWrappedListTailWorkWhenCancelled`):
+/// Trace (`spec/WrappedField.tla`, `NoWrappedListTailWorkWhenCancelled`):
 /// `items[0].a` returns `ResolveFuture::Pending`, switching
 /// `execute_list_objects_wrapped` into `finish_wrapped_list_async_tail`.
 /// `items[0].b` (sync) expires the timeout; remaining items 1..5 must NOT
@@ -422,7 +422,7 @@ impl artemis_core::TypeResolver for CountingItemTypeResolver {
     }
 }
 
-/// Trace (`asis/WrappedFieldAsIs.tla`, `NoWrappedSingleWorkWhenCancelled`):
+/// Trace (`spec/WrappedField.tla`, `NoWrappedSingleWorkWhenCancelled`):
 /// Two sibling objects each select a single wrapped field (`collected.len() == 1`),
 /// queueing two `execute_field_wrapped` futures into `JoinAll`. Polling the first
 /// expires the timeout synchronously; polling the second must NOT invoke
@@ -479,7 +479,7 @@ async fn wf4a_execute_field_wrapped_stops_on_cooperative_cancellation() {
     );
 }
 
-/// Trace (`asis/WrappedFieldAsIs.tla`, `NoAbstractListWorkWhenCancelled`):
+/// Trace (`spec/WrappedField.tla`, `NoAbstractListWorkWhenCancelled`):
 /// `complete_abstract_list_step` omits `ctx.is_cancelled()` in its item loop;
 /// after item 0 expires the timeout, items 1..5 must NOT run `resolve_type` or
 /// item resolvers.

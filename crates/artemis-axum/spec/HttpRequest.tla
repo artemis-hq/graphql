@@ -28,12 +28,8 @@
 \*   Executing(f) --Refused--> Done(Rejected(MutationOverGet))   (any f)
 \* and what is sent is decided by one table on the final `Reply`
 \* (`Reply::status`, `Reply::format`, `Reply::allow`, `Reply::cache_control`;
-\* Respond below).
-\* Pinned by lifecycle::tests::transition_agrees_with_the_model_on_every_pair
-\* (all 41 x 31 (Stage, Event) pairs) and
-\* lifecycle::tests::reply_table_agrees_with_the_model (every Reply). The
-\* `Accept` decision is abstracted to qualities here; its full table (ranges,
-\* wildcards, specificity, ties) is Negotiation.tla.
+\* Respond below). The `Accept` decision is abstracted to qualities here;
+\* its full table (ranges, wildcards, specificity, ties) is Negotiation.tla.
 \*
 \* One request is modelled: the service holds no mutable state shared
 \* between requests (`poll_ready` is always ready, `call` clones Arc'd

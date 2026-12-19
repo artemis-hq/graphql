@@ -24,11 +24,6 @@
 \*   - If the `TraceTree` mutex is poisoned, `TraceState::step_locked` sends
 \*     `Poisoned` through `Step`, transitioning `Recording | Streaming ->
 \*     Finished` (Discard) without exposing torn tree state.
-\*
-\* Pinned to the code by:
-\*   - `tracing::lifecycle::tests::transition_agrees_with_the_model` (27 pairs)
-\*   - `tracing::lifecycle::tests::decide_field_start_agrees_with_the_model` (48 rows)
-\*   - `tracing::lifecycle::tests::classify_field_end_agrees_with_the_model` (16 rows)
 EXTENDS Naturals
 
 CONSTANTS Hostile, MaxEvents

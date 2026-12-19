@@ -129,10 +129,7 @@ streaming transports. "§" is the
     `ProbeContextTimeoutSse`, `ProbeExecTimeout504`,
     `ProbeMultipartTimeout504`, `ProbeSseExecTimeout`).
 
-  Pinned by `lifecycle::tests::transition_agrees_with_the_model_on_every_pair`
-  (all 45 × 35 `(Stage, Event)` pairs, 124 defined),
-  `lifecycle::tests::reply_table_agrees_with_the_model` (every `Reply`,
-  `Cache-Control` included) and
+  Response outcome classification is pinned by
   `lifecycle::tests::outcome_agrees_with_the_three_scans_on_every_error_sequence`
   (exhaustive over every sequence of up to three error codes across
   `OPERATION_NOT_ALLOWED`, persisted codes, `REQUEST_TIMEOUT`, and plain errors,
@@ -218,13 +215,11 @@ streaming transports. "§" is the
   so `*/*` clients get the merged result of a query with `@defer` /
   `@stream` in one JSON response; it wins a tie with the GraphQL types
   (clients such as Apollo Client send
-  `multipart/mixed;deferSpec=20220824, application/json`). Pinned by
-  `lifecycle::tests::negotiation_agrees_with_the_model`, which builds a real
-  header for each of the 262,144 rows (in two orders) and runs it through
-  `negotiate`; header syntax the model abstracts (several headers, case,
-  parameters, charsets, malformed ranges and q-values) is
-  `lifecycle::tests::negotiation_parses_headers`. Regression tests for the
-  original HTTP/negotiation violations live in `tests/http/implicit_states.rs`.
+  `multipart/mixed;deferSpec=20220824, application/json`). Header syntax the
+  model abstracts (several headers, case, parameters, charsets, malformed ranges
+  and q-values) is tested by `lifecycle::tests::negotiation_parses_headers`.
+  Regression tests for the original HTTP/negotiation violations live in
+  `tests/http/implicit_states.rs`.
 - [`SseResponse.tla`](SseResponse.tla) models one event stream body
   (`src/sse.rs`) after `Reply::EventStream`: `sse::Stage` `Opening` →
   `Streaming` → `Done`, or `Aborted` when the client disconnects and the
@@ -237,14 +232,11 @@ streaming transports. "§" is the
   `NeverBoth`, and `ShutdownEnds` (temporal: once the `Shutdown` given to
   `GraphQL::shutdown` is triggered, a polled body ends with `complete` even
   if its source never ends; `sse::Event::Shutdown` is checked before the
-  response stream). Pinned by
-  `sse::tests::transition_agrees_with_the_model_on_every_pair` (4 × 6
-  pairs, 8 defined); `tests/sse.rs` checks the bytes and graceful shutdown.
+  response stream). `tests/sse.rs` checks the bytes and graceful shutdown.
 - [`MultipartBody.tla`](MultipartBody.tla) models one `multipart/mixed`
   incremental delivery body (`src/multipart.rs`) after `Reply::Multipart`:
   `multipart::Stage` `Streaming` → `Done` (close delimiter written) or `Aborted`
-  (the client went away), moved only by `multipart::transition`, pinned on all
-  3 × 4 pairs by `multipart::tests::transition_table_is_pinned`. The
+  (the client went away), moved only by `multipart::transition`. The
   response stream yields the initial payload, subsequent payloads, the last
   one (`hasNext: false`), may stay pending for ever (an endless `@stream`)
   or panic; the client may disconnect at any point. It checks
@@ -283,9 +275,7 @@ streaming transports. "§" is the
     `SafeDecoded`, `SafePendingCheck`) instead of `get_check_pending: bool`,
     so `execute` and `into_parts` both re-apply `MethodKind::Safe.restrict`
     even after `request_mut()` replaces or widens the request (matching
-    `GraphQL::respond` after the context hook in `src/service.rs`). Pinned
-    by `extract::tests::extract_stage_from_decoded_is_pinned` and
-    `extract::tests::extract_stage_execute_step_is_pinned`.
+    `GraphQL::respond` after the context hook in `src/service.rs`).
   - `GraphQLResponse` has no private `refused: Option<Failure>` shadow field;
     early decode-time refusals in `GraphQLRequest::execute` construct the
     `Response` with `OPERATION_NOT_ALLOWED_CODE` (`mutation_over_get_response`),
@@ -305,7 +295,7 @@ streaming transports. "§" is the
     `DataIs2xx`, `RequestErrorIs400`, `TimeoutIs504`, `AllowIff405`,
     `RefusedBodyMatchesStatus`, `TransportHeadersProtected`,
     `PersistedCacheControlProtected`,
-    `CustomCacheControlHonoredWhenUnprotected`, `NoStaleRefusedField`.
+    `CustomCacheControlHonoredWhenUnprotected`.
 - [`RequestTimeout.tla`](RequestTimeout.tla) (`RequestTimeout.cfg`,
   3,633 distinct states, depth 5, all 16 probes reached)
   models HTTP request timeout budget propagation across `prepare_request`,
@@ -342,9 +332,8 @@ streaming transports. "§" is the
   `multipart/mixed` (`MultipartBody`). Checks `NoCorruptedFrame`,
   `IdleBufIsEmpty`, `IdleSlabBounded`, `HintBounded`, `SlabCapBounded`,
   `TeardownReleasesBuf`, `SerPanicContained`, `ReserveChecksSpareCap`, and
-  `StageMatchesBuffer`. Pinned exhaustively on all 4 × 7 `(Stage, Event)` pairs
-  by `frame_buf::tests::transition_table_agrees_with_model_on_every_pair`,
-  `tests/ws/inline.rs`, `tests/sse.rs`, and `tests/http/multipart_slabs.rs`.
+  `StageMatchesBuffer`. Covered by `tests/ws/inline.rs`, `tests/sse.rs`, and
+  `tests/http/multipart_slabs.rs`.
   Mutating `SerializePanic` to omit `buf.clear()` immediately violates
   `IdleBufIsEmpty` and `NoCorruptedFrame`. Regression tests for the original
   extractor/response violations live in `tests/http/implicit_states.rs` and
@@ -377,9 +366,8 @@ streaming transports. "§" is the
   and `CloseCodeMatches`; 14 probes reach every close code (including `4406`
   via `Event::SubprotocolNotAcceptable`), cancelling a streaming operation,
   answering a peer close frame (`PeerCloseFrame`, `ProbeAnswering`), and id
-  reuse after complete. Pinned by `ws::lifecycle::tests` (15 × 21 connection
-  pairs, 200 defined; 4 × 5 operation pairs, 10 defined); `tests/ws/protocol.rs`
-  and `tests/ws/loopback.rs` run the protocol.
+  reuse after complete. `tests/ws/protocol.rs` and `tests/ws/loopback.rs` run
+  the protocol.
 - [`WsDriver.tla`](WsDriver.tla) is an independent model of the same
   connection one level down, written from `connection.rs` rather than from
   the tables: the state `WsConnection.tla` abstracts to "the socket takes a
@@ -427,10 +415,9 @@ streaming transports. "§" is the
   `HookStarts`, and `KeepAliveArmed`; all 5 probes (`ProbeAnswered`,
   `ProbeCloseOut`, `ProbeClosedByTimeout`, `ProbeReadySync`,
   `ProbeReadyAsync`) are reached (81,840 distinct states, depth 41).
-  `should_self_wake` is pinned on all `Phase × control_len × readable ×
-  needs_flush` combinations by
-  `ws::connection::tests::should_self_wake_matches_driver_model`, and
-  regression tests live in `tests/ws/protocol.rs`.
+  `should_self_wake` is covered by
+  `ws::connection::tests::self_wakes_unless_backpressured_with_nothing_to_read`,
+  and regression tests live in `tests/ws/protocol.rs`.
 
 - [`WsOpTable.tla`](WsOpTable.tla) is an independent model of how PR #38's
   connection task finds and polls its operations, written from

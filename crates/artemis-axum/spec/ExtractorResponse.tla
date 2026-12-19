@@ -41,7 +41,6 @@ VARIABLES
     refusalTrack,          \* "none" | "early" | "late"
     respKind,              \* "none" | "data" | "requestError" | "apqRetry" | "notInList" | "timeout" | "opNotAllowed"
     respFormat,            \* "gql" | "json"
-    refusedField,          \* private GraphQLResponse.refused: "none" | "mutationOverGet"
     customHeaders,         \* "none" | "cacheControl" | "all" (other + cacheControl + protected tamper attempt)
     respMutated,           \* handler mutated pub resp.response / resp.format
     rewrapped,             \* handler rebuilt GraphQLResponse::new(resp.response, resp.format)
@@ -56,7 +55,7 @@ VARIABLES
 
 vars == <<phase, method, reqStage, allowedOps, carries, op, persisted,
           reqMutated, viaParts, executedOp, refusalTrack, respKind, respFormat,
-          refusedField, customHeaders, respMutated, rewrapped, statusBeforeRewrap,
+          customHeaders, respMutated, rewrapped, statusBeforeRewrap,
           status, ctype, allow, cache, sentCustomOther, sentProtectedTampered,
           bodyKind>>
 
@@ -77,7 +76,6 @@ TypeOK ==
     /\ refusalTrack \in {"none", "early", "late"}
     /\ respKind \in RespKinds \cup {"none"}
     /\ respFormat \in {"gql", "json"}
-    /\ refusedField \in {"none", "mutationOverGet"}
     /\ customHeaders \in {"none", "cacheControl", "all"}
     /\ respMutated \in BOOLEAN
     /\ rewrapped \in BOOLEAN
@@ -100,9 +98,7 @@ DerivedReply(rk) ==
       [] rk = "timeout"      -> "timeout"
 
 \* Current GraphQLResponse::reply(&self) (src/response.rs:54-60).
-CurrentReply ==
-    IF refusedField = "mutationOverGet" THEN "mutationOverGet"
-    ELSE DerivedReply(respKind)
+CurrentReply == DerivedReply(respKind)
 
 ReplyStatus(r) ==
     CASE r = "mutationOverGet" -> 405
@@ -140,7 +136,6 @@ Init ==
     /\ executedOp = "none"
     /\ refusalTrack = "none"
     /\ respKind = "none"
-    /\ refusedField = "none"
     /\ customHeaders = "none"
     /\ respMutated = FALSE
     /\ rewrapped = FALSE
@@ -167,7 +162,7 @@ MutateRequest ==
          /\ op' = newOp
     /\ reqMutated' = TRUE
     /\ UNCHANGED <<phase, method, reqStage, persisted, viaParts, executedOp, refusalTrack,
-                   respKind, respFormat, refusedField, customHeaders, respMutated, rewrapped,
+                   respKind, respFormat, customHeaders, respMutated, rewrapped,
                    statusBeforeRewrap, status, ctype, allow, cache, sentCustomOther,
                    sentProtectedTampered, bodyKind>>
 
@@ -188,7 +183,6 @@ Execute ==
            /\ executedOp' = "refused"
            /\ refusalTrack' = "early"
            /\ respKind' = "opNotAllowed"
-           /\ refusedField' = "none"
            /\ customHeaders' = "none"
            /\ UNCHANGED allowedOps
        ELSE IF effAllowed = "safe" /\ op = "mutation" THEN
@@ -197,7 +191,6 @@ Execute ==
            /\ executedOp' = "refused"
            /\ refusalTrack' = "late"
            /\ respKind' = "opNotAllowed"
-           /\ refusedField' = "none"
            /\ customHeaders' = "none"
        ELSE
            /\ \E rk \in ExecRespKinds, ch \in {"none", "cacheControl", "all"} :
@@ -208,7 +201,6 @@ Execute ==
            /\ allowedOps' = effAllowed
            /\ executedOp' = op
            /\ refusalTrack' = "none"
-           /\ refusedField' = "none"
     /\ UNCHANGED <<method, reqStage, carries, op, persisted, reqMutated, viaParts,
                    respFormat, respMutated, rewrapped, statusBeforeRewrap,
                    status, ctype, allow, cache, sentCustomOther,
@@ -224,7 +216,7 @@ IntoParts ==
                      ELSE allowedOps
     /\ UNCHANGED <<method, reqStage, carries, op, persisted, reqMutated,
                    executedOp, refusalTrack, respKind, respFormat,
-                   refusedField, customHeaders, respMutated, rewrapped,
+                   customHeaders, respMutated, rewrapped,
                    statusBeforeRewrap, status, ctype, allow, cache,
                    sentCustomOther, sentProtectedTampered, bodyKind>>
 
@@ -236,7 +228,6 @@ ExecuteParts ==
            /\ executedOp' = "refused"
            /\ refusalTrack' = "late"
            /\ respKind' = "opNotAllowed"
-           /\ refusedField' = "none"
            /\ customHeaders' = "none"
        ELSE
            /\ \E rk \in ExecRespKinds, ch \in {"none", "cacheControl", "all"} :
@@ -246,14 +237,13 @@ ExecuteParts ==
            /\ phase' = "responded"
            /\ executedOp' = op
            /\ refusalTrack' = "none"
-           /\ refusedField' = "none"
     /\ UNCHANGED <<method, reqStage, allowedOps, carries, op, persisted,
                    reqMutated, viaParts, respFormat, respMutated, rewrapped,
                    statusBeforeRewrap, status, ctype, allow, cache,
                    sentCustomOther, sentProtectedTampered, bodyKind>>
 
 \* Handler mutates `pub resp.response` (including `.headers`) or `pub resp.format`
-\* (response.rs:39-44). Private `refused` field stays untouched!
+\* (response.rs:39-44).
 MutateResponse ==
     /\ phase = "responded"
     /\ ~respMutated
@@ -264,18 +254,17 @@ MutateResponse ==
          /\ customHeaders' = ch
     /\ respMutated' = TRUE
     /\ UNCHANGED <<phase, method, reqStage, allowedOps, carries, op, persisted,
-                   reqMutated, viaParts, executedOp, refusalTrack, refusedField,
+                   reqMutated, viaParts, executedOp, refusalTrack,
                    rewrapped, statusBeforeRewrap, status, ctype, allow, cache,
                    sentCustomOther, sentProtectedTampered, bodyKind>>
 
 \* Handler rebuilds `GraphQLResponse::new(resp.response, resp.format)`
-\* (response.rs:48-50), dropping private `refused` while preserving `response.headers`.
+\* (response.rs:48-50), preserving `response.headers`.
 RewrapResponse ==
     /\ phase = "responded"
     /\ ~rewrapped
     /\ ~respMutated
     /\ statusBeforeRewrap' = ReplyStatus(CurrentReply)
-    /\ refusedField' = "none"
     /\ rewrapped' = TRUE
     /\ UNCHANGED <<phase, method, reqStage, allowedOps, carries, op, persisted,
                    reqMutated, viaParts, executedOp, refusalTrack, respKind, respFormat,
@@ -307,15 +296,13 @@ SendResponse ==
               /\ sentCustomOther' = (customHeaders = "all")
               /\ sentProtectedTampered' = FALSE
        /\ bodyKind' =
-            IF r = "mutationOverGet" /\ refusedField = "none"
+            IF r = "mutationOverGet"
             THEN "refusalBody"
-            ELSE IF r = "mutationOverGet" /\ refusedField = "mutationOverGet"
-            THEN IF ~respMutated THEN "refusalBody" ELSE respKind
             ELSE respKind
     /\ phase' = "sent"
     /\ UNCHANGED <<method, reqStage, allowedOps, carries, op, persisted,
                    reqMutated, viaParts, executedOp, refusalTrack, respKind, respFormat,
-                   refusedField, customHeaders, respMutated, rewrapped, statusBeforeRewrap>>
+                   customHeaders, respMutated, rewrapped, statusBeforeRewrap>>
 
 Terminated == phase = "sent" /\ UNCHANGED vars
 
@@ -338,9 +325,10 @@ SafePartsRestricted ==
     (phase = "parts" /\ method = "safe") => allowedOps = "safe"
 
 \* `GraphQLResponse::status()` and `content_format()` always agree with the
-\* current `pub response` and `pub format` (no stale shadow `refused` field).
+\* current `pub response` and `pub format`.
 StatusMatchesResponse ==
-    (phase \in {"responded", "sent"}) => CurrentReply = DerivedReply(respKind)
+    (phase = "sent") =>
+        (status = ReplyStatus(DerivedReply(respKind)) /\ ctype = ReplyFormat(DerivedReply(respKind), respFormat))
 
 \* Early refusal and late refusal produce the same `respKind` shape.
 TwoTrackParity ==
@@ -378,9 +366,6 @@ PersistedCacheControlProtected ==
 CustomCacheControlHonoredWhenUnprotected ==
     (phase = "sent" /\ status /= 405 /\ bodyKind \notin {"apqRetry", "notInList"}
      /\ customHeaders \in {"cacheControl", "all"}) => cache = "custom"
-
-NoStaleRefusedField ==
-    refusedField = "none"
 
 -----------------------------------------------------------------------------
 \* Reachability probes (each MUST be violated / REACHABLE)

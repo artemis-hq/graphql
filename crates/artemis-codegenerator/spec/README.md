@@ -27,8 +27,7 @@ other builds read it.
   is recognized for both operations (`SharedRootRecognizedForBothOps`),
   `_service` is stripped from `Query` (`ServiceFieldStripped`), and `@external`
   is never true outside federation (`ExternalOnlyInFederation`). Pinned by
-  `model::tests::root_state_transitions_agree_with_the_model`,
-  `model::tests::model_build_agrees_with_the_model_across_all_orders`, and
+  `model::tests::model_build_agrees_with_the_model_across_all_orders` and
   `tests/suite/implicit_states.rs`.
 - [`Classification.tla`](Classification.tla): per field, what the
   generator emits and which builder call the generated registration makes,

@@ -6,8 +6,7 @@
 \* `crates/artemis-dataloader/src/lifecycle.rs`.
 \*
 \* `WaveTransition(p, ev)` below is the exact 21-pair transition table of
-\* `wave_transition`, pinned across every `(WavePhase, WaveEvent)` pair by
-\* `lifecycle::tests::wave_transition_agrees_with_spec_on_every_pair`.
+\* `wave_transition` across every `(WavePhase, WaveEvent)` pair.
 \*
 \* Models:
 \*   - Both `DataLoader::dispatch` (`Primary | Chained | Done`) and

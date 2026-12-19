@@ -1,8 +1,8 @@
 //! Regression tests for the bugs the request-lifecycle models found
-//! (`spec/asis/HttpRequestAsIs.tla`, `spec/asis/NegotiationAsIs.tla`), one
-//! per violated property; each failed before the lifecycle was made explicit
-//! (`src/lifecycle.rs`, `spec/HttpRequest.tla`, `spec/Negotiation.tla`). See
-//! `spec/README.md`. "§" is the GraphQL-over-HTTP draft.
+//! (`spec/HttpRequest.tla`, `spec/Negotiation.tla`), one per violated
+//! property; each failed before the lifecycle was made explicit in
+//! `src/lifecycle.rs`. See `spec/README.md`. "§" is the GraphQL-over-HTTP
+//! draft.
 
 use crate::common::{GQL, enc, send, service};
 #[cfg(feature = "graphiql")]

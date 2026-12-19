@@ -2,8 +2,7 @@
 \* Explicit model of ResponseHeaders / ResponseHeaderSink / ResponseHeadersHandle
 \* (src/headers.rs) and `run_initial_body` (src/incremental/exec.rs).
 \*
-\* Two pure transition tables match the Rust code row-for-row and are pinned on
-\* every pair by unit tests in `headers::tests`:
+\* Two pure transition tables mirror `src/headers.rs` row-for-row:
 \*   1. `EntryDecision(op, valid)`  <-> `header_entry_decision` (4 pairs)
 \*   2. `SinkTransition(p, ev)`     <-> `sink_transition`       (21 pairs)
 \*

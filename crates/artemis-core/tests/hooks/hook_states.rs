@@ -161,7 +161,7 @@ use crate::common::block_on;
 // HookClose: Borrowed (RequestHooks::finish)
 // ---------------------------------------------------------------------------
 
-/// Trace (asis/HookCloseAsIsBorrowed.cfg, AtMostOneClose): Finish, B's
+/// Trace (`spec/HookClose.tla`, `AtMostOneClose`): Finish, B's
 /// `on_request_end` returns, P's panics; the unwind drops `RequestHooks`,
 /// whose `Drop` cancels every started hook, B and P included.
 #[test]
@@ -206,7 +206,7 @@ fn a_panicking_on_request_end_in_execute_document_closes_each_hook_once() {
 // the Respond loop)
 // ---------------------------------------------------------------------------
 
-/// Trace (asis/HookCloseAsIsDisarmed.cfg, ExactlyOneClose): Finish (the guard
+/// Trace (`spec/HookClose.tla`, `ExactlyOneClose`): Finish (the guard
 /// is disarmed first), P's `on_execute_end` panics: A never gets an execute
 /// close.
 #[test]
@@ -330,7 +330,7 @@ fn a_panicking_on_request_end_on_initial_complete_closes_outer_hooks_once() {
     assert_eq!(closes(&log, "A", "req"), ["cancelled"]);
 }
 
-/// Trace (asis, ExactlyOneClose): Cancel (future dropped), P's
+/// Trace (`spec/HookClose.tla`, `ExactlyOneClose`): Cancel (future dropped), P's
 /// `on_request_cancelled` panics out of `Drop::drop`: A is never closed.
 #[test]
 fn a_panicking_on_request_cancelled_still_cancels_outer_hooks() {
@@ -441,7 +441,7 @@ fn request_edits_before_skip_apply_on_execute() {
     assert_eq!(hello_of(&resp), Value::from("Hello, edited!"));
 }
 
-/// Trace (asis/RequestEntryAsIs.cfg, EditsApplied): `execute_document`, the
+/// Trace (`spec/RequestEntry.tla`, `EditsApplied`): `execute_document`, the
 /// only REQUEST hook edits the variables and returns Skip; no hook stays
 /// active, so the uninstrumented branch runs with the caller's variables.
 #[test]

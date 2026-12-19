@@ -9,7 +9,6 @@
 \*   Streaming --Shutdown--> Done        writes `event: complete`
 \*   Opening | Streaming --Dropped--> Aborted   (the client went away)
 \*   Done --Dropped--> Done
-\* Pinned by sse::tests::transition_agrees_with_the_model_on_every_pair.
 \*
 \* The body is polled by the HTTP connection only when it can take more
 \* (hyper polls a body frame by frame); the response stream yields a

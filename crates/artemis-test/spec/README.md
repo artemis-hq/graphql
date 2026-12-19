@@ -176,8 +176,7 @@ the body after the last frame, or the transport cuts it at any point,
 possibly inside a frame. The reader is `SseDecoder` (frames split on a
 blank line; a body that ends inside a frame is an error) and
 `http::SseState` (`Open`, `Completed`, `Ended`) moved only by
-`sse_transition`; pinned by
-`http::tests::sse_transition_agrees_with_the_model_on_every_pair`.
+`sse_transition`.
 
 - Checked: `AcceptedMeansValid` (an accepted body was written whole, ends
   with `complete`, and every `next` was returned) and `ValidIsAccepted`
@@ -197,8 +196,7 @@ Models `SseStream`'s full caller-visible lifecycle across both `next_event()`
 events (clean EOF or truncated partial frame). The explicit machine is
 `http::SseStreamState` (`Open`, `Completed`, `ProtocolError`, `Ended`,
 `EndedInvalid`, `FramingError`) moved only by `http::sse_stream_transition`
-on `SseStreamEvent::{Input, FramingError}`; pinned by
-`http::tests::sse_stream_transition_agrees_with_the_model_on_every_pair`.
+on `SseStreamEvent::{Input, FramingError}`.
 `next_response()` drains through `Completed` to `Ended` on `complete` (catching
 trailing events, trailing comments, and partial frames immediately) and is
 fused once `Ended`; `next_event()` advances the same state without panicking on

@@ -6,8 +6,7 @@
 //! `Requirements` (root fields and fields with arguments need a
 //! resolver, federation `@external` fields never do), so that generated
 //! code always starts. The decision table is `spec/Classification.tla`,
-//! pinned row by row by `tests::classification_agrees_with_the_model` and,
-//! against the real server, by `tests/requirements.rs`.
+//! checked against the real server by `tests/requirements.rs`.
 
 use crate::config::FieldMode;
 
