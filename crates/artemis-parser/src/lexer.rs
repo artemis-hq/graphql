@@ -1758,13 +1758,16 @@ impl StringScan {
 #[inline]
 #[deny(clippy::wildcard_enum_match_arm)]
 const fn string_scan_transition(phase: ScanPhase, event: ScanEvent) -> ScanStep {
-    match (phase, event) {
-        (ScanPhase::Clean | ScanPhase::Poisoned, ScanEvent::Error) => {
-            ScanStep::Scan(ScanPhase::Poisoned)
-        }
-        (ScanPhase::Clean, ScanEvent::Close) => ScanStep::Accept,
-        (ScanPhase::Poisoned, ScanEvent::Close)
-        | (ScanPhase::Clean | ScanPhase::Poisoned, ScanEvent::End) => ScanStep::Reject,
+    match phase {
+        ScanPhase::Clean => match event {
+            ScanEvent::Error => ScanStep::Scan(ScanPhase::Poisoned),
+            ScanEvent::Close => ScanStep::Accept,
+            ScanEvent::End => ScanStep::Reject,
+        },
+        ScanPhase::Poisoned => match event {
+            ScanEvent::Error => ScanStep::Scan(ScanPhase::Poisoned),
+            ScanEvent::Close | ScanEvent::End => ScanStep::Reject,
+        },
     }
 }
 

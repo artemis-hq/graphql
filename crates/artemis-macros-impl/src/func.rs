@@ -138,10 +138,22 @@ impl Taken {
     /// used only if not moved.
     #[deny(clippy::wildcard_enum_match_arm)]
     const fn step(self, moves: bool) -> Option<Self> {
-        match (self, moves) {
-            (Self::Unused, true) => Some(Self::Moved),
-            (Self::Unused | Self::Borrowed, false) => Some(Self::Borrowed),
-            (Self::Borrowed | Self::Moved, true) | (Self::Moved, false) => None,
+        match self {
+            Self::Unused => {
+                if moves {
+                    Some(Self::Moved)
+                } else {
+                    Some(Self::Borrowed)
+                }
+            }
+            Self::Borrowed => {
+                if moves {
+                    None
+                } else {
+                    Some(Self::Borrowed)
+                }
+            }
+            Self::Moved => None,
         }
     }
 }

@@ -204,14 +204,16 @@ pub(crate) const fn decide_lookup(
     data_match: ScopeMatch,
     active_match: ScopeMatch,
 ) -> LookupSource {
-    match (data_match, active_match) {
-        (ScopeMatch::Owned, ScopeMatch::Absent | ScopeMatch::Foreign | ScopeMatch::Owned) => {
-            LookupSource::RequestData
-        }
-        (ScopeMatch::Absent | ScopeMatch::Foreign, ScopeMatch::Owned) => LookupSource::ActiveTls,
-        (ScopeMatch::Absent | ScopeMatch::Foreign, ScopeMatch::Absent | ScopeMatch::Foreign) => {
-            LookupSource::Missing
-        }
+    match data_match {
+        ScopeMatch::Owned => match active_match {
+            ScopeMatch::Absent | ScopeMatch::Foreign | ScopeMatch::Owned => {
+                LookupSource::RequestData
+            }
+        },
+        ScopeMatch::Absent | ScopeMatch::Foreign => match active_match {
+            ScopeMatch::Owned => LookupSource::ActiveTls,
+            ScopeMatch::Absent | ScopeMatch::Foreign => LookupSource::Missing,
+        },
     }
 }
 

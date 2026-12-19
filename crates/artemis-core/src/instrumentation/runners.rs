@@ -76,7 +76,6 @@ pub(crate) enum CloseAction {
 /// A close hook that panics is closed (it was called once); the hooks outer
 /// to it are cancelled rather than ended, as for any other unwind.
 #[deny(clippy::wildcard_enum_match_arm)]
-#[expect(clippy::match_same_arms)] // one row per row of the spec's table
 pub(crate) const fn close_transition(
     phase: ClosePhase,
     event: CloseEvent,
@@ -84,17 +83,26 @@ pub(crate) const fn close_transition(
     use CloseAction as A;
     use CloseEvent as E;
     use ClosePhase as P;
-    match (phase, event) {
-        (P::Open, E::Finish) => (P::Ending, A::EndRest),
-        (P::Open, E::Cancel) => (P::Cancelling, A::CancelRest),
-        (P::Open, E::HookPanicked) => (P::Open, A::Nothing),
-        (P::Ending | P::Cancelling, E::HookPanicked) => (P::Cancelling, A::CancelRest),
-        (P::Open | P::Ending | P::Cancelling, E::Drained) => (P::Closed, A::Nothing),
-        (P::Ending, E::Finish | E::Cancel) => (P::Ending, A::Nothing),
-        (P::Cancelling, E::Finish | E::Cancel) => (P::Cancelling, A::Nothing),
-        (P::Closed, E::Finish | E::Cancel | E::HookPanicked | E::Drained) => {
-            (P::Closed, A::Nothing)
-        }
+    match phase {
+        P::Open => match event {
+            E::Finish => (P::Ending, A::EndRest),
+            E::Cancel => (P::Cancelling, A::CancelRest),
+            E::HookPanicked => (P::Open, A::Nothing),
+            E::Drained => (P::Closed, A::Nothing),
+        },
+        P::Ending => match event {
+            E::HookPanicked => (P::Cancelling, A::CancelRest),
+            E::Drained => (P::Closed, A::Nothing),
+            E::Finish | E::Cancel => (P::Ending, A::Nothing),
+        },
+        P::Cancelling => match event {
+            E::HookPanicked => (P::Cancelling, A::CancelRest),
+            E::Drained => (P::Closed, A::Nothing),
+            E::Finish | E::Cancel => (P::Cancelling, A::Nothing),
+        },
+        P::Closed => match event {
+            E::Finish | E::Cancel | E::HookPanicked | E::Drained => (P::Closed, A::Nothing),
+        },
     }
 }
 

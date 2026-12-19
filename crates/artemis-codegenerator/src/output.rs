@@ -44,18 +44,22 @@ pub(crate) enum Event {
 /// The transition function: the only place the step changes.
 #[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn advance(step: Step, event: Event) -> Step {
-    match (step, event) {
-        (Step::Compare, Event::Same) => Step::Done { written: false },
-        (Step::Compare, Event::Different | Event::Ok | Event::Err) => Step::WriteTemp,
-        (Step::WriteTemp, Event::Ok) => Step::Rename,
-        (Step::Rename, Event::Ok) => Step::Done { written: true },
-        (Step::WriteTemp | Step::Rename, Event::Same | Event::Different | Event::Err) => {
-            Step::Failed
-        }
-        (
-            done @ (Step::Done { .. } | Step::Failed),
-            Event::Same | Event::Different | Event::Ok | Event::Err,
-        ) => done,
+    match step {
+        Step::Compare => match event {
+            Event::Same => Step::Done { written: false },
+            Event::Different | Event::Ok | Event::Err => Step::WriteTemp,
+        },
+        Step::WriteTemp => match event {
+            Event::Ok => Step::Rename,
+            Event::Same | Event::Different | Event::Err => Step::Failed,
+        },
+        Step::Rename => match event {
+            Event::Ok => Step::Done { written: true },
+            Event::Same | Event::Different | Event::Err => Step::Failed,
+        },
+        done @ (Step::Done { .. } | Step::Failed) => match event {
+            Event::Same | Event::Different | Event::Ok | Event::Err => done,
+        },
     }
 }
 

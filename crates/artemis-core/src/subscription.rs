@@ -533,23 +533,32 @@ pub(crate) const fn subscription_transition(
 ) -> Option<SubscriptionPhase> {
     use SubscriptionEvent as E;
     use SubscriptionPhase as P;
-    match (phase, event) {
-        (P::Created, E::Polled) | (P::Executing, E::ResponseReady) => Some(P::Streaming),
-        (P::Streaming, E::EventReceived) => Some(P::Executing),
-        (P::Streaming, E::SourceCompleted) => Some(P::Completed),
-        (P::Streaming, E::SourceFailed) => Some(P::Errored),
-        (P::Created | P::Streaming | P::Executing, E::Cancel) => Some(P::Cancelled),
-        (P::Completed | P::Errored | P::Cancelled, E::Cancel) => Some(phase),
-        (
-            P::Created,
-            E::EventReceived | E::ResponseReady | E::SourceCompleted | E::SourceFailed,
-        )
-        | (P::Streaming, E::Polled | E::ResponseReady)
-        | (P::Executing, E::Polled | E::EventReceived | E::SourceCompleted | E::SourceFailed)
-        | (
-            P::Completed | P::Errored | P::Cancelled,
-            E::Polled | E::EventReceived | E::ResponseReady | E::SourceCompleted | E::SourceFailed,
-        ) => None,
+    match phase {
+        P::Created => match event {
+            E::Polled => Some(P::Streaming),
+            E::Cancel => Some(P::Cancelled),
+            E::EventReceived | E::ResponseReady | E::SourceCompleted | E::SourceFailed => None,
+        },
+        P::Streaming => match event {
+            E::EventReceived => Some(P::Executing),
+            E::SourceCompleted => Some(P::Completed),
+            E::SourceFailed => Some(P::Errored),
+            E::Cancel => Some(P::Cancelled),
+            E::Polled | E::ResponseReady => None,
+        },
+        P::Executing => match event {
+            E::ResponseReady => Some(P::Streaming),
+            E::Cancel => Some(P::Cancelled),
+            E::Polled | E::EventReceived | E::SourceCompleted | E::SourceFailed => None,
+        },
+        P::Completed | P::Errored | P::Cancelled => match event {
+            E::Cancel => Some(phase),
+            E::Polled
+            | E::EventReceived
+            | E::ResponseReady
+            | E::SourceCompleted
+            | E::SourceFailed => None,
+        },
     }
 }
 

@@ -597,66 +597,40 @@ pub(crate) enum TypeEffect {
 /// `crates/artemis-code-first/spec/TypeRegistration.tla`.
 #[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn type_transition(phase: TypePhase, event: TypeEvent) -> (TypePhase, TypeEffect) {
-    match (phase, event) {
-        (TypePhase::Absent, TypeEvent::BeginType) => (TypePhase::Seen, TypeEffect::BeginAccepted),
-        (TypePhase::PendingUnseen, TypeEvent::BeginType) => {
-            (TypePhase::PendingSeen, TypeEffect::BeginAccepted)
-        }
-        (
-            TypePhase::Seen
-            | TypePhase::PendingSeen
-            | TypePhase::DefinedObject
-            | TypePhase::DefinedNonObject,
-            TypeEvent::BeginType,
-        ) => (phase, TypeEffect::BeginRejected),
-
-        (TypePhase::Absent | TypePhase::Seen, TypeEvent::RegisterObject) => {
-            (TypePhase::DefinedObject, TypeEffect::InsertObject)
-        }
-        (TypePhase::PendingUnseen | TypePhase::PendingSeen, TypeEvent::RegisterObject) => (
-            TypePhase::DefinedObject,
-            TypeEffect::InsertObjectWithPending,
-        ),
-        (
-            TypePhase::DefinedObject | TypePhase::DefinedNonObject,
-            TypeEvent::RegisterObject | TypeEvent::RegisterNonObject,
-        ) => (phase, TypeEffect::Ignore),
-
-        (TypePhase::Absent, TypeEvent::AugmentObject) => {
-            (TypePhase::PendingUnseen, TypeEffect::QueuePending)
-        }
-        (TypePhase::Seen, TypeEvent::AugmentObject) => {
-            (TypePhase::PendingSeen, TypeEffect::QueuePending)
-        }
-        (TypePhase::PendingUnseen | TypePhase::PendingSeen, TypeEvent::AugmentObject) => {
-            (phase, TypeEffect::AppendPending)
-        }
-        (TypePhase::DefinedObject, TypeEvent::AugmentObject) => (
-            TypePhase::DefinedObject,
-            TypeEffect::ApplyAugmentationInPlace,
-        ),
-        (TypePhase::DefinedNonObject, TypeEvent::AugmentObject) => {
-            (TypePhase::DefinedNonObject, TypeEffect::Ignore)
-        }
-
-        (TypePhase::Absent | TypePhase::Seen, TypeEvent::RegisterNonObject) => {
-            (TypePhase::DefinedNonObject, TypeEffect::InsertNonObject)
-        }
-        (TypePhase::PendingUnseen | TypePhase::PendingSeen, TypeEvent::RegisterNonObject) => (
-            TypePhase::DefinedNonObject,
-            TypeEffect::InsertNonObjectDiscardPending,
-        ),
-
-        (
-            TypePhase::Absent
-            | TypePhase::Seen
-            | TypePhase::DefinedObject
-            | TypePhase::DefinedNonObject,
-            TypeEvent::Finalize,
-        ) => (phase, TypeEffect::NoOp),
-        (TypePhase::PendingUnseen | TypePhase::PendingSeen, TypeEvent::Finalize) => {
-            (phase, TypeEffect::FlushPendingAsExtension)
-        }
+    use TypeEffect as Eff;
+    use TypeEvent as E;
+    use TypePhase as P;
+    match event {
+        E::BeginType => match phase {
+            P::Absent => (P::Seen, Eff::BeginAccepted),
+            P::PendingUnseen => (P::PendingSeen, Eff::BeginAccepted),
+            P::Seen | P::PendingSeen | P::DefinedObject | P::DefinedNonObject => {
+                (phase, Eff::BeginRejected)
+            }
+        },
+        E::RegisterObject => match phase {
+            P::Absent | P::Seen => (P::DefinedObject, Eff::InsertObject),
+            P::PendingUnseen | P::PendingSeen => (P::DefinedObject, Eff::InsertObjectWithPending),
+            P::DefinedObject | P::DefinedNonObject => (phase, Eff::Ignore),
+        },
+        E::AugmentObject => match phase {
+            P::Absent => (P::PendingUnseen, Eff::QueuePending),
+            P::Seen => (P::PendingSeen, Eff::QueuePending),
+            P::PendingUnseen | P::PendingSeen => (phase, Eff::AppendPending),
+            P::DefinedObject => (P::DefinedObject, Eff::ApplyAugmentationInPlace),
+            P::DefinedNonObject => (P::DefinedNonObject, Eff::Ignore),
+        },
+        E::RegisterNonObject => match phase {
+            P::Absent | P::Seen => (P::DefinedNonObject, Eff::InsertNonObject),
+            P::PendingUnseen | P::PendingSeen => {
+                (P::DefinedNonObject, Eff::InsertNonObjectDiscardPending)
+            }
+            P::DefinedObject | P::DefinedNonObject => (phase, Eff::Ignore),
+        },
+        E::Finalize => match phase {
+            P::Absent | P::Seen | P::DefinedObject | P::DefinedNonObject => (phase, Eff::NoOp),
+            P::PendingUnseen | P::PendingSeen => (phase, Eff::FlushPendingAsExtension),
+        },
     }
 }
 

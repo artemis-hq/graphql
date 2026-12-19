@@ -33,18 +33,18 @@ pub(crate) enum Federation {
 /// Decide federation from the mode and what the index detected.
 #[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn decide_federation(mode: FederationMode, detection: Detection) -> Federation {
-    match (mode, detection) {
-        (
-            FederationMode::Enabled,
-            Detection::Detected | Detection::NotDetected | Detection::Unknown,
-        )
-        | (FederationMode::Auto, Detection::Detected) => Federation::On,
-        (
-            FederationMode::Off,
-            Detection::Detected | Detection::NotDetected | Detection::Unknown,
-        )
-        | (FederationMode::Auto, Detection::NotDetected) => Federation::Off,
-        (FederationMode::Auto, Detection::Unknown) => Federation::Unknown,
+    match mode {
+        FederationMode::Enabled => match detection {
+            Detection::Detected | Detection::NotDetected | Detection::Unknown => Federation::On,
+        },
+        FederationMode::Off => match detection {
+            Detection::Detected | Detection::NotDetected | Detection::Unknown => Federation::Off,
+        },
+        FederationMode::Auto => match detection {
+            Detection::Detected => Federation::On,
+            Detection::NotDetected => Federation::Off,
+            Detection::Unknown => Federation::Unknown,
+        },
     }
 }
 

@@ -682,26 +682,36 @@ pub(crate) fn decide_source(
     manifest_dir: bool,
     config: impl FnOnce() -> Config,
 ) -> Resolution {
-    match (origin, manifest_dir) {
+    match origin {
         // An explicit schema is never silently skipped.
-        (Origin::Explicit, false) => Resolution::Error(ResolveError::NoManifestDir),
-        (Origin::Explicit, true) => Resolution::Load {
-            origin,
-            track_manifest: false,
-        },
-        (Origin::Crate, false) => Resolution::Unchecked {
-            track_manifest: false,
-        },
-        (Origin::Crate, true) => match config() {
-            Config::Absent => Resolution::Unchecked {
-                track_manifest: true,
-            },
-            Config::Present => Resolution::Load {
-                origin,
-                track_manifest: true,
-            },
-            Config::Invalid => Resolution::Error(ResolveError::Config),
-        },
+        Origin::Explicit => {
+            if manifest_dir {
+                Resolution::Load {
+                    origin,
+                    track_manifest: false,
+                }
+            } else {
+                Resolution::Error(ResolveError::NoManifestDir)
+            }
+        }
+        Origin::Crate => {
+            if manifest_dir {
+                match config() {
+                    Config::Absent => Resolution::Unchecked {
+                        track_manifest: true,
+                    },
+                    Config::Present => Resolution::Load {
+                        origin,
+                        track_manifest: true,
+                    },
+                    Config::Invalid => Resolution::Error(ResolveError::Config),
+                }
+            } else {
+                Resolution::Unchecked {
+                    track_manifest: false,
+                }
+            }
+        }
     }
 }
 
@@ -889,13 +899,16 @@ enum LookupOutcome {
 /// A hit requires both a `Ready` slot and a readable, matching live stamp.
 #[deny(clippy::wildcard_enum_match_arm)]
 const fn check_cached_hit(status: SlotStatus, stamp_match: StampMatch) -> LookupOutcome {
-    match (status, stamp_match) {
-        (SlotStatus::Ready, StampMatch::Matched) => LookupOutcome::Hit,
-        (SlotStatus::Ready, StampMatch::Mismatched | StampMatch::Unavailable)
-        | (
-            SlotStatus::Empty,
-            StampMatch::Matched | StampMatch::Mismatched | StampMatch::Unavailable,
-        ) => LookupOutcome::Reload,
+    match status {
+        SlotStatus::Ready => match stamp_match {
+            StampMatch::Matched => LookupOutcome::Hit,
+            StampMatch::Mismatched | StampMatch::Unavailable => LookupOutcome::Reload,
+        },
+        SlotStatus::Empty => match stamp_match {
+            StampMatch::Matched | StampMatch::Mismatched | StampMatch::Unavailable => {
+                LookupOutcome::Reload
+            }
+        },
     }
 }
 
@@ -957,32 +970,34 @@ const fn transition_slot(
     gen_matches: bool,
     event: CommitEvent,
 ) -> SlotTransition {
-    match (status, gen_matches, event) {
-        (SlotStatus::Empty | SlotStatus::Ready, true, CommitEvent::StoreConsistent) => {
-            SlotTransition {
+    if !gen_matches {
+        return match status {
+            SlotStatus::Empty | SlotStatus::Ready => match event {
+                CommitEvent::StoreConsistent
+                | CommitEvent::StoreUncacheable
+                | CommitEvent::LoadFailed => SlotTransition {
+                    next_status: status,
+                    action: SlotAction::Ignore,
+                },
+            },
+        };
+    }
+    match event {
+        CommitEvent::StoreConsistent => match status {
+            SlotStatus::Empty | SlotStatus::Ready => SlotTransition {
                 next_status: SlotStatus::Ready,
                 action: SlotAction::WriteAndBump,
-            }
-        }
-        (SlotStatus::Ready, true, CommitEvent::StoreUncacheable | CommitEvent::LoadFailed) => {
-            SlotTransition {
+            },
+        },
+        CommitEvent::StoreUncacheable | CommitEvent::LoadFailed => match status {
+            SlotStatus::Ready => SlotTransition {
                 next_status: SlotStatus::Empty,
                 action: SlotAction::InvalidateAndBump,
-            }
-        }
-        (SlotStatus::Empty, true, CommitEvent::StoreUncacheable | CommitEvent::LoadFailed) => {
-            SlotTransition {
+            },
+            SlotStatus::Empty => SlotTransition {
                 next_status: SlotStatus::Empty,
                 action: SlotAction::Ignore,
-            }
-        }
-        (
-            status,
-            false,
-            CommitEvent::StoreConsistent | CommitEvent::StoreUncacheable | CommitEvent::LoadFailed,
-        ) => SlotTransition {
-            next_status: status,
-            action: SlotAction::Ignore,
+            },
         },
     }
 }

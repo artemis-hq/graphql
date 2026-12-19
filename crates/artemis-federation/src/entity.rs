@@ -794,21 +794,27 @@ pub(crate) enum SlotOutcome {
 /// batch starts.
 #[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn settle(kind: EntityKind, event: SlotEvent) -> SlotOutcome {
-    match (kind, event) {
-        (EntityKind::Object | EntityKind::Interface, SlotEvent::PossibleType) => {
-            SlotOutcome::Entity
-        }
-        (EntityKind::Object, SlotEvent::NoTypename) => SlotOutcome::EntityFillTypename,
-        (EntityKind::Object | EntityKind::Interface, SlotEvent::Null) => SlotOutcome::NotFound,
-        (EntityKind::Interface, SlotEvent::NoTypename)
-        | (
-            EntityKind::Object | EntityKind::Interface,
+    match kind {
+        EntityKind::Object => match event {
+            SlotEvent::PossibleType => SlotOutcome::Entity,
+            SlotEvent::NoTypename => SlotOutcome::EntityFillTypename,
+            SlotEvent::Null => SlotOutcome::NotFound,
             SlotEvent::BatchFailed
             | SlotEvent::WrongCount
             | SlotEvent::ItemError
             | SlotEvent::NotAnObject
-            | SlotEvent::ImpossibleType,
-        ) => SlotOutcome::Failed,
+            | SlotEvent::ImpossibleType => SlotOutcome::Failed,
+        },
+        EntityKind::Interface => match event {
+            SlotEvent::PossibleType => SlotOutcome::Entity,
+            SlotEvent::Null => SlotOutcome::NotFound,
+            SlotEvent::NoTypename
+            | SlotEvent::BatchFailed
+            | SlotEvent::WrongCount
+            | SlotEvent::ItemError
+            | SlotEvent::NotAnObject
+            | SlotEvent::ImpossibleType => SlotOutcome::Failed,
+        },
     }
 }
 

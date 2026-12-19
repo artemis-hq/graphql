@@ -265,12 +265,15 @@ enum CacheGateAction {
 /// across all 4 `(CacheMode, WeightFit)` pairs.
 #[deny(clippy::wildcard_enum_match_arm)]
 const fn cache_insert_gate(mode: CacheMode, fit: WeightFit) -> CacheGateAction {
-    match (mode, fit) {
-        (CacheMode::Disabled | CacheMode::Enabled, WeightFit::ExceedsLimit) => {
-            CacheGateAction::RejectTooLarge
-        }
-        (CacheMode::Disabled, WeightFit::WithinLimit) => CacheGateAction::RejectByAdmission,
-        (CacheMode::Enabled, WeightFit::WithinLimit) => CacheGateAction::ProceedToShard,
+    match mode {
+        CacheMode::Disabled => match fit {
+            WeightFit::ExceedsLimit => CacheGateAction::RejectTooLarge,
+            WeightFit::WithinLimit => CacheGateAction::RejectByAdmission,
+        },
+        CacheMode::Enabled => match fit {
+            WeightFit::ExceedsLimit => CacheGateAction::RejectTooLarge,
+            WeightFit::WithinLimit => CacheGateAction::ProceedToShard,
+        },
     }
 }
 

@@ -225,51 +225,37 @@ pub(crate) const fn driver_transition(
     use DriverEvent as E;
     use DriverPhase as P;
 
-    match (phase, event) {
-        // Fresh poll() entry: dispatch in flight takes priority; otherwise poll inner
-        // with a clean empty-wave guard.
-        (P::PollingInner | P::PollingAfterEmptyWave, E::PollEntered) => {
-            Some((P::PollingInner, A::PollInner))
-        }
-        (P::Dispatching, E::PollEntered) => Some((P::Dispatching, A::PollDispatch)),
-
-        // Outcomes of polling the active dispatch future.
-        (P::Dispatching, E::DispatchPending) => Some((P::Dispatching, A::ReturnPending)),
-        (P::Dispatching, E::DispatchReadyNonEmpty) => Some((P::PollingInner, A::PollInner)),
-        (P::Dispatching, E::DispatchReadyEmpty) => Some((P::PollingAfterEmptyWave, A::PollInner)),
-
-        // Outcomes of polling the inner execution future.
-        (P::PollingInner | P::PollingAfterEmptyWave, E::InnerReady) => {
-            Some((P::Done, A::ReturnReady))
-        }
-        (P::PollingInner, E::InnerPendingWithQueuedKeys) => {
-            Some((P::Dispatching, A::StartDispatch))
-        }
-        (P::PollingAfterEmptyWave, E::InnerPendingWithQueuedKeys) => {
-            Some((P::PollingInner, A::YieldAndWake))
-        }
-        (P::PollingInner | P::PollingAfterEmptyWave, E::InnerPendingIdle) => {
-            Some((P::PollingInner, A::ReturnPending))
-        }
-
-        // Impossible / invalid transitions (e.g. events in Done, or mismatched polls).
-        (
-            P::Done,
+    match phase {
+        P::PollingInner => match event {
+            E::PollEntered => Some((P::PollingInner, A::PollInner)),
+            E::InnerReady => Some((P::Done, A::ReturnReady)),
+            E::InnerPendingWithQueuedKeys => Some((P::Dispatching, A::StartDispatch)),
+            E::InnerPendingIdle => Some((P::PollingInner, A::ReturnPending)),
+            E::DispatchPending | E::DispatchReadyNonEmpty | E::DispatchReadyEmpty => None,
+        },
+        P::PollingAfterEmptyWave => match event {
+            E::PollEntered => Some((P::PollingInner, A::PollInner)),
+            E::InnerReady => Some((P::Done, A::ReturnReady)),
+            E::InnerPendingWithQueuedKeys => Some((P::PollingInner, A::YieldAndWake)),
+            E::InnerPendingIdle => Some((P::PollingInner, A::ReturnPending)),
+            E::DispatchPending | E::DispatchReadyNonEmpty | E::DispatchReadyEmpty => None,
+        },
+        P::Dispatching => match event {
+            E::PollEntered => Some((P::Dispatching, A::PollDispatch)),
+            E::DispatchPending => Some((P::Dispatching, A::ReturnPending)),
+            E::DispatchReadyNonEmpty => Some((P::PollingInner, A::PollInner)),
+            E::DispatchReadyEmpty => Some((P::PollingAfterEmptyWave, A::PollInner)),
+            E::InnerReady | E::InnerPendingWithQueuedKeys | E::InnerPendingIdle => None,
+        },
+        P::Done => match event {
             E::PollEntered
             | E::DispatchPending
             | E::DispatchReadyNonEmpty
             | E::DispatchReadyEmpty
             | E::InnerReady
             | E::InnerPendingWithQueuedKeys
-            | E::InnerPendingIdle,
-        )
-        | (
-            P::PollingInner | P::PollingAfterEmptyWave,
-            E::DispatchPending | E::DispatchReadyNonEmpty | E::DispatchReadyEmpty,
-        )
-        | (P::Dispatching, E::InnerReady | E::InnerPendingWithQueuedKeys | E::InnerPendingIdle) => {
-            None
-        }
+            | E::InnerPendingIdle => None,
+        },
     }
 }
 
@@ -411,28 +397,31 @@ pub(crate) const fn wave_transition(
     use WaveEvent as E;
     use WavePhase as P;
 
-    match (phase, event) {
-        (P::Polling | P::AfterEmptyWave, E::PollEntered | E::PassProgressed) => {
-            Some((P::Polling, A::PollPass))
-        }
-        (P::Polling | P::AfterEmptyWave, E::PassAllDone) => Some((P::Done, A::ReturnReady)),
-        (P::Polling | P::AfterEmptyWave, E::PassEmptyOnly) => {
-            Some((P::AfterEmptyWave, A::CheckPending))
-        }
-        (P::Polling | P::AfterEmptyWave, E::PassQuiet) => Some((phase, A::CheckPending)),
-        (P::Polling, E::PendingKeys) => Some((P::Polling, A::SpawnChained)),
-        (P::AfterEmptyWave, E::PendingKeys) => Some((P::Polling, A::YieldAndWake)),
-        (P::Polling | P::AfterEmptyWave, E::NoPendingKeys) => Some((P::Polling, A::ReturnPending)),
-        (
-            P::Done,
+    match phase {
+        P::Polling => match event {
+            E::PollEntered | E::PassProgressed => Some((P::Polling, A::PollPass)),
+            E::PassAllDone => Some((P::Done, A::ReturnReady)),
+            E::PassEmptyOnly => Some((P::AfterEmptyWave, A::CheckPending)),
+            E::PassQuiet => Some((P::Polling, A::CheckPending)),
+            E::PendingKeys => Some((P::Polling, A::SpawnChained)),
+            E::NoPendingKeys => Some((P::Polling, A::ReturnPending)),
+        },
+        P::AfterEmptyWave => match event {
+            E::PollEntered | E::PassProgressed => Some((P::Polling, A::PollPass)),
+            E::PassAllDone => Some((P::Done, A::ReturnReady)),
+            E::PassEmptyOnly | E::PassQuiet => Some((P::AfterEmptyWave, A::CheckPending)),
+            E::PendingKeys => Some((P::Polling, A::YieldAndWake)),
+            E::NoPendingKeys => Some((P::Polling, A::ReturnPending)),
+        },
+        P::Done => match event {
             E::PollEntered
             | E::PassAllDone
             | E::PassProgressed
             | E::PassEmptyOnly
             | E::PassQuiet
             | E::PendingKeys
-            | E::NoPendingKeys,
-        ) => None,
+            | E::NoPendingKeys => None,
+        },
     }
 }
 

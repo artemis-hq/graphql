@@ -69,22 +69,27 @@ pub(crate) enum EndpointEvent {
 }
 
 /// The only place [`SocketEndpoints`] changes.
-#[allow(clippy::match_same_arms)] // one row per transition rule
 #[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) fn endpoints_transition(
     state: SocketEndpoints,
     event: EndpointEvent,
 ) -> SocketEndpoints {
-    match (state, event) {
-        (SocketEndpoints::Open, EndpointEvent::ClientHangUp) => SocketEndpoints::ClientGone,
-        (SocketEndpoints::Open, EndpointEvent::ServerDrop) => SocketEndpoints::ServerGone,
-        (SocketEndpoints::ClientGone, EndpointEvent::ClientHangUp) => SocketEndpoints::ClientGone,
-        (SocketEndpoints::ClientGone, EndpointEvent::ServerDrop) => SocketEndpoints::Closed,
-        (SocketEndpoints::ServerGone, EndpointEvent::ClientHangUp) => SocketEndpoints::Closed,
-        (SocketEndpoints::ServerGone, EndpointEvent::ServerDrop) => SocketEndpoints::ServerGone,
-        (SocketEndpoints::Closed, EndpointEvent::ClientHangUp | EndpointEvent::ServerDrop) => {
-            SocketEndpoints::Closed
-        }
+    match state {
+        SocketEndpoints::Open => match event {
+            EndpointEvent::ClientHangUp => SocketEndpoints::ClientGone,
+            EndpointEvent::ServerDrop => SocketEndpoints::ServerGone,
+        },
+        SocketEndpoints::ClientGone => match event {
+            EndpointEvent::ClientHangUp => SocketEndpoints::ClientGone,
+            EndpointEvent::ServerDrop => SocketEndpoints::Closed,
+        },
+        SocketEndpoints::ServerGone => match event {
+            EndpointEvent::ClientHangUp => SocketEndpoints::Closed,
+            EndpointEvent::ServerDrop => SocketEndpoints::ServerGone,
+        },
+        SocketEndpoints::Closed => match event {
+            EndpointEvent::ClientHangUp | EndpointEvent::ServerDrop => SocketEndpoints::Closed,
+        },
     }
 }
 
@@ -141,27 +146,25 @@ pub(crate) fn violation_tag_transition(
     state: ViolationTag,
     event: ViolationEvent,
 ) -> (ViolationTag, bool) {
-    match (state, event) {
-        (ViolationTag::None, ViolationEvent::Record) => (ViolationTag::Pending, false),
-        (ViolationTag::Pending, ViolationEvent::ReceiveMatch | ViolationEvent::DrainUnreported) => {
-            (ViolationTag::Reported, true)
-        }
-        (
-            ViolationTag::None,
+    match state {
+        ViolationTag::None => match event {
+            ViolationEvent::Record => (ViolationTag::Pending, false),
             ViolationEvent::ReceiveMatch
             | ViolationEvent::ReceiveOther
-            | ViolationEvent::DrainUnreported,
-        ) => (ViolationTag::None, false),
-        (ViolationTag::Pending, ViolationEvent::Record | ViolationEvent::ReceiveOther) => {
-            (ViolationTag::Pending, false)
-        }
-        (
-            ViolationTag::Reported,
+            | ViolationEvent::DrainUnreported => (ViolationTag::None, false),
+        },
+        ViolationTag::Pending => match event {
+            ViolationEvent::ReceiveMatch | ViolationEvent::DrainUnreported => {
+                (ViolationTag::Reported, true)
+            }
+            ViolationEvent::Record | ViolationEvent::ReceiveOther => (ViolationTag::Pending, false),
+        },
+        ViolationTag::Reported => match event {
             ViolationEvent::Record
             | ViolationEvent::ReceiveMatch
             | ViolationEvent::ReceiveOther
-            | ViolationEvent::DrainUnreported,
-        ) => (ViolationTag::Reported, false),
+            | ViolationEvent::DrainUnreported => (ViolationTag::Reported, false),
+        },
     }
 }
 

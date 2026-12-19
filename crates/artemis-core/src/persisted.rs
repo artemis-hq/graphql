@@ -1137,7 +1137,7 @@ pub(crate) enum RequestPlan {
 /// Pure 80-row request decision table (`5 modes × 2 has_query × 2 has_doc_id ×
 /// 4 pq_ext` shapes; `DecideRequestPlan` in `spec/PersistedOperations.tla`).
 #[deny(clippy::wildcard_enum_match_arm)]
-#[expect(clippy::match_same_arms)] // one row per logical cell of the spec's table
+#[allow(clippy::too_many_lines)]
 pub(crate) const fn decide_request_plan(
     mode: PersistedModeKind,
     has_query: bool,
@@ -1149,92 +1149,151 @@ pub(crate) const fn decide_request_plan(
     use PersistedRejection as R;
     use RequestPlan as P;
 
-    match (mode, has_query, has_doc_id, pq_ext) {
+    match mode {
         // Explicit `PersistedQueryNotSupported`: plain queries pass through;
         // ANY persisted identifier (`extensions.persistedQuery` or `documentId`,
         // with or without `query`) is rejected with `PERSISTED_QUERY_NOT_SUPPORTED`.
-        (M::ApqNotSupported, false | true, false, E::Absent) => P::Continue,
-        (M::ApqNotSupported, false | true, true, E::Absent)
-        | (
-            M::ApqNotSupported,
-            false | true,
-            false | true,
-            E::V1 | E::UnsupportedVersion | E::Malformed,
-        ) => P::Reject(R::NotSupported),
+        M::ApqNotSupported => match pq_ext {
+            E::Absent => {
+                if has_doc_id {
+                    P::Reject(R::NotSupported)
+                } else {
+                    P::Continue
+                }
+            }
+            E::V1 | E::UnsupportedVersion | E::Malformed => P::Reject(R::NotSupported),
+        },
 
         // Strict allow-list: ANY request carrying a query body is rejected
         // before inspecting identifiers or the store.
-        (
-            M::TrustedAllowList,
-            true,
-            false | true,
-            E::Absent | E::V1 | E::UnsupportedVersion | E::Malformed,
-        ) => P::Reject(R::Only),
-        (M::TrustedAllowList, false, true, E::Absent) => P::LookupTrustedDocId,
-        (M::TrustedAllowList, false, true, E::V1 | E::UnsupportedVersion | E::Malformed) => {
-            P::Reject(R::AmbiguousId)
+        M::TrustedAllowList => {
+            if has_query {
+                match pq_ext {
+                    E::Absent | E::V1 | E::UnsupportedVersion | E::Malformed => P::Reject(R::Only),
+                }
+            } else if has_doc_id {
+                match pq_ext {
+                    E::Absent => P::LookupTrustedDocId,
+                    E::V1 | E::UnsupportedVersion | E::Malformed => P::Reject(R::AmbiguousId),
+                }
+            } else {
+                match pq_ext {
+                    E::Absent => P::Reject(R::Only),
+                    E::V1 => P::LookupTrustedPqId,
+                    E::UnsupportedVersion => P::Reject(R::UnsupportedVersion),
+                    E::Malformed => P::Reject(R::NotInList),
+                }
+            }
         }
-        (M::TrustedAllowList, false, false, E::Absent) => P::Reject(R::Only),
-        (M::TrustedAllowList, false, false, E::V1) => P::LookupTrustedPqId,
-        (M::TrustedAllowList, false, false, E::UnsupportedVersion) => {
-            P::Reject(R::UnsupportedVersion)
-        }
-        (M::TrustedAllowList, false, false, E::Malformed) => P::Reject(R::NotInList),
 
         // APQ only: arbitrary queries allowed; bare `documentId` unsupported;
         // `extensions.persistedQuery` resolves/registers via APQ.
-        (M::ApqOnly, false | true, true, E::V1 | E::UnsupportedVersion | E::Malformed) => {
-            P::Reject(R::AmbiguousId)
+        M::ApqOnly => {
+            if has_doc_id {
+                match pq_ext {
+                    E::Absent => {
+                        if has_query {
+                            P::Reject(R::CannotSendIdAndBody)
+                        } else {
+                            P::Reject(R::NotSupported)
+                        }
+                    }
+                    E::V1 | E::UnsupportedVersion | E::Malformed => P::Reject(R::AmbiguousId),
+                }
+            } else {
+                match pq_ext {
+                    E::Absent => P::Continue,
+                    E::UnsupportedVersion => P::Reject(R::UnsupportedVersion),
+                    E::Malformed => {
+                        if has_query {
+                            P::Reject(R::HashMismatch)
+                        } else {
+                            P::Reject(R::NotFound)
+                        }
+                    }
+                    E::V1 => {
+                        if has_query {
+                            P::RegisterApq
+                        } else {
+                            P::LookupApq
+                        }
+                    }
+                }
+            }
         }
-        (M::ApqOnly, true, true, E::Absent) => P::Reject(R::CannotSendIdAndBody),
-        (M::ApqOnly, false, true, E::Absent) => P::Reject(R::NotSupported),
-        (M::ApqOnly, false | true, false, E::Absent) => P::Continue,
-        (M::ApqOnly, false | true, false, E::UnsupportedVersion) => {
-            P::Reject(R::UnsupportedVersion)
-        }
-        (M::ApqOnly, true, false, E::Malformed) => P::Reject(R::HashMismatch),
-        (M::ApqOnly, false, false, E::Malformed) => P::Reject(R::NotFound),
-        (M::ApqOnly, false, false, E::V1) => P::LookupApq,
-        (M::ApqOnly, true, false, E::V1) => P::RegisterApq,
 
         // Permissive trusted store without APQ: arbitrary queries allowed;
         // trusted IDs resolve via `documentId` or hash-only `persistedQuery`;
         // sending ID + body is rejected.
-        (
-            M::TrustedPermissive,
-            false | true,
-            true,
-            E::V1 | E::UnsupportedVersion | E::Malformed,
-        ) => P::Reject(R::AmbiguousId),
-        (M::TrustedPermissive, true, true, E::Absent) => P::Reject(R::CannotSendIdAndBody),
-        (M::TrustedPermissive, false, true, E::Absent) => P::LookupTrustedDocId,
-        (M::TrustedPermissive, false | true, false, E::Absent) => P::Continue,
-        (M::TrustedPermissive, false | true, false, E::UnsupportedVersion) => {
-            P::Reject(R::UnsupportedVersion)
+        M::TrustedPermissive => {
+            if has_doc_id {
+                match pq_ext {
+                    E::Absent => {
+                        if has_query {
+                            P::Reject(R::CannotSendIdAndBody)
+                        } else {
+                            P::LookupTrustedDocId
+                        }
+                    }
+                    E::V1 | E::UnsupportedVersion | E::Malformed => P::Reject(R::AmbiguousId),
+                }
+            } else {
+                match pq_ext {
+                    E::Absent => P::Continue,
+                    E::UnsupportedVersion => P::Reject(R::UnsupportedVersion),
+                    E::Malformed => {
+                        if has_query {
+                            P::Reject(R::CannotSendIdAndBody)
+                        } else {
+                            P::Reject(R::NotInList)
+                        }
+                    }
+                    E::V1 => {
+                        if has_query {
+                            P::Reject(R::CannotSendIdAndBody)
+                        } else {
+                            P::LookupTrustedPqId
+                        }
+                    }
+                }
+            }
         }
-        (M::TrustedPermissive, true, false, E::Malformed) => P::Reject(R::CannotSendIdAndBody),
-        (M::TrustedPermissive, false, false, E::Malformed) => P::Reject(R::NotInList),
-        (M::TrustedPermissive, false, false, E::V1) => P::LookupTrustedPqId,
-        (M::TrustedPermissive, true, false, E::V1) => P::Reject(R::CannotSendIdAndBody),
 
         // Permissive trusted store + APQ fallback: trusted store takes
         // precedence on both hash-only lookups and matching registrations.
-        (
-            M::TrustedPermissiveWithApq,
-            false | true,
-            true,
-            E::V1 | E::UnsupportedVersion | E::Malformed,
-        ) => P::Reject(R::AmbiguousId),
-        (M::TrustedPermissiveWithApq, true, true, E::Absent) => P::Reject(R::CannotSendIdAndBody),
-        (M::TrustedPermissiveWithApq, false, true, E::Absent) => P::LookupTrustedDocId,
-        (M::TrustedPermissiveWithApq, false | true, false, E::Absent) => P::Continue,
-        (M::TrustedPermissiveWithApq, false | true, false, E::UnsupportedVersion) => {
-            P::Reject(R::UnsupportedVersion)
+        M::TrustedPermissiveWithApq => {
+            if has_doc_id {
+                match pq_ext {
+                    E::Absent => {
+                        if has_query {
+                            P::Reject(R::CannotSendIdAndBody)
+                        } else {
+                            P::LookupTrustedDocId
+                        }
+                    }
+                    E::V1 | E::UnsupportedVersion | E::Malformed => P::Reject(R::AmbiguousId),
+                }
+            } else {
+                match pq_ext {
+                    E::Absent => P::Continue,
+                    E::UnsupportedVersion => P::Reject(R::UnsupportedVersion),
+                    E::Malformed => {
+                        if has_query {
+                            P::Reject(R::HashMismatch)
+                        } else {
+                            P::Reject(R::NotFound)
+                        }
+                    }
+                    E::V1 => {
+                        if has_query {
+                            P::RegisterTrustedOrApq
+                        } else {
+                            P::LookupTrustedThenApq
+                        }
+                    }
+                }
+            }
         }
-        (M::TrustedPermissiveWithApq, true, false, E::Malformed) => P::Reject(R::HashMismatch),
-        (M::TrustedPermissiveWithApq, false, false, E::Malformed) => P::Reject(R::NotFound),
-        (M::TrustedPermissiveWithApq, false, false, E::V1) => P::LookupTrustedThenApq,
-        (M::TrustedPermissiveWithApq, true, false, E::V1) => P::RegisterTrustedOrApq,
     }
 }
 
@@ -1273,13 +1332,18 @@ pub(crate) const fn resolve_registration_plan(
     if !hash_matches {
         return O::HashMismatch;
     }
-    match (trusted, apq_hit) {
-        (T::ManifestValidated, false | true) => O::UseManifestValidated,
-        (T::ManifestCold, false | true) => O::WarmManifestSlot,
-        (T::CustomValidated, false | true) => O::UseCustomValidated,
-        (T::CustomSource, false | true) => O::ContinueWithoutApq,
-        (T::None, true) => O::UseApqHit,
-        (T::None, false) => O::PendingApqRegister,
+    match trusted {
+        T::ManifestValidated => O::UseManifestValidated,
+        T::ManifestCold => O::WarmManifestSlot,
+        T::CustomValidated => O::UseCustomValidated,
+        T::CustomSource => O::ContinueWithoutApq,
+        T::None => {
+            if apq_hit {
+                O::UseApqHit
+            } else {
+                O::PendingApqRegister
+            }
+        }
     }
 }
 
@@ -1334,18 +1398,22 @@ pub(crate) const fn validate_stage_action(
     state: PersistedStateKind,
 ) -> ValidateStageAction {
     use PersistedStateKind as S;
-    match (inner_ok, within_max_depth, state) {
-        (true, true, S::PendingApqRegister) => ValidateStageAction::StageApq,
-        (true, true, S::PendingManifestCache) => ValidateStageAction::StageManifest,
-        (true, true, S::ValidatedHit)
-        | (
-            false,
-            false | true,
-            S::ValidatedHit | S::PendingApqRegister | S::PendingManifestCache,
-        )
-        | (true, false, S::ValidatedHit | S::PendingApqRegister | S::PendingManifestCache) => {
-            ValidateStageAction::None
+    match state {
+        S::PendingApqRegister => {
+            if inner_ok && within_max_depth {
+                ValidateStageAction::StageApq
+            } else {
+                ValidateStageAction::None
+            }
         }
+        S::PendingManifestCache => {
+            if inner_ok && within_max_depth {
+                ValidateStageAction::StageManifest
+            } else {
+                ValidateStageAction::None
+            }
+        }
+        S::ValidatedHit => ValidateStageAction::None,
     }
 }
 
@@ -1366,12 +1434,22 @@ pub(crate) const fn validate_commit_action(
     staged: ValidateStageAction,
 ) -> ValidateCommitAction {
     use ValidateStageAction as S;
-    match (outer_chain_ok, staged) {
-        (true, S::StageApq) => ValidateCommitAction::CommitApq,
-        (true, S::StageManifest) => ValidateCommitAction::CommitManifest,
-        (true, S::None) | (false, S::None | S::StageApq | S::StageManifest) => {
-            ValidateCommitAction::Discard
+    match staged {
+        S::StageApq => {
+            if outer_chain_ok {
+                ValidateCommitAction::CommitApq
+            } else {
+                ValidateCommitAction::Discard
+            }
         }
+        S::StageManifest => {
+            if outer_chain_ok {
+                ValidateCommitAction::CommitManifest
+            } else {
+                ValidateCommitAction::Discard
+            }
+        }
+        S::None => ValidateCommitAction::Discard,
     }
 }
 

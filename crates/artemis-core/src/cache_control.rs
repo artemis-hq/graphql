@@ -538,21 +538,23 @@ pub(crate) const fn cache_control_transition(
     use CacheControlAction as A;
     use CacheControlEvent as E;
     use CacheControlPhase as P;
-    match (phase, event) {
-        (P::Absent | P::Recording, E::ExecuteStartTrackable) => (P::Recording, A::Open),
-        (P::Recording, E::ExecuteStartIgnored | E::ExecuteEndSuppressed | E::ExecuteCancelled) => {
-            (P::Absent, A::Discard)
-        }
-        (P::Recording, E::RecordField) => (P::Recording, A::Record),
-        (P::Recording, E::ExecuteEndEligible) => (P::Absent, A::Emit),
-        (
-            P::Absent,
+    match phase {
+        P::Absent => match event {
+            E::ExecuteStartTrackable => (P::Recording, A::Open),
             E::ExecuteStartIgnored
             | E::RecordField
             | E::ExecuteEndEligible
             | E::ExecuteEndSuppressed
-            | E::ExecuteCancelled,
-        ) => (P::Absent, A::Ignore),
+            | E::ExecuteCancelled => (P::Absent, A::Ignore),
+        },
+        P::Recording => match event {
+            E::ExecuteStartTrackable => (P::Recording, A::Open),
+            E::ExecuteStartIgnored | E::ExecuteEndSuppressed | E::ExecuteCancelled => {
+                (P::Absent, A::Discard)
+            }
+            E::RecordField => (P::Recording, A::Record),
+            E::ExecuteEndEligible => (P::Absent, A::Emit),
+        },
     }
 }
 
@@ -601,10 +603,14 @@ pub(crate) const fn header_merge_transition(
     use HeaderMergeAction as A;
     use HeaderMergeEvent as E;
     use HeaderMergePhase as P;
-    match (phase, event) {
-        (P::NoExisting | P::Mergeable, E::PluginForm) => (P::Mergeable, A::Restrict),
-        (P::NoExisting | P::Mergeable | P::Custom, E::NonPluginForm)
-        | (P::Custom, E::PluginForm) => (P::Custom, A::Preserve),
+    match phase {
+        P::NoExisting | P::Mergeable => match event {
+            E::PluginForm => (P::Mergeable, A::Restrict),
+            E::NonPluginForm => (P::Custom, A::Preserve),
+        },
+        P::Custom => match event {
+            E::PluginForm | E::NonPluginForm => (P::Custom, A::Preserve),
+        },
     }
 }
 
@@ -634,11 +640,22 @@ pub(crate) const fn header_emit_decision(
 ) -> HeaderEmitAction {
     use HeaderEmitAction as A;
     use HeaderMergePhase as P;
-    match (phase, max_age_is_zero, allow_zero_max_age) {
-        (P::Custom, false | true, false | true) | (P::NoExisting, true, false) => A::LeaveUntouched,
-        (P::NoExisting | P::Mergeable, false, false | true)
-        | (P::NoExisting | P::Mergeable, true, true) => A::WriteMerged,
-        (P::Mergeable, true, false) => A::RemoveExisting,
+    match phase {
+        P::Custom => A::LeaveUntouched,
+        P::NoExisting => {
+            if max_age_is_zero && !allow_zero_max_age {
+                A::LeaveUntouched
+            } else {
+                A::WriteMerged
+            }
+        }
+        P::Mergeable => {
+            if max_age_is_zero && !allow_zero_max_age {
+                A::RemoveExisting
+            } else {
+                A::WriteMerged
+            }
+        }
     }
 }
 
