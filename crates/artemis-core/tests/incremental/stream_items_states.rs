@@ -441,7 +441,7 @@ async fn finalize_list_detached_checks_cancellation_before_stage2() {
 
     // Pure detached (2 items)
     let mut req =
-        ExecutionRequest::new("{ items { id tag } }").timeout(Some(Duration::from_millis(10)));
+        ExecutionRequest::new("{ items { id tag } }").timeout(Some(Duration::from_millis(80)));
     req.root_value =
         Value::from_json(r#"{"items": [{"id": "0"}, {"id": "1"}]}"#).expect("valid json");
     let resp = execute(&schema, req).await;
@@ -455,7 +455,7 @@ async fn finalize_list_detached_checks_cancellation_before_stage2() {
     // Single detached (1 item)
     serialize_calls.store(0, Ordering::SeqCst);
     let mut req1 =
-        ExecutionRequest::new("{ items { id tag } }").timeout(Some(Duration::from_millis(10)));
+        ExecutionRequest::new("{ items { id tag } }").timeout(Some(Duration::from_millis(80)));
     req1.root_value = Value::from_json(r#"{"items": [{"id": "0"}]}"#).expect("valid json");
     let resp1 = execute(&schema, req1).await;
     assert!(
@@ -478,7 +478,7 @@ async fn finalize_list_mixed_detached_checks_cancellation_before_stage2() {
     let schema = build_cancel_stage2_schema(&serialize_calls, true);
 
     let mut req = ExecutionRequest::new("{ items { id tag extra } }")
-        .timeout(Some(Duration::from_millis(10)));
+        .timeout(Some(Duration::from_millis(80)));
     req.root_value =
         Value::from_json(r#"{"items": [{"id": "0"}, {"id": "1"}]}"#).expect("valid json");
     let resp = execute(&schema, req).await;
@@ -501,7 +501,7 @@ async fn await_stream_items_pending_checks_cancellation_before_stage2() {
 
     // 1. `OneDetached` (1 item)
     let mut req_one = ExecutionRequest::new("{ items @stream(initialCount: 2) { id tag } }")
-        .timeout(Some(Duration::from_millis(10)));
+        .timeout(Some(Duration::from_millis(80)));
     req_one.root_value = Value::from_json(r#"{"items": [{"id": "0"}]}"#).expect("valid json");
     let outcome_one = execute_incremental(&schema, req_one).await;
     match outcome_one {
@@ -523,7 +523,7 @@ async fn await_stream_items_pending_checks_cancellation_before_stage2() {
     // 2. `ManyDetached` pure detached (2 items)
     serialize_calls.store(0, Ordering::SeqCst);
     let mut req_many = ExecutionRequest::new("{ items @stream(initialCount: 2) { id tag } }")
-        .timeout(Some(Duration::from_millis(10)));
+        .timeout(Some(Duration::from_millis(80)));
     req_many.root_value =
         Value::from_json(r#"{"items": [{"id": "0"}, {"id": "1"}]}"#).expect("valid json");
     let outcome_many = execute_incremental(&schema, req_many).await;
@@ -548,7 +548,7 @@ async fn await_stream_items_pending_checks_cancellation_before_stage2() {
     let mixed_schema = build_cancel_stage2_schema(&serialize_calls, true);
     let mut req_mixed =
         ExecutionRequest::new("{ items @stream(initialCount: 2) { id tag extra } }")
-            .timeout(Some(Duration::from_millis(10)));
+            .timeout(Some(Duration::from_millis(80)));
     req_mixed.root_value =
         Value::from_json(r#"{"items": [{"id": "0"}, {"id": "1"}]}"#).expect("valid json");
     let outcome_mixed = execute_incremental(&mixed_schema, req_mixed).await;

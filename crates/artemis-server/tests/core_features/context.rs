@@ -222,19 +222,19 @@ fn application_data_is_shared_across_requests() {
     assert_eq!(db.calls.load(Ordering::SeqCst), 3);
 }
 
-#[test]
-fn server_and_execute_future_are_send_and_sync() {
-    fn assert_send<T: Send>(_: &T) {}
-    fn assert_send_sync<T: Send + Sync>() {}
-    fn assert_static<T: 'static>() {}
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    const fn assert_static<T: 'static>() {}
+    fn assert_execute_future_is_send(server: &Server, req: Request) {
+        fn assert_send<T: Send>(_: &T) {}
+        let fut = server.execute(req);
+        assert_send(&fut);
+    }
     assert_send_sync::<Server>();
     assert_send_sync::<ContextData>();
     assert_static::<ContextData>();
-    let server = server();
-    let fut = server.execute(Request::new("{ locale }"));
-    assert_send(&fut);
-    drop(fut);
-}
+    let _ = assert_execute_future_is_send;
+};
 
 #[test]
 fn concurrent_requests_see_their_own_data() {

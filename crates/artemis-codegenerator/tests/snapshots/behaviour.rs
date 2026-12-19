@@ -1113,7 +1113,7 @@ impl<T> Resolvers for T where
 /// Add the schema to `builder`: its SDL, the coercions of its custom scalars, and the fields with arguments served by the default property resolver (`Config::property`).
 pub fn register_schema(builder: ServerBuilder) -> ServerBuilder {
     builder
-        .sdl_named("behaviour.graphql", r#"# Executed by tests/behaviour.rs through the generated traits.
+        .sdl_named("behaviour.graphql", r#"# Executed by tests/suite/behaviour.rs through the generated traits.
 
 scalar Json
 

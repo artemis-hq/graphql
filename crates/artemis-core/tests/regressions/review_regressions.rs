@@ -823,7 +823,7 @@ async fn borrowed_all_leaf_list_null_item_bubbling_matrix() {
 }
 
 struct DeadlineTriggerItem {
-    sleep_ms: u64,
+    deadline: Option<Arc<std::sync::Mutex<Option<std::time::Instant>>>>,
     reached: Option<Arc<AtomicBool>>,
 }
 
@@ -834,11 +834,12 @@ impl TypedObject for DeadlineTriggerItem {
 
     fn field(&self, name: &str) -> Option<ObjectField<'_>> {
         if name == "id" {
-            if self.sleep_ms > 0 {
-                std::thread::sleep(Duration::from_millis(self.sleep_ms));
-            }
             if let Some(flag) = &self.reached {
                 flag.store(true, Ordering::SeqCst);
+            }
+            if let Some(slot) = &self.deadline {
+                let deadline = *slot.lock().unwrap();
+                crate::common::sleep_past_deadline(deadline);
             }
             return Some(ObjectField::Value(&Value::Null));
         }
@@ -859,6 +860,8 @@ impl TypedObject for DeadlineTriggerItem {
 }
 
 struct DeadlineTriggerScalar {
+    deadline: Arc<std::sync::Mutex<Option<std::time::Instant>>>,
+    trigger_reached: Arc<AtomicBool>,
     reached: Arc<AtomicBool>,
 }
 
@@ -866,7 +869,9 @@ impl ScalarCoercer for DeadlineTriggerScalar {
     fn serialize(&self, value: &Value) -> Result<Value, FieldError> {
         match value {
             Value::String(s) if s == "SLEEP" => {
-                std::thread::sleep(Duration::from_millis(15));
+                self.trigger_reached.store(true, Ordering::SeqCst);
+                let deadline = *self.deadline.lock().unwrap();
+                crate::common::sleep_past_deadline(deadline);
                 Ok(Value::from("slept"))
             }
             Value::String(s) if s == "AFTER" => {
@@ -898,12 +903,16 @@ async fn borrowed_all_leaf_list_cancellation_aborts_mid_loop() {
         type PlainItem { id: ID! tag: Trigger }
     ";
 
+    let deadline_slot = Arc::new(std::sync::Mutex::new(None));
+    let scalar_trigger_reached = Arc::new(AtomicBool::new(false));
     let scalar_reached = Arc::new(AtomicBool::new(false));
     let schema = SchemaBuilder::new()
         .add_sdl(sdl)
         .scalar_coercer(
             "Trigger",
             DeadlineTriggerScalar {
+                deadline: Arc::clone(&deadline_slot),
+                trigger_reached: Arc::clone(&scalar_trigger_reached),
                 reached: Arc::clone(&scalar_reached),
             },
         )
@@ -912,15 +921,16 @@ async fn borrowed_all_leaf_list_cancellation_aborts_mid_loop() {
 
     // Case 1: `SharedSlice` items with a `TypedObject` deadline trigger at
     // index 64 and a sentinel at index 128 (crossing the every-64 cancel check).
+    let typed_trigger_reached = Arc::new(AtomicBool::new(false));
     let typed_reached = Arc::new(AtomicBool::new(false));
     let fast_item = Value::object([("id", Value::from("ok")), ("name", Value::from("n"))]);
     let mut mixed_items: Vec<Value> = vec![fast_item; 200];
     mixed_items[64] = Value::Typed(Arc::new(DeadlineTriggerItem {
-        sleep_ms: 15,
-        reached: None,
+        deadline: Some(Arc::clone(&deadline_slot)),
+        reached: Some(Arc::clone(&typed_trigger_reached)),
     }));
     mixed_items[128] = Value::Typed(Arc::new(DeadlineTriggerItem {
-        sleep_ms: 0,
+        deadline: None,
         reached: Some(Arc::clone(&typed_reached)),
     }));
     let mixed_list = Value::List(mixed_items);
@@ -941,10 +951,17 @@ async fn borrowed_all_leaf_list_cancellation_aborts_mid_loop() {
     ]);
 
     for q in ["{ items { id name } }", "{ wrap { items { id name } } }"] {
+        typed_trigger_reached.store(false, Ordering::SeqCst);
         typed_reached.store(false, Ordering::SeqCst);
-        let mut req = ExecutionRequest::new(q).timeout(Some(Duration::from_millis(5)));
+        let deadline = std::time::Instant::now() + Duration::from_millis(80);
+        *deadline_slot.lock().unwrap() = Some(deadline);
+        let mut req = ExecutionRequest::new(q).deadline(Some(deadline));
         req.root_value = root.clone();
         let resp = execute(&schema, req).await;
+        assert!(
+            typed_trigger_reached.load(Ordering::SeqCst),
+            "{q}: expected list loop to reach deadline trigger at idx 64 before timing out"
+        );
         assert!(
             is_timeout_response(&resp),
             "{q}: expected timeout response, got {resp:?}"
@@ -959,10 +976,17 @@ async fn borrowed_all_leaf_list_cancellation_aborts_mid_loop() {
         "{ plainItems { id tag } }",
         "{ plainWrap { plainItems { id tag } } }",
     ] {
+        scalar_trigger_reached.store(false, Ordering::SeqCst);
         scalar_reached.store(false, Ordering::SeqCst);
-        let mut req = ExecutionRequest::new(q).timeout(Some(Duration::from_millis(5)));
+        let deadline = std::time::Instant::now() + Duration::from_millis(80);
+        *deadline_slot.lock().unwrap() = Some(deadline);
+        let mut req = ExecutionRequest::new(q).deadline(Some(deadline));
         req.root_value = root.clone();
         let resp = execute(&schema, req).await;
+        assert!(
+            scalar_trigger_reached.load(Ordering::SeqCst),
+            "{q}: expected list loop to reach scalar deadline trigger at idx 64 before timing out"
+        );
         assert!(
             is_timeout_response(&resp),
             "{q}: expected timeout response, got {resp:?}"

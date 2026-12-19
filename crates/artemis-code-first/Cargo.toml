@@ -9,6 +9,7 @@ repository.workspace = true
 readme = "README.md"
 keywords = ["graphql", "federation", "code-first", "schema", "macros"]
 categories = ["web-programming", "asynchronous"]
+exclude = ["spec/"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -36,19 +37,7 @@ tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync
 trybuild = { workspace = true }
 
 [[test]]
-name = "code_first"
-required-features = ["macros"]
-
-[[test]]
-name = "extractors"
-required-features = ["macros"]
-
-[[test]]
-name = "hybrid"
-required-features = ["macros"]
-
-[[test]]
-name = "local_context"
+name = "macros"
 required-features = ["macros"]
 
 [[test]]

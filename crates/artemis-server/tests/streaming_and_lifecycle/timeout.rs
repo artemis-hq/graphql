@@ -33,6 +33,18 @@ impl Timer for TokioTimer {
     }
 }
 
+/// Block the current thread until wall-clock time reaches or passes `deadline`.
+///
+/// Synchronous cooperative-cancellation tests check `Instant::now() >= deadline`,
+/// so looping on the remaining duration guarantees expiry without flaky sleep
+/// races.
+fn sleep_past_deadline(deadline: Option<Instant>) {
+    let deadline = deadline.expect("timeout deadline configured");
+    while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+        std::thread::sleep(rem.saturating_add(Duration::from_millis(1)));
+    }
+}
+
 #[tokio::test]
 async fn async_resolver_is_dropped_immediately_on_timeout() {
     let dropped = Arc::new(AtomicBool::new(false));
@@ -40,7 +52,7 @@ async fn async_resolver_is_dropped_immediately_on_timeout() {
 
     let server = Server::builder()
         .sdl("type Query { slow: String! }")
-        .timeout(Some(Duration::from_millis(30)))
+        .timeout(Some(Duration::from_millis(100)))
         .query("slow", move |_| {
             let flag = DropFlag(Arc::clone(&d));
             async move {
@@ -52,7 +64,7 @@ async fn async_resolver_is_dropped_immediately_on_timeout() {
         .build()
         .unwrap();
 
-    assert_eq!(server.timeout(), Some(Duration::from_millis(30)));
+    assert_eq!(server.timeout(), Some(Duration::from_millis(100)));
     let start = Instant::now();
     let resp = server.execute(Request::new("{ slow }")).await;
     assert!(start.elapsed() < Duration::from_secs(2));
@@ -81,7 +93,8 @@ async fn custom_timer_supports_tokio_timer_and_drops_all_siblings() {
 
     let server = Server::builder()
         .sdl("type Query { a: String! b: String! }")
-        .timeout(Some(Duration::from_millis(30)))
+        // Virtual time, but cooperative checks read the real clock: stay generous.
+        .timeout(Some(Duration::from_secs(1)))
         .timer(TokioTimer)
         .query("a", move |_| {
             let guard = DropCounter(Arc::clone(&d1));
@@ -117,11 +130,11 @@ async fn serial_mutation_aborts_before_starting_subsequent_fields() {
     // Sync m1 exceeds timeout -> sync m2 must never run.
     let server = Server::builder()
         .sdl("type Query { ok: Boolean } type Mutation { m1: Int! m2: Int! }")
-        .timeout(Some(Duration::from_millis(25)))
+        .timeout(Some(Duration::from_millis(100)))
         .query("ok", |_| Ok(true))
-        .mutation("m1", move |_| {
+        .mutation("m1", move |ctx| {
             m1_flag.store(true, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(45));
+            sleep_past_deadline(ctx.deadline());
             Ok(1)
         })
         .mutation("m2", move |_| {
@@ -135,13 +148,18 @@ async fn serial_mutation_aborts_before_starting_subsequent_fields() {
     assert!(is_timeout_response(&resp));
     assert!(m1_ran.load(Ordering::SeqCst));
     assert!(!m2_ran.load(Ordering::SeqCst));
+}
 
+#[tokio::test(start_paused = true)]
+async fn serial_async_mutation_aborts_before_starting_subsequent_fields() {
     // Async m1 times out mid-flight -> m2 must never run.
     let m2_async_ran = Arc::new(AtomicBool::new(false));
     let m2_async_flag = Arc::clone(&m2_async_ran);
     let server = Server::builder()
         .sdl("type Query { ok: Boolean } type Mutation { m1: Int! m2: Int! }")
-        .timeout(Some(Duration::from_millis(25)))
+        // Virtual time, but cooperative checks read the real clock: stay generous.
+        .timeout(Some(Duration::from_secs(1)))
+        .timer(TokioTimer)
         .query("ok", |_| Ok(true))
         .mutation("m1", |_| async {
             tokio::time::sleep(Duration::from_secs(5)).await;
@@ -168,9 +186,9 @@ async fn sync_parallel_fields_and_lists_abort_cooperatively() {
 
     let server = Server::builder()
         .sdl("type Query { a: Int! b: Int! items: [Item!]! } type Item { val: Int! }")
-        .timeout(Some(Duration::from_millis(25)))
-        .query("a", |_| {
-            std::thread::sleep(Duration::from_millis(45));
+        .timeout(Some(Duration::from_millis(100)))
+        .query("a", |ctx| {
+            sleep_past_deadline(ctx.deadline());
             Ok(1)
         })
         .query("b", move |_| {
@@ -182,9 +200,10 @@ async fn sync_parallel_fields_and_lists_abort_cooperatively() {
                 .map(|i| Value::object([("id", Value::Int(i))]))
                 .collect::<Vec<_>>())
         })
-        .resolver("Item", "val", move |_| {
-            items_counter.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(10));
+        .resolver("Item", "val", move |ctx| {
+            if items_counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                sleep_past_deadline(ctx.deadline());
+            }
             Ok(1)
         })
         .build()
@@ -236,7 +255,8 @@ async fn dataloader_batch_is_aborted_mid_flight_on_timeout() {
 
     let server = Server::builder()
         .sdl("type Query { books: [Book!]! } type Book { id: Int! author: String }")
-        .timeout(Some(Duration::from_millis(30)))
+        // Virtual time, but cooperative checks read the real clock: stay generous.
+        .timeout(Some(Duration::from_secs(1)))
         .timer(TokioTimer)
         .loader(loader)
         .query("books", |_| {
@@ -258,23 +278,22 @@ async fn dataloader_batch_is_aborted_mid_flight_on_timeout() {
     assert!(dropped.load(Ordering::SeqCst));
 }
 
-#[tokio::test]
-async fn federation_entities_abort_async_and_sync_on_timeout() {
+#[tokio::test(start_paused = true)]
+async fn federation_async_entities_abort_on_timeout() {
     let dropped = Arc::new(AtomicBool::new(false));
     let d = Arc::clone(&dropped);
-    let sync_calls = Arc::new(AtomicUsize::new(0));
-    let sc = Arc::clone(&sync_calls);
 
     let sdl = r#"
         extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
         type Query { ok: Boolean }
         type Slow @key(fields: "id") { id: ID! }
-        type SyncSlow @key(fields: "id") { id: ID! }
     "#;
 
     let server = Server::builder()
         .sdl(sdl)
-        .timeout(Some(Duration::from_millis(30)))
+        // Virtual time, but cooperative checks read the real clock: stay generous.
+        .timeout(Some(Duration::from_secs(1)))
+        .timer(TokioTimer)
         .query("ok", |_| Ok(true))
         .entity("Slow", move |ctx, rep| {
             assert!(ctx.deadline().is_some());
@@ -286,12 +305,6 @@ async fn federation_entities_abort_async_and_sync_on_timeout() {
                 tokio::time::sleep(Duration::from_secs(10)).await;
                 Ok(Value::Null)
             }
-        })
-        .entity("SyncSlow", move |_ctx, rep| {
-            sc.fetch_add(1, Ordering::SeqCst);
-            std::thread::sleep(Duration::from_millis(20));
-            let id = rep.get("id").cloned().unwrap_or(Value::Null);
-            Ok(Value::object([("id", id)]))
         })
         .build()
         .unwrap();
@@ -311,6 +324,32 @@ async fn federation_entities_abort_async_and_sync_on_timeout() {
         .await;
     assert!(is_timeout_response(&resp));
     assert!(dropped.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn federation_sync_entities_abort_on_timeout() {
+    let sync_calls = Arc::new(AtomicUsize::new(0));
+    let sc = Arc::clone(&sync_calls);
+
+    let sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        type Query { ok: Boolean }
+        type SyncSlow @key(fields: "id") { id: ID! }
+    "#;
+
+    let server = Server::builder()
+        .sdl(sdl)
+        .timeout(Some(Duration::from_millis(100)))
+        .query("ok", |_| Ok(true))
+        .entity("SyncSlow", move |ctx, rep| {
+            if sc.fetch_add(1, Ordering::SeqCst) == 0 {
+                sleep_past_deadline(ctx.deadline());
+            }
+            let id = rep.get("id").cloned().unwrap_or(Value::Null);
+            Ok(Value::object([("id", id)]))
+        })
+        .build()
+        .unwrap();
 
     // Sync entity loop aborts mid-batch once deadline expires.
     let sync_reps = Value::List(
@@ -343,7 +382,8 @@ async fn ctx_cancellation_notifies_spawned_tasks_on_timeout_and_disconnect() {
 
     let server = Server::builder()
         .sdl("type Query { work: String! }")
-        .timeout(Some(Duration::from_millis(30)))
+        // Virtual time, but cooperative checks read the real clock: stay generous.
+        .timeout(Some(Duration::from_secs(1)))
         .timer(TokioTimer)
         .query("work", move |ctx| {
             let cancel = ctx.cancellation().expect("cancellation present").clone();
@@ -454,12 +494,14 @@ impl Instrumentation for TraceInst {
     }
 }
 
-#[tokio::test]
-async fn instrumentation_runs_cancelled_hooks_inner_to_outer_on_timeout() {
+#[tokio::test(start_paused = true)]
+async fn instrumentation_runs_cancelled_hooks_inner_to_outer_on_async_timeout() {
     let events = Arc::new(Mutex::new(Vec::new()));
     let server = Server::builder()
-        .sdl("type Query { slowAsync: Int! slowSync: Int! nextSync: Int! }")
-        .timeout(Some(Duration::from_millis(25)))
+        .sdl("type Query { slowAsync: Int! }")
+        // Virtual time, but cooperative checks read the real clock: stay generous.
+        .timeout(Some(Duration::from_secs(1)))
+        .timer(TokioTimer)
         .instrumentation(TraceInst {
             name: "outer",
             events: Arc::clone(&events),
@@ -473,15 +515,9 @@ async fn instrumentation_runs_cancelled_hooks_inner_to_outer_on_timeout() {
             tokio::time::sleep(Duration::from_secs(10)).await;
             Ok(1)
         })
-        .query("slowSync", |_| {
-            std::thread::sleep(Duration::from_millis(45));
-            Ok(1)
-        })
-        .query("nextSync", |_| Ok(2))
         .build()
         .unwrap();
 
-    // 1. Async timeout
     let resp = server.execute(Request::new("{ slowAsync }")).await;
     assert!(is_timeout_response(&resp));
     assert_eq!(
@@ -497,9 +533,31 @@ async fn instrumentation_runs_cancelled_hooks_inner_to_outer_on_timeout() {
             "outer:req_cancel",
         ]
     );
+}
 
-    // 2. Sync cooperative timeout
-    events.lock().unwrap().clear();
+#[tokio::test]
+async fn instrumentation_runs_cancelled_hooks_inner_to_outer_on_sync_timeout() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let server = Server::builder()
+        .sdl("type Query { slowSync: Int! nextSync: Int! }")
+        .timeout(Some(Duration::from_millis(100)))
+        .instrumentation(TraceInst {
+            name: "outer",
+            events: Arc::clone(&events),
+        })
+        .instrumentation(TraceInst {
+            name: "inner",
+            events: Arc::clone(&events),
+        })
+        .instrumentation(FieldTimingInstrumentation::new(true))
+        .query("slowSync", |ctx| {
+            sleep_past_deadline(ctx.deadline());
+            Ok(1)
+        })
+        .query("nextSync", |_| Ok(2))
+        .build()
+        .unwrap();
+
     let resp = server.execute(Request::new("{ slowSync nextSync }")).await;
     assert!(is_timeout_response(&resp));
     assert_eq!(
@@ -544,9 +602,9 @@ async fn per_request_timeout_and_zero_duration_and_persisted_fast_path() {
     assert!(is_timeout_response(&resp));
     assert!(!ran.load(Ordering::SeqCst));
 
-    // Per-request timeout tightens the 30s server timeout to 25ms.
+    // Per-request timeout tightens the 30s server timeout to 1s (virtual).
     let resp = server
-        .execute(Request::new("{ slow }").timeout(Duration::from_millis(25)))
+        .execute(Request::new("{ slow }").timeout(Duration::from_secs(1)))
         .await;
     assert!(is_timeout_response(&resp));
     assert!(ran.load(Ordering::SeqCst));
@@ -578,7 +636,8 @@ async fn incremental_defer_and_stream_abort_mid_stream_on_timeout() {
     let server = Server::builder()
         .sdl("type Query { fast: String! slow: String! nums: [Int!]! }")
         .incremental_delivery(true)
-        .timeout(Some(Duration::from_millis(35)))
+        // Virtual time, but cooperative checks read the real clock: stay generous.
+        .timeout(Some(Duration::from_secs(1)))
         .timer(TokioTimer)
         .query("fast", |_| Ok("now"))
         .query("slow", move |_| {
@@ -661,7 +720,8 @@ async fn subscription_setup_and_events_respect_timeout_without_killing_idle_stre
 
     let server = Server::builder()
         .sdl("type Query { ok: Boolean } type Subscription { hangSetup: Int! ticks: Tick! } type Tick { id: Int! detail: String! }")
-        .timeout(Some(Duration::from_millis(35)))
+        // Virtual time, but cooperative checks read the real clock: stay generous.
+        .timeout(Some(Duration::from_secs(1)))
         .timer(TokioTimer)
         .query("ok", |_| Ok(true))
         .subscription("hangSetup", move |_| {
@@ -711,8 +771,8 @@ async fn subscription_setup_and_events_respect_timeout_without_killing_idle_stre
         .await
         .expect("subscribed");
 
-    // Wait longer than the 35ms timeout with no events arriving: stream must stay alive!
-    tokio::time::sleep(Duration::from_millis(75)).await;
+    // Wait longer than the 1s timeout with no events arriving: stream must stay alive!
+    tokio::time::sleep(Duration::from_millis(2_100)).await;
     tx.send(1).unwrap();
     let e1 = sub.next().await.expect("first event after idle wait");
     assert_eq!(
@@ -750,7 +810,8 @@ async fn execute_document_enforces_timeout() {
         .unwrap();
     let doc = artemis_parser::parse("{ slow }").into_result().unwrap();
     let req = ExecutionRequest::new("{ slow }")
-        .timeout(Some(Duration::from_millis(25)))
+        // Virtual time, but cooperative checks read the real clock: stay generous.
+        .timeout(Some(Duration::from_secs(1)))
         .timer(TokioTimer);
     let resp = execute_document(&schema, &doc, &req).await;
     assert!(is_timeout_response(&resp));

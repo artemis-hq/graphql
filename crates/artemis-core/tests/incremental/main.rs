@@ -8,12 +8,17 @@ use std::ops::Deref;
 use artemis_core::incremental::__private::IncrementalPathProbe;
 use artemis_core::{ExecutionRequest, Schema, StreamResult};
 
+#[path = "../common/mod.rs"]
+mod common;
+
 mod equivalence;
 mod fast_path_regressions;
 mod harness;
 mod null_propagation_siblings;
 mod random;
+mod resolver_registry;
 mod stream_items_states;
+mod stream_timeout_states;
 mod validation;
 
 #[allow(clippy::result_large_err)]

@@ -889,7 +889,7 @@ mod invalid_messages {
 }
 
 /// Regression tests for implicit-state / budget-yield / unpolled-signal bugs
-/// found by `spec/asis/WsDriverBudgetAsIs.tla` (W-3, W-4, W-5).
+/// (`spec/WsDriverPoll.tla`, W-3, W-4, W-5).
 mod budget_and_signals {
     use std::convert::Infallible;
     use std::pin::Pin;

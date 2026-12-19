@@ -1,0 +1,608 @@
+//! Regression tests for the implicit-state bugs found by model-checking
+//! `artemis-federation` (see `spec/README.md`). Each test failed before its fix.
+
+use crate::common;
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use artemis_core::{BoxFuture, FieldError, PathSegment, ResolvedValue, Value};
+use artemis_federation::{
+    DiagnosticCode, EntityBatchResult, EntityContext, EntityResolver, FederationError,
+    Representation, RepresentationEntityResolver, Subgraph, SubgraphBuilder,
+};
+use common::{reps, run};
+
+fn build(sdl: &str) -> Result<Subgraph, FederationError> {
+    SubgraphBuilder::new()
+        .add_sdl(sdl)
+        .entity_resolver_impl("P", RepresentationEntityResolver)
+        .build()
+}
+
+fn assert_link_usage_error(sdl: &str, needle: &str) {
+    match build(sdl) {
+        Ok(s) => panic!(
+            "accepted as federation {:?}; entities: {:?}",
+            s.metadata().spec.version(),
+            s.metadata().entities.keys().collect::<Vec<_>>()
+        ),
+        Err(err) => {
+            assert!(
+                err.has(DiagnosticCode::InvalidLinkDirectiveUsage),
+                "unexpected errors: {err}"
+            );
+            assert!(err.to_string().contains(needle), "{err}");
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// L-1 (LinkResolutionAsIs.tla, NoIgnoredSpecLink): a federation @link written
+// with a directive name other than the link directive was skipped silently,
+// and the subgraph was built as federation v1 (its renamed @key was ignored).
+// ---------------------------------------------------------------------------
+
+#[test]
+fn federation_link_under_the_wrong_directive_name_is_an_error() {
+    // The link spec is linked as @lk, then federation is linked with @link.
+    assert_link_usage_error(
+        r#"
+        extend schema
+          @lk(url: "https://specs.apollo.dev/link/v1.0", as: "lk")
+          @link(url: "https://specs.apollo.dev/federation/v2.3", import: [{ name: "@key", as: "@primaryKey" }])
+        type Query { a: Int }
+        type P @primaryKey(fields: "id") { id: ID! }
+        "#,
+        "@link",
+    );
+}
+
+#[test]
+fn federation_link_without_the_link_directive_is_an_error() {
+    // Shortest trace: one application, named @lk, with no link-spec bootstrap.
+    assert_link_usage_error(
+        r#"
+        extend schema @lk(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        type Query { a: Int }
+        type P @key(fields: "id") { id: ID! }
+        "#,
+        "@lk",
+    );
+}
+
+// ---------------------------------------------------------------------------
+// L-2 (LinkResolutionAsIs.tla, LinkNameMatchesNamespace): the link directive
+// took the name of whichever application linked the link spec, ignoring its
+// `as:`, so the link directive and the link spec's namespace disagreed.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn link_spec_application_must_use_its_own_as_name() {
+    // `as: "lk"` renames the link directive to @lk, so the federation link
+    // written as @lk was skipped and the schema was built as federation v1.
+    assert_link_usage_error(
+        r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/link/v1.0", as: "lk")
+          @lk(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        type Query { a: Int }
+        type P @key(fields: "id") { id: ID! }
+        "#,
+        "as: \"lk\"",
+    );
+    // Without `as:` the link directive is @link; generated
+    // `directive @lk(..., for: link__Purpose)` mixed the two names.
+    assert_link_usage_error(
+        r#"
+        extend schema
+          @lk(url: "https://specs.apollo.dev/link/v1.0")
+          @lk(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        type Query { a: Int }
+        type P @key(fields: "id") { id: ID! }
+        "#,
+        "@lk",
+    );
+}
+
+#[test]
+fn consistently_renamed_link_directive_still_works() {
+    let s = build(
+        r#"
+        extend schema
+          @lk(url: "https://specs.apollo.dev/link/v1.0", as: "lk")
+          @lk(url: "https://specs.apollo.dev/federation/v2.3", import: [{ name: "@key", as: "@primaryKey" }])
+        type Query { a: Int }
+        type P @primaryKey(fields: "id") { id: ID! }
+        "#,
+    )
+    .expect("valid subgraph");
+    assert!(s.metadata().spec.is_v2());
+    assert_eq!(s.metadata().spec.link_directive_name(), "lk");
+    assert!(s.metadata().entity("P").is_some());
+}
+
+// ---------------------------------------------------------------------------
+// E-1 (EntitiesAsIs.tla, ResultTypeMatches): a batch result was slotted back
+// without checking that its __typename is a possible type of the
+// representation's type, so a representation of one entity resolved as
+// another.
+// ---------------------------------------------------------------------------
+
+const ENTITY_SDL: &str = r#"
+extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+type Query { a: Int }
+type P @key(fields: "id") { id: ID! }
+type U @key(fields: "id") { id: ID! name: String }
+interface Node @key(fields: "id") { id: ID! }
+type N1 implements Node @key(fields: "id") { id: ID! }
+"#;
+
+const Q: &str = "query($representations: [_Any!]!) { _entities(representations: $representations) { __typename ... on U { name } } }";
+
+fn returns_a_user() -> Value {
+    Value::object([
+        ("__typename", Value::from("U")),
+        ("id", Value::from("1")),
+        ("name", Value::from("not a P")),
+    ])
+}
+
+fn entity_subgraph() -> Subgraph {
+    SubgraphBuilder::new()
+        .add_sdl(ENTITY_SDL)
+        .sync_entity_resolver("P", |_, _| Ok(returns_a_user()))
+        .sync_entity_resolver("Node", |_, _| Ok(returns_a_user()))
+        .entity_resolver_impl("U", RepresentationEntityResolver)
+        .entity_resolver_impl("N1", RepresentationEntityResolver)
+        .build()
+        .expect("valid subgraph")
+}
+
+fn assert_slot_failed(representation: &str, needle: &str) {
+    let subgraph = entity_subgraph();
+    let response = run(subgraph.schema(), Q, Some(&reps(representation)));
+    assert_eq!(
+        response.data.unwrap().to_json_string(),
+        r#"{"_entities":[null]}"#,
+        "errors: {:?}",
+        response.errors
+    );
+    assert_eq!(response.errors.len(), 1, "{:?}", response.errors);
+    assert!(
+        response.errors[0].message.contains(needle),
+        "{}",
+        response.errors[0].message
+    );
+    assert_eq!(
+        response.errors[0].path,
+        vec![
+            PathSegment::Field("_entities".to_owned()),
+            PathSegment::Index(0)
+        ]
+    );
+}
+
+#[test]
+fn object_entity_cannot_resolve_to_another_entity_type() {
+    assert_slot_failed(r#"[{ __typename: "P", id: "1" }]"#, "\"U\"");
+}
+
+#[test]
+fn interface_entity_resolves_only_to_its_implementations() {
+    assert_slot_failed(r#"[{ __typename: "Node", id: "1" }]"#, "\"U\"");
+}
+
+// ---------------------------------------------------------------------------
+// D-1 (EntitiesDispatchAsIs.tla, NoDispatchPanic): a custom EntityResolver
+// returning `is_sync_per_item() == true` while `resolve_entity_sync` returns
+// `Err(rep)` panicked at `.expect("is_sync_per_item resolver must return Ok")`
+// instead of falling back to `resolve_entities_sync` / `resolve_entities`.
+// ---------------------------------------------------------------------------
+
+struct ClaimedSyncButFallsBack {
+    async_calls: AtomicUsize,
+}
+
+impl EntityResolver for ClaimedSyncButFallsBack {
+    fn is_sync_per_item(&self) -> bool {
+        true
+    }
+
+    // Intentionally leaves `resolve_entity_sync` at its default `Err(rep)`
+    // and `resolve_entities_sync` at its default `Err(reps)`.
+
+    fn resolve_entities<'a>(
+        &'a self,
+        _ctx: EntityContext<'a>,
+        representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        self.async_calls.fetch_add(1, Ordering::Relaxed);
+        let out = representations
+            .into_iter()
+            .map(|r| Ok(ResolvedValue::new(r.into_value())))
+            .collect();
+        Box::pin(std::future::ready(Ok(out)))
+    }
+}
+
+struct PartialSyncFallback {
+    sync_hits: AtomicUsize,
+    async_items: AtomicUsize,
+}
+
+impl EntityResolver for PartialSyncFallback {
+    fn is_sync_per_item(&self) -> bool {
+        true
+    }
+
+    fn resolve_entity_sync(
+        &self,
+        _ctx: EntityContext<'_>,
+        representation: Representation,
+    ) -> Result<Result<ResolvedValue, FieldError>, Representation> {
+        // Resolve id "1" synchronously; hand other ids back to the batch path.
+        if representation.get("id").and_then(Value::as_str) == Some("1") {
+            self.sync_hits.fetch_add(1, Ordering::Relaxed);
+            Ok(Ok(ResolvedValue::new(representation.into_value())))
+        } else {
+            Err(representation)
+        }
+    }
+
+    fn resolve_entities<'a>(
+        &'a self,
+        _ctx: EntityContext<'a>,
+        representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        self.async_items
+            .fetch_add(representations.len(), Ordering::Relaxed);
+        let out = representations
+            .into_iter()
+            .map(|r| Ok(ResolvedValue::new(r.into_value())))
+            .collect();
+        Box::pin(std::future::ready(Ok(out)))
+    }
+}
+
+#[test]
+fn is_sync_per_item_with_err_resolve_entity_sync_falls_back_without_panicking() {
+    let p_resolver = Arc::new(ClaimedSyncButFallsBack {
+        async_calls: AtomicUsize::new(0),
+    });
+    let u_resolver = Arc::new(ClaimedSyncButFallsBack {
+        async_calls: AtomicUsize::new(0),
+    });
+    let subgraph = SubgraphBuilder::new()
+        .add_sdl(ENTITY_SDL)
+        .entity_resolver_impl("P", Arc::clone(&p_resolver))
+        .entity_resolver_impl("U", Arc::clone(&u_resolver))
+        .entity_resolver_impl("Node", RepresentationEntityResolver)
+        .entity_resolver_impl("N1", RepresentationEntityResolver)
+        .build()
+        .expect("valid subgraph");
+
+    let query = "query($representations: [_Any!]!) { _entities(representations: $representations) { __typename ... on P { id } ... on U { id } } }";
+
+    // Single-type contiguous batch (`resolve_one_batch`, Contiguous(n)).
+    let resp = run(
+        subgraph.schema(),
+        query,
+        Some(&reps(
+            r#"[{ __typename: "P", id: "1" }, { __typename: "P", id: "2" }]"#,
+        )),
+    );
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[{"__typename":"P","id":"1"},{"__typename":"P","id":"2"}]}"#
+    );
+
+    // Single-type with trailing routing failure (`resolve_one_batch`, Contiguous(len < n)).
+    let resp = run(
+        subgraph.schema(),
+        query,
+        Some(&reps(
+            r#"[{ __typename: "P", id: "1" }, { __typename: "Unknown", id: "2" }]"#,
+        )),
+    );
+    assert_eq!(resp.errors.len(), 1, "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[{"__typename":"P","id":"1"},null]}"#
+    );
+
+    // Single-type sparse batch (`resolve_one_batch`, Sparse).
+    let resp = run(
+        subgraph.schema(),
+        query,
+        Some(&reps(
+            r#"[{ __typename: "Unknown", id: "0" }, { __typename: "P", id: "1" }]"#,
+        )),
+    );
+    assert_eq!(resp.errors.len(), 1, "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[null,{"__typename":"P","id":"1"}]}"#
+    );
+
+    // Multi-type where all resolvers claim `is_sync_per_item = true` (`resolve_many_batches`).
+    let resp = run(
+        subgraph.schema(),
+        query,
+        Some(&reps(
+            r#"[{ __typename: "P", id: "1" }, { __typename: "U", id: "2" }]"#,
+        )),
+    );
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[{"__typename":"P","id":"1"},{"__typename":"U","id":"2"}]}"#
+    );
+    assert_eq!(p_resolver.async_calls.load(Ordering::Relaxed), 4);
+    assert_eq!(u_resolver.async_calls.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn partial_sync_per_item_fallback_resolves_each_item_once() {
+    let p_resolver = Arc::new(PartialSyncFallback {
+        sync_hits: AtomicUsize::new(0),
+        async_items: AtomicUsize::new(0),
+    });
+    let subgraph = SubgraphBuilder::new()
+        .add_sdl(ENTITY_SDL)
+        .entity_resolver_impl("P", Arc::clone(&p_resolver))
+        .entity_resolver_impl("U", RepresentationEntityResolver)
+        .entity_resolver_impl("Node", RepresentationEntityResolver)
+        .entity_resolver_impl("N1", RepresentationEntityResolver)
+        .build()
+        .expect("valid subgraph");
+
+    let query = "query($representations: [_Any!]!) { _entities(representations: $representations) { __typename ... on P { id } } }";
+    let resp = run(
+        subgraph.schema(),
+        query,
+        Some(&reps(
+            r#"[{ __typename: "P", id: "1" }, { __typename: "P", id: "2" }, { __typename: "P", id: "3" }]"#,
+        )),
+    );
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[{"__typename":"P","id":"1"},{"__typename":"P","id":"2"},{"__typename":"P","id":"3"}]}"#
+    );
+    assert_eq!(p_resolver.sync_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(p_resolver.async_items.load(Ordering::Relaxed), 2);
+}
+
+// ---------------------------------------------------------------------------
+// D-2 (EntitiesDispatchAsIs.tla, SyncPerItemConsistent): a resolver with
+// `is_sync_per_item() == true` and `resolve_entity_sync -> Ok` (leaving
+// `resolve_entities_sync` default) was silently bypassed in mixed sync+async
+// `resolve_many_batches` and routed through async `resolve_entities`.
+// ---------------------------------------------------------------------------
+
+struct SyncPerItemOnly {
+    sync_item_calls: AtomicUsize,
+    async_batch_calls: AtomicUsize,
+}
+
+impl EntityResolver for SyncPerItemOnly {
+    fn is_sync_per_item(&self) -> bool {
+        true
+    }
+
+    fn resolve_entity_sync(
+        &self,
+        _ctx: EntityContext<'_>,
+        representation: Representation,
+    ) -> Result<Result<ResolvedValue, FieldError>, Representation> {
+        self.sync_item_calls.fetch_add(1, Ordering::Relaxed);
+        Ok(Ok(ResolvedValue::new(representation.into_value())))
+    }
+
+    // Intentionally leaves `resolve_entities_sync` at its default `Err`.
+
+    fn resolve_entities<'a>(
+        &'a self,
+        _ctx: EntityContext<'a>,
+        representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        self.async_batch_calls.fetch_add(1, Ordering::Relaxed);
+        let out = representations
+            .into_iter()
+            .map(|r| Ok(ResolvedValue::new(r.into_value())))
+            .collect();
+        Box::pin(std::future::ready(Ok(out)))
+    }
+}
+
+struct AsyncOnly;
+
+impl EntityResolver for AsyncOnly {
+    fn resolve_entities<'a>(
+        &'a self,
+        _ctx: EntityContext<'a>,
+        representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        let out = representations
+            .into_iter()
+            .map(|r| Ok(ResolvedValue::new(r.into_value())))
+            .collect();
+        Box::pin(std::future::ready(Ok(out)))
+    }
+}
+
+#[test]
+fn sync_per_item_resolver_is_not_bypassed_in_mixed_batches() {
+    let p_resolver = Arc::new(SyncPerItemOnly {
+        sync_item_calls: AtomicUsize::new(0),
+        async_batch_calls: AtomicUsize::new(0),
+    });
+    let subgraph = SubgraphBuilder::new()
+        .add_sdl(ENTITY_SDL)
+        .entity_resolver_impl("P", Arc::clone(&p_resolver))
+        .entity_resolver_impl("U", AsyncOnly)
+        .entity_resolver_impl("Node", RepresentationEntityResolver)
+        .entity_resolver_impl("N1", RepresentationEntityResolver)
+        .build()
+        .expect("valid subgraph");
+
+    let query = "query($representations: [_Any!]!) { _entities(representations: $representations) { __typename ... on P { id } ... on U { id } } }";
+    let resp = run(
+        subgraph.schema(),
+        query,
+        Some(&reps(
+            r#"[{ __typename: "P", id: "1" }, { __typename: "U", id: "2" }, { __typename: "P", id: "3" }]"#,
+        )),
+    );
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[{"__typename":"P","id":"1"},{"__typename":"U","id":"2"},{"__typename":"P","id":"3"}]}"#
+    );
+    assert_eq!(
+        p_resolver.sync_item_calls.load(Ordering::Relaxed),
+        2,
+        "mixed batch must still dispatch `is_sync_per_item` resolver via `resolve_entity_sync`"
+    );
+    assert_eq!(
+        p_resolver.async_batch_calls.load(Ordering::Relaxed),
+        0,
+        "mixed batch must not fall back to async `resolve_entities` when `resolve_entity_sync` succeeds"
+    );
+}
+
+struct SyncPerItemFallsBackToSyncBatch {
+    sync_batch_calls: AtomicUsize,
+    async_batch_calls: AtomicUsize,
+}
+
+impl EntityResolver for SyncPerItemFallsBackToSyncBatch {
+    fn is_sync_per_item(&self) -> bool {
+        true
+    }
+
+    fn resolve_entities_sync(
+        &self,
+        _ctx: EntityContext<'_>,
+        representations: Vec<Representation>,
+    ) -> Result<EntityBatchResult, Vec<Representation>> {
+        self.sync_batch_calls.fetch_add(1, Ordering::Relaxed);
+        let out = representations
+            .into_iter()
+            .map(|r| Ok(ResolvedValue::new(r.into_value())))
+            .collect();
+        Ok(Ok(out))
+    }
+
+    fn resolve_entities<'a>(
+        &'a self,
+        _ctx: EntityContext<'a>,
+        representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        self.async_batch_calls.fetch_add(1, Ordering::Relaxed);
+        let out = representations
+            .into_iter()
+            .map(|r| Ok(ResolvedValue::new(r.into_value())))
+            .collect();
+        Box::pin(std::future::ready(Ok(out)))
+    }
+}
+
+#[test]
+fn mixed_and_all_sync_partial_fallbacks_preserve_order_and_never_double_resolve() {
+    let p_partial = Arc::new(PartialSyncFallback {
+        sync_hits: AtomicUsize::new(0),
+        async_items: AtomicUsize::new(0),
+    });
+    let u_sync_batch = Arc::new(SyncPerItemFallsBackToSyncBatch {
+        sync_batch_calls: AtomicUsize::new(0),
+        async_batch_calls: AtomicUsize::new(0),
+    });
+    let subgraph = SubgraphBuilder::new()
+        .add_sdl(ENTITY_SDL)
+        .entity_resolver_impl("P", Arc::clone(&p_partial))
+        .entity_resolver_impl("U", Arc::clone(&u_sync_batch))
+        .entity_resolver_impl("Node", AsyncOnly)
+        .entity_resolver_impl("N1", RepresentationEntityResolver)
+        .build()
+        .expect("valid subgraph");
+
+    let query = "query($representations: [_Any!]!) { _entities(representations: $representations) { __typename ... on P { id } ... on U { id } ... on N1 { id } } }";
+
+    // All-`is_sync_per_item` multi-type request where P partially falls back to async
+    // and U falls back to `resolve_entities_sync`.
+    let resp = run(
+        subgraph.schema(),
+        query,
+        Some(&reps(
+            r#"[
+              { __typename: "P", id: "1" },
+              { __typename: "U", id: "10" },
+              { __typename: "P", id: "2" },
+              { __typename: "U", id: "11" }
+            ]"#,
+        )),
+    );
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[{"__typename":"P","id":"1"},{"__typename":"U","id":"10"},{"__typename":"P","id":"2"},{"__typename":"U","id":"11"}]}"#
+    );
+    assert_eq!(p_partial.sync_hits.load(Ordering::Relaxed), 1);
+    assert_eq!(p_partial.async_items.load(Ordering::Relaxed), 1);
+    assert_eq!(u_sync_batch.sync_batch_calls.load(Ordering::Relaxed), 1);
+    assert_eq!(u_sync_batch.async_batch_calls.load(Ordering::Relaxed), 0);
+
+    // Mixed sync+async request where P partially falls back alongside an async Node batch.
+    let resp = run(
+        subgraph.schema(),
+        query,
+        Some(&reps(
+            r#"[
+              { __typename: "N1", id: "0" },
+              { __typename: "P", id: "1" },
+              { __typename: "U", id: "20" },
+              { __typename: "P", id: "3" }
+            ]"#,
+        )),
+    );
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[{"__typename":"N1","id":"0"},{"__typename":"P","id":"1"},{"__typename":"U","id":"20"},{"__typename":"P","id":"3"}]}"#
+    );
+    assert_eq!(p_partial.sync_hits.load(Ordering::Relaxed), 2);
+    assert_eq!(p_partial.async_items.load(Ordering::Relaxed), 2);
+    assert_eq!(u_sync_batch.sync_batch_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(u_sync_batch.async_batch_calls.load(Ordering::Relaxed), 0);
+}
+
+// ---------------------------------------------------------------------------
+// TR-1 (transform.rs:271-296): `@interfaceObject` on a type definition was
+// dropped when `@key` appeared on a subsequent `extend type` definition.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn interface_object_collected_regardless_of_key_extension_order() {
+    let sdl = r#"
+        extend schema @link(
+            url: "https://specs.apollo.dev/federation/v2.3",
+            import: ["@key", "@interfaceObject"]
+        )
+        type Query { ok: Boolean }
+        type Media @interfaceObject { id: ID! }
+        extend type Media @key(fields: "id") { title: String }
+    "#;
+    let subgraph = SubgraphBuilder::new()
+        .add_sdl(sdl)
+        .entity_resolver_impl("Media", RepresentationEntityResolver)
+        .build()
+        .expect("valid subgraph");
+    let media = subgraph.metadata().entity("Media").expect("Media entity");
+    assert!(
+        media.interface_object,
+        "@interfaceObject on `type Media` must not be lost when `@key` is on a later `extend type Media`"
+    );
+}
