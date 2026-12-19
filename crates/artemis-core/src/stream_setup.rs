@@ -8,8 +8,7 @@ use std::sync::Arc;
 use crate::executor::{
     ExecuteOutcome, ExecutionRequest, ExecutionResponse, OperationEnv, ParsedDoc,
     PreparedOperation, TimedExecuteTracker, ValueInput, execute_operation_body_outcome,
-    execute_operation_with_phases_outcome, parse_query_uninstrumented, parse_request,
-    prepare_operation,
+    execute_operation_with_phases_outcome, parse_request, prepare_operation,
 };
 use crate::incremental::{Analysis, StreamTimeout, response_stream};
 use crate::instrumentation::{
@@ -60,6 +59,10 @@ where
     let timer = request.timer.clone();
     let (cancel_guard, cancellation) = CancelGuard::new(Some(budget.deadline));
     request.data.insert(cancellation);
+    // Hand the owning `CancelSlot` to `TimeoutFuture` so timeout, drop, or
+    // unwind cancels BEFORE dropping `setup` (resolvers & `RequestHooks`),
+    // while `cancel_handoff` lets the incremental branch claim the guard for
+    // `StreamTimeout` without disarming it.
     let (cancel_slot, cancel_handoff) = cancel_guard.into_slot();
     let handoff = StreamTimeoutHandoff {
         budget,
@@ -173,14 +176,8 @@ pub(crate) fn parse_stream_document(
     if tracker.abort_if_cancelled(request_hooks) {
         return Err(Box::new(request_timeout_response()));
     }
-    let parse_res = if masks.active.contains(InstrumentationPhases::PARSE) {
-        parse_request(schema, request, states, masks)
-    } else {
-        parse_query_uninstrumented(&request.query, request.parse_options)
-            .map(|doc| (ParsedDoc::Owned(doc), None))
-    };
     tracker
-        .on_parse_result(parse_res, request_hooks)
+        .on_parse_result(parse_request(schema, request, states, masks), request_hooks)
         .map_err(Box::new)
 }
 

@@ -631,6 +631,10 @@ impl CancelInner {
     /// Register or overwrite a waiter's slot under the `waiters` lock after
     /// rechecking `phase`, preventing lost wakeups and unbounded waker growth.
     fn register_waiter(&self, existing_slot: Option<usize>, waker: &Waker) -> RegisterOutcome {
+        // Declared before `slab` so a replaced waker drops after the lock is
+        // released: it may own a task holding another `CancelledFuture` on
+        // this same `CancelInner`, whose `Drop` locks `waiters` again.
+        let _replaced: Option<Waker>;
         let mut slab = self
             .waiters
             .lock()
@@ -643,9 +647,9 @@ impl CancelInner {
         if let Some(idx) = existing_slot
             && idx < slab.slots.len()
         {
-            match slab.slots[idx].as_mut() {
-                Some(existing) => existing.clone_from(waker),
-                None => slab.slots[idx] = Some(waker.clone()),
+            let slot = &mut slab.slots[idx];
+            if !slot.as_ref().is_some_and(|w| w.will_wake(waker)) {
+                _replaced = slot.replace(waker.clone());
             }
             return RegisterOutcome::Active(idx);
         }
@@ -666,9 +670,13 @@ impl CancelInner {
             .waiters
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if idx < slab.slots.len() && slab.slots[idx].take().is_some() {
+        let removed = slab.slots.get_mut(idx).and_then(Option::take);
+        if removed.is_some() {
             slab.free.push(idx);
         }
+        // Unlock before dropping the waker (see `register_waiter`).
+        drop(slab);
+        drop(removed);
     }
 }
 
@@ -801,16 +809,15 @@ impl Future for CancelledFuture {
             }
         }
 
-        let (existing_slot, existing_sleep) =
-            match std::mem::replace(&mut this.state, CancelledWaitState::Unregistered) {
-                CancelledWaitState::Unregistered => (None, None),
-                CancelledWaitState::Waiting { slot } => (Some(slot), None),
-                CancelledWaitState::WaitingDeadline { slot, sleep } => (Some(slot), Some(sleep)),
-                CancelledWaitState::Cancelled | CancelledWaitState::Disarmed => {
-                    unreachable!("handled above")
-                }
-            };
-
+        // Update `state` in place: it keeps owning its slot if a waker panics
+        // below, so `Drop` still unregisters it.
+        let existing_slot = match this.state {
+            CancelledWaitState::Waiting { slot }
+            | CancelledWaitState::WaitingDeadline { slot, .. } => Some(slot),
+            CancelledWaitState::Unregistered
+            | CancelledWaitState::Cancelled
+            | CancelledWaitState::Disarmed => None,
+        };
         let slot = match this.inner.register_waiter(existing_slot, cx.waker()) {
             RegisterOutcome::Active(slot) => slot,
             RegisterOutcome::Cancelled => {
@@ -826,20 +833,25 @@ impl Future for CancelledFuture {
         // If a wall-clock deadline is set, arm a lazy `StdSleep` so this future
         // wakes promptly at the deadline even if no outer `TimeoutFuture` polls
         // or the owning thread is blocked in synchronous work.
-        if let Some(deadline) = this.inner.deadline {
-            let mut sleep = existing_sleep.unwrap_or_else(|| StdSleep::new(deadline));
-            if Pin::new(&mut sleep).poll(cx).is_ready() {
-                return if this.inner.cancel() == CancelPhase::Cancelled {
-                    this.state = CancelledWaitState::Cancelled;
-                    Poll::Ready(())
-                } else {
-                    this.state = CancelledWaitState::Disarmed;
-                    Poll::Pending
-                };
-            }
-            this.state = CancelledWaitState::WaitingDeadline { slot, sleep };
-        } else {
-            this.state = CancelledWaitState::Waiting { slot };
+        if existing_slot.is_none() {
+            this.state = match this.inner.deadline {
+                Some(deadline) => CancelledWaitState::WaitingDeadline {
+                    slot,
+                    sleep: StdSleep::new(deadline),
+                },
+                None => CancelledWaitState::Waiting { slot },
+            };
+        }
+        if let CancelledWaitState::WaitingDeadline { sleep, .. } = &mut this.state
+            && Pin::new(sleep).poll(cx).is_ready()
+        {
+            return if this.inner.cancel() == CancelPhase::Cancelled {
+                this.state = CancelledWaitState::Cancelled;
+                Poll::Ready(())
+            } else {
+                this.state = CancelledWaitState::Disarmed;
+                Poll::Pending
+            };
         }
         Poll::Pending
     }
@@ -927,7 +939,7 @@ impl Drop for CancelGuard {
 }
 
 /// Owning end of a transferable [`CancelGuard`] held by [`TimeoutFuture`]
-/// during setup (`execute_incremental_timed` and `subscribe_timed`).
+/// during setup (`stream_setup::run_timed_stream_setup`).
 pub(crate) struct CancelSlot(Arc<Mutex<Option<CancelGuard>>>);
 
 impl CancelSlot {
@@ -1603,6 +1615,47 @@ mod tests {
             cancel.inner.waiters.lock().unwrap().live_count(),
             0,
             "TO-2: dropping CancelledFuture must remove its waker"
+        );
+    }
+
+    #[test]
+    fn dropping_a_replaced_or_unregistered_waker_may_reenter_the_waiter_slab() {
+        use std::task::Wake;
+        /// A waker holding the last reference to a task that itself awaits
+        /// the same cancellation: dropping it drops that `CancelledFuture`.
+        struct OwnsWaiter(#[expect(dead_code)] Mutex<CancelledFuture>);
+        #[expect(clippy::manual_noop_waker)] // must own data, unlike `Waker::noop()`
+        impl Wake for OwnsWaiter {
+            fn wake(self: Arc<Self>) {}
+        }
+        fn owning_waker(cancel: &Cancellation) -> Waker {
+            let mut inner = cancel.cancelled();
+            let mut cx = Context::from_waker(Waker::noop());
+            assert!(Pin::new(&mut inner).poll(&mut cx).is_pending());
+            Waker::from(Arc::new(OwnsWaiter(Mutex::new(inner))))
+        }
+
+        // Run on a helper thread so a deadlock fails the test instead of
+        // hanging it.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (_guard, cancel) = CancelGuard::new(None);
+            let mut fut = cancel.cancelled();
+            for _ in 0..2 {
+                let waker = owning_waker(&cancel);
+                let mut cx = Context::from_waker(&waker);
+                assert!(Pin::new(&mut fut).poll(&mut cx).is_pending());
+                // `fut`'s slot now owns the only other reference.
+                drop(waker);
+            }
+            drop(fut);
+            let live = cancel.inner.waiters.lock().unwrap().live_count();
+            let _ = tx.send(live);
+        });
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(5)),
+            Ok(0),
+            "wakers must be dropped outside the `waiters` lock"
         );
     }
 
