@@ -1042,8 +1042,8 @@ fn strip_sha256_prefix(id: &str) -> Option<&str> {
 
 // ---------------------------------------------------------------------------
 // Explicit mode & pure decision / lifecycle transition tables
-// (model-checked in `spec/PersistedOperations.tla` and pinned row-for-row
-// by `persisted::state_machine_tests`).
+// (model-checked in `spec/PersistedOperations.tla`; `persisted::state_machine_tests`
+// pins `decide_request_plan` on every row).
 // ---------------------------------------------------------------------------
 
 /// Explicit operational mode of [`PersistedOperations`], replacing the old
@@ -2098,5 +2098,168 @@ mod arc_unwrap_tests {
         assert_eq!(Arc::as_ptr(&stored_dyn).cast::<()>(), dyn_ptr);
         assert_eq!(Arc::strong_count(&concrete), 2);
         assert_eq!(Arc::strong_count(&dyn_arc), 2);
+    }
+}
+
+#[cfg(test)]
+mod state_machine_tests {
+    use super::*;
+
+    const ALL_MODES: [PersistedModeKind; 5] = [
+        PersistedModeKind::ApqOnly,
+        PersistedModeKind::ApqNotSupported,
+        PersistedModeKind::TrustedAllowList,
+        PersistedModeKind::TrustedPermissive,
+        PersistedModeKind::TrustedPermissiveWithApq,
+    ];
+
+    const ALL_EXTS: [PersistedExtKind; 4] = [
+        PersistedExtKind::Absent,
+        PersistedExtKind::V1,
+        PersistedExtKind::UnsupportedVersion,
+        PersistedExtKind::Malformed,
+    ];
+
+    /// Exhaustive 80-row pinning test matching `DecideRequestPlan` in
+    /// `spec/PersistedOperations.tla`.
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn decide_request_plan_agrees_with_spec_on_every_row() {
+        use PersistedExtKind as E;
+        use PersistedModeKind as M;
+        use PersistedRejection as R;
+        use RequestPlan as P;
+
+        let mut checked = 0usize;
+        for mode in ALL_MODES {
+            for has_query in [false, true] {
+                for has_doc_id in [false, true] {
+                    for pq_ext in ALL_EXTS {
+                        let expected = match mode {
+                            M::ApqNotSupported => {
+                                if !has_doc_id && matches!(pq_ext, E::Absent) {
+                                    P::Continue
+                                } else {
+                                    P::Reject(R::NotSupported)
+                                }
+                            }
+                            M::TrustedAllowList => {
+                                if has_query {
+                                    P::Reject(R::Only)
+                                } else if has_doc_id && !matches!(pq_ext, E::Absent) {
+                                    P::Reject(R::AmbiguousId)
+                                } else if has_doc_id {
+                                    P::LookupTrustedDocId
+                                } else {
+                                    match pq_ext {
+                                        E::Absent => P::Reject(R::Only),
+                                        E::V1 => P::LookupTrustedPqId,
+                                        E::UnsupportedVersion => P::Reject(R::UnsupportedVersion),
+                                        E::Malformed => P::Reject(R::NotInList),
+                                    }
+                                }
+                            }
+                            M::ApqOnly => {
+                                if has_doc_id && !matches!(pq_ext, E::Absent) {
+                                    P::Reject(R::AmbiguousId)
+                                } else if has_doc_id {
+                                    if has_query {
+                                        P::Reject(R::CannotSendIdAndBody)
+                                    } else {
+                                        P::Reject(R::NotSupported)
+                                    }
+                                } else {
+                                    match pq_ext {
+                                        E::Absent => P::Continue,
+                                        E::UnsupportedVersion => P::Reject(R::UnsupportedVersion),
+                                        E::Malformed => {
+                                            if has_query {
+                                                P::Reject(R::HashMismatch)
+                                            } else {
+                                                P::Reject(R::NotFound)
+                                            }
+                                        }
+                                        E::V1 => {
+                                            if has_query {
+                                                P::RegisterApq
+                                            } else {
+                                                P::LookupApq
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            M::TrustedPermissive => {
+                                if has_doc_id && !matches!(pq_ext, E::Absent) {
+                                    P::Reject(R::AmbiguousId)
+                                } else if has_doc_id {
+                                    if has_query {
+                                        P::Reject(R::CannotSendIdAndBody)
+                                    } else {
+                                        P::LookupTrustedDocId
+                                    }
+                                } else {
+                                    match pq_ext {
+                                        E::Absent => P::Continue,
+                                        E::UnsupportedVersion => P::Reject(R::UnsupportedVersion),
+                                        E::Malformed => {
+                                            if has_query {
+                                                P::Reject(R::CannotSendIdAndBody)
+                                            } else {
+                                                P::Reject(R::NotInList)
+                                            }
+                                        }
+                                        E::V1 => {
+                                            if has_query {
+                                                P::Reject(R::CannotSendIdAndBody)
+                                            } else {
+                                                P::LookupTrustedPqId
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            M::TrustedPermissiveWithApq => {
+                                if has_doc_id && !matches!(pq_ext, E::Absent) {
+                                    P::Reject(R::AmbiguousId)
+                                } else if has_doc_id {
+                                    if has_query {
+                                        P::Reject(R::CannotSendIdAndBody)
+                                    } else {
+                                        P::LookupTrustedDocId
+                                    }
+                                } else {
+                                    match pq_ext {
+                                        E::Absent => P::Continue,
+                                        E::UnsupportedVersion => P::Reject(R::UnsupportedVersion),
+                                        E::Malformed => {
+                                            if has_query {
+                                                P::Reject(R::HashMismatch)
+                                            } else {
+                                                P::Reject(R::NotFound)
+                                            }
+                                        }
+                                        E::V1 => {
+                                            if has_query {
+                                                P::RegisterTrustedOrApq
+                                            } else {
+                                                P::LookupTrustedThenApq
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        };
+                        assert_eq!(
+                            decide_request_plan(mode, has_query, has_doc_id, pq_ext),
+                            expected,
+                            "mismatch for ({mode:?}, has_query={has_query}, has_doc_id={has_doc_id}, {pq_ext:?})"
+                        );
+                        checked += 1;
+                    }
+                }
+            }
+        }
+        assert_eq!(checked, 80);
     }
 }

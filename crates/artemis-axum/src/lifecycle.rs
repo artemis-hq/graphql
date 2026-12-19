@@ -8,8 +8,8 @@
 //! [`negotiate`].
 //!
 //! The tables here are model-checked by `spec/HttpRequest.tla` and
-//! `spec/Negotiation.tla` and pinned to them row by row by the tests at the
-//! bottom of this file; change both together. "§" below is the
+//! `spec/Negotiation.tla`; no unit test compares them to the specs row by
+//! row, so change both together. "§" below is the
 //! GraphQL-over-HTTP draft (<https://graphql.github.io/graphql-over-http/draft/>);
 //! "GraphQL over SSE" is the `graphql-sse` protocol
 //! (<https://github.com/enisdenjo/graphql-sse/blob/master/PROTOCOL.md>),
@@ -1164,6 +1164,25 @@ mod tests {
                 ],
                 ALL_ON,
                 F(Json),
+            ),
+            // Neither the page nor a stream beats a more acceptable application/graphql-response+json.
+            (
+                &["text/html;q=0.5", "application/graphql-response+json"],
+                ALL_ON,
+                F(Gql),
+            ),
+            (
+                &[
+                    "text/event-stream;q=0.5",
+                    "application/graphql-response+json",
+                ],
+                ALL_ON,
+                F(Gql),
+            ),
+            (
+                &["multipart/mixed;q=0.5", "application/graphql-response+json"],
+                ALL_ON,
+                F(Gql),
             ),
             // Disabled higher-priority feature with higher q does not block lower-priority enabled feature.
             (

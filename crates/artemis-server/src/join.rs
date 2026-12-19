@@ -18,8 +18,8 @@
 //!   without ever re-polling a completed or panicked child future.
 //!
 //! The pure transition table [`join_transition`] is model-checked by
-//! `spec/JoinAllFutures.tla` and pinned to it row by row by the exhaustive
-//! unit test at the bottom of this file; change both together.
+//! `spec/JoinAllFutures.tla`; no unit test compares the two, so change both
+//! together.
 
 /// Lifecycle phase of a multi-future join combinator (`Phases` in
 /// `spec/JoinAllFutures.tla`).
@@ -46,12 +46,12 @@ pub(crate) enum JoinEvent {
     PassAllReady,
     /// A child panicked during the poll pass; stack unwind drops the moved-out
     /// storage and leaves `self` in `Completed` (enforced structurally by
-    /// `std::mem::replace(this, Self::Completed)` before polling, pinned in
-    /// tests and `spec/JoinAllFutures.tla`).
+    /// `std::mem::replace(this, Self::Completed)` before polling,
+    /// modelled in `spec/JoinAllFutures.tla`).
     #[allow(dead_code)]
     PassPanicked,
     /// Caller dropped the outer future between polls (enforced structurally by
-    /// Rust's drop glue, pinned in `spec/JoinAllFutures.tla`).
+    /// Rust's drop glue, modelled in `spec/JoinAllFutures.tla`).
     #[allow(dead_code)]
     Dropped,
 }

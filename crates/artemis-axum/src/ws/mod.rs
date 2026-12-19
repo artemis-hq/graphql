@@ -680,6 +680,17 @@ mod tests {
     }
 
     #[test]
+    fn connection_rejection_traits() {
+        let from_str: ConnectionRejection = "denied".into();
+        let from_string: ConnectionRejection = String::from("denied").into();
+        assert_eq!(from_str, from_string);
+        assert_eq!(from_str.reason(), "denied");
+        assert_eq!(from_str.to_string(), "denied");
+        let err: &dyn std::error::Error = &from_str;
+        assert_eq!(err.to_string(), "denied");
+    }
+
+    #[test]
     fn on_connection_init_selects_sync_or_async_fast_path() {
         let server = test_server();
 

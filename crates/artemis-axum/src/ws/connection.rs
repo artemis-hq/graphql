@@ -1518,6 +1518,33 @@ impl<F: Future + ?Sized> Future for CatchUnwind<F> {
 mod tests {
     use super::*;
 
+    /// A backpressured connection must not spin, and must not stall while it
+    /// can still accept a readable message.
+    #[test]
+    fn self_wakes_unless_backpressured_with_nothing_to_read() {
+        let full = CONTROL_LIMIT;
+        for (phase, control_len, readable, needs_flush, expected) in [
+            // Not backpressured: always yield and come back.
+            (Phase::Ready, 0, false, false, true),
+            (Phase::Closed, full, false, false, true),
+            // Backpressured, but a message can be accepted.
+            (Phase::AwaitingInit, 0, true, true, true),
+            (Phase::Ready, full - 1, true, true, true),
+            // Backpressured: nothing readable, the queue is full, or the
+            // phase ignores messages.
+            (Phase::Ready, 0, false, true, false),
+            (Phase::Ready, full, true, true, false),
+            (Phase::Answering, 0, true, true, false),
+            (Phase::Closing(CloseKind::BadRequest), 0, true, true, false),
+        ] {
+            assert_eq!(
+                should_self_wake(phase, control_len, readable, needs_flush),
+                expected,
+                "({phase:?}, {control_len}, readable={readable}, needs_flush={needs_flush})"
+            );
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn teardown_state_releases_frame_buf() {
         use crate::frame_buf::Stage as BufStage;

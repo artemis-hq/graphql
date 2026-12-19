@@ -1700,3 +1700,41 @@ fn emit_entity_registration_chain(
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PLAIN: MethodSummary = MethodSummary {
+        object_mode: ObjectMode::Object,
+        entity_count: 0,
+        has_subscription_attr: false,
+        has_skip: false,
+        has_stream: false,
+        has_other_graphql_opts: false,
+    };
+
+    /// `stream` next to `skip` is reported, not silently dropped.
+    #[test]
+    fn skip_rejects_stream() {
+        let got = decide_method(MethodSummary {
+            has_skip: true,
+            has_stream: true,
+            ..PLAIN
+        });
+        assert_eq!(got.kind, MethodKind::Skip);
+        assert!(got.skip_with_graphql_opts);
+    }
+
+    /// `#[subscription]` next to `#[entity]` is reported, not silently dropped.
+    #[test]
+    fn entity_rejects_subscription_attr() {
+        let got = decide_method(MethodSummary {
+            entity_count: 1,
+            has_subscription_attr: true,
+            ..PLAIN
+        });
+        assert_eq!(got.kind, MethodKind::Entity);
+        assert!(got.entity_with_subscription_attr);
+    }
+}

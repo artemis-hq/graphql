@@ -426,3 +426,71 @@ impl Drop for SharedSpanGuard {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parent_trace_context_wins_over_a_raw_context() {
+        for (has_parent_trace_context, has_raw_context, expected) in [
+            (true, true, ParentContextSource::ParentTraceContext),
+            (true, false, ParentContextSource::ParentTraceContext),
+            (false, true, ParentContextSource::RawContext),
+            (false, false, ParentContextSource::Ambient),
+        ] {
+            assert_eq!(
+                parent_context_source(ParentContextFacts {
+                    has_parent_trace_context,
+                    has_raw_context,
+                }),
+                expected,
+                "({has_parent_trace_context}, {has_raw_context})"
+            );
+        }
+    }
+
+    /// Each input alone decides the mode.
+    #[test]
+    fn request_mode_per_input() {
+        const NOTHING: RequestFacts = RequestFacts {
+            span_valid: false,
+            span_recording: false,
+            parent_valid: false,
+            parent_suppressed: false,
+        };
+        for (facts, expected) in [
+            (NOTHING, RequestMode::Skip),
+            (
+                RequestFacts {
+                    span_valid: true,
+                    ..NOTHING
+                },
+                RequestMode::Traced,
+            ),
+            (
+                RequestFacts {
+                    span_recording: true,
+                    ..NOTHING
+                },
+                RequestMode::Traced,
+            ),
+            (
+                RequestFacts {
+                    parent_valid: true,
+                    ..NOTHING
+                },
+                RequestMode::PassThrough,
+            ),
+            (
+                RequestFacts {
+                    parent_suppressed: true,
+                    ..NOTHING
+                },
+                RequestMode::PassThrough,
+            ),
+        ] {
+            assert_eq!(request_mode(facts), expected, "{facts:?}");
+        }
+    }
+}

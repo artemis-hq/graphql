@@ -102,7 +102,7 @@ pub(crate) enum HeaderWriteAction {
 /// Pure 4-row decision table for [`ResponseHeaders::insert`] /
 /// [`ResponseHeaders::append`].
 ///
-/// Pinned to `EntryDecision(op, valid)` in `spec/ResponseHeaders.tla`.
+/// Matches `EntryDecision(op, valid)` in `spec/ResponseHeaders.tla`.
 #[inline]
 #[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn header_entry_decision(

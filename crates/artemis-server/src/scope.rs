@@ -28,8 +28,8 @@
 //!
 //! The pure decision and transition tables below (`decide_storage`,
 //! `transition_owner`, `decide_recycle`, `decide_lookup`) are model-checked by
-//! `spec/RequestScope.tla` and pinned to it row by row by the tests at the
-//! bottom of this file; change both together.
+//! `spec/RequestScope.tla`; no unit test compares them to it row by row, so
+//! change both together.
 
 use std::cell::{Cell, RefCell};
 use std::future::Future;

@@ -2,8 +2,8 @@
 //! schema the build knows at each step, which decides which startup checks
 //! can run without reporting noise.
 //!
-//! The tables here are model-checked by `spec/Build.tla` and pinned to it
-//! row by row by the tests at the bottom of this file; change both together.
+//! The tables here are model-checked by `spec/Build.tla`; no unit test
+//! compares them to it row by row, so change both together.
 
 use crate::builder::FederationMode;
 

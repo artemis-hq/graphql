@@ -484,9 +484,8 @@ impl CacheControlTracker {
 
 /// Lifecycle phase of one execution's [`CacheControlInstrumentation`] session.
 ///
-/// Model-checked in `spec/CacheControl.tla`; [`cache_control_transition`] is
-/// pinned to that spec's transition table on all 12
-/// `(CacheControlPhase, CacheControlEvent)` pairs.
+/// Model-checked in `spec/CacheControl.tla`; [`cache_control_transition`]
+/// decides all 12 `(CacheControlPhase, CacheControlEvent)` pairs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CacheControlPhase {
     /// No active recording session exists for this [`ExecutionId`].
@@ -561,7 +560,7 @@ pub(crate) const fn cache_control_transition(
 /// header entries on [`ExecutionResponse::headers`].
 ///
 /// Model-checked in `spec/CacheControl.tla`; [`header_merge_transition`] and
-/// [`header_emit_decision`] are pinned to that spec on every pair / triple.
+/// [`header_emit_decision`] decide every pair / triple of that spec.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HeaderMergePhase {
     /// No existing `Cache-Control` header entry seen yet.

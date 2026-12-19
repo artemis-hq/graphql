@@ -5,8 +5,8 @@
 //! (`connection.rs`) reports what it observed and these tables decide what
 //! happens next. A pair outside a table is a bug in the driver.
 //!
-//! The tables are written down row by row in `spec/WsConnection.tla` and
-//! pinned by the tests at the bottom of this file; change both together.
+//! The tables are written down row by row in `spec/WsConnection.tla`; no
+//! unit test compares them to it, so change both together.
 //! "PROTOCOL.md" is `graphql-ws`'s protocol document
 //! (<https://github.com/enisdenjo/graphql-ws/blob/master/PROTOCOL.md>).
 

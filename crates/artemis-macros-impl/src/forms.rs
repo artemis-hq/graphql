@@ -1,7 +1,6 @@
 //! Which attribute-argument forms mean what: one decision per attribute,
 //! on an abstract view of its arguments, so that every combination is
-//! decided on purpose (`spec/AttrArgs.tla`, pinned row by row by the
-//! tests below).
+//! decided on purpose (model-checked in `spec/AttrArgs.tla`).
 //!
 //! Duplicate keys (`name = "a", name = "b"`) are rejected earlier, by
 //! [`Args::check`](crate::args::Args::check); these tables see at most one
@@ -478,4 +477,44 @@ pub(crate) fn decide_entity_key(
         return Err(EntityKeyError::MissingLoader);
     }
     Ok(ty)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Item-only options on an `#[entity]` function are rejected, each with
+    /// its own error.
+    #[test]
+    fn entity_fn_rejects_item_options() {
+        const NONE: EntityFlags = EntityFlags {
+            loader: false,
+            loader_name: false,
+            key: false,
+            default_type: false,
+        };
+        for (flags, expected) in [
+            (
+                EntityFlags {
+                    loader: true,
+                    ..NONE
+                },
+                EntityFnError::LoaderOnFn,
+            ),
+            (
+                EntityFlags {
+                    loader_name: true,
+                    ..NONE
+                },
+                EntityFnError::LoaderOnFn,
+            ),
+            (EntityFlags { key: true, ..NONE }, EntityFnError::KeyOnFn),
+        ] {
+            assert_eq!(
+                decide_entity_fn(&[EntitySym::Ident], flags),
+                Err(expected),
+                "{flags:?}"
+            );
+        }
+    }
 }

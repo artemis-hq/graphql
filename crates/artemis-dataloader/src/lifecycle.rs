@@ -23,8 +23,8 @@
 //! `spec/BatchWaiters.tla`, chunked dispatch coordination is model-checked
 //! in `spec/ChunkedDispatch.tla`, wave-loop dispatch is model-checked in
 //! `spec/WaveDispatch.tla`, and pending-queue coordination is model-checked in
-//! `spec/PendingQueue.tla`. `cargo test -p artemis-dataloader lifecycle`
-//! checks that the transition tables agree with their specs on every pair.
+//! `spec/PendingQueue.tla`. No unit test compares the transition tables to
+//! their specs, so change both together.
 
 /// Where a key is in its lifecycle, as far as the cache can tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
