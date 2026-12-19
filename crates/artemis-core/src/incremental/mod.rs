@@ -100,22 +100,20 @@ pub(crate) use plan::Analysis;
 
 use crate::error::GraphQLError;
 use crate::executor::{
-    EMPTY_REQUEST_STATES, ExecuteOutcome, ExecutionRequest, ExecutionResponse, OperationEnv,
-    ParsedDoc, TimedExecuteTracker, ValueInput, execute_operation_body_outcome,
-    execute_operation_with_phases_outcome, has_any_field_callbacks, has_any_field_wrapper,
-    index_fragments, parse_query_uninstrumented, parse_request, prepare_operation,
+    EMPTY_REQUEST_STATES, ExecuteOutcome, ExecutionRequest, ExecutionResponse, ParsedDoc,
+    TimedExecuteTracker, has_any_field_callbacks, has_any_field_wrapper, index_fragments,
 };
-use crate::instrumentation::{
-    ExecutionId, InstrumentationPhases, OwnedRequestHooks, PhaseMasks, RequestHooks, RequestStates,
-    start_request_mut,
-};
+use crate::instrumentation::{InstrumentationPhases, OwnedRequestHooks, PhaseMasks, RequestStates};
 use crate::map::OrderedMap;
 use crate::resolver::BoxFuture;
-use crate::subscription::{ResponseStream, StreamResult};
-use crate::timeout::{
-    CancelGuard, CancelHandoff, Cancellation, TimeoutBudget, TimeoutFuture, Timer,
-    request_timeout_response, resolve_timeout,
+use crate::stream_setup::{
+    BoxedStreamResult, RequestStartOutcome, StreamTimeoutHandoff, compute_phase_masks,
+    execute_single_instrumented_outcome, execute_single_uninstrumented, finish_incremental_stream,
+    parse_stream_document, prepare_stream_operation, response_to_stream, run_timed_stream_setup,
+    start_stream_request,
 };
+use crate::subscription::{ResponseStream, StreamResult};
+use crate::timeout::{Cancellation, TimeoutBudget, resolve_timeout};
 use crate::types::Schema;
 use crate::value::Value;
 use exec::OpCtx;
@@ -148,64 +146,44 @@ pub const INCREMENTAL_NOT_FOR_SUBSCRIPTIONS_MESSAGE: &str = "The operation is a 
 ///
 /// `schema` is `&Schema` (the stream borrows it) or a shared handle such as
 /// `Arc<Schema>` (the stream is `'static`).
-#[allow(clippy::result_large_err, clippy::too_many_lines)]
 pub async fn execute_incremental<'s, S>(schema: S, request: ExecutionRequest) -> StreamResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
-    if let Some(budget) = resolve_timeout(request.deadline, request.timeout) {
-        return execute_incremental_timed(schema, request, budget).await;
-    }
-    execute_incremental_inner(schema, request, None, None).await
+    let res = if let Some(budget) = resolve_timeout(request.deadline, request.timeout) {
+        execute_incremental_timed(schema, request, budget).await
+    } else {
+        execute_incremental_inner(schema, request, None).await
+    };
+    res.map_err(|resp| *resp)
 }
 
 #[cold]
 #[inline(never)]
-#[allow(clippy::result_large_err)]
 fn execute_incremental_timed<'s, S>(
     schema: S,
-    mut request: ExecutionRequest,
+    request: ExecutionRequest,
     budget: TimeoutBudget,
-) -> BoxFuture<'s, StreamResult<'s>>
+) -> BoxFuture<'s, BoxedStreamResult<'s>>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
-    Box::pin(async move {
-        if budget.is_expired() {
-            return Err(request_timeout_response());
-        }
-        let timer = request.timer.take();
-        let (cancel_guard, cancellation) = CancelGuard::new(Some(budget.deadline));
-        request.data.insert(cancellation);
-        let setup_timer = timer.clone();
-        // Hand the owning `CancelSlot` to `TimeoutFuture` so timeout, drop, or
-        // unwind cancels BEFORE dropping `setup` (resolvers & `RequestHooks`),
-        // while `cancel_handoff` lets the incremental branch claim the guard
-        // for `StreamTimeout` without disarming it.
-        let (cancel_slot, cancel_handoff) = cancel_guard.into_slot();
-        let setup =
-            execute_incremental_inner(schema, request, Some((budget, timer)), Some(cancel_handoff));
-        TimeoutFuture::with_cancel_slot(setup, budget, setup_timer, cancel_slot)
-            .await
-            .unwrap_or_else(|_| Err(request_timeout_response()))
-    })
+    Box::pin(run_timed_stream_setup(
+        request,
+        budget,
+        move |request, handoff| execute_incremental_inner(schema, request, Some(handoff)),
+    ))
 }
 
-#[allow(clippy::result_large_err, clippy::too_many_lines)]
 async fn execute_incremental_inner<'s, S>(
     schema: S,
     mut request: ExecutionRequest,
-    stream_timeout: Option<(TimeoutBudget, Option<std::sync::Arc<dyn Timer>>)>,
-    cancel_handoff: Option<CancelHandoff>,
-) -> StreamResult<'s>
+    timeout_handoff: Option<StreamTimeoutHandoff>,
+) -> BoxedStreamResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
-    let masks = if request.has_instrumentations() {
-        PhaseMasks::from_slice(request.normalize_instrumentations())
-    } else {
-        PhaseMasks::EMPTY
-    };
+    let masks = compute_phase_masks(&mut request);
     if masks.active.intersects(
         InstrumentationPhases::REQUEST
             .union(InstrumentationPhases::EXECUTE)
@@ -215,54 +193,43 @@ where
             schema,
             request,
             masks,
-            stream_timeout,
-            cancel_handoff,
+            timeout_handoff,
         ))
         .await;
     }
 
     let mut tracker = TimedExecuteTracker::new_parsing(request.data.get::<Cancellation>());
-    if tracker.abort_if_cancelled(&mut None) {
-        return Err(request_timeout_response());
-    }
-    let parse_res = if masks.active.contains(InstrumentationPhases::PARSE) {
-        parse_request(&schema, &request, &EMPTY_REQUEST_STATES, masks)
-    } else {
-        parse_query_uninstrumented(&request.query, request.parse_options)
-            .map(|doc| (ParsedDoc::Owned(doc), None))
-    };
-    let (document, validated_by) = tracker.on_parse_result(parse_res, &mut None)?;
-    let prepared = tracker.on_prepare_result(
-        prepare_operation(
-            &schema,
-            &document,
-            document.as_arc(),
-            Some(&request.query),
-            &request,
-            validated_by,
-            &EMPTY_REQUEST_STATES,
-            masks,
-        ),
+    let (document, validated_by) = parse_stream_document(
+        &schema,
+        &request,
+        &EMPTY_REQUEST_STATES,
+        masks,
+        &mut tracker,
+        &mut None,
+    )?;
+    let prepared = prepare_stream_operation(
+        &schema,
+        &document,
+        &request,
+        validated_by,
+        &EMPTY_REQUEST_STATES,
+        masks,
+        &mut tracker,
         &mut None,
     )?;
     if prepared.operation.operation_type == ast::OperationType::Subscription {
-        return Err(tracker.finish_request_error(
+        return Err(Box::new(tracker.finish_request_error(
             ExecutionResponse::from_errors(vec![GraphQLError::new(
                 INCREMENTAL_NOT_FOR_SUBSCRIPTIONS_MESSAGE,
             )]),
             &mut None,
-        ));
+        )));
     }
     if let Some(analysis) = analyse(&schema, &prepared, &request.data) {
         tracker.handoff_stream(&mut None);
         let index = prepared.index;
         let variables = prepared.variables;
-        let timeout = stream_timeout.and_then(|(budget, timer)| {
-            cancel_handoff
-                .and_then(CancelHandoff::take)
-                .map(|cancel| StreamTimeout::new(budget, timer, cancel))
-        });
-        return Ok(response_stream(
+        return Ok(finish_incremental_stream(
             schema,
             request,
             document,
@@ -272,234 +239,141 @@ where
             RequestStates::EMPTY,
             PhaseMasks::EMPTY,
             0,
-            timeout,
+            timeout_handoff,
         ));
     }
-    tracker.enter_execute();
-    let root_type = schema
-        .root_type(prepared.operation.operation_type)
-        .expect("prepare_operation checked the root type");
-    let env = OperationEnv::uninstrumented(&request);
-    let outcome = execute_operation_body_outcome(
-        &schema,
-        Some(&request.query),
-        prepared.operation,
-        root_type,
-        &prepared.fragments,
-        &prepared.variables,
-        &env,
-        ValueInput::Borrowed(&request.root_value),
-        ExecutionId::NONE,
-        false,
-        false,
-        false,
-        0,
-        0,
-    )
-    .await;
-    let response = tracker.settle_execute(outcome, None)?;
-    if response.data.is_some() {
-        Ok(ResponseStream::once(response))
-    } else {
-        Err(response)
+    execute_single_uninstrumented(&schema, &request, prepared, &mut tracker).await
+}
+
+enum IncrementalBranch {
+    Incremental {
+        document: ParsedDoc,
+        index: usize,
+        variables: OrderedMap<String, Value>,
+        analysis: Analysis,
+    },
+    Single(Box<ExecutionResponse>),
+    Error(Box<ExecutionResponse>),
+}
+
+async fn run_incremental_instrumented_setup(
+    schema: &Schema,
+    request: &ExecutionRequest,
+    started: &crate::stream_setup::StartedRequest,
+) -> IncrementalBranch {
+    enum PrepStep {
+        Error(Box<ExecutionResponse>),
+        Incremental(usize, OrderedMap<String, Value>, Analysis),
+        Single(ExecuteOutcome),
+    }
+
+    let mut request_hooks = started.hooks(schema, request);
+    let mut tracker = TimedExecuteTracker::new_parsing(request.data.get::<Cancellation>());
+
+    let (document, validated_by) = match parse_stream_document(
+        schema,
+        request,
+        &started.states,
+        started.masks,
+        &mut tracker,
+        &mut request_hooks,
+    ) {
+        Ok(parsed) => parsed,
+        Err(response) => return IncrementalBranch::Error(response),
+    };
+
+    let step = match prepare_stream_operation(
+        schema,
+        &document,
+        request,
+        validated_by,
+        &started.states,
+        started.masks,
+        &mut tracker,
+        &mut request_hooks,
+    ) {
+        Err(response) => PrepStep::Error(response),
+        Ok(prepared) => {
+            if prepared.operation.operation_type == ast::OperationType::Subscription {
+                PrepStep::Error(Box::new(tracker.finish_request_error(
+                    ExecutionResponse::from_errors(vec![GraphQLError::new(
+                        INCREMENTAL_NOT_FOR_SUBSCRIPTIONS_MESSAGE,
+                    )]),
+                    &mut request_hooks,
+                )))
+            } else if let Some(analysis) = analyse(schema, &prepared, &request.data) {
+                tracker.handoff_stream(&mut request_hooks);
+                PrepStep::Incremental(prepared.index, prepared.variables, analysis)
+            } else {
+                PrepStep::Single(
+                    execute_single_instrumented_outcome(
+                        schema,
+                        &document,
+                        request,
+                        &prepared,
+                        started,
+                        &mut tracker,
+                    )
+                    .await,
+                )
+            }
+        }
+    };
+
+    match step {
+        PrepStep::Error(response) => IncrementalBranch::Error(response),
+        PrepStep::Incremental(index, variables, analysis) => IncrementalBranch::Incremental {
+            document,
+            index,
+            variables,
+            analysis,
+        },
+        PrepStep::Single(outcome) => match tracker.settle_execute(outcome, request_hooks) {
+            Ok(response) => IncrementalBranch::Single(Box::new(response)),
+            Err(timeout_response) => IncrementalBranch::Error(Box::new(timeout_response)),
+        },
     }
 }
 
 #[cold]
 #[inline(never)]
-#[allow(clippy::result_large_err, clippy::too_many_lines)]
 async fn execute_incremental_instrumented<'s, S>(
     schema: S,
     mut request: ExecutionRequest,
     masks: PhaseMasks,
-    stream_timeout: Option<(TimeoutBudget, Option<std::sync::Arc<dyn Timer>>)>,
-    cancel_handoff: Option<CancelHandoff>,
-) -> StreamResult<'s>
+    timeout_handoff: Option<StreamTimeoutHandoff>,
+) -> BoxedStreamResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
-    enum Branch {
-        Incremental {
-            document: ParsedDoc,
-            index: usize,
-            variables: OrderedMap<String, Value>,
-            analysis: Analysis,
-        },
-        Single(ExecutionResponse),
-        Error(ExecutionResponse),
-    }
-
-    let has_request = masks.active.contains(InstrumentationPhases::REQUEST);
-    let mut states = RequestStates::EMPTY;
-    let started = if has_request {
-        match start_request_mut(&schema, &mut request, &mut states, masks.request) {
-            Ok(started) => started,
-            Err(response) => {
-                return if response.data.is_some() {
-                    Ok(ResponseStream::once(response))
-                } else {
-                    Err(response)
-                };
-            }
-        }
-    } else {
-        0
-    };
-    let effective_masks = if has_request {
-        masks.filter_by_states(request.effective_instrumentations(), &states)
-    } else {
-        masks
-    };
-    let has_active_request = has_request
-        && effective_masks
-            .active
-            .contains(InstrumentationPhases::REQUEST);
-
-    let branch = {
-        let mut request_hooks = has_active_request.then(|| {
-            RequestHooks::new(
-                &schema,
-                &request.data,
-                &request.extensions,
-                request.effective_instrumentations(),
-                &states,
-                effective_masks.request,
-                started,
-            )
-        });
-        let mut tracker = TimedExecuteTracker::new_parsing(request.data.get::<Cancellation>());
-
-        if tracker.abort_if_cancelled(&mut request_hooks) {
-            Branch::Error(request_timeout_response())
-        } else {
-            match tracker.on_parse_result(
-                parse_request(&schema, &request, &states, effective_masks),
-                &mut request_hooks,
-            ) {
-                Err(response) => Branch::Error(response),
-                Ok((document, validated_by)) => {
-                    enum PrepStep {
-                        Error(ExecutionResponse),
-                        Incremental(usize, OrderedMap<String, Value>, Analysis),
-                        Single(ExecuteOutcome),
-                    }
-                    let step = match tracker.on_prepare_result(
-                        prepare_operation(
-                            &schema,
-                            &document,
-                            document.as_arc(),
-                            Some(&request.query),
-                            &request,
-                            validated_by,
-                            &states,
-                            effective_masks,
-                        ),
-                        &mut request_hooks,
-                    ) {
-                        Err(response) => PrepStep::Error(response),
-                        Ok(prepared) => {
-                            if prepared.operation.operation_type == ast::OperationType::Subscription
-                            {
-                                PrepStep::Error(tracker.finish_request_error(
-                                    ExecutionResponse::from_errors(vec![GraphQLError::new(
-                                        INCREMENTAL_NOT_FOR_SUBSCRIPTIONS_MESSAGE,
-                                    )]),
-                                    &mut request_hooks,
-                                ))
-                            } else if let Some(analysis) =
-                                analyse(&schema, &prepared, &request.data)
-                            {
-                                tracker.handoff_stream(&mut request_hooks);
-                                PrepStep::Incremental(prepared.index, prepared.variables, analysis)
-                            } else {
-                                tracker.enter_execute();
-                                let env = OperationEnv {
-                                    data: &request.data,
-                                    local_context: &request.local_context,
-                                    root_field_local: None,
-                                    extensions: &request.extensions,
-                                    resolvers: request.resolvers.as_deref(),
-                                    dispatcher: request.dispatcher.as_ref(),
-                                    instrumentations: if effective_masks.active.is_empty() {
-                                        &[]
-                                    } else {
-                                        request.effective_instrumentations()
-                                    },
-                                    request_states: &states,
-                                    operation_name: request.operation_name.as_deref(),
-                                };
-                                let outcome = execute_operation_with_phases_outcome(
-                                    &schema,
-                                    &document,
-                                    Some(&request.query),
-                                    prepared.operation,
-                                    &prepared.fragments,
-                                    &prepared.variables,
-                                    &env,
-                                    ValueInput::Borrowed(&request.root_value),
-                                    effective_masks.active,
-                                    effective_masks.execute,
-                                    effective_masks.field,
-                                    effective_masks.field_callbacks,
-                                )
-                                .await;
-                                PrepStep::Single(outcome)
-                            }
-                        }
-                    };
-                    match step {
-                        PrepStep::Error(response) => Branch::Error(response),
-                        PrepStep::Incremental(index, variables, analysis) => Branch::Incremental {
-                            document,
-                            index,
-                            variables,
-                            analysis,
-                        },
-                        PrepStep::Single(outcome) => {
-                            match tracker.settle_execute(outcome, request_hooks) {
-                                Ok(response) => Branch::Single(response),
-                                Err(timeout_response) => Branch::Error(timeout_response),
-                            }
-                        }
-                    }
-                }
-            }
-        }
+    let started = match start_stream_request(&schema, &mut request, masks) {
+        RequestStartOutcome::Started(started) => started,
+        RequestStartOutcome::Finished(res) => return res,
     };
 
-    match branch {
-        Branch::Incremental {
+    match run_incremental_instrumented_setup(&schema, &request, &started).await {
+        IncrementalBranch::Incremental {
             document,
             index,
             variables,
             analysis,
         } => {
-            let timeout = stream_timeout.and_then(|(budget, timer)| {
-                cancel_handoff
-                    .and_then(CancelHandoff::take)
-                    .map(|cancel| StreamTimeout::new(budget, timer, cancel))
-            });
-            Ok(response_stream(
+            let active_started = started.active_started();
+            Ok(finish_incremental_stream(
                 schema,
                 request,
                 document,
                 index,
                 variables,
                 analysis,
-                states,
-                effective_masks,
-                if has_active_request { started } else { 0 },
-                timeout,
+                started.states,
+                started.masks,
+                active_started,
+                timeout_handoff,
             ))
         }
-        Branch::Single(response) => {
-            if response.data.is_some() {
-                Ok(ResponseStream::once(response))
-            } else {
-                Err(response)
-            }
-        }
-        Branch::Error(response) => Err(response),
+        IncrementalBranch::Single(response) => response_to_stream(*response),
+        IncrementalBranch::Error(response) => Err(response),
     }
 }
 

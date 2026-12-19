@@ -57,9 +57,45 @@ use crate::timeout::{
 };
 use crate::value::Value;
 
-fn step(phase: &mut RecordPhase, event: RecordEvent) {
-    *phase = record_transition(*phase, event)
-        .unwrap_or_else(|| panic!("invalid record transition {phase:?} on {event:?}"));
+fn check_transition(from: RecordPhase, event: RecordEvent) -> RecordPhase {
+    record_transition(from, event)
+        .unwrap_or_else(|| panic!("invalid record transition {from:?} on {event:?}"))
+}
+
+enum FragmentState {
+    Pending {
+        path: Vec<PathSegment>,
+        label: Option<String>,
+    },
+    Executing {
+        id: String,
+        /// Length of `path`, preserved after announcement moves `path` into
+        /// the `pending` payload entry.
+        path_len: usize,
+    },
+    /// Failed before it was announced (`RecordPhase::Failed`): holds its
+    /// announcement metadata and errors until its parent completes (I-5).
+    Failed {
+        path: Vec<PathSegment>,
+        label: Option<String>,
+        errors: Vec<GraphQLError>,
+    },
+    Delivered,
+    Errored,
+    Cancelled,
+}
+
+impl FragmentState {
+    const fn phase(&self) -> RecordPhase {
+        match self {
+            Self::Pending { .. } => RecordPhase::Pending,
+            Self::Executing { .. } => RecordPhase::Executing,
+            Self::Failed { .. } => RecordPhase::Failed,
+            Self::Delivered => RecordPhase::Delivered,
+            Self::Errored => RecordPhase::Errored,
+            Self::Cancelled => RecordPhase::Cancelled,
+        }
+    }
 }
 
 struct Fragment {
@@ -70,20 +106,11 @@ struct Fragment {
     /// elsewhere is never announced (graphql-js only adds fragments to its
     /// incremental graph through their grouped field sets).
     attached: bool,
-    path: Vec<PathSegment>,
-    /// Length of `path`, preserved after `release_fragment` moves `path` into
-    /// the `pending` payload entry.
-    path_len: usize,
-    label: Option<String>,
-    phase: RecordPhase,
-    id: Option<String>,
+    state: FragmentState,
     groups: Vec<usize>,
     pending_groups: usize,
     child_fragments: Vec<usize>,
     child_streams: Vec<usize>,
-    /// The errors of a fragment that failed before it was announced
-    /// (`RecordPhase::Failed`), reported when it is.
-    failure: Vec<GraphQLError>,
 }
 
 /// A record of `add_records` past its first pass: a grouped field set
@@ -93,22 +120,80 @@ enum Linked<'a> {
     Stream(Box<StreamRecord<'a>>),
 }
 
+enum GroupState<'a> {
+    Pending {
+        record: GroupRecord<'a>,
+    },
+    /// Released and queued in `to_start`, waiting for its execution to start.
+    Queued {
+        record: GroupRecord<'a>,
+    },
+    /// Execution is in flight.
+    Running,
+    Settled {
+        path: Vec<PathSegment>,
+        data: Value,
+        errors: Vec<GraphQLError>,
+        extensions: OrderedMap<String, Value>,
+    },
+    Delivered,
+    Errored,
+    Cancelled,
+}
+
+impl GroupState<'_> {
+    const fn phase(&self) -> RecordPhase {
+        match self {
+            Self::Pending { .. } => RecordPhase::Pending,
+            Self::Queued { .. } | Self::Running => RecordPhase::Executing,
+            Self::Settled { .. } => RecordPhase::Settled,
+            Self::Delivered => RecordPhase::Delivered,
+            Self::Errored => RecordPhase::Errored,
+            Self::Cancelled => RecordPhase::Cancelled,
+        }
+    }
+}
+
 struct Group<'a> {
     fragments: Vec<usize>,
-    path: Vec<PathSegment>,
-    phase: RecordPhase,
-    record: Option<GroupRecord<'a>>,
-    result: Option<(Value, Vec<GraphQLError>, OrderedMap<String, Value>)>,
+    state: GroupState<'a>,
+}
+
+enum StreamRecordState<'a> {
+    Pending {
+        path: Vec<PathSegment>,
+        label: Option<String>,
+        record: Box<StreamRecord<'a>>,
+    },
+    /// Announced and idle between batches (kept boxed so async batches reuse
+    /// the same allocation across items).
+    ExecutingIdle {
+        id: String,
+        record: Box<StreamRecord<'a>>,
+    },
+    /// Announced and currently executing a batch.
+    ExecutingRunning {
+        id: String,
+    },
+    Delivered,
+    Errored,
+    Cancelled,
+}
+
+impl StreamRecordState<'_> {
+    const fn phase(&self) -> RecordPhase {
+        match self {
+            Self::Pending { .. } => RecordPhase::Pending,
+            Self::ExecutingIdle { .. } | Self::ExecutingRunning { .. } => RecordPhase::Executing,
+            Self::Delivered => RecordPhase::Delivered,
+            Self::Errored => RecordPhase::Errored,
+            Self::Cancelled => RecordPhase::Cancelled,
+        }
+    }
 }
 
 struct StreamState<'a> {
-    path: Vec<PathSegment>,
-    label: Option<String>,
-    phase: RecordPhase,
-    id: Option<String>,
-    /// Present while no batch runs (kept boxed so async batches reuse the
-    /// same allocation across items).
-    record: Option<Box<StreamRecord<'a>>>,
+    state: StreamRecordState<'a>,
     /// Fragments whose completion releases the stream (empty: released
     /// with the result that found it).
     parents: Vec<usize>,
@@ -197,14 +282,14 @@ impl<'a> Graph<'a> {
         self.fragments
             .iter()
             .flatten()
-            .any(|f| f.attached && f.phase.owes_output())
-            || self.streams.iter().any(|s| s.phase.is_live())
+            .any(|f| f.attached && f.state.phase().owes_output())
+            || self.streams.iter().any(|s| s.state.phase().is_live())
     }
 
     fn task_live(&self, task: Task) -> bool {
         match task {
-            Task::Group(g) => self.groups[g].phase == RecordPhase::Executing,
-            Task::Stream(s) => self.streams[s].phase == RecordPhase::Executing,
+            Task::Group(g) => self.groups[g].state.phase() == RecordPhase::Executing,
+            Task::Stream(s) => self.streams[s].state.phase() == RecordPhase::Executing,
         }
     }
 
@@ -231,22 +316,19 @@ impl<'a> Graph<'a> {
         for record in records {
             match record {
                 NewRecord::Fragment(f) => {
-                    let path_len = f.path.len();
                     self.insert_fragment(
                         f.key,
                         Fragment {
                             parent: f.parent.or_else(|| owner_fragments.first().copied()),
                             attached: false,
-                            path: f.path,
-                            path_len,
-                            label: f.label,
-                            phase: RecordPhase::Pending,
-                            id: None,
+                            state: FragmentState::Pending {
+                                path: f.path,
+                                label: f.label,
+                            },
                             groups: Vec::new(),
                             pending_groups: 0,
                             child_fragments: Vec::new(),
                             child_streams: Vec::new(),
-                            failure: Vec::new(),
                         },
                     );
                 }
@@ -274,10 +356,7 @@ impl<'a> Graph<'a> {
         }
         self.groups.push(Group {
             fragments,
-            path: Vec::new(),
-            phase: RecordPhase::Pending,
-            record: Some(record),
-            result: None,
+            state: GroupState::Pending { record },
         });
         idx
     }
@@ -290,7 +369,7 @@ impl<'a> Graph<'a> {
             let key = self.groups[idx].fragments[i];
             self.attach(key);
         }
-        if self.groups[idx].phase != RecordPhase::Pending {
+        if self.groups[idx].state.phase() != RecordPhase::Pending {
             return; // Started by a fragment released just now.
         }
         let mut live = false;
@@ -298,8 +377,9 @@ impl<'a> Graph<'a> {
         for i in 0..n {
             let key = self.groups[idx].fragments[i];
             if let Some(f) = self.frag(key) {
-                live |= f.phase.is_live();
-                released |= f.phase == RecordPhase::Executing;
+                let phase = f.state.phase();
+                live |= phase.is_live();
+                released |= phase == RecordPhase::Executing;
             }
         }
         if !live {
@@ -313,12 +393,14 @@ impl<'a> Graph<'a> {
     /// the fragments delivering that result completes.
     fn add_stream(&mut self, mut record: Box<StreamRecord<'a>>, parents: &[usize]) {
         let idx = self.streams.len();
+        let path = record.path.clone();
+        let label = record.label.take();
         self.streams.push(StreamState {
-            path: record.path.clone(),
-            label: record.label.take(),
-            phase: RecordPhase::Pending,
-            id: None,
-            record: Some(record),
+            state: StreamRecordState::Pending {
+                path,
+                label,
+                record,
+            },
             parents: parents.to_vec(),
         });
         if parents.is_empty() {
@@ -330,8 +412,9 @@ impl<'a> Graph<'a> {
         for &parent in parents {
             if let Some(frag) = self.frag_mut(parent) {
                 frag.child_streams.push(idx);
-                any_live |= frag.phase.is_live();
-                any_done |= frag.phase == RecordPhase::Delivered;
+                let phase = frag.state.phase();
+                any_live |= phase.is_live();
+                any_done |= phase == RecordPhase::Delivered;
             }
         }
         if any_done {
@@ -384,7 +467,7 @@ impl<'a> Graph<'a> {
 
     /// Make `child` wait for `parent` (or follow its fate if it is final).
     fn attach_fragment(&mut self, child: usize, parent: usize) {
-        let parent_phase = self.frag(parent).map(|p| p.phase);
+        let parent_phase = self.frag(parent).map(|p| p.state.phase());
         match parent_phase {
             Some(RecordPhase::Pending | RecordPhase::Executing | RecordPhase::Settled) => {
                 if let Some(p) = self.frag_mut(parent) {
@@ -393,7 +476,7 @@ impl<'a> Graph<'a> {
             }
             Some(RecordPhase::Delivered) => {
                 if matches!(
-                    self.frag(child).map(|c| c.phase),
+                    self.frag(child).map(|c| c.state.phase()),
                     Some(RecordPhase::Pending | RecordPhase::Failed)
                 ) {
                     self.release_fragment(child);
@@ -418,42 +501,74 @@ impl<'a> Graph<'a> {
     fn release_fragment_one(&mut self, key: usize) -> bool {
         let id = self.next_id();
         let frag = self.frag_mut(key).expect("released fragment exists");
-        let failed = frag.phase == RecordPhase::Failed;
-        step(&mut frag.phase, RecordEvent::Release);
-        let path = std::mem::take(&mut frag.path);
-        let label = frag.label.take();
-        if failed {
-            // I-5: its failure is reported in the payload announcing it.
-            let errors = std::mem::take(&mut frag.failure);
-            frag.id = Some(id.clone());
-            self.payload.announce(id.clone(), path, label);
-            self.payload.complete(id, errors);
-            return false;
-        }
-        frag.id = Some(id.clone());
-        let n_groups = frag.groups.len();
-        self.payload.announce(id, path, label);
-        for i in 0..n_groups {
-            let g = self.frag(key).expect("checked above").groups[i];
-            if self.groups[g].phase == RecordPhase::Pending {
-                self.start_group(g);
+        let next = check_transition(frag.state.phase(), RecordEvent::Release);
+        match std::mem::replace(&mut frag.state, FragmentState::Cancelled) {
+            FragmentState::Failed {
+                path,
+                label,
+                errors,
+            } => {
+                debug_assert_eq!(next, RecordPhase::Errored);
+                frag.state = FragmentState::Errored;
+                // I-5: its failure is reported in the payload announcing it.
+                self.payload.announce(id.clone(), path, label);
+                self.payload.complete(id, errors);
+                false
             }
+            FragmentState::Pending { path, label } => {
+                debug_assert_eq!(next, RecordPhase::Executing);
+                let path_len = path.len();
+                frag.state = FragmentState::Executing {
+                    id: id.clone(),
+                    path_len,
+                };
+                let n_groups = frag.groups.len();
+                self.payload.announce(id, path, label);
+                for i in 0..n_groups {
+                    let g = self.frag(key).expect("checked above").groups[i];
+                    if self.groups[g].state.phase() == RecordPhase::Pending {
+                        self.start_group(g);
+                    }
+                }
+                true
+            }
+            _ => unreachable!("record_transition allows Release only from Pending or Failed"),
         }
-        true
     }
 
     fn start_group(&mut self, g: usize) {
-        step(&mut self.groups[g].phase, RecordEvent::Release);
+        let group = &mut self.groups[g];
+        let next = check_transition(group.state.phase(), RecordEvent::Release);
+        debug_assert_eq!(next, RecordPhase::Executing);
+        match std::mem::replace(&mut group.state, GroupState::Running) {
+            GroupState::Pending { record } => {
+                group.state = GroupState::Queued { record };
+            }
+            _ => unreachable!("record_transition allows Release only from Pending"),
+        }
         self.to_start.push(Task::Group(g));
     }
 
     fn release_stream(&mut self, s: usize) {
         let id = self.next_id();
         let stream = &mut self.streams[s];
-        step(&mut stream.phase, RecordEvent::Release);
-        stream.id = Some(id.clone());
-        let path = std::mem::take(&mut stream.path);
-        let label = stream.label.take();
+        let next = check_transition(stream.state.phase(), RecordEvent::Release);
+        debug_assert_eq!(next, RecordPhase::Executing);
+        let (path, label) = match std::mem::replace(&mut stream.state, StreamRecordState::Cancelled)
+        {
+            StreamRecordState::Pending {
+                path,
+                label,
+                record,
+            } => {
+                stream.state = StreamRecordState::ExecutingIdle {
+                    id: id.clone(),
+                    record,
+                };
+                (path, label)
+            }
+            _ => unreachable!("record_transition allows Release only from Pending"),
+        };
         self.payload.announce(id, path, label);
         self.to_start.push(Task::Stream(s));
     }
@@ -479,14 +594,19 @@ impl<'a> Graph<'a> {
         let Some(frag) = self.frag(key) else {
             return;
         };
-        if frag.phase != RecordPhase::Executing || frag.pending_groups > 0 {
+        let FragmentState::Executing {
+            path_len: own_len, ..
+        } = frag.state
+        else {
+            return;
+        };
+        if frag.pending_groups > 0 {
             return;
         }
         let n_groups = frag.groups.len();
-        let own_len = frag.path_len;
         for i in 0..n_groups {
             let g = self.frag(key).expect("checked above").groups[i];
-            if self.groups[g].phase != RecordPhase::Settled {
+            if self.groups[g].state.phase() != RecordPhase::Settled {
                 continue;
             }
             // graphql-js `_getBestIdAndSubPath`: the released fragment with
@@ -500,51 +620,60 @@ impl<'a> Graph<'a> {
                 // Only a fragment still executing: one that completed (with
                 // or without errors) takes no more data (I-3).
                 if let Some(f) = self.frag(other)
-                    && f.phase == RecordPhase::Executing
-                    && f.id.is_some()
-                    && f.path_len > best_len
+                    && let FragmentState::Executing { path_len, .. } = f.state
+                    && path_len > best_len
                 {
-                    best_len = f.path_len;
+                    best_len = path_len;
                     best_key = other;
                 }
             }
-            let best_id = self
-                .frag(best_key)
-                .expect("best fragment exists")
-                .id
-                .as_deref()
-                .expect("released fragments have ids")
-                .to_owned();
+            let best_id = match &self.frag(best_key).expect("best fragment exists").state {
+                FragmentState::Executing { id, .. } => id.clone(),
+                _ => unreachable!("best_key is always Executing"),
+            };
             let group = &mut self.groups[g];
-            step(&mut group.phase, RecordEvent::Deliver);
-            let sub_path = if best_len == group.path.len() {
+            let next = check_transition(group.state.phase(), RecordEvent::Deliver);
+            debug_assert_eq!(next, RecordPhase::Delivered);
+            let GroupState::Settled {
+                mut path,
+                data,
+                errors,
+                extensions,
+            } = std::mem::replace(&mut group.state, GroupState::Delivered)
+            else {
+                unreachable!("checked Settled above");
+            };
+            let sub_path = if best_len == path.len() {
                 Vec::new()
             } else if best_len == 0 {
-                std::mem::take(&mut group.path)
+                std::mem::take(&mut path)
             } else {
-                group.path[best_len..].to_vec()
+                path[best_len..].to_vec()
             };
-            let (data, errors, extensions) =
-                group.result.take().expect("settled groups hold results");
             self.payload.deliver_data(best_id, data, sub_path, errors);
             self.payload.extend_extensions(extensions);
         }
         let frag = self.frag_mut(key).expect("checked above");
-        step(&mut frag.phase, RecordEvent::Deliver);
-        let own_id = frag.id.take().expect("released fragments have ids");
+        let next = check_transition(frag.state.phase(), RecordEvent::Deliver);
+        debug_assert_eq!(next, RecordPhase::Delivered);
+        let FragmentState::Executing { id: own_id, .. } =
+            std::mem::replace(&mut frag.state, FragmentState::Delivered)
+        else {
+            unreachable!("checked Executing above");
+        };
         let children = std::mem::take(&mut frag.child_fragments);
         let streams = std::mem::take(&mut frag.child_streams);
         self.payload.complete(own_id, Vec::new());
         for child in children.into_iter().rev() {
             if matches!(
-                self.frag(child).map(|c| c.phase),
+                self.frag(child).map(|c| c.state.phase()),
                 Some(RecordPhase::Pending | RecordPhase::Failed)
             ) {
                 to_release.push(child);
             }
         }
         for s in streams {
-            if self.streams[s].phase == RecordPhase::Pending {
+            if self.streams[s].state.phase() == RecordPhase::Pending {
                 self.release_stream(s);
             }
         }
@@ -555,21 +684,29 @@ impl<'a> Graph<'a> {
         let Some(frag) = self.frag_mut(key) else {
             return;
         };
-        match frag.phase {
-            RecordPhase::Executing => {
-                step(&mut frag.phase, RecordEvent::Fail);
-                let id = frag.id.take().expect("released fragments have ids");
+        match std::mem::replace(&mut frag.state, FragmentState::Cancelled) {
+            FragmentState::Executing { id, .. } => {
+                let next = check_transition(RecordPhase::Executing, RecordEvent::Fail);
+                debug_assert_eq!(next, RecordPhase::Errored);
+                frag.state = FragmentState::Errored;
                 self.payload.complete(id, errors);
                 self.cancel_descendants(key);
             }
-            RecordPhase::Pending => {
+            FragmentState::Pending { path, label } => {
                 // I-5: it is announced (and completed with the errors) when
                 // its parent completes; its own work stops now.
-                step(&mut frag.phase, RecordEvent::Fail);
-                frag.failure = errors;
+                let next = check_transition(RecordPhase::Pending, RecordEvent::Fail);
+                debug_assert_eq!(next, RecordPhase::Failed);
+                frag.state = FragmentState::Failed {
+                    path,
+                    label,
+                    errors,
+                };
                 self.cancel_descendants(key);
             }
-            _ => {}
+            other => {
+                frag.state = other;
+            }
         }
     }
 
@@ -577,11 +714,13 @@ impl<'a> Graph<'a> {
         let Some(frag) = self.frag_mut(key) else {
             return;
         };
-        if !frag.phase.owes_output() {
+        let phase = frag.state.phase();
+        if !phase.owes_output() {
             return;
         }
-        frag.failure = Vec::new();
-        step(&mut frag.phase, RecordEvent::Cancel);
+        let next = check_transition(phase, RecordEvent::Cancel);
+        debug_assert_eq!(next, RecordPhase::Cancelled);
+        frag.state = FragmentState::Cancelled;
         self.cancel_descendants(key);
     }
 
@@ -595,10 +734,11 @@ impl<'a> Graph<'a> {
             let n_groups = frag.groups.len();
             for child in children.into_iter().rev() {
                 if let Some(cfrag) = self.frag_mut(child)
-                    && cfrag.phase.owes_output()
+                    && cfrag.state.phase().owes_output()
                 {
-                    cfrag.failure = Vec::new();
-                    step(&mut cfrag.phase, RecordEvent::Cancel);
+                    let next = check_transition(cfrag.state.phase(), RecordEvent::Cancel);
+                    debug_assert_eq!(next, RecordPhase::Cancelled);
+                    cfrag.state = FragmentState::Cancelled;
                     stack.push(child);
                 }
             }
@@ -606,13 +746,13 @@ impl<'a> Graph<'a> {
                 // Only a stream not announced yet: an announced stream belongs to
                 // data already delivered under another parent, and owes its
                 // `completed` (I-2).
-                if self.streams[s].phase != RecordPhase::Pending {
+                if self.streams[s].state.phase() != RecordPhase::Pending {
                     continue;
                 }
                 let any_live = self.streams[s]
                     .parents
                     .iter()
-                    .any(|&p| self.frag(p).is_some_and(|f| f.phase.is_live()));
+                    .any(|&p| self.frag(p).is_some_and(|f| f.state.phase().is_live()));
                 if !any_live {
                     self.cancel_stream(s);
                 }
@@ -622,7 +762,7 @@ impl<'a> Graph<'a> {
                 let any_live = self.groups[g]
                     .fragments
                     .iter()
-                    .any(|&f| self.frag(f).is_some_and(|f| f.phase.is_live()));
+                    .any(|&f| self.frag(f).is_some_and(|f| f.state.phase().is_live()));
                 if !any_live {
                     self.cancel_group(g);
                 }
@@ -632,30 +772,35 @@ impl<'a> Graph<'a> {
 
     fn cancel_group(&mut self, g: usize) {
         let group = &mut self.groups[g];
-        if group.phase.is_live() {
-            step(&mut group.phase, RecordEvent::Cancel);
-            group.record = None;
-            group.result = None;
+        let phase = group.state.phase();
+        if phase.is_live() {
+            let next = check_transition(phase, RecordEvent::Cancel);
+            debug_assert_eq!(next, RecordPhase::Cancelled);
+            group.state = GroupState::Cancelled;
         }
     }
 
     fn cancel_stream(&mut self, s: usize) {
         let stream = &mut self.streams[s];
-        if stream.phase.is_live() {
-            step(&mut stream.phase, RecordEvent::Cancel);
-            // Dropping the record drops an async item stream at once.
-            stream.record = None;
+        let phase = stream.state.phase();
+        if phase.is_live() {
+            let next = check_transition(phase, RecordEvent::Cancel);
+            debug_assert_eq!(next, RecordPhase::Cancelled);
+            // Replacing with `Cancelled` drops an async item stream at once.
+            stream.state = StreamRecordState::Cancelled;
         }
     }
 
     fn group_done(&mut self, g: usize, done: GroupDone<'a>) {
-        if self.groups[g].phase != RecordPhase::Executing {
+        if self.groups[g].state.phase() != RecordPhase::Executing {
             return;
         }
         let n_frags = self.groups[g].fragments.len();
         match done.data {
             None => {
-                step(&mut self.groups[g].phase, RecordEvent::Fail);
+                let next = check_transition(self.groups[g].state.phase(), RecordEvent::Fail);
+                debug_assert_eq!(next, RecordPhase::Errored);
+                self.groups[g].state = GroupState::Errored;
                 self.payload.extend_extensions(done.extensions);
                 let mut errors = done.errors;
                 for i in 0..n_frags {
@@ -670,9 +815,14 @@ impl<'a> Graph<'a> {
             }
             Some(data) => {
                 let group = &mut self.groups[g];
-                step(&mut group.phase, RecordEvent::Settle);
-                group.path = done.path;
-                group.result = Some((Value::Object(data), done.errors, done.extensions));
+                let next = check_transition(group.state.phase(), RecordEvent::Settle);
+                debug_assert_eq!(next, RecordPhase::Settled);
+                group.state = GroupState::Settled {
+                    path: done.path,
+                    data: Value::Object(data),
+                    errors: done.errors,
+                    extensions: done.extensions,
+                };
                 if !done.records.is_empty() {
                     self.add_records(done.records, Owner::Group(g));
                 }
@@ -687,11 +837,11 @@ impl<'a> Graph<'a> {
                     self.check_complete(key);
                 }
                 // Its fragments all failed or were cancelled meanwhile.
-                if self.groups[g].phase == RecordPhase::Settled
+                if self.groups[g].state.phase() == RecordPhase::Settled
                     && !self.groups[g]
                         .fragments
                         .iter()
-                        .any(|&f| self.frag(f).is_some_and(|f| f.phase.is_live()))
+                        .any(|&f| self.frag(f).is_some_and(|f| f.state.phase().is_live()))
                 {
                     self.cancel_group(g);
                 }
@@ -700,9 +850,9 @@ impl<'a> Graph<'a> {
     }
 
     fn stream_done(&mut self, s: usize, done: StreamDone<'a>) {
-        if self.streams[s].phase != RecordPhase::Executing {
+        let StreamRecordState::ExecutingRunning { id } = &self.streams[s].state else {
             return;
-        }
+        };
         let StreamDone {
             items,
             errors,
@@ -712,35 +862,39 @@ impl<'a> Graph<'a> {
         } = done;
         self.payload.extend_extensions(extensions);
         if !items.is_empty() {
-            let id = self.streams[s]
-                .id
-                .as_deref()
-                .expect("released streams have ids")
-                .to_owned();
-            self.payload.deliver_items(id, items, errors);
+            self.payload.deliver_items(id.clone(), items, errors);
         }
         if !records.is_empty() {
             self.add_records(records, Owner::Delivered);
         }
         match end {
             BatchEnd::More(record) => {
-                self.streams[s].record = Some(record);
+                let StreamRecordState::ExecutingRunning { id } =
+                    std::mem::replace(&mut self.streams[s].state, StreamRecordState::Cancelled)
+                else {
+                    unreachable!("checked ExecutingRunning above");
+                };
+                self.streams[s].state = StreamRecordState::ExecutingIdle { id, record };
                 self.resume.push(s);
             }
             BatchEnd::Exhausted => {
-                let id = self.streams[s]
-                    .id
-                    .take()
-                    .expect("released streams have ids");
-                step(&mut self.streams[s].phase, RecordEvent::Deliver);
+                let next = check_transition(RecordPhase::Executing, RecordEvent::Deliver);
+                debug_assert_eq!(next, RecordPhase::Delivered);
+                let StreamRecordState::ExecutingRunning { id } =
+                    std::mem::replace(&mut self.streams[s].state, StreamRecordState::Delivered)
+                else {
+                    unreachable!("checked ExecutingRunning above");
+                };
                 self.payload.complete(id, Vec::new());
             }
             BatchEnd::Failed(errors) => {
-                let id = self.streams[s]
-                    .id
-                    .take()
-                    .expect("released streams have ids");
-                step(&mut self.streams[s].phase, RecordEvent::Fail);
+                let next = check_transition(RecordPhase::Executing, RecordEvent::Fail);
+                debug_assert_eq!(next, RecordPhase::Errored);
+                let StreamRecordState::ExecutingRunning { id } =
+                    std::mem::replace(&mut self.streams[s].state, StreamRecordState::Errored)
+                else {
+                    unreachable!("checked ExecutingRunning above");
+                };
                 self.payload.complete(id, errors);
             }
         }
@@ -766,10 +920,11 @@ impl<'a> Graph<'a> {
     ) -> Result<Done<'a>, RunningFuture<'a>> {
         match task {
             Task::Group(g) => {
-                let record = self.groups[g]
-                    .record
-                    .take()
-                    .expect("a started group has its record");
+                let GroupState::Queued { record } =
+                    std::mem::replace(&mut self.groups[g].state, GroupState::Running)
+                else {
+                    unreachable!("a started group is always Queued with its record");
+                };
                 match start_group_step(op, record) {
                     StepResult::Ready(done) => Ok(Done::Group(g, done)),
                     StepResult::Pending(mut fut) => match fut.as_mut().poll(cx) {
@@ -779,10 +934,12 @@ impl<'a> Graph<'a> {
                 }
             }
             Task::Stream(s) => {
-                let record = self.streams[s]
-                    .record
-                    .take()
-                    .expect("an idle stream has its record");
+                let StreamRecordState::ExecutingIdle { id, record } =
+                    std::mem::replace(&mut self.streams[s].state, StreamRecordState::Cancelled)
+                else {
+                    unreachable!("a started stream is always ExecutingIdle with its record");
+                };
+                self.streams[s].state = StreamRecordState::ExecutingRunning { id };
                 let was_sync = op.inline_stream_batch(&record);
                 match start_stream_batch(op, record, cx) {
                     StepResult::Ready(done) => Ok(Done::Stream(s, done)),
@@ -808,9 +965,12 @@ type Running<'a> = Vec<(Task, RunningFuture<'a>)>;
 
 /// Polls every running unit; ready with all that finished in one poll (and
 /// hands the rest back).
-struct NextCompletions<'a> {
-    running: Option<Running<'a>>,
-    done: Vec<Done<'a>>,
+enum NextCompletions<'a> {
+    Polling {
+        running: Running<'a>,
+        done: Vec<Done<'a>>,
+    },
+    Done,
 }
 
 impl<'a> Future for NextCompletions<'a> {
@@ -818,24 +978,26 @@ impl<'a> Future for NextCompletions<'a> {
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
-        let running = this.running.as_mut().expect("polled after completion");
+        let Self::Polling { running, done } = this else {
+            panic!("NextCompletions polled after completion");
+        };
         let mut i = 0;
         while i < running.len() {
             let task = running[i].0;
             if let Poll::Ready(output) = running[i].1.poll_task(task, cx) {
                 drop(running.remove(i));
-                this.done.push(output);
+                done.push(output);
             } else {
                 i += 1;
             }
         }
-        if this.done.is_empty() {
+        if done.is_empty() {
             Poll::Pending
         } else {
-            Poll::Ready((
-                this.running.take().expect("checked above"),
-                std::mem::take(&mut this.done),
-            ))
+            match std::mem::replace(this, Self::Done) {
+                Self::Polling { running, done } => Poll::Ready((running, done)),
+                Self::Done => unreachable!("checked Polling above"),
+            }
         }
     }
 }
@@ -926,7 +1088,7 @@ pub(crate) async fn publish<'a>(
         if !graph.resume.is_empty() {
             std::mem::swap(&mut resume_buf, &mut graph.resume);
             for s in resume_buf.drain(..) {
-                if graph.streams[s].phase == RecordPhase::Executing {
+                if graph.streams[s].state.phase() == RecordPhase::Executing {
                     graph.to_start.push(Task::Stream(s));
                 }
             }
@@ -982,8 +1144,8 @@ pub(crate) async fn publish<'a>(
             "incremental publisher: work is pending but nothing runs"
         );
         let (rest, done) = drive(
-            NextCompletions {
-                running: Some(running),
+            NextCompletions::Polling {
+                running,
                 done: std::mem::take(&mut done_buf),
             },
             dispatcher.as_ref(),
@@ -1046,7 +1208,7 @@ impl Emitter {
             let previous = shared.payload.replace(payload);
             debug_assert!(previous.is_none(), "one payload at a time");
         }
-        YieldOnce(false).await;
+        YieldOnce::Pending.await;
     }
 
     /// Transition the publisher phase to [`PublisherPhase::Completed`] and
@@ -1074,17 +1236,21 @@ impl Emitter {
 
 /// Pending once (without a wake-up: the response stream returns the payload
 /// instead, and its consumer polls again), then ready.
-struct YieldOnce(bool);
+enum YieldOnce {
+    Pending,
+    Ready,
+}
 
 impl Future for YieldOnce {
     type Output = ();
 
     fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
-        if self.0 {
-            Poll::Ready(())
-        } else {
-            self.0 = true;
-            Poll::Pending
+        match *self {
+            Self::Pending => {
+                *self = Self::Ready;
+                Poll::Pending
+            }
+            Self::Ready => Poll::Ready(()),
         }
     }
 }
@@ -1124,21 +1290,31 @@ enum IncrementalStreamState<'s> {
     Done,
 }
 
-struct StreamPanicGuard<'a> {
-    emitter: &'a Emitter,
-    phase: StreamPhase,
-    armed: bool,
+enum StreamPanicGuard<'a> {
+    Armed {
+        emitter: &'a Emitter,
+        phase: StreamPhase,
+    },
+    Disarmed,
+}
+
+impl StreamPanicGuard<'_> {
+    fn disarm(&mut self) {
+        *self = Self::Disarmed;
+    }
 }
 
 impl Drop for StreamPanicGuard<'_> {
     fn drop(&mut self) {
-        if self.armed && std::thread::panicking() {
-            let (next, action) = stream_transition(self.phase, StreamEvent::PublisherPanic);
+        if let Self::Armed { emitter, phase } = *self
+            && std::thread::panicking()
+        {
+            let (next, action) = stream_transition(phase, StreamEvent::PublisherPanic);
             debug_assert_eq!(
                 (next, action),
                 (StreamPhase::Done, StreamAction::RecordPanicAndDrop)
             );
-            let mut shared = self.emitter.lock();
+            let mut shared = emitter.lock();
             shared.phase = publisher_transition(shared.phase, PublisherEvent::Panic)
                 .unwrap_or_else(|| {
                     panic!(
@@ -1255,10 +1431,9 @@ impl Stream for IncrementalStream<'_> {
                 // (triggering cancellation), `panic_guard` transitions
                 // `shared.phase` to `Failed` SECOND, and `publisher` drops LAST.
                 let mut publisher = raw_publisher;
-                let mut panic_guard = StreamPanicGuard {
+                let mut panic_guard = StreamPanicGuard::Armed {
                     emitter: &this.emitter,
                     phase,
-                    armed: true,
                 };
                 let mut timeout = raw_timeout;
 
@@ -1268,14 +1443,14 @@ impl Stream for IncrementalStream<'_> {
                             .as_mut()
                             .is_some_and(|s| s.as_mut().poll(cx).is_ready())
                 }) {
-                    panic_guard.armed = false;
+                    panic_guard.disarm();
                     let (next, action) = stream_transition(phase, StreamEvent::PreTimeout);
                     debug_assert_eq!(next, StreamPhase::Done);
                     return Self::abort_timed_out(&this.emitter, timeout, publisher, action);
                 }
 
                 let poll_res = publisher.as_mut().poll(cx);
-                panic_guard.armed = false;
+                panic_guard.disarm();
 
                 match poll_res {
                     Poll::Ready(()) => {

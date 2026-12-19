@@ -88,23 +88,26 @@ use crate::error::{ErrorSink, FieldError, GraphQLError, PathSegment, SourceLocat
 use crate::executor::{
     EMPTY_REQUEST_STATES, ExecuteOutcome, ExecutionRequest, ExecutionResponse, OperationEnv,
     ParsedDoc, RootFieldLocal, TimedExecuteTracker, ValueInput, collect_fields,
-    execute_operation_body, execute_operation_body_outcome, execute_operation_with_phases,
-    execute_operation_with_phases_outcome, has_any_field_callbacks, has_any_field_wrapper,
-    index_fragments, parse_query_uninstrumented, parse_request, prepare_operation,
+    execute_operation_body, execute_operation_with_phases, has_any_field_callbacks,
+    has_any_field_wrapper, index_fragments,
 };
-use crate::incremental::StreamTimeout;
 use crate::instrumentation::{
     CloseEvent, ExecutionId, InstrumentationPhases, OwnedInstrumentations, PhaseMasks,
-    RequestHooks, RequestStates, SubscribeContext, close_request_hooks, run_subscribe_chain,
-    slot_has_phase, start_request_mut,
+    RequestStates, SubscribeContext, close_request_hooks, run_subscribe_chain, slot_has_phase,
 };
 use crate::local_context::{LocalContext, LocalContextTree, ResolvedValue};
 use crate::map::OrderedMap;
 use crate::resolver::{BoxFuture, RequestData, ResolveContext, ResolverRegistry};
+use crate::stream_setup::{
+    BoxedStreamResult, RequestStartOutcome, StreamTimeoutHandoff, compute_phase_masks,
+    execute_single_instrumented_outcome, execute_single_uninstrumented, finish_incremental_stream,
+    parse_stream_document, prepare_stream_operation, response_to_stream, run_timed_stream_setup,
+    start_stream_request,
+};
 use crate::sub_plan::{CompiledSubPlan, SourceLocator};
 use crate::timeout::{
-    CancelGuard, CancelHandoff, Cancellation, TimeoutBudget, TimeoutFuture, Timer,
-    request_timeout_response, resolve_timeout,
+    CancelGuard, Cancellation, TimeoutBudget, TimeoutFuture, Timer, request_timeout_response,
+    resolve_timeout,
 };
 use crate::types::Schema;
 use crate::value::Value;
@@ -523,21 +526,31 @@ pub(crate) enum SubscriptionEvent {
 
 /// The response stream's transition table. `None` for pairs that cannot
 /// happen. Cancelling a finished stream leaves it where it is.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn subscription_transition(
     phase: SubscriptionPhase,
     event: SubscriptionEvent,
 ) -> Option<SubscriptionPhase> {
     use SubscriptionEvent as E;
     use SubscriptionPhase as P;
-    Some(match (phase, event) {
-        (P::Created, E::Polled) | (P::Executing, E::ResponseReady) => P::Streaming,
-        (P::Streaming, E::EventReceived) => P::Executing,
-        (P::Streaming, E::SourceCompleted) => P::Completed,
-        (P::Streaming, E::SourceFailed) => P::Errored,
-        (P::Created | P::Streaming | P::Executing, E::Cancel) => P::Cancelled,
-        (P::Completed | P::Errored | P::Cancelled, E::Cancel) => phase,
-        _ => return None,
-    })
+    match (phase, event) {
+        (P::Created, E::Polled) | (P::Executing, E::ResponseReady) => Some(P::Streaming),
+        (P::Streaming, E::EventReceived) => Some(P::Executing),
+        (P::Streaming, E::SourceCompleted) => Some(P::Completed),
+        (P::Streaming, E::SourceFailed) => Some(P::Errored),
+        (P::Created | P::Streaming | P::Executing, E::Cancel) => Some(P::Cancelled),
+        (P::Completed | P::Errored | P::Cancelled, E::Cancel) => Some(phase),
+        (
+            P::Created,
+            E::EventReceived | E::ResponseReady | E::SourceCompleted | E::SourceFailed,
+        )
+        | (P::Streaming, E::Polled | E::ResponseReady)
+        | (P::Executing, E::Polled | E::EventReceived | E::SourceCompleted | E::SourceFailed)
+        | (
+            P::Completed | P::Errored | P::Cancelled,
+            E::Polled | E::EventReceived | E::ResponseReady | E::SourceCompleted | E::SourceFailed,
+        ) => None,
+    }
 }
 
 /// The response stream's state, holding exactly what each phase owns.
@@ -578,12 +591,9 @@ enum NextEvent {
 impl NextEvent {
     fn new(source: EventStream, dispatcher: Option<Arc<dyn BatchDispatcher>>) -> Self {
         match dispatcher {
-            Some(dispatcher) => Self::Driven(DispatchDriver::new(
-                PullEvent {
-                    source: Some(source),
-                },
-                dispatcher,
-            )),
+            Some(dispatcher) => {
+                Self::Driven(DispatchDriver::new(PullEvent::Active(source), dispatcher))
+            }
             None => Self::Direct(source),
         }
     }
@@ -614,20 +624,22 @@ impl NextEvent {
 
 /// One pull of the source as a future (what [`DispatchDriver`] drives): it
 /// owns the source and hands it back with the item.
-struct PullEvent {
-    source: Option<EventStream>,
+enum PullEvent {
+    Active(EventStream),
+    Done,
 }
 
 impl Future for PullEvent {
     type Output = (EventStream, Option<Result<ResolvedValue, FieldError>>);
 
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let source = self
-            .source
-            .as_mut()
-            .expect("PullEvent polled after completion");
+        let Self::Active(source) = &mut *self else {
+            panic!("PullEvent polled after completion");
+        };
         let item = std::task::ready!(source.as_mut().poll_next(cx));
-        let source = self.source.take().expect("checked above");
+        let Self::Active(source) = std::mem::replace(&mut *self, Self::Done) else {
+            unreachable!("checked Active above");
+        };
         Poll::Ready((source, item))
     }
 }
@@ -1412,69 +1424,51 @@ impl<S: Deref<Target = Schema>> Drop for SourceEventMapper<'_, S> {
 /// `schema` is anything that dereferences to a [`Schema`]: `&Schema` (the
 /// stream borrows it) or a shared handle such as `Arc<Schema>` (the stream
 /// is `'static` and can be moved to another task).
-#[allow(clippy::result_large_err)]
 pub async fn subscribe<'s, S>(schema: S, request: ExecutionRequest) -> StreamResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
-    if let Some(budget) = resolve_timeout(request.deadline, request.timeout) {
-        return subscribe_timed(schema, request, budget).await;
-    }
-    subscribe_inner(schema, request, None, None, None, None).await
+    let res = if let Some(budget) = resolve_timeout(request.deadline, request.timeout) {
+        subscribe_timed(schema, request, budget).await
+    } else {
+        subscribe_inner(schema, request, None, None, None).await
+    };
+    res.map_err(|resp| *resp)
 }
 
 #[cold]
 #[inline(never)]
-#[allow(clippy::result_large_err)]
 fn subscribe_timed<'s, S>(
     schema: S,
-    mut request: ExecutionRequest,
+    request: ExecutionRequest,
     budget: TimeoutBudget,
-) -> BoxFuture<'s, StreamResult<'s>>
+) -> BoxFuture<'s, BoxedStreamResult<'s>>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
-    Box::pin(async move {
-        if budget.is_expired() {
-            return Err(request_timeout_response());
-        }
-        let event_timeout = request.timeout;
-        let timer = request.timer.clone();
-        let (cancel_guard, cancellation) = CancelGuard::new(Some(budget.deadline));
-        request.data.insert(cancellation);
-        let setup_timer = timer.clone();
-        let (cancel_slot, cancel_handoff) = cancel_guard.into_slot();
-        let setup = subscribe_inner(
-            schema,
-            request,
-            Some((budget, timer.clone())),
-            event_timeout,
-            timer,
-            Some(cancel_handoff),
-        );
-        TimeoutFuture::with_cancel_slot(setup, budget, setup_timer, cancel_slot)
-            .await
-            .unwrap_or_else(|_| Err(request_timeout_response()))
-    })
+    Box::pin(run_timed_stream_setup(
+        request,
+        budget,
+        move |request, handoff| {
+            let event_timeout = request.timeout;
+            let timer = request.timer.clone();
+            subscribe_inner(schema, request, Some(handoff), event_timeout, timer)
+        },
+    ))
 }
 
-#[allow(clippy::result_large_err, clippy::too_many_lines)]
+#[allow(clippy::too_many_lines)]
 async fn subscribe_inner<'s, S>(
     schema: S,
     mut request: ExecutionRequest,
-    stream_timeout: Option<(TimeoutBudget, Option<Arc<dyn Timer>>)>,
+    timeout_handoff: Option<StreamTimeoutHandoff>,
     event_timeout: Option<Duration>,
     timer: Option<Arc<dyn Timer>>,
-    cancel_handoff: Option<CancelHandoff>,
-) -> StreamResult<'s>
+) -> BoxedStreamResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
-    let masks = if request.has_instrumentations() {
-        PhaseMasks::from_slice(request.normalize_instrumentations())
-    } else {
-        PhaseMasks::EMPTY
-    };
+    let masks = compute_phase_masks(&mut request);
     if masks.active.intersects(
         InstrumentationPhases::REQUEST
             .union(InstrumentationPhases::SUBSCRIBE)
@@ -1485,36 +1479,30 @@ where
             schema,
             request,
             masks,
-            stream_timeout,
+            timeout_handoff,
             event_timeout,
             timer,
-            cancel_handoff,
         ))
         .await;
     }
     let mut tracker = TimedExecuteTracker::new_parsing(request.data.get::<Cancellation>());
-    if tracker.abort_if_cancelled(&mut None) {
-        return Err(request_timeout_response());
-    }
-    let parse_res = if masks.active.contains(InstrumentationPhases::PARSE) {
-        parse_request(&schema, &request, &EMPTY_REQUEST_STATES, masks)
-    } else {
-        parse_query_uninstrumented(&request.query, request.parse_options)
-            .map(|doc| (ParsedDoc::Owned(doc), None))
-    };
-    let (document, validated_by) = tracker.on_parse_result(parse_res, &mut None)?;
+    let (document, validated_by) = parse_stream_document(
+        &schema,
+        &request,
+        &EMPTY_REQUEST_STATES,
+        masks,
+        &mut tracker,
+        &mut None,
+    )?;
     let (op_index, variables, has_fragments, source, root_info) = {
-        let prepared = tracker.on_prepare_result(
-            prepare_operation(
-                &schema,
-                &document,
-                document.as_arc(),
-                Some(&request.query),
-                &request,
-                validated_by,
-                &EMPTY_REQUEST_STATES,
-                masks,
-            ),
+        let prepared = prepare_stream_operation(
+            &schema,
+            &document,
+            &request,
+            validated_by,
+            &EMPTY_REQUEST_STATES,
+            masks,
+            &mut tracker,
             &mut None,
         )?;
         if prepared.operation.operation_type != ast::OperationType::Subscription {
@@ -1522,12 +1510,7 @@ where
                 tracker.handoff_stream(&mut None);
                 let index = prepared.index;
                 let variables = prepared.variables;
-                let timeout = stream_timeout.and_then(|(budget, t)| {
-                    cancel_handoff
-                        .and_then(CancelHandoff::take)
-                        .map(|cancel| StreamTimeout::new(budget, t, cancel))
-                });
-                return Ok(crate::incremental::response_stream(
+                return Ok(finish_incremental_stream(
                     schema,
                     request,
                     document,
@@ -1537,37 +1520,10 @@ where
                     RequestStates::EMPTY,
                     PhaseMasks::EMPTY,
                     0,
-                    timeout,
+                    timeout_handoff,
                 ));
             }
-            tracker.enter_execute();
-            let root_type = schema
-                .root_type(prepared.operation.operation_type)
-                .expect("prepare_operation checked the root type");
-            let env = OperationEnv::uninstrumented(&request);
-            let outcome = execute_operation_body_outcome(
-                &schema,
-                Some(&request.query),
-                prepared.operation,
-                root_type,
-                &prepared.fragments,
-                &prepared.variables,
-                &env,
-                ValueInput::Borrowed(&request.root_value),
-                ExecutionId::NONE,
-                false,
-                false,
-                false,
-                0,
-                0,
-            )
-            .await;
-            let response = tracker.settle_execute(outcome, None)?;
-            return if response.data.is_some() {
-                Ok(ResponseStream::once(response))
-            } else {
-                Err(response)
-            };
+            return execute_single_uninstrumented(&schema, &request, prepared, &mut tracker).await;
         }
         let has_fragments = !prepared.fragments.is_empty();
         let (source, root_info) = match create_source_event_stream(
@@ -1582,12 +1538,12 @@ where
         {
             Ok(ok) => {
                 if tracker.abort_if_cancelled(&mut None) {
-                    return Err(request_timeout_response());
+                    return Err(Box::new(request_timeout_response()));
                 }
                 tracker.handoff_stream(&mut None);
                 ok
             }
-            Err(resp) => return Err(tracker.finish_request_error(resp, &mut None)),
+            Err(resp) => return Err(Box::new(tracker.finish_request_error(*resp, &mut None))),
         };
         (
             prepared.index,
@@ -1655,16 +1611,15 @@ where
 
 #[cold]
 #[inline(never)]
-#[allow(clippy::result_large_err, clippy::too_many_lines)]
+#[allow(clippy::too_many_lines)]
 async fn subscribe_instrumented<'s, S>(
     schema: S,
     mut request: ExecutionRequest,
     masks: PhaseMasks,
-    stream_timeout: Option<(TimeoutBudget, Option<Arc<dyn Timer>>)>,
+    timeout_handoff: Option<StreamTimeoutHandoff>,
     event_timeout: Option<Duration>,
     timer: Option<Arc<dyn Timer>>,
-    cancel_handoff: Option<CancelHandoff>,
-) -> StreamResult<'s>
+) -> BoxedStreamResult<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
@@ -1675,8 +1630,8 @@ where
             variables: OrderedMap<String, Value>,
             analysis: crate::incremental::Analysis,
         },
-        Single(ExecutionResponse),
-        Error(ExecutionResponse),
+        Single(Box<ExecutionResponse>),
+        Error(Box<ExecutionResponse>),
         Sub {
             document: ParsedDoc,
             op_index: usize,
@@ -1687,29 +1642,11 @@ where
         },
     }
 
-    let has_request = masks.active.contains(InstrumentationPhases::REQUEST);
-    let mut states = RequestStates::EMPTY;
-    let started = if has_request {
-        match start_request_mut(&schema, &mut request, &mut states, masks.request) {
-            Ok(started) => started,
-            Err(response) => {
-                return if response.data.is_some() {
-                    Ok(ResponseStream::once(response))
-                } else {
-                    Err(response)
-                };
-            }
-        }
-    } else {
-        0
+    let started = match start_stream_request(&schema, &mut request, masks) {
+        RequestStartOutcome::Started(started) => started,
+        RequestStartOutcome::Finished(res) => return res,
     };
-    let effective_masks = if has_request {
-        masks.filter_by_states(request.effective_instrumentations(), &states)
-    } else {
-        masks
-    };
-    let effective = effective_masks.active;
-    let has_active_request = has_request && effective.contains(InstrumentationPhases::REQUEST);
+    let effective = started.masks.active;
     let has_subscribe = effective.contains(InstrumentationPhases::SUBSCRIBE);
     let allow_compiled_plan = !effective.intersects(
         InstrumentationPhases::REQUEST
@@ -1718,171 +1655,138 @@ where
     );
 
     let outcome = {
-        let mut request_hooks = has_active_request.then(|| {
-            RequestHooks::new(
-                &schema,
-                &request.data,
-                &request.extensions,
-                request.effective_instrumentations(),
-                &states,
-                effective_masks.request,
-                started,
-            )
-        });
+        let mut request_hooks = started.hooks(&schema, &request);
         let mut tracker = TimedExecuteTracker::new_parsing(request.data.get::<Cancellation>());
 
-        if tracker.abort_if_cancelled(&mut request_hooks) {
-            SetupOutcome::Error(request_timeout_response())
-        } else {
-            match tracker.on_parse_result(
-                parse_request(&schema, &request, &states, effective_masks),
-                &mut request_hooks,
-            ) {
-                Err(response) => SetupOutcome::Error(response),
-                Ok((document, validated_by)) => {
-                    enum PrepStep {
-                        Error(ExecutionResponse),
-                        Incremental(
-                            usize,
-                            OrderedMap<String, Value>,
-                            crate::incremental::Analysis,
-                        ),
-                        Single(ExecuteOutcome),
-                        Sub(
-                            usize,
-                            OrderedMap<String, Value>,
-                            bool,
-                            EventStream,
-                            RootFieldInfo,
-                        ),
-                    }
-                    let step = match tracker.on_prepare_result(
-                        prepare_operation(
-                            &schema,
-                            &document,
-                            document.as_arc(),
-                            Some(&request.query),
-                            &request,
-                            validated_by,
-                            &states,
-                            effective_masks,
-                        ),
-                        &mut request_hooks,
-                    ) {
-                        Err(response) => PrepStep::Error(response),
-                        Ok(prepared) => {
-                            if prepared.operation.operation_type == ast::OperationType::Subscription
-                            {
-                                let has_fragments = !prepared.fragments.is_empty();
-                                let sub_res = if has_subscribe {
-                                    create_source_event_stream_instrumented(
-                                        &schema,
-                                        &document,
-                                        &request,
-                                        &states,
-                                        effective_masks.subscribe,
-                                        prepared.operation,
-                                        &prepared.fragments,
-                                        &prepared.variables,
-                                        allow_compiled_plan,
-                                    )
-                                    .await
-                                } else {
-                                    create_source_event_stream(
-                                        &schema,
-                                        &request,
-                                        prepared.operation,
-                                        &prepared.fragments,
-                                        &prepared.variables,
-                                        allow_compiled_plan,
-                                    )
-                                    .await
-                                };
-                                match sub_res {
-                                    Ok((source, root_info)) => {
-                                        if tracker.abort_if_cancelled(&mut request_hooks) {
-                                            PrepStep::Error(request_timeout_response())
-                                        } else {
-                                            tracker.handoff_stream(&mut request_hooks);
-                                            PrepStep::Sub(
-                                                prepared.index,
-                                                prepared.variables,
-                                                has_fragments,
-                                                source,
-                                                root_info,
-                                            )
-                                        }
-                                    }
-                                    Err(response) => PrepStep::Error(
-                                        tracker.finish_request_error(response, &mut request_hooks),
-                                    ),
-                                }
-                            } else if let Some(analysis) =
-                                crate::incremental::analyse(&schema, &prepared, &request.data)
-                            {
-                                tracker.handoff_stream(&mut request_hooks);
-                                PrepStep::Incremental(prepared.index, prepared.variables, analysis)
-                            } else {
-                                tracker.enter_execute();
-                                let env = OperationEnv {
-                                    data: &request.data,
-                                    local_context: &request.local_context,
-                                    root_field_local: None,
-                                    extensions: &request.extensions,
-                                    resolvers: request.resolvers.as_deref(),
-                                    dispatcher: request.dispatcher.as_ref(),
-                                    instrumentations: if effective.is_empty() {
-                                        &[]
-                                    } else {
-                                        request.effective_instrumentations()
-                                    },
-                                    request_states: &states,
-                                    operation_name: request.operation_name.as_deref(),
-                                };
-                                let outcome = execute_operation_with_phases_outcome(
+        match parse_stream_document(
+            &schema,
+            &request,
+            &started.states,
+            started.masks,
+            &mut tracker,
+            &mut request_hooks,
+        ) {
+            Err(response) => SetupOutcome::Error(response),
+            Ok((document, validated_by)) => {
+                enum PrepStep {
+                    Error(Box<ExecutionResponse>),
+                    Incremental(
+                        usize,
+                        OrderedMap<String, Value>,
+                        crate::incremental::Analysis,
+                    ),
+                    Single(ExecuteOutcome),
+                    Sub(
+                        usize,
+                        OrderedMap<String, Value>,
+                        bool,
+                        EventStream,
+                        RootFieldInfo,
+                    ),
+                }
+                let step = match prepare_stream_operation(
+                    &schema,
+                    &document,
+                    &request,
+                    validated_by,
+                    &started.states,
+                    started.masks,
+                    &mut tracker,
+                    &mut request_hooks,
+                ) {
+                    Err(response) => PrepStep::Error(response),
+                    Ok(prepared) => {
+                        if prepared.operation.operation_type == ast::OperationType::Subscription {
+                            let has_fragments = !prepared.fragments.is_empty();
+                            let sub_res = if has_subscribe {
+                                create_source_event_stream_instrumented(
                                     &schema,
                                     &document,
-                                    Some(&request.query),
+                                    &request,
+                                    &started.states,
+                                    started.masks.subscribe,
                                     prepared.operation,
                                     &prepared.fragments,
                                     &prepared.variables,
-                                    &env,
-                                    ValueInput::Borrowed(&request.root_value),
-                                    effective_masks.active,
-                                    effective_masks.execute,
-                                    effective_masks.field,
-                                    effective_masks.field_callbacks,
+                                    allow_compiled_plan,
                                 )
-                                .await;
-                                PrepStep::Single(outcome)
+                                .await
+                            } else {
+                                create_source_event_stream(
+                                    &schema,
+                                    &request,
+                                    prepared.operation,
+                                    &prepared.fragments,
+                                    &prepared.variables,
+                                    allow_compiled_plan,
+                                )
+                                .await
+                            };
+                            match sub_res {
+                                Ok((source, root_info)) => {
+                                    if tracker.abort_if_cancelled(&mut request_hooks) {
+                                        PrepStep::Error(Box::new(request_timeout_response()))
+                                    } else {
+                                        tracker.handoff_stream(&mut request_hooks);
+                                        PrepStep::Sub(
+                                            prepared.index,
+                                            prepared.variables,
+                                            has_fragments,
+                                            source,
+                                            root_info,
+                                        )
+                                    }
+                                }
+                                Err(response) => PrepStep::Error(Box::new(
+                                    tracker.finish_request_error(*response, &mut request_hooks),
+                                )),
+                            }
+                        } else if let Some(analysis) =
+                            crate::incremental::analyse(&schema, &prepared, &request.data)
+                        {
+                            tracker.handoff_stream(&mut request_hooks);
+                            PrepStep::Incremental(prepared.index, prepared.variables, analysis)
+                        } else {
+                            PrepStep::Single(
+                                execute_single_instrumented_outcome(
+                                    &schema,
+                                    &document,
+                                    &request,
+                                    &prepared,
+                                    &started,
+                                    &mut tracker,
+                                )
+                                .await,
+                            )
+                        }
+                    }
+                };
+                match step {
+                    PrepStep::Error(response) => SetupOutcome::Error(response),
+                    PrepStep::Incremental(index, variables, analysis) => {
+                        SetupOutcome::Incremental {
+                            document,
+                            index,
+                            variables,
+                            analysis,
+                        }
+                    }
+                    PrepStep::Single(outcome) => {
+                        match tracker.settle_execute(outcome, request_hooks) {
+                            Ok(response) => SetupOutcome::Single(Box::new(response)),
+                            Err(timeout_response) => {
+                                SetupOutcome::Error(Box::new(timeout_response))
                             }
                         }
-                    };
-                    match step {
-                        PrepStep::Error(response) => SetupOutcome::Error(response),
-                        PrepStep::Incremental(index, variables, analysis) => {
-                            SetupOutcome::Incremental {
-                                document,
-                                index,
-                                variables,
-                                analysis,
-                            }
-                        }
-                        PrepStep::Single(outcome) => {
-                            match tracker.settle_execute(outcome, request_hooks) {
-                                Ok(response) => SetupOutcome::Single(response),
-                                Err(timeout_response) => SetupOutcome::Error(timeout_response),
-                            }
-                        }
-                        PrepStep::Sub(op_index, variables, has_fragments, source, root_info) => {
-                            SetupOutcome::Sub {
-                                document,
-                                op_index,
-                                variables,
-                                has_fragments,
-                                source,
-                                root_info,
-                            }
+                    }
+                    PrepStep::Sub(op_index, variables, has_fragments, source, root_info) => {
+                        SetupOutcome::Sub {
+                            document,
+                            op_index,
+                            variables,
+                            has_fragments,
+                            source,
+                            root_info,
                         }
                     }
                 }
@@ -1898,31 +1802,21 @@ where
             variables,
             analysis,
         } => {
-            let timeout = stream_timeout.and_then(|(budget, t)| {
-                cancel_handoff
-                    .and_then(CancelHandoff::take)
-                    .map(|cancel| StreamTimeout::new(budget, t, cancel))
-            });
-            Ok(crate::incremental::response_stream(
+            let active_started = started.active_started();
+            Ok(finish_incremental_stream(
                 schema,
                 request,
                 document,
                 index,
                 variables,
                 analysis,
-                states,
-                effective_masks,
-                if has_active_request { started } else { 0 },
-                timeout,
+                started.states,
+                started.masks,
+                active_started,
+                timeout_handoff,
             ))
         }
-        SetupOutcome::Single(response) => {
-            if response.data.is_some() {
-                Ok(ResponseStream::once(response))
-            } else {
-                Err(response)
-            }
-        }
+        SetupOutcome::Single(response) => response_to_stream(*response),
         SetupOutcome::Sub {
             document,
             op_index,
@@ -1972,19 +1866,20 @@ where
                     let has_field_wrappers = has_field
                         && has_any_field_wrapper(
                             owned_instrumentations.as_slice(),
-                            &states,
-                            effective_masks.field,
+                            &started.states,
+                            started.masks.field,
                         );
+                    let active_started = started.active_started();
                     Box::new(SubInstrumentation {
                         instrumentations: owned_instrumentations,
                         active: effective,
-                        request_mask: effective_masks.request,
-                        execute_mask: effective_masks.execute,
-                        field_mask: effective_masks.field,
-                        field_cb_mask: effective_masks.field_callbacks,
-                        request_states: states,
-                        request_started: if has_active_request { started } else { 0 },
-                        request_closed: AtomicBool::new(!has_active_request),
+                        request_mask: started.masks.request,
+                        execute_mask: started.masks.execute,
+                        field_mask: started.masks.field,
+                        field_cb_mask: started.masks.field_callbacks,
+                        request_states: started.states,
+                        request_started: active_started,
+                        request_closed: AtomicBool::new(!started.has_active_request),
                         has_field_wrappers,
                     })
                 });
@@ -2021,7 +1916,7 @@ where
 
 /// Instrumented variant of [`create_source_event_stream`] that runs
 /// [`Instrumentation::wrap_subscribe`] around `CreateSourceEventStream`.
-#[allow(clippy::result_large_err, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 async fn create_source_event_stream_instrumented<'d>(
     schema: &Schema,
     document: &'d ast::Document,
@@ -2032,7 +1927,7 @@ async fn create_source_event_stream_instrumented<'d>(
     fragments: &HashMap<String, &'d ast::FragmentDefinition>,
     variables: &OrderedMap<String, Value>,
     allow_compiled_plan: bool,
-) -> Result<(EventStream, RootFieldInfo), ExecutionResponse> {
+) -> Result<(EventStream, RootFieldInfo), Box<ExecutionResponse>> {
     let sub_ctx = SubscribeContext {
         schema,
         document,
@@ -2059,14 +1954,16 @@ async fn create_source_event_stream_instrumented<'d>(
                 variables,
                 allow_compiled_plan,
             )
-            .await?;
+            .await
+            .map_err(|resp| *resp)?;
             *root_info_ref
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(info);
             Ok(stream)
         },
     )
-    .await?;
+    .await
+    .map_err(Box::new)?;
 
     let root_info = match root_info_slot
         .into_inner()
@@ -2081,19 +1978,18 @@ async fn create_source_event_stream_instrumented<'d>(
 /// Compute [`RootFieldInfo`] from the subscription AST when `wrap_subscribe`
 /// short-circuited with a custom [`EventStream`] without invoking the default
 /// subscribe resolver.
-#[allow(clippy::result_large_err)]
 fn resolve_subscription_root_meta<'d>(
     schema: &Schema,
     request: &ExecutionRequest,
     operation: &'d ast::OperationDefinition,
     fragments: &HashMap<String, &'d ast::FragmentDefinition>,
     variables: &OrderedMap<String, Value>,
-) -> Result<RootFieldInfo, ExecutionResponse> {
+) -> Result<RootFieldInfo, Box<ExecutionResponse>> {
     let source = Some(request.query.as_str());
     let Some(root_type) = schema.subscription_type() else {
-        return Err(ExecutionResponse::from_errors(vec![GraphQLError::new(
-            "Schema is not configured to execute subscription operation.",
-        )]));
+        return Err(Box::new(ExecutionResponse::from_errors(vec![
+            GraphQLError::new("Schema is not configured to execute subscription operation."),
+        ])));
     };
     let grouped = collect_fields(
         schema,
@@ -2103,10 +1999,10 @@ fn resolve_subscription_root_meta<'d>(
         &[&operation.selection_set],
     );
     let Some((response_name, nodes)) = grouped.iter().next() else {
-        return Err(ExecutionResponse::from_errors(vec![
+        return Err(Box::new(ExecutionResponse::from_errors(vec![
             GraphQLError::new("The subscription operation selects no root field.")
                 .with_span(source, operation.selection_set.span),
-        ]));
+        ])));
     };
     let field_node = nodes[0];
     let field_name = field_node.name.as_str();
@@ -2142,7 +2038,7 @@ struct RootFieldInfo {
 
 /// Spec `CreateSourceEventStream`: find the root field, coerce its
 /// arguments and call its subscribe resolver.
-#[allow(clippy::result_large_err, clippy::too_many_lines)]
+#[allow(clippy::too_many_lines)]
 async fn create_source_event_stream<'d>(
     schema: &Schema,
     request: &ExecutionRequest,
@@ -2150,8 +2046,9 @@ async fn create_source_event_stream<'d>(
     fragments: &HashMap<String, &'d ast::FragmentDefinition>,
     variables: &OrderedMap<String, Value>,
     allow_compiled_plan: bool,
-) -> Result<(EventStream, RootFieldInfo), ExecutionResponse> {
-    let request_error = |errors: Vec<GraphQLError>| ExecutionResponse::from_errors(errors);
+) -> Result<(EventStream, RootFieldInfo), Box<ExecutionResponse>> {
+    let request_error =
+        |errors: Vec<GraphQLError>| Box::new(ExecutionResponse::from_errors(errors));
     let source = Some(request.query.as_str());
     let Some(root_type) = schema.subscription_type() else {
         return Err(request_error(vec![GraphQLError::new(
