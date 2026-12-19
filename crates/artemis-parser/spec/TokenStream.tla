@@ -1,6 +1,6 @@
 --------------------------- MODULE TokenStream ---------------------------
-\* Model of the parser token stream after making its lifecycle explicit
-\* (the as-is model that found the bugs is asis/TokenStreamAsIs.tla). State:
+\* Model of the parser token stream after making its lifecycle explicit.
+\* State:
 \*   Lexer        { pos, comment_count }                         src/lexer.rs:292-298
 \*   next_parser_token's three EOF exits (natural, token-limit abort,
 \*                 comment-limit abort)                          src/lexer.rs:441-546
@@ -11,8 +11,6 @@
 \* Stream phase is derived, not stored: Live <=> pos <= Len(src) (lexer
 \* pos < len), Ended <=> pos > Len(src). Every EOF exit leaves the lexer Ended,
 \* and Parser::peek does not pull once current is EOF, so EOF is absorbing.
-\* Pinned to the code by parser::token_stream_tests::token_stream_conforms_to_spec,
-\* which drives the real Parser through the same bounded space.
 \*
 \* The source is an abstract sequence of lexemes. One pull of
 \* `next_parser_token` is split into micro-steps (one lexeme each) so the

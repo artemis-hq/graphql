@@ -20,7 +20,7 @@
 \*     `CacheControlState` (verifying per-ExecutionId isolation and late
 \*     post-cancel abstract completions).
 \*
-\* Compare spec/asis/CacheControlAsIs.tla, which violates
+\* The pre-fix model (git history) violated
 \* NoHeaderOnIncrementalInitial, NoExtOnIncrementalUnits, NoForeignHints,
 \* CustomHeaderNeverWiped, MultiEntryRestrictsAll, and NoPostCancelAbstractWrite.
 EXTENDS Naturals, Sequences, FiniteSets

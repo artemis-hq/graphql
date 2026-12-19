@@ -8,9 +8,8 @@
 \*     `WithLocal::with_update`)
 \*
 \* `TransitionPlan(state, mode, updKind)` is the exact 24-row transition table
-\* of `tree_transition_plan` in `src/local_context.rs`, pinned on all 24
-\* `(TreeStateKind, TreeComposeMode, UpdateKind)` triples by
-\* `local_context::tests::tree_transition_plan_agrees_with_spec_on_every_triple`.
+\* of `tree_transition_plan` in `src/local_context.rs`, over every
+\* `(TreeStateKind, TreeComposeMode, UpdateKind)` triple.
 \*
 \* Algebraic structure:
 \*   - `(Option<LocalContextUpdate>, compose_opt, None)` is a monoid.

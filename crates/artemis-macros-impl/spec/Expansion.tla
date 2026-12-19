@@ -1,10 +1,8 @@
 ----------------------------- MODULE Expansion -----------------------------
 \* What one macro invocation reports and emits when something is wrong:
-\* `function` and `resolvers` (`src/item.rs`), the six unified derives
+\* `function` and `resolvers` (`src/item/`), the six unified derives
 \* (`src/derive/{simple_object,input_object,enumeration,scalar,union,interface,attrs}.rs`),
 \* and code-first `#[object]` (`src/code_first/object.rs`).
-\* The as-is models are `asis/ExpansionAsIs.tla`, `asis/ObjectAttrsAsIs.tla`,
-\* and `asis/DeriveRecoveryAsIs.tla`.
 \*
 \* Three disjoint tables (`table` selector):
 \*   1. "outcome": one row per kind of item (`fn`, `method`, `derive`,
@@ -53,7 +51,7 @@ vars == <<
 If(c, x) == IF c THEN {x} ELSE {}
 
 \* ---------------------------------------------------------------------------
-\* Table 1: Outcome (`src/item.rs`, `src/derive/*.rs`, `src/code_first/object.rs`)
+\* Table 1: Outcome (`src/item/`, `src/derive/*.rs`, `src/code_first/object.rs`)
 \* ---------------------------------------------------------------------------
 TargetKnown == ~argsSyntax /\ ~argsKey /\ ~targetErr
 FnOutcome ==

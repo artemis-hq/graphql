@@ -2,15 +2,15 @@
 
 Each lifecycle of `DataLoader` is one explicit state machine with one pure
 transition function in `src/lifecycle.rs`, and a TLA+ model here that checks
-it against every interleaving of its environment. A unit test in
-`src/lifecycle.rs` pins each Rust function to the table in its spec, so change
-both together.
+it against every interleaving of its environment. Change
+the Rust function and the table in its spec together; the last column names the
+unit test that pins them, or the tests that cover the behaviour.
 
 | Spec | Machine(s) | Rust table | Pinned by |
 | --- | --- | --- | --- |
-| `KeyCache.tla` | a key's cache entry, the pending queue, dispatches in flight | `transition` (`NextPhase`, `EvictionEffects`) | `transition` in `src/lifecycle.rs` |
-| `BatchWaiters.tla` | a batch from queued to settled; each future's entry in the batch's waiter list | `batch_transition` (`BatchNext`, `BatchFx`), `waiter_transition` (`WaiterNext`, `WaiterFx`) | `batch_transition`, `waiter_transition` in `src/lifecycle.rs` |
-| `ChunkedDispatch.tla` | chunked `dispatch_chunked()` storage mode (`Unified` vs `Chunked` vs `Settled`) and prefix flush across chunk groups | `chunk_dispatch_transition` (`ChunkDispatchNext`, `ChunkDispatchFx`) | `chunk_dispatch_transition_agrees_with_the_model_on_every_pair` |
+| `KeyCache.tla` | a key's cache entry, the pending queue, dispatches in flight | `transition` (`NextPhase`, `EvictionEffects`) | not pinned |
+| `BatchWaiters.tla` | a batch from queued to settled; each future's entry in the batch's waiter list | `batch_transition` (`BatchNext`, `BatchFx`), `waiter_transition` (`WaiterNext`, `WaiterFx`) | regression tests in `tests/implicit_states.rs` |
+| `ChunkedDispatch.tla` | chunked `dispatch_chunked()` storage mode (`Unified` vs `Chunked` vs `Settled`) and prefix flush across chunk groups | `chunk_dispatch_transition` (`ChunkDispatchNext`, `ChunkDispatchFx`) | regression tests in `tests/implicit_states.rs` |
 | `LoadManyFuture.tla` | single-enum lifecycle of `LoadManyFuture` (`LoadManyState`) and `LoadManyOrderedFuture` (`LoadManyOrderedState`), including cached errors and `aborted()` unwinds | single-enum state (`Ready`, pending variants, `Completed`) in `src/slot.rs` | regression tests in `tests/implicit_states.rs` |
 | `WaveDispatch.tla` | chained / re-entrant wave-driver loop shared by `DataLoader::dispatch` (`LoaderWaves`) and `LoaderRegistry::dispatch_all` (`DispatchAllFuture` + `ActiveDispatches`) | `wave_transition` (`WaveTransition`) | `lifecycle::tests::wave_transition_agrees_with_spec_on_every_pair` |
 | `PendingQueue.tla` | `LoaderState` pending queue (`PendingQueue::{Empty, Open}` + `PendingTx` rollback guard) across cached, uncached-dedup, and uncached-no-dedup modes and unwinds | `pending_queue_transition` (`PendingQueueTransition`) | `lifecycle::tests::pending_queue_transition_agrees_with_spec_on_every_pair` |

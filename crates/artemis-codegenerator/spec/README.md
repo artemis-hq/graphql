@@ -44,9 +44,8 @@ other builds read it.
   is honoured exactly on a list field outside the subscription root and
   rejected elsewhere (`StreamAccepted`, `StreamOnlyConfigured`), one registration
   per field, struct fields only below a parent, and a field is boxed
-  exactly when it closes a by-value cycle. Pinned by
-  `classify::tests::classification_agrees_with_the_model` (the decision,
-  `src/classify.rs`) and `tests/requirements.rs` (all 768 rows generated,
+  exactly when it closes a by-value cycle. The decision is
+  `src/classify.rs`; pinned by `tests/requirements.rs` (all 768 rows generated,
   their registrations made on a real `ServerBuilder`, which must build;
   method or struct field, sync or async, stream or value, and return type
   checked per row; a list stream registers `list_stream` / `list_stream_async`,
@@ -56,9 +55,6 @@ other builds read it.
   `subscription_event` registration next to the subscribe resolver, which
   `tests/requirements.rs` replays too (`event_steps_pass_the_server_startup_check`:
   the server accepts the pair and refuses an event step alone).
-  The boxing rule rests on `plan::tests::components_are_exactly_the_mutually_reachable_nodes`
-  (Tarjan's marking against reachability on every directed graph of up to
-  4 nodes) and `boxes_only_by_value_cycles`.
 - [`Naming.tla`](Naming.tla): Rust type names (`decide_type_names`,
   `src/naming.rs`). Three types, each with one of two generated names (two
   can collide after case conversion) and a rename (none, another type's
@@ -67,9 +63,7 @@ other builds read it.
   chosen name do not depend on the order (`OrderIndependent`), an accepted
   rename is the type's name, a type that is not renamed gets a suffix only
   for colliding with another generated name (`NoSilentSuffixFromRename`),
-  names are distinct and never keywords or reserved. Pinned by
-  `naming::tests::type_names_agree_with_the_model` (2,744 rows, each in all
-  6 orders).
+  names are distinct and never keywords or reserved. 2,744 rows.
 - [`Options.tla`](Options.tla): each `Config` option (`scalar`,
   `map_type`, `rename_type`, a field mode, `extra_field`, `type_attribute`,
   `subscription_event`, `list_stream`, `field_type`, `arg_type`, with
@@ -95,9 +89,8 @@ other builds read it.
   output (`ReadersSeeWhole`), at rest the file is a whole output
   (`WholeAtRest`), every run that ended printed its rerun lines, unchanged
   content is not rewritten (`NoChurn`), successful runs leave their output,
-  and only a killed run leaves a temporary file. Pinned by
-  `output::tests::transitions_agree_with_the_model` and the `write_to`
-  tests in `tests/generator.rs` and `tests/implicit_states.rs`.
+  and only a killed run leaves a temporary file. Covered by the
+  `write_to` tests in `tests/generator.rs` and `tests/implicit_states.rs`.
 
 Historical pre-refactor models are preserved in git history. Regression tests
 covering the original violations live in `tests/implicit_states.rs`,

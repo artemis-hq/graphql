@@ -1,9 +1,8 @@
 --------------------------- MODULE TypeRegistration ---------------------------
 \* Model of per-type registration, augmentation, and finalization in
-\* crates/artemis-code-first/src/registry.rs after making the machine explicit
-\* (the as-is model that found R-1..R-4 is asis/TypeRegistrationAsIs.tla).
+\* crates/artemis-server/src/schema/registry.rs after making the machine explicit.
 \*
-\* src/registry.rs replaces separate `seen`, `object_indices`, and
+\* registry.rs replaces separate `seen`, `object_indices`, and
 \* `pending_augmentations` structures with one map `types: HashMap<String, TypeEntry>`
 \* whose phase is one of six explicit values:
 \*   Absent            not in map
@@ -55,7 +54,7 @@ Phases == {"Absent", "Seen", "PendingUnseen", "PendingSeen", "DefinedObject", "D
 \* Derived predicate matching TypePhase::is_seen (and TypeRegistry::has_type).
 IsSeen(p) == p \in {"Seen", "PendingSeen", "DefinedObject", "DefinedNonObject"}
 
-\* Pure transition table matching `type_transition(phase, event)` in src/registry.rs.
+\* Pure transition table matching `type_transition(phase, event)` in registry.rs.
 NextPhase(p, ev) ==
     CASE ev = "BeginType" ->
             IF p = "Absent" THEN "Seen"
@@ -266,7 +265,7 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
-\* All rules from TypeRegistrationAsIs.tla, restated on the explicit machine.
+\* Rules.
 
 \* Rule R-1: Every defined type is seen (`has_type(T) = TRUE`).
 HasTypeMatchesDefined == (objectDefCount + nonObjectDefCount > 0) => IsSeen(phase)

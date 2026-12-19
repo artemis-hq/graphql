@@ -1,8 +1,7 @@
 ---------------------------- MODULE Options ------------------------------
 \* What the generator does with each `Config` option, per kind of type it
 \* names (src/plan.rs `validate_config`, `check_attribute_targets`,
-\* `check_field_type_targets`, `build`; src/config.rs). The as-is model is
-\* asis/OptionsAsIs.tla. Pinned by `tests/implicit_states.rs`
+\* `check_field_type_targets`, `build`; src/config.rs). Pinned by `tests/implicit_states.rs`
 \* `options_agree_with_the_model`, which renders every row with and without
 \* the option and compares.
 \* Field modes (`resolver`, `resolver_async`, `property`) per field are the
@@ -87,7 +86,7 @@ Spec == Init /\ [][Next]_vars
 \* Every option is applied or reported: none is accepted and dropped.
 NoOptionIgnored == outcome # "ignored"
 \* A setting given twice: the later replaces the earlier, as for every
-\* other option (config.rs `later_settings_replace_earlier_ones`).
+\* other option (config.rs).
 LaterReplacesEarlier == outcome # "both"
 
 ProbeFieldTypeMappedError == ~(outcome = "error" /\ option = "field_type" /\ target = "mapped")

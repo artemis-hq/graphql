@@ -1,7 +1,7 @@
 -------------------------- MODULE DefaultCoercion --------------------------
 \* Model of the explicit 3-state DFS default-value coercion machine in
-\* crates/artemis-core/src/schema_builder.rs (`DefaultCoercionState` +
-\* `resolve_input_field_default`).
+\* crates/artemis-core/src/schema_builder/mod.rs (`DefaultCoercionState` +
+\* `resolve_input_field_default_by_idx`).
 \*
 \* Explores all possible directed dependency graphs over two input-object fields
 \* {1, 2} (including empty, chains, self-loops, and mutual 2-cycles) plus
@@ -22,7 +22,7 @@ VARIABLES
     dep,            \* [f \in Fields -> Fields \cup {0}]
     extraInputs,    \* unrelated InputObject definitions in the schema
 
-    \* ---- Explicit DefaultCoercionState (src/schema_builder.rs) ----
+    \* ---- Explicit DefaultCoercionState (src/schema_builder/mod.rs) ----
     \*   "Pending" | "InProgress" | "ResolvedOk" | "ResolvedErr"
     state,          \* [f \in Fields -> state]
     valueDepth,     \* [f \in Fields -> Nat] coerced nesting depth (0 for base, 1+dep for DAG)

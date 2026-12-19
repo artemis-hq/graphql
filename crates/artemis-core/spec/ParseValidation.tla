@@ -2,15 +2,14 @@
 \* Explicit model of parse-chain validation attribution (`ParseValidationState`,
 \* `ParseValidationPhase`, `ParseValidationEvent`, `ParseValidationAction`,
 \* `parse_validation_transition`, `NextParse::run`, and `run_parse_chain` in
-\* `src/instrumentation.rs`; `parse_request` and `prepare_operation_parts` in
-\* `src/executor.rs`).
+\* `src/instrumentation/`; `parse_request` and `prepare_operation_parts` in
+\* `src/executor/mod.rs`).
 \*
 \* `ValidationTransition(p, ev)` is the exact 12-row transition table of
-\* `parse_validation_transition` in `src/instrumentation.rs`, pinned across all
-\* 12 `(ParseValidationPhase, ParseValidationEvent)` pairs by
-\* `instrumentation::tests::parse_validation_transition_agrees_with_spec_on_every_pair`.
+\* `parse_validation_transition` in `src/instrumentation/`, over every
+\* `(ParseValidationPhase, ParseValidationEvent)` pair.
 \*
-\* Compare `spec/asis/ParseValidationAsIs.tla`, which violates
+\* The pre-fix model (git history) violated
 \* `ErrorNeverLatchesValidated`, `UnvalidatedRunsCycleGuard`,
 \* `UnvalidatedRunsBuiltInValidation`, `AttributedValidatorExact`, and
 \* `ValidationHookDispatchExact`.
@@ -30,7 +29,8 @@ ValidationEvents == {
     "Error"
 }
 
-\* Exact mirror of `parse_validation_transition(phase, event)` in src/instrumentation.rs.
+\* Exact mirror of `parse_validation_transition(phase, event)` in
+\* src/instrumentation/.
 ValidationTransition(p, ev) ==
     CASE p = "Unvalidated" /\ ev = "Unvalidated"
             -> <<"Unvalidated", "ClearToUnvalidated">>
@@ -57,7 +57,7 @@ ValidationTransition(p, ev) ==
       [] p = "Error" /\ ev = "Error"
             -> <<"Error", "ClearToError">>
 
-\* Mirror of `needs_cached_validate(i, ..., vb)` (instrumentation.rs:1305-1326)
+\* Mirror of `needs_cached_validate(i, ..., vb)`
 \* for a hook `i` with VALIDATE phase and cacheability `isPerReq`.
 NeedsCachedValidate(i, vb, isPerReq) ==
     /\ i # vb
@@ -136,7 +136,7 @@ Init ==
     /\ cycleGuardRan = FALSE
 
 \* Exact mirror of `ParseValidationState::on_hook_return(idx, result)` in
-\* src/instrumentation.rs: classify event, run `ValidationTransition`, apply action.
+\* src/instrumentation/: classify event, run `ValidationTransition`, apply action.
 ReturnFrame(idx, k, d, v) ==
     LET ev ==
             IF k = "Err" THEN "Error"

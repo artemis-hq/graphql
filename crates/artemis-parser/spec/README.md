@@ -14,10 +14,6 @@ TLA+ specifications for the state machines in `artemis-parser`.
   the parser always reaches EOF. `TokenStream.cfg` lets the caller call `peek`
   and `advance` in any order the `Parser` API allows; `TokenStreamCallSites.cfg`
   restricts `peek` to the call sites that exist today (current is a real token).
-  The spec is pinned to the code by
-  `parser::token_stream_tests::token_stream_conforms_to_spec`, which drives the
-  real `Parser` through the same bounded space (every source of up to 3
-  lexemes, every limit, every call sequence of up to 6 steps).
 - [`Diagnostics.tla`](Diagnostics.tla) models the error list of one parse:
   `Diagnostics` in `src/diagnostics.rs` and every writer (parser errors, lexer
   errors, token- and comment-limit aborts, the empty-document error). Its phase
@@ -27,24 +23,20 @@ TLA+ specifications for the state machines in `artemis-parser`.
   abort, which returns a truncated document) is never reported as a success,
   that the list never exceeds the cap, that an error is built only if it is kept
   (`WorkBoundedByStored`), and that the phase follows the table and only moves
-  forward. Pinned by `diagnostics::tests::on_raise_agrees_with_the_model`.
+  forward.
 - [`StringScan.tla`](StringScan.tla) models one single-line string literal in
   `Lexer::lex_string_slow`: a `StringScan` value (Clean, or Poisoned holding the
   first error) driven by the pure table `string_scan_transition` over the events
   Error (bad escape), Close and End (line terminator, `\`
   at end of line, end of input). It checks that a literal is a `String` token
   iff it has no error, that it reports its first error, that at most one error
-  is built per literal, and that the scan finishes. Pinned by
-  `lexer::tests::string_scan_transition_agrees_with_the_model` (the table) and
-  `lexer::tests::string_scan_conforms_to_spec` (the real lexer over every body
-  of up to 3 lexemes).
+  is built per literal, and that the scan finishes.
 - [`Nesting.tla`](Nesting.tla) models the nesting-depth guard:
   `Parser::enter_nested` / `leave_nested`, the only writers of `depth`, and
   the `skip_balanced` fallback at the limit. It checks that `depth` equals
   the number of nested bodies being parsed, that native recursion never exceeds `max_depth` (plus
   one `skip_balanced` frame), that no depth leaks between definitions, and that
-  parsing finishes. Pinned by `parser::nesting_tests::nesting_conforms_to_spec`
-  (every selection-set document of up to 6 lexemes, `max_depth` 0..=3).
+  parsing finishes.
 
 Historical pre-refactor models are preserved in git history. Regression tests
 live in `tests/parser/implicit_states.rs` and `tests/error_budget.rs`

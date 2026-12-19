@@ -1,5 +1,5 @@
 ------------------------------ MODULE WsFrameBuf -----------------------------
-\* Fixed model of the explicit `FrameBuf` state machine
+\* Model of the explicit `FrameBuf` state machine
 \* (`crates/artemis-axum/src/frame_buf.rs`), shared by:
 \*   - WebSocket (`transport = "ws"`): `Connection::frame_buf`,
 \*     `OperationFrames::{next_into, complete_into}`, `poll_op_parts`,
@@ -25,9 +25,6 @@
 \*   Writing  --Abort(retained=FALSE)-->  Empty     (DropSlab)
 \*   Released --Rewind-->                 Released  (Noop)
 \*   Released --Release-->                Released  (Noop)
-\*
-\* Compare against `asis/WsFrameBufAsIs.tla` (which violates all 8 safety
-\* invariants).
 EXTENDS Naturals
 
 CONSTANTS MaxFrames
@@ -311,7 +308,7 @@ Next == Steps \/ Terminated
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
-\* Safety invariants (all 8 from WsFrameBufAsIs plus explicit stage consistency)
+\* Safety invariants
 
 NoCorruptedFrame == ~corruptedFrame
 IdleBufIsEmpty == (stage /= "writing") => bufLen = 0

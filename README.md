@@ -40,20 +40,24 @@ federated subgraph written four ways.
 
 ```text
 artemis-parser
-    ├── artemis-macros-impl (proc_macro2 expansion logic)
-    │       ├── artemis-schema-first (proc macros targeting artemis-server)
-    │       └── artemis-code-first-macros (proc macros targeting artemis-code-first)
-    └── artemis-core ──────────────┐
-            ├── artemis-federation │
-            │       └── artemis-server ── artemis-axum
-            │               ├── artemis-dataloader
-            │               └── artemis-code-first (uses artemis-schema-first, artemis-code-first-macros)
-            ├── artemis-opentelemetry (also uses artemis-parser, opentelemetry API)
-            └── artemis-codegenerator (also uses artemis-parser)
+├── artemis-macros-impl (proc_macro2 expansion logic)
+│   ├── artemis-schema-first (proc macros targeting artemis-server)
+│   └── artemis-code-first-macros (proc macros targeting artemis-code-first)
+└── artemis-core
+    ├── artemis-federation
+    │   └── artemis-server (also uses artemis-dataloader)
+    │       ├── artemis-axum
+    │       ├── artemis-code-first (also uses artemis-schema-first, artemis-code-first-macros)
+    │       └── artemis-test (also uses artemis-axum with `http` or `ws`)
+    ├── artemis-opentelemetry (also uses the opentelemetry API)
+    └── artemis-codegenerator
+
+artemis-dataloader (standalone)
 ```
 
-`artemis-dataloader` has no dependency on the other crates, so it can be used
-on its own. `artemis-core` exposes the dispatch hooks the dataloader needs.
+Each crate depends on the one it is nested under. `artemis-dataloader` has no
+dependency on the other crates, so it can be used on its own. `artemis-core`
+exposes the dispatch hooks the dataloader needs.
 
 ## Quick start
 

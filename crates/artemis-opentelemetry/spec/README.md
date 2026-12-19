@@ -2,8 +2,8 @@
 
 This directory holds TLA+ specifications for the explicit state machines in
 `artemis-opentelemetry`. Each one has an enum of phases, an enum of events
-(or inputs) and one transition function in the Rust code, pinned to the
-model's table by a unit test.
+(or inputs) and one transition function in the Rust code that mirrors the
+model's table; the unit test that pins the two is named where there is one.
 
 - [`ParentContext.tla`](ParentContext.tla) models parent context extraction
   and resolution (`ParentTraceContext::extract`, `extract_with`,
@@ -101,11 +101,8 @@ model's table by a unit test.
 - [`Traceparent.tla`](Traceparent.tla) models the `traceparent` scanner of
   `W3cTraceContextPropagator` (`src/propagation.rs`): one phase per field
   with the number of lowercase hex digits read, one transition per byte
-  class. `Transition(p, c)` is `traceparent_step`, pinned on all 174
-  `(TraceparentPhase, TraceparentByte)` pairs by
-  `propagation::tests::traceparent_step_agrees_with_spec_on_every_pair`
-  (and `classify` on all 256 bytes by
-  `classify_matches_the_spec_byte_classes`). The environment feeds every
+  class. `Transition(p, c)` is `traceparent_step` (174
+  `(TraceparentPhase, TraceparentByte)` pairs). The environment feeds every
   sequence of byte classes up to 58 bytes; beside the scanner the model
   keeps an independent, positional statement of the W3C syntax, and checks
   that the scanner accepts exactly the well-formed headers

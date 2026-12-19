@@ -1,6 +1,6 @@
 ------------------------------ MODULE WsClient ------------------------------
 \* Model of the protocol checker in `WsClient`'s in-memory socket
-\* (src/ws.rs, `ws::Checker`), against the server model of
+\* (src/ws/check.rs, `ws::Checker`), against the server model of
 \* crates/artemis-axum/spec/WsConnection.tla.
 \*
 \* The checker sits in the socket: it sees every client message at the

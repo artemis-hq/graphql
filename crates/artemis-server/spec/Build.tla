@@ -1,6 +1,6 @@
 -------------------------------- MODULE Build --------------------------------
-\* Model of ServerBuilder::build (src/builder.rs) after its state was made
-\* explicit (the as-is model that found the bugs is asis/BuildAsIs.tla).
+\* Model of ServerBuilder::build (src/builder/build.rs) after its state was made
+\* explicit.
 \*
 \* The build's state is one `Stage` (src/lifecycle.rs), advanced only by
 \* `transition(stage, event)` (= Transition below):
@@ -19,11 +19,11 @@
 \* (9 rows), transition_agrees_with_the_model_on_every_pair (12 x 9 pairs) and
 \* stage_queries_agree_with_the_model (12 stages).
 \*
-\* Inputs are abstracted as in asis/BuildAsIs.tla: two sources, a federation
+\* Inputs are abstracted: two sources, a federation
 \* marker in the second, the mode, and one registration of each
 \* schema-dependent kind. The second source also declares the subscription
 \* root `type Subscription { f: Int }`, and `sub` is how its field is
-\* registered (the three subscription diagnostics; builder.rs
+\* registered (the three subscription diagnostics; builder/verify.rs
 \* `check_field_kind`, `check_subscription_root`, the event-resolver check
 \* and `check_required`, all gated on `index_complete`):
 \*   "ok"             subscription("f")

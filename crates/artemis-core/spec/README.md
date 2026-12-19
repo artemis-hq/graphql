@@ -6,7 +6,7 @@ This directory holds TLA+ specifications for the explicit state machines in
 - [`WrappedField.tla`](WrappedField.tla) models the field-wrapper onion chain,
   deferred `on_field_end` (`FieldLayerStep`, `DeferredFieldEnds`),
   `NextField::resolve` / `NextField::resolve_with_parent` dispatch
-  (`src/instrumentation/mod.rs`, `src/instrumentation/runners.rs`), wrapped
+  (`src/instrumentation/`, `src/instrumentation/runners.rs`), wrapped
   object/list execution (`ObjectResult`, `ResultSlot`, `ListFieldPath`,
   `WrappedListPhase` in `src/executor/wrapped.rs`), and cooperative
   cancellation across wrapped fields, wrapped lists, and abstract lists
@@ -61,15 +61,14 @@ This directory holds TLA+ specifications for the explicit state machines in
   `tests/regressions/implicit_states.rs`.
 - [`DefaultCoercion.tla`](DefaultCoercion.tla) models the 3-state DFS
   topological default-value coercer (`DefaultCoercionState` +
-  `resolve_input_field_default` in `src/schema_builder.rs`), verifying O(V + E)
+  `resolve_input_field_default_by_idx` in `src/schema_builder/mod.rs`), verifying O(V + E)
   single-evaluation per field, exact circular-default rejection, and
   independence from unrelated `InputObject` definitions.
 - [`FieldTiming.tla`](FieldTiming.tla) models one `FieldTimingInstrumentation`
   shared by concurrent executions (any interleaving of their hooks, plus
   cancellation). Each execution owns a session keyed by its `ExecutionId`;
   `Transition(p, ev)` is the exact table of `timing_transition` in
-  `src/instrumentation.rs`, pinned on all 8 `(TimingPhase, TimingEvent)` pairs
-  by `instrumentation::tests::timing_transition_agrees_with_spec_on_every_pair`.
+  `src/instrumentation/field_timing.rs` (8 `(TimingPhase, TimingEvent)` pairs).
   Regression tests live in `tests/regressions/implicit_states.rs`.
 
 - [`SubscriptionStream.tla`](SubscriptionStream.tla) models a subscription's
@@ -80,9 +79,8 @@ This directory holds TLA+ specifications for the explicit state machines in
   may await a load on the subscription's own dataloader before each event;
   the consumer polls when woken (or spuriously), abandons a pending `next()`
   (a lost `select!`), catches a panic and polls again, drops or closes the
-  stream at any time. `Transition(p, e)` is `subscription_transition`, pinned
-  on all 36 `(SubscriptionPhase, SubscriptionEvent)` pairs by
-  `subscription::tests::transition_table_agrees_with_the_model`; every phase
+  stream at any time. `Transition(p, e)` is `subscription_transition`
+  (36 `(SubscriptionPhase, SubscriptionEvent)` pairs); every phase
   change of the model goes through it. It checks one response per source
   event in order (`InOrderExactlyOnce`), nothing lost at completion or error
   and the error response last and once (`NoneLost`), at most one event held
@@ -115,8 +113,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   source error) or are cancelled, and with the consumer dropping the stream
   at any point. The graph operations are recursive operators mirroring the
   Rust functions one to one; `RT(p, e)` is `record_transition`
-  (`src/incremental/lifecycle.rs`), pinned on every row by
-  `lifecycle::tests::record_table_is_pinned`. Six query shapes are chosen
+  (`src/incremental/lifecycle.rs`). Six query shapes are chosen
   in `Init` (nested defers with the child listed first, sibling defers
   sharing a grouped field set, a stream inside two defers, a shared set at
   a deeper path, a stream inside a defer and a defer inside a stream, a
@@ -149,10 +146,9 @@ This directory holds TLA+ specifications for the explicit state machines in
   completes the publisher future and yields the terminal payload in the same
   poll, so dropping the stream right after `hasNext: false` (or an
   `InitialComplete` single payload) never fires `on_request_cancelled` or
-  transitions to `Cancelled`. `PT(p, e)` is `publisher_transition`, pinned
-  row by row across all 30 `(PublisherPhase, PublisherEvent)` pairs by
-  `incremental::lifecycle::tests::publisher_table_is_pinned` (alongside
-  `record_table_is_pinned` across all 35 `(RecordPhase, RecordEvent)` pairs);
+  transitions to `Cancelled`. `PT(p, e)` is `publisher_transition`
+  (30 `(PublisherPhase, PublisherEvent)` pairs; `record_transition` has 35
+  `(RecordPhase, RecordEvent)` pairs);
   `PhaseAgrees`, `HookAgrees`, and `NoCancelAfterLastPayload` check the phase
   and `OwnedRequestHooks` against the loop (including a 7th `"single"`
   scenario for `InitialComplete` and `DropAfterDone` for dropping without
@@ -190,9 +186,8 @@ This directory holds TLA+ specifications for the explicit state machines in
   `ExecuteHooksRange`, `RequestStartGuard`, the `Respond` loops of
   `start_request_mut` / `start_request_ref`, the subscription's
   `finish_request` / `cancel_request`) now goes through `close_transition`
-  and `close_hooks` (`src/instrumentation.rs`). `Transition(p, ev)` is
-  `close_transition`, pinned on all 16 `(ClosePhase, CloseEvent)` pairs by
-  `instrumentation::tests::close_transition_agrees_with_spec_on_every_pair`.
+  and `close_hooks` (`src/instrumentation/runners.rs`). `Transition(p, ev)` is
+  `close_transition` (16 `(ClosePhase, CloseEvent)` pairs).
   It checks that each hook is closed at most once (`AtMostOneClose`) and,
   unless the process aborted on a double panic, exactly once
   (`ExactlyOneClose`), that a clean finish cancels nobody
@@ -205,8 +200,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   `execute_incremental`): two hooks, each with any phases, any outcome of
   `on_request_start` and optional request edits, then the branch chosen
   from the phases still active. `Branch(effective)` is `entry_branch`
-  (`src/executor.rs`), pinned on all 64 sets of active phases by
-  `executor::tests::entry_branch_agrees_with_spec_on_every_phase_set`. It
+  (`src/executor/mod.rs`). It
   checks that edits made in `on_request_start` (also by a hook that then
   returned `Skip`) reach the request that runs (`EditsApplied`), that a
   `Continue` hook is always closed by a guard (`ContinueIsGuarded`) and no
@@ -215,11 +209,11 @@ This directory holds TLA+ specifications for the explicit state machines in
   `tests/hooks/hook_states.rs`.
 - [`RequestInstrumentations.tla`](RequestInstrumentations.tla) models
   `ExecutionRequest`'s dual instrumentation storage (`pub instrumentations` and
-  private `shared_instrumentations` in `src/executor.rs`) together with
+  private `shared_instrumentations` in `src/executor/request.rs`) together with
   `PhaseMasks` bit-index alignment across every entry path (`execute`,
   `execute_document`, `subscribe` for both subscription and incremental
   operations, and `execute_incremental`) and `start_request_mut` /
-  `start_request_ref` (`src/instrumentation.rs`). `StorageTransition(p, ev)` is
+  `start_request_ref` (`src/instrumentation/runners.rs`). `StorageTransition(p, ev)` is
   the exact transition table of `storage_transition`, pinned across all 24
   `(InstrumentationStoragePhase, InstrumentationStorageEvent)` pairs by
   `executor::tests::storage_transition_agrees_with_spec_on_every_pair`. It
@@ -239,11 +233,10 @@ This directory holds TLA+ specifications for the explicit state machines in
   attribution (`ParseValidationState`, `ParseValidationPhase`,
   `ParseValidationEvent`, `ParseValidationAction`,
   `parse_validation_transition`, `NextParse::run`, and `run_parse_chain` in
-  `src/instrumentation.rs`; `parse_request` and `prepare_operation_parts` in
-  `src/executor.rs`). `ValidationTransition(p, ev)` is the exact 12-row
-  transition table of `parse_validation_transition`, pinned across all 12
-  `(ParseValidationPhase, ParseValidationEvent)` pairs by
-  `instrumentation::tests::parse_validation_transition_agrees_with_spec_on_every_pair`.
+  `src/instrumentation/`; `parse_request` and `prepare_operation_parts` in
+  `src/executor/mod.rs`). `ValidationTransition(p, ev)` is the exact 12-row
+  transition table of `parse_validation_transition`, over every
+  `(ParseValidationPhase, ParseValidationEvent)` pair.
   `ParseValidationState` carries `(by, Weak<ast::Document>)` only in its
   `Validated` variant (eliminating address-reuse ABA and detecting
   `Arc::make_mut` mutations on unique `Arc`s). It checks representation
@@ -333,9 +326,8 @@ This directory holds TLA+ specifications for the explicit state machines in
   `wrap_update`, and `WithLocal::into_resolve_output` (`src/local_context.rs`,
   `artemis-server/src/local.rs`). `TransitionPlan(state, mode, updKind)` is
   the exact 24-row transition table of `tree_transition_plan`
-  (`src/local_context.rs`), pinned across all 24 `(TreeStateKind,
-  TreeComposeMode, UpdateKind)` triples by
-  `local_context::tests::tree_transition_plan_agrees_with_spec_on_every_triple`.
+  (`src/local_context.rs`), over all 24 `(TreeStateKind,
+  TreeComposeMode, UpdateKind)` triples.
   `Option<LocalContextTree>` is modeled as a bimodule over the monoid
   `(Option<LocalContextUpdate>, compose_opt, None)`:
   `TreeComposeMode::OuterScope` is the left action (`eval(u · T, base, p) =
@@ -358,9 +350,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   `src/incremental/publisher.rs`). `SplitPlan(mode, prefix, tail)` is the exact
   12-row transition table of `stream_split_plan` and
   `BatchTransition(srcKind, ev)` is the exact 36-pair transition table of
-  `stream_batch_transition` (`src/incremental/exec.rs`), pinned on every row
-  by `incremental::exec::tests::stream_split_plan_agrees_with_spec_on_every_triple`
-  and `incremental::exec::tests::stream_batch_transition_agrees_with_spec_on_every_pair`.
+  `stream_batch_transition` (`src/incremental/exec.rs`).
   `StreamRecord::source` is a non-optional `StreamSource` (`Empty | Sync |
   SyncScoped | Async`), and `BatchEnd::More(Box<StreamRecord>)` owns the live
   continuation so `Exhausted` and `Failed` drop the record and any `ItemStream`
@@ -382,8 +372,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   handoff of `Box<StreamRecord>` and `(BatchEnd, Vec<NewRecord>)` across
   `run_execute_chain(...).await` in `run_stream_batch_instrumented`
   (`src/incremental/exec.rs`). `HandoffTransition(p, ev)` is the exact 16-pair
-  transition table of `stream_batch_handoff_transition`, pinned on every row by
-  `incremental::exec::tests::stream_batch_handoff_transition_agrees_with_spec_on_every_pair`.
+  transition table of `stream_batch_handoff_transition`.
   A single `Mutex<StreamBatchHandoff>` (`Pending(Box<StreamRecord>) |
   Running(StreamSourceKind) | Completed { end, records } | Collected`, with
   `Drop` driving `OuterDrop`) replaces the two separate `record_in` / `out_slot`
@@ -431,11 +420,10 @@ This directory holds TLA+ specifications for the explicit state machines in
   (`RootEventMode`, `EventTreeShape`, `EventLocalPlan`, `event_local_plan`,
   and `RoutedEventLocal::route` in `src/subscription.rs`, plus
   `RootFieldLocal::for_default_field` across all four depth-1 default-resolver
-  sites in `src/executor.rs`: `AllDefault` / `AllDefaultWithTypename`,
+  sites in `src/executor/`: `AllDefault` / `AllDefaultWithTypename`,
   `HybridCustomAndDefault`, `execute_field_step`, and `WrappedFieldBase`).
   `RoutePlan(mode, shape)` is the exact 8-row transition table of
-  `event_local_plan`, pinned on all 8 `(RootEventMode, EventTreeShape)` pairs
-  by `subscription::tests::event_local_plan_agrees_with_spec_on_every_pair`.
+  `event_local_plan`, over every `(RootEventMode, EventTreeShape)` pair.
   It checks root-field instrumentation and `FieldWrapper` node-local
   consistency across `ScopedOnly` vs `ScopedList` (`RootHookSeesEventNodeLocal`,
   `RootWrapperOuterScopeConsistent`, `WrapperApplyOnTopAndClearExact`),
@@ -453,9 +441,9 @@ This directory holds TLA+ specifications for the explicit state machines in
   field registration (`FieldEntry`, `FieldEntryKind`, `ResolverEntryEvent`,
   `resolver_entry_transition` in `src/resolver.rs`), per-request override
   precedence under `@stream` (`ResolvedLookup`, `resolve_stream_lookup` in
-  `src/resolver.rs`, `TypeResolvers::resolve_for_stream` in `src/executor.rs`,
+  `src/resolver.rs`, `TypeResolvers::resolve_for_stream` in `src/executor/path.rs`,
   and `incremental/exec.rs`), and `ServerBuilder::apply_wirings` wrapping a
-  `ListStream` field (`crates/artemis-server/src/builder.rs`). Previously,
+  `ListStream` field (`crates/artemis-server/src/builder/`). Previously,
   `ResolverRegistry` stored `fields` and `list_streams` as two separate maps,
   and `incremental/exec.rs` looked up `list_stream` with
   `req.get_list_stream().or_else(|| schema.get_list_stream())` independently
@@ -477,7 +465,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   `HeaderMergeEvent`, `HeaderMergeAction`, `header_merge_transition`,
   `HeaderEmitAction`, `header_emit_decision` in `src/cache_control.rs`) and
   incremental execution unit signaling (`ExecutionInfo::is_incremental_followup`
-  in `src/instrumentation/mod.rs`, `run_initial_body` / `run_group_instrumented`
+  in `src/instrumentation/`, `run_initial_body` / `run_group_instrumented`
   / `run_stream_batch_instrumented` in `src/incremental/exec.rs`, and
   `PayloadBuilder::initial` in `src/incremental/wire.rs`). `SessionTransition`
   is pinned across all 12 `(CacheControlPhase, CacheControlEvent)` pairs by
@@ -584,7 +572,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   `subscribe_timed` / `subscribe_inner` / `subscribe_instrumented` in
   `src/subscription.rs`), plus `execute_operation_with_phases_outcome`
   (`src/executor/mod.rs`) and nested `NextExecute::run`
-  (`src/instrumentation/mod.rs`). `TimedExecuteTransition(p, ev)` mirrors
+  (`src/instrumentation/`). `TimedExecuteTransition(p, ev)` mirrors
   `timed_execute_transition` across all 35 `(TimedExecutePhase,
   TimedExecuteEvent)` pairs, pinned by
   `executor::timed::tests::timed_execute_transition_agrees_with_spec_on_every_pair`.
@@ -658,7 +646,7 @@ code or in the model.
   `run_field_layer_eager`, or `run_field_layer_async` in
   `src/instrumentation/runners.rs`, `NextField::resolve` /
   `NextField::resolve_with_parent` / `DynFieldBase::is_always_sync` in
-  `src/instrumentation/mod.rs`, `WrappedListPhase` / `WrappedListEvent` /
+  `src/instrumentation/`, `WrappedListPhase` / `WrappedListEvent` /
   `WrappedListAction` / `wrapped_list_transition` / `ObjectResult` /
   `ResultSlot` / `ListFieldPath` / wrapped execution in
   `src/executor/wrapped.rs`, or `complete_abstract_list_step` in
@@ -671,11 +659,11 @@ code or in the model.
   `src/executor/mod.rs`, `src/incremental/publisher.rs`, or
   `src/subscription.rs` change (rerun `DispatchDriver.tla`,
   `IncrementalDispatch.tla`, and `dispatch::tests`);
-- `DefaultCoercionState`, `resolve_input_field_default`, or
-  `coerce_schema_defaults` in `src/schema_builder.rs` changes;
+- `DefaultCoercionState`, `resolve_input_field_default_by_idx`, or
+  `coerce_schema_defaults` in `src/schema_builder/mod.rs` changes;
 - `timing_transition`, `TimingSessions`, or the `FieldTimingInstrumentation`
-  hooks in `src/instrumentation.rs` change, or `ExecuteHooks` /
-  `ExecutionId` handling in `src/executor.rs` changes (e.g. a new place that
+  hooks in `src/instrumentation/field_timing.rs` change, or `ExecuteHooks` /
+  `ExecutionId` handling in `src/instrumentation/` or `src/executor/` changes (e.g. a new place that
   runs execute hooks);
 - `subscription_transition`, `SubscriptionState`, `SourceEventMapper`,
   `SubscriptionRunner`, `NextEvent`, `PullEvent` or
@@ -688,23 +676,22 @@ code or in the model.
   `publisher_transition` / `PublisherPhase` / `record_transition` /
   `RecordPhase` in `src/incremental/lifecycle.rs` changes (rerun
   `Publisher.tla`, `HookClose.tla`,
-  `incremental::lifecycle::tests::publisher_table_is_pinned`, and
-  `tests/incremental/states.rs`), the executor starts recording fragments,
+  and `tests/incremental/states.rs`), the executor starts recording fragments,
   groups or streams in a different order (`Disc` in the model), or the loop's
   dispatch (`drive`, the top-of-loop wave) changes (rerun
   `IncrementalDispatch.tla`);
 - `close_transition`, `close_hooks`, `close_request_hooks` or any hook
-  guard in `src/instrumentation.rs` / `src/subscription.rs` changes, or a
+  guard in `src/instrumentation/runners.rs` / `src/subscription.rs` changes, or a
   new place starts or closes request or execute hooks (rerun
   `HookClose.tla`);
 - `entry_branch`, `StartExecute*` or `RequestRefOverrides` in
-  `src/executor.rs` change, or a new entry path or phase is added (rerun
+  `src/executor/mod.rs` or `src/instrumentation/` change, or a new entry path or phase is added (rerun
   `RequestEntry.tla`);
 - `InstrumentationStoragePhase`, `InstrumentationStorageEvent`,
   `InstrumentationStorageAction`, `storage_transition`,
   `normalize_instrumentations`, `resolve_instrumentations`,
   `split_for_request_start`, `take_owned_instrumentations`, or any entry point's
-  `PhaseMasks` setup in `src/executor.rs`, `src/instrumentation.rs`,
+  `PhaseMasks` setup in `src/executor/`, `src/instrumentation/`,
   `src/subscription.rs`, or `src/incremental/mod.rs` changes (rerun
   `RequestInstrumentations.tla`,
   `executor::tests::storage_transition_agrees_with_spec_on_every_pair`, and
@@ -712,9 +699,8 @@ code or in the model.
 - `ParseValidationPhase`, `ParseValidationEvent`, `ParseValidationAction`,
   `parse_validation_transition`, `ParseValidationState`, `NextParse::run`,
   `run_parse_chain`, `needs_cached_validate`, or `parse_request` /
-  `prepare_operation_parts` in `src/instrumentation.rs` or `src/executor.rs`
+  `prepare_operation_parts` in `src/instrumentation/` or `src/executor/mod.rs`
   change (rerun `ParseValidation.tla`, `PersistedApq.tla`,
-  `instrumentation::tests::parse_validation_transition_agrees_with_spec_on_every_pair`,
   and `tests/regressions/implicit_states.rs::parse_validation`);
 - `PersistedOperations`' hooks, `validation_cacheability`,
   `needs_cached_validate` or `validated_by` change, or the server's
@@ -729,7 +715,6 @@ code or in the model.
   `ResolvedValue::with_update` / `wrap_update` in `src/local_context.rs`, or
   `WithLocal::into_resolve_output` / `with_update` in
   `crates/artemis-server/src/local.rs` change (rerun `LocalContextTree.tla`,
-  `local_context::tests::tree_transition_plan_agrees_with_spec_on_every_triple`,
   and `tests/local_context/states.rs`).
 - `stream_split_plan`, `stream_batch_transition`, `split_sync_list`,
   `StreamSource`, `StreamRecord`, `BatchEnd`, `pull_sync_source`,
@@ -737,17 +722,13 @@ code or in the model.
   `run_stream_batch`, `run_stream_batch_body`, or `complete_list` in
   `src/incremental/exec.rs` (or `Graph::stream_done` in
   `src/incremental/publisher.rs`) change (rerun `StreamLocal.tla`,
-  `incremental::exec::tests::stream_split_plan_agrees_with_spec_on_every_triple`,
-  `incremental::exec::tests::stream_batch_transition_agrees_with_spec_on_every_pair`,
   and `tests/local_context/stream.rs`).
 - `StreamBatchHandoffPhase`, `StreamBatchHandoffEvent`,
   `StreamBatchHandoffAction`, `stream_batch_handoff_transition`,
   `StreamBatchHandoff`, or `run_stream_batch_instrumented` in
   `src/incremental/exec.rs` (or `run_execute_chain` / `NextExecute::run` in
-  `src/instrumentation.rs`) change (rerun `StreamBatchHandoff.tla`,
+  `src/instrumentation/`) change (rerun `StreamBatchHandoff.tla`,
   `StreamLocal.tla`,
-  `incremental::exec::tests::stream_batch_handoff_transition_agrees_with_spec_on_every_pair`,
-  `incremental::exec::tests::stream_batch_transition_agrees_with_spec_on_every_pair`,
   and `tests/incremental/states.rs`).
 - `ExecuteUnitKind`, `ExecuteHandoffPhase`, `ExecuteResponseDataKind`,
   `ExecuteHandoffEvent`, `ExecuteHandoffAction`, `execute_handoff_transition`,
@@ -762,16 +743,15 @@ code or in the model.
   `RoutedEventLocal`, `Subscription::execute_event_direct`,
   `Subscription::execute_event_with_hooks`, or `SubscriptionRunner` in
   `src/subscription.rs` change, or `RootFieldLocal::for_default_field` / any
-  depth-1 default-resolver site in `src/executor.rs` changes (rerun
+  depth-1 default-resolver site in `src/executor/` changes (rerun
   `SubscriptionEventLocal.tla`,
-  `subscription::tests::event_local_plan_agrees_with_spec_on_every_pair`, and
-  `tests/local_context/subscription.rs`).
+  and `tests/local_context/subscription.rs`).
 - `FieldEntry`, `FieldEntryKind`, `ResolverEntryEvent`,
   `resolver_entry_transition`, `ResolvedLookup`, `resolve_stream_lookup`, or
   `ResolverRegistry::insert_field_entry` in `src/resolver.rs`,
-  `TypeResolvers::resolve_for_stream` in `src/executor.rs`, `@stream` resolver
+  `TypeResolvers::resolve_for_stream` in `src/executor/path.rs`, `@stream` resolver
   lookup in `src/incremental/exec.rs`, or `apply_wirings` in
-  `crates/artemis-server/src/builder.rs` change (rerun `ResolverRegistry.tla`,
+  `crates/artemis-server/src/builder/` change (rerun `ResolverRegistry.tla`,
   `resolver::resolver_registry_state_tests`,
   `tests/regressions/implicit_states.rs::resolver_registry`, and
   `crates/artemis-server/tests/core_features/implicit_states.rs`).
@@ -780,7 +760,7 @@ code or in the model.
   `HeaderMergeEvent`, `HeaderMergeAction`, `header_merge_transition`,
   `HeaderEmitAction`, `header_emit_decision`, or `CacheControlInstrumentation`
   hooks in `src/cache_control.rs`, `ExecutionInfo::is_incremental_followup` in
-  `src/instrumentation/mod.rs`, `run_initial_body` / `run_group_instrumented` /
+  `src/instrumentation/`, `run_initial_body` / `run_group_instrumented` /
   `run_stream_batch_instrumented` in `src/incremental/exec.rs`, or
   `PayloadBuilder::initial` in `src/incremental/wire.rs` change (rerun
   `CacheControl.tla`, `cache_control::tests`, and
@@ -811,7 +791,7 @@ code or in the model.
   `execute_instrumented` / `execute_document_inner` /
   `execute_document_instrumented` / `execute_document_parts` /
   `execute_operation_with_phases_outcome` in `src/executor/mod.rs`,
-  `NextExecute::run` in `src/instrumentation/mod.rs`,
+  `NextExecute::run` in `src/instrumentation/`,
   `execute_incremental_inner` / `execute_incremental_instrumented` in
   `src/incremental/mod.rs`, or `subscribe_inner` / `subscribe_instrumented` in
   `src/subscription.rs` change (rerun `TimedExecute.tla`,
@@ -878,8 +858,7 @@ code or in the model.
   guard around execute guard) is the same machine twice and is covered by
   `tests/hooks/hook_states.rs`. It treats a panic inside a close hook while the
   thread already unwinds as an abort, as Rust does.
-- `RequestEntry.tla` abstracts the six phases to three and two hooks; the
-  pinning test covers all 64 real phase sets.
+- `RequestEntry.tla` abstracts the six phases to three and two hooks.
 - `RequestInstrumentations.tla` bounds the hook set to three hooks (`"S"`, `"O"`,
   `"X"`), three abstracted phases (`"R"`, `"V"`, `"E"`), and `Continue` / `Skip`
   outcomes on `"O"`; `> 64`-hook bitmask fallback (`slot_has_phase`) and

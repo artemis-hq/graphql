@@ -7,7 +7,7 @@
 \*   1. `EntryDecision(op, valid)`  <-> `header_entry_decision` (4 pairs)
 \*   2. `SinkTransition(p, ev)`     <-> `sink_transition`       (21 pairs)
 \*
-\* Compare spec/asis/ResponseHeadersAsIs.tla, which violates
+\* The pre-fix model (git history) violated
 \* InvalidWriteNeverErasesValid, NoInvalidEntriesStored,
 \* InvalidWriteDoesNotAllocate, NoOrphanedWritesAfterClose, and
 \* InitialCompletePreservesHeaders.

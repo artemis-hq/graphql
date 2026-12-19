@@ -2,7 +2,7 @@
 \* Automatic persisted queries across requests (src/persisted.rs): the APQ
 \* registry for one document, the `DocumentCache` beside it (src/cache.rs),
 \* and the validate chain that decides which hooks run on a cache hit
-\* (`needs_cached_validate`, src/instrumentation.rs).
+\* (`needs_cached_validate`, src/instrumentation/).
 \*
 \* Requests, in any order and any number: a plain query (`Plain`), an APQ
 \* registration (`query` + matching `sha256Hash`, `Register`) and a hash-only

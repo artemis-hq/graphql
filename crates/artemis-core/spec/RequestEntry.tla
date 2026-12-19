@@ -1,12 +1,10 @@
 ----------------------------- MODULE RequestEntry -----------------------------
 \* The start of a request on each entry path (`execute`, `execute_document`,
-\* `subscribe`, `execute_incremental`, src/executor.rs, src/subscription.rs,
+\* `subscribe`, `execute_incremental`, src/executor/mod.rs, src/subscription.rs,
 \* src/incremental/mod.rs): `on_request_start` runs for every REQUEST hook in
 \* order (Continue, Skip or Respond, and a hook may edit the request first),
 \* then the request takes one of four branches. `Branch(effective)` is the
-\* exact table of `entry_branch` in src/executor.rs, pinned on all 64 sets of
-\* active phases by
-\* `executor::tests::entry_branch_agrees_with_spec_on_every_phase_set`.
+\* exact table of `entry_branch` in src/executor/mod.rs.
 EXTENDS Naturals, FiniteSets
 
 Entries  == {"execute", "execute_document", "subscribe", "incremental"}

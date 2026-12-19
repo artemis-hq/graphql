@@ -1,13 +1,11 @@
 ---------------------------- MODULE SchemaSource ----------------------------
 \* Where a macro gets its schema, and how long it believes it (src/sdl.rs):
-\* `decide_source` (`Decide` below, pinned row by row by
-\* sdl::tests::decide_source_agrees_with_the_model), `crate_schema` (the
+\* `decide_source` (`Decide` below), `crate_schema` (the
 \* per-process cache of the Cargo.toml config, now stamped like the SDL
 \* cache), `load_cached` (the per-process cache of parsed SDL, stamped
 \* with each file's mtime and size) and `Loaded::tracking` (the
 \* `include_str!` of every file the expansion depends on, now including
-\* Cargo.toml whenever its metadata was consulted). The as-is model is
-\* asis/SchemaSourceAsIs.tla.
+\* Cargo.toml whenever its metadata was consulted).
 \*
 \* One crate, one macro, whose schema comes from `schema = "a.graphql"`
 \* (src = "explicit") or from `[package.metadata.artemis] schema` (src =

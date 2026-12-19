@@ -2,7 +2,7 @@
 
 TLA+ specifications for the state machines in `artemis-server`.
 
-- [`Build.tla`](Build.tla) models `ServerBuilder::build` (`src/builder.rs`).
+- [`Build.tla`](Build.tla) models `ServerBuilder::build` (`src/builder/build.rs`).
   The build's state is one `Stage` (`src/lifecycle.rs`): `Loading`, then
   `Incomplete(federation)` (a source unreadable or with a syntax error, or
   none added; terminal), or `Plain` / `Subgraph` once every source parsed;
@@ -84,14 +84,7 @@ TLA+ specifications for the state machines in `artemis-server`.
   route answers as the full route does and admits APQ registrations
   (`RoutesAgree`, `RegistersOnEitherRoute`), that streams always take the
   full route (`StreamsRunTheFullChain`) and that every request is answered.
-  5,366 distinct states, all 16 probes reached. Pinned by
-  `pipeline::tests::decide_persisted_agrees_with_the_model` (12 rows),
-  `assemble_and_queries_agree_with_the_model` (36 inputs) and
-  `build_installs_the_pipeline_it_records` (real builds over every
-  persisted setting, tracing, cache and caller hook: the recorded
-  `Pipeline` is `assemble`'s, the installed list is the one it describes,
-  and `handles_persisted_requests` is "some installed instrumentation
-  supplies documents").
+  5,366 distinct states, all 16 probes reached.
   `tests/persisted_and_cache/pipeline_states.rs` runs `RoutesAgree` on the real server: every
   persisted configuration, with and without the document cache, answers a
   script of 21 requests (every resolution, registrations, warm and cold
@@ -99,8 +92,8 @@ TLA+ specifications for the state machines in `artemis-server`.
   routes and leaves the caches with the same statistics; and
   `Ctx::request_extensions` sees the same map on every route and entry
   point, with and without loaders. Regression tests for P-1 and P-3 live in
-  `tests/persisted_and_cache/pipeline_states.rs` and `artemis-opentelemetry`'s
-  `tests/persisted_requests.rs`.
+  `tests/persisted_and_cache/pipeline_states.rs` and
+  `crates/artemis-opentelemetry/tests/persisted_requests.rs`.
 
   `ProbeDecidedTwice` documents P-2, which belongs to `artemis-core`: on the
   resolve route a cold manifest entry or a custom `OperationStore` source
@@ -197,8 +190,7 @@ TLA+ specifications for the state machines in `artemis-server`.
   registry is built for extensions alone (`NoScopeWithoutLoaders`).
   106,508 distinct states. Regression tests live in
   `tests/streaming_and_lifecycle/subscription_states.rs`
-  (`a_source_awaiting_the_subscriptions_loader_is_dispatched`,
-  `dropping_mid_wave_cancels_the_events_batch`).
+  (`dropping_mid_wave_cancels_the_events_batch`).
 
 Historical pre-refactor models are preserved in git history. Regression tests
 for the original `Build` violations live in

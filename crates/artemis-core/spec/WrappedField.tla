@@ -7,7 +7,7 @@
 \*     `NextFieldDispatch`, `next_field_dispatch`, `FieldLayerStep`,
 \*     `DeferredFieldEnds`, `run_field_layer_split`, `run_field_layer_root`,
 \*     `run_field_layer_eager`, `run_field_layer_async`
-\*   - `crates/artemis-core/src/instrumentation/mod.rs`:
+\*   - `crates/artemis-core/src/instrumentation/`:
 \*     `NextField::resolve`, `NextField::resolve_with_parent`, `DynFieldBase::is_always_sync`
 \*   - `crates/artemis-core/src/executor/wrapped.rs`:
 \*     `ResultSlot`, `ListFieldPath`, `ObjectResult`, `WrappedListPhase`,
@@ -23,7 +23,7 @@
 \*   - `WrappedListTransition(p, ev)` <-> `wrapped_list_transition`
 \*     (`executor::wrapped::tests::wrapped_list_transition_agrees_with_spec_on_every_pair`)
 \*
-\* Compare `spec/asis/WrappedFieldAsIs.tla` (kept as evidence), which violates
+\* The pre-fix model (git history) violated
 \* `NoUnpolledInnerStartLeak` (WF-1), `NoWrappedListSyncWorkWhenCancelled` (WF-2),
 \* `NoWrappedListTailWorkWhenCancelled` (WF-3), `NoWrappedSingleWorkWhenCancelled`
 \* (WF-4a), and `NoAbstractListWorkWhenCancelled` (WF-4b).

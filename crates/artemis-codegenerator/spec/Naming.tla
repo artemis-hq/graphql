@@ -8,8 +8,7 @@
 \* of a type that is not renamed is an error. Then the renames are
 \* claimed, and the other types claim their generated names in GraphQL-name
 \* order with `Namer::claim` (the name if free, otherwise the first free
-\* `{stem}{n}`, n = 2, 3, ...). The as-is model is asis/NamingAsIs.tla.
-\* Pinned by `naming::tests::type_names_agree_with_the_model` (every row).
+\* `{stem}{n}`, n = 2, 3, ...).
 \*
 \* One row per schema of three types t1, t2, t3: each type's generated name
 \* (two can collide after case conversion: `FooBar` and `foo_bar`) and its

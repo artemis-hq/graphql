@@ -1,6 +1,5 @@
 ------------------------------ MODULE StringScan ------------------------------
-\* Model of the single-line string literal scanner after making it explicit
-\* (the as-is model that found the bug is asis/StringScanAsIs.tla).
+\* Model of the single-line string literal scanner after making it explicit.
 \*
 \* src/lexer.rs: lex_string_slow holds one `StringScan` value,
 \*   Clean               no error met yet
@@ -12,10 +11,6 @@
 \*   End     a line terminator, `\` at end of line, or end of input (finish)
 \* An event's error is BUILT only in Clean (`StringScan::builds`); in Poisoned
 \* the escape validators are called with report = false and build nothing.
-\*
-\* Pinned to the code by lexer::tests::string_scan_transition_agrees_with_the_model
-\* (the table) and lexer::tests::string_scan_conforms_to_spec (the real lexer
-\* over every body of up to MaxLen lexemes).
 EXTENDS Naturals, Sequences
 
 CONSTANTS MaxLen
@@ -87,7 +82,7 @@ Next == Step \/ EndOfInput \/ Terminated
 Spec == Init /\ [][Next]_vars /\ WF_vars(Step \/ EndOfInput)
 
 -----------------------------------------------------------------------------
-\* Same properties as asis/StringScanAsIs.tla.
+\* Properties.
 OkIffClean == (result = "ok") <=> (~Scanning /\ raised = 0)
 ReportsFirstError == (~Scanning /\ result /= "ok") => result = firstSeen
 OneErrorBuilt == built <= 1

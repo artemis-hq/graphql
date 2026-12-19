@@ -4,7 +4,7 @@ TLA+ specifications for the state machines in `artemis-code-first`.
 
 - [`TypeRegistration.tla`](TypeRegistration.tla) models the per-type
   registration, augmentation, and finalization lifecycle in
-  `src/registry.rs`: `TypeRegistry::types: HashMap<String, TypeEntry>` (which
+  `crates/artemis-server/src/schema/registry.rs`: `TypeRegistry::types: HashMap<String, TypeEntry>` (which
   replaces the separate `seen`, `object_indices`, and `pending_augmentations`
   tables) and every writer (`begin_type`, `register_object`, `augment_object`,
   `add_interface_impl`, `register_input_object`, `register_enum`,
@@ -28,7 +28,7 @@ TLA+ specifications for the state machines in `artemis-code-first`.
   pairs) and `registry::tests::type_registry_conforms_to_spec` (all 2,801
   sequences of up to 4 real `TypeRegistry` operations).
 - [`SchemaEmission.tla`](SchemaEmission.tla) models the schema-level emission
-  lifecycle in `src/registry.rs`: `FederationLinkMode` (`Auto`,
+  lifecycle in `crates/artemis-server/src/schema/registry.rs`: `FederationLinkMode` (`Auto`,
   `Explicit(version)`, `Suppressed`, replacing separate `federation` and
   `suppress_federation_link` fields) driven by `federation_link_transition` and
   `federation_link_emission`, and root operation emission (`query_type`,
@@ -80,7 +80,7 @@ Bounds and state counts:
 ## Rerun when
 
 - `TypePhase`, `TypeEvent`, `TypeEffect`, `type_transition`, or `TypeEntry` in
-  `src/registry.rs` changes;
+  `crates/artemis-server/src/schema/registry.rs` changes;
 - a new `TypeRegistry` registration, augmentation, or definition-insertion
   method is added, or `add_definition` / `into_parts` changes how it touches
   `types`, `definitions`, or `federation_imports`;

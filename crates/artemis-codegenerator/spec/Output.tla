@@ -4,10 +4,8 @@
 \* every path read, then, if generation succeeded, compare with the file
 \* and, when the content differs, replace it (`write_atomically`): write a
 \* temporary file of this process next to it (two halves here: a `write`
-\* can be cut short), then rename it over the file. The as-is model is
-\* asis/OutputAsIs.tla. Pinned by src/output.rs
-\* `transitions_agree_with_the_model` and the `write_to` tests in
-\* tests/generator.rs.
+\* can be cut short), then rename it over the file. Covered by the
+\* `write_to` tests in tests/generator.rs.
 \*
 \* The environment: two runs of the build script at once (cargo and
 \* rust-analyzer's `cargo check` share the `write_to` path of a committed

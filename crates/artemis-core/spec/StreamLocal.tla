@@ -8,11 +8,6 @@
 \*   - `start_stream_batch`, `run_stream_batch`, `run_stream_batch_body`
 \*   - `BatchEnd::More(Box<StreamRecord>)` / `Exhausted` / `Failed` (`exec.rs`, `publisher.rs`)
 \*
-\* Both pure transition tables are pinned against the Rust implementation by
-\* unit tests in `crates/artemis-core/src/incremental/exec.rs`:
-\*   - `incremental::exec::tests::stream_split_plan_agrees_with_spec_on_every_triple`
-\*   - `incremental::exec::tests::stream_batch_transition_agrees_with_spec_on_every_pair`
-\*
 \* Bounds:
 \*   - List length `itemCount` in 0..MaxItems (2 in StreamLocal.cfg; also
 \*     verified with MaxItems = 3)

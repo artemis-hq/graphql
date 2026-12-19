@@ -1,13 +1,12 @@
 ----------------------------- MODULE FieldTiming -----------------------------
-\* Explicit model of FieldTimingInstrumentation (src/instrumentation.rs) shared
+\* Explicit model of FieldTimingInstrumentation (src/instrumentation/field_timing.rs) shared
 \* by concurrent executions. Each execution has its own session keyed by its
-\* ExecutionId; Transition(p, ev) is the exact table of `timing_transition`,
-\* pinned on all 8 (TimingPhase, TimingEvent) pairs by the unit test
-\* `instrumentation::tests::timing_transition_agrees_with_spec_on_every_pair`.
+\* ExecutionId; Transition(p, ev) is the exact table of `timing_transition`
+\* (8 (TimingPhase, TimingEvent) pairs).
 \* The environment: any interleaving of the executions' hooks, and cancellation
-\* (future dropped), which ExecuteHooks (src/executor.rs) turns into
-\* on_execute_cancelled. Compare spec/asis/FieldTimingAsIs.tla (the old shared
-\* buffer), which violates NoForeignSamples and NoLostSamples.
+\* (future dropped), which ExecuteHooks (src/instrumentation/runners.rs) turns
+\* into on_execute_cancelled. The pre-fix model (git history: one shared
+\* buffer) violated NoForeignSamples and NoLostSamples.
 EXTENDS Naturals, Sequences, FiniteSets
 
 CONSTANTS Execs   \* execution ids sharing one instrumentation instance
@@ -109,7 +108,7 @@ Spec == Init /\ [][Next]_vars
 ----------------------------------------------------------------------------
 Count(s, e) == Cardinality({i \in 1..Len(s) : s[i] = e})
 
-\* Same properties as the as-is model.
+\* Properties.
 NoForeignSamples ==
     \A e \in Execs : \A i \in 1..Len(attached[e]) : attached[e][i] = e
 NoLostSamples ==

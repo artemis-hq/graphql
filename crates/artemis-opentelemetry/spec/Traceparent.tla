@@ -2,10 +2,8 @@
 \* The `traceparent` scanner of W3cTraceContextPropagator
 \* (src/propagation.rs): one phase per field with the number of lowercase
 \* hex digits read so far, one transition per byte class. Transition(p, c)
-\* is the exact table of `traceparent_step`, pinned on all 174
-\* (TraceparentPhase, TraceparentByte) pairs by
-\* `propagation::tests::traceparent_step_agrees_with_spec_on_every_pair`
-\* (and `classify` on all 256 bytes by `classify_matches_the_spec_byte_classes`).
+\* is the exact table of `traceparent_step` (174
+\* (TraceparentPhase, TraceparentByte) pairs).
 \*
 \* The environment feeds any sequence of byte classes up to MaxLen. The
 \* model keeps, beside the scanner's phase, an independent positional
@@ -16,8 +14,8 @@
 \* The value rules (version ff invalid, version 00 without extension,
 \* all-zero ids invalid) are applied to the parsed values after the scan and
 \* are covered by the unit tests in tests/implicit_states.rs.
-\* Compare spec/asis/TraceparentAsIs.tla (the split-and-`from_str_radix`
-\* parser), which accepts short fields and a leading '+'.
+\* The pre-fix model (git history: the split-and-`from_str_radix` parser)
+\* accepted short fields and a leading '+'.
 EXTENDS Naturals
 
 CONSTANT MaxLen   \* bytes fed; >= 57 reaches the extension

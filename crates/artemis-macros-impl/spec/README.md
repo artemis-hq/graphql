@@ -42,7 +42,7 @@ lookups.
 - [`Params.tla`](Params.tla): parameter classification (`role` in
   `src/func.rs`), site admission (`Site::admits`, including `&Representation`
   on `Site::EntityKey`), move/borrow tracking (`Uses::take`), registration
-  constraints (`plan_registration` in `src/item.rs`), and receiver
+  constraints (`plan_registration` in `src/item/`), and receiver
   classification (`decide_receiver` in `src/func.rs`, replacing dual
   `receiver` + `parent_receiver` booleans with the 3-way `Receiver` enum:
   `None | SelfArc | Parent`), one row per site (resolver, subscribe resolver,
@@ -114,9 +114,7 @@ lookups.
   proc-macro server keeping its caches). Rules: an explicit schema is
   never skipped (`ExplicitNeverIgnored`), right after a build the crate
   was checked against the files on disk (`CargoUpToDate`), and so was the
-  IDE's expansion (`IdeUpToDate`). Pinned by
-  `sdl::tests::decide_source_agrees_with_the_model` (6 rows, and Cargo.toml
-  read exactly when the model reads it).
+  IDE's expansion (`IdeUpToDate`).
 - [`MacroSdlCache.tla`](MacroSdlCache.tla): concurrency and filesystem
   staleness lifecycle of the two process-global proc-macro caches in
   `src/sdl.rs` (`CONFIG` / `crate_schema_with` and `CACHE` /
@@ -154,7 +152,7 @@ lookups.
   and `IntoValue` (including `Box<Self>`) impls are always emitted, so the
   macro's errors are the only ones. A second table, `StreamHint`, is the
   diagnostic of a field resolver (no `stream`) returning `impl Stream`
-  (PR #37's M-1, `decide_stream_hint` in `src/item.rs`), by what its field
+  (PR #37's M-1, `decide_stream_hint` in `src/item/`), by what its field
   is: a list field is told to add `stream`, a field of the subscription
   root gets only the SDL check's error pointing to `#[subscription]`, any
   other field that it returns one value, and an unknown field (no schema,
@@ -182,7 +180,7 @@ lookups.
 - [`InputFields.tla`](InputFields.tla): `check::input`, whether a Rust
   type can receive an argument or input field, against what reaches it at
   run time (after artemis-core's coercion fills SDL defaults). Unchanged;
-  pinned by `check::tests::input_table_agrees_with_the_model` (16 rows).
+  16 rows.
 - [`EntityJoin.tla`](EntityJoin.tla): `ServerBuilder::entity_fn_async`
   (`EntityAsyncFn` + `JoinAll`, `crates/artemis-server/src/entity.rs`):
   three per-representation futures, each maybe awaiting a dataloader key
@@ -225,7 +223,7 @@ Expansion 1,562, InputFields 16, EntityJoin 416; each runs in seconds.
 
 - `AttrArgs.tla`: `decide_entity_fn` / `decide_entity_item` /
   `decide_entity_key` / `decide_stream` / `decide_naming` (`src/forms.rs`),
-  `split_stream` / `target` (`src/item.rs`) or `Args::check` / `Args::name`
+  `split_stream` / `target` (`src/item/`) or `Args::check` / `Args::name`
   (`src/args.rs`) change; a marker or parameter attribute gains an argument; a
   derive gains a field or variant option.
 - `Params.tla`: `role`, `context`, `loader`, `batch_input`,
@@ -247,7 +245,7 @@ Expansion 1,562, InputFields 16, EntityJoin 416; each runs in seconds.
   `lock_cache`, `crate_schema_with`, or `load_cached_with` (`src/sdl.rs`)
   change.
 - `Expansion.tla`: `function` / `resolvers` / `plan_registration`
-  (`src/item.rs`), `decide_stream_hint` / `misplaced_stream`, or any unified
+  (`src/item/`), `decide_stream_hint` / `misplaced_stream`, or any unified
   derive (`src/derive/{simple_object,input_object,enumeration,scalar,union,interface,attrs}.rs`)
   changes how errors short-circuit, emit fallbacks, or handle `unchecked`.
 - `InputFields.tla`: `check::input` or `input_field` /

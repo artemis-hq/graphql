@@ -1,13 +1,12 @@
 ----------------------------- MODULE ModelBuild -----------------------------
 \* Explicit state machine for `Model::build` federation detection and root
 \* resolution (crates/artemis-codegenerator/src/model.rs `FederationMode`,
-\* `RootState`, `RootEvent`, `detect_federation`, `Model::build`). The as-is
-\* model is asis/ModelBuildAsIs.tla. Pinned by
+\* `RootState`, `RootEvent`, `detect_federation`, `Model::build`). Pinned by
 \* `model::tests::root_state_transitions_agree_with_the_model`,
 \* `model::tests::model_build_agrees_with_the_model_across_all_orders`, and
 \* `tests/implicit_states.rs`.
 \*
-\* Three structural changes from the as-is code:
+\* Three structural properties:
 \*   1. `detect_federation(&docs)` computes `federation \in {"Plain", "V1", "V2"}`
 \*      up front across every document before merging any definitions, so
 \*      skipping federation built-in types (`_Any`, `_Service`, ...) and

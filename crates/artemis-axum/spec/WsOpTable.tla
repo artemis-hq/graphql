@@ -37,7 +37,6 @@ CONSTANTS MaxOps,        \* operations subscribed in a run (serials)
           MaxMsgs,       \* client messages in a run
           MaxInbound,    \* client messages waiting in the socket at once
           MaxBlocks,     \* times the client stops reading
-          PanickyDrop,   \* serials whose source panics in Drop
           SharedWaker
 
 Serials == 1..MaxOps
@@ -186,16 +185,15 @@ Unblock ==
                    readReg, blocks, phase, dead, bad, hist>>
 
 -----------------------------------------------------------------------------
-\* Dropping operations (OpSlot's Drop). A source panicking in Drop kills
-\* the connection task unless the drop is isolated.
+\* Dropping operations (OpSlot's Drop). The drop is isolated, so a source
+\* panicking in Drop leaves the connection task alive.
 
-DeadIf(S) == dead' = (dead \/ (FALSE /\ (S \cap PanickyDrop) /= {}))
 StaleAfter(S) == stale' = stale \cup {reg[s] : s \in {x \in S : reg[x] > 0}}
 DropOps(S) ==
     /\ alive' = [s \in Serials |-> IF s \in S THEN FALSE ELSE alive[s]]
     /\ item' = [s \in Serials |-> IF s \in S THEN FALSE ELSE item[s]]
     /\ reg' = [s \in Serials |-> IF s \in S THEN NoReg ELSE reg[s]]
-    /\ StaleAfter(S) /\ DeadIf(S)
+    /\ StaleAfter(S) /\ UNCHANGED dead
 
 \* MultiOps::remove_slot then OpTable::collapse_if_small.
 RemoveSlot(k, localAfter) ==

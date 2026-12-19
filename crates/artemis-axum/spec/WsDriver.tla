@@ -9,8 +9,7 @@
 \* itself when it reads the peer's close frame and only sends on a flush,
 \* the init timer, the async init hook, the keep-alive interval, the close
 \* timeout, and one operation polled directly in this task only when the
-\* sink is ready (zero frames buffered ahead of the socket). The as-is
-\* model (before the implicit-states pass) is asis/WsDriverAsIs.tla.
+\* sink is ready (zero frames buffered ahead of the socket).
 \*
 \* The client sends any message at any time (nothing after its own close
 \* frame), may stop reading (the sink blocks) and start again, and may
@@ -33,7 +32,7 @@
 \* The unified `ConnState` (`CloseFrameState::Queued | Flushing`, per-phase
 \* timers/hooks/keep-alive/ops) is checked by `StateConsistent`. The
 \* lower-level poll-loop budget/signal-arming/yield coupling is modelled
-\* separately in `WsDriverPoll.tla` (`asis/WsDriverBudgetAsIs.cfg`).
+\* separately in `WsDriverPoll.tla`.
 EXTENDS Naturals, Sequences
 
 CONSTANTS Limit, MaxMsgs, MaxTicks

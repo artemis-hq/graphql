@@ -1,8 +1,6 @@
 ------------------------------- MODULE Entities -------------------------------
 \* Model of one `Query._entities` call after making the routing, batch
-\* dispatch, join, and slot lifecycles explicit (the as-is models that found
-\* the bugs are asis/EntitiesAsIs.tla, asis/EntitiesDispatchAsIs.tla, and
-\* asis/SlotsJoinAsIs.tla).
+\* dispatch, join, and slot lifecycles explicit.
 \*
 \* src/entity.rs, EntitiesResolver::resolve_reps:
 \*   routing     group_batches routes each representation synchronously into

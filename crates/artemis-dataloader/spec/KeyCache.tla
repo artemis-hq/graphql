@@ -3,9 +3,8 @@
 \* `caching = true` (crates/artemis-dataloader/src/loader.rs).
 \*
 \* The per-key eviction rules are the explicit machine in src/lifecycle.rs:
-\* NextPhase and EvictionEffects below are its transition table, and the unit
-\* test `transition_agrees_with_the_model_on_every_pair` pins the Rust function
-\* to the same table. Everything else is the environment that drives it: the
+\* NextPhase and EvictionEffects below are the table of its `transition`.
+\* Everything else is the environment that drives it: the
 \* queue, the dispatches in flight, and callers doing things in any order.
 \* Slots are 1-based here and 0-based in the code.
 \*

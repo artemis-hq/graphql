@@ -8,7 +8,7 @@
 \* `RequestHooks`, `OwnedRequestHooks`, `ExecuteHooksRange`, the
 \* subscription's `finish_request` / `cancel_request`, the
 \* `RequestAction::Respond` loop of `start_request_mut` / `start_request_ref`,
-\* and `RequestStartGuard` (src/instrumentation.rs, src/subscription.rs). They
+\* and `RequestStartGuard` (src/instrumentation/runners.rs, src/subscription.rs). They
 \* all share `close_transition` and `close_hooks`.
 \*
 \* The environment is hostile: the request either completes (Finish) or its
@@ -21,9 +21,8 @@
 \* `catch_unwind`; a panic in an end hook turns the remaining hooks' closes
 \* into cancels; the first payload is resumed once every hook is closed.
 \*
-\* Transition(p, ev) is the exact table of `close_transition`, pinned on all
-\* 16 (ClosePhase, CloseEvent) pairs by
-\* `instrumentation::tests::close_transition_agrees_with_spec_on_every_pair`.
+\* Transition(p, ev) is the exact table of `close_transition` (16
+\* (ClosePhase, CloseEvent) pairs).
 EXTENDS Naturals, Sequences
 
 CONSTANTS N,          \* hooks open when the guard closes

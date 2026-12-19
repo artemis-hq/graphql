@@ -21,9 +21,6 @@ TLA+ specifications for the state machines in `artemis-federation`.
   namespace (`LinkNameMatchesNamespace`), that federation links are merged
   only when every one is compatible (`MergeOnlyCompatible`), and that
   resolution finishes.
-  Pinned by `link::tests::classify_application_agrees_with_the_model` (all
-  6 rows) and `link::tests::bootstrap_and_url_kind_agree_with_the_model`
-  (the abstraction of a real application to the model's triple).
 - [`Entities.tla`](Entities.tla) models one `Query._entities` call
   (`EntitiesResolver::resolve_reps` in `src/entity.rs`) over 3 representations
   of an object entity `A`, an entity interface `I` (implemented by `C`), or a

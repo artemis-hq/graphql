@@ -3,7 +3,7 @@
 \* `SseStreamState`, `SseStreamEvent`, `sse_stream_transition`, `next_event`,
 \* `next_response`).
 \*
-\* Fixes all three bugs surfaced by `asis/SseStreamAsIs.tla`:
+\* Fixes three bugs the pre-fix model (git history) surfaced:
 \* - E-6 (Bug 1): `next_response` drains through `Completed` to `Ended` on
 \*   `complete`, so trailing events, trailing comments, or truncated frames
 \*   after `complete` are reported immediately instead of silently returning `None`.

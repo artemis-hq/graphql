@@ -2,16 +2,16 @@
 \* Explicit model of `ExecutionRequest`'s dual instrumentation storage
 \* (`pub instrumentations: Vec<Arc<dyn Instrumentation>>` and private
 \* `shared_instrumentations: Option<Arc<[Arc<dyn Instrumentation>]>>`,
-\* src/executor.rs) and `PhaseMasks` bit-index alignment across every entry
+\* src/executor/request.rs) and `PhaseMasks` bit-index alignment across every entry
 \* path (`execute`, `execute_document`, `subscribe`, `execute_incremental`)
-\* and `start_request_mut` / `start_request_ref` (src/instrumentation.rs).
+\* and `start_request_mut` / `start_request_ref` (src/instrumentation/runners.rs).
 \*
 \* `StorageTransition(p, ev)` is the exact transition table of
-\* `storage_transition` in `src/executor.rs`, pinned across all 24
+\* `storage_transition` in `src/executor/request.rs`, pinned across all 24
 \* `(InstrumentationStoragePhase, InstrumentationStorageEvent)` pairs by
 \* `executor::tests::storage_transition_agrees_with_spec_on_every_pair`.
 \*
-\* Compare `spec/asis/RequestInstrumentationsAsIs.tla`, which violates
+\* The pre-fix model (git history) violated
 \* `NoDroppedHooks`, `NoWrongSlotInvocation`, `CanonicalOrderPreserved`,
 \* `NoStaleStartedWhenInactive`, and `StoragePreservedOnUnwind`.
 EXTENDS Naturals, Sequences, FiniteSets
@@ -31,7 +31,7 @@ StorageEvents == {
     "TakeOwned"
 }
 
-\* Exact mirror of `storage_transition(phase, event)` in src/executor.rs.
+\* Exact mirror of `storage_transition(phase, event)` in src/executor/request.rs.
 StorageTransition(p, ev) ==
     CASE ev = "WithOwned" /\ p \in {"Empty", "OwnedOnly"}
             -> <<"OwnedOnly", "PushOwned">>
@@ -66,7 +66,7 @@ StorageTransition(p, ev) ==
       [] ev = "TakeOwned" /\ p = "Split"
             -> <<"Empty", "TakeMergedSplit">>
 
-\* Exact mirror of `InstrumentationStoragePhase::classify` in src/executor.rs.
+\* Exact mirror of `InstrumentationStoragePhase::classify` in src/executor/request.rs.
 Phase(ow, sh) ==
     IF Len(sh) = 0 /\ Len(ow) = 0 THEN "Empty"
     ELSE IF Len(sh) > 0 /\ Len(ow) = 0 THEN "SharedOnly"

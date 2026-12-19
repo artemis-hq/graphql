@@ -1,7 +1,7 @@
 ------------------------------ MODULE AttrArgs ------------------------------
-\* Attribute-argument parsing (src/forms.rs, src/args.rs, src/derive.rs):
+\* Attribute-argument parsing (src/forms.rs, src/args.rs, src/derive/):
 \* five decision tables over every argument list of a bounded alphabet,
-\* one row per initial state. The pre-PR-#24 as-is tables are asis/AttrArgsAsIs.tla.
+\* one row per initial state.
 \*
 \* (1) `entity_fn` (`decide_entity_fn` in `src/forms.rs`): `#[entity(...)]` on
 \*     a function/method: `T`, `T, batch` (or empty / `batch` with a default

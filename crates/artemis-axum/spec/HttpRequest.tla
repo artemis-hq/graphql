@@ -243,7 +243,7 @@ Verdict(p) == IF p = "mutation" THEN "mutation" ELSE "query"
 \* (DecodingQuery(f), QueryDecoded(sel)): extract.rs decode_get + query_event.
 \* `query` text is checked as written (a subscription is decoded like a
 \* query); `query: ""` defines nothing; an identifier is peeked when there
-\* is a store to peek (params::selects_mutation_for_params). Fixed: when
+\* is a store to peek (params::selects_mutation_for_params). When
 \* there is none yet (the extractor), the GET stays in DecodingQuery and
 \* the check runs when GraphQLRequest::execute is given the server
 \* (ResolveAtExecute).
@@ -314,7 +314,8 @@ Context ==
 \* PERSISTED_QUERY_NOT_SUPPORTED itself (an APQ retry signal) when the
 \* server handles no persisted requests and the request is a persisted
 \* one (service.rs execute_stage, GraphQLRequest::execute, params.rs
-\* unsupported_persisted); as-is (P-1) an empty `query` counted as one.
+\* unsupported_persisted); an empty `query` does not count as
+\* one (P-1).
 \* Otherwise: text is the operation its parameters select (any for a
 \* POST); an empty query is a syntax error; an identifier resolves to the
 \* stored operation, or to none (a miss: an APQ retry, not in the list, or

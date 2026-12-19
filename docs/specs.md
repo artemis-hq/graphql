@@ -3,9 +3,10 @@
 The concurrency- and lifecycle-heavy parts of Artemis are written as
 explicit state machines: an enum of phases, an enum of events and one
 transition function. Each one has a TLA+ model in its crate's `spec/`
-directory. A unit test pins the Rust transition table to the model's
-table, pair by pair, so the two cannot drift apart silently. Each
-`spec/README.md` lists the modules, the properties they check, the
+directory. Where a unit test pins the Rust transition table to the model's
+table, pair by pair, the crate's `spec/README.md` names it. The other models
+rely on regression tests and on being re-run when their code changes. Each
+`spec/README.md` also lists the modules, the properties they check, the
 reachability probes, how to run them and when to re-run them. Historical
 pre-fix models are preserved in git history.
 

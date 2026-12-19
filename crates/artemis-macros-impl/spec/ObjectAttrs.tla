@@ -10,11 +10,9 @@
 \*   - `src/func.rs` (`Receiver`, `ReceiverMode`, `decide_receiver`)
 \*   - `src/meta.rs` (`ArgDefault`, `DirectiveMask`, `Directives::add_rust_deprecated`)
 \*
-\* The pre-refactor as-is models are `asis/ObjectAttrsAsIs.tla` and
-\* `asis/InputObjectDefaultsAsIs.tla`.
 \* Pinned row by row by unit tests in `code_first::object::tests`,
-\* `derive::tests::input_object_field_default_table_agrees_with_model`,
-\* `func::tests::receiver_decision_table_agrees_with_model`, and `meta::tests`.
+\* `derive::tests::input_object_field_default_table_agrees_with_model`, and
+\* `meta::tests`.
 EXTENDS Integers, FiniteSets
 
 ObjectModes == {"object", "complex", "extends", "subscription"}

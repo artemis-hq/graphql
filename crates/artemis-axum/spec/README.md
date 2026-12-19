@@ -157,7 +157,7 @@ streaming transports. "§" is the
   over GET still stream. Rules `LateRefusalIsTheEarlyOne`,
   `RefusedOnlyOverSafeMethod`; probes `ProbeLateRefusal` (and `…Extractor`,
   `…Head`, `…Stream`, `…Multipart`, `…Custom`) and
-  `ProbeSubscriptionStreamsOverGet`, each reached. 2,138,154 distinct states,
+  `ProbeSubscriptionStreamsOverGet`, each reached. 2,508,970 distinct states,
   no violation. Pinned by `tests/http/persisted_states.rs` and
   `tests/http/get_mutation_guard.rs`.
 - Transports compared (persisted requests). The four entry points decode
@@ -453,7 +453,8 @@ streaming transports. "§" is the
   `IndexConsistent` (also after shrinking below the threshold, and gone on
   the collapse to one), `QueuedHasEntry` (a waker marked `queued` has an
   entry naming its slot, else its wake-ups would be swallowed),
-  `NoFrameFromDropped`, `QueueBounded`, `PanicIsolated`. Temporal, under
+  `NoFrameFromDropped`, `QueueBounded`, and `PanicIsolated` (true by
+  construction: the model assumes `OpSlot`'s isolated drop). Temporal, under
   fairness for the task, the runtime, the wakers' second halves and the
   socket (`WsOpTableLiveness.cfg`): `Delivered` (a ready operation's frame
   is sent once the client reads: no lost wake-up, and no starvation by an
@@ -464,11 +465,8 @@ streaming transports. "§" is the
   growing again, a stale waker firing, a stale and a duplicate queue
   entry, parking on a blocked socket, a refusal at the limit and a close.
   Mutating the model so a slot is not un-`queued` before its poll makes
-  `Delivered` fail, so the property has teeth. Pinned by
-  `ws::connection::tests::op_table_walk_keeps_the_model_invariants` (the
-  invariants on the real types along a 200,000-step walk that crosses the
-  real threshold of 8 both ways), `tests/ws/inline.rs`, and
-  `ws::connection::tests::dropping_operations_contains_panicking_sources`.
+  `Delivered` fail, so the property has teeth. Regression tests
+  live in `tests/ws/inline.rs`.
   - `WsOpTableSharedWaker.cfg`: the same connection over a socket that
     keeps one waker for both directions: `ReadNoticed` fails (once a
     blocked write replaced the read registration, `readable` is never set
@@ -738,8 +736,7 @@ run stops at its probe. The others take seconds.
   socket, no client stall (`WsOpTable.cfg`; ids are symmetric); the
   temporal properties on two ids, two operations, three client messages
   that may all wait in the socket, one stall (`WsOpTableLiveness.cfg`);
-  `ID_INDEX_THRESHOLD` is 2 instead of 8. The unit walk covers the real
-  threshold. The per-connection framing slab buffer (and its SSE / multipart
+  `ID_INDEX_THRESHOLD` is 2 instead of 8. The per-connection framing slab buffer (and its SSE / multipart
   twins) is modelled separately in `WsFrameBuf.tla`.
 - One request at a time: the service holds no mutable state shared between
   requests (`poll_ready` is always ready; `call` clones an `Arc`'d
@@ -751,7 +748,7 @@ run stops at its probe. The others take seconds.
   scanning after an error) cannot arise. `depth_left` is decremented in one
   place (`enter`) and restored on both success exits of `array` / `object`,
   like the parser's nesting guard (`artemis-parser/spec/Nesting.tla`, which
-  had no as-is finding either); error paths abandon the parse.
+  had no finding either); error paths abandon the parse.
   Its tests cover escapes, surrogate pairs, numbers, depth (including
   siblings at the limit) and trailing data.
 - The body-limit path is abstracted to declared length (none, within, over)

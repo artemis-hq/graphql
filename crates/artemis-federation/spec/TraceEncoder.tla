@@ -17,8 +17,7 @@
 \* an inline array of `Inline` slots (64 in the code) and an overflow Vec
 \* used once the array is full; pops take the overflow first. As each node is
 \* emitted, Pass 2 takes and resets `node.encoded_len = 0` (`std::mem::take`),
-\* leaving the arena clean (`CleanAfterEncode`) so `encode_trace` is re-entrant
-\* (the as-is one-shot bug is in asis/TraceEncoderAsIs.tla).
+\* leaving the arena clean (`CleanAfterEncode`) so `encode_trace` is re-entrant.
 EXTENDS Naturals, Sequences
 
 CONSTANTS N, Inline, Ordered

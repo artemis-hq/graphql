@@ -2,8 +2,7 @@
 \* Model of the explicit RequestScope + thread-local ACTIVE_SCOPE / SPARE_SCOPE
 \* + ScopeOwner / ScopeGuard lifecycle state machine in
 \* crates/artemis-server/src/scope.rs, src/context.rs, src/server.rs, and
-\* src/subscription.rs (the as-is model that surfaced the bugs before this pass
-\* is asis/RequestScopeAsIs.tla).
+\* src/subscription.rs.
 \*
 \* Pure decision and transition tables (pinned 1-to-1 to src/scope.rs by
 \* scope::tests::*):

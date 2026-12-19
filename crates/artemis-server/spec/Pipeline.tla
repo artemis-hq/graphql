@@ -115,7 +115,7 @@ RequestHooked ==
 
 \* `Instrumentation::supplies_documents` of each installed instrumentation
 \* (FederatedTracingInstrumentation and DocumentCache keep the default,
-\* FALSE; pinned by pipeline::tests::build_installs_the_pipeline_it_records).
+\* FALSE).
 Supplies(i) == CASE i = "persisted" -> PersistedSupplies
                  [] i = "user" -> user = "supplying"
                  [] OTHER -> FALSE

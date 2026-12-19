@@ -3,12 +3,10 @@
 \* lifecycle `SubscriptionPhase`, moved only through
 \* `subscription_transition`) wrapped in `ResponseStream`
 \* (src/subscription.rs), driven by an async runtime and a hostile
-\* environment. The as-is model that found the bugs is
-\* asis/SubscriptionStreamAsIs.tla; the properties are the same.
+\* environment.
 \*
 \* `Transition(p, e)` below is `subscription_transition`, all 6 x 6
-\* (SubscriptionPhase, SubscriptionEvent) pairs, pinned row by row by
-\* `subscription::tests::transition_table_agrees_with_the_model`. Every
+\* (SubscriptionPhase, SubscriptionEvent) pairs. Every
 \* phase change of the model goes through it.
 \*
 \* What one `poll_next` does (one atomic step: it runs synchronously on the
@@ -40,7 +38,7 @@
 \* The source is not polled while an event executes (backpressure: the
 \* source buffers, the stream holds at most one event).
 \*
-\* Environment: as in the as-is model, plus `HasDispatcher` (the request
+\* Environment: the runtime and source above, plus `HasDispatcher` (the request
 \* has a batch dispatcher; a source that loads through the subscription's
 \* loaders implies one: `Server::subscribe` sets it whenever the server has
 \* loaders, and a loader outside any dispatcher is RequestScope.tla's
@@ -50,7 +48,7 @@
 \* and a source can only hold a subscription loader taken from the
 \* subscribe `Ctx` during that step, so `srcLoads => hasDispatcher` still
 \* holds (pinned by artemis-server's
-\* `tests/subscription_plan_equivalence.rs::source_loads_are_dispatched_on_both_paths`).
+\* `tests/streaming_and_lifecycle/subscription_plan_equivalence.rs::source_loads_are_dispatched_on_both_paths`).
 EXTENDS Naturals, Sequences
 
 CONSTANT N
@@ -222,7 +220,7 @@ Spec == Init /\ [][Next]_vars
         /\ WF_vars(PollWoken)
 
 -----------------------------------------------------------------------------
-\* Properties (the same as asis/SubscriptionStreamAsIs.tla).
+\* Properties.
 
 NumEvents(seq) == Len(SelectSeq(seq, LAMBDA r : r > 0))
 

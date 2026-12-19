@@ -15,8 +15,7 @@
 \* is one atomic step of the model; what can interleave is the loop's
 \* points of suspension.
 \*
-\* `RT(p, e)` is `record_transition` (src/incremental/lifecycle.rs), pinned
-\* row by row by `lifecycle::tests::record_table_is_pinned`. Every record
+\* `RT(p, e)` is `record_transition` (src/incremental/lifecycle.rs). Every record
 \* phase change goes through it; a pair the table does not define (the
 \* code's `expect`/`panic!`) sets `G.err` (a panic in the publisher).
 \*
@@ -59,14 +58,13 @@
 \*     poll. Dropping the stream after receiving `hasNext: false` (or the
 \*     single `InitialComplete` payload) therefore sees `Completed` and
 \*     already-ended hooks (`DropAfterDone`), never `on_request_cancelled`
-\*     (`NoCancelAfterLastPayload`, `HookAgrees`). `PT` is pinned row by row
-\*     across all 30 `(PublisherPhase, PublisherEvent)` pairs by
-\*     `lifecycle::tests::publisher_table_is_pinned`; `PhaseAgrees` checks
+\*     (`NoCancelAfterLastPayload`, `HookAgrees`). `PT` covers all 30
+\*     `(PublisherPhase, PublisherEvent)` pairs; `PhaseAgrees` checks
 \*     the phase against the loop.
 \*   - The fragment table is keyed by name here; the code's dense
 \*     `Vec<Option<Fragment>>` indexed by discovery key (filled out of key
 \*     order when a unit that recorded a fragment finishes after a later
-\*     one) is pinned by `tests/incremental_equivalence.rs`
+\*     one) is pinned by `tests/incremental/equivalence.rs`
 \*     (`fragments_recorded_out_of_key_order`).
 \*
 \* Scenarios. `sc` is chosen once, in Init, among query shapes that each

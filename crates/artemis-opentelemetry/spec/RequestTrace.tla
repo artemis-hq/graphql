@@ -16,8 +16,7 @@
 \*                suppression: no spans, `wrap_execute` / `wrap_subscribe`
 \*                attach the parent context itself;
 \*   skip         nothing to record or carry: RequestAction::Skip.
-\* Tracers, parents and the SDK's behaviour are as in
-\* spec/asis/RequestTraceAsIs.tla, which violates PropagatesIncomingTrace
+\* The pre-fix model (git history) violated PropagatesIncomingTrace
 \* (suppressed parent with a span) and RequestContextAgrees (shut-down
 \* tracer with a valid parent).
 EXTENDS Naturals

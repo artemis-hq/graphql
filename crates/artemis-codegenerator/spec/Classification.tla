@@ -2,7 +2,7 @@
 \* Per-field classification: `classify` (src/classify.rs), the one
 \* decision `Planner` takes per field, against what
 \* artemis-server's startup verification requires by default
-\* (crates/artemis-server/src/builder.rs `check_required`, `is_external`,
+\* (crates/artemis-server/src/builder/verify.rs `check_required`, `is_external`,
 \* `ResolverRequirements::default()`).
 \*
 \* One row per field:

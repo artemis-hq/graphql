@@ -10,11 +10,6 @@
 \*     | Completed { end, records } | Collected`, with `Drop` driving `OuterDrop`)
 \*   - `stream_batch_transition` (`WrapShortCircuit` / `WrapCancelled` ->
 \*     `FinishExhausted`)
-\*
-\* Both pure transition tables are pinned against the Rust implementation by
-\* unit tests in `crates/artemis-core/src/incremental/exec.rs`:
-\*   - `incremental::exec::tests::stream_batch_handoff_transition_agrees_with_spec_on_every_pair`
-\*   - `incremental::exec::tests::stream_batch_transition_agrees_with_spec_on_every_pair`
 EXTENDS FiniteSets
 
 SourceKinds == {"Empty", "Sync", "SyncScoped", "Async"}

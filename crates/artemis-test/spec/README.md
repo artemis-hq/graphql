@@ -6,8 +6,9 @@ passes when the server is wrong; then a helper that hangs; then a
 misleading message. Each model is checked with
 [`tla`](https://www.npmjs.com/package/tla) (`npx --yes tla@0.0.11`), with
 the bounds stated. Historical pre-refactor models are preserved in git
-history; every original violation is covered by regression tests in
-`tests/implicit_states.rs` (or the unit tests named). `Probe*` invariants
+history; "Bugs found" below names the regression test
+(`tests/implicit_states.rs` unless another module is given) or the
+configuration that covers each original violation. `Probe*` invariants
 are meant to be violated: each shows the model reaches a state the properties
 talk about, so that a pass means something.
 
@@ -32,8 +33,7 @@ The explicit machine is `runtime::BlockState` (`Polling`, `Parked`,
 `woken` flag, and "held" is the waker's reference count above
 `block_on`'s own two. A parked frame re-checks every 50 ms
 (`park_timeout`), because a waker dropped while the thread is parked
-never unparks it. Pinned by
-`runtime::tests::transition_agrees_with_the_model_on_every_pair`.
+never unparks it.
 
 The pool PR #47 added (`runtime::PooledSignal`, a per-thread stack of at
 most 64 `(Arc<Signal>, Waker)` pairs) is modelled too: every frame takes
@@ -47,8 +47,7 @@ any time. `block_on` sees clones only through the reference count, so
 "held" as the code sees it is the future's registration or any clone:
 a pair is recycled only when `strong_count == 2` (no clone left) and the
 pool has room. Pair ids are reused once a pair is gone (`MaxSignals` bounds
-how many exist at once; TLC stops with an error if it is too small). Pinned by
-`runtime::pool_tests::release_agrees_with_the_model_on_every_row`.
+how many exist at once; TLC stops with an error if it is too small).
 
 - Checked: `WakeNotLost`, `StallSound`, `DoneMeansFired`, `PoolClean` (a
   pooled pair has no clone, is not in use and is pooled once),
@@ -71,11 +70,10 @@ how many exist at once; TLC stops with an error if it is too small). Pinned by
   probe reached, nothing else violated.
 - Not modelled: threads. The pool is a `thread_local!` and a pair is
   created with `thread::current()`, so a pooled pair only ever unparks
-  the thread that created it (`pool_tests::pairs_stay_on_their_thread`);
+  the thread that created it;
   the count is read once, and a clone dropped on another thread
   concurrently with that read leaves the pair either recycled (the clone
-  was already gone) or dropped (it was not): both are `Release` rows
-  (`pool_tests::clones_woken_and_dropped_on_other_threads_never_reach_a_later_frame`).
+  was already gone) or dropped (it was not): both are `Release` rows.
 
 ### `TestStream.tla`: what `TestStream` reports (src/stream.rs)
 
@@ -83,8 +81,7 @@ The source makes responses ready, ends, stays pending, or stalls; the test
 calls `drain_ready` / `assert_nothing_ready`, `take(1)` under `block_on`,
 and `close`, in any order. The explicit machine is `stream::Observed`
 (`Open`, `Ended`) moved only by `stream::observe` on `Polled::{Item, End,
-Pending, Close}`; pinned by
-`stream::tests::observe_agrees_with_the_model_on_every_pair`.
+Pending, Close}`.
 
 - Checked: `NothingReadyMeansOpen`, `TakeReportsEnd`, `NoHang`,
   `SeenCounts`. Probes: `ProbeTook`, `ProbeTakeEnded`,
@@ -106,8 +103,7 @@ the protocol (`ref`), written independently from the rules
 `src/incremental/wire.rs`. The explicit machines are
 `incremental::Phase` (`Initial`, `Open`, `Closed`, by `payload_transition`)
 and one `IdState` per id (`Unknown`, `Pending`, `Completed`, by
-`id_transition`); pinned by the two `*_agrees_with_the_model_on_every_pair`
-unit tests.
+`id_transition`).
 
 - Checked: `CheckerSound` (the checker accepts only valid sequences),
   `CheckerComplete` (it accepts every valid one). Probes:
@@ -133,8 +129,7 @@ limit, `pong`, the keep-alive `ping`, read-gated at `MaxCtrl` like
 `CONTROL_LIMIT`), written in order before operation frames; each
 operation's last frame; the close frame. The explicit machines are
 `check::Conn` (by `conn_read` / `conn_write`) and, per id, `check::Op`
-plus the count of refusals owed to cancelled subscribes (by `op_event`);
-pinned by the three `*_agrees_with_the_model_on_every_pair` unit tests.
+plus the count of refusals owed to cancelled subscribes (by `op_event`).
 The checker does not know `max_operations`: a `subscribe` read while an
 earlier one for the id is unanswered may be a refusal to come
 (`Requested2`) or a duplicate (4409), and both are accepted.
@@ -161,7 +156,7 @@ earlier one for the id is unanswered may be a refusal to come
   the new subscribe and the next `next` was flagged. Refusals are control
   frames written in order before any operation frame, so an owed refusal
   comes first and none is owed once a `next` or `complete` for the id is
-  written; `op_event` now does both (unit tests `w14`, `w15`).
+  written; `op_event` now does both.
 - Planted server bugs (`WsClientPlant*.cfg`, each checks `PlantCaught`:
   the wrong frame is flagged when written; `ProbePlanted` shows it is
   written), all caught:
@@ -255,15 +250,15 @@ index.
 | B-2 | `block_on` | a future nobody can wake parked the thread for ever | `b2_*` |
 | C-1 | `TestStream::assert_nothing_ready` | passed on a stream that had ended | `c1_*` |
 | M-1..M-5 | `merge_incremental` | accepted a re-announced id, results in the initial payload, a field delivered twice (overwritten), top-level errors in a later payload, a pending path not in the data | `m1_*`..`m5_*` |
-| W-1..W-11 | `WsClient` | checked nothing the server wrote | `ws::tests::w1`..`w11` |
+| W-1..W-11 | `WsClient` | checked nothing the server wrote | `WsClientPlant*.cfg` |
 | W-12 | `WsClient::next_for` | waited for ever on an id never subscribed | `w12_*` |
 | W-13 | `WsClient` socket | never answered the client's close frame | `w13_*` |
-| W-14 | the new WS checker | false alarm on a refusal owed to a cancelled subscribe | `ws::tests::w14`, `w15` |
+| W-14 | the new WS checker | false alarm on a refusal owed to a cancelled subscribe | `WsClient.cfg` (`ServerAccepted`) |
 | W-16 | `WsClient::send_message` | mutated `subscribed` before checking `client_gone`, bypassing W-12 after `hang_up` | `w16_*` |
 | W-17 | `WsClient::next_for` | never removed completed or cancelled ids from `subscribed`, bypassing W-12 and hanging | `w17_*` |
 | W-18 | `WsClient::poll_socket` / `close` | panicked on a cloned violation without consuming it, panicking a second time in `close()` | `ws::tests::w18_*` |
 | W-19 | `WsClient::next_for` | consumed `WsMessage::Close` without stashing it, so a subsequent `recv()` missed it | `w19_*` |
-| E-1..E-5 | SSE readers | dropped a truncated last event, accepted a body without `complete`, panicked on a UTF-8 character split across frames, `next_response` returned `None` at an end without `complete`, accepted events after `complete` | `e1_*`..`e5_*` |
+| E-1..E-5 | SSE readers | dropped a truncated last event, accepted a body without `complete`, panicked on a UTF-8 character split across frames, `next_response` returned `None` at an end without `complete`, accepted events after `complete` | `e1_*`..`e4_*`, `e6_*` |
 | E-6 | `SseStream::next_response` | returned `None` immediately on `complete` without draining to EOF, silently accepting trailing events, comments, and partial frames | `e6_*` |
 | E-7 | `SseStream::next_response` | not fused after `Ended`: extra poll panicked `"the body already ended"` | `e7_*` |
 | E-8 | `SseStream::next_event` / `next_response` | `next_event` advanced body/decoder without updating `state`, causing false panics when mixing APIs | `e8_*` |
@@ -273,14 +268,13 @@ index.
 
 - The multipart reader (`parse_multipart`) reads a whole body in one pass
   (split on the delimiter) and keeps no state between calls;
-  `http::tests::a_multipart_body_cut_anywhere_is_refused` cuts a real
-  body at every byte, and the payloads it returns go through
+  the payloads it returns go through
   `merge_incremental` (above).
 - The request builder and assertion wrappers (`tester.rs`, `response.rs`)
   hold no lifecycle: each call builds or reads one value.
 - `WsClient`'s own sending side: the test decides what the client sends,
   including invalid messages on purpose; the checker classifies them as
-  the server decodes them (`check::tests::client_messages_are_decoded_as_the_server_does`).
+  the server decodes them.
 
 ## Run them
 
