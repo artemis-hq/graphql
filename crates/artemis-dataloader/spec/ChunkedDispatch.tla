@@ -5,12 +5,11 @@
 \* with `DispatchGuard::drop` (`batch_transition`) and `Batch::{init_chunks,
 \* resolve_all_ok, resolve_chunk_*, abort_unresolved}` (`src/slot.rs`).
 \*
-\* The Rust unit test `chunk_dispatch_transition_agrees_with_the_model_on_every_pair`
-\* in `src/lifecycle.rs` pins `chunk_dispatch_transition` to `ChunkDispatchNext`
-\* and `ChunkDispatchFx` below on every `(phase, event)` pair.
+\* `ChunkDispatchNext` and `ChunkDispatchFx` below are the exact table of
+\* `chunk_dispatch_transition` on every `(phase, event)` pair.
 \*
 \* Models two chunk groups (abstracting CHUNK_GROUP_SIZE = 4 to 2 chunks in
-\* group 0 and 3 chunks in group 1, matching `asis/ChunkedDispatchAsIs.tla`):
+\* group 0 and 3 chunks in group 1):
 \*   Group 0: chunks 1, 2
 \*   Group 1: chunks 3, 4, 5
 \*

@@ -14,8 +14,7 @@
 \* - `SpanTransition` -> `lifecycle::span_transition`
 \*                       (`span_transition_agrees_with_spec_on_every_pair`, 6 pairs)
 \*
-\* Compares directly against `spec/asis/ParentContextAsIs.tla` under the same
-\* hostile environment (including `NoopTextMapPropagator` returning
+\* The environment is hostile (including `NoopTextMapPropagator` returning
 \* `Context::current()`, carrier repeating the ambient `SpanContext`, ambient
 \* suppression/values without an active span, `TracedRequest` dropped without a
 \* close hook, and duplicate or mixed close hook invocations).

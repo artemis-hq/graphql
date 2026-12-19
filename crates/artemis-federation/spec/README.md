@@ -21,9 +21,6 @@ TLA+ specifications for the state machines in `artemis-federation`.
   namespace (`LinkNameMatchesNamespace`), that federation links are merged
   only when every one is compatible (`MergeOnlyCompatible`), and that
   resolution finishes.
-  Pinned by `link::tests::classify_application_agrees_with_the_model` (all
-  6 rows) and `link::tests::bootstrap_and_url_kind_agree_with_the_model`
-  (the abstraction of a real application to the model's triple).
 - [`Entities.tla`](Entities.tla) models one `Query._entities` call
   (`EntitiesResolver::resolve_reps` in `src/entity.rs`) over 3 representations
   of an object entity `A`, an entity interface `I` (implemented by `C`), or a
@@ -129,101 +126,14 @@ TLA+ specifications for the state machines in `artemis-federation`.
   `LengthsRight`): the assumption holds because `TraceTree::push_child` only
   appends, which `TraceTree.tla` checks (`ChildAfterParent`); the types do
   not enforce it.
-  `tests/ftv1.rs::traces_deeper_than_the_inline_encoder_stack_round_trip`
+  `tests/federation/ftv1.rs::traces_deeper_than_the_inline_encoder_stack_round_trip`
   crosses the 64-slot boundary with real traces, and
   `tracing::proto::tests::encode_trace_is_reentrant_on_same_nodes` verifies
   re-entrant encoding.
-- [`asis/LinkResolutionAsIs.tla`](asis/LinkResolutionAsIs.tla),
-  [`asis/EntitiesAsIs.tla`](asis/EntitiesAsIs.tla),
-  [`asis/EntitiesDispatchAsIs.tla`](asis/EntitiesDispatchAsIs.tla),
-  [`asis/SlotsJoinAsIs.tla`](asis/SlotsJoinAsIs.tla),
-  [`asis/TraceLifecycleAsIs.tla`](asis/TraceLifecycleAsIs.tla),
-  [`asis/TraceFilteringAsIs.tla`](asis/TraceFilteringAsIs.tla),
-  [`asis/TraceTreeAsIs.tla`](asis/TraceTreeAsIs.tla), and
-  [`asis/TraceEncoderAsIs.tla`](asis/TraceEncoderAsIs.tla) model the
-  code before these machines were made explicit, kept as evidence. They
-  report:
-  - `NoIgnoredSpecLink` (L-1): an application of the federation spec under a
-    name other than the link directive was skipped without a diagnostic, so
-    `@lk(url: ".../link/v1.0", as: "lk") @link(url: ".../federation/v2.3", ...)`
-    or a lone `@lk(url: ".../federation/v2.3", ...)` built as a federation v1
-    subgraph (its imports and renames ignored, so `@primaryKey` keys were not
-    keys).
-  - `LinkNameMatchesNamespace` (L-2): the link directive took the name of the
-    application that linked the link spec, ignoring its `as:`, so
-    `@link(url: ".../link/v1.0", as: "lk")` kept `@link` (and then skipped a
-    federation link written `@lk`), and `@lk(url: ".../link/v1.0")` produced
-    `directive @lk(..., for: link__Purpose)`.
-  - `ResultTypeMatches` (E-1): a batch result was slotted back without
-    checking its `__typename`, so a representation of `P` could resolve to a
-    `U` (or a representation of an entity interface to a non-implementation)
-    with no error.
-  - `NoDispatchPanic` (D-1, `asis/EntitiesDispatchAsIs.tla`): a custom
-    `EntityResolver` returning `is_sync_per_item() == true` while
-    `resolve_entity_sync` returned `Err(rep)` panicked at
-    `.expect("is_sync_per_item resolver must return Ok")` instead of falling
-    back to `resolve_entities_sync` / `resolve_entities`.
-  - `SyncPerItemConsistent` (D-2, `asis/EntitiesDispatchAsIs.tla`): a custom
-    `EntityResolver` implementing `is_sync_per_item() == true` and
-    `resolve_entity_sync -> Ok` (with default `resolve_entities_sync -> Err`)
-    was silently bypassed in mixed sync+async `resolve_many_batches` and
-    dispatched asynchronously via `resolve_entities`.
-  - `NoSlotOobPanic` and `NoSlotCorrupt` (S-1/S-2, `asis/SlotsJoinAsIs.tla`):
-    `Slots` exposed both pre-sized indexed writes (`Slots::new` +
-    `settle_item`) and append writes (`Slots::with_capacity` + `push_item`) on
-    one type with no mode or index guard, allowing OOB panics, response
-    length corruption, or error-index misalignment.
-  - `NoJoinUnderflow`, `NoUnfinishedReady`, and `JoinNoStall` (J-1/J-2,
-    `asis/SlotsJoinAsIs.tla`): `JoinBatches::new` accepted an
-    externally-computed `remaining` counter; under-counting caused underflow
-    or `Poll::Ready` with a still-`Pending` slot (`unreachable!`), while
-    over-counting stalled in `Poll::Pending` forever.
-  - `LengthsRight` (TE-1, `asis/TraceEncoderAsIs.tla`): `encode_trace`
-    mutated `TraceNode.encoded_len` bottom-up assuming a hidden
-    `encoded_len == 0` one-shot precondition (`debug_assert!` only), so a
-    second encode on the same `nodes` slice panicked in debug builds and
-    silently corrupted lengths in release builds.
 
-  - `EmitOnlyOnSingleResponses` and `NoEventRecording` (T-1, with
-    `Hostile = FALSE`): ftv1 learned that a subscription stream started
-    only from its own `wrap_subscribe`. When an instrumentation registered
-    before it answered `wrap_subscribe` without calling the inner layers,
-    every event's fields were recorded into the request's trace, and a
-    source error after the first event was answered with an `ftv1` trace of
-    those events.
-  - `EmitAtMostOnce` and `NoRecordingAfterEnd` (TL-2, TL-3, latent, only
-    with `Hostile = TRUE`): `on_request_end` did not mark the trace done, so
-    a second end would record the response errors again and emit a second
-    trace, and field hooks after the end still recorded. Core's
-    `RequestHooks` / `OwnedRequestHooks` close a request exactly once, so
-    this is unreachable today; the types do not rule it out.
-  - `NoUnstartedFieldEnd` and `NoDoubleFieldEnd` (TF-1, TF-2,
-    `asis/TraceFilteringAsIs.tla`, with `Hostile = TRUE`): when
-    `should_trace_field` was `None`, `on_field_start` returned no token and
-    `on_field_end` recomputed `include_trivial_fields || has_custom_resolver`
-    and called `TraceTree::end_field` -> `ensure_node`, so an unpaired
-    `on_field_end` created a dangling bare node (`parent_type = ""`,
-    `start_time = 0`, `end_time = end_ns`) or stamped `end_time` onto an
-    existing bare container node, and a duplicate `on_field_end` overwrote
-    `end_time`. When `should_trace_field` was `Some`, `field_state.is_some()`
-    also accepted foreign `Box<dyn Any + Send>` tokens without checking
-    `is::<TracedField>()`.
-  - `NoBareNodeTimed`, `EndOnItsNode`, and `NoDuplicateIndexedChild`
-    (TF-1, TF-2, TT-1, `asis/TraceTreeAsIs.tla`, with `Hostile = TRUE`):
-    `TraceTree::end_field` called `ensure_node` without checking node span
-    state, and `TraceTree::index_children` called `parent.mark_indexed()`
-    before populating `child_index`, while `TraceState::step_locked` used
-    `PoisonError::into_inner`, exposing torn state after a panic.
-
-  L-1, L-2, E-1, D-1, and D-2 are reproduced by `tests/implicit_states.rs`,
-  TE-1 by `tracing::proto::tests::encode_trace_is_reentrant_on_same_nodes`,
-  T-1 by
-  `tests/ftv1.rs::subscription_answered_by_an_outer_instrumentation_gets_no_trace`,
-  TL-2 / TL-3 by `tracing::tests::step_emits_once_and_records_nothing_after_the_end`,
-  and TF-1 / TF-2 / TT-1 by
-  `tracing::tests::unpaired_end_field_does_not_create_or_time_bare_nodes`,
-  `tracing::tests::duplicate_end_field_does_not_overwrite_end_time`, and
-  `tracing::tests::poisoned_trace_tree_fails_closed_without_emitting`.
+Historical pre-refactor models are preserved in git history. Regression tests
+covering the original violations live in `tests/federation/implicit_states.rs`,
+`tests/federation/ftv1.rs`, and the `tracing` unit tests.
 
 ## Run them
 
@@ -253,18 +163,7 @@ listed: each proves the model reaches that situation (all 6 probes in
 `TraceLifecycle.cfg`, all 10 in `TraceTree.cfg` and all 4 in
 `TraceEncoder.cfg` must appear).
 Any other name in the list is a bug in the code or in the model; drop the
-`grep` to see its shortest counterexample trace. The `asis/` models are
-expected to list `NoIgnoredSpecLink` and `LinkNameMatchesNamespace`
-(`LinkResolutionAsIs.tla`), `ResultTypeMatches` (`EntitiesAsIs.tla`),
-`NoDispatchPanic` and `SyncPerItemConsistent` (`EntitiesDispatchAsIs.tla`),
-`NoSlotOobPanic`, `NoSlotCorrupt`, `NoJoinUnderflow`, `NoUnfinishedReady`,
-and `JoinNoStall` (`SlotsJoinAsIs.tla`), `LengthsRight`
-(`TraceEncoderAsIs.tla`), `EmitOnlyOnSingleResponses`, `EmitAtMostOnce`,
-`NoEventRecording`, and `NoRecordingAfterEnd` (`TraceLifecycleAsIs.tla`; set
-`Hostile = FALSE` in its `.cfg` to see the two that need no contract breach),
-`NoUnstartedFieldEnd` and `NoDoubleFieldEnd` (`TraceFilteringAsIs.tla`), and
-`NoBareNodeTimed`, `NoDuplicateIndexedChild`, and `EndOnItsNode`
-(`TraceTreeAsIs.tla`).
+`grep` to see its shortest counterexample trace.
 
 ## Rerun when
 
@@ -303,7 +202,7 @@ and `JoinNoStall` (`SlotsJoinAsIs.tla`), `LengthsRight`
   states, counting every representation mix, routing shape, dispatch path,
   fallback, join mode, and resolver answer). It does not model partial
   per-item fallback mid-batch splitting one batch into two `PendingBatch`
-  entries (covered by `tests/implicit_states.rs`), the executor's own
+  entries (covered by `tests/federation/implicit_states.rs`), the executor's own
   completion of `_Entity` values (sub-selection errors, null bubbling inside
   an entity), resolver panics, or cancellation of the `_entities` future.
 - `TraceLifecycle.tla` checks 4,838 distinct states (`MaxEvents = 2`,
@@ -323,7 +222,7 @@ and `JoinNoStall` (`SlotsJoinAsIs.tla`), `LengthsRight`
   issue that delays `on_field_end`).
 - `TraceEncoder.tla` checks trees of 8 nodes with a 1-slot inline stack and
   abstracts encoded lengths to subtree sizes; varint widths and the byte
-  layout are covered by the decoder tests in `tests/ftv1.rs`.
+  layout are covered by the decoder tests in `tests/federation/ftv1.rs`.
 - The core `ErrorSink` (`artemis-core/src/error.rs`) is not modeled: it has
   one state that accepts writes (shared by reference through
   `ResolveContext<'a>` and guarded by a `Mutex`), and `into_errors(self)`

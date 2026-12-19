@@ -4,15 +4,14 @@
 \*     `EventLocalPlan`, `event_local_plan`, `RoutedEventLocal::route`,
 \*     `Subscription::execute_event_direct`, `Subscription::execute_event_with_hooks`,
 \*     `SubscriptionRunner::Compiled` vs `Dynamic`)
-\*   - crates/artemis-core/src/executor.rs (`RootFieldLocal::for_default_field`
+\*   - crates/artemis-core/src/executor/ (`RootFieldLocal::for_default_field`
 \*     at all 4 depth-1 default-resolver sites: `AllDefault` /
 \*     `AllDefaultWithTypename`, `HybridCustomAndDefault`, `execute_field_step`,
 \*     and `WrappedFieldBase::resolve`)
 \*
 \* `RoutePlan(mode, shape)` is the exact 8-row transition table of
-\* `event_local_plan` in `src/subscription.rs`, pinned on all 8
-\* `(RootEventMode, EventTreeShape)` pairs by
-\* `subscription::tests::event_local_plan_agrees_with_spec_on_every_pair`.
+\* `event_local_plan` in `src/subscription.rs`, over all 8
+\* `(RootEventMode, EventTreeShape)` pairs.
 \*
 \* Bounds:
 \*   - 2 concrete Rust TypeIds ("A", "B")
@@ -195,8 +194,7 @@ TreeShapeOf(canon) ==
     ELSE IF ~canon.hasItems THEN "ScopedOnly"
     ELSE "ScopedList"
 
-\* Exact 8-row transition table pinned by
-\* `subscription::tests::event_local_plan_agrees_with_spec_on_every_pair`.
+\* Exact 8-row transition table of `event_local_plan`.
 RoutePlan(mode, shape) ==
     IF mode = "EventIsValue" /\ shape = "None" THEN "InheritOnly"
     ELSE IF mode = "EventIsValue" /\ shape = "ScopedOnly" THEN "ApplyNodeOnly"
@@ -227,7 +225,7 @@ RouteEventLocal(subLocal, mode, evTree) ==
          hasRootFieldLocal |-> TRUE,
          rootFieldTarget |-> PrimaryField, rootFieldTree |-> ListTree(canon.items)]
 
-\* RootFieldLocal::for_default_field(opt, field_name, field_depth) (src/executor.rs)
+\* RootFieldLocal::for_default_field(opt, field_name, field_depth) (src/executor/path.rs)
 ForDefaultField(hasRf, targetName, rfTree, fieldName, depth) ==
     IF hasRf /\ targetName = fieldName /\ depth = 1 THEN rfTree
     ELSE NoTree

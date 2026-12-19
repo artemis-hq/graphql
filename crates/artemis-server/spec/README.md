@@ -2,7 +2,7 @@
 
 TLA+ specifications for the state machines in `artemis-server`.
 
-- [`Build.tla`](Build.tla) models `ServerBuilder::build` (`src/builder.rs`).
+- [`Build.tla`](Build.tla) models `ServerBuilder::build` (`src/builder/build.rs`).
   The build's state is one `Stage` (`src/lifecycle.rs`): `Loading`, then
   `Incomplete(federation)` (a source unreadable or with a syntax error, or
   none added; terminal), or `Plain` / `Subgraph` once every source parsed;
@@ -84,53 +84,16 @@ TLA+ specifications for the state machines in `artemis-server`.
   route answers as the full route does and admits APQ registrations
   (`RoutesAgree`, `RegistersOnEitherRoute`), that streams always take the
   full route (`StreamsRunTheFullChain`) and that every request is answered.
-  5,366 distinct states, all 16 probes reached. Pinned by
-  `pipeline::tests::decide_persisted_agrees_with_the_model` (12 rows),
-  `assemble_and_queries_agree_with_the_model` (36 inputs) and
-  `build_installs_the_pipeline_it_records` (real builds over every
-  persisted setting, tracing, cache and caller hook: the recorded
-  `Pipeline` is `assemble`'s, the installed list is the one it describes,
-  and `handles_persisted_requests` is "some installed instrumentation
-  supplies documents").
-  `tests/pipeline_states.rs` runs `RoutesAgree` on the real server: every
+  5,366 distinct states, all 16 probes reached.
+  `tests/persisted_and_cache/pipeline_states.rs` runs `RoutesAgree` on the real server: every
   persisted configuration, with and without the document cache, answers a
   script of 21 requests (every resolution, registrations, warm and cold
   manifest entries, depth rejections, a subscription) the same way on both
   routes and leaves the caches with the same statistics; and
   `Ctx::request_extensions` sees the same map on every route and entry
-  point, with and without loaders.
-  With `AsIs = TRUE` ([`asis/PipelineAsIs.cfg`](asis/PipelineAsIs.cfg),
-  the code before this pass) it reports:
-  - `QuerylessNotMisanswered` and `HandlesPersistedIsTrue` (P-1):
-    `has_request_hooks` was computed over the whole list, and federated
-    tracing has a `REQUEST` hook, so a server with federated tracing and no
-    persisted operations said it handled requests without `query` text.
-    Shortest trace: tracing on, nothing else; a request with only
-    `extensions.persistedQuery` (what Apollo Router sends a subgraph with
-    APQ on) passes the transport's check and `execute` answers
-    `expected a definition, found <EOF>` instead of
-    `PERSISTED_QUERY_NOT_SUPPORTED`, the answer clients and routers fall
-    back on. Reproduced by `tests/pipeline_states.rs`
-    (`federated_tracing_alone_does_not_handle_persisted_requests`,
-    `tracing_server_answers_hash_only_apq_with_not_supported`).
-
-  With `AsIsRequestHooks = TRUE`
-  ([`asis/PipelineRequestHooksAsIs.cfg`](asis/PipelineRequestHooksAsIs.cfg),
-  the code after P-1's fix and before this one) it reports the same two
-  rules (P-3): `handles_persisted_requests` was "persisted operations
-  installed, or a caller's instrumentation with a `REQUEST` hook", so an
-  observing hook (OpenTelemetry's) made a server without persisted
-  operations claim requests without `query` text. Shortest trace (5
-  steps): a caller's observing `REQUEST` hook, build, a hash-only request
-  passes the transport and fails to parse. Fixed: `UserHooks` and
-  `PersistedHooks` record whether a hook supplies documents
-  (`Instrumentation::supplies_documents`), and `Pipeline::Persisted`
-  records whether the persisted operations look anything up (an explicit
-  `apq_not_supported()` only answers). Reproduced by
-  `tests/pipeline_states.rs`
-  (`an_observing_request_hook_does_not_handle_persisted_requests`,
-  `a_supplying_instrumentation_handles_persisted_requests`) and
-  `artemis-opentelemetry`'s `tests/persisted_requests.rs`.
+  point, with and without loaders. Regression tests for P-1 and P-3 live in
+  `tests/persisted_and_cache/pipeline_states.rs` and
+  `crates/artemis-opentelemetry/tests/suite/persisted_requests.rs`.
 
   `ProbeDecidedTwice` documents P-2, which belongs to `artemis-core`: on the
   resolve route a cold manifest entry or a custom `OperationStore` source
@@ -170,39 +133,9 @@ TLA+ specifications for the state machines in `artemis-server`.
   Pinned to `src/scope.rs` by `scope::tests::decide_storage_agrees_with_the_model`
   (8 rows), `transition_owner_agrees_with_the_model_on_every_pair` (15 pairs),
   `decide_recycle_agrees_with_the_model` (8 rows), and
-  `decide_lookup_agrees_with_the_model` (9 pairs).
-  The as-is model before this pass is [`asis/RequestScopeAsIs.tla`](asis/RequestScopeAsIs.tla)
-  (3,700 distinct states, depth 15, all 5 probes reached), which reports:
-  - `SpareScopeAlwaysUnused` (RS-1): `recycle_scope` checked
-    `scope.is_unused()` before `Arc::strong_count(&scope) == 1` (which also
-    uses `Ordering::Relaxed` and ignores `Weak` refs). A concurrent `Arc`
-    holder could initialize `OnceLock` and drop its clone in between, placing
-    an initialized `RequestScope` into `SPARE_SCOPE` for the next request.
-    Reproduced by `context::scope_bug_tests::recycle_scope_never_recycles_concurrently_initialized_scope`
-    and `recycle_scope_does_not_recycle_while_weak_ref_exists`.
-  - `NoCrossServerOrRequestBleed` and `NoScopePoisoning` (RS-2): `RequestScope`
-    carried no owning `ServerId`, so a direct
-    `artemis_core::execute(server_b.schema(), ...)` inside Server A's
-    `Server::execute` read Server A's `ACTIVE_SCOPE` with Server B's loader
-    index — silently bleeding Server A's cached loaders, poisoning an
-    uninitialized scope with Server B's `ScopedLoaders`, or panicking out of
-    bounds on `ls[idx]` / `debug_assert_eq!(idx, 0)`.
-    Reproduced by `tests/core_features/request_scope_states.rs`
-    (`direct_core_execute_on_second_server_does_not_bleed_active_scope`,
-    `direct_core_execute_on_second_server_does_not_poison_uninit_active_scope`,
-    `direct_core_execute_with_more_loaders_does_not_panic_oob`).
-  - Structural LIFO drop-order coupling (RS-3): `Server::execute` relied on
-    declaring `RecycleScope` one line before `fut` so `exec.dispatcher` dropped
-    before recycling. Fixed structurally by `scope::run_scoped`, which drops
-    `fut` in an inner block before calling `owner.finish()`.
-  - `NoTlsTeardownPanic` (RS-4): `take_spare_scope`, `ScopeGuard::enter`, and
-    `loader_at` called `.with(...)` instead of `.try_with(...)`, aborting the
-    process (`AccessError`) if a request ran or was polled during thread-local
-    destruction. Fixed by combining TLS into one `SCOPE_TLS` using `try_with`
-    everywhere and falling back to `ScopeStorage::InData` on new requests
-    during TLS teardown. Reproduced by `tests/core_features/request_scope_states.rs`
-    (`execute_during_tls_destruction_does_not_panic`,
-    `polling_precreated_execute_future_during_tls_destruction_does_not_panic`).
+  `decide_lookup_agrees_with_the_model` (9 pairs). Regression tests for RS-1
+  through RS-4 live in `context::scope_bug_tests` and
+  `tests/core_features/request_scope_states.rs`.
 - [`JoinAllFutures.tla`](JoinAllFutures.tla) models the shared explicit
   lifecycle state machine (`src/join.rs::join_transition`) driving both
   `JoinAllSum` (`src/context.rs`, multi-loader dispatch) and `JoinAll`
@@ -229,31 +162,8 @@ TLA+ specifications for the state machines in `artemis-server`.
   reached; no property violated.
   Pinned to `src/join.rs` by
   `join::tests::join_transition_agrees_with_spec_on_every_pair` (all
-  3 × 5 = 15 `(JoinPhase, JoinEvent)` pairs).
-  The as-is model before this pass is
-  [`asis/JoinAllFuturesAsIs.tla`](asis/JoinAllFuturesAsIs.tla) (466 distinct
-  states, depth 15, all 5 probes reached), which reports:
-  - `JoinAllSumNoDoubleCompletion`: `JoinAllSum` had no `Running | Completed`
-    state; re-polling after `Poll::Ready` saw all `None` slots and silently
-    returned `Poll::Ready(self.total)` a second time. Reproduced by
-    `context::join_all_sum_tests::join_all_sum_repoll_after_completion_panics`.
-  - `JoinAllSumPanicDropsSiblings` & `NoRepollPanickedChild`: `JoinAllSum`
-    polled `self.futs` in place without moving it out first, so a caught
-    panic left sibling `DispatchFuture` / `DispatchGuard` instances alive
-    during unwind and a re-poll re-polled the panicked child. Reproduced by
-    `context::join_all_sum_tests::join_all_sum_caught_panic_drops_sibling_and_traps_repoll`
-    and `join_all_sum_caught_panic_via_request_scope_drops_sibling_loader_guard`.
-  - `JoinAllSumNoTotalOverflow`: `JoinAllSum` used unchecked `this.total += n`
-    instead of `saturating_add`. Reproduced by
-    `context::join_all_sum_tests::join_all_sum_saturates_total_without_overflow`.
-  - `JoinAllPanicDropsSiblings`, `NoRepollPanickedChild`, and
-    `CompletedFreesStorage`: `JoinAll` polled `self.slots` in place (leaking
-    sibling pending futures and already-resolved `Slot::Ready` values on
-    caught panic and re-polling panicked children on re-poll) and replaced
-    completed slots with `Slot::Taken` in place instead of freeing the `Vec`.
-    Reproduced by
-    `entity::join_all_tests::join_all_caught_panic_drops_sibling_pending_future_and_traps_repoll`
-    and `join_all_caught_panic_drops_already_resolved_values_immediately`.
+  3 × 5 = 15 `(JoinPhase, JoinEvent)` pairs). Regression tests live in
+  `context::join_all_sum_tests` and `entity::join_all_tests`.
 - [`SubscriptionScope.tla`](SubscriptionScope.tla) models the dataloader
   scopes of `Server::subscribe` (`execution_request` and `EventLoaders`,
   `src/server.rs` and `src/subscription.rs`) composed with `artemis-core`'s
@@ -278,41 +188,13 @@ TLA+ specifications for the state machines in `artemis-server`.
   resolver and in every event, with or without loaders (`ExtensionsVisible`:
   the per-event scope copies them from the subscription's), and that no
   registry is built for extensions alone (`NoScopeWithoutLoaders`).
-  106,508 distinct states. With `DrivesSource = FALSE`
-  ([`asis/SubscriptionScopeAsIs.cfg`](asis/SubscriptionScopeAsIs.cfg), the
-  code before this pass) it violates `SourceLoadsResolve` and
-  `SubscriptionsFinish`: bug S-1 of `artemis-core/spec/README.md`,
-  reproduced by `tests/subscription_states.rs`
-  (`a_source_awaiting_the_subscriptions_loader_is_dispatched`); the
-  per-event scoping found no bug. `dropping_mid_wave_cancels_the_events_batch`
-  pins the drop-mid-wave case.
-- [`asis/BuildAsIs.tla`](asis/BuildAsIs.tla) models `build` before its state
-  was made explicit (`read_errors`, `syntax_ok`, `schema_known`,
-  `index.federation_detected`, `federated`, `transform_ok`, `metadata` and
-  the `built` option), kept as evidence. It reports:
-  - `NoNoiseOnIncompleteSdl` (S-1): a read error did not make the schema
-    unknown (`schema_known = syntax_ok && !docs.is_empty()`), so with an
-    unreadable `sdl_path` the registrations were checked, and the schema
-    built, against the other sources: `UNKNOWN_TYPE` for types in the
-    unread file, `INVALID_SCHEMA` for references to them, `UNKNOWN_DIRECTIVE`
-    for directives it declares.
-  - `FederationDisabledIsTrue` (S-2): in `Auto` mode federation was decided
-    from the sources that parsed, so a syntax error in the source that links
-    federation turned entity resolvers into `FEDERATION_DISABLED`.
-  - `UnknownDirectiveIsTrue` (S-3): built-in directives were only known
-    from the built schema, so a wiring for `@deprecated` was reported unknown
-    whenever the schema failed to build for another reason.
-  - `ServesWhatTheSdlIs` (S-4): detection only recognised a federation link
-    applied as `@link`, so a federation v2 subgraph whose link spec is
-    renamed (`as: "lk"`, federation linked with `@lk`) built as a plain
-    schema without `_service` / `_entities` (or failed with a misleading
-    `FEDERATION_DISABLED` when it had entity resolvers).
-  - `EntityLoaderVerified` (S-5): `entity_loader_named` was checked by
-    loader name only, so a loader registered under that name with other
-    types passed startup and every `_entities` call for the type failed
-    with "Internal server error".
+  106,508 distinct states. Regression tests live in
+  `tests/streaming_and_lifecycle/subscription_states.rs`
+  (`dropping_mid_wave_cancels_the_events_batch`).
 
-  All five are reproduced by `tests/implicit_states.rs`.
+Historical pre-refactor models are preserved in git history. Regression tests
+for the original `Build` violations live in
+`tests/core_features/implicit_states.rs`.
 
 ## Run them
 
@@ -329,65 +211,33 @@ npx --yes tla@0.0.11 -continue \
 npx --yes tla@0.0.11 -continue crates/artemis-server/spec/RequestScope.tla \
   | grep "is violated" | sort | uniq -c
 
-npx --yes tla@0.0.11 -continue crates/artemis-server/spec/asis/RequestScopeAsIs.tla \
-  | grep "is violated" | sort | uniq -c
-
 npx --yes tla@0.0.22 -continue crates/artemis-server/spec/JoinAllFutures.tla \
   | grep "violated" | sort | uniq -c
-
-npx --yes tla@0.0.22 -continue crates/artemis-server/spec/asis/JoinAllFuturesAsIs.tla \
-  | grep "is violated" | sort | uniq -c
 
 npx --yes tla@0.0.11 -continue crates/artemis-server/spec/Pipeline.tla \
   | grep "violated" | sort | uniq -c
 
-npx --yes tla@0.0.11 -continue \
-  -config crates/artemis-server/spec/asis/PipelineAsIs.cfg \
-  crates/artemis-server/spec/Pipeline.tla | grep "violated" | sort | uniq -c
-
-npx --yes tla@0.0.11 -continue \
-  -config crates/artemis-server/spec/asis/PipelineRequestHooksAsIs.cfg \
-  crates/artemis-server/spec/Pipeline.tla | grep "violated" | sort | uniq -c
-
 npx --yes tla@0.0.11 -continue crates/artemis-server/spec/SubscriptionScope.tla \
   | grep "violated" | sort | uniq -c
-
-npx --yes tla@0.0.11 -continue \
-  -config crates/artemis-server/spec/asis/SubscriptionScopeAsIs.cfg \
-  crates/artemis-server/spec/SubscriptionScope.tla | grep "violated" | sort | uniq -c
 ```
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 13 probes in
 `Build.cfg`, all 11 in `BuildSubscriptions.cfg`, all 12 in `RequestScope.cfg`,
-all 12 in `JoinAllFutures.cfg`, all 16 in
-`Pipeline.cfg` and all 8 in `SubscriptionScope.cfg` must appear; the as-is configuration of `SubscriptionScope` stops at its
-temporal violation, so it lists fewer). Any other name in
+all 12 in `JoinAllFutures.cfg`, all 16 in `Pipeline.cfg` and all 8 in
+`SubscriptionScope.cfg` must appear). Any other name in
 the list is a bug in the code or in the model; drop the `grep` to see its
 shortest counterexample trace. A temporal violation prints `Temporal property
-... was violated`. `asis/BuildAsIs.tla` is expected to list
-`NoNoiseOnIncompleteSdl`, `FederationDisabledIsTrue`, `UnknownDirectiveIsTrue`,
-`ServesWhatTheSdlIs` and `EntityLoaderVerified`; `asis/RequestScopeAsIs.tla`
-is expected to list `SpareScopeAlwaysUnused`, `NoCrossServerOrRequestBleed`,
-`NoScopePoisoning` and `NoTlsTeardownPanic` (and all 5 probes);
-`asis/JoinAllFuturesAsIs.tla` is expected to list
-`JoinAllSumNoDoubleCompletion`, `JoinAllSumPanicDropsSiblings`,
-`JoinAllSumNoTotalOverflow`, `JoinAllPanicDropsSiblings`,
-`NoRepollPanickedChild`, and `CompletedFreesStorage` (and all 5 probes);
-`asis/PipelineAsIs.cfg`
-and `asis/PipelineRequestHooksAsIs.cfg` list `QuerylessNotMisanswered` and
-`HandlesPersistedIsTrue`. `Build.tla` takes two to four minutes (124,416
+... was violated`. `Build.tla` takes two to four minutes (124,416
 distinct states: every combination of inputs including incremental-delivery
 built-in directive wirings times six build steps, with the subscription
-registered correctly); `asis/BuildAsIs.tla` takes one to three minutes (82,944
-distinct states). `BuildSubscriptions.cfg` holds the entity and wiring
+registered correctly). `BuildSubscriptions.cfg` holds the entity and wiring
 inputs to two and one cases and varies the subscription registration over
 all five cases (51,840 distinct states, under a minute); every input at once
 does not finish in 30 minutes. `RequestScope.tla` takes ~1 second (4,224
-distinct states; `asis/RequestScopeAsIs.tla` 3,700 distinct states),
-`JoinAllFutures.tla` takes <1 second (332 distinct states;
-`asis/JoinAllFuturesAsIs.tla` 466 distinct states), `Pipeline.tla` seconds (5,366) and
-`SubscriptionScope.tla` explores 106,508 in about a minute.
+distinct states), `JoinAllFutures.tla` takes <1 second (332 distinct states),
+`Pipeline.tla` seconds (5,366) and `SubscriptionScope.tla` explores 106,508 in
+about a minute.
 
 ## Rerun when
 
@@ -432,7 +282,7 @@ distinct states; `asis/RequestScopeAsIs.tla` 3,700 distinct states),
   eviction or the order of checks inside `decide_parts`) and the caller's
   instrumentations to four cases. That the two routes give the same
   response and cache statistics for each concrete kind of request is
-  checked by `tests/pipeline_states.rs`, for the five persisted
+  checked by `tests/persisted_and_cache/pipeline_states.rs`, for the five persisted
   configurations and one script, not exhaustively. Whether a caller's
   hook supplies documents is what its `supplies_documents` says; the
   model trusts it (a hook that resolves requests without saying so gets
@@ -443,7 +293,7 @@ distinct states; `asis/RequestScopeAsIs.tla` 3,700 distinct states),
 - `Build.tla` uses one registration of each schema-dependent kind over two
   sources. Duplicate registrations, the per-kind target checks (unknown
   field, wrong type kind, reserved fields, required resolvers, scalars) and
-  diagnostic wording are covered by `tests/verification.rs`; the model
+  diagnostic wording are covered by `tests/core_features/verification.rs`; the model
   checks *when* they run. It does not model `@external` under a renamed
   import when the federation transform fails (`Unlinked`): the required-
   resolver check then falls back to the name `external`.
@@ -484,14 +334,14 @@ distinct states; `asis/RequestScopeAsIs.tla` 3,700 distinct states),
   a registry per event and per subscription: that over-approximates (a
   registry nobody loads from changes no property), and the source can only
   load through a loader taken during the subscribe step, which activates
-  the scope (`tests/subscription_plan_equivalence.rs`
+  the scope (`tests/streaming_and_lifecycle/subscription_plan_equivalence.rs`
   `source_loads_are_dispatched_on_both_paths`).
 - Not modelled because they hold no state: the error-mapping pipeline
   (`ErrorPolicy::map` is a pure fold over the cause chain: `FieldError` /
   `GraphQLError`, then mappers in registration order, per error from the
   outermost; the hook runs only for unmapped errors; the error's own
   extensions override the mapped ones; covered by `error::tests` and
-  `tests/errors.rs`), scalar coercion (`FnScalar` maps errors through the
+  `tests/core_features/errors.rs`), scalar coercion (`FnScalar` maps errors through the
   same policy), and directive application (a fold: field-level applications
   wrap first, then object-level ones, in document order; covered by
-  `tests/scalars_directives.rs`).
+  `tests/core_features/scalars_directives.rs`).

@@ -10,10 +10,10 @@
 \* chain into a downstream loader wave under a one-shot dispatcher) and a
 \* stream `s` (an async list) may have its next item ready at every poll
 \* (`Endless`) or wait for it like any source. The loop, as in the code:
-\*   top     (CD-2, Fixes) if `cancelled`, return `None` immediately so no
-\*           top-of-loop wave or stream batch starts after timeout;
-\*           (I-6, Fixes) if a stream is about to resume, units are
-\*           running and keys are queued, run a chained wave first
+\*   top     (CD-2) if `cancelled`, return `None` immediately so no top-of-loop
+\*           wave or stream batch starts after timeout;
+\*           (I-6) if a stream is about to resume, units are running and keys
+\*           are queued, run a chained wave first
 \*           (`ChainedDispatch::run(d, cancellation).await`);
 \*           then resumed streams restart;
 \*   start   poll every running unit once (`poll_once`, outside the
@@ -27,14 +27,9 @@
 \*           queued (unless cancelled), and otherwise returns Pending with the
 \*           units' wakers registered.
 \*
-\* `Fixes = FALSE` (asis/IncrementalDispatchAsIs.cfg) is the loop without
-\* the top-of-loop wave: an endless ready stream keeps the loop from ever
-\* reaching `wait`, so `g`'s key is never dispatched (`DeferredLoadResolves`
-\* fails). `Fixes = TRUE` (IncrementalDispatch.cfg) passes with chained waves
-\* and cancellation verified.
+\* Verifies the top-of-loop wave, chained downstream waves, and cooperative
+\* cancellation under an endless ready stream.
 EXTENDS Naturals
-
-CONSTANT Fixes
 
 VARIABLES pc, gst, sst, resume, entries, consumer, woken, endless, emitted,
           cancelled, waveWhileCancelled
@@ -78,12 +73,12 @@ GRunning == gst /= "done"
 
 Top ==
     /\ pc = "top" /\ consumer = "polling"
-    /\ IF Fixes /\ cancelled
+    /\ IF cancelled
        THEN \* CD-2: cooperative cancellation exits publish() before starting waves or streams.
             /\ pc' = "cancelled"
             /\ UNCHANGED <<gst, sst, resume, entries, consumer, woken, endless, emitted,
                            cancelled, waveWhileCancelled>>
-       ELSE IF Fixes /\ resume /\ GRunning /\ KeysQueued
+       ELSE IF resume /\ GRunning /\ KeysQueued
             THEN /\ pc' = "dispatching" /\ gst' = "inflight"
                  /\ waveWhileCancelled' = (waveWhileCancelled \/ cancelled)
                  /\ UNCHANGED <<sst, resume, entries, consumer, woken, endless, emitted, cancelled>>
@@ -119,10 +114,8 @@ DispatchDone ==
     /\ UNCHANGED <<gst, sst, resume, entries, consumer, woken, endless, emitted,
                    cancelled, waveWhileCancelled>>
 
-\* Primary wave either resolves directly or suspends on a chained downstream key
-\* (only modeled under `Fixes = TRUE` so `asis/IncrementalDispatchAsIs.cfg` stays faithful to I-6).
+\* Primary wave either resolves directly or suspends on a chained downstream key.
 PrimaryQueuesChained ==
-    /\ Fixes
     /\ gst = "inflight"
     /\ gst' = "chained_queued"
     /\ woken' = TRUE
@@ -205,14 +198,12 @@ WokenPoll ==
     /\ consumer' = "polling" /\ woken' = FALSE
     /\ UNCHANGED <<pc, gst, sst, resume, entries, endless, emitted, cancelled, waveWhileCancelled>>
 CancelFires ==
-    /\ Fixes
     /\ ~cancelled
     /\ pc \notin {"dropped", "cancelled"}
     /\ gst /= "done"
     /\ cancelled' = TRUE
     /\ UNCHANGED <<pc, gst, sst, resume, entries, consumer, woken, endless, emitted, waveWhileCancelled>>
 TimeoutAbortsWaiting ==
-    /\ Fixes
     /\ cancelled
     /\ consumer \in {"waiting", "away"}
     /\ pc \notin {"dropped", "cancelled"}

@@ -1,7 +1,6 @@
 ---------------------------- MODULE TraceLifecycle ----------------------------
 \* One request's `ftv1` trace lifecycle and selective field-filtering decision
-\* tables after making both explicit (the historical as-is models are
-\* `asis/TraceLifecycleAsIs.tla` and `asis/TraceFilteringAsIs.tla`).
+\* tables after making both explicit.
 \*
 \* src/tracing/mod.rs + src/tracing/lifecycle.rs:
 \*   - `TraceState` holds one `TracePhase` (`AtomicU8` written only under the

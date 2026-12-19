@@ -5,9 +5,8 @@
 \* `get_or_init(|| apply_operation_metadata(..))`. std's OnceLock runs one
 \* initialiser; every other caller blocks until it has finished, then reads
 \* the value. The cell's phases are its own: Empty, Initialising(c), Full.
-\* Callers run concurrently (artemis-core does not do that today; see
-\* spec/asis/OperationMetadataAsIs.tla, which violates EveryCallerGetsName
-\* when they do).
+\* Callers run concurrently (artemis-core does not do that today; the
+\* pre-fix model, in git history, violated EveryCallerGetsName when they do).
 EXTENDS Naturals
 
 CONSTANTS Callers

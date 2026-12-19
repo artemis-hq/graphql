@@ -36,9 +36,6 @@
 \* fences in `lock_and_mark_waiters` / `mark_has_waiters_locked` (executed by
 \* the first waiter under `Batch::state`; later waiters synchronize via the
 \* mutex) and `has_waiters_after_publish` provide.
-\* As-is models:
-\*   - asis/BatchWaitersAsIs.tla (BW-1, BW-2)
-\*   - asis/BatchWaitersSharedParkAsIs.tla (BW-3: shared-waiter park unwind)
 \*
 \* Rerun:  npx --yes tla@0.0.15 -continue crates/artemis-dataloader/spec/BatchWaiters.tla
 EXTENDS Naturals, FiniteSets

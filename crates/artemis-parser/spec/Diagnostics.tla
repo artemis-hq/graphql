@@ -1,6 +1,6 @@
 ----------------------------- MODULE Diagnostics -----------------------------
 \* Model of the parser's diagnostics (error list) lifecycle after making it
-\* explicit (the as-is model that found the bugs is asis/DiagnosticsAsIs.tla).
+\* explicit.
 \*
 \* src/diagnostics.rs: Diagnostics { errors, cap } is the only writer of the
 \* error list. Its phase is derived, never stored:
@@ -17,8 +17,6 @@
 \* building an error the list would drop.
 \* cap = max(max_errors, 1): the first error is always kept, so a failed parse
 \* is never reported as a success.
-\*
-\* Pinned to the code by diagnostics::tests::on_raise_agrees_with_the_model.
 EXTENDS Naturals
 
 CONSTANTS MaxCap, MaxEvents
@@ -98,7 +96,7 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
-\* Same properties as asis/DiagnosticsAsIs.tla.
+\* Properties.
 FailureIsVisible == (done /\ raised > 0) => stored > 0
 AbortIsVisible == (done /\ aborted /= "none") => stored > 0
 StoredWithinCap == stored <= EffCap

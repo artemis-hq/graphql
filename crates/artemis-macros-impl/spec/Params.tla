@@ -1,7 +1,7 @@
 ------------------------------- MODULE Params -------------------------------
 \* Parameter classification and the generated call (src/func.rs `parse`,
-\* `role`, `Site::admits`, `Uses::take`, and `src/item.rs`
-\* `plan_registration`). The pre-PR-#24 as-is table is asis/ParamsAsIs.tla.
+\* `role`, `Site::admits`, `Uses::take`, and `src/item/`
+\* `plan_registration`).
 \*
 \* One row per (site, is_async, first parameter, second parameter), where a
 \* parameter is a parameter attribute (or none) and a type form. `Classify` is
@@ -10,7 +10,7 @@
 \* or representation another parameter moves, or move one another parameter
 \* uses (`Take`, `Uses::take`, applied in parameter order). A batch takes
 \* exactly one keys parameter and a dataloader-backed entity cannot be async
-\* (`plan_registration`, src/item.rs).
+\* (`plan_registration`, src/item/).
 \*
 \* `#[local]` reads a subtree-scoped local context value (`Role::Local`, the
 \* same six forms as `#[data]`) or, for `LocalContext` / `&LocalContext`

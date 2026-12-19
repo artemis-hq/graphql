@@ -1,6 +1,6 @@
 ------------------------------ MODULE WsClient ------------------------------
 \* Model of the protocol checker in `WsClient`'s in-memory socket
-\* (src/ws.rs, `ws::Checker`), against the server model of
+\* (src/ws/check.rs, `ws::Checker`), against the server model of
 \* crates/artemis-axum/spec/WsConnection.tla.
 \*
 \* The checker sits in the socket: it sees every client message at the
@@ -28,10 +28,8 @@
 \* (`Connection::poll_write`); an operation's last frame, `complete` or
 \* `error`; the close frame written once the control queue is empty.
 \*
-\* `Fixes = FALSE` (asis/WsClientAsIs.cfg): PR #45's client, which checked
-\* nothing (every frame was handed to the test as is). `Plant` adds one
-\* deliberately wrong server behaviour (WsClientPlant*.cfg); "none" is the
-\* server as modelled.
+\* `Plant` adds one deliberately wrong server behaviour (WsClientPlant*.cfg);
+\* "none" is the server as modelled.
 \*
 \* Checked:
 \*   ServerAccepted   (Plant = "none") no frame the server model writes is
@@ -40,7 +38,7 @@
 \*                    violated (`NoViolation`) in every WsClientPlant*.cfg.
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS Ids, MaxSerial, MaxEvents, MaxOps, Fixes, Plant, MaxCtrl
+CONSTANTS Ids, MaxSerial, MaxEvents, MaxOps, Plant, MaxCtrl
 
 VARIABLES phase, code, acked, ops, nextSerial, opState, events, cancelled, last, bad
 VARIABLES ctrl, chk, closeWritten, planted
@@ -69,30 +67,28 @@ Min2(n) == IF n > 2 THEN 2 ELSE n
 Settled(c) == c.closed \/ c.peerClosed \/ c.expect /= 0
 
 Read(c, m, id) ==
-    IF ~Fixes THEN c
-    ELSE CASE m = "init" ->
+    CASE m = "init" ->
               IF Settled(c) THEN c
               ELSE IF c.initRead THEN [c EXCEPT !.expect = 4429]
               ELSE [c EXCEPT !.initRead = TRUE]
-           [] m = "subscribe" ->
+      [] m = "subscribe" ->
               IF Settled(c) THEN c
               ELSE IF ~c.initRead THEN [c EXCEPT !.expect = 4401]
               ELSE IF c.op[id].subs >= 1 /\ c.op[id].framed THEN [c EXCEPT !.expect = 4409]
               ELSE [c EXCEPT !.op[id].subs = Min2(@ + 1)]
-           [] m = "complete" ->
+      [] m = "complete" ->
               IF c.op[id].subs = 0 THEN c
               ELSE LET o == c.op[id]
                    IN [c EXCEPT !.op[id] = [subs |-> 0, framed |-> FALSE,
                                             owed |-> Min2(o.owed + (IF o.framed THEN 0 ELSE o.subs))]]
-           [] m = "close" -> [c EXCEPT !.peerClosed = TRUE]
-           [] OTHER -> c   \* ping, pong, invalid
+      [] m = "close" -> [c EXCEPT !.peerClosed = TRUE]
+      [] OTHER -> c   \* ping, pong, invalid
 
 Bad(c) == [c EXCEPT !.violation = TRUE]
 Answered(o) == [subs |-> o.subs - 1, framed |-> o.framed /\ o.subs > 1, owed |-> o.owed]
 
 Write(c, f, id, cd) ==
-    IF ~Fixes THEN c
-    ELSE IF c.closed \/ c.peerClosed THEN Bad(c)
+    IF c.closed \/ c.peerClosed THEN Bad(c)
     ELSE CASE f = "ack" ->
               IF ~c.initRead \/ c.acked THEN Bad(c) ELSE [c EXCEPT !.acked = TRUE]
            [] f \in {"ping", "pong"} -> c

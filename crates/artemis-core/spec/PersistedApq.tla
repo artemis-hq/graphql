@@ -2,7 +2,7 @@
 \* Automatic persisted queries across requests (src/persisted.rs): the APQ
 \* registry for one document, the `DocumentCache` beside it (src/cache.rs),
 \* and the validate chain that decides which hooks run on a cache hit
-\* (`needs_cached_validate`, src/instrumentation.rs).
+\* (`needs_cached_validate`, src/instrumentation/).
 \*
 \* Requests, in any order and any number: a plain query (`Plain`), an APQ
 \* registration (`query` + matching `sha256Hash`, `Register`) and a hash-only
@@ -17,18 +17,15 @@
 \* `artemis-core` may pass (`Order`). A `DocumentCache` entry or an APQ entry
 \* can be evicted at any time.
 \*
-\* `PersistedCacheability` is `PersistedOperations::validation_cacheability`:
-\* "DocumentOnly" before the fix (spec/asis/PersistedApqAsIs.cfg), now
-\* "PerRequest".
+\* `PersistedOperations::validation_cacheability` is `"PerRequest"`, so APQ
+\* admission runs even when `DocumentCache` serves a cached document.
 EXTENDS Naturals, Sequences, FiniteSets
-
-CONSTANTS PersistedCacheability   \* "DocumentOnly" | "PerRequest"
 
 Hooks == {"persisted", "cache", "V"}
 Orders == {o \in [1..3 -> Hooks] : \A i, j \in 1..3 : i # j => o[i] # o[j]}
 
 Cacheability(h) ==
-    CASE h = "persisted" -> PersistedCacheability
+    CASE h = "persisted" -> "PerRequest"
       [] h = "cache"     -> "DocumentOnly"
       [] h = "V"         -> "DocumentOnly"
 

@@ -12,7 +12,7 @@
 \*   4. `subscribe_timed` / `subscribe_inner` / `subscribe_instrumented`
 \*      (`src/subscription.rs`)
 \* and their interaction with `execute_operation_with_phases_outcome` (`src/executor/mod.rs`),
-\* `NextExecute::run` (`src/instrumentation/mod.rs`), `RequestHooks`, `ExecuteHooksRange`,
+\* `NextExecute::run` (`src/instrumentation/`), `RequestHooks`, `ExecuteHooksRange`,
 \* `CancelGuard`, and `TimeoutFuture` (`src/timeout.rs`).
 \*
 \* `TimedExecuteTransition(p, ev)` mirrors `timed_execute_transition` (35 pairs)

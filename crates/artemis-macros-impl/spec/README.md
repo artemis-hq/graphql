@@ -42,7 +42,7 @@ lookups.
 - [`Params.tla`](Params.tla): parameter classification (`role` in
   `src/func.rs`), site admission (`Site::admits`, including `&Representation`
   on `Site::EntityKey`), move/borrow tracking (`Uses::take`), registration
-  constraints (`plan_registration` in `src/item.rs`), and receiver
+  constraints (`plan_registration` in `src/item/`), and receiver
   classification (`decide_receiver` in `src/func.rs`, replacing dual
   `receiver` + `parent_receiver` booleans with the 3-way `Receiver` enum:
   `None | SelfArc | Parent`), one row per site (resolver, subscribe resolver,
@@ -114,9 +114,7 @@ lookups.
   proc-macro server keeping its caches). Rules: an explicit schema is
   never skipped (`ExplicitNeverIgnored`), right after a build the crate
   was checked against the files on disk (`CargoUpToDate`), and so was the
-  IDE's expansion (`IdeUpToDate`). Pinned by
-  `sdl::tests::decide_source_agrees_with_the_model` (6 rows, and Cargo.toml
-  read exactly when the model reads it).
+  IDE's expansion (`IdeUpToDate`).
 - [`MacroSdlCache.tla`](MacroSdlCache.tla): concurrency and filesystem
   staleness lifecycle of the two process-global proc-macro caches in
   `src/sdl.rs` (`CONFIG` / `crate_schema_with` and `CACHE` /
@@ -154,7 +152,7 @@ lookups.
   and `IntoValue` (including `Box<Self>`) impls are always emitted, so the
   macro's errors are the only ones. A second table, `StreamHint`, is the
   diagnostic of a field resolver (no `stream`) returning `impl Stream`
-  (PR #37's M-1, `decide_stream_hint` in `src/item.rs`), by what its field
+  (PR #37's M-1, `decide_stream_hint` in `src/item/`), by what its field
   is: a list field is told to add `stream`, a field of the subscription
   root gets only the SDL check's error pointing to `#[subscription]`, any
   other field that it returns one value, and an unknown field (no schema,
@@ -182,7 +180,7 @@ lookups.
 - [`InputFields.tla`](InputFields.tla): `check::input`, whether a Rust
   type can receive an argument or input field, against what reaches it at
   run time (after artemis-core's coercion fills SDL defaults). Unchanged;
-  pinned by `check::tests::input_table_agrees_with_the_model` (16 rows).
+  16 rows.
 - [`EntityJoin.tla`](EntityJoin.tla): `ServerBuilder::entity_fn_async`
   (`EntityAsyncFn` + `JoinAll`, `crates/artemis-server/src/entity.rs`):
   three per-representation futures, each maybe awaiting a dataloader key
@@ -191,105 +189,14 @@ lookups.
   its own (`InOrder`), all keys share one wave (`OneWave`), a complete
   batch took every slot, and the batch completes (`Completes`, under
   fairness of polling and dispatch). It found no bug; the code was not
-  changed. `tests/registration.rs`
+  changed. `crates/artemis-server/tests/core_features/registration.rs`
   `async_entities_run_concurrently_and_share_one_batch` covers order, a
   failing lookup and the single wave at run time.
 
-The as-is models in [`asis/`](asis/) are the code before this pass (PR
-#24), kept as evidence:
-
-- `asis/AttrArgsAsIs.tla` violates `BatchIsNeverAType` and
-  `BatchHonoured` (`#[entity(batch)]` in `#[resolvers(Product)]`
-  registered an entity for a type named `batch`), `LoaderNameHonoured`
-  (`loader_name` next to `batch` was dropped), `NoDuplicateEntityKey`,
-  `NoDuplicateName`, `NoDuplicateFieldOption` (a key given twice: the last
-  one won; `default` and `default = e`: the expression won),
-  `NameNotDropped` (`#[query("a", name = "b")]`, `#[arg("x", name = "y")]`:
-  `name` was ignored), `FieldNameHonoured` (`name` on a `skip` field was
-  ignored) and `NoCollidingVariants` (two enum variants with one GraphQL
-  name: the second could never be parsed, and rustc's unreachable-pattern
-  lint is silent in macro output).
-- `asis/ParamsAsIs.tla` violates `EveryParamSupplied` (an `EntityCtx`,
-  `DataLoader` or `Representation` parameter of a dataloader-backed
-  entity was classified but not passed: "this function takes 2 arguments
-  but 1 argument was supplied" on the macro) and `MovedAtMostOnce`
-  (`a: &Ctx<'_>, b: Ctx<'_>` or two uses of a by-value `Representation`:
-  a borrow error on the macro).
-- `asis/SchemaSourceAsIs.tla` violates `ExplicitNeverIgnored` (without
-  `CARGO_MANIFEST_DIR`, `schema = ..` was silently skipped),
-  `CargoUpToDate` (Cargo.toml was never tracked, and Cargo does not
-  rebuild a crate when only its `[package.metadata]` changes: checked
-  with cargo 1.100, the crate stays `Fresh`; so a changed or added
-  `[package.metadata.artemis] schema` was ignored until some `.rs` file
-  changed) and `IdeUpToDate` (the Cargo.toml config was cached for the
-  life of the process, so rust-analyzer kept checking against the old
-  path).
-- `asis/ExpansionAsIs.tla` violates `HelpersStripped` and
-  `ParamErrorsReported` (a `#[resolvers]` method whose attribute
-  arguments or target were wrong kept `#[data]` / `#[arg]`, so rustc added
-  "cannot find attribute", and its parameter errors went unreported),
-  `ImplEmitted` (a derive with an error emitted no impl, so every use of
-  the type was a second error) and `NoSpuriousTargetError` (unparsable
-  arguments became empty ones, from which "name the field's type" was
-  invented).
-
-- `asis/ObjectAttrsAsIs.tla` violates `ArcCloneHasBinding` (`#[object(complex)]`
-  `#[entity]` taking `&self` left `receiver = true` with `needs_arc_this = false`,
-  emitting dangling `Arc::clone(&__artemis_this)`), `DescNotSilentlyDropped`
-  (`desc` silently ignored on `complex`/`extends`),
-  `SubscriptionRejectsEntity` and `SubscriptionRejectsImplements`,
-  `NoDuplicateContainerKey`, `NoInvalidContainerDirective` (unmasked
-  `try_parse_meta`), `AllHelpersStripped` (`prepare_entity_method`'s 12 early
-  returns, `#[entity]` + `#[graphql(skip)]`, multiple `#[entity]`,
-  `#[subscription]` + `#[graphql(skip)]`), `LocalErrorsNotDropped` (`is_skip`
-  returning before flushing `local_errors`), `StreamNotSilentlyDropped`
-  (`is_subscription && is_stream`), `DefaultAndDefaultSdlMutuallyExclusive`
-  (dual `default` + `default_sdl` silently dropping `default`), and
-  `AtMostOneDeprecation` (`Directives::add_rust_deprecated` not checking for
-  an existing `Directive::Deprecated`).
-- `asis/InputObjectDefaultsAsIs.tla` captures the `InputObject` regression
-  after PRs #148/#160: violates `DefaultAndDefaultSdlMutuallyExclusive` and
-  `RuntimeAndSdlDefaultsAgree` (independent `default: DefaultKind` and
-  `default_sdl: Option` allowed `default` / `default = <expr>` + `default_sdl`
-  with runtime `FromValue` and SDL `GraphQLType::register` diverging) and
-  `SkipDefaultSpanOnKey` (`skip` + `default` spanned on field ident / `name`
-  literal instead of the `default` key).
-- `asis/DeriveRecoveryAsIs.tla` captures the unified derive regressions in
-  `src/derive/*.rs`: violates `BuiltinScalarAlwaysRejected` (`scalar.rs` only
-  rejected built-in scalar names when both `loaded.schema` and `serialize`
-  were present), `ScalarCoercerPairingAlwaysReported` and
-  `ScalarSchemaErrAlwaysReported` (early return on bad field count),
-  `StructSchemaErrAlwaysReported` and `StructContainerSdlAlwaysReported`
-  (early return on non-named fields in `simple_object.rs` and
-  `input_object.rs`), `LaterAttrNotDroppedOnNestedErr` (`?` inside
-  `interface.rs` `parse_nested_meta` aborting later attributes in the same
-  `#[graphql(...)]`), `DuplicateInterfaceFieldRejected` and
-  `DuplicateInterfaceArgRejected` (missing duplicate detection in
-  `interface.rs`), `FallbackMatchesBoxImpls` (`attrs.rs` `fallback()` omitted
-  `Box<Self>` impls), and `UncheckedDoesNotRequireGraphQLType` (`union.rs` /
-  `interface.rs` `#[graphql(unchecked)]` variants still emitted
-  `GraphQLType` / `OutputType` calls in `IntoValue` and `register`).
-- `asis/MacroSdlCacheAsIs.tla` captures the pre-fix proc-macro `CONFIG` and
-  `CACHE` caches in `src/sdl.rs` (45,087 distinct states, depth 16): violates
-  `NoStaleOverwrite` (lock-release-stat-read-unconditional-overwrite allowed
-  a slower thread reading v1 to overwrite a newer v2 entry),
-  `CacheStampMatchesContent` (stat-before-read TOCTOU cached `(old_stamp,
-  new_content)` without post-read stamp verification),
-  `NoSentinelStampCached` and `NoFalseHitOnMissingOrUnreadable` (`file_stamp`
-  returned `(None, 0)` on `metadata()` failure; caching it after a
-  succeeding read caused later deleted/unreadable files to match `(None, 0)`
-  and return stale config), `NoStaleEntryRetainedOnError` (returning `Err`
-  left previously cached stale entries intact), and
-  `PoisonDoesNotDisableCache` (`cache.lock().ok()` silently disabled caching
-  forever once poisoned). Reproduced by the 9 tests in `sdl::tests`.
-
-Every violation is reproduced by a test that fails on the pre-fix code:
-`tests/implicit_states.rs` (11 tests), `sdl::tests::
-an_explicit_schema_without_a_manifest_dir_is_an_error`,
-`an_edited_crate_config_is_seen_by_the_same_process` and
-`cargo_toml_is_tracked_when_consulted`, plus the compile-fail case
-`crates/artemis-schema-first/tests/ui/implicit_states.rs`, which shows each
-problem as exactly one error spanned on the user's code.
+Historical pre-refactor models are preserved in git history. Regression tests
+covering the original violations live in `sdl::tests`, `derive::tests`,
+`crates/artemis-schema-first/tests/ui/implicit_states.rs`, and
+`crates/artemis-code-first/tests/ui/implicit_states.rs`.
 
 ## Run them
 
@@ -307,8 +214,7 @@ Invariants named `Probe*` are reachability probes and are *supposed* to
 be listed: each proves the model reaches that situation (all probes in
 each `.cfg` must appear). Any other name is a bug in the code or in the
 model; drop the `grep` to see its shortest counterexample. A temporal
-violation prints `Temporal property ... was violated`. The as-is models
-(`asis/*AsIs.tla`) are expected to list the rules above. Sizes: AttrArgs
+violation prints `Temporal property ... was violated`. Sizes: AttrArgs
 3,224 rows, Params 248,904, ObjectAttrs 3,129, SchemaSource 6,611 states
 (3 edits), MacroSdlCache 42,635 states (2 workers, 2 edits, 3 calls),
 Expansion 1,562, InputFields 16, EntityJoin 416; each runs in seconds.
@@ -317,7 +223,7 @@ Expansion 1,562, InputFields 16, EntityJoin 416; each runs in seconds.
 
 - `AttrArgs.tla`: `decide_entity_fn` / `decide_entity_item` /
   `decide_entity_key` / `decide_stream` / `decide_naming` (`src/forms.rs`),
-  `split_stream` / `target` (`src/item.rs`) or `Args::check` / `Args::name`
+  `split_stream` / `target` (`src/item/`) or `Args::check` / `Args::name`
   (`src/args.rs`) change; a marker or parameter attribute gains an argument; a
   derive gains a field or variant option.
 - `Params.tla`: `role`, `context`, `loader`, `batch_input`,
@@ -339,7 +245,7 @@ Expansion 1,562, InputFields 16, EntityJoin 416; each runs in seconds.
   `lock_cache`, `crate_schema_with`, or `load_cached_with` (`src/sdl.rs`)
   change.
 - `Expansion.tla`: `function` / `resolvers` / `plan_registration`
-  (`src/item.rs`), `decide_stream_hint` / `misplaced_stream`, or any unified
+  (`src/item/`), `decide_stream_hint` / `misplaced_stream`, or any unified
   derive (`src/derive/{simple_object,input_object,enumeration,scalar,union,interface,attrs}.rs`)
   changes how errors short-circuit, emit fallbacks, or handle `unchecked`.
 - `InputFields.tla`: `check::input` or `input_field` /
@@ -379,7 +285,8 @@ Expansion 1,562, InputFields 16, EntityJoin 416; each runs in seconds.
   over the builder: tuples in order, nested tuples depth first, `Option`
   applies or not; the same registrations applied twice register
   everything twice, which `build` reports as `DUPLICATE_*`, pinned by
-  `tests/registration.rs` `a_registration_applied_twice_is_a_duplicate`);
+  `crates/artemis-server/tests/core_features/registration.rs`
+  `a_registration_applied_twice_is_a_duplicate`);
   the SDL index (a fold over definitions and extensions); type-shape
   checks (`check::output` / `base`: recursive functions of the SDL and
   Rust types); and code generation for a given set of roles.

@@ -5,8 +5,7 @@
 \* generated code then converts at run time with `input_field` (absent:
 \* `FromValue::absent`, `None` for `Option`, else an error),
 \* `input_field_or_else` (absent: the Rust default) or `Ctx::arg` (the
-\* same as `input_field`). Unchanged by this pass; pinned row by row by
-\* check::tests::input_table_agrees_with_the_model.
+\* same as `input_field`).
 \*
 \* One row per: SDL type non-null or nullable, SDL default or not, Rust
 \* type `Option<T>` or `T`, Rust default (`#[graphql(default)]`) or not.

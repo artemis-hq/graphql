@@ -43,7 +43,7 @@ dev-dependency on `artemis-server` stays versioned.)
    entries for `artemis-macros-impl` and `artemis-code-first-macros`), and
    `artemis-axum`'s optional dependency version in `crates/artemis-test/Cargo.toml`.
    All crates share one version. Then regenerate the codegen snapshots with
-   `ARTEMIS_UPDATE_SNAPSHOTS=1 cargo test -p artemis-codegenerator --test snapshots`.
+   `ARTEMIS_UPDATE_SNAPSHOTS=1 cargo test -p artemis-codegenerator --test suite snapshots`.
 3. Move the `[Unreleased]` section of `CHANGELOG.md` under the new
    version and date, and add the compare link.
 4. Check the packages (all 13 publishable crates in lockstep):
@@ -59,9 +59,9 @@ dev-dependency on `artemis-server` stays versioned.)
    so run the verifying dry run here after the version bump. A dry run of a
    single crate whose dependencies are not published yet fails with "no
    matching package named …". That is expected.
-5. Read `cargo package --list -p <crate>` for each crate. Benches are
-   excluded because they need the unpublished `artemis-bench`. `spec/`
-   (the TLA+ models), `tests/` and the README are included.
+5. Read `cargo package --list -p <crate>` for each crate. Benches (which need
+   the unpublished `artemis-bench`) and `spec/` (the TLA+ models, kept in the
+   repository) are excluded; `tests/` and the README are included.
 6. Tag the release commit (`vX.Y.Z`) and push the tag.
 7. Publish all 13 crates in lockstep in one workspace upload:
    ```bash

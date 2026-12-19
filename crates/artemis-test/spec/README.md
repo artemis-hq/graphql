@@ -5,12 +5,12 @@ They are test helpers, so the failure that matters most is a helper that
 passes when the server is wrong; then a helper that hangs; then a
 misleading message. Each model is checked with
 [`tla`](https://www.npmjs.com/package/tla) (`npx --yes tla@0.0.11`), with
-the bounds stated. `Fixes = FALSE` (`asis/`) is the helper as PR #45 wrote
-it; every violation listed there is reproduced by a test in
-`tests/implicit_states.rs` (or the unit tests named) that failed on PR
-#45's code. `Probe*` invariants are meant to be violated: each shows the
-model reaches a state the properties talk about, so that a pass means
-something.
+the bounds stated. Historical pre-refactor models are preserved in git
+history; "Bugs found" below names the regression test
+(`tests/suite/implicit_states.rs` unless another module is given) or the
+configuration that covers each original violation. `Probe*` invariants
+are meant to be violated: each shows the model reaches a state the properties
+talk about, so that a pass means something.
 
 Where the helper is the client side of a protocol whose server side is
 modelled in another crate, the model instantiates that server model
@@ -33,8 +33,7 @@ The explicit machine is `runtime::BlockState` (`Polling`, `Parked`,
 `woken` flag, and "held" is the waker's reference count above
 `block_on`'s own two. A parked frame re-checks every 50 ms
 (`park_timeout`), because a waker dropped while the thread is parked
-never unparks it. Pinned by
-`runtime::tests::transition_agrees_with_the_model_on_every_pair`.
+never unparks it.
 
 The pool PR #47 added (`runtime::PooledSignal`, a per-thread stack of at
 most 64 `(Arc<Signal>, Waker)` pairs) is modelled too: every frame takes
@@ -45,12 +44,10 @@ sequence). A future may keep a clone of its waker after it completed, and
 the outer frame's registration is left behind when the inner frame's
 panic unwinds through it; whoever holds such a clone wakes or drops it at
 any time. `block_on` sees clones only through the reference count, so
-"held" as the code sees it is the future's registration or any clone.
-`PoolCheck = TRUE` is the code: a pair is recycled only when
-`strong_count == 2` (no clone left) and the pool has room. Pair ids are
-reused once a pair is gone (`MaxSignals` bounds how many exist at once;
-TLC stops with an error if it is too small). Pinned by
-`runtime::pool_tests::release_agrees_with_the_model_on_every_row`.
+"held" as the code sees it is the future's registration or any clone:
+a pair is recycled only when `strong_count == 2` (no clone left) and the
+pool has room. Pair ids are reused once a pair is gone (`MaxSignals` bounds
+how many exist at once; TLC stops with an error if it is too small).
 
 - Checked: `WakeNotLost`, `StallSound`, `DoneMeansFired`, `PoolClean` (a
   pooled pair has no clone, is not in use and is pooled once),
@@ -69,25 +66,14 @@ TLC stops with an error if it is too small). Pinned by
   the full-pool path is taken; also run with `MaxPool = 2`,
   `MaxSignals = 7`: 83,898 states, the same result), `MaxSignals = 6`
   (7 and 8 give the same state count).
-- Fixed: 79,904 distinct states (239,712 for the temporal check); every
+- Result: 79,904 distinct states (239,712 for the temporal check); every
   probe reached, nothing else violated.
-- As-is (`asis/BlockOnAsIs.cfg`, PR #45's loop, one call: 1,097 states):
-  `WakeNotLost` (B-1), `NoParkWithoutWaker` (B-2), `StallNoticed` and
-  `Terminates` violated.
-- Pool without the count check (`asis/BlockOnPoolUnchecked.cfg`,
-  `PoolCheck = FALSE`, a pair recycled with a clone still out):
-  `PoolClean`, `NoStrayClone` and `NoParkWithoutWaker` violated (a stray
-  clone counts as "held", so a future nobody can wake parks instead of
-  stalling until the stray clone goes; and its wake repolls a later
-  frame). This is the bug `runtime::tests::a_leaked_waker_is_never_recycled_into_a_later_frame`
-  pins.
 - Not modelled: threads. The pool is a `thread_local!` and a pair is
   created with `thread::current()`, so a pooled pair only ever unparks
-  the thread that created it (`pool_tests::pairs_stay_on_their_thread`);
+  the thread that created it;
   the count is read once, and a clone dropped on another thread
   concurrently with that read leaves the pair either recycled (the clone
-  was already gone) or dropped (it was not): both are `Release` rows
-  (`pool_tests::clones_woken_and_dropped_on_other_threads_never_reach_a_later_frame`).
+  was already gone) or dropped (it was not): both are `Release` rows.
 
 ### `TestStream.tla`: what `TestStream` reports (src/stream.rs)
 
@@ -95,17 +81,14 @@ The source makes responses ready, ends, stays pending, or stalls; the test
 calls `drain_ready` / `assert_nothing_ready`, `take(1)` under `block_on`,
 and `close`, in any order. The explicit machine is `stream::Observed`
 (`Open`, `Ended`) moved only by `stream::observe` on `Polled::{Item, End,
-Pending, Close}`; pinned by
-`stream::tests::observe_agrees_with_the_model_on_every_pair`.
+Pending, Close}`.
 
 - Checked: `NothingReadyMeansOpen`, `TakeReportsEnd`, `NoHang`,
   `SeenCounts`. Probes: `ProbeTook`, `ProbeTakeEnded`,
   `ProbeNothingReadyPassed`, `ProbeNothingReadyFailedOnEnd`,
   `ProbeStalled`.
 - Bounds: two responses (`MaxItems = 2`).
-- Fixed: 163 distinct states, every probe reached.
-- As-is (172 states): `NothingReadyMeansOpen` (C-1) and `NoHang` (B-2
-  seen from the stream) violated.
+- Result: 163 distinct states, every probe reached.
 
 ### `IncrementalMerge.tla`: `merge_incremental` (src/incremental.rs)
 
@@ -120,8 +103,7 @@ the protocol (`ref`), written independently from the rules
 `src/incremental/wire.rs`. The explicit machines are
 `incremental::Phase` (`Initial`, `Open`, `Closed`, by `payload_transition`)
 and one `IdState` per id (`Unknown`, `Pending`, `Completed`, by
-`id_transition`); pinned by the two `*_agrees_with_the_model_on_every_pair`
-unit tests.
+`id_transition`).
 
 - Checked: `CheckerSound` (the checker accepts only valid sequences),
   `CheckerComplete` (it accepts every valid one). Probes:
@@ -129,14 +111,8 @@ unit tests.
 - Bounds: two ids, three payloads, two entries per payload. An id's path
   is its parent (the root or another id) and its kind (fragment or
   stream); deferred data is one key, already present or new.
-- Fixed: 633,624 distinct states, only the probes violated.
-- As-is: `CheckerSound` violated. `asis/IncrementalMergeRules.cfg` names
-  each rule the as-is checker let through (669,754 states):
-  `NoReuseAccepted` (M-1), `NoResultInInitialAccepted` (M-2),
-  `NoDoubleDeliveryAccepted` (M-3), `NoLaterErrorsAccepted` (M-4),
-  `NoOrphanPathAccepted` (M-5); `NoOtherAccepted` holds (no other
-  invalid sequence was accepted).
-- Agreement with the real publisher: `tests/merge_agreement.rs` runs the
+- Result: 633,624 distinct states, only the probes violated.
+- Agreement with the real publisher: `tests/suite/merge_agreement.rs` runs the
   server's payloads for `Publisher.tla`'s scenario shapes (nested,
   shared, stream in a fragment, best id, mixed, orphan), with and without
   failures, through the checker: all accepted, and without failures the
@@ -153,8 +129,7 @@ limit, `pong`, the keep-alive `ping`, read-gated at `MaxCtrl` like
 `CONTROL_LIMIT`), written in order before operation frames; each
 operation's last frame; the close frame. The explicit machines are
 `check::Conn` (by `conn_read` / `conn_write`) and, per id, `check::Op`
-plus the count of refusals owed to cancelled subscribes (by `op_event`);
-pinned by the three `*_agrees_with_the_model_on_every_pair` unit tests.
+plus the count of refusals owed to cancelled subscribes (by `op_event`).
 The checker does not know `max_operations`: a `subscribe` read while an
 earlier one for the id is unanswered may be a refusal to come
 (`Requested2`) or a duplicate (4409), and both are accepted.
@@ -181,7 +156,7 @@ earlier one for the id is unanswered may be a refusal to come
   the new subscribe and the next `next` was flagged. Refusals are control
   frames written in order before any operation frame, so an owed refusal
   comes first and none is owed once a `next` or `complete` for the id is
-  written; `op_event` now does both (unit tests `w14`, `w15`).
+  written; `op_event` now does both.
 - Planted server bugs (`WsClientPlant*.cfg`, each checks `PlantCaught`:
   the wrong frame is flagged when written; `ProbePlanted` shows it is
   written), all caught:
@@ -192,8 +167,6 @@ earlier one for the id is unanswered may be a refusal to come
   `next` after a duplicate subscribe, instead of closing with 4409),
   `completeAfterError`, `errorForStreaming` (an `error` for a running
   operation after a message that closes the connection).
-- As-is (`asis/WsClientAsIs.cfg`, PR #45's client checked nothing):
-  `PlantCaught` violated.
 
 ### `SseReader.tla`: the GraphQL-over-SSE reader (src/http.rs)
 
@@ -216,9 +189,6 @@ blank line; a body that ends inside a frame is an error) and
 - Planted (`SseReaderPlant*.cfg`), all refused (`AcceptedMeansValid`
   holds): `noComplete`, `eventAfterComplete`, `commentAfterComplete`,
   `otherEvent`.
-- As-is (`asis/SseReaderAsIs.cfg`): `AcceptedMeansValid` violated: a body
-  cut short, a partial last frame and a body without `complete` were all
-  accepted (E-1, E-2).
 
 ### `SseStream.tla`: `SseStream` dual-API and early-return lifecycle (src/http.rs)
 
@@ -243,13 +213,8 @@ non-GraphQL items.
   `ProbeCompleted`, `ProbeProtocolError`, `ProbeEndedInvalid`,
   `ProbeFramingError`.
 - Bounds: `MaxItems = 3`.
-- Fixed: 2,575 distinct states (depth 10), every probe reached, no property
+- Result: 2,575 distinct states (depth 10), every probe reached, no property
   violated.
-- As-is (`asis/SseStreamAsIs.tla`, 2,209 distinct states): `AcceptedMeansValid`
-  (E-6: `next_response` returned `None` on `complete` without draining to EOF),
-  `FusedAfterEnd` (E-7: polling `next_response` again after `Ended` panicked),
-  and `ValidBodyNoFalsePanic` (E-8: `next_event` left `state` stale so mixing
-  APIs falsely panicked `"without complete"`) all violated.
 
 ### `WsSocket.tla`: `WsClient` + `Shared` socket, violation, subscription, and stash lifecycle (src/ws/mod.rs)
 
@@ -274,11 +239,8 @@ index.
   `ProbeViolationPending`, `ProbeEndpointsClientGone`,
   `ProbeEndpointsServerGone`, `ProbeEndpointsClosed`.
 - Bounds: `Ids = {"a", "b"}`, `MaxClientMsgs = 2`, `MaxServerMsgs = 2`.
-- Fixed: 6,270 distinct states (depth 10), every probe reached, no property
+- Result: 6,270 distinct states (depth 10), every probe reached, no property
   violated.
-- As-is (`asis/WsSocketAsIs.tla`, 8,507 distinct states): `NoNextForHang`
-  (W-16, W-17), `ViolationReportedAtMostOnce` (W-18), and `CloseNotLostToRecv`
-  (W-19) all violated.
 
 ## Bugs found
 
@@ -288,15 +250,15 @@ index.
 | B-2 | `block_on` | a future nobody can wake parked the thread for ever | `b2_*` |
 | C-1 | `TestStream::assert_nothing_ready` | passed on a stream that had ended | `c1_*` |
 | M-1..M-5 | `merge_incremental` | accepted a re-announced id, results in the initial payload, a field delivered twice (overwritten), top-level errors in a later payload, a pending path not in the data | `m1_*`..`m5_*` |
-| W-1..W-11 | `WsClient` | checked nothing the server wrote | `ws::tests::w1`..`w11` |
+| W-1..W-11 | `WsClient` | checked nothing the server wrote | `WsClientPlant*.cfg` |
 | W-12 | `WsClient::next_for` | waited for ever on an id never subscribed | `w12_*` |
 | W-13 | `WsClient` socket | never answered the client's close frame | `w13_*` |
-| W-14 | the new WS checker | false alarm on a refusal owed to a cancelled subscribe | `ws::tests::w14`, `w15` |
+| W-14 | the new WS checker | false alarm on a refusal owed to a cancelled subscribe | `WsClient.cfg` (`ServerAccepted`) |
 | W-16 | `WsClient::send_message` | mutated `subscribed` before checking `client_gone`, bypassing W-12 after `hang_up` | `w16_*` |
 | W-17 | `WsClient::next_for` | never removed completed or cancelled ids from `subscribed`, bypassing W-12 and hanging | `w17_*` |
 | W-18 | `WsClient::poll_socket` / `close` | panicked on a cloned violation without consuming it, panicking a second time in `close()` | `ws::tests::w18_*` |
 | W-19 | `WsClient::next_for` | consumed `WsMessage::Close` without stashing it, so a subsequent `recv()` missed it | `w19_*` |
-| E-1..E-5 | SSE readers | dropped a truncated last event, accepted a body without `complete`, panicked on a UTF-8 character split across frames, `next_response` returned `None` at an end without `complete`, accepted events after `complete` | `e1_*`..`e5_*` |
+| E-1..E-5 | SSE readers | dropped a truncated last event, accepted a body without `complete`, panicked on a UTF-8 character split across frames, `next_response` returned `None` at an end without `complete`, accepted events after `complete` | `e1_*`..`e4_*`, `e6_*` |
 | E-6 | `SseStream::next_response` | returned `None` immediately on `complete` without draining to EOF, silently accepting trailing events, comments, and partial frames | `e6_*` |
 | E-7 | `SseStream::next_response` | not fused after `Ended`: extra poll panicked `"the body already ended"` | `e7_*` |
 | E-8 | `SseStream::next_event` / `next_response` | `next_event` advanced body/decoder without updating `state`, causing false panics when mixing APIs | `e8_*` |
@@ -306,14 +268,13 @@ index.
 
 - The multipart reader (`parse_multipart`) reads a whole body in one pass
   (split on the delimiter) and keeps no state between calls;
-  `http::tests::a_multipart_body_cut_anywhere_is_refused` cuts a real
-  body at every byte, and the payloads it returns go through
+  the payloads it returns go through
   `merge_incremental` (above).
 - The request builder and assertion wrappers (`tester.rs`, `response.rs`)
   hold no lifecycle: each call builds or reads one value.
 - `WsClient`'s own sending side: the test decides what the client sends,
   including invalid messages on purpose; the checker classifies them as
-  the server decodes them (`check::tests::client_messages_are_decoded_as_the_server_does`).
+  the server decodes them.
 
 ## Run them
 
@@ -321,21 +282,12 @@ From this directory:
 
 ```sh
 npx --yes tla@0.0.11 -continue -deadlock BlockOn.tla | grep violated | sort | uniq -c
-npx --yes tla@0.0.11 -continue -deadlock -config asis/BlockOnAsIs.cfg BlockOn.tla | grep violated | sort | uniq -c
-npx --yes tla@0.0.11 -continue -deadlock -config asis/BlockOnPoolUnchecked.cfg BlockOn.tla | grep violated | sort | uniq -c
 npx --yes tla@0.0.11 -continue -deadlock TestStream.tla | grep violated | sort | uniq -c
-npx --yes tla@0.0.11 -continue -deadlock -config asis/TestStreamAsIs.cfg TestStream.tla | grep violated | sort | uniq -c
 npx --yes tla@0.0.11 -continue -deadlock IncrementalMerge.tla | grep violated | sort | uniq -c
-npx --yes tla@0.0.11 -continue -deadlock -config asis/IncrementalMergeAsIs.cfg IncrementalMerge.tla | grep violated | sort | uniq -c
-npx --yes tla@0.0.11 -continue -deadlock -config asis/IncrementalMergeRules.cfg IncrementalMerge.tla | grep violated | sort | uniq -c
 npx --yes tla@0.0.11 -continue -deadlock WsClient.tla | grep violated | sort | uniq -c
-npx --yes tla@0.0.11 -deadlock -config asis/WsClientAsIs.cfg WsClient.tla | grep violated
 npx --yes tla@0.0.11 -continue -deadlock SseReader.tla | grep violated | sort | uniq -c
-npx --yes tla@0.0.11 -deadlock -config asis/SseReaderAsIs.cfg SseReader.tla | grep violated
 npx --yes tla@0.0.15 -continue -deadlock SseStream.tla | grep violated | sort | uniq -c
-npx --yes tla@0.0.15 -continue -deadlock asis/SseStreamAsIs.tla | grep violated | sort | uniq -c
 npx --yes tla@0.0.15 -continue -deadlock WsSocket.tla | grep violated | sort | uniq -c
-npx --yes tla@0.0.15 -continue -deadlock asis/WsSocketAsIs.tla | grep violated | sort | uniq -c
 # Each plant: the check passes, then its probe is reached.
 for f in WsClientPlant*.cfg; do
   npx --yes tla@0.0.11 -deadlock -config $f WsClient.tla | grep -E "violated|No error"

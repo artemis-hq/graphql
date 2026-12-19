@@ -29,7 +29,7 @@ other builds read it.
   is never true outside federation (`ExternalOnlyInFederation`). Pinned by
   `model::tests::root_state_transitions_agree_with_the_model`,
   `model::tests::model_build_agrees_with_the_model_across_all_orders`, and
-  `tests/implicit_states.rs`.
+  `tests/suite/implicit_states.rs`.
 - [`Classification.tla`](Classification.tla): per field, what the
   generator emits and which builder call the generated registration makes,
   against what `artemis-server`'s startup verification requires with the
@@ -44,9 +44,8 @@ other builds read it.
   is honoured exactly on a list field outside the subscription root and
   rejected elsewhere (`StreamAccepted`, `StreamOnlyConfigured`), one registration
   per field, struct fields only below a parent, and a field is boxed
-  exactly when it closes a by-value cycle. Pinned by
-  `classify::tests::classification_agrees_with_the_model` (the decision,
-  `src/classify.rs`) and `tests/requirements.rs` (all 768 rows generated,
+  exactly when it closes a by-value cycle. The decision is
+  `src/classify.rs`; pinned by `tests/suite/requirements.rs` (all 768 rows generated,
   their registrations made on a real `ServerBuilder`, which must build;
   method or struct field, sync or async, stream or value, and return type
   checked per row; a list stream registers `list_stream` / `list_stream_async`,
@@ -54,11 +53,8 @@ other builds read it.
   A subscription field's optional per-event step
   (`Config::subscription_event`) does not change its role: it adds a
   `subscription_event` registration next to the subscribe resolver, which
-  `tests/requirements.rs` replays too (`event_steps_pass_the_server_startup_check`:
+  `tests/suite/requirements.rs` replays too (`event_steps_pass_the_server_startup_check`:
   the server accepts the pair and refuses an event step alone).
-  The boxing rule rests on `plan::tests::components_are_exactly_the_mutually_reachable_nodes`
-  (Tarjan's marking against reachability on every directed graph of up to
-  4 nodes) and `boxes_only_by_value_cycles`.
 - [`Naming.tla`](Naming.tla): Rust type names (`decide_type_names`,
   `src/naming.rs`). Three types, each with one of two generated names (two
   can collide after case conversion) and a rename (none, another type's
@@ -67,9 +63,7 @@ other builds read it.
   chosen name do not depend on the order (`OrderIndependent`), an accepted
   rename is the type's name, a type that is not renamed gets a suffix only
   for colliding with another generated name (`NoSilentSuffixFromRename`),
-  names are distinct and never keywords or reserved. Pinned by
-  `naming::tests::type_names_agree_with_the_model` (2,744 rows, each in all
-  6 orders).
+  names are distinct and never keywords or reserved. 2,744 rows.
 - [`Options.tla`](Options.tla): each `Config` option (`scalar`,
   `map_type`, `rename_type`, a field mode, `extra_field`, `type_attribute`,
   `subscription_event`, `list_stream`, `field_type`, `arg_type`, with
@@ -80,7 +74,7 @@ other builds read it.
   resolved field, root with and without a struct, subscription root). Rules:
   no option is accepted and dropped (`NoOptionIgnored`), and an option given
   twice replaces the earlier setting (`LaterReplacesEarlier`). Pinned by
-  `tests/implicit_states.rs` `options_agree_with_the_model`, which renders
+  `tests/suite/implicit_states.rs` `options_agree_with_the_model`, which renders
   all 188 rows with and without the option and compares (`subscription_event`
   has an effect only on a subscription root field, `list_stream` only on a
   list field of an object that is not the subscription root, `field_type` on
@@ -95,58 +89,12 @@ other builds read it.
   output (`ReadersSeeWhole`), at rest the file is a whole output
   (`WholeAtRest`), every run that ended printed its rerun lines, unchanged
   content is not rewritten (`NoChurn`), successful runs leave their output,
-  and only a killed run leaves a temporary file. Pinned by
-  `output::tests::transitions_agree_with_the_model` and the `write_to`
-  tests in `tests/generator.rs` and `tests/implicit_states.rs`.
+  and only a killed run leaves a temporary file. Covered by the
+  `write_to` tests in `tests/suite/generator.rs` and `tests/suite/implicit_states.rs`.
 
-The as-is models in [`asis/`](asis/) are kept as evidence:
-
-- `asis/ModelBuildAsIs.tla` violates `FederationTypesAlwaysSkipped` (12
-  states: in a Federation v1 schema without `@link`, `scalar _Any` /
-  `type _Service` placed before the first `@key`/`@extends` was added before
-  `note_federation` set `federated = true`), `ImplicitQueryPreserved` (32
-  states: `extend schema { mutation: ... }` set `explicit_roots = true`,
-  dropping the default `Query` root), and `RootOpAgreesWithRoots` (16 states:
-  `Model::root_operation` returned `Query` while `TypeDef::root_op` held
-  `Mutation` when one type served both operations).
-- `asis/ClassificationAsIs.tla` violates `RequiredIsRegistered` (160 rows)
-  and `ModeHonoured`: the subscription root was skipped entirely, but the
-  server requires its fields' resolvers (it executes a subscription
-  operation like a query, once; since milestone 7 it requires a subscribe
-  resolver instead, which the generated code now registers), so generated
-  code for any schema with a `Subscription` root failed at startup and every option on it was
-  ignored; and `@external` counted outside a federation subgraph (a schema
-  declaring the directive itself), where the server treats it as any other
-  directive, so a field with arguments got neither a resolver nor
-  `default_resolver`. `tests/requirements.rs` fails on 104 of its 512 rows
-  against PR #26.
-- `asis/NamingAsIs.tla` violates `OrderIndependent`,
-  `NoSilentSuffixFromRename` and `ValidIdent`: `rename_type("Apple",
-  "Banana")` silently renamed the schema's `Banana` to `Banana2`, while
-  `rename_type("Banana", "Apple")` was an error, only because `Apple`
-  sorts first; a rename to a keyword generated `pub struct type`.
-- `asis/OptionsAsIs.tla` violates `NoOptionIgnored` (11 rows:
-  `type_attribute` on a missing type, a scalar, a mapped type or a root
-  without a struct, and options on the subscription root) and
-  `LaterReplacesEarlier` (`extra_field` given twice emitted `k` and `k_2`,
-  both written to key `k`).
-- `asis/OutputAsIs.tla` violates `ReadersSeeWhole` and `WholeAtRest`:
-  `std::fs::write` truncates, then writes, so another build's rustc could
-  read the committed file empty or half written, and a run killed in
-  between, or a write failing with a full disk, left it truncated.
-
-Every violation is reproduced by a test that fails on PR #26's code:
-`tests/implicit_states.rs` (7 tests), `tests/requirements.rs` (104 rows),
-`tests/options.rs` (14 rows) and, for the subscription root,
-`tests/behaviour.rs` `parents_are_typed_and_property_fields_need_no_resolver` (its schema
-gained a `Subscription`).
-
-One more bug was found outside the models, in the emitter's formatting
-state: the module wrapper re-indented the rendered body line by line, which
-also indented the lines of multi-line string literals (the embedded SDL of
-`schema_str` sources) and pushed lines laid out for 100 columns to 104. Its
-indentation counter itself is balanced on every path (as the parser's
-nesting counter was, PR #13); `Code` now checks it instead of underflowing.
+Historical pre-refactor models are preserved in git history. Regression tests
+covering the original violations live in `tests/suite/implicit_states.rs`,
+`tests/suite/requirements.rs`, and `tests/suite/behaviour.rs`.
 
 ## Run them
 
@@ -155,8 +103,7 @@ Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by
 
 ```bash
 cd crates/artemis-codegenerator/spec
-for spec in ModelBuild Classification Naming Options Output \
-            asis/ModelBuildAsIs asis/ClassificationAsIs asis/NamingAsIs asis/OptionsAsIs asis/OutputAsIs; do
+for spec in ModelBuild Classification Naming Options Output; do
   echo "== $spec"
   npx --yes tla@0.0.15 -continue $spec.tla | grep -E "is violated" | sort | uniq -c
 done
@@ -164,11 +111,10 @@ done
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (every probe in each
-fixed model's `.cfg` must appear). Any other name is a bug in the code or
-in the model; drop the `grep` to see its shortest counterexample. The
-as-is models must list the rules above. Sizes: ModelBuild 1,716 states
-(as-is 1,818), Classification 1,536 rows, Naming 2,744, Options 188,
-Output 1,044 states (as-is 5,206) with two runs; each runs in seconds.
+model's `.cfg` must appear). Any other name is a bug in the code or
+in the model; drop the `grep` to see its shortest counterexample. Sizes:
+ModelBuild 1,716 states, Classification 1,536 rows, Naming 2,744, Options 188,
+Output 1,044 states with two runs; each runs in seconds.
 
 ## Limits
 
@@ -184,7 +130,7 @@ Output 1,044 states (as-is 5,206) with two runs; each runs in seconds.
 - Classification: the default `ResolverRequirements`; a server configured
   with fewer requirements accepts a superset. Entity resolvers (one per
   type with a resolvable `@key`, on both sides) are checked by
-  `tests/requirements.rs` only through the federated rows.
+  `tests/suite/requirements.rs` only through the federated rows.
 
 ## Rerun when
 

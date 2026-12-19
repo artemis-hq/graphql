@@ -7,8 +7,8 @@
 \*                                       part's `Content-Type`, the JSON)
 \*   Streaming --Ended-->    Done        writes the close delimiter
 \*                                       `\r\n-----\r\n`, drops the stream
-\*   Streaming --Shutdown--> Done        (Fixes) the same, when the
-\*                                       server's Shutdown was triggered
+\*   Streaming --Shutdown--> Done        the same, when the server's Shutdown
+\*                                       was triggered
 \*   Streaming --Dropped-->  Aborted     the client went away
 \*   Done --Dropped--> Done
 \* Pinned by multipart::tests::transition_table_is_pinned (every pair of
@@ -24,13 +24,8 @@
 \* dropping the body: before the first part, between parts, after the
 \* close delimiter.
 \*
-\* `Fixes = FALSE` (asis/MultipartBodyAsIs.cfg) is PR #39's body — and also
-\* the crate compiled without the `sse` feature before `Shutdown` was made
-\* unconditional — which did not watch the server's Shutdown (T-1):
-\* `ShutdownEnds` fails, so `axum::serve`'s graceful shutdown waited for a
-\* multipart response whose deferred or streamed work never finished.
-\* `Fixes = TRUE` (MultipartBody.cfg) checks the shutdown signal before the
-\* response stream unconditionally, like the SSE body (SseResponse.tla).
+\* The body checks the shutdown signal before the response stream
+\* unconditionally, like the SSE body (SseResponse.tla).
 \*
 \* Checked:
 \*   CloseIsLast       the close delimiter is written at most once, and
@@ -75,7 +70,7 @@
 \*                     frames still hold theirs).
 EXTENDS Naturals, Sequences
 
-CONSTANTS Fixes, MaxParts, ReclaimChecksRefs
+CONSTANTS MaxParts, ReclaimChecksRefs
 
 VARIABLES stage, written, streamAlive, yielded, polls, shutdown, lastSeen,
           slab, nslabs, epoch, frames, room
@@ -155,7 +150,7 @@ DropBuffer == slab' = 0 /\ room' = FALSE /\ UNCHANGED <<nslabs, epoch, frames>>
 \* shutdown signal is checked first (PollShutdown).
 Poll ==
     /\ stage = "streaming"
-    /\ Fixes => ~shutdown
+    /\ ~shutdown
     /\ Len(written) < MaxParts + 2
     /\ polls' = polls + 1
     /\ UNCHANGED shutdown
@@ -186,7 +181,7 @@ Poll ==
 \* payload branch: hyper just waits). See ShutdownEnds.
 
 PollShutdown ==
-    /\ Fixes /\ stage = "streaming" /\ shutdown
+    /\ stage = "streaming" /\ shutdown
     /\ polls' = polls + 1
     /\ Write("done", "close")
     /\ streamAlive' = FALSE

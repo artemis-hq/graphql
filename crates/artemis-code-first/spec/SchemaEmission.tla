@@ -1,9 +1,8 @@
 ---------------------------- MODULE SchemaEmission ----------------------------
 \* Model of schema-level federation `@link` and `schema { ... }` emission in
-\* crates/artemis-code-first/src/registry.rs after making the machine explicit
-\* (the as-is model that found S-1 and S-2 is asis/SchemaEmissionAsIs.tla).
+\* crates/artemis-server/src/schema/registry.rs after making the machine explicit.
 \*
-\* src/registry.rs replaces `federation: Option<FederationVersion>` +
+\* registry.rs replaces `federation: Option<FederationVersion>` +
 \* `suppress_federation_link: bool` with one explicit enum `FederationLinkMode`
 \* (`Auto | Explicit(v) | Suppressed`), driven by the pure functions
 \* `federation_link_transition` and `federation_link_emission`.
@@ -249,7 +248,7 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
-\* All rules from SchemaEmissionAsIs.tla, restated on the explicit machine.
+\* Rules.
 
 ExplicitFederationHonored ==
     (finalized /\ lastExplicitFed = "enable") => (emittedLink /\ emittedLinkVer = lastFedVer)

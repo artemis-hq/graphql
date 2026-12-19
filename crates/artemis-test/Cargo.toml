@@ -9,8 +9,8 @@ repository.workspace = true
 readme = "README.md"
 keywords = ["graphql", "testing", "federation", "axum"]
 categories = ["development-tools::testing"]
-# The benches need the unpublished `artemis-bench` crate.
-exclude = ["benches/"]
+# Benches need the unpublished `artemis-bench` crate; `spec/` holds TLA+ models.
+exclude = ["benches/", "spec/"]
 
 # Document the optional modules (`http`, `ws`).
 [package.metadata.docs.rs]

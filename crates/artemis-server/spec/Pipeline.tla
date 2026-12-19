@@ -47,17 +47,7 @@
 \* A caller's instrumentation is "observing" (no REQUEST hook),
 \* "requestObserving" (a REQUEST hook that supplies nothing, such as
 \* artemis-opentelemetry's) or "supplying".
-\*
-\* `AsIs` = TRUE models the code before PR #60: `handles_persisted_requests`
-\* was `persisted_operations.is_some() || has_request_hooks`, with
-\* `has_request_hooks` computed over the whole list, federated tracing
-\* (a REQUEST-phase instrumentation) included (P-1).
-\* `AsIsRequestHooks` = TRUE models the code from PR #60 to PR #64: the
-\* built-in persisted operations, or any caller's instrumentation with a
-\* REQUEST hook, counted as handling them (P-3).
 EXTENDS Naturals, FiniteSets
-
-CONSTANTS AsIs, AsIsRequestHooks
 
 Trusted == {"none", "allowList", "permissive"}
 Users == {"none", "observing", "requestObserving", "supplying"}
@@ -125,21 +115,16 @@ RequestHooked ==
 
 \* `Instrumentation::supplies_documents` of each installed instrumentation
 \* (FederatedTracingInstrumentation and DocumentCache keep the default,
-\* FALSE; pinned by pipeline::tests::build_installs_the_pipeline_it_records).
+\* FALSE).
 Supplies(i) == CASE i = "persisted" -> PersistedSupplies
                  [] i = "user" -> user = "supplying"
                  [] OTHER -> FALSE
 
 \* `Server::handles_persisted_requests` (`Pipeline::handles_persisted_requests`).
 Handles ==
-    IF AsIs
-    THEN PersistedOn \/ RequestHooked /= {}   \* has_request_hooks over the whole list
-    ELSE IF AsIsRequestHooks
-    THEN \/ Assemble = "persisted"
-         \/ Assemble = "instrumented" /\ (PersistedOn \/ user \in {"requestObserving", "supplying"})
-    ELSE CASE Assemble = "persisted" -> PersistedSupplies
-           [] Assemble = "instrumented" -> PersistedSupplies \/ user = "supplying"
-           [] OTHER -> FALSE
+    CASE Assemble = "persisted" -> PersistedSupplies
+      [] Assemble = "instrumented" -> PersistedSupplies \/ user = "supplying"
+      [] OTHER -> FALSE
 
 \* `Pipeline::copies_extensions`: the full route copies the extensions for
 \* the instrumentations that read them.

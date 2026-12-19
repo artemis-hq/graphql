@@ -13,11 +13,6 @@
 \* `skip_balanced` itself when the limit is hit, and leave_nested asserts it
 \* is paired instead of saturating. The transitions are unchanged.
 \*
-\* Pinned to the code by parser::nesting_tests::nesting_conforms_to_spec,
-\* which parses every selection-set document over {`{`, `}`, `a`} up to the
-\* same length and checks depth, recursion-limit errors and termination
-\* against the same rules.
-\*
 \* Tokens are abstract: "open" ({ [ for the construct being parsed), "close"
 \* (its matching } ]), "x" (anything else). One nesting kind is enough:
 \* skip_balanced only counts its own kind, and the four constructs share

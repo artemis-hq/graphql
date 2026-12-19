@@ -2,8 +2,8 @@
 
 This directory holds TLA+ specifications for the explicit state machines in
 `artemis-opentelemetry`. Each one has an enum of phases, an enum of events
-(or inputs) and one transition function in the Rust code, pinned to the
-model's table by a unit test.
+(or inputs) and one transition function in the Rust code that mirrors the
+model's table; the unit test that pins the two is named where there is one.
 
 - [`ParentContext.tla`](ParentContext.tla) models parent context extraction
   and resolution (`ParentTraceContext::extract`, `extract_with`,
@@ -36,24 +36,8 @@ model's table by a unit test.
   `PrecedenceRespected`, `RequestSpanEndedOnce`, `NoDoubleEnd`,
   `DroppedWithoutHookIsCancelled`, `OutcomeNotCorrupted`, and
   `SpanPhaseEndedIsFinal`. 8,544 distinct states (`MaxHookCalls = 2`;
-  11,376 states with `MaxHookCalls = 3`).
-  [`asis/ParentContextAsIs.tla`](asis/ParentContextAsIs.tla) is the code
-  before this pass: `resolve_parent_context` returned `Context::new()` when
-  ambient had no valid span (violating `AmbientSuppressionPreserved` and
-  `AmbientValuesPreserved`), `extract_from_ambient` checked
-  `extracted_sc != ambient_sc` while `extract`'s W3C fallback did not
-  (violating `ExtractConsistentWithCarrier`), and `TracedRequest` held a bare
-  `Context` with no `Drop` impl and synthesized fresh `SpanGuard`s per close
-  hook (violating `RequestSpanEndedOnce`, `DroppedWithoutHookIsCancelled`,
-  `NoDoubleEnd`, and `OutcomeNotCorrupted`). Reproduced by
-  `tests/implicit_states.rs` and `tests/global_propagator.rs`:
-  - `ambient_telemetry_suppression_without_span_is_preserved`,
-  - `ambient_context_values_without_span_are_preserved`,
-  - `extract_with_accepts_carrier_even_when_matching_ambient_span`,
-  - `extract_via_registered_global_propagator_preserves_ambient_values_and_ignores_ambient_span`
-    (case 4 in `tests/global_propagator.rs`),
-  - `traced_request_dropped_without_close_hook_ends_span_as_cancelled`,
-  - `duplicate_request_close_hooks_end_request_span_at_most_once`.
+  11,376 states with `MaxHookCalls = 3`). Regression tests live in
+  `tests/suite/implicit_states.rs` and `tests/global_propagator.rs`.
 
 - [`SpanLifecycle.tla`](SpanLifecycle.tla) models every span the
   instrumentation starts below the request span, and the request span's
@@ -76,28 +60,7 @@ model's table by a unit test.
   outcome (`StatusMatchesOutcome`), that a running span always has a live
   guard (`GuardedWhileRunning`), and that a field's context is never current
   outside its own call or poll (`ContextRestored`). 44 distinct states.
-  [`asis/SpanLifecycleAsIs.tla`](asis/SpanLifecycleAsIs.tla) is the code
-  before this pass: sync sites had no guard, and async sites created
-  `SpanEndGuard` inside the `async move` block, so it was armed by the
-  first poll. It violates `EndedOnce` and `CancelledIffAbandoned` (TLC
-  reports the first violated invariant of a state, so the second shows
-  only when the first is removed from the `.cfg`; the probes for the same
-  states then show as unreached). Reproduced by
-  `tests/implicit_states.rs`:
-  - `a_panicking_sync_resolver_ends_its_field_span_as_cancelled` (route B,
-    `UnwindInCall`),
-  - `a_panic_under_a_default_field_span_ends_it_as_cancelled` (route A),
-  - `a_panicking_inner_validator_ends_the_validate_span_as_cancelled`
-    (parse / validate),
-  - `an_unpolled_sibling_field_span_ends_as_cancelled` (a field future
-    dropped before its first poll because a sibling panicked in the same
-    poll).
-
-  Before the fix, `opentelemetry_sdk` ended those spans from `Drop`, so they
-  were exported without `graphql.cancelled` and looked like successes. A
-  tracer whose spans do not end on drop leaked them. For `graphql.execute`
-  and `graphql.subscribe` the unpolled drop is latent: artemis-core awaits
-  both futures as soon as it gets them.
+  Regression tests live in `tests/suite/implicit_states.rs`.
 
 - [`RequestTrace.tla`](RequestTrace.tla) models one request's trace state:
   the decision in `on_request_start`, what it stores (`RequestTraceContext`
@@ -123,19 +86,7 @@ model's table by a unit test.
   (`KeepsSuppression`), that `request_context()` and `current_context()`
   agree on the trace (`RequestContextAgrees`), and that the no-op fast path
   is kept whenever there is nothing to carry (`SkipsWhenNothingToCarry`).
-  227 distinct states.
-  [`asis/RequestTraceAsIs.tla`](asis/RequestTraceAsIs.tla) is the code
-  before this pass. It violates `PropagatesIncomingTrace` (a suppressed
-  parent with a valid span: the SDK returns an empty span and
-  `parent.with_span(..)` hid the caller's span from resolvers) and, with
-  [`asis/RequestTraceAsIsShutdown.cfg`](asis/RequestTraceAsIsShutdown.cfg),
-  `RequestContextAgrees` (a shut-down tracer with a valid parent: the
-  request was skipped, so resolvers saw no span while `RequestTraceContext`
-  held the parent). Reproduced by `tests/implicit_states.rs`
-  (`a_suppressed_parent_is_propagated_and_stays_suppressed`,
-  `a_shut_down_tracer_still_propagates_the_incoming_trace`). The unsampled
-  case was already right and stays covered
-  (`an_unsampled_parent_is_propagated_unsampled`, `ProbeUnsampledParent`).
+  227 distinct states. Regression tests live in `tests/suite/implicit_states.rs`.
 
 - [`OperationMetadata.tla`](OperationMetadata.tla) models the request
   span's operation metadata, applied once per request by the first of
@@ -146,21 +97,12 @@ model's table by a unit test.
   (`AppliedAtMostOnce`, `OneInitialiser`), that every caller gets the name
   (`EveryCallerGetsName`) and that waiters wake (`WaitersWake`). 10 distinct
   states with 2 callers, 32 with 3.
-  [`asis/OperationMetadataAsIs.tla`](asis/OperationMetadataAsIs.tla) is the
-  `AtomicBool` + `OnceLock` pair it replaces: a caller that lost the
-  `swap` read the name before the winner set it, and its span had no
-  `graphql.operation.name` (`EveryCallerGetsName`). Latent: one request's
-  hooks do not run concurrently in artemis-core today, so no test can
-  reach it through the public API.
 
 - [`Traceparent.tla`](Traceparent.tla) models the `traceparent` scanner of
   `W3cTraceContextPropagator` (`src/propagation.rs`): one phase per field
   with the number of lowercase hex digits read, one transition per byte
-  class. `Transition(p, c)` is `traceparent_step`, pinned on all 174
-  `(TraceparentPhase, TraceparentByte)` pairs by
-  `propagation::tests::traceparent_step_agrees_with_spec_on_every_pair`
-  (and `classify` on all 256 bytes by
-  `classify_matches_the_spec_byte_classes`). The environment feeds every
+  class. `Transition(p, c)` is `traceparent_step` (174
+  `(TraceparentPhase, TraceparentByte)` pairs). The environment feeds every
   sequence of byte classes up to 58 bytes; beside the scanner the model
   keeps an independent, positional statement of the W3C syntax, and checks
   that the scanner accepts exactly the well-formed headers
@@ -168,13 +110,8 @@ model's table by a unit test.
   before (`RejectsIffMalformed`), and that its terminal phases are absorbing
   (`Absorbing`). 117 distinct states. The value rules (version `ff`,
   version `00` with an extension, all-zero ids) apply to the parsed values
-  after the scan and are tested in `tests/implicit_states.rs`.
-  [`asis/TraceparentAsIs.tla`](asis/TraceparentAsIs.tla) is the
-  split-and-`from_str_radix` parser it replaces, with each field abstracted
-  to its shape (length class, leading `+`, uppercase): it violates
-  `AcceptsOnlyValid` (it accepted `00-abc-def-01`, fields of the wrong length
-  and a leading `+`; this predates the performance pass). Reproduced by
-  `traceparent_rejects_fields_of_the_wrong_length_or_with_a_sign`.
+  after the scan and are tested in `tests/suite/implicit_states.rs`. Historical
+  pre-refactor models are preserved in git history.
 
 ## Running
 
@@ -188,15 +125,6 @@ for spec in ParentContext SpanLifecycle RequestTrace OperationMetadata Tracepare
   npx --yes tla@0.0.22 -continue crates/artemis-opentelemetry/spec/$spec.tla \
     | grep "is violated" | sort | uniq -c
 done
-# As-is models (violate their properties on purpose):
-for spec in ParentContextAsIs SpanLifecycleAsIs RequestTraceAsIs OperationMetadataAsIs TraceparentAsIs; do
-  npx --yes tla@0.0.22 -continue crates/artemis-opentelemetry/spec/asis/$spec.tla \
-    | grep "is violated" | sort | uniq -c
-done
-npx --yes tla@0.0.22 -continue \
-  -config "$PWD/crates/artemis-opentelemetry/spec/asis/RequestTraceAsIsShutdown.cfg" \
-  crates/artemis-opentelemetry/spec/asis/RequestTraceAsIs.tla \
-  | grep "is violated" | sort | uniq -c
 ```
 
 ## When to re-run

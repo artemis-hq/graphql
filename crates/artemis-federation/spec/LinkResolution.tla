@@ -1,6 +1,5 @@
 ---------------------------- MODULE LinkResolution ----------------------------
-\* Model of @link resolution in artemis-federation after making it explicit
-\* (the as-is model that found the bugs is asis/LinkResolutionAsIs.tla).
+\* Model of @link resolution in artemis-federation after making it explicit.
 \*
 \* src/link.rs Links::collect makes two passes over the schema-level
 \* directive applications, each abstracted to (name, url kind, as:):
@@ -21,9 +20,6 @@
 \* Any diagnostic fails the transform (transform.rs: spec is only used when
 \* there are no diagnostics). The link spec's namespace (link__Import) is the
 \* link directive's name by construction.
-\*
-\* Pinned to the code by link::tests::classify_application_agrees_with_the_model
-\* and link::tests::bootstrap_and_url_kind_agree_with_the_model.
 EXTENDS Naturals
 
 CONSTANTS MaxApps
@@ -116,7 +112,7 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Bootstrap \/ Collect \/ Resolve)
 -----------------------------------------------------------------------------
 Accepted == phase = "done" /\ outcome \in {"fed1", "fed2"}
 
-\* Same properties as asis/LinkResolutionAsIs.tla.
+\* Properties.
 \* An application of the link or federation spec is either a link or an
 \* error: it is never dropped without a word (L-1).
 NoIgnoredSpecLink ==

@@ -29,8 +29,7 @@
 \*   ShutdownEnds     once the server's Shutdown is triggered, a body that
 \*                    is polled ends (`complete`) even if its source never
 \*                    does, so a graceful shutdown waiting for in-flight
-\*                    responses finishes (the as-is model,
-\*                    asis/SseResponseAsIs.tla, fails it).
+\*                    responses finishes.
 EXTENDS Naturals, Sequences
 
 CONSTANTS MaxEvents

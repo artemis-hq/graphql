@@ -16,9 +16,6 @@
 \* `Plant` adds one deliberately wrong server body: "noComplete" (the body
 \* ends while streaming), "eventAfterComplete", "commentAfterComplete",
 \* "otherEvent" (an event that is neither `next` nor `complete`).
-\* `Fixes = FALSE` (asis/SseReaderAsIs.cfg) is PR #45's `sse_responses`:
-\* comments skipped, a trailing partial frame dropped, `complete` accepted
-\* only as the last event, no check that the body has one.
 \*
 \* Checked:
 \*   AcceptedMeansValid  a body the reader accepts was written whole by the
@@ -28,7 +25,7 @@
 \*                       false alarm on anything SseResponse can write.
 EXTENDS Naturals, Sequences
 
-CONSTANTS MaxEvents, Fixes, Plant
+CONSTANTS MaxEvents, Plant
 
 VARIABLES stage, written, sourceAlive, pulled, polls, shutdown
 VARIABLES rd, rs, nexts, bodyEnded, partial, planted
@@ -43,19 +40,12 @@ Plants == {"none", "noComplete", "eventAfterComplete", "commentAfterComplete", "
 Init == S!Init /\ rd = 0 /\ rs = "open" /\ nexts = 0
         /\ bodyEnded = FALSE /\ partial = FALSE /\ planted = FALSE
 
-\* The reader's transition (`sse_transition`), or PR #45's.
+\* The reader's transition (`sse_transition`).
 Step(s, i) ==
-    IF Fixes
-    THEN CASE s = "open" /\ i \in {"comment", "next"} -> "open"
-           [] s = "open" /\ i = "complete" -> "completed"
-           [] s = "completed" /\ i = "end" -> "ended"
-           [] OTHER -> "error"
-    ELSE CASE s = "error" -> "error"
-           [] i = "comment" -> s
-           [] s = "open" /\ i = "next" -> "open"
-           [] s = "open" /\ i = "complete" -> "completed"
-           [] i = "end" -> "ended"
-           [] OTHER -> "error"
+    CASE s = "open" /\ i \in {"comment", "next"} -> "open"
+      [] s = "open" /\ i = "complete" -> "completed"
+      [] s = "completed" /\ i = "end" -> "ended"
+      [] OTHER -> "error"
 
 \* The server, while the body is not cut.
 Server == ~bodyEnded /\ S!Next /\ UNCHANGED <<rdr, bodyEnded, partial, planted>>
@@ -87,7 +77,7 @@ Read ==
 \* The end of the body, once everything before it is read.
 ReadEnd ==
     /\ bodyEnded /\ rd = Len(written) /\ rs \notin {"error", "ended"}
-    /\ rs' = IF partial /\ Fixes THEN "error" ELSE Step(rs, "end")
+    /\ rs' = IF partial THEN "error" ELSE Step(rs, "end")
     /\ UNCHANGED <<srv, rd, nexts, bodyEnded, partial, planted>>
 
 Next == Server \/ Finish \/ Cut \/ Planted \/ Read \/ ReadEnd

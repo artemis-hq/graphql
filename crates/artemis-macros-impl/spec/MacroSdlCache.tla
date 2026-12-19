@@ -10,8 +10,6 @@
 \*   - TransitionSlot  <-> sdl::transition_slot    (12 rows)
 \* Pinned by sdl::tests::cache_state_machine_tables_agree_with_model.
 \*
-\* The as-is model is asis/MacroSdlCacheAsIs.tla.
-\*
 \* Models two concurrent proc-macro worker threads accessing the same cache
 \* slot while the filesystem undergoes valid edits, invalid edits, deletion,
 \* transient metadata() failures, and mutex poisoning (recovered via

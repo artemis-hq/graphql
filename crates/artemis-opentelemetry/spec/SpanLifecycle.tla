@@ -14,7 +14,7 @@
 \* all 6 (SpanPhase, SpanEvent) pairs by
 \* `lifecycle::tests::span_transition_agrees_with_spec_on_every_pair`.
 \*
-\* Environment, as in spec/asis/SpanLifecycleAsIs.tla: the inner call may
+\* Environment: the inner call may
 \* return Ready (ok or error), return Pending, or unwind; a pending future may
 \* complete, unwind inside a poll, or be dropped at any point, including
 \* before its first poll (a sibling field panicking in the same poll).
@@ -158,7 +158,7 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 ----------------------------------------------------------------------------
-\* The as-is model's properties, unchanged.
+\* Properties.
 EndedOnce == step = "done" => ends = 1
 NoDoubleEnd == ends <= 1
 CancelledIffAbandoned ==

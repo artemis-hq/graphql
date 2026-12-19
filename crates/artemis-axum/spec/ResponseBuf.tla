@@ -13,24 +13,12 @@
 \*   panicking after `JsonSink` already flushed >= 1 chunk into `RESPONSE_BUF`),
 \*   caught by `catch_unwind` or `tower_http::catch_panic::CatchPanicLayer`
 \*
-\* As-is (`Fixed = FALSE`, `asis/ResponseBufAsIs.cfg`):
-\* `encode_response_bytes` relies solely on `buf.split()` at the end of the
-\* function and never clears `RESPONSE_BUF` on unwind or before writing.
-\* If `write_json_bytes` panics after chunk 0:
-\* - `RefMut` drops without poisoning and leaves partial JSON bytes in `buf`
-\*   (`IdleSlabIsEmpty` violated) and any > 64 KiB capacity retained in TLS
-\*   (`IdleSlabBounded` violated).
-\* - Every subsequent response on that thread prepends the leftover partial
-\*   bytes (`NoCorruptedOutput` violated), both on the slab path and on the
-\*   chunk-1 overflow path!
-\*
-\* Fixed (`Fixed = TRUE`, `ResponseBuf.cfg`):
 \* An explicit `SlabGuard` RAII guard wraps `&mut BytesMut` and in `Drop`
 \* (running on both normal return and panic unwind) calls `buf.clear()` and
 \* resets `*buf = BytesMut::new()` whenever `buf.capacity() > RESPONSE_SLAB_MAX_RETAIN`.
 EXTENDS Naturals
 
-CONSTANTS Fixed, MaxCalls
+CONSTANTS MaxCalls
 
 VARIABLES
     slabState,        \* "uninit" | "ready"
@@ -166,13 +154,9 @@ PanicMidWrite ==
     /\ usingOverflow' = FALSE
     /\ currentChunks' = 0
     /\ dirtyPrefix' = FALSE
-    /\ IF Fixed THEN
-           \* `SlabGuard::drop` clears `buf` and releases any > 64 KiB slab.
-           /\ slabLen' = 0
-           /\ slabCap' = IF slabCap = "oversized" THEN "zero" ELSE slabCap
-       ELSE
-           \* As-is: `RefMut` drops without clearing `buf` or shrinking capacity!
-           UNCHANGED <<slabLen, slabCap>>
+    \* `SlabGuard::drop` clears `buf` and releases any > 64 KiB slab.
+    /\ slabLen' = 0
+    /\ slabCap' = IF slabCap = "oversized" THEN "zero" ELSE slabCap
     /\ UNCHANGED <<slabState, corruptedOutput, reentrantUsed, callsDone>>
 
 \* Normal completion of `encode_response_bytes` (`response.rs:175-183`).
@@ -180,15 +164,8 @@ FinishEncode ==
     /\ callPhase = "writing"
     /\ currentChunks >= 1
     /\ corruptedOutput' = (corruptedOutput \/ dirtyPrefix)
-    /\ IF usingOverflow THEN
-           /\ IF Fixed THEN
-                  /\ slabLen' = 0
-                  /\ slabCap' = IF slabCap = "oversized" THEN "zero" ELSE slabCap
-              ELSE
-                  UNCHANGED <<slabLen, slabCap>>
-       ELSE
-           /\ slabLen' = 0
-           /\ slabCap' = IF slabCap = "oversized" THEN "zero" ELSE slabCap
+    /\ slabLen' = 0
+    /\ slabCap' = IF slabCap = "oversized" THEN "zero" ELSE slabCap
     /\ borrowed' = FALSE
     /\ callPhase' = "idle"
     /\ usingOverflow' = FALSE

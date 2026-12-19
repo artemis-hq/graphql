@@ -3,7 +3,7 @@
 \* active subscription, close-frame, and stash lifecycles
 \* (`crates/artemis-test/src/ws/mod.rs`).
 \*
-\* Fixes all bugs surfaced by `asis/WsSocketAsIs.tla`:
+\* Fixes the bugs the pre-fix model (git history) surfaced:
 \* - W-16 (Bug 4a): `send_message` checks `endpoints.client_gone()` BEFORE
 \*   mutating `subscribed`.
 \* - W-17 (Bug 4b): `subscribed` decrements on consumed `complete`/`error`

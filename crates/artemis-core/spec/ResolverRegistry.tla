@@ -1,8 +1,7 @@
 -------------------------- MODULE ResolverRegistry --------------------------
 \* Model of the explicit `ResolverRegistry` entry machine and `@stream` lookup
-\* precedence (`crates/artemis-core/src/resolver.rs`, `src/executor.rs`,
-\* `src/incremental/exec.rs`, `crates/artemis-server/src/builder.rs`).
-\* The as-is model that surfaced the bugs is `asis/ResolverRegistryAsIs.tla`.
+\* precedence (`crates/artemis-core/src/resolver.rs`, `src/executor/`,
+\* `src/incremental/exec.rs`, `crates/artemis-server/src/builder/`).
 \*
 \* Each `(TypeName, FieldName)` slot in a `ResolverRegistry` is a single
 \* `FieldEntry` (discriminant `FieldEntryKind`: `"Empty" | "Field" | "ListStream"`),
@@ -241,8 +240,7 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
-\* Invariants (all properties from `ResolverRegistryAsIs.tla`, restated on the
-\* explicit single-entry state)
+\* Invariants
 
 EntryMatchesLatest ==
     /\ (schemaKind = "ListStream") <=> (schemaLatestKind = "list_stream")

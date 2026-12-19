@@ -11,8 +11,6 @@
 \*   "gql"   application/graphql-response+json
 \*   "json"  application/json
 \*   "none"  406 Not Acceptable
-\* The as-is table (graphiql::wants_page + ResponseFormat::negotiate) is
-\* asis/NegotiationAsIs.tla.
 \*
 \* An Accept header is abstracted to which of seven ranges it lists and with
 \* which q (-1 = not listed; 0, 1, 2 = qualities in increasing order):
@@ -98,7 +96,7 @@ Next == UNCHANGED vars
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
-\* Same properties as asis/NegotiationAsIs.tla.
+\* Properties.
 QOf(c) == CASE c = "gql" -> Gql[1] [] c = "json" -> Json[1] [] c = "sse" -> SseQ
            [] c = "multipart" -> MixedQ [] OTHER -> htmlR
 MaxQ == IF Gql[1] > Json[1] THEN Gql[1] ELSE Json[1]

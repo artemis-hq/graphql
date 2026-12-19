@@ -15,30 +15,20 @@
 \* is one atomic step of the model; what can interleave is the loop's
 \* points of suspension.
 \*
-\* `RT(p, e)` is `record_transition` (src/incremental/lifecycle.rs), pinned
-\* row by row by `lifecycle::tests::record_table_is_pinned`. Every record
+\* `RT(p, e)` is `record_transition` (src/incremental/lifecycle.rs). Every record
 \* phase change goes through it; a pair the table does not define (the
 \* code's `expect`/`panic!`) sets `G.err` (a panic in the publisher).
 \*
-\* `Fixes = FALSE` (asis/PublisherAsIs.cfg) is the code as PR #39 wrote it;
-\* `Fixes = TRUE` (Publisher.cfg) is the code after this pass. The fixes
-\* are marked `IF Fixes` where they apply:
-\*   I-1  tasks of records cancelled after they were started are not run
-\*        (`task_future` panicked on the missing record);
-\*   I-2  `cancel_descendants` only cancels streams not yet announced (an
-\*        announced stream whose sibling parent failed lost its
-\*        `completed`);
-\*   I-3  the best id for a grouped field set is a fragment still executing
-\*        (data was delivered under an id that had completed with errors);
-\*   I-4  `add_records` links every grouped field set to its fragments
-\*        before attaching any (a nested fragment listed before its parent's
-\*        fields was promoted to the root: announced with its parent,
-\*        delivered before it, and not cancelled when it failed);
-\*   I-5  a fragment that fails before it is announced is announced and
-\*        completed with the errors once its parent completes, as
-\*        graphql-js does ("Announces a nested fragment before completing
-\*        its shared failure"), instead of vanishing (the new
-\*        `RecordPhase::Failed`).
+\* Key invariants enforced by the graph machine:
+\*   I-1  tasks of records cancelled after they were started are not run;
+\*   I-2  `cancel_descendants` only cancels streams not yet announced;
+\*   I-3  the best id for a grouped field set is a fragment still executing;
+\*   I-4  `add_records` links every grouped field set to its fragments before
+\*        attaching any;
+\*   I-5  a fragment that fails before it is announced enters
+\*        `RecordPhase::Failed` and is announced and completed with errors once
+\*        its parent completes, as graphql-js does ("Announces a nested
+\*        fragment before completing its shared failure").
 \*
 \* PR #42 (re-derived for this model, PR #43):
 \*   - `start_and_poll_task` starts a released unit and polls it once in
@@ -68,14 +58,13 @@
 \*     poll. Dropping the stream after receiving `hasNext: false` (or the
 \*     single `InitialComplete` payload) therefore sees `Completed` and
 \*     already-ended hooks (`DropAfterDone`), never `on_request_cancelled`
-\*     (`NoCancelAfterLastPayload`, `HookAgrees`). `PT` is pinned row by row
-\*     across all 30 `(PublisherPhase, PublisherEvent)` pairs by
-\*     `lifecycle::tests::publisher_table_is_pinned`; `PhaseAgrees` checks
+\*     (`NoCancelAfterLastPayload`, `HookAgrees`). `PT` covers all 30
+\*     `(PublisherPhase, PublisherEvent)` pairs; `PhaseAgrees` checks
 \*     the phase against the loop.
 \*   - The fragment table is keyed by name here; the code's dense
 \*     `Vec<Option<Fragment>>` indexed by discovery key (filled out of key
 \*     order when a unit that recorded a fragment finishes after a later
-\*     one) is pinned by `tests/incremental_equivalence.rs`
+\*     one) is pinned by `tests/incremental/equivalence.rs`
 \*     (`fragments_recorded_out_of_key_order`).
 \*
 \* Scenarios. `sc` is chosen once, in Init, among query shapes that each
@@ -107,7 +96,7 @@
 \* erroring source end the stream alike).
 EXTENDS Naturals, Sequences, FiniteSets
 
-CONSTANTS Fixes, MaxBatches
+CONSTANTS MaxBatches
 
 AllFrags == {"P", "F", "F2", "A", "B", "D", "Q", "F1"}
 AllGroups == {"gP", "gF", "gA", "gB", "gC", "gL", "gBad", "gD", "gQ"}
@@ -170,23 +159,22 @@ MayFail(sc) ==
 
 \* ---------------------------------------------------------------------------
 \* record_transition (src/incremental/lifecycle.rs); "invalid" is None.
-\* "Failed" (I-5) exists only in the fixed table.
 
 RT(p, e) ==
     CASE p = "Pending" /\ e = "Release" -> "Executing"
       [] p = "Executing" /\ e = "Settle" -> "Settled"
       [] p \in {"Executing", "Settled"} /\ e = "Deliver" -> "Delivered"
       [] p = "Executing" /\ e = "Fail" -> "Errored"
-      [] Fixes /\ p = "Pending" /\ e = "Fail" -> "Failed"
-      [] Fixes /\ p = "Failed" /\ e = "Release" -> "Errored"
+      [] p = "Pending" /\ e = "Fail" -> "Failed"
+      [] p = "Failed" /\ e = "Release" -> "Errored"
       [] p \in {"Pending", "Executing", "Settled"} /\ e = "Cancel" -> "Cancelled"
-      [] Fixes /\ p = "Failed" /\ e = "Cancel" -> "Cancelled"
+      [] p = "Failed" /\ e = "Cancel" -> "Cancelled"
       [] p \in {"Delivered", "Errored", "Cancelled"} /\ e = "Cancel" -> p
       [] OTHER -> "invalid"
 
 \* publisher_transition (src/incremental/lifecycle.rs); "invalid" is None
 \* (`emit_with` / `finish_with` / `Drop` panic on it). `Panic` is also modeled
-\* in `asis/PublisherHooksAsIs.tla` and `HookClose.tla`.
+\* in `HookClose.tla`.
 PT(p, e) ==
     CASE p = "Initial" /\ e = "InitialWithPending" -> "Outstanding"
       [] p = "Outstanding" /\ e = "Payload" -> "Outstanding"
@@ -255,7 +243,7 @@ Task(t, n) == [t |-> t, n |-> n]
 TaskLive(G, k) ==
     IF k.t = "G" THEN G.gph[k.n] = "Executing" ELSE G.sph[k.n] = "Executing"
 
-RECURSIVE AddFrags(_, _, _, _), AddRest(_, _, _, _), AddGroup(_, _, _),
+RECURSIVE AddFrags(_, _, _, _),
           LinkGroups(_, _, _), PlaceRest(_, _, _, _), PlaceGroup(_, _, _),
           LinkGroup(_, _, _), LinkFrags(_, _, _), AttachAll(_, _, _),
           AddStream(_, _, _, _), StreamParents(_, _, _),
@@ -273,16 +261,13 @@ AnyLive(G, fs) == IF fs = <<>> THEN FALSE
 AnyIs(G, fs, p) == IF fs = <<>> THEN FALSE
                    ELSE G.fph[Head(fs)] = p \/ AnyIs(G, Tail(fs), p)
 
-\* add_records: fragments first (detached), then the rest in order.
-\* As is, each grouped field set is linked and attached in turn (add_group);
-\* with I-4 every grouped field set is linked first, then the grouped field
-\* sets are placed and the streams added, in their original order.
+\* add_records: fragments first (detached), then every grouped field set is
+\* linked (I-4), then the grouped field sets are placed and the streams added,
+\* in their original order.
 AddRecords(sc, G, recs, owner) ==
     LET ownerFrags == IF owner = None THEN <<>> ELSE GF(sc, owner)
         G1 == AddFrags(sc, G, recs, ownerFrags)
-    IN IF Fixes
-       THEN PlaceRest(sc, LinkGroups(sc, G1, recs), recs, ownerFrags)
-       ELSE AddRest(sc, G1, recs, ownerFrags)
+    IN PlaceRest(sc, LinkGroups(sc, G1, recs), recs, ownerFrags)
 
 AddFrags(sc, G, recs, ownerFrags) ==
     IF recs = <<>> THEN G
@@ -294,14 +279,6 @@ AddFrags(sc, G, recs, ownerFrags) ==
                                                ELSE ownerFrags[1]]
                    ELSE G
          IN AddFrags(sc, G1, Tail(recs), ownerFrags)
-
-AddRest(sc, G, recs, ownerFrags) ==
-    IF recs = <<>> THEN G
-    ELSE LET r == Head(recs)
-             G1 == CASE r.t = "G" -> AddGroup(sc, G, r.n)
-                     [] r.t = "S" -> AddStream(sc, G, r.n, ownerFrags)
-                     [] OTHER -> G
-         IN AddRest(sc, G1, Tail(recs), ownerFrags)
 
 \* add_group's first half: push the group, count it on its fragments.
 LinkGroup(sc, G, x) ==
@@ -324,8 +301,6 @@ PlaceGroup(sc, G, x) ==
        ELSE IF AnyIs(G1, fs, "Executing")
             THEN [StepG(G1, x, "Release") EXCEPT !.toStart = Append(@, Task("G", x))]
             ELSE G1
-
-AddGroup(sc, G, x) == PlaceGroup(sc, LinkGroup(sc, G, x), x)
 
 LinkGroups(sc, G, recs) ==
     IF recs = <<>> THEN G
@@ -404,7 +379,7 @@ BestId(sc, G, fs, key, best, len) ==
     IF fs = <<>> THEN best
     ELSE LET o == Head(fs)
              ok == o /= key /\ Known(G, o) /\ G.id[o] /\ FLen(sc, o) > len
-                   /\ (Fixes => G.fph[o] = "Executing")
+                   /\ G.fph[o] = "Executing"
          IN IF ok THEN BestId(sc, G, Tail(fs), key, o, FLen(sc, o))
             ELSE BestId(sc, G, Tail(fs), key, best, len)
 
@@ -419,7 +394,7 @@ DeliverSettled(sc, G, xs, key) ==
 ReleaseKids(sc, G, ks) ==
     IF ks = <<>> THEN G
     ELSE ReleaseKids(sc,
-            IF G.fph[Head(ks)] = "Pending" \/ (Fixes /\ G.fph[Head(ks)] = "Failed")
+            IF G.fph[Head(ks)] \in {"Pending", "Failed"}
             THEN ReleaseFragment(sc, G, Head(ks)) ELSE G,
             Tail(ks))
 ReleaseKidStreams(sc, G, ks) ==
@@ -442,8 +417,7 @@ FailFragment(sc, G, f) ==
     ELSE IF G.fph[f] = "Executing"
          THEN CancelDescendants(sc, Emit(StepF(G, f, "Fail"), Entry("completed", f, "-", TRUE)), f)
     ELSE IF G.fph[f] = "Pending"
-         THEN IF Fixes THEN CancelDescendants(sc, StepF(G, f, "Fail"), f)
-              ELSE CancelFragment(sc, G, f)
+         THEN CancelDescendants(sc, StepF(G, f, "Fail"), f)
     ELSE G
 
 \* cancel_fragment
@@ -464,7 +438,7 @@ CancelKids(sc, G, ks) ==
 CancelKidStreams(sc, G, ks) ==
     IF ks = <<>> THEN G
     ELSE LET x == Head(ks)
-             cancel == ~AnyLive(G, G.spar[x]) /\ (Fixes => G.sph[x] = "Pending")
+             cancel == ~AnyLive(G, G.spar[x]) /\ G.sph[x] = "Pending"
          IN CancelKidStreams(sc,
                 IF cancel /\ Live(G.sph[x]) THEN [StepS(G, x, "Cancel") EXCEPT !.srec[x] = FALSE] ELSE G,
                 Tail(ks))
@@ -620,7 +594,7 @@ StartAndPoll ==
     /\ s.pc = "start"
     /\ s.G.toStart /= <<>>
     /\ LET G0 == s.G
-           ks == IF Fixes THEN SelectSeq(G0.toStart, LAMBDA k : TaskLive(G0, k)) ELSE G0.toStart
+           ks == SelectSeq(G0.toStart, LAMBDA k : TaskLive(G0, k))
            G1 == [TakeAll(G0, ks) EXCEPT !.toStart = <<>>]
            run == s.running \o ks
        IN \E sel \in SUBSET (1..Len(run)) :

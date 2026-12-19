@@ -9,7 +9,6 @@
 \* Governed by `join_transition(phase, event)` in `crates/artemis-server/src/join.rs`
 \* (pinned row-for-row across all 3 x 5 = 15 pairs by
 \* `join::tests::join_transition_agrees_with_spec_on_every_pair`).
-\* The as-is model before this pass is `asis/JoinAllFuturesAsIs.tla`.
 \*
 \* Key structural guarantees modeled:
 \*   - `Running { ... }` is moved out via `std::mem::replace(this, Self::Completed)`
