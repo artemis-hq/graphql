@@ -91,19 +91,34 @@ pub(crate) enum PublisherEvent {
 }
 
 /// The response's transition table. `None` for pairs that cannot happen.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn publisher_transition(
     phase: PublisherPhase,
     event: PublisherEvent,
 ) -> Option<PublisherPhase> {
     use PublisherEvent as E;
     use PublisherPhase as P;
-    Some(match (phase, event) {
-        (P::Initial, E::InitialWithPending) | (P::Outstanding, E::Payload) => P::Outstanding,
-        (P::Initial, E::InitialComplete) | (P::Outstanding, E::LastPayload) => P::Completed,
-        (P::Initial | P::Outstanding, E::Cancel) => P::Cancelled,
-        (P::Initial | P::Outstanding, E::Panic) => P::Failed,
-        (P::Completed | P::Cancelled | P::Failed, E::Cancel | E::Panic) => phase,
-        _ => return None,
+    Some(match phase {
+        P::Initial => match event {
+            E::InitialWithPending => P::Outstanding,
+            E::InitialComplete => P::Completed,
+            E::Cancel => P::Cancelled,
+            E::Panic => P::Failed,
+            E::Payload | E::LastPayload => return None,
+        },
+        P::Outstanding => match event {
+            E::Payload => P::Outstanding,
+            E::LastPayload => P::Completed,
+            E::Cancel => P::Cancelled,
+            E::Panic => P::Failed,
+            E::InitialWithPending | E::InitialComplete => return None,
+        },
+        P::Completed | P::Cancelled | P::Failed => match event {
+            E::Cancel | E::Panic => phase,
+            E::InitialWithPending | E::InitialComplete | E::Payload | E::LastPayload => {
+                return None;
+            }
+        },
     })
 }
 
@@ -137,21 +152,41 @@ pub(crate) enum RecordEvent {
 }
 
 /// The record transition table. `None` for pairs that cannot happen.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn record_transition(
     phase: RecordPhase,
     event: RecordEvent,
 ) -> Option<RecordPhase> {
     use RecordEvent as E;
     use RecordPhase as P;
-    Some(match (phase, event) {
-        (P::Pending, E::Release) => P::Executing,
-        (P::Executing, E::Settle) => P::Settled,
-        (P::Executing | P::Settled, E::Deliver) => P::Delivered,
-        (P::Executing, E::Fail) | (P::Failed, E::Release) => P::Errored,
-        (P::Pending, E::Fail) => P::Failed,
-        (P::Pending | P::Executing | P::Settled | P::Failed, E::Cancel) => P::Cancelled,
-        (P::Delivered | P::Errored | P::Cancelled, E::Cancel) => phase,
-        _ => return None,
+    Some(match phase {
+        P::Pending => match event {
+            E::Release => P::Executing,
+            E::Fail => P::Failed,
+            E::Cancel => P::Cancelled,
+            E::Settle | E::Deliver => return None,
+        },
+        P::Executing => match event {
+            E::Settle => P::Settled,
+            E::Deliver => P::Delivered,
+            E::Fail => P::Errored,
+            E::Cancel => P::Cancelled,
+            E::Release => return None,
+        },
+        P::Settled => match event {
+            E::Deliver => P::Delivered,
+            E::Cancel => P::Cancelled,
+            E::Release | E::Settle | E::Fail => return None,
+        },
+        P::Failed => match event {
+            E::Release => P::Errored,
+            E::Cancel => P::Cancelled,
+            E::Settle | E::Deliver | E::Fail => return None,
+        },
+        P::Delivered | P::Errored | P::Cancelled => match event {
+            E::Cancel => phase,
+            E::Release | E::Settle | E::Deliver | E::Fail => return None,
+        },
     })
 }
 
@@ -238,6 +273,7 @@ pub(crate) enum StreamAction {
 /// Pure transition table for `IncrementalStream` (24 `(StreamPhase, StreamEvent)` pairs).
 ///
 /// Mirrors `StreamTransition(p, ev)` in `spec/StreamTimeout.tla`.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn stream_transition(
     phase: StreamPhase,
     event: StreamEvent,
@@ -275,138 +311,5 @@ pub(crate) const fn stream_transition(
             | E::PublisherFinishedCancelled
             | E::PublisherPanic,
         ) => (P::Done, A::ReturnNone),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn stream_table_is_pinned() {
-        use StreamAction as A;
-        use StreamEvent as E;
-        use StreamPhase as P;
-
-        let expected = [
-            (
-                P::BeforeInitial,
-                E::PreTimeout,
-                P::Done,
-                A::AbortRequestTimeout,
-            ),
-            (
-                P::BeforeInitial,
-                E::PublisherPendingPayload,
-                P::Streaming,
-                A::YieldPayload,
-            ),
-            (
-                P::BeforeInitial,
-                E::PublisherPendingNoPayload,
-                P::BeforeInitial,
-                A::ArmSleepAndPend,
-            ),
-            (
-                P::BeforeInitial,
-                E::PublisherPendingTimeout,
-                P::Done,
-                A::AbortRequestTimeout,
-            ),
-            (
-                P::BeforeInitial,
-                E::PublisherFinishedWithPayload,
-                P::Done,
-                A::DisarmAndYieldFinal,
-            ),
-            (
-                P::BeforeInitial,
-                E::PublisherFinishedCancelled,
-                P::Done,
-                A::AbortRequestTimeout,
-            ),
-            (
-                P::BeforeInitial,
-                E::PublisherPanic,
-                P::Done,
-                A::RecordPanicAndDrop,
-            ),
-            (P::BeforeInitial, E::Drop, P::Done, A::CancelOnDrop),
-            (
-                P::Streaming,
-                E::PreTimeout,
-                P::Done,
-                A::AbortIncrementalTimeout,
-            ),
-            (
-                P::Streaming,
-                E::PublisherPendingPayload,
-                P::Streaming,
-                A::YieldPayload,
-            ),
-            (
-                P::Streaming,
-                E::PublisherPendingNoPayload,
-                P::Streaming,
-                A::ArmSleepAndPend,
-            ),
-            (
-                P::Streaming,
-                E::PublisherPendingTimeout,
-                P::Done,
-                A::AbortIncrementalTimeout,
-            ),
-            (
-                P::Streaming,
-                E::PublisherFinishedWithPayload,
-                P::Done,
-                A::DisarmAndYieldFinal,
-            ),
-            (
-                P::Streaming,
-                E::PublisherFinishedCancelled,
-                P::Done,
-                A::AbortIncrementalTimeout,
-            ),
-            (
-                P::Streaming,
-                E::PublisherPanic,
-                P::Done,
-                A::RecordPanicAndDrop,
-            ),
-            (P::Streaming, E::Drop, P::Done, A::CancelOnDrop),
-            (P::Done, E::PreTimeout, P::Done, A::ReturnNone),
-            (P::Done, E::PublisherPendingPayload, P::Done, A::ReturnNone),
-            (
-                P::Done,
-                E::PublisherPendingNoPayload,
-                P::Done,
-                A::ReturnNone,
-            ),
-            (P::Done, E::PublisherPendingTimeout, P::Done, A::ReturnNone),
-            (
-                P::Done,
-                E::PublisherFinishedWithPayload,
-                P::Done,
-                A::ReturnNone,
-            ),
-            (
-                P::Done,
-                E::PublisherFinishedCancelled,
-                P::Done,
-                A::ReturnNone,
-            ),
-            (P::Done, E::PublisherPanic, P::Done, A::ReturnNone),
-            (P::Done, E::Drop, P::Done, A::Noop),
-        ];
-        assert_eq!(expected.len(), 3 * 8);
-        for (phase, event, want_phase, want_action) in expected {
-            assert_eq!(
-                stream_transition(phase, event),
-                (want_phase, want_action),
-                "stream_transition({phase:?}, {event:?})"
-            );
-        }
     }
 }

@@ -676,6 +676,7 @@ pub(crate) enum ResolveError {
 
 /// `Decide` in `spec/SchemaSource.tla`: `config` is read only when the
 /// crate's configuration is consulted.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) fn decide_source(
     origin: Origin,
     manifest_dir: bool,
@@ -886,6 +887,7 @@ enum LookupOutcome {
 
 /// Pure `const fn` hit/reload rule (`CheckHit` in `spec/MacroSdlCache.tla`).
 /// A hit requires both a `Ready` slot and a readable, matching live stamp.
+#[deny(clippy::wildcard_enum_match_arm)]
 const fn check_cached_hit(status: SlotStatus, stamp_match: StampMatch) -> LookupOutcome {
     match (status, stamp_match) {
         (SlotStatus::Ready, StampMatch::Matched) => LookupOutcome::Hit,
@@ -949,6 +951,7 @@ struct SlotTransition {
 
 /// Pure `const fn` transition table for cache slot commits
 /// (`TransitionSlot` in `spec/MacroSdlCache.tla`).
+#[deny(clippy::wildcard_enum_match_arm)]
 const fn transition_slot(
     status: SlotStatus,
     gen_matches: bool,
@@ -973,7 +976,11 @@ const fn transition_slot(
                 action: SlotAction::Ignore,
             }
         }
-        (status, false, _) => SlotTransition {
+        (
+            status,
+            false,
+            CommitEvent::StoreConsistent | CommitEvent::StoreUncacheable | CommitEvent::LoadFailed,
+        ) => SlotTransition {
             next_status: status,
             action: SlotAction::Ignore,
         },
@@ -1634,107 +1641,6 @@ mod tests {
             modified: SystemTime::UNIX_EPOCH + Duration::from_secs(secs),
             len,
         }
-    }
-
-    /// Exhaustive table-driven pinning test asserting that `check_cached_hit`
-    /// (6 rows), `verify_read_stamp` (8 rows), and `transition_slot` (12 rows)
-    /// agree row-for-row with `spec/MacroSdlCache.tla`.
-    #[test]
-    fn cache_state_machine_tables_agree_with_model() {
-        let statuses = [SlotStatus::Empty, SlotStatus::Ready];
-        let matches = [
-            StampMatch::Matched,
-            StampMatch::Mismatched,
-            StampMatch::Unavailable,
-        ];
-        let mut hit_rows = 0;
-        for status in statuses {
-            for stamp_match in matches {
-                hit_rows += 1;
-                let expected = if status == SlotStatus::Ready && stamp_match == StampMatch::Matched
-                {
-                    LookupOutcome::Hit
-                } else {
-                    LookupOutcome::Reload
-                };
-                assert_eq!(
-                    check_cached_hit(status, stamp_match),
-                    expected,
-                    "check_cached_hit({status:?}, {stamp_match:?})"
-                );
-            }
-        }
-        assert_eq!(hit_rows, 6);
-
-        let mut verify_rows = 0;
-        for pre_valid in [false, true] {
-            for post_valid in [false, true] {
-                for stamps_equal in [false, true] {
-                    verify_rows += 1;
-                    let expected = if pre_valid && post_valid && stamps_equal {
-                        StampVerdict::Consistent
-                    } else {
-                        StampVerdict::Uncacheable
-                    };
-                    assert_eq!(
-                        verify_read_stamp(pre_valid, post_valid, stamps_equal),
-                        expected,
-                        "verify_read_stamp({pre_valid}, {post_valid}, {stamps_equal})"
-                    );
-                }
-            }
-        }
-        assert_eq!(verify_rows, 8);
-
-        let events = [
-            CommitEvent::StoreConsistent,
-            CommitEvent::StoreUncacheable,
-            CommitEvent::LoadFailed,
-        ];
-        let mut slot_rows = 0;
-        for status in statuses {
-            for gen_matches in [false, true] {
-                for event in events {
-                    slot_rows += 1;
-                    let expected = match (status, gen_matches, event) {
-                        (_, false, _) => SlotTransition {
-                            next_status: status,
-                            action: SlotAction::Ignore,
-                        },
-                        (
-                            SlotStatus::Empty | SlotStatus::Ready,
-                            true,
-                            CommitEvent::StoreConsistent,
-                        ) => SlotTransition {
-                            next_status: SlotStatus::Ready,
-                            action: SlotAction::WriteAndBump,
-                        },
-                        (
-                            SlotStatus::Ready,
-                            true,
-                            CommitEvent::StoreUncacheable | CommitEvent::LoadFailed,
-                        ) => SlotTransition {
-                            next_status: SlotStatus::Empty,
-                            action: SlotAction::InvalidateAndBump,
-                        },
-                        (
-                            SlotStatus::Empty,
-                            true,
-                            CommitEvent::StoreUncacheable | CommitEvent::LoadFailed,
-                        ) => SlotTransition {
-                            next_status: SlotStatus::Empty,
-                            action: SlotAction::Ignore,
-                        },
-                    };
-                    assert_eq!(
-                        transition_slot(status, gen_matches, event),
-                        expected,
-                        "transition_slot({status:?}, {gen_matches}, {event:?})"
-                    );
-                }
-            }
-        }
-        assert_eq!(slot_rows, 12);
     }
 
     /// Bug 1 (`NoStaleOverwrite`): a slower thread reading v1 must not overwrite

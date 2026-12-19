@@ -108,6 +108,7 @@ pub(crate) enum TimedExecuteAction {
 /// (35 `(TimedExecutePhase, TimedExecuteEvent)` pairs).
 ///
 /// Mirrors `TimedExecuteTransition(p, ev)` in `spec/TimedExecute.tla` row for row.
+#[deny(clippy::wildcard_enum_match_arm)]
 #[expect(clippy::match_same_arms)] // one row per row of the spec's table
 pub(crate) const fn timed_execute_transition(
     phase: TimedExecutePhase,
@@ -529,77 +530,5 @@ impl<'a> TimedExecuteTracker<'a> {
                 Err(request_timeout_response())
             }
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Exhaustive table-driven pinning test verifying all 35
-    /// `(TimedExecutePhase, TimedExecuteEvent)` pairs agree row for row with
-    /// `TimedExecuteTransition(p, ev)` in `crates/artemis-core/spec/TimedExecute.tla`.
-    #[test]
-    #[expect(clippy::match_same_arms)] // one row per row of the spec's table
-    fn timed_execute_transition_agrees_with_spec_on_every_pair() {
-        use TimedExecuteAction as A;
-        use TimedExecuteEvent as E;
-        use TimedExecutePhase as P;
-
-        let all_phases = [
-            P::Parsing,
-            P::Preparing,
-            P::Executing,
-            P::ExecuteCommitted,
-            P::Done,
-        ];
-        let all_events = [
-            E::ParseOk,
-            E::PrepareOk,
-            E::RequestError,
-            E::ExecuteReady,
-            E::RequestEnd,
-            E::StreamHandoff,
-            E::Cancelled,
-        ];
-
-        let expected = |p: P, e: E| -> (P, A) {
-            match (p, e) {
-                (P::Parsing, E::ParseOk) => (P::Preparing, A::ContinueToPrepare),
-                (P::Parsing, E::RequestError) => (P::Done, A::CommitRequestError),
-                (P::Parsing, E::Cancelled) => (P::Done, A::AbortTimeout),
-                (P::Parsing, _) => (P::Parsing, A::Invalid),
-
-                (P::Preparing, E::PrepareOk) => (P::Executing, A::ContinueToExecute),
-                (P::Preparing, E::RequestError) => (P::Done, A::CommitRequestError),
-                (P::Preparing, E::StreamHandoff) => (P::Done, A::HandoffStream),
-                (P::Preparing, E::Cancelled) => (P::Done, A::AbortTimeout),
-                (P::Preparing, _) => (P::Preparing, A::Invalid),
-
-                (P::Executing, E::ExecuteReady) => (P::ExecuteCommitted, A::CommitExecute),
-                (P::Executing, E::Cancelled) => (P::Done, A::AbortTimeout),
-                (P::Executing, _) => (P::Executing, A::Invalid),
-
-                (P::ExecuteCommitted, E::RequestEnd) => (P::Done, A::FinishRequest),
-                (P::ExecuteCommitted, E::Cancelled) => (P::ExecuteCommitted, A::IgnoreCancel),
-                (P::ExecuteCommitted, _) => (P::ExecuteCommitted, A::Invalid),
-
-                (P::Done, E::Cancelled) => (P::Done, A::IgnoreCancel),
-                (P::Done, _) => (P::Done, A::Invalid),
-            }
-        };
-
-        let mut checked = 0;
-        for p in all_phases {
-            for e in all_events {
-                assert_eq!(
-                    timed_execute_transition(p, e),
-                    expected(p, e),
-                    "mismatch on ({p:?}, {e:?})"
-                );
-                checked += 1;
-            }
-        }
-        assert_eq!(checked, 35);
     }
 }

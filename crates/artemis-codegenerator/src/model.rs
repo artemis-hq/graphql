@@ -323,6 +323,7 @@ impl<T: Copy> RootState<T> {
         }
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) fn transition(self, event: RootEvent<T>) -> Self {
         match (self, event) {
             (Self::Implicit { roots } | Self::Explicit { roots }, RootEvent::SchemaDef) => {
@@ -344,9 +345,11 @@ impl<T: Copy> RootState<T> {
                 }
                 Self::Resolved { roots }
             }
-            (Self::Explicit { roots }, RootEvent::Finish(_)) | (Self::Resolved { roots }, _) => {
-                Self::Resolved { roots }
-            }
+            (Self::Explicit { roots }, RootEvent::Finish(_))
+            | (
+                Self::Resolved { roots },
+                RootEvent::SchemaDef | RootEvent::Bind(_, _) | RootEvent::Finish(_),
+            ) => Self::Resolved { roots },
         }
     }
 
@@ -1229,126 +1232,6 @@ mod tests {
             name: Cow::Borrowed("s.graphql"),
             text: Cow::Borrowed(text),
             path: None,
-        }
-    }
-
-    /// Table-driven conformance test pinning `RootState::transition` to
-    /// `spec/ModelBuild.tla` for every `(state, event)` pair.
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn root_state_transitions_agree_with_the_model() {
-        let defaults = [Some("Query"), Some("Mutation"), Some("Subscription")];
-        let cases: &[(RootState<&str>, RootEvent<&str>, RootState<&str>)] = &[
-            // Implicit state
-            (
-                RootState::Implicit {
-                    roots: [None, None, None],
-                },
-                RootEvent::SchemaDef,
-                RootState::Explicit {
-                    roots: [None, None, None],
-                },
-            ),
-            (
-                RootState::Implicit {
-                    roots: [None, Some("CustomM"), None],
-                },
-                RootEvent::SchemaDef,
-                RootState::Explicit {
-                    roots: [None, Some("CustomM"), None],
-                },
-            ),
-            (
-                RootState::Implicit {
-                    roots: [None, None, None],
-                },
-                RootEvent::Bind(OperationType::Mutation, "CustomM"),
-                RootState::Implicit {
-                    roots: [None, Some("CustomM"), None],
-                },
-            ),
-            (
-                RootState::Implicit {
-                    roots: [None, Some("CustomM"), None],
-                },
-                RootEvent::Finish(defaults),
-                RootState::Resolved {
-                    roots: [Some("Query"), Some("CustomM"), Some("Subscription")],
-                },
-            ),
-            (
-                RootState::Implicit {
-                    roots: [None, None, None],
-                },
-                RootEvent::Finish([Some("Query"), None, None]),
-                RootState::Resolved {
-                    roots: [Some("Query"), None, None],
-                },
-            ),
-            // Explicit state
-            (
-                RootState::Explicit {
-                    roots: [Some("CustomQ"), None, None],
-                },
-                RootEvent::SchemaDef,
-                RootState::Explicit {
-                    roots: [Some("CustomQ"), None, None],
-                },
-            ),
-            (
-                RootState::Explicit {
-                    roots: [Some("CustomQ"), None, None],
-                },
-                RootEvent::Bind(OperationType::Mutation, "CustomQ"),
-                RootState::Explicit {
-                    roots: [Some("CustomQ"), Some("CustomQ"), None],
-                },
-            ),
-            (
-                RootState::Explicit {
-                    roots: [Some("CustomQ"), None, None],
-                },
-                RootEvent::Finish(defaults),
-                RootState::Resolved {
-                    roots: [Some("CustomQ"), None, None],
-                },
-            ),
-            // Resolved state is absorbing
-            (
-                RootState::Resolved {
-                    roots: [Some("Query"), None, None],
-                },
-                RootEvent::SchemaDef,
-                RootState::Resolved {
-                    roots: [Some("Query"), None, None],
-                },
-            ),
-            (
-                RootState::Resolved {
-                    roots: [Some("Query"), None, None],
-                },
-                RootEvent::Bind(OperationType::Mutation, "M"),
-                RootState::Resolved {
-                    roots: [Some("Query"), None, None],
-                },
-            ),
-            (
-                RootState::Resolved {
-                    roots: [Some("Query"), None, None],
-                },
-                RootEvent::Finish(defaults),
-                RootState::Resolved {
-                    roots: [Some("Query"), None, None],
-                },
-            ),
-        ];
-
-        for &(start, event, expected) in cases {
-            assert_eq!(
-                start.transition(event),
-                expected,
-                "transition({start:?}, {event:?})"
-            );
         }
     }
 

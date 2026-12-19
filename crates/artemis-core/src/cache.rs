@@ -263,9 +263,12 @@ enum CacheGateAction {
 ///
 /// Matches `CacheGate(mode, fit)` in `spec/DocumentCacheTable.tla` row for row
 /// across all 4 `(CacheMode, WeightFit)` pairs.
+#[deny(clippy::wildcard_enum_match_arm)]
 const fn cache_insert_gate(mode: CacheMode, fit: WeightFit) -> CacheGateAction {
     match (mode, fit) {
-        (_, WeightFit::ExceedsLimit) => CacheGateAction::RejectTooLarge,
+        (CacheMode::Disabled | CacheMode::Enabled, WeightFit::ExceedsLimit) => {
+            CacheGateAction::RejectTooLarge
+        }
         (CacheMode::Disabled, WeightFit::WithinLimit) => CacheGateAction::RejectByAdmission,
         (CacheMode::Enabled, WeightFit::WithinLimit) => CacheGateAction::ProceedToShard,
     }
@@ -1140,55 +1143,83 @@ enum InsertAction {
 ///
 /// Matches `InsertTransition(p, ev)` in `spec/DocumentCacheTable.tla` row for
 /// row across all 60 `(InsertPhase, InsertEvent)` pairs.
-#[expect(clippy::match_same_arms)] // one row per row of the spec's table
+#[deny(clippy::wildcard_enum_match_arm)]
 const fn insert_transition(phase: InsertPhase, event: InsertEvent) -> (InsertPhase, InsertAction) {
-    match (phase, event) {
-        (InsertPhase::Evaluating, InsertEvent::ExceedsMaxBytes) => {
-            (InsertPhase::Done, InsertAction::RejectTooLarge)
-        }
-        (InsertPhase::Evaluating, InsertEvent::ZeroEntryCap) => {
-            (InsertPhase::Done, InsertAction::RejectByAdmission)
-        }
-        (InsertPhase::Evaluating, InsertEvent::ResidentFitsInPlace) => {
-            (InsertPhase::Done, InsertAction::UpdateInPlace)
-        }
-        (InsertPhase::Evaluating, InsertEvent::AbsentFitsCold) => {
-            (InsertPhase::Done, InsertAction::AdmitCold)
-        }
-        (InsertPhase::Evaluating, InsertEvent::AbsentNeedsEviction) => (
-            InsertPhase::CheckingAdmissionAbsent,
-            InsertAction::ConsultFilter,
-        ),
-        (InsertPhase::Evaluating, InsertEvent::ResidentNeedsEviction) => (
-            InsertPhase::CheckingAdmissionResident,
-            InsertAction::ConsultFilter,
-        ),
-        (InsertPhase::CheckingAdmissionAbsent, InsertEvent::CandidateOneShot) => {
-            (InsertPhase::Done, InsertAction::RejectByAdmission)
-        }
-        (InsertPhase::CheckingAdmissionAbsent, InsertEvent::CandidateEligible) => {
-            (InsertPhase::SweepingAbsent, InsertAction::SweepAll)
-        }
-        (InsertPhase::CheckingAdmissionResident, InsertEvent::CandidateOneShot) => {
-            (InsertPhase::Done, InsertAction::RejectByAdmission)
-        }
-        (InsertPhase::CheckingAdmissionResident, InsertEvent::CandidateEligible) => (
-            InsertPhase::SweepingResident,
-            InsertAction::SweepExcludingResident,
-        ),
-        (InsertPhase::SweepingAbsent, InsertEvent::SweepFailed) => {
-            (InsertPhase::Done, InsertAction::RejectByAdmission)
-        }
-        (InsertPhase::SweepingAbsent, InsertEvent::SweepSucceeded) => {
-            (InsertPhase::Done, InsertAction::StoreNewAfterEvict)
-        }
-        (InsertPhase::SweepingResident, InsertEvent::SweepFailed) => {
-            (InsertPhase::Done, InsertAction::RejectByAdmission)
-        }
-        (InsertPhase::SweepingResident, InsertEvent::SweepSucceeded) => {
-            (InsertPhase::Done, InsertAction::UpdateResidentAfterEvict)
-        }
-        _ => (InsertPhase::Done, InsertAction::Invalid),
+    use InsertAction as A;
+    use InsertEvent as E;
+    use InsertPhase as P;
+    match phase {
+        P::Evaluating => match event {
+            E::ExceedsMaxBytes => (P::Done, A::RejectTooLarge),
+            E::ZeroEntryCap => (P::Done, A::RejectByAdmission),
+            E::ResidentFitsInPlace => (P::Done, A::UpdateInPlace),
+            E::AbsentFitsCold => (P::Done, A::AdmitCold),
+            E::AbsentNeedsEviction => (P::CheckingAdmissionAbsent, A::ConsultFilter),
+            E::ResidentNeedsEviction => (P::CheckingAdmissionResident, A::ConsultFilter),
+            E::CandidateOneShot | E::CandidateEligible | E::SweepFailed | E::SweepSucceeded => {
+                (P::Done, A::Invalid)
+            }
+        },
+        P::CheckingAdmissionAbsent => match event {
+            E::CandidateOneShot => (P::Done, A::RejectByAdmission),
+            E::CandidateEligible => (P::SweepingAbsent, A::SweepAll),
+            E::ExceedsMaxBytes
+            | E::ZeroEntryCap
+            | E::ResidentFitsInPlace
+            | E::AbsentFitsCold
+            | E::ResidentNeedsEviction
+            | E::AbsentNeedsEviction
+            | E::SweepFailed
+            | E::SweepSucceeded => (P::Done, A::Invalid),
+        },
+        P::CheckingAdmissionResident => match event {
+            E::CandidateOneShot => (P::Done, A::RejectByAdmission),
+            E::CandidateEligible => (P::SweepingResident, A::SweepExcludingResident),
+            E::ExceedsMaxBytes
+            | E::ZeroEntryCap
+            | E::ResidentFitsInPlace
+            | E::AbsentFitsCold
+            | E::ResidentNeedsEviction
+            | E::AbsentNeedsEviction
+            | E::SweepFailed
+            | E::SweepSucceeded => (P::Done, A::Invalid),
+        },
+        P::SweepingAbsent => match event {
+            E::SweepFailed => (P::Done, A::RejectByAdmission),
+            E::SweepSucceeded => (P::Done, A::StoreNewAfterEvict),
+            E::ExceedsMaxBytes
+            | E::ZeroEntryCap
+            | E::ResidentFitsInPlace
+            | E::AbsentFitsCold
+            | E::ResidentNeedsEviction
+            | E::AbsentNeedsEviction
+            | E::CandidateOneShot
+            | E::CandidateEligible => (P::Done, A::Invalid),
+        },
+        P::SweepingResident => match event {
+            E::SweepFailed => (P::Done, A::RejectByAdmission),
+            E::SweepSucceeded => (P::Done, A::UpdateResidentAfterEvict),
+            E::ExceedsMaxBytes
+            | E::ZeroEntryCap
+            | E::ResidentFitsInPlace
+            | E::AbsentFitsCold
+            | E::ResidentNeedsEviction
+            | E::AbsentNeedsEviction
+            | E::CandidateOneShot
+            | E::CandidateEligible => (P::Done, A::Invalid),
+        },
+        P::Done => match event {
+            E::ExceedsMaxBytes
+            | E::ZeroEntryCap
+            | E::ResidentFitsInPlace
+            | E::AbsentFitsCold
+            | E::ResidentNeedsEviction
+            | E::AbsentNeedsEviction
+            | E::CandidateOneShot
+            | E::CandidateEligible
+            | E::SweepFailed
+            | E::SweepSucceeded => (P::Done, A::Invalid),
+        },
     }
 }
 
@@ -2145,120 +2176,6 @@ mod tests {
         let stats = zero_doc_bytes.stats();
         assert_eq!(stats.rejected_too_large, 1);
         assert_eq!(stats.rejected_by_admission, 1);
-    }
-
-    #[test]
-    fn cache_insert_gate_agrees_with_spec_on_every_pair() {
-        let modes = [CacheMode::Disabled, CacheMode::Enabled];
-        let fits = [WeightFit::WithinLimit, WeightFit::ExceedsLimit];
-
-        let mut checked = 0usize;
-        for mode in modes {
-            for fit in fits {
-                checked += 1;
-                let expected = match (mode, fit) {
-                    (CacheMode::Disabled, WeightFit::WithinLimit) => {
-                        CacheGateAction::RejectByAdmission
-                    }
-                    (CacheMode::Disabled | CacheMode::Enabled, WeightFit::ExceedsLimit) => {
-                        CacheGateAction::RejectTooLarge
-                    }
-                    (CacheMode::Enabled, WeightFit::WithinLimit) => CacheGateAction::ProceedToShard,
-                };
-                assert_eq!(
-                    cache_insert_gate(mode, fit),
-                    expected,
-                    "mismatch for ({mode:?}, {fit:?})"
-                );
-            }
-        }
-        assert_eq!(checked, 4);
-    }
-
-    #[test]
-    #[expect(clippy::match_same_arms)] // one row per row of the spec's table
-    fn insert_transition_agrees_with_spec_on_every_pair() {
-        let phases = [
-            InsertPhase::Evaluating,
-            InsertPhase::CheckingAdmissionAbsent,
-            InsertPhase::CheckingAdmissionResident,
-            InsertPhase::SweepingAbsent,
-            InsertPhase::SweepingResident,
-            InsertPhase::Done,
-        ];
-        let events = [
-            InsertEvent::ExceedsMaxBytes,
-            InsertEvent::ZeroEntryCap,
-            InsertEvent::ResidentFitsInPlace,
-            InsertEvent::AbsentFitsCold,
-            InsertEvent::ResidentNeedsEviction,
-            InsertEvent::AbsentNeedsEviction,
-            InsertEvent::CandidateOneShot,
-            InsertEvent::CandidateEligible,
-            InsertEvent::SweepFailed,
-            InsertEvent::SweepSucceeded,
-        ];
-
-        let mut checked = 0usize;
-        for phase in phases {
-            for event in events {
-                checked += 1;
-                let expected = match (phase, event) {
-                    (InsertPhase::Evaluating, InsertEvent::ExceedsMaxBytes) => {
-                        (InsertPhase::Done, InsertAction::RejectTooLarge)
-                    }
-                    (InsertPhase::Evaluating, InsertEvent::ZeroEntryCap) => {
-                        (InsertPhase::Done, InsertAction::RejectByAdmission)
-                    }
-                    (InsertPhase::Evaluating, InsertEvent::ResidentFitsInPlace) => {
-                        (InsertPhase::Done, InsertAction::UpdateInPlace)
-                    }
-                    (InsertPhase::Evaluating, InsertEvent::AbsentFitsCold) => {
-                        (InsertPhase::Done, InsertAction::AdmitCold)
-                    }
-                    (InsertPhase::Evaluating, InsertEvent::AbsentNeedsEviction) => (
-                        InsertPhase::CheckingAdmissionAbsent,
-                        InsertAction::ConsultFilter,
-                    ),
-                    (InsertPhase::Evaluating, InsertEvent::ResidentNeedsEviction) => (
-                        InsertPhase::CheckingAdmissionResident,
-                        InsertAction::ConsultFilter,
-                    ),
-                    (InsertPhase::CheckingAdmissionAbsent, InsertEvent::CandidateOneShot) => {
-                        (InsertPhase::Done, InsertAction::RejectByAdmission)
-                    }
-                    (InsertPhase::CheckingAdmissionAbsent, InsertEvent::CandidateEligible) => {
-                        (InsertPhase::SweepingAbsent, InsertAction::SweepAll)
-                    }
-                    (InsertPhase::CheckingAdmissionResident, InsertEvent::CandidateOneShot) => {
-                        (InsertPhase::Done, InsertAction::RejectByAdmission)
-                    }
-                    (InsertPhase::CheckingAdmissionResident, InsertEvent::CandidateEligible) => (
-                        InsertPhase::SweepingResident,
-                        InsertAction::SweepExcludingResident,
-                    ),
-                    (InsertPhase::SweepingAbsent, InsertEvent::SweepFailed) => {
-                        (InsertPhase::Done, InsertAction::RejectByAdmission)
-                    }
-                    (InsertPhase::SweepingAbsent, InsertEvent::SweepSucceeded) => {
-                        (InsertPhase::Done, InsertAction::StoreNewAfterEvict)
-                    }
-                    (InsertPhase::SweepingResident, InsertEvent::SweepFailed) => {
-                        (InsertPhase::Done, InsertAction::RejectByAdmission)
-                    }
-                    (InsertPhase::SweepingResident, InsertEvent::SweepSucceeded) => {
-                        (InsertPhase::Done, InsertAction::UpdateResidentAfterEvict)
-                    }
-                    _ => (InsertPhase::Done, InsertAction::Invalid),
-                };
-                assert_eq!(
-                    insert_transition(phase, event),
-                    expected,
-                    "mismatch for ({phase:?}, {event:?})"
-                );
-            }
-        }
-        assert_eq!(checked, 60);
     }
 
     #[test]

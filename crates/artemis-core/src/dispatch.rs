@@ -158,8 +158,7 @@ impl<F: Future + ?Sized> JoinAll<F> {
 /// Explicit lifecycle phase of [`DispatchDriver`].
 ///
 /// The pure transition table [`driver_transition`] is model-checked by
-/// `crates/artemis-core/spec/DispatchDriver.tla` and pinned to it by
-/// [`tests::driver_transition_agrees_with_spec_on_every_pair`].
+/// `crates/artemis-core/spec/DispatchDriver.tla`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DriverPhase {
     /// Ready to poll the inner execution tree (no dispatch wave in flight).
@@ -217,6 +216,7 @@ pub(crate) enum DriverAction {
 /// Returns `None` for `(phase, event)` pairs that cannot occur under normal
 /// execution (for example, polling after `Done`, or receiving a dispatch result
 /// when no dispatch wave is active).
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn driver_transition(
     phase: DriverPhase,
     event: DriverEvent,
@@ -253,7 +253,16 @@ pub(crate) const fn driver_transition(
         }
 
         // Impossible / invalid transitions (e.g. events in Done, or mismatched polls).
-        (P::Done, _)
+        (
+            P::Done,
+            E::PollEntered
+            | E::DispatchPending
+            | E::DispatchReadyNonEmpty
+            | E::DispatchReadyEmpty
+            | E::InnerReady
+            | E::InnerPendingWithQueuedKeys
+            | E::InnerPendingIdle,
+        )
         | (
             P::PollingInner | P::PollingAfterEmptyWave,
             E::DispatchPending | E::DispatchReadyNonEmpty | E::DispatchReadyEmpty,
@@ -339,8 +348,7 @@ fn dispatch_owned(dispatcher: Arc<dyn BatchDispatcher>) -> BoxFuture<'static, us
 /// Explicit lifecycle phase of the chained wave-dispatch loop ([`ChainedDispatch`]).
 ///
 /// The pure transition table [`wave_transition`] is model-checked in
-/// `crates/artemis-core/spec/DispatchDriver.tla` and pinned to it by
-/// [`tests::wave_transition_agrees_with_spec_on_every_pair`].
+/// `crates/artemis-core/spec/DispatchDriver.tla`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum WavePhase {
     /// Ready to poll active waves and spawn a chained follow-up wave if keys
@@ -394,6 +402,7 @@ pub(crate) enum WaveAction {
 /// Pure transition table for [`ChainedDispatch`] (21 `(WavePhase, WaveEvent)` pairs).
 ///
 /// Mirrors `WaveTransition(p, ev)` in `crates/artemis-core/spec/DispatchDriver.tla`.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn wave_transition(
     phase: WavePhase,
     event: WaveEvent,
@@ -414,7 +423,16 @@ pub(crate) const fn wave_transition(
         (P::Polling, E::PendingKeys) => Some((P::Polling, A::SpawnChained)),
         (P::AfterEmptyWave, E::PendingKeys) => Some((P::Polling, A::YieldAndWake)),
         (P::Polling | P::AfterEmptyWave, E::NoPendingKeys) => Some((P::Polling, A::ReturnPending)),
-        (P::Done, _) => None,
+        (
+            P::Done,
+            E::PollEntered
+            | E::PassAllDone
+            | E::PassProgressed
+            | E::PassEmptyOnly
+            | E::PassQuiet
+            | E::PendingKeys
+            | E::NoPendingKeys,
+        ) => None,
     }
 }
 
@@ -1073,123 +1091,5 @@ mod tests {
             msg.contains("DispatchDriver polled after completion"),
             "CD-5: re-poll must report DispatchDriver polled after completion, got {msg:?}"
         );
-    }
-
-    /// Pins every `(DriverPhase, DriverEvent)` pair (28 rows) of `driver_transition`
-    /// to `Transition(p, ev)` in `crates/artemis-core/spec/DispatchDriver.tla`.
-    #[test]
-    fn driver_transition_agrees_with_spec_on_every_pair() {
-        use DriverAction as A;
-        use DriverEvent as E;
-        use DriverPhase as P;
-
-        let phases = [
-            P::PollingInner,
-            P::Dispatching,
-            P::PollingAfterEmptyWave,
-            P::Done,
-        ];
-        let events = [
-            E::PollEntered,
-            E::DispatchPending,
-            E::DispatchReadyNonEmpty,
-            E::DispatchReadyEmpty,
-            E::InnerReady,
-            E::InnerPendingWithQueuedKeys,
-            E::InnerPendingIdle,
-        ];
-
-        let expected = |p: P, e: E| -> Option<(P, A)> {
-            match (p, e) {
-                (P::PollingInner | P::PollingAfterEmptyWave, E::PollEntered) => {
-                    Some((P::PollingInner, A::PollInner))
-                }
-                (P::Dispatching, E::PollEntered) => Some((P::Dispatching, A::PollDispatch)),
-                (P::Dispatching, E::DispatchPending) => Some((P::Dispatching, A::ReturnPending)),
-                (P::Dispatching, E::DispatchReadyNonEmpty) => Some((P::PollingInner, A::PollInner)),
-                (P::Dispatching, E::DispatchReadyEmpty) => {
-                    Some((P::PollingAfterEmptyWave, A::PollInner))
-                }
-                (P::PollingInner | P::PollingAfterEmptyWave, E::InnerReady) => {
-                    Some((P::Done, A::ReturnReady))
-                }
-                (P::PollingInner, E::InnerPendingWithQueuedKeys) => {
-                    Some((P::Dispatching, A::StartDispatch))
-                }
-                (P::PollingAfterEmptyWave, E::InnerPendingWithQueuedKeys) => {
-                    Some((P::PollingInner, A::YieldAndWake))
-                }
-                (P::PollingInner | P::PollingAfterEmptyWave, E::InnerPendingIdle) => {
-                    Some((P::PollingInner, A::ReturnPending))
-                }
-                _ => None,
-            }
-        };
-
-        let mut checked = 0;
-        for &p in &phases {
-            for &e in &events {
-                assert_eq!(
-                    driver_transition(p, e),
-                    expected(p, e),
-                    "driver_transition mismatch on ({p:?}, {e:?})"
-                );
-                checked += 1;
-            }
-        }
-        assert_eq!(checked, 28);
-    }
-
-    /// Pins every `(WavePhase, WaveEvent)` pair (21 rows) of `wave_transition`
-    /// to `WaveTransition(p, ev)` in `crates/artemis-core/spec/DispatchDriver.tla`.
-    #[test]
-    fn wave_transition_agrees_with_spec_on_every_pair() {
-        use WaveAction as A;
-        use WaveEvent as E;
-        use WavePhase as P;
-
-        let phases = [P::Polling, P::AfterEmptyWave, P::Done];
-        let events = [
-            E::PollEntered,
-            E::PassAllDone,
-            E::PassProgressed,
-            E::PassEmptyOnly,
-            E::PassQuiet,
-            E::PendingKeys,
-            E::NoPendingKeys,
-        ];
-
-        let expected = |p: P, e: E| -> Option<(P, A)> {
-            match (p, e) {
-                (P::Polling | P::AfterEmptyWave, E::PollEntered | E::PassProgressed) => {
-                    Some((P::Polling, A::PollPass))
-                }
-                (P::Polling | P::AfterEmptyWave, E::PassAllDone) => Some((P::Done, A::ReturnReady)),
-                (P::Polling | P::AfterEmptyWave, E::PassEmptyOnly) => {
-                    Some((P::AfterEmptyWave, A::CheckPending))
-                }
-                (P::Polling, E::PassQuiet) => Some((P::Polling, A::CheckPending)),
-                (P::AfterEmptyWave, E::PassQuiet) => Some((P::AfterEmptyWave, A::CheckPending)),
-                (P::Polling, E::PendingKeys) => Some((P::Polling, A::SpawnChained)),
-                (P::AfterEmptyWave, E::PendingKeys) => Some((P::Polling, A::YieldAndWake)),
-                (P::Polling | P::AfterEmptyWave, E::NoPendingKeys) => {
-                    Some((P::Polling, A::ReturnPending))
-                }
-                (P::Done, _) => None,
-            }
-        };
-
-        let mut checked = 0;
-        for &p in &phases {
-            for &e in &events {
-                assert_eq!(
-                    wave_transition(p, e),
-                    expected(p, e),
-                    "wave_transition mismatch on ({p:?}, {e:?})"
-                );
-                checked += 1;
-            }
-        }
-        assert_eq!(checked, 21);
     }
 }

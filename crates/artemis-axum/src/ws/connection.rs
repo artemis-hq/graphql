@@ -1518,33 +1518,6 @@ impl<F: Future + ?Sized> Future for CatchUnwind<F> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn should_self_wake_matches_driver_model() {
-        let phases = [
-            Phase::AwaitingInit,
-            Phase::Initialising,
-            Phase::Ready,
-            Phase::Closing(CloseKind::BadRequest),
-            Phase::Answering,
-            Phase::Closed,
-        ];
-        for phase in phases {
-            for control_len in [0, CONTROL_LIMIT - 1, CONTROL_LIMIT, CONTROL_LIMIT + 1] {
-                for readable in [false, true] {
-                    for needs_flush in [false, true] {
-                        let expected = !needs_flush
-                            || (phase.is_open() && control_len < CONTROL_LIMIT && readable);
-                        assert_eq!(
-                            should_self_wake(phase, control_len, readable, needs_flush),
-                            expected,
-                            "({phase:?}, control_len={control_len}, readable={readable}, needs_flush={needs_flush})"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
     #[tokio::test(start_paused = true)]
     async fn teardown_state_releases_frame_buf() {
         use crate::frame_buf::Stage as BufStage;

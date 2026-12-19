@@ -1756,11 +1756,15 @@ impl StringScan {
 
 /// The string-literal transition table (`ScanNext` in `spec/StringScan.tla`).
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
 const fn string_scan_transition(phase: ScanPhase, event: ScanEvent) -> ScanStep {
     match (phase, event) {
-        (_, ScanEvent::Error) => ScanStep::Scan(ScanPhase::Poisoned),
+        (ScanPhase::Clean | ScanPhase::Poisoned, ScanEvent::Error) => {
+            ScanStep::Scan(ScanPhase::Poisoned)
+        }
         (ScanPhase::Clean, ScanEvent::Close) => ScanStep::Accept,
-        (ScanPhase::Poisoned, ScanEvent::Close) | (_, ScanEvent::End) => ScanStep::Reject,
+        (ScanPhase::Poisoned, ScanEvent::Close)
+        | (ScanPhase::Clean | ScanPhase::Poisoned, ScanEvent::End) => ScanStep::Reject,
     }
 }
 

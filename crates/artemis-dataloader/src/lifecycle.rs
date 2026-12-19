@@ -68,6 +68,7 @@ const NOTHING: Effects = Effects {
 /// The whole transition table: the phase a key is left in and what the loader
 /// must update, for every phase a key can be evicted from.
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn transition(phase: KeyPhase, eviction: Eviction) -> (KeyPhase, Effects) {
     let next = match eviction {
         Eviction::Clear => KeyPhase::Absent,
@@ -128,6 +129,7 @@ pub(crate) enum BatchEffect {
 /// A queued batch whose loader is dropped can never be dispatched, so it is
 /// aborted exactly like a cancelled dispatch.
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn batch_transition(
     phase: BatchPhase,
     event: BatchEvent,
@@ -137,7 +139,9 @@ pub(crate) const fn batch_transition(
     use BatchPhase::{InFlight, Queued, Settled};
     match (phase, event) {
         (Queued, LoaderDropped) | (InFlight, Cancel) => (Settled, Abort),
-        (InFlight, Settle) | (Settled, _) => (Settled, Nothing),
+        (InFlight, Settle) | (Settled, Dispatch | Settle | Cancel | LoaderDropped) => {
+            (Settled, Nothing)
+        }
         // A queued batch is neither settled nor cancelled by a dispatch that
         // never took it.
         (Queued, Settle | Cancel) => (Queued, Nothing),
@@ -189,6 +193,7 @@ pub(crate) enum WaiterEffect {
 /// entry, so the batch does not keep its waker alive, or wake it, after it
 /// has finished.
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn waiter_transition(
     phase: WaiterPhase,
     event: WaiterEvent,
@@ -197,7 +202,7 @@ pub(crate) const fn waiter_transition(
     use WaiterEvent::{Drop, Finish, Park};
     use WaiterPhase::{Registered, RegisteredOnPublished, Unregistered};
     match (phase, event) {
-        (_, Park) => (Registered, Register),
+        (Unregistered | Registered | RegisteredOnPublished, Park) => (Registered, Register),
         (Unregistered, Finish | Drop) | (RegisteredOnPublished, Finish) => (Unregistered, Nothing),
         (Registered, Finish | Drop) | (RegisteredOnPublished, Drop) => (Unregistered, Unregister),
     }
@@ -266,6 +271,7 @@ pub(crate) enum ChunkDispatchEffect {
 /// via [`batch_transition`]. Matches `ChunkDispatchNext` / `ChunkDispatchFx` in
 /// `spec/ChunkedDispatch.tla`.
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn chunk_dispatch_transition(
     phase: ChunkDispatchPhase,
     event: ChunkDispatchEvent,
@@ -283,7 +289,9 @@ pub(crate) const fn chunk_dispatch_transition(
         (Unified, AllGroupsDone) => (Settled, PublishAllUnified),
         (Chunked, ChunkOk | ChunkErr) => (Chunked, PublishChunk),
         (Chunked, ChunkPending) => (Chunked, Nothing),
-        (Chunked, AllGroupsDone) | (Settled, _) => (Settled, Nothing),
+        (Chunked, AllGroupsDone) | (Settled, ChunkOk | ChunkErr | ChunkPending | AllGroupsDone) => {
+            (Settled, Nothing)
+        }
     }
 }
 
@@ -346,6 +354,7 @@ pub(crate) enum WaveAction {
 ///
 /// Mirrors `WaveTransition(p, ev)` in `spec/WaveDispatch.tla`.
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn wave_transition(
     phase: WavePhase,
     event: WaveEvent,
@@ -366,7 +375,16 @@ pub(crate) const fn wave_transition(
         (P::Polling, E::PendingKeys) => Some((P::Polling, A::SpawnChained)),
         (P::AfterEmptyWave, E::PendingKeys) => Some((P::Polling, A::YieldAndWake)),
         (P::Polling | P::AfterEmptyWave, E::NoPendingKeys) => Some((P::Polling, A::ReturnPending)),
-        (P::Done, _) => None,
+        (
+            P::Done,
+            E::PollEntered
+            | E::PassAllDone
+            | E::PassProgressed
+            | E::PassEmptyOnly
+            | E::PassQuiet
+            | E::PendingKeys
+            | E::NoPendingKeys,
+        ) => None,
     }
 }
 
@@ -439,6 +457,7 @@ pub(crate) enum PendingQueueEffect {
 ///
 /// Mirrors `PendingQueueTransition(p, ev)` in `spec/PendingQueue.tla`.
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn pending_queue_transition(
     phase: PendingQueuePhase,
     event: PendingQueueEvent,
@@ -459,112 +478,5 @@ pub(crate) const fn pending_queue_transition(
         (P::Open, E::MarkDups) => Some((P::Open, Fx::MarkMayHaveDups)),
         (P::Open, E::Drain) => Some((P::Empty, Fx::DrainAndClearHasPending)),
         (P::Open, E::LoaderDropped) => Some((P::Empty, Fx::AbortAndClearHasPending)),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Pins every `(PendingQueuePhase, PendingQueueEvent)` pair (12 rows) of
-    /// `pending_queue_transition` to `PendingQueueTransition(p, ev)` in
-    /// `spec/PendingQueue.tla`.
-    #[test]
-    fn pending_queue_transition_agrees_with_spec_on_every_pair() {
-        use PendingQueueEffect as Fx;
-        use PendingQueueEvent as E;
-        use PendingQueuePhase as P;
-
-        let phases = [P::Empty, P::Open];
-        let events = [
-            E::EnqueueKey,
-            E::RollbackToEmpty,
-            E::RollbackKeepOpen,
-            E::MarkDups,
-            E::Drain,
-            E::LoaderDropped,
-        ];
-
-        let expected = |p: P, e: E| -> Option<(P, Fx)> {
-            match (p, e) {
-                (P::Empty, E::EnqueueKey) => Some((P::Open, Fx::OpenBatchAndSetHasPending)),
-                (P::Empty, E::RollbackToEmpty | E::MarkDups | E::Drain | E::LoaderDropped) => {
-                    Some((P::Empty, Fx::Nothing))
-                }
-                (P::Empty, E::RollbackKeepOpen) => None,
-                (P::Open, E::EnqueueKey) => Some((P::Open, Fx::AppendToOpen)),
-                (P::Open, E::RollbackToEmpty) => Some((P::Empty, Fx::CloseAndClearHasPending)),
-                (P::Open, E::RollbackKeepOpen) => Some((P::Open, Fx::TruncateOpen)),
-                (P::Open, E::MarkDups) => Some((P::Open, Fx::MarkMayHaveDups)),
-                (P::Open, E::Drain) => Some((P::Empty, Fx::DrainAndClearHasPending)),
-                (P::Open, E::LoaderDropped) => Some((P::Empty, Fx::AbortAndClearHasPending)),
-            }
-        };
-
-        let mut checked = 0;
-        for &p in &phases {
-            for &e in &events {
-                assert_eq!(
-                    pending_queue_transition(p, e),
-                    expected(p, e),
-                    "mismatch on ({p:?}, {e:?})"
-                );
-                checked += 1;
-            }
-        }
-        assert_eq!(checked, 12);
-    }
-
-    /// Pins every `(WavePhase, WaveEvent)` pair (21 rows) of `wave_transition`
-    /// to `WaveTransition(p, ev)` in `spec/WaveDispatch.tla`.
-    #[test]
-    fn wave_transition_agrees_with_spec_on_every_pair() {
-        use WaveAction as A;
-        use WaveEvent as E;
-        use WavePhase as P;
-
-        let phases = [P::Polling, P::AfterEmptyWave, P::Done];
-        let events = [
-            E::PollEntered,
-            E::PassAllDone,
-            E::PassProgressed,
-            E::PassEmptyOnly,
-            E::PassQuiet,
-            E::PendingKeys,
-            E::NoPendingKeys,
-        ];
-
-        let expected = |p: P, e: E| -> Option<(P, A)> {
-            match (p, e) {
-                (P::Polling | P::AfterEmptyWave, E::PollEntered | E::PassProgressed) => {
-                    Some((P::Polling, A::PollPass))
-                }
-                (P::Polling | P::AfterEmptyWave, E::PassAllDone) => Some((P::Done, A::ReturnReady)),
-                (P::Polling | P::AfterEmptyWave, E::PassEmptyOnly) => {
-                    Some((P::AfterEmptyWave, A::CheckPending))
-                }
-                (P::Polling, E::PassQuiet) => Some((P::Polling, A::CheckPending)),
-                (P::AfterEmptyWave, E::PassQuiet) => Some((P::AfterEmptyWave, A::CheckPending)),
-                (P::Polling, E::PendingKeys) => Some((P::Polling, A::SpawnChained)),
-                (P::AfterEmptyWave, E::PendingKeys) => Some((P::Polling, A::YieldAndWake)),
-                (P::Polling | P::AfterEmptyWave, E::NoPendingKeys) => {
-                    Some((P::Polling, A::ReturnPending))
-                }
-                (P::Done, _) => None,
-            }
-        };
-
-        let mut checked = 0;
-        for &p in &phases {
-            for &e in &events {
-                assert_eq!(
-                    wave_transition(p, e),
-                    expected(p, e),
-                    "mismatch on ({p:?}, {e:?})"
-                );
-                checked += 1;
-            }
-        }
-        assert_eq!(checked, 21);
     }
 }

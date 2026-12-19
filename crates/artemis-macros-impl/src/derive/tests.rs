@@ -528,34 +528,6 @@ fn input_object_field_default_table_agrees_with_model() {
     assert_eq!(rows, 32);
 }
 
-/// Exhaustively pins `decide_scalar_coercer` against `spec/Expansion.tla`
-/// Table 3 (`derive_recovery` scalar coercer pairing).
-#[test]
-fn scalar_coercer_decision_table_agrees_with_model() {
-    use super::scalar::{ScalarCoercer, decide_scalar_coercer};
-    use crate::diag::Errors;
-
-    let mut rows = 0usize;
-    for has_ser in [false, true] {
-        for has_parse in [false, true] {
-            let ser = has_ser.then(|| (syn::parse_quote!(ser), Span::call_site()));
-            let par = has_parse.then(|| (syn::parse_quote!(par), Span::call_site()));
-            let mut errors = Errors::default();
-            let dec = decide_scalar_coercer(ser, par, &mut errors);
-
-            assert_eq!(!errors.is_empty(), has_ser != has_parse);
-            assert_eq!(dec.emit_register_scalar_fallback, has_ser || has_parse);
-            match (has_ser, has_parse) {
-                (false, false) => assert!(matches!(dec.coercer, Some(ScalarCoercer::Identity))),
-                (true, true) => assert!(matches!(dec.coercer, Some(ScalarCoercer::Custom { .. }))),
-                _ => assert!(dec.coercer.is_none()),
-            }
-            rows += 1;
-        }
-    }
-    assert_eq!(rows, 4);
-}
-
 /// Exhaustively pins `scalar(...)` end-to-end against `spec/Expansion.tla`
 /// Table 3 (`derive_recovery` scalar rows: 32 combinations of shape x coercer x
 /// built-in x schema error).

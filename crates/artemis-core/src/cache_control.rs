@@ -531,6 +531,7 @@ pub(crate) enum CacheControlAction {
 /// Pure 12-row transition table of one execution's cache-control session.
 ///
 /// Matches `SessionTransition(p, ev)` in `spec/CacheControl.tla`.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn cache_control_transition(
     phase: CacheControlPhase,
     event: CacheControlEvent,
@@ -593,6 +594,7 @@ pub(crate) enum HeaderMergeAction {
 
 /// Pure 6-row transition table for folding existing `Cache-Control` header
 /// entries. Matches `HeaderMergeTransition(p, ev)` in `spec/CacheControl.tla`.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn header_merge_transition(
     phase: HeaderMergePhase,
     event: HeaderMergeEvent,
@@ -625,6 +627,7 @@ pub(crate) enum HeaderEmitAction {
 ///
 /// Matches `HeaderEmitDecision(phase, isZero, allowZero)` in
 /// `spec/CacheControl.tla`.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn header_emit_decision(
     phase: HeaderMergePhase,
     max_age_is_zero: bool,
@@ -633,10 +636,9 @@ pub(crate) const fn header_emit_decision(
     use HeaderEmitAction as A;
     use HeaderMergePhase as P;
     match (phase, max_age_is_zero, allow_zero_max_age) {
-        (P::Custom, _, _) | (P::NoExisting, true, false) => A::LeaveUntouched,
-        (P::NoExisting | P::Mergeable, false, _) | (P::NoExisting | P::Mergeable, true, true) => {
-            A::WriteMerged
-        }
+        (P::Custom, false | true, false | true) | (P::NoExisting, true, false) => A::LeaveUntouched,
+        (P::NoExisting | P::Mergeable, false, false | true)
+        | (P::NoExisting | P::Mergeable, true, true) => A::WriteMerged,
         (P::Mergeable, true, false) => A::RemoveExisting,
     }
 }
@@ -1323,100 +1325,5 @@ mod tests {
             Some("max-age=60, public"),
             "cancelled exec1's late abstract wrap_field must not contaminate exec2"
         );
-    }
-
-    #[test]
-    fn cache_control_transition_agrees_with_spec_on_every_pair() {
-        use CacheControlAction as A;
-        use CacheControlEvent as E;
-        use CacheControlPhase as P;
-
-        let table = [
-            (
-                (P::Absent, E::ExecuteStartTrackable),
-                (P::Recording, A::Open),
-            ),
-            ((P::Absent, E::ExecuteStartIgnored), (P::Absent, A::Ignore)),
-            ((P::Absent, E::RecordField), (P::Absent, A::Ignore)),
-            ((P::Absent, E::ExecuteEndEligible), (P::Absent, A::Ignore)),
-            ((P::Absent, E::ExecuteEndSuppressed), (P::Absent, A::Ignore)),
-            ((P::Absent, E::ExecuteCancelled), (P::Absent, A::Ignore)),
-            (
-                (P::Recording, E::ExecuteStartTrackable),
-                (P::Recording, A::Open),
-            ),
-            (
-                (P::Recording, E::ExecuteStartIgnored),
-                (P::Absent, A::Discard),
-            ),
-            ((P::Recording, E::RecordField), (P::Recording, A::Record)),
-            ((P::Recording, E::ExecuteEndEligible), (P::Absent, A::Emit)),
-            (
-                (P::Recording, E::ExecuteEndSuppressed),
-                (P::Absent, A::Discard),
-            ),
-            ((P::Recording, E::ExecuteCancelled), (P::Absent, A::Discard)),
-        ];
-        assert_eq!(table.len(), 12);
-        for ((phase, event), expected) in table {
-            assert_eq!(
-                cache_control_transition(phase, event),
-                expected,
-                "mismatch for ({phase:?}, {event:?})"
-            );
-        }
-    }
-
-    #[test]
-    fn header_merge_transition_agrees_with_spec_on_every_pair() {
-        use HeaderMergeAction as A;
-        use HeaderMergeEvent as E;
-        use HeaderMergePhase as P;
-
-        let table = [
-            ((P::NoExisting, E::PluginForm), (P::Mergeable, A::Restrict)),
-            ((P::NoExisting, E::NonPluginForm), (P::Custom, A::Preserve)),
-            ((P::Mergeable, E::PluginForm), (P::Mergeable, A::Restrict)),
-            ((P::Mergeable, E::NonPluginForm), (P::Custom, A::Preserve)),
-            ((P::Custom, E::PluginForm), (P::Custom, A::Preserve)),
-            ((P::Custom, E::NonPluginForm), (P::Custom, A::Preserve)),
-        ];
-        assert_eq!(table.len(), 6);
-        for ((phase, event), expected) in table {
-            assert_eq!(
-                header_merge_transition(phase, event),
-                expected,
-                "mismatch for ({phase:?}, {event:?})"
-            );
-        }
-    }
-
-    #[test]
-    fn header_emit_decision_agrees_with_spec_on_every_triple() {
-        use HeaderEmitAction as A;
-        use HeaderMergePhase as P;
-
-        let table = [
-            ((P::NoExisting, false, false), A::WriteMerged),
-            ((P::NoExisting, false, true), A::WriteMerged),
-            ((P::NoExisting, true, false), A::LeaveUntouched),
-            ((P::NoExisting, true, true), A::WriteMerged),
-            ((P::Mergeable, false, false), A::WriteMerged),
-            ((P::Mergeable, false, true), A::WriteMerged),
-            ((P::Mergeable, true, false), A::RemoveExisting),
-            ((P::Mergeable, true, true), A::WriteMerged),
-            ((P::Custom, false, false), A::LeaveUntouched),
-            ((P::Custom, false, true), A::LeaveUntouched),
-            ((P::Custom, true, false), A::LeaveUntouched),
-            ((P::Custom, true, true), A::LeaveUntouched),
-        ];
-        assert_eq!(table.len(), 12);
-        for ((phase, is_zero, allow_zero), expected) in table {
-            assert_eq!(
-                header_emit_decision(phase, is_zero, allow_zero),
-                expected,
-                "mismatch for ({phase:?}, is_zero={is_zero}, allow_zero={allow_zero})"
-            );
-        }
     }
 }

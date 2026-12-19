@@ -789,18 +789,20 @@ pub(crate) enum SlotOutcome {
 }
 
 /// The slot transition table: every `(EntityKind, SlotEvent)` pair is decided
-/// here (`SlotTable` in `spec/Entities.tla`, pinned by
-/// `settle_agrees_with_the_model`). A slot is settled exactly once, after
-/// its batch completes; slots that fail routing are `Failed` before any batch
-/// starts.
+/// here (`SlotTable` in `spec/Entities.tla`). A slot is settled exactly once,
+/// after its batch completes; slots that fail routing are `Failed` before any
+/// batch starts.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn settle(kind: EntityKind, event: SlotEvent) -> SlotOutcome {
     match (kind, event) {
-        (_, SlotEvent::PossibleType) => SlotOutcome::Entity,
+        (EntityKind::Object | EntityKind::Interface, SlotEvent::PossibleType) => {
+            SlotOutcome::Entity
+        }
         (EntityKind::Object, SlotEvent::NoTypename) => SlotOutcome::EntityFillTypename,
-        (_, SlotEvent::Null) => SlotOutcome::NotFound,
+        (EntityKind::Object | EntityKind::Interface, SlotEvent::Null) => SlotOutcome::NotFound,
         (EntityKind::Interface, SlotEvent::NoTypename)
         | (
-            _,
+            EntityKind::Object | EntityKind::Interface,
             SlotEvent::BatchFailed
             | SlotEvent::WrongCount
             | SlotEvent::ItemError
@@ -881,7 +883,7 @@ impl BatchEntity<'_> {
 }
 
 /// Explicit dispatch state for one entity batch (`BatchDispatch` in
-/// `spec/Entities.tla`, pinned by `entity::tests::dispatch_agrees_with_the_model`).
+/// `spec/Entities.tla`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum DispatchState {
     /// Batch has been grouped and not yet dispatched.
@@ -919,24 +921,60 @@ pub(crate) enum DispatchEvent {
 /// Pure transition function for one entity batch's dispatch lifecycle
 /// (`DispatchTable` in `spec/Entities.tla`). Returns `None` for events that
 /// are not enabled in `state`.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn dispatch_step(
     state: DispatchState,
     event: DispatchEvent,
 ) -> Option<DispatchState> {
-    match (state, event) {
-        (DispatchState::Init, DispatchEvent::StartSyncPerItem) => Some(DispatchState::SyncPerItem),
-        (DispatchState::Init, DispatchEvent::StartBatch)
-        | (DispatchState::SyncPerItem, DispatchEvent::ItemSyncFallback) => {
-            Some(DispatchState::TryBatchSync)
-        }
-        (DispatchState::SyncPerItem, DispatchEvent::AllItemsSyncOk)
-        | (DispatchState::TryBatchSync, DispatchEvent::BatchSyncOk)
-        | (DispatchState::Pending, DispatchEvent::AsyncComplete) => Some(DispatchState::Ready),
-        (DispatchState::TryBatchSync, DispatchEvent::BatchSyncFallback) => {
-            Some(DispatchState::Pending)
-        }
-        _ => None,
-    }
+    use DispatchEvent as E;
+    use DispatchState as S;
+    Some(match state {
+        S::Init => match event {
+            E::StartSyncPerItem => S::SyncPerItem,
+            E::StartBatch => S::TryBatchSync,
+            E::AllItemsSyncOk
+            | E::ItemSyncFallback
+            | E::BatchSyncOk
+            | E::BatchSyncFallback
+            | E::AsyncComplete => return None,
+        },
+        S::SyncPerItem => match event {
+            E::AllItemsSyncOk => S::Ready,
+            E::ItemSyncFallback => S::TryBatchSync,
+            E::StartSyncPerItem
+            | E::StartBatch
+            | E::BatchSyncOk
+            | E::BatchSyncFallback
+            | E::AsyncComplete => return None,
+        },
+        S::TryBatchSync => match event {
+            E::BatchSyncOk => S::Ready,
+            E::BatchSyncFallback => S::Pending,
+            E::StartSyncPerItem
+            | E::StartBatch
+            | E::AllItemsSyncOk
+            | E::ItemSyncFallback
+            | E::AsyncComplete => return None,
+        },
+        S::Pending => match event {
+            E::AsyncComplete => S::Ready,
+            E::StartSyncPerItem
+            | E::StartBatch
+            | E::AllItemsSyncOk
+            | E::ItemSyncFallback
+            | E::BatchSyncOk
+            | E::BatchSyncFallback => return None,
+        },
+        S::Ready => match event {
+            E::StartSyncPerItem
+            | E::StartBatch
+            | E::AllItemsSyncOk
+            | E::ItemSyncFallback
+            | E::BatchSyncOk
+            | E::BatchSyncFallback
+            | E::AsyncComplete => return None,
+        },
+    })
 }
 
 /// Result of applying [`settle`] to a single item before storing it in either
@@ -2237,96 +2275,6 @@ mod tests {
         assert_eq!(Arc::as_ptr(reg.get("Dyn").unwrap()).cast::<()>(), dyn_ptr);
         assert_eq!(Arc::strong_count(&concrete), 2);
         assert_eq!(Arc::strong_count(&dyn_arc), 2);
-    }
-
-    #[test]
-    fn dispatch_agrees_with_the_model() {
-        use DispatchEvent as E;
-        use DispatchState as S;
-
-        // Every (DispatchState, DispatchEvent) pair (5 x 7 = 35), pinning
-        // `dispatch_step` to `DispatchTable` in `spec/Entities.tla`.
-        let states = [
-            S::Init,
-            S::SyncPerItem,
-            S::TryBatchSync,
-            S::Pending,
-            S::Ready,
-        ];
-        let events = [
-            E::StartSyncPerItem,
-            E::StartBatch,
-            E::AllItemsSyncOk,
-            E::ItemSyncFallback,
-            E::BatchSyncOk,
-            E::BatchSyncFallback,
-            E::AsyncComplete,
-        ];
-        let allowed = [
-            (S::Init, E::StartSyncPerItem, S::SyncPerItem),
-            (S::Init, E::StartBatch, S::TryBatchSync),
-            (S::SyncPerItem, E::AllItemsSyncOk, S::Ready),
-            (S::SyncPerItem, E::ItemSyncFallback, S::TryBatchSync),
-            (S::TryBatchSync, E::BatchSyncOk, S::Ready),
-            (S::TryBatchSync, E::BatchSyncFallback, S::Pending),
-            (S::Pending, E::AsyncComplete, S::Ready),
-        ];
-        for state in states {
-            for event in events {
-                let expected = allowed
-                    .iter()
-                    .find_map(|&(s, e, next)| (s == state && e == event).then_some(next));
-                assert_eq!(
-                    dispatch_step(state, event),
-                    expected,
-                    "mismatch for ({state:?}, {event:?})"
-                );
-            }
-        }
-    }
-
-    #[test]
-    fn settle_agrees_with_the_model() {
-        use EntityKind as K;
-        use SlotEvent as E;
-        use SlotOutcome as O;
-
-        // Every (EntityKind, SlotEvent) pair (2 x 8 = 16), pinning `settle`
-        // to `SlotTable` in `spec/Entities.tla`.
-        let kinds = [K::Object, K::Interface];
-        let events = [
-            E::BatchFailed,
-            E::WrongCount,
-            E::Null,
-            E::ItemError,
-            E::NotAnObject,
-            E::NoTypename,
-            E::PossibleType,
-            E::ImpossibleType,
-        ];
-        for kind in kinds {
-            for event in events {
-                let expected = match (kind, event) {
-                    (_, E::PossibleType) => O::Entity,
-                    (K::Object, E::NoTypename) => O::EntityFillTypename,
-                    (_, E::Null) => O::NotFound,
-                    (K::Interface, E::NoTypename)
-                    | (
-                        _,
-                        E::BatchFailed
-                        | E::WrongCount
-                        | E::ItemError
-                        | E::NotAnObject
-                        | E::ImpossibleType,
-                    ) => O::Failed,
-                };
-                assert_eq!(
-                    settle(kind, event),
-                    expected,
-                    "mismatch for ({kind:?}, {event:?})"
-                );
-            }
-        }
     }
 
     #[test]

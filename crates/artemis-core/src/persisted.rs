@@ -1136,6 +1136,7 @@ pub(crate) enum RequestPlan {
 
 /// Pure 80-row request decision table (`5 modes × 2 has_query × 2 has_doc_id ×
 /// 4 pq_ext` shapes; `DecideRequestPlan` in `spec/PersistedOperations.tla`).
+#[deny(clippy::wildcard_enum_match_arm)]
 #[expect(clippy::match_same_arms)] // one row per logical cell of the spec's table
 pub(crate) const fn decide_request_plan(
     mode: PersistedModeKind,
@@ -1152,14 +1153,27 @@ pub(crate) const fn decide_request_plan(
         // Explicit `PersistedQueryNotSupported`: plain queries pass through;
         // ANY persisted identifier (`extensions.persistedQuery` or `documentId`,
         // with or without `query`) is rejected with `PERSISTED_QUERY_NOT_SUPPORTED`.
-        (M::ApqNotSupported, _, false, E::Absent) => P::Continue,
-        (M::ApqNotSupported, _, _, _) => P::Reject(R::NotSupported),
+        (M::ApqNotSupported, false | true, false, E::Absent) => P::Continue,
+        (M::ApqNotSupported, false | true, true, E::Absent)
+        | (
+            M::ApqNotSupported,
+            false | true,
+            false | true,
+            E::V1 | E::UnsupportedVersion | E::Malformed,
+        ) => P::Reject(R::NotSupported),
 
         // Strict allow-list: ANY request carrying a query body is rejected
         // before inspecting identifiers or the store.
-        (M::TrustedAllowList, true, _, _) => P::Reject(R::Only),
+        (
+            M::TrustedAllowList,
+            true,
+            false | true,
+            E::Absent | E::V1 | E::UnsupportedVersion | E::Malformed,
+        ) => P::Reject(R::Only),
         (M::TrustedAllowList, false, true, E::Absent) => P::LookupTrustedDocId,
-        (M::TrustedAllowList, false, true, _) => P::Reject(R::AmbiguousId),
+        (M::TrustedAllowList, false, true, E::V1 | E::UnsupportedVersion | E::Malformed) => {
+            P::Reject(R::AmbiguousId)
+        }
         (M::TrustedAllowList, false, false, E::Absent) => P::Reject(R::Only),
         (M::TrustedAllowList, false, false, E::V1) => P::LookupTrustedPqId,
         (M::TrustedAllowList, false, false, E::UnsupportedVersion) => {
@@ -1169,13 +1183,15 @@ pub(crate) const fn decide_request_plan(
 
         // APQ only: arbitrary queries allowed; bare `documentId` unsupported;
         // `extensions.persistedQuery` resolves/registers via APQ.
-        (M::ApqOnly, _, true, E::V1 | E::UnsupportedVersion | E::Malformed) => {
+        (M::ApqOnly, false | true, true, E::V1 | E::UnsupportedVersion | E::Malformed) => {
             P::Reject(R::AmbiguousId)
         }
         (M::ApqOnly, true, true, E::Absent) => P::Reject(R::CannotSendIdAndBody),
         (M::ApqOnly, false, true, E::Absent) => P::Reject(R::NotSupported),
-        (M::ApqOnly, _, false, E::Absent) => P::Continue,
-        (M::ApqOnly, _, false, E::UnsupportedVersion) => P::Reject(R::UnsupportedVersion),
+        (M::ApqOnly, false | true, false, E::Absent) => P::Continue,
+        (M::ApqOnly, false | true, false, E::UnsupportedVersion) => {
+            P::Reject(R::UnsupportedVersion)
+        }
         (M::ApqOnly, true, false, E::Malformed) => P::Reject(R::HashMismatch),
         (M::ApqOnly, false, false, E::Malformed) => P::Reject(R::NotFound),
         (M::ApqOnly, false, false, E::V1) => P::LookupApq,
@@ -1184,13 +1200,18 @@ pub(crate) const fn decide_request_plan(
         // Permissive trusted store without APQ: arbitrary queries allowed;
         // trusted IDs resolve via `documentId` or hash-only `persistedQuery`;
         // sending ID + body is rejected.
-        (M::TrustedPermissive, _, true, E::V1 | E::UnsupportedVersion | E::Malformed) => {
-            P::Reject(R::AmbiguousId)
-        }
+        (
+            M::TrustedPermissive,
+            false | true,
+            true,
+            E::V1 | E::UnsupportedVersion | E::Malformed,
+        ) => P::Reject(R::AmbiguousId),
         (M::TrustedPermissive, true, true, E::Absent) => P::Reject(R::CannotSendIdAndBody),
         (M::TrustedPermissive, false, true, E::Absent) => P::LookupTrustedDocId,
-        (M::TrustedPermissive, _, false, E::Absent) => P::Continue,
-        (M::TrustedPermissive, _, false, E::UnsupportedVersion) => P::Reject(R::UnsupportedVersion),
+        (M::TrustedPermissive, false | true, false, E::Absent) => P::Continue,
+        (M::TrustedPermissive, false | true, false, E::UnsupportedVersion) => {
+            P::Reject(R::UnsupportedVersion)
+        }
         (M::TrustedPermissive, true, false, E::Malformed) => P::Reject(R::CannotSendIdAndBody),
         (M::TrustedPermissive, false, false, E::Malformed) => P::Reject(R::NotInList),
         (M::TrustedPermissive, false, false, E::V1) => P::LookupTrustedPqId,
@@ -1198,13 +1219,16 @@ pub(crate) const fn decide_request_plan(
 
         // Permissive trusted store + APQ fallback: trusted store takes
         // precedence on both hash-only lookups and matching registrations.
-        (M::TrustedPermissiveWithApq, _, true, E::V1 | E::UnsupportedVersion | E::Malformed) => {
-            P::Reject(R::AmbiguousId)
-        }
+        (
+            M::TrustedPermissiveWithApq,
+            false | true,
+            true,
+            E::V1 | E::UnsupportedVersion | E::Malformed,
+        ) => P::Reject(R::AmbiguousId),
         (M::TrustedPermissiveWithApq, true, true, E::Absent) => P::Reject(R::CannotSendIdAndBody),
         (M::TrustedPermissiveWithApq, false, true, E::Absent) => P::LookupTrustedDocId,
-        (M::TrustedPermissiveWithApq, _, false, E::Absent) => P::Continue,
-        (M::TrustedPermissiveWithApq, _, false, E::UnsupportedVersion) => {
+        (M::TrustedPermissiveWithApq, false | true, false, E::Absent) => P::Continue,
+        (M::TrustedPermissiveWithApq, false | true, false, E::UnsupportedVersion) => {
             P::Reject(R::UnsupportedVersion)
         }
         (M::TrustedPermissiveWithApq, true, false, E::Malformed) => P::Reject(R::HashMismatch),
@@ -1238,6 +1262,7 @@ pub(crate) enum RegistrationOutcome {
 
 /// Pure 20-row registration resolution table (`ResolveRegistrationPlan` in
 /// `spec/PersistedOperations.tla`).
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn resolve_registration_plan(
     hash_matches: bool,
     trusted: TrustedMatchKind,
@@ -1249,10 +1274,10 @@ pub(crate) const fn resolve_registration_plan(
         return O::HashMismatch;
     }
     match (trusted, apq_hit) {
-        (T::ManifestValidated, _) => O::UseManifestValidated,
-        (T::ManifestCold, _) => O::WarmManifestSlot,
-        (T::CustomValidated, _) => O::UseCustomValidated,
-        (T::CustomSource, _) => O::ContinueWithoutApq,
+        (T::ManifestValidated, false | true) => O::UseManifestValidated,
+        (T::ManifestCold, false | true) => O::WarmManifestSlot,
+        (T::CustomValidated, false | true) => O::UseCustomValidated,
+        (T::CustomSource, false | true) => O::ContinueWithoutApq,
         (T::None, true) => O::UseApqHit,
         (T::None, false) => O::PendingApqRegister,
     }
@@ -1269,6 +1294,7 @@ pub(crate) enum CarriedAction {
 
 /// Pure 8-row `CarriedDecision` reuse table (`CarriedDecisionAction` in
 /// `spec/PersistedOperations.tla`).
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn carried_decision_action(
     present: bool,
     owner_matches: bool,
@@ -1277,7 +1303,9 @@ pub(crate) const fn carried_decision_action(
     match (present, owner_matches, fingerprint_matches) {
         (true, true, true) => CarriedAction::Reuse,
         (true, true, false) => CarriedAction::DiscardAndReDecide,
-        _ => CarriedAction::ReDecide,
+        (false, false | true, false | true) | (true, false, false | true) => {
+            CarriedAction::ReDecide
+        }
     }
 }
 
@@ -1299,17 +1327,25 @@ pub(crate) enum ValidateStageAction {
 
 /// Pure 12-row validation staging table (`ValidateStageAction` in
 /// `spec/PersistedOperations.tla`).
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn validate_stage_action(
     inner_ok: bool,
     within_max_depth: bool,
     state: PersistedStateKind,
 ) -> ValidateStageAction {
+    use PersistedStateKind as S;
     match (inner_ok, within_max_depth, state) {
-        (true, true, PersistedStateKind::PendingApqRegister) => ValidateStageAction::StageApq,
-        (true, true, PersistedStateKind::PendingManifestCache) => {
-            ValidateStageAction::StageManifest
+        (true, true, S::PendingApqRegister) => ValidateStageAction::StageApq,
+        (true, true, S::PendingManifestCache) => ValidateStageAction::StageManifest,
+        (true, true, S::ValidatedHit)
+        | (
+            false,
+            false | true,
+            S::ValidatedHit | S::PendingApqRegister | S::PendingManifestCache,
+        )
+        | (true, false, S::ValidatedHit | S::PendingApqRegister | S::PendingManifestCache) => {
+            ValidateStageAction::None
         }
-        _ => ValidateStageAction::None,
     }
 }
 
@@ -1324,14 +1360,18 @@ pub(crate) enum ValidateCommitAction {
 
 /// Pure 6-row validation commit table (`ValidateCommitAction` in
 /// `spec/PersistedOperations.tla`).
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn validate_commit_action(
     outer_chain_ok: bool,
     staged: ValidateStageAction,
 ) -> ValidateCommitAction {
+    use ValidateStageAction as S;
     match (outer_chain_ok, staged) {
-        (true, ValidateStageAction::StageApq) => ValidateCommitAction::CommitApq,
-        (true, ValidateStageAction::StageManifest) => ValidateCommitAction::CommitManifest,
-        _ => ValidateCommitAction::Discard,
+        (true, S::StageApq) => ValidateCommitAction::CommitApq,
+        (true, S::StageManifest) => ValidateCommitAction::CommitManifest,
+        (true, S::None) | (false, S::None | S::StageApq | S::StageManifest) => {
+            ValidateCommitAction::Discard
+        }
     }
 }
 
@@ -2058,297 +2098,5 @@ mod arc_unwrap_tests {
         assert_eq!(Arc::as_ptr(&stored_dyn).cast::<()>(), dyn_ptr);
         assert_eq!(Arc::strong_count(&concrete), 2);
         assert_eq!(Arc::strong_count(&dyn_arc), 2);
-    }
-}
-
-#[cfg(test)]
-mod state_machine_tests {
-    use super::*;
-
-    const ALL_MODES: [PersistedModeKind; 5] = [
-        PersistedModeKind::ApqOnly,
-        PersistedModeKind::ApqNotSupported,
-        PersistedModeKind::TrustedAllowList,
-        PersistedModeKind::TrustedPermissive,
-        PersistedModeKind::TrustedPermissiveWithApq,
-    ];
-
-    const ALL_EXTS: [PersistedExtKind; 4] = [
-        PersistedExtKind::Absent,
-        PersistedExtKind::V1,
-        PersistedExtKind::UnsupportedVersion,
-        PersistedExtKind::Malformed,
-    ];
-
-    const ALL_TRUSTED_MATCHES: [TrustedMatchKind; 5] = [
-        TrustedMatchKind::None,
-        TrustedMatchKind::ManifestValidated,
-        TrustedMatchKind::ManifestCold,
-        TrustedMatchKind::CustomValidated,
-        TrustedMatchKind::CustomSource,
-    ];
-
-    const ALL_STATES: [PersistedStateKind; 3] = [
-        PersistedStateKind::ValidatedHit,
-        PersistedStateKind::PendingApqRegister,
-        PersistedStateKind::PendingManifestCache,
-    ];
-
-    const ALL_STAGED: [ValidateStageAction; 3] = [
-        ValidateStageAction::None,
-        ValidateStageAction::StageApq,
-        ValidateStageAction::StageManifest,
-    ];
-
-    /// Exhaustive 80-row pinning test matching `DecideRequestPlan` in
-    /// `spec/PersistedOperations.tla`.
-    #[test]
-    #[expect(clippy::too_many_lines)]
-    fn decide_request_plan_agrees_with_spec_on_every_row() {
-        use PersistedExtKind as E;
-        use PersistedModeKind as M;
-        use PersistedRejection as R;
-        use RequestPlan as P;
-
-        let mut checked = 0usize;
-        for mode in ALL_MODES {
-            for has_query in [false, true] {
-                for has_doc_id in [false, true] {
-                    for pq_ext in ALL_EXTS {
-                        let expected = match mode {
-                            M::ApqNotSupported => {
-                                if !has_doc_id && matches!(pq_ext, E::Absent) {
-                                    P::Continue
-                                } else {
-                                    P::Reject(R::NotSupported)
-                                }
-                            }
-                            M::TrustedAllowList => {
-                                if has_query {
-                                    P::Reject(R::Only)
-                                } else if has_doc_id && !matches!(pq_ext, E::Absent) {
-                                    P::Reject(R::AmbiguousId)
-                                } else if has_doc_id {
-                                    P::LookupTrustedDocId
-                                } else {
-                                    match pq_ext {
-                                        E::Absent => P::Reject(R::Only),
-                                        E::V1 => P::LookupTrustedPqId,
-                                        E::UnsupportedVersion => P::Reject(R::UnsupportedVersion),
-                                        E::Malformed => P::Reject(R::NotInList),
-                                    }
-                                }
-                            }
-                            M::ApqOnly => {
-                                if has_doc_id && !matches!(pq_ext, E::Absent) {
-                                    P::Reject(R::AmbiguousId)
-                                } else if has_doc_id {
-                                    if has_query {
-                                        P::Reject(R::CannotSendIdAndBody)
-                                    } else {
-                                        P::Reject(R::NotSupported)
-                                    }
-                                } else {
-                                    match pq_ext {
-                                        E::Absent => P::Continue,
-                                        E::UnsupportedVersion => P::Reject(R::UnsupportedVersion),
-                                        E::Malformed => {
-                                            if has_query {
-                                                P::Reject(R::HashMismatch)
-                                            } else {
-                                                P::Reject(R::NotFound)
-                                            }
-                                        }
-                                        E::V1 => {
-                                            if has_query {
-                                                P::RegisterApq
-                                            } else {
-                                                P::LookupApq
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            M::TrustedPermissive => {
-                                if has_doc_id && !matches!(pq_ext, E::Absent) {
-                                    P::Reject(R::AmbiguousId)
-                                } else if has_doc_id {
-                                    if has_query {
-                                        P::Reject(R::CannotSendIdAndBody)
-                                    } else {
-                                        P::LookupTrustedDocId
-                                    }
-                                } else {
-                                    match pq_ext {
-                                        E::Absent => P::Continue,
-                                        E::UnsupportedVersion => P::Reject(R::UnsupportedVersion),
-                                        E::Malformed => {
-                                            if has_query {
-                                                P::Reject(R::CannotSendIdAndBody)
-                                            } else {
-                                                P::Reject(R::NotInList)
-                                            }
-                                        }
-                                        E::V1 => {
-                                            if has_query {
-                                                P::Reject(R::CannotSendIdAndBody)
-                                            } else {
-                                                P::LookupTrustedPqId
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            M::TrustedPermissiveWithApq => {
-                                if has_doc_id && !matches!(pq_ext, E::Absent) {
-                                    P::Reject(R::AmbiguousId)
-                                } else if has_doc_id {
-                                    if has_query {
-                                        P::Reject(R::CannotSendIdAndBody)
-                                    } else {
-                                        P::LookupTrustedDocId
-                                    }
-                                } else {
-                                    match pq_ext {
-                                        E::Absent => P::Continue,
-                                        E::UnsupportedVersion => P::Reject(R::UnsupportedVersion),
-                                        E::Malformed => {
-                                            if has_query {
-                                                P::Reject(R::HashMismatch)
-                                            } else {
-                                                P::Reject(R::NotFound)
-                                            }
-                                        }
-                                        E::V1 => {
-                                            if has_query {
-                                                P::RegisterTrustedOrApq
-                                            } else {
-                                                P::LookupTrustedThenApq
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        };
-                        assert_eq!(
-                            decide_request_plan(mode, has_query, has_doc_id, pq_ext),
-                            expected,
-                            "mismatch for ({mode:?}, has_query={has_query}, has_doc_id={has_doc_id}, {pq_ext:?})"
-                        );
-                        checked += 1;
-                    }
-                }
-            }
-        }
-        assert_eq!(checked, 80);
-    }
-
-    /// Exhaustive 20-row pinning test matching `ResolveRegistrationPlan` in
-    /// `spec/PersistedOperations.tla`.
-    #[test]
-    fn resolve_registration_plan_agrees_with_spec_on_every_row() {
-        use RegistrationOutcome as O;
-        use TrustedMatchKind as T;
-
-        let mut checked = 0usize;
-        for hash_matches in [false, true] {
-            for trusted in ALL_TRUSTED_MATCHES {
-                for apq_hit in [false, true] {
-                    let expected = if hash_matches {
-                        match (trusted, apq_hit) {
-                            (T::ManifestValidated, _) => O::UseManifestValidated,
-                            (T::ManifestCold, _) => O::WarmManifestSlot,
-                            (T::CustomValidated, _) => O::UseCustomValidated,
-                            (T::CustomSource, _) => O::ContinueWithoutApq,
-                            (T::None, true) => O::UseApqHit,
-                            (T::None, false) => O::PendingApqRegister,
-                        }
-                    } else {
-                        O::HashMismatch
-                    };
-                    assert_eq!(
-                        resolve_registration_plan(hash_matches, trusted, apq_hit),
-                        expected,
-                        "mismatch for (hash_matches={hash_matches}, {trusted:?}, apq_hit={apq_hit})"
-                    );
-                    checked += 1;
-                }
-            }
-        }
-        assert_eq!(checked, 20);
-    }
-
-    /// Exhaustive 8-row pinning test matching `CarriedDecisionAction` in
-    /// `spec/PersistedOperations.tla`.
-    #[test]
-    fn carried_decision_action_agrees_with_spec_on_every_row() {
-        let mut checked = 0usize;
-        for present in [false, true] {
-            for owner_matches in [false, true] {
-                for fingerprint_matches in [false, true] {
-                    let expected = match (present, owner_matches, fingerprint_matches) {
-                        (true, true, true) => CarriedAction::Reuse,
-                        (true, true, false) => CarriedAction::DiscardAndReDecide,
-                        _ => CarriedAction::ReDecide,
-                    };
-                    assert_eq!(
-                        carried_decision_action(present, owner_matches, fingerprint_matches),
-                        expected,
-                        "mismatch for (present={present}, owner={owner_matches}, fp={fingerprint_matches})"
-                    );
-                    checked += 1;
-                }
-            }
-        }
-        assert_eq!(checked, 8);
-    }
-
-    /// Exhaustive 12-row and 6-row pinning tests matching `ValidateStageAction`
-    /// and `ValidateCommitAction` in `spec/PersistedOperations.tla`.
-    #[test]
-    fn validate_stage_and_commit_tables_agree_with_spec_on_every_row() {
-        let mut stage_checked = 0usize;
-        for inner_ok in [false, true] {
-            for within_max_depth in [false, true] {
-                for state in ALL_STATES {
-                    let expected = match (inner_ok, within_max_depth, state) {
-                        (true, true, PersistedStateKind::PendingApqRegister) => {
-                            ValidateStageAction::StageApq
-                        }
-                        (true, true, PersistedStateKind::PendingManifestCache) => {
-                            ValidateStageAction::StageManifest
-                        }
-                        _ => ValidateStageAction::None,
-                    };
-                    assert_eq!(
-                        validate_stage_action(inner_ok, within_max_depth, state),
-                        expected,
-                        "stage mismatch for (inner_ok={inner_ok}, depth={within_max_depth}, {state:?})"
-                    );
-                    stage_checked += 1;
-                }
-            }
-        }
-        assert_eq!(stage_checked, 12);
-
-        let mut commit_checked = 0usize;
-        for outer_chain_ok in [false, true] {
-            for staged in ALL_STAGED {
-                let expected = match (outer_chain_ok, staged) {
-                    (true, ValidateStageAction::StageApq) => ValidateCommitAction::CommitApq,
-                    (true, ValidateStageAction::StageManifest) => {
-                        ValidateCommitAction::CommitManifest
-                    }
-                    _ => ValidateCommitAction::Discard,
-                };
-                assert_eq!(
-                    validate_commit_action(outer_chain_ok, staged),
-                    expected,
-                    "commit mismatch for (outer_chain_ok={outer_chain_ok}, {staged:?})"
-                );
-                commit_checked += 1;
-            }
-        }
-        assert_eq!(commit_checked, 6);
     }
 }

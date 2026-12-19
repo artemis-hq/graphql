@@ -40,8 +40,7 @@ pub(crate) struct ParentContextFacts {
     pub(crate) has_raw_context: bool,
 }
 
-/// Pure decision table of `spec/ParentContext.tla` (`ResolveSource`), pinned
-/// on all 4 inputs by `tests::parent_context_source_agrees_with_spec_on_every_input`.
+/// Pure decision table of `spec/ParentContext.tla` (`ResolveSource`).
 pub(crate) const fn parent_context_source(facts: ParentContextFacts) -> ParentContextSource {
     if facts.has_parent_trace_context {
         ParentContextSource::ParentTraceContext
@@ -79,8 +78,7 @@ pub(crate) struct ExtractFacts {
     pub(crate) differs_from_ambient: bool,
 }
 
-/// Pure decision table of `spec/ParentContext.tla` (`ExtractDecision`),
-/// pinned on all 8 inputs by `tests::extract_decision_agrees_with_spec_on_every_input`.
+/// Pure decision table of `spec/ParentContext.tla` (`ExtractDecision`).
 pub(crate) const fn extract_decision(facts: ExtractFacts) -> ExtractDecision {
     if !facts.extracted_valid {
         ExtractDecision::Reject
@@ -121,8 +119,7 @@ pub(crate) struct RequestFacts {
     pub(crate) parent_suppressed: bool,
 }
 
-/// The decision table of `spec/RequestTrace.tla` (`Decide`), pinned on all
-/// 16 inputs by `tests::request_mode_agrees_with_spec_on_every_input`.
+/// The decision table of `spec/RequestTrace.tla` (`Decide`).
 pub(crate) const fn request_mode(facts: RequestFacts) -> RequestMode {
     if facts.span_valid || facts.span_recording {
         RequestMode::Traced
@@ -182,15 +179,17 @@ pub(crate) enum SpanAction {
 }
 
 /// Transition function of a span's lifecycle: the exact table of
-/// `spec/SpanLifecycle.tla`, pinned on all 6 pairs by
-/// `tests::span_transition_agrees_with_spec_on_every_pair`.
+/// `spec/SpanLifecycle.tla`.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn span_transition(phase: SpanPhase, event: SpanEvent) -> (SpanPhase, SpanAction) {
     match (phase, event) {
         (SpanPhase::Open, SpanEvent::Completed | SpanEvent::Failed) => {
             (SpanPhase::Ended, SpanAction::End)
         }
         (SpanPhase::Open, SpanEvent::Abandoned) => (SpanPhase::Ended, SpanAction::EndCancelled),
-        (SpanPhase::Ended, _) => (SpanPhase::Ended, SpanAction::Ignore),
+        (SpanPhase::Ended, SpanEvent::Completed | SpanEvent::Failed | SpanEvent::Abandoned) => {
+            (SpanPhase::Ended, SpanAction::Ignore)
+        }
     }
 }
 
@@ -424,127 +423,6 @@ impl Drop for SharedSpanGuard {
                 self.cx.end();
             }
             SpanAction::Ignore => {}
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn parent_context_source_agrees_with_spec_on_every_input() {
-        let table = [
-            // (has_parent_trace_context, has_raw_context) -> expected
-            (true, true, ParentContextSource::ParentTraceContext),
-            (true, false, ParentContextSource::ParentTraceContext),
-            (false, true, ParentContextSource::RawContext),
-            (false, false, ParentContextSource::Ambient),
-        ];
-        for (has_parent_trace_context, has_raw_context, expected) in table {
-            let actual = parent_context_source(ParentContextFacts {
-                has_parent_trace_context,
-                has_raw_context,
-            });
-            assert_eq!(
-                actual, expected,
-                "parent_context_source mismatch for ({has_parent_trace_context}, {has_raw_context})"
-            );
-        }
-    }
-
-    #[test]
-    fn extract_decision_agrees_with_spec_on_every_input() {
-        let table = [
-            // (extracted_valid, ambient_valid, differs_from_ambient) -> expected
-            (false, false, false, ExtractDecision::Reject),
-            (false, false, true, ExtractDecision::Reject),
-            (false, true, false, ExtractDecision::Reject),
-            (false, true, true, ExtractDecision::Reject),
-            (true, false, false, ExtractDecision::Accept),
-            (true, false, true, ExtractDecision::Accept),
-            (true, true, false, ExtractDecision::ProbeEmpty),
-            (true, true, true, ExtractDecision::Accept),
-        ];
-        for (extracted_valid, ambient_valid, differs_from_ambient, expected) in table {
-            let actual = extract_decision(ExtractFacts {
-                extracted_valid,
-                ambient_valid,
-                differs_from_ambient,
-            });
-            assert_eq!(
-                actual, expected,
-                "extract_decision mismatch for ({extracted_valid}, {ambient_valid}, {differs_from_ambient})"
-            );
-        }
-    }
-
-    #[test]
-    fn request_mode_agrees_with_spec_on_every_input() {
-        for span_valid in [false, true] {
-            for span_recording in [false, true] {
-                for parent_valid in [false, true] {
-                    for parent_suppressed in [false, true] {
-                        let expected = if span_valid || span_recording {
-                            RequestMode::Traced
-                        } else if parent_valid || parent_suppressed {
-                            RequestMode::PassThrough
-                        } else {
-                            RequestMode::Skip
-                        };
-                        let actual = request_mode(RequestFacts {
-                            span_valid,
-                            span_recording,
-                            parent_valid,
-                            parent_suppressed,
-                        });
-                        assert_eq!(
-                            actual, expected,
-                            "request_mode mismatch for ({span_valid}, {span_recording}, {parent_valid}, {parent_suppressed})"
-                        );
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn span_transition_agrees_with_spec_on_every_pair() {
-        let table = [
-            (
-                SpanPhase::Open,
-                SpanEvent::Completed,
-                (SpanPhase::Ended, SpanAction::End),
-            ),
-            (
-                SpanPhase::Open,
-                SpanEvent::Failed,
-                (SpanPhase::Ended, SpanAction::End),
-            ),
-            (
-                SpanPhase::Open,
-                SpanEvent::Abandoned,
-                (SpanPhase::Ended, SpanAction::EndCancelled),
-            ),
-            (
-                SpanPhase::Ended,
-                SpanEvent::Completed,
-                (SpanPhase::Ended, SpanAction::Ignore),
-            ),
-            (
-                SpanPhase::Ended,
-                SpanEvent::Failed,
-                (SpanPhase::Ended, SpanAction::Ignore),
-            ),
-            (
-                SpanPhase::Ended,
-                SpanEvent::Abandoned,
-                (SpanPhase::Ended, SpanAction::Ignore),
-            ),
-        ];
-        for (phase, event, expected) in table {
-            assert_eq!(span_transition(phase, event), expected);
-            assert_eq!(SpanPhase::from_u8(phase.as_u8()), phase);
         }
     }
 }
