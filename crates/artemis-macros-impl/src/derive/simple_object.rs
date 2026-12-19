@@ -3,31 +3,44 @@
 use proc_macro2::{Delimiter, Spacing, Span, TokenStream};
 use quote::quote;
 use syn::spanned::Spanned;
-use syn::{Fields, Item, ItemStruct, LitStr, Type};
+use syn::{Fields, LitStr, Type};
 
 use super::attrs::{
     Trait, check_dup, fallback, finish_errors, for_each_graphql_attr, load_schema_source,
-    parse_resolvers_attr, parse_schema_attr, reject_generics, report_unknown_attr, sdl_type,
-    skip_meta_rest, wrong_item,
+    parse_resolvers_attr, report_unknown_attr, sdl_type, skip_meta_rest,
+};
+use super::shared::{
+    CommonFieldAttrs, StructContainerAttrs, check_duplicate_field_name, parse_struct_item,
 };
 use super::{OutputFieldRef, emit_typed_object_impls};
 use crate::check;
 use crate::diag::Errors;
-use crate::emit::{self, CratePath, lazy};
+use crate::emit::{self, lazy};
 use crate::meta::{
     DirectiveMask, Directives, MetaPath, emit_implements_calls, emit_opt_desc, emit_type_fn,
-    extract_doc_comment, ident_name, parse_rename_rule,
+    extract_doc_comment,
 };
-use crate::names::{RenameRule, did_you_mean, strip_raw_owned};
-use crate::sdl::{Kind, SchemaSource};
+use crate::names::did_you_mean;
+use crate::sdl::Kind;
 use crate::types::Shape;
 
 // ---------------------------------------------------------------------------
 // SimpleObject
 // ---------------------------------------------------------------------------
 
+struct OutputField<'a> {
+    ident: &'a syn::Ident,
+    ty: &'a Type,
+    name: String,
+    span: Span,
+    desc: Option<String>,
+    skip: bool,
+    unchecked: bool,
+    directives: Directives,
+}
+
 /// `#[derive(SimpleObject)]`.
-#[expect(clippy::too_many_lines, clippy::items_after_statements)]
+#[expect(clippy::too_many_lines)]
 pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
     const FALLBACK_TRAITS: &[Trait] = &[
         Trait::TypedObject,
@@ -68,51 +81,19 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
     ];
 
     let mut errors = Errors::default();
-    let s: ItemStruct = match syn::parse2::<Item>(item) {
-        Ok(Item::Struct(s)) => s,
-        Ok(other) => {
-            return wrong_item(
-                &other,
-                "`SimpleObject` can only be derived for structs with named fields",
-                FALLBACK_TRAITS,
-            );
-        }
-        Err(e) => return e.to_compile_error(),
+    let s = match parse_struct_item(item, "SimpleObject", FALLBACK_TRAITS, &mut errors) {
+        Ok(s) => s,
+        Err(ts) => return ts,
     };
-    reject_generics(&s.generics, "SimpleObject", &mut errors);
 
-    let mut name_override: Option<(String, Span)> = None;
-    let mut rename_all: Option<RenameRule> = None;
-    let mut schema_source: Option<SchemaSource> = None;
-    let mut crate_override: Option<Type> = None;
+    let mut container = StructContainerAttrs::default();
     let mut resolved_fields: Vec<(String, Span)> = Vec::new();
     let mut saw_resolvers = false;
     let mut complex = false;
     let mut implements: Vec<LitStr> = Vec::new();
-    let mut directives = Directives::default();
 
     for_each_graphql_attr(&s.attrs, &mut errors, |meta, errors| {
-        if meta.path.is_ident("name") {
-            let s: LitStr = meta.value()?.parse()?;
-            if !check_dup(name_override.is_some(), meta.path.span(), "name", errors) {
-                name_override = Some((s.value(), s.span()));
-            }
-        } else if meta.path.is_ident("rename_all") {
-            let s: LitStr = meta.value()?.parse()?;
-            if !check_dup(rename_all.is_some(), meta.path.span(), "rename_all", errors) {
-                rename_all = parse_rename_rule(&s, errors);
-            }
-        } else if meta.path.is_ident("schema") {
-            let parsed = parse_schema_attr(meta, errors);
-            if !check_dup(schema_source.is_some(), meta.path.span(), "schema", errors) {
-                schema_source = parsed;
-            }
-        } else if meta.path.is_ident("crate") {
-            let ty: Type = meta.value()?.parse()?;
-            if !check_dup(crate_override.is_some(), meta.path.span(), "crate", errors) {
-                crate_override = Some(ty);
-            }
-        } else if meta.path.is_ident("resolvers") {
+        if meta.path.is_ident("resolvers") {
             if check_dup(saw_resolvers, meta.path.span(), "resolvers", errors) {
                 skip_meta_rest(meta);
             } else {
@@ -126,9 +107,7 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
         } else if meta.path.is_ident("implements") {
             let s: LitStr = meta.value()?.parse()?;
             implements.push(s);
-        } else if directives.try_parse_meta_masked(meta, DirectiveMask::OBJECT)? {
-            // handled
-        } else {
+        } else if !container.try_parse_common(meta, DirectiveMask::OBJECT, errors)? {
             report_unknown_attr(
                 meta,
                 "#[graphql] on an output object",
@@ -139,11 +118,9 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
         Ok(())
     });
 
-    let krate = crate_override
-        .as_ref()
-        .map_or(CratePath::Default, CratePath::Custom);
-    let (type_name, name_span) =
-        name_override.unwrap_or_else(|| (ident_name(&s.ident), s.ident.span()));
+    let (type_name, name_span) = container.resolve_name(&s.ident);
+    let schema_source = container.schema_source.take();
+    let krate = container.krate();
     let container_desc = extract_doc_comment(&s.attrs);
 
     let named = if let Fields::Named(named) = &s.fields {
@@ -156,43 +133,15 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
         None
     };
 
-    let rule = rename_all.unwrap_or(RenameRule::CamelCase);
-
-    struct F<'a> {
-        ident: &'a syn::Ident,
-        ty: &'a Type,
-        name: String,
-        span: Span,
-        desc: Option<String>,
-        skip: bool,
-        unchecked: bool,
-        directives: Directives,
-    }
-
-    let mut fields = Vec::with_capacity(named.map_or(0, |n| n.named.len()));
+    let rule = container.rename_rule();
+    let mut fields: Vec<OutputField<'_>> = Vec::with_capacity(named.map_or(0, |n| n.named.len()));
     if let Some(named) = named {
         for field in &named.named {
             let ident = field.ident.as_ref().expect("named field");
-            let mut f_name: Option<(String, Span, Span)> = None;
-            let mut skip = false;
-            let mut unchecked: Option<Span> = None;
-            let mut f_dirs = Directives::default();
+            let mut common = CommonFieldAttrs::default();
 
             for_each_graphql_attr(&field.attrs, &mut errors, |meta, errors| {
-                if meta.path.is_ident("name") {
-                    let lit: LitStr = meta.value()?.parse()?;
-                    if !check_dup(f_name.is_some(), meta.path.span(), "name", errors) {
-                        f_name = Some((lit.value(), lit.span(), meta.path.span()));
-                    }
-                } else if meta.path.is_ident("skip") {
-                    if !check_dup(skip, meta.path.span(), "skip", errors) {
-                        skip = true;
-                    }
-                } else if meta.path.is_ident("unchecked") {
-                    if !check_dup(unchecked.is_some(), meta.path.span(), "unchecked", errors) {
-                        unchecked = Some(meta.path.span());
-                    }
-                } else if !f_dirs.try_parse_meta_masked(meta, DirectiveMask::FIELD)? {
+                if !common.try_parse_common(meta, DirectiveMask::FIELD, errors)? {
                     report_unknown_attr(
                         meta,
                         "#[graphql] on an output field",
@@ -203,60 +152,29 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
                 Ok(())
             });
 
-            if skip {
-                if let Some((_, _, key_span)) = f_name {
-                    errors.at(
-                        key_span,
-                        "`skip` fields are hidden from GraphQL; remove `name`",
-                    );
-                }
-                if let Some(unchecked_span) = unchecked {
-                    errors.at(
-                        unchecked_span,
-                        "`skip` fields are hidden from GraphQL; remove `unchecked`",
-                    );
-                }
-                if !f_dirs.items.is_empty() {
-                    errors.at(
-                        ident.span(),
-                        "`skip` fields are hidden from GraphQL; remove field directives",
-                    );
-                }
-            } else {
-                f_dirs.add_rust_deprecated(&field.attrs);
-            }
-
-            let (name, span) = match f_name {
-                Some((n, s, _)) => (n, s),
-                None => (
-                    rule.apply_owned(strip_raw_owned(ident.to_string())),
-                    ident.span(),
-                ),
-            };
-
-            if !skip
-                && let Some(prev) = fields
-                    .iter()
-                    .find(|prev: &&F<'_>| !prev.skip && prev.name == name)
-            {
-                errors.at(
-                    span,
-                    format!(
-                        "`{name}` is already the GraphQL name of field `{}`",
-                        prev.ident
-                    ),
+            let resolved =
+                common.finish(field, ident, rule, "are hidden from GraphQL", &mut errors);
+            if !resolved.skip {
+                check_duplicate_field_name(
+                    fields
+                        .iter()
+                        .filter(|prev| !prev.skip)
+                        .map(|prev| (prev.ident, prev.name.as_str())),
+                    &resolved.name,
+                    resolved.span,
+                    &mut errors,
                 );
             }
 
-            fields.push(F {
+            fields.push(OutputField {
                 ident,
                 ty: &field.ty,
-                name,
-                span,
-                desc: extract_doc_comment(&field.attrs),
-                skip,
-                unchecked: unchecked.is_some(),
-                directives: f_dirs,
+                name: resolved.name,
+                span: resolved.span,
+                desc: resolved.desc,
+                skip: resolved.skip,
+                unchecked: resolved.unchecked,
+                directives: resolved.directives,
             });
         }
 
@@ -410,7 +328,7 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
         }
     });
     let container_desc_call = lazy(|out| emit_opt_desc(container_desc.as_deref(), out));
-    let container_dir_calls = lazy(|out| directives.emit_calls(meta, out));
+    let container_dir_calls = lazy(|out| container.directives.emit_calls(meta, out));
     let implements_calls = lazy(|out| emit_implements_calls(&implements, out));
     let complex_call = lazy(|out| {
         if complex {

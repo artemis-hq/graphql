@@ -13,30 +13,19 @@
 //! `cargo bench -p artemis-axum --features ws --bench incremental_allocs`
 
 mod stream;
+mod support;
 
 use std::hint::black_box;
 
 use artemis_axum::GraphQL;
 use artemis_axum::ws::GraphQLWs;
 use artemis_bench::alloc::{AllocReport, CountingAllocator, measure_allocs, print_alloc_table};
-use artemis_server::{Request, Server, Value, stream as server_stream};
-use axum::body::Body;
-use http_body_util::BodyExt;
-use stream::{is_complete, sse_open, subscribe, ws_connect, ws_text};
-use tower::ServiceExt;
+use artemis_server::Request;
+use stream::{sse_all, ws_all};
+use support::incremental::{direct_all, merged_json, multipart_all, server};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
-
-const SDL: &str = r"
-type Item { id: ID! name: String! }
-type Query {
-  hello: String!
-  slow: String!
-  numbers(n: Int!): [Int!]!
-  items(n: Int!): [Item!]!
-}
-";
 
 const SHORT: u64 = 1_000;
 const LONG: u64 = 2_000;
@@ -44,29 +33,6 @@ const OBJ_SHORT: u64 = 100;
 const OBJ_LONG: u64 = 200;
 
 type Run<'a> = Box<dyn Fn(&str) -> usize + 'a>;
-
-fn server() -> Server {
-    Server::builder()
-        .sdl(SDL)
-        .incremental_delivery(true)
-        .query("hello", |_| Ok("world"))
-        .query("slow", |_| Ok("later"))
-        .query("numbers", |ctx| {
-            let n: i64 = ctx.arg("n")?;
-            Ok(server_stream::iter(0..n))
-        })
-        .query("items", |ctx| {
-            let n: i64 = ctx.arg("n")?;
-            Ok(server_stream::iter((0..n).map(|i| {
-                Value::object([
-                    ("id", Value::String(i.to_string())),
-                    ("name", Value::String(format!("item {i}"))),
-                ])
-            })))
-        })
-        .build()
-        .expect("valid server")
-}
 
 fn minus(long: AllocReport, short: AllocReport) -> AllocReport {
     AllocReport {
@@ -82,82 +48,6 @@ fn minus(long: AllocReport, short: AllocReport) -> AllocReport {
     }
 }
 
-async fn direct_all(server: &Server, query: &str, encode: bool) -> usize {
-    let mut payloads = server
-        .execute_incremental(Request::new(query))
-        .await
-        .unwrap();
-    let mut n = 0;
-    while let Some(payload) = payloads.next().await {
-        if encode {
-            black_box(payload.to_json_string());
-        } else {
-            black_box(&payload);
-        }
-        n += 1;
-    }
-    n
-}
-
-async fn multipart_all(http: &GraphQL, query: &str) -> usize {
-    let req = http::Request::post("/graphql")
-        .header("content-type", "application/json")
-        .header("accept", "multipart/mixed")
-        .body(Body::from(format!(r#"{{"query":"{query}"}}"#)))
-        .unwrap();
-    let response = http.clone().oneshot(req).await.unwrap();
-    assert_eq!(response.status(), 200);
-    let mut body = response.into_body();
-    let mut parts = 0;
-    while let Some(frame) = body.frame().await {
-        let frame = frame.expect("multipart frame");
-        if let Ok(data) = frame.into_data() {
-            if data.starts_with(b"\r\n---\r\n") {
-                parts += 1;
-            }
-            black_box(data);
-        }
-    }
-    parts
-}
-
-async fn sse_all(http: &GraphQL, query: &str) -> usize {
-    let mut sse = sse_open(http, query).await;
-    let mut n = 0;
-    while let Some(event) = sse.event().await {
-        if !event.starts_with(b"event: complete") {
-            n += 1;
-        }
-    }
-    n
-}
-
-async fn ws_all(ws: &GraphQLWs, query: &str) -> usize {
-    let client = ws_connect(ws, 64).await;
-    client.send_text(&subscribe("1", query));
-    let mut n = 0;
-    loop {
-        let frame = ws_text(&client).await;
-        if is_complete(frame.to_text().unwrap()) {
-            return n;
-        }
-        n += 1;
-    }
-}
-
-async fn merged_json(http: &GraphQL, query: &str) -> usize {
-    let req = http::Request::post("/graphql")
-        .header("content-type", "application/json")
-        .header("accept", "application/json")
-        .body(Body::from(format!(r#"{{"query":"{query}"}}"#)))
-        .unwrap();
-    let response = http.clone().oneshot(req).await.unwrap();
-    assert_eq!(response.status(), 200);
-    let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    black_box(bytes.len())
-}
-
-#[allow(clippy::too_many_lines)]
 fn main() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()

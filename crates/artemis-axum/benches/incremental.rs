@@ -13,41 +13,18 @@
 //! Run with:
 //! `cargo bench -p artemis-axum --bench incremental`
 
+mod support;
+
 use std::hint::black_box;
 
 use artemis_axum::GraphQL;
-use artemis_server::{Server, Value, stream};
 use axum::body::Body;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 use http::Request;
 use http_body_util::BodyExt;
 use tower::ServiceExt;
 
-const SDL: &str = "type Query { hello: String! slow: String! numbers(n: Int!): [Int!]! }";
-
-fn service() -> GraphQL {
-    let server = Server::builder()
-        .sdl(SDL)
-        .incremental_delivery(true)
-        .query("hello", |_| Ok("world"))
-        .query("slow", |_| Ok("later"))
-        .query("numbers", |ctx| {
-            let n: i64 = ctx.arg("n")?;
-            Ok(stream::iter(0..n))
-        })
-        .build()
-        .expect("valid server");
-    GraphQL::new(server)
-}
-
-fn post(query: &str, accept: &'static str) -> Request<Body> {
-    let body = Value::object([("query", Value::from(query))]).to_json_string();
-    Request::post("/graphql")
-        .header("content-type", "application/json")
-        .header("accept", accept)
-        .body(Body::from(body))
-        .unwrap()
-}
+use support::incremental::{post_request, server};
 
 async fn roundtrip(service: &GraphQL, request: Request<Body>) -> usize {
     let response = service.clone().oneshot(request).await.unwrap();
@@ -63,15 +40,25 @@ fn rt() -> tokio::runtime::Runtime {
 
 fn bench_http(c: &mut Criterion) {
     let rt = rt();
-    let service = service();
+    let service = GraphQL::new(server());
     let deferred = "{ hello ... @defer { slow } }";
 
     let mut group = c.benchmark_group("http_defer");
     group.bench_function("merged_json", |b| {
-        b.iter(|| rt.block_on(roundtrip(&service, post(deferred, "application/json"))));
+        b.iter(|| {
+            rt.block_on(roundtrip(
+                &service,
+                post_request(deferred, "application/json"),
+            ))
+        });
     });
     group.bench_function("multipart", |b| {
-        b.iter(|| rt.block_on(roundtrip(&service, post(deferred, "multipart/mixed"))));
+        b.iter(|| {
+            rt.block_on(roundtrip(
+                &service,
+                post_request(deferred, "multipart/mixed"),
+            ))
+        });
     });
     group.finish();
 
@@ -80,7 +67,7 @@ fn bench_http(c: &mut Criterion) {
         group.throughput(Throughput::Elements(n));
         let query = format!("{{ numbers(n: {n}) @stream(initialCount: 0) }}");
         group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {
-            b.iter(|| rt.block_on(roundtrip(&service, post(&query, "multipart/mixed"))));
+            b.iter(|| rt.block_on(roundtrip(&service, post_request(&query, "multipart/mixed"))));
         });
     }
     group.finish();
