@@ -186,7 +186,8 @@ async fn st3_execute_incremental_setup_timeout_cancels_before_dropping_resolver_
     // Non-incremental query runs inside `execute_incremental_timed`'s setup future.
     let req = ExecutionRequest::new("{ slow }")
         .instrumentation(hook)
-        .timeout(Some(Duration::from_millis(30)))
+        // Virtual time, but cooperative checks read the real clock: stay generous.
+        .timeout(Some(Duration::from_secs(1)))
         .timer(TokioTimer);
     let Err(resp) = execute_incremental(&schema, req).await else {
         panic!("expected setup timeout");

@@ -108,7 +108,7 @@ async fn cd2_incremental_resume_path_does_not_start_wave_after_timeout() {
 
     // Poll 3: `publish` enters top-of-loop resume check (`!graph.resume.is_empty()
     // && !running.is_empty() && d.has_pending()`). `has_pending()` crosses the
-    // 25ms deadline, so `ChainedDispatch::run` MUST NOT start a wave!
+    // deadline, so `ChainedDispatch::run` MUST NOT start a wave!
     dispatcher.armed_expire.store(true, Ordering::SeqCst);
     let third = stream.next().await.expect("timeout payload");
     assert!(is_timeout_response(&third));

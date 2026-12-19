@@ -52,7 +52,7 @@ async fn async_resolver_is_dropped_immediately_on_timeout() {
 
     let server = Server::builder()
         .sdl("type Query { slow: String! }")
-        .timeout(Some(Duration::from_millis(30)))
+        .timeout(Some(Duration::from_millis(100)))
         .query("slow", move |_| {
             let flag = DropFlag(Arc::clone(&d));
             async move {
@@ -64,7 +64,7 @@ async fn async_resolver_is_dropped_immediately_on_timeout() {
         .build()
         .unwrap();
 
-    assert_eq!(server.timeout(), Some(Duration::from_millis(30)));
+    assert_eq!(server.timeout(), Some(Duration::from_millis(100)));
     let start = Instant::now();
     let resp = server.execute(Request::new("{ slow }")).await;
     assert!(start.elapsed() < Duration::from_secs(2));
@@ -93,7 +93,8 @@ async fn custom_timer_supports_tokio_timer_and_drops_all_siblings() {
 
     let server = Server::builder()
         .sdl("type Query { a: String! b: String! }")
-        .timeout(Some(Duration::from_millis(30)))
+        // Virtual time, but cooperative checks read the real clock: stay generous.
+        .timeout(Some(Duration::from_secs(1)))
         .timer(TokioTimer)
         .query("a", move |_| {
             let guard = DropCounter(Arc::clone(&d1));
@@ -156,7 +157,8 @@ async fn serial_async_mutation_aborts_before_starting_subsequent_fields() {
     let m2_async_flag = Arc::clone(&m2_async_ran);
     let server = Server::builder()
         .sdl("type Query { ok: Boolean } type Mutation { m1: Int! m2: Int! }")
-        .timeout(Some(Duration::from_millis(25)))
+        // Virtual time, but cooperative checks read the real clock: stay generous.
+        .timeout(Some(Duration::from_secs(1)))
         .timer(TokioTimer)
         .query("ok", |_| Ok(true))
         .mutation("m1", |_| async {
@@ -253,7 +255,8 @@ async fn dataloader_batch_is_aborted_mid_flight_on_timeout() {
 
     let server = Server::builder()
         .sdl("type Query { books: [Book!]! } type Book { id: Int! author: String }")
-        .timeout(Some(Duration::from_millis(30)))
+        // Virtual time, but cooperative checks read the real clock: stay generous.
+        .timeout(Some(Duration::from_secs(1)))
         .timer(TokioTimer)
         .loader(loader)
         .query("books", |_| {
@@ -288,7 +291,8 @@ async fn federation_async_entities_abort_on_timeout() {
 
     let server = Server::builder()
         .sdl(sdl)
-        .timeout(Some(Duration::from_millis(30)))
+        // Virtual time, but cooperative checks read the real clock: stay generous.
+        .timeout(Some(Duration::from_secs(1)))
         .timer(TokioTimer)
         .query("ok", |_| Ok(true))
         .entity("Slow", move |ctx, rep| {
@@ -378,7 +382,8 @@ async fn ctx_cancellation_notifies_spawned_tasks_on_timeout_and_disconnect() {
 
     let server = Server::builder()
         .sdl("type Query { work: String! }")
-        .timeout(Some(Duration::from_millis(30)))
+        // Virtual time, but cooperative checks read the real clock: stay generous.
+        .timeout(Some(Duration::from_secs(1)))
         .timer(TokioTimer)
         .query("work", move |ctx| {
             let cancel = ctx.cancellation().expect("cancellation present").clone();
@@ -494,7 +499,8 @@ async fn instrumentation_runs_cancelled_hooks_inner_to_outer_on_async_timeout() 
     let events = Arc::new(Mutex::new(Vec::new()));
     let server = Server::builder()
         .sdl("type Query { slowAsync: Int! }")
-        .timeout(Some(Duration::from_millis(25)))
+        // Virtual time, but cooperative checks read the real clock: stay generous.
+        .timeout(Some(Duration::from_secs(1)))
         .timer(TokioTimer)
         .instrumentation(TraceInst {
             name: "outer",
@@ -596,9 +602,9 @@ async fn per_request_timeout_and_zero_duration_and_persisted_fast_path() {
     assert!(is_timeout_response(&resp));
     assert!(!ran.load(Ordering::SeqCst));
 
-    // Per-request timeout tightens the 30s server timeout to 25ms.
+    // Per-request timeout tightens the 30s server timeout to 1s (virtual).
     let resp = server
-        .execute(Request::new("{ slow }").timeout(Duration::from_millis(25)))
+        .execute(Request::new("{ slow }").timeout(Duration::from_secs(1)))
         .await;
     assert!(is_timeout_response(&resp));
     assert!(ran.load(Ordering::SeqCst));
@@ -630,7 +636,8 @@ async fn incremental_defer_and_stream_abort_mid_stream_on_timeout() {
     let server = Server::builder()
         .sdl("type Query { fast: String! slow: String! nums: [Int!]! }")
         .incremental_delivery(true)
-        .timeout(Some(Duration::from_millis(35)))
+        // Virtual time, but cooperative checks read the real clock: stay generous.
+        .timeout(Some(Duration::from_secs(1)))
         .timer(TokioTimer)
         .query("fast", |_| Ok("now"))
         .query("slow", move |_| {
@@ -713,7 +720,8 @@ async fn subscription_setup_and_events_respect_timeout_without_killing_idle_stre
 
     let server = Server::builder()
         .sdl("type Query { ok: Boolean } type Subscription { hangSetup: Int! ticks: Tick! } type Tick { id: Int! detail: String! }")
-        .timeout(Some(Duration::from_millis(35)))
+        // Virtual time, but cooperative checks read the real clock: stay generous.
+        .timeout(Some(Duration::from_secs(1)))
         .timer(TokioTimer)
         .query("ok", |_| Ok(true))
         .subscription("hangSetup", move |_| {
@@ -763,8 +771,8 @@ async fn subscription_setup_and_events_respect_timeout_without_killing_idle_stre
         .await
         .expect("subscribed");
 
-    // Wait longer than the 35ms timeout with no events arriving: stream must stay alive!
-    tokio::time::sleep(Duration::from_millis(75)).await;
+    // Wait longer than the 1s timeout with no events arriving: stream must stay alive!
+    tokio::time::sleep(Duration::from_millis(2_100)).await;
     tx.send(1).unwrap();
     let e1 = sub.next().await.expect("first event after idle wait");
     assert_eq!(
@@ -802,7 +810,8 @@ async fn execute_document_enforces_timeout() {
         .unwrap();
     let doc = artemis_parser::parse("{ slow }").into_result().unwrap();
     let req = ExecutionRequest::new("{ slow }")
-        .timeout(Some(Duration::from_millis(25)))
+        // Virtual time, but cooperative checks read the real clock: stay generous.
+        .timeout(Some(Duration::from_secs(1)))
         .timer(TokioTimer);
     let resp = execute_document(&schema, &doc, &req).await;
     assert!(is_timeout_response(&resp));

@@ -54,7 +54,6 @@ fn product(sku: &str, stock: i64) -> Value {
     ])
 }
 
-/// The message of the panic `f` raises.
 #[test]
 fn builds_requests_like_a_transport() {
     let t = tester();

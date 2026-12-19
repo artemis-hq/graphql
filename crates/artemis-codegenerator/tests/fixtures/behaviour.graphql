@@ -1,4 +1,4 @@
-# Executed by tests/behaviour.rs through the generated traits.
+# Executed by tests/suite/behaviour.rs through the generated traits.
 
 scalar Json
 

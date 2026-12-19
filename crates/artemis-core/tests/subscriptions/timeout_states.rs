@@ -74,7 +74,8 @@ async fn st3_subscribe_setup_timeout_cancels_before_dropping_resolver_and_hooks(
     });
     let req = ExecutionRequest::new("subscription { hang }")
         .instrumentation(hook)
-        .timeout(Some(Duration::from_millis(30)))
+        // Virtual time, but cooperative checks read the real clock: stay generous.
+        .timeout(Some(Duration::from_secs(1)))
         .timer(TokioTimer);
     let Err(resp) = subscribe(&schema, req).await else {
         panic!("expected subscribe setup timeout");

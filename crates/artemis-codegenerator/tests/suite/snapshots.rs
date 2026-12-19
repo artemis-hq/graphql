@@ -100,7 +100,7 @@ fn cases() -> Vec<(&'static str, Generator)> {
     ]
 }
 
-/// The configuration `tests/behaviour.rs` runs with (shared through the
+/// The configuration `tests/suite/behaviour.rs` runs with (shared through the
 /// snapshot it compiles).
 fn behaviour_config() -> Config {
     Config::new()

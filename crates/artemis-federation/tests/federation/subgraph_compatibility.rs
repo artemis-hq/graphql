@@ -698,7 +698,7 @@ fn mixed_batch_is_routed_per_type_in_order() {
 
 /// Composition check against Apollo's tooling. Requires `rover` on `PATH`
 /// (not installed in CI); run with
-/// `cargo test -p artemis-federation --test subgraph_compatibility -- --ignored`.
+/// `cargo test -p artemis-federation --test federation rover_composes -- --ignored`.
 #[test]
 #[ignore = "requires the `rover` CLI and network access to download composition"]
 fn rover_composes() {
