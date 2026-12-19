@@ -49,7 +49,7 @@ TLA+ specifications for the state machines in `artemis-code-first`.
 
 Historical pre-refactor models (which surfaced R-1 through R-4 and S-1 through
 S-2) are preserved in git history. Regression tests for R-1 through R-4 and
-S-1 through S-2 are in `tests/implicit_states.rs`.
+S-1 through S-2 are in `tests/core/implicit_states.rs`.
 
 ## Run them
 
@@ -98,7 +98,7 @@ Bounds and state counts:
   `artemis-core`'s schema builder).
 - Empty `augment_object` calls (no fields, directives, or implements): the
   runtime returns early before invoking `type_transition`, covered directly by
-  `tests/implicit_states.rs::empty_augmentation_is_a_noop`.
+  `tests/core/implicit_states.rs::empty_augmentation_is_a_noop`.
 - Raw `ast::Definition::Schema` or `ast::Definition::SchemaExtension` nodes
   pushed via `add_definition`: `add_definition` tracks `ast::Definition::Type`
   variants in `types` and passes schema/directive/extension definitions

@@ -7,7 +7,7 @@ misleading message. Each model is checked with
 [`tla`](https://www.npmjs.com/package/tla) (`npx --yes tla@0.0.11`), with
 the bounds stated. Historical pre-refactor models are preserved in git
 history; "Bugs found" below names the regression test
-(`tests/implicit_states.rs` unless another module is given) or the
+(`tests/suite/implicit_states.rs` unless another module is given) or the
 configuration that covers each original violation. `Probe*` invariants
 are meant to be violated: each shows the model reaches a state the properties
 talk about, so that a pass means something.
@@ -112,7 +112,7 @@ and one `IdState` per id (`Unknown`, `Pending`, `Completed`, by
   is its parent (the root or another id) and its kind (fragment or
   stream); deferred data is one key, already present or new.
 - Result: 633,624 distinct states, only the probes violated.
-- Agreement with the real publisher: `tests/merge_agreement.rs` runs the
+- Agreement with the real publisher: `tests/suite/merge_agreement.rs` runs the
   server's payloads for `Publisher.tla`'s scenario shapes (nested,
   shared, stream in a fragment, best id, mixed, orphan), with and without
   failures, through the checker: all accepted, and without failures the

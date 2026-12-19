@@ -243,7 +243,7 @@ Verdict(p) == IF p = "mutation" THEN "mutation" ELSE "query"
 \* (DecodingQuery(f), QueryDecoded(sel)): extract.rs decode_get + query_event.
 \* `query` text is checked as written (a subscription is decoded like a
 \* query); `query: ""` defines nothing; an identifier is peeked when there
-\* is a store to peek (params::selects_mutation_for_params). When
+\* is a store to peek (params::selects_mutation_for). When
 \* there is none yet (the extractor), the GET stays in DecodingQuery and
 \* the check runs when GraphQLRequest::execute is given the server
 \* (ResolveAtExecute).

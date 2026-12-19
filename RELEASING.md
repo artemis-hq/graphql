@@ -43,7 +43,7 @@ dev-dependency on `artemis-server` stays versioned.)
    entries for `artemis-macros-impl` and `artemis-code-first-macros`), and
    `artemis-axum`'s optional dependency version in `crates/artemis-test/Cargo.toml`.
    All crates share one version. Then regenerate the codegen snapshots with
-   `ARTEMIS_UPDATE_SNAPSHOTS=1 cargo test -p artemis-codegenerator --test snapshots`.
+   `ARTEMIS_UPDATE_SNAPSHOTS=1 cargo test -p artemis-codegenerator --test suite snapshots`.
 3. Move the `[Unreleased]` section of `CHANGELOG.md` under the new
    version and date, and add the compare link.
 4. Check the packages (all 13 publishable crates in lockstep):

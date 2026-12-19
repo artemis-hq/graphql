@@ -39,7 +39,7 @@ TLA+ specifications for the state machines in `artemis-parser`.
   parsing finishes.
 
 Historical pre-refactor models are preserved in git history. Regression tests
-live in `tests/parser/implicit_states.rs` and `tests/error_budget.rs`
+live in `tests/parser/implicit_states.rs` and `tests/parser/error_budget.rs`
 (allocation counts, so deterministic).
 
 ## Run them

@@ -5,7 +5,7 @@
 \* and, when the content differs, replace it (`write_atomically`): write a
 \* temporary file of this process next to it (two halves here: a `write`
 \* can be cut short), then rename it over the file. Covered by the
-\* `write_to` tests in tests/generator.rs.
+\* `write_to` tests in tests/suite/generator.rs.
 \*
 \* The environment: two runs of the build script at once (cargo and
 \* rust-analyzer's `cargo check` share the `write_to` path of a committed

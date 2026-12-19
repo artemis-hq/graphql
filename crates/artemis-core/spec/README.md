@@ -58,7 +58,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   live `LoadFuture`), and liveness (`EventuallyDone`). 2,211 distinct states
   (depth 25) with `Resolvers = {1, 2}`, `MaxEmptyWaves = 1`, all 9 probes
   reached. Regression tests live in `dispatch::tests` and
-  `tests/regressions/implicit_states.rs`.
+  `tests/limits_and_dispatch/chained_dispatch_states.rs`.
 - [`DefaultCoercion.tla`](DefaultCoercion.tla) models the 3-state DFS
   topological default-value coercer (`DefaultCoercionState` +
   `resolve_input_field_default_by_idx` in `src/schema_builder/mod.rs`), verifying O(V + E)
@@ -69,7 +69,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   cancellation). Each execution owns a session keyed by its `ExecutionId`;
   `Transition(p, ev)` is the exact table of `timing_transition` in
   `src/instrumentation/field_timing.rs` (8 `(TimingPhase, TimingEvent)` pairs).
-  Regression tests live in `tests/regressions/implicit_states.rs`.
+  Regression tests live in `tests/hooks/field_timing_sessions.rs`.
 
 - [`SubscriptionStream.tla`](SubscriptionStream.tla) models a subscription's
   response stream (`SourceEventMapper` wrapped in `ResponseStream`,
@@ -227,7 +227,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   entries are never `Split` after entry (`NormalizedNeverSplit`), and the
   resolved slice locked in at entry equals registration order
   (`ResolvedEqualsExpected`). 2,028 distinct states, depth 7, all 12 probes
-  reached. Regression tests live in `tests/regressions/implicit_states.rs`
+  reached. Regression tests live in `tests/hooks/request_instrumentations.rs`
   and `executor::tests`.
 - [`ParseValidation.tla`](ParseValidation.tla) models parse-chain validation
   attribution (`ParseValidationState`, `ParseValidationPhase`,
@@ -247,7 +247,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   attribution across pass-through, swaps, downgrades, and error recovery
   (`AttributedValidatorExact`), and exact `needs_cached_validate` dispatch
   (`ValidationHookDispatchExact`). 438 distinct states, depth 9, all 9 probes
-  reached. Regression tests live in `tests/regressions/implicit_states.rs`.
+  reached. Regression tests live in `tests/hooks/parse_validation.rs`.
 - [`PersistedApq.tla`](PersistedApq.tla) models automatic persisted
   queries across requests: the APQ registry for one document, a
   `DocumentCache`, a caller's `DocumentOnly` validator, any instrumentation
@@ -457,7 +457,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   triples + live `TypeResolvers::resolve_for_stream` checks). 279 distinct
   states (`MaxSchemaSteps = 2`, `MaxReqSteps = 2`; 559 at bound 3), all 9
   probes reached. Regression tests live in
-  `tests/regressions/implicit_states.rs` and
+  `tests/incremental/resolver_registry.rs` and
   `crates/artemis-server/tests/core_features/implicit_states.rs`.
 - [`CacheControl.tla`](CacheControl.tla) models `CacheControlInstrumentation`
   (`CacheControlPhase`, `CacheControlEvent`, `CacheControlAction`,
@@ -491,7 +491,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   `InitialComplete`, and concurrent query executions (`SingleResponseExact`,
   `InitialCompleteExact`, `ConcurrentQueriesExact`). 333 distinct states
   (depth 11), all 11 probes reached. Regression tests live in
-  `cache_control::tests` and `tests/regressions/implicit_states.rs`.
+  `cache_control::tests` and `tests/hooks/cache_control_states.rs`.
 - [`ResponseHeaders.tla`](ResponseHeaders.tla) models `ResponseHeaders`,
   `ResponseHeaderSink`, and `ResponseHeadersHandle` (`HeaderValidity`,
   `HeaderWriteAction`, `header_entry_decision`, `SinkPhase`, `SinkEvent`,
@@ -512,7 +512,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   and backing storage matches `SinkPhase` (`StorageMatchesPhase`). 258 distinct
   states (depth 5) with `MaxOps = 2` (also checked with `MaxOps = 3`: 690
   distinct states, depth 6), all 9 probes reached. Regression tests live in
-  `headers::tests` and `tests/regressions/implicit_states.rs`.
+  `headers::tests` and `tests/hooks/response_headers_states.rs`.
 - [`Timeout.tla`](Timeout.tla) models the three explicit cancellation, timeout,
   and built-in `std` timer lifecycles in `src/timeout.rs`: `CancelInner` +
   `CancelGuard` + `CancelledFuture` (`CancelPhase`, `CancelEvent`,
@@ -521,10 +521,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   `CancelHandoff`), and `StdSleep` + `StdTimerSlot` + `StdTimerState`
   (`SleepPhase`, `SleepEvent`, `SleepAction`, `sleep_transition`).
   `CancelTransition` (6 pairs), `TimeoutTransition` (18 pairs), and
-  `SleepTransition` (12 pairs) are pinned row by row by
-  `timeout::tests::cancel_transition_agrees_with_spec_on_every_pair`,
-  `timeout::tests::timeout_transition_agrees_with_spec_on_every_pair`, and
-  `timeout::tests::sleep_transition_agrees_with_spec_on_every_pair`. It checks
+  `SleepTransition` (12 pairs) mirror those functions row by row. It checks
   monotonic `is_cancelled()` (`IsCancelledMonotonic`), that a disarmed guard
   never flips to cancelled after the old deadline (`DisarmedNotCancelled`),
   no lost deadline wakeup on `CancelledFuture` (`NoLostDeadlineWakeup`),
@@ -558,7 +555,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   `completed` mid-stream), and setup cancel-before-drop / handoff ordering
   (`SetupTeardownSeesCancelled`, `SetupOkNeverCancels`). 83 distinct states
   (depth 6), all 10 probes reached. Regression tests live in
-  `tests/regressions/implicit_states.rs`.
+  `tests/incremental/stream_timeout_states.rs`.
 - [`TimedExecute.tla`](TimedExecute.tla) models the explicit timed
   single-response execution and request/execute hook settlement lifecycle
   (`TimedExecutePhase`, `TimedExecuteEvent`, `TimedExecuteAction`,
@@ -589,7 +586,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   `on_execute_end` (`PanicEndsCancelled`), and temporal liveness/monotonicity
   (`EventuallyDone`, `CommittedLeadsToOkOrPanic`, `CommittedNeverReverts`).
   400 distinct states (depth 7), all 13 probes reached. Regression tests live
-  in `tests/regressions/implicit_states.rs`.
+  in `tests/hooks/timed_execute_states.rs`.
 - [`DetachedListWork.tla`](DetachedListWork.tla) models two-stage detached and
   mixed detached + boxed concurrent list / stream-item completion
   (`DetachedWorkShape`, `DetachedDispatchStrategy`,
@@ -695,13 +692,13 @@ code or in the model.
   `src/subscription.rs`, or `src/incremental/mod.rs` changes (rerun
   `RequestInstrumentations.tla`,
   `executor::tests::storage_transition_agrees_with_spec_on_every_pair`, and
-  `tests/regressions/implicit_states.rs::request_instrumentations`);
+  `tests/hooks/request_instrumentations.rs`);
 - `ParseValidationPhase`, `ParseValidationEvent`, `ParseValidationAction`,
   `parse_validation_transition`, `ParseValidationState`, `NextParse::run`,
   `run_parse_chain`, `needs_cached_validate`, or `parse_request` /
   `prepare_operation_parts` in `src/instrumentation/` or `src/executor/mod.rs`
   change (rerun `ParseValidation.tla`, `PersistedApq.tla`,
-  and `tests/regressions/implicit_states.rs::parse_validation`);
+  and `tests/hooks/parse_validation.rs`);
 - `PersistedOperations`' hooks, `validation_cacheability`,
   `needs_cached_validate` or `validated_by` change, or the server's
   instrumentation order changes (rerun `PersistedApq.tla`);
@@ -753,7 +750,7 @@ code or in the model.
   lookup in `src/incremental/exec.rs`, or `apply_wirings` in
   `crates/artemis-server/src/builder/` change (rerun `ResolverRegistry.tla`,
   `resolver::resolver_registry_state_tests`,
-  `tests/regressions/implicit_states.rs::resolver_registry`, and
+  `tests/incremental/resolver_registry.rs`, and
   `crates/artemis-server/tests/core_features/implicit_states.rs`).
 - `CacheControlPhase`, `CacheControlEvent`, `CacheControlAction`,
   `cache_control_transition`, `CacheControlSessions`, `HeaderMergePhase`,
@@ -764,14 +761,14 @@ code or in the model.
   `run_stream_batch_instrumented` in `src/incremental/exec.rs`, or
   `PayloadBuilder::initial` in `src/incremental/wire.rs` change (rerun
   `CacheControl.tla`, `cache_control::tests`, and
-  `tests/regressions/implicit_states.rs::cache_control_states`).
+  `tests/hooks/cache_control_states.rs`).
 - `HeaderValidity`, `HeaderWriteAction`, `header_entry_decision`, `SinkPhase`,
   `SinkEvent`, `SinkAction`, `sink_transition`, `SinkStorage`,
   `ResponseHeaders`, `ResponseHeaderSink`, or `ResponseHeadersHandle` in
   `src/headers.rs`, or `run_initial_body` header draining in
   `src/incremental/exec.rs` change (rerun `ResponseHeaders.tla`,
   `headers::tests`, and
-  `tests/regressions/implicit_states.rs::response_headers_states`).
+  `tests/hooks/response_headers_states.rs`).
 - `SleepPhase`, `SleepEvent`, `SleepAction`, `sleep_transition`, `StdSleep`,
   `std_timer_loop`, `CancelPhase`, `CancelEvent`, `CancelAction`,
   `cancel_transition`, `CancelInner`, `CancelledFuture`, `CancelGuard`,
@@ -784,7 +781,7 @@ code or in the model.
   `response_stream` in `src/incremental/mod.rs`, or `subscribe_timed` in
   `src/subscription.rs` change (rerun `StreamTimeout.tla`, `Publisher.tla`,
   `incremental::lifecycle::tests::stream_table_is_pinned`, and
-  `tests/regressions/implicit_states.rs::stream_timeout_states`).
+  `tests/incremental/stream_timeout_states.rs`).
 - `TimedExecutePhase`, `TimedExecuteEvent`, `TimedExecuteAction`,
   `timed_execute_transition`, `ExecuteCommit`, `ExecuteOutcome`, or
   `TimedExecuteTracker` in `src/executor/timed.rs`, `execute_inner` /
@@ -796,7 +793,7 @@ code or in the model.
   `src/incremental/mod.rs`, or `subscribe_inner` / `subscribe_instrumented` in
   `src/subscription.rs` change (rerun `TimedExecute.tla`,
   `executor::timed::tests::timed_execute_transition_agrees_with_spec_on_every_pair`,
-  and `tests/regressions/implicit_states.rs::timed_execute_states`).
+  and `tests/hooks/timed_execute_states.rs`).
 - `DetachedWorkShape`, `DetachedDispatchStrategy`,
   `detached_dispatch_strategy`, `DetachedStagePhase`, `DetachedStageEvent`,
   `DetachedStageAction`, `detached_stage_transition`,
@@ -863,13 +860,13 @@ code or in the model.
   `"X"`), three abstracted phases (`"R"`, `"V"`, `"E"`), and `Continue` / `Skip`
   outcomes on `"O"`; `> 64`-hook bitmask fallback (`slot_has_phase`) and
   `RequestAction::Respond` hook closing are covered by `HookClose.tla`,
-  `tests/hooks/wrapping_hooks.rs`, and `tests/regressions/implicit_states.rs`.
+  `tests/hooks/wrapping_hooks.rs`, and `tests/hooks/request_instrumentations.rs`.
 - `ParseValidation.tla` models three parse-hook slots (`0..2`) plus the default
   parser and two distinct `Arc<ast::Document>` identities (`"docA"`, `"docB"`),
   and abstracts `Arc::as_ptr` / `Weak::as_ptr` identity equality (ABA
   prevention and `Arc::make_mut` re-allocation are covered by
   `instrumentation::tests::parse_validation_state_detects_drop_realloc_and_make_mut`
-  and `tests/regressions/implicit_states.rs::parse_validation::outer_arc_make_mut_on_unique_validated_doc_reattributes_to_outer`).
+  and `tests/hooks/parse_validation.rs::outer_arc_make_mut_on_unique_validated_doc_reattributes_to_outer`).
 - `PersistedApq.tla` models one document, one validator and three hook
   positions, not trusted-document manifests (covered by
   `PersistedOperations.tla` and `tests/hooks/persisted_states.rs`) or

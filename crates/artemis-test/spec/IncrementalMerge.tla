@@ -17,7 +17,7 @@
 \* Checked (when the collector stops):
 \*   CheckerSound     the checker accepts only valid sequences.
 \*   CheckerComplete  the checker accepts every valid sequence (no false
-\*                    alarm; tests/merge_agreement.rs also runs the real
+\*                    alarm; tests/suite/merge_agreement.rs also runs the real
 \*                    publisher's payloads, for Publisher.tla's scenario
 \*                    shapes, through it).
 \*

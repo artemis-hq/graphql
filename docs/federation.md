@@ -224,14 +224,14 @@ assert!(plain.extensions.get(FEDERATED_TRACING_EXTENSION_KEY).is_none());
 
 - **Verified in this repository.** The Apollo subgraph-compatibility
   `products` schema is ported as in-process tests in
-  `artemis-federation/tests/subgraph_compatibility.rs` and
-  `artemis-server/tests/federation.rs`. They cover `@key` variants,
+  `artemis-federation/tests/federation/subgraph_compatibility.rs` and
+  `artemis-server/tests/federation/subgraph.rs`. They cover `@key` variants,
   `@requires`, `@provides`, `@external`, `@shareable`, `@override`,
   `@inaccessible`, `@tag`, `@interfaceObject` and `@composeDirective`
   handling, and `_service`, `_entities` with per-item errors and null
   propagation. `ftv1` traces are verified against `reports.proto` and
-  independent `prost` + `base64` decoders in `artemis-federation/tests/ftv1.rs`
-  and end to end over HTTP in `artemis-axum/tests/ftv1.rs`.
+  independent `prost` + `base64` decoders in `artemis-federation/tests/federation/ftv1.rs`
+  and end to end over HTTP in `artemis-axum/tests/http/ftv1.rs`.
 - **Not verified.** Composition with `rover supergraph compose`, execution
   through a real Apollo Router, and ingestion of `ftv1` traces by Apollo
   Studio have not been run. The example's `rover_composes` test is

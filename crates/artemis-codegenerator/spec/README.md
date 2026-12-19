@@ -29,7 +29,7 @@ other builds read it.
   is never true outside federation (`ExternalOnlyInFederation`). Pinned by
   `model::tests::root_state_transitions_agree_with_the_model`,
   `model::tests::model_build_agrees_with_the_model_across_all_orders`, and
-  `tests/implicit_states.rs`.
+  `tests/suite/implicit_states.rs`.
 - [`Classification.tla`](Classification.tla): per field, what the
   generator emits and which builder call the generated registration makes,
   against what `artemis-server`'s startup verification requires with the
@@ -45,7 +45,7 @@ other builds read it.
   rejected elsewhere (`StreamAccepted`, `StreamOnlyConfigured`), one registration
   per field, struct fields only below a parent, and a field is boxed
   exactly when it closes a by-value cycle. The decision is
-  `src/classify.rs`; pinned by `tests/requirements.rs` (all 768 rows generated,
+  `src/classify.rs`; pinned by `tests/suite/requirements.rs` (all 768 rows generated,
   their registrations made on a real `ServerBuilder`, which must build;
   method or struct field, sync or async, stream or value, and return type
   checked per row; a list stream registers `list_stream` / `list_stream_async`,
@@ -53,7 +53,7 @@ other builds read it.
   A subscription field's optional per-event step
   (`Config::subscription_event`) does not change its role: it adds a
   `subscription_event` registration next to the subscribe resolver, which
-  `tests/requirements.rs` replays too (`event_steps_pass_the_server_startup_check`:
+  `tests/suite/requirements.rs` replays too (`event_steps_pass_the_server_startup_check`:
   the server accepts the pair and refuses an event step alone).
 - [`Naming.tla`](Naming.tla): Rust type names (`decide_type_names`,
   `src/naming.rs`). Three types, each with one of two generated names (two
@@ -74,7 +74,7 @@ other builds read it.
   resolved field, root with and without a struct, subscription root). Rules:
   no option is accepted and dropped (`NoOptionIgnored`), and an option given
   twice replaces the earlier setting (`LaterReplacesEarlier`). Pinned by
-  `tests/implicit_states.rs` `options_agree_with_the_model`, which renders
+  `tests/suite/implicit_states.rs` `options_agree_with_the_model`, which renders
   all 188 rows with and without the option and compares (`subscription_event`
   has an effect only on a subscription root field, `list_stream` only on a
   list field of an object that is not the subscription root, `field_type` on
@@ -90,11 +90,11 @@ other builds read it.
   (`WholeAtRest`), every run that ended printed its rerun lines, unchanged
   content is not rewritten (`NoChurn`), successful runs leave their output,
   and only a killed run leaves a temporary file. Covered by the
-  `write_to` tests in `tests/generator.rs` and `tests/implicit_states.rs`.
+  `write_to` tests in `tests/suite/generator.rs` and `tests/suite/implicit_states.rs`.
 
 Historical pre-refactor models are preserved in git history. Regression tests
-covering the original violations live in `tests/implicit_states.rs`,
-`tests/requirements.rs`, and `tests/behaviour.rs`.
+covering the original violations live in `tests/suite/implicit_states.rs`,
+`tests/suite/requirements.rs`, and `tests/suite/behaviour.rs`.
 
 ## Run them
 
@@ -130,7 +130,7 @@ Output 1,044 states with two runs; each runs in seconds.
 - Classification: the default `ResolverRequirements`; a server configured
   with fewer requirements accepts a superset. Entity resolvers (one per
   type with a resolvable `@key`, on both sides) are checked by
-  `tests/requirements.rs` only through the federated rows.
+  `tests/suite/requirements.rs` only through the federated rows.
 
 ## Rerun when
 

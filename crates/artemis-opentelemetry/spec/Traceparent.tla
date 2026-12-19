@@ -13,7 +13,7 @@
 \* 2HEXDIG`, optionally followed by `"-"` and anything (future versions).
 \* The value rules (version ff invalid, version 00 without extension,
 \* all-zero ids invalid) are applied to the parsed values after the scan and
-\* are covered by the unit tests in tests/implicit_states.rs.
+\* are covered by the unit tests in tests/suite/implicit_states.rs.
 \* The pre-fix model (git history: the split-and-`from_str_radix` parser)
 \* accepted short fields and a leading '+'.
 EXTENDS Naturals

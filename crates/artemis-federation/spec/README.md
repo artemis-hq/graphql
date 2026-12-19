@@ -126,14 +126,14 @@ TLA+ specifications for the state machines in `artemis-federation`.
   `LengthsRight`): the assumption holds because `TraceTree::push_child` only
   appends, which `TraceTree.tla` checks (`ChildAfterParent`); the types do
   not enforce it.
-  `tests/ftv1.rs::traces_deeper_than_the_inline_encoder_stack_round_trip`
+  `tests/federation/ftv1.rs::traces_deeper_than_the_inline_encoder_stack_round_trip`
   crosses the 64-slot boundary with real traces, and
   `tracing::proto::tests::encode_trace_is_reentrant_on_same_nodes` verifies
   re-entrant encoding.
 
 Historical pre-refactor models are preserved in git history. Regression tests
-covering the original violations live in `tests/implicit_states.rs`,
-`tests/ftv1.rs`, and the `tracing` unit tests.
+covering the original violations live in `tests/federation/implicit_states.rs`,
+`tests/federation/ftv1.rs`, and the `tracing` unit tests.
 
 ## Run them
 
@@ -202,7 +202,7 @@ Any other name in the list is a bug in the code or in the model; drop the
   states, counting every representation mix, routing shape, dispatch path,
   fallback, join mode, and resolver answer). It does not model partial
   per-item fallback mid-batch splitting one batch into two `PendingBatch`
-  entries (covered by `tests/implicit_states.rs`), the executor's own
+  entries (covered by `tests/federation/implicit_states.rs`), the executor's own
   completion of `_Entity` values (sub-selection errors, null bubbling inside
   an entity), resolver panics, or cancellation of the `_entities` future.
 - `TraceLifecycle.tla` checks 4,838 distinct states (`MaxEvents = 2`,
@@ -222,7 +222,7 @@ Any other name in the list is a bug in the code or in the model; drop the
   issue that delays `on_field_end`).
 - `TraceEncoder.tla` checks trees of 8 nodes with a 1-slot inline stack and
   abstracts encoded lengths to subtree sizes; varint widths and the byte
-  layout are covered by the decoder tests in `tests/ftv1.rs`.
+  layout are covered by the decoder tests in `tests/federation/ftv1.rs`.
 - The core `ErrorSink` (`artemis-core/src/error.rs`) is not modeled: it has
   one state that accepts writes (shared by reference through
   `ResolveContext<'a>` and guarded by a `Mutex`), and `into_errors(self)`

@@ -93,7 +93,7 @@ TLA+ specifications for the state machines in `artemis-server`.
   `Ctx::request_extensions` sees the same map on every route and entry
   point, with and without loaders. Regression tests for P-1 and P-3 live in
   `tests/persisted_and_cache/pipeline_states.rs` and
-  `crates/artemis-opentelemetry/tests/persisted_requests.rs`.
+  `crates/artemis-opentelemetry/tests/suite/persisted_requests.rs`.
 
   `ProbeDecidedTwice` documents P-2, which belongs to `artemis-core`: on the
   resolve route a cold manifest entry or a custom `OperationStore` source

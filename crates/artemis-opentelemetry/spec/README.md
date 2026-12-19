@@ -37,7 +37,7 @@ model's table; the unit test that pins the two is named where there is one.
   `DroppedWithoutHookIsCancelled`, `OutcomeNotCorrupted`, and
   `SpanPhaseEndedIsFinal`. 8,544 distinct states (`MaxHookCalls = 2`;
   11,376 states with `MaxHookCalls = 3`). Regression tests live in
-  `tests/implicit_states.rs` and `tests/global_propagator.rs`.
+  `tests/suite/implicit_states.rs` and `tests/global_propagator.rs`.
 
 - [`SpanLifecycle.tla`](SpanLifecycle.tla) models every span the
   instrumentation starts below the request span, and the request span's
@@ -60,7 +60,7 @@ model's table; the unit test that pins the two is named where there is one.
   outcome (`StatusMatchesOutcome`), that a running span always has a live
   guard (`GuardedWhileRunning`), and that a field's context is never current
   outside its own call or poll (`ContextRestored`). 44 distinct states.
-  Regression tests live in `tests/implicit_states.rs`.
+  Regression tests live in `tests/suite/implicit_states.rs`.
 
 - [`RequestTrace.tla`](RequestTrace.tla) models one request's trace state:
   the decision in `on_request_start`, what it stores (`RequestTraceContext`
@@ -86,7 +86,7 @@ model's table; the unit test that pins the two is named where there is one.
   (`KeepsSuppression`), that `request_context()` and `current_context()`
   agree on the trace (`RequestContextAgrees`), and that the no-op fast path
   is kept whenever there is nothing to carry (`SkipsWhenNothingToCarry`).
-  227 distinct states. Regression tests live in `tests/implicit_states.rs`.
+  227 distinct states. Regression tests live in `tests/suite/implicit_states.rs`.
 
 - [`OperationMetadata.tla`](OperationMetadata.tla) models the request
   span's operation metadata, applied once per request by the first of
@@ -110,7 +110,7 @@ model's table; the unit test that pins the two is named where there is one.
   before (`RejectsIffMalformed`), and that its terminal phases are absorbing
   (`Absorbing`). 117 distinct states. The value rules (version `ff`,
   version `00` with an extension, all-zero ids) apply to the parsed values
-  after the scan and are tested in `tests/implicit_states.rs`. Historical
+  after the scan and are tested in `tests/suite/implicit_states.rs`. Historical
   pre-refactor models are preserved in git history.
 
 ## Running
