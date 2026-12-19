@@ -37,68 +37,16 @@ consistent, which is what the first-waiter `SeqCst` fence under `Batch::state`
 in `lock_and_mark_waiters` / `mark_has_waiters_locked` paired with
 `has_waiters_after_publish` provides).
 
-`asis/BatchWaitersAsIs.tla` is the model of the code before the batch / waiter
-machines were made explicit, kept as evidence. It violates:
-
-- `EveryFutureFinishes` (BW-1): dropping every `DataLoader` handle (or
-  replacing a registered loader) with keys still queued left their futures
-  pending forever, with nothing able to dispatch or wake them.
-- `NoWakerRetainedAfterFinish` (BW-2): a single-batch `load_many` /
-  `load_many_ordered` over a chunked dispatch that saw an error in one chunk
-  returned `Err` but left its waker registered on a still-unresolved slot in
-  another chunk; the batch kept the waker alive and woke the finished task
-  when that chunk resolved.
-
-`asis/BatchWaitersSharedParkAsIs.tla` is the model of commit `e747933` (after
-waiter deduplication was added, before the panic-safety fix in `Waiter::park`).
-It violates:
-
-- `CountMatchesHolders`, `ParkedWaiterPresent`, and `EveryFutureFinishes`
-  (BW-3): when re-parking on a shared entry (`count > 1`) with a new waker or
-  chunk, `existing.count -= 1` ran before `insert_waiter`. If `insert_waiter`
-  unwound (`Waker::clone` panic or id overflow), the future still held the old
-  id with its count already decremented; its subsequent drop called
-  `unregister` and decremented a second time, deleting the entry a sibling
-  future still relied on so the sibling was never woken.
-- `EntryChunkMatchesRegSlot`: when refreshing an unshared entry in place
-  (`count == 1`), `existing.chunk_idx = chunk_idx` ran before
-  `existing.waker.clone_from(waker)`, so an unwind in `clone_from` left the
-  entry pointing at the new chunk while `SlotWaiter::slot` still held the old
-  slot.
-
-All three are reproduced by `tests/implicit_states.rs`.
-
 `ChunkedDispatch.tla` covers `dispatch_chunked()`, `run_chunk_group()`, and
 `poll_group_slots()` across two chunk groups (5 chunks: Group 0 = chunks 1..2,
 Group 1 = chunks 3..5) with every combination of `Ok`, `Err`, `Pending`,
-`Panic`, and cancellation. `asis/ChunkedDispatchAsIs.tla` is the model before
-`chunk_dispatch_transition` and `ChunkDispatchStorage` were introduced; it
-violates:
-
-- `InitChunksAtMostOnce` (CD-1): passing `chunks_initialized: bool` by value
-  into `run_chunk_group` caused `dispatch_chunked` to call `Batch::init_chunks`
-  a second time after `poll_group_slots` already initialized per-chunk storage.
-- `PrefixFlushedBeforeLaterChunkPublished` (CD-2): when Group 0 completed
-  synchronously (`AllOk` in `unified`) and Group 1 hit `Err` or `Pending`,
-  `poll_group_slots` published Group 1's earlier chunks to `Batch::chunked`
-  while Group 0 remained unflushed in `unified`.
-- `NoSucceededPrefixAbortedAfterLaterChunkPublished` (CD-3): if a subsequent
-  chunk in Group 1 panicked inside `poll_group_slots`, `DispatchGuard::drop`
-  aborted the unflushed Group 0 chunks even though Group 0 had succeeded and a
-  later Group 1 chunk was already published.
+`Panic`, and cancellation.
 
 `LoadManyFuture.tla` covers constructing and polling `LoadManyFuture` and
 `LoadManyOrderedFuture` across cached hits, misses, cached errors, and
-`FastOutcome::Aborted` unwinds. `asis/LoadManyFutureAsIs.tla` violates:
-
-- `ImmediateErrorExclusive` (LM-1): storing `immediate_error: Option<E>`
-  separately from `results`/`pending`/`state` retained cached values and
-  `Arc<Batch>` references alongside an immediate cached error.
-- `AbortedUnwindMarksCompleted` (LM-2): panicking via `aborted()` before
-  transitioning to `Completed` left cached values and sibling pending wakers
-  alive on caught unwinds and did not mark the future completed.
-
-All five are reproduced by `tests/implicit_states.rs`.
+`FastOutcome::Aborted` unwinds. Regression tests for the historical batch,
+waiter, chunked-dispatch, and load-many violations are in
+`tests/implicit_states.rs`.
 
 `WaveDispatch.tla` covers the explicit wave-driver loop (`WavePhase`,
 `WaveEvent`, `WaveAction`, `wave_transition` in `src/lifecycle.rs`) shared by
@@ -113,29 +61,7 @@ caught panics during `poll_pass`. `WaveTransition(p, ev)` is pinned across all
 distinct states (depth 27) with `MaxWaves = 3`, `MaxEmptyStalls = 1`,
 `MaxChainedKeys = 2`, `MaxLoopSteps = 4` (also checked at `MaxWaves = 4`,
 `MaxEmptyStalls = 2`: 2,088 distinct states, depth 29); all 7 probes reached,
-`EventuallyDone` holds. `asis/WaveDispatchAsIs.tla` (162 distinct states,
-depth 8) models the old loops before the refactor, kept as evidence; it
-violates:
-
-- `NoSpuriousYieldAfterProgress` (WD-1): `loader.rs` and `registry.rs` declared
-  `saw_empty_wave` outside `loop`, latching it across `any_progressed` passes
-  so newly queued chained/re-entrant keys in Pass 2 spuriously yielded via
-  `wake_by_ref()` instead of dispatching in the same poll. Reproduced by
-  `tests/implicit_states.rs::wd1_loader_dispatch_does_not_spuriously_yield_after_mixed_empty_and_progress_pass`
-  and `wd1_registry_dispatch_all_does_not_spuriously_yield_after_mixed_empty_and_progress_pass`.
-  Fixed: `wave_transition` clears `AfterEmptyWave -> Polling` on
-  `WaveEvent::PassProgressed`.
-- `ActiveNeverEmpty` and `PanicLeavesCompletedAndDisposed` (WD-2):
-  `ActiveDispatches::poll_pass` left `Inline`/`Spilled` empty until `finish()`
-  ran, and on a caught panic left `Active` with sibling wave futures alive
-  instead of dropping them during unwind and marking `Completed`. Reproduced by
-  `join::tests::wd2_active_dispatches_caught_panic_transitions_to_completed_and_drops_siblings`.
-  Fixed: `ActiveDispatches::poll_pass` replaces `self` with `Completed` before
-  polling, returns `WavePass::AllDone(total)` directly when finished (removing
-  `finish()`), and restores active storage only when at least one wave remains
-  pending. `LoaderRegistry` storage was also unified into
-  `RegistryStorage::{Small, Indexed}` (removing `indexed: bool` and
-  `RegistryKey::Indexed`).
+`EventuallyDone` holds.
 
 `PendingQueue.tla` covers the explicit `LoaderState::pending` state machine
 (`PendingQueuePhase`, `PendingQueueEvent`, `PendingQueueEffect`,
@@ -149,80 +75,18 @@ pinned across all 12 `(PendingQueuePhase, PendingQueueEvent)` pairs by
 `lifecycle::tests::pending_queue_transition_agrees_with_spec_on_every_pair`.
 1,691 distinct states (depth 13) with `Keys = {k1, k2}`, `MaxOps = 4` (also
 checked at `MaxOps = 5`: 3,349 distinct states, depth 14); all 8 probes
-reached, `TxEventuallyCompletes` holds. `asis/PendingQueueAsIs.tla` (492
-distinct states, depth 5) models the old separate `pending_keys` /
-`pending_batch` / `has_pending` / `pending_may_have_dups` fields before the
-refactor, kept as evidence; it violates:
-
-- `PendingKeysImpliesBatch` and `NeverWedged` (PQ-1):
-  `load_many_uncached_no_dedup` and `load_many_ordered_uncached_no_dedup`
-  pushed into `pending_keys` inside the `for key in iter` loop and called
-  `ensure_uncached_batch` only after the loop, so an unwind on element >= 2
-  left `pending_keys` non-empty with `pending_batch == None` and
-  `has_pending == false`, leaking orphaned keys into the next batch.
-  Reproduced by
-  `tests/implicit_states.rs::pq1_uncached_no_dedup_load_many_and_ordered_unwind_leaves_no_orphans`.
-- `PendingBatchImpliesKeys`, `PendingKeysImpliesHasPending`, and `NeverWedged`
-  (PQ-2): `enqueue_locked`, `load_many_cached_cold`,
-  `load_many_cached_warm_miss`, `load_many_uncached_dedup` (cold),
-  `load_many_ordered_cached_cold`, and `load_many_ordered_cached_warm` called
-  `ensure_*_batch` (setting `pending_batch = Some` and `has_pending = true`)
-  before `K::clone()`. A panic on the first key's `clone()` left an empty
-  `pending_batch` with `has_pending = true`; the next `dispatch_once` cleared
-  `has_pending = false` without taking `pending_batch`, permanently wedging
-  subsequent `load()` calls because `ensure_*_batch` only stored
-  `has_pending = true` when `pending_batch` was `None`. Reproduced by
-  `tests/implicit_states.rs::pq2_clone_panic_before_push_does_not_leave_stale_batch_or_wedge_loader`.
-- `DupFlagCoversDuplicates` (PQ-3): `load_many_cached_warm_miss`,
-  `load_many_uncached_dedup` (warm), and `load_many_ordered_cached_warm`
-  pushed `key.clone()` to `pending_keys` before inserting into `cache` /
-  `pending_index`, so a panic on the second `key.clone()` or `Hash`/`Eq` left
-  the key in `pending_keys` absent from `index` with
-  `pending_may_have_dups == false`; a subsequent `load(k)` queued a duplicate
-  key and resolved to `Ok(None)`. Reproduced by
-  `tests/implicit_states.rs::pq3_warm_miss_second_clone_panic_does_not_corrupt_dup_flag_or_return_none`.
-- `CachedErrorNoPartialEnqueue` (PQ-4): `load_many_cached_warm` and
-  `load_many_ordered_cached_warm` with `cache_errors = true` enqueued misses
-  before encountering a cached error and returned `Ready(Err(err))` without
-  rolling back those misses from `pending_keys`, `cache`, `batches`, and
-  `has_pending`. Reproduced by
-  `tests/implicit_states.rs::pq4_cached_error_early_return_rolls_back_earlier_misses`.
-
-Fixed: replaced `pending_keys` / `pending_batch` / `pending_may_have_dups`
-with `PendingQueue::{Empty, Open { batch, keys, may_have_dups }}` governed by
-`pending_queue_transition`, cloned keys and claimed vacant map entries before
-mutating `PendingQueue`, and wrapped `load_many` / `load_many_ordered` in the
-zero-allocation RAII rollback guard `PendingTx` (backed by
-`BatchTable::pop_last`).
+reached, `TxEventuallyCompletes` holds. Historical pre-refactor models are
+preserved in git history.
 
 ## Run them
 
 Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by `npx`.
 
 ```bash
-npx --yes tla@0.0.15 -continue crates/artemis-dataloader/spec/KeyCache.tla \
-  | grep "is violated" | sort | uniq -c
-
-npx --yes tla@0.0.15 -continue crates/artemis-dataloader/spec/BatchWaiters.tla \
-  | grep "is violated" | sort | uniq -c
-
-npx --yes tla@0.0.15 -continue crates/artemis-dataloader/spec/ChunkedDispatch.tla \
-  | grep "is violated" | sort | uniq -c
-
-npx --yes tla@0.0.15 -continue crates/artemis-dataloader/spec/LoadManyFuture.tla \
-  | grep "is violated" | sort | uniq -c
-
-TLA_VERSION=0.0.11 node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
-  "$PWD/crates/artemis-dataloader/spec/WaveDispatch.tla"
-
-TLA_VERSION=0.0.11 node ~/.claude/skills/fix-implicit-states/scripts/check.mjs \
-  "$PWD/crates/artemis-dataloader/spec/asis/WaveDispatchAsIs.tla"
-
-node <skill>/scripts/check.mjs \
-  "$PWD/crates/artemis-dataloader/spec/PendingQueue.tla"
-
-node <skill>/scripts/check.mjs \
-  "$PWD/crates/artemis-dataloader/spec/asis/PendingQueueAsIs.tla"
+for spec in KeyCache BatchWaiters ChunkedDispatch LoadManyFuture WaveDispatch PendingQueue; do
+  npx --yes tla@0.0.15 -continue crates/artemis-dataloader/spec/$spec.tla \
+    | grep "is violated" | sort | uniq -c
+done
 ```
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be

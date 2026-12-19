@@ -12,10 +12,7 @@
 \* unpark while the thread is not parked makes the next `park` return at
 \* once; several unparks before a park leave one token.
 \*
-\* `Fixes = FALSE` (asis/BlockOnAsIs.cfg) is `block_on` as PR #45 wrote it:
-\*   loop { if poll is Ready { return } ; park() }
-\* `Fixes = TRUE` (BlockOn.cfg) is the explicit machine
-\* (`runtime::BlockState` / `runtime::transition`):
+\* Explicit machine (`runtime::BlockState` / `runtime::transition`):
 \*   - every `block_on` frame has its own `woken` flag, cleared before each
 \*     poll and set by its waker before it unparks the thread; a pending
 \*     poll is repolled at once when the flag is set, and a return from
@@ -53,11 +50,9 @@
 \* such a clone may wake it or drop it at any time. `block_on` sees
 \* clones only through the reference count, so `held` as the code sees
 \* it (`CodeHeld`) is the future's own registration or any clone of the
-\* frame's signal. `PoolCheck = TRUE` (BlockOn.cfg) recycles a pair
-\* only when no clone is left (`strong_count == 2`);
-\* `PoolCheck = FALSE` (asis/BlockOnPoolUnchecked.cfg) recycles it
-\* anyway. The pool is per thread and the model has one thread: a pair
-\* is never woken for another thread (`Signal.thread`).
+\* frame's signal. `PooledSignal`'s drop recycles a pair only when no clone is
+\* left (`strong_count == 2`). The pool is per thread and the model has one
+\* thread: a pair is never woken for another thread (`Signal.thread`).
 \*   PoolClean          a pair in the pool has no clone and is not in use,
 \*                      so a later frame never gets a waker someone else
 \*                      still holds (its `woken` flag may be stale: it is
@@ -65,7 +60,7 @@
 \*   Exclusive          the outer and the inner frame never share a pair.
 EXTENDS Naturals, Sequences
 
-CONSTANTS Fixes, MaxSpurious, PoolCheck, MaxRounds, MaxPool, MaxSignals
+CONSTANTS MaxSpurious, MaxRounds, MaxPool, MaxSignals
 
 \* Pair identities: a dropped pair's id is reused for a new one.
 Signals == 1..MaxSignals
@@ -74,7 +69,7 @@ NoSignal == 0
 VARIABLES
     pc,        \* the thread
     token,     \* the thread's unpark token
-    woken,     \* [Signals -> the pair's woken flag] (Fixes only)
+    woken,     \* [Signals -> the pair's woken flag]
     ev,        \* [F, G] -> "none", "fired", "dropped"
     held,      \* [F, G] -> the environment holds the future's waker
     ready,     \* [F, G] -> the future saw its event on its last poll
@@ -143,12 +138,12 @@ CodeHeld(x) == held[x] \/ leaked[sig[x]]
 
 \* `PooledSignal`'s drop for frame x, applied to the record r of the
 \* variables it changes: the pair goes back to the pool unless a clone is
-\* left (PoolCheck) or the pool is full. A registration the environment
-\* still holds (the outer future, unwinding) becomes a stray clone.
+\* left or the pool is full. A registration the environment still holds
+\* (the outer future, unwinding) becomes a stray clone.
 Release(x, r) ==
     LET s == r.sig[x]
         clones == r.held[x] \/ r.leaked[s]
-        keep == (~PoolCheck \/ ~clones) /\ Len(r.pool) < MaxPool
+        keep == ~clones /\ Len(r.pool) < MaxPool
     IN [sig |-> [r.sig EXCEPT ![x] = NoSignal],
         pool |-> IF keep THEN Append(r.pool, s) ELSE r.pool,
         leaked |-> [r.leaked EXCEPT ![s] = r.leaked[s] \/ r.held[x]],
@@ -177,9 +172,9 @@ PollStep(x, next) ==
             /\ pool' = PoolAfterAcquire
             /\ acq' = AcqAfterAcquire
             /\ LET w == WokenAfterAcquire
-               IN woken' = IF Fixes THEN [w EXCEPT ![sig[x]] = FALSE] ELSE w
+               IN woken' = [w EXCEPT ![sig[x]] = FALSE]
        ELSE /\ UNCHANGED <<sig, pool, acq>>
-            /\ woken' = IF Fixes THEN [woken EXCEPT ![sig[x]] = FALSE] ELSE woken
+            /\ woken' = [woken EXCEPT ![sig[x]] = FALSE]
     /\ pc' = next
     /\ UNCHANGED <<token, ev, nested, spurious, round, lastRelease>>
 
@@ -187,13 +182,11 @@ PollF == pc = "pollF" /\ PollStep("F", IF nested THEN "pollG" ELSE "afterF")
 PollG == pc = "pollG" /\ PollStep("G", "afterG")
 
 \* After a pending poll (or a return from park): repoll, park or stall.
-\*   as is : park.
-\*   fixed : woken -> repoll; nobody holds the waker -> stalled; else park.
+\* woken -> repoll; nobody holds the waker -> stalled; else park.
 \* A frame that returns gives its pair back; the stall panic unwinds the
 \* frame (and, for G, the outer frame: G's pair first).
 After(x, done, poll, park, stalled) ==
     /\ IF ready[x] THEN /\ pc' = done /\ Apply(Release(x, Now))
-       ELSE IF ~Fixes THEN pc' = park /\ UNCHANGED <<sig, pool, leaked, held, lastRelease>>
        ELSE IF woken[sig[x]] THEN pc' = poll /\ UNCHANGED <<sig, pool, leaked, held, lastRelease>>
        ELSE IF ~CodeHeld(x)
             THEN /\ pc' = stalled
@@ -205,26 +198,24 @@ After(x, done, poll, park, stalled) ==
 AfterG == pc = "afterG" /\ After("G", "afterF", "pollG", "parkG", "stalledG")
 AfterF == pc = "afterF" /\ After("F", "done", "pollF", "parkF", "stalledF")
 
-\* `park()` returns once a token is there (consuming it).
-\*   as is : repoll.
-\*   fixed : check again (repoll only if this frame was woken).
-Park(x, poll, after) ==
+\* `park()` returns once a token is there (consuming it): check again
+\* (repoll only if this frame was woken).
+Park(x, after) ==
     /\ token
     /\ token' = FALSE
-    /\ pc' = IF Fixes THEN after ELSE poll
+    /\ pc' = after
     /\ UNCHANGED <<woken, ev, held, ready, nested, spurious,
                    sig, pool, leaked, round, lastRelease, acq>>
 
-ParkG == pc = "parkG" /\ Park("G", "pollG", "afterG")
-ParkF == pc = "parkF" /\ Park("F", "pollF", "afterF")
+ParkG == pc = "parkG" /\ Park("G", "afterG")
+ParkF == pc = "parkF" /\ Park("F", "afterF")
 
-\* Fixed: the thread parks with a timeout (`park_timeout`) and checks again
-\* when it returns without a token, so a waker dropped while it was parked
-\* (which does not unpark it) is noticed. The timeout never repolls and
-\* never ends the wait for a future that is still held: it is not a timer
-\* on the future.
+\* The thread parks with a timeout (`park_timeout`) and checks again when it
+\* returns without a token, so a waker dropped while it was parked (which
+\* does not unpark it) is noticed. The timeout never repolls and never ends
+\* the wait for a future that is still held: it is not a timer on the future.
 Recheck ==
-    /\ Fixes /\ pc \in {"parkF", "parkG"} /\ ~token
+    /\ pc \in {"parkF", "parkG"} /\ ~token
     /\ pc' = IF pc = "parkF" THEN "afterF" ELSE "afterG"
     /\ UNCHANGED <<token, woken, ev, held, ready, nested, spurious,
                    sig, pool, leaked, round, lastRelease, acq>>
@@ -249,7 +240,7 @@ Fire(x) ==
     /\ held[x] /\ ev[x] = "none"
     /\ ev' = [ev EXCEPT ![x] = "fired"]
     /\ held' = [held EXCEPT ![x] = FALSE]
-    /\ woken' = IF Fixes THEN [woken EXCEPT ![sig[x]] = TRUE] ELSE woken
+    /\ woken' = [woken EXCEPT ![sig[x]] = TRUE]
     /\ token' = TRUE
     /\ UNCHANGED <<pc, ready, nested, spurious,
                    sig, pool, leaked, round, lastRelease, acq>>
@@ -267,7 +258,7 @@ Drop(x) ==
 StrayWake(s) ==
     /\ leaked[s]
     /\ leaked' = [leaked EXCEPT ![s] = FALSE]
-    /\ woken' = IF Fixes THEN [woken EXCEPT ![s] = TRUE] ELSE woken
+    /\ woken' = [woken EXCEPT ![s] = TRUE]
     /\ token' = TRUE
     /\ UNCHANGED <<pc, ev, held, ready, nested, spurious,
                    sig, pool, round, lastRelease, acq>>

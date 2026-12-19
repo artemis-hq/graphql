@@ -9,6 +9,8 @@ repository.workspace = true
 readme = "README.md"
 keywords = ["graphql", "macros"]
 categories = ["development-tools::procedural-macro-helpers"]
+# `spec/` holds TLA+ models kept in the repository.
+exclude = ["spec/"]
 
 [lints]
 workspace = true

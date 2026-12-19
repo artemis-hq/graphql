@@ -99,8 +99,8 @@ repository rather than run as published. Read them with this page in mind.
   safe: on a 2 MiB debug thread with `max_depth(None)`, nested objects
   overflow past depth 247 with a `FieldWrapper` installed (255 without),
   and nested lists past 242 with a wrapper, 87 with field callbacks alone
-  and 96 uninstrumented (`tests/default_depth_guard.rs` checks every
-  combination at the default limit, #64). See
+  and 96 uninstrumented (`crates/artemis-core/tests/limits_and_dispatch/default_depth_guard.rs`
+  checks every combination at the default limit, #64). See
   [instrumentation and limits](limits.md).
 - **Siblings are not cancelled when a null propagates.** Sibling fields that
   are still pending run to completion and report their own errors. Changing

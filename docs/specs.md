@@ -6,23 +6,22 @@ transition function. Each one has a TLA+ model in its crate's `spec/`
 directory. A unit test pins the Rust transition table to the model's
 table, pair by pair, so the two cannot drift apart silently. Each
 `spec/README.md` lists the modules, the properties they check, the
-reachability probes, how to run them and when to re-run them. `spec/asis/`
-keeps models of the code as it was before a fix. They violate the
-properties on purpose, as evidence of the bug.
+reachability probes, how to run them and when to re-run them. Historical
+pre-fix models are preserved in git history.
 
 | Crate | Models |
 |---|---|
-| `artemis-parser` | token stream, nesting, string scanning, diagnostics |
-| `artemis-dataloader` | key cache, batch waiters |
-| `artemis-core` | dispatch driver, default-value coercion, field timing, subscription stream, incremental dispatch, publisher, hook close, request entry, persisted queries (APQ), document cache table |
-| `artemis-federation` | entities, `@link` resolution, `ftv1` trace lifecycle, trace tree, trace encoder |
-| `artemis-server` | build, request scope, subscription scope, instrumentation pipeline and request routes |
-| `artemis-opentelemetry` | span lifecycle, request trace mode, operation metadata, `traceparent` scanner |
-| `artemis-axum` | HTTP request lifecycle (with persisted operations: GET mutation check, APQ status and `Cache-Control`), negotiation, SSE, multipart body, shutdown, WebSocket connection, driver and operation table |
-| `artemis-macros-impl` | attribute arguments, parameters, input fields, expansion, entity join, schema source |
-| `artemis-code-first` | type registration, schema emission |
-| `artemis-codegenerator` | classification, naming, options, build-script output |
-| `artemis-test` | `block_on`, stream observation, the incremental merge's protocol checker, the WebSocket client's protocol checker (against the server's model), the SSE reader (against the server's model) |
+| `artemis-parser` | `TokenStream`, `Nesting`, `StringScan`, `Diagnostics` |
+| `artemis-dataloader` | `KeyCache`, `BatchWaiters`, `ChunkedDispatch`, `LoadManyFuture`, `WaveDispatch`, `PendingQueue` |
+| `artemis-core` | `DispatchDriver`, `DefaultCoercion`, `FieldTiming`, `SubscriptionStream`, `IncrementalDispatch`, `Publisher`, `HookClose`, `RequestEntry`, `RequestInstrumentations`, `ParseValidation`, `PersistedApq`, `PersistedOperations`, `DocumentCacheTable`, `LocalContextTree`, `StreamLocal`, `StreamBatchHandoff`, `IncrementalExecuteHandoff`, `SubscriptionEventLocal`, `ResolverRegistry`, `CacheControl`, `ResponseHeaders`, `Timeout`, `StreamTimeout`, `TimedExecute`, `DetachedListWork`, `WrappedField` |
+| `artemis-federation` | `Entities`, `LinkResolution`, `TraceLifecycle`, `TraceTree`, `TraceEncoder` |
+| `artemis-server` | `Build`, `RequestScope`, `SubscriptionScope`, `Pipeline`, `JoinAllFutures` |
+| `artemis-opentelemetry` | `ParentContext`, `SpanLifecycle`, `RequestTrace`, `OperationMetadata`, `Traceparent` |
+| `artemis-axum` | `HttpRequest`, `Negotiation`, `ExtractorResponse`, `RequestTimeout`, `ResponseBuf`, `SseResponse`, `MultipartBody`, `ShutdownWait`, `WsConnection`, `WsDriver`, `WsDriverPoll`, `WsFrameBuf`, `WsOpTable` |
+| `artemis-macros-impl` | `AttrArgs`, `Params`, `ObjectAttrs`, `InputFields`, `Expansion`, `EntityJoin`, `SchemaSource`, `MacroSdlCache` |
+| `artemis-code-first` | `TypeRegistration`, `SchemaEmission` |
+| `artemis-codegenerator` | `ModelBuild`, `Classification`, `Naming`, `Options`, `Output` |
+| `artemis-test` | `BlockOn`, `TestStream`, `IncrementalMerge`, `WsClient`, `WsSocket`, `SseReader`, `SseStream` |
 
 ## Running them
 

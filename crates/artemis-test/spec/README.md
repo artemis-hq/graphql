@@ -5,12 +5,11 @@ They are test helpers, so the failure that matters most is a helper that
 passes when the server is wrong; then a helper that hangs; then a
 misleading message. Each model is checked with
 [`tla`](https://www.npmjs.com/package/tla) (`npx --yes tla@0.0.11`), with
-the bounds stated. `Fixes = FALSE` (`asis/`) is the helper as PR #45 wrote
-it; every violation listed there is reproduced by a test in
-`tests/implicit_states.rs` (or the unit tests named) that failed on PR
-#45's code. `Probe*` invariants are meant to be violated: each shows the
-model reaches a state the properties talk about, so that a pass means
-something.
+the bounds stated. Historical pre-refactor models are preserved in git
+history; every original violation is covered by regression tests in
+`tests/implicit_states.rs` (or the unit tests named). `Probe*` invariants
+are meant to be violated: each shows the model reaches a state the properties
+talk about, so that a pass means something.
 
 Where the helper is the client side of a protocol whose server side is
 modelled in another crate, the model instantiates that server model
@@ -45,11 +44,10 @@ sequence). A future may keep a clone of its waker after it completed, and
 the outer frame's registration is left behind when the inner frame's
 panic unwinds through it; whoever holds such a clone wakes or drops it at
 any time. `block_on` sees clones only through the reference count, so
-"held" as the code sees it is the future's registration or any clone.
-`PoolCheck = TRUE` is the code: a pair is recycled only when
-`strong_count == 2` (no clone left) and the pool has room. Pair ids are
-reused once a pair is gone (`MaxSignals` bounds how many exist at once;
-TLC stops with an error if it is too small). Pinned by
+"held" as the code sees it is the future's registration or any clone:
+a pair is recycled only when `strong_count == 2` (no clone left) and the
+pool has room. Pair ids are reused once a pair is gone (`MaxSignals` bounds
+how many exist at once; TLC stops with an error if it is too small). Pinned by
 `runtime::pool_tests::release_agrees_with_the_model_on_every_row`.
 
 - Checked: `WakeNotLost`, `StallSound`, `DoneMeansFired`, `PoolClean` (a
@@ -69,18 +67,8 @@ TLC stops with an error if it is too small). Pinned by
   the full-pool path is taken; also run with `MaxPool = 2`,
   `MaxSignals = 7`: 83,898 states, the same result), `MaxSignals = 6`
   (7 and 8 give the same state count).
-- Fixed: 79,904 distinct states (239,712 for the temporal check); every
+- Result: 79,904 distinct states (239,712 for the temporal check); every
   probe reached, nothing else violated.
-- As-is (`asis/BlockOnAsIs.cfg`, PR #45's loop, one call: 1,097 states):
-  `WakeNotLost` (B-1), `NoParkWithoutWaker` (B-2), `StallNoticed` and
-  `Terminates` violated.
-- Pool without the count check (`asis/BlockOnPoolUnchecked.cfg`,
-  `PoolCheck = FALSE`, a pair recycled with a clone still out):
-  `PoolClean`, `NoStrayClone` and `NoParkWithoutWaker` violated (a stray
-  clone counts as "held", so a future nobody can wake parks instead of
-  stalling until the stray clone goes; and its wake repolls a later
-  frame). This is the bug `runtime::tests::a_leaked_waker_is_never_recycled_into_a_later_frame`
-  pins.
 - Not modelled: threads. The pool is a `thread_local!` and a pair is
   created with `thread::current()`, so a pooled pair only ever unparks
   the thread that created it (`pool_tests::pairs_stay_on_their_thread`);
@@ -103,9 +91,7 @@ Pending, Close}`; pinned by
   `ProbeNothingReadyPassed`, `ProbeNothingReadyFailedOnEnd`,
   `ProbeStalled`.
 - Bounds: two responses (`MaxItems = 2`).
-- Fixed: 163 distinct states, every probe reached.
-- As-is (172 states): `NothingReadyMeansOpen` (C-1) and `NoHang` (B-2
-  seen from the stream) violated.
+- Result: 163 distinct states, every probe reached.
 
 ### `IncrementalMerge.tla`: `merge_incremental` (src/incremental.rs)
 
@@ -129,13 +115,7 @@ unit tests.
 - Bounds: two ids, three payloads, two entries per payload. An id's path
   is its parent (the root or another id) and its kind (fragment or
   stream); deferred data is one key, already present or new.
-- Fixed: 633,624 distinct states, only the probes violated.
-- As-is: `CheckerSound` violated. `asis/IncrementalMergeRules.cfg` names
-  each rule the as-is checker let through (669,754 states):
-  `NoReuseAccepted` (M-1), `NoResultInInitialAccepted` (M-2),
-  `NoDoubleDeliveryAccepted` (M-3), `NoLaterErrorsAccepted` (M-4),
-  `NoOrphanPathAccepted` (M-5); `NoOtherAccepted` holds (no other
-  invalid sequence was accepted).
+- Result: 633,624 distinct states, only the probes violated.
 - Agreement with the real publisher: `tests/merge_agreement.rs` runs the
   server's payloads for `Publisher.tla`'s scenario shapes (nested,
   shared, stream in a fragment, best id, mixed, orphan), with and without
@@ -192,8 +172,6 @@ earlier one for the id is unanswered may be a refusal to come
   `next` after a duplicate subscribe, instead of closing with 4409),
   `completeAfterError`, `errorForStreaming` (an `error` for a running
   operation after a message that closes the connection).
-- As-is (`asis/WsClientAsIs.cfg`, PR #45's client checked nothing):
-  `PlantCaught` violated.
 
 ### `SseReader.tla`: the GraphQL-over-SSE reader (src/http.rs)
 
@@ -216,9 +194,6 @@ blank line; a body that ends inside a frame is an error) and
 - Planted (`SseReaderPlant*.cfg`), all refused (`AcceptedMeansValid`
   holds): `noComplete`, `eventAfterComplete`, `commentAfterComplete`,
   `otherEvent`.
-- As-is (`asis/SseReaderAsIs.cfg`): `AcceptedMeansValid` violated: a body
-  cut short, a partial last frame and a body without `complete` were all
-  accepted (E-1, E-2).
 
 ### `SseStream.tla`: `SseStream` dual-API and early-return lifecycle (src/http.rs)
 
@@ -243,13 +218,8 @@ non-GraphQL items.
   `ProbeCompleted`, `ProbeProtocolError`, `ProbeEndedInvalid`,
   `ProbeFramingError`.
 - Bounds: `MaxItems = 3`.
-- Fixed: 2,575 distinct states (depth 10), every probe reached, no property
+- Result: 2,575 distinct states (depth 10), every probe reached, no property
   violated.
-- As-is (`asis/SseStreamAsIs.tla`, 2,209 distinct states): `AcceptedMeansValid`
-  (E-6: `next_response` returned `None` on `complete` without draining to EOF),
-  `FusedAfterEnd` (E-7: polling `next_response` again after `Ended` panicked),
-  and `ValidBodyNoFalsePanic` (E-8: `next_event` left `state` stale so mixing
-  APIs falsely panicked `"without complete"`) all violated.
 
 ### `WsSocket.tla`: `WsClient` + `Shared` socket, violation, subscription, and stash lifecycle (src/ws/mod.rs)
 
@@ -274,11 +244,8 @@ index.
   `ProbeViolationPending`, `ProbeEndpointsClientGone`,
   `ProbeEndpointsServerGone`, `ProbeEndpointsClosed`.
 - Bounds: `Ids = {"a", "b"}`, `MaxClientMsgs = 2`, `MaxServerMsgs = 2`.
-- Fixed: 6,270 distinct states (depth 10), every probe reached, no property
+- Result: 6,270 distinct states (depth 10), every probe reached, no property
   violated.
-- As-is (`asis/WsSocketAsIs.tla`, 8,507 distinct states): `NoNextForHang`
-  (W-16, W-17), `ViolationReportedAtMostOnce` (W-18), and `CloseNotLostToRecv`
-  (W-19) all violated.
 
 ## Bugs found
 
@@ -321,21 +288,12 @@ From this directory:
 
 ```sh
 npx --yes tla@0.0.11 -continue -deadlock BlockOn.tla | grep violated | sort | uniq -c
-npx --yes tla@0.0.11 -continue -deadlock -config asis/BlockOnAsIs.cfg BlockOn.tla | grep violated | sort | uniq -c
-npx --yes tla@0.0.11 -continue -deadlock -config asis/BlockOnPoolUnchecked.cfg BlockOn.tla | grep violated | sort | uniq -c
 npx --yes tla@0.0.11 -continue -deadlock TestStream.tla | grep violated | sort | uniq -c
-npx --yes tla@0.0.11 -continue -deadlock -config asis/TestStreamAsIs.cfg TestStream.tla | grep violated | sort | uniq -c
 npx --yes tla@0.0.11 -continue -deadlock IncrementalMerge.tla | grep violated | sort | uniq -c
-npx --yes tla@0.0.11 -continue -deadlock -config asis/IncrementalMergeAsIs.cfg IncrementalMerge.tla | grep violated | sort | uniq -c
-npx --yes tla@0.0.11 -continue -deadlock -config asis/IncrementalMergeRules.cfg IncrementalMerge.tla | grep violated | sort | uniq -c
 npx --yes tla@0.0.11 -continue -deadlock WsClient.tla | grep violated | sort | uniq -c
-npx --yes tla@0.0.11 -deadlock -config asis/WsClientAsIs.cfg WsClient.tla | grep violated
 npx --yes tla@0.0.11 -continue -deadlock SseReader.tla | grep violated | sort | uniq -c
-npx --yes tla@0.0.11 -deadlock -config asis/SseReaderAsIs.cfg SseReader.tla | grep violated
 npx --yes tla@0.0.15 -continue -deadlock SseStream.tla | grep violated | sort | uniq -c
-npx --yes tla@0.0.15 -continue -deadlock asis/SseStreamAsIs.tla | grep violated | sort | uniq -c
 npx --yes tla@0.0.15 -continue -deadlock WsSocket.tla | grep violated | sort | uniq -c
-npx --yes tla@0.0.15 -continue -deadlock asis/WsSocketAsIs.tla | grep violated | sort | uniq -c
 # Each plant: the check passes, then its probe is reached.
 for f in WsClientPlant*.cfg; do
   npx --yes tla@0.0.11 -deadlock -config $f WsClient.tla | grep -E "violated|No error"

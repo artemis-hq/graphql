@@ -10,20 +10,13 @@
 \*   - the budget-exhaustion yield decision (`should_self_wake`):
 \*       `!needs_flush || (phase.is_open() && control_len < CONTROL_LIMIT && readable)`.
 \*
-\* Parameter `Fixed`:
-\*   - `Fixed = FALSE` (`asis/WsDriverBudgetAsIs.cfg`): models the code before
-\*     the fix — `poll_signals` used a mutually-exclusive `match`, and exiting
-\*     `while budget > 0` skipped `poll_signals` before checking
-\*     `!needs_flush || read_pending`. Violates `ParkedCloseTimerArmed`,
-\*     `ParkedHookArmed`, `ParkedKeepAliveArmed`, and `ClosingEnds`.
-\*   - `Fixed = TRUE` (`WsDriverPoll.cfg`): models the unified `ConnState`
-\*     driver with DAG-ordered `poll_signals` and a post-loop `poll_signals`
-\*     call before checking `Phase::Closed` / `should_self_wake`. All safety
-\*     invariants and liveness properties pass even when the peer stops
-\*     reading permanently (no `WF(StartReading)`).
+\* Models the unified `ConnState` driver with DAG-ordered `poll_signals` and
+\* a post-loop `poll_signals` call before checking `Phase::Closed` /
+\* `should_self_wake`. All safety invariants and liveness properties pass
+\* even when the peer stops reading permanently (no `WF(StartReading)`).
 EXTENDS Naturals, Sequences
 
-CONSTANTS Limit, Budget, MaxMsgs, Fixed
+CONSTANTS Limit, Budget, MaxMsgs
 
 Msgs == {"init", "ping", "pong", "invalid", "close"}
 Phases == {"awaitingInit", "initialising", "ready", "closing", "answering", "closed"}
@@ -242,13 +235,10 @@ PollStart ==
                    sigInitTimeout, sigHookDone, sigCloseTimeout,
                    sinkReady, inbound, sent, clientClosed, asyncHook, closes, afterClose, closeOut, replyOut, gaveUp>>
 
-\* `poll_signals(cx)`:
-\*   - Fixed = FALSE: mutually-exclusive `match`, so InitTimeout / HookRejected
-\*     leave `closeTimerArmed = FALSE`.
-\*   - Fixed = TRUE: DAG order (AwaitingInit -> Initialising -> Ready ->
-\*     Closing/Answering), so transitioning into Closing immediately arms
-\*     `closeTimerArmed = TRUE` (and transitioning into Ready immediately arms
-\*     `kaArmed = TRUE`).
+\* `poll_signals(cx)` runs in DAG order (AwaitingInit -> Initialising ->
+\* Ready -> Closing/Answering), so transitioning into Closing immediately
+\* arms `closeTimerArmed = TRUE` (and transitioning into Ready immediately
+\* arms `kaArmed = TRUE`).
 PollSignals ==
     /\ pc = "signals"
     /\ IF phase = "closed"
@@ -260,7 +250,7 @@ PollSignals ==
             /\ CASE phase = "awaitingInit" ->
                     IF sigInitTimeout
                     THEN /\ phase' = "closing" /\ closeFrame' = "queued"
-                         /\ closeTimerArmed' = Fixed /\ sigCloseTimeout' = FALSE
+                         /\ closeTimerArmed' = TRUE /\ sigCloseTimeout' = FALSE
                          /\ CancelTimersAndHook
                          /\ progress' = TRUE
                          /\ UNCHANGED <<control, needsFlush, gaveUp>>
@@ -279,7 +269,7 @@ PollSignals ==
                                         sigInitTimeout, sigCloseTimeout, gaveUp>>
                     ELSE IF hookPending /\ sigHookDone = "reject"
                     THEN /\ phase' = "closing" /\ closeFrame' = "queued"
-                         /\ closeTimerArmed' = Fixed /\ sigCloseTimeout' = FALSE
+                         /\ closeTimerArmed' = TRUE /\ sigCloseTimeout' = FALSE
                          /\ CancelTimersAndHook
                          /\ progress' = TRUE
                          /\ UNCHANGED <<control, needsFlush, gaveUp>>
@@ -446,67 +436,56 @@ PollFlushAndEnd ==
                          /\ UNCHANGED <<closeFrame, control, initTimerArmed, hookPending,
                                         hookArmed, kaExists, kaArmed, closeTimerArmed, taskWoken,
                                         sigInitTimeout, sigHookDone, sigCloseTimeout, gaveUp>>
-                    ELSE \* budget == 0:
-                         IF ~Fixed
-                         THEN \* AS-IS: no post-loop poll_signals!
-                              LET rp == p1 \in {"awaitingInit", "initialising", "ready"}
-                                        /\ control < Limit /\ readable
-                              IN
-                              /\ phase' = p1 /\ pc' = "idle" /\ budget' = 0 /\ progress' = FALSE
-                              /\ taskWoken' = (taskWoken \/ ~nf1 \/ rp)
-                              /\ UNCHANGED <<closeFrame, control, initTimerArmed, hookPending,
-                                             hookArmed, kaExists, kaArmed, closeTimerArmed,
-                                             sigInitTimeout, sigHookDone, sigCloseTimeout, gaveUp>>
-                         ELSE \* FIXED: run DAG-ordered post-loop `poll_signals(cx)` before
-                              \* checking `phase = "closed"` and `should_self_wake`.
-                              LET
-                                \* Step 2: InitTimeout
-                                s2Phase == IF p1 = "awaitingInit" /\ sigInitTimeout THEN "closing" ELSE p1
-                                s2Cf    == IF p1 = "awaitingInit" /\ sigInitTimeout THEN "queued" ELSE closeFrame
-                                s2ItArm == IF p1 = "awaitingInit" /\ ~sigInitTimeout THEN TRUE ELSE FALSE
-                                \* Step 3: HookDone
-                                s3Accept == s2Phase = "initialising" /\ hookPending /\ sigHookDone = "accept"
-                                s3Reject == s2Phase = "initialising" /\ hookPending /\ sigHookDone = "reject"
-                                s3Phase == IF s3Accept THEN "ready"
-                                           ELSE IF s3Reject THEN "closing"
-                                           ELSE s2Phase
-                                s3Cf    == IF s3Reject THEN "queued"
-                                           ELSE IF s3Accept THEN "none"
-                                           ELSE s2Cf
-                                s3Ctrl  == IF s3Accept THEN control + 1 ELSE control
-                                s3HPend == IF s3Phase = "initialising" THEN hookPending ELSE FALSE
-                                s3HArm  == IF s3Phase = "initialising" THEN hookPending ELSE FALSE
-                                \* Step 4: KeepAlive
-                                s4KaEx  == IF s3Accept THEN TRUE
-                                           ELSE IF s3Phase = "ready" THEN kaExists
-                                           ELSE FALSE
-                                s4KaArm == IF s3Phase = "ready" THEN s4KaEx ELSE FALSE
-                                \* Step 5: CloseTimeout
-                                s5Timed == s3Phase \in {"closing", "answering"} /\ sigCloseTimeout
-                                finalPhase == IF s5Timed THEN "closed" ELSE s3Phase
-                                finalCf    == IF s5Timed THEN "none" ELSE s3Cf
-                                finalCtArm == IF s3Phase \in {"closing", "answering"} /\ ~s5Timed
-                                              THEN TRUE ELSE FALSE
-                                finalRp    == finalPhase \in {"awaitingInit", "initialising", "ready"}
-                                              /\ s3Ctrl < Limit /\ readable
-                              IN
-                              /\ phase' = finalPhase
-                              /\ closeFrame' = finalCf
-                              /\ control' = s3Ctrl
-                              /\ initTimerArmed' = IF finalPhase = "awaitingInit" THEN s2ItArm ELSE FALSE
-                              /\ hookPending' = IF finalPhase = "initialising" THEN s3HPend ELSE FALSE
-                              /\ hookArmed' = IF finalPhase = "initialising" THEN s3HArm ELSE FALSE
-                              /\ kaExists' = IF finalPhase = "ready" THEN s4KaEx ELSE FALSE
-                              /\ kaArmed' = IF finalPhase = "ready" THEN s4KaArm ELSE FALSE
-                              /\ closeTimerArmed' = finalCtArm
-                              /\ sigInitTimeout' = IF finalPhase = "awaitingInit" THEN sigInitTimeout ELSE FALSE
-                              /\ sigHookDone' = IF finalPhase = "initialising" THEN sigHookDone ELSE "none"
-                              /\ sigCloseTimeout' = IF finalPhase \in {"closing", "answering"} THEN sigCloseTimeout ELSE FALSE
-                              /\ gaveUp' = (gaveUp \/ s5Timed)
-                              /\ pc' = "idle" /\ budget' = 0 /\ progress' = FALSE
-                              /\ taskWoken' = IF finalPhase = "closed"
-                                              THEN taskWoken
-                                              ELSE (taskWoken \/ ~nf1 \/ finalRp)
+                    ELSE \* budget == 0: run DAG-ordered post-loop `poll_signals(cx)`
+                         \* before checking `phase = "closed"` and `should_self_wake`.
+                         LET
+                           \* Step 2: InitTimeout
+                           s2Phase == IF p1 = "awaitingInit" /\ sigInitTimeout THEN "closing" ELSE p1
+                           s2Cf    == IF p1 = "awaitingInit" /\ sigInitTimeout THEN "queued" ELSE closeFrame
+                           s2ItArm == IF p1 = "awaitingInit" /\ ~sigInitTimeout THEN TRUE ELSE FALSE
+                           \* Step 3: HookDone
+                           s3Accept == s2Phase = "initialising" /\ hookPending /\ sigHookDone = "accept"
+                           s3Reject == s2Phase = "initialising" /\ hookPending /\ sigHookDone = "reject"
+                           s3Phase == IF s3Accept THEN "ready"
+                                      ELSE IF s3Reject THEN "closing"
+                                      ELSE s2Phase
+                           s3Cf    == IF s3Reject THEN "queued"
+                                      ELSE IF s3Accept THEN "none"
+                                      ELSE s2Cf
+                           s3Ctrl  == IF s3Accept THEN control + 1 ELSE control
+                           s3HPend == IF s3Phase = "initialising" THEN hookPending ELSE FALSE
+                           s3HArm  == IF s3Phase = "initialising" THEN hookPending ELSE FALSE
+                           \* Step 4: KeepAlive
+                           s4KaEx  == IF s3Accept THEN TRUE
+                                      ELSE IF s3Phase = "ready" THEN kaExists
+                                      ELSE FALSE
+                           s4KaArm == IF s3Phase = "ready" THEN s4KaEx ELSE FALSE
+                           \* Step 5: CloseTimeout
+                           s5Timed == s3Phase \in {"closing", "answering"} /\ sigCloseTimeout
+                           finalPhase == IF s5Timed THEN "closed" ELSE s3Phase
+                           finalCf    == IF s5Timed THEN "none" ELSE s3Cf
+                           finalCtArm == IF s3Phase \in {"closing", "answering"} /\ ~s5Timed
+                                         THEN TRUE ELSE FALSE
+                           finalRp    == finalPhase \in {"awaitingInit", "initialising", "ready"}
+                                         /\ s3Ctrl < Limit /\ readable
+                         IN
+                         /\ phase' = finalPhase
+                         /\ closeFrame' = finalCf
+                         /\ control' = s3Ctrl
+                         /\ initTimerArmed' = IF finalPhase = "awaitingInit" THEN s2ItArm ELSE FALSE
+                         /\ hookPending' = IF finalPhase = "initialising" THEN s3HPend ELSE FALSE
+                         /\ hookArmed' = IF finalPhase = "initialising" THEN s3HArm ELSE FALSE
+                         /\ kaExists' = IF finalPhase = "ready" THEN s4KaEx ELSE FALSE
+                         /\ kaArmed' = IF finalPhase = "ready" THEN s4KaArm ELSE FALSE
+                         /\ closeTimerArmed' = finalCtArm
+                         /\ sigInitTimeout' = IF finalPhase = "awaitingInit" THEN sigInitTimeout ELSE FALSE
+                         /\ sigHookDone' = IF finalPhase = "initialising" THEN sigHookDone ELSE "none"
+                         /\ sigCloseTimeout' = IF finalPhase \in {"closing", "answering"} THEN sigCloseTimeout ELSE FALSE
+                         /\ gaveUp' = (gaveUp \/ s5Timed)
+                         /\ pc' = "idle" /\ budget' = 0 /\ progress' = FALSE
+                         /\ taskWoken' = IF finalPhase = "closed"
+                                         THEN taskWoken
+                                         ELSE (taskWoken \/ ~nf1 \/ finalRp)
     /\ UNCHANGED <<readable, readWait,
                    sinkReady, inbound, sent, clientClosed, asyncHook, closes, afterClose>>
 

@@ -7,13 +7,7 @@
 \* exact table of `entry_branch` in src/executor.rs, pinned on all 64 sets of
 \* active phases by
 \* `executor::tests::entry_branch_agrees_with_spec_on_every_phase_set`.
-\*
-\* `Variant = "AsIs"` models the code before the fix: on `execute_document`
-\* (which borrows the request and keeps edits in `RequestRefOverrides`) the
-\* Uninstrumented and ParseValidateOnly branches dropped the overrides.
 EXTENDS Naturals, FiniteSets
-
-CONSTANTS Variant   \* "Fixed" | "AsIs"
 
 Entries  == {"execute", "execute_document", "subscribe", "incremental"}
 Outcomes == {"Continue", "Skip", "Respond"}
@@ -58,11 +52,9 @@ Active(h)  == ~Starts(h) \/ hooks[h].outcome = "Continue"
 Effective  == UNION {hooks[h].phases : h \in {g \in 1..2 : Active(g)}}
 Edited     == \E h \in 1..2 : Starts(h) /\ hooks[h].edits
 
-\* The edits survive on the branch (owned requests are edited in place).
-KeepsEdits(e, b) ==
-    \/ Variant = "Fixed"
-    \/ e # "execute_document"
-    \/ b = "Instrumented"
+\* The edits survive on every branch (owned requests are edited in place, and
+\* `execute_document` preserves `RequestRefOverrides` on every branch).
+KeepsEdits(e, b) == TRUE
 
 Start ==
     /\ pc = "start"

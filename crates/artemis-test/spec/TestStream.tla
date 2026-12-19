@@ -12,9 +12,8 @@
 \*     source is what the fixed `block_on` reports);
 \*   - `close`.
 \*
-\* `Fixes = FALSE` (asis/TestStreamAsIs.cfg): PR #45. `Fixes = TRUE`: the
-\* explicit observation `stream::Observed` (`Open` / `Ended`), moved only by
-\* `stream::observe`.
+\* Models the explicit observation `stream::Observed` (`Open` / `Ended`),
+\* moved only by `stream::observe`.
 \*
 \* Checked:
 \*   NothingReadyMeansOpen  `assert_nothing_ready` passes only on a stream
@@ -27,7 +26,7 @@
 \*   SeenCounts             `seen` is the number of responses yielded.
 EXTENDS Naturals
 
-CONSTANTS Fixes, MaxItems
+CONSTANTS MaxItems
 
 VARIABLES
     src,       \* "open", "ended", "stalled"
@@ -74,9 +73,8 @@ PollResult == IF ready > 0 THEN "item"
 Yield ==
     /\ ready' = ready - 1 /\ yielded' = yielded + 1 /\ seen' = seen + 1
 
-\* assert_nothing_ready: drain what is ready; pass if nothing was.
-\*   as is : passes when nothing was ready, ended or not.
-\*   fixed : passes only when the poll was pending (the stream is open).
+\* assert_nothing_ready: drain what is ready; pass only when the poll was
+\* pending (the stream is open).
 AssertNothingReady ==
     /\ pc = "idle"
     /\ LET r == PollResult IN
@@ -84,7 +82,7 @@ AssertNothingReady ==
           /\ ready' = 0 /\ yielded' = yielded + ready /\ seen' = seen + ready
           /\ outcome' = "nothingReadyFailed"
        \/ /\ r = "end"
-          /\ outcome' = IF Fixes THEN "nothingReadyFailed" ELSE "nothingReadyPassed"
+          /\ outcome' = "nothingReadyFailed"
           /\ UNCHANGED <<ready, yielded, seen>>
        \/ /\ r = "pending"
           /\ outcome' = "nothingReadyPassed"
@@ -100,9 +98,9 @@ TakePoll ==
        \/ r = "item" /\ Yield /\ pc' = "idle" /\ outcome' = "took" /\ UNCHANGED <<src, produced>>
        \/ r = "end" /\ pc' = "idle" /\ outcome' = "takeEnded" /\ UNCHANGED <<src, ready, produced, yielded, seen>>
        \/ /\ r = "pending" /\ src = "stalled"
-          \* as is: block_on parks for ever; fixed: it reports the stall.
-          /\ pc' = IF Fixes THEN "done" ELSE "hung"
-          /\ outcome' = IF Fixes THEN "takeStalled" ELSE outcome
+          \* block_on reports the stall.
+          /\ pc' = "done"
+          /\ outcome' = "takeStalled"
           /\ UNCHANGED <<src, ready, produced, yielded, seen>>
        \* r = "pending" with the source open: wait (no step).
 

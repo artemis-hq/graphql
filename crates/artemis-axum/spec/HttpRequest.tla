@@ -1,9 +1,7 @@
 ----------------------------- MODULE HttpRequest -----------------------------
 \* Model of one request through the explicit lifecycle in src/lifecycle.rs,
 \* driven by `GraphQL::handle` (src/service.rs) and, without the page and the
-\* hook, by `GraphQLRequest::from_request` (src/extract.rs). The as-is model
-\* that found the bugs is asis/HttpRequestAsIs.tla; the properties are the
-\* same.
+\* hook, by `GraphQLRequest::from_request` (src/extract.rs).
 \*
 \* The request is one `Stage` value, moved only by `transition(stage, event)`;
 \* `f` is the Delivery: one response in a GraphQL JSON type, an event
@@ -58,23 +56,17 @@
 \* trusted-store miss (PERSISTED_QUERY_NOT_IN_LIST: 400, the same
 \* `Cache-Control`); or an execution timeout (REQUEST_TIMEOUT: 504).
 \*
-\* `Fixed = FALSE` (asis/HttpRequestPersistedAsIs.cfg) is the code as PRs
-\* #52, #53 and #57 left it: an empty `query` counted as a persisted
-\* request (P-1), and the `GraphQLRequest` extractor, which has no server
-\* when it decodes, never checked a persisted operation's type (P-2).
 \* `OpenEnv = TRUE` (HttpRequestOpenEnv.cfg) lets the store change between
 \* the check and execution, or a custom resolver the transport cannot peek
 \* resolve a GET to a mutation: findings O-1 and O-2 (spec/README.md).
-\* `Guard = TRUE` is the fix: the transport restricts a GET's (and HEAD's)
-\* request to queries and subscriptions (`Request::allowed_operations`), and
-\* the server refuses a mutation it selects for it before running anything
-\* (`OPERATION_NOT_ALLOWED`), whatever resolved the document; the transport
-\* answers that refusal (`Refused`) as its own decode-time check answers a
-\* mutation it can see. `Guard = FALSE` is the code before it
-\* (asis/HttpRequestOpenEnvAsIs.cfg, asis/HttpRequestPersistedAsIs.cfg).
+\* The transport restricts a GET's (and HEAD's) request to queries and
+\* subscriptions (`Request::allowed_operations`), and the server refuses a
+\* mutation it selects for it before running anything (`OPERATION_NOT_ALLOWED`),
+\* whatever resolved the document; the transport answers that refusal
+\* (`Refused`) as its own decode-time check answers a mutation it can see.
 EXTENDS Naturals
 
-CONSTANTS Fixed, OpenEnv, Guard
+CONSTANTS OpenEnv
 
 Q == 0..2
 Methods == {"GET", "HEAD", "POST", "PUT"}
@@ -264,7 +256,7 @@ DecodeQuery ==
          /\ (c /= "id" \/ ~PeekAtDecode) => p = "miss"
          /\ LET peeked == IF c = "id" /\ PeekAtDecode THEN p ELSE Unset
                  verdict == IF c = "id" /\ PeekAtDecode THEN Verdict(p) ELSE sel
-                 deferred == Fixed /\ c = "id" /\ in.entry = "extractor"
+                 deferred == c = "id" /\ in.entry = "extractor"
                              /\ in.persisted = "builtin"
              IN
              /\ seen' = [seen EXCEPT !.paramsOk = ok, !.selects = IF deferred THEN Unset ELSE verdict,
@@ -275,9 +267,9 @@ DecodeQuery ==
                 ELSE Goto("decoded")
     /\ UNCHANGED <<in, fmt, executed>>
 
-\* Fixed only: GraphQLRequest::execute finishes the extractor's GET check
-\* with the server (QueryDecoded from DecodingQuery, the same pair as the
-\* service's), then executes.
+\* GraphQLRequest::execute finishes the extractor's GET check with the server
+\* (QueryDecoded from DecodingQuery, the same pair as the service's), then
+\* executes.
 ResolveAtExecute ==
     /\ stage = "decodingQuery"
     /\ seen.paramsOk = "yes"
@@ -331,7 +323,7 @@ Context ==
 \* it may resolve a GET to a mutation only under OpenEnv.
 Unsupported ==
     /\ in.persisted = "off"
-    /\ IF Fixed THEN seen.carries = "id" ELSE seen.carries \in {"empty", "id"}
+    /\ seen.carries = "id"
 AnyOp == {"none", "query", "mutation", "subscription"}
 Resolves ==
     IF Unsupported THEN {"none"}
@@ -359,7 +351,7 @@ ReplyOf(o) == CASE o = "data" -> "data" [] o = "requestError" -> "noData"
 \* The server's operation guard: a GET's (or HEAD's) request may not run a
 \* mutation, so one the server selects is refused before anything runs, on
 \* every entry point (`execute`, `subscribe`, `execute_incremental`).
-Refuses(op) == Guard /\ Safe /\ op = "mutation"
+Refuses(op) == Safe /\ op = "mutation"
 \* (Executing(f), Refused): answered as the decode-time check (any f).
 Refuse ==
     /\ seen' = [seen EXCEPT !.outcome = "refused", !.operation = "refused"]
@@ -424,7 +416,7 @@ Next == Steps \/ Terminated
 Spec == Init /\ [][Next]_vars /\ WF_vars(Steps)
 
 -----------------------------------------------------------------------------
-\* Properties (the same as asis/HttpRequestAsIs.tla). "§" is the
+\* Properties. "§" is the
 \* GraphQL-over-HTTP draft (http-spec.graphql.org/draft, fetched 2026-12-05).
 
 Done == stage = "done"

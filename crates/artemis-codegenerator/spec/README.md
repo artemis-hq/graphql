@@ -99,54 +99,9 @@ other builds read it.
   `output::tests::transitions_agree_with_the_model` and the `write_to`
   tests in `tests/generator.rs` and `tests/implicit_states.rs`.
 
-The as-is models in [`asis/`](asis/) are kept as evidence:
-
-- `asis/ModelBuildAsIs.tla` violates `FederationTypesAlwaysSkipped` (12
-  states: in a Federation v1 schema without `@link`, `scalar _Any` /
-  `type _Service` placed before the first `@key`/`@extends` was added before
-  `note_federation` set `federated = true`), `ImplicitQueryPreserved` (32
-  states: `extend schema { mutation: ... }` set `explicit_roots = true`,
-  dropping the default `Query` root), and `RootOpAgreesWithRoots` (16 states:
-  `Model::root_operation` returned `Query` while `TypeDef::root_op` held
-  `Mutation` when one type served both operations).
-- `asis/ClassificationAsIs.tla` violates `RequiredIsRegistered` (160 rows)
-  and `ModeHonoured`: the subscription root was skipped entirely, but the
-  server requires its fields' resolvers (it executes a subscription
-  operation like a query, once; since milestone 7 it requires a subscribe
-  resolver instead, which the generated code now registers), so generated
-  code for any schema with a `Subscription` root failed at startup and every option on it was
-  ignored; and `@external` counted outside a federation subgraph (a schema
-  declaring the directive itself), where the server treats it as any other
-  directive, so a field with arguments got neither a resolver nor
-  `default_resolver`. `tests/requirements.rs` fails on 104 of its 512 rows
-  against PR #26.
-- `asis/NamingAsIs.tla` violates `OrderIndependent`,
-  `NoSilentSuffixFromRename` and `ValidIdent`: `rename_type("Apple",
-  "Banana")` silently renamed the schema's `Banana` to `Banana2`, while
-  `rename_type("Banana", "Apple")` was an error, only because `Apple`
-  sorts first; a rename to a keyword generated `pub struct type`.
-- `asis/OptionsAsIs.tla` violates `NoOptionIgnored` (11 rows:
-  `type_attribute` on a missing type, a scalar, a mapped type or a root
-  without a struct, and options on the subscription root) and
-  `LaterReplacesEarlier` (`extra_field` given twice emitted `k` and `k_2`,
-  both written to key `k`).
-- `asis/OutputAsIs.tla` violates `ReadersSeeWhole` and `WholeAtRest`:
-  `std::fs::write` truncates, then writes, so another build's rustc could
-  read the committed file empty or half written, and a run killed in
-  between, or a write failing with a full disk, left it truncated.
-
-Every violation is reproduced by a test that fails on PR #26's code:
-`tests/implicit_states.rs` (7 tests), `tests/requirements.rs` (104 rows),
-`tests/options.rs` (14 rows) and, for the subscription root,
-`tests/behaviour.rs` `parents_are_typed_and_property_fields_need_no_resolver` (its schema
-gained a `Subscription`).
-
-One more bug was found outside the models, in the emitter's formatting
-state: the module wrapper re-indented the rendered body line by line, which
-also indented the lines of multi-line string literals (the embedded SDL of
-`schema_str` sources) and pushed lines laid out for 100 columns to 104. Its
-indentation counter itself is balanced on every path (as the parser's
-nesting counter was, PR #13); `Code` now checks it instead of underflowing.
+Historical pre-refactor models are preserved in git history. Regression tests
+covering the original violations live in `tests/implicit_states.rs`,
+`tests/requirements.rs`, and `tests/behaviour.rs`.
 
 ## Run them
 
@@ -155,8 +110,7 @@ Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by
 
 ```bash
 cd crates/artemis-codegenerator/spec
-for spec in ModelBuild Classification Naming Options Output \
-            asis/ModelBuildAsIs asis/ClassificationAsIs asis/NamingAsIs asis/OptionsAsIs asis/OutputAsIs; do
+for spec in ModelBuild Classification Naming Options Output; do
   echo "== $spec"
   npx --yes tla@0.0.15 -continue $spec.tla | grep -E "is violated" | sort | uniq -c
 done
@@ -164,11 +118,10 @@ done
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (every probe in each
-fixed model's `.cfg` must appear). Any other name is a bug in the code or
-in the model; drop the `grep` to see its shortest counterexample. The
-as-is models must list the rules above. Sizes: ModelBuild 1,716 states
-(as-is 1,818), Classification 1,536 rows, Naming 2,744, Options 188,
-Output 1,044 states (as-is 5,206) with two runs; each runs in seconds.
+model's `.cfg` must appear). Any other name is a bug in the code or
+in the model; drop the `grep` to see its shortest counterexample. Sizes:
+ModelBuild 1,716 states, Classification 1,536 rows, Naming 2,744, Options 188,
+Output 1,044 states with two runs; each runs in seconds.
 
 ## Limits
 

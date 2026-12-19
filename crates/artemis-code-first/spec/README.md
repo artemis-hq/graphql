@@ -46,39 +46,10 @@ TLA+ specifications for the state machines in `artemis-code-first`.
   `registry::tests::schema_root_emission_agrees_with_spec` (all 216
   `(RootSlot^3 x bool^3)` combinations against both the pure function and real
   `TypeRegistry::into_parts`).
-- [`asis/TypeRegistrationAsIs.tla`](asis/TypeRegistrationAsIs.tla) and
-  [`asis/SchemaEmissionAsIs.tla`](asis/SchemaEmissionAsIs.tla) model the code
-  before the refactor, kept as evidence. They report:
-  - `HasTypeMatchesDefined` (**R-1**): direct runtime calls (`register_object`,
-    `register_enum`, etc.) did not insert into `seen`, so `has_type` returned
-    `false` and a subsequent macro `begin_type` returned `true`.
-  - `AtMostOneTypeDef` (**R-2**): repeated `register_*` calls, conflicting
-    object/non-object registrations, or `add_definition` mixed with
-    `register_object` pushed duplicate `TypeDefinition` nodes for the same name.
-  - `AugmentationsNeverOverwritten` (**R-3a**): a second `register_object` for
-    an already-registered object executed `self.definitions[idx] = def`,
-    silently wiping out previously applied `augment_object` /
-    `add_interface_impl` fields, directives, and interfaces.
-  - `AugmentationsPreserved` (**R-3b**): `pending_augmentations` were never
-    drained by `add_definition` or `into_parts()`, silently dropping
-    augmentations for external/SDL-defined objects (e.g. hybrid-subgraph
-    `#[derive(Interface)]` with `External<T>`) and raw AST objects.
-  - `NoPhantomFederationImport` (**R-4**): `augment_object` eagerly recorded
-    federation directive imports before knowing whether the augmentation would
-    be emitted, producing phantom `extend schema @link(import: [...])` entries
-    when an augmentation was dropped or conflicted with a non-object type.
-  - `ExplicitFederationHonored` (**S-1**): calling `set_federation(v)` after
-    `disable_federation_link()` left the independent `suppress_federation_link`
-    boolean `true`, silently ignoring the explicit enable.
-  - `SchemaDefPreservesRegisteredRoots` (**S-2**): registering a default-named
-    root object (`Query`, `Mutation`, `Subscription`) via `register_object`
-    without `set_*_type` while another root used a custom name emitted
-    `schema { ... }` without the registered default root, disabling GraphQL's
-    implicit root binding and failing schema build (`Query root type must be
-    provided.`).
 
-Regression tests for R-1 through R-4 and S-1 through S-2 are in
-`tests/implicit_states.rs`.
+Historical pre-refactor models (which surfaced R-1 through R-4 and S-1 through
+S-2) are preserved in git history. Regression tests for R-1 through R-4 and
+S-1 through S-2 are in `tests/implicit_states.rs`.
 
 ## Run them
 
@@ -89,20 +60,15 @@ works the same way:
 
 ```bash
 cd crates/artemis-code-first/spec
-for spec in TypeRegistration SchemaEmission asis/TypeRegistrationAsIs asis/SchemaEmissionAsIs; do
+for spec in TypeRegistration SchemaEmission; do
   npx --yes tla@0.0.12 -continue $spec.tla | grep "is violated" | sort | uniq -c
 done
 ```
 
 The invariants named `Probe*` are reachability probes and are *supposed* to be
-listed. All seven probes in `TypeRegistration.cfg`, all five in
-`SchemaEmission.cfg`, all six in `asis/TypeRegistrationAsIs.cfg`, and all five
-in `asis/SchemaEmissionAsIs.cfg` must appear. Any other invariant listed in the
-fixed specs is a bug in the code or in the model; the as-is specs must report
-`HasTypeMatchesDefined`, `AtMostOneTypeDef`, `AugmentationsNeverOverwritten`,
-`AugmentationsPreserved`, `NoPhantomFederationImport` (`TypeRegistrationAsIs`),
-and `ExplicitFederationHonored`, `SchemaDefPreservesRegisteredRoots`
-(`SchemaEmissionAsIs`).
+listed. All seven probes in `TypeRegistration.cfg` and all five in
+`SchemaEmission.cfg` must appear. Any other invariant listed is a bug in the
+code or in the model.
 
 Bounds and state counts:
 
@@ -110,9 +76,6 @@ Bounds and state counts:
   checked at `MaxSteps = 5`, 458 distinct states, with the same result).
 - `SchemaEmission.tla`: `MaxSteps = 3` (860 distinct states, depth 5; also
   checked at `MaxSteps = 4`, 2,642 distinct states, with the same result).
-- `asis/TypeRegistrationAsIs.tla`: `MaxSteps = 4` (666 distinct states,
-  depth 6).
-- `asis/SchemaEmissionAsIs.tla`: `MaxSteps = 3` (880 distinct states, depth 5).
 
 ## Rerun when
 

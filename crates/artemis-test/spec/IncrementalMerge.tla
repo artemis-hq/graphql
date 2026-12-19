@@ -5,9 +5,7 @@
 \* `pending`, then `incremental`, then `completed`), the checker processes
 \* them, and the collector stops after any payload. Two verdicts are kept
 \* side by side:
-\*   - `chk`: the checker (as PR #45 wrote it with `Fixes = FALSE`,
-\*     asis/IncrementalMergeAsIs.cfg; the explicit machine
-\*     `incremental::Checker` with `Fixes = TRUE`);
+\*   - `chk`: the explicit checker machine (`incremental::Checker`);
 \*   - `ref`: the protocol, written independently from the wire rules
 \*     artemis-core's publisher is checked against (crates/artemis-core/spec/
 \*     Publisher.tla: AnnouncedOnce, AnnouncedBeforeUse, CompletedOnce,
@@ -31,7 +29,7 @@
 \* present (sent in the initial payload) and "k1" is new.
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Fixes, Ids, MaxPayloads, MaxEntries
+CONSTANTS Ids, MaxPayloads, MaxEntries
 
 Keys == {"k0", "k1"}
 Parents == {"root"} \cup Ids
@@ -103,9 +101,7 @@ StartPayload(hasData, topErrors) ==
     /\ pn' = pn + 1 /\ sub' = "pending" /\ entries' = 0
     /\ rWhy' = First(rWhy, R({<<"afterLast", ~lastNext>>, <<"initialWithoutData", pn = 0 /\ ~hasData>>,
                             <<"laterData", pn > 0 /\ hasData>>, <<"laterErrors", pn > 0 /\ topErrors>>}))
-    \* as is: data checked (first required, later refused), errors merged,
-    \* a payload after hasNext:false refused.
-    /\ cBad' = (cBad \/ ~lastNext \/ (pn = 0 /\ ~hasData) \/ (pn > 0 /\ hasData) \/ (Fixes /\ pn > 0 /\ topErrors))
+    /\ cBad' = (cBad \/ ~lastNext \/ (pn = 0 /\ ~hasData) \/ (pn > 0 /\ hasData) \/ (pn > 0 /\ topErrors))
     /\ UNCHANGED <<lastNext, stopped>> /\ UNCHANGED Frozen
 
 Room == entries < MaxEntries /\ ~stopped
@@ -119,9 +115,7 @@ Pend(id, kind, par) ==
     /\ annIn' = [annIn EXCEPT ![id] = pn]
     /\ rWhy' = First(rWhy, R({<<"announcedTwice", rAnnounced[id]>>}))
     /\ rAnnounced' = [rAnnounced EXCEPT ![id] = TRUE]
-    \* as is: a duplicate is refused only while pending (a completed id
-    \* could be announced again).
-    /\ cBad' = (cBad \/ cState[id] = "pending" \/ (Fixes /\ cState[id] = "completed"))
+    /\ cBad' = (cBad \/ cState[id] \in {"pending", "completed"})
     /\ cState' = [cState EXCEPT ![id] = "pending"]
     /\ UNCHANGED <<pn, sub, lastNext, stopped, rDone, rDelivered, rKeys, cKeys>>
 
@@ -134,10 +128,7 @@ Data(id, k) ==
                             <<"deliveredTwice", k \in rKeys[Target(id)]>>}))
     /\ rKeys' = [rKeys EXCEPT ![Target(id)] = @ \cup {k}]
     /\ rDelivered' = [rDelivered EXCEPT ![id] = TRUE]
-    \* as is: the id must be pending, its path an object; the initial
-    \* payload's results were merged like any; a key already there was
-    \* overwritten.
-    /\ cBad' = (cBad \/ cState[id] /= "pending" \/ annKind[id] /= "defer" \/ (Fixes /\ (pn = 1 \/ k \in cKeys[Target(id)])))
+    /\ cBad' = (cBad \/ cState[id] /= "pending" \/ annKind[id] /= "defer" \/ pn = 1 \/ k \in cKeys[Target(id)])
     /\ cKeys' = [cKeys EXCEPT ![Target(id)] = @ \cup {k}]
     /\ UNCHANGED <<pn, lastNext, stopped, annKind, annPar, annIn, rDone, rAnnounced, cState>>
 
@@ -146,7 +137,7 @@ Items(id) ==
     /\ sub' = "incremental" /\ entries' = entries + 1
     /\ rWhy' = First(rWhy, R({<<"resultInInitial", pn = 1>>, <<"unknownId", ~rAnnounced[id]>>,
                             <<"afterCompleted", rDone[id]>>, <<"wrongKind", annKind[id] /= "stream">>}))
-    /\ cBad' = (cBad \/ cState[id] /= "pending" \/ annKind[id] /= "stream" \/ (Fixes /\ pn = 1))
+    /\ cBad' = (cBad \/ cState[id] /= "pending" \/ annKind[id] /= "stream" \/ pn = 1)
     /\ UNCHANGED <<pn, lastNext, stopped, annKind, annPar, annIn, rDone, rDelivered, rKeys,
                    rAnnounced, cState, cKeys>>
 
@@ -158,7 +149,7 @@ Done(id) ==
     /\ rWhy' = First(rWhy, R({<<"resultInInitial", pn = 1>>, <<"unknownId", ~rAnnounced[id]>>,
                             <<"completedTwice", rDone[id]>>}))
     /\ rDone' = [rDone EXCEPT ![id] = TRUE]
-    /\ cBad' = (cBad \/ cState[id] /= "pending" \/ (Fixes /\ pn = 1))
+    /\ cBad' = (cBad \/ cState[id] /= "pending" \/ pn = 1)
     /\ cState' = [cState EXCEPT ![id] = IF @ = "pending" THEN "completed" ELSE @]
     /\ UNCHANGED <<pn, lastNext, stopped, annKind, annPar, annIn, rDelivered, rKeys, rAnnounced, cKeys>>
 
@@ -169,7 +160,7 @@ EndPayload(hasNext) ==
     /\ sub' = "end" /\ lastNext' = hasNext
     /\ LET orphan == \E i \in Ids : annIn[i] = pn /\ annPar[i] /= "root" /\ ~rDelivered[annPar[i]]
        IN /\ rWhy' = First(rWhy, R({<<"orphanPath", orphan>>}))
-          /\ cBad' = (cBad \/ (Fixes /\ orphan))
+          /\ cBad' = (cBad \/ orphan)
     /\ UNCHANGED <<pn, entries, stopped>> /\ UNCHANGED Frozen
 
 \* The stream ends: the collector merges what it got.
@@ -195,9 +186,7 @@ Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
 CheckerSound == stopped => (~cBad => ~rBad)
-\* One per rule, to name what the as-is checker let through (each implies
-\* CheckerSound; listed after it, so check them alone with
-\* asis/IncrementalMergeRules.cfg).
+\* One per rule (each implies CheckerSound).
 Accepted == stopped /\ ~cBad
 LetThrough(w) == ~(Accepted /\ rWhy = w)
 NoReuseAccepted == LetThrough("announcedTwice")

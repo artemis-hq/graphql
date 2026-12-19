@@ -9,8 +9,8 @@ repository.workspace = true
 readme = "README.md"
 keywords = ["graphql", "opentelemetry", "tracing", "observability", "federation"]
 categories = ["web-programming", "asynchronous"]
-# The benches need the unpublished `artemis-bench` crate.
-exclude = ["benches/"]
+# Benches need the unpublished `artemis-bench` crate; `spec/` holds TLA+ models.
+exclude = ["benches/", "spec/"]
 
 [package.metadata.docs.rs]
 all-features = true

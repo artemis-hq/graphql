@@ -7,26 +7,6 @@
 \* persisted-operation, and operation-guard lifecycle) by zooming into timeout
 \* budget propagation and context-hook/execution timeout transitions:
 \*
-\* As-is (`Fixed = FALSE`, `asis/RequestTimeoutAsIs.cfg`):
-\* 1. `apply_context_start` (`service.rs:805-810`) sets `request.deadline` and
-\*    `request.timeout` BEFORE calling the context hook, but `finish_context`
-\*    (`service.rs:925-935`) only re-applies `method.restrict(&mut request)` —
-\*    NOT `budget.deadline` / `config.timeout`. Returning `Ok(Request::new(...))`
-\*    (or loosening timeout/deadline) from a sync or async context hook:
-\*    - silently drops `GraphQL::timeout` completely when `Server::timeout` is
-\*      `None` (`EndpointTimeoutNeverDropped`), or
-\*    - resets `Server::timeout` from scratch instead of sharing the request
-\*      deadline across body read + context hook + execution
-\*      (`SharedDeadlineNeverReset`), or
-\*    - loosens the endpoint/server timeout cap (`HookCannotLoosenBudget`).
-\* 2. An async context hook timeout (`service.rs:824-828, 906, 914-922`)
-\*    fabricates `Err(timeout_http_response())` and feeds it to
-\*    `finish_context`, which drives `stage.on(Event::Context(false))` ->
-\*    `Stage::Done(Reply::Hook)` (claiming the user's hook returned its own
-\*    response) while emitting a transport `504 application/graphql-response+json`
-\*    bypassing `lifecycle::transition` (`LifecycleReplyMatchesHttp`).
-\*
-\* Fixed (`Fixed = TRUE`, `RequestTimeout.cfg`):
 \* 1. `lifecycle::clamp_request_budget` (`src/lifecycle.rs`, called by
 \*    `apply_request_budget` in `apply_context_start` and `finish_context`)
 \*    narrows `request.deadline` against `budget.deadline` AND narrows
@@ -54,8 +34,6 @@
 \*        subscription events run with `sseEventCap = exec.timeout`, bounded
 \*        by `EffectiveConfigured`.
 EXTENDS Naturals
-
-CONSTANTS Fixed
 
 Timeouts == {"none", "short", "long"}
 HookKinds == {"none", "sync", "async"}
@@ -160,11 +138,9 @@ ReadBody ==
                    executed, execTimedOut, onResponseRan>>
 
 \* Helpers mirroring `lifecycle::clamp_request_budget` (`src/lifecycle.rs`):
-\* - As-is (`Fixed = FALSE`): `finish_context` does NOT re-apply budget.deadline
-\*   or `EffectiveConfigured`.
-\* - Fixed (`Fixed = TRUE`): narrows `reqDeadline` against `budget` and
-\*   `reqTimeout` against `EffectiveConfigured` (both `GraphQL::timeout` and
-\*   inherited `Server::timeout()`).
+\* narrows `reqDeadline` against `budget` and `reqTimeout` against
+\* `EffectiveConfigured` (both `GraphQL::timeout` and inherited
+\* `Server::timeout()`).
 NarrowDeadline(d) ==
     IF ~HasBudget THEN d
     ELSE IF d = "stricter" THEN "stricter"
@@ -178,9 +154,7 @@ NarrowTimeout(t) ==
 
 \* What `apply_context_start` (`service.rs:888`) sets before calling the hook.
 PreHookDeadline == IF HasBudget THEN "budget" ELSE "none"
-PreHookTimeout  ==
-    IF Fixed THEN NarrowTimeout("none")
-    ELSE IF endpointTimeout /= "none" THEN endpointTimeout ELSE "none"
+PreHookTimeout  == NarrowTimeout("none")
 
 \* No context hook (`service.rs:890-900`).
 ContextNone ==
@@ -220,8 +194,8 @@ ContextSync ==
                               [] act = "tightened" -> "stricter"
                               [] act = "loosened"  -> "long"
                 IN
-                /\ reqDeadline' = IF Fixed THEN NarrowDeadline(rawD) ELSE rawD
-                /\ reqTimeout'  = IF Fixed THEN NarrowTimeout(rawT)  ELSE rawT
+                /\ reqDeadline' = NarrowDeadline(rawD)
+                /\ reqTimeout'  = NarrowTimeout(rawT)
                 /\ stage' = "executing"
                 /\ UNCHANGED <<lifecycleReply, httpStatus, httpCtype>>
     /\ UNCHANGED <<serverTimeout, endpointTimeout, hookKind, delivery, method,
@@ -237,7 +211,7 @@ ContextAsyncStart ==
     /\ IF budget = "expired" THEN
            /\ hookAction' = "timedOut"
            /\ stage' = "done"
-           /\ lifecycleReply' = IF Fixed THEN "contextTimeout" ELSE "hook"
+           /\ lifecycleReply' = "contextTimeout"
            /\ httpStatus' = 504
            /\ httpCtype' = "gql"
            /\ UNCHANGED <<reqDeadline, reqTimeout>>
@@ -265,7 +239,7 @@ ContextAsyncFinish ==
          /\ hookAction' = act
          /\ IF act = "timedOut" THEN
                 /\ stage' = "done"
-                /\ lifecycleReply' = IF Fixed THEN "contextTimeout" ELSE "hook"
+                /\ lifecycleReply' = "contextTimeout"
                 /\ httpStatus' = 504
                 /\ httpCtype' = "gql"
                 /\ UNCHANGED <<reqDeadline, reqTimeout>>
@@ -285,8 +259,8 @@ ContextAsyncFinish ==
                               [] act = "tightened" -> "stricter"
                               [] act = "loosened"  -> "long"
                 IN
-                /\ reqDeadline' = IF Fixed THEN NarrowDeadline(rawD) ELSE rawD
-                /\ reqTimeout'  = IF Fixed THEN NarrowTimeout(rawT)  ELSE rawT
+                /\ reqDeadline' = NarrowDeadline(rawD)
+                /\ reqTimeout'  = NarrowTimeout(rawT)
                 /\ stage' = "executing"
                 /\ UNCHANGED <<lifecycleReply, httpStatus, httpCtype>>
     /\ UNCHANGED <<serverTimeout, endpointTimeout, hookKind, delivery, method,

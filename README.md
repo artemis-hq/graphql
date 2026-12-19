@@ -36,6 +36,25 @@ The unpublished `bench/` crate holds the shared benchmark corpora and
 helpers, `docs/` compiles the guides, and `examples/` holds the same
 federated subgraph written four ways.
 
+### Dependency graph
+
+```text
+artemis-parser
+    ├── artemis-macros-impl (proc_macro2 expansion logic)
+    │       ├── artemis-schema-first (proc macros targeting artemis-server)
+    │       └── artemis-code-first-macros (proc macros targeting artemis-code-first)
+    └── artemis-core ──────────────┐
+            ├── artemis-federation │
+            │       └── artemis-server ── artemis-axum
+            │               ├── artemis-dataloader
+            │               └── artemis-code-first (uses artemis-schema-first, artemis-code-first-macros)
+            ├── artemis-opentelemetry (also uses artemis-parser, opentelemetry API)
+            └── artemis-codegenerator (also uses artemis-parser)
+```
+
+`artemis-dataloader` has no dependency on the other crates, so it can be used
+on its own. `artemis-core` exposes the dispatch hooks the dataloader needs.
+
 ## Quick start
 
 Add the Artemis crates from crates.io:
@@ -169,8 +188,7 @@ stable and run only there.
   block in them is compiled and run (`cargo test -p artemis-docs --doc`).
 - The crate docs: `cargo doc --no-deps --all-features --open`.
 - [Known limitations and what is unverified](docs/known-limitations.md).
-- [CHANGELOG](CHANGELOG.md), [RELEASING](RELEASING.md), and the design
-  [plan](plan.md).
+- [CHANGELOG](CHANGELOG.md) and [RELEASING](RELEASING.md).
 
 ## Development
 

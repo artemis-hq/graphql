@@ -9,34 +9,15 @@
 \* between extraction and `IntoResponse`:
 \*
 \* 1. `GraphQLRequest`:
-\*    - As-is (`Fixed = FALSE`): stores only `get_check_pending: bool`
-\*      (collapsing `Post` and inline-checked `Safe` GET/HEAD into `false`),
-\*      discarding `MethodKind::Safe`. A handler calling `request_mut()` to
-\*      replace the `Request` (resetting `allowed_operations` to `ALL`) then
-\*      calling `execute(&server)` or `into_parts()` lets a GET/HEAD execute
-\*      a mutation (`NoMutationOverSafeMethod`, `SafePartsRestricted`).
-\*    - Fixed (`Fixed = TRUE`): stores explicit `ExtractStage`:
-\*      `Post | SafeDecoded | SafePendingCheck`. `execute` and `into_parts`
-\*      re-apply `MethodKind::Safe.restrict(&mut request)` (matching
-\*      `GraphQL::respond` after the context hook in `src/service.rs:489`).
+\*    Stores explicit `ExtractStage`: `Post | SafeDecoded | SafePendingCheck`.
+\*    `execute` and `into_parts` re-apply `MethodKind::Safe.restrict(&mut request)`
+\*    (matching `GraphQL::respond` after the context hook in `src/service.rs:489`).
 \*
 \* 2. `GraphQLResponse`:
-\*    - As-is (`Fixed = FALSE`): two-track refusal via private
-\*      `refused: Option<Failure>` alongside `pub response` and `pub format`:
-\*      * Early refusal (`extract.rs:239`) sets `refused = Some(MutationOverGet)`
-\*        and a plain `response` WITHOUT `OPERATION_NOT_ALLOWED_CODE`.
-\*      * Late refusal (`extract.rs:245-247`) sets `refused = None` and a
-\*        `response` WITH `OPERATION_NOT_ALLOWED_CODE`.
-\*      Mutating `pub resp.response` on an early refusal leaves `refused`
-\*      stale (`DataIs2xx`, `StatusMatchesResponse`, `RefusedBodyMatchesStatus`
-\*      fail: HTTP 405 + Allow: POST with a `{"data":...}` body). Re-wrapping
-\*      `GraphQLResponse::new(resp.response, resp.format)` silently drops
-\*      `405` to `400` on an early refusal (`RewrapPreservesStatus`,
-\*      `TwoTrackParity` fail).
-\*    - Fixed (`Fixed = TRUE`): removes `refused: Option<Failure>`; early
-\*      refusal constructs `response` with `OPERATION_NOT_ALLOWED_CODE` so
-\*      `reply()`, `status()`, `content_format()`, and `IntoResponse` derive
-\*      from the single source of truth `(&self.response, self.format)`.
+\*    Single source of truth `(&self.response, self.format)` without any shadow
+\*    `refused` field; early refusal constructs `response` with
+\*    `OPERATION_NOT_ALLOWED_CODE` so `reply()`, `status()`, `content_format()`,
+\*    and `IntoResponse` always agree.
 \* 3. Execution timeouts (`Outcome::Timeout`, HTTP `504`, `application/graphql-response+json`)
 \*    and custom `ResponseHeaders` / `protect_cache_control` (`response.rs:226-277`):
 \*    - Transport-owned headers (`Content-Type`, `Allow`, `Content-Length`,
@@ -46,12 +27,10 @@
 \*      `@cacheControl`) propagates otherwise (except canonical `405` refusals).
 EXTENDS Naturals
 
-CONSTANTS Fixed
-
 VARIABLES
     phase,                 \* "extracted" | "parts" | "responded" | "sent"
     method,                \* real HTTP method: "safe" (GET/HEAD) | "post"
-    reqStage,              \* as-is: "checked" | "pending"; fixed: "post" | "safeDecoded" | "safePendingCheck"
+    reqStage,              \* "post" | "safeDecoded" | "safePendingCheck"
     allowedOps,            \* request.allowed_operations: "safe" | "all"
     carries,               \* "text" | "id"
     op,                    \* what the request resolves to: "query" | "mutation"
@@ -87,8 +66,7 @@ ExecRespKinds == {"data", "requestError", "apqRetry", "notInList", "timeout"}
 TypeOK ==
     /\ phase \in {"extracted", "parts", "responded", "sent"}
     /\ method \in {"safe", "post"}
-    /\ reqStage \in (IF Fixed THEN {"post", "safeDecoded", "safePendingCheck"}
-                              ELSE {"checked", "pending"})
+    /\ reqStage \in {"post", "safeDecoded", "safePendingCheck"}
     /\ allowedOps \in {"safe", "all"}
     /\ carries \in {"text", "id"}
     /\ op \in {"query", "mutation"}
@@ -154,12 +132,9 @@ Init ==
     \* Inline GET mutations are already rejected in from_request (extract.rs:427).
     /\ ~(method = "safe" /\ carries = "text" /\ op = "mutation")
     /\ allowedOps = IF method = "safe" THEN "safe" ELSE "all"
-    /\ reqStage = IF Fixed
-                  THEN IF method = "post" THEN "post"
-                       ELSE IF carries = "id" THEN "safePendingCheck"
-                       ELSE "safeDecoded"
-                  ELSE IF method = "safe" /\ carries = "id" THEN "pending"
-                       ELSE "checked"
+    /\ reqStage = IF method = "post" THEN "post"
+                  ELSE IF carries = "id" THEN "safePendingCheck"
+                  ELSE "safeDecoded"
     /\ reqMutated = FALSE
     /\ viaParts = FALSE
     /\ executedOp = "none"
@@ -199,12 +174,12 @@ MutateRequest ==
 \* `GraphQLRequest::execute(self, server)` (extract.rs:348-404).
 Execute ==
     /\ phase = "extracted"
-    /\ LET pendingCheck == reqStage \in {"pending", "safePendingCheck"}
+    /\ LET pendingCheck == reqStage = "safePendingCheck"
            peekMutation == pendingCheck /\ (
                (carries = "text" /\ op = "mutation") \/
                (carries = "id" /\ persisted = "builtin" /\ op = "mutation")
            )
-           effAllowed == IF Fixed /\ reqStage \in {"safeDecoded", "safePendingCheck"}
+           effAllowed == IF reqStage \in {"safeDecoded", "safePendingCheck"}
                          THEN "safe"
                          ELSE allowedOps
        IN
@@ -212,8 +187,8 @@ Execute ==
            /\ phase' = "responded"
            /\ executedOp' = "refused"
            /\ refusalTrack' = "early"
-           /\ respKind' = IF Fixed THEN "opNotAllowed" ELSE "requestError"
-           /\ refusedField' = IF Fixed THEN "none" ELSE "mutationOverGet"
+           /\ respKind' = "opNotAllowed"
+           /\ refusedField' = "none"
            /\ customHeaders' = "none"
            /\ UNCHANGED allowedOps
        ELSE IF effAllowed = "safe" /\ op = "mutation" THEN
@@ -244,7 +219,7 @@ IntoParts ==
     /\ phase = "extracted"
     /\ phase' = "parts"
     /\ viaParts' = TRUE
-    /\ allowedOps' = IF Fixed /\ reqStage \in {"safeDecoded", "safePendingCheck"}
+    /\ allowedOps' = IF reqStage \in {"safeDecoded", "safePendingCheck"}
                      THEN "safe"
                      ELSE allowedOps
     /\ UNCHANGED <<method, reqStage, carries, op, persisted, reqMutated,
@@ -405,7 +380,7 @@ CustomCacheControlHonoredWhenUnprotected ==
      /\ customHeaders \in {"cacheControl", "all"}) => cache = "custom"
 
 NoStaleRefusedField ==
-    Fixed => refusedField = "none"
+    refusedField = "none"
 
 -----------------------------------------------------------------------------
 \* Reachability probes (each MUST be violated / REACHABLE)

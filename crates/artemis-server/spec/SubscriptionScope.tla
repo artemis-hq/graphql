@@ -15,8 +15,7 @@
 \*     is there (`ext`). It serves the subscribe resolver (driven by the
 \*     `DispatchDriver` around an async subscribe resolver) and, through
 \*     loaders moved into the source stream, the source (driven by the
-\*     response stream's `NextEvent` while it waits for the source:
-\*     `DrivesSource`; FALSE models the code before this pass).
+\*     response stream's `NextEvent` while it waits for the source).
 \*   - per event: when the server has loaders, `Server::subscribe` sets
 \*     `ExecutionRequest::event_scope` (`EventLoaders`). Each event's
 \*     execution calls it once, inside the execution future, and gets a new
@@ -39,7 +38,7 @@
 \* each runs MaxEvents events, one after another.
 EXTENDS Naturals, FiniteSets
 
-CONSTANTS Subs, MaxEvents, DrivesSource
+CONSTANTS Subs, MaxEvents
 
 MaxRegs == Cardinality(Subs) * (MaxEvents + 1)
 Regs == 1..MaxRegs
@@ -129,7 +128,7 @@ Wave(s, r) ==
     /\ r /= None /\ r \in alive
     /\ \E e \in queued : e.reg = r
     /\ \/ phase[s] = "executing" /\ r = evReg[s]
-       \/ DrivesSource /\ phase[s] = "streaming" /\ r = subReg[s]
+       \/ phase[s] = "streaming" /\ r = subReg[s]
     /\ inflight' = inflight \cup {e \in queued : e.reg = r}
     /\ queued' = {e \in queued : e.reg /= r}
     /\ UNCHANGED <<srcLoaded, hasLoaders, hasExt, phase, events, subReg, evReg, alive, nextReg, cache,

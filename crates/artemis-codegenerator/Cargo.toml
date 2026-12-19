@@ -9,8 +9,8 @@ repository.workspace = true
 readme = "README.md"
 keywords = ["graphql", "codegen", "build-script", "sdl"]
 categories = ["development-tools::build-utils", "web-programming"]
-# The benches need the unpublished `artemis-bench` crate.
-exclude = ["benches/"]
+# Benches need the unpublished `artemis-bench` crate; `spec/` holds TLA+ models.
+exclude = ["benches/", "spec/"]
 
 [lints]
 workspace = true

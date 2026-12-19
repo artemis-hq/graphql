@@ -112,7 +112,7 @@ streaming transports. "§" is the
     `multipart/mixed;deferSpec=20220824, application/json`). PR #53's
     rule, "200 in the negotiated media type", has no JSON type to use when
     multipart was negotiated. Reported, not changed; pinned by
-    `tests/persisted_states.rs`
+    `tests/http/persisted_states.rs`
     `an_apq_retry_under_multipart_is_labelled_graphql_response_json`.
 
   - Timeouts (`Failure::RequestTimeout`, `Event::ContextTimedOut`,
@@ -137,82 +137,29 @@ streaming transports. "§" is the
   (exhaustive over every sequence of up to three error codes across
   `OPERATION_NOT_ALLOWED`, persisted codes, `REQUEST_TIMEOUT`, and plain errors,
   with and without `data`).
-- [`asis/HttpRequestPersistedAsIs.cfg`](asis/HttpRequestPersistedAsIs.cfg)
-  (`Fixed = FALSE`): `HttpRequest.tla` for the code as PRs #52, #53 and #57
-  left it. It reports:
-  - `EmptyQueryIsRequestError` and `NotSupportedOnlyForIdentifiers` (P-1,
-    5 steps: `GET ?query=`, or a POST `{"query":""}`, to a server without
-    persisted operations): the transport took an empty `query` for a
-    persisted request and answered `200 PERSISTED_QUERY_NOT_SUPPORTED`,
-    telling the client to retry with the query it had just sent (before
-    PR #53: executed, a syntax error, `400`). The same in
-    `GraphQLRequest::execute` and over WebSocket. Reproduced by
-    `tests/persisted_states.rs`
-    `an_empty_query_is_a_request_error_not_an_apq_signal`,
-    `an_empty_query_is_a_request_error_through_the_extractor` and
-    `ws::an_empty_query_is_a_syntax_error_over_websocket`. Fixed: one rule,
-    `params::unsupported_persisted` (no `query` text *and* a persisted
-    identifier *and* a server that resolves none), used by all four
-    routes.
-  - `NoMutationOverSafeMethod` (P-2, 5 steps: a GET naming a persisted
-    mutation, by `documentId` or APQ hash, through the `GraphQLRequest`
-    extractor): the extractor decodes without a server
-    (`decode_get(query, None)`), so the check PR #53 added for persisted
-    operations never ran there and the mutation was executed over GET.
-    Reproduced by `the_extractor_refuses_a_persisted_mutation_over_get`
-    and `the_extractor_refuses_an_apq_mutation_over_get`. Fixed: the
-    extractor leaves such a GET in `DecodingQuery` and
-    `GraphQLRequest::execute` finishes the check with the server (`405`,
-    `Allow: POST`, the rejection's body). A handler that executes
-    `GraphQLRequest::into_parts` itself skips that check, but the request
-    it gets still carries the operation guard below, so the server refuses
-    the mutation (documented there).
-- WebSocket `subscribe` (P-3): the unsupported answer was decided before
-  the connection's context hook, so a refusing hook (authentication) was
-  hidden behind `PERSISTED_QUERY_NOT_SUPPORTED` over WebSocket while HTTP
-  ran the hook first. Now decided after the hook, as over HTTP, by the same
-  function. `WsConnection.tla` abstracts message contents and the hook's
-  verdict, so it is unchanged; reproduced by
+- WebSocket `subscribe` (P-3): the unsupported answer is decided after the
+  connection's context hook, as over HTTP, by `params::unsupported_persisted`.
+  `WsConnection.tla` abstracts message contents and the hook's verdict;
+  reproduced by `tests/http/persisted_states.rs`
   `ws::the_context_hook_runs_before_the_unsupported_answer_over_websocket`.
-- [`HttpRequestOpenEnv.cfg`](HttpRequestOpenEnv.cfg) (`OpenEnv = TRUE`,
-  `Guard = TRUE`): the store may change between a GET's check and
-  execution, and a custom resolver may resolve a GET to a mutation. Two
-  ways a persisted mutation ran over GET, which no check in the transport
-  can close (the server chooses the document after the transport's last
-  look):
-  - O-1: the check peeks the APQ cache when the GET is decoded; the server
-    resolves the hash again when it executes. A hash registered in between
-    (by a concurrent POST; deterministically, while an async context hook
-    awaits) was a mutation executed over GET. The same for a custom
-    `OperationStore` whose entry changes.
-  - O-2: a custom `REQUEST`-phase instrumentation that resolves
-    `documentId` itself is opaque to the transport, which can only peek
-    the built-in store.
-
-  Fixed with an execution-time guard (`Guard`): the transport marks a GET
-  or HEAD request with `Request::allowed_operations` (every type but
-  `mutation`; the service again after the context hook, the extractor in
-  `from_request`), and `artemis-core` refuses a selected operation of
-  another type in `prepare_operation_parts`, before validation (so a
-  refused APQ registration registers nothing), with the request error
-  `OPERATION_NOT_ALLOWED`. The transport classifies that response
-  (`Event::Refused`) and answers exactly as the decode-time check does:
-  `405`, `Allow: POST`, the same body and media type, for a single
-  response, an event stream (before any event) and multipart alike
-  (`Reply::Rejected(Failure::MutationOverGet)`). Subscriptions over GET
-  still stream. New rules `LateRefusalIsTheEarlyOne`,
-  `RefusedOnlyOverSafeMethod`; new probes `ProbeLateRefusal` (and
-  `…Extractor`, `…Head`, `…Stream`, `…Multipart`, `…Custom`) and
-  `ProbeSubscriptionStreamsOverGet`, each reached. 2,138,154 distinct
-  states, no violation. Reproduced and pinned by `tests/persisted_states.rs`
-  `a_mutation_registered_between_the_check_and_execution_is_not_run_over_get`
-  and `a_custom_resolver_does_not_run_a_mutation_over_get` (no longer
-  `#[ignore]`d) and `tests/get_mutation_guard.rs` (every delivery, GET and
-  HEAD, the extractor and `into_parts`, a replacing context hook, a forced
-  interleaving of a registering POST with a GET and an unforced race).
-- [`asis/HttpRequestOpenEnvAsIs.cfg`](asis/HttpRequestOpenEnvAsIs.cfg)
-  (`Guard = FALSE`): the code before the guard. `NoMutationOverSafeMethod`
-  fails in 5 steps.
+- [`HttpRequestOpenEnv.cfg`](HttpRequestOpenEnv.cfg) (`OpenEnv = TRUE`):
+  the store may change between a GET's check and execution (O-1), and a custom
+  resolver may resolve a GET to a mutation (O-2). The transport marks a GET or
+  HEAD request with `Request::allowed_operations` (every type but `mutation`;
+  the service again after the context hook, the extractor in `from_request`),
+  and `artemis-core` refuses a selected operation of another type in
+  `prepare_operation_parts`, before validation (so a refused APQ registration
+  registers nothing), with the request error `OPERATION_NOT_ALLOWED`. The
+  transport classifies that response (`Event::Refused`) and answers exactly as
+  the decode-time check does: `405`, `Allow: POST`, the same body and media
+  type, for a single response, an event stream (before any event) and
+  multipart alike (`Reply::Rejected(Failure::MutationOverGet)`). Subscriptions
+  over GET still stream. Rules `LateRefusalIsTheEarlyOne`,
+  `RefusedOnlyOverSafeMethod`; probes `ProbeLateRefusal` (and `…Extractor`,
+  `…Head`, `…Stream`, `…Multipart`, `…Custom`) and
+  `ProbeSubscriptionStreamsOverGet`, each reached. 2,138,154 distinct states,
+  no violation. Pinned by `tests/http/persisted_states.rs` and
+  `tests/http/get_mutation_guard.rs`.
 - Transports compared (persisted requests). The four entry points decode
   the same members; what each does with them:
 
@@ -245,7 +192,7 @@ streaming transports. "§" is the
   callers) and `GraphQLRequest::execute` attaches it when the server has
   federated tracing on; WebSocket attaches nothing, and
   `federated_tracing_request(&headers)` remains available for handlers that do
-  not use `GraphQLRequest::execute`. Checked by reading; `tests/ftv1.rs`
+  not use `GraphQLRequest::execute`. Checked by reading; `tests/http/ftv1.rs`
   covers both the service and extractor paths.
 - [`Negotiation.tla`](Negotiation.tla) is the decision table for the
   response media type (`lifecycle::negotiate`, also behind
@@ -276,33 +223,8 @@ streaming transports. "§" is the
   header for each of the 262,144 rows (in two orders) and runs it through
   `negotiate`; header syntax the model abstracts (several headers, case,
   parameters, charsets, malformed ranges and q-values) is
-  `lifecycle::tests::negotiation_parses_headers`.
-- [`asis/HttpRequestAsIs.tla`](asis/HttpRequestAsIs.tla) and
-  [`asis/NegotiationAsIs.tla`](asis/NegotiationAsIs.tla) model the code
-  before the lifecycle was made explicit (early returns in `handle`, a
-  separate `graphiql::wants_page` scan of `Accept` and of the raw query
-  string, `with_format` on rejections, `ResponseFormat::status_for`), kept
-  as evidence. They report:
-  - `RequestErrorIsNot2xx` (H-1): under `application/json` (and without
-    `Accept`) a request error — unparsable or invalid document, unknown
-    operation, variables that fail coercion — was `200 OK`.
-  - `Non2xxIsGraphQLResponseJson` (H-2): a legacy client's rejections
-    (`400`, `405`, `413`, `415`) and request errors were labelled
-    `application/json`.
-  - `PageRespectsAccept` / `ChoiceIsHighest` (H-3): the `GraphiQL` page was
-    served to any GET without `query` listing `text/html` with q > 0, also
-    when a GraphQL type had a higher q (`application/json, text/html;q=0.5`).
-  - `PageOnlyWithoutQuery` (H-4): the page check looked for a literal
-    `query` key while the parameters are percent-decoded, so `?%71uery=…`
-    with `Accept: text/html, application/json` got the page instead of the
-    result.
-  - `HeadIsServed` (H-5): HEAD was refused with `405` and
-    `Allow: GET, POST`.
-
-  All five are reproduced by `tests/implicit_states.rs` (H-3 and H-4 under
-  the `graphiql` feature). `asis/NegotiationAsIs.tla` also reports
-  `ProbeHtmlLoses` unreachable: before the fix the page never lost to a
-  preferred GraphQL type.
+  `lifecycle::tests::negotiation_parses_headers`. Regression tests for the
+  original HTTP/negotiation violations live in `tests/http/implicit_states.rs`.
 - [`SseResponse.tla`](SseResponse.tla) models one event stream body
   (`src/sse.rs`) after `Reply::EventStream`: `sse::Stage` `Opening` →
   `Streaming` → `Done`, or `Aborted` when the client disconnects and the
@@ -317,16 +239,7 @@ streaming transports. "§" is the
   if its source never ends; `sse::Event::Shutdown` is checked before the
   response stream). Pinned by
   `sse::tests::transition_agrees_with_the_model_on_every_pair` (4 × 6
-  pairs, 8 defined); `tests/sse.rs` checks the bytes.
-- [`asis/SseResponseAsIs.tla`](asis/SseResponseAsIs.tla): the body as PR
-  #36 wrote it, without a shutdown signal. `ShutdownEnds` fails (S-1): a
-  subscription's stream never ends by itself, and `axum::serve`'s graceful
-  shutdown waits for in-flight responses, so it waited forever.
-  Reproduced by `tests/sse.rs`
-  `loopback::graceful_shutdown_finishes_with_an_open_stream` and
-  `examples/subgraph/tests/streaming.rs`
-  `shutdown_ends_open_event_streams` (which timed out after 10 s before
-  the fix).
+  pairs, 8 defined); `tests/sse.rs` checks the bytes and graceful shutdown.
 - [`MultipartBody.tla`](MultipartBody.tla) models one `multipart/mixed`
   incremental delivery body (`src/multipart.rs`) after `Reply::Multipart`:
   `multipart::Stage` `Streaming` → `Done` (close delimiter written) or `Aborted`
@@ -351,16 +264,17 @@ streaming transports. "§" is the
   written once (`CloseIsLast`). The buffer rows are pinned by
   `multipart::tests::part_buffer_rows` (a rewind reuses the slab, a kept
   frame forces a new one, parts fill a slab's spare capacity, kept frames
-  keep their bytes), and `tests/multipart_slabs.rs` compares whole bodies
-  byte for byte whatever the consumer keeps.
+  keep their bytes), `tests/http/multipart_slabs.rs` compares whole bodies
+  byte for byte whatever the consumer keeps, and `tests/http/incremental.rs`
+  covers graceful shutdown across all feature combinations.
   [`MultipartBodyNoRefCheck.cfg`](MultipartBodyNoRefCheck.cfg) is a rewind
   that ignores kept frames (not writable in safe Rust): it violates
   `FramesIntact`, so the invariant can fail. 78,521 distinct states with
   `MaxParts = 3` (62 before the buffer), all 9 probes reached. The framing
   is checked against the RFC text (see the module docs of
   `src/multipart.rs`, which quote it).
-- [`ExtractorResponse.tla`](ExtractorResponse.tla) (`ExtractorResponse.cfg`,
-  `Fixed = TRUE`) models `GraphQLRequest` (`src/extract.rs`) and
+- [`ExtractorResponse.tla`](ExtractorResponse.tla) (`ExtractorResponse.cfg`)
+  models `GraphQLRequest` (`src/extract.rs`) and
   `GraphQLResponse` (`src/response.rs`) across handler mutations
   (`request_mut`, `into_parts`, mutating `pub GraphQLResponse.response` /
   `.format`, and re-wrapping via `GraphQLResponse::new`), complementing
@@ -393,7 +307,7 @@ streaming transports. "§" is the
     `PersistedCacheControlProtected`,
     `CustomCacheControlHonoredWhenUnprotected`, `NoStaleRefusedField`.
 - [`RequestTimeout.tla`](RequestTimeout.tla) (`RequestTimeout.cfg`,
-  `Fixed = TRUE`, 3,633 distinct states, depth 5, all 16 probes reached)
+  3,633 distinct states, depth 5, all 16 probes reached)
   models HTTP request timeout budget propagation across `prepare_request`,
   POST body reads, sync/async context hooks (including replacing, tightening,
   or loosening `Request`), delivery-specific execution timeouts (`single`,
@@ -408,69 +322,16 @@ streaming transports. "§" is the
   `HookTightenHonoredForSseEvents`, and `Finishes`. Pinned by
   `lifecycle::tests::timeout_budget_clamp_agrees_with_the_model` (all 360
   combinations of `endpoint × server × budget_deadline × req_deadline ×
-  req_timeout`).
-  - [`asis/SseTimeoutBudgetAsIs.tla`](asis/SseTimeoutBudgetAsIs.tla)
-    (`asis/SseTimeoutBudgetAsIs.cfg`, 3,009 distinct states, depth 5, all 6
-    probes reached) models the code after PR #163 and before `clamp_request_budget`
-    in `src/lifecycle.rs`: `apply_request_budget` clamped `request.deadline`
-    against `budget.deadline` (so `SetupBoundedByConfiguredBudget` held for
-    single queries, multipart, and SSE setup), but clamped `request.timeout`
-    ONLY when `GraphQL::timeout` was `Some`, skipping the clamp when the budget
-    was inherited from `Server::timeout()`. It reports:
-    - `HookNeverLoosensServerTimeoutForSseEvents` (T-4, 3 steps): when
-      `Server::timeout` is configured without `GraphQL::timeout` and a sync or
-      async context hook calls `req.timeout(longer)`, `artemis-core` strips
-      setup `deadline` after `CreateSourceEventStream` and executes each live
-      SSE subscription event with `event_timeout = exec.timeout =
-      request.timeout.or(server.timeout)`, silently loosening `Server::timeout`.
-      Reproduced by `tests/http/timeout.rs`
-      `sse_subscription_event_cannot_loosen_server_timeout_in_context_hook`.
-      Fixed by explicit `TimeoutPolicy::effective_timeout` and
-      `clamp_request_budget` in `src/lifecycle.rs`, clamping `request.timeout`
-      against `config.timeout.or(server.timeout())` as well as `request.deadline`
-      against `budget.deadline`.
-  - [`asis/RequestTimeoutAsIs.cfg`](asis/RequestTimeoutAsIs.cfg)
-    (`Fixed = FALSE`) models the code before `finish_context` re-applied the
-    request budget and before `Event::ContextTimedOut` / `Reply::ContextTimeout`
-    existed. It reports:
-    - `EndpointTimeoutNeverDropped` (T-1, 3 steps): a sync or async context
-      hook returning `Ok(Request::new(...))` silently dropped `GraphQL::timeout`
-      when `Server::timeout` was `None`. Reproduced by `tests/http/timeout.rs`
-      `context_hook_replacing_request_preserves_endpoint_timeout`.
-    - `SharedDeadlineNeverReset` (T-2, 3–4 steps): replacing `Request` in a
-      context hook dropped `budget.deadline`, resetting `Server::timeout` from
-      scratch instead of sharing the deadline across body read + context hook +
-      execution (or letting a hook loosen `GraphQL::timeout`). Reproduced by
-      `tests/http/timeout.rs`
-      `async_context_hook_replacing_request_preserves_shared_server_deadline`
-      and `context_hook_can_tighten_but_not_loosen_endpoint_timeout`.
-    - `LifecycleReplyMatchesHttp` (T-3, 3 steps): an async context hook timeout
-      fabricated `Err(timeout_http_response())` and fed `Event::Context(false)`
-      into `lifecycle::transition`, recording terminal `Reply::Hook` while
-      emitting a transport `504 application/graphql-response+json` bypassing the
-      transition table. Fixed by explicit `ContextResult::{Ok, Rejected, TimedOut}`,
-      `Event::ContextTimedOut`, `Reply::ContextTimeout`, and `apply_request_budget`
-      in `finish_context`.
-- [`ResponseBuf.tla`](ResponseBuf.tla) (`ResponseBuf.cfg`, `Fixed = TRUE`,
+  req_timeout`) and `tests/http/timeout.rs`.
+- [`ResponseBuf.tla`](ResponseBuf.tla) (`ResponseBuf.cfg`,
   89 distinct states at `MaxCalls = 2`, 133 at `MaxCalls = 3`, depth 11, all 6
   probes reached) models the thread-local `RESPONSE_BUF: RefCell<Option<BytesMut>>`
   slab in `encode_response_bytes` (`src/response.rs`) across small-slab,
   oversized-growth, chunk-0/chunk-1 overflow, re-entrant fallback, and caught
   mid-serialization panics. Checks `NoCorruptedOutput`, `IdleSlabIsEmpty`,
-  `IdleSlabBounded`, and `BorrowedIffWriting`.
-  - [`asis/ResponseBufAsIs.cfg`](asis/ResponseBufAsIs.cfg) (`Fixed = FALSE`)
-    models `encode_response_bytes` before `SlabGuard`. It reports
-    `IdleSlabIsEmpty` (4 steps), `IdleSlabBounded` (5 steps), and
-    `NoCorruptedOutput` (7 steps): a panic inside `write_json_bytes` (e.g., a
-    user `TypedObject::to_value_object()` panicking after `JsonSink` flushed
-    chunk 0) unwound `RefMut` without clearing `RESPONSE_BUF` or dropping
-    oversized capacity, prepending partial JSON garbage onto every subsequent
-    response encoded on that worker thread. Reproduced by
-    `tests/http/implicit_states.rs`
-    `response_buf::b1_caught_serialization_panic_does_not_corrupt_next_response`
-    and pinned by `response::tests::response_buf_slab_guard_cleans_up_after_panic`.
-    Fixed by an explicit RAII `SlabGuard` whose `Drop` unconditionally calls
-    `buf.clear()` and drops allocations exceeding `RESPONSE_SLAB_MAX_RETAIN`.
+  `IdleSlabBounded`, and `BorrowedIffWriting`. Pinned by
+  `response::tests::response_buf_slab_guard_cleans_up_after_panic` and
+  `tests/http/implicit_states.rs`.
 - [`WsFrameBuf.tla`](WsFrameBuf.tla) (`WsFrameBuf.cfg`, 411 distinct states at
   `MaxFrames = 2`, 863 at `MaxFrames = 3`, depth 11 / 13, all 12 probes
   reached) models the explicit [`FrameBuf`](../src/frame_buf.rs) framing slab
@@ -482,82 +343,12 @@ streaming transports. "§" is the
   `IdleBufIsEmpty`, `IdleSlabBounded`, `HintBounded`, `SlabCapBounded`,
   `TeardownReleasesBuf`, `SerPanicContained`, `ReserveChecksSpareCap`, and
   `StageMatchesBuffer`. Pinned exhaustively on all 4 × 7 `(Stage, Event)` pairs
-  by `frame_buf::tests::transition_table_agrees_with_model_on_every_pair`.
+  by `frame_buf::tests::transition_table_agrees_with_model_on_every_pair`,
+  `tests/ws/inline.rs`, `tests/sse.rs`, and `tests/http/multipart_slabs.rs`.
   Mutating `SerializePanic` to omit `buf.clear()` immediately violates
-  `IdleBufIsEmpty` and `NoCorruptedFrame`.
-  - [`asis/WsFrameBufAsIs.tla`](asis/WsFrameBufAsIs.tla)
-    (`asis/WsFrameBufAsIs.cfg`, 236 distinct states, depth 10) models the
-    framing slab buffers before `FrameBuf`. It violates all 8 safety
-    invariants:
-    - `NoCorruptedFrame` / `IdleBufIsEmpty` (5 / 3 steps, WS): `poll_op_inner`
-      called `frames.next_into` inside `poll_op_parts`'s `catch_unwind`; a
-      panic in `write_json_bytes` (e.g. a user `TypedObject::to_value_object()`)
-      unwound after writing `{"id":"<op1>","type":"next","payload":` and chunks
-      into `frame_buf`, leaving `frame_buf.len() > 0` while keeping the
-      connection open, so the next surviving operation's `next_into` /
-      `complete_into` prepended `<op1>`'s partial JSON onto `<op2>`'s frame.
-      Reproduced by `tests/ws/inline.rs`
-      `a_serialization_panic_in_one_op_does_not_corrupt_the_next_op_frame`.
-    - `HintBounded`, `SlabCapBounded`, `IdleSlabBounded`,
-      `TeardownReleasesBuf`, `ReserveChecksSpareCap`: `frame_hint` and WS
-      `frame_slab_cap` grew monotonically without bound, oversized slabs were
-      retained, WS `teardown_state` never released `frame_buf`, and
-      `reserve_slab` / `part_into` checked total `buf.capacity() >= needed`
-      instead of spare capacity. Reproduced by
-      `ws::message::tests::oversized_frame_does_not_pin_unbounded_hint_or_slab`,
-      `ws::connection::tests::teardown_state_releases_frame_buf`,
-      `sse::tests::next_event_into_bounds_oversized_hint_and_cleans_up_on_panic`,
-      `multipart::tests::part_into_bounds_oversized_hint_and_cleans_up_on_panic`,
-      and `frame_buf::tests::*`.
-    - `SerPanicContained` (3 steps, SSE & Multipart): `next_event_into` and
-      `part_into` ran `write_json_bytes` outside `catch_unwind` and without an
-      unwind guard, so serialization panics escaped `poll_frame` instead of
-      matching `poll_response` / `poll_payload` by cleaning `buf`, emitting a
-      terminal `Internal server error` frame, and ending cleanly. Reproduced by
-      `tests/sse.rs` `a_serialization_panic_ends_the_event_stream_cleanly` and
-      `tests/http/multipart_slabs.rs`
-      `a_serialization_panic_ends_multipart_cleanly`.
-    Fixed by unifying the framing slab lifecycle into `src/frame_buf.rs`
-    (`FrameBuf`, `FrameWriteGuard` RAII cleanup, 64 KiB `FRAME_SLAB_MAX_RETAIN`
-    cap on hints/slabs, one-shot overflow for upfront oversized frames,
-    spare-capacity checks, `release()` on teardown, and `catch_unwind` in
-    `EventStreamBody::encode_next` / `MultipartBody::encode_part`).
-- [`asis/ExtractorResponseAsIs.cfg`](asis/ExtractorResponseAsIs.cfg)
-  (`Fixed = FALSE`, 5,216 distinct states, depth 6) models the code before
-  those two machines were made explicit. It reports:
-  - `StatusMatchesResponse` and `RefusedBodyMatchesStatus` (R-1): mutating
-    `pub GraphQLResponse.response` on an early GET persisted-mutation refusal
-    left the private `refused: Some(Failure::MutationOverGet)` field stale,
-    emitting HTTP `405` + `Allow: POST` while serializing the mutated
-    `{"data":...}` or plain error body. Reproduced by
-    `tests/implicit_states.rs`
-    `extractor_response::r1_mutating_refused_response_updates_status_and_headers`.
-  - `TwoTrackParity` and `RewrapPreservesStatus` (R-2): early refusal in
-    `GraphQLRequest::execute` omitted `OPERATION_NOT_ALLOWED_CODE` while late
-    server refusal carried it, so `GraphQLResponse::new(resp.response, resp.format)`
-    silently downgraded an early `405` refusal to `400` without `Allow: POST`.
-    Reproduced by `tests/implicit_states.rs`
-    `extractor_response::r2_rewrapping_early_and_late_refusals_preserves_405_and_matches`.
-  - `NoMutationOverSafeMethod` and `SafePartsRestricted` (E-1, E-2, E-3):
-    `get_check_pending: bool` collapsed `Post` and inline-checked `Safe` GET
-    into `false` and discarded `MethodKind::Safe`, so replacing `*req.request_mut() = Request::new(...)`
-    before `execute()` (on an inline GET or a persisted GET with an opaque
-    resolver) or `into_parts()` let a GET execute a mutation (`200 OK`).
-    Reproduced by `tests/get_mutation_guard.rs`
-    `request_mut_replacement_keeps_the_get_mutation_restriction`.
-- [`asis/MultipartBodyAsIs.cfg`](asis/MultipartBodyAsIs.cfg)
-  (`Fixes = FALSE`): the body as PR #39 wrote it — and also the crate when
-  compiled with `--no-default-features` or `--no-default-features --features ws`
-  while `Shutdown`, `GraphQL::shutdown`, and `MultipartBody.shutdown` were
-  gated on `#[cfg(feature = "sse")]` (feature-gate drift). `ShutdownEnds`
-  fails (T-1): a multipart response whose deferred or streamed work never
-  finishes kept `axum::serve`'s graceful shutdown waiting, as SSE did before
-  PR #37. Reproduced by `tests/incremental.rs`
-  `multipart::shutdown_closes_an_open_multipart_response` (now unconditional,
-  running under `--no-default-features` and `--features ws` too). Fixed:
-  `Shutdown`, `GraphQL::shutdown`, and `MultipartBody`'s shutdown polling
-  are unconditional across all feature combinations (`multipart::Event::Shutdown`,
-  `Streaming --Shutdown--> Done` writing the close delimiter).
+  `IdleBufIsEmpty` and `NoCorruptedFrame`. Regression tests for the original
+  extractor/response violations live in `tests/http/implicit_states.rs` and
+  `tests/http/get_mutation_guard.rs`.
 - The `Accept` decision for incremental delivery was re-derived from the
   code for this pass, independently of `Negotiation.tla`'s table: only an
   exact `multipart/mixed` range selects multipart (`*/*` never does); in a
@@ -587,8 +378,8 @@ streaming transports. "§" is the
   via `Event::SubprotocolNotAcceptable`), cancelling a streaming operation,
   answering a peer close frame (`PeerCloseFrame`, `ProbeAnswering`), and id
   reuse after complete. Pinned by `ws::lifecycle::tests` (15 × 21 connection
-  pairs, 200 defined; 4 × 5 operation pairs, 10 defined); `tests/ws.rs` and
-  `tests/ws_loopback.rs` run the protocol.
+  pairs, 200 defined; 4 × 5 operation pairs, 10 defined); `tests/ws/protocol.rs`
+  and `tests/ws/loopback.rs` run the protocol.
 - [`WsDriver.tla`](WsDriver.tla) is an independent model of the same
   connection one level down, written from `connection.rs` rather than from
   the tables: the state `WsConnection.tla` abstracts to "the socket takes a
@@ -619,21 +410,9 @@ streaming transports. "§" is the
   read gate closed, a keep-alive tick while a ping is unsent, the close
   timeout giving up, a client `complete` honoured while the sink is blocked
   (reading never stops on operations), and an operation that ran to its
-  end.
-- [`asis/WsDriverAsIs.tla`](asis/WsDriverAsIs.tla): `WsDriver.tla` for the
-  driver as PR #36 wrote it. It reports:
-  - `PeerCloseAnswered` (W-1, 3 steps: the client sends a close frame, the
-    server reads it): `Event::PeerClosed` released the socket at once, so
-    the reply tungstenite had queued was never flushed. A client saw no
-    close frame (`tokio-tungstenite`: `ResetWithoutClosingHandshake`; a
-    browser: an unclean close, `1006`). Reproduced by
-    `tests/ws_loopback.rs` `a_client_close_frame_is_answered`.
-  - `ControlBounded` (W-2): every keep-alive tick queued a `ping`, also
-    while the previous one was unsent, so a client that stopped reading
-    grew the queue by one `ping` per interval, without bound (100 queued
-    after 100 one-second intervals). Reproduced by `tests/ws.rs`
-    `keep_alive_queues_one_ping_for_a_client_that_does_not_read`.
-- [`WsDriverPoll.tla`](WsDriverPoll.tla) (`WsDriverPoll.cfg`, `Fixed = TRUE`)
+  end. Regression tests live in `tests/ws/protocol.rs` and
+  `tests/ws/loopback.rs`.
+- [`WsDriverPoll.tla`](WsDriverPoll.tla) (`WsDriverPoll.cfg`)
   models `Connection::poll_conn`, `poll_signals`, `poll_write`, and
   `should_self_wake` (`src/ws/connection.rs`) one level below `WsDriver.tla`:
   the per-poll `BUDGET` loop (`Budget = 2` in the model for `BUDGET`'s 64),
@@ -650,47 +429,8 @@ streaming transports. "§" is the
   `ProbeReadyAsync`) are reached (81,840 distinct states, depth 41).
   `should_self_wake` is pinned on all `Phase × control_len × readable ×
   needs_flush` combinations by
-  `ws::connection::tests::should_self_wake_matches_driver_model`.
-- [`asis/WsDriverBudgetAsIs.cfg`](asis/WsDriverBudgetAsIs.cfg)
-  (`Fixed = FALSE`): `WsDriverPoll.tla` for the driver before `ConnState`
-  was unified and before `poll_signals` ran in DAG order / after the budget
-  loop. It reports `ParkedCloseTimerArmed`, `ParkedHookArmed`,
-  `ParkedKeepAliveArmed`, and the temporal `ClosingEnds` (37,465 distinct
-  states, depth 21):
-  - W-3 (`ClosingEnds` / `ParkedCloseTimerArmed`): when `budget` hits 0 on
-    entering `Answering` (e.g. 63 benign frames + `Message::Close`) or
-    entering/writing in `Closing` (e.g. 62 benign frames + invalid message ->
-    close frame written at budget 1 -> 0, or 63 benign frames + invalid with
-    prior `needs_flush == true`) while `poll_flush` returns `Poll::Pending`,
-    `CloseState.timer` was never polled (never registered in Tokio's timer
-    wheel) and `!needs_flush || read_pending` skipped self-waking — the
-    connection hung forever instead of timing out after `CLOSE_TIMEOUT` (5 s).
-    Reproduced by `tests/ws.rs`
-    `budget_and_signals::answering_close_timeout_fires_at_budget_zero_with_pending_flush`
-    and
-    `budget_and_signals::closing_close_timeout_fires_at_budget_zero_with_pending_flush`.
-  - W-4 (`ParkedHookArmed` / `HookStarts`): when `budget` hits 0 after
-    reading `connection_init` with an async init hook while `needs_flush == true`
-    and `read_pending == false` (either `wake.readable == false` after
-    draining the read buffer or `control.len() >= CONTROL_LIMIT`), the async
-    `HookFuture` was never polled while flush remained backpressured; and
-    even if polled once, a mutually-exclusive `match` in `poll_signals`
-    left a rejecting hook's new `Closing` timer unpolled. Reproduced by
-    `tests/ws.rs`
-    `budget_and_signals::async_init_hook_runs_at_budget_zero_with_pending_flush`.
-  - W-5 (`ParkedKeepAliveArmed` / `KeepAliveArmed`): when `budget` hits 0
-    after sync `connection_init` + writing `connection_ack` while
-    `needs_flush == true` and `read_pending == false`, the newly created
-    `keep_alive` `Interval` was never polled/armed. Reproduced by
-    `tests/ws.rs`
-    `budget_and_signals::keep_alive_is_armed_at_budget_zero_with_pending_flush`.
-  Fixed by unifying `phase`, `phase_state`, `CloseState`, `parts`, `data`,
-  `ops`, `keep_alive`, and `ping_unsent` into `ConnState` (`phase()` derived,
-  `CloseFrameState::Queued | Flushing`, non-optional per-phase timers/hooks,
-  `Event::SubprotocolNotAcceptable` in `lifecycle::transition`), polling
-  signals in strict phase-DAG order in `poll_signals`, and calling
-  `poll_signals(cx)` once after exiting `while budget > 0` before checking
-  `Phase::Closed` and `should_self_wake`.
+  `ws::connection::tests::should_self_wake_matches_driver_model`, and
+  regression tests live in `tests/ws/protocol.rs`.
 
 - [`WsOpTable.tla`](WsOpTable.tla) is an independent model of how PR #38's
   connection task finds and polls its operations, written from
@@ -727,17 +467,8 @@ streaming transports. "§" is the
   `Delivered` fail, so the property has teeth. Pinned by
   `ws::connection::tests::op_table_walk_keeps_the_model_invariants` (the
   invariants on the real types along a 200,000-step walk that crosses the
-  real threshold of 8 both ways).
-  - `asis/WsOpTableAsIs.cfg` (the code as PR #38 left it): `PanicIsolated`
-    (P-1, 7 steps: subscribe `a`, subscribe `b` whose source panics in
-    `Drop`, subscribe `a` again, so `4409` cancels both): the drop unwound
-    through the connection task. The task died without a close frame and
-    dropped every other operation; two such sources in one `clear`
-    aborted the process (a panic during unwinding). With a task per
-    operation (PR #36) tokio's cancellation contained it. Reproduced by
-    `tests/ws_inline.rs` `a_source_panicking_in_drop_on_complete_leaves_the_connection_serving`
-    and `a_source_panicking_in_drop_on_close_still_gets_the_close_frame`,
-    and `ws::connection::tests::dropping_operations_contains_panicking_sources`.
+  real threshold of 8 both ways), `tests/ws/inline.rs`, and
+  `ws::connection::tests::dropping_operations_contains_panicking_sources`.
   - `WsOpTableSharedWaker.cfg`: the same connection over a socket that
     keeps one waker for both directions: `ReadNoticed` fails (once a
     blocked write replaced the read registration, `readable` is never set
@@ -756,6 +487,8 @@ streaming transports. "§" is the
   a waker change. With the double check and the counter snapshot removed,
   `Noticed` fails.
 
+Historical pre-refactor models are preserved in git history.
+
 ## Run them
 
 Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by
@@ -767,46 +500,27 @@ npx --yes tla@0.0.11 HttpRequest.tla | grep -E "violated|distinct states found" 
 for p in $(grep -o "Probe[A-Za-z0-9]*" HttpRequestProbes.cfg | grep -v '^Probes$' | sort -u); do  # each: 1
   printf '%s ' $p; npx --yes tla@0.0.11 -config HttpRequestProbes.cfg -inv $p HttpRequest.tla | grep -c "is violated"
 done
-for inv in NoMutationOverSafeMethod EmptyQueryIsRequestError NotSupportedOnlyForIdentifiers; do
-  npx --yes tla@0.0.11 -config "$PWD/asis/HttpRequestPersistedAsIs.cfg" -inv $inv HttpRequest.tla | grep "is violated"
-done
 npx --yes tla@0.0.11 -config "$PWD/HttpRequestOpenEnv.cfg" HttpRequest.tla | grep -E "violated|distinct states found"  # none
 for p in ProbeLateRefusal ProbeLateRefusalExtractor ProbeLateRefusalHead ProbeLateRefusalStream \
          ProbeLateRefusalMultipart ProbeLateRefusalCustom ProbeSubscriptionStreamsOverGet; do  # each: 1
   printf '%s ' $p; npx --yes tla@0.0.11 -config "$PWD/HttpRequestOpenEnv.cfg" -inv $p HttpRequest.tla | grep -c "is violated"
 done
-npx --yes tla@0.0.11 -config "$PWD/asis/HttpRequestOpenEnvAsIs.cfg" HttpRequest.tla | grep "is violated"  # O-1, O-2
 npx --yes tla@0.0.11 -continue Negotiation.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue SseResponse.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue WsConnection.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue WsDriver.tla | grep "violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue WsDriverPoll.tla | grep "violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue -config "$PWD/asis/WsDriverBudgetAsIs.cfg" WsDriverPoll.tla | grep "violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue asis/WsDriverAsIs.tla | grep "violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue asis/SseResponseAsIs.tla | grep "violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue asis/HttpRequestAsIs.tla | grep "is violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue asis/NegotiationAsIs.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue MultipartBody.tla | grep "violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue -config "$PWD/asis/MultipartBodyAsIs.cfg" MultipartBody.tla \
-  | grep "violated" | sort | uniq -c
 npx --yes tla@0.0.11 -config "$PWD/MultipartBodyNoRefCheck.cfg" MultipartBody.tla | grep "is violated"
 npx --yes tla@0.0.11 -continue ExtractorResponse.tla | grep "is violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue -config "$PWD/asis/ExtractorResponseAsIs.cfg" ExtractorResponse.tla \
-  | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue RequestTimeout.tla | grep "violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue -config "$PWD/asis/RequestTimeoutAsIs.cfg" RequestTimeout.tla \
-  | grep "violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue ResponseBuf.tla | grep "is violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue -config "$PWD/asis/ResponseBufAsIs.cfg" ResponseBuf.tla \
-  | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue WsFrameBuf.tla | grep "is violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue asis/WsFrameBufAsIs.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue ShutdownWait.tla | grep "violated" | sort | uniq -c
-# WsOpTable: rules (no violation), liveness (none), as-is (PanicIsolated),
-# shared-waker socket (ReadNoticed), then each probe (each "is violated").
+# WsOpTable: rules (no violation), liveness (none), shared-waker socket
+# (ReadNoticed), then each probe (each "is violated").
 NODE_OPTIONS=--max-old-space-size=32000 npx --yes tla@0.0.11 WsOpTable.tla | grep -E "violated|distinct states found"
 npx --yes tla@0.0.11 -config WsOpTableLiveness.cfg WsOpTable.tla | grep -E "violated|distinct states found"
-npx --yes tla@0.0.11 -config asis/WsOpTableAsIs.cfg WsOpTable.tla | grep "violated"
 npx --yes tla@0.0.11 -config WsOpTableSharedWaker.cfg WsOpTable.tla | grep "violated"
 for p in ProbeIndexBuilt ProbeShrunkWithIndex ProbeSlotReused ProbeCollapsedAndRegrown \
          ProbeStaleFired ProbeStaleEntry ProbeDuplicateEntry ProbeParkedBlocked \
@@ -826,34 +540,19 @@ only the first invariant a state violates, in `.cfg` order, so rules come
 before probes there. Any other name is a bug in
 the code or in the model; drop the `grep` to see its shortest
 counterexample. A temporal violation prints `Temporal property ... was
-violated`. The as-is models are expected to list `RequestErrorIsNot2xx`,
-`Non2xxIsGraphQLResponseJson`, `PageRespectsAccept`,
-`PageOnlyWithoutQuery`, `HeadIsServed` (`HttpRequestAsIs`) and
-`ChoiceIsHighest`, `PageRespectsAccept` (`NegotiationAsIs`),
-`PeerCloseAnswered`, `ControlBounded` (`WsDriverAsIs`),
-`EndpointTimeoutNeverDropped`, `SharedDeadlineNeverReset`,
-`LifecycleReplyMatchesHttp` (`RequestTimeoutAsIs`),
-`HookNeverLoosensServerTimeoutForSseEvents` (`SseTimeoutBudgetAsIs`),
-`IdleSlabIsEmpty`, `IdleSlabBounded`, `NoCorruptedOutput` (`ResponseBufAsIs`),
-`NoCorruptedFrame`, `IdleBufIsEmpty`, `IdleSlabBounded`, `HintBounded`,
-`SlabCapBounded`, `TeardownReleasesBuf`, `SerPanicContained`,
-`ReserveChecksSpareCap` (`WsFrameBufAsIs`),
-and the temporal
-`ShutdownEnds` (`SseResponseAsIs`, and `MultipartBodyAsIs.cfg`). Distinct states: `HttpRequest.tla`
+violated`. Distinct states: `HttpRequest.tla`
 2,211,874 (`HttpRequestOpenEnv.cfg` 2,508,970; the
 probes are in their own configuration because a probe found at depth 2
-would stop the run before the rules are checked), `Negotiation.tla` 262,144, `SseResponse.tla` 550 (as-is 508),
-`RequestTimeout.tla` 3,633, `ResponseBuf.tla` 89 (`MaxCalls = 2`; 133 at `MaxCalls = 3`),
-`WsFrameBuf.tla` 411 (`MaxFrames = 2`; 863 at `MaxFrames = 3`; as-is 236),
-`ExtractorResponse.tla` 13,448,
-`WsConnection.tla` 4,693, `WsDriver.tla` 150,236 (as-is
-223,194; a few seconds each, with 4 client messages and 3 keep-alive
-ticks), `ShutdownWait.tla` 116, `WsOpTable.tla` 174,118,858 with
+would stop the run before the rules are checked), `Negotiation.tla` 262,144,
+`SseResponse.tla` 550, `RequestTimeout.tla` 3,633, `ResponseBuf.tla` 89
+(`MaxCalls = 2`; 133 at `MaxCalls = 3`), `WsFrameBuf.tla` 411 (`MaxFrames = 2`;
+863 at `MaxFrames = 3`), `ExtractorResponse.tla` 13,448, `WsConnection.tla`
+4,693, `WsDriver.tla` 150,236 (a few seconds, with 4 client messages and 3
+keep-alive ticks), `ShutdownWait.tla` 116, `WsOpTable.tla` 174,118,858 with
 `WsOpTable.cfg` (about 15 minutes and a few GB of heap, hence
 `NODE_OPTIONS`), 262,481 with `WsOpTableLiveness.cfg` (20 s, temporal
-properties included) and 55,161 with `WsOpTableSharedWaker.cfg`; the
-as-is config stops at its 7-step trace, and each probe run stops at its
-probe. The others take seconds.
+properties included) and 55,161 with `WsOpTableSharedWaker.cfg`; each probe
+run stops at its probe. The others take seconds.
 
 ## Rerun when
 
@@ -947,7 +646,7 @@ probe. The others take seconds.
   does not carry it either, and a stream transport (WebSocket, SSE) will be
   a separate service with its own machine. (Event streams came later as
   an opt-in reply on the same service: see below.) Pinned by
-  `tests/spec.rs` (`subscription_over_post_is_a_request_error`,
+  `tests/http/spec.rs` (`subscription_over_post_is_a_request_error`,
   `subscription_over_get_is_a_request_error`).
 - **The context hook's own response** is sent as is (status and media type
   are the application's).
@@ -1024,7 +723,7 @@ probe. The others take seconds.
   tested).
 - `WsConnection.tla` abstracts message contents (parsing is unit-tested),
   timers to "may fire", and the socket to "takes a frame or not"; the
-  slow-consumer and size limits are tested in `tests/ws.rs`.
+  slow-consumer and size limits are tested in `tests/ws/protocol.rs`.
   `WsDriver.tla` covers the socket level, with one operation id and the
   refusal past `max_operations` left out (a refusal is one more control
   reply, read-gated like a `pong`); its bounds (4 client messages, 3
@@ -1041,10 +740,7 @@ probe. The others take seconds.
   that may all wait in the socket, one stall (`WsOpTableLiveness.cfg`);
   `ID_INDEX_THRESHOLD` is 2 instead of 8. The unit walk covers the real
   threshold. The per-connection framing slab buffer (and its SSE / multipart
-  twins) is modelled separately in `WsFrameBuf.tla` (after
-  `asis/WsFrameBufAsIs.tla` uncovered cross-operation frame corruption on
-  caught mid-serialization panics inside `write_json_bytes`, previously
-  assumed impossible here).
+  twins) is modelled separately in `WsFrameBuf.tla`.
 - One request at a time: the service holds no mutable state shared between
   requests (`poll_ready` is always ready; `call` clones an `Arc`'d
   configuration), so there is no cross-request machine to model.

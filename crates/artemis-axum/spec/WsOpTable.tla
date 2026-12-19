@@ -18,13 +18,12 @@
 \* that was freed and reused (ABA). The client sends `subscribe` and
 \* `complete` at any time and may stop reading (the sink blocks).
 \*
-\* Constants: DropIsolated is the fix of P-1 (`impl Drop for OpSlot` with
-\* `drop_isolated`); FALSE is the code as PR #38 left it
-\* (asis/WsOpTableAsIs.cfg). SharedWaker models a socket that keeps one
-\* waker for both directions (a write registration replaces the read one);
-\* axum's WebSocket (tokio-tungstenite `compat.rs` `set_waker`) keeps them
-\* apart, which the read gate relies on (WsOpTableSharedWaker.cfg shows
-\* what breaks otherwise).
+\* Constants: SharedWaker models a socket that keeps one waker for both
+\* directions (a write registration replaces the read one); axum's WebSocket
+\* (tokio-tungstenite `compat.rs` `set_waker`) keeps them apart, which the
+\* read gate relies on (WsOpTableSharedWaker.cfg shows what breaks otherwise).
+\* `impl Drop for OpSlot` isolates panicking drops via `drop_isolated`, so a
+\* source panicking in Drop never kills the connection task.
 \*
 \* Slot indices are 1-based here, 0-based in the code. Threshold stands for
 \* ID_INDEX_THRESHOLD (8): crossing it needs Threshold + 1 operations at
@@ -39,7 +38,6 @@ CONSTANTS MaxOps,        \* operations subscribed in a run (serials)
           MaxInbound,    \* client messages waiting in the socket at once
           MaxBlocks,     \* times the client stops reading
           PanickyDrop,   \* serials whose source panics in Drop
-          DropIsolated,
           SharedWaker
 
 Serials == 1..MaxOps
@@ -191,7 +189,7 @@ Unblock ==
 \* Dropping operations (OpSlot's Drop). A source panicking in Drop kills
 \* the connection task unless the drop is isolated.
 
-DeadIf(S) == dead' = (dead \/ (~DropIsolated /\ (S \cap PanickyDrop) /= {}))
+DeadIf(S) == dead' = (dead \/ (FALSE /\ (S \cap PanickyDrop) /= {}))
 StaleAfter(S) == stale' = stale \cup {reg[s] : s \in {x \in S : reg[x] > 0}}
 DropOps(S) ==
     /\ alive' = [s \in Serials |-> IF s \in S THEN FALSE ELSE alive[s]]

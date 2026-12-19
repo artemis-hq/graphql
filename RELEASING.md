@@ -59,9 +59,9 @@ dev-dependency on `artemis-server` stays versioned.)
    so run the verifying dry run here after the version bump. A dry run of a
    single crate whose dependencies are not published yet fails with "no
    matching package named …". That is expected.
-5. Read `cargo package --list -p <crate>` for each crate. Benches are
-   excluded because they need the unpublished `artemis-bench`. `spec/`
-   (the TLA+ models), `tests/` and the README are included.
+5. Read `cargo package --list -p <crate>` for each crate. Benches (which need
+   the unpublished `artemis-bench`) and `spec/` (the TLA+ models, kept in the
+   repository) are excluded; `tests/` and the README are included.
 6. Tag the release commit (`vX.Y.Z`) and push the tag.
 7. Publish all 13 crates in lockstep in one workspace upload:
    ```bash
