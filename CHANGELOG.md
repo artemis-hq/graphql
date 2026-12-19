@@ -6,6 +6,48 @@ the workspace shares one version. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-alpha.4] - 2026-12-19
+
+### Changed
+
+- Workspace state-machine enforcement, modularization, and packaging hygiene:
+  replaced wildcard enum catch-alls in transition functions with nested
+  single-enum `match` expressions under `#[deny(clippy::wildcard_enum_match_arm)]`,
+  modularized monolithic modules across `artemis-core`, `artemis-server`, and
+  `artemis-macros-impl`, deduplicated derive helpers and stream setup paths,
+  compacted `DirectiveMask` to a `u16` bitmask, pruned tautological mirror
+  unit tests while consolidating integration test harnesses, cleaned up
+  historical `spec/asis/` models and crate packaging excludes, and added
+  `AGENTS.md` explicit state-machine guidelines.
+
+### Fixed
+
+- `artemis-core`: made `TimedExecute`, `DocumentCache` insert/update
+  admission, incremental `wrap_execute` handoff, `PersistedOperations`
+  mode/carried-decision/validation-commit, detached list/stream-item, and
+  field-wrapper onion-chain/wrapped-list lifecycles explicit and
+  TLA+-verified; fixed `CancelInner` to drop waiter wakers outside the mutex
+  and preserve slots across unwinds; recovered cleanly from lock poisoning;
+  and fixed `core`/`allocs` benchmark startup panics by declaring applied
+  Federation v2 directives.
+- `artemis-axum`: made the per-connection/per-body framing slab buffer
+  (`FrameBuf`) state machine explicit across WebSocket, SSE, and multipart
+  transports to guard mid-serialization panics; clamped inherited
+  `Server::timeout` on SSE subscription events via an explicit `TimeoutPolicy`
+  so context hooks can tighten but never loosen event timeouts.
+- `artemis-dataloader`: made `LoaderState`'s pending queue an explicit,
+  unwind-safe state machine (`PendingQueue` + `PendingTx` rollback guard)
+  verified by TLA+.
+- `artemis-opentelemetry`: made parent context resolution
+  (`ParentContextSource` / `ExtractDecision`) and `TracedRequest` RAII span
+  ownership (`SharedSpanGuard`) explicit and TLA+-verified — preserving
+  ambient `is_telemetry_suppressed()` and baggage/custom context values while
+  guaranteeing unclosed spans are ended once with `graphql.cancelled = true`.
+- `artemis-server`: made `JoinAllSum` and `JoinAll` futures explicit,
+  TLA+-verified state machines.
+- `artemis-macros-impl`: made the proc-macro `CONFIG` and `CACHE` SDL caches
+  an explicit, TLA+-verified state machine.
+
 ## [0.1.0-alpha.3] - 2026-12-18
 
 ### Added
@@ -398,7 +440,8 @@ First alpha prerelease on crates.io (`MIT OR Apache-2.0`).
 
 See [docs/known-limitations.md](docs/known-limitations.md).
 
-[Unreleased]: https://github.com/artemis-hq/graphql/compare/v0.1.0-alpha.3...HEAD
+[Unreleased]: https://github.com/artemis-hq/graphql/compare/v0.1.0-alpha.4...HEAD
+[0.1.0-alpha.4]: https://github.com/artemis-hq/graphql/compare/v0.1.0-alpha.3...v0.1.0-alpha.4
 [0.1.0-alpha.3]: https://github.com/artemis-hq/graphql/compare/v0.1.0-alpha.2...v0.1.0-alpha.3
 [0.1.0-alpha.2]: https://github.com/artemis-hq/graphql/compare/v0.1.0-alpha.1...v0.1.0-alpha.2
 [0.1.0-alpha.1]: https://github.com/artemis-hq/graphql/releases/tag/v0.1.0-alpha.1
