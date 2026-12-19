@@ -1,0 +1,612 @@
+//! Regression tests for parse-chain `validated` / `validated_by` attribution
+//! (`spec/ParseValidation.tla`).
+
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use artemis_core::{
+    ExecutionRequest, GraphQLError, Instrumentation, InstrumentationPhases, NextParse,
+    NextValidate, ParseContext, ParseResult, Schema, SchemaBuilder, ValidateContext,
+    ValidateResult, ValidationCacheability, Value, execute, execute_incremental, subscribe,
+};
+
+fn parse_doc(src: &str) -> Arc<artemis_parser::Document> {
+    let out = artemis_parser::parse(src);
+    assert!(out.is_ok(), "{:?}", out.errors);
+    Arc::new(out.document)
+}
+
+struct InnerValidated(Arc<artemis_parser::Document>);
+
+impl Instrumentation for InnerValidated {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::PARSE
+    }
+    fn wrap_parse<'a>(&'a self, _ctx: ParseContext<'a>, _next: NextParse<'a>) -> ParseResult {
+        ParseResult::validated(Arc::clone(&self.0))
+    }
+}
+
+fn test_schema() -> Schema {
+    SchemaBuilder::new()
+        .add_sdl(
+            r"
+            type Query {
+                a: String!
+                b: String!
+                o: O
+            }
+            type O {
+                x: String!
+                kid: O
+            }
+            ",
+        )
+        .sync_resolver("Query", "a", |_| Ok(Value::from("ok-a")))
+        .sync_resolver("Query", "b", |_| Ok(Value::from("ok-b")))
+        .sync_resolver("Query", "o", |_| Ok(Value::Null))
+        .build()
+        .expect("valid schema")
+}
+
+/// Trace (`ParseValidationAsIs.tla`, `UnvalidatedRunsBuiltInValidation`):
+/// Hook 0 delegates to hook 1 which returns `ParseResult::validated(doc_a)`
+/// (latching `validated_by = Some(1)`), and hook 0 then downgrades or
+/// replaces it with `ParseResult::parsed(invalid_doc)` (`validated: false`).
+/// Built-in validation must still run and reject `invalid_doc`.
+#[tokio::test]
+async fn outer_downgrade_to_parsed_runs_builtin_validation() {
+    struct OuterDowngrade {
+        replacement: Option<Arc<artemis_parser::Document>>,
+    }
+    impl Instrumentation for OuterDowngrade {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::PARSE
+        }
+        fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+            let mut res = next.run(ctx);
+            if let Some(doc) = &self.replacement {
+                ParseResult::parsed(Arc::clone(doc))
+            } else {
+                res.validated = false;
+                res
+            }
+        }
+    }
+
+    let schema = test_schema();
+    let valid_doc = parse_doc("{ a }");
+    let invalid_doc = parse_doc("{ doesNotExist }");
+
+    // Case 1: outer replaces inner's validated doc with an unvalidated invalid doc.
+    let req = ExecutionRequest::new("{ a }")
+        .instrumentation(Arc::new(OuterDowngrade {
+            replacement: Some(Arc::clone(&invalid_doc)),
+        }))
+        .instrumentation(Arc::new(InnerValidated(Arc::clone(&valid_doc))));
+    let resp = execute(&schema, req).await;
+    assert!(
+        !resp.errors.is_empty() && resp.data.is_none(),
+        "downgraded replacement doc must fail built-in validation, got {resp:?}"
+    );
+
+    // Case 2: outer mutates `res.validated = false` on the same Arc returned by inner.
+    let req_same = ExecutionRequest::new("{ doesNotExist }")
+        .instrumentation(Arc::new(OuterDowngrade { replacement: None }))
+        .instrumentation(Arc::new(InnerValidated(Arc::clone(&invalid_doc))));
+    let resp_same = execute(&schema, req_same).await;
+    assert!(
+        !resp_same.errors.is_empty() && resp_same.data.is_none(),
+        "same-doc downgrade (`res.validated = false`) must run built-in validation, got {resp_same:?}"
+    );
+
+    // Also check `execute_incremental` and `subscribe` entry points.
+    let req_inc = ExecutionRequest::new("{ a }")
+        .instrumentation(Arc::new(OuterDowngrade {
+            replacement: Some(Arc::clone(&invalid_doc)),
+        }))
+        .instrumentation(Arc::new(InnerValidated(Arc::clone(&valid_doc))));
+    let inc_res = execute_incremental(&schema, req_inc).await;
+    assert!(
+        inc_res.is_err(),
+        "execute_incremental must reject downgraded invalid doc"
+    );
+
+    let req_sub = ExecutionRequest::new("{ a }")
+        .instrumentation(Arc::new(OuterDowngrade {
+            replacement: Some(Arc::clone(&invalid_doc)),
+        }))
+        .instrumentation(Arc::new(InnerValidated(Arc::clone(&valid_doc))));
+    let sub_res = subscribe(&schema, req_sub).await;
+    assert!(
+        sub_res.is_err(),
+        "subscribe must reject downgraded invalid doc"
+    );
+}
+
+/// Trace (`ParseValidationAsIs.tla`, `UnvalidatedRunsCycleGuard`):
+/// Under `request.validate(false)`, an outer hook downgrades inner's
+/// `ParseResult::validated(valid_doc)` to `ParseResult::parsed(cyclic_doc)`.
+/// `fragment_cycles::cycle_through_field` must NOT be skipped.
+#[tokio::test]
+async fn outer_downgrade_to_parsed_runs_fragment_cycle_guard_when_unvalidated() {
+    struct OuterDowngrade(Arc<artemis_parser::Document>);
+    impl Instrumentation for OuterDowngrade {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::PARSE
+        }
+        fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+            let _ = next.run(ctx);
+            ParseResult::parsed(Arc::clone(&self.0))
+        }
+    }
+
+    let schema = test_schema();
+    let valid_doc = parse_doc("{ a }");
+    let cyclic_doc = parse_doc("query { o { ...F } } fragment F on O { x kid { ...F } }");
+
+    let req = ExecutionRequest::new("{ a }")
+        .validate(false)
+        .instrumentation(Arc::new(OuterDowngrade(cyclic_doc)))
+        .instrumentation(Arc::new(InnerValidated(valid_doc)));
+    let resp = execute(&schema, req).await;
+    assert!(
+        !resp.errors.is_empty() && resp.data.is_none(),
+        "downgraded cyclic fragment under validate(false) must be rejected by cycle guard, got {resp:?}"
+    );
+}
+
+/// Trace (`ParseValidationAsIs.tla`, `AttributedValidatorExact` /
+/// `ValidationHookDispatchExact`):
+/// Hook 0 delegates to hook 1 (`PerRequest` validate), which returns
+/// `ParseResult::validated(doc_a)`. Hook 0 then swaps it for
+/// `ParseResult::validated(doc_b)`. Attribution must update to hook 0 so
+/// hook 0 skips its own `wrap_validate` and hook 1's `PerRequest`
+/// `wrap_validate` runs on `doc_b`.
+#[tokio::test]
+async fn outer_swap_validated_doc_reattributes_validator_and_runs_inner_per_request_validate() {
+    struct OuterSwap {
+        doc_b: Arc<artemis_parser::Document>,
+        validate_calls: AtomicUsize,
+    }
+    impl Instrumentation for OuterSwap {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::PARSE.union(InstrumentationPhases::VALIDATE)
+        }
+        fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+            let _inner = next.run(ctx);
+            ParseResult::validated(Arc::clone(&self.doc_b))
+        }
+        fn wrap_validate<'a>(
+            &'a self,
+            ctx: ValidateContext<'a>,
+            next: NextValidate<'a>,
+        ) -> ValidateResult {
+            self.validate_calls.fetch_add(1, Ordering::SeqCst);
+            next.run(ctx)
+        }
+    }
+
+    let schema = test_schema();
+    let outer = Arc::new(OuterSwap {
+        doc_b: parse_doc("{ b }"),
+        validate_calls: AtomicUsize::new(0),
+    });
+    let inner = Arc::new(InnerPerReq {
+        doc: parse_doc("{ a }"),
+        validate_calls: AtomicUsize::new(0),
+    });
+
+    let req = ExecutionRequest::new("{ a }")
+        .instrumentation(outer.clone())
+        .instrumentation(inner.clone());
+    let resp = execute(&schema, req).await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        outer.validate_calls.load(Ordering::SeqCst),
+        0,
+        "outer supplied doc_b and must be skipped on its own hit"
+    );
+    assert_eq!(
+        inner.validate_calls.load(Ordering::SeqCst),
+        1,
+        "inner is PerRequest and did NOT supply doc_b, so its wrap_validate must run"
+    );
+}
+
+/// Trace (`ParseValidationAsIs.tla`, `AttributedValidatorExact`):
+/// Three-layer chain: hook 2 returns `validated(doc_a)`, hook 1 downgrades
+/// to `parsed(doc_a)`, hook 0 upgrades back to `validated(doc_a)`.
+/// Attribution must be hook 0, not hook 2.
+#[tokio::test]
+async fn three_layer_downgrade_then_upgrade_attributes_outer_validator() {
+    struct OuterUpgrade {
+        validate_calls: AtomicUsize,
+    }
+    impl Instrumentation for OuterUpgrade {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::PARSE.union(InstrumentationPhases::VALIDATE)
+        }
+        fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+            let mut res = next.run(ctx);
+            res.validated = true;
+            res
+        }
+        fn wrap_validate<'a>(
+            &'a self,
+            ctx: ValidateContext<'a>,
+            next: NextValidate<'a>,
+        ) -> ValidateResult {
+            self.validate_calls.fetch_add(1, Ordering::SeqCst);
+            next.run(ctx)
+        }
+    }
+
+    struct MiddleDowngrade;
+    impl Instrumentation for MiddleDowngrade {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::PARSE
+        }
+        fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+            let mut res = next.run(ctx);
+            res.validated = false;
+            res
+        }
+    }
+
+    let schema = test_schema();
+    let outer = Arc::new(OuterUpgrade {
+        validate_calls: AtomicUsize::new(0),
+    });
+    let inner = Arc::new(InnerPerReq {
+        doc: parse_doc("{ a }"),
+        validate_calls: AtomicUsize::new(0),
+    });
+
+    let req = ExecutionRequest::new("{ a }")
+        .instrumentation(outer.clone())
+        .instrumentation(Arc::new(MiddleDowngrade))
+        .instrumentation(inner.clone());
+    let resp = execute(&schema, req).await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        outer.validate_calls.load(Ordering::SeqCst),
+        0,
+        "outer re-validated after middle downgrade; must skip its own wrap_validate"
+    );
+    assert_eq!(
+        inner.validate_calls.load(Ordering::SeqCst),
+        1,
+        "inner's earlier attribution was cleared by middle downgrade; its PerRequest validate must run"
+    );
+}
+
+struct OuterRecover {
+    doc: Arc<artemis_parser::Document>,
+    mark_validated: bool,
+    validate_calls: AtomicUsize,
+}
+impl Instrumentation for OuterRecover {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::PARSE.union(InstrumentationPhases::VALIDATE)
+    }
+    fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+        let res = next.run(ctx);
+        assert!(res.result.is_err());
+        if self.mark_validated {
+            ParseResult::validated(Arc::clone(&self.doc))
+        } else {
+            ParseResult::parsed(Arc::clone(&self.doc))
+        }
+    }
+    fn wrap_validate<'a>(
+        &'a self,
+        ctx: ValidateContext<'a>,
+        next: NextValidate<'a>,
+    ) -> ValidateResult {
+        self.validate_calls.fetch_add(1, Ordering::SeqCst);
+        next.run(ctx)
+    }
+}
+
+struct InnerPerReq {
+    doc: Arc<artemis_parser::Document>,
+    validate_calls: AtomicUsize,
+}
+impl Instrumentation for InnerPerReq {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::PARSE.union(InstrumentationPhases::VALIDATE)
+    }
+    fn validation_cacheability(&self) -> ValidationCacheability {
+        ValidationCacheability::PerRequest
+    }
+    fn wrap_parse<'a>(&'a self, _ctx: ParseContext<'a>, _next: NextParse<'a>) -> ParseResult {
+        ParseResult::validated(Arc::clone(&self.doc))
+    }
+    fn wrap_validate<'a>(
+        &'a self,
+        ctx: ValidateContext<'a>,
+        next: NextValidate<'a>,
+    ) -> ValidateResult {
+        self.validate_calls.fetch_add(1, Ordering::SeqCst);
+        next.run(ctx)
+    }
+}
+
+/// Trace (`ParseValidationAsIs.tla`, `ErrorNeverLatchesValidated`):
+/// Inner returns `ParseResult { result: Err(...), validated: true }` (public
+/// fields allow constructing this), and outer recovers by returning
+/// `ParseResult::parsed(invalid_doc)` (or `ParseResult::validated(valid_doc)`).
+/// The `Err` must NEVER latch `validated_by`.
+#[tokio::test]
+async fn error_with_validated_true_does_not_latch_validation_for_outer_fallback() {
+    struct InnerErrValidated {
+        validate_calls: AtomicUsize,
+    }
+    impl Instrumentation for InnerErrValidated {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::PARSE.union(InstrumentationPhases::VALIDATE)
+        }
+        fn validation_cacheability(&self) -> ValidationCacheability {
+            ValidationCacheability::PerRequest
+        }
+        fn wrap_parse<'a>(&'a self, _ctx: ParseContext<'a>, _next: NextParse<'a>) -> ParseResult {
+            ParseResult {
+                result: Err(vec![GraphQLError::new("boom")]),
+                validated: true,
+            }
+        }
+        fn wrap_validate<'a>(
+            &'a self,
+            ctx: ValidateContext<'a>,
+            next: NextValidate<'a>,
+        ) -> ValidateResult {
+            self.validate_calls.fetch_add(1, Ordering::SeqCst);
+            next.run(ctx)
+        }
+    }
+
+    let schema = test_schema();
+
+    // Case 1: outer recovers with unvalidated invalid doc -> built-in validation must reject it.
+    let inner1 = Arc::new(InnerErrValidated {
+        validate_calls: AtomicUsize::new(0),
+    });
+    let outer1 = Arc::new(OuterRecover {
+        doc: parse_doc("{ doesNotExist }"),
+        mark_validated: false,
+        validate_calls: AtomicUsize::new(0),
+    });
+    let resp1 = execute(
+        &schema,
+        ExecutionRequest::new("{ a }")
+            .instrumentation(outer1.clone())
+            .instrumentation(inner1.clone()),
+    )
+    .await;
+    assert!(
+        !resp1.errors.is_empty() && resp1.data.is_none(),
+        "fallback parsed doc after Err(validated: true) must fail built-in validation, got {resp1:?}"
+    );
+
+    // Case 2: outer recovers with validated valid doc -> attribution must be outer (0), not inner (1).
+    let inner2 = Arc::new(InnerErrValidated {
+        validate_calls: AtomicUsize::new(0),
+    });
+    let outer2 = Arc::new(OuterRecover {
+        doc: parse_doc("{ a }"),
+        mark_validated: true,
+        validate_calls: AtomicUsize::new(0),
+    });
+    let resp2 = execute(
+        &schema,
+        ExecutionRequest::new("{ a }")
+            .instrumentation(outer2.clone())
+            .instrumentation(inner2.clone()),
+    )
+    .await;
+    assert!(resp2.errors.is_empty(), "{:?}", resp2.errors);
+    assert_eq!(
+        outer2.validate_calls.load(Ordering::SeqCst),
+        0,
+        "outer supplied the validated fallback doc and must skip its own wrap_validate"
+    );
+    assert_eq!(
+        inner2.validate_calls.load(Ordering::SeqCst),
+        1,
+        "inner returned Err and must NOT be treated as validated_by; its PerRequest validate must run"
+    );
+}
+
+/// Pass-through invariant (`PersistedApq.tla`): an outer pass-through parse
+/// hook returning inner's `ParseResult::validated(doc)` unchanged MUST
+/// preserve `validated_by = Some(inner_idx)` so any `DocumentOnly` validator
+/// between outer and inner still runs.
+#[tokio::test]
+async fn pass_through_preserves_inner_validator_attribution() {
+    struct PassThroughParse;
+    impl Instrumentation for PassThroughParse {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::PARSE
+        }
+        fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+            next.run(ctx)
+        }
+    }
+
+    struct MiddleDocOnlyValidator {
+        calls: AtomicUsize,
+    }
+    impl Instrumentation for MiddleDocOnlyValidator {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::VALIDATE
+        }
+        fn validation_cacheability(&self) -> ValidationCacheability {
+            ValidationCacheability::DocumentOnly
+        }
+        fn wrap_validate<'a>(
+            &'a self,
+            ctx: ValidateContext<'a>,
+            next: NextValidate<'a>,
+        ) -> ValidateResult {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            next.run(ctx)
+        }
+    }
+
+    let schema = test_schema();
+    let middle = Arc::new(MiddleDocOnlyValidator {
+        calls: AtomicUsize::new(0),
+    });
+    let req = ExecutionRequest::new("{ a }")
+        .instrumentation(Arc::new(PassThroughParse))
+        .instrumentation(middle.clone())
+        .instrumentation(Arc::new(InnerValidated(parse_doc("{ a }"))));
+    let resp = execute(&schema, req).await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        middle.calls.load(Ordering::SeqCst),
+        1,
+        "DocumentOnly validator outer to InnerValidated (index 1 < 2) must still run on pass-through"
+    );
+}
+
+/// Three-layer chain: hook 2 returns `validated(doc_a)`, hook 1 converts
+/// it into `ParseResult::errors(...)`, and hook 0 recovers with either
+/// `ParseResult::parsed(invalid_doc)` or `ParseResult::validated(doc_a)`.
+/// Hook 1's `Err` must clear hook 2's attribution even when hook 0 recovers
+/// with the exact same `Arc<Document>`.
+#[tokio::test]
+async fn three_layer_error_then_recover_clears_inner_attribution() {
+    struct MiddleErr;
+    impl Instrumentation for MiddleErr {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::PARSE
+        }
+        fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+            let _ = next.run(ctx);
+            ParseResult::errors(vec![GraphQLError::new("middle failed")])
+        }
+    }
+
+    let schema = test_schema();
+    let doc_a = parse_doc("{ a }");
+
+    // Case 1: outer recovers with unvalidated invalid doc -> built-in validation must reject it.
+    let inner1 = Arc::new(InnerPerReq {
+        doc: Arc::clone(&doc_a),
+        validate_calls: AtomicUsize::new(0),
+    });
+    let outer1 = Arc::new(OuterRecover {
+        doc: parse_doc("{ doesNotExist }"),
+        mark_validated: false,
+        validate_calls: AtomicUsize::new(0),
+    });
+    let resp1 = execute(
+        &schema,
+        ExecutionRequest::new("{ a }")
+            .instrumentation(outer1.clone())
+            .instrumentation(Arc::new(MiddleErr))
+            .instrumentation(inner1.clone()),
+    )
+    .await;
+    assert!(
+        !resp1.errors.is_empty() && resp1.data.is_none(),
+        "recovery to parsed invalid doc after middle Err must fail validation, got {resp1:?}"
+    );
+
+    // Case 2: outer recovers with validated `Arc::clone(&doc_a)` -> must attribute to outer (0), not inner (2).
+    let inner2 = Arc::new(InnerPerReq {
+        doc: Arc::clone(&doc_a),
+        validate_calls: AtomicUsize::new(0),
+    });
+    let outer2 = Arc::new(OuterRecover {
+        doc: Arc::clone(&doc_a),
+        mark_validated: true,
+        validate_calls: AtomicUsize::new(0),
+    });
+    let resp2 = execute(
+        &schema,
+        ExecutionRequest::new("{ a }")
+            .instrumentation(outer2.clone())
+            .instrumentation(Arc::new(MiddleErr))
+            .instrumentation(inner2.clone()),
+    )
+    .await;
+    assert!(resp2.errors.is_empty(), "{:?}", resp2.errors);
+    assert_eq!(outer2.validate_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(inner2.validate_calls.load(Ordering::SeqCst), 1);
+}
+
+/// Even if an inner hook returned a unique `Arc<Document>` (`strong_count == 1`)
+/// and an outer hook mutates it via `Arc::make_mut` while keeping
+/// `validated: true`, `ParseValidationState`'s `Weak` anchor forces a new
+/// `Arc` allocation and re-attributes `validated_by` to the outer hook.
+#[tokio::test]
+async fn outer_arc_make_mut_on_unique_validated_doc_reattributes_to_outer() {
+    struct OuterMutate {
+        validate_calls: AtomicUsize,
+    }
+    impl Instrumentation for OuterMutate {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::PARSE.union(InstrumentationPhases::VALIDATE)
+        }
+        fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+            let mut res = next.run(ctx);
+            if let Ok(doc_arc) = &mut res.result {
+                let doc = Arc::make_mut(doc_arc);
+                *doc = artemis_parser::parse("{ b }").document;
+            }
+            res
+        }
+        fn wrap_validate<'a>(
+            &'a self,
+            ctx: ValidateContext<'a>,
+            next: NextValidate<'a>,
+        ) -> ValidateResult {
+            self.validate_calls.fetch_add(1, Ordering::SeqCst);
+            next.run(ctx)
+        }
+    }
+
+    struct InnerUniquePerReq {
+        validate_calls: AtomicUsize,
+    }
+    impl Instrumentation for InnerUniquePerReq {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::PARSE.union(InstrumentationPhases::VALIDATE)
+        }
+        fn validation_cacheability(&self) -> ValidationCacheability {
+            ValidationCacheability::PerRequest
+        }
+        fn wrap_parse<'a>(&'a self, _ctx: ParseContext<'a>, _next: NextParse<'a>) -> ParseResult {
+            ParseResult::validated(Arc::new(artemis_parser::parse("{ a }").document))
+        }
+        fn wrap_validate<'a>(
+            &'a self,
+            ctx: ValidateContext<'a>,
+            next: NextValidate<'a>,
+        ) -> ValidateResult {
+            self.validate_calls.fetch_add(1, Ordering::SeqCst);
+            next.run(ctx)
+        }
+    }
+
+    let schema = test_schema();
+    let outer = Arc::new(OuterMutate {
+        validate_calls: AtomicUsize::new(0),
+    });
+    let inner = Arc::new(InnerUniquePerReq {
+        validate_calls: AtomicUsize::new(0),
+    });
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new("{ a }")
+            .instrumentation(outer.clone())
+            .instrumentation(inner.clone()),
+    )
+    .await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(outer.validate_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(inner.validate_calls.load(Ordering::SeqCst), 1);
+}

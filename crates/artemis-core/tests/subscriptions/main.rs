@@ -1,8 +1,12 @@
 //! Subscription suites, run on both the compiled subscription plan and forced
 //! onto the general executor (`on_executor`), plus compiled-plan equivalence.
 
+#[path = "../common/mod.rs"]
+mod common;
+
 mod plan_equivalence;
 mod support;
+mod timeout_states;
 
 #[path = "."]
 mod compiled_plan {

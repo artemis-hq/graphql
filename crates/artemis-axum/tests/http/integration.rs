@@ -355,8 +355,7 @@ mod graphiql {
     }
 }
 
-#[test]
-fn service_is_clone_send_sync() {
-    fn assert_bounds<T: Clone + Send + Sync + 'static>() {}
+const _: () = {
+    const fn assert_bounds<T: Clone + Send + Sync + 'static>() {}
     assert_bounds::<GraphQL>();
-}
+};
