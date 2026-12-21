@@ -758,8 +758,22 @@ impl Waiter {
     /// or updating `*self`, so a subsequent `Drop` never double-decrements a
     /// shared entry or sees a mismatched chunk.
     fn park(&mut self, guard: &mut BatchInner, chunk_idx: u32, waker: &Waker) {
-        // Every phase parks the same way (checked at compile time by
-        // `PARK_ALWAYS_REGISTERS`), so the phase is not computed here.
+        // Every phase parks the same way (verified at compile time below),
+        // so the phase is not computed at runtime here.
+        const {
+            let phases = [
+                WaiterPhase::Unregistered,
+                WaiterPhase::Registered,
+                WaiterPhase::RegisteredOnPublished,
+            ];
+            let mut i = 0;
+            while i < phases.len() {
+                let (next, effect) = waiter_transition(phases[i], WaiterEvent::Park);
+                assert!(matches!(next, WaiterPhase::Registered));
+                assert!(matches!(effect, WaiterEffect::Register));
+                i += 1;
+            }
+        };
         let old_id = if let Self::Registered(id) = *self
             && let Some(existing) = guard.find_by_id_mut(id)
         {
@@ -787,7 +801,7 @@ impl Waiter {
     /// on `slot_idx`. Must be called without the batch lock held.
     #[inline]
     fn settle<V, E>(&mut self, batch: &Batch<V, E>, slot_idx: u32, event: WaiterEvent) {
-        // Fast path: `UNREGISTERED_SETTLE_IS_NOOP` checks at compile time that
+        // Fast path: the compile-time assertion below checks that
         // `Unregistered` on `Finish` or `Drop` is always `(Unregistered, Nothing)`.
         if matches!(*self, Self::Unregistered) {
             return;
@@ -824,25 +838,6 @@ const _: () = {
         i += 1;
     }
 };
-
-/// `waiter_transition(phase, Park)` is `Register` from every phase, which is
-/// what lets [`Waiter::park`] skip computing the phase.
-const PARK_ALWAYS_REGISTERS: () = {
-    let phases = [
-        WaiterPhase::Unregistered,
-        WaiterPhase::Registered,
-        WaiterPhase::RegisteredOnPublished,
-    ];
-    let mut i = 0;
-    while i < phases.len() {
-        assert!(matches!(
-            waiter_transition(phases[i], WaiterEvent::Park).1,
-            WaiterEffect::Register
-        ));
-        i += 1;
-    }
-};
-const _: () = PARK_ALWAYS_REGISTERS;
 
 /// `waiter_transition(Unregistered | RegisteredOnPublished, Finish)` is
 /// `(Unregistered, Nothing)`, which lets futures skip `Waiter::settle` once

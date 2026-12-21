@@ -135,8 +135,7 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      # Compilation only: 1.88's dead-code analysis flags two items that
-      # later compilers do not, and lints are the stable job's business.
+      # Compilation only: lints are the stable job's business.
       - name: Check every target and feature
         env:
           RUSTFLAGS: ""
