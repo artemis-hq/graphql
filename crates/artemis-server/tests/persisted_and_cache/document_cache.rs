@@ -963,3 +963,49 @@ async fn sha256_key_api_supports_persisted_operations_with_guards_and_bounds() {
     assert!(cache.is_empty());
     assert_eq!(cache.bytes(), 0);
 }
+
+#[tokio::test]
+async fn server_reexports_document_cache_observer_and_fires_during_execution() {
+    use artemis_server::DocumentCacheObserver;
+
+    #[derive(Default)]
+    struct Counts {
+        hits: AtomicUsize,
+        misses: AtomicUsize,
+        inserts: AtomicUsize,
+    }
+
+    impl DocumentCacheObserver for Counts {
+        fn on_hit(&self) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+        }
+        fn on_miss(&self) {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+        }
+        fn on_insert(&self, _doc_bytes: usize) {
+            self.inserts.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    let obs = Arc::new(Counts::default());
+    let cache = Arc::new(DocumentCache::with_config_and_observer(
+        DocumentCacheConfig::new(),
+        Arc::clone(&obs),
+    ));
+    let server = base_server_builder()
+        .shared_document_cache(Arc::clone(&cache))
+        .build()
+        .unwrap();
+
+    let query = "{ hello(name: \"Artemis\") }";
+    let r1 = server.execute(Request::new(query)).await;
+    assert!(r1.is_ok(), "{:?}", r1.errors);
+    let r2 = server.execute(Request::new(query)).await;
+    assert!(r2.is_ok(), "{:?}", r2.errors);
+
+    assert_eq!(obs.misses.load(Ordering::Relaxed), 1);
+    assert_eq!(obs.inserts.load(Ordering::Relaxed), 1);
+    assert_eq!(obs.hits.load(Ordering::Relaxed), 1);
+    assert_eq!(cache.stats().entries, 1);
+    assert_eq!(cache.stats().bytes, query.len());
+}

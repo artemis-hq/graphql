@@ -68,8 +68,8 @@ pub use artemis_parser::ParseOptions;
 pub use artemis_parser::SourceLocation;
 pub use cache::{
     DEFAULT_DOCUMENT_CACHE_MAX_BYTES, DEFAULT_DOCUMENT_CACHE_MAX_DOCUMENT_BYTES,
-    DEFAULT_DOCUMENT_CACHE_MAX_ENTRIES, DocumentCache, DocumentCacheConfig, DocumentCacheStats,
-    DocumentKey,
+    DEFAULT_DOCUMENT_CACHE_MAX_ENTRIES, DocumentCache, DocumentCacheConfig, DocumentCacheObserver,
+    DocumentCacheStats, DocumentKey,
 };
 pub use cache_control::{
     CACHE_CONTROL_DIRECTIVE_NAME, CACHE_CONTROL_DIRECTIVE_SDL, CACHE_CONTROL_EXTENSION_KEY,
