@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use artemis_core::{
     CACHE_CONTROL_DIRECTIVE_SDL, CacheControlInstrumentation, CacheControlOptions,
-    ExecutionRequest, Instrumentation, SchemaBuilder, Value, execute, execute_incremental,
+    CacheControlScope, CacheHint, ExecutionRequest, Instrumentation, SchemaBuilder, Value, execute,
+    execute_document, execute_incremental, subscribe,
 };
 use tokio::sync::Notify;
 
@@ -207,4 +208,187 @@ async fn multi_entry_cache_control_header_preserves_custom_and_restricts_all_ent
         vec!["max-age=10, private"],
         "all plugin-form entries must merge to strictest policy"
     );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn resolve_context_dynamic_cache_hints_execute_and_execute_document() {
+    let schema = SchemaBuilder::new()
+        .add_sdl(CACHE_CONTROL_DIRECTIVE_SDL)
+        .add_sdl(
+            r"
+            type Query {
+                post: Post @cacheControl(maxAge: 60)
+                dynamicRoot: String! @cacheControl(maxAge: 60, scope: PUBLIC)
+            }
+            type Post {
+                id: ID!
+                stock: Int!
+            }
+            type Mutation {
+                update: String! @cacheControl(maxAge: 60)
+            }
+            type Subscription {
+                ticks: Int! @cacheControl(maxAge: 60)
+            }
+            ",
+        )
+        .sync_resolver("Query", "post", |_| {
+            Ok(Value::object([("id", Value::from("1"))]))
+        })
+        .sync_resolver("Post", "stock", |ctx| {
+            // Unannotated custom-resolved leaf scalar skipped by `wraps_field`.
+            ctx.set_cache_hint(CacheHint::no_cache());
+            Ok(Value::Int(2))
+        })
+        .sync_resolver("Query", "dynamicRoot", |ctx| {
+            ctx.set_cache_hint(
+                CacheHint::new()
+                    .max_age(15)
+                    .scope(CacheControlScope::Private),
+            );
+            Ok(Value::from("ok"))
+        })
+        .sync_resolver("Mutation", "update", |ctx| {
+            ctx.set_cache_hint(CacheHint::max_age_only(60));
+            Ok(Value::from("updated"))
+        })
+        .sync_subscription("Subscription", "ticks", |_ctx| {
+            Ok(Box::pin(artemis_core::subscription::iter([Ok(
+                artemis_core::ResolvedValue::new(Value::Int(1)),
+            )])))
+        })
+        .sync_resolver("Subscription", "ticks", |ctx| {
+            ctx.set_cache_hint(CacheHint::max_age_only(60));
+            Ok(ctx.parent.clone())
+        })
+        .build()
+        .expect("valid schema");
+
+    // 1. Safe zero-cost no-op when CacheControlInstrumentation is NOT installed.
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new("{ post { id stock } dynamicRoot }"),
+    )
+    .await;
+    assert!(resp.is_ok());
+    assert_eq!(resp.headers.get("cache-control"), None);
+    assert!(!resp.extensions.contains_key("cacheControl"));
+
+    // 2. Installed on `execute_document`: dynamic hint overrides static hint via `overrides.data`.
+    let cc_ext: Arc<dyn Instrumentation> = Arc::new(CacheControlInstrumentation::with_options(
+        CacheControlOptions::new().include_extension(true),
+    ));
+    let doc = artemis_parser::parse("{ dynamicRoot }").document;
+    let resp = execute_document(
+        &schema,
+        &doc,
+        &ExecutionRequest::new("").instrumentation(Arc::clone(&cc_ext)),
+    )
+    .await;
+    assert!(resp.is_ok());
+    assert_eq!(
+        resp.headers.get("cache-control"),
+        Some("max-age=15, private")
+    );
+    let hints = resp
+        .extensions
+        .get("cacheControl")
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("hints"))
+        .and_then(Value::as_list)
+        .expect("hints");
+    assert_eq!(
+        hints[0].to_json_string(),
+        r#"{"path":["dynamicRoot"],"maxAge":15,"scope":"PRIVATE"}"#
+    );
+
+    // 3. Unannotated leaf scalar calling `no_cache()` suppresses header when allow_zero_max_age=false
+    //    and emits `max-age=0, public` when allow_zero_max_age=true.
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new("{ post { id stock } }").instrumentation(Arc::clone(&cc_ext)),
+    )
+    .await;
+    assert!(resp.is_ok());
+    assert_eq!(resp.headers.get("cache-control"), None);
+
+    let cc_zero: Arc<dyn Instrumentation> = Arc::new(CacheControlInstrumentation::with_options(
+        CacheControlOptions::new()
+            .allow_zero_max_age(true)
+            .include_extension(true),
+    ));
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new("{ post { id stock } }").instrumentation(Arc::clone(&cc_zero)),
+    )
+    .await;
+    assert!(resp.is_ok());
+    assert_eq!(resp.headers.get("cache-control"), Some("max-age=0, public"));
+
+    // 4. Mutations and subscriptions ignore dynamic cache hints and never emit Cache-Control.
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new("mutation { update }").instrumentation(Arc::clone(&cc_zero)),
+    )
+    .await;
+    assert!(resp.is_ok());
+    assert_eq!(resp.headers.get("cache-control"), None);
+    assert!(!resp.extensions.contains_key("cacheControl"));
+
+    let mut sub = subscribe(
+        &schema,
+        ExecutionRequest::new("subscription { ticks }").instrumentation(cc_zero),
+    )
+    .await
+    .expect("subscription stream");
+    let event = sub.next().await.expect("one event");
+    assert!(event.is_ok());
+    assert_eq!(event.headers.get("cache-control"), None);
+    assert!(!event.extensions.contains_key("cacheControl"));
+}
+
+#[tokio::test]
+async fn incremental_defer_ignores_dynamic_cache_hints() {
+    let schema = SchemaBuilder::new()
+        .add_sdl(CACHE_CONTROL_DIRECTIVE_SDL)
+        .add_sdl(
+            r"
+            type Query {
+                fast: String! @cacheControl(maxAge: 60)
+                deferred: String! @cacheControl(maxAge: 60)
+            }
+            ",
+        )
+        .incremental_delivery(true)
+        .sync_resolver("Query", "fast", |ctx| {
+            ctx.set_cache_hint(CacheHint::max_age_only(30));
+            Ok(Value::from("a"))
+        })
+        .sync_resolver("Query", "deferred", |ctx| {
+            ctx.set_cache_hint(CacheHint::max_age_only(10).scope(CacheControlScope::Private));
+            Ok(Value::from("b"))
+        })
+        .build()
+        .expect("valid schema");
+
+    let cc = Arc::new(CacheControlInstrumentation::with_options(
+        CacheControlOptions::new()
+            .allow_zero_max_age(true)
+            .include_extension(true),
+    ));
+    let mut stream = execute_incremental(
+        &schema,
+        ExecutionRequest::new("{ fast ... @defer { deferred } }").instrumentation(cc),
+    )
+    .await
+    .expect("incremental stream");
+
+    let mut count = 0;
+    while let Some(p) = stream.next().await {
+        count += 1;
+        assert_eq!(p.headers.get("cache-control"), None);
+        assert!(!p.extensions.contains_key("cacheControl"));
+    }
+    assert_eq!(count, 2);
 }

@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use artemis_parser as ast;
 
+use crate::cache_control::{CacheHint, record_dynamic_cache_hint, record_dynamic_cache_hint_lazy};
 use crate::error::{ErrorSink, FieldError, PathSegment};
 use crate::headers::{ResponseHeaderSink, ResponseHeadersHandle};
 use crate::incremental::list_stream::{
@@ -348,6 +349,23 @@ impl<'a> ResolveContext<'a> {
         self.response_headers.handle()
     }
 
+    /// Set a dynamic cache control hint for this field, mirroring Apollo
+    /// Server's `info.cacheControl.setCacheHint({ maxAge, scope })`.
+    ///
+    /// Any `Some` component (`max_age`, `scope`) overrides this field's static
+    /// `@cacheControl` directive while `None` leaves it intact. Calling this
+    /// multiple times on the same field path applies last-write-wins per
+    /// provided component. The resulting field policy then participates in
+    /// overall query aggregation (`min` `maxAge`, `PRIVATE` wins over `PUBLIC`).
+    ///
+    /// This is a safe zero-cost no-op when
+    /// [`CacheControlInstrumentation`](crate::CacheControlInstrumentation) is
+    /// not installed or when executing a mutation or subscription.
+    #[inline]
+    pub fn set_cache_hint(&self, hint: CacheHint) {
+        record_dynamic_cache_hint(self.data, None, self.path, hint);
+    }
+
     /// Report an additional error located at this field, at the response path
     /// of this field extended by `relative_path`.
     ///
@@ -643,6 +661,18 @@ impl<'a> OwnedResolveContext<'a> {
     #[inline]
     pub fn response_headers_handle(&self) -> ResponseHeadersHandle {
         self.exec.response_headers.handle()
+    }
+
+    /// Set a dynamic cache control hint for this field (see
+    /// [`ResolveContext::set_cache_hint`]).
+    #[inline]
+    pub fn set_cache_hint(&self, hint: CacheHint) {
+        record_dynamic_cache_hint_lazy(
+            self.exec.data,
+            Some(self.exec.execution_id),
+            || self.path(),
+            hint,
+        );
     }
 
     /// Borrow a [`ResolveContext`] referencing the fields owned by `self`.

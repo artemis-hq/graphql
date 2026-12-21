@@ -10,9 +10,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use artemis_core::cache_control::record_entity_cache_hint;
 use artemis_core::{
-    BoxFuture, FieldError, FieldResolver, LocalContext, LocalContextTree, OrderedMap, PathSegment,
-    RequestData, ResolveContext, ResolveFuture, ResolvedListBuilder, ResolvedValue,
+    BoxFuture, CacheHint, FieldError, FieldResolver, LocalContext, LocalContextTree, OrderedMap,
+    PathSegment, RequestData, ResolveContext, ResolveFuture, ResolvedListBuilder, ResolvedValue,
     ResponseHeaderSink, ResponseHeadersHandle, ScalarCoercer, Schema, SelectionSetLookahead, Value,
 };
 use artemis_parser as ast;
@@ -162,6 +163,29 @@ impl<'a> EntityContext<'a> {
     #[inline]
     pub fn response_headers_handle(&self) -> ResponseHeadersHandle {
         self.response_headers.handle()
+    }
+
+    /// Set a dynamic cache control hint for this entity batch's `_entities`
+    /// items.
+    ///
+    /// Any `Some` component (`max_age`, `scope`) overrides the entity type's
+    /// static `@cacheControl` directive while `None` leaves it intact. Because
+    /// a single `EntityContext` may serve multiple representations of the same
+    /// type in one batch, repeated calls on the same batch combine
+    /// conservatively (`min` `max_age`, `PRIVATE` wins over `PUBLIC`).
+    ///
+    /// This is a safe zero-cost no-op when
+    /// [`artemis_core::CacheControlInstrumentation`] is not installed or when
+    /// executing a mutation or subscription.
+    #[inline]
+    pub fn set_cache_hint(&self, hint: CacheHint) {
+        let response_name = self
+            .field_node
+            .alias
+            .as_ref()
+            .unwrap_or(&self.field_node.name)
+            .as_str();
+        record_entity_cache_hint(self.data, response_name, self.type_name, hint);
     }
     /// Look up request-scoped data by type.
     pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {

@@ -41,6 +41,20 @@
 //!   its representation's `__typename`). This goes beyond Apollo Server,
 //!   which only reads the abstract type's hint (and the subgraph library's
 //!   `_entities` resolver, which applies each entity type's hint).
+//! - **Dynamic per-resolver hints.** Field resolvers can override a field's
+//!   static hint (or attach a hint on an unannotated field) via
+//!   [`ResolveContext::set_cache_hint`](crate::ResolveContext::set_cache_hint)
+//!   (and `Ctx::set_cache_hint`, `EntityContext::set_cache_hint`,
+//!   `EntityCtx::set_cache_hint`) using [`CacheHint`]. Matching Apollo Server's
+//!   `info.cacheControl.setCacheHint`, each `Some` component (`max_age`,
+//!   `scope`) overrides that field's static hint while `None` leaves it intact;
+//!   repeated calls on the same field path apply last-write-wins per provided
+//!   component, while repeated calls on the same entity batch take the stricter
+//!   combination (`min` `maxAge`, `PRIVATE` wins over `PUBLIC`). Dynamic hints
+//!   recorded by custom resolvers on unannotated leaf scalars are always folded
+//!   into the final [`CachePolicy`] and `extensions.cacheControl.hints` in
+//!   [`Instrumentation::on_execute_end`] even when [`FieldWrapper::wraps_field`]
+//!   skips wrapping the leaf field.
 //! - **Aggregation.** Overall `maxAge` is the minimum across all resolved
 //!   fields; overall `scope` is [`CacheControlScope::Private`] if any resolved
 //!   field or type has `scope: PRIVATE`, otherwise [`CacheControlScope::Public`].
@@ -72,7 +86,7 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use artemis_parser as ast;
 
@@ -148,6 +162,124 @@ impl CacheControlScope {
             Some(Self::Public)
         } else {
             None
+        }
+    }
+}
+
+/// Dynamic per-resolver cache control hint passed to
+/// [`ResolveContext::set_cache_hint`](crate::ResolveContext::set_cache_hint)
+/// (and `Ctx::set_cache_hint`, `EntityContext::set_cache_hint`,
+/// `EntityCtx::set_cache_hint`).
+///
+/// Mirrors Apollo Server's `info.cacheControl.setCacheHint({ maxAge, scope })`.
+/// Any `Some` component overrides the field's static `@cacheControl` hint (or
+/// sets a hint on an unannotated field), while `None` leaves the corresponding
+/// component unchanged.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub struct CacheHint {
+    /// Effective maximum age in seconds (`None` leaves the field's existing
+    /// `maxAge` unchanged).
+    pub max_age: Option<u64>,
+    /// Effective cache visibility scope (`None` leaves the field's existing
+    /// `scope` unchanged).
+    pub scope: Option<CacheControlScope>,
+}
+
+impl CacheHint {
+    /// Create an empty hint with neither `max_age` nor `scope` set.
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            max_age: None,
+            scope: None,
+        }
+    }
+
+    /// Set `max_age` in seconds, returning the updated hint.
+    #[inline]
+    pub const fn max_age(mut self, max_age: u64) -> Self {
+        self.max_age = Some(max_age);
+        self
+    }
+
+    /// Set `scope`, returning the updated hint.
+    #[inline]
+    pub const fn scope(mut self, scope: CacheControlScope) -> Self {
+        self.scope = Some(scope);
+        self
+    }
+
+    /// Create a hint marking the field [`CacheControlScope::Private`] without
+    /// changing its `max_age`.
+    #[inline]
+    pub const fn private() -> Self {
+        Self {
+            max_age: None,
+            scope: Some(CacheControlScope::Private),
+        }
+    }
+
+    /// Create a hint marking the field [`CacheControlScope::Public`] without
+    /// changing its `max_age`.
+    #[inline]
+    pub const fn public() -> Self {
+        Self {
+            max_age: None,
+            scope: Some(CacheControlScope::Public),
+        }
+    }
+
+    /// Create a hint disabling caching (`max_age: Some(0)`, `scope: None`).
+    #[inline]
+    pub const fn no_cache() -> Self {
+        Self {
+            max_age: Some(0),
+            scope: None,
+        }
+    }
+
+    /// Create a hint setting only `max_age` in seconds (`scope: None`).
+    #[inline]
+    pub const fn max_age_only(max_age: u64) -> Self {
+        Self {
+            max_age: Some(max_age),
+            scope: None,
+        }
+    }
+
+    /// Return `true` when neither `max_age` nor `scope` is set.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.max_age.is_none() && self.scope.is_none()
+    }
+
+    /// Overwrite any component set in `other`, leaving `None` components
+    /// unchanged (Apollo Server's per-field `setCacheHint` / `replace` rule).
+    #[inline]
+    fn replace(&mut self, other: Self) {
+        if let Some(ma) = other.max_age {
+            self.max_age = Some(ma);
+        }
+        if let Some(sc) = other.scope {
+            self.scope = Some(sc);
+        }
+    }
+
+    /// Combine two hints conservatively: take the smaller `max_age` and let
+    /// [`CacheControlScope::Private`] win over [`CacheControlScope::Public`].
+    /// Used when multiple representations in one entity batch share an
+    /// `EntityContext`.
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn restrict(&mut self, other: Self) {
+        if let Some(ma) = other.max_age {
+            self.max_age = Some(self.max_age.map_or(ma, |cur| cur.min(ma)));
+        }
+        if let Some(sc) = other.scope {
+            self.scope = Some(match self.scope {
+                Some(CacheControlScope::Private) => CacheControlScope::Private,
+                Some(CacheControlScope::Public) | None => sc,
+            });
         }
     }
 }
@@ -346,6 +478,18 @@ struct FieldPolicy {
     scope: Option<CacheControlScope>,
 }
 
+impl FieldPolicy {
+    #[inline]
+    fn apply_override(&mut self, hint: CacheHint) {
+        if let Some(ma) = hint.max_age {
+            self.max_age = Some(ma);
+        }
+        if let Some(sc) = hint.scope {
+            self.scope = Some(sc);
+        }
+    }
+}
+
 /// Compute a field's policy exactly as Apollo Server's `willResolveField`:
 ///
 /// 1. A composite return type's hint is applied first (`type_dir` is `None`
@@ -439,11 +583,32 @@ impl RecordedHint {
     }
 }
 
+struct StaticFieldEntry {
+    path: Vec<PathSegment>,
+    policy: FieldPolicy,
+    overridable: bool,
+}
+
+#[derive(Clone, Copy)]
+struct DynamicHintEntry {
+    hint: CacheHint,
+    consumed: bool,
+}
+
+struct EntityHintEntry {
+    response_name: String,
+    type_name: String,
+    hint: CacheHint,
+    consumed: bool,
+}
+
 #[derive(Default)]
 struct CacheControlTracker {
     overall_max_age: Option<u64>,
     overall_scope: CacheControlScope,
-    hints: Vec<RecordedHint>,
+    recorded_fields: Vec<StaticFieldEntry>,
+    dynamic_hints: OrderedMap<Vec<PathSegment>, DynamicHintEntry>,
+    entity_hints: Vec<EntityHintEntry>,
 }
 
 impl CacheControlTracker {
@@ -457,10 +622,11 @@ impl CacheControlTracker {
         }
     }
 
-    /// Restrict the overall policy by `policy` and, when hints are collected,
-    /// record it at `path` (built only then).
+    /// Restrict the overall policy by `policy` (for fields whose static policy
+    /// cannot be overridden later) and, when hints are collected, record it at
+    /// `path` (built only then).
     #[inline]
-    fn record(
+    fn record_static(
         &mut self,
         policy: FieldPolicy,
         include_extension: bool,
@@ -468,12 +634,184 @@ impl CacheControlTracker {
     ) {
         self.restrict(policy.max_age, policy.scope);
         if include_extension && (policy.max_age.is_some() || policy.scope.is_some()) {
-            self.hints.push(RecordedHint {
+            self.recorded_fields.push(StaticFieldEntry {
                 path: path(),
-                max_age: policy.max_age,
-                scope: policy.scope,
+                policy,
+                overridable: false,
             });
         }
+    }
+
+    /// Record a custom-resolved field's static policy so a dynamic hint on the
+    /// same `path` can override it before final aggregation in `finish`.
+    #[inline]
+    fn record_overridable(&mut self, policy: FieldPolicy, path: Vec<PathSegment>) {
+        self.recorded_fields.push(StaticFieldEntry {
+            path,
+            policy,
+            overridable: true,
+        });
+    }
+
+    /// Record a dynamic hint at `path`, overwriting any previously provided
+    /// components on the same path while leaving `None` components intact.
+    fn record_dynamic_hint(&mut self, path: &[PathSegment], hint: CacheHint) {
+        if let Some(entry) = self.dynamic_hints.get_mut(path) {
+            entry.hint.replace(hint);
+        } else {
+            self.dynamic_hints.insert(
+                path.to_vec(),
+                DynamicHintEntry {
+                    hint,
+                    consumed: false,
+                },
+            );
+        }
+    }
+
+    /// Record a dynamic hint from an Apollo Federation entity resolver for
+    /// `(response_name, type_name)`. Multiple calls for the same batch combine
+    /// conservatively via [`CacheHint::restrict`].
+    fn record_entity_hint(&mut self, response_name: &str, type_name: &str, hint: CacheHint) {
+        for entry in &mut self.entity_hints {
+            if entry.response_name == response_name && entry.type_name == type_name {
+                entry.hint.restrict(hint);
+                return;
+            }
+        }
+        self.entity_hints.push(EntityHintEntry {
+            response_name: response_name.to_owned(),
+            type_name: type_name.to_owned(),
+            hint,
+            consumed: false,
+        });
+    }
+
+    /// Apply any matching entity hint for `(response_name, type_name)` over
+    /// `policy` and mark it consumed.
+    fn apply_entity_hint(
+        &mut self,
+        response_name: &str,
+        type_name: &str,
+        policy: &mut FieldPolicy,
+    ) {
+        for entry in &mut self.entity_hints {
+            if entry.response_name == response_name && entry.type_name == type_name {
+                policy.apply_override(entry.hint);
+                entry.consumed = true;
+                break;
+            }
+        }
+    }
+
+    /// Apply any matching field-level dynamic hint at `path` over `policy` and
+    /// mark it consumed.
+    fn apply_dynamic_hint_for_path(&mut self, path: &[PathSegment], policy: &mut FieldPolicy) {
+        if !self.dynamic_hints.is_empty()
+            && let Some(entry) = self.dynamic_hints.get_mut(path)
+        {
+            policy.apply_override(entry.hint);
+            entry.consumed = true;
+        }
+    }
+
+    /// Merge all static, overridable, dynamic, and entity hints into the final
+    /// overall `(max_age, scope)` and optional `extensions.cacheControl.hints`.
+    fn finish(
+        mut self,
+        include_extension: bool,
+    ) -> (Option<u64>, CacheControlScope, Vec<RecordedHint>) {
+        let mut overall_max_age = self.overall_max_age;
+        let mut overall_scope = self.overall_scope;
+        let mut hints = if include_extension {
+            Vec::with_capacity(
+                self.recorded_fields.len() + self.dynamic_hints.len() + self.entity_hints.len(),
+            )
+        } else {
+            Vec::new()
+        };
+
+        let fold = |overall_max_age: &mut Option<u64>,
+                    overall_scope: &mut CacheControlScope,
+                    max_age: Option<u64>,
+                    scope: Option<CacheControlScope>| {
+            if let Some(ma) = max_age {
+                *overall_max_age = Some((*overall_max_age).map_or(ma, |cur| cur.min(ma)));
+            }
+            if scope == Some(CacheControlScope::Private) {
+                *overall_scope = CacheControlScope::Private;
+            }
+        };
+
+        for mut entry in self.recorded_fields {
+            if entry.overridable {
+                if !self.dynamic_hints.is_empty()
+                    && let Some(dyn_entry) = self.dynamic_hints.get_mut(entry.path.as_slice())
+                {
+                    entry.policy.apply_override(dyn_entry.hint);
+                    dyn_entry.consumed = true;
+                }
+                fold(
+                    &mut overall_max_age,
+                    &mut overall_scope,
+                    entry.policy.max_age,
+                    entry.policy.scope,
+                );
+            }
+            if include_extension && (entry.policy.max_age.is_some() || entry.policy.scope.is_some())
+            {
+                hints.push(RecordedHint {
+                    path: entry.path,
+                    max_age: entry.policy.max_age,
+                    scope: entry.policy.scope,
+                });
+            }
+        }
+
+        // Fold any dynamic hints that did not match a recorded static field
+        // (e.g. unannotated custom-resolved leaf scalars skipped by
+        // `FieldWrapper::wraps_field`, or fields with an empty static policy).
+        for (path, entry) in self.dynamic_hints {
+            if entry.consumed {
+                continue;
+            }
+            fold(
+                &mut overall_max_age,
+                &mut overall_scope,
+                entry.hint.max_age,
+                entry.hint.scope,
+            );
+            if include_extension && !entry.hint.is_empty() {
+                hints.push(RecordedHint {
+                    path,
+                    max_age: entry.hint.max_age,
+                    scope: entry.hint.scope,
+                });
+            }
+        }
+
+        // Fold any entity hints that were not matched to a resolved `_entities`
+        // item (e.g. empty/failed batch or direct invocation).
+        for entry in self.entity_hints {
+            if entry.consumed {
+                continue;
+            }
+            fold(
+                &mut overall_max_age,
+                &mut overall_scope,
+                entry.hint.max_age,
+                entry.hint.scope,
+            );
+            if include_extension && !entry.hint.is_empty() {
+                hints.push(RecordedHint {
+                    path: vec![PathSegment::Field(entry.response_name)],
+                    max_age: entry.hint.max_age,
+                    scope: entry.hint.scope,
+                });
+            }
+        }
+
+        (overall_max_age, overall_scope, hints)
     }
 }
 
@@ -734,9 +1072,31 @@ impl CacheControlSessions {
             Self::Many(map) => map.remove(&id),
         }
     }
+
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn resolve_dynamic_target(&self, exec_id: Option<ExecutionId>) -> Option<ExecutionId> {
+        match self {
+            Self::Empty => None,
+            Self::One(cur, _) => match exec_id {
+                None => Some(*cur),
+                Some(id) => (*cur == id).then_some(*cur),
+            },
+            Self::Many(map) => match exec_id {
+                Some(id) => map.contains_key(&id).then_some(id),
+                None => {
+                    if map.len() == 1 {
+                        map.keys().next().copied()
+                    } else {
+                        None
+                    }
+                }
+            },
+        }
+    }
 }
 
-struct CacheControlState {
+pub(crate) struct CacheControlState {
     sessions: Mutex<CacheControlSessions>,
 }
 
@@ -796,6 +1156,89 @@ impl CacheControlState {
             f(tracker);
         }
     }
+
+    #[inline]
+    fn record_dynamic_with(
+        &self,
+        exec_id: Option<ExecutionId>,
+        f: impl FnOnce(&mut CacheControlTracker),
+    ) {
+        let mut sessions = self.lock();
+        let Some(target_id) = sessions.resolve_dynamic_target(exec_id) else {
+            return;
+        };
+        let (_, action) =
+            cache_control_transition(sessions.phase(target_id), CacheControlEvent::RecordField);
+        if action == CacheControlAction::Record
+            && let Some(tracker) = sessions.get_mut(target_id)
+        {
+            f(tracker);
+        }
+    }
+}
+
+/// Record a dynamic cache hint for the field at `path` into the active
+/// [`CacheControlInstrumentation`] session stored in `data`, if any.
+#[inline]
+pub(crate) fn record_dynamic_cache_hint(
+    data: &RequestData,
+    exec_id: Option<ExecutionId>,
+    path: &[PathSegment],
+    hint: CacheHint,
+) {
+    if hint.is_empty() {
+        return;
+    }
+    let Some(state) = data.get::<CacheControlState>() else {
+        return;
+    };
+    state.record_dynamic_with(exec_id, |tracker| {
+        tracker.record_dynamic_hint(path, hint);
+    });
+}
+
+/// Record a dynamic cache hint lazily materializing `path` only when a
+/// trackable [`CacheControlInstrumentation`] session is active.
+#[inline]
+pub(crate) fn record_dynamic_cache_hint_lazy<'a>(
+    data: &RequestData,
+    exec_id: Option<ExecutionId>,
+    path: impl FnOnce() -> &'a [PathSegment],
+    hint: CacheHint,
+) {
+    if hint.is_empty() {
+        return;
+    }
+    let Some(state) = data.get::<CacheControlState>() else {
+        return;
+    };
+    state.record_dynamic_with(exec_id, |tracker| {
+        tracker.record_dynamic_hint(path(), hint);
+    });
+}
+
+/// Record a dynamic cache hint from an Apollo Federation entity resolver
+/// (`EntityContext::set_cache_hint`).
+///
+/// Safe no-op when [`CacheControlInstrumentation`] is not installed or when
+/// no trackable query execution is active.
+#[doc(hidden)]
+#[inline]
+pub fn record_entity_cache_hint(
+    data: &RequestData,
+    response_name: &str,
+    type_name: &str,
+    hint: CacheHint,
+) {
+    if hint.is_empty() {
+        return;
+    }
+    let Some(state) = data.get::<CacheControlState>() else {
+        return;
+    };
+    state.record_dynamic_with(None, |tracker| {
+        tracker.record_entity_hint(response_name, type_name, hint);
+    });
 }
 
 /// Static inputs for recording an abstract (interface / union) field's
@@ -805,6 +1248,8 @@ struct AbstractField<'s> {
     data: &'s RequestData,
     options: CacheControlOptions,
     is_root: bool,
+    has_custom_resolver: bool,
+    response_name: &'s str,
     abstract_type_name: &'s str,
     field_dir: DirectiveHint,
     abstract_dir: DirectiveHint,
@@ -815,15 +1260,22 @@ impl AbstractField<'_> {
         &self,
         tracker: &mut CacheControlTracker,
         concrete_dir: DirectiveHint,
+        entity_type_name: Option<&str>,
         path: &[PathSegment],
     ) {
-        let policy = field_policy(
+        let mut policy = field_policy(
             self.field_dir,
             Some(merge_type_hints(self.abstract_dir, concrete_dir)),
             self.is_root,
             self.options.default_max_age,
         );
-        tracker.record(policy, self.options.include_extension, || path.to_vec());
+        if let Some(tn) = entity_type_name {
+            tracker.apply_entity_hint(self.response_name, tn, &mut policy);
+        }
+        if self.has_custom_resolver {
+            tracker.apply_dynamic_hint_for_path(path, &mut policy);
+        }
+        tracker.record_static(policy, self.options.include_extension, || path.to_vec());
     }
 
     /// Record `value` resolved at `path`: every non-list item is checked
@@ -838,11 +1290,11 @@ impl AbstractField<'_> {
     ) {
         let Value::List(items) = value else {
             let concrete_dir = self.concrete_hint(value, None);
-            self.record_item(tracker, concrete_dir, path);
+            self.record_item(tracker, concrete_dir, None, path);
             return;
         };
         if items.is_empty() {
-            self.record_item(tracker, DirectiveHint::default(), path);
+            self.record_item(tracker, DirectiveHint::default(), None, path);
             return;
         }
         let mut item_path = Vec::with_capacity(path.len() + 1);
@@ -856,8 +1308,12 @@ impl AbstractField<'_> {
                 self.record_value(tracker, None, &item_path, item);
             } else {
                 let rep = representations.and_then(|reps| reps.get(idx));
+                let rep_typename = rep
+                    .and_then(Value::as_object)
+                    .and_then(|m| m.get("__typename"))
+                    .and_then(Value::as_str);
                 let concrete_dir = self.concrete_hint(item, rep);
-                self.record_item(tracker, concrete_dir, &item_path);
+                self.record_item(tracker, concrete_dir, rep_typename, &item_path);
             }
         }
     }
@@ -929,7 +1385,7 @@ impl FieldWrapper for CacheControlInstrumentation {
         ctx: FieldWrapContext<'a>,
         next: NextField<'a>,
     ) -> ResolveFuture<'a> {
-        let Some(state) = ctx.state::<CacheControlState>() else {
+        let Some(state) = ctx.state::<Arc<CacheControlState>>() else {
             return next.resolve(ctx);
         };
         let execution_id = ctx.execution_id;
@@ -941,6 +1397,7 @@ impl FieldWrapper for CacheControlInstrumentation {
         let field_def = ctx.resolve.field_def;
         let path = ctx.resolve.path;
         let is_root = path.len() == 1;
+        let has_custom_resolver = ctx.has_custom_resolver;
         let field_dir = parse_cache_control(&field_def.directives);
         let return_type_name = field_def.ty.type_name();
         let options = self.options;
@@ -952,7 +1409,12 @@ impl FieldWrapper for CacheControlInstrumentation {
                 let policy = field_policy(field_dir, None, is_root, options.default_max_age);
                 if policy != FieldPolicy::default() {
                     state.record_with(execution_id, |tracker| {
-                        tracker.record(policy, options.include_extension, || path.to_vec());
+                        if has_custom_resolver {
+                            tracker.record_overridable(policy, path.to_vec());
+                        } else {
+                            tracker
+                                .record_static(policy, options.include_extension, || path.to_vec());
+                        }
                     });
                 }
                 next.resolve(ctx)
@@ -965,7 +1427,12 @@ impl FieldWrapper for CacheControlInstrumentation {
                     field_policy(field_dir, Some(type_dir), is_root, options.default_max_age);
                 if policy != FieldPolicy::default() {
                     state.record_with(execution_id, |tracker| {
-                        tracker.record(policy, options.include_extension, || path.to_vec());
+                        if has_custom_resolver {
+                            tracker.record_overridable(policy, path.to_vec());
+                        } else {
+                            tracker
+                                .record_static(policy, options.include_extension, || path.to_vec());
+                        }
                     });
                 }
                 next.resolve(ctx)
@@ -979,6 +1446,8 @@ impl FieldWrapper for CacheControlInstrumentation {
                     data: ctx.resolve.data,
                     options,
                     is_root,
+                    has_custom_resolver,
+                    response_name: ctx.response_name,
                     abstract_type_name: return_type_name,
                     field_dir,
                     abstract_dir: type_cache_control(ty),
@@ -1032,12 +1501,14 @@ impl Instrumentation for CacheControlInstrumentation {
     }
 
     fn on_request_start(&self, ctx: &mut RequestContext<'_>) -> RequestAction {
-        ctx.set_state(CacheControlState::new());
+        let state = Arc::new(CacheControlState::new());
+        ctx.set_state(Arc::clone(&state));
+        ctx.data_mut().insert_arc(state);
         RequestAction::Continue
     }
 
     fn on_execute_start(&self, info: &ExecutionInfo<'_>) {
-        let Some(state) = info.state::<CacheControlState>() else {
+        let Some(state) = info.state::<Arc<CacheControlState>>() else {
             return;
         };
         let event = if info.operation_type == ast::OperationType::Query
@@ -1051,13 +1522,13 @@ impl Instrumentation for CacheControlInstrumentation {
     }
 
     fn on_execute_cancelled(&self, info: &ExecutionInfo<'_>) {
-        if let Some(state) = info.state::<CacheControlState>() {
+        if let Some(state) = info.state::<Arc<CacheControlState>>() {
             let _ = state.apply_lifecycle(info.execution_id, CacheControlEvent::ExecuteCancelled);
         }
     }
 
     fn on_execute_end(&self, info: &ExecutionInfo<'_>, response: &mut ExecutionResponse) {
-        let Some(state) = info.state::<CacheControlState>() else {
+        let Some(state) = info.state::<Arc<CacheControlState>>() else {
             return;
         };
         // Incremental streaming payloads and error-only responses without data
@@ -1071,11 +1542,8 @@ impl Instrumentation for CacheControlInstrumentation {
             return;
         };
 
-        let CacheControlTracker {
-            overall_max_age,
-            overall_scope,
-            hints,
-        } = tracker;
+        let (overall_max_age, overall_scope, hints) =
+            tracker.finish(self.options.include_extension);
 
         if self.options.set_http_header
             && response.errors.is_empty()
@@ -1340,6 +1808,193 @@ mod tests {
             resp2.headers.get(CACHE_CONTROL_HEADER_NAME),
             Some("max-age=60, public"),
             "cancelled exec1's late abstract wrap_field must not contaminate exec2"
+        );
+    }
+
+    #[test]
+    fn cache_hint_builders_and_combinators() {
+        let empty = CacheHint::new();
+        assert!(empty.is_empty());
+        assert_eq!(empty, CacheHint::default());
+        assert_eq!(empty.max_age, None);
+        assert_eq!(empty.scope, None);
+
+        let h = CacheHint::new()
+            .max_age(30)
+            .scope(CacheControlScope::Private);
+        assert!(!h.is_empty());
+        assert_eq!(h.max_age, Some(30));
+        assert_eq!(h.scope, Some(CacheControlScope::Private));
+
+        assert_eq!(
+            CacheHint::private(),
+            CacheHint {
+                max_age: None,
+                scope: Some(CacheControlScope::Private),
+            }
+        );
+        assert_eq!(
+            CacheHint::public(),
+            CacheHint {
+                max_age: None,
+                scope: Some(CacheControlScope::Public),
+            }
+        );
+        assert_eq!(
+            CacheHint::no_cache(),
+            CacheHint {
+                max_age: Some(0),
+                scope: None,
+            }
+        );
+        assert_eq!(
+            CacheHint::max_age_only(15),
+            CacheHint {
+                max_age: Some(15),
+                scope: None,
+            }
+        );
+
+        // `replace` overwrites provided components and preserves None components.
+        let mut rep = CacheHint::new().max_age(60);
+        rep.replace(CacheHint::private());
+        assert_eq!(
+            rep,
+            CacheHint {
+                max_age: Some(60),
+                scope: Some(CacheControlScope::Private),
+            }
+        );
+        rep.replace(CacheHint::max_age_only(10));
+        assert_eq!(
+            rep,
+            CacheHint {
+                max_age: Some(10),
+                scope: Some(CacheControlScope::Private),
+            }
+        );
+        rep.replace(CacheHint::public());
+        assert_eq!(
+            rep,
+            CacheHint {
+                max_age: Some(10),
+                scope: Some(CacheControlScope::Public),
+            }
+        );
+
+        // `restrict` always takes the stricter max_age and lets Private win.
+        let mut res = CacheHint::new()
+            .max_age(10)
+            .scope(CacheControlScope::Private);
+        res.restrict(
+            CacheHint::new()
+                .max_age(60)
+                .scope(CacheControlScope::Public),
+        );
+        assert_eq!(
+            res,
+            CacheHint {
+                max_age: Some(10),
+                scope: Some(CacheControlScope::Private),
+            }
+        );
+        res.restrict(CacheHint::max_age_only(5));
+        assert_eq!(res.max_age, Some(5));
+        assert_eq!(res.scope, Some(CacheControlScope::Private));
+    }
+
+    #[test]
+    fn dynamic_hint_post_cancel_and_concurrent_overlap_never_contaminate() {
+        let schema = SchemaBuilder::new()
+            .add_sdl(CACHE_CONTROL_DIRECTIVE_SDL)
+            .add_sdl("type Query { pubField: String! @cacheControl(maxAge: 60) }")
+            .build()
+            .expect("valid schema");
+
+        let doc = parse("{ pubField }").document;
+        let ast::Definition::Operation(ref op) = doc.definitions[0] else {
+            panic!("expected operation");
+        };
+
+        let cc = Arc::new(CacheControlInstrumentation::with_options(
+            CacheControlOptions::new().include_extension(true),
+        ));
+        let insts: [Arc<dyn Instrumentation>; 1] = [Arc::clone(&cc) as Arc<dyn Instrumentation>];
+        let req = ExecutionRequest::new("{ pubField }");
+        let masks = PhaseMasks::from_slice(&insts);
+        let Ok((_, states, overrides)) = start_request_ref(&schema, &req, &insts, masks.request)
+        else {
+            panic!("unexpected short-circuit");
+        };
+        let req_state = states.get(0);
+        let data = overrides.data(&req);
+        let exts = OrderedMap::new();
+
+        let exec1 = ExecutionId::next();
+        let exec2 = ExecutionId::next();
+        let make_info = |id: ExecutionId| ExecutionInfo {
+            execution_id: id,
+            schema: &schema,
+            document: &doc,
+            operation_name: None,
+            operation_type: ast::OperationType::Query,
+            operation: op,
+            data,
+            extensions: &exts,
+            request_state: req_state,
+            is_incremental_followup: false,
+        };
+
+        let info1 = make_info(exec1);
+        let info2 = make_info(exec2);
+
+        // 1. Cancelled execution ignores late dynamic hints (explicit exec_id).
+        cc.on_execute_start(&info1);
+        cc.on_execute_cancelled(&info1);
+        record_dynamic_cache_hint(
+            data,
+            Some(exec1),
+            &[PathSegment::Field("pubField".to_owned())],
+            CacheHint::no_cache().scope(CacheControlScope::Private),
+        );
+
+        // 2. Overlapping executions isolate targeted dynamic hints and ignore ambiguous None target.
+        cc.on_execute_start(&info1);
+        cc.on_execute_start(&info2);
+        record_dynamic_cache_hint(
+            data,
+            Some(exec1),
+            &[PathSegment::Field("pubField".to_owned())],
+            CacheHint::new()
+                .max_age(10)
+                .scope(CacheControlScope::Private),
+        );
+        // Ambiguous None while two sessions are active must not leak across executions.
+        record_dynamic_cache_hint(
+            data,
+            None,
+            &[PathSegment::Field("pubField".to_owned())],
+            CacheHint::no_cache(),
+        );
+        record_dynamic_cache_hint(
+            data,
+            Some(exec2),
+            &[PathSegment::Field("pubField".to_owned())],
+            CacheHint::new().max_age(45),
+        );
+
+        let mut resp1 = ExecutionResponse::new(Some(Value::Object(OrderedMap::new())), Vec::new());
+        cc.on_execute_end(&info1, &mut resp1);
+        assert_eq!(
+            resp1.headers.get(CACHE_CONTROL_HEADER_NAME),
+            Some("max-age=10, private")
+        );
+
+        let mut resp2 = ExecutionResponse::new(Some(Value::Object(OrderedMap::new())), Vec::new());
+        cc.on_execute_end(&info2, &mut resp2);
+        assert_eq!(
+            resp2.headers.get(CACHE_CONTROL_HEADER_NAME),
+            Some("max-age=45, public")
         );
     }
 }

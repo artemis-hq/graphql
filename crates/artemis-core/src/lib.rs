@@ -74,7 +74,7 @@ pub use cache::{
 pub use cache_control::{
     CACHE_CONTROL_DIRECTIVE_NAME, CACHE_CONTROL_DIRECTIVE_SDL, CACHE_CONTROL_EXTENSION_KEY,
     CACHE_CONTROL_HEADER_NAME, CacheControlInstrumentation, CacheControlOptions, CacheControlScope,
-    CachePolicy,
+    CacheHint, CachePolicy,
 };
 pub use depth::DEFAULT_MAX_DEPTH;
 pub use dispatch::BatchDispatcher;

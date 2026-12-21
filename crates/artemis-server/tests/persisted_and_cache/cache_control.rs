@@ -10,7 +10,8 @@ use artemis_core::{
 };
 use artemis_server::{
     CACHE_CONTROL_DIRECTIVE_SDL, CacheControlInstrumentation, CacheControlOptions,
-    CacheControlScope, CachePolicy, DocumentCache, Error, OrderedMap, Request, Server, Value,
+    CacheControlScope, CacheHint, CachePolicy, Ctx, DocumentCache, Error, OrderedMap, Request,
+    Server, Value, stream,
 };
 
 fn cache_control_header(resp: &artemis_server::Response) -> Option<&str> {
@@ -938,4 +939,529 @@ async fn schema_declaring_only_scope_enum_gets_directive() {
         .expect("valid server");
     let resp = server.execute(Request::new("{ hello }")).await;
     assert_eq!(cache_control_header(&resp), Some("max-age=30, private"));
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn dynamic_cache_hint_overrides_static_max_age_and_scope() {
+    async fn resolve_async_item(ctx: &Ctx<'_>) -> Result<&'static str, Error> {
+        tokio::task::yield_now().await;
+        let mode: String = ctx.arg("mode")?;
+        match mode.as_str() {
+            "lower" => ctx.set_cache_hint(CacheHint::new().max_age(10)),
+            "private" => ctx.set_cache_hint(CacheHint::new().scope(CacheControlScope::Private)),
+            "both" => {
+                // Repeated calls on the same field path merge per provided component.
+                ctx.set_cache_hint(CacheHint::new().max_age(25));
+                ctx.set_cache_hint(CacheHint::private());
+                // Empty hint is a no-op.
+                ctx.set_cache_hint(CacheHint::new());
+            }
+            "overwrite" => {
+                ctx.set_cache_hint(CacheHint::new().max_age(40));
+                ctx.set_cache_hint(CacheHint::new().max_age(12));
+            }
+            _ => {}
+        }
+        Ok("ok")
+    }
+
+    let server = Server::builder()
+        .sdl(
+            r"
+            type Query {
+                item(lowStock: Boolean!): String! @cacheControl(maxAge: 60)
+                publicItem(personalized: Boolean!): String! @cacheControl(maxAge: 60, scope: PUBLIC)
+                privateItem(makePublic: Boolean!): String! @cacheControl(maxAge: 60, scope: PRIVATE)
+                unannotatedRoot(cacheable: Boolean!): String!
+                asyncItem(mode: String!): String! @cacheControl(maxAge: 60, scope: PUBLIC)
+            }
+            ",
+        )
+        .cache_control(CacheControlOptions::new())
+        .query("item", |ctx| {
+            if ctx.arg::<bool>("lowStock")? {
+                ctx.set_cache_hint(CacheHint::new().max_age(10));
+            }
+            Ok("sku-1")
+        })
+        .query("publicItem", |ctx| {
+            if ctx.arg::<bool>("personalized")? {
+                ctx.set_cache_hint(CacheHint::new().scope(CacheControlScope::Private));
+            }
+            Ok("pub")
+        })
+        .query("privateItem", |ctx| {
+            if ctx.arg::<bool>("makePublic")? {
+                ctx.set_cache_hint(CacheHint::public());
+            }
+            Ok("priv")
+        })
+        .query("unannotatedRoot", |ctx| {
+            if ctx.arg::<bool>("cacheable")? {
+                ctx.set_cache_hint(CacheHint::max_age_only(45));
+            }
+            Ok("root")
+        })
+        .query_async_fn("asyncItem", resolve_async_item)
+        .build()
+        .expect("valid server");
+
+    // 1. Static @cacheControl(maxAge: 60) overridden to max_age(10) -> max-age=10, public.
+    let resp = server
+        .execute(Request::new("{ item(lowStock: true) }"))
+        .await;
+    assert!(resp.is_ok());
+    assert_eq!(cache_control_header(&resp), Some("max-age=10, public"));
+
+    let resp = server
+        .execute(Request::new("{ item(lowStock: false) }"))
+        .await;
+    assert_eq!(cache_control_header(&resp), Some("max-age=60, public"));
+
+    // 2. Static @cacheControl(maxAge: 60, scope: PUBLIC) overridden to Private -> max-age=60, private.
+    let resp = server
+        .execute(Request::new("{ publicItem(personalized: true) }"))
+        .await;
+    assert!(resp.is_ok());
+    assert_eq!(cache_control_header(&resp), Some("max-age=60, private"));
+
+    // 3. Static PRIVATE overridden dynamically to PUBLIC -> max-age=60, public (Apollo semantics).
+    let resp = server
+        .execute(Request::new("{ privateItem(makePublic: true) }"))
+        .await;
+    assert_eq!(cache_control_header(&resp), Some("max-age=60, public"));
+
+    // 4. Unannotated root field (default_max_age = 0) dynamically opting into max_age(45).
+    let resp = server
+        .execute(Request::new("{ unannotatedRoot(cacheable: true) }"))
+        .await;
+    assert_eq!(cache_control_header(&resp), Some("max-age=45, public"));
+    let resp = server
+        .execute(Request::new("{ unannotatedRoot(cacheable: false) }"))
+        .await;
+    assert_eq!(cache_control_header(&resp), None);
+
+    // 5. Async resolver (`OwnedResolveContext`) calling set_cache_hint after `.await`.
+    let resp = server
+        .execute(Request::new(r#"{ asyncItem(mode: "lower") }"#))
+        .await;
+    assert_eq!(cache_control_header(&resp), Some("max-age=10, public"));
+
+    let resp = server
+        .execute(Request::new(r#"{ asyncItem(mode: "private") }"#))
+        .await;
+    assert_eq!(cache_control_header(&resp), Some("max-age=60, private"));
+
+    let resp = server
+        .execute(Request::new(r#"{ asyncItem(mode: "both") }"#))
+        .await;
+    assert_eq!(cache_control_header(&resp), Some("max-age=25, private"));
+
+    let resp = server
+        .execute(Request::new(r#"{ asyncItem(mode: "overwrite") }"#))
+        .await;
+    assert_eq!(cache_control_header(&resp), Some("max-age=12, public"));
+}
+
+#[tokio::test]
+async fn dynamic_cache_hint_on_unannotated_custom_leaf_scalar_fast_path() {
+    let sdl = r"
+        type Query {
+            post: Post @cacheControl(maxAge: 60)
+        }
+        type Post {
+            id: ID!
+            liveBadge(suppress: Boolean!, makePrivate: Boolean!): String!
+        }
+    ";
+
+    let build = |allow_zero: bool| {
+        Server::builder()
+            .sdl(sdl)
+            .cache_control(
+                CacheControlOptions::new()
+                    .allow_zero_max_age(allow_zero)
+                    .include_extension(true),
+            )
+            .query("post", |_| Ok(Value::object([("id", Value::from("1"))])))
+            .resolver("Post", "liveBadge", |ctx| {
+                if ctx.arg::<bool>("suppress")? {
+                    ctx.set_cache_hint(CacheHint::new().max_age(0));
+                }
+                if ctx.arg::<bool>("makePrivate")? {
+                    ctx.set_cache_hint(CacheHint::private());
+                }
+                Ok("LIVE")
+            })
+            .build()
+            .expect("valid server")
+    };
+
+    // allow_zero_max_age == false -> header omitted when unannotated leaf calls max_age(0).
+    let server_omit = build(false);
+    let resp = server_omit
+        .execute(Request::new(
+            "{ post { id liveBadge(suppress: true, makePrivate: false) } }",
+        ))
+        .await;
+    assert!(resp.is_ok());
+    assert_eq!(cache_control_header(&resp), None);
+
+    // Leaf setting only scope(Private) preserves parent's maxAge=60 and flips scope to private.
+    let resp = server_omit
+        .execute(Request::new(
+            "{ post { id liveBadge(suppress: false, makePrivate: true) } }",
+        ))
+        .await;
+    assert!(resp.is_ok());
+    assert_eq!(cache_control_header(&resp), Some("max-age=60, private"));
+
+    // allow_zero_max_age == true -> emits max-age=0, public AND includes leaf hint in extensions.
+    let server_allow_zero = build(true);
+    let resp = server_allow_zero
+        .execute(Request::new(
+            "{ post { id liveBadge(suppress: true, makePrivate: false) } }",
+        ))
+        .await;
+    assert!(resp.is_ok());
+    assert_eq!(cache_control_header(&resp), Some("max-age=0, public"));
+
+    let hints = resp
+        .extensions
+        .get("cacheControl")
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("hints"))
+        .and_then(Value::as_list)
+        .expect("extensions.cacheControl.hints present");
+    assert_eq!(hints.len(), 2, "{hints:?}");
+    assert_eq!(
+        hints[0].to_json_string(),
+        r#"{"path":["post"],"maxAge":60}"#
+    );
+    assert_eq!(
+        hints[1].to_json_string(),
+        r#"{"path":["post","liveBadge"],"maxAge":0}"#
+    );
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn dynamic_cache_hint_entity_resolver_and_extensions() {
+    let server = Server::builder()
+        .sdl(CACHE_CONTROL_DIRECTIVE_SDL)
+        .sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.0", import: ["@key"])
+
+            type Product @key(fields: "id") @cacheControl(maxAge: 60, scope: PUBLIC) {
+                id: ID!
+                name: String!
+            }
+
+            type UnannotatedEntity @key(fields: "id") {
+                id: ID!
+            }
+            "#,
+        )
+        .cache_control(CacheControlOptions::new().include_extension(true))
+        .entity("Product", |ectx, rep| {
+            let id = rep.get("id").and_then(Value::as_str).unwrap_or_default();
+            match id {
+                "flash" => ectx.set_cache_hint(CacheHint::new().max_age(10)),
+                "personal" => ectx.set_cache_hint(CacheHint::private()),
+                "uncacheable" => ectx.set_cache_hint(CacheHint::no_cache()),
+                "relaxed" => ectx.set_cache_hint(CacheHint::new().max_age(60)),
+                _ => {}
+            }
+            Ok(Value::object([
+                ("id", Value::from(id)),
+                ("name", Value::from("Widget")),
+            ]))
+        })
+        .entity("UnannotatedEntity", |ectx, rep| {
+            let id = rep.get("id").and_then(Value::as_str).unwrap_or_default();
+            if id == "dynamic" {
+                ectx.set_cache_hint(CacheHint::max_age_only(30));
+            }
+            Ok(Value::object([("id", Value::from(id))]))
+        })
+        .build()
+        .expect("valid federated server");
+
+    let run_entities = |reps: Value, selection: &str| {
+        let mut vars = OrderedMap::new();
+        vars.insert("reps".to_owned(), reps);
+        let query = format!(
+            "query($reps: [_Any!]!) {{ _entities(representations: $reps) {{ {selection} }} }}"
+        );
+        server.execute(Request::new(query).variables(vars))
+    };
+
+    // 1. Entity resolver lowers maxAge from 60 to 10.
+    let resp = run_entities(
+        Value::List(vec![Value::object([
+            ("__typename", Value::from("Product")),
+            ("id", Value::from("flash")),
+        ])]),
+        "... on Product { id name }",
+    )
+    .await;
+    assert!(resp.is_ok(), "{:?}", resp.errors);
+    assert_eq!(cache_control_header(&resp), Some("max-age=10, public"));
+
+    let hints = resp
+        .extensions
+        .get("cacheControl")
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("hints"))
+        .and_then(Value::as_list)
+        .expect("hints");
+    assert_eq!(
+        hints[0].to_json_string(),
+        r#"{"path":["_entities",0],"maxAge":10,"scope":"PUBLIC"}"#
+    );
+
+    // 2. Entity resolver flips scope to PRIVATE while preserving static maxAge: 60.
+    let resp = run_entities(
+        Value::List(vec![Value::object([
+            ("__typename", Value::from("Product")),
+            ("id", Value::from("personal")),
+        ])]),
+        "... on Product { id name }",
+    )
+    .await;
+    assert!(resp.is_ok());
+    assert_eq!(cache_control_header(&resp), Some("max-age=60, private"));
+
+    // 3. Entity resolver calls no_cache() -> omits Cache-Control header.
+    let resp = run_entities(
+        Value::List(vec![Value::object([
+            ("__typename", Value::from("Product")),
+            ("id", Value::from("uncacheable")),
+        ])]),
+        "... on Product { id }",
+    )
+    .await;
+    assert!(resp.is_ok());
+    assert_eq!(cache_control_header(&resp), None);
+
+    // 4. Multiple representations in one batch: stricter hint (10) is never relaxed by later (60).
+    let resp = run_entities(
+        Value::List(vec![
+            Value::object([
+                ("__typename", Value::from("Product")),
+                ("id", Value::from("flash")),
+            ]),
+            Value::object([
+                ("__typename", Value::from("Product")),
+                ("id", Value::from("relaxed")),
+            ]),
+        ]),
+        "... on Product { id }",
+    )
+    .await;
+    assert!(resp.is_ok());
+    assert_eq!(cache_control_header(&resp), Some("max-age=10, public"));
+
+    // 5. Unannotated entity dynamically opting into max_age(30).
+    let resp = run_entities(
+        Value::List(vec![Value::object([
+            ("__typename", Value::from("UnannotatedEntity")),
+            ("id", Value::from("dynamic")),
+        ])]),
+        "... on UnannotatedEntity { id }",
+    )
+    .await;
+    assert!(resp.is_ok());
+    assert_eq!(cache_control_header(&resp), Some("max-age=30, public"));
+}
+
+#[tokio::test]
+async fn dynamic_cache_hint_extensions_reflects_overrides_without_duplicates() {
+    let server = Server::builder()
+        .sdl(
+            r"
+            type Query {
+                post: Post @cacheControl(maxAge: 60, scope: PUBLIC)
+            }
+            type Post {
+                id: ID!
+                price: Int!
+                staticChild: String! @cacheControl(maxAge: 30)
+            }
+            ",
+        )
+        .cache_control(CacheControlOptions::new().include_extension(true))
+        .query("post", |ctx| {
+            ctx.set_cache_hint(
+                CacheHint::new()
+                    .max_age(20)
+                    .scope(CacheControlScope::Private),
+            );
+            Ok(Value::object([
+                ("id", Value::from("1")),
+                ("staticChild", Value::from("hi")),
+            ]))
+        })
+        .resolver("Post", "price", |ctx| {
+            ctx.set_cache_hint(CacheHint::max_age_only(5));
+            Ok(99)
+        })
+        .build()
+        .expect("valid server");
+
+    let resp = server
+        .execute(Request::new("{ post { id price staticChild } }"))
+        .await;
+    assert!(resp.is_ok());
+    assert_eq!(cache_control_header(&resp), Some("max-age=5, private"));
+
+    let cc = resp
+        .extensions
+        .get("cacheControl")
+        .and_then(Value::as_object)
+        .expect("extensions.cacheControl present");
+    assert_eq!(cc.get("version"), Some(&Value::Int(1)));
+    let hints = cc
+        .get("hints")
+        .and_then(Value::as_list)
+        .expect("hints list");
+    assert_eq!(hints.len(), 3, "{hints:?}");
+    assert_eq!(
+        hints[0].to_json_string(),
+        r#"{"path":["post"],"maxAge":20,"scope":"PRIVATE"}"#
+    );
+    assert_eq!(
+        hints[1].to_json_string(),
+        r#"{"path":["post","staticChild"],"maxAge":30}"#
+    );
+    assert_eq!(
+        hints[2].to_json_string(),
+        r#"{"path":["post","price"],"maxAge":5}"#
+    );
+}
+
+#[tokio::test]
+async fn dynamic_cache_hint_is_noop_without_instrumentation() {
+    let server = Server::builder()
+        .sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.0", import: ["@key"])
+
+            type Query {
+                hello: String!
+            }
+
+            type Product @key(fields: "id") {
+                id: ID!
+            }
+            "#,
+        )
+        .query("hello", |ctx| {
+            ctx.set_cache_hint(
+                CacheHint::new()
+                    .max_age(60)
+                    .scope(CacheControlScope::Private),
+            );
+            Ok("world")
+        })
+        .entity("Product", |ectx, rep| {
+            ectx.set_cache_hint(CacheHint::new().max_age(30));
+            let id = rep.get("id").and_then(Value::as_str).unwrap_or_default();
+            Ok(Value::object([("id", Value::from(id))]))
+        })
+        .build()
+        .expect("valid server");
+
+    let resp = server.execute(Request::new("{ hello }")).await;
+    assert!(resp.is_ok());
+    assert_eq!(cache_control_header(&resp), None);
+    assert!(!resp.extensions.contains_key("cacheControl"));
+
+    let mut vars = OrderedMap::new();
+    vars.insert(
+        "reps".to_owned(),
+        Value::List(vec![Value::object([
+            ("__typename", Value::from("Product")),
+            ("id", Value::from("1")),
+        ])]),
+    );
+    let resp = server
+        .execute(
+            Request::new(
+                "query($reps: [_Any!]!) { _entities(representations: $reps) { ... on Product { id } } }",
+            )
+            .variables(vars),
+        )
+        .await;
+    assert!(resp.is_ok());
+    assert_eq!(cache_control_header(&resp), None);
+    assert!(!resp.extensions.contains_key("cacheControl"));
+}
+
+#[tokio::test]
+async fn mutations_and_subscriptions_ignore_dynamic_cache_hints() {
+    let server = Server::builder()
+        .sdl(
+            r"
+            type Query {
+                ping: String! @cacheControl(maxAge: 60)
+            }
+            type Mutation {
+                doWork: String! @cacheControl(maxAge: 60)
+            }
+            type Subscription {
+                ticks: Int! @cacheControl(maxAge: 60)
+            }
+            ",
+        )
+        .cache_control(
+            CacheControlOptions::new()
+                .allow_zero_max_age(true)
+                .include_extension(true),
+        )
+        .query("ping", |_| Ok("pong"))
+        .mutation("doWork", |ctx| {
+            ctx.set_cache_hint(
+                CacheHint::new()
+                    .max_age(30)
+                    .scope(CacheControlScope::Public),
+            );
+            Ok("done")
+        })
+        .subscription("ticks", |ctx| {
+            ctx.set_cache_hint(CacheHint::max_age_only(30));
+            Ok(stream::iter([1_i64, 2]))
+        })
+        .subscription_event("ticks", |ctx| {
+            ctx.set_cache_hint(
+                CacheHint::new()
+                    .max_age(15)
+                    .scope(CacheControlScope::Private),
+            );
+            Ok(ctx.parent_value().clone())
+        })
+        .build()
+        .expect("valid server");
+
+    // Mutation ignores dynamic hints and emits neither header nor extension.
+    let resp = server.execute(Request::new("mutation { doWork }")).await;
+    assert!(resp.is_ok());
+    assert_eq!(cache_control_header(&resp), None);
+    assert!(!resp.extensions.contains_key("cacheControl"));
+
+    // Subscription ignores dynamic hints on every emitted event.
+    let mut sub = server
+        .subscribe(Request::new("subscription { ticks }"))
+        .await
+        .expect("subscription stream");
+    let mut count = 0;
+    while let Some(ev) = sub.next().await {
+        count += 1;
+        assert!(ev.is_ok());
+        assert_eq!(cache_control_header(&ev), None);
+        assert!(!ev.extensions.contains_key("cacheControl"));
+    }
+    assert_eq!(count, 2);
 }
