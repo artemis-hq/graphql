@@ -84,10 +84,13 @@ pub enum FederationVersion {
     V2_9,
     /// Federation v2.10
     V2_10,
+    /// Federation v2.11
+    V2_11,
 }
 
 impl FederationVersion {
     /// The canonical Apollo Federation specification URL for `@link`.
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub const fn url(self) -> &'static str {
         match self {
             Self::V2_0 => "https://specs.apollo.dev/federation/v2.0",
@@ -101,6 +104,7 @@ impl FederationVersion {
             Self::V2_8 => "https://specs.apollo.dev/federation/v2.8",
             Self::V2_9 => "https://specs.apollo.dev/federation/v2.9",
             Self::V2_10 => "https://specs.apollo.dev/federation/v2.10",
+            Self::V2_11 => "https://specs.apollo.dev/federation/v2.11",
         }
     }
 }
@@ -352,4 +356,75 @@ pub fn value_to_ast(value: &Value) -> AstValue {
         ),
     };
     AstValue::new(kind, span)
+}
+
+#[cfg(test)]
+mod tests {
+    use artemis_federation::Version;
+    use artemis_federation::spec::{
+        FEDERATION_SPEC_IDENTITY, MAX_FEDERATION_VERSION, MIN_FEDERATION_VERSION,
+    };
+
+    use super::FederationVersion;
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    const fn to_spec_version(v: FederationVersion) -> Version {
+        match v {
+            FederationVersion::V2_0 => Version::new(2, 0),
+            FederationVersion::V2_1 => Version::new(2, 1),
+            FederationVersion::V2_2 => Version::new(2, 2),
+            FederationVersion::V2_3 => Version::new(2, 3),
+            FederationVersion::V2_4 => Version::new(2, 4),
+            FederationVersion::V2_5 => Version::new(2, 5),
+            FederationVersion::V2_6 => Version::new(2, 6),
+            FederationVersion::V2_7 => Version::new(2, 7),
+            FederationVersion::V2_8 => Version::new(2, 8),
+            FederationVersion::V2_9 => Version::new(2, 9),
+            FederationVersion::V2_10 => Version::new(2, 10),
+            FederationVersion::V2_11 => Version::new(2, 11),
+        }
+    }
+
+    const ALL_VERSIONS: [FederationVersion; 12] = [
+        FederationVersion::V2_0,
+        FederationVersion::V2_1,
+        FederationVersion::V2_2,
+        FederationVersion::V2_3,
+        FederationVersion::V2_4,
+        FederationVersion::V2_5,
+        FederationVersion::V2_6,
+        FederationVersion::V2_7,
+        FederationVersion::V2_8,
+        FederationVersion::V2_9,
+        FederationVersion::V2_10,
+        FederationVersion::V2_11,
+    ];
+
+    #[test]
+    fn federation_version_matches_federation_spec_bounds_and_urls() {
+        let mut min: Option<Version> = None;
+        let mut max: Option<Version> = None;
+        for v in ALL_VERSIONS {
+            let spec_version = to_spec_version(v);
+            assert_eq!(
+                v.url(),
+                format!("{FEDERATION_SPEC_IDENTITY}/{spec_version}"),
+                "URL mismatch for {v:?}"
+            );
+            min = Some(match min {
+                Some(cur) if cur <= spec_version => cur,
+                _ => spec_version,
+            });
+            max = Some(match max {
+                Some(cur) if cur >= spec_version => cur,
+                _ => spec_version,
+            });
+        }
+        assert_eq!(min, Some(MIN_FEDERATION_VERSION));
+        assert_eq!(max, Some(MAX_FEDERATION_VERSION));
+        assert_eq!(
+            FederationVersion::V2_11.url(),
+            "https://specs.apollo.dev/federation/v2.11"
+        );
+    }
 }

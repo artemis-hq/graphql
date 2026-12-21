@@ -230,9 +230,9 @@ impl ServerBuilder {
             let scalars = std::mem::take(&mut self.scalars);
             sb = sb.resolvers(registry).map_schema_builder(move |mut b| {
                 b = b.incremental_delivery(incremental);
-                for ((_, install), kept) in scalars.into_iter().zip(keep_scalars) {
+                for (reg, kept) in scalars.into_iter().zip(keep_scalars) {
                     if kept {
-                        b = install(&scalar_shared, b);
+                        b = (reg.install)(&scalar_shared, b);
                     }
                 }
                 b
@@ -256,12 +256,12 @@ impl ServerBuilder {
             for doc in docs {
                 sb = sb.add_ast(doc);
             }
-            for ((_, install), kept) in std::mem::take(&mut self.scalars)
+            for (reg, kept) in std::mem::take(&mut self.scalars)
                 .into_iter()
                 .zip(keep_scalars)
             {
                 if kept {
-                    sb = install(shared, sb);
+                    sb = (reg.install)(shared, sb);
                 }
             }
             match sb

@@ -162,6 +162,26 @@ pub(crate) enum SubscribeResolverMake {
 type InstallScalar = Box<dyn FnOnce(&Arc<Shared>, SchemaBuilder) -> SchemaBuilder>;
 type InstallTypeResolver = Box<dyn FnOnce(&mut ResolverRegistry)>;
 
+/// Whether a registered scalar implementation must be declared in the schema
+/// or should be installed only when declared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScalarRegistrationMode {
+    /// The schema must declare the custom scalar
+    /// ([`ServerBuilder::scalar`], [`ServerBuilder::scalar_impl`]).
+    Required,
+    /// Install if the schema declares the custom scalar; silently skip when no
+    /// type with that name is declared ([`ServerBuilder::scalar_if_declared`],
+    /// [`ServerBuilder::scalar_impl_if_declared`]).
+    IfDeclared,
+}
+
+/// A custom scalar coercer registration on [`ServerBuilder`].
+pub(crate) struct ScalarRegistration {
+    pub(crate) name: String,
+    pub(crate) mode: ScalarRegistrationMode,
+    pub(crate) install: InstallScalar,
+}
+
 /// What a field registration is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FieldKind {
@@ -360,8 +380,13 @@ enum SchemaInput {
 ///   `AsyncEntityResolver`).
 /// - **`_impl`** (`resolver_impl`, `query_impl`, `mutation_impl`,
 ///   `list_stream_impl`, `subscription_impl`, `subscription_event_impl`,
-///   `entity_impl`, `type_resolver_impl`, `scalar_impl`, `map_error_impl`):
-///   takes a trait implementation instead of a closure.
+///   `entity_impl`, `type_resolver_impl`, `scalar_impl`,
+///   `scalar_impl_if_declared`, `map_error_impl`): takes a trait
+///   implementation instead of a closure.
+/// - **`_if_declared`** (`scalar_if_declared`, `scalar_impl_if_declared`):
+///   installs the registration only if the schema declares the custom scalar,
+///   silently skipping absent names while still rejecting built-in scalars and
+///   non-scalar type names.
 /// - **`_arc`** (`app_data_arc`): takes an already `Arc`-wrapped typed data
 ///   value (keyed by `TypeId::of::<T>()`, where `T` vs `Arc<T>` cannot be
 ///   disambiguated without annotations). Trait-object setters such as
@@ -388,7 +413,7 @@ pub struct ServerBuilder {
     subscribe_resolvers: Vec<SubscribeRegistration>,
     defaults: Vec<(Target, String)>,
     type_resolvers: Vec<(String, InstallTypeResolver)>,
-    scalars: Vec<(String, InstallScalar)>,
+    scalars: Vec<ScalarRegistration>,
     directives: Vec<(String, Arc<dyn DirectiveWiring>)>,
     entities: Vec<EntityRegistration>,
     loaders: Vec<LoaderFactory>,

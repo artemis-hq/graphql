@@ -612,3 +612,59 @@ fn valid_default_sdl_directives_and_unit_with_ty_override() {
             r#"{"article":{"id":"1","slug":"all-10","summary":"all-10:short"},"tagged":[{"summary":"tagged:short"}],"noopWithExplicitTy":null}"#,
         );
 }
+
+#[derive(SimpleObject, Debug, Clone)]
+#[graphql(key = "id")]
+struct Fed211Item {
+    id: Id,
+    label: Upper,
+}
+
+struct Fed211Query;
+
+#[object]
+impl Fed211Query {
+    fn item(id: Id, label: Upper) -> Fed211Item {
+        Fed211Item { id, label }
+    }
+}
+
+#[test]
+fn federation_v2_11_and_conditional_scalars_with_code_first_macros() {
+    let schema = Schema::builder()
+        .federation(FederationVersion::V2_11)
+        .query(Fed211Query)
+        .build();
+
+    let sdl = schema.to_sdl();
+    assert!(
+        sdl.contains("https://specs.apollo.dev/federation/v2.11"),
+        "{sdl}"
+    );
+
+    let strict = artemis_server::Requirements {
+        scalars: true,
+        ..artemis_server::Requirements::default()
+    };
+
+    // Platform registers `Upper` (overridden by `#[derive(Scalar)]`'s Required
+    // registration) and an unused `DateTime` (skipped silently).
+    let server = Server::builder()
+        .requirements(strict)
+        .scalar_if_declared("DateTime", |v| Ok(v.clone()), |v| Ok(v.clone()))
+        .scalar_if_declared(
+            "Upper",
+            |v| Ok(Value::from(v.as_str().unwrap_or_default().to_lowercase())),
+            |v| Ok(Value::from(v.as_str().unwrap_or_default().to_lowercase())),
+        )
+        .register(schema)
+        .entity_from_representation("Fed211Item")
+        .build()
+        .expect("federation v2.11 code-first schema builds with conditional scalars");
+
+    assert!(server.is_federated());
+    Tester::new(server)
+        .execute_blocking(r#"{ item(id: "1", label: "hello") { id label } }"#)
+        .assert_ok()
+        .assert_data(r#"{"item":{"id":"1","label":"HELLO"}}"#);
+}

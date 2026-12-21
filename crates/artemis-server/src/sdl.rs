@@ -5,8 +5,9 @@
 //! schema so that resolver problems are still reported when the schema
 //! itself has errors: one failed build lists everything.
 
+use std::collections::HashSet;
 use std::hash::{BuildHasher, Hasher};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use artemis_core::Value;
 use artemis_parser as ast;
@@ -63,39 +64,36 @@ pub(crate) struct SdlSource {
     pub(crate) text: String,
 }
 
-/// Read `path`; a directory is read recursively (files ending in
-/// `.graphql`, `.graphqls` or `.gql`, in path order).
-pub(crate) fn read_path(path: &Path, out: &mut Vec<SdlSource>, errors: &mut Vec<Diagnostic>) {
-    let display = path.display().to_string();
-    if path.is_dir() {
-        let mut entries = match std::fs::read_dir(path) {
-            Ok(rd) => rd
-                .filter_map(Result::ok)
-                .map(|e| e.path())
-                .collect::<Vec<_>>(),
-            Err(e) => {
-                errors.push(
-                    Diagnostic::new(
-                        DiagnosticCode::SdlRead,
-                        format!("cannot read directory: {e}"),
-                    )
-                    .at(display),
-                );
-                return;
-            }
-        };
-        entries.sort();
-        for entry in entries {
-            let is_sdl = entry
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| matches!(e, "graphql" | "graphqls" | "gql"));
-            if entry.is_dir() || is_sdl {
-                read_path(&entry, out, errors);
-            }
+fn is_sdl_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| matches!(e, "graphql" | "graphqls" | "gql"))
+}
+
+fn collect_dir_entries(
+    dir_display: &str,
+    entries: impl IntoIterator<Item = std::io::Result<PathBuf>>,
+    errors: &mut Vec<Diagnostic>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for entry in entries {
+        match entry {
+            Ok(path) => paths.push(path),
+            Err(e) => errors.push(
+                Diagnostic::new(
+                    DiagnosticCode::SdlRead,
+                    format!("cannot read directory entry: {e}"),
+                )
+                .at(dir_display.to_owned()),
+            ),
         }
-        return;
     }
+    paths.sort();
+    paths
+}
+
+fn read_sdl_file(path: &Path, out: &mut Vec<SdlSource>, errors: &mut Vec<Diagnostic>) {
+    let display = path.display().to_string();
     match std::fs::read_to_string(path) {
         Ok(text) => out.push(SdlSource {
             name: Some(display),
@@ -109,6 +107,67 @@ pub(crate) fn read_path(path: &Path, out: &mut Vec<SdlSource>, errors: &mut Vec<
             .at(display),
         ),
     }
+}
+
+fn read_dir_recursive(
+    path: &Path,
+    visited_dirs: &mut HashSet<PathBuf>,
+    out: &mut Vec<SdlSource>,
+    errors: &mut Vec<Diagnostic>,
+) {
+    let display = path.display().to_string();
+    match std::fs::canonicalize(path) {
+        Ok(canonical) => {
+            if !visited_dirs.insert(canonical) {
+                return;
+            }
+        }
+        Err(e) => {
+            errors.push(
+                Diagnostic::new(
+                    DiagnosticCode::SdlRead,
+                    format!("cannot resolve directory: {e}"),
+                )
+                .at(display),
+            );
+            return;
+        }
+    }
+    let entries = match std::fs::read_dir(path) {
+        Ok(rd) => collect_dir_entries(&display, rd.map(|res| res.map(|e| e.path())), errors),
+        Err(e) => {
+            errors.push(
+                Diagnostic::new(
+                    DiagnosticCode::SdlRead,
+                    format!("cannot read directory: {e}"),
+                )
+                .at(display),
+            );
+            return;
+        }
+    };
+    for entry in entries {
+        match std::fs::metadata(&entry) {
+            Ok(meta) if meta.is_dir() => read_dir_recursive(&entry, visited_dirs, out, errors),
+            Ok(meta) if meta.is_file() && is_sdl_extension(&entry) => {
+                read_sdl_file(&entry, out, errors);
+            }
+            Err(_) if is_sdl_extension(&entry) => read_sdl_file(&entry, out, errors),
+            Ok(_) | Err(_) => {}
+        }
+    }
+}
+
+/// Read `path`; a directory is read recursively (files ending in
+/// `.graphql`, `.graphqls` or `.gql`, in path order), following symlinked
+/// files and directories while guarding against symlink directory cycles.
+pub(crate) fn read_path(path: &Path, out: &mut Vec<SdlSource>, errors: &mut Vec<Diagnostic>) {
+    if std::fs::metadata(path).is_ok_and(|meta| meta.is_dir()) {
+        let mut visited_dirs = HashSet::new();
+        read_dir_recursive(path, &mut visited_dirs, out, errors);
+        return;
+    }
+    read_sdl_file(path, out, errors);
 }
 
 /// Kind of a named type in the index.
@@ -762,5 +821,44 @@ impl SchemaIndex {
             iter.any(|&span| self.str(span) == interface)
                 .then(|| self.str(t.name))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+    use std::path::PathBuf;
+
+    use crate::diagnostics::{Diagnostic, DiagnosticCode};
+
+    use super::collect_dir_entries;
+
+    #[test]
+    fn collect_dir_entries_records_per_entry_io_errors_and_sorts_valid_paths() {
+        let mut errors: Vec<Diagnostic> = Vec::new();
+        let entries = vec![
+            Ok(PathBuf::from("dir/b.graphql")),
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied")),
+            Ok(PathBuf::from("dir/a.graphql")),
+            Err(io::Error::other("broken entry")),
+        ];
+
+        let paths = collect_dir_entries("dir", entries, &mut errors);
+        assert_eq!(
+            paths,
+            vec![
+                PathBuf::from("dir/a.graphql"),
+                PathBuf::from("dir/b.graphql"),
+            ]
+        );
+        assert_eq!(errors.len(), 2);
+        assert!(errors.iter().all(|d| d.code == DiagnosticCode::SdlRead));
+        assert!(
+            errors
+                .iter()
+                .all(|d| d.coordinate.as_deref() == Some("dir"))
+        );
+        assert!(errors[0].message.contains("denied"), "{}", errors[0]);
+        assert!(errors[1].message.contains("broken entry"), "{}", errors[1]);
     }
 }

@@ -91,3 +91,133 @@ fn runtime_only_federation_and_object_extension() {
         .assert_ok()
         .assert_data(r#"{"ok":true,"version":2}"#);
 }
+
+#[test]
+fn runtime_only_scalar_if_declared_with_code_first_registration() {
+    struct Upper;
+    impl artemis_server::schema::GraphQLType for Upper {
+        fn type_name() -> std::borrow::Cow<'static, str> {
+            std::borrow::Cow::Borrowed("Upper")
+        }
+        fn register(registry: &mut TypeRegistry) {
+            if registry.begin_type("Upper") {
+                registry.register_scalar(ScalarMeta::new("Upper"));
+            }
+        }
+    }
+
+    let upper = |v: &Value| {
+        v.as_str()
+            .map(|s| Value::String(s.to_uppercase()))
+            .ok_or_else(|| artemis_server::Error::new("Upper must be a string"))
+    };
+
+    let schema = Schema::builder()
+        .register_type::<Upper>()
+        .configure(|reg: &mut TypeRegistry| {
+            reg.register_scalar(ScalarMeta::new("Tag"));
+            reg.register_object(
+                ObjectMeta::new("Query")
+                    .field(
+                        FieldMeta::new("shout", TypeRef::non_null(TypeRef::named("Upper"))).arg(
+                            InputValueMeta::new("word", TypeRef::non_null(TypeRef::named("Upper"))),
+                        ),
+                    )
+                    .field(
+                        FieldMeta::new("tag", TypeRef::non_null(TypeRef::named("Tag"))).arg(
+                            InputValueMeta::new("value", TypeRef::non_null(TypeRef::named("Tag"))),
+                        ),
+                    ),
+            );
+            reg.add_registration(|b: artemis_server::ServerBuilder| {
+                b.query("shout", |ctx| ctx.arg::<String>("word"))
+                    .query("tag", |ctx| ctx.arg::<String>("value"))
+            });
+        })
+        .build();
+
+    let strict = artemis_server::Requirements {
+        scalars: true,
+        ..artemis_server::Requirements::default()
+    };
+
+    // Platform bootstrap registers a bundle of conditional scalars BEFORE or AFTER
+    // the code-first `Registration`, without re-parsing SDL.
+    let server = Server::builder()
+        .requirements(strict)
+        .scalar_if_declared("DateTime", |v| Ok(v.clone()), |v| Ok(v.clone()))
+        .scalar_if_declared("Upper", upper, upper)
+        .register(schema)
+        .scalar_if_declared(
+            "Tag",
+            |v| Ok(Value::from(format!("#{}", v.as_str().unwrap_or_default()))),
+            |v| Ok(v.clone()),
+        )
+        .scalar_if_declared("UnusedScalar", |v| Ok(v.clone()), |v| Ok(v.clone()))
+        .build()
+        .expect("code-first Registration works with scalar_if_declared");
+
+    Tester::new(server)
+        .execute_blocking(r#"{ shout(word: "hello") tag(value: "rust") }"#)
+        .assert_ok()
+        .assert_data(r##"{"shout":"HELLO","tag":"#rust"}"##);
+}
+
+#[test]
+fn runtime_only_federation_v2_11_subgraph() {
+    let schema = Schema::builder()
+        .federation(FederationVersion::V2_11)
+        .configure(|reg: &mut TypeRegistry| {
+            reg.register_object(
+                ObjectMeta::new("Product")
+                    .directive(DirectiveMeta::key("sku", None))
+                    .field(FieldMeta::new(
+                        "sku",
+                        TypeRef::non_null(TypeRef::named("ID")),
+                    ))
+                    .field(FieldMeta::new(
+                        "name",
+                        TypeRef::non_null(TypeRef::named("String")),
+                    )),
+            );
+            reg.register_object(ObjectMeta::new("Query").field(FieldMeta::new(
+                "ping",
+                TypeRef::non_null(TypeRef::named("Boolean")),
+            )));
+            reg.add_registration(|b: artemis_server::ServerBuilder| {
+                b.query("ping", |_| Ok(true))
+                    .entity("Product", |_ctx, rep| {
+                        let sku = rep
+                            .get("sku")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned();
+                        Ok(Value::object([
+                            ("sku", Value::from(sku.as_str())),
+                            ("name", Value::from(format!("Product {sku}"))),
+                        ]))
+                    })
+            });
+        })
+        .build();
+
+    let sdl = schema.to_sdl();
+    assert!(
+        sdl.contains("https://specs.apollo.dev/federation/v2.11"),
+        "{sdl}"
+    );
+
+    let server = schema
+        .into_server_builder()
+        .build()
+        .expect("valid federation v2.11 subgraph");
+    assert!(server.is_federated());
+
+    let tester = Tester::new(server);
+    tester
+        .execute_blocking(
+            r#"{ _entities(representations: [{ __typename: "Product", sku: "A1" }]) { ... on Product { sku name } } }"#,
+        )
+        .assert_ok()
+        .assert_data(r#"{"_entities":[{"sku":"A1","name":"Product A1"}]}"#);
+}
