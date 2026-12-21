@@ -10,9 +10,10 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
+use artemis_core::cache_control::record_entity_cache_hint;
 use artemis_core::{
-    BoxFuture, FieldError, FieldResolver, LocalContext, LocalContextTree, OrderedMap, PathSegment,
-    RequestData, ResolveContext, ResolveFuture, ResolvedListBuilder, ResolvedValue,
+    BoxFuture, CacheHint, FieldError, FieldResolver, LocalContext, LocalContextTree, OrderedMap,
+    PathSegment, RequestData, ResolveContext, ResolveFuture, ResolvedListBuilder, ResolvedValue,
     ResponseHeaderSink, ResponseHeadersHandle, ScalarCoercer, Schema, SelectionSetLookahead, Value,
 };
 use artemis_parser as ast;
@@ -163,6 +164,35 @@ impl<'a> EntityContext<'a> {
     pub fn response_headers_handle(&self) -> ResponseHeadersHandle {
         self.response_headers.handle()
     }
+
+    /// Set a dynamic cache control hint for this batch's entities, mirroring
+    /// Apollo Server's `info.cacheControl.setCacheHint({ maxAge, scope })`.
+    ///
+    /// The hint applies to every `_entities` item whose representation has
+    /// this batch's `__typename` ([`type_name`](Self::type_name)) under this
+    /// `_entities` response key: each `Some` component (`max_age`, `scope`)
+    /// *replaces* the entity type's static `@cacheControl` (or default)
+    /// component, while `None` leaves it intact. Because one batch serves all
+    /// of its type's representations, repeated calls within a batch combine
+    /// conservatively (`min` `max_age`, `PRIVATE` wins over `PUBLIC`) rather
+    /// than last-write-wins, so one representation's stricter hint is never
+    /// relaxed by another's. Entities of other types in the same request keep
+    /// their own policies.
+    ///
+    /// A no-op when [`artemis_core::CacheControlInstrumentation`] is not
+    /// installed (a single request-data lookup) and on mutations and
+    /// subscriptions.
+    #[inline]
+    pub fn set_cache_hint(&self, hint: CacheHint) {
+        let response_name = self
+            .field_node
+            .alias
+            .as_ref()
+            .unwrap_or(&self.field_node.name)
+            .as_str();
+        record_entity_cache_hint(self.data, response_name, self.type_name, hint);
+    }
+
     /// Look up request-scoped data by type.
     pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
         self.data.get::<T>()

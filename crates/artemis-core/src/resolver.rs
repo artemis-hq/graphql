@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 
 use artemis_parser as ast;
 
+use crate::cache_control::{CacheHint, record_dynamic_cache_hint};
 use crate::error::{ErrorSink, FieldError, PathSegment};
 use crate::headers::{ResponseHeaderSink, ResponseHeadersHandle};
 use crate::incremental::list_stream::{
@@ -348,6 +349,28 @@ impl<'a> ResolveContext<'a> {
         self.response_headers.handle()
     }
 
+    /// Set a dynamic cache control hint for this field, mirroring Apollo
+    /// Server's `info.cacheControl.setCacheHint({ maxAge, scope })`.
+    ///
+    /// Each `Some` component (`max_age`, `scope`) *replaces* this field's
+    /// static `@cacheControl` (or default) component, so it may raise `maxAge`
+    /// or relax `scope` to `PUBLIC` as well as tighten them; `None` leaves the
+    /// component intact. Repeated calls on the same field path are
+    /// last-write-wins per provided component. The overridden field policy
+    /// then restricts the overall response policy like any other field
+    /// (`min` `maxAge`, `PRIVATE` wins over `PUBLIC`), so it never loosens the
+    /// response past another field's hint. In a list, each item is its own
+    /// field path.
+    ///
+    /// A no-op when
+    /// [`CacheControlInstrumentation`](crate::CacheControlInstrumentation) is
+    /// not installed (a single request-data lookup) and on mutations,
+    /// subscriptions, and incremental (`@defer` / `@stream`) executions.
+    #[inline]
+    pub fn set_cache_hint(&self, hint: CacheHint) {
+        record_dynamic_cache_hint(self.data, None, || self.path, hint);
+    }
+
     /// Report an additional error located at this field, at the response path
     /// of this field extended by `relative_path`.
     ///
@@ -643,6 +666,18 @@ impl<'a> OwnedResolveContext<'a> {
     #[inline]
     pub fn response_headers_handle(&self) -> ResponseHeadersHandle {
         self.exec.response_headers.handle()
+    }
+
+    /// Set a dynamic cache control hint for this field (see
+    /// [`ResolveContext::set_cache_hint`]).
+    #[inline]
+    pub fn set_cache_hint(&self, hint: CacheHint) {
+        record_dynamic_cache_hint(
+            self.exec.data,
+            Some(self.exec.execution_id),
+            || self.path(),
+            hint,
+        );
     }
 
     /// Borrow a [`ResolveContext`] referencing the fields owned by `self`.

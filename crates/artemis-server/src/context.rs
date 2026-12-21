@@ -30,9 +30,9 @@ use std::task::{Context, Poll};
 use std::time::{Duration, Instant};
 
 use artemis_core::{
-    BatchDispatcher, BoxFuture, Cancellation, FieldDef, LocalContext, ObjectType, OrderedMap,
-    OwnedResolveContext, PathSegment, RequestData, ResolveContext, ResponseHeadersHandle, Schema,
-    SelectionSetLookahead, Value,
+    BatchDispatcher, BoxFuture, CacheHint, Cancellation, FieldDef, LocalContext, ObjectType,
+    OrderedMap, OwnedResolveContext, PathSegment, RequestData, ResolveContext,
+    ResponseHeadersHandle, Schema, SelectionSetLookahead, Value,
 };
 use artemis_dataloader::{BatchLoader, DataLoader};
 use artemis_federation::EntityContext;
@@ -731,6 +731,14 @@ impl<'a> CtxInner<'a> {
     }
 
     #[inline]
+    fn set_cache_hint(&self, hint: CacheHint) {
+        match self {
+            Self::Borrowed(c) => c.set_cache_hint(hint),
+            Self::Owned(c) => c.set_cache_hint(hint),
+        }
+    }
+
+    #[inline]
     fn selection_set(&self) -> SelectionSetLookahead<'a> {
         match self {
             Self::Borrowed(c) => c.selection_set(),
@@ -1135,6 +1143,22 @@ impl<'a> Ctx<'a> {
         self.inner.response_headers_handle()
     }
 
+    /// Set a dynamic cache control hint for this field, mirroring Apollo
+    /// Server's `info.cacheControl.setCacheHint({ maxAge, scope })`.
+    ///
+    /// Same semantics as [`ResolveContext::set_cache_hint`]: each `Some`
+    /// component *replaces* this field's static (or default) component (so it
+    /// may raise `maxAge`), repeated calls on one field path are
+    /// last-write-wins per component, and the overridden field policy then
+    /// restricts the overall response policy like any other field.
+    ///
+    /// A no-op when [`crate::CacheControlInstrumentation`] is not installed
+    /// and on mutations, subscriptions, and incremental executions.
+    #[inline]
+    pub fn set_cache_hint(&self, hint: CacheHint) {
+        self.inner.set_cache_hint(hint);
+    }
+
     /// The underlying `artemis-core` context.
     #[inline]
     pub fn resolve_context(&self) -> ResolveContext<'_> {
@@ -1412,6 +1436,21 @@ impl<'a> EntityCtx<'a> {
     #[inline]
     pub fn response_headers(&self) -> ResponseHeadersHandle {
         self.inner.response_headers_handle()
+    }
+
+    /// Set a dynamic cache control hint for this batch's entities.
+    ///
+    /// Same semantics as [`EntityContext::set_cache_hint`]: the hint replaces
+    /// the static (or default) components of every `_entities` item of this
+    /// batch's type under this response key, and repeated calls within one
+    /// batch combine conservatively (`min` `max_age`, `PRIVATE` wins over
+    /// `PUBLIC`).
+    ///
+    /// A no-op when [`crate::CacheControlInstrumentation`] is not installed
+    /// and on mutations and subscriptions.
+    #[inline]
+    pub fn set_cache_hint(&self, hint: CacheHint) {
+        self.inner.set_cache_hint(hint);
     }
 
     /// Cooperative cancellation and deadline handle for this request, if a
