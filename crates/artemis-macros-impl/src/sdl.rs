@@ -1138,8 +1138,8 @@ type ConfigCache = Mutex<CacheTable<ConfigKey, FileStamp, Option<Arc<[String]>>>
 type CrateConfig = (Option<Arc<[String]>>, Arc<PathBuf>);
 
 /// `schema` from `[package.metadata.artemis]` in `<dir>/Cargo.toml`: a
-/// string or a single-line array of strings. Cached per process while
-/// Cargo.toml's stamp is unchanged (a long-lived proc-macro server, such
+/// string or a (single- or multi-line) array of strings. Cached per process
+/// while Cargo.toml's stamp is unchanged (a long-lived proc-macro server, such
 /// as rust-analyzer's, sees edits).
 fn crate_schema(manifest_dir: &Path) -> Result<CrateConfig, String> {
     static CONFIG: OnceLock<ConfigCache> = OnceLock::new();
@@ -1251,68 +1251,331 @@ fn crate_schema_with(
     Ok((found, manifest_path))
 }
 
+/// Parse a TOML `[table]` header line (excluding `[[array_of_tables]]`),
+/// ignoring trailing `#` comments.
+fn parse_table_header(trimmed: &str) -> Option<&str> {
+    if !trimmed.starts_with('[') || trimmed.starts_with("[[") {
+        return None;
+    }
+    let close = trimmed.find(']')?;
+    let after = trimmed[close + 1..].trim_start();
+    if !after.is_empty() && !after.starts_with('#') {
+        return None;
+    }
+    Some(trimmed[1..close].trim())
+}
+
+/// Skip ASCII horizontal whitespace (`' '` and `'\t'`).
+fn skip_hws(s: &str) -> &str {
+    s.trim_start_matches([' ', '\t'])
+}
+
+/// Skip whitespace (including newlines) and `# ...` comments.
+fn skip_ws_and_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start_matches([' ', '\t', '\n', '\r']);
+        if let Some(comment) = s.strip_prefix('#') {
+            match comment.find('\n') {
+                Some(nl) => s = &comment[nl + 1..],
+                None => return "",
+            }
+        } else {
+            return s;
+        }
+    }
+}
+
+/// Ensure nothing except horizontal whitespace or a `#` comment follows a
+/// parsed value on the same line.
+fn check_line_trailer(rest: &str) -> Result<(), String> {
+    let line = rest.split(['\n', '\r']).next().unwrap_or(rest);
+    let trailer = skip_hws(line);
+    if trailer.is_empty() || trailer.starts_with('#') {
+        Ok(())
+    } else {
+        Err(format!(
+            "[package.metadata.artemis] schema has unexpected trailing token `{}`",
+            trailer.trim_end()
+        ))
+    }
+}
+
+/// Parse a single-line TOML basic string (`"..."`) starting at the opening `"`.
+fn parse_basic_string(input: &str) -> Result<(String, &str), String> {
+    let body = input
+        .strip_prefix('"')
+        .expect("caller verified leading double quote");
+    let mut out = String::new();
+    let mut chars = body.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '"' => return Ok((out, &body[idx + 1..])),
+            '\\' => match chars.next() {
+                Some((_, '"')) => out.push('"'),
+                Some((_, '\\')) => out.push('\\'),
+                Some((_, 'n')) => out.push('\n'),
+                Some((_, 'r')) => out.push('\r'),
+                Some((_, 't')) => out.push('\t'),
+                Some((_, other)) => {
+                    return Err(format!(
+                        "[package.metadata.artemis] schema has unsupported escape sequence `\\{other}`"
+                    ));
+                }
+                None => {
+                    return Err(
+                        "[package.metadata.artemis] schema has an unterminated string".to_owned(),
+                    );
+                }
+            },
+            '\n' | '\r' => {
+                return Err(
+                    "[package.metadata.artemis] schema has an unterminated string".to_owned(),
+                );
+            }
+            c => out.push(c),
+        }
+    }
+    Err("[package.metadata.artemis] schema has an unterminated string".to_owned())
+}
+
+/// Parse a single-line TOML literal string (`'...'`) starting at the opening `'`.
+fn parse_literal_string(input: &str) -> Result<(String, &str), String> {
+    let body = input
+        .strip_prefix('\'')
+        .expect("caller verified leading single quote");
+    for (idx, ch) in body.char_indices() {
+        match ch {
+            '\'' => return Ok((body[..idx].to_owned(), &body[idx + 1..])),
+            '\n' | '\r' => {
+                return Err(
+                    "[package.metadata.artemis] schema has an unterminated literal string"
+                        .to_owned(),
+                );
+            }
+            _ => {}
+        }
+    }
+    Err("[package.metadata.artemis] schema has an unterminated literal string".to_owned())
+}
+
+/// Explicit state of the TOML string-array parser for `[package.metadata.artemis] schema`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArrayParseState {
+    /// Before the first element: expects a string or `]`.
+    Start,
+    /// After a `,`: expects another string or `]` (trailing comma).
+    ExpectElemOrClose,
+    /// After a string element: expects `,` or `]`.
+    ExpectCommaOrClose,
+}
+
+/// Next token class observed by the TOML string-array parser after skipping
+/// whitespace and `#` comments.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArrayToken {
+    Eof,
+    CloseBracket,
+    Comma,
+    BasicString,
+    LiteralString,
+    Other,
+}
+
+/// Pure transition action for the TOML string-array parser.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ArrayStep {
+    Finish,
+    ConsumeComma(ArrayParseState),
+    ParseBasicString(ArrayParseState),
+    ParseLiteralString(ArrayParseState),
+    ErrUnterminated,
+    ErrUnexpectedComma,
+    ErrMissingComma,
+    ErrNonStringElement,
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+const fn array_parse_transition(state: ArrayParseState, token: ArrayToken) -> ArrayStep {
+    match state {
+        ArrayParseState::Start | ArrayParseState::ExpectElemOrClose => match token {
+            ArrayToken::Eof => ArrayStep::ErrUnterminated,
+            ArrayToken::CloseBracket => ArrayStep::Finish,
+            ArrayToken::Comma => ArrayStep::ErrUnexpectedComma,
+            ArrayToken::BasicString => {
+                ArrayStep::ParseBasicString(ArrayParseState::ExpectCommaOrClose)
+            }
+            ArrayToken::LiteralString => {
+                ArrayStep::ParseLiteralString(ArrayParseState::ExpectCommaOrClose)
+            }
+            ArrayToken::Other => ArrayStep::ErrNonStringElement,
+        },
+        ArrayParseState::ExpectCommaOrClose => match token {
+            ArrayToken::Eof => ArrayStep::ErrUnterminated,
+            ArrayToken::CloseBracket => ArrayStep::Finish,
+            ArrayToken::Comma => ArrayStep::ConsumeComma(ArrayParseState::ExpectElemOrClose),
+            ArrayToken::BasicString | ArrayToken::LiteralString => ArrayStep::ErrMissingComma,
+            ArrayToken::Other => ArrayStep::ErrNonStringElement,
+        },
+    }
+}
+
+/// Extract a short offending token snippet for diagnostics.
+fn token_snippet(s: &str) -> &str {
+    let end = s
+        .find([' ', '\t', '\n', '\r', ',', ']', '#'])
+        .unwrap_or(s.len());
+    let tok = &s[..end];
+    if tok.is_empty() {
+        s.chars().next().map_or("", |c| &s[..c.len_utf8()])
+    } else {
+        tok
+    }
+}
+
+/// Parse a single- or multi-line TOML array of strings starting immediately
+/// after `[`.
+fn parse_string_array(mut rest: &str) -> Result<Vec<String>, String> {
+    let mut items = Vec::new();
+    let mut state = ArrayParseState::Start;
+    loop {
+        rest = skip_ws_and_comments(rest);
+        let token = match rest.as_bytes().first().copied() {
+            None => ArrayToken::Eof,
+            Some(b']') => ArrayToken::CloseBracket,
+            Some(b',') => ArrayToken::Comma,
+            Some(b'"') => ArrayToken::BasicString,
+            Some(b'\'') => ArrayToken::LiteralString,
+            Some(_) => ArrayToken::Other,
+        };
+        match array_parse_transition(state, token) {
+            ArrayStep::Finish => {
+                check_line_trailer(&rest[1..])?;
+                if items.is_empty() {
+                    return Err(
+                        "[package.metadata.artemis] schema array must not be empty".to_owned()
+                    );
+                }
+                return Ok(items);
+            }
+            ArrayStep::ConsumeComma(next) => {
+                rest = &rest[1..];
+                state = next;
+            }
+            ArrayStep::ParseBasicString(next) => {
+                let (s, after) = parse_basic_string(rest)?;
+                items.push(s);
+                rest = after;
+                state = next;
+            }
+            ArrayStep::ParseLiteralString(next) => {
+                let (s, after) = parse_literal_string(rest)?;
+                items.push(s);
+                rest = after;
+                state = next;
+            }
+            ArrayStep::ErrUnterminated => {
+                return Err(
+                    "[package.metadata.artemis] schema array is unterminated (missing closing `]`)"
+                        .to_owned(),
+                );
+            }
+            ArrayStep::ErrUnexpectedComma => {
+                return Err("[package.metadata.artemis] schema array has unexpected `,`".to_owned());
+            }
+            ArrayStep::ErrMissingComma => {
+                return Err(
+                    "[package.metadata.artemis] schema array is missing `,` between elements"
+                        .to_owned(),
+                );
+            }
+            ArrayStep::ErrNonStringElement => {
+                let tok = token_snippet(rest);
+                if tok.starts_with('[') {
+                    return Err(format!(
+                        "[package.metadata.artemis] schema array is unterminated or contains \
+                         non-string element `{tok}`"
+                    ));
+                }
+                return Err(format!(
+                    "[package.metadata.artemis] schema array elements must be strings, found `{tok}`"
+                ));
+            }
+        }
+    }
+}
+
+/// Parse the RHS of `schema = ...` from `toml` starting right after `=`.
+fn parse_schema_value(input: &str) -> Result<Vec<String>, String> {
+    let rest = skip_hws(input);
+    match rest.as_bytes().first().copied() {
+        Some(b'"') => {
+            let (s, after) = parse_basic_string(rest)?;
+            check_line_trailer(after)?;
+            Ok(vec![s])
+        }
+        Some(b'\'') => {
+            let (s, after) = parse_literal_string(rest)?;
+            check_line_trailer(after)?;
+            Ok(vec![s])
+        }
+        Some(b'[') => parse_string_array(&rest[1..]),
+        None | Some(b'\n' | b'\r' | b'#') => Err(
+            "[package.metadata.artemis] schema must be a string or an array of strings, \
+             found empty value"
+                .to_owned(),
+        ),
+        Some(_) => {
+            let line = rest.split(['\n', '\r']).next().unwrap_or(rest).trim_end();
+            Err(format!(
+                "[package.metadata.artemis] schema must be a string or an array of strings, \
+                 found `{line}`"
+            ))
+        }
+    }
+}
+
 /// The `schema` key of the `[package.metadata.artemis]` table of a
-/// Cargo.toml (a deliberately small reader: a basic string or a one-line
-/// array of basic strings).
+/// Cargo.toml: a basic or literal string, or a single- or multi-line array of
+/// strings (with `#` comments and trailing commas).
 ///
 /// ```
 /// use artemis_macros_impl::sdl::parse_crate_config;
 /// let toml = "[package]\nname = \"x\"\n\n[package.metadata.artemis]\nschema = \"schema/app.graphql\"\n";
 /// assert_eq!(parse_crate_config(toml).unwrap(), Some(vec!["schema/app.graphql".to_owned()]));
-/// let toml = "[package.metadata.artemis]\nschema = [\"a.graphql\", \"b/\"] # two\n";
+/// let toml = "[package.metadata.artemis]\nschema = [\n  \"a.graphql\", # comment\n  'b/',\n]\n";
 /// assert_eq!(parse_crate_config(toml).unwrap().unwrap().len(), 2);
 /// assert_eq!(parse_crate_config("[package]\n").unwrap(), None);
 /// ```
 pub fn parse_crate_config(toml: &str) -> Result<Option<Vec<String>>, String> {
     let mut in_table = false;
-    for line in toml.lines() {
-        let line = line.trim();
-        if line.starts_with('[') {
-            in_table = line.trim_end_matches(|c: char| c != ']') == "[package.metadata.artemis]";
+    let mut offset = 0usize;
+    for raw_line in toml.split_inclusive('\n') {
+        let line_start = offset;
+        offset += raw_line.len();
+        let line = raw_line.trim_end_matches(['\n', '\r']);
+        let leading_ws = line.len() - line.trim_start_matches([' ', '\t']).len();
+        let trimmed = &line[leading_ws..];
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if trimmed.starts_with("[[") {
+            in_table = false;
+            continue;
+        }
+        if let Some(header) = parse_table_header(trimmed) {
+            in_table = header == "package.metadata.artemis";
             continue;
         }
         if !in_table {
             continue;
         }
-        let Some((key, value)) = line.split_once('=') else {
-            continue;
-        };
-        if key.trim() != "schema" {
-            continue;
-        }
-        let value = value.trim();
-        let bad = || {
-            format!(
-                "[package.metadata.artemis] schema must be a string or a one-line array of \
-                 strings, found `{value}`"
-            )
-        };
-        let strings = |s: &str| -> Option<Vec<String>> {
-            let mut out = Vec::new();
-            let mut rest = s.trim();
-            while let Some(r) = rest.strip_prefix('"') {
-                let end = r.find('"')?;
-                out.push(r[..end].to_owned());
-                rest = r[end + 1..]
-                    .trim_start()
-                    .trim_start_matches(',')
-                    .trim_start();
+        if let Some(eq_rel) = trimmed.find('=') {
+            let key = trimmed[..eq_rel].trim();
+            if key == "schema" {
+                let value_start = line_start + leading_ws + eq_rel + 1;
+                return parse_schema_value(&toml[value_start..]).map(Some);
             }
-            (rest.is_empty() || rest.starts_with('#')).then_some(out)
-        };
-        if let Some(inner) = value.strip_prefix('[') {
-            let end = inner.rfind(']').ok_or_else(bad)?;
-            let items = strings(&inner[..end]).ok_or_else(bad)?;
-            if items.is_empty() {
-                return Err(bad());
-            }
-            return Ok(Some(items));
         }
-        let items = strings(value).ok_or_else(bad)?;
-        return match items.len() {
-            1 => Ok(Some(items)),
-            _ => Err(bad()),
-        };
     }
     Ok(None)
 }
@@ -1367,20 +1630,39 @@ fn collect_with_meta(
     }
 }
 
-type Stamp = Arc<[(PathBuf, FileStamp)]>;
+/// Verified stamp of a cached schema entry: separates file-only configs
+/// (validated via zero-allocation per-file `stat`) from directory configs
+/// (re-enumerated on every lookup and post-read check so adding or removing a
+/// `.graphql`/`.graphqls`/`.gql` file always invalidates the cache).
+#[derive(Clone, PartialEq, Eq, Debug)]
+enum SchemaStamp {
+    FilesOnly(Arc<[(PathBuf, FileStamp)]>),
+    WithDirectories(Arc<[(PathBuf, FileStamp)]>),
+}
+
+impl SchemaStamp {
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn entries(&self) -> &[(PathBuf, FileStamp)] {
+        match self {
+            Self::FilesOnly(entries) | Self::WithDirectories(entries) => entries,
+        }
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    const fn has_directories(&self) -> bool {
+        match self {
+            Self::FilesOnly(_) => false,
+            Self::WithDirectories(_) => true,
+        }
+    }
+}
 
 struct SchemaKey {
     manifest_dir: PathBuf,
     paths: Vec<String>,
 }
 
-#[derive(Clone)]
-struct SchemaValue {
-    has_dir: bool,
-    schema: Schema,
-}
-
-type SchemaCache = Mutex<CacheTable<SchemaKey, Stamp, SchemaValue>>;
+type SchemaCache = Mutex<CacheTable<SchemaKey, SchemaStamp, Schema>>;
 
 /// Load and index `paths` (relative to `manifest_dir`), reusing the index
 /// of an earlier expansion in the same compilation while no file changed.
@@ -1403,7 +1685,7 @@ fn lookup_schema_slot(
     cache: &SchemaCache,
     manifest_dir: &Path,
     paths: &[String],
-) -> (u64, Option<(bool, Stamp, Schema)>) {
+) -> (u64, Option<(SchemaStamp, Schema)>) {
     let table = lock_cache(cache);
     if let Some(slot) = table
         .entries
@@ -1412,9 +1694,7 @@ fn lookup_schema_slot(
     {
         let cached = match &slot.state {
             SlotState::Empty => None,
-            SlotState::Ready { stamp, value } => {
-                Some((value.has_dir, Arc::clone(stamp), value.schema.clone()))
-            }
+            SlotState::Ready { stamp, value } => Some((stamp.clone(), value.clone())),
         };
         (slot.generation, cached)
     } else {
@@ -1428,7 +1708,7 @@ fn commit_schema_slot(
     paths: &[String],
     observed_gen: u64,
     event: CommitEvent,
-    payload: Option<(Stamp, SchemaValue)>,
+    payload: Option<(SchemaStamp, Schema)>,
 ) {
     let mut table = lock_cache(cache);
     table.apply_commit(
@@ -1557,7 +1837,7 @@ fn load_cached_with(
     // Fast path: for file-only entries, verify each cached file's stamp
     // with one `metadata` call and zero path/Vec/String allocations.
     let (observed_gen, cached) = lookup_schema_slot(cache, manifest_dir, paths);
-    if let Some((false, ref stamp, ref schema)) = cached
+    if let Some((SchemaStamp::FilesOnly(ref stamp), ref schema)) = cached
         && check_file_only_stamp_hit(stamp, &mut regular_stat) == LookupOutcome::Hit
     {
         return Ok(schema.clone());
@@ -1583,10 +1863,15 @@ fn load_cached_with(
         .iter()
         .map(|(p, s)| s.map(|fs| (p.clone(), fs)))
         .collect();
-    if let Some((_, ref cached_stamp, ref schema)) = cached {
+    if let Some((ref cached_stamp, ref schema)) = cached {
         let stamp_match = match &pre_stamps {
             None => StampMatch::Unavailable,
-            Some(ps) if cached_stamp.as_ref() == ps.as_slice() => StampMatch::Matched,
+            Some(ps)
+                if cached_stamp.has_directories() == collected.saw_dir
+                    && cached_stamp.entries() == ps.as_slice() =>
+            {
+                StampMatch::Matched
+            }
             Some(_) => StampMatch::Mismatched,
         };
         if check_cached_hit(SlotStatus::Ready, stamp_match) == LookupOutcome::Hit {
@@ -1609,15 +1894,33 @@ fn load_cached_with(
         }
     };
 
-    // Post-read stamp verification: only cache if every read file still has
-    // the exact same valid stamp as before reading (prevents TOCTOU pairs).
-    let post_stamps: Option<Vec<(PathBuf, FileStamp)>> = collected
-        .stamped
-        .iter()
-        .map(|(p, _)| regular_stat(p).map(|fs| (p.clone(), fs)))
-        .collect();
+    // Post-read stamp verification: only cache if every read file (and for
+    // directories, the entire sorted directory enumeration) still has the exact
+    // same valid stamps as before reading (prevents TOCTOU pairs, including a
+    // file added or removed concurrently during read).
+    let (post_stamps, post_saw_dir): (Option<Vec<(PathBuf, FileStamp)>>, bool) =
+        if collected.saw_dir {
+            match collect_schema_files(manifest_dir, paths, &mut collect) {
+                Ok(post) => {
+                    let stamps = post
+                        .stamped
+                        .into_iter()
+                        .map(|(p, s)| s.map(|fs| (p, fs)))
+                        .collect();
+                    (stamps, post.saw_dir)
+                }
+                Err(_) => (None, false),
+            }
+        } else {
+            let stamps = collected
+                .stamped
+                .iter()
+                .map(|(p, _)| regular_stat(p).map(|fs| (p.clone(), fs)))
+                .collect();
+            (stamps, false)
+        };
     let stamps_equal = match (&pre_stamps, &post_stamps) {
-        (Some(pre), Some(post)) => pre == post,
+        (Some(pre), Some(post)) => post_saw_dir == collected.saw_dir && pre == post,
         _ => false,
     };
     let verdict = verify_read_stamp(pre_stamps.is_some(), post_stamps.is_some(), stamps_equal);
@@ -1628,16 +1931,14 @@ fn load_cached_with(
         files: Arc::new(files),
     };
     let (event, payload) = match (verdict, pre_stamps) {
-        (StampVerdict::Consistent, Some(verified)) => (
-            CommitEvent::StoreConsistent,
-            Some((
-                Arc::from(verified),
-                SchemaValue {
-                    has_dir: collected.saw_dir,
-                    schema: schema.clone(),
-                },
-            )),
-        ),
+        (StampVerdict::Consistent, Some(verified)) => {
+            let stamp = if collected.saw_dir {
+                SchemaStamp::WithDirectories(Arc::from(verified))
+            } else {
+                SchemaStamp::FilesOnly(Arc::from(verified))
+            };
+            (CommitEvent::StoreConsistent, Some((stamp, schema.clone())))
+        }
         _ => (CommitEvent::StoreUncacheable, None),
     };
     commit_schema_slot(cache, manifest_dir, paths, observed_gen, event, payload);
@@ -2203,5 +2504,318 @@ mod tests {
             Some((1, 99)),
         );
         assert!(table.entries.iter().all(|e| e.key != 1));
+    }
+
+    #[test]
+    fn parse_crate_config_single_line_and_literal_strings() {
+        let basic = "[package]\nname = \"x\"\n\n[package.metadata.artemis]\nschema = \"schema/app.graphql\"\n";
+        assert_eq!(
+            parse_crate_config(basic).unwrap(),
+            Some(vec!["schema/app.graphql".to_owned()])
+        );
+
+        let with_comment =
+            "[package.metadata.artemis] # config\nschema = \"schema/#v1/app.graphql\" # inline\n";
+        assert_eq!(
+            parse_crate_config(with_comment).unwrap(),
+            Some(vec!["schema/#v1/app.graphql".to_owned()])
+        );
+
+        let literal = "[package.metadata.artemis]\nschema = 'schema/app.graphql'\n";
+        assert_eq!(
+            parse_crate_config(literal).unwrap(),
+            Some(vec!["schema/app.graphql".to_owned()])
+        );
+
+        let literal_backslash =
+            "[package.metadata.artemis]\nschema = 'schema\\app.graphql' # win\n";
+        assert_eq!(
+            parse_crate_config(literal_backslash).unwrap(),
+            Some(vec!["schema\\app.graphql".to_owned()])
+        );
+
+        let escaped = "[package.metadata.artemis]\nschema = \"dir\\\\\\\"a\\\".graphql\"\n";
+        assert_eq!(
+            parse_crate_config(escaped).unwrap(),
+            Some(vec!["dir\\\"a\".graphql".to_owned()])
+        );
+
+        assert_eq!(
+            parse_crate_config("[package]\nname = \"x\"\n").unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_crate_config("[package.metadata.artemis.sub]\nschema = \"ignored.graphql\"\n")
+                .unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_crate_config_single_and_multiline_arrays() {
+        let single_line = "[package.metadata.artemis]\nschema = [\"a.graphql\", 'b/'] # two\n";
+        assert_eq!(
+            parse_crate_config(single_line).unwrap(),
+            Some(vec!["a.graphql".to_owned(), "b/".to_owned()])
+        );
+
+        let single_line_trailing = "[package.metadata.artemis]\nschema = ['a.graphql',]\n";
+        assert_eq!(
+            parse_crate_config(single_line_trailing).unwrap(),
+            Some(vec!["a.graphql".to_owned()])
+        );
+
+        let multi_line = "\
+[package]
+name = \"demo\"
+
+[package.metadata.artemis]
+schema = [
+    # base schema
+    \"schema/globals.graphqls\", # inline comment with ]
+    'schema/subgraph/', # trailing comma below
+] # closing comment
+
+[dependencies]
+";
+        assert_eq!(
+            parse_crate_config(multi_line).unwrap(),
+            Some(vec![
+                "schema/globals.graphqls".to_owned(),
+                "schema/subgraph/".to_owned(),
+            ])
+        );
+
+        let multi_line_no_trailing_crlf = "[package.metadata.artemis]\r\nschema = [\r\n  \"a].graphql\",\r\n  'b#1.graphql'\r\n]\r\n";
+        assert_eq!(
+            parse_crate_config(multi_line_no_trailing_crlf).unwrap(),
+            Some(vec!["a].graphql".to_owned(), "b#1.graphql".to_owned()])
+        );
+    }
+
+    #[test]
+    fn parse_crate_config_rejects_malformed_and_unterminated() {
+        // Unterminated array at EOF
+        let unterminated_eof = "[package.metadata.artemis]\nschema = [\n  \"a.graphql\",\n";
+        let err = parse_crate_config(unterminated_eof).unwrap_err();
+        assert!(err.contains("unterminated"), "{err}");
+
+        // Unterminated array before next table header
+        let unterminated_section =
+            "[package.metadata.artemis]\nschema = [\n  \"a.graphql\",\n[dependencies]\n";
+        let err = parse_crate_config(unterminated_section).unwrap_err();
+        assert!(err.contains("unterminated"), "{err}");
+
+        // Non-string array elements
+        let non_string_int = "[package.metadata.artemis]\nschema = [\"a.graphql\", 123]\n";
+        let err = parse_crate_config(non_string_int).unwrap_err();
+        assert!(
+            err.contains("must be strings") && err.contains("123"),
+            "{err}"
+        );
+
+        let non_string_bool = "[package.metadata.artemis]\nschema = [true]\n";
+        let err = parse_crate_config(non_string_bool).unwrap_err();
+        assert!(
+            err.contains("must be strings") && err.contains("true"),
+            "{err}"
+        );
+
+        // Empty array
+        let empty = "[package.metadata.artemis]\nschema = [\n  # nothing here\n]\n";
+        let err = parse_crate_config(empty).unwrap_err();
+        assert!(err.contains("empty"), "{err}");
+
+        // Missing comma between elements
+        let missing_comma = "[package.metadata.artemis]\nschema = [\"a.graphql\" \"b.graphql\"]\n";
+        let err = parse_crate_config(missing_comma).unwrap_err();
+        assert!(err.contains("missing `,`"), "{err}");
+
+        // Leading or double comma
+        let leading_comma = "[package.metadata.artemis]\nschema = [, \"a.graphql\"]\n";
+        assert!(parse_crate_config(leading_comma).is_err());
+
+        let double_comma =
+            "[package.metadata.artemis]\nschema = [\"a.graphql\", , \"b.graphql\"]\n";
+        assert!(parse_crate_config(double_comma).is_err());
+
+        // Unterminated strings
+        assert!(parse_crate_config("[package.metadata.artemis]\nschema = \"a.graphql\n").is_err());
+        assert!(parse_crate_config("[package.metadata.artemis]\nschema = 'a.graphql\n").is_err());
+        assert!(parse_crate_config("[package.metadata.artemis]\nschema = ['a.graphql]\n").is_err());
+
+        // Non-string scalar & trailing garbage
+        assert!(parse_crate_config("[package.metadata.artemis]\nschema = 123\n").is_err());
+        assert!(parse_crate_config("[package.metadata.artemis]\nschema = \n").is_err());
+        assert!(
+            parse_crate_config("[package.metadata.artemis]\nschema = \"a.graphql\" extra\n")
+                .is_err()
+        );
+        assert!(
+            parse_crate_config("[package.metadata.artemis]\nschema = [\"a.graphql\"] extra\n")
+                .is_err()
+        );
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(tag: &str) -> Self {
+            static COUNTER: AtomicUsize = AtomicUsize::new(0);
+            let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "artemis-sdl-cache-{tag}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn directory_cache_detects_added_and_removed_sdl_files() {
+        let tmp = TempDir::new("dir-add-remove");
+        let schema_dir = tmp.path().join("schema");
+        let nested_dir = schema_dir.join("sub");
+        std::fs::create_dir_all(&nested_dir).unwrap();
+        std::fs::write(
+            schema_dir.join("a.graphql"),
+            "type Query { hello: String! }",
+        )
+        .unwrap();
+
+        let cache = SchemaCache::default();
+        let paths = vec!["schema".to_owned()];
+        let reads = AtomicUsize::new(0);
+        let load = || {
+            load_cached_with(
+                &cache,
+                tmp.path(),
+                &paths,
+                regular_file_stamp,
+                collect_files,
+                |f, name| {
+                    reads.fetch_add(1, Ordering::SeqCst);
+                    std::fs::read_to_string(f)
+                        .map_err(|e| format!("cannot read schema file {name}: {e}"))
+                },
+            )
+        };
+
+        // 1. Initial load sees Query only.
+        let s1 = load().unwrap();
+        assert!(s1.index.get("Query").is_some());
+        assert!(s1.index.get("User").is_none());
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+        // 2. Second load with unchanged directory is a cache HIT (0 extra reads).
+        let s2 = load().unwrap();
+        assert!(s2.index.get("Query").is_some());
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+        // 3. Adding a non-SDL file does not invalidate the cache.
+        std::fs::write(schema_dir.join("README.md"), "not graphql").unwrap();
+        let _ = load().unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+        // 4. Adding a new .graphql file invalidates the cache and picks up User.
+        let b_file = schema_dir.join("b.graphql");
+        std::fs::write(&b_file, "type User { id: ID! }").unwrap();
+        let s3 = load().unwrap();
+        assert!(s3.index.get("User").is_some(), "added file not picked up");
+        assert_eq!(reads.load(Ordering::SeqCst), 3);
+
+        // 5. Adding a .graphqls file in a nested subdirectory also invalidates.
+        let nested_file = nested_dir.join("c.graphqls");
+        std::fs::write(&nested_file, "type Post { title: String! }").unwrap();
+        let s4 = load().unwrap();
+        assert!(
+            s4.index.get("Post").is_some(),
+            "nested added file not picked up"
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 6);
+
+        // 6. Removing b.graphql invalidates the cache and drops User.
+        std::fs::remove_file(&b_file).unwrap();
+        let s5 = load().unwrap();
+        assert!(
+            s5.index.get("User").is_none(),
+            "removed file type still present in cached schema"
+        );
+        assert!(s5.index.get("Post").is_some());
+        assert_eq!(reads.load(Ordering::SeqCst), 8);
+
+        // 7. Removing all SDL files returns an error and invalidates the slot.
+        std::fs::remove_file(schema_dir.join("a.graphql")).unwrap();
+        std::fs::remove_file(&nested_file).unwrap();
+        assert!(load().is_err());
+    }
+
+    #[test]
+    fn directory_cache_toctou_file_added_during_read_is_uncacheable() {
+        let tmp = TempDir::new("dir-toctou");
+        let schema_dir = tmp.path().join("schema");
+        std::fs::create_dir_all(&schema_dir).unwrap();
+        std::fs::write(
+            schema_dir.join("a.graphql"),
+            "type Query { hello: String! }",
+        )
+        .unwrap();
+
+        let cache = SchemaCache::default();
+        let paths = vec!["schema".to_owned()];
+        let injected = AtomicUsize::new(0);
+        let b_file = schema_dir.join("b.graphql");
+
+        // During read of a.graphql, concurrently add b.graphql to the directory.
+        let s1 = load_cached_with(
+            &cache,
+            tmp.path(),
+            &paths,
+            regular_file_stamp,
+            collect_files,
+            |f, name| {
+                if injected.fetch_add(1, Ordering::SeqCst) == 0 {
+                    std::fs::write(&b_file, "type AddedMidRead { id: ID! }").unwrap();
+                }
+                std::fs::read_to_string(f)
+                    .map_err(|e| format!("cannot read schema file {name}: {e}"))
+            },
+        )
+        .unwrap();
+        assert!(s1.index.get("AddedMidRead").is_none());
+
+        // The slot must NOT have cached the stale pre-addition snapshot.
+        let (_, cached) = lookup_schema_slot(&cache, tmp.path(), &paths);
+        assert!(
+            cached.is_none(),
+            "TOCTOU directory addition cached a stale snapshot"
+        );
+
+        // Next load picks up the newly added file and caches it cleanly.
+        let s2 = load_cached_with(
+            &cache,
+            tmp.path(),
+            &paths,
+            regular_file_stamp,
+            collect_files,
+            |f, name| {
+                std::fs::read_to_string(f)
+                    .map_err(|e| format!("cannot read schema file {name}: {e}"))
+            },
+        )
+        .unwrap();
+        assert!(s2.index.get("AddedMidRead").is_some());
     }
 }

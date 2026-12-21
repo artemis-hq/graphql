@@ -18,6 +18,9 @@ pub mod codes {
     /// The selected operation type is not allowed for this request
     /// ([`crate::ExecutionRequest::allowed_operations`]).
     pub const OPERATION_NOT_ALLOWED: &str = "OPERATION_NOT_ALLOWED";
+    /// GraphQL introspection (`__schema` / `__type`) is disabled for this
+    /// request or server ([`crate::ExecutionRequest::introspection`]).
+    pub const INTROSPECTION_DISABLED: &str = "INTROSPECTION_DISABLED";
     /// The request exceeded its configured timeout and was aborted.
     pub const REQUEST_TIMEOUT: &str = "REQUEST_TIMEOUT";
     /// An APQ cache miss (triggers client retry with query text).

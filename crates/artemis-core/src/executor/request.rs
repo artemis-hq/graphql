@@ -129,6 +129,19 @@ pub struct ExecutionRequest {
     /// change state, such as GraphQL over HTTP's GET
     /// (`OperationTypes::ALL.without(OperationTypes::MUTATION)`).
     pub allowed_operations: OperationTypes,
+    /// Whether GraphQL introspection (`__schema` and `__type` on the query
+    /// root type) is enabled for this request (default `true`).
+    ///
+    /// When `false`, any operation selecting `__schema` or `__type` (directly,
+    /// aliased, inside inline fragments, or via reachable named fragments) is
+    /// rejected before execution with [`codes::INTROSPECTION_DISABLED`].
+    /// `__typename` is always allowed.
+    ///
+    /// Enforced across [`super::execute`], [`super::execute_document`],
+    /// [`crate::subscribe`], and [`crate::execute_incremental`], including on
+    /// [`DocumentCache`](crate::DocumentCache) hits and when
+    /// [`validate`](Self::validate) is `false`, with zero overhead when `true`.
+    pub introspection: bool,
     /// Optional per-event scope for subscriptions: called before each source
     /// event is executed to give that execution its own context data and
     /// batch dispatcher (see [`EventScope`]). Without one, every event
@@ -435,6 +448,7 @@ impl ExecutionRequest {
             parse_options: DEFAULT_PARSE_OPTIONS,
             max_depth: Some(crate::depth::DEFAULT_MAX_DEPTH),
             allowed_operations: OperationTypes::ALL,
+            introspection: true,
             event_scope: None,
             timeout: None,
             deadline: None,
@@ -804,6 +818,14 @@ impl ExecutionRequest {
     /// [`ExecutionRequest::allowed_operations`]).
     pub fn allowed_operations(mut self, allowed: OperationTypes) -> Self {
         self.allowed_operations = allowed;
+        self
+    }
+
+    /// Enable or disable GraphQL introspection (`__schema` and `__type` on the
+    /// query root type) for this request (default `true`; see
+    /// [`ExecutionRequest::introspection`]).
+    pub fn introspection(mut self, enabled: bool) -> Self {
+        self.introspection = enabled;
         self
     }
 

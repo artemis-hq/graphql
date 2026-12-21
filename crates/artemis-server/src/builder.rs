@@ -321,6 +321,16 @@ impl Default for MaxDepthSetting {
 }
 
 /// Wrapper so `#[derive(Default)]` on [`ServerBuilder`] defaults
+/// `introspection` to `true`.
+struct IntrospectionSetting(bool);
+
+impl Default for IntrospectionSetting {
+    fn default() -> Self {
+        Self(true)
+    }
+}
+
+/// Wrapper so `#[derive(Default)]` on [`ServerBuilder`] defaults
 /// `parse_options` to [`DEFAULT_PARSE_OPTIONS`] instead of
 /// [`ParseOptions::default`] (which leaves source length, token count, and
 /// comment count unbounded).
@@ -431,6 +441,7 @@ pub struct ServerBuilder {
     persisted_operations: Option<Arc<PersistedOperations>>,
     parse_options: ParseOptionsSetting,
     max_depth: MaxDepthSetting,
+    introspection: IntrospectionSetting,
     incremental_delivery: bool,
     timeout: Option<Duration>,
     timer: Option<Arc<dyn Timer>>,
@@ -673,6 +684,23 @@ impl ServerBuilder {
     /// `max_depth` as well.
     pub fn max_depth(mut self, max_depth: Option<usize>) -> Self {
         self.max_depth = MaxDepthSetting(max_depth);
+        self
+    }
+
+    /// Enable or disable GraphQL introspection (`__schema` and `__type` on the
+    /// query root type) for every request (default `true`).
+    ///
+    /// When set to `false`, any operation selecting `__schema` or `__type`
+    /// (directly, aliased, inside inline fragments, or via reachable named
+    /// fragments) is rejected before execution with
+    /// [`codes::INTROSPECTION_DISABLED`](crate::codes::INTROSPECTION_DISABLED).
+    /// `__typename` is always allowed.
+    ///
+    /// Enforced across [`Server::execute`], [`Server::subscribe`], and
+    /// [`Server::execute_incremental`], including on [`DocumentCache`] hits,
+    /// with zero overhead when enabled.
+    pub fn introspection(mut self, enabled: bool) -> Self {
+        self.introspection = IntrospectionSetting(enabled);
         self
     }
 

@@ -7,12 +7,16 @@ mod rules_structure;
 mod rules_values;
 mod rules_variables;
 
+use std::collections::{HashMap, HashSet};
+use std::hash::BuildHasher;
+
 use artemis_parser as ast;
 
-use crate::error::GraphQLError;
+use crate::error::{GraphQLError, codes};
 use crate::map::OrderedMap;
 use crate::types::{Schema, TypeDef};
 use crate::validation::rules_variables::VarUsage;
+use crate::value::Value;
 
 /// Validate an executable GraphQL [`ast::Document`] against a [`Schema`].
 ///
@@ -66,6 +70,120 @@ pub(crate) fn validate_with_source_flags(
     }
 
     (ctx.errors, ctx.saw_incremental)
+}
+
+/// Inline-first visited pointer set for fragment traversal without heap
+/// allocation for up to 24 reachable fragments.
+enum VisitedPtrs {
+    Inline { buf: [usize; 24], len: usize },
+    Heap(HashSet<usize>),
+}
+
+impl VisitedPtrs {
+    const fn new() -> Self {
+        Self::Inline {
+            buf: [0; 24],
+            len: 0,
+        }
+    }
+
+    /// Insert `ptr`; returns `true` if newly inserted, `false` if already seen.
+    fn insert(&mut self, ptr: usize) -> bool {
+        match self {
+            Self::Inline { buf, len } => {
+                if buf[..*len].contains(&ptr) {
+                    return false;
+                }
+                if *len < buf.len() {
+                    buf[*len] = ptr;
+                    *len += 1;
+                    true
+                } else {
+                    let mut set = HashSet::with_capacity(buf.len() * 2);
+                    for &p in buf.iter() {
+                        set.insert(p);
+                    }
+                    set.insert(ptr);
+                    *self = Self::Heap(set);
+                    true
+                }
+            }
+            Self::Heap(set) => set.insert(ptr),
+        }
+    }
+}
+
+/// Check that `operation` (including aliases, inline fragments, nested field
+/// selections, and transitively reachable named fragments) does not select
+/// `__schema` or `__type`. `__typename` is always allowed.
+///
+/// Strictly iterative and cycle-safe (tracks visited fragment pointers) so
+/// cyclic unvalidated documents cannot cause infinite recursion or stack
+/// overflow.
+#[inline(never)]
+pub(crate) fn check_introspection_disabled<'d, S: BuildHasher>(
+    operation: &'d ast::OperationDefinition,
+    fragments: &HashMap<String, &'d ast::FragmentDefinition, S>,
+    source: Option<&str>,
+) -> Vec<GraphQLError> {
+    let mut errors = Vec::new();
+    let loc_source = source.filter(|s| !s.is_empty());
+    let mut stack = crate::depth::InlineStack::<&'d [ast::Selection], 32>::new(&[]);
+    if !operation.selection_set.selections.is_empty() {
+        stack.push(&operation.selection_set.selections);
+    }
+    let mut visited = VisitedPtrs::new();
+
+    while let Some(mut slice) = stack.pop() {
+        while let Some((sel, rest)) = slice.split_first() {
+            match sel {
+                ast::Selection::Field(field) => {
+                    let name = field.name.as_str();
+                    if name == "__schema" || name == "__type" {
+                        errors.push(
+                            GraphQLError::new(format!(
+                                "GraphQL introspection is disabled: field \"{name}\" is not allowed."
+                            ))
+                            .with_span(loc_source, field.span)
+                            .with_extension("code", Value::from(codes::INTROSPECTION_DISABLED)),
+                        );
+                    } else if let Some(sub) = &field.selection_set
+                        && !sub.selections.is_empty()
+                    {
+                        if !rest.is_empty() {
+                            stack.push(rest);
+                        }
+                        slice = &sub.selections;
+                        continue;
+                    }
+                }
+                ast::Selection::InlineFragment(inline) => {
+                    if !inline.selection_set.selections.is_empty() {
+                        if !rest.is_empty() {
+                            stack.push(rest);
+                        }
+                        slice = &inline.selection_set.selections;
+                        continue;
+                    }
+                }
+                ast::Selection::FragmentSpread(spread) => {
+                    if let Some(&frag) = fragments.get(spread.name.as_str())
+                        && visited.insert(std::ptr::from_ref(frag).addr())
+                        && !frag.selection_set.selections.is_empty()
+                    {
+                        if !rest.is_empty() {
+                            stack.push(rest);
+                        }
+                        slice = &frag.selection_set.selections;
+                        continue;
+                    }
+                }
+            }
+            slice = rest;
+        }
+    }
+
+    errors
 }
 
 /// Zero-allocation operation list for the common 0–1 operation documents.

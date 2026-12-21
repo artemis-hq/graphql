@@ -211,9 +211,13 @@ let resolvers = tracing.and_then(|t| t.get("resolvers"));
 assert!(matches!(resolvers, Some(Value::List(l)) if l.len() == 1));
 ```
 
-The same hook can block introspection, which has no switch of its own:
-push an error from `on_validate_end` when the document selects `__schema`
-or `__type` (see [document cache](document-cache.md#rule-for-request-dependent-validation-hooks)
+To disable introspection globally on a server (`__schema` and `__type`, while
+always allowing `__typename`), use `ServerBuilder::introspection(false)` (or
+`ExecutionRequest::introspection(false)` per request), which rejects
+introspection selections with `codes::INTROSPECTION_DISABLED` even on
+`DocumentCache` hits. For conditional or role-based introspection rules, push
+an error from `on_validate_end` (see
+[document cache](document-cache.md#rule-for-request-dependent-validation-hooks)
 for how custom validation hooks interact with the default document cache).
 
 ## Wrapping phases, short-circuiting and per-request state

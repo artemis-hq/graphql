@@ -475,6 +475,7 @@ impl ServerBuilder {
             pipeline,
             parse_options: self.parse_options.0,
             max_depth: self.max_depth.0,
+            introspection: self.introspection.0,
             timeout: self.timeout,
             timer: self.timer,
         })

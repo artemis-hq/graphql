@@ -46,6 +46,7 @@ mod cache_control;
 mod depth_guard;
 mod document_cache;
 mod instrumentation;
+mod introspection;
 mod parse_options;
 mod persisted_operations;
 mod pipeline_states;
