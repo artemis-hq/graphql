@@ -334,3 +334,64 @@ fn auto_import_merges_multiple_links_and_handles_no_link_gracefully() {
         transformed.sdl
     );
 }
+
+#[test]
+fn auto_import_skips_directives_owned_by_other_links_and_namespaced_usages() {
+    // `@tag` is imported from a non-federation spec and `@myspec` is that spec's
+    // eponymous directive: neither may be hijacked by a federation import.
+    // `@federation__shareable` resolves through the namespace, so a bare
+    // `@shareable` import must not be added for it.
+    let mut docs = vec![parse(
+        r#"
+        extend schema
+            @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            @link(url: "https://example.com/tag/v1.0", import: ["@tag"])
+            @link(url: "https://example.com/inaccessible/v1.0")
+        type Query {
+            user: User @tag(name: "x") @inaccessible @federation__shareable
+        }
+        type User @key(fields: "id") @external {
+            id: ID!
+        }
+        "#,
+    )];
+    let link = auto_import_federation_directives(&mut docs)
+        .expect("auto import succeeds")
+        .expect("federation link");
+    let imports: Vec<&str> = link.imports.iter().map(|i| i.name.as_str()).collect();
+    assert_eq!(imports, vec!["@key", "@external"]);
+
+    let printed = ast::print_document(&docs[0]);
+    assert!(
+        printed.contains(r#"import: ["@key", "@external"]"#),
+        "{printed}"
+    );
+    assert!(
+        printed.contains(r#"@link(url: "https://example.com/tag/v1.0", import: ["@tag"])"#),
+        "other links must be preserved:\n{printed}"
+    );
+}
+
+#[test]
+fn auto_import_reports_incompatible_links_without_panicking() {
+    let mut docs = vec![parse(
+        r#"
+        extend schema
+            @link(url: "https://specs.apollo.dev/federation/v2.3")
+            @link(url: "https://specs.apollo.dev/federation/v3.0")
+        type Query { ok: Boolean @shareable }
+        "#,
+    )];
+    let before = ast::print_document(&docs[0]);
+    let errs = auto_import_federation_directives(&mut docs).expect_err("mixed majors");
+    assert!(
+        errs.iter()
+            .any(|d| d.code == artemis_federation::DiagnosticCode::UnknownFederationLinkVersion),
+        "{errs:?}"
+    );
+    assert_eq!(
+        ast::print_document(&docs[0]),
+        before,
+        "docs untouched on error"
+    );
+}

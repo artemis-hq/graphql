@@ -367,3 +367,111 @@ fn to_sdl_preserves_extensions_on_builtin_scalars_and_directives() {
     let reparsed = Schema::from_sdl(&sdl).unwrap();
     assert_eq!(reparsed.to_sdl(), sdl);
 }
+
+#[test]
+fn to_sdl_escapes_strings_and_roundtrips_literal_edge_cases_to_a_fixed_point() {
+    let input = r#"
+        """
+        Contains a \""" triple quote and a \ backslash
+        """
+        type Query {
+          a(
+            s: String = "quote \" newline \n tab \t accent \u00e9"
+            f: Float = -1.5
+            i: Int = -3
+            l: [Int] = []
+            o: Filter = {}
+          ): String @deprecated
+          b: String @deprecated(reason: "custom \"reason\"")
+        }
+        input Filter { x: Int = 1, kinds: [Kind!] = [A, B] }
+        enum Kind { A B @deprecated }
+    "#;
+    let schema = Schema::from_sdl(input).expect("valid input SDL");
+    let sdl = schema.to_sdl();
+    assert!(sdl.contains(r#"Contains a \""" triple quote"#), "{sdl}");
+    assert!(
+        sdl.contains(r#"s: String = "quote \" newline \n tab \t accent é""#),
+        "{sdl}"
+    );
+    assert!(sdl.contains("f: Float = -1.5"), "{sdl}");
+    assert!(sdl.contains("i: Int = -3"), "{sdl}");
+    assert!(sdl.contains("l: [Int] = []"), "{sdl}");
+    assert!(sdl.contains("o: Filter = {}"), "{sdl}");
+    assert!(
+        sdl.contains(r#"@deprecated(reason: "custom \"reason\"")"#),
+        "{sdl}"
+    );
+
+    let reprinted = Schema::from_sdl(&sdl)
+        .expect("printed SDL rebuilds")
+        .to_sdl();
+    assert_eq!(sdl, reprinted, "to_sdl must reach a fixed point");
+}
+
+#[test]
+fn to_sdl_prints_runtime_default_values_without_ast() {
+    fn arg(name: &str, ty: TypeRef, default: Value) -> (String, InputValueDef) {
+        (
+            name.to_owned(),
+            InputValueDef {
+                name: name.to_owned(),
+                description: None,
+                ty,
+                default_value: Some(default),
+                default_value_ast: None,
+                deprecation: None,
+                directives: Vec::new(),
+            },
+        )
+    }
+    let mut args = OrderedMap::new();
+    for (k, v) in [
+        arg(
+            "s",
+            TypeRef::named("String"),
+            Value::String("a \"b\"\nc".into()),
+        ),
+        arg("i", TypeRef::named("Int"), Value::Int(-7)),
+        arg("f", TypeRef::named("Float"), Value::Float(-2.0)),
+        arg("big", TypeRef::named("Float"), Value::Float(1e21)),
+        arg(
+            "l",
+            TypeRef::List(Box::new(TypeRef::named("Int"))),
+            Value::List(Vec::new()),
+        ),
+        arg("n", TypeRef::named("Int"), Value::Null),
+    ] {
+        args.insert(k, v);
+    }
+    let mut fields = OrderedMap::new();
+    fields.insert(
+        "q".to_owned(),
+        FieldDef {
+            name: "q".to_owned(),
+            description: None,
+            arguments: args,
+            ty: TypeRef::named("String"),
+            deprecation: None,
+            directives: Vec::new(),
+        },
+    );
+    let schema = SchemaBuilder::new()
+        .add_type(TypeDef::Object(artemis_core::ObjectType {
+            name: "Query".to_owned(),
+            description: None,
+            interfaces: Vec::new(),
+            fields,
+            directives: Vec::new(),
+        }))
+        .build()
+        .expect("valid programmatic schema");
+    let sdl = schema.to_sdl();
+    assert!(sdl.contains(r#"s: String = "a \"b\"\nc""#), "{sdl}");
+    assert!(sdl.contains("i: Int = -7"), "{sdl}");
+    assert!(sdl.contains("f: Float = -2.0"), "{sdl}");
+    assert!(sdl.contains("l: [Int] = []"), "{sdl}");
+    assert!(sdl.contains("n: Int = null"), "{sdl}");
+    let reparsed = Schema::from_sdl(&sdl).expect("printed SDL rebuilds");
+    assert_eq!(sdl, reparsed.to_sdl());
+}

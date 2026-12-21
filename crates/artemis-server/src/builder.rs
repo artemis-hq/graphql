@@ -489,7 +489,17 @@ impl ServerBuilder {
     /// [`Registration`]s) or an earlier `default_sdl` call.
     ///
     /// Registration order relative to user SDL calls does not matter: user
-    /// declarations always win. If the default SDL contains a federation
+    /// declarations always win. A user `type`, `interface`, `union`, `enum`, or
+    /// `input` with the same name as a default `scalar` also wins.
+    ///
+    /// Every other definition in a default SDL document (`type`, `interface`,
+    /// `union`, `enum`, `input`, and all `extend ...` / `schema` definitions) is
+    /// always included, so a clash with a user definition (or with another
+    /// `default_sdl` document) of the same name is reported as a duplicate, as
+    /// it is between two [`sdl`](Self::sdl) sources. A syntax error in a
+    /// default SDL document fails the build like one in user SDL.
+    ///
+    /// If the default SDL contains a federation
     /// `@link`, it is merged with any user federation `@link` via
     /// [`artemis_federation::merge_federation_links_in_documents`].
     pub fn default_sdl(mut self, sdl: impl Into<String>) -> Self {

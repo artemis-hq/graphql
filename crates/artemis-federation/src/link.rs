@@ -355,11 +355,22 @@ impl Link {
 
     /// Scan `docs` for bare applications of Federation v2 directives that exist
     /// in `version`, are not declared as user `directive @...` definitions in
-    /// `docs`, and are not already imported (or aliased to that local name) in
-    /// `self.imports`.
+    /// `docs`, are not already imported (or aliased to that local name) in
+    /// `self.imports`, and are not claimed by another (non-federation) `@link`
+    /// in `docs` (through an import, or as that spec's eponymous directive).
     ///
     /// Newly discovered directives are appended to `self.imports` in
     /// deterministic lexicographical order (as `"@<name>"`) and returned.
+    ///
+    /// - Namespaced applications (`@federation__tag`, or `@fed__tag` under
+    ///   `as: "fed"`) already resolve through the namespace and are never
+    ///   imported.
+    /// - A directive introduced after `version` (for example `@context`, new in
+    ///   v2.8, under a v2.3 link) is **not** imported and the link version is
+    ///   never raised: the application stays unresolved, so building the
+    ///   schema reports it as an unknown directive.
+    /// - A directive imported under an alias (`{ name: "@tag", as: "@myTag" }`)
+    ///   is not imported a second time for a bare `@tag` application.
     pub fn import_used_federation_directives(
         &mut self,
         docs: &[ast::Document],
@@ -367,15 +378,16 @@ impl Link {
     ) -> Vec<String> {
         let applied = collect_applied_directives(docs);
         let declared = collect_declared_directives(docs);
+        let claimed = directives_claimed_by_other_links(docs);
         let mut added = Vec::new();
         for name in applied {
             let Some(fed_dir) = FederationDirective::from_spec_name(&name) else {
                 continue;
             };
-            if fed_dir.min_version() > version {
-                continue;
-            }
-            if declared.contains(name.as_str()) {
+            if fed_dir.min_version() > version
+                || declared.contains(name.as_str())
+                || claimed.contains(name.as_str())
+            {
                 continue;
             }
             let already_present = self.imports.iter().any(|imp| {
@@ -394,6 +406,29 @@ impl Link {
         }
         added
     }
+}
+
+/// Local directive names (without `@`) owned by `@link`s in `docs` that do not
+/// link the federation spec: the link directive itself, every directive they
+/// import, and each spec's eponymous directive.
+fn directives_claimed_by_other_links(docs: &[ast::Document]) -> BTreeSet<String> {
+    let links = Links::collect(docs, &mut Vec::new());
+    let mut claimed = BTreeSet::new();
+    claimed.insert(links.link_directive_name.clone());
+    for link in &links.links {
+        if link.url.identity == crate::spec::FEDERATION_SPEC_IDENTITY {
+            continue;
+        }
+        if let Some(spec_name) = link.url.name.as_deref() {
+            claimed.insert(link.directive_name(spec_name));
+        }
+        for imp in &link.imports {
+            if let Some(local) = imp.local_name().strip_prefix('@') {
+                claimed.insert(local.to_owned());
+            }
+        }
+    }
+    claimed
 }
 
 fn parse_imports(value: &ast::Value) -> Result<Vec<LinkImport>, String> {
@@ -848,6 +883,25 @@ pub fn merge_federation_links(links: &[Link]) -> Result<Option<Link>, Vec<Diagno
 pub fn merge_federation_links_in_documents(
     docs: &mut [ast::Document],
 ) -> Result<Option<Link>, Vec<Diagnostic>> {
+    merge_federation_links_in_documents_with(docs, LinkMerge::MergeOnly)
+}
+
+/// What [`merge_federation_links_in_documents_with`] does after merging.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LinkMerge {
+    /// Only merge multiple federation `@link`s.
+    MergeOnly,
+    /// Merge, then import every bare federation directive applied in `docs`.
+    AutoImport,
+}
+
+/// Shared implementation of [`merge_federation_links_in_documents`] and
+/// [`auto_import_federation_directives`].
+#[deny(clippy::wildcard_enum_match_arm)]
+fn merge_federation_links_in_documents_with(
+    docs: &mut [ast::Document],
+    mode: LinkMerge,
+) -> Result<Option<Link>, Vec<Diagnostic>> {
     let mut diagnostics = Vec::new();
     let links = Links::collect(docs, &mut diagnostics);
     let fed_links: Vec<Link> = links
@@ -871,8 +925,24 @@ pub fn merge_federation_links_in_documents(
     if !diagnostics.is_empty() {
         return Err(diagnostics);
     }
-    let merged = merged.expect("non-empty fed_links produces Some");
-    if fed_links.len() > 1 {
+    // `merge_federation_links` returns `Some` with a validated v2.x version
+    // for a non-empty set of federation links; the fallbacks keep this total.
+    let Some(mut merged) = merged else {
+        return Ok(None);
+    };
+    let Some(version) = merged.url.version else {
+        return Err(vec![Diagnostic::new(
+            DiagnosticCode::UnknownFederationLinkVersion,
+            format!("Federation @link url \"{}\" has no version", merged.url.url),
+        )]);
+    };
+    let added = match mode {
+        LinkMerge::MergeOnly => false,
+        LinkMerge::AutoImport => !merged
+            .import_used_federation_directives(docs, version)
+            .is_empty(),
+    };
+    if fed_links.len() > 1 || added {
         rewrite_federation_links_in_docs(docs, &links.link_directive_name, &merged);
     }
     Ok(Some(merged))
@@ -1015,39 +1085,7 @@ fn collect_type_ext_directives(te: &ast::TypeExtension, out: &mut BTreeSet<Strin
 pub fn auto_import_federation_directives(
     docs: &mut [ast::Document],
 ) -> Result<Option<Link>, Vec<Diagnostic>> {
-    let mut diagnostics = Vec::new();
-    let links = Links::collect(docs, &mut diagnostics);
-    let fed_links: Vec<Link> = links
-        .links_for(crate::spec::FEDERATION_SPEC_IDENTITY)
-        .cloned()
-        .collect();
-    if fed_links.is_empty() {
-        return if diagnostics.is_empty() {
-            Ok(None)
-        } else {
-            Err(diagnostics)
-        };
-    }
-    let merged = match merge_federation_links(&fed_links) {
-        Ok(merged) => merged,
-        Err(errs) => {
-            diagnostics.extend(errs);
-            None
-        }
-    };
-    if !diagnostics.is_empty() {
-        return Err(diagnostics);
-    }
-    let mut merged = merged.expect("non-empty fed_links produces Some");
-    let version = merged
-        .url
-        .version
-        .expect("merge_federation_links validated federation version");
-    let added = merged.import_used_federation_directives(docs, version);
-    if fed_links.len() > 1 || !added.is_empty() {
-        rewrite_federation_links_in_docs(docs, &links.link_directive_name, &merged);
-    }
-    Ok(Some(merged))
+    merge_federation_links_in_documents_with(docs, LinkMerge::AutoImport)
 }
 
 pub(crate) fn rewrite_federation_links_in_docs(

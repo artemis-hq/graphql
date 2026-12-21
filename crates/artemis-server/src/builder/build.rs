@@ -60,6 +60,11 @@ impl ServerBuilder {
         };
         let federation = decide_federation(self.federation, detection);
         if has_default_sources && complete && federation == Federation::On {
+            // Fold a `default_sdl` federation `@link` into the user's so the
+            // served subgraph SDL carries a single merged link. On failure the
+            // documents are left untouched and the federation transform below
+            // re-resolves the same links (`FederationSpec::from_links`) and
+            // reports the incompatibility, so the diagnostics are not lost.
             let _ = artemis_federation::merge_federation_links_in_documents(&mut docs);
         }
         let stage = advance(
@@ -565,14 +570,13 @@ fn parse_sources(
         }
     }
 
-    let has_any_docs = !user_docs.is_empty() || !default_docs.is_empty();
     let docs = merge_default_documents(user_docs, default_docs);
 
     // The build's state is one `Stage` (see `lifecycle.rs` and
     // `spec/Build.tla`): it decides which checks can run. A source that
     // did not load or parse leaves the schema `Incomplete`, and checking
     // registrations against the rest would only produce noise.
-    let complete = every_source_read && syntax_ok && has_any_docs;
+    let complete = every_source_read && syntax_ok && !docs.is_empty();
     (docs, diags, complete)
 }
 

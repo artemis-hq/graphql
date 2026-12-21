@@ -311,3 +311,71 @@ fn default_sdl_named_reports_syntax_errors_with_name() {
         "expected SdlSyntax at base-scalars.graphql, got: {err:?}"
     );
 }
+
+#[test]
+fn default_sdl_non_scalar_definitions_are_not_deduplicated() {
+    // Only `scalar` / `directive` definitions yield; other default definitions
+    // clash like any other duplicate, with the user or with another default.
+    let err = Server::builder()
+        .sdl("type Query { a: Kind } enum Kind { A }")
+        .default_sdl("enum Kind { A }")
+        .query("a", |_| Ok("A"))
+        .build()
+        .expect_err("duplicate enum between sdl and default_sdl");
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::InvalidSchema && d.message.contains("\"Kind\"")),
+        "{err:?}"
+    );
+
+    let err = Server::builder()
+        .sdl("type Query { a: Int }")
+        .default_sdl("input Page { size: Int }")
+        .default_sdl("input Page { size: Int }")
+        .query("a", |_| Ok(1))
+        .build()
+        .expect_err("duplicate input between two default_sdl documents");
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::InvalidSchema && d.message.contains("\"Page\"")),
+        "{err:?}"
+    );
+}
+
+#[test]
+fn default_sdl_scalar_yields_to_user_type_of_same_name() {
+    let server = Server::builder()
+        .default_sdl("scalar Money")
+        .sdl("type Query { price: Money } type Money { cents: Int }")
+        .query("price", |_| Ok(Value::Null))
+        .build()
+        .expect("user object type wins over default scalar");
+    assert!(server.sdl().contains("type Money {"), "{}", server.sdl());
+    assert!(!server.sdl().contains("scalar Money"), "{}", server.sdl());
+}
+
+#[test]
+fn default_sdl_incompatible_federation_link_is_reported() {
+    let err = Server::builder()
+        .default_sdl(
+            r#"extend schema @link(url: "https://specs.apollo.dev/federation/v3.0", import: ["@tag"])"#,
+        )
+        .sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            type Query { ok: Boolean }
+            "#,
+        )
+        .query("ok", |_| Ok(true))
+        .build()
+        .expect_err("v2.3 and v3.0 federation links cannot merge");
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::Federation
+                && d.message.contains("UNKNOWN_FEDERATION_LINK_VERSION")),
+        "{err:?}"
+    );
+}
