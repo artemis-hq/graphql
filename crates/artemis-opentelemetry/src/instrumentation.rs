@@ -226,11 +226,14 @@ impl OpenTelemetryOptions {
     /// creation time.
     ///
     /// The callback runs in [`Instrumentation::on_request_start`] **before**
-    /// the request span is started (unless telemetry is suppressed on the
-    /// parent context), appending into the attribute list passed to
-    /// [`opentelemetry::trace::SpanBuilder::with_attributes`]. Supplying
-    /// attributes at span creation time lets head-based OpenTelemetry samplers
-    /// inspect them when deciding whether to sample the trace.
+    /// the request span is started, appending into the creation-time
+    /// attribute list (after `graphql.operation.name` and, when recorded raw,
+    /// `graphql.document`). Supplying attributes at span creation time lets
+    /// head-based OpenTelemetry samplers inspect them when deciding whether to
+    /// sample the trace, so the callback runs for every request whose parent
+    /// context does not suppress telemetry, **including** requests the
+    /// sampler then drops. A panic in the callback unwinds before any span is
+    /// started.
     ///
     /// When unset (the default), no extra work or allocation is performed.
     pub fn request_attributes<F>(mut self, f: F) -> Self
@@ -244,10 +247,13 @@ impl OpenTelemetryOptions {
     /// Attach custom attributes to the GraphQL root request span when the
     /// request finishes.
     ///
-    /// The callback runs in [`Instrumentation::on_request_end`] only when the
-    /// request span is recording (it is skipped for unsampled, skipped,
-    /// pass-through, or cancelled requests) and receives `None` for the
-    /// response when a subscription stream ends.
+    /// The callback runs at most once, in [`Instrumentation::on_request_end`],
+    /// and only when that call ends a recording request span: it is skipped
+    /// for unsampled, skipped, pass-through, and cancelled requests, and for
+    /// duplicate or late close hooks. It receives `None` for the response
+    /// when a subscription stream ends. On failed requests it runs after the
+    /// error attributes are recorded. If it panics, the request span still
+    /// ends exactly once, marked `graphql.cancelled = true`.
     ///
     /// When unset (the default), no extra work or allocation is performed.
     pub fn response_attributes<F>(mut self, f: F) -> Self
@@ -264,10 +270,13 @@ impl OpenTelemetryOptions {
     /// Attach custom attributes to child field spans at span creation time.
     ///
     /// The callback is invoked **only** for fields selected by
-    /// [`Self::field_spans`], appending into the attribute list passed to
-    /// [`opentelemetry::trace::SpanBuilder::with_attributes`]. When
-    /// [`FieldSpans::Off`] (the default) is active, or when a field does not
-    /// match [`FieldSpans`], this callback is never called.
+    /// [`Self::field_spans`], right before their span is started, appending
+    /// into the creation-time attribute list (so samplers see it). When
+    /// [`FieldSpans::Off`] (the default) is active, when a field does not
+    /// match [`FieldSpans`], or when the request emits no spans (suppressed
+    /// or pass-through telemetry), this callback is never called.
+    /// [`FieldSpanCandidate::depth`] matches the depth seen by
+    /// [`FieldSpans`] (root fields are depth 1).
     ///
     /// When unset (the default), no extra work or allocation is performed.
     pub fn field_attributes<F>(mut self, f: F) -> Self
@@ -921,7 +930,7 @@ where
         }
         let mut builder = self.tracer.span_builder(span_name);
         builder.span_kind = Some(SpanKind::Internal);
-        builder = builder.with_attributes(attrs);
+        builder.attributes = Some(attrs);
 
         // Route A. Default property lookups and built-in introspection run no
         // user resolver code: keep the span detached (no `BoxedSpan` +
@@ -998,7 +1007,8 @@ where
         let has_operation_name = ctx.operation_name().is_some();
         let has_raw_doc =
             self.options.document_recording == DocumentRecording::Raw && !ctx.query().is_empty();
-        let request_attrs_hook = if parent_cx.is_telemetry_suppressed() {
+        let parent_suppressed = parent_cx.is_telemetry_suppressed();
+        let request_attrs_hook = if parent_suppressed {
             None
         } else {
             self.options.request_attributes.as_ref()
@@ -1022,7 +1032,7 @@ where
                 hook(ctx, &mut attrs);
             }
             if !attrs.is_empty() {
-                builder = builder.with_attributes(attrs);
+                builder.attributes = Some(attrs);
             }
         }
 
@@ -1031,7 +1041,7 @@ where
             span_valid: span.span_context().is_valid(),
             span_recording: span.is_recording(),
             parent_valid: parent_cx.span().span_context().is_valid(),
-            parent_suppressed: parent_cx.is_telemetry_suppressed(),
+            parent_suppressed,
         };
         match request_mode(facts) {
             RequestMode::Traced => {
