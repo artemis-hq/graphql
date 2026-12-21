@@ -9,7 +9,7 @@ use artemis_core::{
     BoxFuture, EventStream, ExecuteAction, ExecuteContext, ExecutionId, ExecutionResponse,
     FieldDef, FieldError, FieldWrapContext, FieldWrapper, GraphQLError, Instrumentation,
     InstrumentationPhases, NextExecute, NextField, NextParse, NextSubscribe, NextValidate,
-    ObjectType, ParseContext, ParseResult, PathSegment, RequestAction, RequestContext,
+    ObjectType, ParseContext, ParseResult, PathSegment, RequestAction, RequestContext, RequestData,
     RequestEndContext, ResolveFuture, ResolvedValue, SubscribeContext, TypeRef, ValidateContext,
     ValidateResult, Value,
 };
@@ -25,7 +25,8 @@ use crate::propagation::{RequestTraceContext, resolve_parent_context};
 use crate::sanitize::{sanitize_document, sanitize_document_into};
 use crate::semconv;
 
-/// Metadata for a field considered by a [`FieldSpans::Filter`] predicate.
+/// Metadata for a field considered by a [`FieldSpans::Filter`] predicate or
+/// passed to an [`OpenTelemetryOptions::field_attributes`] hook.
 #[derive(Clone, Copy)]
 pub struct FieldSpanCandidate<'a> {
     /// Concrete parent object type.
@@ -41,6 +42,29 @@ pub struct FieldSpanCandidate<'a> {
 
 /// Predicate deciding whether a field gets its own OpenTelemetry span.
 pub type FieldSpanFilter = Arc<dyn Fn(&FieldSpanCandidate<'_>) -> bool + Send + Sync>;
+
+/// Hook adding custom OpenTelemetry attributes to a GraphQL root request span
+/// at span creation time (see [`OpenTelemetryOptions::request_attributes`]).
+pub type RequestAttributesFn = Arc<dyn Fn(&RequestContext<'_>, &mut Vec<KeyValue>) + Send + Sync>;
+
+/// Hook adding custom OpenTelemetry attributes to a GraphQL root request span
+/// when the request finishes (see [`OpenTelemetryOptions::response_attributes`]).
+pub type ResponseAttributesFn = Arc<
+    dyn Fn(&RequestEndContext<'_>, Option<&ExecutionResponse>, &mut Vec<KeyValue>) + Send + Sync,
+>;
+
+/// Hook adding custom OpenTelemetry attributes to a GraphQL field span at span
+/// creation time (see [`OpenTelemetryOptions::field_attributes`]).
+pub type FieldAttributesFn =
+    Arc<dyn Fn(&FieldSpanCandidate<'_>, &RequestData, &mut Vec<KeyValue>) + Send + Sync>;
+
+struct OpaqueFn;
+
+impl fmt::Debug for OpaqueFn {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("..")
+    }
+}
 
 /// Controls which GraphQL fields receive child spans under `graphql.execute` /
 /// `graphql.subscription.event`.
@@ -136,6 +160,9 @@ pub struct OpenTelemetryOptions {
     field_spans: FieldSpans,
     document_recording: DocumentRecording,
     include_operation_name_in_span_name: bool,
+    request_attributes: Option<RequestAttributesFn>,
+    response_attributes: Option<ResponseAttributesFn>,
+    field_attributes: Option<FieldAttributesFn>,
 }
 
 impl fmt::Debug for OpenTelemetryOptions {
@@ -147,13 +174,26 @@ impl fmt::Debug for OpenTelemetryOptions {
                 "include_operation_name_in_span_name",
                 &self.include_operation_name_in_span_name,
             )
+            .field(
+                "request_attributes",
+                &self.request_attributes.as_ref().map(|_| OpaqueFn),
+            )
+            .field(
+                "response_attributes",
+                &self.response_attributes.as_ref().map(|_| OpaqueFn),
+            )
+            .field(
+                "field_attributes",
+                &self.field_attributes.as_ref().map(|_| OpaqueFn),
+            )
             .finish()
     }
 }
 
 impl OpenTelemetryOptions {
     /// Default options: no field spans, document recording off, semantic
-    /// convention span names (`{graphql.operation.type}`).
+    /// convention span names (`{graphql.operation.type}`), and no custom
+    /// attribute hooks.
     pub fn new() -> Self {
         Self::default()
     }
@@ -179,6 +219,62 @@ impl OpenTelemetryOptions {
     /// cardinality).
     pub const fn include_operation_name_in_span_name(mut self, include: bool) -> Self {
         self.include_operation_name_in_span_name = include;
+        self
+    }
+
+    /// Attach custom attributes to every GraphQL root request span at span
+    /// creation time.
+    ///
+    /// The callback runs in [`Instrumentation::on_request_start`] **before**
+    /// the request span is started (unless telemetry is suppressed on the
+    /// parent context), appending into the attribute list passed to
+    /// [`opentelemetry::trace::SpanBuilder::with_attributes`]. Supplying
+    /// attributes at span creation time lets head-based OpenTelemetry samplers
+    /// inspect them when deciding whether to sample the trace.
+    ///
+    /// When unset (the default), no extra work or allocation is performed.
+    pub fn request_attributes<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&RequestContext<'_>, &mut Vec<KeyValue>) + Send + Sync + 'static,
+    {
+        self.request_attributes = Some(Arc::new(f));
+        self
+    }
+
+    /// Attach custom attributes to the GraphQL root request span when the
+    /// request finishes.
+    ///
+    /// The callback runs in [`Instrumentation::on_request_end`] only when the
+    /// request span is recording (it is skipped for unsampled, skipped,
+    /// pass-through, or cancelled requests) and receives `None` for the
+    /// response when a subscription stream ends.
+    ///
+    /// When unset (the default), no extra work or allocation is performed.
+    pub fn response_attributes<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&RequestEndContext<'_>, Option<&ExecutionResponse>, &mut Vec<KeyValue>)
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.response_attributes = Some(Arc::new(f));
+        self
+    }
+
+    /// Attach custom attributes to child field spans at span creation time.
+    ///
+    /// The callback is invoked **only** for fields selected by
+    /// [`Self::field_spans`], appending into the attribute list passed to
+    /// [`opentelemetry::trace::SpanBuilder::with_attributes`]. When
+    /// [`FieldSpans::Off`] (the default) is active, or when a field does not
+    /// match [`FieldSpans`], this callback is never called.
+    ///
+    /// When unset (the default), no extra work or allocation is performed.
+    pub fn field_attributes<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&FieldSpanCandidate<'_>, &RequestData, &mut Vec<KeyValue>) + Send + Sync + 'static,
+    {
+        self.field_attributes = Some(Arc::new(f));
         self
     }
 }
@@ -250,6 +346,39 @@ where
     /// Configure whether the request span name includes `graphql.operation.name`.
     pub const fn include_operation_name_in_span_name(mut self, include: bool) -> Self {
         self.options.include_operation_name_in_span_name = include;
+        self
+    }
+
+    /// Attach custom attributes to every GraphQL root request span at span
+    /// creation time (see [`OpenTelemetryOptions::request_attributes`]).
+    pub fn request_attributes<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&RequestContext<'_>, &mut Vec<KeyValue>) + Send + Sync + 'static,
+    {
+        self.options = self.options.request_attributes(f);
+        self
+    }
+
+    /// Attach custom attributes to the GraphQL root request span when the
+    /// request finishes (see [`OpenTelemetryOptions::response_attributes`]).
+    pub fn response_attributes<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&RequestEndContext<'_>, Option<&ExecutionResponse>, &mut Vec<KeyValue>)
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.options = self.options.response_attributes(f);
+        self
+    }
+
+    /// Attach custom attributes to child field spans selected by
+    /// [`Self::field_spans`] (see [`OpenTelemetryOptions::field_attributes`]).
+    pub fn field_attributes<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&FieldSpanCandidate<'_>, &RequestData, &mut Vec<KeyValue>) + Send + Sync + 'static,
+    {
+        self.options = self.options.field_attributes(f);
         self
     }
 
@@ -775,15 +904,24 @@ where
         };
 
         let path = ctx.resolve.path;
-        let (span_name, attrs) = field_span_name_and_attrs(
+        let (span_name, mut attrs) = field_span_name_and_attrs(
             ctx.execution_id,
             ctx.resolve.parent_type,
             ctx.resolve.field_def,
             path,
         );
+        if let Some(hook) = &self.options.field_attributes {
+            let candidate = FieldSpanCandidate {
+                parent_type: ctx.resolve.parent_type,
+                field_def: ctx.resolve.field_def,
+                has_custom_resolver: ctx.has_custom_resolver,
+                depth: field_depth_of_path(path),
+            };
+            hook(&candidate, ctx.resolve.data, &mut attrs);
+        }
         let mut builder = self.tracer.span_builder(span_name);
         builder.span_kind = Some(SpanKind::Internal);
-        builder.attributes = Some(attrs);
+        builder = builder.with_attributes(attrs);
 
         // Route A. Default property lookups and built-in introspection run no
         // user resolver code: keep the span detached (no `BoxedSpan` +
@@ -860,7 +998,12 @@ where
         let has_operation_name = ctx.operation_name().is_some();
         let has_raw_doc =
             self.options.document_recording == DocumentRecording::Raw && !ctx.query().is_empty();
-        if has_operation_name || has_raw_doc {
+        let request_attrs_hook = if parent_cx.is_telemetry_suppressed() {
+            None
+        } else {
+            self.options.request_attributes.as_ref()
+        };
+        if has_operation_name || has_raw_doc || request_attrs_hook.is_some() {
             let mut attrs =
                 Vec::with_capacity(usize::from(has_operation_name) + usize::from(has_raw_doc));
             if let Some(operation_name) = ctx.operation_name() {
@@ -875,7 +1018,12 @@ where
                     ctx.query().to_owned(),
                 ));
             }
-            builder.attributes = Some(attrs);
+            if let Some(hook) = request_attrs_hook {
+                hook(ctx, &mut attrs);
+            }
+            if !attrs.is_empty() {
+                builder = builder.with_attributes(attrs);
+            }
         }
 
         let span = self.tracer.build_with_context(builder, &parent_cx);
@@ -1078,12 +1226,27 @@ where
         let Some(RequestState::Traced(state)) = ctx.state::<RequestState>() else {
             return;
         };
-        let errors = response.map_or(&[][..], |resp| &resp.errors[..]);
+        let response_ref = response.as_deref();
+        let errors = response_ref.map_or(&[][..], |resp| &resp.errors[..]);
+        let response_hook = if state.request_recording {
+            self.options.response_attributes.as_ref()
+        } else {
+            None
+        };
         if errors.is_empty() {
-            state.span.complete();
+            if let Some(hook) = response_hook {
+                state.span.complete_with(|slot| {
+                    apply_response_attributes(slot, hook, ctx, response_ref);
+                });
+            } else {
+                state.span.complete();
+            }
         } else {
             state.span.fail_with(|slot| {
                 record_errors(slot, semconv::ERROR_TYPE_REQUEST, errors);
+                if let Some(hook) = response_hook {
+                    apply_response_attributes(slot, hook, ctx, response_ref);
+                }
             });
         }
     }
@@ -1093,6 +1256,27 @@ where
             return;
         };
         state.span.cancel();
+    }
+}
+
+#[inline]
+fn field_depth_of_path(path: &[PathSegment]) -> usize {
+    path.iter()
+        .filter(|seg| matches!(seg, PathSegment::Field(_)))
+        .count()
+}
+
+#[inline]
+fn apply_response_attributes(
+    slot: &mut Context,
+    hook: &ResponseAttributesFn,
+    ctx: &RequestEndContext<'_>,
+    response: Option<&ExecutionResponse>,
+) {
+    let mut attrs = Vec::new();
+    hook(ctx, response, &mut attrs);
+    if !attrs.is_empty() {
+        slot.span().set_attributes(attrs);
     }
 }
 

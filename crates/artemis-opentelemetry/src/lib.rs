@@ -9,13 +9,17 @@
 //! - **Request span** (`SpanKind::Server`): named `{graphql.operation.type}`
 //!   (`"query"`, `"mutation"`, `"subscription"`, or `"GraphQL Operation"` when
 //!   unavailable), with `graphql.operation.type`, `graphql.operation.name`,
-//!   and opt-in `graphql.document`.
+//!   opt-in `graphql.document`, and optional custom attributes via
+//!   [`OpenTelemetryOptions::request_attributes`] (applied before span start so
+//!   head-based samplers can inspect them) and
+//!   [`OpenTelemetryOptions::response_attributes`] (applied on request end).
 //! - **Phase spans** (`SpanKind::Internal`, children of the request span):
 //!   `graphql.parse`, `graphql.validate`, `graphql.execute`,
 //!   `graphql.subscribe`, and one `graphql.subscription.event` per yielded
 //!   subscription event.
 //! - **Field spans** (opt-in via [`FieldSpans`], children of the execute /
-//!   event span): `{ParentType}.{fieldName}`. Off by default so
+//!   event span): `{ParentType}.{fieldName}`, with optional custom attributes
+//!   via [`OpenTelemetryOptions::field_attributes`]. Off by default so
 //!   `artemis-core` stays on its zero-overhead per-field fast path.
 //!
 //! # Context propagation
@@ -39,8 +43,8 @@ mod sanitize;
 pub mod semconv;
 
 pub use instrumentation::{
-    DocumentRecording, FieldSpanCandidate, FieldSpanFilter, FieldSpans,
-    OpenTelemetryInstrumentation, OpenTelemetryOptions,
+    DocumentRecording, FieldAttributesFn, FieldSpanCandidate, FieldSpanFilter, FieldSpans,
+    OpenTelemetryInstrumentation, OpenTelemetryOptions, RequestAttributesFn, ResponseAttributesFn,
 };
 #[cfg(feature = "http")]
 pub use propagation::HeaderMapExtractor;

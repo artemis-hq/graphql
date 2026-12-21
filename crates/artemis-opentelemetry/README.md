@@ -12,7 +12,10 @@ telemetry dependencies.
   `graphql.execute`, `graphql.subscribe`, and per-event
   `graphql.subscription.event` spans with parent-child linkage.
 - Opt-in, configurable field spans (`FieldSpans::Off` by default,
-  `Resolvers`, `MaxDepth`, `ResolversMaxDepth`, `All`, or `Filter`).
+  `Resolvers`, `MaxDepth`, `ResolversMaxDepth`, `All`, or `Filter`), plus
+  optional custom span attribute hooks on `OpenTelemetryOptions`
+  (`request_attributes`, `response_attributes`, and `field_attributes`) with
+  zero overhead when unset.
 - Follows the OpenTelemetry GraphQL semantic conventions
   (`graphql.operation.type`, `graphql.operation.name`, `graphql.document`),
   with document recording off by default and AST-based literal sanitization

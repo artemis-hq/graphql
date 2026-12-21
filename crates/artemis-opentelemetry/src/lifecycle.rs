@@ -390,6 +390,18 @@ impl SharedSpanGuard {
         }
     }
 
+    /// The work finished without errors; `annotate` runs only if this call won
+    /// the `Open -> Ended` transition.
+    pub(crate) fn complete_with(&self, annotate: impl FnOnce(&mut Context)) {
+        if self.apply_transition(SpanEvent::Completed) == SpanAction::End {
+            // Stack-local `SpanGuard` ensures `end()` (with
+            // `graphql.cancelled = true`) still runs if `annotate` unwinds.
+            let mut guard = SpanGuard::open(self.cx.clone());
+            annotate(guard.slot_mut());
+            guard.complete();
+        }
+    }
+
     /// The work finished with errors; `annotate` runs only if this call won
     /// the `Open -> Ended` transition.
     pub(crate) fn fail_with(&self, annotate: impl FnOnce(&mut Context)) {
