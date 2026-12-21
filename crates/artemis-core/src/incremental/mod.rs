@@ -454,10 +454,10 @@ where
         started,
     );
     let publisher = Box::pin(async move {
+        let ast::Definition::Operation(operation) = &document.definitions[index] else {
+            unreachable!("prepare_operation selected an operation definition");
+        };
         let final_payload = {
-            let ast::Definition::Operation(operation) = &document.definitions[index] else {
-                unreachable!("prepare_operation selected an operation definition");
-            };
             let fragments = index_fragments(&document);
             let probe = owned_hooks.data().get::<__private::IncrementalPathProbe>();
             let raw_insts = owned_hooks.instrumentations();
@@ -516,9 +516,6 @@ where
         // non-terminal phase and transitions it cleanly to `Failed`; otherwise
         // `IncrementalStream::poll_next` completes the publisher future and
         // yields the terminal payload in the same poll.
-        let ast::Definition::Operation(operation) = &document.definitions[index] else {
-            unreachable!("prepare_operation selected an operation definition");
-        };
         let request_outcome = RequestOutcome::Executed {
             operation_name: resolved_operation_name(operation, operation_name.as_deref()),
             operation_type: operation.operation_type,

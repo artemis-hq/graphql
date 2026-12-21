@@ -233,7 +233,7 @@ pub(crate) enum StreamEvent {
     /// `publisher.poll` returned `Pending` with no payload, then budget expired
     /// or the newly armed sleep was immediately ready.
     PublisherPendingTimeout,
-    /// `publisher.poll` returned `Ready(())` after `owned_hooks.finish(None)`
+    /// `publisher.poll` returned `Ready(())` after `owned_hooks.finish(outcome, None)`
     /// and `out.finish_with(final_payload)` deposited the terminal payload.
     PublisherFinishedWithPayload,
     /// `publisher.poll` returned `Ready(())` without calling `finish_with`

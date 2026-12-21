@@ -293,70 +293,13 @@ impl Drop for RequestHooks<'_> {
     }
 }
 
-/// Abstract lifecycle phase of [`OwnedRequestHooks`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OwnedHookGuardPhase {
-    /// Request hooks are open and have not been closed yet.
-    Open,
-    /// Request hooks have already been closed (via `finish` or `Drop`).
-    Closed,
-}
-
-/// Event driving [`owned_hook_guard_transition`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OwnedHookGuardEvent {
-    /// Normal completion (`OwnedRequestHooks::finish`).
-    Finish,
-    /// Guard dropped (`OwnedRequestHooks::drop`).
-    Drop,
-}
-
-/// Action prescribed by [`owned_hook_guard_transition`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum OwnedHookGuardAction {
-    /// Close open hooks with [`RequestClose::Finish`].
-    CloseFinish,
-    /// Close open hooks with [`RequestClose::Cancel`].
-    CloseCancel,
-    /// Guard was already closed; do nothing.
-    Noop,
-}
-
-/// Pure transition table for [`OwnedRequestHooks`] (4 `(phase, event)` pairs).
-#[deny(clippy::wildcard_enum_match_arm)]
-pub(crate) const fn owned_hook_guard_transition(
-    phase: OwnedHookGuardPhase,
-    event: OwnedHookGuardEvent,
-) -> (OwnedHookGuardPhase, OwnedHookGuardAction) {
-    use OwnedHookGuardAction as A;
-    use OwnedHookGuardEvent as E;
-    use OwnedHookGuardPhase as P;
-    match phase {
-        P::Open => match event {
-            E::Finish => (P::Closed, A::CloseFinish),
-            E::Drop => (P::Closed, A::CloseCancel),
-        },
-        P::Closed => match event {
-            E::Finish | E::Drop => (P::Closed, A::Noop),
-        },
-    }
-}
-
 /// Explicit state of [`OwnedRequestHooks`]: `started` exists only while `Open`.
 enum OwnedHookGuardState {
+    /// The first `started` request hooks entered `on_request_start` and have
+    /// not been closed yet.
     Open { started: usize },
+    /// Request hooks were closed (via `finish` or `Drop`), or none were open.
     Closed,
-}
-
-impl OwnedHookGuardState {
-    #[inline]
-    #[deny(clippy::wildcard_enum_match_arm)]
-    const fn phase(&self) -> OwnedHookGuardPhase {
-        match self {
-            Self::Open { .. } => OwnedHookGuardPhase::Open,
-            Self::Closed => OwnedHookGuardPhase::Closed,
-        }
-    }
 }
 
 /// Owned counterpart of [`RequestHooks`] for streaming responses
@@ -431,26 +374,17 @@ impl<S: Deref<Target = Schema>> OwnedRequestHooks<S> {
         self.apply_close(RequestClose::Finish { outcome, response });
     }
 
+    /// Close the open request hooks once, whichever of `finish` / `Drop` comes
+    /// first.
+    ///
+    /// Transitions to `Closed` *before* running any hook, so a panicking
+    /// `on_request_end` cannot make the subsequent `Drop` close the hooks a
+    /// second time (`close_hooks` already switches the remaining outer hooks
+    /// to `on_request_cancelled`).
     #[deny(clippy::wildcard_enum_match_arm)]
     fn apply_close(&mut self, close: RequestClose<'_>) {
-        let event = match &close {
-            RequestClose::Finish { .. } => OwnedHookGuardEvent::Finish,
-            RequestClose::Cancel => OwnedHookGuardEvent::Drop,
-        };
-        let (next_phase, action) = owned_hook_guard_transition(self.state.phase(), event);
-        match action {
-            OwnedHookGuardAction::Noop => {
-                debug_assert_eq!(self.state.phase(), next_phase);
-            }
-            OwnedHookGuardAction::CloseFinish | OwnedHookGuardAction::CloseCancel => {
-                let started = match std::mem::replace(&mut self.state, OwnedHookGuardState::Closed)
-                {
-                    OwnedHookGuardState::Open { started } => started,
-                    OwnedHookGuardState::Closed => {
-                        unreachable!("owned_hook_guard_transition verified Open")
-                    }
-                };
-                debug_assert_eq!(self.state.phase(), next_phase);
+        match std::mem::replace(&mut self.state, OwnedHookGuardState::Closed) {
+            OwnedHookGuardState::Open { started } => {
                 let insts = self.instrumentations.as_slice();
                 close_request_hooks(
                     &self.schema,
@@ -471,6 +405,7 @@ impl<S: Deref<Target = Schema>> OwnedRequestHooks<S> {
                     close,
                 );
             }
+            OwnedHookGuardState::Closed => {}
         }
     }
 }
@@ -1370,33 +1305,7 @@ pub(super) async fn run_field_layer_async<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        NextFieldDispatch, OwnedHookGuardAction, OwnedHookGuardEvent, OwnedHookGuardPhase,
-        next_field_dispatch, owned_hook_guard_transition,
-    };
-
-    /// Pins [`owned_hook_guard_transition`] on all 4 `(phase, event)` pairs.
-    #[test]
-    fn owned_hook_guard_transition_covers_all_pairs() {
-        use OwnedHookGuardAction as A;
-        use OwnedHookGuardEvent as E;
-        use OwnedHookGuardPhase as P;
-
-        let table = [
-            ((P::Open, E::Finish), (P::Closed, A::CloseFinish)),
-            ((P::Open, E::Drop), (P::Closed, A::CloseCancel)),
-            ((P::Closed, E::Finish), (P::Closed, A::Noop)),
-            ((P::Closed, E::Drop), (P::Closed, A::Noop)),
-        ];
-        assert_eq!(table.len(), 4);
-        for ((phase, event), expected) in table {
-            assert_eq!(
-                owned_hook_guard_transition(phase, event),
-                expected,
-                "pair=({phase:?}, {event:?})"
-            );
-        }
-    }
+    use super::{NextFieldDispatch, next_field_dispatch};
 
     /// Pins [`next_field_dispatch`] row-for-row against `NextFieldDispatch` in
     /// `crates/artemis-core/spec/WrappedField.tla` across all 8 input triples.

@@ -56,13 +56,16 @@ pub struct ExecutionInfo<'a> {
     pub schema: &'a Schema,
     /// The parsed GraphQL document.
     pub document: &'a ast::Document,
-    /// Raw client-supplied `operationName` from the request payload, if any.
+    /// The request's `operationName`, if any: as supplied by the client (or the
+    /// `execute_document` caller), or as replaced by an
+    /// [`Instrumentation::on_request_start`] hook via
+    /// [`RequestContext::set_operation_name`].
     ///
-    /// This is `None` when the client omitted `operationName` in the request,
-    /// even if the single operation in [`document`](Self::document) has a name
-    /// (for example `query GetUser { user }`). Use
-    /// [`ExecutionInfo::resolved_operation_name`] to obtain the resolved
-    /// operation name from the selected AST operation.
+    /// This is `None` when the request omitted `operationName`, even if the
+    /// single operation in [`document`](Self::document) has a name (for example
+    /// `query GetUser { user }`). Use
+    /// [`ExecutionInfo::resolved_operation_name`] to obtain the name of the
+    /// selected operation.
     pub operation_name: Option<&'a str>,
     /// Operation type (`query`, `mutation`, `subscription`).
     pub operation_type: ast::OperationType,
@@ -81,12 +84,18 @@ pub struct ExecutionInfo<'a> {
 impl<'a> ExecutionInfo<'a> {
     /// Resolved name of the executing operation.
     ///
-    /// Unlike [`ExecutionInfo::operation_name`] (which stores only the raw
-    /// `operationName` from the request payload), this returns the selected
-    /// operation's AST name when present (for example `Some("GetUser")` for
-    /// `query GetUser { user }` even when the request omitted `operationName`),
-    /// falling back to [`ExecutionInfo::operation_name`], or `None` for an
-    /// anonymous operation such as `{ user }`.
+    /// Unlike [`ExecutionInfo::operation_name`] (the request's
+    /// `operationName`), this returns the selected operation's AST name:
+    ///
+    /// - `Some("GetUser")` for `query GetUser { user }`, even when the request
+    ///   omitted `operationName`;
+    /// - `Some("B")` when the request selected `B` from a multi-operation
+    ///   document (the AST name equals the request's `operationName`);
+    /// - `None` for an anonymous operation such as `{ user }`.
+    ///
+    /// Falls back to [`ExecutionInfo::operation_name`] only if the selected
+    /// operation has no AST name (which operation selection never produces
+    /// for a request that names its operation).
     #[inline]
     pub fn resolved_operation_name(&self) -> Option<&'a str> {
         resolved_operation_name(self.operation, self.operation_name)

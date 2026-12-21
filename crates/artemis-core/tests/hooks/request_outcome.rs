@@ -1411,3 +1411,114 @@ fn hostile_panicking_inner_hook_cancels_outer_with_cancelled_outcome() {
         }
     );
 }
+
+/// Streaming responses close their request hooks from an owned guard
+/// (`OwnedRequestHooks` for incremental delivery, the subscription's
+/// `SubInstrumentation`): an inner `on_request_end` panic still cancels the
+/// outer hook exactly once, and the stream's later drop (during unwind) must
+/// not close it again.
+#[test]
+fn hostile_panicking_inner_hook_on_streaming_close_cancels_outer_once() {
+    let schema = test_schema();
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let panicking = || {
+        Arc::new(PanickingRequestHook {
+            panic_on_start: false,
+            panic_on_end: true,
+        })
+    };
+    let cancelled_once = |rec: &Recorder| {
+        assert_eq!(
+            rec.ends(),
+            vec![RecordedEnd {
+                hook: "cancelled",
+                outcome: OwnedOutcome::Cancelled,
+                helper_name: None,
+                helper_type: None,
+                had_response: false,
+            }]
+        );
+    };
+
+    // Incremental (`@defer`) stream completing normally.
+    let rec = Recorder::new();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        rt.block_on(async {
+            let mut stream = execute_incremental(
+                &schema,
+                ExecutionRequest::new("query BoomDefer { user ... @defer { slow } }")
+                    .instrumentation(rec.clone())
+                    .instrumentation(panicking()),
+            )
+            .await
+            .unwrap();
+            while stream.next().await.is_some() {}
+        });
+    }));
+    assert!(res.is_err());
+    cancelled_once(&rec);
+
+    // Subscription whose source stream completes.
+    let rec = Recorder::new();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        rt.block_on(async {
+            let mut stream = subscribe(
+                &schema,
+                ExecutionRequest::new("subscription BoomTicks { ticks }")
+                    .instrumentation(rec.clone())
+                    .instrumentation(panicking()),
+            )
+            .await
+            .unwrap();
+            while stream.next().await.is_some() {}
+        });
+    }));
+    assert!(res.is_err());
+    cancelled_once(&rec);
+}
+
+/// A streaming response that already finished (`on_request_end` ran) must
+/// not run `on_request_cancelled` when it is dropped or closed afterwards.
+#[tokio::test]
+async fn hostile_finish_then_drop_streaming_response_closes_once() {
+    let schema = test_schema();
+
+    let rec = Recorder::new();
+    let mut stream = execute_incremental(
+        &schema,
+        ExecutionRequest::new("query DoneDefer { user ... @defer { slow } }")
+            .instrumentation(rec.clone()),
+    )
+    .await
+    .unwrap();
+    while stream.next().await.is_some() {}
+    assert!(stream.next().await.is_none());
+    drop(stream);
+    assert_eq!(
+        rec.single_end().outcome,
+        OwnedOutcome::Executed {
+            operation_name: Some("DoneDefer".to_owned()),
+            operation_type: OperationType::Query,
+        }
+    );
+
+    let rec = Recorder::new();
+    let mut stream = subscribe(
+        &schema,
+        ExecutionRequest::new("subscription DoneTicks { ticks }").instrumentation(rec.clone()),
+    )
+    .await
+    .unwrap();
+    while stream.next().await.is_some() {}
+    stream.close();
+    drop(stream);
+    assert_eq!(
+        rec.single_end().outcome,
+        OwnedOutcome::Subscribed {
+            operation_name: Some("DoneTicks".to_owned()),
+        }
+    );
+}

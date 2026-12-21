@@ -1019,7 +1019,7 @@ async fn drive<F: Future + Unpin>(
 }
 
 /// The terminal payload returned by [`publish`], handed over synchronously
-/// after `OwnedRequestHooks::finish(None)` completes so the stream reaches
+/// after `OwnedRequestHooks::finish(outcome, None)` completes so the stream reaches
 /// [`PublisherPhase::Completed`] on the same poll that yields it.
 pub(crate) enum FinalPayload {
     /// The initial result with nothing pending (`is_last() == true`).
@@ -1456,7 +1456,7 @@ impl Stream for IncrementalStream<'_> {
                     Poll::Ready(()) => {
                         let final_payload = this.emitter.lock().payload.take();
                         if let Some(payload) = final_payload {
-                            // `owned_hooks.finish(None)` and `out.finish_with`
+                            // `owned_hooks.finish(outcome, None)` and `out.finish_with`
                             // already completed: disarm cancellation and yield
                             // the real final payload even if wall-clock passed
                             // `budget.deadline` during `on_request_end` (ST-1).
