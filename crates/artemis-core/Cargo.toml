@@ -15,11 +15,17 @@ exclude = ["benches/", "spec/"]
 [lints]
 workspace = true
 
+[features]
+default = []
+# Conversions between `artemis_core::Value` and `serde_json::Value`.
+serde-json = ["dep:serde_json"]
+
 [dependencies]
 artemis-parser = { workspace = true }
 # The `Stream` trait only (no_std, no dependencies, no runtime): the type
 # subscription source streams and response streams implement.
 futures-core = { workspace = true }
+serde_json = { workspace = true, optional = true }
 
 [dev-dependencies]
 artemis-bench = { workspace = true }

@@ -136,7 +136,7 @@ mod local;
 mod pipeline;
 mod registration;
 mod resolver;
-mod scalar;
+pub mod scalar;
 pub mod schema;
 mod scope;
 mod sdl;
@@ -144,6 +144,8 @@ mod server;
 mod subscription;
 mod value;
 
+#[cfg(feature = "serde-json")]
+pub use artemis_core::JsonConversionError;
 pub use artemis_core::{
     APOLLO_MANIFEST_FORMAT, APOLLO_MANIFEST_VERSION, APQ_VERSION, ApqConfig,
     CACHE_CONTROL_DIRECTIVE_NAME, CACHE_CONTROL_DIRECTIVE_SDL, CACHE_CONTROL_EXTENSION_KEY,
@@ -156,8 +158,8 @@ pub use artemis_core::{
     LocalContextUpdate, ManifestError, ManifestOperation, ObjectField, OperationManifest,
     OperationStore, OperationTypes, OrderedMap, ParseOptions, PathSegment, PersistedOperations,
     RequestOutcome, ResolvedValue, ResponseHeader, ResponseHeaderSink, ResponseHeaders,
-    ResponseHeadersHandle, SelectedField, SelectionSetLookahead, Sha256, StoredOperation, Timer,
-    TrustedOperationsConfig, TypedObject, Value, is_timeout_response,
+    ResponseHeadersHandle, ScalarCoercer, SelectedField, SelectionSetLookahead, Sha256,
+    StoredOperation, Timer, TrustedOperationsConfig, TypedObject, Value, is_timeout_response,
     persisted_query_not_found_response, persisted_query_not_supported_response,
     request_timeout_error, request_timeout_response, sha256, sha256_hex,
 };
@@ -187,6 +189,7 @@ pub use resolver::{
     AsyncFieldResolver, DetachedFieldResolver, MapResult, PropertyResolver, map_future_err,
     map_future_ok,
 };
+pub use scalar::{CustomScalar, JsonCoercer};
 pub use server::{Request, Response, Server};
 pub use subscription::{AsyncStreamResolver, EventStream, IntoEvent, ResponseStream, StreamItem};
 
@@ -410,6 +413,40 @@ pub mod __private {
         #[inline]
         fn __artemis_parent_owned(&self, ctx: &Ctx<'_>) -> Result<T, Error> {
             T::from_value(ctx.parent_value())
+        }
+    }
+
+    // --- Compile-time CustomScalar::NAME validation ---
+
+    const fn str_eq(a: &str, b: &str) -> bool {
+        let (a, b) = (a.as_bytes(), b.as_bytes());
+        if a.len() != b.len() {
+            return false;
+        }
+        let mut i = 0;
+        while i < a.len() {
+            if a[i] != b[i] {
+                return false;
+            }
+            i += 1;
+        }
+        true
+    }
+
+    pub const fn assert_custom_scalar_name(trait_name: &str, attr_name: Option<&str>) {
+        assert!(
+            !str_eq(trait_name, "Int")
+                && !str_eq(trait_name, "Float")
+                && !str_eq(trait_name, "String")
+                && !str_eq(trait_name, "Boolean")
+                && !str_eq(trait_name, "ID"),
+            "`CustomScalar::NAME` cannot be a built-in GraphQL scalar (`Int`, `Float`, `String`, `Boolean`, `ID`)",
+        );
+        if let Some(expected) = attr_name {
+            assert!(
+                str_eq(trait_name, expected),
+                "`#[graphql(name = \"...\")]` must match `<Self as CustomScalar>::NAME`",
+            );
         }
     }
 }

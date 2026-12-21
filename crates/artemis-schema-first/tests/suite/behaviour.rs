@@ -875,3 +875,280 @@ fn scalar_registers_its_coercion() {
     let body = query_json(&server, "{ echo(value: 3) }");
     assert!(body.contains("Shout must be a string"), "{body}");
 }
+
+// ---------------------------------------------------------------------------
+// Ergonomic custom scalars: `coercer = ...`, `output_only`, `CustomScalar`,
+// and `to_value` / `from_value` on third-party wrapped types
+// ---------------------------------------------------------------------------
+
+struct TaggedCoercer;
+
+impl artemis_server::ScalarCoercer for TaggedCoercer {
+    fn serialize(&self, value: &Value) -> Result<Value, artemis_server::FieldError> {
+        let s = value
+            .as_str()
+            .ok_or_else(|| artemis_server::FieldError::new("Tagged must be a string"))?;
+        Ok(Value::String(format!("ser:{s}")))
+    }
+
+    fn parse_value(&self, value: &Value) -> Result<Value, artemis_server::FieldError> {
+        let s = value
+            .as_str()
+            .ok_or_else(|| artemis_server::FieldError::new("Tagged must be a string"))?;
+        Ok(Value::String(format!("var:{s}")))
+    }
+
+    fn parse_literal(
+        &self,
+        literal: &artemis_parser::Value,
+    ) -> Result<Value, artemis_server::FieldError> {
+        match &literal.kind {
+            artemis_parser::ValueKind::String(s) => {
+                Ok(Value::String(format!("lit:{}", s.value.as_str())))
+            }
+            artemis_parser::ValueKind::Int(i) => Ok(Value::String(format!("lit-int:{i}"))),
+            _ => Err(artemis_server::FieldError::new(
+                "Tagged literal must be a string or int",
+            )),
+        }
+    }
+}
+
+#[derive(Scalar, Debug, PartialEq)]
+#[graphql(name = "Tagged", coercer = TaggedCoercer)]
+struct Tagged(String);
+
+/// Simulated third-party type that implements none of Artemis's traits, nor
+/// `Clone` or `Default`.
+#[derive(Debug, PartialEq)]
+struct ForeignDecimal {
+    mantissa: i64,
+    scale: u8,
+}
+
+#[derive(Scalar, Debug, PartialEq)]
+#[graphql(custom)]
+struct CustomDecimal(ForeignDecimal);
+
+struct DecimalCoercer;
+
+impl artemis_server::ScalarCoercer for DecimalCoercer {
+    fn serialize(&self, value: &Value) -> Result<Value, artemis_server::FieldError> {
+        value
+            .as_str()
+            .map(|s| Value::String(s.to_owned()))
+            .ok_or_else(|| artemis_server::FieldError::new("Decimal must be a string"))
+    }
+
+    fn parse_value(&self, value: &Value) -> Result<Value, artemis_server::FieldError> {
+        match value {
+            Value::String(s) if s.contains('.') => Ok(Value::String(s.clone())),
+            Value::Int(i) => Ok(Value::String(format!("{i}.00"))),
+            _ => Err(artemis_server::FieldError::new(
+                "Decimal must be a decimal string or integer",
+            )),
+        }
+    }
+
+    fn parse_literal(
+        &self,
+        literal: &artemis_parser::Value,
+    ) -> Result<Value, artemis_server::FieldError> {
+        match &literal.kind {
+            artemis_parser::ValueKind::String(s) if s.value.as_str().contains('.') => {
+                Ok(Value::String(s.value.as_str().to_owned()))
+            }
+            artemis_parser::ValueKind::Int(i) => Ok(Value::String(format!("{i}.00"))),
+            artemis_parser::ValueKind::Float(f) => Ok(Value::String(f.as_str().to_owned())),
+            _ => Err(artemis_server::FieldError::new(
+                "Decimal literal must be a string, int, or float",
+            )),
+        }
+    }
+}
+
+impl artemis_server::CustomScalar for CustomDecimal {
+    const NAME: &'static str = "Decimal";
+
+    fn to_value(&self) -> Value {
+        let div = 10_i64.pow(u32::from(self.0.scale));
+        let whole = self.0.mantissa / div;
+        let frac = (self.0.mantissa % div).abs();
+        Value::String(format!(
+            "{whole}.{frac:0width$}",
+            width = usize::from(self.0.scale)
+        ))
+    }
+
+    fn from_scalar_value(value: &Value) -> Result<Self, Error> {
+        let s = value.as_str().ok_or_else(|| {
+            Error::new("expected Decimal string").with_code(codes::BAD_USER_INPUT)
+        })?;
+        let (whole, frac) = s
+            .split_once('.')
+            .ok_or_else(|| Error::new("invalid Decimal").with_code(codes::BAD_USER_INPUT))?;
+        let scale = u8::try_from(frac.len())
+            .map_err(|_| Error::new("scale overflow").with_code(codes::BAD_USER_INPUT))?;
+        let whole_i: i64 = whole
+            .parse()
+            .map_err(|_| Error::new("invalid whole part").with_code(codes::BAD_USER_INPUT))?;
+        let frac_i: i64 = frac
+            .parse()
+            .map_err(|_| Error::new("invalid fractional part").with_code(codes::BAD_USER_INPUT))?;
+        let factor = 10_i64.pow(u32::from(scale));
+        Ok(Self(ForeignDecimal {
+            mantissa: whole_i * factor + frac_i,
+            scale,
+        }))
+    }
+
+    fn coercer() -> impl artemis_server::ScalarCoercer + 'static {
+        DecimalCoercer
+    }
+}
+
+/// Simulated third-party type wrapped via inline `to_value` / `from_value`.
+#[derive(Debug, PartialEq)]
+struct ForeignUrl(String);
+
+fn url_to_value(u: &InlineUrl) -> Value {
+    Value::String(u.0.0.clone())
+}
+
+fn url_from_value(v: &Value) -> Result<InlineUrl, Error> {
+    let s = v
+        .as_str()
+        .ok_or_else(|| Error::new("expected URL string").with_code(codes::BAD_USER_INPUT))?;
+    Ok(InlineUrl(ForeignUrl(s.to_owned())))
+}
+
+#[derive(Scalar, Debug, PartialEq)]
+#[graphql(
+    name = "Url",
+    to_value = url_to_value,
+    from_value = url_from_value,
+    coercer = TaggedCoercer
+)]
+struct InlineUrl(ForeignUrl);
+
+#[derive(Scalar, Debug)]
+#[graphql(output_only)]
+struct RichText(String);
+
+#[derive(Scalar, Debug)]
+#[graphql(output_only, to_value = |h: &HtmlSnippet| Value::String(h.0.0.clone()))]
+struct HtmlSnippet(ForeignUrl);
+
+#[derive(artemis_schema_first::SimpleObject)]
+struct Article {
+    body: RichText,
+    snippet: HtmlSnippet,
+    price: CustomDecimal,
+}
+
+struct ErgonomicScalarResolvers;
+
+#[resolvers]
+impl ErgonomicScalarResolvers {
+    #[query]
+    fn tagged(v: Tagged) -> Tagged {
+        v
+    }
+
+    #[query]
+    fn decimal(v: CustomDecimal) -> CustomDecimal {
+        v
+    }
+
+    #[query]
+    fn url(v: InlineUrl) -> InlineUrl {
+        v
+    }
+
+    #[query]
+    fn article() -> Article {
+        Article {
+            body: RichText("<b>hello</b>".into()),
+            snippet: HtmlSnippet(ForeignUrl("<p>world</p>".into())),
+            price: CustomDecimal(ForeignDecimal {
+                mantissa: 1995,
+                scale: 2,
+            }),
+        }
+    }
+}
+
+#[test]
+fn scalar_coercer_output_only_custom_scalar_and_inline_fns_work_in_schema_first() {
+    let server = ServerBuilder::new()
+        .sdl(
+            "scalar Tagged\n\
+             scalar Decimal\n\
+             scalar Url\n\
+             scalar RichText\n\
+             scalar HtmlSnippet\n\
+             type Article { body: RichText! snippet: HtmlSnippet! price: Decimal! }\n\
+             type Query {\n\
+                 tagged(v: Tagged!): Tagged!\n\
+                 decimal(v: Decimal!): Decimal!\n\
+                 url(v: Url!): Url!\n\
+                 article: Article!\n\
+             }",
+        )
+        .register((
+            Tagged::register_scalar,
+            CustomDecimal::register_scalar,
+            InlineUrl::register_scalar,
+            ErgonomicScalarResolvers,
+        ))
+        .build()
+        .unwrap();
+
+    // `coercer = TaggedCoercer` uses custom `parse_literal` on inline literals and `serialize` on output.
+    assert_eq!(
+        query_json(&server, r#"{ tagged(v: "abc") }"#),
+        r#"{"data":{"tagged":"ser:lit:abc"}}"#
+    );
+    assert_eq!(
+        query_json(&server, "{ tagged(v: 42) }"),
+        r#"{"data":{"tagged":"ser:lit-int:42"}}"#
+    );
+
+    // `coercer = TaggedCoercer` uses `parse_value` on variables and `serialize` on output.
+    let var_resp = run(
+        &server,
+        Request::new("query($v: Tagged!) { tagged(v: $v) }").variables(
+            artemis_core::OrderedMap::from_iter([("v".to_owned(), Value::from("abc"))]),
+        ),
+    );
+    assert_eq!(var_resp, r#"{"data":{"tagged":"ser:var:abc"}}"#);
+
+    // `#[graphql(custom)]` with `CustomScalar` handles inline float/int/string literals, variables, and SimpleObject fields.
+    assert_eq!(
+        query_json(&server, "{ decimal(v: 12.34) }"),
+        r#"{"data":{"decimal":"12.34"}}"#
+    );
+    assert_eq!(
+        query_json(&server, "{ decimal(v: 7) }"),
+        r#"{"data":{"decimal":"7.00"}}"#
+    );
+    let dec_var_resp = run(
+        &server,
+        Request::new("query($d: Decimal!) { decimal(v: $d) }").variables(
+            artemis_core::OrderedMap::from_iter([("d".to_owned(), Value::from("5.50"))]),
+        ),
+    );
+    assert_eq!(dec_var_resp, r#"{"data":{"decimal":"5.50"}}"#);
+
+    // Inline `to_value` / `from_value` + `coercer` on a third-party wrapped type.
+    assert_eq!(
+        query_json(&server, r#"{ url(v: "https://example.com") }"#),
+        r#"{"data":{"url":"ser:lit:https://example.com"}}"#
+    );
+
+    // `#[graphql(output_only)]` (both newtype and `to_value`) and `CustomScalar` in output SimpleObject.
+    assert_eq!(
+        query_json(&server, "{ article { body snippet price } }"),
+        r#"{"data":{"article":{"body":"<b>hello</b>","snippet":"<p>world</p>","price":"19.95"}}}"#
+    );
+}

@@ -909,7 +909,7 @@ pub(crate) fn encode_trace(
                 next = NONE;
             }
         }
-        debug_assert_eq!(w.rest, []);
+        debug_assert_eq!(w.rest, [0u8; 0]);
         debug_assert!(
             nodes.iter().all(|n| n.encoded_len == 0),
             "Pass 2 must reset every node's encoded_len back to 0"

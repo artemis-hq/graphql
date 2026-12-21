@@ -953,3 +953,55 @@ impl TakeFieldValue for OrderedMap<String, Value> {
         Value::Object(std::mem::take(self))
     }
 }
+
+#[cfg(feature = "serde-json")]
+impl FromValue for serde_json::Value {
+    #[inline]
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::try_from(value)
+            .map_err(|e| Error::new(e.to_string()).with_code(codes::BAD_USER_INPUT))
+    }
+
+    #[inline]
+    fn absent() -> Option<Self> {
+        Some(Self::Null)
+    }
+}
+
+#[cfg(feature = "serde-json")]
+impl IntoValue for serde_json::Value {
+    #[inline]
+    fn into_value(self) -> Value {
+        Value::from(self)
+    }
+}
+
+#[cfg(feature = "serde-json")]
+impl AsFieldValue for serde_json::Value {
+    #[inline]
+    fn as_field_value(&self) -> ObjectField<'_> {
+        match self {
+            Self::Null => ObjectField::Null,
+            Self::Bool(b) => ObjectField::Boolean(*b),
+            Self::Number(n) => {
+                if let Some(i) = n.as_i64() {
+                    ObjectField::Int(i)
+                } else if let Some(f) = n.as_f64() {
+                    ObjectField::Float(f)
+                } else {
+                    ObjectField::Null
+                }
+            }
+            Self::String(s) => ObjectField::Str(s.as_str()),
+            Self::Array(_) | Self::Object(_) => ObjectField::Owned(Value::from_json_ref(self)),
+        }
+    }
+}
+
+#[cfg(feature = "serde-json")]
+impl TakeFieldValue for serde_json::Value {
+    #[inline]
+    fn take_field_value(&mut self) -> Value {
+        Value::from(std::mem::take(self))
+    }
+}

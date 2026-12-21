@@ -350,12 +350,15 @@
 //! - [`Enum`] (unit-only enums): `FromValue`, `IntoValue`, `AsFieldValue`,
 //!   `GraphQLType`, `InputType`, and `OutputType`; values are
 //!   `SCREAMING_SNAKE_CASE` (`InStock` → `IN_STOCK`), one per variant.
-//! - [`Scalar`] (newtypes with one tuple or named field): `FromValue`,
-//!   `IntoValue`, `AsFieldValue`, `TakeFieldValue`, `GraphQLType`, `InputType`,
-//!   and `OutputType` through the wrapped type; with
-//!   `#[graphql(serialize = f, parse = g)]`, emits `register_scalar` (for
-//!   schema-first `ServerBuilder::register`) and registers the coercer
-//!   automatically when used in a code-first schema.
+//! - [`Scalar`] (single-field newtypes, or any struct with `#[graphql(custom)]`
+//!   or `#[graphql(to_value = ..., from_value = ...)]`): `FromValue` (omitted
+//!   with `#[graphql(output_only)]`), `IntoValue`, `AsFieldValue`,
+//!   `TakeFieldValue`, `GraphQLType`, `InputType` (omitted with
+//!   `#[graphql(output_only)]`), and `OutputType`; with
+//!   `#[graphql(coercer = MyCoercer)]`, `#[graphql(serialize = f, parse = g)]`,
+//!   or `#[graphql(custom)]` (implementing `artemis_server::CustomScalar`),
+//!   emits `register_scalar` (for schema-first `ServerBuilder::register`) and
+//!   registers the coercer automatically when used in a code-first schema.
 //! - [`Union`] (enums of single-field tuple variants `Variant(MemberType)`):
 //!   `IntoValue` (for `Self` and `Box<Self>`, preserving concrete `__typename`
 //!   for both `TypedObject` and `Value::Object` members), `GraphQLType`, and
@@ -944,11 +947,28 @@ pub fn derive_enum(item: TokenStream) -> TokenStream {
     artemis_macros_impl::derive_enum(item.into()).into()
 }
 
-/// Derive `FromValue`, `IntoValue`, `AsFieldValue`, `TakeFieldValue`,
-/// `GraphQLType`, `InputType`, and `OutputType` for a single-field struct
-/// through the value it wraps (re-exported identically by `artemis-code-first`),
-/// and — with `#[graphql(serialize = f, parse = g)]` — a `register_scalar`
-/// function plus automatic code-first coercer registration.
+/// Derive `FromValue` (unless `output_only`), `IntoValue`, `AsFieldValue`,
+/// `TakeFieldValue`, `GraphQLType`, `InputType` (unless `output_only`), and
+/// `OutputType` for a custom GraphQL scalar (re-exported identically by
+/// `artemis-code-first`).
+///
+/// Supported `#[graphql(...)]` options:
+/// - `name = "GraphQLName"`: override the GraphQL scalar name.
+/// - `coercer = MyCoercer`: register a `ScalarCoercer` implementation via
+///   `ServerBuilder::scalar_impl` (supports custom `parse_literal`,
+///   `parse_value`, and `serialize`); mutually exclusive with `serialize` /
+///   `parse` and `custom`.
+/// - `serialize = f, parse = g`: register two closure coercers via
+///   `ServerBuilder::scalar`.
+/// - `output_only`: omit `InputType` and `FromValue` so using the scalar in an
+///   input position fails at compile time.
+/// - `custom`: delegate `NAME`, value conversions, and `coercer()` to
+///   `artemis_server::CustomScalar` (works on any struct wrapping third-party
+///   types).
+/// - `to_value = f, from_value = g` (or `output_only, to_value = f`): inline
+///   value conversion functions `fn(&Self) -> Value` and
+///   `fn(&Value) -> Result<Self, Error>` for structs wrapping third-party
+///   types.
 ///
 /// ```
 /// use artemis_schema_first::Scalar;
@@ -970,6 +990,22 @@ pub fn derive_enum(item: TokenStream) -> TokenStream {
 ///     .query("echo", |ctx| ctx.arg::<Upper>("v"))
 ///     .build()
 ///     .unwrap();
+/// ```
+///
+/// An `#[graphql(output_only)]` scalar works in output positions and fails to
+/// compile when used as a GraphQL input type:
+///
+/// ```compile_fail
+/// use artemis_schema_first::{InputObject, Scalar};
+///
+/// #[derive(Scalar)]
+/// #[graphql(output_only)]
+/// struct RichText(String);
+///
+/// #[derive(InputObject)]
+/// struct BadInput {
+///     body: RichText,
+/// }
 /// ```
 #[proc_macro_derive(Scalar, attributes(graphql))]
 pub fn derive_scalar(item: TokenStream) -> TokenStream {

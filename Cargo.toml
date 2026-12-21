@@ -98,6 +98,8 @@ hdrhistogram = "7.5"
 # Library crates enable only the minimal features they need (`sync`, `time`,
 # or `rt`); dev-dependencies and examples add `rt-multi-thread`, `macros`, etc.
 tokio = { version = "1", default-features = false }
+# Optional `artemis_core::Value <-> serde_json::Value` interop (feature `serde-json`).
+serde_json = "1"
 
 [profile.profiling]
 inherits = "release"
