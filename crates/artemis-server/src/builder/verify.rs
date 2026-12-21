@@ -2,6 +2,7 @@
 //! schema index and federation metadata.
 
 use std::any::TypeId;
+use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
 
 use artemis_core::is_builtin_scalar;
@@ -16,7 +17,136 @@ use crate::lifecycle::{Federation, Stage};
 use crate::loaders::{LoaderFactory, LoaderKey};
 use crate::sdl::{FnvBuildHasher, Kind, SchemaIndex};
 
-use super::{FastHashMap, FastHashSet, FieldKind, Requirements, ServerBuilder, Target};
+use super::{
+    FastHashMap, FastHashSet, FieldKind, Requirements, ScalarRegistrationMode, ServerBuilder,
+    Target,
+};
+
+/// Per-scalar-name registration state folded across all scalar registrations
+/// before checking each distinct scalar name once against the schema.
+///
+/// A slot exists only once a name has at least one registration
+/// ([`ScalarSlot::first`]); every later registration for the same name goes
+/// through [`scalar_slot_transition`].
+///
+/// Precedence: one [`ScalarRegistrationMode::Required`] registration
+/// overrides one [`ScalarRegistrationMode::IfDeclared`] registration in
+/// either order, and the `Required` registration's coercer is the one
+/// installed. Any second registration of the same mode (two `Required`, or
+/// two `IfDeclared`, wherever they sit in the sequence) transitions to
+/// [`ScalarSlot::Duplicate`] and emits [`DiagnosticCode::DuplicateScalar`]
+/// once per name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScalarSlot {
+    /// One `IfDeclared` registration at `idx`.
+    IfDeclared { idx: usize },
+    /// One `Required` registration at `idx` (no `IfDeclared` seen).
+    Required { idx: usize },
+    /// One `Required` registration at `idx` overriding one `IfDeclared`
+    /// registration (in either order).
+    RequiredOverridingIfDeclared { idx: usize },
+    /// Duplicate same-mode registration seen; keeps the effective mode and
+    /// winning registration index so schema validation still runs once.
+    Duplicate {
+        mode: ScalarRegistrationMode,
+        idx: usize,
+    },
+}
+
+impl ScalarSlot {
+    /// The slot for a name's first registration.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    const fn first(mode: ScalarRegistrationMode, idx: usize) -> Self {
+        match mode {
+            ScalarRegistrationMode::Required => Self::Required { idx },
+            ScalarRegistrationMode::IfDeclared => Self::IfDeclared { idx },
+        }
+    }
+
+    /// The effective mode and the index of the registration to install.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    const fn winner(self) -> (ScalarRegistrationMode, usize) {
+        match self {
+            Self::IfDeclared { idx } => (ScalarRegistrationMode::IfDeclared, idx),
+            Self::Required { idx } | Self::RequiredOverridingIfDeclared { idx } => {
+                (ScalarRegistrationMode::Required, idx)
+            }
+            Self::Duplicate { mode, idx } => (mode, idx),
+        }
+    }
+}
+
+/// Pure transition function for [`ScalarSlot`]: fold registration `next_idx`
+/// with `mode` into an existing slot.
+#[deny(clippy::wildcard_enum_match_arm)]
+const fn scalar_slot_transition(
+    slot: ScalarSlot,
+    mode: ScalarRegistrationMode,
+    next_idx: usize,
+) -> ScalarSlot {
+    match slot {
+        ScalarSlot::IfDeclared { idx } => match mode {
+            ScalarRegistrationMode::Required => {
+                ScalarSlot::RequiredOverridingIfDeclared { idx: next_idx }
+            }
+            ScalarRegistrationMode::IfDeclared => ScalarSlot::Duplicate {
+                mode: ScalarRegistrationMode::IfDeclared,
+                idx,
+            },
+        },
+        ScalarSlot::Required { idx } => match mode {
+            ScalarRegistrationMode::Required => ScalarSlot::Duplicate {
+                mode: ScalarRegistrationMode::Required,
+                idx,
+            },
+            ScalarRegistrationMode::IfDeclared => ScalarSlot::RequiredOverridingIfDeclared { idx },
+        },
+        ScalarSlot::RequiredOverridingIfDeclared { idx } => match mode {
+            ScalarRegistrationMode::Required | ScalarRegistrationMode::IfDeclared => {
+                ScalarSlot::Duplicate {
+                    mode: ScalarRegistrationMode::Required,
+                    idx,
+                }
+            }
+        },
+        ScalarSlot::Duplicate {
+            mode: existing_mode,
+            idx,
+        } => match existing_mode {
+            ScalarRegistrationMode::Required => match mode {
+                ScalarRegistrationMode::Required | ScalarRegistrationMode::IfDeclared => {
+                    ScalarSlot::Duplicate {
+                        mode: ScalarRegistrationMode::Required,
+                        idx,
+                    }
+                }
+            },
+            ScalarRegistrationMode::IfDeclared => match mode {
+                ScalarRegistrationMode::Required => ScalarSlot::Duplicate {
+                    mode: ScalarRegistrationMode::Required,
+                    idx: next_idx,
+                },
+                ScalarRegistrationMode::IfDeclared => ScalarSlot::Duplicate {
+                    mode: ScalarRegistrationMode::IfDeclared,
+                    idx,
+                },
+            },
+        },
+    }
+}
+
+/// Outcome of checking one scalar registration against the schema index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ScalarCheck {
+    /// Declared as a custom scalar (or schema incomplete): keep and install.
+    Install,
+    /// Absent from schema with [`ScalarRegistrationMode::IfDeclared`]: omit
+    /// silently without a diagnostic.
+    Skip,
+    /// Invalid (built-in scalar, non-scalar type, or absent with `Required`):
+    /// diagnostic already emitted.
+    Reject,
+}
 
 /// Per-registration validity masks produced by [`ServerBuilder::verify_registrations`].
 pub(super) struct VerifiedMasks {
@@ -252,26 +382,48 @@ impl ServerBuilder {
             }
         }
 
-        let mut keep_scalars = Vec::with_capacity(self.scalars.len());
+        let mut keep_scalars = vec![false; self.scalars.len()];
         {
-            let mut seen_scalars: FastHashSet<&str> =
-                FastHashSet::with_capacity_and_hasher(self.scalars.len(), FnvBuildHasher);
-            for (name, _) in &self.scalars {
-                if !seen_scalars.insert(name.as_str()) {
+            let mut scalar_slots: FastHashMap<&str, ScalarSlot> =
+                FastHashMap::with_capacity_and_hasher(self.scalars.len(), FnvBuildHasher);
+            let mut scalar_order: Vec<&str> = Vec::with_capacity(self.scalars.len());
+            for (idx, reg) in self.scalars.iter().enumerate() {
+                match scalar_slots.entry(reg.name.as_str()) {
+                    Entry::Vacant(vacant) => {
+                        scalar_order.push(reg.name.as_str());
+                        vacant.insert(ScalarSlot::first(reg.mode, idx));
+                    }
+                    Entry::Occupied(mut occupied) => {
+                        let slot = *occupied.get();
+                        occupied.insert(scalar_slot_transition(slot, reg.mode, idx));
+                    }
+                }
+            }
+
+            let mut implemented_scalars: FastHashSet<&str> =
+                FastHashSet::with_capacity_and_hasher(scalar_order.len(), FnvBuildHasher);
+            for name in scalar_order {
+                let slot = scalar_slots[name];
+                if matches!(slot, ScalarSlot::Duplicate { .. }) {
                     v.diags.push(
                         Diagnostic::new(
                             DiagnosticCode::DuplicateScalar,
                             "more than one implementation is registered for this scalar",
                         )
-                        .at(name.clone()),
+                        .at(name.to_owned()),
                     );
-                    keep_scalars.push(false);
-                    continue;
                 }
-                keep_scalars.push(v.check_scalar(name));
+                let (mode, idx) = slot.winner();
+                match v.check_scalar(name, mode) {
+                    ScalarCheck::Install => {
+                        keep_scalars[idx] = true;
+                        implemented_scalars.insert(name);
+                    }
+                    ScalarCheck::Skip | ScalarCheck::Reject => {}
+                }
             }
             if schema_known && self.requirements.scalars {
-                v.check_scalars_implemented(&seen_scalars);
+                v.check_scalars_implemented(&implemented_scalars);
             }
         }
 
@@ -707,36 +859,51 @@ impl<'a> Verifier<'a> {
         }
     }
 
-    fn check_scalar(&mut self, name: &str) -> bool {
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn check_scalar(&mut self, name: &str, mode: ScalarRegistrationMode) -> ScalarCheck {
         if !self.known {
-            return true;
+            return ScalarCheck::Install;
         }
-        let problem = if is_builtin_scalar(name) {
-            Some(format!(
-                "\"{name}\" is a built-in scalar and cannot be replaced"
-            ))
-        } else {
-            match self.index.get(name) {
-                Some(t) if t.kind == Kind::Scalar => None,
-                Some(t) => Some(format!("\"{name}\" is {}, not a scalar", t.kind.describe())),
-                None => Some(format!(
-                    "the schema declares no scalar \"{name}\".{}",
-                    hint(
-                        name,
-                        self.index
-                            .types()
-                            .filter(|(_, t)| t.kind == Kind::Scalar)
-                            .map(|(n, _)| n)
+        if is_builtin_scalar(name) {
+            self.diags.push(
+                Diagnostic::new(
+                    DiagnosticCode::NotACustomScalar,
+                    format!("\"{name}\" is a built-in scalar and cannot be replaced"),
+                )
+                .at(name),
+            );
+            return ScalarCheck::Reject;
+        }
+        match self.index.get(name) {
+            Some(t) if t.kind == Kind::Scalar => ScalarCheck::Install,
+            Some(t) => {
+                self.diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::NotACustomScalar,
+                        format!("\"{name}\" is {}, not a scalar", t.kind.describe()),
                     )
-                )),
+                    .at(name),
+                );
+                ScalarCheck::Reject
             }
-        };
-        if let Some(message) = problem {
-            self.diags
-                .push(Diagnostic::new(DiagnosticCode::NotACustomScalar, message).at(name));
-            false
-        } else {
-            true
+            None => match mode {
+                ScalarRegistrationMode::IfDeclared => ScalarCheck::Skip,
+                ScalarRegistrationMode::Required => {
+                    let message = format!(
+                        "the schema declares no scalar \"{name}\".{}",
+                        hint(
+                            name,
+                            self.index
+                                .types()
+                                .filter(|(_, t)| t.kind == Kind::Scalar)
+                                .map(|(n, _)| n)
+                        )
+                    );
+                    self.diags
+                        .push(Diagnostic::new(DiagnosticCode::NotACustomScalar, message).at(name));
+                    ScalarCheck::Reject
+                }
+            },
         }
     }
 
@@ -881,5 +1048,127 @@ fn collect_top_fields<'a>(selections: &'a [FieldSetSelection], out: &mut Vec<&'a
                 collect_top_fields(selections, out);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ScalarRegistrationMode, ScalarSlot, scalar_slot_transition};
+
+    #[test]
+    fn scalar_slot_precedence_and_hostile_sequences() {
+        use ScalarRegistrationMode as M;
+
+        let fold = |modes: &[M]| {
+            let (&first, rest) = modes.split_first().expect("at least one registration");
+            rest.iter()
+                .enumerate()
+                .fold(ScalarSlot::first(first, 0), |slot, (i, &m)| {
+                    scalar_slot_transition(slot, m, i + 1)
+                })
+        };
+
+        // Single registrations.
+        assert_eq!(fold(&[M::IfDeclared]), ScalarSlot::IfDeclared { idx: 0 });
+        assert_eq!(fold(&[M::Required]), ScalarSlot::Required { idx: 0 });
+
+        // Required overrides IfDeclared in either order without duplicate.
+        assert_eq!(
+            fold(&[M::IfDeclared, M::Required]),
+            ScalarSlot::RequiredOverridingIfDeclared { idx: 1 }
+        );
+        assert_eq!(
+            fold(&[M::Required, M::IfDeclared]),
+            ScalarSlot::RequiredOverridingIfDeclared { idx: 0 }
+        );
+
+        // Duplicate same-mode transitions to Duplicate.
+        assert_eq!(
+            fold(&[M::Required, M::Required]),
+            ScalarSlot::Duplicate {
+                mode: M::Required,
+                idx: 0,
+            }
+        );
+        assert_eq!(
+            fold(&[M::IfDeclared, M::IfDeclared]),
+            ScalarSlot::Duplicate {
+                mode: M::IfDeclared,
+                idx: 0,
+            }
+        );
+
+        // Hostile 3+ sequences: second of either mode after override, or
+        // Required arriving after duplicate IfDeclared.
+        assert_eq!(
+            fold(&[M::IfDeclared, M::Required, M::Required]),
+            ScalarSlot::Duplicate {
+                mode: M::Required,
+                idx: 1,
+            }
+        );
+        assert_eq!(
+            fold(&[M::Required, M::IfDeclared, M::IfDeclared]),
+            ScalarSlot::Duplicate {
+                mode: M::Required,
+                idx: 0,
+            }
+        );
+        assert_eq!(
+            fold(&[M::IfDeclared, M::IfDeclared, M::Required]),
+            ScalarSlot::Duplicate {
+                mode: M::Required,
+                idx: 2,
+            }
+        );
+        assert_eq!(
+            fold(&[M::Required, M::Required, M::IfDeclared]),
+            ScalarSlot::Duplicate {
+                mode: M::Required,
+                idx: 0,
+            }
+        );
+        // The second IfDeclared is a duplicate even when a Required sits
+        // between the two; a second Required after an override likewise.
+        assert_eq!(
+            fold(&[M::IfDeclared, M::Required, M::IfDeclared]),
+            ScalarSlot::Duplicate {
+                mode: M::Required,
+                idx: 1,
+            }
+        );
+        assert_eq!(
+            fold(&[M::Required, M::IfDeclared, M::Required]),
+            ScalarSlot::Duplicate {
+                mode: M::Required,
+                idx: 0,
+            }
+        );
+        // Long duplicate runs stay Duplicate and keep the first Required.
+        assert_eq!(
+            fold(&[
+                M::IfDeclared,
+                M::IfDeclared,
+                M::IfDeclared,
+                M::Required,
+                M::IfDeclared,
+                M::Required,
+            ]),
+            ScalarSlot::Duplicate {
+                mode: M::Required,
+                idx: 3,
+            }
+        );
+
+        // The winner is always the Required registration when one exists.
+        assert_eq!(
+            fold(&[M::IfDeclared, M::Required]).winner(),
+            (M::Required, 1)
+        );
+        assert_eq!(
+            fold(&[M::Required, M::IfDeclared]).winner(),
+            (M::Required, 0)
+        );
+        assert_eq!(fold(&[M::IfDeclared]).winner(), (M::IfDeclared, 0));
     }
 }

@@ -1013,3 +1013,286 @@ fn id_and_int_scalar_conversions_and_range_errors() {
         assert_eq!(resp.errors[0].message, expected_overflow, "{field}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// Conditional custom scalar registration (`scalar_if_declared` / `scalar_impl_if_declared`)
+// ---------------------------------------------------------------------------
+
+struct Lower;
+
+impl ScalarCoercer for Lower {
+    fn serialize(&self, value: &Value) -> Result<Value, FieldError> {
+        value
+            .as_str()
+            .map(|s| Value::String(s.to_lowercase()))
+            .ok_or_else(|| FieldError::new("Lower must be a string"))
+    }
+
+    fn parse_value(&self, value: &Value) -> Result<Value, FieldError> {
+        self.serialize(value)
+    }
+}
+
+#[test]
+fn scalar_if_declared_skips_absent_and_installs_present_scalars() {
+    let strict = artemis_server::Requirements {
+        scalars: true,
+        ..artemis_server::Requirements::default()
+    };
+
+    // Absent scalars are silently skipped; declared scalars install and satisfy Requirements::scalars.
+    let server = Server::builder()
+        .sdl(
+            r"
+            scalar Money
+            scalar Upper
+            type Query {
+                price: Money!
+                double(amount: Money!): Money!
+                shout(word: Upper!): String!
+            }
+            ",
+        )
+        .requirements(strict)
+        .scalar_if_declared("Money", money_serialize, money_parse)
+        .scalar_impl_if_declared("Upper", Upper)
+        .scalar_if_declared("DateTime", |v| Ok(v.clone()), |v| Ok(v.clone()))
+        .scalar_impl_if_declared("UnusedLower", Lower)
+        .query("price", |_| Ok(500))
+        .query("double", |ctx| Ok(ctx.arg::<i64>("amount")? * 2))
+        .query("shout", |ctx| ctx.arg::<String>("word"))
+        .build()
+        .expect("builds with absent conditional scalars skipped");
+
+    assert_eq!(
+        data(
+            &server,
+            Request::new(r#"{ price double(amount: "2.25") shout(word: "ok") }"#)
+        ),
+        r#"{"price":"5.00","double":"4.50","shout":"OK"}"#
+    );
+
+    // Schema declaring NO custom scalars still builds when only conditional scalars are registered.
+    let plain = Server::builder()
+        .sdl("type Query { ok: Boolean! }")
+        .requirements(strict)
+        .scalar_if_declared("DateTime", |v| Ok(v.clone()), |v| Ok(v.clone()))
+        .scalar_impl_if_declared("Upper", Upper)
+        .query("ok", |_| Ok(true))
+        .build()
+        .expect("builds with all conditional scalars skipped");
+    assert_eq!(data(&plain, Request::new("{ ok }")), r#"{"ok":true}"#);
+}
+
+#[test]
+fn scalar_if_declared_works_in_federated_subgraphs() {
+    let strict = artemis_server::Requirements {
+        scalars: true,
+        ..artemis_server::Requirements::default()
+    };
+
+    let server = Server::builder()
+        .sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.11", import: ["@key"])
+            scalar Upper
+            type Query {
+                shout(word: Upper!): String!
+            }
+            type Product @key(fields: "id") {
+                id: ID!
+                code: Upper!
+            }
+            "#,
+        )
+        .requirements(strict)
+        .scalar_impl_if_declared("Upper", Upper)
+        .scalar_if_declared("UnusedDateTime", |v| Ok(v.clone()), |v| Ok(v.clone()))
+        .query("shout", |ctx| ctx.arg::<String>("word"))
+        .entity_from_representation("Product")
+        .build()
+        .expect("federated v2.11 subgraph builds with conditional scalars");
+
+    assert!(server.is_federated());
+    assert_eq!(
+        data(&server, Request::new(r#"{ shout(word: "fed") }"#)),
+        r#"{"shout":"FED"}"#
+    );
+}
+
+#[test]
+fn scalar_if_declared_rejects_builtins_and_non_scalar_types() {
+    let sdl = r"
+        type Query { ok: Boolean! }
+        type DateTime { iso: String! }
+        enum Status { OPEN }
+        input Filter { q: String }
+    ";
+
+    let err = build_err(
+        Server::builder()
+            .sdl(sdl)
+            .query("ok", |_| Ok(true))
+            .scalar_if_declared("String", |v| Ok(v.clone()), |v| Ok(v.clone()))
+            .scalar_impl_if_declared("ID", Upper)
+            .scalar_if_declared("DateTime", |v| Ok(v.clone()), |v| Ok(v.clone()))
+            .scalar_impl_if_declared("Status", Upper)
+            .scalar_if_declared("Filter", |v| Ok(v.clone()), |v| Ok(v.clone())),
+    );
+    let pairs: Vec<_> = err
+        .diagnostics
+        .iter()
+        .map(|d| (d.code, d.coordinate.clone()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            (DiagnosticCode::NotACustomScalar, Some("String".to_owned())),
+            (DiagnosticCode::NotACustomScalar, Some("ID".to_owned())),
+            (
+                DiagnosticCode::NotACustomScalar,
+                Some("DateTime".to_owned())
+            ),
+            (DiagnosticCode::NotACustomScalar, Some("Status".to_owned())),
+            (DiagnosticCode::NotACustomScalar, Some("Filter".to_owned())),
+        ]
+    );
+    assert!(err.diagnostics[0].message.contains("built-in"));
+    assert!(err.diagnostics[1].message.contains("built-in"));
+    assert!(err.diagnostics[2].message.contains("not a scalar"));
+    assert!(err.diagnostics[3].message.contains("not a scalar"));
+    assert!(err.diagnostics[4].message.contains("not a scalar"));
+}
+
+#[test]
+fn scalar_precedence_required_overrides_if_declared_in_either_order() {
+    let sdl = "scalar Tag type Query { tag(x: Tag!): Tag! }";
+
+    // Platform registers IfDeclared (Lower) first, subgraph overrides with Required (Upper).
+    let server_if_then_req = Server::builder()
+        .sdl(sdl)
+        .scalar_impl_if_declared("Tag", Lower)
+        .scalar_impl("Tag", Upper)
+        .query("tag", |ctx| ctx.arg::<String>("x"))
+        .build()
+        .expect("Required overrides IfDeclared");
+    assert_eq!(
+        data(&server_if_then_req, Request::new(r#"{ tag(x: "AbC") }"#)),
+        r#"{"tag":"ABC"}"#
+    );
+
+    // Subgraph registers Required (Upper) first, platform registers IfDeclared (Lower) afterward.
+    let server_req_then_if = Server::builder()
+        .sdl(sdl)
+        .scalar_impl("Tag", Upper)
+        .scalar_impl_if_declared("Tag", Lower)
+        .query("tag", |ctx| ctx.arg::<String>("x"))
+        .build()
+        .expect("Required retains precedence over later IfDeclared");
+    assert_eq!(
+        data(&server_req_then_if, Request::new(r#"{ tag(x: "AbC") }"#)),
+        r#"{"tag":"ABC"}"#
+    );
+
+    // Mixed closure / impl forms: the closure-based Required coercer is the one
+    // installed, for both input parsing and output serialization, in either order.
+    let tag_hash = |v: &Value| {
+        Ok(Value::from(format!(
+            "#{}",
+            v.as_str().unwrap_or_default().trim_start_matches('#')
+        )))
+    };
+    for reversed in [false, true] {
+        let mut builder = Server::builder()
+            .sdl(sdl)
+            .query("tag", |ctx| ctx.arg::<String>("x"));
+        if reversed {
+            builder = builder
+                .scalar("Tag", tag_hash, tag_hash)
+                .scalar_impl_if_declared("Tag", Upper);
+        } else {
+            builder = builder
+                .scalar_impl_if_declared("Tag", Upper)
+                .scalar("Tag", tag_hash, tag_hash);
+        }
+        let server = builder
+            .build()
+            .expect("closure Required overrides impl IfDeclared");
+        assert_eq!(
+            data(&server, Request::new(r#"{ tag(x: "AbC") }"#)),
+            r##"{"tag":"#AbC"}"##,
+            "reversed={reversed}"
+        );
+    }
+
+    // When Required + IfDeclared are both registered for an ABSENT scalar, Required wins and errors.
+    for reversed in [false, true] {
+        let mut builder = Server::builder()
+            .sdl("type Query { ok: Boolean! }")
+            .query("ok", |_| Ok(true));
+        if reversed {
+            builder = builder
+                .scalar_impl("Missing", Upper)
+                .scalar_impl_if_declared("Missing", Lower);
+        } else {
+            builder = builder
+                .scalar_impl_if_declared("Missing", Lower)
+                .scalar_impl("Missing", Upper);
+        }
+        let err = build_err(builder);
+        assert_eq!(err.diagnostics.len(), 1, "{err}");
+        assert_eq!(err.diagnostics[0].code, DiagnosticCode::NotACustomScalar);
+        assert_eq!(err.diagnostics[0].coordinate.as_deref(), Some("Missing"));
+    }
+}
+
+#[test]
+fn scalar_duplicate_same_mode_emits_duplicate_scalar() {
+    // Duplicate IfDeclared on declared scalar and on absent scalar both emit DuplicateScalar.
+    let err = build_err(
+        Server::builder()
+            .sdl("scalar Tag type Query { ok: Boolean! }")
+            .query("ok", |_| Ok(true))
+            .scalar_impl_if_declared("Tag", Upper)
+            .scalar_impl_if_declared("Tag", Lower)
+            .scalar_if_declared("Absent", |v| Ok(v.clone()), |v| Ok(v.clone()))
+            .scalar_if_declared("Absent", |v| Ok(v.clone()), |v| Ok(v.clone())),
+    );
+    let pairs: Vec<_> = err
+        .diagnostics
+        .iter()
+        .map(|d| (d.code, d.coordinate.clone()))
+        .collect();
+    assert_eq!(
+        pairs,
+        vec![
+            (DiagnosticCode::DuplicateScalar, Some("Tag".to_owned())),
+            (DiagnosticCode::DuplicateScalar, Some("Absent".to_owned())),
+        ]
+    );
+
+    // Hostile triple sequences still emit a single DuplicateScalar per scalar name.
+    let err_triple = build_err(
+        Server::builder()
+            .sdl("scalar A scalar B type Query { ok: Boolean! }")
+            .query("ok", |_| Ok(true))
+            .scalar_impl_if_declared("A", Lower)
+            .scalar_impl("A", Upper)
+            .scalar_impl("A", Upper)
+            .scalar_impl("B", Upper)
+            .scalar_impl_if_declared("B", Lower)
+            .scalar_impl_if_declared("B", Lower),
+    );
+    let triple_pairs: Vec<_> = err_triple
+        .diagnostics
+        .iter()
+        .map(|d| (d.code, d.coordinate.clone()))
+        .collect();
+    assert_eq!(
+        triple_pairs,
+        vec![
+            (DiagnosticCode::DuplicateScalar, Some("A".to_owned())),
+            (DiagnosticCode::DuplicateScalar, Some("B".to_owned())),
+        ]
+    );
+}

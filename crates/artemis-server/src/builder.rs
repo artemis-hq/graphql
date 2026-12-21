@@ -162,6 +162,26 @@ pub(crate) enum SubscribeResolverMake {
 type InstallScalar = Box<dyn FnOnce(&Arc<Shared>, SchemaBuilder) -> SchemaBuilder>;
 type InstallTypeResolver = Box<dyn FnOnce(&mut ResolverRegistry)>;
 
+/// Whether a registered scalar implementation must be declared in the schema
+/// or should be installed only when declared.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScalarRegistrationMode {
+    /// The schema must declare the custom scalar
+    /// ([`ServerBuilder::scalar`], [`ServerBuilder::scalar_impl`]).
+    Required,
+    /// Install if the schema declares the custom scalar; silently skip when no
+    /// type with that name is declared ([`ServerBuilder::scalar_if_declared`],
+    /// [`ServerBuilder::scalar_impl_if_declared`]).
+    IfDeclared,
+}
+
+/// A custom scalar coercer registration on [`ServerBuilder`].
+pub(crate) struct ScalarRegistration {
+    pub(crate) name: String,
+    pub(crate) mode: ScalarRegistrationMode,
+    pub(crate) install: InstallScalar,
+}
+
 /// What a field registration is for.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FieldKind {
@@ -360,8 +380,13 @@ enum SchemaInput {
 ///   `AsyncEntityResolver`).
 /// - **`_impl`** (`resolver_impl`, `query_impl`, `mutation_impl`,
 ///   `list_stream_impl`, `subscription_impl`, `subscription_event_impl`,
-///   `entity_impl`, `type_resolver_impl`, `scalar_impl`, `map_error_impl`):
-///   takes a trait implementation instead of a closure.
+///   `entity_impl`, `type_resolver_impl`, `scalar_impl`,
+///   `scalar_impl_if_declared`, `map_error_impl`): takes a trait
+///   implementation instead of a closure.
+/// - **`_if_declared`** (`scalar_if_declared`, `scalar_impl_if_declared`):
+///   installs the registration only if the schema declares the custom scalar,
+///   silently skipping absent names while still rejecting built-in scalars and
+///   non-scalar type names.
 /// - **`_arc`** (`app_data_arc`): takes an already `Arc`-wrapped typed data
 ///   value (keyed by `TypeId::of::<T>()`, where `T` vs `Arc<T>` cannot be
 ///   disambiguated without annotations). Trait-object setters such as
@@ -388,7 +413,7 @@ pub struct ServerBuilder {
     subscribe_resolvers: Vec<SubscribeRegistration>,
     defaults: Vec<(Target, String)>,
     type_resolvers: Vec<(String, InstallTypeResolver)>,
-    scalars: Vec<(String, InstallScalar)>,
+    scalars: Vec<ScalarRegistration>,
     directives: Vec<(String, Arc<dyn DirectiveWiring>)>,
     entities: Vec<EntityRegistration>,
     loaders: Vec<LoaderFactory>,
@@ -451,7 +476,15 @@ impl ServerBuilder {
 
     /// Add an SDL file, or every `.graphql` / `.graphqls` / `.gql` file
     /// under a directory (recursively, in path order). Read errors are
-    /// reported by [`ServerBuilder::build`].
+    /// reported by [`ServerBuilder::build`] as
+    /// [`DiagnosticCode::SdlRead`](crate::DiagnosticCode::SdlRead).
+    ///
+    /// Symlinked files and directories are followed. Within one call, each
+    /// directory and file is read at most once by canonical path (the first
+    /// path reaching it in sorted order wins), so symlink cycles terminate
+    /// and a directory or file linked from several places is not loaded
+    /// twice. Broken symlinks named like SDL files are read errors; other
+    /// non-SDL entries are ignored.
     pub fn sdl_path(mut self, path: impl AsRef<Path>) -> Self {
         let mut loaded = Vec::new();
         read_path(path.as_ref(), &mut loaded, &mut self.read_errors);
@@ -460,7 +493,9 @@ impl ServerBuilder {
         self
     }
 
-    /// Add several SDL files or directories.
+    /// Add several SDL files or directories, each read as by
+    /// [`sdl_path`](Self::sdl_path) (deduplication applies within each path,
+    /// not across them).
     pub fn sdl_paths<P: AsRef<Path>>(mut self, paths: impl IntoIterator<Item = P>) -> Self {
         let mut loaded = Vec::new();
         for p in paths {
