@@ -1,0 +1,129 @@
+error: `serialize` cannot be combined with `coercer`
+  --> tests/ui/scalar_ergonomics.rs:51:35
+   |
+51 | #[graphql(coercer = DummyCoercer, serialize = ser, parse = ser)]
+   |                                   ^^^^^^^^^
+
+error: `coercer` cannot be combined with `custom` (implement `CustomScalar::coercer` instead)
+  --> tests/ui/scalar_ergonomics.rs:55:19
+   |
+55 | #[graphql(custom, coercer = DummyCoercer)]
+   |                   ^^^^^^^
+
+error: `from_value` cannot be combined with `output_only`
+  --> tests/ui/scalar_ergonomics.rs:59:41
+   |
+59 | #[graphql(output_only, to_value = to_v, from_value = from_v)]
+   |                                         ^^^^^^^^^^
+
+error[E0277]: the trait bound `RichText: FromValue` is not satisfied
+  --> tests/ui/scalar_ergonomics.rs:38:11
+   |
+38 |     body: RichText,
+   |           ^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `FromValue` is not implemented for `RichText`
+  --> tests/ui/scalar_ergonomics.rs:34:1
+   |
+34 | struct RichText(String);
+   | ^^^^^^^^^^^^^^^
+   = help: the following other types implement trait `FromValue`:
+             BadCodeFirstInput
+             Box<BadCodeFirstInput>
+             ConflictCoercer
+             ConflictCustom
+             External<T>
+             Id
+             Option<T>
+             Vec<T>
+           and $N others
+note: required by a bound in `input_field`
+  --> $WORKSPACE/crates/artemis-server/src/value.rs
+   |
+   | pub fn input_field<T: FromValue>(
+   |                       ^^^^^^^^^ required by this bound in `input_field`
+
+error[E0277]: `RichText` cannot be used as a GraphQL input type
+  --> tests/ui/scalar_ergonomics.rs:38:11
+   |
+38 |     body: RichText,
+   |           ^^^^^^^^ expected a GraphQL input type implementing `InputType`
+   |
+help: the trait `InputType` is not implemented for `RichText`
+  --> tests/ui/scalar_ergonomics.rs:34:1
+   |
+34 | struct RichText(String);
+   | ^^^^^^^^^^^^^^^
+   = note: derive `InputObject`, `Enum`, or `Scalar`, implement `GraphQLType + InputType`, or opt out with `#[graphql(unchecked)]`
+   = help: the following other types implement trait `InputType`:
+             BadCodeFirstInput
+             Box<T>
+             ConflictCoercer
+             ConflictCustom
+             External<T>
+             Id
+             Option<T>
+             Vec<T>
+           and $N others
+note: required by a bound in `register_input`
+  --> $WORKSPACE/crates/artemis-server/src/schema/types.rs
+   |
+   | pub fn register_input<T: InputType>(registry: &mut TypeRegistry) {
+   |                          ^^^^^^^^^ required by this bound in `register_input`
+
+error[E0277]: `RichText` cannot be used as a GraphQL input type
+  --> tests/ui/scalar_ergonomics.rs:45:19
+   |
+45 |     fn echo(body: RichText) -> RichText {
+   |                   ^^^^^^^^ expected a GraphQL input type implementing `InputType`
+   |
+help: the trait `InputType` is not implemented for `RichText`
+  --> tests/ui/scalar_ergonomics.rs:34:1
+   |
+34 | struct RichText(String);
+   | ^^^^^^^^^^^^^^^
+   = note: derive `InputObject`, `Enum`, or `Scalar`, implement `GraphQLType + InputType`, or opt out with `#[graphql(unchecked)]`
+   = help: the following other types implement trait `InputType`:
+             BadCodeFirstInput
+             Box<T>
+             ConflictCoercer
+             ConflictCustom
+             External<T>
+             Id
+             Option<T>
+             Vec<T>
+           and $N others
+note: required by a bound in `register_input`
+  --> $WORKSPACE/crates/artemis-server/src/schema/types.rs
+   |
+   | pub fn register_input<T: InputType>(registry: &mut TypeRegistry) {
+   |                          ^^^^^^^^^ required by this bound in `register_input`
+
+error[E0277]: the trait bound `RichText: FromValue` is not satisfied
+  --> tests/ui/scalar_ergonomics.rs:45:19
+   |
+45 |     fn echo(body: RichText) -> RichText {
+   |                   ^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `FromValue` is not implemented for `RichText`
+  --> tests/ui/scalar_ergonomics.rs:34:1
+   |
+34 | struct RichText(String);
+   | ^^^^^^^^^^^^^^^
+   = help: the following other types implement trait `FromValue`:
+             BadCodeFirstInput
+             Box<BadCodeFirstInput>
+             ConflictCoercer
+             ConflictCustom
+             External<T>
+             Id
+             Option<T>
+             Vec<T>
+           and $N others
+note: required by a bound in `Ctx::<'a>::arg`
+  --> $WORKSPACE/crates/artemis-server/src/context.rs
+   |
+   | impl<'a> Ctx<'a> {
+...
+   |     pub fn arg<T: FromValue>(&self, name: &str) -> Result<T, Error> {
+   |                   ^^^^^^^^^ required by this bound in `Ctx::<'a>::arg`

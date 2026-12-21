@@ -668,3 +668,163 @@ fn federation_v2_11_and_conditional_scalars_with_code_first_macros() {
         .assert_ok()
         .assert_data(r#"{"item":{"id":"1","label":"HELLO"}}"#);
 }
+
+#[test]
+#[expect(clippy::too_many_lines)]
+fn ergonomic_scalars_coercer_output_only_and_custom_scalar_in_code_first() {
+    use artemis_code_first::{CustomScalar, ScalarCoercer};
+    use artemis_server::FieldError;
+
+    struct CustomLiteralCoercer;
+
+    impl ScalarCoercer for CustomLiteralCoercer {
+        fn serialize(&self, value: &Value) -> Result<Value, FieldError> {
+            let s = value
+                .as_str()
+                .ok_or_else(|| FieldError::new("expected string"))?;
+            Ok(Value::String(format!("out:{s}")))
+        }
+
+        fn parse_value(&self, value: &Value) -> Result<Value, FieldError> {
+            let s = value
+                .as_str()
+                .ok_or_else(|| FieldError::new("expected string"))?;
+            Ok(Value::String(format!("var:{s}")))
+        }
+
+        fn parse_literal(&self, literal: &artemis_parser::Value) -> Result<Value, FieldError> {
+            match &literal.kind {
+                artemis_parser::ValueKind::String(s) => {
+                    Ok(Value::String(format!("lit:{}", s.value.as_str())))
+                }
+                artemis_parser::ValueKind::Int(i) => Ok(Value::String(format!("lit-int:{i}"))),
+                _ => Err(FieldError::new("expected string or int literal")),
+            }
+        }
+    }
+
+    #[derive(Scalar, Debug, Clone)]
+    #[graphql(name = "TagScalar", coercer = CustomLiteralCoercer)]
+    struct TagScalar(String);
+
+    #[derive(Scalar, Debug, Clone)]
+    #[graphql(output_only)]
+    struct RichBody(String);
+
+    /// Simulated third-party type with no Artemis trait impls.
+    struct ForeignStamp(i64);
+
+    #[derive(Scalar)]
+    #[graphql(custom)]
+    struct Stamp(ForeignStamp);
+
+    struct StampCoercer;
+
+    impl ScalarCoercer for StampCoercer {
+        fn serialize(&self, value: &Value) -> Result<Value, FieldError> {
+            value
+                .as_i64()
+                .map(|n| Value::String(format!("ts:{n}")))
+                .ok_or_else(|| FieldError::new("expected int timestamp"))
+        }
+
+        fn parse_value(&self, value: &Value) -> Result<Value, FieldError> {
+            match value {
+                Value::Int(n) => Ok(Value::Int(*n)),
+                Value::String(s) => s
+                    .strip_prefix("ts:")
+                    .and_then(|n| n.parse::<i64>().ok())
+                    .map(Value::Int)
+                    .ok_or_else(|| FieldError::new("invalid timestamp string")),
+                _ => Err(FieldError::new("expected timestamp")),
+            }
+        }
+
+        fn parse_literal(&self, literal: &artemis_parser::Value) -> Result<Value, FieldError> {
+            match &literal.kind {
+                artemis_parser::ValueKind::Int(i) => i
+                    .parse::<i64>()
+                    .map(Value::Int)
+                    .map_err(|_| FieldError::new("timestamp int out of range")),
+                artemis_parser::ValueKind::String(s) => s
+                    .value
+                    .as_str()
+                    .strip_prefix("ts:")
+                    .and_then(|n| n.parse::<i64>().ok())
+                    .map(Value::Int)
+                    .ok_or_else(|| FieldError::new("invalid timestamp literal")),
+                _ => Err(FieldError::new("expected timestamp literal")),
+            }
+        }
+    }
+
+    impl CustomScalar for Stamp {
+        const NAME: &'static str = "Timestamp";
+
+        fn to_value(&self) -> Value {
+            Value::Int(self.0.0)
+        }
+
+        fn from_scalar_value(value: &Value) -> Result<Self, Error> {
+            value
+                .as_i64()
+                .map(|n| Self(ForeignStamp(n)))
+                .ok_or_else(|| Error::new("expected int"))
+        }
+
+        fn coercer() -> impl ScalarCoercer + 'static {
+            StampCoercer
+        }
+    }
+
+    #[derive(SimpleObject)]
+    struct Post {
+        body: RichBody,
+        created_at: Stamp,
+    }
+
+    struct ScalarQuery;
+
+    #[object(name = "Query")]
+    impl ScalarQuery {
+        fn echo_tag(v: TagScalar) -> TagScalar {
+            v
+        }
+
+        fn echo_stamp(v: Stamp) -> Stamp {
+            v
+        }
+
+        fn post() -> Post {
+            Post {
+                body: RichBody("<p>hi</p>".into()),
+                created_at: Stamp(ForeignStamp(1_700_000_000)),
+            }
+        }
+    }
+
+    let schema = Schema::builder().query(ScalarQuery).build();
+    let sdl = schema.to_sdl();
+    assert!(sdl.contains("scalar TagScalar"), "{sdl}");
+    assert!(sdl.contains("scalar RichBody"), "{sdl}");
+    assert!(sdl.contains("scalar Timestamp"), "{sdl}");
+
+    let server = Server::builder().register(schema).build().expect("builds");
+    let tester = Tester::new(server);
+
+    // Inline literal -> `parse_literal` -> `serialize`.
+    tester
+        .execute_blocking(r#"{ echoTag(v: "x") echoStamp(v: "ts:42") post { body createdAt } }"#)
+        .assert_ok()
+        .assert_data(
+            r#"{"echoTag":"out:lit:x","echoStamp":"ts:42","post":{"body":"<p>hi</p>","createdAt":"ts:1700000000"}}"#,
+        );
+
+    // Variable input -> `parse_value` -> `serialize`.
+    tester
+        .query("query($t: TagScalar!, $s: Timestamp!) { echoTag(v: $t) echoStamp(v: $s) }")
+        .variables_json(r#"{"t":"y","s":99}"#)
+        .execute_blocking()
+        .assert_ok()
+        .assert_data(r#"{"echoTag":"out:var:y","echoStamp":"ts:99"}"#);
+}

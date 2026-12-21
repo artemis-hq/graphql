@@ -1,0 +1,83 @@
+error[E0277]: the trait bound `RichText: FromValue` is not satisfied
+  --> tests/ui/scalar_output_only.rs:13:11
+   |
+13 |     body: RichText,
+   |           ^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `FromValue` is not implemented for `RichText`
+  --> tests/ui/scalar_output_only.rs:9:1
+   |
+ 9 | struct RichText(String);
+   | ^^^^^^^^^^^^^^^
+   = help: the following other types implement trait `FromValue`:
+             BadInput
+             Box<BadInput>
+             Id
+             Option<T>
+             OrderedMap<std::string::String, artemis_server::Value>
+             Vec<T>
+             artemis_server::Value
+             bool
+           and $N others
+note: required by a bound in `input_field`
+  --> $WORKSPACE/crates/artemis-server/src/value.rs
+   |
+   | pub fn input_field<T: FromValue>(
+   |                       ^^^^^^^^^ required by this bound in `input_field`
+
+error[E0277]: `RichText` cannot be used as a GraphQL input type
+  --> tests/ui/scalar_output_only.rs:13:11
+   |
+13 |     body: RichText,
+   |           ^^^^^^^^ expected a GraphQL input type implementing `InputType`
+   |
+help: the trait `InputType` is not implemented for `RichText`
+  --> tests/ui/scalar_output_only.rs:9:1
+   |
+ 9 | struct RichText(String);
+   | ^^^^^^^^^^^^^^^
+   = note: derive `InputObject`, `Enum`, or `Scalar`, implement `GraphQLType + InputType`, or opt out with `#[graphql(unchecked)]`
+   = help: the following other types implement trait `InputType`:
+             BadInput
+             Box<T>
+             Id
+             Option<T>
+             Vec<T>
+             bool
+             f64
+             i32
+           and $N others
+note: required by a bound in `register_input`
+  --> $WORKSPACE/crates/artemis-server/src/schema/types.rs
+   |
+   | pub fn register_input<T: InputType>(registry: &mut TypeRegistry) {
+   |                          ^^^^^^^^^ required by this bound in `register_input`
+
+error[E0277]: the trait bound `RichText: FromValue` is not satisfied
+  --> tests/ui/scalar_output_only.rs:21:21
+   |
+21 |     fn render(body: RichText) -> RichText {
+   |                     ^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `FromValue` is not implemented for `RichText`
+  --> tests/ui/scalar_output_only.rs:9:1
+   |
+ 9 | struct RichText(String);
+   | ^^^^^^^^^^^^^^^
+   = help: the following other types implement trait `FromValue`:
+             BadInput
+             Box<BadInput>
+             Id
+             Option<T>
+             OrderedMap<std::string::String, artemis_server::Value>
+             Vec<T>
+             artemis_server::Value
+             bool
+           and $N others
+note: required by a bound in `Ctx::<'a>::arg`
+  --> $WORKSPACE/crates/artemis-server/src/context.rs
+   |
+   | impl<'a> Ctx<'a> {
+...
+   |     pub fn arg<T: FromValue>(&self, name: &str) -> Result<T, Error> {
+   |                   ^^^^^^^^^ required by this bound in `Ctx::<'a>::arg`

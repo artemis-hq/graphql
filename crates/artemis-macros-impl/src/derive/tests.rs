@@ -660,3 +660,139 @@ fn interface_meta_recovery_table_agrees_with_model() {
     }
     assert_eq!(rows, 16);
 }
+
+#[test]
+fn scalar_coercer_and_output_only_state_machines() {
+    // 1. `coercer = ...` emits `scalar_impl` in both `register_scalar` and `GraphQLType::register`.
+    let coercer_out = scalar(quote! {
+        #[graphql(name = "Int64", coercer = MyInt64Coercer)]
+        struct Int64Scalar(i64);
+    });
+    assert!(
+        collect_compile_errors(coercer_out.clone()).is_empty(),
+        "unexpected errors: {:?}",
+        collect_compile_errors(coercer_out)
+    );
+    let coercer_src = coercer_out.to_string();
+    assert_eq!(
+        coercer_src.matches("scalar_impl").count(),
+        2,
+        "expected `scalar_impl` in both `register_scalar` and `GraphQLType::register`, got:\n{coercer_src}"
+    );
+    assert!(
+        coercer_src.contains("impl :: artemis_server :: schema :: InputType for Int64Scalar"),
+        "expected InputType impl"
+    );
+
+    // 2. `coercer` is mutually exclusive with `serialize` / `parse` in all orderings,
+    //    without emitting spurious `both or neither` errors.
+    for input in [
+        quote! { #[graphql(coercer = C, serialize = s)] struct S(String); },
+        quote! { #[graphql(serialize = s, coercer = C)] struct S(String); },
+        quote! { #[graphql(coercer = C, parse = p)] struct S(String); },
+        quote! { #[graphql(parse = p, coercer = C)] struct S(String); },
+        quote! { #[graphql(serialize = s, parse = p, coercer = C)] struct S(String); },
+        quote! { #[graphql(coercer = C, serialize = s, parse = p)] struct S(String); },
+    ] {
+        let errs = collect_compile_errors(scalar(input));
+        assert!(
+            errs.iter().any(|(m, _)| m.contains("cannot be combined")),
+            "expected mutual-exclusion error, got: {errs:?}"
+        );
+        assert!(
+            !errs.iter().any(|(m, _)| m.contains("both or neither")),
+            "must not emit spurious pairing error alongside conflict, got: {errs:?}"
+        );
+    }
+
+    // 3. `output_only` omits `InputType` and `FromValue`, keeps `OutputType` and `IntoValue`.
+    let out_only = scalar(quote! {
+        #[graphql(output_only)]
+        struct RichText(String);
+    });
+    assert!(collect_compile_errors(out_only.clone()).is_empty());
+    let out_only_src = out_only.to_string();
+    assert!(
+        !out_only_src.contains("InputType for RichText"),
+        "output_only must omit InputType:\n{out_only_src}"
+    );
+    assert!(
+        !out_only_src.contains("FromValue for RichText"),
+        "output_only must omit FromValue:\n{out_only_src}"
+    );
+    assert!(out_only_src.contains("OutputType for RichText"));
+    assert!(out_only_src.contains("IntoValue for RichText"));
+}
+
+#[test]
+fn scalar_custom_and_inline_fns_state_machines() {
+    // 1. `to_value` / `from_value` pairing and interaction with `output_only`.
+    let to_only_err = collect_compile_errors(scalar(quote! {
+        #[graphql(to_value = to_v)]
+        struct Wrapped(ThirdParty);
+    }));
+    assert!(
+        to_only_err
+            .iter()
+            .any(|(m, _)| m.contains("needs `from_value` too")),
+        "got: {to_only_err:?}"
+    );
+
+    let from_only_err = collect_compile_errors(scalar(quote! {
+        #[graphql(from_value = from_v)]
+        struct Wrapped(ThirdParty);
+    }));
+    assert!(
+        from_only_err
+            .iter()
+            .any(|(m, _)| m.contains("needs `to_value` too")),
+        "got: {from_only_err:?}"
+    );
+
+    let out_only_from_err = collect_compile_errors(scalar(quote! {
+        #[graphql(output_only, to_value = to_v, from_value = from_v)]
+        struct Wrapped(ThirdParty);
+    }));
+    assert!(
+        out_only_from_err
+            .iter()
+            .any(|(m, _)| m.contains("`from_value` cannot be combined with `output_only`")),
+        "got: {out_only_from_err:?}"
+    );
+
+    let out_only_to_ok = scalar(quote! {
+        #[graphql(output_only, to_value = to_v, coercer = C)]
+        struct Wrapped { a: i32, b: i32 }
+    });
+    assert!(
+        collect_compile_errors(out_only_to_ok.clone()).is_empty(),
+        "output_only + to_value should succeed on arbitrary structs: {:?}",
+        collect_compile_errors(out_only_to_ok)
+    );
+
+    // 5. `custom` delegates to `CustomScalar`, allows any struct shape, and rejects conflicting attrs.
+    let custom_ok = scalar(quote! {
+        #[graphql(custom)]
+        struct MultiField { a: i32, b: i32 }
+    });
+    assert!(collect_compile_errors(custom_ok.clone()).is_empty());
+    let custom_src = custom_ok.to_string();
+    assert!(custom_src.contains("CustomScalar"));
+    assert!(custom_src.contains("assert_custom_scalar_name"));
+    assert_eq!(custom_src.matches("scalar_impl").count(), 2);
+
+    for bad_custom in [
+        quote! { #[graphql(custom, coercer = C)] struct S(String); },
+        quote! { #[graphql(coercer = C, custom)] struct S(String); },
+        quote! { #[graphql(custom, serialize = s, parse = p)] struct S(String); },
+        quote! { #[graphql(custom, to_value = f)] struct S(String); },
+        quote! { #[graphql(custom, from_value = g)] struct S(String); },
+        quote! { #[graphql(custom, custom)] struct S(String); },
+    ] {
+        let errs = collect_compile_errors(scalar(bad_custom));
+        assert!(
+            !errs.is_empty(),
+            "expected error for invalid `custom` combination"
+        );
+    }
+}

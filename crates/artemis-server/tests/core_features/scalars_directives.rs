@@ -1296,3 +1296,103 @@ fn scalar_duplicate_same_mode_emits_duplicate_scalar() {
         ]
     );
 }
+
+#[test]
+fn json_coercer_handles_literals_variables_and_rejects_enum_literals() {
+    use artemis_server::JsonCoercer;
+
+    let server = Server::builder()
+        .sdl("scalar JSON type Query { echo(v: JSON!): JSON! }")
+        .scalar_impl("JSON", JsonCoercer)
+        .query("echo", |ctx| ctx.arg::<Value>("v"))
+        .build()
+        .expect("builds");
+
+    // Inline GraphQL literal with nested object, list, int, float, bool, string, null.
+    assert_eq!(
+        data(
+            &server,
+            Request::new(r#"{ echo(v: { a: 1, b: [true, "hi", null, 2.5] }) }"#)
+        ),
+        r#"{"echo":{"a":1,"b":[true,"hi",null,2.5]}}"#
+    );
+
+    // Variable input.
+    let vars = artemis_core::OrderedMap::from_iter([(
+        "v".to_owned(),
+        artemis_core::json::parse(r#"{"nested":[1,2,3]}"#).unwrap(),
+    )]);
+    assert_eq!(
+        data(
+            &server,
+            Request::new("query($v: JSON!) { echo(v: $v) }").variables(vars)
+        ),
+        r#"{"echo":{"nested":[1,2,3]}}"#
+    );
+
+    // GraphQL enum literal is rejected by JsonCoercer::parse_literal.
+    let resp = run(&server, Request::new("{ echo(v: NOT_JSON) }"));
+    assert!(
+        !resp.errors.is_empty() && resp.errors[0].message.contains("enum"),
+        "expected enum rejection, got: {:?}",
+        resp.errors
+    );
+}
+
+#[cfg(feature = "serde-json")]
+#[test]
+fn serde_json_value_scalar_with_json_coercer_round_trips_end_to_end() {
+    use artemis_schema_first::{Scalar, SimpleObject};
+    use artemis_server::JsonCoercer;
+
+    #[derive(Scalar, Debug, Clone, PartialEq)]
+    #[graphql(name = "JSON", coercer = JsonCoercer)]
+    struct Json(serde_json::Value);
+
+    #[derive(SimpleObject, Debug, Clone)]
+    struct Payload {
+        label: String,
+        meta: Json,
+    }
+
+    let server = Server::builder()
+        .sdl(
+            "scalar JSON\n\
+             type Payload { label: String! meta: JSON! }\n\
+             type Query {\n\
+                 echo(v: JSON!): JSON!\n\
+                 wrap(label: String!, meta: JSON!): Payload!\n\
+             }",
+        )
+        .register(Json::register_scalar)
+        .query("echo", |ctx| ctx.arg::<Json>("v"))
+        .query("wrap", |ctx| {
+            Ok(Payload {
+                label: ctx.arg::<String>("label")?,
+                meta: ctx.arg::<Json>("meta")?,
+            })
+        })
+        .build()
+        .expect("builds");
+
+    assert_eq!(
+        data(
+            &server,
+            Request::new(r#"{ echo(v: { k: [1, 2.5, "ok", true, null] }) }"#)
+        ),
+        r#"{"echo":{"k":[1,2.5,"ok",true,null]}}"#
+    );
+
+    let meta_vars = artemis_core::OrderedMap::from_iter([(
+        "m".to_owned(),
+        artemis_core::json::parse(r#"{"count":42,"tags":["a","b"]}"#).unwrap(),
+    )]);
+    assert_eq!(
+        data(
+            &server,
+            Request::new(r#"query($m: JSON!) { wrap(label: "p1", meta: $m) { label meta } }"#)
+                .variables(meta_vars)
+        ),
+        r#"{"wrap":{"label":"p1","meta":{"count":42,"tags":["a","b"]}}}"#
+    );
+}

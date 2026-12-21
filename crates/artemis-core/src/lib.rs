@@ -55,6 +55,8 @@ pub mod map;
 pub mod persisted;
 pub mod resolver;
 pub mod schema_builder;
+#[cfg(feature = "serde-json")]
+mod serde_json_interop;
 pub mod sha256;
 mod stream_setup;
 mod sub_plan;
@@ -114,6 +116,8 @@ pub use resolver::{
     SyncResolver, SyncScopedResolver, TypeResolver, default_field_resolver, default_type_resolver,
 };
 pub use schema_builder::SchemaBuilder;
+#[cfg(feature = "serde-json")]
+pub use serde_json_interop::JsonConversionError;
 pub use sha256::{Sha256, sha256, sha256_hex};
 pub use subscription::{
     AsyncSubscriber, EventContext, EventScope, EventStream, ResponseStream, Stream, StreamResult,
