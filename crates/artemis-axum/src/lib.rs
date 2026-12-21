@@ -39,7 +39,10 @@
 //! [`GraphQL`] is a ready-made [`tower::Service`] you mount at any path
 //! with [`axum::Router::route_service`]; a [context hook](GraphQL::context)
 //! builds per-request data (auth, headers, tenant) from the HTTP request
-//! parts, so `artemis-server` never learns about HTTP:
+//! parts, so `artemis-server` never learns about HTTP. Layers compose:
+//! [`GraphQL::and_context`] appends hooks that borrow the parts and
+//! [`GraphQL::and_on_response`] appends outbound response hooks, each run in
+//! registration order:
 //!
 //! ```
 //! use artemis_axum::GraphQL;

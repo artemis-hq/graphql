@@ -49,6 +49,10 @@ type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 pub(crate) type SyncContextFn = dyn Fn(Parts, Request) -> Result<Request, Response> + Send + Sync;
 pub(crate) type AsyncContextFn =
     dyn Fn(Parts, Request) -> BoxFuture<Result<Request, Response>> + Send + Sync;
+pub(crate) type SyncBorrowedContextFn =
+    dyn Fn(&Parts, Request) -> Result<Request, Response> + Send + Sync;
+pub(crate) type AsyncBorrowedContextFn =
+    dyn Fn(&Parts, Request) -> BoxFuture<Result<Request, Response>> + Send + Sync;
 pub(crate) type ResponseHook = dyn Fn(&artemis_server::Response, &mut Response) + Send + Sync;
 
 #[derive(Clone)]
@@ -58,12 +62,144 @@ pub(crate) enum ContextHook {
 }
 
 #[derive(Clone)]
+pub(crate) enum BorrowedContextHook {
+    Sync(Arc<SyncBorrowedContextFn>),
+    Async(Arc<AsyncBorrowedContextFn>),
+}
+
+/// Configured context hook chain for a [`GraphQL`] endpoint.
+#[derive(Clone)]
+pub(crate) enum ContextHooks {
+    /// No context hooks registered: `Parts` is not captured into async state.
+    None,
+    /// Single owned-`Parts` hook registered via [`GraphQL::context`].
+    Owned(ContextHook),
+    /// One or more borrowed-`&Parts` hooks registered via [`GraphQL::and_context`].
+    Borrowed(Arc<[BorrowedContextHook]>),
+    /// One or more borrowed-`&Parts` hooks (run first, in registration order)
+    /// followed by a trailing owned-`Parts` hook from an earlier [`GraphQL::context`].
+    BorrowedThenOwned {
+        borrowed: Arc<[BorrowedContextHook]>,
+        owned: ContextHook,
+    },
+}
+
+pub(crate) enum ContextHookRegistration {
+    ReplaceOwned(ContextHook),
+    AppendBorrowed(BorrowedContextHook),
+}
+
+impl ContextHooks {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) fn register(self, event: ContextHookRegistration) -> Self {
+        match self {
+            Self::None => match event {
+                ContextHookRegistration::ReplaceOwned(owned) => Self::Owned(owned),
+                ContextHookRegistration::AppendBorrowed(hook) => Self::Borrowed(Arc::from([hook])),
+            },
+            Self::Owned(existing_owned) => match event {
+                ContextHookRegistration::ReplaceOwned(owned) => Self::Owned(owned),
+                ContextHookRegistration::AppendBorrowed(hook) => Self::BorrowedThenOwned {
+                    borrowed: Arc::from([hook]),
+                    owned: existing_owned,
+                },
+            },
+            Self::Borrowed(existing) => match event {
+                ContextHookRegistration::ReplaceOwned(owned) => Self::Owned(owned),
+                ContextHookRegistration::AppendBorrowed(hook) => {
+                    Self::Borrowed(append_arc_slice(&existing, hook))
+                }
+            },
+            Self::BorrowedThenOwned {
+                borrowed,
+                owned: existing_owned,
+            } => match event {
+                ContextHookRegistration::ReplaceOwned(owned) => Self::Owned(owned),
+                ContextHookRegistration::AppendBorrowed(hook) => Self::BorrowedThenOwned {
+                    borrowed: append_arc_slice(&borrowed, hook),
+                    owned: existing_owned,
+                },
+            },
+        }
+    }
+}
+
+/// Configured outbound response hooks for a [`GraphQL`] endpoint.
+#[derive(Clone)]
+pub(crate) enum ResponseHooks {
+    /// No response hooks registered (zero-overhead fast path).
+    None,
+    /// Single response hook (no slice allocation).
+    One(Arc<ResponseHook>),
+    /// Multiple response hooks invoked in registration order.
+    Many(Arc<[Arc<ResponseHook>]>),
+}
+
+pub(crate) enum ResponseHookRegistration {
+    Replace(Arc<ResponseHook>),
+    Append(Arc<ResponseHook>),
+}
+
+impl ResponseHooks {
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        matches!(self, Self::None)
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) fn register(self, event: ResponseHookRegistration) -> Self {
+        match self {
+            Self::None => match event {
+                ResponseHookRegistration::Replace(hook)
+                | ResponseHookRegistration::Append(hook) => Self::One(hook),
+            },
+            Self::One(first) => match event {
+                ResponseHookRegistration::Replace(hook) => Self::One(hook),
+                ResponseHookRegistration::Append(second) => Self::Many(Arc::from([first, second])),
+            },
+            Self::Many(existing) => match event {
+                ResponseHookRegistration::Replace(hook) => Self::One(hook),
+                ResponseHookRegistration::Append(hook) => {
+                    Self::Many(append_arc_slice(&existing, hook))
+                }
+            },
+        }
+    }
+
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) fn run(&self, gql: &artemis_server::Response, http_response: &mut Response) {
+        match self {
+            Self::None => {}
+            Self::One(hook) => hook(gql, http_response),
+            Self::Many(hooks) => {
+                for hook in hooks.iter() {
+                    hook(gql, http_response);
+                }
+            }
+        }
+    }
+}
+
+fn append_arc_slice<T: Clone>(existing: &[T], item: T) -> Arc<[T]> {
+    let mut next = Vec::with_capacity(existing.len() + 1);
+    next.extend_from_slice(existing);
+    next.push(item);
+    Arc::from(next)
+}
+
+#[derive(Clone)]
 struct GraphQLConfig {
     server: Server,
     body_limit: usize,
     timeout: Option<Duration>,
-    context: Option<ContextHook>,
-    on_response: Option<Arc<ResponseHook>>,
+    context: ContextHooks,
+    on_response: ResponseHooks,
     #[cfg(feature = "graphiql")]
     graphiql: bool,
     multipart: bool,
@@ -127,8 +263,9 @@ impl GraphQLConfig {
 ///    over [`GraphQL::body_limit`]); other methods get `405` with
 ///    `Allow: GET, HEAD, POST`; malformed JSON, a missing `query` or
 ///    ill-typed `variables` / `operationName` / `extensions` get `400`;
-/// 3. runs the [context hook](GraphQL::context), if any, which can attach
-///    request data from the HTTP request parts or reject the request;
+/// 3. runs the context hooks, if any ([`GraphQL::and_context`] hooks in
+///    registration order, then the [`GraphQL::context`] hook), which can
+///    attach request data from the HTTP request parts or reject the request;
 /// 4. executes on the server and encodes the response
 ///    ([`GraphQLResponse`](crate::GraphQLResponse)): `200` in the negotiated media type with
 ///    `data`, `400` in `application/graphql-response+json` without (a
@@ -223,8 +360,8 @@ impl fmt::Debug for GraphQL {
         s.field("server", &c.server)
             .field("body_limit", &c.body_limit)
             .field("timeout", &c.timeout)
-            .field("context", &c.context.is_some())
-            .field("on_response", &c.on_response.is_some())
+            .field("context", &!c.context.is_empty())
+            .field("on_response", &!c.on_response.is_empty())
             .field("multipart", &c.multipart)
             .field("shutdown", &c.shutdown.is_some());
         #[cfg(feature = "graphiql")]
@@ -245,8 +382,8 @@ impl GraphQL {
                 server,
                 body_limit: DEFAULT_BODY_LIMIT,
                 timeout: None,
-                context: None,
-                on_response: None,
+                context: ContextHooks::None,
+                on_response: ResponseHooks::None,
                 #[cfg(feature = "graphiql")]
                 graphiql: true,
                 multipart: true,
@@ -281,9 +418,9 @@ impl GraphQL {
     ///
     /// When a timeout is active (either configured here or on [`Server`]), the
     /// deadline starts as soon as the HTTP request arrives and is shared across
-    /// reading the POST body (`408 Request Timeout` on expiry), running an
-    /// async context hook (`504 Gateway Timeout`, without opening any stream or
-    /// running [`GraphQL::on_response`]), and executing the operation
+    /// reading the POST body (`408 Request Timeout` on expiry), running the
+    /// async context hooks (`504 Gateway Timeout`, without opening any stream or
+    /// running the response hooks), and executing the operation
     /// (`504 Gateway Timeout` for single responses and pre-stream
     /// `multipart/mixed`; terminal `hasNext: false` timeout payload for
     /// in-flight `multipart/mixed` streams; a `200 text/event-stream` `next`
@@ -311,7 +448,21 @@ impl GraphQL {
     /// Returning `Ok(request)` proceeds to execution with any attached
     /// request data ([`artemis_server::Request::data`]); returning
     /// `Err(response)` sends that HTTP response instead (e.g. `401`).
-    /// Replaces a previously set hook.
+    ///
+    /// Calling `context` **replaces the whole context hook chain**: the hook
+    /// set by an earlier `context` call *and* every hook appended with
+    /// [`GraphQL::and_context`] before it are discarded. To compose several
+    /// hooks, call `context` first (or not at all) and append the others with
+    /// [`GraphQL::and_context`]; the `context` hook then always runs **last**,
+    /// after every `and_context` hook (see the *Execution order* section of
+    /// [`GraphQL::and_context`]):
+    ///
+    /// | Registration                          | Hooks run per request |
+    /// |---------------------------------------|-----------------------|
+    /// | `.context(a).context(b)`              | `b`                   |
+    /// | `.context(a).and_context(b)`          | `b`, then `a`         |
+    /// | `.and_context(a).context(b)`          | `b` (`a` is dropped)  |
+    ///
     ///
     /// ```
     /// # use artemis_axum::GraphQL;
@@ -355,7 +506,127 @@ impl GraphQL {
         M: marker::Sealed,
     {
         let built = Out::into_hook(hook, marker::Token(()));
-        self.with(|c| c.context = Some(built.hook))
+        self.with(|c| {
+            let prev = std::mem::replace(&mut c.context, ContextHooks::None);
+            c.context = prev.register(ContextHookRegistration::ReplaceOwned(built.hook));
+        })
+    }
+
+    /// Append a composable context hook, synchronous or asynchronous, without
+    /// replacing previously registered hooks.
+    ///
+    /// Unlike [`GraphQL::context`], the hook borrows `&Parts` so multiple
+    /// layers (for example shared middleware/bootstrap setup plus
+    /// application-specific authentication) can inspect HTTP headers, URI, and
+    /// extensions without cloning `Parts`. It accepts either:
+    ///
+    /// - `Result<Request, Response>` synchronously (zero future boxing — if
+    ///   all registered hooks are synchronous, the entire chain runs inline
+    ///   without allocating any future), or
+    /// - a `Send + 'static` future resolving to `Result<Request, Response>`
+    ///   (read any needed values from `parts` before entering `async move`).
+    ///
+    /// # Execution order
+    ///
+    /// - Hooks registered with `and_context` run strictly in registration
+    ///   order, threading the [`Request`] returned by each hook into the next
+    ///   one. A hook only starts once the previous one has returned (or its
+    ///   future has resolved) `Ok`.
+    /// - If any hook returns `Err(response)`, execution short-circuits
+    ///   immediately: later context hooks, GraphQL execution, and the response
+    ///   hooks ([`GraphQL::on_response`], [`GraphQL::and_on_response`]) do not
+    ///   run, and `response` is sent as is (without content for a `HEAD`
+    ///   request).
+    /// - The owned-`Parts` hook set with [`GraphQL::context`], if any, always
+    ///   runs **last**, after every `and_context` hook, no matter whether it
+    ///   was registered before or after them: it consumes `Parts` by value, so
+    ///   nothing can borrow `Parts` after it, and `Parts`, its headers and its
+    ///   extensions are never cloned. `.context(a).and_context(b)` therefore
+    ///   runs `b`, then `a`.
+    /// - Calling [`GraphQL::context`] *after* `and_context` replaces the whole
+    ///   chain, including every hook appended here: `.and_context(a).context(b)`
+    ///   runs only `b`.
+    /// - When a request timeout is active ([`GraphQL::timeout`] or
+    ///   [`Server::timeout`]), one shared deadline spans the whole chain: on
+    ///   expiry the in-flight hook's future is dropped, later hooks do not run,
+    ///   and the request gets `504 Gateway Timeout`. Dropping the request
+    ///   future (a disconnected client) likewise drops the in-flight hook.
+    ///
+    /// ```
+    /// use artemis_axum::GraphQL;
+    /// use artemis_server::Server;
+    /// use axum::http::StatusCode;
+    /// use axum::response::IntoResponse;
+    /// use http::HeaderValue;
+    ///
+    /// struct Tenant(String);
+    /// struct User(String);
+    ///
+    /// async fn lookup_user(token: Option<String>) -> Option<User> {
+    ///     (token.as_deref() == Some("Bearer secret")).then(|| User("ada".into()))
+    /// }
+    ///
+    /// let server = Server::builder()
+    ///     .sdl("type Query { whoami: String! }")
+    ///     .query("whoami", |ctx| {
+    ///         let tenant = ctx.data_opt::<Tenant>().map_or("none", |t| t.0.as_str());
+    ///         let user = ctx.data_opt::<User>().map_or("anon", |u| u.0.as_str());
+    ///         Ok(format!("{tenant}:{user}"))
+    ///     })
+    ///     .build()
+    ///     .unwrap();
+    ///
+    /// let graphql = GraphQL::new(server)
+    ///     // Layer 1 (synchronous, zero future boxing): attach tenant from header.
+    ///     .and_context(|parts, request| {
+    ///         let tenant = parts
+    ///             .headers
+    ///             .get("x-tenant")
+    ///             .and_then(|v| v.to_str().ok())
+    ///             .unwrap_or("default")
+    ///             .to_owned();
+    ///         Ok(request.data(Tenant(tenant)))
+    ///     })
+    ///     // Layer 2 (asynchronous): verify bearer token after extracting header.
+    ///     .and_context(|parts, request| {
+    ///         let token = parts
+    ///             .headers
+    ///             .get("authorization")
+    ///             .and_then(|v| v.to_str().ok())
+    ///             .map(str::to_owned);
+    ///         async move {
+    ///             match lookup_user(token).await {
+    ///                 Some(user) => Ok(request.data(user)),
+    ///                 None => Err(StatusCode::UNAUTHORIZED.into_response()),
+    ///             }
+    ///         }
+    ///     })
+    ///     // Composable outbound response hooks run in registration order.
+    ///     .and_on_response(|_gql, http_resp| {
+    ///         http_resp
+    ///             .headers_mut()
+    ///             .insert("x-layer-1", HeaderValue::from_static("ok"));
+    ///     })
+    ///     .and_on_response(|gql, http_resp| {
+    ///         let label = if gql.is_ok() { "ok" } else { "err" };
+    ///         http_resp
+    ///             .headers_mut()
+    ///             .insert("x-layer-2", HeaderValue::from_static(label));
+    ///     });
+    /// # let _ = graphql;
+    /// ```
+    #[must_use]
+    pub fn and_context<F, Out, M>(self, hook: F) -> Self
+    where
+        F: Fn(&Parts, Request) -> Out + Send + Sync + 'static,
+        Out: ContextOutput<M>,
+        M: marker::Sealed,
+    {
+        let built = Out::into_borrowed_hook(hook, marker::Token(()));
+        self.with(|c| {
+            let prev = std::mem::replace(&mut c.context, ContextHooks::None);
+            c.context = prev.register(ContextHookRegistration::AppendBorrowed(built.hook));
+        })
     }
 
     /// Set an outbound response hook invoked after GraphQL execution produces
@@ -373,7 +644,8 @@ impl GraphQL {
     /// [`artemis_server::Response::set_header`]; use `on_response` when you
     /// also need direct access to the outgoing HTTP response (for example to
     /// inspect `extensions`, add headers derived from GraphQL errors, or
-    /// adjust status codes). Replaces a previously set hook.
+    /// adjust status codes). Replaces any previously set response hooks; use
+    /// [`GraphQL::and_on_response`] to compose multiple hooks.
     ///
     /// ```
     /// # use artemis_axum::GraphQL;
@@ -395,7 +667,67 @@ impl GraphQL {
     where
         F: Fn(&artemis_server::Response, &mut Response) + Send + Sync + 'static,
     {
-        self.with(|c| c.on_response = Some(Arc::new(hook)))
+        let hook: Arc<ResponseHook> = Arc::new(hook);
+        self.with(|c| {
+            let prev = std::mem::replace(&mut c.on_response, ResponseHooks::None);
+            c.on_response = prev.register(ResponseHookRegistration::Replace(hook));
+        })
+    }
+
+    /// Append an outbound response hook invoked after GraphQL execution
+    /// produces a single HTTP response, without replacing previously
+    /// registered hooks.
+    ///
+    /// Hooks registered via [`GraphQL::on_response`] and `and_on_response` run
+    /// strictly in registration order, each observing the executed
+    /// [`artemis_server::Response`] and mutating the outgoing
+    /// [`axum::response::Response`] as left by the hooks before it. Calling
+    /// [`GraphQL::on_response`] afterwards replaces all previously registered
+    /// response hooks, including those appended here:
+    ///
+    /// | Registration                                  | Hooks run per response |
+    /// |-----------------------------------------------|------------------------|
+    /// | `.on_response(a).and_on_response(b)`          | `a`, then `b`          |
+    /// | `.and_on_response(a).and_on_response(b)`      | `a`, then `b`          |
+    /// | `.and_on_response(a).on_response(b)`          | `b` (`a` is dropped)   |
+    ///
+    /// Like [`GraphQL::on_response`], the hooks only run for a single
+    /// (non-streamed) response produced by execution: not for a request
+    /// rejected before execution (a decoding error, a context hook's
+    /// `Err(response)`, a context hook timeout), nor for a
+    /// `text/event-stream` or `multipart/mixed` stream.
+    ///
+    /// ```
+    /// # use artemis_axum::GraphQL;
+    /// # use artemis_server::Server;
+    /// use http::HeaderValue;
+    ///
+    /// # let server = Server::builder().sdl("type Query { ok: Boolean! }").query("ok", |_| Ok(true)).build().unwrap();
+    /// let graphql = GraphQL::new(server)
+    ///     .and_on_response(|_gql, http_resp| {
+    ///         http_resp
+    ///             .headers_mut()
+    ///             .append("x-hook-order", HeaderValue::from_static("first"));
+    ///     })
+    ///     .and_on_response(|gql, http_resp| {
+    ///         if gql.is_ok() {
+    ///             http_resp
+    ///                 .headers_mut()
+    ///                 .append("x-hook-order", HeaderValue::from_static("second"));
+    ///         }
+    ///     });
+    /// # let _ = graphql;
+    /// ```
+    #[must_use]
+    pub fn and_on_response<F>(self, hook: F) -> Self
+    where
+        F: Fn(&artemis_server::Response, &mut Response) + Send + Sync + 'static,
+    {
+        let hook: Arc<ResponseHook> = Arc::new(hook);
+        self.with(|c| {
+            let prev = std::mem::replace(&mut c.on_response, ResponseHooks::None);
+            c.on_response = prev.register(ResponseHookRegistration::Append(hook));
+        })
     }
 
     /// Serve the `GraphiQL` IDE to browsers: a `GET` (or `HEAD`) with no
@@ -571,7 +903,7 @@ impl GraphQL {
 
     #[inline]
     fn capture_parts(&self, parts: Parts) -> RequestParts {
-        if self.config.context.is_some() || self.config.server.has_federated_tracing() {
+        if !self.config.context.is_empty() || self.config.server.has_federated_tracing() {
             RequestParts::Full(Box::new(parts))
         } else {
             RequestParts::RecycledHeaders(reclaim_headers(parts.headers))
@@ -678,7 +1010,7 @@ where
                     stage.on(Event::of_response(&response)),
                     &response,
                     headers,
-                    config.on_response.as_deref(),
+                    &config.on_response,
                 );
             }
             let response = config.server.execute(request).await;
@@ -686,7 +1018,7 @@ where
                 stage.on(Event::of_response(&response)),
                 &response,
                 headers,
-                config.on_response.as_deref(),
+                &config.on_response,
             )
         }
         #[cfg(feature = "sse")]
@@ -774,7 +1106,7 @@ where
                     stage.on(Event::of_response(&response)),
                     &response,
                     headers,
-                    config.on_response.as_deref(),
+                    &config.on_response,
                 )
             } else {
                 let response = config.server.execute(request).await;
@@ -782,7 +1114,7 @@ where
                     stage.on(Event::of_response(&response)),
                     &response,
                     headers,
-                    config.on_response.as_deref(),
+                    &config.on_response,
                 )
             }
         }
@@ -883,7 +1215,380 @@ fn apply_request_budget(
     request.timeout = clamped.timeout;
 }
 
+/// Trailing owned-`Parts` hook (if any) to run after all borrowed hooks succeed.
+enum TailHook {
+    None,
+    Owned(ContextHook),
+}
+
+#[derive(Clone, Copy)]
+enum TailHookRef<'a> {
+    None,
+    Owned(&'a ContextHook),
+}
+
+impl TailHook {
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn as_ref(&self) -> TailHookRef<'_> {
+        match self {
+            Self::None => TailHookRef::None,
+            Self::Owned(owned) => TailHookRef::Owned(owned),
+        }
+    }
+}
+
+/// Outcome of synchronously advancing through a borrowed hook prefix (and any
+/// trailing synchronous owned hook) without boxing or invoking the next async
+/// hook.
+#[allow(clippy::large_enum_variant)]
+enum ChainStep {
+    /// All hooks ran synchronously without consuming `parts` (or a borrowed
+    /// hook rejected), so `parts.headers` may still be reclaimed.
+    DoneWithParts {
+        result: Result<Request, Response>,
+        parts: Box<Parts>,
+    },
+    /// A trailing synchronous owned hook ran and consumed `parts`.
+    DoneConsumed(Result<Request, Response>),
+    /// Reached an asynchronous borrowed hook (not yet invoked).
+    ReadyBorrowedAsync {
+        parts: Box<Parts>,
+        borrowed: Arc<[BorrowedContextHook]>,
+        next_index: usize,
+        hook: Arc<AsyncBorrowedContextFn>,
+        tail: TailHook,
+        request: Request,
+    },
+    /// Reached a trailing asynchronous owned hook (not yet invoked).
+    ReadyOwnedAsync {
+        parts: Box<Parts>,
+        hook: Arc<AsyncContextFn>,
+        request: Request,
+    },
+}
+
+/// Advance synchronously through `borrowed[start..]` and (if all succeed) any
+/// synchronous `tail` hook, stopping at the first error or the first
+/// asynchronous hook without invoking that async hook yet.
+#[deny(clippy::wildcard_enum_match_arm)]
+fn advance_sync_borrowed(
+    parts: Box<Parts>,
+    borrowed: &Arc<[BorrowedContextHook]>,
+    start: usize,
+    tail: TailHookRef<'_>,
+    mut request: Request,
+) -> ChainStep {
+    let mut index = start;
+    while let Some(hook) = borrowed.get(index) {
+        match hook {
+            BorrowedContextHook::Sync(f) => match f(&parts, request) {
+                Ok(next) => {
+                    request = next;
+                    index += 1;
+                }
+                Err(response) => {
+                    return ChainStep::DoneWithParts {
+                        result: Err(response),
+                        parts,
+                    };
+                }
+            },
+            BorrowedContextHook::Async(hook) => {
+                return ChainStep::ReadyBorrowedAsync {
+                    parts,
+                    borrowed: Arc::clone(borrowed),
+                    next_index: index + 1,
+                    hook: Arc::clone(hook),
+                    tail: match tail {
+                        TailHookRef::None => TailHook::None,
+                        TailHookRef::Owned(owned) => TailHook::Owned(owned.clone()),
+                    },
+                    request,
+                };
+            }
+        }
+    }
+    match tail {
+        TailHookRef::None => ChainStep::DoneWithParts {
+            result: Ok(request),
+            parts,
+        },
+        TailHookRef::Owned(owned) => match owned {
+            ContextHook::Sync(f) => ChainStep::DoneConsumed(f(*parts, request)),
+            ContextHook::Async(hook) => ChainStep::ReadyOwnedAsync {
+                parts,
+                hook: Arc::clone(hook),
+                request,
+            },
+        },
+    }
+}
+
+/// Explicit poll state machine for an in-flight asynchronous context hook chain.
+enum ChainState {
+    /// Polling a borrowed async hook with more hooks (borrowed or owned)
+    /// remaining after it.
+    PollingBorrowed {
+        parts: Box<Parts>,
+        borrowed: Arc<[BorrowedContextHook]>,
+        next_index: usize,
+        tail: TailHook,
+        fut: BoxFuture<Result<Request, Response>>,
+    },
+    /// Polling the final async hook in the chain (either the last borrowed
+    /// hook or the trailing owned-`Parts` hook); `parts` is no longer needed.
+    PollingLast {
+        fut: BoxFuture<Result<Request, Response>>,
+    },
+    /// Terminal state (completed, rejected, or moved out during a poll step).
+    Done,
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+fn start_borrowed_async_state(
+    parts: Box<Parts>,
+    borrowed: Arc<[BorrowedContextHook]>,
+    next_index: usize,
+    hook: &AsyncBorrowedContextFn,
+    tail: TailHook,
+    request: Request,
+) -> ChainState {
+    let fut = hook(&parts, request);
+    match tail {
+        TailHook::None if next_index >= borrowed.len() => ChainState::PollingLast { fut },
+        TailHook::None | TailHook::Owned(_) => ChainState::PollingBorrowed {
+            parts,
+            borrowed,
+            next_index,
+            tail,
+            fut,
+        },
+    }
+}
+
+/// Future driving a multi-hook context chain once an asynchronous hook is
+/// reached.
+struct ContextChainFuture {
+    state: ChainState,
+}
+
+impl Future for ContextChainFuture {
+    type Output = Result<Request, Response>;
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        loop {
+            let state = std::mem::replace(&mut this.state, ChainState::Done);
+            match state {
+                ChainState::PollingBorrowed {
+                    parts,
+                    borrowed,
+                    next_index,
+                    tail,
+                    mut fut,
+                } => match fut.as_mut().poll(cx) {
+                    Poll::Pending => {
+                        this.state = ChainState::PollingBorrowed {
+                            parts,
+                            borrowed,
+                            next_index,
+                            tail,
+                            fut,
+                        };
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(Err(response)) => {
+                        return Poll::Ready(Err(response));
+                    }
+                    Poll::Ready(Ok(request)) => {
+                        match advance_sync_borrowed(
+                            parts,
+                            &borrowed,
+                            next_index,
+                            tail.as_ref(),
+                            request,
+                        ) {
+                            ChainStep::DoneWithParts { result, parts: _ }
+                            | ChainStep::DoneConsumed(result) => {
+                                return Poll::Ready(result);
+                            }
+                            ChainStep::ReadyBorrowedAsync {
+                                parts,
+                                borrowed,
+                                next_index,
+                                hook,
+                                tail,
+                                request,
+                            } => {
+                                this.state = start_borrowed_async_state(
+                                    parts, borrowed, next_index, &*hook, tail, request,
+                                );
+                            }
+                            ChainStep::ReadyOwnedAsync {
+                                parts,
+                                hook,
+                                request,
+                            } => {
+                                this.state = ChainState::PollingLast {
+                                    fut: hook(*parts, request),
+                                };
+                            }
+                        }
+                    }
+                },
+                ChainState::PollingLast { mut fut } => match fut.as_mut().poll(cx) {
+                    Poll::Pending => {
+                        this.state = ChainState::PollingLast { fut };
+                        return Poll::Pending;
+                    }
+                    Poll::Ready(result) => {
+                        return Poll::Ready(result);
+                    }
+                },
+                ChainState::Done => {
+                    unreachable!("ContextChainFuture polled after completion")
+                }
+            }
+        }
+    }
+}
+
+/// Outlined and boxed so multi-hook async chain state never bloats the common
+/// zero-hook or sync-hook request futures.
+#[cold]
+fn context_chain_boxed(state: ChainState) -> BoxFuture<Result<Request, Response>> {
+    Box::pin(ContextChainFuture { state })
+}
+
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
+fn expect_full_parts(parts: RequestParts) -> Box<Parts> {
+    match parts {
+        RequestParts::Full(parts) => parts,
+        RequestParts::RecycledHeaders(_) => {
+            unreachable!("parts retained whenever a context hook is set")
+        }
+    }
+}
+
+fn finish_async_context_step(
+    config: &GraphQLConfig,
+    method: MethodKind,
+    stage: Stage,
+    budget: Option<TimeoutBudget>,
+    policy: TimeoutPolicy,
+    parts: Box<Parts>,
+    make_fut: impl FnOnce(Box<Parts>) -> BoxFuture<Result<Request, Response>>,
+) -> ContextStep {
+    if let Some(b) = budget {
+        let effective = policy.effective_timeout();
+        let rem = resolve_timeout(Some(b.deadline), effective).unwrap_or(b);
+        if rem.is_expired() {
+            return ContextStep::Done(
+                finish_context(
+                    method,
+                    stage,
+                    budget,
+                    policy,
+                    ContextResult::TimedOut,
+                    reclaim_headers(parts.headers),
+                ),
+                HeaderMap::new(),
+            );
+        }
+        let timer = Some(resolve_timer(config));
+        let inner = make_fut(parts);
+        ContextStep::Async {
+            method,
+            stage,
+            budget,
+            fut: ContextAsyncFuture::Timed(timeout_context_hook_boxed(inner, rem, timer)),
+        }
+    } else {
+        ContextStep::Async {
+            method,
+            stage,
+            budget,
+            fut: ContextAsyncFuture::Untimed(make_fut(parts)),
+        }
+    }
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+#[allow(clippy::too_many_arguments)]
+fn run_borrowed_start(
+    config: &GraphQLConfig,
+    method: MethodKind,
+    stage: Stage,
+    budget: Option<TimeoutBudget>,
+    policy: TimeoutPolicy,
+    parts: Box<Parts>,
+    borrowed: &Arc<[BorrowedContextHook]>,
+    tail: TailHookRef<'_>,
+    request: Request,
+) -> ContextStep {
+    match advance_sync_borrowed(parts, borrowed, 0, tail, request) {
+        ChainStep::DoneWithParts { result, parts } => {
+            let headers = match &result {
+                Ok(_) => reclaim_headers(parts.headers),
+                Err(_) => HeaderMap::new(),
+            };
+            ContextStep::Done(
+                finish_context(
+                    method,
+                    stage,
+                    budget,
+                    policy,
+                    ContextResult::from(result),
+                    HeaderMap::new(),
+                ),
+                headers,
+            )
+        }
+        ChainStep::DoneConsumed(result) => ContextStep::Done(
+            finish_context(
+                method,
+                stage,
+                budget,
+                policy,
+                ContextResult::from(result),
+                HeaderMap::new(),
+            ),
+            HeaderMap::new(),
+        ),
+        ChainStep::ReadyBorrowedAsync {
+            parts,
+            borrowed,
+            next_index,
+            hook,
+            tail,
+            request,
+        } => {
+            finish_async_context_step(config, method, stage, budget, policy, parts, move |parts| {
+                match tail {
+                    TailHook::None if next_index >= borrowed.len() => hook(&parts, request),
+                    TailHook::None | TailHook::Owned(_) => {
+                        context_chain_boxed(start_borrowed_async_state(
+                            parts, borrowed, next_index, &*hook, tail, request,
+                        ))
+                    }
+                }
+            })
+        }
+        ChainStep::ReadyOwnedAsync {
+            parts,
+            hook,
+            request,
+        } => finish_async_context_step(config, method, stage, budget, policy, parts, |parts| {
+            hook(*parts, request)
+        }),
+    }
+}
+
+#[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
 fn apply_context_start(
     config: &GraphQLConfig,
     method: MethodKind,
@@ -904,8 +1609,8 @@ fn apply_context_start(
     // operation registered since, a custom resolver).
     method.restrict(&mut request);
     apply_request_budget(&mut request, budget, policy);
-    match (&config.context, parts) {
-        (None, parts) => ContextStep::Done(
+    match &config.context {
+        ContextHooks::None => ContextStep::Done(
             finish_context(
                 method,
                 stage,
@@ -916,57 +1621,52 @@ fn apply_context_start(
             ),
             parts.into_headers(),
         ),
-        (Some(ContextHook::Sync(hook)), RequestParts::Full(parts)) => {
-            let hooked = hook(*parts, request);
-            ContextStep::Done(
-                finish_context(
-                    method,
-                    stage,
-                    budget,
-                    policy,
-                    ContextResult::from(hooked),
-                    HeaderMap::new(),
-                ),
-                HeaderMap::new(),
-            )
-        }
-        (Some(ContextHook::Async(hook)), RequestParts::Full(parts)) => {
-            if let Some(b) = budget {
-                let effective = policy.effective_timeout();
-                let rem = resolve_timeout(Some(b.deadline), effective).unwrap_or(b);
-                if rem.is_expired() {
-                    return ContextStep::Done(
+        ContextHooks::Owned(owned) => {
+            let parts = expect_full_parts(parts);
+            match owned {
+                ContextHook::Sync(hook) => {
+                    let hooked = hook(*parts, request);
+                    ContextStep::Done(
                         finish_context(
                             method,
                             stage,
                             budget,
                             policy,
-                            ContextResult::TimedOut,
-                            reclaim_headers(parts.headers),
+                            ContextResult::from(hooked),
+                            HeaderMap::new(),
                         ),
                         HeaderMap::new(),
-                    );
+                    )
                 }
-                let timer = Some(resolve_timer(config));
-                let inner = hook(*parts, request);
-                ContextStep::Async {
-                    method,
-                    stage,
-                    budget,
-                    fut: ContextAsyncFuture::Timed(timeout_context_hook_boxed(inner, rem, timer)),
-                }
-            } else {
-                ContextStep::Async {
-                    method,
-                    stage,
-                    budget,
-                    fut: ContextAsyncFuture::Untimed(hook(*parts, request)),
+                ContextHook::Async(hook) => {
+                    finish_async_context_step(config, method, stage, budget, policy, parts, |p| {
+                        hook(*p, request)
+                    })
                 }
             }
         }
-        (Some(_), RequestParts::RecycledHeaders(_)) => {
-            unreachable!("parts retained whenever a context hook is set")
-        }
+        ContextHooks::Borrowed(borrowed) => run_borrowed_start(
+            config,
+            method,
+            stage,
+            budget,
+            policy,
+            expect_full_parts(parts),
+            borrowed,
+            TailHookRef::None,
+            request,
+        ),
+        ContextHooks::BorrowedThenOwned { borrowed, owned } => run_borrowed_start(
+            config,
+            method,
+            stage,
+            budget,
+            policy,
+            expect_full_parts(parts),
+            borrowed,
+            TailHookRef::Owned(owned),
+            request,
+        ),
     }
 }
 
@@ -1118,7 +1818,7 @@ fn execute_sse_boxed(
                         stage.on(Event::Refused),
                         &response,
                         HeaderMap::new(),
-                        config.on_response.as_deref(),
+                        &config.on_response,
                     );
                 }
                 Err(response) => artemis_server::ResponseStream::once(response),
@@ -1166,7 +1866,7 @@ fn execute_multipart_boxed(
                     stage.on(event),
                     &response,
                     HeaderMap::new(),
-                    config.on_response.as_deref(),
+                    &config.on_response,
                 )
             }
         }
@@ -1289,7 +1989,7 @@ fn finish_executed(
     stage: Stage,
     response: &artemis_server::Response,
     headers: HeaderMap,
-    on_response: Option<&ResponseHook>,
+    on_response: &ResponseHooks,
 ) -> Response {
     let mut http_response = match stage {
         Stage::Done(reply @ Reply::Executed { .. }) => {
@@ -1300,9 +2000,7 @@ fn finish_executed(
         }
         stage => unreachable!("after execution: {stage:?}"),
     };
-    if let Some(hook) = on_response {
-        hook(response, &mut http_response);
-    }
+    on_response.run(response, &mut http_response);
     http_response
 }
 
@@ -1383,6 +2081,23 @@ mod tests {
         Ok(request)
     }
 
+    #[allow(clippy::unnecessary_wraps)]
+    fn sync_borrowed_fn(_parts: &Parts, request: Request) -> Result<Request, Response> {
+        Ok(request)
+    }
+
+    #[allow(clippy::unnecessary_wraps, clippy::unused_async)]
+    async fn async_borrowed_fn_inner(request: Request) -> Result<Request, Response> {
+        Ok(request)
+    }
+
+    fn async_borrowed_fn(
+        _parts: &Parts,
+        request: Request,
+    ) -> impl Future<Output = Result<Request, Response>> + Send + 'static + use<> {
+        async_borrowed_fn_inner(request)
+    }
+
     #[test]
     fn context_selects_sync_or_async_fast_path() {
         let server = test_server();
@@ -1390,26 +2105,118 @@ mod tests {
         let sync_closure = GraphQL::new(server.clone()).context(|_parts, request| Ok(request));
         assert!(matches!(
             sync_closure.config.context,
-            Some(ContextHook::Sync(_))
+            ContextHooks::Owned(ContextHook::Sync(_))
         ));
 
         let sync_item = GraphQL::new(server.clone()).context(sync_fn);
         assert!(matches!(
             sync_item.config.context,
-            Some(ContextHook::Sync(_))
+            ContextHooks::Owned(ContextHook::Sync(_))
         ));
 
         let async_closure =
             GraphQL::new(server.clone()).context(|_parts, request| async move { Ok(request) });
         assert!(matches!(
             async_closure.config.context,
-            Some(ContextHook::Async(_))
+            ContextHooks::Owned(ContextHook::Async(_))
         ));
 
         let async_item = GraphQL::new(server).context(async_fn);
         assert!(matches!(
             async_item.config.context,
-            Some(ContextHook::Async(_))
+            ContextHooks::Owned(ContextHook::Async(_))
         ));
+    }
+
+    #[test]
+    fn and_context_selects_sync_or_async_and_transitions_cleanly() {
+        let server = test_server();
+
+        let empty = GraphQL::new(server.clone());
+        assert!(empty.config.context.is_empty());
+
+        let sync_closure = GraphQL::new(server.clone()).and_context(|_parts, request| Ok(request));
+        match &sync_closure.config.context {
+            ContextHooks::Borrowed(hooks) => {
+                assert_eq!(hooks.len(), 1);
+                assert!(matches!(hooks[0], BorrowedContextHook::Sync(_)));
+            }
+            _ => panic!("expected Borrowed"),
+        }
+
+        let sync_item = GraphQL::new(server.clone()).and_context(sync_borrowed_fn);
+        match &sync_item.config.context {
+            ContextHooks::Borrowed(hooks) => {
+                assert_eq!(hooks.len(), 1);
+                assert!(matches!(hooks[0], BorrowedContextHook::Sync(_)));
+            }
+            _ => panic!("expected Borrowed"),
+        }
+
+        let async_closure =
+            GraphQL::new(server.clone()).and_context(|_parts, request| async move { Ok(request) });
+        match &async_closure.config.context {
+            ContextHooks::Borrowed(hooks) => {
+                assert_eq!(hooks.len(), 1);
+                assert!(matches!(hooks[0], BorrowedContextHook::Async(_)));
+            }
+            _ => panic!("expected Borrowed"),
+        }
+
+        let async_item = GraphQL::new(server.clone()).and_context(async_borrowed_fn);
+        match &async_item.config.context {
+            ContextHooks::Borrowed(hooks) => {
+                assert_eq!(hooks.len(), 1);
+                assert!(matches!(hooks[0], BorrowedContextHook::Async(_)));
+            }
+            _ => panic!("expected Borrowed"),
+        }
+
+        // Owned -> AppendBorrowed -> AppendBorrowed -> ReplaceOwned
+        let composed = GraphQL::new(server)
+            .context(sync_fn)
+            .and_context(sync_borrowed_fn)
+            .and_context(async_borrowed_fn);
+        match &composed.config.context {
+            ContextHooks::BorrowedThenOwned { borrowed, owned } => {
+                assert_eq!(borrowed.len(), 2);
+                assert!(matches!(borrowed[0], BorrowedContextHook::Sync(_)));
+                assert!(matches!(borrowed[1], BorrowedContextHook::Async(_)));
+                assert!(matches!(owned, ContextHook::Sync(_)));
+            }
+            _ => panic!("expected BorrowedThenOwned"),
+        }
+
+        let replaced = composed.context(async_fn);
+        assert!(matches!(
+            replaced.config.context,
+            ContextHooks::Owned(ContextHook::Async(_))
+        ));
+    }
+
+    #[test]
+    fn response_hooks_state_transitions() {
+        let server = test_server();
+
+        let none = GraphQL::new(server);
+        assert!(none.config.on_response.is_empty());
+
+        let one = none.and_on_response(|_, _| {});
+        assert!(matches!(one.config.on_response, ResponseHooks::One(_)));
+
+        let two = one.and_on_response(|_, _| {});
+        match &two.config.on_response {
+            ResponseHooks::Many(hooks) => assert_eq!(hooks.len(), 2),
+            _ => panic!("expected Many"),
+        }
+
+        let three = two.and_on_response(|_, _| {});
+        match &three.config.on_response {
+            ResponseHooks::Many(hooks) => assert_eq!(hooks.len(), 3),
+            _ => panic!("expected Many"),
+        }
+
+        let replaced = three.on_response(|_, _| {});
+        assert!(matches!(replaced.config.on_response, ResponseHooks::One(_)));
     }
 }
