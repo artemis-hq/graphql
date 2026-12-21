@@ -1,0 +1,40 @@
+error[E0080]: evaluation panicked: `CustomScalar::NAME` cannot be a built-in GraphQL scalar (`Int`, `Float`, `String`, `Boolean`, `ID`)
+  --> tests/ui/scalar_custom_name.rs:37:10
+   |
+37 | #[derive(Scalar)]
+   |          ^^^^^^ evaluation of `_` failed inside this call
+   |
+note: inside `artemis_server::__private::assert_custom_scalar_name`
+  --> $RUST/core/src/panic.rs
+   |
+   = note: the failure occurred here
+   |
+  ::: $WORKSPACE/crates/artemis-server/src/lib.rs
+   |
+   | /         assert!(
+   | |             !str_eq(trait_name, "Int")
+   | |                 && !str_eq(trait_name, "Float")
+   | |                 && !str_eq(trait_name, "String")
+...  |
+   | |             "`CustomScalar::NAME` cannot be a built-in GraphQL scalar (`Int`, `Float`, `String`, `Boolean`, `ID`)",
+   | |         );
+   | |_________- in this macro invocation
+
+error[E0080]: evaluation panicked: `#[graphql(name = "...")]` must match `<Self as CustomScalar>::NAME`
+  --> tests/ui/scalar_custom_name.rs:42:10
+   |
+42 | #[derive(Scalar)]
+   |          ^^^^^^ evaluation of `_` failed inside this call
+   |
+note: inside `artemis_server::__private::assert_custom_scalar_name`
+  --> $RUST/core/src/panic.rs
+   |
+   = note: the failure occurred here
+   |
+  ::: $WORKSPACE/crates/artemis-server/src/lib.rs
+   |
+   | /             assert!(
+   | |                 str_eq(trait_name, expected),
+   | |                 "`#[graphql(name = \"...\")]` must match `<Self as CustomScalar>::NAME`",
+   | |             );
+   | |_____________- in this macro invocation

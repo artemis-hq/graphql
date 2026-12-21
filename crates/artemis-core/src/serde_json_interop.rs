@@ -46,7 +46,9 @@ impl Value {
     /// Convert a borrowed [`serde_json::Value`] into a [`Value`].
     ///
     /// Integers that fit in `i64` become [`Value::Int`]; all other JSON
-    /// numbers become [`Value::Float`].
+    /// numbers become [`Value::Float`] (so integers above `i64::MAX` lose
+    /// precision). A number with no finite `f64` form, possible only with
+    /// `serde_json`'s `arbitrary_precision` feature, becomes [`Value::Null`].
     pub fn from_json_ref(value: &serde_json::Value) -> Self {
         match value {
             serde_json::Value::Null => Self::Null,
@@ -298,6 +300,41 @@ mod tests {
         assert!(matches!(val, Value::Float(f) if f.is_finite()));
         let val_ref = Value::from_json_ref(&big);
         assert_eq!(val, val_ref);
+    }
+
+    #[test]
+    fn converts_u64_within_i64_range_to_int() {
+        let n = serde_json::Value::Number(serde_json::Number::from(i64::MAX as u64));
+        assert_eq!(Value::from(n.clone()), Value::Int(i64::MAX));
+        assert_eq!(Value::from_json_ref(&n), Value::Int(i64::MAX));
+    }
+
+    #[test]
+    fn preserves_negative_zero() {
+        let neg_zero = json!(-0.0);
+        let val = Value::from(neg_zero.clone());
+        assert!(matches!(val, Value::Float(f) if f == 0.0 && f.is_sign_negative()));
+        let back = serde_json::Value::try_from(&val).unwrap();
+        assert!(back.as_f64().is_some_and(f64::is_sign_negative));
+        assert_eq!(back, neg_zero);
+    }
+
+    #[test]
+    fn converts_typed_objects_nested_in_lists_and_objects() {
+        let typed = || {
+            Value::Typed(Arc::new(SampleTyped {
+                id: 1,
+                title: "T".to_owned(),
+                active: false,
+                score: 0.5,
+            }))
+        };
+        let nested = Value::object([("items", Value::List(vec![typed(), Value::Null]))]);
+        let expected = json!({
+            "items": [{"id": 1, "title": "T", "active": false, "score": 0.5}, null]
+        });
+        assert_eq!(serde_json::Value::try_from(&nested).unwrap(), expected);
+        assert_eq!(serde_json::Value::try_from(nested).unwrap(), expected);
     }
 
     #[test]

@@ -796,3 +796,63 @@ fn scalar_custom_and_inline_fns_state_machines() {
         );
     }
 }
+
+#[test]
+fn scalar_custom_against_sdl_requires_explicit_name() {
+    // Without `name`, the derive cannot read `CustomScalar::NAME`: it must not
+    // check the Rust identifier against the SDL, and asks for `name` instead.
+    let errs = collect_compile_errors(scalar(quote! {
+        #[graphql(custom, schema = "../artemis-schema-first/tests/fixtures/library.graphql")]
+        struct Stamp(Foreign);
+    }));
+    assert!(
+        errs.iter()
+            .any(|(m, _)| m.contains("needs `#[graphql(name")),
+        "expected a request for `name`, got: {errs:?}"
+    );
+    assert!(
+        !errs.iter().any(|(m, _)| m.contains("schema has no type")),
+        "must not check the Rust identifier against the SDL, got: {errs:?}"
+    );
+
+    // With `name`, the SDL is checked and the const assertion ties it to `NAME`.
+    let ok = scalar(quote! {
+        #[graphql(
+            custom,
+            name = "DateTime",
+            schema = "../artemis-schema-first/tests/fixtures/library.graphql"
+        )]
+        struct Stamp(Foreign);
+    });
+    assert!(
+        collect_compile_errors(ok.clone()).is_empty(),
+        "unexpected errors: {:?}",
+        collect_compile_errors(ok)
+    );
+    assert!(ok.to_string().contains("assert_custom_scalar_name"));
+
+    let missing = collect_compile_errors(scalar(quote! {
+        #[graphql(
+            custom,
+            name = "Missing",
+            schema = "../artemis-schema-first/tests/fixtures/library.graphql"
+        )]
+        struct Stamp(Foreign);
+    }));
+    assert!(
+        missing
+            .iter()
+            .any(|(m, _)| m.contains("schema has no type `Missing`")),
+        "got: {missing:?}"
+    );
+
+    // A built-in `name` is rejected at macro time even with `custom`.
+    let builtin = collect_compile_errors(scalar(quote! {
+        #[graphql(custom, name = "ID")]
+        struct Stamp(Foreign);
+    }));
+    assert!(
+        builtin.iter().any(|(m, _)| m.contains("built-in scalar")),
+        "got: {builtin:?}"
+    );
+}

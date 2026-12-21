@@ -242,4 +242,96 @@ mod tests {
             .unwrap_err();
         assert!(err.message.contains("enum"), "unexpected error: {err:?}");
     }
+
+    fn literal_args(src: &str) -> Vec<ast::Value> {
+        let parsed_doc = artemis_parser::parse(src);
+        assert!(parsed_doc.errors.is_empty(), "{:?}", parsed_doc.errors);
+        let ast::Definition::Operation(op) = &parsed_doc.document.definitions[0] else {
+            panic!("expected operation");
+        };
+        let ast::Selection::Field(field) = &op.selection_set.selections[0] else {
+            panic!("expected field");
+        };
+        field.arguments.iter().map(|a| a.value.clone()).collect()
+    }
+
+    #[test]
+    fn json_coercer_literal_edge_cases() {
+        let coercer = JsonCoercer;
+        let args = literal_args(
+            "query($x: JSON) { f(a: 9223372036854775807, b: 9223372036854775808, \
+             c: -0.0, d: 1e999, e: $x, g: [{ k: [$x] }], h: [[1], []], i: {}) }",
+        );
+        assert_eq!(
+            coercer.parse_literal(&args[0]).unwrap(),
+            Value::Int(i64::MAX)
+        );
+        // Integers beyond `i64` fall back to a finite float.
+        assert!(matches!(
+            coercer.parse_literal(&args[1]).unwrap(),
+            Value::Float(f) if f.is_finite() && f > 9.2e18
+        ));
+        assert!(matches!(
+            coercer.parse_literal(&args[2]).unwrap(),
+            Value::Float(f) if f == 0.0 && f.is_sign_negative()
+        ));
+        let err = coercer.parse_literal(&args[3]).unwrap_err();
+        assert!(err.message.contains("non-finite"), "{err:?}");
+        let err = coercer.parse_literal(&args[4]).unwrap_err();
+        assert!(err.message.contains("variable `$x`"), "{err:?}");
+        let err = coercer.parse_literal(&args[5]).unwrap_err();
+        assert!(err.message.contains("variable `$x`"), "{err:?}");
+        assert_eq!(
+            coercer.parse_literal(&args[6]).unwrap(),
+            Value::List(vec![Value::List(vec![Value::Int(1)]), Value::List(vec![])])
+        );
+        assert_eq!(
+            coercer.parse_literal(&args[7]).unwrap(),
+            Value::Object(OrderedMap::new())
+        );
+    }
+
+    #[test]
+    fn json_coercer_rejects_nested_enums_and_materializes_typed_objects() {
+        use std::any::Any;
+
+        use artemis_core::{ObjectField, TypedObject};
+
+        struct Typed;
+
+        impl TypedObject for Typed {
+            fn type_name(&self) -> &'static str {
+                "Typed"
+            }
+            fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+                (name == "n").then_some(ObjectField::Int(3))
+            }
+            fn to_value_object(&self) -> OrderedMap<String, Value> {
+                OrderedMap::from_iter([("n".to_owned(), Value::Int(3))])
+            }
+            fn as_any(&self) -> &(dyn Any + Send + Sync) {
+                self
+            }
+            fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+                self
+            }
+        }
+
+        let coercer = JsonCoercer;
+        let typed = Value::List(vec![Value::Typed(Arc::new(Typed))]);
+        assert_eq!(
+            coercer.serialize(&typed).unwrap(),
+            Value::List(vec![Value::object([("n", Value::Int(3))])])
+        );
+
+        let nested_enum = Value::object([("a", Value::List(vec![Value::Enum("X".into())]))]);
+        let err = coercer.serialize(&nested_enum).unwrap_err();
+        assert!(err.message.contains("enum value `X`"), "{err:?}");
+        let nested_nan = Value::List(vec![Value::Float(f64::NEG_INFINITY)]);
+        assert!(coercer.parse_value(&nested_nan).is_err());
+        assert_eq!(
+            coercer.parse_value(&Value::Float(-0.0)).unwrap(),
+            Value::Float(-0.0)
+        );
+    }
 }

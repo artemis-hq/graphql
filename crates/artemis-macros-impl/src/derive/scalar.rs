@@ -201,48 +201,52 @@ enum ScalarCoercer {
 }
 
 /// Outcome of finalizing [`CoercerInput`].
-struct ScalarCoercerDecision {
-    coercer: Option<ScalarCoercer>,
-    emit_register_scalar_fallback: bool,
+enum CoercerOutcome {
+    /// A valid coercer configuration.
+    Resolved(ScalarCoercer),
+    /// An invalid attribute combination, already reported to `errors`.
+    Invalid,
+}
+
+impl CoercerOutcome {
+    /// Whether the error fallback must still define `register_scalar` (so
+    /// `.register(T::register_scalar)` call sites keep compiling): every
+    /// configuration except the implicit identity coercer, and any invalid
+    /// one (which names a coercion attribute).
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn fallback_has_register_scalar(&self) -> bool {
+        match self {
+            Self::Resolved(ScalarCoercer::Identity) => false,
+            Self::Resolved(
+                ScalarCoercer::Closures { .. }
+                | ScalarCoercer::CoercerImpl(_)
+                | ScalarCoercer::CustomTrait,
+            )
+            | Self::Invalid => true,
+        }
+    }
 }
 
 #[deny(clippy::wildcard_enum_match_arm)]
-fn finalize_coercer(state: CoercerInput, errors: &mut Errors) -> ScalarCoercerDecision {
+fn finalize_coercer(state: CoercerInput, errors: &mut Errors) -> CoercerOutcome {
     match state {
-        CoercerInput::Unset => ScalarCoercerDecision {
-            coercer: Some(ScalarCoercer::Identity),
-            emit_register_scalar_fallback: false,
-        },
-        CoercerInput::SerializeAndParse { serialize, parse } => ScalarCoercerDecision {
-            coercer: Some(ScalarCoercer::Closures { serialize, parse }),
-            emit_register_scalar_fallback: true,
-        },
-        CoercerInput::CoercerImpl(expr) => ScalarCoercerDecision {
-            coercer: Some(ScalarCoercer::CoercerImpl(expr)),
-            emit_register_scalar_fallback: true,
-        },
-        CoercerInput::Custom => ScalarCoercerDecision {
-            coercer: Some(ScalarCoercer::CustomTrait),
-            emit_register_scalar_fallback: true,
-        },
+        CoercerInput::Unset => CoercerOutcome::Resolved(ScalarCoercer::Identity),
+        CoercerInput::SerializeAndParse { serialize, parse } => {
+            CoercerOutcome::Resolved(ScalarCoercer::Closures { serialize, parse })
+        }
+        CoercerInput::CoercerImpl(expr) => {
+            CoercerOutcome::Resolved(ScalarCoercer::CoercerImpl(expr))
+        }
+        CoercerInput::Custom => CoercerOutcome::Resolved(ScalarCoercer::CustomTrait),
         CoercerInput::SerializeOnly(_, span) => {
             errors.at(span, "`serialize` needs `parse` too (both or neither)");
-            ScalarCoercerDecision {
-                coercer: None,
-                emit_register_scalar_fallback: true,
-            }
+            CoercerOutcome::Invalid
         }
         CoercerInput::ParseOnly(_, span) => {
             errors.at(span, "`parse` needs `serialize` too (both or neither)");
-            ScalarCoercerDecision {
-                coercer: None,
-                emit_register_scalar_fallback: true,
-            }
+            CoercerOutcome::Invalid
         }
-        CoercerInput::Conflict => ScalarCoercerDecision {
-            coercer: None,
-            emit_register_scalar_fallback: true,
-        },
+        CoercerInput::Conflict => CoercerOutcome::Invalid,
     }
 }
 
@@ -498,7 +502,7 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
         Ok(other) => {
             return wrong_item(
                 &other,
-                "`Scalar` can only be derived for newtype structs: `struct Sku(String);`",
+                "`Scalar` can only be derived for structs: `struct Sku(String);`",
                 FALLBACK_TRAITS,
             );
         }
@@ -597,14 +601,13 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
         &s.ident,
         &mut errors,
     );
-    let coercer_decision = finalize_coercer(coercer_input, &mut errors);
+    let coercer_outcome = finalize_coercer(coercer_input, &mut errors);
 
     // For `#[graphql(custom)]` without an explicit `name = "..."`, the scalar's
     // GraphQL name comes from `<Self as CustomScalar>::NAME` and is checked via
     // a compile-time `const` assertion.
-    let check_builtin_at_macro_time = !is_custom || attr_name_override.is_some();
-    let is_builtin =
-        check_builtin_at_macro_time && crate::sdl::SchemaIndex::is_builtin_scalar(&type_name);
+    let name_is_known = !is_custom || attr_name_override.is_some();
+    let is_builtin = name_is_known && crate::sdl::SchemaIndex::is_builtin_scalar(&type_name);
     if is_builtin {
         errors.at(
             name_span,
@@ -614,32 +617,43 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
 
     let loaded = load_schema_source(schema_source, name_span, &mut errors);
     if !is_builtin && let Some(schema) = &loaded.schema {
-        sdl_type(
-            schema,
-            &type_name,
-            name_span,
-            Kind::Scalar,
-            "Scalar",
-            &mut errors,
-        );
+        if name_is_known {
+            sdl_type(
+                schema,
+                &type_name,
+                name_span,
+                Kind::Scalar,
+                "Scalar",
+                &mut errors,
+            );
+        } else {
+            // The derive cannot read `CustomScalar::NAME`, so checking the Rust
+            // identifier against the SDL would report the wrong type.
+            errors.at(
+                name_span,
+                "a `#[graphql(custom)]` scalar checked against an SDL schema needs \
+                 `#[graphql(name = \"...\")]` (matching `CustomScalar::NAME`): the derive \
+                 cannot read the trait constant",
+            );
+        }
     }
 
+    let emit_register_fallback = coercer_outcome.fallback_has_register_scalar();
+    let error_fallback = |errors: &Errors| {
+        finish_errors(
+            errors,
+            scalar_fallback(krate, &s, emit_register_fallback, output_only),
+        )
+    };
     if !errors.is_empty() {
-        return finish_errors(
-            &errors,
-            scalar_fallback(
-                krate,
-                &s,
-                coercer_decision.emit_register_scalar_fallback,
-                output_only,
-            ),
-        );
+        return error_fallback(&errors);
     }
-
-    let value_conv = value_conv.expect("errors is non-empty when value_conv is None");
-    let coercer = coercer_decision
-        .coercer
-        .expect("errors is non-empty when coercer is None");
+    // `None` / `Invalid` are only produced after reporting an error, so this
+    // `else` is unreachable in practice; it still recovers with the fallback.
+    let (Some(value_conv), CoercerOutcome::Resolved(coercer)) = (value_conv, coercer_outcome)
+    else {
+        return error_fallback(&errors);
+    };
 
     let ident = &s.ident;
     let vis = &s.vis;
@@ -841,6 +855,7 @@ fn emit_value_impls(
 }
 
 #[expect(clippy::too_many_arguments)]
+#[deny(clippy::wildcard_enum_match_arm)]
 fn emit_graphql_type_impl<D: ToTokens, C: ToTokens>(
     ident: &Ident,
     krate: CratePath<'_>,
@@ -851,97 +866,90 @@ fn emit_graphql_type_impl<D: ToTokens, C: ToTokens>(
     container_desc_call: &D,
     container_dir_calls: &C,
 ) -> TokenStream {
-    match coercer {
+    // `name`: the GraphQL name expression inside the impl; `prelude`: items
+    // emitted before the impl; `register_coercer`: the code-first coercer
+    // registration inside `GraphQLType::register`.
+    let (name, prelude, register_coercer) = match coercer {
         ScalarCoercer::CustomTrait => {
             let attr_name_opt = if let Some(name) = attr_name_override {
                 quote!(::core::option::Option::Some(#name))
             } else {
                 quote!(::core::option::Option::None)
             };
-            quote! {
-                const _: () = #krate::__private::assert_custom_scalar_name(
-                    <#ident as #krate::CustomScalar>::NAME,
-                    #attr_name_opt,
-                );
-                #[automatically_derived]
-                impl #meta::GraphQLType for #ident {
-                    const SDL_TYPE_NAME: ::core::option::Option<&'static str> =
-                        ::core::option::Option::Some(<Self as #krate::CustomScalar>::NAME);
-
-                    fn type_name() -> ::std::borrow::Cow<'static, str> {
-                        ::std::borrow::Cow::Borrowed(<Self as #krate::CustomScalar>::NAME)
-                    }
-
-                    fn register(__artemis_registry: &mut #meta::TypeRegistry) {
-                        let __artemis_name = <Self as #krate::CustomScalar>::NAME;
-                        if !__artemis_registry.begin_type(__artemis_name) {
-                            return;
-                        }
-                        __artemis_registry.register_scalar(
-                            #meta::ScalarMeta::new(__artemis_name)
-                                #container_desc_call
-                                #container_dir_calls
-                        );
-                        __artemis_registry.add_registration(|__artemis_builder: #krate::ServerBuilder| {
-                            __artemis_builder.scalar_impl(
-                                <Self as #krate::CustomScalar>::NAME,
-                                <Self as #krate::CustomScalar>::coercer(),
-                            )
-                        });
-                    }
-                }
-            }
-        }
-        ScalarCoercer::Identity
-        | ScalarCoercer::Closures { .. }
-        | ScalarCoercer::CoercerImpl(_) => {
-            let register_coercer = match coercer {
-                ScalarCoercer::Closures {
-                    serialize: ser,
-                    parse: par,
-                } => quote! {
-                    __artemis_registry.add_registration(|__artemis_builder: #krate::ServerBuilder| {
-                        __artemis_builder.scalar(#type_name, #ser, #par)
-                    });
+            (
+                quote!(<Self as #krate::CustomScalar>::NAME),
+                quote! {
+                    const _: () = #krate::__private::assert_custom_scalar_name(
+                        <#ident as #krate::CustomScalar>::NAME,
+                        #attr_name_opt,
+                    );
                 },
-                ScalarCoercer::CoercerImpl(expr) => quote! {
+                quote! {
                     __artemis_registry.add_registration(|__artemis_builder: #krate::ServerBuilder| {
-                        __artemis_builder.scalar_impl(#type_name, #expr)
-                    });
-                },
-                ScalarCoercer::Identity => quote! {
-                    __artemis_registry.add_registration(|__artemis_builder: #krate::ServerBuilder| {
-                        __artemis_builder.scalar(
-                            #type_name,
-                            |__artemis_value: &#krate::Value| ::core::result::Result::<_, #krate::Error>::Ok(__artemis_value.clone()),
-                            |__artemis_value: &#krate::Value| ::core::result::Result::<_, #krate::Error>::Ok(__artemis_value.clone()),
+                        __artemis_builder.scalar_impl(
+                            <Self as #krate::CustomScalar>::NAME,
+                            <Self as #krate::CustomScalar>::coercer(),
                         )
                     });
                 },
-                ScalarCoercer::CustomTrait => unreachable!(),
-            };
+            )
+        }
+        ScalarCoercer::Closures {
+            serialize: ser,
+            parse: par,
+        } => (
+            quote!(#type_name),
+            TokenStream::new(),
             quote! {
-                #[automatically_derived]
-                impl #meta::GraphQLType for #ident {
-                    const SDL_TYPE_NAME: ::core::option::Option<&'static str> =
-                        ::core::option::Option::Some(#type_name);
+                __artemis_registry.add_registration(|__artemis_builder: #krate::ServerBuilder| {
+                    __artemis_builder.scalar(#type_name, #ser, #par)
+                });
+            },
+        ),
+        ScalarCoercer::CoercerImpl(expr) => (
+            quote!(#type_name),
+            TokenStream::new(),
+            quote! {
+                __artemis_registry.add_registration(|__artemis_builder: #krate::ServerBuilder| {
+                    __artemis_builder.scalar_impl(#type_name, #expr)
+                });
+            },
+        ),
+        ScalarCoercer::Identity => (
+            quote!(#type_name),
+            TokenStream::new(),
+            quote! {
+                __artemis_registry.add_registration(|__artemis_builder: #krate::ServerBuilder| {
+                    __artemis_builder.scalar(
+                        #type_name,
+                        |__artemis_value: &#krate::Value| ::core::result::Result::<_, #krate::Error>::Ok(__artemis_value.clone()),
+                        |__artemis_value: &#krate::Value| ::core::result::Result::<_, #krate::Error>::Ok(__artemis_value.clone()),
+                    )
+                });
+            },
+        ),
+    };
+    quote! {
+        #prelude
+        #[automatically_derived]
+        impl #meta::GraphQLType for #ident {
+            const SDL_TYPE_NAME: ::core::option::Option<&'static str> =
+                ::core::option::Option::Some(#name);
 
-                    fn type_name() -> ::std::borrow::Cow<'static, str> {
-                        ::std::borrow::Cow::Borrowed(#type_name)
-                    }
+            fn type_name() -> ::std::borrow::Cow<'static, str> {
+                ::std::borrow::Cow::Borrowed(#name)
+            }
 
-                    fn register(__artemis_registry: &mut #meta::TypeRegistry) {
-                        if !__artemis_registry.begin_type(#type_name) {
-                            return;
-                        }
-                        __artemis_registry.register_scalar(
-                            #meta::ScalarMeta::new(#type_name)
-                                #container_desc_call
-                                #container_dir_calls
-                        );
-                        #register_coercer
-                    }
+            fn register(__artemis_registry: &mut #meta::TypeRegistry) {
+                if !__artemis_registry.begin_type(#name) {
+                    return;
                 }
+                __artemis_registry.register_scalar(
+                    #meta::ScalarMeta::new(#name)
+                        #container_desc_call
+                        #container_dir_calls
+                );
+                #register_coercer
             }
         }
     }
