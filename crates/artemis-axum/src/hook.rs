@@ -1,5 +1,6 @@
-//! Unified hook output traits for [`crate::GraphQL::context`] and
-//! `GraphQLWs::on_connection_init` (feature `ws`).
+//! Unified hook output traits for [`crate::GraphQL::context`],
+//! [`crate::GraphQL::and_context`], and `GraphQLWs::on_connection_init`
+//! (feature `ws`).
 //!
 //! Each registration method keeps a direct `Fn(...)` bound so rustc always
 //! infers unannotated closure parameters (`|parts, request| ...`,
@@ -13,14 +14,14 @@ use artemis_server::Request;
 use axum::response::Response;
 use http::request::Parts;
 
-use crate::service::{AsyncContextFn, ContextHook};
+use crate::service::{AsyncBorrowedContextFn, AsyncContextFn, BorrowedContextHook, ContextHook};
 
 /// Internal marker types and opaque hook tokens used by the unified hook
 /// registration traits.
 #[doc(hidden)]
 #[allow(missing_docs)]
 pub mod marker {
-    use crate::service::ContextHook;
+    use crate::service::{BorrowedContextHook, ContextHook};
     #[cfg(feature = "ws")]
     use crate::ws::InitHook;
 
@@ -39,9 +40,14 @@ pub mod marker {
     impl Sealed for Sync {}
     impl Sealed for Async {}
 
-    /// Opaque HTTP context hook payload.
+    /// Opaque owned-`Parts` HTTP context hook payload.
     pub struct BuiltContextHook {
         pub(crate) hook: ContextHook,
+    }
+
+    /// Opaque borrowed-`&Parts` HTTP context hook payload.
+    pub struct BuiltBorrowedContextHook {
+        pub(crate) hook: BorrowedContextHook,
     }
 
     /// Opaque WebSocket connection init hook payload.
@@ -51,7 +57,8 @@ pub mod marker {
     }
 }
 
-/// Return type accepted by [`crate::GraphQL::context`].
+/// Return type accepted by [`crate::GraphQL::context`] and
+/// [`crate::GraphQL::and_context`].
 ///
 /// Implemented for:
 /// - `Result<Request, Response>` (synchronous, zero future boxing);
@@ -66,6 +73,11 @@ pub trait ContextOutput<M: marker::Sealed>: Sized {
     fn into_hook<F>(f: F, token: marker::Token) -> marker::BuiltContextHook
     where
         F: Fn(Parts, Request) -> Self + Send + Sync + 'static;
+
+    #[doc(hidden)]
+    fn into_borrowed_hook<F>(f: F, token: marker::Token) -> marker::BuiltBorrowedContextHook
+    where
+        F: Fn(&Parts, Request) -> Self + Send + Sync + 'static;
 }
 
 impl ContextOutput<marker::Sync> for Result<Request, Response> {
@@ -75,6 +87,15 @@ impl ContextOutput<marker::Sync> for Result<Request, Response> {
     {
         marker::BuiltContextHook {
             hook: ContextHook::Sync(Arc::new(f)),
+        }
+    }
+
+    fn into_borrowed_hook<F>(f: F, _: marker::Token) -> marker::BuiltBorrowedContextHook
+    where
+        F: Fn(&Parts, Request) -> Self + Send + Sync + 'static,
+    {
+        marker::BuiltBorrowedContextHook {
+            hook: BorrowedContextHook::Sync(Arc::new(f)),
         }
     }
 }
@@ -90,6 +111,17 @@ where
         let hook: Arc<AsyncContextFn> = Arc::new(move |parts, request| Box::pin(f(parts, request)));
         marker::BuiltContextHook {
             hook: ContextHook::Async(hook),
+        }
+    }
+
+    fn into_borrowed_hook<F>(f: F, _: marker::Token) -> marker::BuiltBorrowedContextHook
+    where
+        F: Fn(&Parts, Request) -> Self + Send + Sync + 'static,
+    {
+        let hook: Arc<AsyncBorrowedContextFn> =
+            Arc::new(move |parts, request| Box::pin(f(parts, request)));
+        marker::BuiltBorrowedContextHook {
+            hook: BorrowedContextHook::Async(hook),
         }
     }
 }

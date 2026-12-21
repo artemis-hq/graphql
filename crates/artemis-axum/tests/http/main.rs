@@ -6,6 +6,7 @@ mod common;
 #[path = "../streaming_support/mod.rs"]
 mod streaming_support;
 
+mod composable_hooks;
 mod ftv1;
 mod get_mutation_guard;
 mod implicit_states;
