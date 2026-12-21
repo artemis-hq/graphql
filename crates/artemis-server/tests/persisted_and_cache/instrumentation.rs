@@ -196,3 +196,183 @@ async fn server_reexports_request_outcome() {
         Some("executed:query:Check")
     );
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn request_start_extensions_mut_visible_in_ctx_entity_ctx_and_context_data() {
+    use artemis_server::{EntityCtx, FederationMode, Representation};
+
+    struct MutateExtensions;
+
+    impl Instrumentation for MutateExtensions {
+        fn phases(&self) -> artemis_core::InstrumentationPhases {
+            artemis_core::InstrumentationPhases::REQUEST
+        }
+
+        fn on_request_start(&self, ctx: &mut RequestContext<'_>) -> RequestAction {
+            let exts = ctx.extensions_mut();
+            exts.insert("injected".to_owned(), Value::from("wf-123"));
+            exts.insert("mode".to_owned(), Value::from("normalized"));
+            exts.shift_remove("secret");
+            RequestAction::Continue
+        }
+    }
+
+    fn format_exts(exts: Option<&OrderedMap<String, Value>>) -> String {
+        let exts = exts.expect("extensions map present");
+        let get = |k: &str| exts.get(k).and_then(Value::as_str).unwrap_or("none");
+        format!(
+            "injected={};mode={};secret={};kept={}",
+            get("injected"),
+            get("mode"),
+            get("secret"),
+            get("kept")
+        )
+    }
+
+    async fn resolve_async_ext(
+        ctx: &artemis_server::Ctx<'_>,
+    ) -> Result<String, artemis_server::Error> {
+        tokio::task::yield_now().await;
+        Ok(format_exts(ctx.request_extensions()))
+    }
+
+    let server = Server::builder()
+        .sdl(
+            r#"
+            type Query {
+                syncExt: String!
+                asyncExt: String!
+                ctxDataExt: String!
+            }
+            type Subscription {
+                subExt: String!
+            }
+            type Widget @key(fields: "id") {
+                id: ID!
+                entityExt: String!
+                entityCtxDataExt: String!
+            }
+            "#,
+        )
+        .federation(FederationMode::Enabled)
+        .incremental_delivery(true)
+        .query("syncExt", |ctx| Ok(format_exts(ctx.request_extensions())))
+        .query_async_fn("asyncExt", resolve_async_ext)
+        .query("ctxDataExt", |ctx| {
+            let data = ctx.context_data();
+            async move {
+                tokio::task::yield_now().await;
+                Ok(format_exts(data.request_extensions()))
+            }
+        })
+        .subscription("subExt", |ctx| {
+            let sub_seen = format_exts(ctx.request_extensions());
+            Ok(stream::iter([sub_seen]))
+        })
+        .entity_batch("Widget", |ctx: EntityCtx<'_>, reps: Vec<Representation>| {
+            let entity_ext = format_exts(ctx.request_extensions());
+            let data = ctx.context_data();
+            async move {
+                tokio::task::yield_now().await;
+                let data_ext = format_exts(data.request_extensions());
+                Ok(reps
+                    .into_iter()
+                    .map(|rep| {
+                        let id = rep.get("id").cloned().unwrap_or(Value::Null);
+                        Ok(Value::object([
+                            ("__typename", Value::from("Widget")),
+                            ("id", id),
+                            ("entityExt", Value::from(entity_ext.clone())),
+                            ("entityCtxDataExt", Value::from(data_ext.clone())),
+                        ]))
+                    })
+                    .collect())
+            }
+        })
+        .instrumentation(MutateExtensions)
+        .build()
+        .expect("valid federated server");
+
+    let expected = "injected=wf-123;mode=normalized;secret=none;kept=orig";
+    let make_exts = || {
+        let mut exts = OrderedMap::new();
+        exts.insert("mode".to_owned(), Value::from("raw"));
+        exts.insert("secret".to_owned(), Value::from("drop-me"));
+        exts.insert("kept".to_owned(), Value::from("orig"));
+        exts
+    };
+
+    // 1. Standard execute: sync, async (`OwnedResolveContext`), and `ContextData`.
+    let resp = server
+        .execute(Request::new("{ syncExt asyncExt ctxDataExt }").extensions(make_exts()))
+        .await;
+    assert!(resp.is_ok(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data,
+        Some(Value::object([
+            ("syncExt", Value::from(expected)),
+            ("asyncExt", Value::from(expected)),
+            ("ctxDataExt", Value::from(expected)),
+        ]))
+    );
+
+    // 2. Federation `_entities`: `EntityCtx::request_extensions` and `EntityCtx::context_data`.
+    let mut vars = OrderedMap::new();
+    vars.insert(
+        "reps".to_owned(),
+        Value::List(vec![Value::object([
+            ("__typename", Value::from("Widget")),
+            ("id", Value::from("w1")),
+        ])]),
+    );
+    let ent_resp = server
+        .execute(
+            Request::new(
+                "query($reps: [_Any!]!) { _entities(representations: $reps) { ... on Widget { id entityExt entityCtxDataExt } } }",
+            )
+            .variables(vars)
+            .extensions(make_exts()),
+        )
+        .await;
+    assert!(ent_resp.is_ok(), "{:?}", ent_resp.errors);
+    assert_eq!(
+        ent_resp.data,
+        Some(Value::object([(
+            "_entities",
+            Value::List(vec![Value::object([
+                ("id", Value::from("w1")),
+                ("entityExt", Value::from(expected)),
+                ("entityCtxDataExt", Value::from(expected)),
+            ])]),
+        )]))
+    );
+
+    // 3. Subscription: `Ctx::request_extensions` in subscribe resolver.
+    let mut sub = server
+        .subscribe(Request::new("subscription { subExt }").extensions(make_exts()))
+        .await
+        .expect("subscribed");
+    assert_eq!(
+        sub.next().await.unwrap().data,
+        Some(Value::object([("subExt", Value::from(expected))]))
+    );
+
+    // 4. Incremental delivery (`@defer`): initial + deferred resolvers both see rewritten extensions.
+    let mut inc = server
+        .execute_incremental(
+            Request::new("{ syncExt ... @defer { asyncExt } }").extensions(make_exts()),
+        )
+        .await
+        .expect("incremental");
+    let initial = inc.next().await.unwrap();
+    assert_eq!(
+        initial.data,
+        Some(Value::object([("syncExt", Value::from(expected))]))
+    );
+    let deferred = inc.next().await.unwrap().to_json_string();
+    assert!(
+        deferred.contains(expected),
+        "deferred payload should see rewritten extensions: {deferred}"
+    );
+}

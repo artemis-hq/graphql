@@ -115,6 +115,10 @@ pub struct EntityContext<'a> {
     pub local_context: &'a LocalContext,
     /// Coerced operation variables.
     pub variables: &'a OrderedMap<String, Value>,
+    /// Request-scoped `extensions` map (including any mutations made by
+    /// `REQUEST`-phase [`artemis_core::Instrumentation::on_request_start`]
+    /// hooks via [`artemis_core::RequestContext::extensions_mut`]).
+    pub extensions: &'a OrderedMap<String, Value>,
     /// Execution-scoped collector for outgoing HTTP response headers.
     pub response_headers: &'a ResponseHeaderSink,
 }
@@ -132,8 +136,17 @@ impl<'a> EntityContext<'a> {
             data: ctx.data,
             local_context: ctx.local_context,
             variables: ctx.variables,
+            extensions: ctx.extensions,
             response_headers: ctx.response_headers,
         }
+    }
+
+    /// Request-scoped `extensions` map, including any mutations made by
+    /// `REQUEST`-phase [`artemis_core::Instrumentation::on_request_start`]
+    /// hooks via [`artemis_core::RequestContext::extensions_mut`].
+    #[inline]
+    pub const fn extensions(&self) -> &'a OrderedMap<String, Value> {
+        self.extensions
     }
 
     /// Set an outgoing HTTP response header, replacing any earlier value for

@@ -674,6 +674,56 @@ mod cancellation {
     }
 
     #[tokio::test(start_paused = true)]
+    async fn shutdown_trigger_and_wait_drains_ws_connections() {
+        let (server, probe) = server();
+        let shutdown = Shutdown::new();
+        let ws = GraphQLWs::new(server).shutdown(shutdown.clone());
+
+        let a = connect(&ws);
+        let b = connect(&ws);
+        a.init().await;
+        a.subscribe("f", "subscription { feed }");
+        a.sync().await;
+        while probe.live() < 1 {
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(shutdown.active_streams(), 2);
+        assert!(!shutdown.is_drained());
+
+        let drain_task = tokio::spawn({
+            let shutdown = shutdown.clone();
+            async move {
+                shutdown.trigger_and_wait().await;
+            }
+        });
+        while !shutdown.is_triggered() {
+            tokio::task::yield_now().await;
+        }
+
+        // Both connections flush 1001 Going Away and finish cleanly.
+        a.expect_close(close_code::GOING_AWAY, "Server shutting down")
+            .await;
+        b.expect_close(close_code::GOING_AWAY, "Server shutting down")
+            .await;
+        a.task.await.unwrap();
+        b.task.await.unwrap();
+
+        drain_task.await.unwrap();
+        assert_eq!(shutdown.active_streams(), 0);
+        assert!(shutdown.is_drained());
+        settle(&probe).await;
+
+        // Post-trigger connection closes immediately and leaves shutdown drained.
+        let c = connect(&ws);
+        assert_eq!(shutdown.active_streams(), 0);
+        assert!(shutdown.is_drained());
+        c.expect_close(close_code::GOING_AWAY, "Server shutting down")
+            .await;
+        c.task.await.unwrap();
+        assert!(shutdown.is_drained());
+    }
+
+    #[tokio::test(start_paused = true)]
     async fn a_client_close_frame_ends_the_connection() {
         let (ws, probe) = ws();
         let conn = connect(&ws);

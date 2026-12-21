@@ -257,10 +257,6 @@ impl Shared {
     }
 }
 
-/// Lightweight per-request extensions storage inserted into [`RequestData`]
-/// whenever a request carries non-empty `extensions`.
-pub(crate) struct RequestExtensions(pub(crate) OrderedMap<String, Value>);
-
 pub(crate) const INST_STRIPES: usize = 16;
 
 static NEXT_INST_STRIPE: AtomicUsize = AtomicUsize::new(0);
@@ -683,6 +679,14 @@ impl<'a> CtxInner<'a> {
     }
 
     #[inline]
+    const fn extensions(&self) -> &'a OrderedMap<String, Value> {
+        match self {
+            Self::Borrowed(c) => c.extensions,
+            Self::Owned(c) => c.extensions(),
+        }
+    }
+
+    #[inline]
     const fn local_context(&self) -> &'a LocalContext {
         match self {
             Self::Borrowed(c) => c.local_context,
@@ -1004,9 +1008,11 @@ impl<'a> Ctx<'a> {
     /// data, plus a refcount bump per entry, never a clone of a value).
     #[inline]
     pub fn context_data(&self) -> ContextData {
+        let extensions = self.inner.extensions();
         ContextData {
             request: self.inner.data().clone(),
             app: self.shared.app.clone(),
+            extensions: (!extensions.is_empty()).then(|| Arc::new(extensions.clone())),
         }
     }
 
@@ -1066,15 +1072,13 @@ impl<'a> Ctx<'a> {
         named_loader_of(self.inner.data(), self.shared, name)
     }
 
-    /// The request's `extensions` map (from the GraphQL-over-HTTP body).
+    /// The request's `extensions` map (from the GraphQL-over-HTTP body,
+    /// including any mutations made by `REQUEST`-phase
+    /// [`artemis_core::Instrumentation::on_request_start`] hooks via
+    /// [`artemis_core::RequestContext::extensions_mut`]).
     #[inline]
-    pub fn request_extensions(&self) -> Option<&'a OrderedMap<String, Value>> {
-        Some(
-            self.inner
-                .data()
-                .get::<RequestExtensions>()
-                .map_or(&EMPTY_EXTENSIONS, |ext| &ext.0),
-        )
+    pub const fn request_extensions(&self) -> Option<&'a OrderedMap<String, Value>> {
+        Some(self.inner.extensions())
     }
 
     /// The field being resolved.
@@ -1172,6 +1176,7 @@ impl<'a> Ctx<'a> {
                 field_nodes: c.field_nodes,
                 arguments: c.arguments,
                 variables: c.variables,
+                extensions: c.extensions,
                 path: c.path,
                 data: c.data,
                 local_context: c.local_context,
@@ -1308,9 +1313,11 @@ impl<'a> EntityCtx<'a> {
     /// data, plus a refcount bump per entry, never a clone of a value).
     #[inline]
     pub fn context_data(&self) -> ContextData {
+        let extensions = self.inner.extensions;
         ContextData {
             request: self.inner.data.clone(),
             app: self.shared.app.clone(),
+            extensions: (!extensions.is_empty()).then(|| Arc::new(extensions.clone())),
         }
     }
 
@@ -1361,6 +1368,15 @@ impl<'a> EntityCtx<'a> {
     #[inline]
     pub fn variables(&self) -> &'a OrderedMap<String, Value> {
         self.inner.variables
+    }
+
+    /// The request's `extensions` map (from the GraphQL-over-HTTP body,
+    /// including any mutations made by `REQUEST`-phase
+    /// [`artemis_core::Instrumentation::on_request_start`] hooks via
+    /// [`artemis_core::RequestContext::extensions_mut`]).
+    #[inline]
+    pub const fn request_extensions(&self) -> Option<&'a OrderedMap<String, Value>> {
+        Some(self.inner.extensions)
     }
 
     /// The primary `_entities` AST field node (first in source order).
@@ -1502,6 +1518,7 @@ impl<'a> EntityCtx<'a> {
 pub struct ContextData {
     request: RequestData,
     app: AppData,
+    extensions: Option<Arc<OrderedMap<String, Value>>>,
 }
 
 impl fmt::Debug for ContextData {
@@ -1509,6 +1526,7 @@ impl fmt::Debug for ContextData {
         f.debug_struct("ContextData")
             .field("request", &self.request)
             .field("app_entry_count", &self.app.len())
+            .field("extensions", &self.extensions)
             .finish()
     }
 }
@@ -1543,14 +1561,13 @@ impl ContextData {
         lookup_arc::<T>(&self.request, &self.app)
     }
 
-    /// The request's `extensions` map (from the GraphQL-over-HTTP body).
+    /// The request's `extensions` map (from the GraphQL-over-HTTP body,
+    /// including any mutations made by `REQUEST`-phase
+    /// [`artemis_core::Instrumentation::on_request_start`] hooks via
+    /// [`artemis_core::RequestContext::extensions_mut`]).
     #[inline]
     pub fn request_extensions(&self) -> Option<&OrderedMap<String, Value>> {
-        Some(
-            self.request
-                .get::<RequestExtensions>()
-                .map_or(&EMPTY_EXTENSIONS, |ext| &ext.0),
-        )
+        Some(self.extensions.as_deref().unwrap_or(&EMPTY_EXTENSIONS))
     }
 
     /// Cooperative cancellation and deadline handle for this request, if a

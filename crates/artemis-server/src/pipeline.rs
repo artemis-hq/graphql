@@ -224,14 +224,6 @@ impl Pipeline {
         }
     }
 
-    /// The full route copies the request's `extensions` into the
-    /// `ExecutionRequest`: an installed instrumentation can read them (the
-    /// document cache never does).
-    #[inline]
-    pub(crate) const fn copies_extensions(self) -> bool {
-        matches!(self, Self::Persisted { .. } | Self::Instrumented { .. })
-    }
-
     /// Federated tracing is installed.
     #[inline]
     pub(crate) const fn has_federated_tracing(self) -> bool {

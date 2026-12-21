@@ -274,6 +274,59 @@ mod multipart {
         let all = text(body).await;
         assert_eq!(all, CLOSE);
     }
+
+    /// `Shutdown::trigger_and_wait` waits until active `multipart/mixed`
+    /// responses emit their close delimiter and drop, and is not blocked by
+    /// responses opened after `trigger`.
+    #[tokio::test(start_paused = true)]
+    async fn shutdown_trigger_and_wait_drains_multipart_response() {
+        let (server, probe, _feeds) = server();
+        let shutdown = artemis_axum::Shutdown::new();
+        let service = GraphQL::new(server).shutdown(shutdown.clone());
+
+        let (status, _, mut body) = send(
+            service.clone(),
+            post("{ hello feed @stream }", "multipart/mixed"),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert!(String::from_utf8(first.to_vec()).unwrap().starts_with(PART));
+        assert_eq!(probe.live(), 1);
+        assert_eq!(shutdown.active_streams(), 1);
+        assert!(!shutdown.is_drained());
+
+        let drain_task = tokio::spawn({
+            let shutdown = shutdown.clone();
+            async move {
+                shutdown.trigger_and_wait().await;
+            }
+        });
+        while !shutdown.is_triggered() {
+            tokio::task::yield_now().await;
+        }
+        tokio::task::yield_now().await;
+        assert!(!drain_task.is_finished());
+
+        // A multipart response opened after trigger closes at once without
+        // bumping active_streams or blocking drain.
+        let (_, _, after_body) =
+            send(service, post("{ hello feed @stream }", "multipart/mixed")).await;
+        assert_eq!(shutdown.active_streams(), 1);
+
+        let close = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(close, CLOSE.as_bytes());
+        assert!(body.frame().await.is_none());
+        assert_eq!(probe.live(), 0);
+        // Guard drops with the body after the close delimiter has been read.
+        assert_eq!(shutdown.active_streams(), 1);
+        drop(body);
+
+        drain_task.await.unwrap();
+        assert_eq!(shutdown.active_streams(), 0);
+        assert!(shutdown.is_drained());
+        assert_eq!(text(after_body).await, CLOSE);
+    }
 }
 
 #[cfg(feature = "sse")]

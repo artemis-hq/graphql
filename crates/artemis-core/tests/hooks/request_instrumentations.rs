@@ -593,3 +593,197 @@ async fn instrumented_and_uninstrumented_execution_agree() {
         );
     }
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn on_request_start_extensions_mut_visible_in_resolve_context() {
+    use artemis_core::{
+        AsyncFnResolver, OrderedMap, OwnedResolveContext, ResolveContext, ResolveFuture,
+        SchemaBuilder, SyncSubscriber, execute_document, execute_incremental, subscribe,
+        subscription,
+    };
+
+    struct RewriteExtensions {
+        skip: bool,
+    }
+
+    impl Instrumentation for RewriteExtensions {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::REQUEST
+        }
+
+        fn on_request_start(&self, ctx: &mut RequestContext<'_>) -> RequestAction {
+            let exts = ctx.extensions_mut();
+            exts.insert("added".to_owned(), Value::from("from-hook"));
+            exts.insert("modified".to_owned(), Value::from("rewritten"));
+            exts.shift_remove("removed");
+            if self.skip {
+                RequestAction::Skip
+            } else {
+                RequestAction::Continue
+            }
+        }
+    }
+
+    struct OwnedExtResolver;
+    impl artemis_core::FieldResolver for OwnedExtResolver {
+        fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+            let summary = summarize_extensions(ctx.extensions());
+            ResolveFuture::ready(Ok(Value::from(summary)))
+        }
+
+        fn resolve_owned<'a>(
+            &'a self,
+            ctx: &mut Option<OwnedResolveContext<'a>>,
+        ) -> Option<ResolveFuture<'a>> {
+            let owned = ctx.take()?;
+            Some(ResolveFuture::pending_value(async move {
+                tokio::task::yield_now().await;
+                Ok(Value::from(summarize_extensions(owned.extensions())))
+            }))
+        }
+    }
+
+    fn summarize_extensions(exts: &OrderedMap<String, Value>) -> String {
+        let get = |k: &str| exts.get(k).and_then(Value::as_str).unwrap_or("none");
+        format!(
+            "added={};modified={};removed={};kept={}",
+            get("added"),
+            get("modified"),
+            get("removed"),
+            get("kept")
+        )
+    }
+
+    let mut schema = SchemaBuilder::new()
+        .add_sdl(
+            r"
+            type Query {
+                syncExt: String!
+                asyncExt: String!
+                ownedExt: String!
+            }
+            type Subscription {
+                subExt: String!
+            }
+            ",
+        )
+        .incremental_delivery(true)
+        .build()
+        .expect("valid schema");
+    schema
+        .resolvers_mut()
+        .register_sync_resolver("Query", "syncExt", |ctx| {
+            Ok(Value::from(summarize_extensions(ctx.extensions())))
+        });
+    schema.resolvers_mut().register_resolver_impl(
+        "Query",
+        "asyncExt",
+        AsyncFnResolver(|ctx: ResolveContext<'_>| {
+            let summary = summarize_extensions(ctx.extensions());
+            async move { Ok(Value::from(summary)) }
+        }),
+    );
+    schema
+        .resolvers_mut()
+        .register_resolver_impl("Query", "ownedExt", OwnedExtResolver);
+    schema.resolvers_mut().register_subscription_impl(
+        "Subscription",
+        "subExt",
+        SyncSubscriber(|ctx: ResolveContext<'_>| {
+            let sub_summary = summarize_extensions(ctx.extensions());
+            Ok(subscription::event_stream(subscription::iter([Ok(
+                Value::from(sub_summary),
+            )])))
+        }),
+    );
+    schema
+        .resolvers_mut()
+        .register_sync_resolver("Subscription", "subExt", |ctx| {
+            let parent = ctx.parent.as_str().unwrap_or("missing");
+            let event_summary = summarize_extensions(ctx.extensions());
+            Ok(Value::from(format!("sub:{parent}|event:{event_summary}")))
+        });
+
+    let schema = Arc::new(schema);
+    let expected = "added=from-hook;modified=rewritten;removed=none;kept=original";
+
+    let make_exts = || {
+        let mut exts = OrderedMap::new();
+        exts.insert("modified".to_owned(), Value::from("before"));
+        exts.insert("removed".to_owned(), Value::from("gone"));
+        exts.insert("kept".to_owned(), Value::from("original"));
+        exts
+    };
+
+    // 1. `execute` with both `Continue` and `Skip` hooks (sync, async, and `resolve_owned`).
+    for skip in [false, true] {
+        let req = ExecutionRequest::new("{ syncExt asyncExt ownedExt }")
+            .extensions(make_exts())
+            .instrumentation(Arc::new(RewriteExtensions { skip }));
+        let resp = execute(&schema, req).await;
+        assert!(resp.errors.is_empty(), "skip={skip}: {:?}", resp.errors);
+        assert_eq!(
+            resp.data,
+            Some(Value::object([
+                ("syncExt", Value::from(expected)),
+                ("asyncExt", Value::from(expected)),
+                ("ownedExt", Value::from(expected)),
+            ])),
+            "skip={skip}"
+        );
+    }
+
+    // 2. `execute_document` (uses `RequestRefOverrides`).
+    let doc = artemis_parser::parse("{ syncExt asyncExt ownedExt }")
+        .into_result()
+        .unwrap();
+    let doc_req = ExecutionRequest::new("")
+        .extensions(make_exts())
+        .instrumentation(Arc::new(RewriteExtensions { skip: false }));
+    let doc_resp = execute_document(&schema, &doc, &doc_req).await;
+    assert!(doc_resp.errors.is_empty(), "{:?}", doc_resp.errors);
+    assert_eq!(
+        doc_resp.data,
+        Some(Value::object([
+            ("syncExt", Value::from(expected)),
+            ("asyncExt", Value::from(expected)),
+            ("ownedExt", Value::from(expected)),
+        ]))
+    );
+
+    // 3. `execute_incremental` (`@defer`).
+    let inc_req = ExecutionRequest::new("{ syncExt ... @defer { ownedExt } }")
+        .extensions(make_exts())
+        .instrumentation(Arc::new(RewriteExtensions { skip: false }));
+    let mut inc_stream = execute_incremental(Arc::clone(&schema), inc_req)
+        .await
+        .expect("incremental");
+    let first = inc_stream.next().await.unwrap();
+    assert_eq!(
+        first.data,
+        Some(Value::object([("syncExt", Value::from(expected))]))
+    );
+    let second = inc_stream.next().await.unwrap();
+    let inc_json = second.to_json_string();
+    assert!(
+        inc_json.contains(expected),
+        "deferred payload should see rewritten extensions: {inc_json}"
+    );
+
+    // 4. `subscribe` (both subscribe resolver and event resolver).
+    let sub_req = ExecutionRequest::new("subscription { subExt }")
+        .extensions(make_exts())
+        .instrumentation(Arc::new(RewriteExtensions { skip: false }));
+    let mut sub_stream = subscribe(Arc::clone(&schema), sub_req)
+        .await
+        .expect("subscribed");
+    let event = sub_stream.next().await.unwrap();
+    assert_eq!(
+        event.data,
+        Some(Value::object([(
+            "subExt",
+            Value::from(format!("sub:{expected}|event:{expected}"))
+        )]))
+    );
+}

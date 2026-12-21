@@ -637,12 +637,7 @@ where
     let mut connection = Connection::new(config, parts, socket);
     if !negotiated {
         connection.on(Event::SubprotocolNotAcceptable);
-    } else if connection
-        .config
-        .shutdown
-        .as_ref()
-        .is_some_and(crate::Shutdown::is_triggered)
-    {
+    } else if connection.shutdown.is_already_triggered() {
         connection.on(Event::Shutdown);
     }
     connection
@@ -656,7 +651,7 @@ pub(super) struct Connection<S, E> {
     last_waker: Option<Waker>,
     config: Arc<Config>,
     state: ConnState,
-    shutdown: Option<Box<crate::shutdown::ShutdownWait>>,
+    shutdown: crate::shutdown::StreamShutdown,
     /// Control replies, written before operation frames.
     control: ControlQueue,
     /// Reusable slab for encoding operation frames without per-frame heap
@@ -684,7 +679,7 @@ where
 {
     fn new(config: Arc<Config>, parts: Option<Arc<Parts>>, socket: S) -> Self {
         let init_timer = Box::pin(tokio::time::sleep(config.init_timeout));
-        let shutdown = config.shutdown.as_ref().map(|s| Box::new(s.wait()));
+        let shutdown = crate::shutdown::StreamShutdown::from_shutdown(config.shutdown.as_ref());
         let wake = ConnWake::new();
         let read_waker = Waker::from(Arc::clone(&wake));
         Self {
@@ -778,12 +773,13 @@ where
     fn enter_closed(&mut self) {
         let old = std::mem::replace(&mut self.state, ConnState::Closed);
         self.teardown_state(old);
+        self.shutdown.release_all();
     }
 
     /// Release every active operation, timer, hook, framing slab, and shutdown
     /// wait owned by the state being left.
     fn teardown_state(&mut self, old: ConnState) {
-        self.shutdown = None;
+        self.shutdown.release_wait();
         self.frame_buf.release();
         match old {
             ConnState::Ready(mut ready) => ready.ops.clear(&self.wake),
@@ -882,10 +878,8 @@ where
         let mut progress = false;
 
         // 1. Graceful shutdown (only while open -> may move to Closing).
-        if let Some(shutdown) = &mut self.shutdown
-            && Pin::new(&mut **shutdown).poll(cx).is_ready()
-        {
-            self.shutdown = None;
+        if self.shutdown.poll_triggered(cx) {
+            self.shutdown.release_wait();
             if self.phase().is_open() {
                 self.on(Event::Shutdown);
             }
