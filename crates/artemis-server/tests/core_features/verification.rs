@@ -778,3 +778,96 @@ fn sdl_path_follows_symlinked_files_and_guards_directory_cycles() {
         [(C::SdlRead, Some(broken_link.display().to_string()))]
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn sdl_path_reads_shared_symlink_targets_once_and_ignores_non_sdl_links() {
+    use std::os::unix::fs::symlink;
+
+    let shared = TempDir::new("sdl-shared-target");
+    std::fs::write(
+        shared.path().join("author.graphql"),
+        "type Author { name: String! }",
+    )
+    .expect("write shared author.graphql");
+
+    let root = TempDir::new("sdl-shared-root");
+    std::fs::write(
+        root.path().join("query.graphql"),
+        "type Query { author: Author! }",
+    )
+    .expect("write query.graphql");
+    let notes = root.path().join("notes.txt");
+    std::fs::write(&notes, "type Junk { not: Sdl }").expect("write notes.txt");
+
+    // One non-cyclic directory reachable through two sibling links: reading it
+    // twice would define `Author` twice.
+    symlink(shared.path(), root.path().join("a_shared")).expect("symlink a_shared");
+    symlink(shared.path(), root.path().join("b_shared")).expect("symlink b_shared");
+    // A file linked next to its own target: `query.graphql` must load once.
+    symlink(
+        root.path().join("query.graphql"),
+        root.path().join("z_query_alias.graphql"),
+    )
+    .expect("symlink query alias");
+    // Non-SDL links are ignored, live or broken; so is a broken directory link.
+    symlink(&notes, root.path().join("notes_link.txt")).expect("symlink notes");
+    symlink(
+        root.path().join("missing.txt"),
+        root.path().join("broken_notes.txt"),
+    )
+    .expect("symlink broken notes");
+    symlink(
+        root.path().join("missing_dir"),
+        root.path().join("broken_dir"),
+    )
+    .expect("symlink broken dir");
+
+    let server = Server::builder()
+        .sdl_path(root.path())
+        .query("author", |_| {
+            Ok(Value::object([("name", Value::from("Octavia"))]))
+        })
+        .build()
+        .expect("shared symlink targets load once and non-SDL links are ignored");
+
+    assert_eq!(
+        data(&server, Request::new("{ author { name } }")),
+        r#"{"author":{"name":"Octavia"}}"#
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn sdl_path_root_symlink_to_directory_and_missing_root() {
+    use std::os::unix::fs::symlink;
+
+    let target = TempDir::new("sdl-root-link-target");
+    std::fs::write(
+        target.path().join("q.graphql"),
+        "type Query { ok: Boolean! }",
+    )
+    .expect("write q.graphql");
+    let holder = TempDir::new("sdl-root-link-holder");
+    let link = holder.path().join("schema");
+    symlink(target.path(), &link).expect("symlink root dir");
+
+    let server = Server::builder()
+        .sdl_path(&link)
+        .query("ok", |_| Ok(true))
+        .build()
+        .expect("a symlinked root directory is walked");
+    assert_eq!(data(&server, Request::new("{ ok }")), r#"{"ok":true}"#);
+
+    let missing = holder.path().join("does-not-exist");
+    let err = build_err(
+        Server::builder()
+            .sdl_path(&missing)
+            .sdl("type Query { ok: Boolean! }")
+            .query("ok", |_| Ok(true)),
+    );
+    assert_eq!(
+        problems(&err),
+        [(C::SdlRead, Some(missing.display().to_string()))]
+    );
+}

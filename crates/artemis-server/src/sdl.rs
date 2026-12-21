@@ -109,16 +109,30 @@ fn read_sdl_file(path: &Path, out: &mut Vec<SdlSource>, errors: &mut Vec<Diagnos
     }
 }
 
+/// Canonical paths of the directories and SDL files already read during one
+/// [`read_path`] call.
+type Visited = HashSet<PathBuf>;
+
+/// Record `path`'s canonical form in `visited`; `false` if it was already
+/// read through another path. Paths that cannot be canonicalized return
+/// `true` so the subsequent read reports the I/O error.
+fn first_visit(path: &Path, visited: &mut Visited) -> bool {
+    match std::fs::canonicalize(path) {
+        Ok(canonical) => visited.insert(canonical),
+        Err(_) => true,
+    }
+}
+
 fn read_dir_recursive(
     path: &Path,
-    visited_dirs: &mut HashSet<PathBuf>,
+    visited: &mut Visited,
     out: &mut Vec<SdlSource>,
     errors: &mut Vec<Diagnostic>,
 ) {
     let display = path.display().to_string();
     match std::fs::canonicalize(path) {
         Ok(canonical) => {
-            if !visited_dirs.insert(canonical) {
+            if !visited.insert(canonical) {
                 return;
             }
         }
@@ -147,24 +161,39 @@ fn read_dir_recursive(
         }
     };
     for entry in entries {
+        // `metadata` follows symlinks: a symlinked directory is walked and a
+        // symlinked SDL file is read like a regular one.
         match std::fs::metadata(&entry) {
-            Ok(meta) if meta.is_dir() => read_dir_recursive(&entry, visited_dirs, out, errors),
+            Ok(meta) if meta.is_dir() => read_dir_recursive(&entry, visited, out, errors),
             Ok(meta) if meta.is_file() && is_sdl_extension(&entry) => {
-                read_sdl_file(&entry, out, errors);
+                if first_visit(&entry, visited) {
+                    read_sdl_file(&entry, out, errors);
+                }
             }
+            // A broken SDL-named symlink (or an entry whose metadata cannot
+            // be read) is reported by the read attempt.
             Err(_) if is_sdl_extension(&entry) => read_sdl_file(&entry, out, errors),
+            // Non-SDL files, non-SDL broken symlinks and special files.
             Ok(_) | Err(_) => {}
         }
     }
 }
 
 /// Read `path`; a directory is read recursively (files ending in
-/// `.graphql`, `.graphqls` or `.gql`, in path order), following symlinked
-/// files and directories while guarding against symlink directory cycles.
+/// `.graphql`, `.graphqls` or `.gql`, in path order).
+///
+/// Symlinked files and directories are followed. Each directory and SDL file
+/// is read at most once per call, keyed by its canonical path: the first path
+/// reaching it in sorted depth-first order wins. This breaks symlink cycles
+/// (a link to an ancestor or two directories linking to each other) and also
+/// collapses a directory or file reachable through several links, since
+/// reading the same SDL twice could only produce duplicate-definition errors.
+/// Broken SDL-named symlinks and unreadable entries are reported as
+/// [`DiagnosticCode::SdlRead`]; other non-SDL entries are ignored.
 pub(crate) fn read_path(path: &Path, out: &mut Vec<SdlSource>, errors: &mut Vec<Diagnostic>) {
     if std::fs::metadata(path).is_ok_and(|meta| meta.is_dir()) {
-        let mut visited_dirs = HashSet::new();
-        read_dir_recursive(path, &mut visited_dirs, out, errors);
+        let mut visited = Visited::new();
+        read_dir_recursive(path, &mut visited, out, errors);
         return;
     }
     read_sdl_file(path, out, errors);

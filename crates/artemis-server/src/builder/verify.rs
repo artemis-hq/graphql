@@ -2,6 +2,7 @@
 //! schema index and federation metadata.
 
 use std::any::TypeId;
+use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
 
 use artemis_core::is_builtin_scalar;
@@ -24,14 +25,19 @@ use super::{
 /// Per-scalar-name registration state folded across all scalar registrations
 /// before checking each distinct scalar name once against the schema.
 ///
-/// Precedence: a single [`ScalarRegistrationMode::Required`] registration
-/// overrides a single [`ScalarRegistrationMode::IfDeclared`] registration in
-/// either order; duplicate same-mode registrations transition to
-/// [`ScalarSlot::Duplicate`] and emit [`DiagnosticCode::DuplicateScalar`] once.
+/// A slot exists only once a name has at least one registration
+/// ([`ScalarSlot::first`]); every later registration for the same name goes
+/// through [`scalar_slot_transition`].
+///
+/// Precedence: one [`ScalarRegistrationMode::Required`] registration
+/// overrides one [`ScalarRegistrationMode::IfDeclared`] registration in
+/// either order, and the `Required` registration's coercer is the one
+/// installed. Any second registration of the same mode (two `Required`, or
+/// two `IfDeclared`, wherever they sit in the sequence) transitions to
+/// [`ScalarSlot::Duplicate`] and emits [`DiagnosticCode::DuplicateScalar`]
+/// once per name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ScalarSlot {
-    /// No registration seen yet for this scalar name.
-    Empty,
     /// One `IfDeclared` registration at `idx`.
     IfDeclared { idx: usize },
     /// One `Required` registration at `idx` (no `IfDeclared` seen).
@@ -47,7 +53,31 @@ enum ScalarSlot {
     },
 }
 
-/// Pure transition function for [`ScalarSlot`].
+impl ScalarSlot {
+    /// The slot for a name's first registration.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    const fn first(mode: ScalarRegistrationMode, idx: usize) -> Self {
+        match mode {
+            ScalarRegistrationMode::Required => Self::Required { idx },
+            ScalarRegistrationMode::IfDeclared => Self::IfDeclared { idx },
+        }
+    }
+
+    /// The effective mode and the index of the registration to install.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    const fn winner(self) -> (ScalarRegistrationMode, usize) {
+        match self {
+            Self::IfDeclared { idx } => (ScalarRegistrationMode::IfDeclared, idx),
+            Self::Required { idx } | Self::RequiredOverridingIfDeclared { idx } => {
+                (ScalarRegistrationMode::Required, idx)
+            }
+            Self::Duplicate { mode, idx } => (mode, idx),
+        }
+    }
+}
+
+/// Pure transition function for [`ScalarSlot`]: fold registration `next_idx`
+/// with `mode` into an existing slot.
 #[deny(clippy::wildcard_enum_match_arm)]
 const fn scalar_slot_transition(
     slot: ScalarSlot,
@@ -55,10 +85,6 @@ const fn scalar_slot_transition(
     next_idx: usize,
 ) -> ScalarSlot {
     match slot {
-        ScalarSlot::Empty => match mode {
-            ScalarRegistrationMode::Required => ScalarSlot::Required { idx: next_idx },
-            ScalarRegistrationMode::IfDeclared => ScalarSlot::IfDeclared { idx: next_idx },
-        },
         ScalarSlot::IfDeclared { idx } => match mode {
             ScalarRegistrationMode::Required => {
                 ScalarSlot::RequiredOverridingIfDeclared { idx: next_idx }
@@ -362,37 +388,32 @@ impl ServerBuilder {
                 FastHashMap::with_capacity_and_hasher(self.scalars.len(), FnvBuildHasher);
             let mut scalar_order: Vec<&str> = Vec::with_capacity(self.scalars.len());
             for (idx, reg) in self.scalars.iter().enumerate() {
-                let entry = scalar_slots.entry(reg.name.as_str()).or_insert_with(|| {
-                    scalar_order.push(reg.name.as_str());
-                    ScalarSlot::Empty
-                });
-                *entry = scalar_slot_transition(*entry, reg.mode, idx);
+                match scalar_slots.entry(reg.name.as_str()) {
+                    Entry::Vacant(vacant) => {
+                        scalar_order.push(reg.name.as_str());
+                        vacant.insert(ScalarSlot::first(reg.mode, idx));
+                    }
+                    Entry::Occupied(mut occupied) => {
+                        let slot = *occupied.get();
+                        occupied.insert(scalar_slot_transition(slot, reg.mode, idx));
+                    }
+                }
             }
 
             let mut implemented_scalars: FastHashSet<&str> =
                 FastHashSet::with_capacity_and_hasher(scalar_order.len(), FnvBuildHasher);
             for name in scalar_order {
                 let slot = scalar_slots[name];
-                let (mode, idx) = match slot {
-                    ScalarSlot::Empty => {
-                        unreachable!("every entry in scalar_slots has at least one registration")
-                    }
-                    ScalarSlot::IfDeclared { idx } => (ScalarRegistrationMode::IfDeclared, idx),
-                    ScalarSlot::Required { idx }
-                    | ScalarSlot::RequiredOverridingIfDeclared { idx } => {
-                        (ScalarRegistrationMode::Required, idx)
-                    }
-                    ScalarSlot::Duplicate { mode, idx } => {
-                        v.diags.push(
-                            Diagnostic::new(
-                                DiagnosticCode::DuplicateScalar,
-                                "more than one implementation is registered for this scalar",
-                            )
-                            .at(name.to_owned()),
-                        );
-                        (mode, idx)
-                    }
-                };
+                if matches!(slot, ScalarSlot::Duplicate { .. }) {
+                    v.diags.push(
+                        Diagnostic::new(
+                            DiagnosticCode::DuplicateScalar,
+                            "more than one implementation is registered for this scalar",
+                        )
+                        .at(name.to_owned()),
+                    );
+                }
+                let (mode, idx) = slot.winner();
                 match v.check_scalar(name, mode) {
                     ScalarCheck::Install => {
                         keep_scalars[idx] = true;
@@ -1039,11 +1060,11 @@ mod tests {
         use ScalarRegistrationMode as M;
 
         let fold = |modes: &[M]| {
-            modes
-                .iter()
+            let (&first, rest) = modes.split_first().expect("at least one registration");
+            rest.iter()
                 .enumerate()
-                .fold(ScalarSlot::Empty, |slot, (i, &m)| {
-                    scalar_slot_transition(slot, m, i)
+                .fold(ScalarSlot::first(first, 0), |slot, (i, &m)| {
+                    scalar_slot_transition(slot, m, i + 1)
                 })
         };
 
@@ -1107,5 +1128,47 @@ mod tests {
                 idx: 0,
             }
         );
+        // The second IfDeclared is a duplicate even when a Required sits
+        // between the two; a second Required after an override likewise.
+        assert_eq!(
+            fold(&[M::IfDeclared, M::Required, M::IfDeclared]),
+            ScalarSlot::Duplicate {
+                mode: M::Required,
+                idx: 1,
+            }
+        );
+        assert_eq!(
+            fold(&[M::Required, M::IfDeclared, M::Required]),
+            ScalarSlot::Duplicate {
+                mode: M::Required,
+                idx: 0,
+            }
+        );
+        // Long duplicate runs stay Duplicate and keep the first Required.
+        assert_eq!(
+            fold(&[
+                M::IfDeclared,
+                M::IfDeclared,
+                M::IfDeclared,
+                M::Required,
+                M::IfDeclared,
+                M::Required,
+            ]),
+            ScalarSlot::Duplicate {
+                mode: M::Required,
+                idx: 3,
+            }
+        );
+
+        // The winner is always the Required registration when one exists.
+        assert_eq!(
+            fold(&[M::IfDeclared, M::Required]).winner(),
+            (M::Required, 1)
+        );
+        assert_eq!(
+            fold(&[M::Required, M::IfDeclared]).winner(),
+            (M::Required, 0)
+        );
+        assert_eq!(fold(&[M::IfDeclared]).winner(), (M::IfDeclared, 0));
     }
 }

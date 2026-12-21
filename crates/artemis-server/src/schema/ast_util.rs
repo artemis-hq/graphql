@@ -402,26 +402,21 @@ mod tests {
 
     #[test]
     fn federation_version_matches_federation_spec_bounds_and_urls() {
-        let mut min: Option<Version> = None;
-        let mut max: Option<Version> = None;
         for v in ALL_VERSIONS {
-            let spec_version = to_spec_version(v);
             assert_eq!(
                 v.url(),
-                format!("{FEDERATION_SPEC_IDENTITY}/{spec_version}"),
+                format!("{FEDERATION_SPEC_IDENTITY}/{}", to_spec_version(v)),
                 "URL mismatch for {v:?}"
             );
-            min = Some(match min {
-                Some(cur) if cur <= spec_version => cur,
-                _ => spec_version,
-            });
-            max = Some(match max {
-                Some(cur) if cur >= spec_version => cur,
-                _ => spec_version,
-            });
         }
-        assert_eq!(min, Some(MIN_FEDERATION_VERSION));
-        assert_eq!(max, Some(MAX_FEDERATION_VERSION));
+        // `ALL_VERSIONS` is every minor from MIN to MAX with no gaps, so a new
+        // `artemis-federation` version without a matching variant fails here.
+        let spec_versions: Vec<Version> = ALL_VERSIONS.into_iter().map(to_spec_version).collect();
+        let expected: Vec<Version> = (MIN_FEDERATION_VERSION.minor..=MAX_FEDERATION_VERSION.minor)
+            .map(|minor| Version::new(MIN_FEDERATION_VERSION.major, minor))
+            .collect();
+        assert_eq!(spec_versions, expected);
+        assert_eq!(MIN_FEDERATION_VERSION.major, MAX_FEDERATION_VERSION.major);
         assert_eq!(
             FederationVersion::V2_11.url(),
             "https://specs.apollo.dev/federation/v2.11"

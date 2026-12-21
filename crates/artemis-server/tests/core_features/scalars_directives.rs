@@ -1194,6 +1194,37 @@ fn scalar_precedence_required_overrides_if_declared_in_either_order() {
         r#"{"tag":"ABC"}"#
     );
 
+    // Mixed closure / impl forms: the closure-based Required coercer is the one
+    // installed, for both input parsing and output serialization, in either order.
+    let tag_hash = |v: &Value| {
+        Ok(Value::from(format!(
+            "#{}",
+            v.as_str().unwrap_or_default().trim_start_matches('#')
+        )))
+    };
+    for reversed in [false, true] {
+        let mut builder = Server::builder()
+            .sdl(sdl)
+            .query("tag", |ctx| ctx.arg::<String>("x"));
+        if reversed {
+            builder = builder
+                .scalar("Tag", tag_hash, tag_hash)
+                .scalar_impl_if_declared("Tag", Upper);
+        } else {
+            builder = builder
+                .scalar_impl_if_declared("Tag", Upper)
+                .scalar("Tag", tag_hash, tag_hash);
+        }
+        let server = builder
+            .build()
+            .expect("closure Required overrides impl IfDeclared");
+        assert_eq!(
+            data(&server, Request::new(r#"{ tag(x: "AbC") }"#)),
+            r##"{"tag":"#AbC"}"##,
+            "reversed={reversed}"
+        );
+    }
+
     // When Required + IfDeclared are both registered for an ABSENT scalar, Required wins and errors.
     for reversed in [false, true] {
         let mut builder = Server::builder()

@@ -476,7 +476,15 @@ impl ServerBuilder {
 
     /// Add an SDL file, or every `.graphql` / `.graphqls` / `.gql` file
     /// under a directory (recursively, in path order). Read errors are
-    /// reported by [`ServerBuilder::build`].
+    /// reported by [`ServerBuilder::build`] as
+    /// [`DiagnosticCode::SdlRead`](crate::DiagnosticCode::SdlRead).
+    ///
+    /// Symlinked files and directories are followed. Within one call, each
+    /// directory and file is read at most once by canonical path (the first
+    /// path reaching it in sorted order wins), so symlink cycles terminate
+    /// and a directory or file linked from several places is not loaded
+    /// twice. Broken symlinks named like SDL files are read errors; other
+    /// non-SDL entries are ignored.
     pub fn sdl_path(mut self, path: impl AsRef<Path>) -> Self {
         let mut loaded = Vec::new();
         read_path(path.as_ref(), &mut loaded, &mut self.read_errors);
@@ -485,7 +493,9 @@ impl ServerBuilder {
         self
     }
 
-    /// Add several SDL files or directories.
+    /// Add several SDL files or directories, each read as by
+    /// [`sdl_path`](Self::sdl_path) (deduplication applies within each path,
+    /// not across them).
     pub fn sdl_paths<P: AsRef<Path>>(mut self, paths: impl IntoIterator<Item = P>) -> Self {
         let mut loaded = Vec::new();
         for p in paths {
