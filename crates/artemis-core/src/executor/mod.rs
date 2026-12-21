@@ -54,9 +54,9 @@ use crate::error::{ErrorSink, GraphQLError};
 use crate::headers::ResponseHeaderSink;
 use crate::instrumentation::{
     DynExecuteBase, ExecuteAction, ExecuteContext, ExecuteHooksRange, ExecutionId, ExecutionInfo,
-    Instrumentation, InstrumentationPhases, NextExecute, PhaseMasks, RequestHooks, RequestStates,
-    needs_cached_validate, next_slot_with_phase, run_parse_chain, run_validate_chain,
-    start_request_mut, start_request_ref,
+    Instrumentation, InstrumentationPhases, NextExecute, PhaseMasks, RequestHooks, RequestOutcome,
+    RequestStates, needs_cached_validate, next_slot_with_phase, resolved_operation_name,
+    run_parse_chain, run_validate_chain, start_request_mut, start_request_ref,
 };
 use crate::local_context::LocalContext;
 use crate::map::OrderedMap;
@@ -224,7 +224,7 @@ pub async fn execute(schema: &Schema, mut request: ExecutionRequest) -> Executio
         validate_mask: masks.validate,
     }) {
         Ok(prepared) => prepared,
-        Err(response) => return response,
+        Err(err) => return err.response,
     };
     drop(states);
     if prepared.operation.operation_type == ast::OperationType::Subscription {
@@ -410,6 +410,7 @@ async fn execute_inner(schema: &Schema, mut request: ExecutionRequest) -> Execut
             ExecutionResponse::from_errors(vec![GraphQLError::new(
                 SUBSCRIPTION_NEEDS_STREAM_MESSAGE,
             )]),
+            RequestOutcome::PreparationFailed,
             &mut None,
         );
     }
@@ -488,7 +489,19 @@ async fn execute_inner(schema: &Schema, mut request: ExecutionRequest) -> Execut
             headers: ctx.response_headers.into_headers(),
         })
     };
-    tracker.settle_execute(outcome, None).unwrap_or_else(|e| e)
+    tracker
+        .settle_execute(
+            outcome,
+            RequestOutcome::Executed {
+                operation_name: resolved_operation_name(
+                    prepared.operation,
+                    request.operation_name.as_deref(),
+                ),
+                operation_type: prepared.operation.operation_type,
+            },
+            None,
+        )
+        .unwrap_or_else(|e| e)
 }
 
 #[cold]
@@ -739,6 +752,7 @@ fn execute_document_timed<'a>(
     })
 }
 
+#[expect(clippy::too_many_lines)]
 async fn execute_document_inner(
     schema: &Schema,
     document: &ast::Document,
@@ -810,6 +824,7 @@ async fn execute_document_inner(
             ExecutionResponse::from_errors(vec![GraphQLError::new(
                 SUBSCRIPTION_NEEDS_STREAM_MESSAGE,
             )]),
+            RequestOutcome::PreparationFailed,
             &mut None,
         );
     }
@@ -841,7 +856,16 @@ async fn execute_document_inner(
         0,
     )
     .await;
-    tracker.settle_execute(outcome, None).unwrap_or_else(|e| e)
+    tracker
+        .settle_execute(
+            outcome,
+            RequestOutcome::Executed {
+                operation_name: resolved_operation_name(prepared.operation, operation_name),
+                operation_type: prepared.operation.operation_type,
+            },
+            None,
+        )
+        .unwrap_or_else(|e| e)
 }
 
 /// Pre-computed instrumentation state for [`execute_document_instrumented`].
@@ -1018,6 +1042,7 @@ async fn execute_document_parts(
             ExecutionResponse::from_errors(vec![GraphQLError::new(
                 SUBSCRIPTION_NEEDS_STREAM_MESSAGE,
             )]),
+            RequestOutcome::PreparationFailed,
             &mut request_hooks,
         );
     }
@@ -1048,8 +1073,12 @@ async fn execute_document_parts(
         masks.field_callbacks,
     )
     .await;
+    let request_outcome = RequestOutcome::Executed {
+        operation_name: resolved_operation_name(prepared.operation, operation_name),
+        operation_type: prepared.operation.operation_type,
+    };
     tracker
-        .settle_execute(outcome, request_hooks)
+        .settle_execute(outcome, request_outcome, request_hooks)
         .unwrap_or_else(|e| e)
 }
 
@@ -1073,6 +1102,54 @@ pub(crate) struct PreparedOperation<'d> {
     pub(crate) saw_incremental: Option<bool>,
 }
 
+/// Failure phase returned by [`prepare_operation`] / [`prepare_operation_parts`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PrepareFailureKind {
+    /// Document validation, validation instrumentation, unvalidated
+    /// fragment-cycle guard, or built-in `max_depth` limit rejected the
+    /// document.
+    ValidationFailed,
+    /// `allowed_operations` guard, operation selection, missing root type, or
+    /// variable coercion rejected the request.
+    PreparationFailed,
+}
+
+impl PrepareFailureKind {
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) const fn into_outcome<'a>(self) -> RequestOutcome<'a> {
+        match self {
+            Self::ValidationFailed => RequestOutcome::ValidationFailed,
+            Self::PreparationFailed => RequestOutcome::PreparationFailed,
+        }
+    }
+}
+
+/// Request error returned by [`prepare_operation`] / [`prepare_operation_parts`],
+/// tagged with the exact failure phase for [`RequestOutcome`].
+pub(crate) struct PrepareError {
+    pub(crate) kind: PrepareFailureKind,
+    pub(crate) response: ExecutionResponse,
+}
+
+impl PrepareError {
+    #[inline]
+    const fn validation(response: ExecutionResponse) -> Self {
+        Self {
+            kind: PrepareFailureKind::ValidationFailed,
+            response,
+        }
+    }
+
+    #[inline]
+    const fn preparation(response: ExecutionResponse) -> Self {
+        Self {
+            kind: PrepareFailureKind::PreparationFailed,
+            response,
+        }
+    }
+}
+
 /// Validate `document` (if enabled, with the validation hooks), select the
 /// operation, check the schema has its root type and coerce the variables.
 /// Every failure is a request error: a response without `data`.
@@ -1086,7 +1163,7 @@ pub(crate) fn prepare_operation<'d>(
     validated_by: Option<usize>,
     states: &RequestStates,
     masks: PhaseMasks,
-) -> Result<PreparedOperation<'d>, ExecutionResponse> {
+) -> Result<PreparedOperation<'d>, PrepareError> {
     prepare_operation_parts(PrepareOpArgs {
         schema,
         document,
@@ -1110,7 +1187,7 @@ pub(crate) fn prepare_operation<'d>(
 #[expect(clippy::too_many_lines)]
 fn prepare_operation_parts<'d>(
     args: PrepareOpArgs<'_, 'd>,
-) -> Result<PreparedOperation<'d>, ExecutionResponse> {
+) -> Result<PreparedOperation<'d>, PrepareError> {
     let PrepareOpArgs {
         schema,
         document,
@@ -1138,7 +1215,7 @@ fn prepare_operation_parts<'d>(
     if allowed != OperationTypes::ALL
         && let Some(refusal) = refuse_operation(document, operation_name, allowed)
     {
-        return Err(refusal);
+        return Err(PrepareError::preparation(refusal));
     }
 
     // 1. Validate document (if enabled). When `validated_by` is `Some(cache_idx)`,
@@ -1223,7 +1300,9 @@ fn prepare_operation_parts<'d>(
         };
         saw_incremental = saw;
         if !val_errors.is_empty() {
-            return Err(ExecutionResponse::from_errors(val_errors));
+            return Err(PrepareError::validation(ExecutionResponse::from_errors(
+                val_errors,
+            )));
         }
     }
 
@@ -1258,7 +1337,11 @@ fn prepare_operation_parts<'d>(
     };
     let (index, operation) = match op_res {
         Ok(op) => op,
-        Err(err) => return Err(ExecutionResponse::from_errors(vec![*err])),
+        Err(err) => {
+            return Err(PrepareError::preparation(ExecutionResponse::from_errors(
+                vec![*err],
+            )));
+        }
     };
 
     // Without validation, a fragment cycle through a field has no finite
@@ -1269,7 +1352,9 @@ fn prepare_operation_parts<'d>(
         && let Some(err) =
             crate::fragment_cycles::cycle_through_field(document, operation, &fragments, source)
     {
-        return Err(ExecutionResponse::from_errors(vec![err]));
+        return Err(PrepareError::validation(ExecutionResponse::from_errors(
+            vec![err],
+        )));
     }
 
     // Default stack-safety depth guard: enforced without installing any
@@ -1278,19 +1363,21 @@ fn prepare_operation_parts<'d>(
     if let Some(max_depth) = max_depth {
         let depth = crate::depth::measure_operation_depth(operation, &fragments);
         if depth > max_depth {
-            return Err(ExecutionResponse::from_errors(vec![GraphQLError::new(
-                format!("Query depth {depth} exceeds maximum allowed depth of {max_depth}."),
-            )]));
+            return Err(PrepareError::validation(ExecutionResponse::from_errors(
+                vec![GraphQLError::new(format!(
+                    "Query depth {depth} exceeds maximum allowed depth of {max_depth}."
+                ))],
+            )));
         }
     }
 
     if schema.root_type(operation.operation_type).is_none() {
-        return Err(ExecutionResponse::from_errors(vec![GraphQLError::new(
-            format!(
+        return Err(PrepareError::preparation(ExecutionResponse::from_errors(
+            vec![GraphQLError::new(format!(
                 "Schema is not configured for {} operations.",
                 operation.operation_type.as_str()
-            ),
-        )]));
+            ))],
+        )));
     }
 
     // 3. Coerce operation variables.
@@ -1299,7 +1386,11 @@ fn prepare_operation_parts<'d>(
     } else {
         match coerce_variable_values(schema, operation, raw_variables, source) {
             Ok(vars) => vars,
-            Err(errs) => return Err(ExecutionResponse::from_errors(errs)),
+            Err(errs) => {
+                return Err(PrepareError::preparation(ExecutionResponse::from_errors(
+                    errs,
+                )));
+            }
         }
     };
 

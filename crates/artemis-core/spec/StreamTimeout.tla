@@ -247,7 +247,7 @@ PollEmitInitialHasNext ==
     /\ UNCHANGED <<mode, cancelPhase, expired, timerFired, slotPresent, setupState, setupDropSawCancel,
                    sleepArmed, hookOutcome, sawLast, emittedTimeout>>
 
-\* ST-1 fixed: `owned_hooks.finish(None)` and `out.finish_with(final_payload)`
+\* ST-1 fixed: `owned_hooks.finish(outcome, None)` and `out.finish_with(final_payload)`
 \* completed before `publisher` returned `Poll::Ready(())`, so `shared.payload`
 \* is `Some(final_payload)`. `IncrementalStream::poll_next` takes `PublisherFinishedWithPayload`
 \* -> `DisarmAndYieldFinal`, disarming `CancelGuard` (`Active -> Disarmed`) and

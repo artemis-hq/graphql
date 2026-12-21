@@ -74,7 +74,7 @@ use std::future::Future;
 use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -86,14 +86,14 @@ use crate::coerce::coerce_argument_values;
 use crate::dispatch::{BatchDispatcher, DispatchDriver};
 use crate::error::{ErrorSink, FieldError, GraphQLError, PathSegment, SourceLocation};
 use crate::executor::{
-    EMPTY_REQUEST_STATES, ExecuteOutcome, ExecutionRequest, ExecutionResponse, OperationEnv,
-    ParsedDoc, RootFieldLocal, TimedExecuteTracker, ValueInput, collect_fields,
-    execute_operation_body, execute_operation_with_phases, has_any_field_callbacks,
-    has_any_field_wrapper, index_fragments,
+    EMPTY_REQUEST_STATES, ExecutionRequest, ExecutionResponse, OperationEnv, ParsedDoc,
+    RootFieldLocal, TimedExecuteTracker, ValueInput, collect_fields, execute_operation_body,
+    execute_operation_with_phases, has_any_field_callbacks, has_any_field_wrapper, index_fragments,
 };
 use crate::instrumentation::{
-    CloseEvent, ExecutionId, InstrumentationPhases, OwnedInstrumentations, PhaseMasks,
-    RequestStates, SubscribeContext, close_request_hooks, run_subscribe_chain, slot_has_phase,
+    ExecutionId, InstrumentationPhases, OwnedInstrumentations, PhaseMasks, RequestClose,
+    RequestOutcome, RequestStates, SubscribeContext, close_request_hooks, resolved_operation_name,
+    run_subscribe_chain, slot_has_phase,
 };
 use crate::local_context::{LocalContext, LocalContextTree, ResolvedValue};
 use crate::map::OrderedMap;
@@ -677,8 +677,9 @@ struct SubInstrumentation {
     field_mask: u64,
     field_cb_mask: u64,
     request_states: RequestStates,
-    request_started: usize,
-    request_closed: AtomicBool,
+    /// Number of started request hooks still open (`0` once closed or when no
+    /// `REQUEST` hooks are active).
+    request_open_started: AtomicUsize,
     has_field_wrappers: bool,
 }
 
@@ -898,18 +899,25 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
     }
 
     fn finish_request(&self, response: Option<&mut ExecutionResponse>) {
-        self.close_request(CloseEvent::Finish, response);
+        let outcome = RequestOutcome::Subscribed {
+            operation_name: resolved_operation_name(
+                self.operation(),
+                self.operation_name.as_deref(),
+            ),
+        };
+        self.close_request(RequestClose::Finish { outcome, response });
     }
 
     fn cancel_request(&self) {
-        self.close_request(CloseEvent::Cancel, None);
+        self.close_request(RequestClose::Cancel);
     }
 
-    fn close_request(&self, event: CloseEvent, response: Option<&mut ExecutionResponse>) {
+    fn close_request(&self, close: RequestClose<'_>) {
         let Some(sub_inst) = self.instrumentation.as_deref() else {
             return;
         };
-        if sub_inst.request_started == 0 || sub_inst.request_closed.swap(true, Ordering::AcqRel) {
+        let started = sub_inst.request_open_started.swap(0, Ordering::AcqRel);
+        if started == 0 {
             return;
         }
         let insts = sub_inst.instrumentations.as_slice();
@@ -919,7 +927,7 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
             &self.extensions,
             insts,
             &sub_inst.request_states,
-            sub_inst.request_started,
+            started,
             |i| {
                 slot_has_phase(
                     insts,
@@ -929,8 +937,7 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
                     InstrumentationPhases::REQUEST,
                 )
             },
-            event,
-            response,
+            close,
         );
     }
 
@@ -1552,7 +1559,17 @@ where
                 tracker.handoff_stream(&mut None);
                 ok
             }
-            Err(resp) => return Err(Box::new(tracker.finish_request_error(*resp, &mut None))),
+            Err(resp) => {
+                let outcome = RequestOutcome::Subscribed {
+                    operation_name: resolved_operation_name(
+                        prepared.operation,
+                        request.operation_name.as_deref(),
+                    ),
+                };
+                return Err(Box::new(
+                    tracker.finish_request_error(*resp, outcome, &mut None),
+                ));
+            }
         };
         (
             prepared.index,
@@ -1684,7 +1701,7 @@ where
                         OrderedMap<String, Value>,
                         crate::incremental::Analysis,
                     ),
-                    Single(ExecuteOutcome),
+                    Single(Box<ExecutionResponse>),
                     Sub(
                         usize,
                         OrderedMap<String, Value>,
@@ -1746,9 +1763,19 @@ where
                                         )
                                     }
                                 }
-                                Err(response) => PrepStep::Error(Box::new(
-                                    tracker.finish_request_error(*response, &mut request_hooks),
-                                )),
+                                Err(response) => {
+                                    let outcome = RequestOutcome::Subscribed {
+                                        operation_name: resolved_operation_name(
+                                            prepared.operation,
+                                            request.operation_name.as_deref(),
+                                        ),
+                                    };
+                                    PrepStep::Error(Box::new(tracker.finish_request_error(
+                                        *response,
+                                        outcome,
+                                        &mut request_hooks,
+                                    )))
+                                }
                             }
                         } else if let Some(analysis) =
                             crate::incremental::analyse(&schema, &prepared, &request.data)
@@ -1756,17 +1783,32 @@ where
                             tracker.handoff_stream(&mut request_hooks);
                             PrepStep::Incremental(prepared.index, prepared.variables, analysis)
                         } else {
-                            PrepStep::Single(
-                                execute_single_instrumented_outcome(
-                                    &schema,
-                                    &document,
-                                    &request,
-                                    &prepared,
-                                    &started,
-                                    &mut tracker,
-                                )
-                                .await,
+                            let outcome = execute_single_instrumented_outcome(
+                                &schema,
+                                &document,
+                                &request,
+                                &prepared,
+                                &started,
+                                &mut tracker,
                             )
+                            .await;
+                            let request_outcome = RequestOutcome::Executed {
+                                operation_name: resolved_operation_name(
+                                    prepared.operation,
+                                    request.operation_name.as_deref(),
+                                ),
+                                operation_type: prepared.operation.operation_type,
+                            };
+                            match tracker.settle_execute(
+                                outcome,
+                                request_outcome,
+                                request_hooks.take(),
+                            ) {
+                                Ok(response) => PrepStep::Single(Box::new(response)),
+                                Err(timeout_response) => {
+                                    PrepStep::Error(Box::new(timeout_response))
+                                }
+                            }
                         }
                     }
                 };
@@ -1780,14 +1822,7 @@ where
                             analysis,
                         }
                     }
-                    PrepStep::Single(outcome) => {
-                        match tracker.settle_execute(outcome, request_hooks) {
-                            Ok(response) => SetupOutcome::Single(Box::new(response)),
-                            Err(timeout_response) => {
-                                SetupOutcome::Error(Box::new(timeout_response))
-                            }
-                        }
-                    }
+                    PrepStep::Single(response) => SetupOutcome::Single(response),
                     PrepStep::Sub(op_index, variables, has_fragments, source, root_info) => {
                         SetupOutcome::Sub {
                             document,
@@ -1879,6 +1914,7 @@ where
                             started.masks.field,
                         );
                     let active_started = started.active_started();
+                    debug_assert!(!started.has_active_request || active_started > 0);
                     Box::new(SubInstrumentation {
                         instrumentations: owned_instrumentations,
                         active: effective,
@@ -1887,8 +1923,7 @@ where
                         field_mask: started.masks.field,
                         field_cb_mask: started.masks.field_callbacks,
                         request_states: started.states,
-                        request_started: active_started,
-                        request_closed: AtomicBool::new(!started.has_active_request),
+                        request_open_started: AtomicUsize::new(active_started),
                         has_field_wrappers,
                     })
                 });

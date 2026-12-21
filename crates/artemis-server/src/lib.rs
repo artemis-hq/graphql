@@ -154,7 +154,7 @@ pub use artemis_core::{
     DEFAULT_PARSE_OPTIONS, DocumentCache, DocumentCacheConfig, DocumentCacheStats, DocumentKey,
     FieldError, HeaderOp, LocalContext, LocalContextTree, LocalContextUpdate, ManifestError,
     ManifestOperation, ObjectField, OperationManifest, OperationStore, OperationTypes, OrderedMap,
-    ParseOptions, PathSegment, PersistedOperations, ResolvedValue, ResponseHeader,
+    ParseOptions, PathSegment, PersistedOperations, RequestOutcome, ResolvedValue, ResponseHeader,
     ResponseHeaderSink, ResponseHeaders, ResponseHeadersHandle, SelectedField,
     SelectionSetLookahead, Sha256, StoredOperation, Timer, TrustedOperationsConfig, TypedObject,
     Value, is_timeout_response, persisted_query_not_found_response,

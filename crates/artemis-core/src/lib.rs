@@ -92,9 +92,9 @@ pub use instrumentation::{
     FieldInstrumentationContext, FieldTiming, FieldTimingInstrumentation, FieldWrapContext,
     FieldWrapper, Instrumentation, InstrumentationPhases, MaxComplexityInstrumentation,
     MaxDepthInstrumentation, NextExecute, NextField, NextParse, NextSubscribe, NextValidate,
-    ParseContext, ParseResult, RequestAction, RequestContext, RequestEndContext, SubscribeContext,
-    ValidateContext, ValidateResult, ValidationCacheability, compute_document_complexity,
-    compute_query_complexity,
+    ParseContext, ParseResult, RequestAction, RequestContext, RequestEndContext, RequestOutcome,
+    SubscribeContext, ValidateContext, ValidateResult, ValidationCacheability,
+    compute_document_complexity, compute_query_complexity,
 };
 pub use json::JsonError;
 pub use local_context::{

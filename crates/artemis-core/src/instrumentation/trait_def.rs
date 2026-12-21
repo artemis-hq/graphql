@@ -22,7 +22,7 @@ use super::{
     ValidateContext, ValidateResult, ValidationCacheability,
 };
 #[cfg(doc)]
-use super::{MaxComplexityInstrumentation, MaxDepthInstrumentation};
+use super::{MaxComplexityInstrumentation, MaxDepthInstrumentation, RequestOutcome};
 
 /// Field-level resolver interceptor returned by [`Instrumentation::field_wrapper`].
 ///
@@ -151,6 +151,10 @@ pub trait Instrumentation: Send + Sync {
     /// `Some(&mut response)` so instrumentations can attach response `extensions`.
     /// For completed streaming responses (subscriptions and incremental
     /// delivery), `response` is `None`.
+    ///
+    /// [`RequestEndContext::outcome`] reports the request's terminal phase
+    /// ([`RequestOutcome`]): short-circuited, parse / validation / preparation
+    /// failure, or the resolved operation it executed or subscribed to.
     fn on_request_end(
         &self,
         _ctx: &RequestEndContext<'_>,
@@ -161,6 +165,9 @@ pub trait Instrumentation: Send + Sync {
     /// Called instead of [`Self::on_request_end`] when a request that entered
     /// [`Self::on_request_start`] is cancelled before completing (future
     /// dropped, streaming response closed/dropped early, or panic unwind).
+    ///
+    /// [`RequestEndContext::outcome`] is always [`RequestOutcome::Cancelled`]
+    /// here.
     fn on_request_cancelled(&self, _ctx: &RequestEndContext<'_>) {}
 
     /// Called before parsing a GraphQL query string.

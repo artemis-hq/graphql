@@ -536,7 +536,7 @@ EmitPayload(G, ev) ==
                       !.pc = "emitted", !.ph = ph]
 
 \* Hand the terminal payload (`InitialComplete` or `LastPayload`) over
-\* synchronously: `owned_hooks.finish(None)` closes request hooks with
+\* synchronously: `owned_hooks.finish(outcome, None)` closes request hooks with
 \* `on_request_end` and `finish_with` transitions directly to `Completed`
 \* without `YieldOnce`, so `IncrementalStream::poll_next` completes the
 \* publisher future and yields the final payload in the same poll.
