@@ -1251,19 +1251,11 @@ fn crate_schema_with(
     Ok((found, manifest_path))
 }
 
-/// Parse a TOML `[table]` header line (excluding `[[array_of_tables]]`),
-/// ignoring trailing `#` comments.
-fn parse_table_header(trimmed: &str) -> Option<&str> {
-    if !trimmed.starts_with('[') || trimmed.starts_with("[[") {
-        return None;
-    }
-    let close = trimmed.find(']')?;
-    let after = trimmed[close + 1..].trim_start();
-    if !after.is_empty() && !after.starts_with('#') {
-        return None;
-    }
-    Some(trimmed[1..close].trim())
-}
+/// Prefix of every `[package.metadata.artemis]` diagnostic.
+const CONFIG_ERR: &str = "[package.metadata.artemis] schema";
+
+/// Full dotted key path of the `schema` setting (table path + key path).
+const SCHEMA_KEY_PATH: [&str; 4] = ["package", "metadata", "artemis", "schema"];
 
 /// Skip ASCII horizontal whitespace (`' '` and `'\t'`).
 fn skip_hws(s: &str) -> &str {
@@ -1275,14 +1267,16 @@ fn skip_ws_and_comments(mut s: &str) -> &str {
     loop {
         s = s.trim_start_matches([' ', '\t', '\n', '\r']);
         if let Some(comment) = s.strip_prefix('#') {
-            match comment.find('\n') {
-                Some(nl) => s = &comment[nl + 1..],
-                None => return "",
-            }
+            s = skip_line(comment);
         } else {
             return s;
         }
     }
+}
+
+/// Everything after the next `\n` (or `""` on the last line).
+fn skip_line(s: &str) -> &str {
+    s.find('\n').map_or("", |nl| &s[nl + 1..])
 }
 
 /// Ensure nothing except horizontal whitespace or a `#` comment follows a
@@ -1294,68 +1288,93 @@ fn check_line_trailer(rest: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "[package.metadata.artemis] schema has unexpected trailing token `{}`",
+            "{CONFIG_ERR} has unexpected trailing token `{}`",
             trailer.trim_end()
         ))
     }
 }
 
-/// Parse a single-line TOML basic string (`"..."`) starting at the opening `"`.
-fn parse_basic_string(input: &str) -> Result<(String, &str), String> {
-    let body = input
-        .strip_prefix('"')
-        .expect("caller verified leading double quote");
+/// Read `N` hex digits of a `\u` / `\U` escape as a Unicode scalar value.
+fn parse_unicode_escape<const N: usize>(
+    chars: &mut std::str::CharIndices<'_>,
+) -> Result<char, String> {
+    let mut code = 0u32;
+    for _ in 0..N {
+        let digit = chars
+            .next()
+            .and_then(|(_, c)| c.to_digit(16))
+            .ok_or_else(|| format!("{CONFIG_ERR} has an invalid unicode escape"))?;
+        code = code * 16 + digit;
+    }
+    char::from_u32(code).ok_or_else(|| format!("{CONFIG_ERR} has an invalid unicode escape"))
+}
+
+/// Parse a single-line TOML basic string whose opening `"` the caller has
+/// already consumed (`body` starts right after it). Returns the unescaped
+/// value and the input after the closing `"`.
+fn parse_basic_string(body: &str) -> Result<(String, &str), String> {
+    if body.starts_with("\"\"") {
+        return Err(format!(
+            "{CONFIG_ERR} does not support multi-line strings (`\"\"\"`)"
+        ));
+    }
+    let unterminated = || format!("{CONFIG_ERR} has an unterminated string");
     let mut out = String::new();
     let mut chars = body.char_indices();
     while let Some((idx, ch)) = chars.next() {
         match ch {
             '"' => return Ok((out, &body[idx + 1..])),
-            '\\' => match chars.next() {
-                Some((_, '"')) => out.push('"'),
-                Some((_, '\\')) => out.push('\\'),
-                Some((_, 'n')) => out.push('\n'),
-                Some((_, 'r')) => out.push('\r'),
-                Some((_, 't')) => out.push('\t'),
-                Some((_, other)) => {
+            '\\' => match chars.next().map(|(_, c)| c) {
+                Some('"') => out.push('"'),
+                Some('\\') => out.push('\\'),
+                Some('b') => out.push('\u{8}'),
+                Some('f') => out.push('\u{c}'),
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('u') => out.push(parse_unicode_escape::<4>(&mut chars)?),
+                Some('U') => out.push(parse_unicode_escape::<8>(&mut chars)?),
+                Some(other) => {
                     return Err(format!(
-                        "[package.metadata.artemis] schema has unsupported escape sequence `\\{other}`"
+                        "{CONFIG_ERR} has unsupported escape sequence `\\{other}`"
                     ));
                 }
-                None => {
-                    return Err(
-                        "[package.metadata.artemis] schema has an unterminated string".to_owned(),
-                    );
-                }
+                None => return Err(unterminated()),
             },
-            '\n' | '\r' => {
-                return Err(
-                    "[package.metadata.artemis] schema has an unterminated string".to_owned(),
-                );
-            }
+            '\n' | '\r' => return Err(unterminated()),
             c => out.push(c),
         }
     }
-    Err("[package.metadata.artemis] schema has an unterminated string".to_owned())
+    Err(unterminated())
 }
 
-/// Parse a single-line TOML literal string (`'...'`) starting at the opening `'`.
-fn parse_literal_string(input: &str) -> Result<(String, &str), String> {
-    let body = input
-        .strip_prefix('\'')
-        .expect("caller verified leading single quote");
+/// Parse a single-line TOML literal string whose opening `'` the caller has
+/// already consumed (`body` starts right after it).
+fn parse_literal_string(body: &str) -> Result<(String, &str), String> {
+    if body.starts_with("''") {
+        return Err(format!(
+            "{CONFIG_ERR} does not support multi-line literal strings (`'''`)"
+        ));
+    }
     for (idx, ch) in body.char_indices() {
         match ch {
             '\'' => return Ok((body[..idx].to_owned(), &body[idx + 1..])),
-            '\n' | '\r' => {
-                return Err(
-                    "[package.metadata.artemis] schema has an unterminated literal string"
-                        .to_owned(),
-                );
-            }
+            '\n' | '\r' => break,
             _ => {}
         }
     }
-    Err("[package.metadata.artemis] schema has an unterminated literal string".to_owned())
+    Err(format!("{CONFIG_ERR} has an unterminated literal string"))
+}
+
+/// A schema path must name something: `""` would resolve to the crate root
+/// and recursively pull in every `.graphql` file under it (`target/`
+/// included).
+fn non_empty_path(path: String) -> Result<String, String> {
+    if path.is_empty() {
+        Err(format!("{CONFIG_ERR} paths must not be empty strings"))
+    } else {
+        Ok(path)
+    }
 }
 
 /// Explicit state of the TOML string-array parser for `[package.metadata.artemis] schema`.
@@ -1447,13 +1466,13 @@ fn parse_string_array(mut rest: &str) -> Result<Vec<String>, String> {
             Some(b'\'') => ArrayToken::LiteralString,
             Some(_) => ArrayToken::Other,
         };
+        // Every token but `Eof` / `Other` is one ASCII byte, so `&rest[1..]`
+        // below is always on a char boundary.
         match array_parse_transition(state, token) {
             ArrayStep::Finish => {
                 check_line_trailer(&rest[1..])?;
                 if items.is_empty() {
-                    return Err(
-                        "[package.metadata.artemis] schema array must not be empty".to_owned()
-                    );
+                    return Err(format!("{CONFIG_ERR} array must not be empty"));
                 }
                 return Ok(items);
             }
@@ -1462,81 +1481,209 @@ fn parse_string_array(mut rest: &str) -> Result<Vec<String>, String> {
                 state = next;
             }
             ArrayStep::ParseBasicString(next) => {
-                let (s, after) = parse_basic_string(rest)?;
-                items.push(s);
+                let (s, after) = parse_basic_string(&rest[1..])?;
+                items.push(non_empty_path(s)?);
                 rest = after;
                 state = next;
             }
             ArrayStep::ParseLiteralString(next) => {
-                let (s, after) = parse_literal_string(rest)?;
-                items.push(s);
+                let (s, after) = parse_literal_string(&rest[1..])?;
+                items.push(non_empty_path(s)?);
                 rest = after;
                 state = next;
             }
             ArrayStep::ErrUnterminated => {
-                return Err(
-                    "[package.metadata.artemis] schema array is unterminated (missing closing `]`)"
-                        .to_owned(),
-                );
+                return Err(format!(
+                    "{CONFIG_ERR} array is unterminated (missing closing `]`)"
+                ));
             }
             ArrayStep::ErrUnexpectedComma => {
-                return Err("[package.metadata.artemis] schema array has unexpected `,`".to_owned());
+                return Err(format!("{CONFIG_ERR} array has unexpected `,`"));
             }
             ArrayStep::ErrMissingComma => {
-                return Err(
-                    "[package.metadata.artemis] schema array is missing `,` between elements"
-                        .to_owned(),
-                );
+                return Err(format!(
+                    "{CONFIG_ERR} array is missing `,` between elements"
+                ));
             }
             ArrayStep::ErrNonStringElement => {
                 let tok = token_snippet(rest);
                 if tok.starts_with('[') {
                     return Err(format!(
-                        "[package.metadata.artemis] schema array is unterminated or contains \
-                         non-string element `{tok}`"
+                        "{CONFIG_ERR} array is unterminated or contains non-string element `{tok}`"
                     ));
                 }
                 return Err(format!(
-                    "[package.metadata.artemis] schema array elements must be strings, found `{tok}`"
+                    "{CONFIG_ERR} array elements must be strings, found `{tok}`"
                 ));
             }
         }
     }
 }
 
-/// Parse the RHS of `schema = ...` from `toml` starting right after `=`.
+/// Parse the value of `schema = ...`, starting right after `=`.
 fn parse_schema_value(input: &str) -> Result<Vec<String>, String> {
     let rest = skip_hws(input);
-    match rest.as_bytes().first().copied() {
-        Some(b'"') => {
-            let (s, after) = parse_basic_string(rest)?;
-            check_line_trailer(after)?;
-            Ok(vec![s])
-        }
-        Some(b'\'') => {
-            let (s, after) = parse_literal_string(rest)?;
-            check_line_trailer(after)?;
-            Ok(vec![s])
-        }
-        Some(b'[') => parse_string_array(&rest[1..]),
-        None | Some(b'\n' | b'\r' | b'#') => Err(
-            "[package.metadata.artemis] schema must be a string or an array of strings, \
-             found empty value"
-                .to_owned(),
-        ),
-        Some(_) => {
-            let line = rest.split(['\n', '\r']).next().unwrap_or(rest).trim_end();
-            Err(format!(
-                "[package.metadata.artemis] schema must be a string or an array of strings, \
-                 found `{line}`"
-            ))
+    if let Some(body) = rest.strip_prefix('"') {
+        let (s, after) = parse_basic_string(body)?;
+        check_line_trailer(after)?;
+        return Ok(vec![non_empty_path(s)?]);
+    }
+    if let Some(body) = rest.strip_prefix('\'') {
+        let (s, after) = parse_literal_string(body)?;
+        check_line_trailer(after)?;
+        return Ok(vec![non_empty_path(s)?]);
+    }
+    if let Some(body) = rest.strip_prefix('[') {
+        return parse_string_array(body);
+    }
+    let line = rest.split(['\n', '\r']).next().unwrap_or(rest).trim_end();
+    if line.is_empty() || line.starts_with('#') {
+        return Err(format!(
+            "{CONFIG_ERR} must be a string or an array of strings, found empty value"
+        ));
+    }
+    Err(format!(
+        "{CONFIG_ERR} must be a string or an array of strings, found `{line}`"
+    ))
+}
+
+/// Parse a TOML key (`a`, `"a"`, `'a'`, or a dotted `a."b".c`), returning
+/// its segments and the input after it. `None` when `s` does not start with
+/// a key.
+fn parse_key(mut s: &str) -> Option<(Vec<String>, &str)> {
+    let mut segments = Vec::new();
+    loop {
+        s = skip_hws(s);
+        let (segment, after) = if let Some(body) = s.strip_prefix('"') {
+            parse_basic_string(body).ok()?
+        } else if let Some(body) = s.strip_prefix('\'') {
+            parse_literal_string(body).ok()?
+        } else {
+            let end = s
+                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-'))
+                .unwrap_or(s.len());
+            if end == 0 {
+                return None;
+            }
+            (s[..end].to_owned(), &s[end..])
+        };
+        segments.push(segment);
+        s = skip_hws(after);
+        match s.strip_prefix('.') {
+            Some(next) => s = next,
+            None => return Some((segments, s)),
         }
     }
 }
 
+/// Skip a TOML basic string (single- or multi-line) starting at its
+/// opening `"`, without interpreting escapes. Unterminated: `""`.
+fn skip_basic_string(s: &str) -> &str {
+    let (body, multi) = match s.strip_prefix("\"\"\"") {
+        Some(body) => (body, true),
+        None => (s.get(1..).unwrap_or(""), false),
+    };
+    let mut chars = body.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            '"' if !multi => return &body[idx + 1..],
+            '"' if body[idx..].starts_with("\"\"\"") => {
+                // Up to two more quotes right before the delimiter are content.
+                let mut end = idx + 3;
+                for _ in 0..2 {
+                    if body[end..].starts_with('"') {
+                        end += 1;
+                    }
+                }
+                return &body[end..];
+            }
+            '\n' if !multi => return &body[idx..],
+            _ => {}
+        }
+    }
+    ""
+}
+
+/// Skip a TOML literal string (single- or multi-line) starting at its
+/// opening `'`. Unterminated: `""`.
+fn skip_literal_string(s: &str) -> &str {
+    if let Some(body) = s.strip_prefix("'''") {
+        return body.find("'''").map_or("", |idx| {
+            let mut end = idx + 3;
+            for _ in 0..2 {
+                if body[end..].starts_with('\'') {
+                    end += 1;
+                }
+            }
+            &body[end..]
+        });
+    }
+    let body = s.get(1..).unwrap_or("");
+    match body.find(['\'', '\n']) {
+        Some(idx) if body[idx..].starts_with('\'') => &body[idx + 1..],
+        Some(idx) => &body[idx..],
+        None => "",
+    }
+}
+
+/// Skip the value of a key other than `schema` (starting right after `=`),
+/// so nothing inside it (multi-line strings and arrays, inline tables, `#`
+/// or `[` inside strings) is mistaken for a key or a table header. Cargo
+/// rejects malformed TOML before any macro runs, so this does not validate:
+/// an unterminated value just ends the scan.
+fn skip_value(s: &str) -> &str {
+    let mut s = skip_hws(s);
+    let mut depth = 0usize;
+    loop {
+        match s.as_bytes().first().copied() {
+            None => return "",
+            Some(b'"') => s = skip_basic_string(s),
+            Some(b'\'') => s = skip_literal_string(s),
+            Some(b'#') if depth > 0 => s = skip_line(s),
+            Some(b'[' | b'{') => {
+                depth += 1;
+                s = &s[1..];
+            }
+            Some(b']' | b'}') if depth > 0 => {
+                depth -= 1;
+                s = &s[1..];
+            }
+            // A scalar (or the rest of the line after a string): the value
+            // ends with the line.
+            Some(_) if depth == 0 => return skip_line(s),
+            Some(_) => {
+                let first = s.chars().next().map_or(1, char::len_utf8);
+                let next = s[first..]
+                    .find(['"', '\'', '#', '[', ']', '{', '}'])
+                    .map_or(s.len(), |idx| idx + first);
+                s = &s[next..];
+            }
+        }
+        if depth == 0 {
+            return skip_line(s);
+        }
+    }
+}
+
+/// Which table the scanner is in: the key paths of a `[table]` prefix
+/// every key below it; keys under `[[array.of.tables]]` (or a malformed
+/// header) never name `package.metadata.artemis.schema`.
+enum TableContext {
+    Table(Vec<String>),
+    Unmatched,
+}
+
 /// The `schema` key of the `[package.metadata.artemis]` table of a
-/// Cargo.toml: a basic or literal string, or a single- or multi-line array of
-/// strings (with `#` comments and trailing commas).
+/// Cargo.toml, read without a TOML crate. The value is a basic (`"..."`,
+/// with escapes) or literal (`'...'`) single-line string, or a single- or
+/// multi-line array of them (with `#` comments and a trailing comma). The
+/// key may also be written as a dotted or quoted key (`artemis.schema = ...`
+/// under `[package.metadata]`). Other keys' values are skipped structurally,
+/// so their strings, multi-line strings, arrays and inline tables cannot be
+/// mistaken for a header or for `schema`.
 ///
 /// ```
 /// use artemis_macros_impl::sdl::parse_crate_config;
@@ -1547,37 +1694,66 @@ fn parse_schema_value(input: &str) -> Result<Vec<String>, String> {
 /// assert_eq!(parse_crate_config("[package]\n").unwrap(), None);
 /// ```
 pub fn parse_crate_config(toml: &str) -> Result<Option<Vec<String>>, String> {
-    let mut in_table = false;
-    let mut offset = 0usize;
-    for raw_line in toml.split_inclusive('\n') {
-        let line_start = offset;
-        offset += raw_line.len();
-        let line = raw_line.trim_end_matches(['\n', '\r']);
-        let leading_ws = line.len() - line.trim_start_matches([' ', '\t']).len();
-        let trimmed = &line[leading_ws..];
-        if trimmed.is_empty() || trimmed.starts_with('#') {
+    let mut table = TableContext::Table(Vec::new());
+    let mut rest = toml;
+    loop {
+        rest = skip_ws_and_comments(rest);
+        if rest.is_empty() {
+            return Ok(None);
+        }
+        if let Some(header) = rest.strip_prefix('[') {
+            let (array, header) = match header.strip_prefix('[') {
+                Some(inner) => (true, inner),
+                None => (false, header),
+            };
+            table = match parse_key(header) {
+                Some((path, after)) if !array && after.starts_with(']') => {
+                    TableContext::Table(path)
+                }
+                Some(_) | None => TableContext::Unmatched,
+            };
+            rest = skip_line(rest);
             continue;
         }
-        if trimmed.starts_with("[[") {
-            in_table = false;
+        let Some((key, after_key)) = parse_key(rest) else {
+            rest = skip_line(rest);
             continue;
-        }
-        if let Some(header) = parse_table_header(trimmed) {
-            in_table = header == "package.metadata.artemis";
+        };
+        let Some(value) = after_key.strip_prefix('=') else {
+            rest = skip_line(rest);
             continue;
+        };
+        let is_schema = match &table {
+            TableContext::Table(prefix) => prefix
+                .iter()
+                .chain(&key)
+                .map(String::as_str)
+                .eq(SCHEMA_KEY_PATH),
+            TableContext::Unmatched => false,
+        };
+        if is_schema {
+            return parse_schema_value(value).map(Some);
         }
-        if !in_table {
-            continue;
-        }
-        if let Some(eq_rel) = trimmed.find('=') {
-            let key = trimmed[..eq_rel].trim();
-            if key == "schema" {
-                let value_start = line_start + leading_ws + eq_rel + 1;
-                return parse_schema_value(&toml[value_start..]).map(Some);
+        let is_artemis_inline_table = match &table {
+            TableContext::Table(prefix) => {
+                skip_hws(value).starts_with('{')
+                    && prefix
+                        .iter()
+                        .chain(&key)
+                        .map(String::as_str)
+                        .eq(SCHEMA_KEY_PATH[..3].iter().copied())
             }
+            TableContext::Unmatched => false,
+        };
+        if is_artemis_inline_table {
+            return Err(
+                "[package.metadata.artemis] must be a `[package.metadata.artemis]` table \
+                 header, not an inline table"
+                    .to_owned(),
+            );
         }
+        rest = skip_value(value);
     }
-    Ok(None)
 }
 
 /// Files of `path`: itself, or every `.graphql` / `.graphqls` / `.gql`
@@ -1641,19 +1817,24 @@ enum SchemaStamp {
 }
 
 impl SchemaStamp {
-    #[deny(clippy::wildcard_enum_match_arm)]
-    fn entries(&self) -> &[(PathBuf, FileStamp)] {
-        match self {
-            Self::FilesOnly(entries) | Self::WithDirectories(entries) => entries,
+    /// The stamp of a collection: `WithDirectories` when any configured path
+    /// was a directory.
+    fn new(saw_dir: bool, entries: Vec<(PathBuf, FileStamp)>) -> Self {
+        if saw_dir {
+            Self::WithDirectories(Arc::from(entries))
+        } else {
+            Self::FilesOnly(Arc::from(entries))
         }
     }
 
-    #[deny(clippy::wildcard_enum_match_arm)]
-    const fn has_directories(&self) -> bool {
-        match self {
-            Self::FilesOnly(_) => false,
-            Self::WithDirectories(_) => true,
-        }
+    /// The stamp of `collected`, or `None` when any file's stamp is unavailable.
+    fn of_collected(collected: &CollectedSchemaFiles) -> Option<Self> {
+        let entries = collected
+            .stamped
+            .iter()
+            .map(|(p, s)| s.map(|fs| (p.clone(), fs)))
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self::new(collected.saw_dir, entries))
     }
 }
 
@@ -1858,20 +2039,14 @@ fn load_cached_with(
         }
     };
 
-    let pre_stamps: Option<Vec<(PathBuf, FileStamp)>> = collected
-        .stamped
-        .iter()
-        .map(|(p, s)| s.map(|fs| (p.clone(), fs)))
-        .collect();
+    let pre_stamp = SchemaStamp::of_collected(&collected);
     if let Some((ref cached_stamp, ref schema)) = cached {
-        let stamp_match = match &pre_stamps {
+        // Equal only when both the variant (files only vs. directories) and
+        // the full sorted enumeration with every file's stamp match, so an
+        // added, removed or renamed file is a mismatch.
+        let stamp_match = match &pre_stamp {
             None => StampMatch::Unavailable,
-            Some(ps)
-                if cached_stamp.has_directories() == collected.saw_dir
-                    && cached_stamp.entries() == ps.as_slice() =>
-            {
-                StampMatch::Matched
-            }
+            Some(ps) if ps == cached_stamp => StampMatch::Matched,
             Some(_) => StampMatch::Mismatched,
         };
         if check_cached_hit(SlotStatus::Ready, stamp_match) == LookupOutcome::Hit {
@@ -1897,48 +2072,37 @@ fn load_cached_with(
     // Post-read stamp verification: only cache if every read file (and for
     // directories, the entire sorted directory enumeration) still has the exact
     // same valid stamps as before reading (prevents TOCTOU pairs, including a
-    // file added or removed concurrently during read).
-    let (post_stamps, post_saw_dir): (Option<Vec<(PathBuf, FileStamp)>>, bool) =
-        if collected.saw_dir {
-            match collect_schema_files(manifest_dir, paths, &mut collect) {
-                Ok(post) => {
-                    let stamps = post
-                        .stamped
-                        .into_iter()
-                        .map(|(p, s)| s.map(|fs| (p, fs)))
-                        .collect();
-                    (stamps, post.saw_dir)
-                }
-                Err(_) => (None, false),
-            }
-        } else {
-            let stamps = collected
-                .stamped
-                .iter()
-                .map(|(p, _)| regular_stat(p).map(|fs| (p.clone(), fs)))
-                .collect();
-            (stamps, false)
-        };
-    let stamps_equal = match (&pre_stamps, &post_stamps) {
-        (Some(pre), Some(post)) => post_saw_dir == collected.saw_dir && pre == post,
-        _ => false,
+    // file added, removed or renamed concurrently during the read).
+    #[deny(clippy::wildcard_enum_match_arm)]
+    let post_stamp = match &pre_stamp {
+        Some(SchemaStamp::WithDirectories(_)) => {
+            collect_schema_files(manifest_dir, paths, &mut collect)
+                .ok()
+                .and_then(|post| SchemaStamp::of_collected(&post))
+        }
+        Some(SchemaStamp::FilesOnly(entries)) => entries
+            .iter()
+            .map(|(p, _)| regular_stat(p).map(|fs| (p.clone(), fs)))
+            .collect::<Option<Vec<_>>>()
+            .map(|post| SchemaStamp::FilesOnly(Arc::from(post))),
+        None => None,
     };
-    let verdict = verify_read_stamp(pre_stamps.is_some(), post_stamps.is_some(), stamps_equal);
+    let verdict = verify_read_stamp(
+        pre_stamp.is_some(),
+        post_stamp.is_some(),
+        pre_stamp == post_stamp,
+    );
 
     let files: Vec<PathBuf> = collected.stamped.into_iter().map(|(p, _)| p).collect();
     let schema = Schema {
         index: Arc::new(index),
         files: Arc::new(files),
     };
-    let (event, payload) = match (verdict, pre_stamps) {
-        (StampVerdict::Consistent, Some(verified)) => {
-            let stamp = if collected.saw_dir {
-                SchemaStamp::WithDirectories(Arc::from(verified))
-            } else {
-                SchemaStamp::FilesOnly(Arc::from(verified))
-            };
-            (CommitEvent::StoreConsistent, Some((stamp, schema.clone())))
-        }
+    let (event, payload) = match (verdict, pre_stamp) {
+        (StampVerdict::Consistent, Some(verified)) => (
+            CommitEvent::StoreConsistent,
+            Some((verified, schema.clone())),
+        ),
         _ => (CommitEvent::StoreUncacheable, None),
     };
     commit_schema_slot(cache, manifest_dir, paths, observed_gen, event, payload);
@@ -2657,6 +2821,160 @@ schema = [
         );
     }
 
+    #[test]
+    fn parse_crate_config_skips_other_keys_values_structurally() {
+        // A nested array element on its own line used to read as a `[table]`
+        // header and silently drop `schema`.
+        let nested_array = "\
+[package.metadata.artemis]
+pairs = [
+  [\"a\", \"b\"]
+]
+schema = \"schema/app.graphql\"
+";
+        assert_eq!(
+            parse_crate_config(nested_array).unwrap(),
+            Some(vec!["schema/app.graphql".to_owned()])
+        );
+
+        // Multi-line strings of other keys may contain `schema = ...` and
+        // `[header]` lines (and up to two quotes before the delimiter).
+        let multi_line_strings = r#"
+[package]
+description = """
+[package.metadata.artemis]
+schema = "evil-basic.graphql"
+"""
+readme = '''
+[package.metadata.artemis]
+schema = 'evil-literal.graphql'
+'''
+
+[package.metadata.artemis]
+notes = """quoted \""" inside"""""
+more = '''x'''''
+schema = "real.graphql"
+"#;
+        assert_eq!(
+            parse_crate_config(multi_line_strings).unwrap(),
+            Some(vec!["real.graphql".to_owned()])
+        );
+
+        // `#`, `[`, `]` and `=` inside other keys' strings, inline tables, and
+        // a multi-line array with comments containing brackets.
+        let tricky = r##"
+[package.metadata.artemis]
+a = "# not a comment [x] schema = 'no'"
+b = { c = "]", d = [1, 2] } # ]
+e = [ # [
+  'f]', "g#",
+]
+schema = ["foo#bar.graphql", 'baz]#.graphql']
+after = "ignored"
+"##;
+        assert_eq!(
+            parse_crate_config(tricky).unwrap(),
+            Some(vec![
+                "foo#bar.graphql".to_owned(),
+                "baz]#.graphql".to_owned()
+            ])
+        );
+
+        // A later table, an array of tables, and a same-named key in another
+        // table never match.
+        assert_eq!(
+            parse_crate_config(
+                "[package.metadata.artemis]\n[package.metadata.other]\nschema = \"x\"\n"
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_crate_config("[[package.metadata.artemis]]\nschema = \"x\"\n").unwrap(),
+            None
+        );
+        assert_eq!(
+            parse_crate_config("schema = \"x\"\n[package.metadata.artemis]\n").unwrap(),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_crate_config_dotted_and_quoted_keys() {
+        let expected = Some(vec!["a.graphql".to_owned()]);
+        for toml in [
+            "[package.metadata]\nartemis.schema = \"a.graphql\"\n",
+            "[package]\nmetadata.artemis.schema = 'a.graphql'\n",
+            "package.metadata.artemis.schema = [\"a.graphql\"]\n",
+            "[ package . metadata . \"artemis\" ]\n\"schema\" = \"a.graphql\"\n",
+            "[package.'metadata'.artemis]\n'schema' = 'a.graphql'\n",
+        ] {
+            assert_eq!(parse_crate_config(toml).unwrap(), expected, "{toml}");
+        }
+
+        // A quoted segment containing a dot is one segment.
+        assert_eq!(
+            parse_crate_config("[\"package.metadata\".artemis]\nschema = \"a\"\n").unwrap(),
+            None
+        );
+
+        // An inline table is reported instead of silently ignored.
+        let err =
+            parse_crate_config("[package.metadata]\nartemis = { schema = \"a\" }\n").unwrap_err();
+        assert!(err.contains("inline table"), "{err}");
+    }
+
+    #[test]
+    fn parse_crate_config_string_escapes_and_empty_paths() {
+        assert_eq!(
+            parse_crate_config(
+                "[package.metadata.artemis]\nschema = \"sch\\u0065ma/\\U0001F600.graphql\"\n"
+            )
+            .unwrap(),
+            Some(vec!["schema/\u{1F600}.graphql".to_owned()])
+        );
+        for bad in [
+            r#"schema = "a\q.graphql""#,
+            r#"schema = "a\u12.graphql""#,
+            r#"schema = "a\uD800.graphql""#,
+        ] {
+            let toml = format!("[package.metadata.artemis]\n{bad}\n");
+            assert!(parse_crate_config(&toml).is_err(), "{bad}");
+        }
+
+        for empty in [r#"schema = """#, "schema = ''", r#"schema = ["a", ""]"#] {
+            let toml = format!("[package.metadata.artemis]\n{empty}\n");
+            let err = parse_crate_config(&toml).unwrap_err();
+            assert!(err.contains("must not be empty"), "{empty}: {err}");
+        }
+
+        for multi in [r#"schema = """a.graphql""""#, "schema = '''a.graphql'''"] {
+            let toml = format!("[package.metadata.artemis]\n{multi}\n");
+            let err = parse_crate_config(&toml).unwrap_err();
+            assert!(err.contains("multi-line"), "{multi}: {err}");
+        }
+    }
+
+    #[test]
+    fn parse_crate_config_never_panics_on_truncated_input() {
+        let full = r#"
+[package.metadata]
+x = ["é", '''ü''', { y = """z""" }, ä] # ä
+[package.metadata.artemis]
+schema = [
+  "a\u00e9.graphql", # é
+  'b/',
+]
+"#;
+        for (idx, _) in full.char_indices() {
+            let _ = parse_crate_config(&full[..idx]);
+        }
+        assert_eq!(
+            parse_crate_config(full).unwrap(),
+            Some(vec!["a\u{e9}.graphql".to_owned(), "b/".to_owned()])
+        );
+    }
+
     struct TempDir(PathBuf);
 
     impl TempDir {
@@ -2756,10 +3074,43 @@ schema = [
         assert!(s5.index.get("Post").is_some());
         assert_eq!(reads.load(Ordering::SeqCst), 8);
 
-        // 7. Removing all SDL files returns an error and invalidates the slot.
-        std::fs::remove_file(schema_dir.join("a.graphql")).unwrap();
-        std::fs::remove_file(&nested_file).unwrap();
+        // 7. Renaming a file (same size and mtime) changes the enumeration.
+        let renamed = schema_dir.join("z.gql");
+        std::fs::rename(schema_dir.join("a.graphql"), &renamed).unwrap();
+        let s6 = load().unwrap();
+        assert!(s6.index.get("Query").is_some());
+        assert!(
+            s6.files.iter().any(|f| f == &renamed),
+            "renamed file not picked up: {:?}",
+            s6.files
+        );
+        assert_eq!(reads.load(Ordering::SeqCst), 10);
+        let _ = load().unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 10, "unchanged after rename");
+
+        // 8. An empty new subdirectory adds no SDL file; one with a file does.
+        let deeper = nested_dir.join("deeper");
+        std::fs::create_dir_all(&deeper).unwrap();
+        let _ = load().unwrap();
+        assert_eq!(reads.load(Ordering::SeqCst), 10);
+        std::fs::write(deeper.join("d.graphql"), "type Deep { x: Int }").unwrap();
+        let s7 = load().unwrap();
+        assert!(s7.index.get("Deep").is_some());
+        assert_eq!(reads.load(Ordering::SeqCst), 13);
+
+        // 9. Deleting a whole nested subdirectory drops its types.
+        std::fs::remove_dir_all(&nested_dir).unwrap();
+        let s8 = load().unwrap();
+        assert!(s8.index.get("Post").is_none());
+        assert!(s8.index.get("Deep").is_none());
+        assert!(s8.index.get("Query").is_some());
+        assert_eq!(reads.load(Ordering::SeqCst), 14);
+
+        // 10. Removing all SDL files returns an error and invalidates the slot.
+        std::fs::remove_file(&renamed).unwrap();
         assert!(load().is_err());
+        let (_, cached) = lookup_schema_slot(&cache, tmp.path(), &paths);
+        assert!(cached.is_none(), "failed load left a cached schema");
     }
 
     #[test]

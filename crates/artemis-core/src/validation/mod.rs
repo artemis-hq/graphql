@@ -117,6 +117,15 @@ impl VisitedPtrs {
 /// selections, and transitively reachable named fragments) does not select
 /// `__schema` or `__type`. `__typename` is always allowed.
 ///
+/// The check matches field names rather than parent types, deliberately:
+/// these meta-fields only exist on the query root type, and user types
+/// cannot declare `__`-prefixed fields (the schema builder rejects them), so
+/// in a validated document every match is introspection on the query root
+/// (directly or through a field returning it). Without validation, a
+/// type-based check could be bypassed: `{ node { ... on Node { __schema } } }`
+/// executes introspection when `node` resolves to the query root object. It
+/// is static, so `@skip` / `@include` do not exempt a selection.
+///
 /// Strictly iterative and cycle-safe (tracks visited fragment pointers) so
 /// cyclic unvalidated documents cannot cause infinite recursion or stack
 /// overflow.

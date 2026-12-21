@@ -125,6 +125,12 @@ repository rather than run as published. Read them with this page in mind.
   `200` labelled `application/graphql-response+json`, which the client may
   not have listed: "200 in the negotiated media type" has no JSON type to
   use there (`crates/artemis-axum/spec/README.md`, M-1).
+- Cargo does not rebuild a crate when a `.graphql` file is only *added* to
+  a configured schema directory: the macros `include_str!` each schema file
+  they read, and a proc macro cannot track a directory on stable Rust. The
+  next build that recompiles the crate picks it up (as does a long-lived
+  proc-macro server such as rust-analyzer's, whose SDL cache re-enumerates
+  directories). Editing, removing or renaming a tracked file does rebuild.
 - The trybuild UI tests fail when `CARGO_TARGET_DIR` is set to a custom
   directory (#24).
 

@@ -398,3 +398,109 @@ fn introspection_disabled_enforced_across_all_entry_points() {
     let first = block_on(stream.next()).expect("first event");
     assert_eq!(first.to_json_string(), r#"{"data":{"ticks":1}}"#);
 }
+
+#[test]
+fn introspection_disabled_allows_typename_in_every_position() {
+    let schema = test_schema();
+    let query = r"
+        { selfQuery { __typename t: __typename ...F ... on Query { __typename } } }
+        fragment F on Query { __typename selfQuery { __typename } }
+    ";
+    let resp = block_on(execute(
+        &schema,
+        ExecutionRequest::new(query).introspection(false),
+    ));
+    assert!(resp.is_ok(), "{}", resp.to_json_string());
+    assert_eq!(
+        resp.data.as_ref().unwrap().to_json_string(),
+        r#"{"selfQuery":{"__typename":"Query","t":"Query","selfQuery":{"__typename":"Query"}}}"#
+    );
+}
+
+#[test]
+fn introspection_disabled_rejects_directive_guarded_selections() {
+    // The guard is static: a `__schema` / `__type` selection is refused even
+    // when `@skip` / `@include` would drop it at execution.
+    let schema = test_schema();
+    for (query, loc) in [
+        (
+            "{ hello __schema @skip(if: true) { types { name } } }",
+            (1, 9),
+        ),
+        (
+            r#"{ hello __type(name: "Query") @include(if: false) { name } }"#,
+            (1, 9),
+        ),
+    ] {
+        let resp = block_on(execute(
+            &schema,
+            ExecutionRequest::new(query).introspection(false),
+        ));
+        assert_introspection_disabled(&resp, Some(loc));
+    }
+}
+
+#[test]
+fn introspection_disabled_reports_every_offending_selection() {
+    let schema = test_schema();
+    let query = "{\n  __schema { types { name } }\n  __type(name: \"Query\") { name }\n}";
+    let resp = block_on(execute(
+        &schema,
+        ExecutionRequest::new(query).introspection(false),
+    ));
+    assert_introspection_disabled(&resp, Some((2, 3)));
+    assert_eq!(resp.errors.len(), 2, "{}", resp.to_json_string());
+    assert_eq!(
+        resp.errors[1].locations,
+        vec![SourceLocation { line: 3, column: 3 }]
+    );
+}
+
+#[test]
+fn introspection_disabled_enforced_on_uninstrumented_entry_points() {
+    let schema = test_schema();
+    let query = "{ __schema { queryType { name } } }";
+    let parsed = artemis_parser::parse_executable(query)
+        .into_result()
+        .expect("valid query");
+
+    let doc_resp = block_on(execute_document(
+        &schema,
+        &parsed,
+        &ExecutionRequest::new("").introspection(false),
+    ));
+    assert_introspection_disabled(&doc_resp, None);
+
+    let doc_unvalidated = block_on(execute_document(
+        &schema,
+        &parsed,
+        &ExecutionRequest::new("")
+            .validate(false)
+            .introspection(false),
+    ));
+    assert_introspection_disabled(&doc_unvalidated, None);
+
+    let Err(inc) = block_on(execute_incremental(
+        &schema,
+        ExecutionRequest::new(query).introspection(false),
+    )) else {
+        panic!("expected introspection error from execute_incremental");
+    };
+    assert_introspection_disabled(&inc, Some((1, 3)));
+
+    let Err(sub) = block_on(subscribe(
+        &schema,
+        ExecutionRequest::new(query).introspection(false),
+    )) else {
+        panic!("expected introspection error from subscribe");
+    };
+    assert_introspection_disabled(&sub, Some((1, 3)));
+
+    // Without the toggle the same document still introspects.
+    let open = block_on(execute_document(
+        &schema,
+        &parsed,
+        &ExecutionRequest::new(""),
+    ));
+    assert!(open.is_ok(), "{}", open.to_json_string());
+}

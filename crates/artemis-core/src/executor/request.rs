@@ -134,8 +134,12 @@ pub struct ExecutionRequest {
     ///
     /// When `false`, any operation selecting `__schema` or `__type` (directly,
     /// aliased, inside inline fragments, or via reachable named fragments) is
-    /// rejected before execution with [`codes::INTROSPECTION_DISABLED`].
-    /// `__typename` is always allowed.
+    /// rejected before execution with [`codes::INTROSPECTION_DISABLED`]
+    /// (one error per offending selection, located at the field, and
+    /// [`RequestOutcome::ValidationFailed`](crate::RequestOutcome::ValidationFailed)).
+    /// Only the selected operation is checked, and the check is static:
+    /// `@skip` / `@include` do not exempt a selection. `__typename` is always
+    /// allowed.
     ///
     /// Enforced across [`super::execute`], [`super::execute_document`],
     /// [`crate::subscribe`], and [`crate::execute_incremental`], including on
