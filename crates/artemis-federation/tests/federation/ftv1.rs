@@ -1900,3 +1900,211 @@ async fn should_trace_field_state_routes_correctly_alongside_other_stateful_fiel
         );
     }
 }
+
+struct PassThroughFieldWrapper;
+
+impl artemis_core::FieldWrapper for PassThroughFieldWrapper {
+    fn wrap_field<'a>(
+        &'a self,
+        ctx: artemis_core::FieldWrapContext<'a>,
+        next: artemis_core::NextField<'a>,
+    ) -> artemis_core::ResolveFuture<'a> {
+        next.resolve(ctx)
+    }
+}
+
+impl artemis_core::Instrumentation for PassThroughFieldWrapper {
+    fn phases(&self) -> artemis_core::InstrumentationPhases {
+        artemis_core::InstrumentationPhases::FIELD
+    }
+
+    fn has_field_callbacks(&self) -> bool {
+        false
+    }
+
+    fn field_wrapper(&self) -> Option<&dyn artemis_core::FieldWrapper> {
+        Some(self)
+    }
+}
+
+/// How long `fast` sleeps before resolving.
+const B8_FAST_SLEEP: std::time::Duration = std::time::Duration::from_millis(5);
+/// Margin `slow` adds on top of the wall time already elapsed at release.
+const B8_SLOW_MARGIN: std::time::Duration = std::time::Duration::from_millis(45);
+
+/// How long `slow` sleeps once released after `fast` finished.
+///
+/// ftv1 times fields with the real clock, so paused tokio time cannot drive
+/// it. Sleeping for everything elapsed since `t0` (taken before `execute`)
+/// plus [`B8_SLOW_MARGIN`] makes `slow >= fast + B8_SLOW_MARGIN` hold however
+/// slowly CI runs: with the fix, `fast`'s end is recorded before `slow` is
+/// released, so `fast <= t0.elapsed()` at release, while `slow` starts before
+/// release and ends after this sleep. Without the fix `fast`'s end waits for
+/// `slow` and `fast` reports about `slow`'s duration.
+fn b8_slow_hold(t0: std::time::Instant) -> std::time::Duration {
+    t0.elapsed() + B8_SLOW_MARGIN
+}
+
+fn b8_nanos(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_nanos()).expect("fits in u64")
+}
+
+/// Task B8: with a `FieldWrapper` installed alongside
+/// `FederatedTracingInstrumentation`, concurrent async sibling fields on an
+/// object (`execute_compiled_fields_wrapped`) record their own
+/// `end_time - start_time` in the decoded `ftv1` protobuf `Trace` rather than
+/// `fast` absorbing `slow`'s batch duration, in both selection orders and both
+/// registration orders.
+#[tokio::test]
+async fn ftv1_with_field_wrapper_records_individual_async_sibling_durations() {
+    use artemis_core::{Instrumentation, SchemaBuilder};
+    use tokio::sync::Notify;
+
+    for (query, expected_keys) in [
+        ("{ fast slow }", ["fast", "slow"]),
+        ("{ slow fast }", ["slow", "fast"]),
+    ] {
+        for ftv1_first in [true, false] {
+            let t0 = std::time::Instant::now();
+            let fast_done = Arc::new(Notify::new());
+            let fast_done_f = Arc::clone(&fast_done);
+            let fast_done_s = Arc::clone(&fast_done);
+
+            let schema = SchemaBuilder::new()
+                .add_sdl("type Query { fast: String! slow: String! }")
+                .async_resolver("Query", "fast", move |_| {
+                    let done = Arc::clone(&fast_done_f);
+                    async move {
+                        tokio::time::sleep(B8_FAST_SLEEP).await;
+                        done.notify_one();
+                        Ok(Value::from("fast-val"))
+                    }
+                })
+                .async_resolver("Query", "slow", move |_| {
+                    let done = Arc::clone(&fast_done_s);
+                    async move {
+                        done.notified().await;
+                        tokio::time::sleep(b8_slow_hold(t0)).await;
+                        Ok(Value::from("slow-val"))
+                    }
+                })
+                .build()
+                .expect("valid schema");
+
+            let ftv1: Arc<dyn Instrumentation> = Arc::new(FederatedTracingInstrumentation::new());
+            let wrapper: Arc<dyn Instrumentation> = Arc::new(PassThroughFieldWrapper);
+            let req = ExecutionRequest::new(query).data(ftv1_headers());
+            let req = if ftv1_first {
+                req.instrumentation(ftv1).instrumentation(wrapper)
+            } else {
+                req.instrumentation(wrapper).instrumentation(ftv1)
+            };
+
+            let resp = execute(&schema, req).await;
+            assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+
+            let obj = resp
+                .data
+                .as_ref()
+                .and_then(Value::as_object)
+                .expect("object data");
+            let actual_keys: Vec<&str> = obj.iter().map(|(k, _)| k.as_str()).collect();
+            assert_eq!(actual_keys.as_slice(), &expected_keys);
+
+            let trace = decode_ftv1(&resp);
+            let root = trace.root.as_ref().expect("root node");
+            let fast_node = find_field(root, "fast");
+            let slow_node = find_field(root, "slow");
+            let fast_dur_ns = fast_node.end_time.saturating_sub(fast_node.start_time);
+            let slow_dur_ns = slow_node.end_time.saturating_sub(slow_node.start_time);
+
+            assert!(
+                fast_node.end_time < slow_node.end_time,
+                "fast end ({}ns) must precede slow end ({}ns) (query={query}, ftv1_first={ftv1_first})",
+                fast_node.end_time,
+                slow_node.end_time
+            );
+            assert!(
+                fast_dur_ns >= b8_nanos(B8_FAST_SLEEP),
+                "fast covers its own sleep: {fast_dur_ns}ns (query={query}, ftv1_first={ftv1_first})"
+            );
+            assert!(
+                slow_dur_ns >= fast_dur_ns + b8_nanos(B8_SLOW_MARGIN),
+                "fast ({fast_dur_ns}ns) must not absorb slow's time ({slow_dur_ns}ns) (query={query}, ftv1_first={ftv1_first})"
+            );
+        }
+    }
+}
+
+/// Companion wrapped list-element path (`execute_list_objects_wrapped`) with
+/// `FederatedTracingInstrumentation` + `FieldWrapper`: each list item's `fast`
+/// field records its own duration rather than its `slow` sibling's.
+#[tokio::test]
+async fn ftv1_with_field_wrapper_records_individual_list_sibling_durations() {
+    use artemis_core::SchemaBuilder;
+
+    let t0 = std::time::Instant::now();
+    // Counts finished `fast` resolvers; `slow` waits for both (a watch never
+    // loses a wakeup, whichever side runs first).
+    let (fast_tx, fast_rx) = tokio::sync::watch::channel(0usize);
+    let fast_tx = Arc::new(fast_tx);
+
+    let schema = SchemaBuilder::new()
+        .add_sdl("type Item { fast: String! slow: String! } type Query { items: [Item!]! }")
+        .sync_resolver("Query", "items", |_| {
+            Ok(Value::List(vec![
+                Value::object([("id", Value::Int(0))]),
+                Value::object([("id", Value::Int(1))]),
+            ]))
+        })
+        .async_resolver("Item", "fast", move |_| {
+            let tx = Arc::clone(&fast_tx);
+            async move {
+                tokio::time::sleep(B8_FAST_SLEEP).await;
+                tx.send_modify(|n| *n += 1);
+                Ok(Value::from("f"))
+            }
+        })
+        .async_resolver("Item", "slow", move |_| {
+            let mut rx = fast_rx.clone();
+            async move {
+                rx.wait_for(|n| *n == 2).await.expect("sender alive");
+                tokio::time::sleep(b8_slow_hold(t0)).await;
+                Ok(Value::from("s"))
+            }
+        })
+        .build()
+        .expect("valid schema");
+
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new("{ items { fast slow } }")
+            .data(ftv1_headers())
+            .instrumentation(Arc::new(FederatedTracingInstrumentation::new()))
+            .instrumentation(Arc::new(PassThroughFieldWrapper)),
+    )
+    .await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+
+    let trace = decode_ftv1(&resp);
+    let items_node = find_field(trace.root.as_ref().expect("root node"), "items");
+    for idx in 0..2u32 {
+        let elem = items_node
+            .child
+            .iter()
+            .find(|c| c.id == Some(ProtoNodeId::Index(idx)))
+            .expect("list element node");
+        let fast_node = find_field(elem, "fast");
+        let slow_node = find_field(elem, "slow");
+        let fast_dur_ns = fast_node.end_time.saturating_sub(fast_node.start_time);
+        let slow_dur_ns = slow_node.end_time.saturating_sub(slow_node.start_time);
+        assert!(
+            fast_dur_ns >= b8_nanos(B8_FAST_SLEEP),
+            "items[{idx}].fast covers its own sleep: {fast_dur_ns}ns"
+        );
+        assert!(
+            slow_dur_ns >= fast_dur_ns + b8_nanos(B8_SLOW_MARGIN),
+            "items[{idx}].fast ({fast_dur_ns}ns) must not absorb items[{idx}].slow's time ({slow_dur_ns}ns)"
+        );
+    }
+}
