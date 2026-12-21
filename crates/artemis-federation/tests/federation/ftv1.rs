@@ -1927,16 +1927,36 @@ impl artemis_core::Instrumentation for PassThroughFieldWrapper {
     }
 }
 
-/// Regression test for Task B8: with a `FieldWrapper` installed alongside
+/// How long `fast` sleeps before resolving.
+const B8_FAST_SLEEP: std::time::Duration = std::time::Duration::from_millis(5);
+/// Margin `slow` adds on top of the wall time already elapsed at release.
+const B8_SLOW_MARGIN: std::time::Duration = std::time::Duration::from_millis(45);
+
+/// How long `slow` sleeps once released after `fast` finished.
+///
+/// ftv1 times fields with the real clock, so paused tokio time cannot drive
+/// it. Sleeping for everything elapsed since `t0` (taken before `execute`)
+/// plus [`B8_SLOW_MARGIN`] makes `slow >= fast + B8_SLOW_MARGIN` hold however
+/// slowly CI runs: with the fix, `fast`'s end is recorded before `slow` is
+/// released, so `fast <= t0.elapsed()` at release, while `slow` starts before
+/// release and ends after this sleep. Without the fix `fast`'s end waits for
+/// `slow` and `fast` reports about `slow`'s duration.
+fn b8_slow_hold(t0: std::time::Instant) -> std::time::Duration {
+    t0.elapsed() + B8_SLOW_MARGIN
+}
+
+fn b8_nanos(d: std::time::Duration) -> u64 {
+    u64::try_from(d.as_nanos()).expect("fits in u64")
+}
+
+/// Task B8: with a `FieldWrapper` installed alongside
 /// `FederatedTracingInstrumentation`, concurrent async sibling fields on an
-/// object (`execute_compiled_fields_wrapped`) must record their own individual
-/// `end_time - start_time` in the decoded `ftv1` protobuf `Trace` (~5 ms for
-/// `fast`, ~50 ms for `slow`) rather than inflating `fast` to `slow`'s batch
-/// duration.
+/// object (`execute_compiled_fields_wrapped`) record their own
+/// `end_time - start_time` in the decoded `ftv1` protobuf `Trace` rather than
+/// `fast` absorbing `slow`'s batch duration, in both selection orders and both
+/// registration orders.
 #[tokio::test]
 async fn ftv1_with_field_wrapper_records_individual_async_sibling_durations() {
-    use std::time::Duration;
-
     use artemis_core::{Instrumentation, SchemaBuilder};
     use tokio::sync::Notify;
 
@@ -1945,6 +1965,7 @@ async fn ftv1_with_field_wrapper_records_individual_async_sibling_durations() {
         ("{ slow fast }", ["slow", "fast"]),
     ] {
         for ftv1_first in [true, false] {
+            let t0 = std::time::Instant::now();
             let fast_done = Arc::new(Notify::new());
             let fast_done_f = Arc::clone(&fast_done);
             let fast_done_s = Arc::clone(&fast_done);
@@ -1954,7 +1975,7 @@ async fn ftv1_with_field_wrapper_records_individual_async_sibling_durations() {
                 .async_resolver("Query", "fast", move |_| {
                     let done = Arc::clone(&fast_done_f);
                     async move {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        tokio::time::sleep(B8_FAST_SLEEP).await;
                         done.notify_one();
                         Ok(Value::from("fast-val"))
                     }
@@ -1963,7 +1984,7 @@ async fn ftv1_with_field_wrapper_records_individual_async_sibling_durations() {
                     let done = Arc::clone(&fast_done_s);
                     async move {
                         done.notified().await;
-                        tokio::time::sleep(Duration::from_millis(45)).await;
+                        tokio::time::sleep(b8_slow_hold(t0)).await;
                         Ok(Value::from("slow-val"))
                     }
                 })
@@ -2004,12 +2025,12 @@ async fn ftv1_with_field_wrapper_records_individual_async_sibling_durations() {
                 slow_node.end_time
             );
             assert!(
-                slow_dur_ns >= 45_000_000,
-                "slow duration ({slow_dur_ns}ns) should be >= 45ms (query={query}, ftv1_first={ftv1_first})"
+                fast_dur_ns >= b8_nanos(B8_FAST_SLEEP),
+                "fast covers its own sleep: {fast_dur_ns}ns (query={query}, ftv1_first={ftv1_first})"
             );
             assert!(
-                slow_dur_ns.saturating_sub(fast_dur_ns) >= 35_000_000,
-                "fast duration ({fast_dur_ns}ns) must be strictly much less than slow ({slow_dur_ns}ns) (query={query}, ftv1_first={ftv1_first})"
+                slow_dur_ns >= fast_dur_ns + b8_nanos(B8_SLOW_MARGIN),
+                "fast ({fast_dur_ns}ns) must not absorb slow's time ({slow_dur_ns}ns) (query={query}, ftv1_first={ftv1_first})"
             );
         }
     }
@@ -2017,19 +2038,16 @@ async fn ftv1_with_field_wrapper_records_individual_async_sibling_durations() {
 
 /// Companion wrapped list-element path (`execute_list_objects_wrapped`) with
 /// `FederatedTracingInstrumentation` + `FieldWrapper`: each list item's `fast`
-/// field records its own ~5 ms duration rather than `slow`'s ~50 ms duration.
+/// field records its own duration rather than its `slow` sibling's.
 #[tokio::test]
 async fn ftv1_with_field_wrapper_records_individual_list_sibling_durations() {
-    use std::time::Duration;
-
     use artemis_core::SchemaBuilder;
-    use tokio::sync::Notify;
 
-    let fast_count = Arc::new(AtomicUsize::new(0));
-    let all_fast_done = Arc::new(Notify::new());
-    let fast_count_r = Arc::clone(&fast_count);
-    let all_fast_done_f = Arc::clone(&all_fast_done);
-    let all_fast_done_s = Arc::clone(&all_fast_done);
+    let t0 = std::time::Instant::now();
+    // Counts finished `fast` resolvers; `slow` waits for both (a watch never
+    // loses a wakeup, whichever side runs first).
+    let (fast_tx, fast_rx) = tokio::sync::watch::channel(0usize);
+    let fast_tx = Arc::new(fast_tx);
 
     let schema = SchemaBuilder::new()
         .add_sdl("type Item { fast: String! slow: String! } type Query { items: [Item!]! }")
@@ -2040,21 +2058,18 @@ async fn ftv1_with_field_wrapper_records_individual_list_sibling_durations() {
             ]))
         })
         .async_resolver("Item", "fast", move |_| {
-            let count = Arc::clone(&fast_count_r);
-            let done = Arc::clone(&all_fast_done_f);
+            let tx = Arc::clone(&fast_tx);
             async move {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                if count.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
-                    done.notify_waiters();
-                }
+                tokio::time::sleep(B8_FAST_SLEEP).await;
+                tx.send_modify(|n| *n += 1);
                 Ok(Value::from("f"))
             }
         })
         .async_resolver("Item", "slow", move |_| {
-            let done = Arc::clone(&all_fast_done_s);
+            let mut rx = fast_rx.clone();
             async move {
-                done.notified().await;
-                tokio::time::sleep(Duration::from_millis(45)).await;
+                rx.wait_for(|n| *n == 2).await.expect("sender alive");
+                tokio::time::sleep(b8_slow_hold(t0)).await;
                 Ok(Value::from("s"))
             }
         })
@@ -2084,8 +2099,12 @@ async fn ftv1_with_field_wrapper_records_individual_list_sibling_durations() {
         let fast_dur_ns = fast_node.end_time.saturating_sub(fast_node.start_time);
         let slow_dur_ns = slow_node.end_time.saturating_sub(slow_node.start_time);
         assert!(
-            slow_dur_ns.saturating_sub(fast_dur_ns) >= 35_000_000,
-            "items[{idx}].fast ({fast_dur_ns}ns) must finish well before items[{idx}].slow ({slow_dur_ns}ns)"
+            fast_dur_ns >= b8_nanos(B8_FAST_SLEEP),
+            "items[{idx}].fast covers its own sleep: {fast_dur_ns}ns"
+        );
+        assert!(
+            slow_dur_ns >= fast_dur_ns + b8_nanos(B8_SLOW_MARGIN),
+            "items[{idx}].fast ({fast_dur_ns}ns) must not absorb items[{idx}].slow's time ({slow_dur_ns}ns)"
         );
     }
 }

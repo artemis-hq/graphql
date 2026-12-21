@@ -5,9 +5,9 @@
 
 use std::any::Any;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use artemis_core::{
     ExecutionRequest, FieldError, FieldInstrumentationContext, FieldTimingInstrumentation,
@@ -153,11 +153,33 @@ async fn field_ends_arrive_when_each_field_completes_with_a_wrapper() {
     assert_fast_ends_first(&run(true).await);
 }
 
+/// How long `fast` sleeps before resolving.
+const FAST_SLEEP: Duration = Duration::from_millis(5);
+/// Margin `slow` adds on top of the wall time already elapsed when `fast`
+/// finished.
+const SLOW_MARGIN: Duration = Duration::from_millis(45);
+
+/// How long `slow` sleeps once released: everything elapsed since `t0` plus
+/// [`SLOW_MARGIN`].
+///
+/// `FieldTimingInstrumentation` (and ftv1) time fields with the real clock,
+/// so paused tokio time cannot drive them. This makes the bounds the tests
+/// assert hold however slowly CI runs, using only the lower bound a real
+/// sleep guarantees: `slow` is released after `fast`'s resolver finished and,
+/// with the fix, after `fast`'s `on_field_end` ran in that same poll, so
+/// `fast`'s recorded duration is at most `t0.elapsed()` at release. `slow`
+/// starts before release and ends after this sleep, so
+/// `slow >= t0.elapsed() + SLOW_MARGIN >= fast + SLOW_MARGIN`. Without the fix
+/// `fast`'s end waits for `slow`, and `fast` reports about `slow`'s duration.
+fn slow_hold(t0: Instant) -> Duration {
+    t0.elapsed() + SLOW_MARGIN
+}
+
 /// `FieldTimingInstrumentation` + `FieldWrapper` simultaneously with concurrent
-/// async siblings (`fast` ~5 ms, `slow` ~50 ms): verifies `fast` records its
-/// own ~5 ms duration (strictly much less than `slow`'s ~50 ms) in both
-/// instrumentation registration orders and both response field orders, while
-/// preserving exact GraphQL `OrderedMap` key ordering.
+/// async siblings: `fast` records its own duration, at least [`SLOW_MARGIN`]
+/// shorter than `slow`'s, in both instrumentation registration orders and both
+/// selection orders (fast before slow, slow before fast), and the response
+/// keeps the selection order whichever sibling resolves first.
 #[tokio::test]
 async fn field_timing_with_field_wrapper_records_individual_sibling_durations() {
     for (query, expected_keys) in [
@@ -165,6 +187,7 @@ async fn field_timing_with_field_wrapper_records_individual_sibling_durations() 
         ("{ slow fast }", ["slow", "fast"]),
     ] {
         for timing_first in [true, false] {
+            let t0 = Instant::now();
             let fast_done = Arc::new(Notify::new());
             let fast_done_fast = Arc::clone(&fast_done);
             let fast_done_slow = Arc::clone(&fast_done);
@@ -174,7 +197,7 @@ async fn field_timing_with_field_wrapper_records_individual_sibling_durations() 
                 .async_resolver("Query", "fast", move |_| {
                     let done = Arc::clone(&fast_done_fast);
                     async move {
-                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        tokio::time::sleep(FAST_SLEEP).await;
                         done.notify_one();
                         Ok(Value::Int(1))
                     }
@@ -183,7 +206,7 @@ async fn field_timing_with_field_wrapper_records_individual_sibling_durations() 
                     let done = Arc::clone(&fast_done_slow);
                     async move {
                         done.notified().await;
-                        tokio::time::sleep(Duration::from_millis(45)).await;
+                        tokio::time::sleep(slow_hold(t0)).await;
                         Ok(Value::Int(2))
                     }
                 })
@@ -204,8 +227,6 @@ async fn field_timing_with_field_wrapper_records_individual_sibling_durations() 
             let resp = execute(&schema, req).await;
             assert!(resp.errors.is_empty(), "{:?}", resp.errors);
 
-            // Response field ordering must match the query's selection order
-            // regardless of which sibling resolved first.
             let obj = resp
                 .data
                 .as_ref()
@@ -230,13 +251,13 @@ async fn field_timing_with_field_wrapper_records_individual_sibling_durations() 
                 .find(|t| t.field_name == "slow")
                 .expect("slow timing");
             assert!(
-                slow_t.duration >= Duration::from_millis(45),
-                "slow should take >= 45ms, got {:?} (query={query}, timing_first={timing_first})",
-                slow_t.duration
+                fast_t.duration >= FAST_SLEEP,
+                "fast covers its own sleep: {:?} (query={query}, timing_first={timing_first})",
+                fast_t.duration
             );
             assert!(
-                slow_t.duration.saturating_sub(fast_t.duration) >= Duration::from_millis(35),
-                "fast ({:?}) must finish well before slow ({:?}) (query={query}, timing_first={timing_first})",
+                slow_t.duration >= fast_t.duration + SLOW_MARGIN,
+                "fast ({:?}) must not absorb slow's time ({:?}) (query={query}, timing_first={timing_first})",
                 fast_t.duration,
                 slow_t.duration
             );
@@ -245,17 +266,16 @@ async fn field_timing_with_field_wrapper_records_individual_sibling_durations() 
 }
 
 /// Companion wrapped list-element path (`execute_list_objects_wrapped` ->
-/// `finish_wrapped_list_async_tail`): verifies `on_field_end` fires
-/// immediately for each fast list-element field while slow list-element
-/// siblings are still pending, with accurate per-path durations and exact
-/// list/field ordering.
+/// `finish_wrapped_list_async_tail`): every item's `fast` records its own
+/// duration while the items' `slow` siblings are still pending, with exact
+/// list and field ordering.
 #[tokio::test]
 async fn wrapped_list_element_siblings_fire_on_field_end_immediately_with_timing() {
-    let fast_count = Arc::new(AtomicUsize::new(0));
-    let all_fast_done = Arc::new(Notify::new());
-    let fast_count_r = Arc::clone(&fast_count);
-    let all_fast_done_f = Arc::clone(&all_fast_done);
-    let all_fast_done_s = Arc::clone(&all_fast_done);
+    let t0 = Instant::now();
+    // Counts finished `fast` resolvers; `slow` waits for both (a watch never
+    // loses a wakeup, whichever side runs first).
+    let (fast_tx, fast_rx) = tokio::sync::watch::channel(0usize);
+    let fast_tx = Arc::new(fast_tx);
 
     let schema = SchemaBuilder::new()
         .add_sdl("type Item { fast: String! slow: String! } type Query { items: [Item!]! }")
@@ -272,13 +292,10 @@ async fn wrapped_list_element_siblings_fire_on_field_end_immediately_with_timing
                 .and_then(|o| o.get("id"))
                 .and_then(Value::as_i64)
                 .unwrap_or(-1);
-            let count = Arc::clone(&fast_count_r);
-            let done = Arc::clone(&all_fast_done_f);
+            let tx = Arc::clone(&fast_tx);
             async move {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-                if count.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
-                    done.notify_waiters();
-                }
+                tokio::time::sleep(FAST_SLEEP).await;
+                tx.send_modify(|n| *n += 1);
                 Ok(Value::from(format!("fast-{id}")))
             }
         })
@@ -289,10 +306,10 @@ async fn wrapped_list_element_siblings_fire_on_field_end_immediately_with_timing
                 .and_then(|o| o.get("id"))
                 .and_then(Value::as_i64)
                 .unwrap_or(-1);
-            let done = Arc::clone(&all_fast_done_s);
+            let mut rx = fast_rx.clone();
             async move {
-                done.notified().await;
-                tokio::time::sleep(Duration::from_millis(45)).await;
+                rx.wait_for(|n| *n == 2).await.expect("sender alive");
+                tokio::time::sleep(slow_hold(t0)).await;
                 Ok(Value::from(format!("slow-{id}")))
             }
         })
@@ -342,9 +359,10 @@ async fn wrapped_list_element_siblings_fire_on_field_end_immediately_with_timing
             .iter()
             .find(|t| t.path == path_for("slow"))
             .expect("slow list-element timing");
+        assert!(fast_t.duration >= FAST_SLEEP, "items[{idx}].fast");
         assert!(
-            slow_t.duration.saturating_sub(fast_t.duration) >= Duration::from_millis(35),
-            "items[{idx}].fast ({:?}) must finish well before items[{idx}].slow ({:?})",
+            slow_t.duration >= fast_t.duration + SLOW_MARGIN,
+            "items[{idx}].fast ({:?}) must not absorb items[{idx}].slow's time ({:?})",
             fast_t.duration,
             slow_t.duration
         );
@@ -585,9 +603,13 @@ async fn wrapped_siblings_hostile_drop_mid_await_never_double_fires_on_field_end
                     .instrumentation(Arc::new(PassThrough)),
             );
             tokio::pin!(exec_fut);
+            // Paused time: the timeout turns a missing end into a failure
+            // instead of a hang.
             tokio::select! {
                 biased;
-                () = fast_ended.notified() => {}
+                r = tokio::time::timeout(Duration::from_secs(1), fast_ended.notified()) => {
+                    r.expect("fast's on_field_end must fire while slow is pending");
+                }
                 _ = &mut exec_fut => panic!("slow sibling is pending forever"),
             }
         }
@@ -628,9 +650,13 @@ async fn wrapped_siblings_hostile_drop_mid_await_never_double_fires_on_field_end
                     .instrumentation(Arc::new(PassThrough)),
             );
             tokio::pin!(exec_fut);
+            // Paused time: the timeout turns a missing end into a failure
+            // instead of a hang.
             tokio::select! {
                 biased;
-                () = fast_ended.notified() => {}
+                r = tokio::time::timeout(Duration::from_secs(1), fast_ended.notified()) => {
+                    r.expect("fast's on_field_end must fire while slow is pending");
+                }
                 _ = &mut exec_fut => panic!("slow list sibling is pending forever"),
             }
         }

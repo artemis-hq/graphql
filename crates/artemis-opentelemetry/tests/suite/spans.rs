@@ -1722,22 +1722,30 @@ fn find_ftv1_field<'a>(
         .unwrap_or_else(|| panic!("missing ftv1 node `{name}` in {:?}", node.children))
 }
 
-/// Regression test for Task B8: combining `OpenTelemetryInstrumentation` with
+/// Task B8: combining `OpenTelemetryInstrumentation` with
 /// `FieldSpans::Resolvers` (which installs a `FieldWrapper`) and
-/// `FederatedTracingInstrumentation` (`ftv1`) in either registration order must
-/// record each concurrent async sibling's individual duration in both the
-/// decoded `ftv1` protobuf `Trace` (~5 ms vs ~50 ms) and the exported
-/// OpenTelemetry field spans.
+/// `FederatedTracingInstrumentation` (`ftv1`) in either registration order
+/// records each concurrent async sibling's own duration in both the decoded
+/// `ftv1` protobuf `Trace` and the exported OpenTelemetry field spans.
+///
+/// Both time fields with the real clock, so `slow`, released once `fast`
+/// finished, sleeps for everything elapsed since `t0` plus `SLOW_MARGIN`:
+/// `fast`'s end is recorded before the release, so `fast <= t0.elapsed()` at
+/// release and `slow >= fast + SLOW_MARGIN` however slowly CI runs.
 #[tokio::test]
 async fn field_spans_resolvers_with_ftv1_records_individual_async_sibling_durations() {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use artemis_server::{
         FEDERATED_TRACING_EXTENSION_KEY, FederatedTracingInstrumentation, FederatedTracingRequest,
         decode_ftv1,
     };
 
+    const FAST_SLEEP: Duration = Duration::from_millis(5);
+    const SLOW_MARGIN: Duration = Duration::from_millis(45);
+
     for otel_first in [true, false] {
+        let t0 = Instant::now();
         let (provider, exporter) = test_tracer();
         let fast_done = Arc::new(Notify::new());
         let fast_done_f = Arc::clone(&fast_done);
@@ -1752,7 +1760,7 @@ async fn field_spans_resolvers_with_ftv1_records_individual_async_sibling_durati
             .query("fast", move |_| {
                 let done = Arc::clone(&fast_done_f);
                 async move {
-                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    tokio::time::sleep(FAST_SLEEP).await;
                     done.notify_one();
                     Ok("fast-val")
                 }
@@ -1761,7 +1769,7 @@ async fn field_spans_resolvers_with_ftv1_records_individual_async_sibling_durati
                 let done = Arc::clone(&fast_done_s);
                 async move {
                     done.notified().await;
-                    tokio::time::sleep(Duration::from_millis(45)).await;
+                    tokio::time::sleep(t0.elapsed() + SLOW_MARGIN).await;
                     Ok("slow-val")
                 }
             });
@@ -1795,10 +1803,11 @@ async fn field_spans_resolvers_with_ftv1_records_individual_async_sibling_durati
         let slow_node = find_ftv1_field(root, "slow");
         let fast_dur_ns = fast_node.end_time.saturating_sub(fast_node.start_time);
         let slow_dur_ns = slow_node.end_time.saturating_sub(slow_node.start_time);
+        let ns = |d: Duration| u64::try_from(d.as_nanos()).expect("fits in u64");
         assert!(fast_node.end_time < slow_node.end_time);
-        assert!(slow_dur_ns >= 45_000_000, "slow={slow_dur_ns}ns");
+        assert!(fast_dur_ns >= ns(FAST_SLEEP), "fast={fast_dur_ns}ns");
         assert!(
-            slow_dur_ns.saturating_sub(fast_dur_ns) >= 35_000_000,
+            slow_dur_ns >= fast_dur_ns + ns(SLOW_MARGIN),
             "otel_first={otel_first}: ftv1 fast ({fast_dur_ns}ns) vs slow ({slow_dur_ns}ns)"
         );
 
@@ -1814,7 +1823,7 @@ async fn field_spans_resolvers_with_ftv1_records_individual_async_sibling_durati
             .duration_since(slow_span.start_time)
             .unwrap_or_default();
         assert!(
-            slow_span_dur.saturating_sub(fast_span_dur) >= Duration::from_millis(35),
+            slow_span_dur >= fast_span_dur + SLOW_MARGIN,
             "otel_first={otel_first}: OTel Query.fast ({fast_span_dur:?}) vs Query.slow ({slow_span_dur:?})"
         );
     }
