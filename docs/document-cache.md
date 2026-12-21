@@ -85,6 +85,65 @@ Bind each `DocumentCache` instance to a single `Schema`: do not pass the same
   rejection (for example an unauthenticated caller failing an introspection
   check) from poisoning the cache for authorized callers.
 
+## Metrics and observers
+
+`DocumentCache::stats()`, `len()`, and `bytes()` are lock-free: they read
+relaxed per-shard and per-thread-stripe atomics without acquiring any shard
+`RwLock`, so polling them never contends with cache hits. Under concurrent
+writes a snapshot may mix values from slightly different moments across
+shards; it is exact once the cache is quiescent.
+
+To export metrics as events happen instead of diffing `stats()` snapshots,
+attach a `DocumentCacheObserver` (re-exported from `artemis_core` and
+`artemis_server`). Every method defaults to a no-op, and a cache without an
+observer pays only one `Option` check per event:
+
+```rust
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use artemis_server::{DocumentCache, DocumentCacheConfig, DocumentCacheObserver, Server};
+
+#[derive(Default)]
+struct CacheMetrics {
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl DocumentCacheObserver for CacheMetrics {
+    fn on_hit(&self) {
+        self.hits.fetch_add(1, Ordering::Relaxed);
+    }
+    fn on_miss(&self) {
+        self.misses.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+let metrics = Arc::new(CacheMetrics::default());
+let cache = Arc::new(DocumentCache::with_config_and_observer(
+    DocumentCacheConfig::new(),
+    Arc::clone(&metrics),
+));
+let server = Server::builder()
+    .sdl("type Query { ok: Boolean! }")
+    .query("ok", |_| Ok(true))
+    .shared_document_cache(cache)
+    .build()
+    .unwrap();
+assert_eq!(server.document_cache().unwrap().stats().hits, 0);
+assert_eq!(metrics.hits.load(Ordering::Relaxed), 0);
+```
+
+Callbacks (`on_hit`, `on_miss`, `on_insert`, `on_evict`,
+`on_reject_too_large`, `on_reject_admission`) run synchronously on the
+calling thread, strictly outside every shard lock and after the cache's own
+counters and occupancy are updated, so an observer may call back into the
+cache (`stats()`, `peek`, even `insert` / `remove` / `clear`) without
+deadlocking. When an insertion evicts residents, `on_evict` fires just before
+that insertion's `on_insert`. Explicit `remove` / `remove_by_sha256` and
+`clear()` do not invoke callbacks. Use `DocumentCache::with_shared_observer`
+to attach an existing `Arc<dyn DocumentCacheObserver>` without re-wrapping it.
+
 ## Rule for request-dependent validation hooks
 
 Skipping validation on a cache hit is only safe for rules whose outcome depends

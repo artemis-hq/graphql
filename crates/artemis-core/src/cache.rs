@@ -48,8 +48,10 @@ use std::collections::hash_map::RandomState;
 use std::fmt;
 use std::hash::BuildHasher;
 use std::mem;
+use std::ops::{Deref, DerefMut};
+use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use artemis_parser as ast;
 
@@ -249,11 +251,27 @@ pub struct DocumentCacheStats {
 /// [`DocumentCache::with_observer`] or
 /// [`DocumentCache::with_config_and_observer`].
 ///
+/// # Lock discipline and ordering
+///
 /// Every callback is invoked strictly **outside** all internal shard
 /// [`RwLock`] guards and after the corresponding cache counters and occupancy
 /// have been updated, so observers may safely call [`DocumentCache::stats`],
-/// [`DocumentCache::len`], [`DocumentCache::bytes`], or even
-/// [`DocumentCache::peek`] without deadlocking.
+/// [`DocumentCache::len`], [`DocumentCache::bytes`], [`DocumentCache::peek`],
+/// or even mutate the cache ([`DocumentCache::insert`],
+/// [`DocumentCache::remove`], [`DocumentCache::clear`]) without deadlocking.
+///
+/// - When an insertion evicts residents, [`Self::on_evict`] fires immediately
+///   before the [`Self::on_insert`] for that same insertion.
+/// - Explicit removals ([`DocumentCache::remove`],
+///   [`DocumentCache::remove_by_sha256`]) and [`DocumentCache::clear`] do not
+///   invoke any callback (and are not counted as evictions); read
+///   [`DocumentCache::len`] / [`DocumentCache::bytes`] for live occupancy.
+/// - Callbacks run synchronously on the calling thread and may run
+///   concurrently from many threads; their order across threads is not
+///   linearized with [`DocumentCache::stats`] snapshots.
+/// - Because no lock is held, a panicking callback propagates to the caller
+///   without poisoning any shard, and the cache's own state and counters
+///   already reflect the completed operation.
 ///
 /// All methods default to no-ops; implement only the events you need.
 pub trait DocumentCacheObserver: Send + Sync + 'static {
@@ -389,7 +407,29 @@ pub struct DocumentCache {
     max_cacheable_bytes: usize,
     hasher: FastKeyedHasher,
     storage: CacheStorage,
-    observer: Option<Arc<dyn DocumentCacheObserver>>,
+    observer: Option<SharedObserver>,
+}
+
+/// Attached [`DocumentCacheObserver`] handle.
+///
+/// `dyn DocumentCacheObserver` is not [`RefUnwindSafe`], which would otherwise
+/// strip [`UnwindSafe`] / [`RefUnwindSafe`] from [`DocumentCache`] itself.
+/// Asserting unwind safety here is sound for the cache: callbacks only ever run
+/// after the cache's own state and counters are fully updated and outside every
+/// shard lock, so an observer panic can never expose a torn cache state, and
+/// the cache never hands the observer back out.
+struct SharedObserver(Arc<dyn DocumentCacheObserver>);
+
+impl UnwindSafe for SharedObserver {}
+impl RefUnwindSafe for SharedObserver {}
+
+impl Deref for SharedObserver {
+    type Target = dyn DocumentCacheObserver;
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &*self.0
+    }
 }
 
 impl Default for DocumentCache {
@@ -465,13 +505,25 @@ impl DocumentCache {
         }
     }
 
-    /// Attach a [`DocumentCacheObserver`] to receive cache lifecycle events.
+    /// Attach a [`DocumentCacheObserver`] to receive cache lifecycle events,
+    /// replacing any previously attached observer.
     ///
     /// Callbacks are invoked outside all internal shard locks so observers can
     /// safely call [`Self::stats`], [`Self::len`], or [`Self::bytes`] without
-    /// deadlocking.
-    pub fn with_observer(mut self, observer: impl DocumentCacheObserver) -> Self {
-        self.observer = Some(Arc::new(observer));
+    /// deadlocking. The observer is moved into a new [`Arc`]; to attach an
+    /// already shared `Arc<dyn DocumentCacheObserver>` without an extra layer
+    /// of indirection, use [`Self::with_shared_observer`].
+    pub fn with_observer(self, observer: impl DocumentCacheObserver) -> Self {
+        self.with_shared_observer(Arc::new(observer))
+    }
+
+    /// Attach an already shared [`DocumentCacheObserver`], replacing any
+    /// previously attached observer.
+    ///
+    /// Unlike [`Self::with_observer`], this stores `observer` as is, so each
+    /// callback costs a single dynamic dispatch.
+    pub fn with_shared_observer(mut self, observer: Arc<dyn DocumentCacheObserver>) -> Self {
+        self.observer = Some(SharedObserver(observer));
         self
     }
 
@@ -1053,10 +1105,10 @@ const fn folded_multiply(x: u64, y: u64) -> u64 {
 struct CacheShard {
     inner: RwLock<ShardState>,
     /// Lock-free mirror of `ShardState::len`, updated exclusively while holding
-    /// the shard write lock via [`Self::write_with`].
+    /// the shard write lock by [`ShardWriteGuard`]'s `Drop`.
     len: AtomicUsize,
     /// Lock-free mirror of `ShardState::bytes`, updated exclusively while
-    /// holding the shard write lock via [`Self::write_with`].
+    /// holding the shard write lock by [`ShardWriteGuard`]'s `Drop`.
     bytes: AtomicUsize,
     insertions: AtomicU64,
     evictions: AtomicU64,
@@ -1080,33 +1132,80 @@ impl CacheShard {
     }
 
     #[inline]
-    fn read(&self) -> std::sync::RwLockReadGuard<'_, ShardState> {
-        self.inner
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn read(&self) -> RwLockReadGuard<'_, ShardState> {
+        self.inner.read().unwrap_or_else(PoisonError::into_inner)
     }
 
+    /// Acquire the shard write lock (recovering from poisoning).
+    ///
+    /// The returned [`ShardWriteGuard`] is the only way to obtain `&mut
+    /// ShardState`, and it re-mirrors `len` / `bytes` into the lock-free
+    /// atomics when dropped, so the mirrors can never drift from the table.
     #[inline]
-    fn write(&self) -> std::sync::RwLockWriteGuard<'_, ShardState> {
-        self.inner
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    fn write(&self) -> ShardWriteGuard<'_> {
+        ShardWriteGuard {
+            shard: self,
+            guard: self.inner.write().unwrap_or_else(PoisonError::into_inner),
+        }
     }
 
-    /// Execute a write-lock mutation on this shard and mirror `state.len` and
-    /// `state.bytes` into the shard's lock-free atomics before releasing the
-    /// write lock.
+    /// Execute a write-lock mutation on this shard, mirroring `state.len` and
+    /// `state.bytes` into the shard's lock-free atomics before the write lock
+    /// is released (even if `f` panics).
     #[inline]
     fn write_with<R>(&self, f: impl FnOnce(&mut ShardState) -> R) -> R {
         let mut guard = self.write();
-        let result = f(&mut guard);
-        if self.len.load(Ordering::Relaxed) != guard.len {
-            self.len.store(guard.len, Ordering::Relaxed);
+        f(&mut guard)
+    }
+
+    /// Mirror `state.len` / `state.bytes` into the lock-free atomics, skipping
+    /// stores when unchanged to avoid dirtying the shard cache line.
+    #[inline]
+    fn sync_occupancy(&self, state: &ShardState) {
+        if self.len.load(Ordering::Relaxed) != state.len {
+            self.len.store(state.len, Ordering::Relaxed);
         }
-        if self.bytes.load(Ordering::Relaxed) != guard.bytes {
-            self.bytes.store(guard.bytes, Ordering::Relaxed);
+        if self.bytes.load(Ordering::Relaxed) != state.bytes {
+            self.bytes.store(state.bytes, Ordering::Relaxed);
         }
-        result
+    }
+}
+
+/// Exclusive shard write guard that mirrors `ShardState::{len, bytes}` into the
+/// shard's lock-free atomics on drop, *before* the inner [`RwLockWriteGuard`]
+/// releases the lock.
+///
+/// Because the sync runs in [`Drop`], it also runs while unwinding from a
+/// panicking mutation, so lock-free [`DocumentCache::stats`] /
+/// [`DocumentCache::len`] / [`DocumentCache::bytes`] always equal the exact
+/// table occupancy whenever no writer holds the shard lock, including after
+/// poison recovery.
+struct ShardWriteGuard<'a> {
+    shard: &'a CacheShard,
+    guard: RwLockWriteGuard<'a, ShardState>,
+}
+
+impl Deref for ShardWriteGuard<'_> {
+    type Target = ShardState;
+
+    #[inline]
+    fn deref(&self) -> &ShardState {
+        &self.guard
+    }
+}
+
+impl DerefMut for ShardWriteGuard<'_> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut ShardState {
+        &mut self.guard
+    }
+}
+
+impl Drop for ShardWriteGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        // Fields drop after this body, so the lock is still held here.
+        self.shard.sync_occupancy(&self.guard);
     }
 }
 
@@ -2674,16 +2773,21 @@ mod tests {
     #[test]
     fn lock_free_stats_multi_shard_exact_across_mutations_and_clear() {
         let doc_a = Arc::new(ast::parse("{ a }").into_result().unwrap());
+        // Two shards of 64 entries / 4096 bytes each: even if hash routing
+        // sends all 48 keys (1,608 bytes total) to one shard, every insert is
+        // admitted cold, so the test never depends on the random hash seed.
         let multi = DocumentCache::with_config(
             DocumentCacheConfig::new()
-                .max_entries(64)
-                .max_bytes(4096)
-                .max_document_bytes(256),
+                .max_entries(128)
+                .max_bytes(8192)
+                .max_document_bytes(4096),
         );
-        assert!(multi.shards().len() >= 2);
+        assert_eq!(multi.shards().len(), 2);
         for i in 0..48u8 {
             assert!(multi.insert_by_sha256([i; 32], usize::from(i) + 10, Arc::clone(&doc_a)));
         }
+        assert_eq!(multi.len(), 48);
+        assert_eq!(multi.bytes(), (10..58).sum::<usize>());
         assert_atomic_occupancy_exact(&multi);
         for i in (0..48u8).step_by(3) {
             assert!(multi.remove_by_sha256(&[i; 32]).is_some());
@@ -2720,8 +2824,14 @@ mod tests {
                     start.wait();
                     let mut n = 0usize;
                     while !done.load(Ordering::Acquire) {
+                        // Each per-shard mirror read is a value its shard held
+                        // under the lock, so even torn cross-shard sums stay
+                        // within the global bounds.
                         let st = cache.stats();
-                        let _ = (st.entries, st.bytes, cache.len(), cache.bytes());
+                        assert!(st.entries <= cfg.max_entries, "{st:?}");
+                        assert!(st.bytes <= cfg.max_bytes, "{st:?}");
+                        assert!(cache.len() <= cfg.max_entries);
+                        assert!(cache.bytes() <= cfg.max_bytes);
                         n += 1;
                     }
                     reads.fetch_add(n, Ordering::Relaxed);
@@ -2811,12 +2921,19 @@ mod tests {
             self.cache.set(cache).expect("bind cache once");
         }
 
-        fn check_reentrant(&self) {
+        /// Re-enter the cache from inside a callback and check (in these
+        /// single-threaded tests) that the counter for the event being
+        /// reported was already updated before the callback fired.
+        fn check_reentrant(&self, counter_matches: impl FnOnce(&DocumentCacheStats) -> bool) {
             if let Some(cache) = self.cache.get() {
                 let st = cache.stats();
-                let _ = (st.entries, st.bytes, cache.len(), cache.bytes());
-                // Also call `peek` (which acquires a shard read lock) to prove
-                // no shard write lock is held during the callback.
+                assert!(
+                    counter_matches(&st),
+                    "callback fired before its stats counter was updated: {st:?}"
+                );
+                // Takes a read lock on every shard: proves no shard write lock
+                // is held across the callback and occupancy is already exact.
+                assert_atomic_occupancy_exact(cache);
                 let _ = cache.peek("{ probe }");
                 self.reentrant_stats_calls.fetch_add(1, Ordering::Relaxed);
             }
@@ -2825,42 +2942,47 @@ mod tests {
 
     impl DocumentCacheObserver for RecordingObserver {
         fn on_hit(&self) {
-            self.hits.fetch_add(1, Ordering::Relaxed);
-            self.check_reentrant();
+            let n = self.hits.fetch_add(1, Ordering::Relaxed) + 1;
+            self.check_reentrant(|st| st.hits == n);
         }
 
         fn on_miss(&self) {
-            self.misses.fetch_add(1, Ordering::Relaxed);
-            self.check_reentrant();
+            let n = self.misses.fetch_add(1, Ordering::Relaxed) + 1;
+            self.check_reentrant(|st| st.misses == n);
         }
 
         fn on_insert(&self, doc_bytes: usize) {
-            self.inserts.fetch_add(1, Ordering::Relaxed);
+            let n = self.inserts.fetch_add(1, Ordering::Relaxed) + 1;
             self.insert_bytes.fetch_add(doc_bytes, Ordering::Relaxed);
-            self.check_reentrant();
+            self.check_reentrant(|st| st.insertions == n);
         }
 
         fn on_evict(&self, evicted_count: usize, evicted_bytes: usize) {
             self.evict_calls.fetch_add(1, Ordering::Relaxed);
-            self.evicted_entries
-                .fetch_add(evicted_count as u64, Ordering::Relaxed);
+            let n = self
+                .evicted_entries
+                .fetch_add(evicted_count as u64, Ordering::Relaxed)
+                + evicted_count as u64;
             self.evicted_bytes
                 .fetch_add(evicted_bytes, Ordering::Relaxed);
-            self.check_reentrant();
+            // `on_evict` precedes `on_insert` for the same admission, whose
+            // `insertions` counter is already bumped.
+            let inserts = self.inserts.load(Ordering::Relaxed);
+            self.check_reentrant(|st| st.evictions == n && st.insertions == inserts + 1);
         }
 
         fn on_reject_too_large(&self, doc_bytes: usize) {
-            self.reject_too_large.fetch_add(1, Ordering::Relaxed);
+            let n = self.reject_too_large.fetch_add(1, Ordering::Relaxed) + 1;
             self.reject_too_large_bytes
                 .fetch_add(doc_bytes, Ordering::Relaxed);
-            self.check_reentrant();
+            self.check_reentrant(|st| st.rejected_too_large == n);
         }
 
         fn on_reject_admission(&self, doc_bytes: usize) {
-            self.reject_admission.fetch_add(1, Ordering::Relaxed);
+            let n = self.reject_admission.fetch_add(1, Ordering::Relaxed) + 1;
             self.reject_admission_bytes
                 .fetch_add(doc_bytes, Ordering::Relaxed);
-            self.check_reentrant();
+            self.check_reentrant(|st| st.rejected_by_admission == n);
         }
     }
 
@@ -2969,10 +3091,25 @@ mod tests {
 
         // Object safety + default no-op impls + `with_observer` builder.
         let dyn_obs: Arc<dyn DocumentCacheObserver> = Arc::new(NoopObserver);
-        let cache_dyn = DocumentCache::new().with_observer(dyn_obs);
+        let cache_dyn = DocumentCache::new().with_observer(Arc::clone(&dyn_obs));
         assert!(format!("{cache_dyn:?}").contains("observed: true"));
         assert!(cache_dyn.insert("{ a }", Arc::clone(&doc)));
         assert!(cache_dyn.get("{ a }").is_some());
+
+        // `with_shared_observer` stores the given `Arc` as is (no re-wrap).
+        let shared = DocumentCache::new().with_shared_observer(Arc::clone(&dyn_obs));
+        let stored = &shared.observer.as_ref().expect("observer attached").0;
+        assert!(Arc::ptr_eq(stored, &dyn_obs));
+
+        // Re-attaching replaces the previous observer.
+        let first = Arc::new(RecordingObserver::default());
+        let second = Arc::new(RecordingObserver::default());
+        let replaced = DocumentCache::new()
+            .with_observer(Arc::clone(&first))
+            .with_observer(Arc::clone(&second));
+        assert!(replaced.get("{ a }").is_none());
+        assert_eq!(first.misses.load(Ordering::Relaxed), 0);
+        assert_eq!(second.misses.load(Ordering::Relaxed), 1);
 
         // Disabled cache fires on_miss, on_reject_admission, and on_reject_too_large.
         let obs = Arc::new(RecordingObserver::default());
@@ -3026,6 +3163,325 @@ mod tests {
         assert_eq!(st.misses, 1);
         assert_eq!(st.insertions, 1);
         assert_eq!(st.rejected_too_large, 1);
+        assert_atomic_occupancy_exact(&cache);
+    }
+
+    #[test]
+    fn document_cache_keeps_send_sync_and_unwind_safety_with_observer() {
+        const fn assert_auto<T: Send + Sync + UnwindSafe + RefUnwindSafe>() {}
+        assert_auto::<DocumentCache>();
+        assert_auto::<Arc<DocumentCache>>();
+    }
+
+    #[test]
+    fn panicking_shard_mutation_still_syncs_occupancy_mirrors() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let doc = Arc::new(ast::parse("{ a }").into_result().unwrap());
+        let cache = DocumentCache::with_config(
+            DocumentCacheConfig::new()
+                .max_entries(8)
+                .max_bytes(100)
+                .max_document_bytes(50),
+        );
+        assert_eq!(cache.shards().len(), 1);
+        for i in 1..=3u8 {
+            assert!(cache.insert_by_sha256([i; 32], 10, Arc::clone(&doc)));
+        }
+        assert_atomic_occupancy_exact(&cache);
+
+        // A mutation that removes an entry and then panics while holding the
+        // write lock: the mirrors must still reflect the removal.
+        let shard = &cache.shards()[0];
+        let key_hash = cache.hasher.hash_sha256(&[2; 32]);
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            shard.write_with(|state| {
+                let idx = state.find_sha256_idx(key_hash, &[2; 32]).unwrap();
+                assert!(state.remove_at(idx).is_some());
+                panic!("injected panic mid-mutation");
+            })
+        }));
+        assert!(panicked.is_err());
+        assert!(shard.inner.is_poisoned());
+        assert_eq!(cache.len(), 2);
+        assert_eq!(cache.bytes(), 20);
+        assert_atomic_occupancy_exact(&cache);
+
+        // Poison recovery: subsequent inserts, updates, removals, and clear()
+        // keep the mirrors exact.
+        assert!(cache.peek_by_sha256(&[2; 32]).is_none());
+        assert!(cache.insert_by_sha256([4; 32], 15, Arc::clone(&doc)));
+        assert!(cache.insert_by_sha256([1; 32], 5, Arc::clone(&doc)));
+        assert_atomic_occupancy_exact(&cache);
+        assert!(cache.remove_by_sha256(&[3; 32]).is_some());
+        assert_atomic_occupancy_exact(&cache);
+        cache.clear();
+        assert_eq!(cache.len(), 0);
+        assert_atomic_occupancy_exact(&cache);
+    }
+
+    /// Observer that mutates the cache from inside its own callbacks (insert,
+    /// remove, clear, lookups) with a depth guard against unbounded recursion.
+    #[derive(Default)]
+    struct MutatingObserver {
+        cache: std::sync::OnceLock<Arc<DocumentCache>>,
+        depth: AtomicUsize,
+        reentered: AtomicUsize,
+    }
+
+    impl MutatingObserver {
+        fn reenter(&self, f: impl FnOnce(&DocumentCache)) {
+            let Some(cache) = self.cache.get() else {
+                return;
+            };
+            if self.depth.fetch_add(1, Ordering::Relaxed) == 0 {
+                f(cache);
+                self.reentered.fetch_add(1, Ordering::Relaxed);
+            }
+            self.depth.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
+    impl DocumentCacheObserver for MutatingObserver {
+        fn on_hit(&self) {
+            self.reenter(|c| {
+                let _ = c.remove_by_sha256(&[0xEE; 32]);
+            });
+        }
+
+        fn on_miss(&self) {
+            self.reenter(|c| {
+                let doc = Arc::new(ast::parse("{ m }").into_result().unwrap());
+                c.insert_by_sha256([0xEE; 32], 3, doc);
+            });
+        }
+
+        fn on_insert(&self, _doc_bytes: usize) {
+            self.reenter(|c| {
+                let _ = c.get_by_sha256(&[0xEE; 32]);
+                let _ = c.stats();
+            });
+        }
+
+        fn on_evict(&self, _evicted_count: usize, _evicted_bytes: usize) {
+            self.reenter(DocumentCache::clear);
+        }
+
+        fn on_reject_too_large(&self, _doc_bytes: usize) {
+            self.reenter(DocumentCache::clear);
+        }
+
+        fn on_reject_admission(&self, _doc_bytes: usize) {
+            self.reenter(|c| {
+                let _ = c.remove("{ nothing }");
+            });
+        }
+    }
+
+    #[test]
+    fn observer_can_mutate_cache_reentrantly_without_deadlock() {
+        let doc = Arc::new(ast::parse("{ a }").into_result().unwrap());
+        let obs = Arc::new(MutatingObserver::default());
+        let cache = Arc::new(DocumentCache::with_config_and_observer(
+            DocumentCacheConfig::new()
+                .max_entries(3)
+                .max_bytes(40)
+                .max_document_bytes(30),
+            Arc::clone(&obs),
+        ));
+        obs.cache.set(Arc::clone(&cache)).ok().unwrap();
+
+        // Miss -> observer inserts 0xEE (whose on_insert is suppressed by the
+        // depth guard).
+        assert!(cache.get_by_sha256(&[1; 32]).is_none());
+        assert!(cache.peek_by_sha256(&[0xEE; 32]).is_some());
+        // Insert -> observer performs a nested lookup + stats().
+        assert!(cache.insert_by_sha256([1; 32], 10, Arc::clone(&doc)));
+        // Hit -> observer removes 0xEE.
+        assert!(cache.get_by_sha256(&[1; 32]).is_some());
+        assert!(cache.peek_by_sha256(&[0xEE; 32]).is_none());
+        assert_atomic_occupancy_exact(&cache);
+
+        // Fill, then force admission rejections and an eviction (observer
+        // clears the cache from inside on_evict).
+        assert!(cache.insert_by_sha256([2; 32], 10, Arc::clone(&doc)));
+        assert!(cache.insert_by_sha256([3; 32], 10, Arc::clone(&doc)));
+        let mut admitted = false;
+        for _ in 0..8 {
+            if cache.insert_by_sha256([4; 32], 25, Arc::clone(&doc)) {
+                admitted = true;
+                break;
+            }
+        }
+        assert!(admitted);
+        assert!(cache.stats().evictions >= 1);
+        // on_evict cleared the cache before on_insert of key 4 fired, so the
+        // admitted key was cleared too.
+        assert!(cache.is_empty());
+        assert_atomic_occupancy_exact(&cache);
+
+        // Too large -> observer clears from inside the gate rejection.
+        assert!(cache.insert_by_sha256([5; 32], 10, Arc::clone(&doc)));
+        assert!(!cache.insert_by_sha256([6; 32], 31, Arc::clone(&doc)));
+        assert!(cache.is_empty());
+        assert_atomic_occupancy_exact(&cache);
+        assert!(obs.reentered.load(Ordering::Relaxed) >= 6);
+        assert_eq!(obs.depth.load(Ordering::Relaxed), 0);
+    }
+
+    #[test]
+    fn panicking_observer_never_poisons_shards_or_tears_counters() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        struct PanicOnInsert;
+        impl DocumentCacheObserver for PanicOnInsert {
+            fn on_insert(&self, _doc_bytes: usize) {
+                panic!("observer panic");
+            }
+        }
+
+        let doc = Arc::new(ast::parse("{ a }").into_result().unwrap());
+        let cache = DocumentCache::with_config_and_observer(
+            DocumentCacheConfig::new().max_entries(4).max_bytes(100),
+            PanicOnInsert,
+        );
+        let r = catch_unwind(AssertUnwindSafe(|| {
+            cache.insert_by_sha256([1; 32], 10, Arc::clone(&doc))
+        }));
+        assert!(r.is_err());
+        // The insert completed before the callback: entry, counters, and
+        // occupancy are all in place, and no shard lock was poisoned.
+        assert!(cache.shards().iter().all(|s| !s.inner.is_poisoned()));
+        assert!(cache.peek_by_sha256(&[1; 32]).is_some());
+        let st = cache.stats();
+        assert_eq!(st.insertions, 1);
+        assert_eq!(st.entries, 1);
+        assert_eq!(st.bytes, 10);
+        assert_atomic_occupancy_exact(&cache);
+        assert!(cache.get_by_sha256(&[1; 32]).is_some());
+    }
+
+    /// Thread-safe counting observer that re-enters `stats()` / `len()` /
+    /// `bytes()` and a shard read lock (`peek`) from every callback.
+    #[derive(Default)]
+    struct ConcurrentCountingObserver {
+        cache: std::sync::OnceLock<Arc<DocumentCache>>,
+        hits: AtomicU64,
+        misses: AtomicU64,
+        inserts: AtomicU64,
+        evicted: AtomicU64,
+        reject_too_large: AtomicU64,
+        reject_admission: AtomicU64,
+    }
+
+    impl ConcurrentCountingObserver {
+        fn reenter(&self) {
+            if let Some(cache) = self.cache.get() {
+                let st = cache.stats();
+                assert!(st.entries <= cache.config().max_entries);
+                assert!(st.bytes <= cache.config().max_bytes);
+                let _ = (cache.len(), cache.bytes(), cache.peek("{ probe }"));
+            }
+        }
+    }
+
+    impl DocumentCacheObserver for ConcurrentCountingObserver {
+        fn on_hit(&self) {
+            self.hits.fetch_add(1, Ordering::Relaxed);
+            self.reenter();
+        }
+        fn on_miss(&self) {
+            self.misses.fetch_add(1, Ordering::Relaxed);
+            self.reenter();
+        }
+        fn on_insert(&self, _doc_bytes: usize) {
+            self.inserts.fetch_add(1, Ordering::Relaxed);
+            self.reenter();
+        }
+        fn on_evict(&self, evicted_count: usize, _evicted_bytes: usize) {
+            self.evicted
+                .fetch_add(evicted_count as u64, Ordering::Relaxed);
+            self.reenter();
+        }
+        fn on_reject_too_large(&self, _doc_bytes: usize) {
+            self.reject_too_large.fetch_add(1, Ordering::Relaxed);
+            self.reenter();
+        }
+        fn on_reject_admission(&self, _doc_bytes: usize) {
+            self.reject_admission.fetch_add(1, Ordering::Relaxed);
+            self.reenter();
+        }
+    }
+
+    #[test]
+    fn concurrent_observer_counts_converge_exactly_to_stats() {
+        use std::sync::Barrier;
+        use std::thread;
+
+        let cfg = DocumentCacheConfig::new()
+            .max_entries(48)
+            .max_bytes(1024)
+            .max_document_bytes(96);
+        let obs = Arc::new(ConcurrentCountingObserver::default());
+        let cache = Arc::new(DocumentCache::with_config_and_observer(
+            cfg,
+            Arc::clone(&obs),
+        ));
+        obs.cache.set(Arc::clone(&cache)).ok().unwrap();
+        let doc = Arc::new(ast::parse("{ field }").into_result().unwrap());
+        let start = Barrier::new(4);
+
+        thread::scope(|s| {
+            for tid in 0..4u64 {
+                let cache = &cache;
+                let doc = &doc;
+                let start = &start;
+                s.spawn(move || {
+                    start.wait();
+                    let mut rng = 0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(tid + 1);
+                    for step in 0..2_000u32 {
+                        rng ^= rng << 13;
+                        rng ^= rng >> 7;
+                        rng ^= rng << 17;
+                        let key_id = u8::try_from(rng % 80).unwrap();
+                        let digest = [key_id; 32];
+                        // Includes oversize weights (> 96) to hit rejections.
+                        let weight = usize::try_from((rng >> 8) % 110).unwrap() + 1;
+                        match step % 6 {
+                            0..=2 => {
+                                cache.insert_by_sha256(digest, weight, Arc::clone(doc));
+                            }
+                            3 | 4 => {
+                                let _ = cache.get_by_sha256(&digest);
+                            }
+                            _ => {
+                                if step % 500 == 5 && tid == 1 {
+                                    cache.clear();
+                                } else {
+                                    let _ = cache.remove_by_sha256(&digest);
+                                }
+                            }
+                        }
+                    }
+                });
+            }
+        });
+
+        let st = cache.stats();
+        assert_eq!(obs.hits.load(Ordering::Relaxed), st.hits);
+        assert_eq!(obs.misses.load(Ordering::Relaxed), st.misses);
+        assert_eq!(obs.inserts.load(Ordering::Relaxed), st.insertions);
+        assert_eq!(obs.evicted.load(Ordering::Relaxed), st.evictions);
+        assert_eq!(
+            obs.reject_too_large.load(Ordering::Relaxed),
+            st.rejected_too_large
+        );
+        assert_eq!(
+            obs.reject_admission.load(Ordering::Relaxed),
+            st.rejected_by_admission
+        );
+        assert!(st.hits > 0 && st.misses > 0 && st.insertions > 0);
+        assert!(st.rejected_too_large > 0);
         assert_atomic_occupancy_exact(&cache);
     }
 }
