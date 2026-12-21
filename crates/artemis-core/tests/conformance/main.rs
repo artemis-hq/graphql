@@ -7,5 +7,6 @@ mod graphql_execution;
 mod graphql_schema;
 mod graphql_validation;
 mod resolver_hooks;
+mod sdl_print;
 mod unvalidated_fragment_cycles;
 mod validation_fragment_flattening;

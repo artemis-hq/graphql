@@ -55,6 +55,7 @@ pub mod map;
 pub mod persisted;
 pub mod resolver;
 pub mod schema_builder;
+mod sdl_print;
 #[cfg(feature = "serde-json")]
 mod serde_json_interop;
 pub mod sha256;

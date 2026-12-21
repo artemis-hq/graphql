@@ -1,5 +1,6 @@
 //! Consolidated integration test suite for `artemis-federation`.
 
+mod auto_import;
 mod common;
 mod dataloader_coalescing;
 mod entities;

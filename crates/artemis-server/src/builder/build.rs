@@ -26,7 +26,7 @@ use crate::pipeline::{
     PersistedDecision, PersistedHooks, TrustedSetting, UserHooks, assemble, decide_persisted,
 };
 use crate::resolver::PropertyResolver;
-use crate::sdl::{FnvBuildHasher, SchemaIndex};
+use crate::sdl::{FnvBuildHasher, SchemaIndex, SdlSource};
 use crate::server::{BuiltSchema, FederationInfo, INST_STRIPES, Server, ServerInner};
 
 use super::{
@@ -38,10 +38,14 @@ impl ServerBuilder {
     /// Build the schema, verify every registration against it, and return
     /// the [`Server`] — or a [`BuildError`] listing every problem found.
     pub fn build(mut self) -> Result<Server, BuildError> {
-        // 1. Parse every SDL source (AST sources pass through directly) and
-        //    inject the built-in `@cacheControl` directive when enabled.
+        // 1. Parse every user and default SDL source (AST sources pass through
+        //    directly), merge fallback scalar/directive definitions from
+        //    `default_sdl`, and inject the built-in `@cacheControl` directive
+        //    when enabled.
+        let has_default_sources = !self.default_sources.is_empty();
         let (mut docs, mut diags, complete) = parse_sources(
             std::mem::take(&mut self.sources),
+            std::mem::take(&mut self.default_sources),
             std::mem::take(&mut self.read_errors),
         );
         if self.cache_control.is_some() && complete {
@@ -55,6 +59,14 @@ impl ServerBuilder {
             (false, false) => Detection::Unknown,
         };
         let federation = decide_federation(self.federation, detection);
+        if has_default_sources && complete && federation == Federation::On {
+            // Fold a `default_sdl` federation `@link` into the user's so the
+            // served subgraph SDL carries a single merged link. On failure the
+            // documents are left untouched and the federation transform below
+            // re-resolves the same links (`FederationSpec::from_links`) and
+            // reports the incompatibility, so the diagnostics are not lost.
+            let _ = artemis_federation::merge_federation_links_in_documents(&mut docs);
+        }
         let stage = advance(
             Stage::Loading,
             if complete {
@@ -465,6 +477,7 @@ impl ServerBuilder {
             });
         Server::from_inner(ServerInner {
             built,
+            sdl: std::sync::OnceLock::new(),
             shared,
             event_loaders,
             instrumentations,
@@ -491,28 +504,30 @@ struct SchemaBuildInputs {
     keep_entities: Vec<bool>,
 }
 
-/// Stage 1: parse every SDL source (AST sources pass through directly),
-/// collecting every syntax diagnostic and reporting whether all sources loaded
-/// and parsed cleanly.
+/// Stage 1: parse every user and default SDL source (AST sources pass through
+/// directly), collect every syntax diagnostic, merge fallback `scalar` and
+/// `directive` definitions from `default_sources`, and report whether all
+/// sources loaded and parsed cleanly.
 fn parse_sources(
     sources: Vec<SchemaInput>,
+    default_sources: Vec<SdlSource>,
     mut diags: Vec<Diagnostic>,
 ) -> (Vec<ast::Document>, Vec<Diagnostic>, bool) {
     let every_source_read = diags.is_empty();
-    if sources.is_empty() && diags.is_empty() {
+    if sources.is_empty() && default_sources.is_empty() && diags.is_empty() {
         diags.push(Diagnostic::new(
             DiagnosticCode::NoSchema,
             "no SDL was added (use ServerBuilder::sdl or ServerBuilder::sdl_path)",
         ));
     }
 
-    let mut docs = Vec::with_capacity(sources.len());
+    let mut user_docs = Vec::with_capacity(sources.len());
     let mut syntax_ok = true;
     for (idx, src) in sources.into_iter().enumerate() {
         match src {
-            SchemaInput::Ast(doc) => docs.push(doc),
+            SchemaInput::Ast(doc) => user_docs.push(doc),
             SchemaInput::Sdl(src) => match ast::parse_type_system(&src.text).into_result() {
-                Ok(doc) => docs.push(doc),
+                Ok(doc) => user_docs.push(doc),
                 Err(errors) => {
                     syntax_ok = false;
                     let name = src.name.unwrap_or_else(|| format!("sdl #{}", idx + 1));
@@ -532,12 +547,101 @@ fn parse_sources(
             },
         }
     }
+
+    let mut default_docs = Vec::with_capacity(default_sources.len());
+    for (idx, src) in default_sources.into_iter().enumerate() {
+        match ast::parse_type_system(&src.text).into_result() {
+            Ok(doc) => default_docs.push(doc),
+            Err(errors) => {
+                syntax_ok = false;
+                let name = src
+                    .name
+                    .unwrap_or_else(|| format!("default_sdl #{}", idx + 1));
+                for e in errors {
+                    diags.push(
+                        Diagnostic::new(
+                            DiagnosticCode::SdlSyntax,
+                            format!("{} ({}:{})", e.message, e.location.line, e.location.column),
+                        )
+                        .at(name.clone()),
+                    );
+                }
+            }
+        }
+    }
+
+    let docs = merge_default_documents(user_docs, default_docs);
+
     // The build's state is one `Stage` (see `lifecycle.rs` and
     // `spec/Build.tla`): it decides which checks can run. A source that
     // did not load or parse leaves the schema `Incomplete`, and checking
     // registrations against the rest would only produce noise.
     let complete = every_source_read && syntax_ok && !docs.is_empty();
     (docs, diags, complete)
+}
+
+/// Append `default_docs` to `user_docs`, dropping any `scalar` or `directive`
+/// definition from `default_docs` whose name is already declared in `user_docs`
+/// or in an earlier `default_docs` entry.
+///
+/// User documents are never filtered, so duplicate definitions between two user
+/// sources remain strictly rejected.
+#[deny(clippy::wildcard_enum_match_arm)]
+fn merge_default_documents(
+    mut user_docs: Vec<ast::Document>,
+    default_docs: Vec<ast::Document>,
+) -> Vec<ast::Document> {
+    if default_docs.is_empty() {
+        return user_docs;
+    }
+
+    let mut declared_types: FastHashSet<String> = FastHashSet::with_hasher(FnvBuildHasher);
+    let mut declared_directives: FastHashSet<String> = FastHashSet::with_hasher(FnvBuildHasher);
+    for doc in &user_docs {
+        for def in &doc.definitions {
+            match def {
+                ast::Definition::Type(td) => {
+                    declared_types.insert(td.name().as_str().to_owned());
+                }
+                ast::Definition::Directive(dd) => {
+                    declared_directives.insert(dd.name.as_str().to_owned());
+                }
+                ast::Definition::Schema(_)
+                | ast::Definition::SchemaExtension(_)
+                | ast::Definition::TypeExtension(_)
+                | ast::Definition::DirectiveExtension(_)
+                | ast::Definition::Operation(_)
+                | ast::Definition::Fragment(_) => {}
+            }
+        }
+    }
+
+    user_docs.reserve(default_docs.len());
+    for mut doc in default_docs {
+        doc.definitions.retain(|def| match def {
+            ast::Definition::Directive(dd) => {
+                declared_directives.insert(dd.name.as_str().to_owned())
+            }
+            ast::Definition::Type(td) => match td {
+                ast::TypeDefinition::Scalar(s) => declared_types.insert(s.name.as_str().to_owned()),
+                ast::TypeDefinition::Object(_)
+                | ast::TypeDefinition::Interface(_)
+                | ast::TypeDefinition::Union(_)
+                | ast::TypeDefinition::Enum(_)
+                | ast::TypeDefinition::InputObject(_) => true,
+            },
+            ast::Definition::Schema(_)
+            | ast::Definition::SchemaExtension(_)
+            | ast::Definition::TypeExtension(_)
+            | ast::Definition::DirectiveExtension(_)
+            | ast::Definition::Operation(_)
+            | ast::Definition::Fragment(_) => true,
+        });
+        if !doc.definitions.is_empty() {
+            user_docs.push(doc);
+        }
+    }
+    user_docs
 }
 
 /// Inject the built-in `@cacheControl` directive (and `CacheControlScope` enum

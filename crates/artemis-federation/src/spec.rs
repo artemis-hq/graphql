@@ -181,7 +181,9 @@ impl FederationDirective {
         }
     }
 
-    fn from_spec_name(name: &str) -> Option<Self> {
+    /// Look up a [`FederationDirective`] by its bare spec name (without `@`),
+    /// returning `None` if `name` is not a Federation v2 directive.
+    pub fn from_spec_name(name: &str) -> Option<Self> {
         Self::ALL.into_iter().find(|d| d.spec_name() == name)
     }
 }
