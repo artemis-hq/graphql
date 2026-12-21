@@ -389,6 +389,11 @@
 //! ```toml
 //! [package.metadata.artemis]
 //! schema = "schema/app.graphql"   # or ["a.graphql", "schema_dir/"]
+//! # or, multi-line (comments and a trailing comma are fine):
+//! # schema = [
+//! #     "schema/globals.graphqls",
+//! #     'schema/subgraph/',
+//! # ]
 //! ```
 //!
 //! The SDL is then parsed at expansion time with `artemis-parser`, and

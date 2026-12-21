@@ -794,9 +794,9 @@ pub enum RequestOutcome<'a> {
     /// Failed during parsing (syntax error, token/depth/source-length limit, or
     /// custom [`Instrumentation::wrap_parse`] error).
     ParseFailed,
-    /// Failed during GraphQL validation, depth-limit enforcement, or validation
-    /// instrumentation ([`Instrumentation::wrap_validate`] /
-    /// [`Instrumentation::on_validate_end`]).
+    /// Failed during GraphQL validation, depth-limit enforcement, disabled
+    /// introspection, or validation instrumentation
+    /// ([`Instrumentation::wrap_validate`] / [`Instrumentation::on_validate_end`]).
     ValidationFailed,
     /// Document parsed and validated, but operation selection, operation-type
     /// guard ([`ExecutionRequest::allowed_operations`] or running a

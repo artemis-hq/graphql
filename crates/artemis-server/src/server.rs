@@ -312,6 +312,7 @@ pub(crate) struct ServerInner {
     pub(crate) pipeline: Pipeline,
     pub(crate) parse_options: ParseOptions,
     pub(crate) max_depth: Option<usize>,
+    pub(crate) introspection: bool,
     pub(crate) timeout: Option<Duration>,
     pub(crate) timer: Option<Arc<dyn Timer>>,
 }
@@ -626,6 +627,7 @@ impl Server {
         exec.data = data;
         exec.parse_options = self.inner.parse_options;
         exec.max_depth = self.inner.max_depth;
+        exec.introspection = self.inner.introspection;
         exec.allowed_operations = allowed_operations;
         exec.timeout = timeout.or(self.inner.timeout);
         exec.deadline = deadline;
@@ -691,6 +693,14 @@ impl Server {
     /// (`None` if disabled via [`ServerBuilder::max_depth`]).
     pub fn max_depth(&self) -> Option<usize> {
         self.inner.max_depth
+    }
+
+    /// `true` if GraphQL introspection (`__schema` and `__type`) is enabled
+    /// (default `true`; configure via [`ServerBuilder::introspection`]).
+    ///
+    /// `__typename` is always allowed regardless of this setting.
+    pub fn introspection(&self) -> bool {
+        self.inner.introspection
     }
 
     /// Parser limits and grammar options enforced on every request (default

@@ -218,6 +218,7 @@ pub async fn execute(schema: &Schema, mut request: ExecutionRequest) -> Executio
         validate: request.validate,
         max_depth: request.max_depth,
         allowed: request.allowed_operations,
+        introspection: request.introspection,
         validated_by,
         states: states_ref,
         has_validate,
@@ -394,6 +395,7 @@ async fn execute_inner(schema: &Schema, mut request: ExecutionRequest) -> Execut
             validate: request.validate,
             max_depth: request.max_depth,
             allowed: request.allowed_operations,
+            introspection: request.introspection,
             validated_by,
             states: states_ref,
             has_validate,
@@ -555,6 +557,7 @@ async fn execute_instrumented(
             validate: request.validate,
             max_depth: request.max_depth,
             allowed: request.allowed_operations,
+            introspection: request.introspection,
             validated_by,
             states: &states,
             masks,
@@ -651,6 +654,7 @@ fn start_execute_document_instrumented<'a>(
                 validate: request.validate,
                 max_depth: request.max_depth,
                 allowed: request.allowed_operations,
+                introspection: request.introspection,
                 validated_by: None,
                 states: &EMPTY_REQUEST_STATES,
                 masks,
@@ -735,6 +739,7 @@ fn execute_document_timed<'a>(
             parse_options: request.parse_options,
             max_depth: request.max_depth,
             allowed_operations: request.allowed_operations,
+            introspection: request.introspection,
             event_scope: request.event_scope.clone(),
             timeout: None,
             deadline: None,
@@ -808,6 +813,7 @@ async fn execute_document_inner(
             validate: overrides.validate,
             max_depth: request.max_depth,
             allowed: request.allowed_operations,
+            introspection: request.introspection,
             validated_by: None,
             states: states_ref,
             has_validate,
@@ -896,6 +902,7 @@ struct DocumentExecArgs<'a> {
     validate: bool,
     max_depth: Option<usize>,
     allowed: OperationTypes,
+    introspection: bool,
     validated_by: Option<usize>,
     states: &'a RequestStates,
     masks: PhaseMasks,
@@ -916,6 +923,7 @@ struct PrepareOpArgs<'a, 'd> {
     validate: bool,
     max_depth: Option<usize>,
     allowed: OperationTypes,
+    introspection: bool,
     validated_by: Option<usize>,
     states: &'a RequestStates,
     has_validate: bool,
@@ -970,6 +978,7 @@ async fn execute_document_instrumented<'a>(
             validate: overrides.validate,
             max_depth: request.max_depth,
             allowed: request.allowed_operations,
+            introspection: request.introspection,
             validated_by: None,
             states: &states,
             masks,
@@ -1002,6 +1011,7 @@ async fn execute_document_parts(
         validate,
         max_depth,
         allowed,
+        introspection,
         validated_by,
         states,
         masks,
@@ -1023,6 +1033,7 @@ async fn execute_document_parts(
             validate,
             max_depth,
             allowed,
+            introspection,
             validated_by,
             states,
             has_validate: masks.active.contains(InstrumentationPhases::VALIDATE),
@@ -1106,8 +1117,8 @@ pub(crate) struct PreparedOperation<'d> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PrepareFailureKind {
     /// Document validation, validation instrumentation, unvalidated
-    /// fragment-cycle guard, or built-in `max_depth` limit rejected the
-    /// document.
+    /// fragment-cycle guard, built-in `max_depth` limit, or disabled
+    /// introspection rejected the document.
     ValidationFailed,
     /// `allowed_operations` guard, operation selection, missing root type, or
     /// variable coercion rejected the request.
@@ -1177,6 +1188,7 @@ pub(crate) fn prepare_operation<'d>(
         validate: request.validate,
         max_depth: request.max_depth,
         allowed: request.allowed_operations,
+        introspection: request.introspection,
         validated_by,
         states,
         has_validate: masks.active.contains(InstrumentationPhases::VALIDATE),
@@ -1201,6 +1213,7 @@ fn prepare_operation_parts<'d>(
         validate,
         max_depth,
         allowed,
+        introspection,
         validated_by,
         states,
         has_validate,
@@ -1367,6 +1380,17 @@ fn prepare_operation_parts<'d>(
                 vec![GraphQLError::new(format!(
                     "Query depth {depth} exceeds maximum allowed depth of {max_depth}."
                 ))],
+            )));
+        }
+    }
+
+    // Introspection guard: enforced even on `DocumentCache` hits and when
+    // `validate == false`, with zero overhead when `introspection == true`.
+    if !introspection {
+        let errors = crate::validation::check_introspection_disabled(operation, &fragments, source);
+        if !errors.is_empty() {
+            return Err(PrepareError::validation(ExecutionResponse::from_errors(
+                errors,
             )));
         }
     }

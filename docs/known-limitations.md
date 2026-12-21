@@ -78,9 +78,6 @@ repository rather than run as published. Read them with this page in mind.
   check types replaced with `map_type`, and its output is rustfmt-like, not
   rustfmt-identical (#26). It has no typed client-side query builders (see
   [testing](testing.md)).
-- Introspection cannot be turned off. There is no builder option. An
-  instrumentation's `on_validate_end` can reject `__schema` and `__type`
-  selections (see [instrumentation and limits](limits.md)).
 - The GraphiQL page loads GraphiQL from unpkg (#20).
 - `Shutdown` has no awaitable drain. The WebSocket init timeout does not
   bound an async init hook (#37).
@@ -128,8 +125,12 @@ repository rather than run as published. Read them with this page in mind.
   `200` labelled `application/graphql-response+json`, which the client may
   not have listed: "200 in the negotiated media type" has no JSON type to
   use there (`crates/artemis-axum/spec/README.md`, M-1).
-- The macros' SDL cache keys files by modification time and size, and does
-  not notice a file added to a schema directory (#25).
+- Cargo does not rebuild a crate when a `.graphql` file is only *added* to
+  a configured schema directory: the macros `include_str!` each schema file
+  they read, and a proc macro cannot track a directory on stable Rust. The
+  next build that recompiles the crate picks it up (as does a long-lived
+  proc-macro server such as rust-analyzer's, whose SDL cache re-enumerates
+  directories). Editing, removing or renaming a tracked file does rebuild.
 - The trybuild UI tests fail when `CARGO_TARGET_DIR` is set to a custom
   directory (#24).
 
