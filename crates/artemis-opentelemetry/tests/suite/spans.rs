@@ -1711,3 +1711,111 @@ async fn default_options_unchanged_and_debug_includes_custom_hooks() {
     );
     assert_eq!(root.attributes.len(), 2);
 }
+
+fn find_ftv1_field<'a>(
+    node: &'a artemis_server::Ftv1Node,
+    name: &str,
+) -> &'a artemis_server::Ftv1Node {
+    node.children
+        .iter()
+        .find(|c| matches!(&c.id, Some(artemis_server::Ftv1NodeId::ResponseName(n)) if n == name))
+        .unwrap_or_else(|| panic!("missing ftv1 node `{name}` in {:?}", node.children))
+}
+
+/// Regression test for Task B8: combining `OpenTelemetryInstrumentation` with
+/// `FieldSpans::Resolvers` (which installs a `FieldWrapper`) and
+/// `FederatedTracingInstrumentation` (`ftv1`) in either registration order must
+/// record each concurrent async sibling's individual duration in both the
+/// decoded `ftv1` protobuf `Trace` (~5 ms vs ~50 ms) and the exported
+/// OpenTelemetry field spans.
+#[tokio::test]
+async fn field_spans_resolvers_with_ftv1_records_individual_async_sibling_durations() {
+    use std::time::Duration;
+
+    use artemis_server::{
+        FEDERATED_TRACING_EXTENSION_KEY, FederatedTracingInstrumentation, FederatedTracingRequest,
+        decode_ftv1,
+    };
+
+    for otel_first in [true, false] {
+        let (provider, exporter) = test_tracer();
+        let fast_done = Arc::new(Notify::new());
+        let fast_done_f = Arc::clone(&fast_done);
+        let fast_done_s = Arc::clone(&fast_done);
+
+        let otel = OpenTelemetryInstrumentation::new(provider.tracer("test"))
+            .field_spans(FieldSpans::Resolvers);
+        let ftv1 = FederatedTracingInstrumentation::new();
+
+        let builder = Server::builder()
+            .sdl("type Query { fast: String! slow: String! }")
+            .query("fast", move |_| {
+                let done = Arc::clone(&fast_done_f);
+                async move {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                    done.notify_one();
+                    Ok("fast-val")
+                }
+            })
+            .query("slow", move |_| {
+                let done = Arc::clone(&fast_done_s);
+                async move {
+                    done.notified().await;
+                    tokio::time::sleep(Duration::from_millis(45)).await;
+                    Ok("slow-val")
+                }
+            });
+        let server = if otel_first {
+            builder.instrumentation(otel).instrumentation(ftv1)
+        } else {
+            builder.instrumentation(ftv1).instrumentation(otel)
+        }
+        .build()
+        .expect("valid server");
+
+        let resp = server
+            .execute(Request::new("{ fast slow }").data(FederatedTracingRequest::Ftv1))
+            .await;
+        assert!(resp.is_ok(), "otel_first={otel_first}: {:?}", resp.errors);
+        let ftv1_b64 = resp
+            .extensions
+            .get(FEDERATED_TRACING_EXTENSION_KEY)
+            .and_then(Value::as_str)
+            .expect("ftv1 string");
+        assert_eq!(
+            resp.to_json_string(),
+            format!(
+                r#"{{"data":{{"fast":"fast-val","slow":"slow-val"}},"extensions":{{"ftv1":"{ftv1_b64}"}}}}"#
+            )
+        );
+
+        let trace = decode_ftv1(ftv1_b64).expect("valid ftv1 protobuf");
+        let root = trace.root.as_ref().expect("root node");
+        let fast_node = find_ftv1_field(root, "fast");
+        let slow_node = find_ftv1_field(root, "slow");
+        let fast_dur_ns = fast_node.end_time.saturating_sub(fast_node.start_time);
+        let slow_dur_ns = slow_node.end_time.saturating_sub(slow_node.start_time);
+        assert!(fast_node.end_time < slow_node.end_time);
+        assert!(slow_dur_ns >= 45_000_000, "slow={slow_dur_ns}ns");
+        assert!(
+            slow_dur_ns.saturating_sub(fast_dur_ns) >= 35_000_000,
+            "otel_first={otel_first}: ftv1 fast ({fast_dur_ns}ns) vs slow ({slow_dur_ns}ns)"
+        );
+
+        let spans = exporter.get_finished_spans().unwrap();
+        let fast_span = find_span(&spans, "Query.fast");
+        let slow_span = find_span(&spans, "Query.slow");
+        let fast_span_dur = fast_span
+            .end_time
+            .duration_since(fast_span.start_time)
+            .unwrap_or_default();
+        let slow_span_dur = slow_span
+            .end_time
+            .duration_since(slow_span.start_time)
+            .unwrap_or_default();
+        assert!(
+            slow_span_dur.saturating_sub(fast_span_dur) >= Duration::from_millis(35),
+            "otel_first={otel_first}: OTel Query.fast ({fast_span_dur:?}) vs Query.slow ({slow_span_dur:?})"
+        );
+    }
+}

@@ -1900,3 +1900,192 @@ async fn should_trace_field_state_routes_correctly_alongside_other_stateful_fiel
         );
     }
 }
+
+struct PassThroughFieldWrapper;
+
+impl artemis_core::FieldWrapper for PassThroughFieldWrapper {
+    fn wrap_field<'a>(
+        &'a self,
+        ctx: artemis_core::FieldWrapContext<'a>,
+        next: artemis_core::NextField<'a>,
+    ) -> artemis_core::ResolveFuture<'a> {
+        next.resolve(ctx)
+    }
+}
+
+impl artemis_core::Instrumentation for PassThroughFieldWrapper {
+    fn phases(&self) -> artemis_core::InstrumentationPhases {
+        artemis_core::InstrumentationPhases::FIELD
+    }
+
+    fn has_field_callbacks(&self) -> bool {
+        false
+    }
+
+    fn field_wrapper(&self) -> Option<&dyn artemis_core::FieldWrapper> {
+        Some(self)
+    }
+}
+
+/// Regression test for Task B8: with a `FieldWrapper` installed alongside
+/// `FederatedTracingInstrumentation`, concurrent async sibling fields on an
+/// object (`execute_compiled_fields_wrapped`) must record their own individual
+/// `end_time - start_time` in the decoded `ftv1` protobuf `Trace` (~5 ms for
+/// `fast`, ~50 ms for `slow`) rather than inflating `fast` to `slow`'s batch
+/// duration.
+#[tokio::test]
+async fn ftv1_with_field_wrapper_records_individual_async_sibling_durations() {
+    use std::time::Duration;
+
+    use artemis_core::{Instrumentation, SchemaBuilder};
+    use tokio::sync::Notify;
+
+    for (query, expected_keys) in [
+        ("{ fast slow }", ["fast", "slow"]),
+        ("{ slow fast }", ["slow", "fast"]),
+    ] {
+        for ftv1_first in [true, false] {
+            let fast_done = Arc::new(Notify::new());
+            let fast_done_f = Arc::clone(&fast_done);
+            let fast_done_s = Arc::clone(&fast_done);
+
+            let schema = SchemaBuilder::new()
+                .add_sdl("type Query { fast: String! slow: String! }")
+                .async_resolver("Query", "fast", move |_| {
+                    let done = Arc::clone(&fast_done_f);
+                    async move {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                        done.notify_one();
+                        Ok(Value::from("fast-val"))
+                    }
+                })
+                .async_resolver("Query", "slow", move |_| {
+                    let done = Arc::clone(&fast_done_s);
+                    async move {
+                        done.notified().await;
+                        tokio::time::sleep(Duration::from_millis(45)).await;
+                        Ok(Value::from("slow-val"))
+                    }
+                })
+                .build()
+                .expect("valid schema");
+
+            let ftv1: Arc<dyn Instrumentation> = Arc::new(FederatedTracingInstrumentation::new());
+            let wrapper: Arc<dyn Instrumentation> = Arc::new(PassThroughFieldWrapper);
+            let req = ExecutionRequest::new(query).data(ftv1_headers());
+            let req = if ftv1_first {
+                req.instrumentation(ftv1).instrumentation(wrapper)
+            } else {
+                req.instrumentation(wrapper).instrumentation(ftv1)
+            };
+
+            let resp = execute(&schema, req).await;
+            assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+
+            let obj = resp
+                .data
+                .as_ref()
+                .and_then(Value::as_object)
+                .expect("object data");
+            let actual_keys: Vec<&str> = obj.iter().map(|(k, _)| k.as_str()).collect();
+            assert_eq!(actual_keys.as_slice(), &expected_keys);
+
+            let trace = decode_ftv1(&resp);
+            let root = trace.root.as_ref().expect("root node");
+            let fast_node = find_field(root, "fast");
+            let slow_node = find_field(root, "slow");
+            let fast_dur_ns = fast_node.end_time.saturating_sub(fast_node.start_time);
+            let slow_dur_ns = slow_node.end_time.saturating_sub(slow_node.start_time);
+
+            assert!(
+                fast_node.end_time < slow_node.end_time,
+                "fast end ({}ns) must precede slow end ({}ns) (query={query}, ftv1_first={ftv1_first})",
+                fast_node.end_time,
+                slow_node.end_time
+            );
+            assert!(
+                slow_dur_ns >= 45_000_000,
+                "slow duration ({slow_dur_ns}ns) should be >= 45ms (query={query}, ftv1_first={ftv1_first})"
+            );
+            assert!(
+                slow_dur_ns.saturating_sub(fast_dur_ns) >= 35_000_000,
+                "fast duration ({fast_dur_ns}ns) must be strictly much less than slow ({slow_dur_ns}ns) (query={query}, ftv1_first={ftv1_first})"
+            );
+        }
+    }
+}
+
+/// Companion wrapped list-element path (`execute_list_objects_wrapped`) with
+/// `FederatedTracingInstrumentation` + `FieldWrapper`: each list item's `fast`
+/// field records its own ~5 ms duration rather than `slow`'s ~50 ms duration.
+#[tokio::test]
+async fn ftv1_with_field_wrapper_records_individual_list_sibling_durations() {
+    use std::time::Duration;
+
+    use artemis_core::SchemaBuilder;
+    use tokio::sync::Notify;
+
+    let fast_count = Arc::new(AtomicUsize::new(0));
+    let all_fast_done = Arc::new(Notify::new());
+    let fast_count_r = Arc::clone(&fast_count);
+    let all_fast_done_f = Arc::clone(&all_fast_done);
+    let all_fast_done_s = Arc::clone(&all_fast_done);
+
+    let schema = SchemaBuilder::new()
+        .add_sdl("type Item { fast: String! slow: String! } type Query { items: [Item!]! }")
+        .sync_resolver("Query", "items", |_| {
+            Ok(Value::List(vec![
+                Value::object([("id", Value::Int(0))]),
+                Value::object([("id", Value::Int(1))]),
+            ]))
+        })
+        .async_resolver("Item", "fast", move |_| {
+            let count = Arc::clone(&fast_count_r);
+            let done = Arc::clone(&all_fast_done_f);
+            async move {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                if count.fetch_add(1, Ordering::SeqCst) + 1 == 2 {
+                    done.notify_waiters();
+                }
+                Ok(Value::from("f"))
+            }
+        })
+        .async_resolver("Item", "slow", move |_| {
+            let done = Arc::clone(&all_fast_done_s);
+            async move {
+                done.notified().await;
+                tokio::time::sleep(Duration::from_millis(45)).await;
+                Ok(Value::from("s"))
+            }
+        })
+        .build()
+        .expect("valid schema");
+
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new("{ items { fast slow } }")
+            .data(ftv1_headers())
+            .instrumentation(Arc::new(FederatedTracingInstrumentation::new()))
+            .instrumentation(Arc::new(PassThroughFieldWrapper)),
+    )
+    .await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+
+    let trace = decode_ftv1(&resp);
+    let items_node = find_field(trace.root.as_ref().expect("root node"), "items");
+    for idx in 0..2u32 {
+        let elem = items_node
+            .child
+            .iter()
+            .find(|c| c.id == Some(ProtoNodeId::Index(idx)))
+            .expect("list element node");
+        let fast_node = find_field(elem, "fast");
+        let slow_node = find_field(elem, "slow");
+        let fast_dur_ns = fast_node.end_time.saturating_sub(fast_node.start_time);
+        let slow_dur_ns = slow_node.end_time.saturating_sub(slow_node.start_time);
+        assert!(
+            slow_dur_ns.saturating_sub(fast_dur_ns) >= 35_000_000,
+            "items[{idx}].fast ({fast_dur_ns}ns) must finish well before items[{idx}].slow ({slow_dur_ns}ns)"
+        );
+    }
+}

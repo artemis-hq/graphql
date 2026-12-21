@@ -256,7 +256,7 @@ pub(crate) enum WrappedListAction {
 ///
 /// Pinned on all 36 `(WrappedListPhase, WrappedListEvent)` pairs by
 /// `executor::wrapped::tests::wrapped_list_transition_agrees_with_spec_on_every_pair`.
-#[expect(clippy::match_same_arms)] // one arm per row of the TLA+ transition table
+#[deny(clippy::wildcard_enum_match_arm)]
 #[inline]
 pub(crate) const fn wrapped_list_transition(
     phase: WrappedListPhase,
@@ -265,33 +265,112 @@ pub(crate) const fn wrapped_list_transition(
     use WrappedListAction as A;
     use WrappedListEvent as E;
     use WrappedListPhase as P;
-    match (phase, event) {
-        (P::SyncScan, E::Cancel) => (P::Cancelled, A::AbortCancelled),
-        (P::SyncScan, E::FieldReady) => (P::SyncScan, A::Continue),
-        (P::SyncScan, E::FieldPending) => (P::AsyncTail, A::EnterAsyncTail),
-        (P::SyncScan, E::ScanExhausted) => (P::Completing, A::StartCompleting),
-        (P::SyncScan, E::PollFinished | E::CompsFinished) => (P::SyncScan, A::Invalid),
+    match phase {
+        P::SyncScan => match event {
+            E::Cancel => (P::Cancelled, A::AbortCancelled),
+            E::FieldReady => (P::SyncScan, A::Continue),
+            E::FieldPending => (P::AsyncTail, A::EnterAsyncTail),
+            E::ScanExhausted => (P::Completing, A::StartCompleting),
+            E::PollFinished | E::CompsFinished => (P::SyncScan, A::Invalid),
+        },
+        P::AsyncTail => match event {
+            E::Cancel => (P::Cancelled, A::AbortCancelled),
+            E::FieldReady => (P::AsyncTail, A::Continue),
+            E::FieldPending => (P::AsyncTail, A::QueuePending),
+            E::ScanExhausted => (P::Polling, A::StartPolling),
+            E::PollFinished | E::CompsFinished => (P::AsyncTail, A::Invalid),
+        },
+        P::Polling => match event {
+            E::Cancel => (P::Cancelled, A::AbortCancelled),
+            E::PollFinished => (P::Completing, A::StartCompleting),
+            E::FieldReady | E::FieldPending | E::ScanExhausted | E::CompsFinished => {
+                (P::Polling, A::Invalid)
+            }
+        },
+        P::Completing => match event {
+            E::Cancel => (P::Cancelled, A::AbortCancelled),
+            E::CompsFinished => (P::Done, A::Finish),
+            E::FieldReady | E::FieldPending | E::ScanExhausted | E::PollFinished => {
+                (P::Completing, A::Invalid)
+            }
+        },
+        P::Done => match event {
+            E::Cancel
+            | E::FieldReady
+            | E::FieldPending
+            | E::ScanExhausted
+            | E::PollFinished
+            | E::CompsFinished => (P::Done, A::Invalid),
+        },
+        P::Cancelled => match event {
+            E::Cancel
+            | E::FieldReady
+            | E::FieldPending
+            | E::ScanExhausted
+            | E::PollFinished
+            | E::CompsFinished => (P::Cancelled, A::Invalid),
+        },
+    }
+}
 
-        (P::AsyncTail, E::Cancel) => (P::Cancelled, A::AbortCancelled),
-        (P::AsyncTail, E::FieldReady) => (P::AsyncTail, A::Continue),
-        (P::AsyncTail, E::FieldPending) => (P::AsyncTail, A::QueuePending),
-        (P::AsyncTail, E::ScanExhausted) => (P::Polling, A::StartPolling),
-        (P::AsyncTail, E::PollFinished | E::CompsFinished) => (P::AsyncTail, A::Invalid),
+/// Explicit lifecycle phase of one pending wrapped sibling's deferred
+/// `on_field_end` callbacks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SiblingEndPhase {
+    /// No `on_field_start` callback ran for this sibling in this layer.
+    NoCallbacks,
+    /// `on_field_start` ran; awaiting this sibling's wrapped future to resolve.
+    AwaitingResolve,
+    /// Terminal: `on_field_end` already fired once on resolution, or the
+    /// sibling was cancelled/dropped before resolving.
+    Ended,
+}
 
-        (P::Polling, E::Cancel) => (P::Cancelled, A::AbortCancelled),
-        (P::Polling, E::PollFinished) => (P::Completing, A::StartCompleting),
-        (P::Polling, E::FieldReady | E::FieldPending | E::ScanExhausted | E::CompsFinished) => {
-            (P::Polling, A::Invalid)
-        }
+/// Event driving [`sibling_end_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SiblingEndEvent {
+    /// This sibling's wrapped future returned `Poll::Ready`.
+    Resolved,
+    /// The batch was cancelled or dropped mid-`.await` before resolution.
+    Cancelled,
+}
 
-        (P::Completing, E::Cancel) => (P::Cancelled, A::AbortCancelled),
-        (P::Completing, E::CompsFinished) => (P::Done, A::Finish),
-        (P::Completing, E::FieldReady | E::FieldPending | E::ScanExhausted | E::PollFinished) => {
-            (P::Completing, A::Invalid)
-        }
+/// Action prescribed by [`sibling_end_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SiblingEndAction {
+    /// Consume `PendingFieldEnd` and invoke `DeferredFieldEnds::finish`.
+    FireEnd,
+    /// Drop any pending `PendingFieldEnd` without invoking `on_field_end`.
+    Discard,
+    /// No action (no callbacks registered, or already ended).
+    Noop,
+}
 
-        (P::Done, _) => (P::Done, A::Invalid),
-        (P::Cancelled, _) => (P::Cancelled, A::Invalid),
+/// Pure transition table for one pending sibling's deferred `on_field_end`.
+///
+/// Guarantees at-most-once `FireEnd`: duplicate `Resolved` events, `Resolved`
+/// after `Cancelled`, and `Cancelled` after `Resolved` all transition to
+/// `Noop`.
+#[deny(clippy::wildcard_enum_match_arm)]
+#[inline]
+pub(crate) const fn sibling_end_transition(
+    phase: SiblingEndPhase,
+    event: SiblingEndEvent,
+) -> (SiblingEndPhase, SiblingEndAction) {
+    use SiblingEndAction as A;
+    use SiblingEndEvent as E;
+    use SiblingEndPhase as P;
+    match phase {
+        P::NoCallbacks => match event {
+            E::Resolved | E::Cancelled => (P::NoCallbacks, A::Noop),
+        },
+        P::AwaitingResolve => match event {
+            E::Resolved => (P::Ended, A::FireEnd),
+            E::Cancelled => (P::Ended, A::Discard),
+        },
+        P::Ended => match event {
+            E::Resolved | E::Cancelled => (P::Ended, A::Noop),
+        },
     }
 }
 
@@ -304,6 +383,118 @@ struct PendingFieldEnd<'a> {
     field_def: &'a FieldDef,
     response_name: &'a str,
     has_custom_resolver: bool,
+}
+
+/// Per-sibling deferred `on_field_end` state: owns [`PendingFieldEnd`] only
+/// while in [`Self::AwaitingResolve`].
+enum SiblingEndState<'a> {
+    NoCallbacks,
+    AwaitingResolve(PendingFieldEnd<'a>),
+    Ended,
+}
+
+impl<'a> SiblingEndState<'a> {
+    #[inline]
+    const fn phase(&self) -> SiblingEndPhase {
+        match self {
+            Self::NoCallbacks => SiblingEndPhase::NoCallbacks,
+            Self::AwaitingResolve(_) => SiblingEndPhase::AwaitingResolve,
+            Self::Ended => SiblingEndPhase::Ended,
+        }
+    }
+
+    #[inline]
+    fn take_on_resolve(&mut self) -> Option<PendingFieldEnd<'a>> {
+        let (next_phase, action) = sibling_end_transition(self.phase(), SiblingEndEvent::Resolved);
+        match action {
+            SiblingEndAction::FireEnd => {
+                debug_assert_eq!(next_phase, SiblingEndPhase::Ended);
+                match std::mem::replace(self, Self::Ended) {
+                    Self::AwaitingResolve(end) => Some(end),
+                    Self::NoCallbacks | Self::Ended => {
+                        unreachable!("FireEnd only valid from AwaitingResolve")
+                    }
+                }
+            }
+            SiblingEndAction::Noop | SiblingEndAction::Discard => None,
+        }
+    }
+
+    #[inline]
+    fn cancel(&mut self) {
+        let (next_phase, action) = sibling_end_transition(self.phase(), SiblingEndEvent::Cancelled);
+        match action {
+            SiblingEndAction::Discard => {
+                debug_assert_eq!(next_phase, SiblingEndPhase::Ended);
+                *self = Self::Ended;
+            }
+            SiblingEndAction::Noop | SiblingEndAction::FireEnd => {}
+        }
+    }
+}
+
+/// Batch container for pending sibling `on_field_end` states.
+///
+/// Stays [`Self::None`] with zero heap allocation when no sibling has deferred
+/// callbacks (including the `has_field_callbacks() == false` fast path).
+enum PendingFieldEnds<'a> {
+    None,
+    Tracked(Vec<SiblingEndState<'a>>),
+}
+
+impl<'a> PendingFieldEnds<'a> {
+    #[inline]
+    const fn new() -> Self {
+        Self::None
+    }
+
+    #[inline]
+    fn push(&mut self, pending_idx: usize, end: Option<PendingFieldEnd<'a>>) {
+        match (self, end) {
+            (Self::None, None) => {}
+            (this @ Self::None, Some(end)) => {
+                let mut v = Vec::with_capacity(pending_idx + 1);
+                v.resize_with(pending_idx, || SiblingEndState::NoCallbacks);
+                v.push(SiblingEndState::AwaitingResolve(end));
+                *this = Self::Tracked(v);
+            }
+            (Self::Tracked(v), None) => {
+                debug_assert_eq!(v.len(), pending_idx);
+                v.push(SiblingEndState::NoCallbacks);
+            }
+            (Self::Tracked(v), Some(end)) => {
+                debug_assert_eq!(v.len(), pending_idx);
+                v.push(SiblingEndState::AwaitingResolve(end));
+            }
+        }
+    }
+
+    #[inline]
+    fn take_on_resolve(&mut self, idx: usize) -> Option<PendingFieldEnd<'a>> {
+        match self {
+            Self::None => None,
+            Self::Tracked(v) => v[idx].take_on_resolve(),
+        }
+    }
+
+    #[inline]
+    fn cancel_all(&mut self) {
+        if let Self::Tracked(v) = self {
+            for state in v {
+                state.cancel();
+            }
+        }
+    }
+
+    #[inline]
+    fn all_finished(&self) -> bool {
+        match self {
+            Self::None => true,
+            Self::Tracked(v) => v
+                .iter()
+                .all(|s| !matches!(s, SiblingEndState::AwaitingResolve(_))),
+        }
+    }
 }
 
 struct WrappedFieldEntry<'a> {
@@ -441,17 +632,194 @@ fn resolve_coerced_args<'r>(
     }
 }
 
+/// Explicit phase of [`poll_resolves_and_comps`] when both pending sibling
+/// resolves and already-started child completions are in flight together.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolvesAndCompsPhase {
+    Both,
+    OnlyComps,
+    OnlyResolves,
+    Done,
+}
+
+/// Poll outcome event for [`resolves_and_comps_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolvesAndCompsEvent {
+    BothReady,
+    ResolvesReady,
+    CompsReady,
+    StillPending,
+}
+
+/// Pure transition table for [`poll_resolves_and_comps`].
+#[deny(clippy::wildcard_enum_match_arm)]
+#[inline]
+pub(crate) const fn resolves_and_comps_transition(
+    phase: ResolvesAndCompsPhase,
+    event: ResolvesAndCompsEvent,
+) -> Option<ResolvesAndCompsPhase> {
+    use ResolvesAndCompsEvent as E;
+    use ResolvesAndCompsPhase as P;
+    match phase {
+        P::Both => match event {
+            E::BothReady => Some(P::Done),
+            E::ResolvesReady => Some(P::OnlyComps),
+            E::CompsReady => Some(P::OnlyResolves),
+            E::StillPending => Some(P::Both),
+        },
+        P::OnlyComps => match event {
+            E::CompsReady => Some(P::Done),
+            E::StillPending => Some(P::OnlyComps),
+            E::BothReady | E::ResolvesReady => None,
+        },
+        P::OnlyResolves => match event {
+            E::ResolvesReady => Some(P::Done),
+            E::StillPending => Some(P::OnlyResolves),
+            E::BothReady | E::CompsReady => None,
+        },
+        P::Done => match event {
+            E::BothReady | E::ResolvesReady | E::CompsReady | E::StillPending => None,
+        },
+    }
+}
+
+type ResolveJoin<'a> = JoinAll<dyn std::future::Future<Output = ResolvedFieldResult> + Send + 'a>;
+type CompJoin<'a> = JoinAll<dyn std::future::Future<Output = FieldOutcome> + Send + 'a>;
+
+enum ResolvesAndCompsState<'r, 'c> {
+    Both {
+        resolves: ResolveJoin<'r>,
+        comps: CompJoin<'c>,
+    },
+    OnlyComps {
+        resolved: Vec<ResolvedFieldResult>,
+        comps: CompJoin<'c>,
+    },
+    OnlyResolves {
+        resolves: ResolveJoin<'r>,
+        comp_outcomes: Vec<FieldOutcome>,
+    },
+    Done,
+}
+
+impl ResolvesAndCompsState<'_, '_> {
+    fn poll_step(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        end_field: &mut impl FnMut(usize, &ResolvedFieldResult),
+    ) -> std::task::Poll<(Vec<ResolvedFieldResult>, Option<Vec<FieldOutcome>>)> {
+        // Move active joins out before polling so an unwind leaves `Done` and
+        // drops both batches cleanly.
+        match std::mem::replace(self, Self::Done) {
+            Self::Both {
+                mut resolves,
+                mut comps,
+            } => {
+                let res_poll = resolves.poll_with(cx, &mut *end_field);
+                let comp_poll = std::pin::Pin::new(&mut comps).poll(cx);
+                match (res_poll, comp_poll) {
+                    (std::task::Poll::Ready(res), std::task::Poll::Ready(comp)) => {
+                        debug_assert_eq!(
+                            resolves_and_comps_transition(
+                                ResolvesAndCompsPhase::Both,
+                                ResolvesAndCompsEvent::BothReady
+                            ),
+                            Some(ResolvesAndCompsPhase::Done)
+                        );
+                        std::task::Poll::Ready((res, Some(comp)))
+                    }
+                    (std::task::Poll::Ready(resolved), std::task::Poll::Pending) => {
+                        debug_assert_eq!(
+                            resolves_and_comps_transition(
+                                ResolvesAndCompsPhase::Both,
+                                ResolvesAndCompsEvent::ResolvesReady
+                            ),
+                            Some(ResolvesAndCompsPhase::OnlyComps)
+                        );
+                        *self = Self::OnlyComps { resolved, comps };
+                        std::task::Poll::Pending
+                    }
+                    (std::task::Poll::Pending, std::task::Poll::Ready(comp_outcomes)) => {
+                        debug_assert_eq!(
+                            resolves_and_comps_transition(
+                                ResolvesAndCompsPhase::Both,
+                                ResolvesAndCompsEvent::CompsReady
+                            ),
+                            Some(ResolvesAndCompsPhase::OnlyResolves)
+                        );
+                        *self = Self::OnlyResolves {
+                            resolves,
+                            comp_outcomes,
+                        };
+                        std::task::Poll::Pending
+                    }
+                    (std::task::Poll::Pending, std::task::Poll::Pending) => {
+                        debug_assert_eq!(
+                            resolves_and_comps_transition(
+                                ResolvesAndCompsPhase::Both,
+                                ResolvesAndCompsEvent::StillPending
+                            ),
+                            Some(ResolvesAndCompsPhase::Both)
+                        );
+                        *self = Self::Both { resolves, comps };
+                        std::task::Poll::Pending
+                    }
+                }
+            }
+            Self::OnlyComps {
+                resolved,
+                mut comps,
+            } => match std::pin::Pin::new(&mut comps).poll(cx) {
+                std::task::Poll::Ready(comp) => {
+                    debug_assert_eq!(
+                        resolves_and_comps_transition(
+                            ResolvesAndCompsPhase::OnlyComps,
+                            ResolvesAndCompsEvent::CompsReady
+                        ),
+                        Some(ResolvesAndCompsPhase::Done)
+                    );
+                    std::task::Poll::Ready((resolved, Some(comp)))
+                }
+                std::task::Poll::Pending => {
+                    *self = Self::OnlyComps { resolved, comps };
+                    std::task::Poll::Pending
+                }
+            },
+            Self::OnlyResolves {
+                mut resolves,
+                comp_outcomes,
+            } => match resolves.poll_with(cx, &mut *end_field) {
+                std::task::Poll::Ready(res) => {
+                    debug_assert_eq!(
+                        resolves_and_comps_transition(
+                            ResolvesAndCompsPhase::OnlyResolves,
+                            ResolvesAndCompsEvent::ResolvesReady
+                        ),
+                        Some(ResolvesAndCompsPhase::Done)
+                    );
+                    std::task::Poll::Ready((res, Some(comp_outcomes)))
+                }
+                std::task::Poll::Pending => {
+                    *self = Self::OnlyResolves {
+                        resolves,
+                        comp_outcomes,
+                    };
+                    std::task::Poll::Pending
+                }
+            },
+            Self::Done => panic!("poll_resolves_and_comps polled after completion"),
+        }
+    }
+}
+
 /// Poll pending sibling resolves (firing `end_field` as each finishes) and any
 /// already-started child completions concurrently so `DataLoader` waves batch
 /// across both.
 async fn poll_resolves_and_comps(
-    pending_resolves: Vec<BoxFuture<'_, Result<ResolvedValue, crate::error::FieldError>>>,
+    pending_resolves: Vec<BoxFuture<'_, ResolvedFieldResult>>,
     pending_comps: Vec<BoxFuture<'_, FieldOutcome>>,
-    mut end_field: impl FnMut(usize, &Result<ResolvedValue, crate::error::FieldError>),
-) -> (
-    Vec<Result<ResolvedValue, crate::error::FieldError>>,
-    Option<Vec<FieldOutcome>>,
-) {
+    mut end_field: impl FnMut(usize, &ResolvedFieldResult),
+) -> (Vec<ResolvedFieldResult>, Option<Vec<FieldOutcome>>) {
     if pending_resolves.is_empty() {
         if pending_comps.is_empty() {
             return (Vec::new(), None);
@@ -463,31 +831,12 @@ async fn poll_resolves_and_comps(
         let res = std::future::poll_fn(|cx| res_join.poll_with(cx, &mut end_field)).await;
         return (res, None);
     }
-    let mut res_join = JoinAll::new(pending_resolves);
-    let mut comp_join = JoinAll::new(pending_comps);
-    let mut res_out = None;
-    let mut comp_out = None;
-    std::future::poll_fn(|cx| {
-        if res_out.is_none()
-            && let std::task::Poll::Ready(v) = res_join.poll_with(cx, &mut end_field)
-        {
-            res_out = Some(v);
-        }
-        if comp_out.is_none()
-            && let std::task::Poll::Ready(v) = std::pin::Pin::new(&mut comp_join).poll(cx)
-        {
-            comp_out = Some(v);
-        }
-        match (res_out.take(), comp_out.take()) {
-            (Some(res), Some(comp)) => std::task::Poll::Ready((res, Some(comp))),
-            (res, comp) => {
-                res_out = res;
-                comp_out = comp;
-                std::task::Poll::Pending
-            }
-        }
-    })
-    .await
+
+    let mut state = ResolvesAndCompsState::Both {
+        resolves: JoinAll::new(pending_resolves),
+        comps: JoinAll::new(pending_comps),
+    };
+    std::future::poll_fn(|cx| state.poll_step(cx, &mut end_field)).await
 }
 
 #[inline]
@@ -541,7 +890,7 @@ fn build_wrapped_object_entries<'a>(
     (flat_paths, entries, stride, any_args)
 }
 
-type PendingObjectResolveMeta<'a> = (ResultSlot, usize, Option<PendingFieldEnd<'a>>);
+type PendingObjectResolveMeta = (ResultSlot, usize);
 type ResolvedFieldResult = Result<ResolvedValue, crate::error::FieldError>;
 
 struct WrappedObjectState<'a, 'b> {
@@ -556,18 +905,14 @@ fn complete_wrapped_object_pending<'a>(
     saved_parent_path: &SavedPath<'a>,
     owned_local: &LocalContext,
     entries: &[WrappedFieldEntry<'a>],
-    pending: (Vec<PendingObjectResolveMeta<'a>>, Vec<ResolvedFieldResult>),
+    pending: (Vec<PendingObjectResolveMeta>, Vec<ResolvedFieldResult>),
     state: &mut WrappedObjectState<'a, '_>,
 ) -> Result<(), NullBubble> {
     let (pending_resolve_meta, resolved_vals) = pending;
-    for ((slot, idx, end), res) in pending_resolve_meta.into_iter().zip(resolved_vals) {
+    for ((slot, idx), res) in pending_resolve_meta.into_iter().zip(resolved_vals) {
         if ctx.is_cancelled() {
             return Err(NullBubble);
         }
-        debug_assert!(
-            end.is_none(),
-            "every field end ran when its field completed"
-        );
         let entry = &entries[idx];
         let field_def = entry.field_def.expect("checked above");
         match res {
@@ -644,7 +989,8 @@ pub(super) fn execute_compiled_fields_wrapped<'a>(
         let mut result = ObjectResult::with_capacity(n);
         let mut pending_comp_slots: Vec<ResultSlot> = Vec::new();
         let mut pending_comps: Vec<BoxFuture<'a, FieldOutcome>> = Vec::new();
-        let mut pending_resolve_meta: Vec<PendingObjectResolveMeta<'a>> = Vec::new();
+        let mut pending_resolve_meta: Vec<PendingObjectResolveMeta> = Vec::new();
+        let mut pending_ends = PendingFieldEnds::new();
 
         let resolved_vals = {
             let mut pending_resolves: Vec<
@@ -757,7 +1103,9 @@ pub(super) fn execute_compiled_fields_wrapped<'a>(
                             response_name: entry.response_name,
                             has_custom_resolver,
                         });
-                        pending_resolve_meta.push((slot, idx, end));
+                        let pending_idx = pending_resolve_meta.len();
+                        pending_ends.push(pending_idx, end);
+                        pending_resolve_meta.push((slot, idx));
                         pending_resolves.push(fut);
                     }
                 }
@@ -767,17 +1115,18 @@ pub(super) fn execute_compiled_fields_wrapped<'a>(
                 Vec::new()
             } else {
                 if ctx.is_cancelled() {
+                    pending_ends.cancel_all();
                     return Err(NullBubble);
                 }
                 // Each field's deferred `on_field_end` runs in the poll that
                 // completes that field's resolver: a field's end is observed when
                 // it completes, not when its slowest sibling does
-                // (tests/field_end_states.rs).
+                // (tests/hooks/field_end_states.rs).
                 let end_field =
                     |i: usize, res: &Result<ResolvedValue, crate::error::FieldError>| {
-                        let (_, idx, end) = &mut pending_resolve_meta[i];
-                        if let Some(end) = end.take() {
-                            let field_path_slice = &flat_paths[*idx * stride..(*idx + 1) * stride];
+                        if let Some(end) = pending_ends.take_on_resolve(i) {
+                            let (_, idx) = pending_resolve_meta[i];
+                            let field_path_slice = &flat_paths[idx * stride..(idx + 1) * stride];
                             end.ends.finish(
                                 ctx.instrumentations,
                                 ctx.request_states,
@@ -802,6 +1151,10 @@ pub(super) fn execute_compiled_fields_wrapped<'a>(
                     end_field,
                 )
                 .await;
+                debug_assert!(
+                    pending_ends.all_finished(),
+                    "every field end ran when its field completed"
+                );
                 if let Some(outcomes) = comp_out {
                     apply_object_comp_outcomes(
                         &mut result,
@@ -1106,30 +1459,19 @@ struct WrappedListOut<'a, 'b> {
     pending_comps: &'b mut Vec<BoxFuture<'a, FieldOutcome>>,
 }
 
-type PendingListResolveMeta<'a> = (
-    usize,
-    ResultSlot,
-    usize,
-    ListFieldPath,
-    Option<PendingFieldEnd<'a>>,
-);
+type PendingListResolveMeta = (usize, ResultSlot, usize, ListFieldPath);
 
 fn complete_wrapped_list_pending<'a>(
     env: &WrappedListTailEnv<'a, '_>,
-    pending_resolve_meta: Vec<PendingListResolveMeta<'a>>,
+    pending_resolve_meta: Vec<PendingListResolveMeta>,
     resolved_vals: Vec<Result<ResolvedValue, crate::error::FieldError>>,
     state: &mut WrappedListOut<'a, '_>,
 ) -> Result<(), NullBubble> {
-    for ((r_item_idx, slot, rf_idx, _, end), res) in
-        pending_resolve_meta.into_iter().zip(resolved_vals)
+    for ((r_item_idx, slot, rf_idx, _), res) in pending_resolve_meta.into_iter().zip(resolved_vals)
     {
         if env.ctx.is_cancelled() {
             return Err(NullBubble);
         }
-        debug_assert!(
-            end.is_none(),
-            "every field end ran when its field completed"
-        );
         let rtpl = &env.templates[rf_idx];
         let rfield_def = rtpl.field_def.expect("checked above");
         match res {
@@ -1253,19 +1595,20 @@ async fn finish_wrapped_list_async_tail<'a>(
         first.f_idx,
     );
 
-    let mut pending_resolve_meta: Vec<PendingListResolveMeta<'a>> =
+    let mut pending_resolve_meta: Vec<PendingListResolveMeta> =
         Vec::with_capacity(rem_total.min(64) + 1);
+    let mut pending_ends = PendingFieldEnds::new();
 
     let resolved_vals = {
         let mut pending_resolves: Vec<
             BoxFuture<'_, Result<ResolvedValue, crate::error::FieldError>>,
         > = Vec::with_capacity(rem_total.min(64) + 1);
+        pending_ends.push(0, first.end);
         pending_resolve_meta.push((
             first.item_idx,
             first.slot,
             first.f_idx,
             ListFieldPath::FirstSync,
-            first.end,
         ));
         pending_resolves.push(first.fut);
 
@@ -1441,12 +1784,13 @@ async fn finish_wrapped_list_async_tail<'a>(
                             response_name: ctpl.response_name,
                             has_custom_resolver: chas_custom,
                         });
+                        let pending_idx = pending_resolve_meta.len();
+                        pending_ends.push(pending_idx, end);
                         pending_resolve_meta.push((
                             cur_item_idx,
                             slot,
                             cf_idx,
                             ListFieldPath::TailFlat(flat_idx),
-                            end,
                         ));
                         pending_resolves.push(fut);
                     }
@@ -1459,6 +1803,7 @@ async fn finish_wrapped_list_async_tail<'a>(
         debug_assert!(bases_iter.next().is_none());
 
         if ctx.is_cancelled() {
+            pending_ends.cancel_all();
             let (next_phase, action) = wrapped_list_transition(phase, WrappedListEvent::Cancel);
             debug_assert_eq!(next_phase, WrappedListPhase::Cancelled);
             debug_assert_eq!(action, WrappedListAction::AbortCancelled);
@@ -1469,9 +1814,9 @@ async fn finish_wrapped_list_async_tail<'a>(
         phase = next_phase;
 
         let end_field = |i: usize, res: &Result<ResolvedValue, crate::error::FieldError>| {
-            let (e_item_idx, _, _, path_loc, end) = &mut pending_resolve_meta[i];
-            if let Some(end) = end.take() {
-                let field_path_slice: &[PathSegment] = match *path_loc {
+            if let Some(end) = pending_ends.take_on_resolve(i) {
+                let (e_item_idx, _, _, path_loc) = pending_resolve_meta[i];
+                let field_path_slice: &[PathSegment] = match path_loc {
                     ListFieldPath::FirstSync => first.first_sync_path_slice,
                     ListFieldPath::TailFlat(flat_idx) => {
                         &flat_paths[flat_idx * env.stride..(flat_idx + 1) * env.stride]
@@ -1479,7 +1824,7 @@ async fn finish_wrapped_list_async_tail<'a>(
                 };
                 let e_item_local = env
                     .resolved_item_locals
-                    .and_then(|v| v.get(*e_item_idx))
+                    .and_then(|v| v.get(e_item_idx))
                     .and_then(Option::as_ref)
                     .unwrap_or(env.owned_local);
                 end.ends.finish(
@@ -1506,6 +1851,10 @@ async fn finish_wrapped_list_async_tail<'a>(
             end_field,
         )
         .await;
+        debug_assert!(
+            pending_ends.all_finished(),
+            "every field end ran when its field completed"
+        );
         if let Some(outcomes) = comp_out {
             apply_list_comp_outcomes(
                 &mut out,
@@ -2090,10 +2439,19 @@ pub(super) fn execute_field_wrapped<'a>(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use tokio::sync::Notify;
+
     use super::{
-        ObjectResult, ResultSlot, WrappedListAction, WrappedListEvent, WrappedListPhase,
-        wrapped_list_transition,
+        FieldOutcome, ObjectResult, PendingFieldEnds, ResolvesAndCompsEvent, ResolvesAndCompsPhase,
+        ResultSlot, SiblingEndAction, SiblingEndEvent, SiblingEndPhase, SiblingEndState,
+        WrappedListAction, WrappedListEvent, WrappedListPhase, poll_resolves_and_comps,
+        resolves_and_comps_transition, sibling_end_transition, wrapped_list_transition,
     };
+    use crate::local_context::ResolvedValue;
+    use crate::resolver::BoxFuture;
     use crate::value::Value;
 
     /// Pins [`wrapped_list_transition`] row-for-row against `WrappedListTransition`
@@ -2203,5 +2561,162 @@ mod tests {
         obj.set_slot(s1, Value::Int(2));
         obj.push_value("c", Value::Int(3));
         assert!(obj.into_object_result().is_err());
+    }
+
+    #[test]
+    fn sibling_end_transition_exhaustive_and_zero_alloc_when_untracked() {
+        use SiblingEndAction as A;
+        use SiblingEndEvent as E;
+        use SiblingEndPhase as P;
+
+        let expected = [
+            ((P::NoCallbacks, E::Resolved), (P::NoCallbacks, A::Noop)),
+            ((P::NoCallbacks, E::Cancelled), (P::NoCallbacks, A::Noop)),
+            ((P::AwaitingResolve, E::Resolved), (P::Ended, A::FireEnd)),
+            ((P::AwaitingResolve, E::Cancelled), (P::Ended, A::Discard)),
+            ((P::Ended, E::Resolved), (P::Ended, A::Noop)),
+            ((P::Ended, E::Cancelled), (P::Ended, A::Noop)),
+        ];
+        assert_eq!(expected.len(), 6);
+        for ((phase, event), want) in expected {
+            assert_eq!(
+                sibling_end_transition(phase, event),
+                want,
+                "pair=({phase:?}, {event:?})"
+            );
+        }
+
+        // Fast path: pushing `None` keeps `PendingFieldEnds::None` with no Vec allocation.
+        let mut ends = PendingFieldEnds::new();
+        ends.push(0, None);
+        ends.push(1, None);
+        assert!(matches!(ends, PendingFieldEnds::None));
+        assert!(ends.take_on_resolve(0).is_none());
+        assert!(ends.take_on_resolve(1).is_none());
+        assert!(ends.all_finished());
+        ends.cancel_all();
+        assert!(matches!(ends, PendingFieldEnds::None));
+
+        // Direct hostile transitions on `SiblingEndState::NoCallbacks` / `Ended`.
+        let mut s = SiblingEndState::NoCallbacks;
+        assert!(s.take_on_resolve().is_none());
+        s.cancel();
+        assert_eq!(s.phase(), P::NoCallbacks);
+
+        let mut ended = SiblingEndState::Ended;
+        assert!(ended.take_on_resolve().is_none());
+        ended.cancel();
+        assert_eq!(ended.phase(), P::Ended);
+    }
+
+    #[test]
+    fn resolves_and_comps_transition_exhaustive() {
+        use ResolvesAndCompsEvent as E;
+        use ResolvesAndCompsPhase as P;
+
+        let expected = [
+            ((P::Both, E::BothReady), Some(P::Done)),
+            ((P::Both, E::ResolvesReady), Some(P::OnlyComps)),
+            ((P::Both, E::CompsReady), Some(P::OnlyResolves)),
+            ((P::Both, E::StillPending), Some(P::Both)),
+            ((P::OnlyComps, E::BothReady), None),
+            ((P::OnlyComps, E::ResolvesReady), None),
+            ((P::OnlyComps, E::CompsReady), Some(P::Done)),
+            ((P::OnlyComps, E::StillPending), Some(P::OnlyComps)),
+            ((P::OnlyResolves, E::BothReady), None),
+            ((P::OnlyResolves, E::ResolvesReady), Some(P::Done)),
+            ((P::OnlyResolves, E::CompsReady), None),
+            ((P::OnlyResolves, E::StillPending), Some(P::OnlyResolves)),
+            ((P::Done, E::BothReady), None),
+            ((P::Done, E::ResolvesReady), None),
+            ((P::Done, E::CompsReady), None),
+            ((P::Done, E::StillPending), None),
+        ];
+        assert_eq!(expected.len(), 16);
+        for ((phase, event), want) in expected {
+            assert_eq!(
+                resolves_and_comps_transition(phase, event),
+                want,
+                "pair=({phase:?}, {event:?})"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn poll_resolves_and_comps_covers_both_completion_orders_and_drop() {
+        // Case 1: resolves complete before comps (Both -> OnlyComps -> Done).
+        let comp_gate = Arc::new(Notify::new());
+        let comp_gate_c = Arc::clone(&comp_gate);
+        let ended = Arc::new(AtomicUsize::new(0));
+        let ended_c = Arc::clone(&ended);
+        let resolves: Vec<BoxFuture<'static, Result<ResolvedValue, crate::error::FieldError>>> =
+            vec![Box::pin(async {
+                tokio::task::yield_now().await;
+                Ok(ResolvedValue::new(Value::Int(1)))
+            })];
+        let comps: Vec<BoxFuture<'static, FieldOutcome>> = vec![Box::pin(async move {
+            comp_gate_c.notified().await;
+            FieldOutcome::Value(Value::Int(2))
+        })];
+        let (res, comp_out) = poll_resolves_and_comps(resolves, comps, move |i, _| {
+            assert_eq!(i, 0);
+            ended_c.fetch_add(1, Ordering::SeqCst);
+            comp_gate.notify_one();
+        })
+        .await;
+        assert_eq!(ended.load(Ordering::SeqCst), 1);
+        assert_eq!(res.len(), 1);
+        assert_eq!(comp_out.unwrap().len(), 1);
+
+        // Case 2: comps complete before resolves (Both -> OnlyResolves -> Done).
+        let res_gate = Arc::new(Notify::new());
+        let res_gate_c = Arc::clone(&res_gate);
+        let second_count = Arc::new(AtomicUsize::new(0));
+        let second_count_c = Arc::clone(&second_count);
+        let resolves2: Vec<BoxFuture<'static, Result<ResolvedValue, crate::error::FieldError>>> =
+            vec![Box::pin(async move {
+                res_gate_c.notified().await;
+                Ok(ResolvedValue::new(Value::Int(3)))
+            })];
+        let comps2: Vec<BoxFuture<'static, FieldOutcome>> = vec![Box::pin(async move {
+            tokio::task::yield_now().await;
+            res_gate.notify_one();
+            FieldOutcome::Value(Value::Int(4))
+        })];
+        let (res2, comp_out2) = poll_resolves_and_comps(resolves2, comps2, move |i, _| {
+            assert_eq!(i, 0);
+            second_count_c.fetch_add(1, Ordering::SeqCst);
+        })
+        .await;
+        assert_eq!(second_count.load(Ordering::SeqCst), 1);
+        assert_eq!(res2.len(), 1);
+        assert_eq!(comp_out2.unwrap().len(), 1);
+
+        // Case 3: drop mid-.await after one sibling resolves; callback runs once, no panic.
+        let fast_done = Arc::new(Notify::new());
+        let fast_done_c = Arc::clone(&fast_done);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_c = Arc::clone(&calls);
+        let resolves3: Vec<BoxFuture<'static, Result<ResolvedValue, crate::error::FieldError>>> = vec![
+            Box::pin(async {
+                tokio::task::yield_now().await;
+                Ok(ResolvedValue::new(Value::Int(10)))
+            }),
+            Box::pin(std::future::pending()),
+        ];
+        let comps3: Vec<BoxFuture<'static, FieldOutcome>> = vec![Box::pin(std::future::pending())];
+        let fut = poll_resolves_and_comps(resolves3, comps3, move |i, _| {
+            assert_eq!(i, 0);
+            calls_c.fetch_add(1, Ordering::SeqCst);
+            fast_done_c.notify_one();
+        });
+        tokio::pin!(fut);
+        tokio::select! {
+            biased;
+            () = fast_done.notified() => {}
+            _ = &mut fut => panic!("pending sibling should not resolve"),
+        }
+        // Dropping `fut` here must not re-fire `end_field` or panic.
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
     }
 }

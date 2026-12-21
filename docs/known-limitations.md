@@ -215,13 +215,6 @@ repository rather than run as published. Read them with this page in mind.
     the source stream fails before its first event, nothing tells ftv1
     that the request is a subscription, so that error response carries a
     trace holding only the error (accepted in `TraceLifecycle.tla`).
-  - With any `FieldWrapper` installed (for example `artemis-opentelemetry`'s
-    field spans), artemis-core's concurrent wrapped-field path runs
-    `on_field_end` for async sibling fields only after the slowest sibling
-    resolves, so ftv1 (and every field-timing instrumentation) reports the
-    batch's time for each of them. Measured: a 1 ms field next to a 40 ms
-    one is reported as 43 ms. The fix belongs in core
-    (`execute_compiled_fields_wrapped`).
   - `@defer` / `@stream` requests record every field until the stream ends
     and then discard the trace (no `ftv1` is emitted on streaming
     responses), so they pay the tracing cost for nothing. Core gives an
