@@ -263,8 +263,9 @@ impl GraphQLConfig {
 ///    over [`GraphQL::body_limit`]); other methods get `405` with
 ///    `Allow: GET, HEAD, POST`; malformed JSON, a missing `query` or
 ///    ill-typed `variables` / `operationName` / `extensions` get `400`;
-/// 3. runs the [context hook](GraphQL::context), if any, which can attach
-///    request data from the HTTP request parts or reject the request;
+/// 3. runs the context hooks, if any ([`GraphQL::and_context`] hooks in
+///    registration order, then the [`GraphQL::context`] hook), which can
+///    attach request data from the HTTP request parts or reject the request;
 /// 4. executes on the server and encodes the response
 ///    ([`GraphQLResponse`](crate::GraphQLResponse)): `200` in the negotiated media type with
 ///    `data`, `400` in `application/graphql-response+json` without (a
@@ -417,9 +418,9 @@ impl GraphQL {
     ///
     /// When a timeout is active (either configured here or on [`Server`]), the
     /// deadline starts as soon as the HTTP request arrives and is shared across
-    /// reading the POST body (`408 Request Timeout` on expiry), running an
-    /// async context hook (`504 Gateway Timeout`, without opening any stream or
-    /// running [`GraphQL::on_response`]), and executing the operation
+    /// reading the POST body (`408 Request Timeout` on expiry), running the
+    /// async context hooks (`504 Gateway Timeout`, without opening any stream or
+    /// running the response hooks), and executing the operation
     /// (`504 Gateway Timeout` for single responses and pre-stream
     /// `multipart/mixed`; terminal `hasNext: false` timeout payload for
     /// in-flight `multipart/mixed` streams; a `200 text/event-stream` `next`
@@ -447,9 +448,21 @@ impl GraphQL {
     /// Returning `Ok(request)` proceeds to execution with any attached
     /// request data ([`artemis_server::Request::data`]); returning
     /// `Err(response)` sends that HTTP response instead (e.g. `401`).
-    /// Replaces any previously set context hooks (from [`GraphQL::context`] or
-    /// [`GraphQL::and_context`]); use [`GraphQL::and_context`] to compose
-    /// multiple hooks.
+    ///
+    /// Calling `context` **replaces the whole context hook chain**: the hook
+    /// set by an earlier `context` call *and* every hook appended with
+    /// [`GraphQL::and_context`] before it are discarded. To compose several
+    /// hooks, call `context` first (or not at all) and append the others with
+    /// [`GraphQL::and_context`]; the `context` hook then always runs **last**,
+    /// after every `and_context` hook (see the *Execution order* section of
+    /// [`GraphQL::and_context`]):
+    ///
+    /// | Registration                          | Hooks run per request |
+    /// |---------------------------------------|-----------------------|
+    /// | `.context(a).context(b)`              | `b`                   |
+    /// | `.context(a).and_context(b)`          | `b`, then `a`         |
+    /// | `.and_context(a).context(b)`          | `b` (`a` is dropped)  |
+    ///
     ///
     /// ```
     /// # use artemis_axum::GraphQL;
@@ -516,19 +529,28 @@ impl GraphQL {
     /// # Execution order
     ///
     /// - Hooks registered with `and_context` run strictly in registration
-    ///   order, threading the updated [`Request`] from each hook to the next.
+    ///   order, threading the [`Request`] returned by each hook into the next
+    ///   one. A hook only starts once the previous one has returned (or its
+    ///   future has resolved) `Ok`.
     /// - If any hook returns `Err(response)`, execution short-circuits
-    ///   immediately: subsequent context hooks, GraphQL execution, and
-    ///   response hooks do not run, and `response` is returned as is.
-    /// - If an owned-`Parts` hook was already registered with
-    ///   [`GraphQL::context`], all `and_context` hooks run first (in
-    ///   registration order) and the owned-`Parts` hook runs last, consuming
-    ///   `Parts` by value without cloning `Parts`, its headers, or its
-    ///   extensions. Calling [`GraphQL::context`] afterwards replaces the
-    ///   entire hook chain.
+    ///   immediately: later context hooks, GraphQL execution, and the response
+    ///   hooks ([`GraphQL::on_response`], [`GraphQL::and_on_response`]) do not
+    ///   run, and `response` is sent as is (without content for a `HEAD`
+    ///   request).
+    /// - The owned-`Parts` hook set with [`GraphQL::context`], if any, always
+    ///   runs **last**, after every `and_context` hook, no matter whether it
+    ///   was registered before or after them: it consumes `Parts` by value, so
+    ///   nothing can borrow `Parts` after it, and `Parts`, its headers and its
+    ///   extensions are never cloned. `.context(a).and_context(b)` therefore
+    ///   runs `b`, then `a`.
+    /// - Calling [`GraphQL::context`] *after* `and_context` replaces the whole
+    ///   chain, including every hook appended here: `.and_context(a).context(b)`
+    ///   runs only `b`.
     /// - When a request timeout is active ([`GraphQL::timeout`] or
-    ///   [`Server::timeout`]), the shared deadline spans the entire async hook
-    ///   chain.
+    ///   [`Server::timeout`]), one shared deadline spans the whole chain: on
+    ///   expiry the in-flight hook's future is dropped, later hooks do not run,
+    ///   and the request gets `504 Gateway Timeout`. Dropping the request
+    ///   future (a disconnected client) likewise drops the in-flight hook.
     ///
     /// ```
     /// use artemis_axum::GraphQL;
@@ -659,8 +681,21 @@ impl GraphQL {
     /// Hooks registered via [`GraphQL::on_response`] and `and_on_response` run
     /// strictly in registration order, each observing the executed
     /// [`artemis_server::Response`] and mutating the outgoing
-    /// [`axum::response::Response`]. Calling [`GraphQL::on_response`]
-    /// afterwards replaces all previously registered response hooks.
+    /// [`axum::response::Response`] as left by the hooks before it. Calling
+    /// [`GraphQL::on_response`] afterwards replaces all previously registered
+    /// response hooks, including those appended here:
+    ///
+    /// | Registration                                  | Hooks run per response |
+    /// |-----------------------------------------------|------------------------|
+    /// | `.on_response(a).and_on_response(b)`          | `a`, then `b`          |
+    /// | `.and_on_response(a).and_on_response(b)`      | `a`, then `b`          |
+    /// | `.and_on_response(a).on_response(b)`          | `b` (`a` is dropped)   |
+    ///
+    /// Like [`GraphQL::on_response`], the hooks only run for a single
+    /// (non-streamed) response produced by execution: not for a request
+    /// rejected before execution (a decoding error, a context hook's
+    /// `Err(response)`, a context hook timeout), nor for a
+    /// `text/event-stream` or `multipart/mixed` stream.
     ///
     /// ```
     /// # use artemis_axum::GraphQL;

@@ -1,0 +1,89 @@
+error[E0277]: `{integer}` is not a valid context hook return type
+  --> tests/ui/and_context_hook.rs:15:42
+   |
+15 |     let _ = GraphQL::new(server.clone()).and_context(|_parts, _req| 42);
+   |                                          ^^^^^^^^^^^ expected `Result<Request, Response>` or a `Send + 'static` future resolving to `Result<Request, Response>`
+   |
+   = help: the trait `Future` is not implemented for `{integer}`
+help: the trait `ContextOutput<artemis_axum::marker::Sync>` is implemented for `Result<artemis_server::Request, http::response::Response<axum_core::body::Body>>`
+  --> src/hook.rs
+   |
+   | impl ContextOutput<marker::Sync> for Result<Request, Response> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+   = note: required for `{integer}` to implement `ContextOutput<artemis_axum::marker::Async>`
+note: required by a bound in `GraphQL::and_context`
+  --> src/service.rs
+   |
+   | impl GraphQL {
+...
+   |     pub fn and_context<F, Out, M>(self, hook: F) -> Self
+...
+   |         Out: ContextOutput<M>,
+   |              ^^^^^^^^^^^^^^^^ required by this bound in `GraphQL::and_context`
+
+error[E0271]: expected `{async block@and_context_hook.rs:16:61}` to be a future that resolves to `Result<Request, Response<Body>>`, but it resolves to `{integer}`
+  --> tests/ui/and_context_hook.rs:16:34
+   |
+16 |     let _ = GraphQL::new(server).and_context(|_parts, _req| async move { 42 });
+   |                                  ^^^^^^^^^^^ expected `Result<Request, Response<Body>>`, found integer
+   |
+   = note: expected enum `Result<artemis_server::Request, http::response::Response<axum_core::body::Body>>`
+              found type `{integer}`
+   = note: required for `{async block@$DIR/tests/ui/and_context_hook.rs:16:61: 16:71}` to implement `ContextOutput<artemis_axum::marker::Async>`
+note: required by a bound in `GraphQL::and_context`
+  --> src/service.rs
+   |
+   | impl GraphQL {
+...
+   |     pub fn and_context<F, Out, M>(self, hook: F) -> Self
+...
+   |         Out: ContextOutput<M>,
+   |              ^^^^^^^^^^^^^^^^ required by this bound in `GraphQL::and_context`
+
+error[E0599]: no method named `does_not_exist` found for reference `&http::request::Parts` in the current scope
+  --> tests/ui/and_context_hook.rs:38:15
+   |
+38 |         parts.does_not_exist();
+   |               ^^^^^^^^^^^^^^ method not found in `&http::request::Parts`
+
+error: future cannot be sent between threads safely
+  --> tests/ui/and_context_hook.rs:20:34
+   |
+20 |     let _ = GraphQL::new(server).and_context(|_parts, request| async move {
+   |                                  ^^^^^^^^^^^ future created by async block is not `Send`
+   |
+   = help: within `{async block@$DIR/tests/ui/and_context_hook.rs:20:64: 20:74}`, the trait `Send` is not implemented for `Rc<i32>`
+help: the trait `ContextOutput<artemis_axum::marker::Sync>` is implemented for `Result<artemis_server::Request, http::response::Response<axum_core::body::Body>>`
+  --> src/hook.rs
+   |
+   | impl ContextOutput<marker::Sync> for Result<Request, Response> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+note: future is not `Send` as this value is used across an await
+  --> tests/ui/and_context_hook.rs:22:32
+   |
+21 |         let rc = Rc::new(1);
+   |             -- has type `Rc<i32>` which is not `Send`
+22 |         std::future::ready(()).await;
+   |                                ^^^^^ await occurs here, with `rc` maybe used later
+note: required by a bound in `GraphQL::and_context`
+  --> src/service.rs
+   |
+   | impl GraphQL {
+...
+   |     pub fn and_context<F, Out, M>(self, hook: F) -> Self
+...
+   |         Out: ContextOutput<M>,
+   |              ^^^^^^^^^^^^^^^^ required by this bound in `GraphQL::and_context`
+
+error: lifetime may not live long enough
+  --> tests/ui/and_context_hook.rs:30:63
+   |
+30 |       let _ = GraphQL::new(server).and_context(|parts, request| async move {
+   |  _______________________________________________-----_________-_^
+   | |                                               |             |
+   | |                                               |             return type of closure `Result<artemis_server::Request, http::response::Response<axum_core::body::Body>>` contains a lifetime `'2`
+   | |                                               has type `&'1 http::request::Parts`
+31 | |         let _ = parts.headers.get("authorization");
+32 | |         Ok(request)
+33 | |     });
+   | |_____^ returning this value requires that `'1` must outlive `'2`

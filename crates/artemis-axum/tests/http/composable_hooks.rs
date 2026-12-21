@@ -674,8 +674,8 @@ async fn get_and_head_run_composable_hooks_and_preserve_mutation_guard() {
             Ok(req.data(Tenant(tenant)))
         })
         .and_context(|_parts, req| async move {
-            // Even if a hook replaces Request with a fresh Request::new, GET
-            // mutation restriction must still be re-applied afterwards.
+            // A hook may replace the request outright; data attached to the
+            // fresh request reaches the resolver.
             let fresh = GqlRequest::new(req.query.clone());
             let tenant = req
                 .data
@@ -725,4 +725,154 @@ async fn get_and_head_run_composable_hooks_and_preserve_mutation_guard() {
         .unwrap();
     let reply = send(svc, req).await;
     assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED);
+}
+
+#[tokio::test]
+async fn get_hook_chain_replacing_request_with_mutation_keeps_the_restriction() {
+    let mutated = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&mutated);
+    let server = Server::builder()
+        .sdl("type Query { ok: Boolean! } type Mutation { bump: Boolean! }")
+        .query("ok", |_| Ok(true))
+        .mutation("bump", move |_| {
+            flag.store(true, Ordering::SeqCst);
+            Ok(true)
+        })
+        .build()
+        .unwrap();
+
+    let svc = GraphQL::new(server)
+        .and_context(|_parts, req| Ok(req))
+        // The last hook swaps the GET query for a mutation: the service must
+        // restrict the replaced request again after the whole chain.
+        .and_context(|_parts, _req| async move {
+            tokio::task::yield_now().await;
+            Ok(GqlRequest::new("mutation { bump }"))
+        });
+
+    let req = Request::get("/graphql?query=%7Bok%7D")
+        .header("accept", GQL)
+        .body(Body::empty())
+        .unwrap();
+    let reply = send(svc, req).await;
+    assert_eq!(reply.status, StatusCode::METHOD_NOT_ALLOWED);
+    assert_eq!(reply.headers["allow"], "POST");
+    assert!(!mutated.load(Ordering::SeqCst));
+}
+
+#[tokio::test]
+async fn borrowed_rejection_skips_the_trailing_owned_context_hook() {
+    for async_reject in [false, true] {
+        let owned_ran = Arc::new(AtomicBool::new(false));
+        let resolver_ran = Arc::new(AtomicBool::new(false));
+        let flag = Arc::clone(&owned_ran);
+
+        let svc = GraphQL::new(multi_data_server(Some(Arc::clone(&resolver_ran)))).context(
+            move |_parts, req| {
+                flag.store(true, Ordering::SeqCst);
+                Ok(req)
+            },
+        );
+        let svc = if async_reject {
+            svc.and_context(|_parts, _req| async move {
+                tokio::task::yield_now().await;
+                Err(StatusCode::UNAUTHORIZED.into_response())
+            })
+        } else {
+            svc.and_context(|_parts, _req| Err(StatusCode::UNAUTHORIZED.into_response()))
+        };
+
+        let reply = send(svc, post(r#"{"query":"{ summary }"}"#, Some(GQL))).await;
+        assert_eq!(
+            reply.status,
+            StatusCode::UNAUTHORIZED,
+            "async: {async_reject}"
+        );
+        assert!(!owned_ran.load(Ordering::SeqCst), "async: {async_reject}");
+        assert!(
+            !resolver_ran.load(Ordering::SeqCst),
+            "async: {async_reject}"
+        );
+    }
+}
+
+// Uses real time because `TimeoutBudget` measures elapsed
+// `std::time::Instant`; `thread::sleep` sleeps *at least* its duration, so the
+// budget is always spent before the async hook is reached (no flakiness).
+#[tokio::test]
+async fn budget_spent_by_sync_hooks_skips_the_async_rest_of_the_chain() {
+    let async_hook_called = Arc::new(AtomicBool::new(false));
+    let owned_called = Arc::new(AtomicBool::new(false));
+    let resolver_ran = Arc::new(AtomicBool::new(false));
+    let on_resp_ran = Arc::new(AtomicBool::new(false));
+
+    let a = Arc::clone(&async_hook_called);
+    let o = Arc::clone(&owned_called);
+    let or = Arc::clone(&on_resp_ran);
+
+    let svc = GraphQL::new(multi_data_server(Some(Arc::clone(&resolver_ran))))
+        .timeout(Some(Duration::from_millis(10)))
+        .context(move |_parts, req| {
+            o.store(true, Ordering::SeqCst);
+            async move { Ok(req) }
+        })
+        .and_context(|_parts, req| {
+            std::thread::sleep(Duration::from_millis(30));
+            Ok(req)
+        })
+        .and_context(move |_parts, req| {
+            // Not even the synchronous part of this hook may run.
+            a.store(true, Ordering::SeqCst);
+            async move { Ok(req) }
+        })
+        .and_on_response(move |_gql, _http| {
+            or.store(true, Ordering::SeqCst);
+        });
+
+    let reply = send(svc, post(r#"{"query":"{ summary }"}"#, Some(GQL))).await;
+    assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT);
+    assert!(reply.body.contains(codes::REQUEST_TIMEOUT));
+    assert!(!async_hook_called.load(Ordering::SeqCst));
+    assert!(!owned_called.load(Ordering::SeqCst));
+    assert!(!resolver_ran.load(Ordering::SeqCst));
+    assert!(!on_resp_ran.load(Ordering::SeqCst));
+}
+
+#[cfg(feature = "sse")]
+#[tokio::test]
+async fn event_streams_run_the_context_chain_but_not_response_hooks() {
+    let on_resp_ran = Arc::new(AtomicBool::new(false));
+    let or = Arc::clone(&on_resp_ran);
+
+    let svc = GraphQL::new(multi_data_server(None))
+        .and_context(|_parts, req| Ok(req.data(Tenant("sse-co".into()))))
+        .and_context(|parts, req| {
+            let user = parts
+                .headers
+                .get("x-user")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("anon")
+                .to_owned();
+            async move {
+                tokio::task::yield_now().await;
+                Ok(req.data(User(user)))
+            }
+        })
+        .and_on_response(move |_gql, _http| {
+            or.store(true, Ordering::SeqCst);
+        });
+
+    let mut req = post(r#"{"query":"{ summary }"}"#, Some("text/event-stream"));
+    req.headers_mut().insert("x-user", "eve".parse().unwrap());
+    let reply = send(svc, req).await;
+    assert_eq!(reply.status, StatusCode::OK);
+    assert_eq!(reply.content_type(), "text/event-stream; charset=utf-8");
+    assert!(
+        reply
+            .body
+            .contains(r#"data: {"data":{"summary":"sse-co|eve|-|-"}}"#),
+        "{}",
+        reply.body
+    );
+    assert!(!on_resp_ran.load(Ordering::SeqCst));
 }
