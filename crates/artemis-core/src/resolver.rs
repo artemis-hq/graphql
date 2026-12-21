@@ -227,6 +227,10 @@ pub struct ResolveContext<'a> {
     pub arguments: &'a OrderedMap<String, Value>,
     /// Coerced operation variables.
     pub variables: &'a OrderedMap<String, Value>,
+    /// Request-scoped `extensions` map (including any mutations made by
+    /// `REQUEST`-phase [`crate::Instrumentation::on_request_start`] hooks via
+    /// [`crate::RequestContext::extensions_mut`]).
+    pub extensions: &'a OrderedMap<String, Value>,
     /// Current response path to this field.
     pub path: &'a [PathSegment],
     /// Request-scoped dependency-injection / context data.
@@ -251,6 +255,14 @@ impl<'a> ResolveContext<'a> {
     #[inline]
     pub fn arg_value(&self, name: &str) -> Option<&'a Value> {
         self.arguments.get(name)
+    }
+
+    /// Request-scoped `extensions` map, including any mutations made by
+    /// `REQUEST`-phase [`crate::Instrumentation::on_request_start`] hooks via
+    /// [`crate::RequestContext::extensions_mut`].
+    #[inline]
+    pub const fn extensions(&self) -> &'a OrderedMap<String, Value> {
+        self.extensions
     }
 
     /// Lazy lookahead view over this field's selection set.
@@ -401,6 +413,7 @@ impl<'a> ResolveContext<'a> {
             field_nodes: self.field_nodes,
             arguments: self.arguments,
             variables: self.variables,
+            extensions: self.extensions,
             path: self.path,
             data: self.data,
             local_context: self.local_context,
@@ -429,6 +442,7 @@ impl<'a> ResolveContext<'a> {
             field_nodes: self.field_nodes,
             arguments,
             variables: self.variables,
+            extensions: self.extensions,
             path: self.path,
             data: self.data,
             local_context: self.local_context,
@@ -613,6 +627,14 @@ impl<'a> OwnedResolveContext<'a> {
         self.exec.data
     }
 
+    /// Request-scoped `extensions` map, including any mutations made by
+    /// `REQUEST`-phase [`crate::Instrumentation::on_request_start`] hooks via
+    /// [`crate::RequestContext::extensions_mut`].
+    #[inline]
+    pub const fn extensions(&self) -> &'a OrderedMap<String, Value> {
+        self.exec.extensions
+    }
+
     /// Subtree-scoped local context inherited from ancestor fields.
     #[inline]
     pub const fn local_context(&self) -> &LocalContext {
@@ -692,6 +714,7 @@ impl<'a> OwnedResolveContext<'a> {
             field_nodes: self.field_nodes.as_slice(),
             arguments: &self.arguments,
             variables: self.exec.variables,
+            extensions: self.exec.extensions,
             path: self.path(),
             data: self.exec.data,
             local_context: &self.local_context,

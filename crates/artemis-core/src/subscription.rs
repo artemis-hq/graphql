@@ -2208,6 +2208,7 @@ async fn create_source_event_stream<'d>(
             field_nodes,
             arguments: &arguments,
             variables,
+            extensions: &request.extensions,
             path: &path,
             data: &request.data,
             local_context: &request.local_context,

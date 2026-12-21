@@ -13,7 +13,7 @@ use artemis_federation::{Subgraph, SubgraphMetadata};
 
 use crate::builder::ServerBuilder;
 pub(crate) use crate::context::INST_STRIPES;
-use crate::context::{RequestExtensions, Shared, thread_inst_stripe};
+use crate::context::{Shared, thread_inst_stripe};
 use crate::error::ErrorPolicy;
 use crate::pipeline::{Pipeline, Route};
 use crate::scope::{RequestScope, ScopeStorage, acquire_scope, run_scoped};
@@ -425,12 +425,10 @@ impl Server {
                     request,
                     ExecInstrumentations::Shared(shared_insts),
                     false,
-                    false,
                 )),
             ServerPersistedResolution::ValidatedHit(parse_hit) => Ok(self.execution_request_with(
                 request,
                 ExecInstrumentations::Owned(vec![parse_hit]),
-                false,
                 false,
             )),
             ServerPersistedResolution::PlainQuery => {
@@ -438,7 +436,7 @@ impl Server {
                     Some(shared_cache) => ExecInstrumentations::Shared(Arc::clone(shared_cache)),
                     None => ExecInstrumentations::Owned(Vec::new()),
                 };
-                Ok(self.execution_request_with(request, insts, false, false))
+                Ok(self.execution_request_with(request, insts, false))
             }
             ServerPersistedResolution::NeedsFullPipeline(decision) => {
                 let (mut exec, scope) = self.execution_request_for_execute(request);
@@ -548,13 +546,8 @@ impl Server {
     /// `RequestData` (for streaming entry points whose streams are polled
     /// directly by callers).
     fn execution_request(&self, request: Request) -> ExecutionRequest {
-        self.execution_request_with(
-            request,
-            ExecInstrumentations::ServerDefault,
-            self.inner.pipeline.copies_extensions(),
-            true,
-        )
-        .0
+        self.execution_request_with(request, ExecInstrumentations::ServerDefault, true)
+            .0
     }
 
     /// Turn `request` into `artemis-core`'s request on the full route for
@@ -566,12 +559,7 @@ impl Server {
         &self,
         request: Request,
     ) -> (ExecutionRequest, Option<Arc<RequestScope>>) {
-        self.execution_request_with(
-            request,
-            ExecInstrumentations::ServerDefault,
-            self.inner.pipeline.copies_extensions(),
-            false,
-        )
+        self.execution_request_with(request, ExecInstrumentations::ServerDefault, false)
     }
 
     /// Build the `ExecutionRequest` with `instrumentations` and the request
@@ -581,7 +569,6 @@ impl Server {
         &self,
         request: Request,
         instrumentations: ExecInstrumentations,
-        needs_exec_extensions: bool,
         scope_in_data: bool,
     ) -> (ExecutionRequest, Option<Arc<RequestScope>>) {
         let Request {
@@ -604,14 +591,9 @@ impl Server {
         exec.document_id = document_id;
         exec.operation_name = operation_name;
         exec.variables = variables;
+        exec.extensions = extensions;
         exec.root_value = root_value;
         exec.local_context = local_context;
-        if !extensions.is_empty() {
-            if needs_exec_extensions {
-                exec.extensions = extensions.clone();
-            }
-            data.insert(RequestExtensions(extensions));
-        }
         let out_scope = match acquire_scope(has_loaders, scope_in_data, shared.server_id) {
             (None, ScopeStorage::None) => None,
             (Some(scope), ScopeStorage::InData) => {

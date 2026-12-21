@@ -42,7 +42,6 @@
 //! work at once.
 
 use std::convert::Infallible;
-use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -169,7 +168,7 @@ struct MultipartBody {
     stage: Stage,
     parts_emitted: u8,
     stream: ResponseStream,
-    shutdown: Option<Box<crate::shutdown::ShutdownWait>>,
+    shutdown: crate::shutdown::StreamShutdown,
     frame_buf: FrameBuf,
 }
 
@@ -182,7 +181,7 @@ impl MultipartBody {
             Write::Part => response.map(|r| self.encode_part(r)),
             Write::Close => {
                 self.stream = ResponseStream::finished();
-                self.shutdown = None;
+                self.shutdown.release_wait();
                 self.frame_buf.release();
                 Some(Bytes::from_static(CLOSE))
             }
@@ -239,11 +238,7 @@ impl http_body::Body for MultipartBody {
         }
         // The shutdown signal first, as the event stream does: a response
         // whose work never finishes still ends.
-        if this
-            .shutdown
-            .as_mut()
-            .is_some_and(|shutdown| Pin::new(&mut **shutdown).poll(cx).is_ready())
-        {
+        if this.shutdown.poll_triggered(cx) {
             let data = this.on(Event::Shutdown, None);
             return Poll::Ready(data.map(|bytes| Ok(Frame::data(bytes))));
         }
@@ -276,7 +271,7 @@ pub(crate) fn response(stream: ResponseStream, shutdown: Option<&crate::Shutdown
         stage: Stage::Streaming,
         parts_emitted: 0,
         stream,
-        shutdown: shutdown.map(|s| Box::new(s.wait())),
+        shutdown: crate::shutdown::StreamShutdown::from_shutdown(shutdown),
         frame_buf: FrameBuf::new(),
     };
     let mut response = Response::new(Body::new(body));

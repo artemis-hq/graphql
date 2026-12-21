@@ -472,6 +472,92 @@ mod lifecycle {
         settle(&probe).await;
     }
 
+    /// `Shutdown::trigger_and_wait` tracks active SSE streams via RAII guards,
+    /// waits until every pre-trigger stream emits `complete` and drops (or is
+    /// cancelled/dropped), and is never blocked by streams opened after `trigger`.
+    #[tokio::test]
+    async fn shutdown_trigger_and_wait_drains_active_sse_streams() {
+        let (server, probe) = server();
+        let shutdown = Shutdown::new();
+        let service = GraphQL::new(server).shutdown(shutdown.clone());
+
+        assert_eq!(shutdown.active_streams(), 0);
+        assert!(!shutdown.is_drained());
+
+        let mut r1 = Reply::of(
+            service.clone(),
+            post(r#"{"query":"subscription { feed }"}"#, "text/event-stream"),
+        )
+        .await;
+        let mut r2 = Reply::of(
+            service.clone(),
+            post(r#"{"query":"subscription { feed }"}"#, "text/event-stream"),
+        )
+        .await;
+        assert_eq!(r1.frame().await.as_deref(), Some(":\n\n"));
+        assert_eq!(r2.frame().await.as_deref(), Some(":\n\n"));
+        assert_eq!(shutdown.active_streams(), 2);
+
+        // Dropping an aborted stream before trigger decrements active_streams cleanly.
+        let r_abort = Reply::of(
+            service.clone(),
+            post(r#"{"query":"subscription { feed }"}"#, "text/event-stream"),
+        )
+        .await;
+        assert_eq!(shutdown.active_streams(), 3);
+        drop(r_abort);
+        assert_eq!(shutdown.active_streams(), 2);
+
+        // Start trigger_and_wait concurrently; it must stay pending until r1 and r2 drop.
+        let drain_task = tokio::spawn({
+            let shutdown = shutdown.clone();
+            async move {
+                shutdown.trigger_and_wait().await;
+            }
+        });
+        while !shutdown.is_triggered() {
+            tokio::task::yield_now().await;
+        }
+        tokio::task::yield_now().await;
+        assert!(!drain_task.is_finished());
+        assert!(!shutdown.is_drained());
+
+        // A stream opened after trigger does not bump active_streams and ends at once.
+        let r_after = Reply::of(
+            service,
+            post(r#"{"query":"subscription { feed }"}"#, "text/event-stream"),
+        )
+        .await;
+        assert_eq!(shutdown.active_streams(), 2);
+        assert_eq!(r_after.text().await, ":\n\nevent: complete\ndata:\n\n");
+
+        // r1 emits `complete` and drops; r2 is still open so drain_task stays pending.
+        assert_eq!(
+            r1.frame().await.as_deref(),
+            Some("event: complete\ndata:\n\n")
+        );
+        assert_eq!(r1.frame().await, None);
+        // Guard stays held until body is dropped after flushing `complete`.
+        assert_eq!(shutdown.active_streams(), 2);
+        drop(r1);
+        assert_eq!(shutdown.active_streams(), 1);
+        tokio::task::yield_now().await;
+        assert!(!drain_task.is_finished());
+
+        // r2 emits `complete` and drops; drain_task resolves promptly.
+        assert_eq!(
+            r2.frame().await.as_deref(),
+            Some("event: complete\ndata:\n\n")
+        );
+        assert_eq!(r2.frame().await, None);
+        drop(r2);
+
+        drain_task.await.unwrap();
+        assert_eq!(shutdown.active_streams(), 0);
+        assert!(shutdown.is_drained());
+        settle(&probe).await;
+    }
+
     /// The client goes away: the body is dropped, and with it the response
     /// stream and the source.
     #[tokio::test]

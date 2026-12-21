@@ -55,8 +55,9 @@ TLA+ specifications for the state machines in `artemis-server`.
   `Persisted { supplies }`, `Instrumented { persisted, tracing, user }`),
   decided once
   by `assemble` from what was installed; `execute_route`,
-  `handles_persisted_requests`, `copies_extensions` and
-  `has_federated_tracing` are queries on it. The persisted-operations
+  `handles_persisted_requests` and `has_federated_tracing` are queries
+  on it (every route moves the request's `extensions` into the
+  `ExecutionRequest`, so there is no `copies_extensions` to model). The persisted-operations
   setters are decided by `decide_persisted` (`DecidePersisted`: off,
   explicit, trusted, APQ, permissive store with APQ, or one of the two
   `INVALID_PERSISTED_OPERATIONS` rejections). The model takes every input
@@ -174,12 +175,16 @@ TLA+ specifications for the state machines in `artemis-server`.
   registry and an event's registry lives only while it executes, that the
   source's loads resolve (`SourceLoadsResolve`) and that subscriptions
   finish. Since PR #57 a subscription on a server without loaders gets no
-  scope at all; its extensions go into the request data as
-  `RequestExtensions`. The model follows that rule and checks that
-  `Ctx::request_extensions` sees the request's extensions in the subscribe
-  resolver and in every event, with or without loaders (`ExtensionsVisible`:
-  the per-event scope copies them from the subscription's), and that no
-  registry is built for extensions alone (`NoScopeWithoutLoaders`).
+  scope at all. The model checks that no registry is built for extensions
+  alone (`NoScopeWithoutLoaders`) and that `Ctx::request_extensions` sees
+  the request's extensions in the subscribe resolver and in every event,
+  with or without loaders (`ExtensionsVisible`). Its `ext` variable still
+  models where they used to be stored (a `RequestScope` or a
+  `RequestExtensions` data entry); since B11 neither holds them:
+  `Ctx::request_extensions` reads `ResolveContext::extensions`, the
+  `ExecutionRequest`'s own (hook-rewritten) map, which the subscribe
+  resolver and every event execution borrow, so `ExtensionsVisible` holds
+  by construction.
   106,508 distinct states. Regression tests live in
   `tests/streaming_and_lifecycle/subscription_states.rs`
   (`dropping_mid_wave_cancels_the_events_batch`).

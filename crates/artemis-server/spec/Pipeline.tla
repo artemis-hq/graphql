@@ -126,11 +126,6 @@ Handles ==
       [] Assemble = "instrumented" -> PersistedSupplies \/ user = "supplying"
       [] OTHER -> FALSE
 
-\* `Pipeline::copies_extensions`: the full route copies the extensions for
-\* the instrumentations that read them.
-CopiesExtensions == Assemble \in {"persisted", "instrumented"}
-ReadsExtensions == ListOf \cap {"tracing", "persisted", "user"} /= {}
-
 \* What the full route answers: the reference the fast route must match.
 FullOutcome ==
     CASE kind = "respond" -> "persistedError"
@@ -245,7 +240,6 @@ ServesWhatWasAsked ==
         /\ ("cache" \in ListOf) <=> cache
         /\ ("user" \in ListOf) <=> (user /= "none")
         /\ (Assemble = "instrumented") <=> (tracing \/ user /= "none")
-        /\ CopiesExtensions <=> ReadsExtensions
 \* A server says it handles queryless requests exactly when an installed
 \* instrumentation may supply a document for one: persisted operations that
 \* resolve hashes or ids, or a caller's instrumentation that says it

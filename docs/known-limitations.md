@@ -79,8 +79,7 @@ repository rather than run as published. Read them with this page in mind.
   rustfmt-identical (#26). It has no typed client-side query builders (see
   [testing](testing.md)).
 - The GraphiQL page loads GraphiQL from unpkg (#20).
-- `Shutdown` has no awaitable drain. The WebSocket init timeout does not
-  bound an async init hook (#37).
+- The WebSocket init timeout does not bound an async init hook (#37).
 
 ## Known bugs and behaviours
 
@@ -154,10 +153,6 @@ repository rather than run as published. Read them with this page in mind.
   `Instrumentation::supplies_documents`: a hook that resolves requests
   without `query` text but does not say so gets
   `PERSISTED_QUERY_NOT_SUPPORTED` from the transports instead.
-  A resolver's `Ctx::request_extensions` sees the request's `extensions` as
-  sent, not as a `REQUEST` hook rewrote them with
-  `RequestContext::extensions_mut` (`ResolveContext` does not expose the
-  rewritten map).
 - **The `artemis-opentelemetry` models** (`crates/artemis-opentelemetry/spec/`)
   check one span site at a time and abstract the tracer to four behaviours
   (recording, unsampled, no-op, shut down). They do not model span

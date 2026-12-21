@@ -31,7 +31,6 @@
 //! kernel's retransmission timeout.
 
 use std::convert::Infallible;
-use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -185,7 +184,7 @@ struct EventStreamBody {
     stage: Stage,
     stream: ResponseStream,
     keep_alive: KeepAlive,
-    shutdown: Option<Box<crate::shutdown::ShutdownWait>>,
+    shutdown: crate::shutdown::StreamShutdown,
     /// Reusable framing buffer; starts empty and is released on completion or drop.
     frame_buf: FrameBuf,
 }
@@ -201,7 +200,7 @@ impl EventStreamBody {
             Write::Complete => {
                 self.stream = ResponseStream::finished();
                 self.keep_alive = KeepAlive::Off;
-                self.shutdown = None;
+                self.shutdown.release_wait();
                 self.frame_buf.release();
                 Some(Bytes::from_static(COMPLETE))
             }
@@ -263,14 +262,7 @@ impl http_body::Body for EventStreamBody {
                 }
                 this.on(Event::Polled, None)
             }
-            Stage::Streaming
-                if this
-                    .shutdown
-                    .as_mut()
-                    .is_some_and(|shutdown| Pin::new(&mut **shutdown).poll(cx).is_ready()) =>
-            {
-                this.on(Event::Shutdown, None)
-            }
+            Stage::Streaming if this.shutdown.poll_triggered(cx) => this.on(Event::Shutdown, None),
             Stage::Streaming => match this.poll_response(cx) {
                 Poll::Ready(Some(response)) => this.on(Event::Response, Some(&response)),
                 Poll::Ready(None) => this.on(Event::Ended, None),
@@ -316,7 +308,7 @@ pub(crate) fn response(
         stage: Stage::Opening,
         stream,
         keep_alive: keep_alive.map_or(KeepAlive::Off, KeepAlive::Pending),
-        shutdown: shutdown.map(|s| Box::new(s.wait())),
+        shutdown: crate::shutdown::StreamShutdown::from_shutdown(shutdown),
         frame_buf: FrameBuf::new(),
     };
     let mut response = Response::new(Body::new(body));
