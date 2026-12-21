@@ -1146,15 +1146,14 @@ impl<'a> Ctx<'a> {
     /// Set a dynamic cache control hint for this field, mirroring Apollo
     /// Server's `info.cacheControl.setCacheHint({ maxAge, scope })`.
     ///
-    /// Any `Some` component (`max_age`, `scope`) overrides this field's static
-    /// `@cacheControl` directive while `None` leaves it intact. Calling this
-    /// multiple times on the same field path applies last-write-wins per
-    /// provided component. The resulting field policy participates in overall
-    /// query aggregation (`min` `maxAge`, `PRIVATE` wins over `PUBLIC`).
+    /// Same semantics as [`ResolveContext::set_cache_hint`]: each `Some`
+    /// component *replaces* this field's static (or default) component (so it
+    /// may raise `maxAge`), repeated calls on one field path are
+    /// last-write-wins per component, and the overridden field policy then
+    /// restricts the overall response policy like any other field.
     ///
-    /// Safe zero-cost no-op when
-    /// [`crate::CacheControlInstrumentation`] is not installed or on
-    /// mutations/subscriptions.
+    /// A no-op when [`crate::CacheControlInstrumentation`] is not installed
+    /// and on mutations, subscriptions, and incremental executions.
     #[inline]
     pub fn set_cache_hint(&self, hint: CacheHint) {
         self.inner.set_cache_hint(hint);
@@ -1439,17 +1438,16 @@ impl<'a> EntityCtx<'a> {
         self.inner.response_headers_handle()
     }
 
-    /// Set a dynamic cache control hint for this entity batch's `_entities`
-    /// items.
+    /// Set a dynamic cache control hint for this batch's entities.
     ///
-    /// Any `Some` component (`max_age`, `scope`) overrides the entity type's
-    /// static `@cacheControl` directive while `None` leaves it intact.
-    /// Repeated calls across representations sharing the same batch combine
-    /// conservatively (`min` `max_age`, `PRIVATE` wins over `PUBLIC`).
+    /// Same semantics as [`EntityContext::set_cache_hint`]: the hint replaces
+    /// the static (or default) components of every `_entities` item of this
+    /// batch's type under this response key, and repeated calls within one
+    /// batch combine conservatively (`min` `max_age`, `PRIVATE` wins over
+    /// `PUBLIC`).
     ///
-    /// Safe zero-cost no-op when
-    /// [`crate::CacheControlInstrumentation`] is not installed or on
-    /// mutations/subscriptions.
+    /// A no-op when [`crate::CacheControlInstrumentation`] is not installed
+    /// and on mutations and subscriptions.
     #[inline]
     pub fn set_cache_hint(&self, hint: CacheHint) {
         self.inner.set_cache_hint(hint);

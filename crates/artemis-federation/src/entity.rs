@@ -165,18 +165,23 @@ impl<'a> EntityContext<'a> {
         self.response_headers.handle()
     }
 
-    /// Set a dynamic cache control hint for this entity batch's `_entities`
-    /// items.
+    /// Set a dynamic cache control hint for this batch's entities, mirroring
+    /// Apollo Server's `info.cacheControl.setCacheHint({ maxAge, scope })`.
     ///
-    /// Any `Some` component (`max_age`, `scope`) overrides the entity type's
-    /// static `@cacheControl` directive while `None` leaves it intact. Because
-    /// a single `EntityContext` may serve multiple representations of the same
-    /// type in one batch, repeated calls on the same batch combine
-    /// conservatively (`min` `max_age`, `PRIVATE` wins over `PUBLIC`).
+    /// The hint applies to every `_entities` item whose representation has
+    /// this batch's `__typename` ([`type_name`](Self::type_name)) under this
+    /// `_entities` response key: each `Some` component (`max_age`, `scope`)
+    /// *replaces* the entity type's static `@cacheControl` (or default)
+    /// component, while `None` leaves it intact. Because one batch serves all
+    /// of its type's representations, repeated calls within a batch combine
+    /// conservatively (`min` `max_age`, `PRIVATE` wins over `PUBLIC`) rather
+    /// than last-write-wins, so one representation's stricter hint is never
+    /// relaxed by another's. Entities of other types in the same request keep
+    /// their own policies.
     ///
-    /// This is a safe zero-cost no-op when
-    /// [`artemis_core::CacheControlInstrumentation`] is not installed or when
-    /// executing a mutation or subscription.
+    /// A no-op when [`artemis_core::CacheControlInstrumentation`] is not
+    /// installed (a single request-data lookup) and on mutations and
+    /// subscriptions.
     #[inline]
     pub fn set_cache_hint(&self, hint: CacheHint) {
         let response_name = self
@@ -187,6 +192,7 @@ impl<'a> EntityContext<'a> {
             .as_str();
         record_entity_cache_hint(self.data, response_name, self.type_name, hint);
     }
+
     /// Look up request-scoped data by type.
     pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
         self.data.get::<T>()
