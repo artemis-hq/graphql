@@ -2,12 +2,14 @@
 //! with `opentelemetry_sdk`'s `InMemorySpanExporter`.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 #[cfg(feature = "http")]
 use artemis_axum::GraphQL;
 use artemis_opentelemetry::{
-    DocumentRecording, FieldSpans, OpenTelemetryInstrumentation, ParentTraceContext,
+    DocumentRecording, FieldAttributesFn, FieldSpans, OpenTelemetryInstrumentation,
+    OpenTelemetryOptions, ParentTraceContext, RequestAttributesFn, ResponseAttributesFn,
     W3cTraceContextPropagator, semconv,
 };
 #[cfg(feature = "http")]
@@ -21,15 +23,18 @@ use axum::Router;
 use axum::body::Body;
 #[cfg(feature = "http")]
 use axum::http::{Request as HttpRequest, StatusCode};
-use opentelemetry::Context;
 use opentelemetry::propagation::text_map_propagator::FieldIter;
 use opentelemetry::propagation::{Extractor, Injector, TextMapPropagator};
 #[cfg(feature = "http")]
 use opentelemetry::trace::Span;
 use opentelemetry::trace::{
-    SpanId, SpanKind, Status, TraceContextExt, TraceId, Tracer, TracerProvider,
+    Link, SpanId, SpanKind, Status, TraceContextExt, TraceId, TraceState, Tracer, TracerProvider,
 };
-use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
+use opentelemetry::{Context, KeyValue};
+use opentelemetry_sdk::trace::{
+    InMemorySpanExporter, SamplingDecision, SamplingResult, SdkTracerProvider, ShouldSample,
+    SpanData,
+};
 use tokio::sync::Notify;
 #[cfg(feature = "http")]
 use tower::ServiceExt;
@@ -60,6 +65,19 @@ fn attr_bool(span: &SpanData, key: &str) -> Option<bool> {
         if kv.key.as_str() == key {
             match &kv.value {
                 opentelemetry::Value::Bool(b) => Some(*b),
+                _ => None,
+            }
+        } else {
+            None
+        }
+    })
+}
+
+fn attr_i64(span: &SpanData, key: &str) -> Option<i64> {
+    span.attributes.iter().find_map(|kv| {
+        if kv.key.as_str() == key {
+            match &kv.value {
+                opentelemetry::Value::I64(n) => Some(*n),
                 _ => None,
             }
         } else {
@@ -1201,4 +1219,495 @@ async fn sanitized_document_cache_handles_multi_operation_requests() {
         assert!(doc.contains("user(id: ?)"));
         exporter.reset();
     }
+}
+
+#[derive(Clone, Debug)]
+struct ClientMeta {
+    name: &'static str,
+    tenant_id: &'static str,
+}
+
+#[tokio::test]
+async fn custom_request_attributes_attach_from_request_data_alongside_standard_attributes() {
+    let (provider, exporter) = test_tracer();
+    let options = OpenTelemetryOptions::new().request_attributes(|ctx, attrs| {
+        if let Some(meta) = ctx.data().get::<ClientMeta>() {
+            attrs.push(KeyValue::new("client.name", meta.name));
+            attrs.push(KeyValue::new("tenant.id", meta.tenant_id));
+        }
+    });
+    let server = build_server(OpenTelemetryInstrumentation::with_options(
+        provider.tracer("test"),
+        options,
+    ));
+
+    let resp = server
+        .execute(
+            Request::new(r#"query GetUser { user(id: "42") { id name } }"#).data(ClientMeta {
+                name: "web-app",
+                tenant_id: "acme",
+            }),
+        )
+        .await;
+    assert!(resp.is_ok(), "{:?}", resp.errors);
+
+    let spans = exporter.get_finished_spans().unwrap();
+    let root = find_span(&spans, "query");
+    assert_eq!(
+        attr_str(root, semconv::GRAPHQL_OPERATION_TYPE),
+        Some("query")
+    );
+    assert_eq!(
+        attr_str(root, semconv::GRAPHQL_OPERATION_NAME),
+        Some("GetUser")
+    );
+    assert_eq!(attr_str(root, "client.name"), Some("web-app"));
+    assert_eq!(attr_str(root, "tenant.id"), Some("acme"));
+    exporter.reset();
+
+    // When the hook pushes no attributes, standard attributes remain intact.
+    let resp = server
+        .execute(Request::new(r#"query GetUser { user(id: "42") { id } }"#))
+        .await;
+    assert!(resp.is_ok(), "{:?}", resp.errors);
+    let spans = exporter.get_finished_spans().unwrap();
+    let root = find_span(&spans, "query");
+    assert_eq!(
+        attr_str(root, semconv::GRAPHQL_OPERATION_TYPE),
+        Some("query")
+    );
+    assert_eq!(
+        attr_str(root, semconv::GRAPHQL_OPERATION_NAME),
+        Some("GetUser")
+    );
+    assert_eq!(attr_str(root, "client.name"), None);
+    assert_eq!(attr_str(root, "tenant.id"), None);
+}
+
+#[derive(Clone, Debug)]
+struct TenantHeadSampler {
+    allowed_tenant: &'static str,
+    observed_tenants: Arc<Mutex<Vec<Option<String>>>>,
+}
+
+impl ShouldSample for TenantHeadSampler {
+    fn should_sample(
+        &self,
+        parent_context: Option<&Context>,
+        _trace_id: TraceId,
+        _name: &str,
+        span_kind: &SpanKind,
+        attributes: &[KeyValue],
+        _links: &[Link],
+    ) -> SamplingResult {
+        let trace_state = parent_context
+            .filter(|cx| cx.has_active_span())
+            .map_or_else(TraceState::default, |cx| {
+                cx.span().span_context().trace_state().clone()
+            });
+
+        // Child spans inherit the parent's sampling decision.
+        if let Some(parent) = parent_context
+            && parent.has_active_span()
+        {
+            let decision = if parent.span().span_context().is_sampled() {
+                SamplingDecision::RecordAndSample
+            } else {
+                SamplingDecision::Drop
+            };
+            return SamplingResult {
+                decision,
+                attributes: Vec::new(),
+                trace_state,
+            };
+        }
+
+        assert_eq!(span_kind, &SpanKind::Server);
+        let tenant = attributes.iter().find_map(|kv| {
+            if kv.key.as_str() == "tenant.id" {
+                match &kv.value {
+                    opentelemetry::Value::String(s) => Some(s.as_str().to_owned()),
+                    _ => None,
+                }
+            } else {
+                None
+            }
+        });
+        let sampled = tenant.as_deref() == Some(self.allowed_tenant);
+        self.observed_tenants.lock().unwrap().push(tenant);
+
+        SamplingResult {
+            decision: if sampled {
+                SamplingDecision::RecordAndSample
+            } else {
+                SamplingDecision::Drop
+            },
+            attributes: Vec::new(),
+            trace_state,
+        }
+    }
+}
+
+#[tokio::test]
+async fn custom_request_attributes_are_visible_to_head_based_sampler() {
+    let exporter = InMemorySpanExporter::default();
+    let observed_tenants = Arc::new(Mutex::new(Vec::new()));
+    let sampler = TenantHeadSampler {
+        allowed_tenant: "vip-tenant",
+        observed_tenants: Arc::clone(&observed_tenants),
+    };
+    let provider = SdkTracerProvider::builder()
+        .with_sampler(sampler)
+        .with_simple_exporter(exporter.clone())
+        .build();
+
+    let response_hook_calls = Arc::new(AtomicUsize::new(0));
+    let response_hook_calls_cb = Arc::clone(&response_hook_calls);
+    let options = OpenTelemetryOptions::new()
+        .request_attributes(|ctx, attrs| {
+            if let Some(meta) = ctx.data().get::<ClientMeta>() {
+                attrs.push(KeyValue::new("tenant.id", meta.tenant_id));
+            }
+        })
+        .response_attributes(move |_ctx, _resp, attrs| {
+            response_hook_calls_cb.fetch_add(1, Ordering::Relaxed);
+            attrs.push(KeyValue::new("response.tagged", true));
+        });
+    let server = build_server(OpenTelemetryInstrumentation::with_options(
+        provider.tracer("test"),
+        options,
+    ));
+
+    // 1. Allowed tenant: sampler observes `tenant.id = "vip-tenant"` and samples the trace.
+    let resp = server
+        .execute(
+            Request::new(r#"query GetUser { user(id: "42") { id } }"#).data(ClientMeta {
+                name: "web",
+                tenant_id: "vip-tenant",
+            }),
+        )
+        .await;
+    assert!(resp.is_ok(), "{:?}", resp.errors);
+    let spans = exporter.get_finished_spans().unwrap();
+    assert_eq!(spans.len(), 4);
+    let root = find_span(&spans, "query");
+    assert_eq!(attr_str(root, "tenant.id"), Some("vip-tenant"));
+    assert_eq!(attr_bool(root, "response.tagged"), Some(true));
+    assert_eq!(response_hook_calls.load(Ordering::Relaxed), 1);
+    exporter.reset();
+
+    // 2. Non-allowed tenant: sampler observes `tenant.id = "free-tier"` and drops the trace;
+    //    `response_attributes` is skipped because the span is not recording.
+    let resp = server
+        .execute(
+            Request::new(r#"query GetUser { user(id: "42") { id } }"#).data(ClientMeta {
+                name: "web",
+                tenant_id: "free-tier",
+            }),
+        )
+        .await;
+    assert!(resp.is_ok(), "{:?}", resp.errors);
+    let spans = exporter.get_finished_spans().unwrap();
+    assert!(
+        spans.is_empty(),
+        "dropped tenant should not export spans: {spans:?}"
+    );
+    assert_eq!(
+        response_hook_calls.load(Ordering::Relaxed),
+        1,
+        "response_attributes must not run on non-recording spans"
+    );
+
+    let seen = observed_tenants.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        vec![Some("vip-tenant".to_owned()), Some("free-tier".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn response_attributes_apply_on_success_errors_and_subscription_end() {
+    let (provider, exporter) = test_tracer();
+    let options = OpenTelemetryOptions::new().response_attributes(|ctx, resp, attrs| {
+        if let Some(meta) = ctx.data().get::<ClientMeta>() {
+            attrs.push(KeyValue::new("tenant.id", meta.tenant_id));
+        }
+        attrs.push(KeyValue::new("graphql.has_response", resp.is_some()));
+        let error_count = resp.map_or(0_i64, |r| {
+            i64::try_from(r.errors.len()).expect("error count fits i64")
+        });
+        attrs.push(KeyValue::new("graphql.error.count", error_count));
+    });
+    let server = build_server(OpenTelemetryInstrumentation::with_options(
+        provider.tracer("test"),
+        options,
+    ));
+
+    // 1. Successful query
+    let resp = server
+        .execute(
+            Request::new(r#"query GetUser { user(id: "1") { id } }"#).data(ClientMeta {
+                name: "cli",
+                tenant_id: "acme",
+            }),
+        )
+        .await;
+    assert!(resp.is_ok(), "{:?}", resp.errors);
+    let spans = exporter.get_finished_spans().unwrap();
+    let root = find_span(&spans, "query");
+    assert_eq!(attr_str(root, "tenant.id"), Some("acme"));
+    assert_eq!(attr_bool(root, "graphql.has_response"), Some(true));
+    assert_eq!(attr_i64(root, "graphql.error.count"), Some(0));
+    exporter.reset();
+
+    // 2. Failing query: error recording AND custom response attributes both present.
+    let resp = server
+        .execute(Request::new("query Fail { fail }").data(ClientMeta {
+            name: "cli",
+            tenant_id: "acme",
+        }))
+        .await;
+    assert!(!resp.is_ok());
+    let spans = exporter.get_finished_spans().unwrap();
+    let root = find_span(&spans, "query");
+    assert!(matches!(root.status, Status::Error { .. }));
+    assert_eq!(
+        attr_str(root, semconv::ERROR_TYPE),
+        Some(semconv::ERROR_TYPE_REQUEST)
+    );
+    assert_eq!(attr_str(root, "tenant.id"), Some("acme"));
+    assert_eq!(attr_bool(root, "graphql.has_response"), Some(true));
+    assert_eq!(attr_i64(root, "graphql.error.count"), Some(1));
+    exporter.reset();
+
+    // 3. Subscription end: `response` is `None`.
+    let mut sub = server
+        .subscribe(
+            Request::new("subscription WatchTicks { ticks(count: 1) }").data(ClientMeta {
+                name: "ws",
+                tenant_id: "acme",
+            }),
+        )
+        .await
+        .expect("subscribed");
+    assert!(sub.next().await.expect("tick 1").is_ok());
+    assert!(sub.next().await.is_none());
+    let spans = exporter.get_finished_spans().unwrap();
+    let root = find_span(&spans, "subscription");
+    assert_eq!(attr_str(root, "tenant.id"), Some("acme"));
+    assert_eq!(attr_bool(root, "graphql.has_response"), Some(false));
+    assert_eq!(attr_i64(root, "graphql.error.count"), Some(0));
+}
+
+#[tokio::test]
+async fn custom_field_attributes_never_run_when_field_spans_disabled() {
+    let (provider, exporter) = test_tracer();
+
+    for disabled_mode in [
+        FieldSpans::Off,
+        FieldSpans::MaxDepth(0),
+        FieldSpans::ResolversMaxDepth(0),
+    ] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_cb = Arc::clone(&calls);
+        let options = OpenTelemetryOptions::new()
+            .field_spans(disabled_mode.clone())
+            .field_attributes(move |_candidate, _data, attrs| {
+                calls_cb.fetch_add(1, Ordering::Relaxed);
+                attrs.push(KeyValue::new("custom.field", true));
+            });
+        let server = build_server(OpenTelemetryInstrumentation::with_options(
+            provider.tracer("test"),
+            options,
+        ));
+        let resp = server
+            .execute(Request::new("{ items { id computed } }"))
+            .await;
+        assert!(resp.is_ok(), "{disabled_mode:?}: {:?}", resp.errors);
+        assert_eq!(
+            calls.load(Ordering::Relaxed),
+            0,
+            "field_attributes must not be called for {disabled_mode:?}"
+        );
+        exporter.reset();
+    }
+}
+
+#[tokio::test]
+async fn custom_field_attributes_apply_under_resolvers_mode() {
+    let (provider, exporter) = test_tracer();
+
+    let resolver_calls = Arc::new(AtomicUsize::new(0));
+    let resolver_calls_cb = Arc::clone(&resolver_calls);
+    let options = OpenTelemetryOptions::new()
+        .field_spans(FieldSpans::Resolvers)
+        .field_attributes(move |candidate, data, attrs| {
+            resolver_calls_cb.fetch_add(1, Ordering::Relaxed);
+            if let Some(meta) = data.get::<ClientMeta>() {
+                attrs.push(KeyValue::new("tenant.id", meta.tenant_id));
+            }
+            attrs.push(KeyValue::new(
+                "custom.field_coord",
+                format!(
+                    "{}.{}",
+                    candidate.parent_type.name, candidate.field_def.name
+                ),
+            ));
+            attrs.push(KeyValue::new(
+                "custom.has_resolver",
+                candidate.has_custom_resolver,
+            ));
+            attrs.push(KeyValue::new(
+                "custom.depth",
+                i64::try_from(candidate.depth).expect("depth fits i64"),
+            ));
+        });
+    let server = build_server(OpenTelemetryInstrumentation::with_options(
+        provider.tracer("test"),
+        options,
+    ));
+    let resp = server
+        .execute(Request::new("{ items { id computed } }").data(ClientMeta {
+            name: "mobile",
+            tenant_id: "beta",
+        }))
+        .await;
+    assert!(resp.is_ok(), "{:?}", resp.errors);
+    assert_eq!(resolver_calls.load(Ordering::Relaxed), 3);
+
+    let spans = exporter.get_finished_spans().unwrap();
+    assert!(
+        spans.iter().all(|s| s.name != "Item.id"),
+        "default field should not have a span under FieldSpans::Resolvers"
+    );
+    let items_span = find_span(&spans, "Query.items");
+    assert_eq!(attr_str(items_span, "tenant.id"), Some("beta"));
+    assert_eq!(
+        attr_str(items_span, "custom.field_coord"),
+        Some("Query.items")
+    );
+    assert_eq!(attr_bool(items_span, "custom.has_resolver"), Some(true));
+    assert_eq!(attr_i64(items_span, "custom.depth"), Some(1));
+    assert_eq!(
+        attr_str(items_span, semconv::GRAPHQL_FIELD_PATH),
+        Some("items")
+    );
+
+    let computed_spans: Vec<&SpanData> =
+        spans.iter().filter(|s| s.name == "Item.computed").collect();
+    assert_eq!(computed_spans.len(), 2);
+    for span in computed_spans {
+        assert_eq!(attr_str(span, "tenant.id"), Some("beta"));
+        assert_eq!(attr_str(span, "custom.field_coord"), Some("Item.computed"));
+        assert_eq!(attr_bool(span, "custom.has_resolver"), Some(true));
+        assert_eq!(attr_i64(span, "custom.depth"), Some(2));
+    }
+}
+
+#[tokio::test]
+async fn custom_field_attributes_apply_under_all_mode() {
+    let (provider, exporter) = test_tracer();
+
+    let all_calls = Arc::new(AtomicUsize::new(0));
+    let all_calls_cb = Arc::clone(&all_calls);
+    let server = build_server(
+        OpenTelemetryInstrumentation::new(provider.tracer("test"))
+            .field_spans(FieldSpans::All)
+            .field_attributes(move |candidate, data, attrs| {
+                all_calls_cb.fetch_add(1, Ordering::Relaxed);
+                if let Some(meta) = data.get::<ClientMeta>() {
+                    attrs.push(KeyValue::new("tenant.id", meta.tenant_id));
+                }
+                attrs.push(KeyValue::new(
+                    "custom.has_resolver",
+                    candidate.has_custom_resolver,
+                ));
+                attrs.push(KeyValue::new(
+                    "custom.depth",
+                    i64::try_from(candidate.depth).expect("depth fits i64"),
+                ));
+            }),
+    );
+    let resp = server
+        .execute(Request::new("{ items { id computed } }").data(ClientMeta {
+            name: "mobile",
+            tenant_id: "gamma",
+        }))
+        .await;
+    assert!(resp.is_ok(), "{:?}", resp.errors);
+    assert_eq!(all_calls.load(Ordering::Relaxed), 5);
+
+    let spans = exporter.get_finished_spans().unwrap();
+    let id_spans: Vec<&SpanData> = spans.iter().filter(|s| s.name == "Item.id").collect();
+    assert_eq!(id_spans.len(), 2);
+    for span in id_spans {
+        assert_eq!(attr_str(span, "tenant.id"), Some("gamma"));
+        assert_eq!(attr_bool(span, "custom.has_resolver"), Some(false));
+        assert_eq!(attr_i64(span, "custom.depth"), Some(2));
+    }
+}
+
+#[tokio::test]
+async fn default_options_unchanged_and_debug_includes_custom_hooks() {
+    // Verify exported hook type aliases are accessible and match the expected signatures.
+    let _req_fn: RequestAttributesFn = Arc::new(|_ctx, _attrs| {});
+    let _resp_fn: ResponseAttributesFn = Arc::new(|_ctx, _resp, _attrs| {});
+    let _field_fn: FieldAttributesFn = Arc::new(|_candidate, _data, _attrs| {});
+
+    let default_opts = OpenTelemetryOptions::new();
+    let default_dbg = format!("{default_opts:?}");
+    assert!(
+        default_dbg.contains("request_attributes: None"),
+        "{default_dbg}"
+    );
+    assert!(
+        default_dbg.contains("response_attributes: None"),
+        "{default_dbg}"
+    );
+    assert!(
+        default_dbg.contains("field_attributes: None"),
+        "{default_dbg}"
+    );
+
+    let configured_opts = OpenTelemetryOptions::new()
+        .request_attributes(|_ctx, _attrs| {})
+        .response_attributes(|_ctx, _resp, _attrs| {})
+        .field_attributes(|_candidate, _data, _attrs| {});
+    let configured_dbg = format!("{configured_opts:?}");
+    assert!(
+        configured_dbg.contains("request_attributes: Some(..)"),
+        "{configured_dbg}"
+    );
+    assert!(
+        configured_dbg.contains("response_attributes: Some(..)"),
+        "{configured_dbg}"
+    );
+    assert!(
+        configured_dbg.contains("field_attributes: Some(..)"),
+        "{configured_dbg}"
+    );
+
+    let (provider, exporter) = test_tracer();
+    let server = build_server(OpenTelemetryInstrumentation::with_options(
+        provider.tracer("test"),
+        default_opts,
+    ));
+    let resp = server
+        .execute(Request::new(
+            r#"query GetUser { user(id: "42") { id name } }"#,
+        ))
+        .await;
+    assert!(resp.is_ok(), "{:?}", resp.errors);
+    let spans = exporter.get_finished_spans().unwrap();
+    assert_eq!(spans.len(), 4);
+    let root = find_span(&spans, "query");
+    assert_eq!(
+        attr_str(root, semconv::GRAPHQL_OPERATION_TYPE),
+        Some("query")
+    );
+    assert_eq!(
+        attr_str(root, semconv::GRAPHQL_OPERATION_NAME),
+        Some("GetUser")
+    );
+    assert_eq!(root.attributes.len(), 2);
 }

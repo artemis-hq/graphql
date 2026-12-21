@@ -943,3 +943,241 @@ async fn duplicate_request_close_hooks_end_request_span_at_most_once() {
         "completed request span was corrupted by late on_request_cancelled: {spans:?}"
     );
 }
+
+#[tokio::test]
+async fn duplicate_request_close_hooks_invoke_response_attributes_at_most_once() {
+    let (provider, exporter) = test_tracer();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let server = Server::builder()
+        .sdl("type Query { ok: Int! }")
+        .query("ok", |_| Ok(1_i64))
+        .instrumentation(DoubleCloseWrapper {
+            inner: OpenTelemetryInstrumentation::new(provider.tracer("test")).response_attributes(
+                move |_ctx, _resp, attrs| {
+                    calls_cb.fetch_add(1, Ordering::Relaxed);
+                    attrs.push(KeyValue::new("custom.done", true));
+                },
+            ),
+        })
+        .build()
+        .expect("valid server");
+
+    let resp = server.execute(Request::new("{ ok }")).await;
+    assert!(resp.is_ok(), "{:?}", resp.errors);
+    assert_eq!(calls.load(Ordering::Relaxed), 1);
+
+    let spans = exporter.get_finished_spans().unwrap();
+    assert_eq!(spans.len(), 1);
+    let root = find_span(&spans, semconv::SPAN_REQUEST_FALLBACK);
+    assert!(!cancelled(root));
+    assert!(root.attributes.iter().any(|kv| {
+        kv.key.as_str() == "custom.done" && kv.value == opentelemetry::Value::Bool(true)
+    }));
+}
+
+struct CancelThenEndWrapper<T> {
+    inner: OpenTelemetryInstrumentation<T>,
+}
+
+impl<T> Instrumentation for CancelThenEndWrapper<T>
+where
+    T: Tracer + Send + Sync + 'static,
+    T::Span: Send + Sync + 'static,
+{
+    fn phases(&self) -> InstrumentationPhases {
+        self.inner.phases()
+    }
+
+    fn on_request_start(&self, ctx: &mut RequestContext<'_>) -> RequestAction {
+        self.inner.on_request_start(ctx)
+    }
+
+    fn on_request_end(
+        &self,
+        ctx: &RequestEndContext<'_>,
+        response: Option<&mut ExecutionResponse>,
+    ) {
+        // Hostile out-of-order close: cancellation wins, then a late end.
+        self.inner.on_request_cancelled(ctx);
+        self.inner.on_request_end(ctx, response);
+    }
+
+    fn on_request_cancelled(&self, ctx: &RequestEndContext<'_>) {
+        self.inner.on_request_cancelled(ctx);
+    }
+}
+
+/// `on_request_cancelled` followed by a late `on_request_end` must keep the
+/// span cancelled and never run `response_attributes`.
+#[tokio::test]
+async fn response_attributes_skipped_when_cancel_precedes_late_end() {
+    let (provider, exporter) = test_tracer();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_cb = Arc::clone(&calls);
+    let server = Server::builder()
+        .sdl("type Query { ok: Int! }")
+        .query("ok", |_| Ok(1_i64))
+        .instrumentation(CancelThenEndWrapper {
+            inner: OpenTelemetryInstrumentation::new(provider.tracer("test")).response_attributes(
+                move |_ctx, _resp, attrs| {
+                    calls_cb.fetch_add(1, Ordering::Relaxed);
+                    attrs.push(KeyValue::new("custom.done", true));
+                },
+            ),
+        })
+        .build()
+        .expect("valid server");
+
+    let resp = server.execute(Request::new("{ ok }")).await;
+    assert!(resp.is_ok(), "{:?}", resp.errors);
+    assert_eq!(calls.load(Ordering::Relaxed), 0);
+
+    let spans = exporter.get_finished_spans().unwrap();
+    let root = find_span(&spans, semconv::SPAN_REQUEST_FALLBACK);
+    assert!(cancelled(root), "late end overwrote a cancelled span");
+    assert!(
+        root.attributes
+            .iter()
+            .all(|kv| kv.key.as_str() != "custom.done"),
+        "response_attributes ran on a cancelled request: {root:?}"
+    );
+}
+
+/// A panicking `response_attributes` on both the success (`complete_with`)
+/// and failure (`fail_with`) close paths still ends the span once, cancelled.
+#[tokio::test]
+async fn panicking_response_attributes_still_ends_request_span_as_cancelled() {
+    for query in ["{ ok }", "{ fail }"] {
+        let (provider, exporter) = test_tracer();
+        let server = Server::builder()
+            .sdl("type Query { ok: Int! fail: Int }")
+            .query("ok", |_| Ok(1_i64))
+            .query("fail", |_| {
+                Err::<Option<i64>, _>(artemis_server::Error::public(
+                    artemis_server::FieldError::new("boom"),
+                ))
+            })
+            .instrumentation(
+                OpenTelemetryInstrumentation::new(provider.tracer("test")).response_attributes(
+                    |_ctx, _resp, _attrs| {
+                        panic!("response_attributes panicked");
+                    },
+                ),
+            )
+            .build()
+            .expect("valid server");
+
+        run_to_panic(server, query).await;
+
+        let spans = exporter.get_finished_spans().unwrap();
+        let roots: Vec<&SpanData> = spans.iter().filter(|s| s.name == "query").collect();
+        assert_eq!(roots.len(), 1, "`{query}`: {spans:?}");
+        assert!(
+            cancelled(roots[0]),
+            "`{query}`: request span whose response_attributes panicked must end as cancelled"
+        );
+    }
+}
+
+/// A panicking `request_attributes` unwinds before any span is started.
+#[tokio::test]
+async fn panicking_request_attributes_starts_no_span() {
+    let (provider, exporter) = test_tracer();
+    let server = Server::builder()
+        .sdl("type Query { ok: Int! }")
+        .query("ok", |_| Ok(1_i64))
+        .instrumentation(
+            OpenTelemetryInstrumentation::new(provider.tracer("test")).request_attributes(
+                |_ctx, _attrs| {
+                    panic!("request_attributes panicked");
+                },
+            ),
+        )
+        .build()
+        .expect("valid server");
+
+    run_to_panic(server, "{ ok }").await;
+
+    let spans = exporter.get_finished_spans().unwrap();
+    assert!(spans.is_empty(), "{spans:?}");
+}
+
+/// A panicking `field_attributes` unwinds before the field span starts; the
+/// enclosing execute and request spans still end exactly once, cancelled.
+#[tokio::test]
+async fn panicking_field_attributes_ends_enclosing_spans_as_cancelled() {
+    let (provider, exporter) = test_tracer();
+    let server = Server::builder()
+        .sdl("type Query { ok: Int! }")
+        .query("ok", |_| Ok(1_i64))
+        .instrumentation(
+            OpenTelemetryInstrumentation::new(provider.tracer("test"))
+                .field_spans(FieldSpans::All)
+                .field_attributes(|_candidate, _data, _attrs| {
+                    panic!("field_attributes panicked");
+                }),
+        )
+        .build()
+        .expect("valid server");
+
+    run_to_panic(server, "{ ok }").await;
+
+    let spans = exporter.get_finished_spans().unwrap();
+    assert!(
+        spans.iter().all(|s| s.name != "Query.ok"),
+        "field span started despite its attribute hook panicking: {spans:?}"
+    );
+    for name in [semconv::SPAN_EXECUTE, "query"] {
+        let matching: Vec<&SpanData> = spans.iter().filter(|s| s.name == name).collect();
+        assert_eq!(matching.len(), 1, "{name}: {spans:?}");
+        assert!(cancelled(matching[0]), "{name} not cancelled: {spans:?}");
+    }
+}
+
+#[tokio::test]
+async fn suppressed_parent_skips_custom_attribute_hooks() {
+    let (provider, exporter) = test_tracer();
+    let req_calls = Arc::new(AtomicUsize::new(0));
+    let resp_calls = Arc::new(AtomicUsize::new(0));
+    let field_calls = Arc::new(AtomicUsize::new(0));
+    let req_cb = Arc::clone(&req_calls);
+    let resp_cb = Arc::clone(&resp_calls);
+    let field_cb = Arc::clone(&field_calls);
+
+    let server = Server::builder()
+        .sdl("type Query { ok: Int! }")
+        .query("ok", |_| Ok(1_i64))
+        .instrumentation(
+            OpenTelemetryInstrumentation::new(provider.tracer("test"))
+                .field_spans(FieldSpans::All)
+                .request_attributes(move |_ctx, attrs| {
+                    req_cb.fetch_add(1, Ordering::Relaxed);
+                    attrs.push(KeyValue::new("custom.req", true));
+                })
+                .response_attributes(move |_ctx, _resp, attrs| {
+                    resp_cb.fetch_add(1, Ordering::Relaxed);
+                    attrs.push(KeyValue::new("custom.resp", true));
+                })
+                .field_attributes(move |_candidate, _data, attrs| {
+                    field_cb.fetch_add(1, Ordering::Relaxed);
+                    attrs.push(KeyValue::new("custom.field", true));
+                }),
+        )
+        .build()
+        .expect("valid server");
+
+    let suppressed = Context::new().with_telemetry_suppressed();
+    let resp = server
+        .execute(Request::new("{ ok }").data(suppressed))
+        .await;
+    assert!(resp.is_ok(), "{:?}", resp.errors);
+    assert_eq!(req_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(resp_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(field_calls.load(Ordering::Relaxed), 0);
+    let spans = exporter.get_finished_spans().unwrap();
+    assert!(
+        spans.is_empty(),
+        "suppressed request emitted spans: {spans:?}"
+    );
+}
