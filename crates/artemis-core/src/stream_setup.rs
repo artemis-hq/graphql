@@ -12,7 +12,8 @@ use crate::executor::{
 };
 use crate::incremental::{Analysis, StreamTimeout, response_stream};
 use crate::instrumentation::{
-    ExecutionId, InstrumentationPhases, PhaseMasks, RequestHooks, RequestStates, start_request_mut,
+    ExecutionId, InstrumentationPhases, PhaseMasks, RequestHooks, RequestOutcome, RequestStates,
+    resolved_operation_name, start_request_mut,
 };
 use crate::map::OrderedMap;
 use crate::subscription::ResponseStream;
@@ -250,7 +251,16 @@ pub(crate) async fn execute_single_uninstrumented<'s>(
         0,
     )
     .await;
-    let response = tracker.settle_execute(outcome, None).map_err(Box::new)?;
+    let request_outcome = RequestOutcome::Executed {
+        operation_name: resolved_operation_name(
+            prepared.operation,
+            request.operation_name.as_deref(),
+        ),
+        operation_type: prepared.operation.operation_type,
+    };
+    let response = tracker
+        .settle_execute(outcome, request_outcome, None)
+        .map_err(Box::new)?;
     response_to_stream(response)
 }
 

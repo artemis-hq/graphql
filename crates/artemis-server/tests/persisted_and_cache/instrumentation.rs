@@ -148,3 +148,51 @@ async fn server_forwards_request_extensions_and_runs_wrapping_hooks() {
     );
     assert!(sub.next().await.is_none());
 }
+
+#[tokio::test]
+async fn server_reexports_request_outcome() {
+    use artemis_server::RequestOutcome;
+    use std::sync::{Arc, Mutex};
+
+    struct OutcomeRecorder(Mutex<Option<String>>);
+
+    impl Instrumentation for OutcomeRecorder {
+        fn phases(&self) -> artemis_core::InstrumentationPhases {
+            artemis_core::InstrumentationPhases::REQUEST
+        }
+
+        fn on_request_end(
+            &self,
+            ctx: &RequestEndContext<'_>,
+            _response: Option<&mut ExecutionResponse>,
+        ) {
+            let label = match ctx.outcome() {
+                RequestOutcome::Executed {
+                    operation_name,
+                    operation_type,
+                } => format!(
+                    "executed:{}:{}",
+                    operation_type.as_str(),
+                    operation_name.unwrap_or("")
+                ),
+                other => format!("{other:?}"),
+            };
+            *self.0.lock().unwrap() = Some(label);
+        }
+    }
+
+    let rec = Arc::new(OutcomeRecorder(Mutex::new(None)));
+    let server = Server::builder()
+        .sdl("type Query { ok: Boolean! }")
+        .query("ok", |_| Ok(true))
+        .instrumentation(rec.clone())
+        .build()
+        .unwrap();
+
+    let resp = server.execute(Request::new("query Check { ok }")).await;
+    assert!(resp.is_ok());
+    assert_eq!(
+        rec.0.lock().unwrap().as_deref(),
+        Some("executed:query:Check")
+    );
+}

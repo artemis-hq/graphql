@@ -11,9 +11,9 @@ use super::{
     FieldInstrumentationContext, FieldWrapContext, FnExecuteBase, FnSubscribeBase, Instrumentation,
     InstrumentationPhases, NextExecute, NextField, NextParse, NextSubscribe, NextValidate,
     OwnedInstrumentations, ParseContext, ParseResult, ParseValidationState, RequestAction,
-    RequestContext, RequestEndContext, RequestRefOverrides, RequestStates, SubscribeContext,
-    ValidateContext, ValidateResult, next_slot_with_phase, slot_has_field_callbacks,
-    slot_has_phase,
+    RequestContext, RequestEndContext, RequestOutcome, RequestRefOverrides, RequestStates,
+    SubscribeContext, ValidateContext, ValidateResult, next_slot_with_phase,
+    slot_has_field_callbacks, slot_has_phase,
 };
 use crate::error::{PathSegment, SourceLocation};
 use crate::executor::{ExecutionRequest, ExecutionResponse};
@@ -150,9 +150,29 @@ pub(crate) fn close_hooks(
     }
 }
 
+/// How [`close_request_hooks`] closes open request hooks.
+///
+/// Couples the close mode with its valid payload so [`Self::Cancel`] cannot
+/// carry a response or non-`Cancelled` outcome, and [`Self::Finish`] always
+/// specifies the terminal [`RequestOutcome`].
+pub(crate) enum RequestClose<'a> {
+    /// Normal request completion (`on_request_end` with `outcome` and optional
+    /// mutable response; switches to `on_request_cancelled` with
+    /// [`RequestOutcome::Cancelled`] for remaining outer hooks if a hook
+    /// panics).
+    Finish {
+        outcome: RequestOutcome<'a>,
+        response: Option<&'a mut ExecutionResponse>,
+    },
+    /// Request cancellation (`on_request_cancelled` with
+    /// [`RequestOutcome::Cancelled`]).
+    Cancel,
+}
+
 /// Close the request hooks of slots `0..started` that `is_open` accepts, in
 /// reverse (onion) order, through [`close_hooks`].
 #[expect(clippy::too_many_arguments)]
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) fn close_request_hooks(
     schema: &Schema,
     data: &RequestData,
@@ -161,18 +181,32 @@ pub(crate) fn close_request_hooks(
     states: &RequestStates,
     started: usize,
     is_open: impl Fn(usize) -> bool,
-    event: CloseEvent,
-    mut response: Option<&mut ExecutionResponse>,
+    close: RequestClose<'_>,
 ) {
+    let (event, finish_outcome, mut response) = match close {
+        RequestClose::Finish { outcome, response } => {
+            debug_assert!(
+                !matches!(outcome, RequestOutcome::Cancelled),
+                "RequestClose::Finish must not carry RequestOutcome::Cancelled"
+            );
+            (CloseEvent::Finish, outcome, response)
+        }
+        RequestClose::Cancel => (CloseEvent::Cancel, RequestOutcome::Cancelled, None),
+    };
     close_hooks(
         event,
         (0..started).rev().filter(|&i| is_open(i)),
         |i, how| {
+            let outcome = match how {
+                HookClose::End => finish_outcome,
+                HookClose::Cancelled => RequestOutcome::Cancelled,
+            };
             let ctx = RequestEndContext {
                 schema,
                 data,
                 extensions,
                 state: states.get(i),
+                outcome,
             };
             match how {
                 HookClose::End => instrumentations[i].on_request_end(&ctx, response.as_deref_mut()),
@@ -216,14 +250,18 @@ impl<'a> RequestHooks<'a> {
         }
     }
 
-    pub(crate) fn finish(self, response: Option<&mut ExecutionResponse>) {
+    pub(crate) fn finish(
+        self,
+        outcome: RequestOutcome<'_>,
+        response: Option<&mut ExecutionResponse>,
+    ) {
         // Disarm first: `close_hooks` closes each hook exactly once even if
         // one of them panics.
         let this = std::mem::ManuallyDrop::new(self);
-        this.close(CloseEvent::Finish, response);
+        this.close(RequestClose::Finish { outcome, response });
     }
 
-    fn close(&self, event: CloseEvent, response: Option<&mut ExecutionResponse>) {
+    fn close(&self, close: RequestClose<'_>) {
         close_request_hooks(
             self.schema,
             self.data,
@@ -240,8 +278,7 @@ impl<'a> RequestHooks<'a> {
                     InstrumentationPhases::REQUEST,
                 )
             },
-            event,
-            response,
+            close,
         );
     }
 
@@ -252,7 +289,73 @@ impl<'a> RequestHooks<'a> {
 
 impl Drop for RequestHooks<'_> {
     fn drop(&mut self) {
-        self.close(CloseEvent::Cancel, None);
+        self.close(RequestClose::Cancel);
+    }
+}
+
+/// Abstract lifecycle phase of [`OwnedRequestHooks`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnedHookGuardPhase {
+    /// Request hooks are open and have not been closed yet.
+    Open,
+    /// Request hooks have already been closed (via `finish` or `Drop`).
+    Closed,
+}
+
+/// Event driving [`owned_hook_guard_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnedHookGuardEvent {
+    /// Normal completion (`OwnedRequestHooks::finish`).
+    Finish,
+    /// Guard dropped (`OwnedRequestHooks::drop`).
+    Drop,
+}
+
+/// Action prescribed by [`owned_hook_guard_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum OwnedHookGuardAction {
+    /// Close open hooks with [`RequestClose::Finish`].
+    CloseFinish,
+    /// Close open hooks with [`RequestClose::Cancel`].
+    CloseCancel,
+    /// Guard was already closed; do nothing.
+    Noop,
+}
+
+/// Pure transition table for [`OwnedRequestHooks`] (4 `(phase, event)` pairs).
+#[deny(clippy::wildcard_enum_match_arm)]
+pub(crate) const fn owned_hook_guard_transition(
+    phase: OwnedHookGuardPhase,
+    event: OwnedHookGuardEvent,
+) -> (OwnedHookGuardPhase, OwnedHookGuardAction) {
+    use OwnedHookGuardAction as A;
+    use OwnedHookGuardEvent as E;
+    use OwnedHookGuardPhase as P;
+    match phase {
+        P::Open => match event {
+            E::Finish => (P::Closed, A::CloseFinish),
+            E::Drop => (P::Closed, A::CloseCancel),
+        },
+        P::Closed => match event {
+            E::Finish | E::Drop => (P::Closed, A::Noop),
+        },
+    }
+}
+
+/// Explicit state of [`OwnedRequestHooks`]: `started` exists only while `Open`.
+enum OwnedHookGuardState {
+    Open { started: usize },
+    Closed,
+}
+
+impl OwnedHookGuardState {
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    const fn phase(&self) -> OwnedHookGuardPhase {
+        match self {
+            Self::Open { .. } => OwnedHookGuardPhase::Open,
+            Self::Closed => OwnedHookGuardPhase::Closed,
+        }
     }
 }
 
@@ -266,8 +369,7 @@ pub(crate) struct OwnedRequestHooks<S: Deref<Target = Schema>> {
     instrumentations: OwnedInstrumentations,
     states: RequestStates,
     request_mask: u64,
-    started: usize,
-    closed: bool,
+    state: OwnedHookGuardState,
 }
 
 impl<S: Deref<Target = Schema>> OwnedRequestHooks<S> {
@@ -280,6 +382,11 @@ impl<S: Deref<Target = Schema>> OwnedRequestHooks<S> {
         request_mask: u64,
         started: usize,
     ) -> Self {
+        let state = if started == 0 {
+            OwnedHookGuardState::Closed
+        } else {
+            OwnedHookGuardState::Open { started }
+        };
         Self {
             schema,
             data,
@@ -287,8 +394,7 @@ impl<S: Deref<Target = Schema>> OwnedRequestHooks<S> {
             instrumentations,
             states,
             request_mask,
-            started,
-            closed: false,
+            state,
         }
     }
 
@@ -317,41 +423,61 @@ impl<S: Deref<Target = Schema>> OwnedRequestHooks<S> {
         &self.states
     }
 
-    pub(crate) fn finish(mut self, response: Option<&mut ExecutionResponse>) {
-        self.close(CloseEvent::Finish, response);
+    pub(crate) fn finish(
+        mut self,
+        outcome: RequestOutcome<'_>,
+        response: Option<&mut ExecutionResponse>,
+    ) {
+        self.apply_close(RequestClose::Finish { outcome, response });
     }
 
-    fn close(&mut self, event: CloseEvent, response: Option<&mut ExecutionResponse>) {
-        if self.closed {
-            return;
-        }
-        self.closed = true;
-        let insts = self.instrumentations.as_slice();
-        close_request_hooks(
-            &self.schema,
-            &self.data,
-            &self.extensions,
-            insts,
-            &self.states,
-            self.started,
-            |i| {
-                slot_has_phase(
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn apply_close(&mut self, close: RequestClose<'_>) {
+        let event = match &close {
+            RequestClose::Finish { .. } => OwnedHookGuardEvent::Finish,
+            RequestClose::Cancel => OwnedHookGuardEvent::Drop,
+        };
+        let (next_phase, action) = owned_hook_guard_transition(self.state.phase(), event);
+        match action {
+            OwnedHookGuardAction::Noop => {
+                debug_assert_eq!(self.state.phase(), next_phase);
+            }
+            OwnedHookGuardAction::CloseFinish | OwnedHookGuardAction::CloseCancel => {
+                let started = match std::mem::replace(&mut self.state, OwnedHookGuardState::Closed)
+                {
+                    OwnedHookGuardState::Open { started } => started,
+                    OwnedHookGuardState::Closed => {
+                        unreachable!("owned_hook_guard_transition verified Open")
+                    }
+                };
+                debug_assert_eq!(self.state.phase(), next_phase);
+                let insts = self.instrumentations.as_slice();
+                close_request_hooks(
+                    &self.schema,
+                    &self.data,
+                    &self.extensions,
                     insts,
                     &self.states,
-                    self.request_mask,
-                    i,
-                    InstrumentationPhases::REQUEST,
-                )
-            },
-            event,
-            response,
-        );
+                    started,
+                    |i| {
+                        slot_has_phase(
+                            insts,
+                            &self.states,
+                            self.request_mask,
+                            i,
+                            InstrumentationPhases::REQUEST,
+                        )
+                    },
+                    close,
+                );
+            }
+        }
     }
 }
 
 impl<S: Deref<Target = Schema>> Drop for OwnedRequestHooks<S> {
     fn drop(&mut self) {
-        self.close(CloseEvent::Cancel, None);
+        self.apply_close(RequestClose::Cancel);
     }
 }
 
@@ -395,8 +521,7 @@ impl Drop for RequestStartGuard<'_> {
                 self.instrumentations,
                 self.request_mask,
                 started,
-                CloseEvent::Cancel,
-                None,
+                RequestClose::Cancel,
             );
         }
     }
@@ -410,8 +535,7 @@ fn close_started(
     instrumentations: &[Arc<dyn Instrumentation>],
     request_mask: u64,
     started: usize,
-    event: CloseEvent,
-    response: Option<&mut ExecutionResponse>,
+    close: RequestClose<'_>,
 ) {
     close_request_hooks(
         ctx.schema,
@@ -430,8 +554,7 @@ fn close_started(
                     InstrumentationPhases::REQUEST,
                 )
         },
-        event,
-        response,
+        close,
     );
 }
 
@@ -481,8 +604,10 @@ fn run_request_start<'a>(
                     instrumentations,
                     request_mask,
                     entered,
-                    CloseEvent::Finish,
-                    Some(&mut resp),
+                    RequestClose::Finish {
+                        outcome: RequestOutcome::ShortCircuited,
+                        response: Some(&mut resp),
+                    },
                 );
                 return Err(resp);
             }
@@ -1245,7 +1370,33 @@ pub(super) async fn run_field_layer_async<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{NextFieldDispatch, next_field_dispatch};
+    use super::{
+        NextFieldDispatch, OwnedHookGuardAction, OwnedHookGuardEvent, OwnedHookGuardPhase,
+        next_field_dispatch, owned_hook_guard_transition,
+    };
+
+    /// Pins [`owned_hook_guard_transition`] on all 4 `(phase, event)` pairs.
+    #[test]
+    fn owned_hook_guard_transition_covers_all_pairs() {
+        use OwnedHookGuardAction as A;
+        use OwnedHookGuardEvent as E;
+        use OwnedHookGuardPhase as P;
+
+        let table = [
+            ((P::Open, E::Finish), (P::Closed, A::CloseFinish)),
+            ((P::Open, E::Drop), (P::Closed, A::CloseCancel)),
+            ((P::Closed, E::Finish), (P::Closed, A::Noop)),
+            ((P::Closed, E::Drop), (P::Closed, A::Noop)),
+        ];
+        assert_eq!(table.len(), 4);
+        for ((phase, event), expected) in table {
+            assert_eq!(
+                owned_hook_guard_transition(phase, event),
+                expected,
+                "pair=({phase:?}, {event:?})"
+            );
+        }
+    }
 
     /// Pins [`next_field_dispatch`] row-for-row against `NextFieldDispatch` in
     /// `crates/artemis-core/spec/WrappedField.tla` across all 8 input triples.

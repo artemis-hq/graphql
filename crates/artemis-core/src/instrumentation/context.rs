@@ -56,7 +56,13 @@ pub struct ExecutionInfo<'a> {
     pub schema: &'a Schema,
     /// The parsed GraphQL document.
     pub document: &'a ast::Document,
-    /// Optional operation name selected for execution.
+    /// Raw client-supplied `operationName` from the request payload, if any.
+    ///
+    /// This is `None` when the client omitted `operationName` in the request,
+    /// even if the single operation in [`document`](Self::document) has a name
+    /// (for example `query GetUser { user }`). Use
+    /// [`ExecutionInfo::resolved_operation_name`] to obtain the resolved
+    /// operation name from the selected AST operation.
     pub operation_name: Option<&'a str>,
     /// Operation type (`query`, `mutation`, `subscription`).
     pub operation_type: ast::OperationType,
@@ -73,6 +79,19 @@ pub struct ExecutionInfo<'a> {
 }
 
 impl<'a> ExecutionInfo<'a> {
+    /// Resolved name of the executing operation.
+    ///
+    /// Unlike [`ExecutionInfo::operation_name`] (which stores only the raw
+    /// `operationName` from the request payload), this returns the selected
+    /// operation's AST name when present (for example `Some("GetUser")` for
+    /// `query GetUser { user }` even when the request omitted `operationName`),
+    /// falling back to [`ExecutionInfo::operation_name`], or `None` for an
+    /// anonymous operation such as `{ user }`.
+    #[inline]
+    pub fn resolved_operation_name(&self) -> Option<&'a str> {
+        resolved_operation_name(self.operation, self.operation_name)
+    }
+
     /// `true` when this execution is a follow-up incremental unit (deferred
     /// grouped field set or streamed list batch) rather than a single or
     /// initial execution.
@@ -98,6 +117,20 @@ impl<'a> ExecutionInfo<'a> {
     pub fn state<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
         self.request_state.and_then(|s| s.downcast_ref::<T>())
     }
+}
+
+/// Resolve the effective operation name from a selected AST operation and the
+/// raw client-supplied `operationName` from the request payload.
+#[inline]
+pub(crate) fn resolved_operation_name<'a>(
+    operation: &'a ast::OperationDefinition,
+    request_operation_name: Option<&'a str>,
+) -> Option<&'a str> {
+    operation
+        .name
+        .as_ref()
+        .map(ast::Name::as_str)
+        .or(request_operation_name)
 }
 
 /// Per-field metadata passed to [`Instrumentation::on_field_start`] and
@@ -741,6 +774,82 @@ pub enum RequestAction {
     Respond(ExecutionResponse),
 }
 
+/// Terminal phase / outcome of a GraphQL request observed in
+/// [`Instrumentation::on_request_end`] and
+/// [`Instrumentation::on_request_cancelled`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestOutcome<'a> {
+    /// Short-circuited in [`Instrumentation::on_request_start`] via
+    /// [`RequestAction::Respond`] before parsing.
+    ShortCircuited,
+    /// Failed during parsing (syntax error, token/depth/source-length limit, or
+    /// custom [`Instrumentation::wrap_parse`] error).
+    ParseFailed,
+    /// Failed during GraphQL validation, depth-limit enforcement, or validation
+    /// instrumentation ([`Instrumentation::wrap_validate`] /
+    /// [`Instrumentation::on_validate_end`]).
+    ValidationFailed,
+    /// Document parsed and validated, but operation selection, operation-type
+    /// guard ([`ExecutionRequest::allowed_operations`] or running a
+    /// subscription on a single-response entry point), root-type lookup, or
+    /// variable coercion failed.
+    PreparationFailed,
+    /// Reached operation execution ([`Instrumentation::wrap_execute`] /
+    /// executor), whether the operation completed cleanly or with resolver
+    /// errors, and for both single-response and incremental
+    /// (`@defer`/`@stream`) delivery.
+    Executed {
+        /// Resolved name of the executed operation, if named.
+        operation_name: Option<&'a str>,
+        /// Operation type (`query` or `mutation`).
+        operation_type: ast::OperationType,
+    },
+    /// Reached subscription stream setup ([`Instrumentation::wrap_subscribe`] /
+    /// `CreateSourceEventStream`).
+    Subscribed {
+        /// Resolved name of the subscribed operation, if named.
+        operation_name: Option<&'a str>,
+    },
+    /// Request future or response stream was dropped, timed out, or unwound
+    /// before completing normally.
+    Cancelled,
+}
+
+impl<'a> RequestOutcome<'a> {
+    /// Resolved operation name when the request reached execution or
+    /// subscription setup, or `None` otherwise.
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub const fn operation_name(&self) -> Option<&'a str> {
+        match *self {
+            Self::Executed { operation_name, .. } | Self::Subscribed { operation_name } => {
+                operation_name
+            }
+            Self::ShortCircuited
+            | Self::ParseFailed
+            | Self::ValidationFailed
+            | Self::PreparationFailed
+            | Self::Cancelled => None,
+        }
+    }
+
+    /// Operation type when the request reached execution or subscription
+    /// setup, or `None` otherwise.
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub const fn operation_type(&self) -> Option<ast::OperationType> {
+        match *self {
+            Self::Executed { operation_type, .. } => Some(operation_type),
+            Self::Subscribed { .. } => Some(ast::OperationType::Subscription),
+            Self::ShortCircuited
+            | Self::ParseFailed
+            | Self::ValidationFailed
+            | Self::PreparationFailed
+            | Self::Cancelled => None,
+        }
+    }
+}
+
 /// Read-only request metadata passed to [`Instrumentation::on_request_end`] and
 /// [`Instrumentation::on_request_cancelled`].
 pub struct RequestEndContext<'a> {
@@ -748,6 +857,7 @@ pub struct RequestEndContext<'a> {
     pub(super) data: &'a RequestData,
     pub(super) extensions: &'a OrderedMap<String, Value>,
     pub(super) state: Option<&'a (dyn Any + Send + Sync)>,
+    pub(super) outcome: RequestOutcome<'a>,
 }
 
 impl<'a> RequestEndContext<'a> {
@@ -774,6 +884,31 @@ impl<'a> RequestEndContext<'a> {
     #[inline]
     pub fn state<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
         self.state.and_then(|s| s.downcast_ref::<T>())
+    }
+
+    /// Terminal phase / outcome of this request.
+    ///
+    /// Always [`RequestOutcome::Cancelled`] inside
+    /// [`Instrumentation::on_request_cancelled`].
+    #[inline]
+    pub const fn outcome(&self) -> RequestOutcome<'a> {
+        self.outcome
+    }
+
+    /// Convenience helper returning the resolved operation name when this
+    /// request reached execution or subscription setup
+    /// ([`RequestOutcome::Executed`] or [`RequestOutcome::Subscribed`]).
+    #[inline]
+    pub const fn operation_name(&self) -> Option<&'a str> {
+        self.outcome.operation_name()
+    }
+
+    /// Convenience helper returning the operation type when this request
+    /// reached execution or subscription setup ([`RequestOutcome::Executed`] or
+    /// [`RequestOutcome::Subscribed`]).
+    #[inline]
+    pub const fn operation_type(&self) -> Option<ast::OperationType> {
+        self.outcome.operation_type()
     }
 }
 

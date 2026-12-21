@@ -100,10 +100,13 @@ pub(crate) use plan::Analysis;
 
 use crate::error::GraphQLError;
 use crate::executor::{
-    EMPTY_REQUEST_STATES, ExecuteOutcome, ExecutionRequest, ExecutionResponse, ParsedDoc,
-    TimedExecuteTracker, has_any_field_callbacks, has_any_field_wrapper, index_fragments,
+    EMPTY_REQUEST_STATES, ExecutionRequest, ExecutionResponse, ParsedDoc, TimedExecuteTracker,
+    has_any_field_callbacks, has_any_field_wrapper, index_fragments,
 };
-use crate::instrumentation::{InstrumentationPhases, OwnedRequestHooks, PhaseMasks, RequestStates};
+use crate::instrumentation::{
+    InstrumentationPhases, OwnedRequestHooks, PhaseMasks, RequestOutcome, RequestStates,
+    resolved_operation_name,
+};
 use crate::map::OrderedMap;
 use crate::resolver::BoxFuture;
 use crate::stream_setup::{
@@ -222,6 +225,7 @@ where
             ExecutionResponse::from_errors(vec![GraphQLError::new(
                 INCREMENTAL_NOT_FOR_SUBSCRIPTIONS_MESSAGE,
             )]),
+            RequestOutcome::PreparationFailed,
             &mut None,
         )));
     }
@@ -264,7 +268,7 @@ async fn run_incremental_instrumented_setup(
     enum PrepStep {
         Error(Box<ExecutionResponse>),
         Incremental(usize, OrderedMap<String, Value>, Analysis),
-        Single(ExecuteOutcome),
+        Single(Box<ExecutionResponse>),
     }
 
     let mut request_hooks = started.hooks(schema, request);
@@ -299,23 +303,33 @@ async fn run_incremental_instrumented_setup(
                     ExecutionResponse::from_errors(vec![GraphQLError::new(
                         INCREMENTAL_NOT_FOR_SUBSCRIPTIONS_MESSAGE,
                     )]),
+                    RequestOutcome::PreparationFailed,
                     &mut request_hooks,
                 )))
             } else if let Some(analysis) = analyse(schema, &prepared, &request.data) {
                 tracker.handoff_stream(&mut request_hooks);
                 PrepStep::Incremental(prepared.index, prepared.variables, analysis)
             } else {
-                PrepStep::Single(
-                    execute_single_instrumented_outcome(
-                        schema,
-                        &document,
-                        request,
-                        &prepared,
-                        started,
-                        &mut tracker,
-                    )
-                    .await,
+                let outcome = execute_single_instrumented_outcome(
+                    schema,
+                    &document,
+                    request,
+                    &prepared,
+                    started,
+                    &mut tracker,
                 )
+                .await;
+                let request_outcome = RequestOutcome::Executed {
+                    operation_name: resolved_operation_name(
+                        prepared.operation,
+                        request.operation_name.as_deref(),
+                    ),
+                    operation_type: prepared.operation.operation_type,
+                };
+                match tracker.settle_execute(outcome, request_outcome, request_hooks.take()) {
+                    Ok(response) => PrepStep::Single(Box::new(response)),
+                    Err(timeout_response) => PrepStep::Error(Box::new(timeout_response)),
+                }
             }
         }
     };
@@ -328,10 +342,7 @@ async fn run_incremental_instrumented_setup(
             variables,
             analysis,
         },
-        PrepStep::Single(outcome) => match tracker.settle_execute(outcome, request_hooks) {
-            Ok(response) => IncrementalBranch::Single(Box::new(response)),
-            Err(timeout_response) => IncrementalBranch::Error(Box::new(timeout_response)),
-        },
+        PrepStep::Single(response) => IncrementalBranch::Single(response),
     }
 }
 
@@ -505,7 +516,14 @@ where
         // non-terminal phase and transitions it cleanly to `Failed`; otherwise
         // `IncrementalStream::poll_next` completes the publisher future and
         // yields the terminal payload in the same poll.
-        owned_hooks.finish(None);
+        let ast::Definition::Operation(operation) = &document.definitions[index] else {
+            unreachable!("prepare_operation selected an operation definition");
+        };
+        let request_outcome = RequestOutcome::Executed {
+            operation_name: resolved_operation_name(operation, operation_name.as_deref()),
+            operation_type: operation.operation_type,
+        };
+        owned_hooks.finish(request_outcome, None);
         out.finish_with(final_payload);
     });
     ResponseStream::new(IncrementalStream::new(publisher, emitter, timeout))

@@ -11,6 +11,7 @@ mod hook_states;
 mod parse_validation;
 mod persisted_states;
 mod request_instrumentations;
+mod request_outcome;
 mod response_headers_states;
 mod timed_execute_states;
 mod wrapped_field_states;

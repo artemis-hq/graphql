@@ -17,8 +17,8 @@
 
 use std::sync::atomic::{AtomicU8, Ordering};
 
-use crate::executor::ExecutionResponse;
-use crate::instrumentation::{ExecuteHooksRange, RequestHooks};
+use crate::executor::{ExecutionResponse, PrepareError};
+use crate::instrumentation::{ExecuteHooksRange, RequestHooks, RequestOutcome};
 use crate::timeout::{Cancellation, request_timeout_response};
 
 /// Explicit lifecycle phase of a single-response timed execution pipeline.
@@ -390,7 +390,9 @@ impl<'a> TimedExecuteTracker<'a> {
                 self.phase = next;
                 Ok(val)
             }
-            Err(resp) => Err(self.commit_request_error(resp, request_hooks)),
+            Err(resp) => {
+                Err(self.commit_request_error(resp, RequestOutcome::ParseFailed, request_hooks))
+            }
         }
     }
 
@@ -401,18 +403,20 @@ impl<'a> TimedExecuteTracker<'a> {
     pub(crate) fn finish_request_error(
         &mut self,
         resp: ExecutionResponse,
+        outcome: RequestOutcome<'_>,
         request_hooks: &mut Option<RequestHooks<'_>>,
     ) -> ExecutionResponse {
         if self.abort_if_cancelled(request_hooks) {
             return request_timeout_response();
         }
-        self.commit_request_error(resp, request_hooks)
+        self.commit_request_error(resp, outcome, request_hooks)
     }
 
     #[inline]
     fn commit_request_error(
         &mut self,
         mut resp: ExecutionResponse,
+        outcome: RequestOutcome<'_>,
         request_hooks: &mut Option<RequestHooks<'_>>,
     ) -> ExecutionResponse {
         let (next, action) = timed_execute_transition(self.phase, TimedExecuteEvent::RequestError);
@@ -425,7 +429,7 @@ impl<'a> TimedExecuteTracker<'a> {
         );
         self.phase = next;
         if let Some(h) = request_hooks.take() {
-            h.finish(Some(&mut resp));
+            h.finish(outcome, Some(&mut resp));
         }
         resp
     }
@@ -435,7 +439,7 @@ impl<'a> TimedExecuteTracker<'a> {
     #[inline]
     pub(crate) fn on_prepare_result<T>(
         &mut self,
-        res: Result<T, ExecutionResponse>,
+        res: Result<T, PrepareError>,
         request_hooks: &mut Option<RequestHooks<'_>>,
     ) -> Result<T, ExecutionResponse> {
         if self.abort_if_cancelled(request_hooks) {
@@ -443,7 +447,9 @@ impl<'a> TimedExecuteTracker<'a> {
         }
         match res {
             Ok(val) => Ok(val),
-            Err(resp) => Err(self.commit_request_error(resp, request_hooks)),
+            Err(err) => {
+                Err(self.commit_request_error(err.response, err.kind.into_outcome(), request_hooks))
+            }
         }
     }
 
@@ -487,6 +493,7 @@ impl<'a> TimedExecuteTracker<'a> {
     pub(crate) fn settle_execute(
         &mut self,
         outcome: ExecuteOutcome,
+        request_outcome: RequestOutcome<'_>,
         request_hooks: Option<RequestHooks<'_>>,
     ) -> Result<ExecutionResponse, ExecutionResponse> {
         match outcome {
@@ -511,7 +518,7 @@ impl<'a> TimedExecuteTracker<'a> {
                 );
                 self.phase = done;
                 if let Some(h) = request_hooks {
-                    h.finish(Some(&mut resp));
+                    h.finish(request_outcome, Some(&mut resp));
                 }
                 Ok(resp)
             }
