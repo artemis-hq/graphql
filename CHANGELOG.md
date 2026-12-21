@@ -6,6 +6,72 @@ the workspace shares one version. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-beta.1] - 2026-12-21
+
+### Added
+
+- `artemis-axum`, `artemis-core`, `artemis-federation`, `artemis-server`:
+  awaitable `Shutdown` stream drain (`Shutdown::active_streams`,
+  `Shutdown::is_drained`, `Shutdown::wait_drained`, and
+  `Shutdown::trigger_and_wait`) backed by a single lock-free `AtomicUsize`
+  state machine tracking active SSE, multipart, and WebSocket streams; live
+  per-request `extensions` exposed directly on `ResolveContext`,
+  `OwnedResolveContext`, `EntityContext`, `Ctx::request_extensions`, and
+  `EntityCtx::request_extensions` without per-request cloning.
+- `artemis-core`, `artemis-federation`, `artemis-server`: canonical
+  deterministic SDL export via `Schema::to_sdl()` and `Server::sdl()`;
+  automatic Federation 2 directive `@link` importing via
+  `Link::import_used_federation_directives`, `collect_applied_directives`, and
+  `auto_import_federation_directives`; and `ServerBuilder::default_sdl` /
+  `ServerBuilder::default_sdl_named` for supplying default scalar and directive
+  definitions that merge cleanly with user SDL.
+- `artemis-core`, `artemis-server`, `artemis-macros-impl`: first-class
+  introspection toggle (`ServerBuilder::introspection(bool)` and
+  `Server::introspection()`, rejecting `__schema` / `__type` with
+  `INTROSPECTION_DISABLED` while keeping `__typename` available) and
+  structural TOML parsing for multi-line `[package.metadata.artemis]` macro
+  `schema` paths.
+- `artemis-core`, `artemis-federation`, `artemis-server`: dynamic per-resolver
+  cache control hints via `CacheHint` and `.set_cache_hint(...)` on
+  `ResolveContext`, `OwnedResolveContext`, `EntityContext`, `Ctx`, and
+  `EntityCtx` (plus `record_entity_cache_hint`), overriding static
+  `@cacheControl` policies per field, list item, and entity batch.
+- `artemis-core`, `artemis-server`, `artemis-schema-first`,
+  `artemis-code-first`, `artemis-macros-impl`: ergonomic `#[derive(Scalar)]`
+  options (`coercer`, `custom`, `output_only`), the single-trait `CustomScalar`
+  interface, built-in `JsonCoercer`, and optional
+  `artemis_core::Value <-> serde_json::Value` interop (`JsonConversionError`,
+  `Value::from_json_ref`, and `From`/`TryFrom` conversions) gated behind the
+  `serde-json` feature.
+- `artemis-core`: lock-free `DocumentCache::stats()` occupancy and counter
+  snapshots plus `DocumentCacheObserver` (`DocumentCache::with_observer`,
+  `with_shared_observer`, and `with_config_and_observer`) with panic-safe
+  occupancy tracking.
+- `artemis-core`: `ExecutionInfo::resolved_operation_name()` and
+  `RequestOutcome` (`RequestEndContext::outcome()`,
+  `RequestEndContext::operation_name()`, `RequestEndContext::operation_type()`,
+  and matching getters on `RequestCancelContext`).
+- `artemis-axum`: composable `GraphQL::and_context` and
+  `GraphQL::and_on_response` hook chains for layering multiple context and
+  response hooks without replacing earlier ones.
+- `artemis-server`: conditional scalar registration
+  (`ServerBuilder::scalar_if_declared` and `scalar_impl_if_declared`),
+  `FederationVersion::V2_11`, and canonical-path file deduplication in
+  `sdl_path` / `sdl_paths`.
+- `artemis-opentelemetry`: custom span attribute hooks
+  (`OpenTelemetryOptions::request_attributes`, `response_attributes`, and
+  `field_attributes`, with `RequestAttributesFn`, `ResponseAttributesFn`, and
+  `FieldAttributesFn`).
+
+### Fixed
+
+- `artemis-core`: collapsed wrapped-field sibling timing state machines into
+  single data-bearing enums (`SiblingEnd<T>`, `PendingFieldEnds<T>`,
+  `ResolvesAndCompsState`) and verified per-field `ftv1` and OpenTelemetry
+  sibling timing deterministically.
+- `artemis-dataloader`: cleared Rust 1.88 (MSRV) dead-code warnings in
+  `slot.rs`.
+
 ## [0.1.0-alpha.4] - 2026-12-19
 
 ### Changed
@@ -440,7 +506,8 @@ First alpha prerelease on crates.io (`MIT OR Apache-2.0`).
 
 See [docs/known-limitations.md](docs/known-limitations.md).
 
-[Unreleased]: https://github.com/artemis-hq/graphql/compare/v0.1.0-alpha.4...HEAD
+[Unreleased]: https://github.com/artemis-hq/graphql/compare/v0.1.0-beta.1...HEAD
+[0.1.0-beta.1]: https://github.com/artemis-hq/graphql/compare/v0.1.0-alpha.4...v0.1.0-beta.1
 [0.1.0-alpha.4]: https://github.com/artemis-hq/graphql/compare/v0.1.0-alpha.3...v0.1.0-alpha.4
 [0.1.0-alpha.3]: https://github.com/artemis-hq/graphql/compare/v0.1.0-alpha.2...v0.1.0-alpha.3
 [0.1.0-alpha.2]: https://github.com/artemis-hq/graphql/compare/v0.1.0-alpha.1...v0.1.0-alpha.2

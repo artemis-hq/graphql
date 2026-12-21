@@ -28,4 +28,4 @@ telemetry dependencies.
 - Error status and event recording, and guaranteed span closure on request,
   subscription, or field cancellation.
 
-Artemis is in alpha (`0.1.0-alpha`): its API can still change before `0.1.0`.
+Artemis is in beta (`0.1.0-beta`): its API can still change before `0.1.0`.

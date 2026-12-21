@@ -1,6 +1,6 @@
 # Known limitations and what is unverified
 
-Artemis is in alpha (`0.1.0-alpha.4` on crates.io). This page collects what
+Artemis is in beta (`0.1.0-beta.1` on crates.io). This page collects what
 is known not to work, what was deliberately left out, and what was written
 without being checked against an external source or tool. The numbers in
 parentheses are the pull requests that describe each item. Some conformance

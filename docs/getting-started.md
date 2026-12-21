@@ -7,14 +7,14 @@ against it, a test, and an HTTP endpoint.
 
 ```toml
 [dependencies]
-artemis-server = "0.1.0-alpha.4"
-artemis-schema-first = "0.1.0-alpha.4"
-artemis-axum = "0.1.0-alpha.4"
+artemis-server = "0.1.0-beta.1"
+artemis-schema-first = "0.1.0-beta.1"
+artemis-axum = "0.1.0-beta.1"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 
 [dev-dependencies]
-artemis-test = "0.1.0-alpha.4"
+artemis-test = "0.1.0-beta.1"
 ```
 
 ## A schema and its resolvers
