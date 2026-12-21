@@ -1,7 +1,9 @@
 ---------------------------- MODULE ShutdownWait ----------------------------
 \* `ShutdownWait` (src/shutdown.rs since PR #38): the future a WebSocket
 \* connection and an SSE body poll to notice `Shutdown::trigger`. It is an
-\* `AtomicBool` fast path plus a lazily created, boxed
+\* atomic fast path (until B11 an `AtomicBool`; since, the phase tag of
+\* the drain tracker's packed `DrainState` word, whose compare-and-swap out
+\* of `Running` is `trigger`'s store) plus a lazily created, boxed
 \* `tokio::sync::futures::OwnedNotified`, re-polled only when the task's
 \* waker changed (`last_waker.will_wake`). The race to check is the
 \* classic one: `trigger` (store, then `notify_waiters`) running between
@@ -23,7 +25,7 @@ EXTENDS Naturals
 CONSTANTS MaxSwitch   \* times the runtime polls with a new waker
 
 VARIABLES
-    triggered,  \* ShutdownInner.triggered
+    triggered,  \* ShutdownInner.state is out of `Running`
     calls,      \* Notify's notify_waiters call counter
     trig,       \* trigger(): "idle" | "stored" | "done"
     nf,         \* our OwnedNotified: "none" | "init" | "waiting" | "done"

@@ -6,13 +6,16 @@
 \*
 \* Scopes, as the code builds them:
 \*   - per subscription: `execution_request` builds one `RequestScope` (a
-\*     registry from `new_loader_registry`, holding the request's
-\*     extensions) exactly as for `Server::execute` when the server has
-\*     loaders, and makes it the request's `dispatcher`. Without loaders
-\*     there is no scope: the request's extensions, if any, go into the
-\*     request data as `RequestExtensions` (since PR #57; before, a scope
-\*     was built for them too). `Ctx::request_extensions` reads whichever
-\*     is there (`ext`). It serves the subscribe resolver (driven by the
+\*     registry from `new_loader_registry`) exactly as for
+\*     `Server::execute` when the server has loaders, and makes it the
+\*     request's `dispatcher`. Without loaders there is no scope (since PR
+\*     #57; before, a scope was built for the extensions too). `ext`
+\*     models where `Ctx::request_extensions` used to find the extensions
+\*     (a scope, or a `RequestExtensions` data entry); since B11 it reads
+\*     `ResolveContext::extensions`, the `ExecutionRequest`'s own map that
+\*     the subscribe resolver and every event borrow, so
+\*     `ExtensionsVisible` holds by construction. The scope serves the
+\*     subscribe resolver (driven by the
 \*     `DispatchDriver` around an async subscribe resolver) and, through
 \*     loaders moved into the source stream, the source (driven by the
 \*     response stream's `NextEvent` while it waits for the source).
@@ -20,8 +23,7 @@
 \*     `ExecutionRequest::event_scope` (`EventLoaders`). Each event's
 \*     execution calls it once, inside the execution future, and gets a new
 \*     registry: the event's data (the subscription's, with the new
-\*     `RequestScope`, holding a copy of the subscription scope's
-\*     extensions, replacing the subscription's) and dispatcher. It is
+\*     `RequestScope` replacing the subscription's) and dispatcher. It is
 \*     dropped with the execution: when the event's response is produced or
 \*     the stream is dropped mid-event. Without loaders no event scope is
 \*     set and the event runs with the subscription's data (there is no
