@@ -77,8 +77,8 @@ pub use entity::{
 pub use error::{Diagnostic, DiagnosticCode, FederationError};
 pub use field_set::{FieldSet, FieldSetSelection, FieldSetUsage};
 pub use link::{
-    Link, LinkImport, LinkPurpose, LinkUrl, Links, Version, merge_federation_links,
-    merge_federation_links_in_documents,
+    Link, LinkImport, LinkPurpose, LinkUrl, Links, Version, auto_import_federation_directives,
+    collect_applied_directives, merge_federation_links, merge_federation_links_in_documents,
 };
 pub use metadata::{EntityKey, EntityKind, EntityType, SubgraphMetadata};
 pub use spec::{FederationDirective, FederationSpec, FederationType};

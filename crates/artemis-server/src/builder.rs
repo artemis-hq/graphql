@@ -405,7 +405,7 @@ enum SchemaInput {
 /// - **`_factory`** (`loader_factory`, `loader_factory_named`,
 ///   `loader_factory_with_data`): takes a per-request factory closure
 ///   returning [`DataLoader`] instead of a cloneable [`BatchLoader`].
-/// - **`_named`** (`sdl_named`, `loader_factory_named`,
+/// - **`_named`** (`sdl_named`, `default_sdl_named`, `loader_factory_named`,
 ///   `entity_loader_named`, `entity_loader_named_with_key`): registers under a
 ///   string name.
 /// - **`_with_*`** (`loader_with_config`, `loader_factory_with_data`,
@@ -416,6 +416,7 @@ enum SchemaInput {
 #[must_use]
 pub struct ServerBuilder {
     sources: Vec<SchemaInput>,
+    default_sources: Vec<SdlSource>,
     read_errors: Vec<Diagnostic>,
     federation: FederationMode,
     requirements: Requirements,
@@ -473,6 +474,39 @@ impl ServerBuilder {
             name: Some(name.into()),
             text: sdl.into(),
         }));
+        self
+    }
+
+    /// Add a default/base SDL document supplying fallback `scalar` and
+    /// `directive` definitions (and optional federation `@link`).
+    ///
+    /// Unlike [`sdl`](Self::sdl) — which strictly rejects duplicate definitions
+    /// across user sources — any `scalar` or `directive` definition in
+    /// `default_sdl` is injected **only if not already declared** by the user's
+    /// [`sdl`](Self::sdl) / [`sdl_named`](Self::sdl_named) /
+    /// [`sdl_path`](Self::sdl_path) / [`sdl_paths`](Self::sdl_paths) /
+    /// [`sdl_document`](Self::sdl_document) (including code-first
+    /// [`Registration`]s) or an earlier `default_sdl` call.
+    ///
+    /// Registration order relative to user SDL calls does not matter: user
+    /// declarations always win. If the default SDL contains a federation
+    /// `@link`, it is merged with any user federation `@link` via
+    /// [`artemis_federation::merge_federation_links_in_documents`].
+    pub fn default_sdl(mut self, sdl: impl Into<String>) -> Self {
+        self.default_sources.push(SdlSource {
+            name: None,
+            text: sdl.into(),
+        });
+        self
+    }
+
+    /// Add a named default/base SDL document (see [`default_sdl`](Self::default_sdl));
+    /// `name` is used in syntax diagnostics if the SDL fails to parse.
+    pub fn default_sdl_named(mut self, name: impl Into<String>, sdl: impl Into<String>) -> Self {
+        self.default_sources.push(SdlSource {
+            name: Some(name.into()),
+            text: sdl.into(),
+        });
         self
     }
 

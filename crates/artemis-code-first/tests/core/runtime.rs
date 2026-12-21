@@ -57,10 +57,83 @@ fn runtime_only_code_first_schema() {
     assert!(sdl.contains("enum Role"), "{sdl}");
 
     let server = schema.into_server_builder().build().expect("valid server");
+    let exported = server.sdl();
+    assert!(exported.contains("type Query"), "{exported}");
+    assert!(exported.contains("enum Role"), "{exported}");
+    assert!(!exported.contains("__Schema"), "{exported}");
+    assert!(!exported.contains("scalar String"), "{exported}");
+    assert!(server.service_sdl().is_none());
+    artemis_parser::parse_type_system(exported)
+        .into_result()
+        .expect("code-first Server::sdl must parse");
+    let rebuilt = Server::builder()
+        .sdl(exported)
+        .requirements(artemis_server::Requirements::none())
+        .build()
+        .expect("code-first Server::sdl must build valid Server");
+    assert_eq!(rebuilt.sdl(), exported);
+
     Tester::new(server)
         .execute_blocking(r#"{ ping(input: { prefix: "hi" }) }"#)
         .assert_ok()
         .assert_data(r#"{"ping":"hi:pong"}"#);
+}
+
+#[test]
+fn default_sdl_yields_to_code_first_scalars_and_injects_missing() {
+    let schema = Schema::builder()
+        .configure(|reg: &mut TypeRegistry| {
+            reg.register_scalar(ScalarMeta::new("DateTime").directive(
+                DirectiveMeta::specified_by("https://example.com/code-first"),
+            ));
+            reg.register_object(
+                ObjectMeta::new("Query")
+                    .field(FieldMeta::new("now", TypeRef::named("DateTime")))
+                    .field(FieldMeta::new("extra", TypeRef::named("ExtraScalar"))),
+            );
+            reg.add_registration(|b: artemis_server::ServerBuilder| {
+                b.query("now", |_| Ok("2026-12-21"))
+                    .query("extra", |_| Ok("ok"))
+            });
+        })
+        .build();
+
+    let server = Server::builder()
+        .default_sdl(
+            "
+            scalar DateTime
+            scalar ExtraScalar
+            directive @platformTag on FIELD_DEFINITION
+            ",
+        )
+        .register(schema)
+        .build()
+        .expect("default_sdl yields to code-first DateTime and injects ExtraScalar");
+
+    let exported = server.sdl();
+    assert!(
+        exported.contains("scalar DateTime @specifiedBy(url: \"https://example.com/code-first\")"),
+        "{exported}"
+    );
+    assert!(exported.contains("scalar ExtraScalar"), "{exported}");
+    assert!(
+        exported.contains("directive @platformTag on FIELD_DEFINITION"),
+        "{exported}"
+    );
+    artemis_parser::parse_type_system(exported)
+        .into_result()
+        .expect("hybrid code-first Server::sdl must parse");
+    let rebuilt = Server::builder()
+        .sdl(exported)
+        .requirements(artemis_server::Requirements::none())
+        .build()
+        .expect("hybrid code-first Server::sdl must build valid Server");
+    assert_eq!(rebuilt.sdl(), exported);
+
+    Tester::new(server)
+        .execute_blocking("{ now extra }")
+        .assert_ok()
+        .assert_data(r#"{"now":"2026-12-21","extra":"ok"}"#);
 }
 
 #[test]

@@ -296,6 +296,8 @@ enum ExecInstrumentations {
 }
 pub(crate) struct ServerInner {
     pub(crate) built: BuiltSchema,
+    /// Lazily cached canonical SDL printed from `built.schema().to_sdl()`.
+    pub(crate) sdl: OnceLock<String>,
     pub(crate) shared: Arc<Shared>,
     pub(crate) event_loaders: Option<Arc<dyn artemis_core::EventScope>>,
     pub(crate) instrumentations: Option<SharedInstrumentations>,
@@ -669,12 +671,44 @@ impl Server {
         self.inner.built.schema()
     }
 
+    /// Canonical, deterministic GraphQL SDL for this server's executable
+    /// schema, lazily printed via [`Schema::to_sdl`] and cached on the
+    /// [`Server`].
+    ///
+    /// # Difference from [`Server::service_sdl`]
+    ///
+    /// - **`sdl()`** is available for **every** server (plain, code-first,
+    ///   hybrid, and federated) and prints the **full executable schema** in
+    ///   canonical sorted order (user-defined types, directives, descriptions,
+    ///   applied directives, default values, and custom root operations;
+    ///   omitting built-in GraphQL scalars, built-in directives, and
+    ///   introspection `__*` types). On a federated server, this includes the
+    ///   executable federation additions (`_Any`, `_Service`, `_Entity`,
+    ///   `Query._service`, `Query._entities`, and federation directive/scalar
+    ///   definitions).
+    /// - **[`service_sdl()`](Self::service_sdl)** returns `Some(&str)` **only**
+    ///   for federation subgraphs (`None` for non-federated servers) and
+    ///   contains the **subgraph composition SDL** served by `_service { sdl }`
+    ///   (the subgraph's own SDL with merged `@link`, without `_Service`,
+    ///   `_Entity`, `_Any`, or spec directive definitions, suitable for Apollo
+    ///   Router / Rover composition).
+    pub fn sdl(&self) -> &str {
+        self.inner
+            .sdl
+            .get_or_init(|| self.inner.built.schema().to_sdl())
+            .as_str()
+    }
+
     /// `true` if the server is a federation subgraph.
     pub fn is_federated(&self) -> bool {
         self.inner.built.is_federated()
     }
 
-    /// The subgraph SDL served by `_service { sdl }` (federation only).
+    /// The subgraph composition SDL served by `_service { sdl }` (federation
+    /// only; `None` when federation is disabled).
+    ///
+    /// For canonical SDL export on any server (including non-federated and
+    /// code-first servers), see [`Server::sdl`].
     pub fn service_sdl(&self) -> Option<&str> {
         self.inner.built.service_sdl()
     }

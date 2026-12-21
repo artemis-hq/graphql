@@ -3,11 +3,13 @@
 //! mapping a linked spec's element names to the names they have locally
 //! (imported, renamed with `as`, or namespaced as `namespace__name`).
 
+use std::collections::BTreeSet;
 use std::fmt;
 
 use artemis_parser as ast;
 
 use crate::error::{Diagnostic, DiagnosticCode};
+use crate::spec::FederationDirective;
 
 /// The link spec's own identity URL (without version).
 pub const LINK_SPEC_IDENTITY: &str = "https://specs.apollo.dev/link";
@@ -349,6 +351,48 @@ impl Link {
             arguments,
             span: SPAN,
         }
+    }
+
+    /// Scan `docs` for bare applications of Federation v2 directives that exist
+    /// in `version`, are not declared as user `directive @...` definitions in
+    /// `docs`, and are not already imported (or aliased to that local name) in
+    /// `self.imports`.
+    ///
+    /// Newly discovered directives are appended to `self.imports` in
+    /// deterministic lexicographical order (as `"@<name>"`) and returned.
+    pub fn import_used_federation_directives(
+        &mut self,
+        docs: &[ast::Document],
+        version: Version,
+    ) -> Vec<String> {
+        let applied = collect_applied_directives(docs);
+        let declared = collect_declared_directives(docs);
+        let mut added = Vec::new();
+        for name in applied {
+            let Some(fed_dir) = FederationDirective::from_spec_name(&name) else {
+                continue;
+            };
+            if fed_dir.min_version() > version {
+                continue;
+            }
+            if declared.contains(name.as_str()) {
+                continue;
+            }
+            let already_present = self.imports.iter().any(|imp| {
+                imp.name.strip_prefix('@') == Some(name.as_str())
+                    || imp.local_name().strip_prefix('@') == Some(name.as_str())
+            });
+            if already_present {
+                continue;
+            }
+            let import_name = format!("@{name}");
+            self.imports.push(LinkImport {
+                name: import_name.clone(),
+                alias: None,
+            });
+            added.push(import_name);
+        }
+        added
     }
 }
 
@@ -829,6 +873,178 @@ pub fn merge_federation_links_in_documents(
     }
     let merged = merged.expect("non-empty fed_links produces Some");
     if fed_links.len() > 1 {
+        rewrite_federation_links_in_docs(docs, &links.link_directive_name, &merged);
+    }
+    Ok(Some(merged))
+}
+
+/// Collect the bare names (without `@`) of all directives applied anywhere in
+/// the type-system definitions and extensions of `docs`, returned in
+/// deterministic sorted order.
+///
+/// Walks every SDL location: `schema` definitions and extensions, `scalar`,
+/// `type`, `interface`, `union`, `enum`, and `input` definitions and
+/// extensions, object/interface fields, field and directive arguments, input
+/// object fields, enum values, and `directive` definitions and extensions.
+#[deny(clippy::wildcard_enum_match_arm)]
+pub fn collect_applied_directives(docs: &[ast::Document]) -> BTreeSet<String> {
+    let mut names = BTreeSet::new();
+    for doc in docs {
+        for def in &doc.definitions {
+            match def {
+                ast::Definition::Schema(s) => record_directives(&s.directives, &mut names),
+                ast::Definition::SchemaExtension(s) => record_directives(&s.directives, &mut names),
+                ast::Definition::Type(td) => collect_type_def_directives(td, &mut names),
+                ast::Definition::TypeExtension(te) => collect_type_ext_directives(te, &mut names),
+                ast::Definition::Directive(dd) => {
+                    record_directives(&dd.directives, &mut names);
+                    record_input_value_directives(&dd.arguments, &mut names);
+                }
+                ast::Definition::DirectiveExtension(de) => {
+                    record_directives(&de.directives, &mut names);
+                }
+                ast::Definition::Operation(_) | ast::Definition::Fragment(_) => {}
+            }
+        }
+    }
+    names
+}
+
+/// Collect the bare names (without `@`) of all user `directive @...`
+/// definitions declared in `docs`.
+fn collect_declared_directives(docs: &[ast::Document]) -> BTreeSet<&str> {
+    let mut names = BTreeSet::new();
+    for doc in docs {
+        for def in &doc.definitions {
+            if let ast::Definition::Directive(dd) = def {
+                names.insert(dd.name.as_str());
+            }
+        }
+    }
+    names
+}
+
+fn record_directives(directives: &[ast::Directive], out: &mut BTreeSet<String>) {
+    for dir in directives {
+        out.insert(dir.name.as_str().to_owned());
+    }
+}
+
+fn record_input_value_directives(values: &[ast::InputValueDefinition], out: &mut BTreeSet<String>) {
+    for val in values {
+        record_directives(&val.directives, out);
+    }
+}
+
+fn record_field_directives(fields: &[ast::FieldDefinition], out: &mut BTreeSet<String>) {
+    for field in fields {
+        record_directives(&field.directives, out);
+        record_input_value_directives(&field.arguments, out);
+    }
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+fn collect_type_def_directives(td: &ast::TypeDefinition, out: &mut BTreeSet<String>) {
+    match td {
+        ast::TypeDefinition::Scalar(s) => record_directives(&s.directives, out),
+        ast::TypeDefinition::Object(o) => {
+            record_directives(&o.directives, out);
+            record_field_directives(&o.fields, out);
+        }
+        ast::TypeDefinition::Interface(i) => {
+            record_directives(&i.directives, out);
+            record_field_directives(&i.fields, out);
+        }
+        ast::TypeDefinition::Union(u) => record_directives(&u.directives, out),
+        ast::TypeDefinition::Enum(e) => {
+            record_directives(&e.directives, out);
+            for val in &e.values {
+                record_directives(&val.directives, out);
+            }
+        }
+        ast::TypeDefinition::InputObject(io) => {
+            record_directives(&io.directives, out);
+            record_input_value_directives(&io.fields, out);
+        }
+    }
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+fn collect_type_ext_directives(te: &ast::TypeExtension, out: &mut BTreeSet<String>) {
+    match te {
+        ast::TypeExtension::Scalar(s) => record_directives(&s.directives, out),
+        ast::TypeExtension::Object(o) => {
+            record_directives(&o.directives, out);
+            record_field_directives(&o.fields, out);
+        }
+        ast::TypeExtension::Interface(i) => {
+            record_directives(&i.directives, out);
+            record_field_directives(&i.fields, out);
+        }
+        ast::TypeExtension::Union(u) => record_directives(&u.directives, out),
+        ast::TypeExtension::Enum(e) => {
+            record_directives(&e.directives, out);
+            for val in &e.values {
+                record_directives(&val.directives, out);
+            }
+        }
+        ast::TypeExtension::InputObject(io) => {
+            record_directives(&io.directives, out);
+            record_input_value_directives(&io.fields, out);
+        }
+    }
+}
+
+/// Merge federation `@link` directives in `docs` and automatically add missing
+/// `import: [...]` entries for every bare Federation v2 directive applied in
+/// `docs`.
+///
+/// - When `docs` contains no federation `@link`, returns `Ok(None)` and leaves
+///   `docs` untouched.
+/// - Merges multiple federation `@link` directives via
+///   [`merge_federation_links`], selecting the highest compatible v2.x version
+///   and validating namespace/purpose/alias compatibility.
+/// - Walks all SDL locations via [`collect_applied_directives`] and appends
+///   missing Federation directives belonging to the resolved v2.x catalog
+///   ([`Link::import_used_federation_directives`]) in deterministic sorted
+///   order, skipping any directive already declared as a user `directive @...`
+///   definition in `docs` or already imported/aliased in `@link(import: [...])`.
+/// - Rewrites `docs` in place whenever multiple federation `@link`s were
+///   merged or new imports were added (dropping any `extend schema` definition
+///   that becomes empty).
+pub fn auto_import_federation_directives(
+    docs: &mut [ast::Document],
+) -> Result<Option<Link>, Vec<Diagnostic>> {
+    let mut diagnostics = Vec::new();
+    let links = Links::collect(docs, &mut diagnostics);
+    let fed_links: Vec<Link> = links
+        .links_for(crate::spec::FEDERATION_SPEC_IDENTITY)
+        .cloned()
+        .collect();
+    if fed_links.is_empty() {
+        return if diagnostics.is_empty() {
+            Ok(None)
+        } else {
+            Err(diagnostics)
+        };
+    }
+    let merged = match merge_federation_links(&fed_links) {
+        Ok(merged) => merged,
+        Err(errs) => {
+            diagnostics.extend(errs);
+            None
+        }
+    };
+    if !diagnostics.is_empty() {
+        return Err(diagnostics);
+    }
+    let mut merged = merged.expect("non-empty fed_links produces Some");
+    let version = merged
+        .url
+        .version
+        .expect("merge_federation_links validated federation version");
+    let added = merged.import_used_federation_directives(docs, version);
+    if fed_links.len() > 1 || !added.is_empty() {
         rewrite_federation_links_in_docs(docs, &links.link_directive_name, &merged);
     }
     Ok(Some(merged))
