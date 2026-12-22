@@ -19,10 +19,43 @@ use crate::join::{JoinAction, JoinEvent, JoinPhase, join_transition};
 use crate::local::IntoResolvedValue;
 use crate::value::FromValue;
 
+#[cold]
+#[inline(never)]
+fn entity_timeout_error() -> FieldError {
+    FieldError::new(artemis_core::timeout::REQUEST_TIMEOUT_MESSAGE)
+        .with_extension("code", Value::from(artemis_core::codes::REQUEST_TIMEOUT))
+}
+
 /// One representation at a time, synchronously.
 pub(crate) struct EntityFn<F> {
     pub(crate) f: F,
     pub(crate) shared: Arc<Shared>,
+}
+
+impl<F, T> EntityFn<F>
+where
+    F: Fn(EntityCtx<'_>, Representation) -> Result<T, Error> + Send + Sync,
+    T: IntoResolvedValue,
+{
+    fn resolve_batch_sync(
+        &self,
+        ctx: EntityContext<'_>,
+        representations: Vec<Representation>,
+    ) -> EntityBatchResult {
+        let ctx = EntityCtx::new(ctx, &self.shared);
+        let cancellation = ctx.cancellation();
+        let mut out = Vec::with_capacity(representations.len());
+        for r in representations {
+            if cancellation.is_some_and(artemis_core::Cancellation::is_cancelled) {
+                return Err(entity_timeout_error());
+            }
+            out.push(match (self.f)(ctx, r) {
+                Ok(v) => Ok(v.into_resolved_value()),
+                Err(e) => Err(self.shared.policy.map(e)),
+            });
+        }
+        Ok(out)
+    }
 }
 
 impl<F, T> EntityResolver for EntityFn<F>
@@ -35,21 +68,18 @@ where
         ctx: EntityContext<'a>,
         representations: Vec<Representation>,
     ) -> BoxFuture<'a, EntityBatchResult> {
-        let ctx = EntityCtx::new(ctx, &self.shared);
-        let mut out = Vec::with_capacity(representations.len());
-        for r in representations {
-            if ctx.is_cancelled() {
-                return Box::pin(std::future::ready(Err(FieldError::new(
-                    artemis_core::timeout::REQUEST_TIMEOUT_MESSAGE,
-                )
-                .with_extension("code", Value::from(artemis_core::codes::REQUEST_TIMEOUT)))));
-            }
-            out.push(match (self.f)(ctx, r) {
-                Ok(v) => Ok(v.into_resolved_value()),
-                Err(e) => Err(self.shared.policy.map(e)),
-            });
-        }
-        Box::pin(std::future::ready(Ok(out)))
+        Box::pin(std::future::ready(
+            self.resolve_batch_sync(ctx, representations),
+        ))
+    }
+
+    #[inline]
+    fn resolve_entities_sync(
+        &self,
+        ctx: EntityContext<'_>,
+        representations: Vec<Representation>,
+    ) -> Result<EntityBatchResult, Vec<Representation>> {
+        Ok(self.resolve_batch_sync(ctx, representations))
     }
 }
 
@@ -323,14 +353,13 @@ impl<R: AsyncEntityResolver> EntityResolver for BorrowingEntityAsyncFn<R> {
         if representations.is_empty() {
             return Box::pin(std::future::ready(Ok(Vec::new())));
         }
-        let policy = &self.shared.policy;
         if representations.len() == 1 {
             let rep = representations.pop().expect("len == 1");
             return Box::pin(async move {
                 let ctx = EntityCtx::new(ctx, &self.shared);
                 let item = match self.resolver.resolve(&ctx, rep).await {
                     Ok(v) => Ok(v.into_resolved_value()),
-                    Err(e) => Err(policy.map(e)),
+                    Err(e) => Err(self.shared.policy.map(e)),
                 };
                 Ok(vec![item])
             });
@@ -341,7 +370,7 @@ impl<R: AsyncEntityResolver> EntityResolver for BorrowingEntityAsyncFn<R> {
                 .into_iter()
                 .map(|r| Slot::Pending(Box::pin(self.resolver.resolve(&ctx, r))))
                 .collect();
-            JoinAll::new(slots, policy).await
+            JoinAll::new(slots, &self.shared.policy).await
         })
     }
 }
@@ -398,17 +427,16 @@ where
         ctx: EntityContext<'a>,
         representations: Vec<Representation>,
     ) -> BoxFuture<'a, EntityBatchResult> {
-        let policy = &self.shared.policy;
         Box::pin(async move {
             let ctx = EntityCtx::new(ctx, &self.shared);
             let items = (self.f)(&ctx, representations)
                 .await
-                .map_err(|e| policy.map(e))?;
+                .map_err(|e| self.shared.policy.map(e))?;
             Ok(items
                 .into_iter()
                 .map(|r| match r {
                     Ok(v) => Ok(v.into_resolved_value()),
-                    Err(e) => Err(policy.map(e)),
+                    Err(e) => Err(self.shared.policy.map(e)),
                 })
                 .collect())
         })
@@ -772,5 +800,99 @@ mod join_all_tests {
             Poll::Ready(Ok(ref v)) if v.is_empty()
         ));
         assert!(catch_unwind(AssertUnwindSafe(|| Pin::new(&mut empty).poll(&mut cx))).is_err());
+    }
+
+    #[test]
+    fn entity_fn_sync_batch_fast_path_maps_errors_and_matches_fallback() {
+        use std::collections::HashMap;
+        use std::sync::atomic::AtomicUsize;
+
+        use artemis_core::{
+            LocalContext, OrderedMap, RequestData, ResponseHeaderSink, SchemaBuilder,
+        };
+        use artemis_parser as ast;
+
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { ok: Boolean }")
+            .build()
+            .unwrap();
+        let doc = artemis_parser::parse("{ ok }").into_result().unwrap();
+        let ast::Definition::Operation(op) = &doc.definitions[0] else {
+            panic!("expected op");
+        };
+        let ast::Selection::Field(field) = &op.selection_set.selections[0] else {
+            panic!("expected field");
+        };
+        let field_nodes = [field];
+        let fragments = HashMap::new();
+        let vars = OrderedMap::new();
+        let exts = OrderedMap::new();
+        let local = LocalContext::new();
+        let headers = ResponseHeaderSink::new();
+
+        let shared = Arc::new(Shared::new(
+            crate::context::AppData::default(),
+            ErrorPolicy::default(),
+            Vec::new(),
+        ));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_ref = Arc::clone(&calls);
+        let resolver = EntityFn {
+            f: move |_ctx: EntityCtx<'_>, rep: Representation| {
+                calls_ref.fetch_add(1, Ordering::SeqCst);
+                let id = rep.get("id").and_then(Value::as_i64).unwrap_or(-1);
+                if id < 0 {
+                    return Err(Error::new("bad id"));
+                }
+                Ok(Value::Int(id * 10))
+            },
+            shared,
+        };
+
+        let make_rep = |id: i64| {
+            Representation::new(Value::object([
+                ("__typename", Value::from("Item")),
+                ("id", Value::Int(id)),
+            ]))
+            .expect("valid representation")
+        };
+
+        // 1. Happy path + per-item error mapping through `resolve_entities_sync`.
+        let data = RequestData::new();
+        let ectx = EntityContext {
+            type_name: "Item",
+            variables: &vars,
+            extensions: &exts,
+            data: &data,
+            local_context: &local,
+            field_node: field,
+            field_nodes: &field_nodes,
+            operation: op,
+            fragments: &fragments,
+            schema: &schema,
+            response_headers: &headers,
+        };
+        let batch = resolver
+            .resolve_entities_sync(ectx, vec![make_rep(2), make_rep(-1), make_rep(3)])
+            .expect("EntityFn completes synchronously")
+            .expect("batch succeeds");
+        assert_eq!(batch.len(), 3);
+        assert_eq!(batch[0].as_ref().unwrap().value, Value::Int(20));
+        assert_eq!(batch[1].as_ref().unwrap_err().message, "bad id");
+        assert_eq!(batch[2].as_ref().unwrap().value, Value::Int(30));
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+        // 2. `resolve_entities` fallback path matches `resolve_entities_sync`.
+        let mut cx = Context::from_waker(Waker::noop());
+        let Poll::Ready(Ok(fallback_batch)) = resolver
+            .resolve_entities(ectx, vec![make_rep(4), make_rep(-2)])
+            .as_mut()
+            .poll(&mut cx)
+        else {
+            panic!("expected ready batch");
+        };
+        assert_eq!(fallback_batch.len(), 2);
+        assert_eq!(fallback_batch[0].as_ref().unwrap().value, Value::Int(40));
+        assert_eq!(fallback_batch[1].as_ref().unwrap_err().message, "bad id");
     }
 }

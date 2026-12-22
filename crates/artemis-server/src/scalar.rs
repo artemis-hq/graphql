@@ -88,12 +88,43 @@ fn coerce_json_value(value: &Value) -> Result<Value, FieldError> {
             Ok(Value::Object(out))
         }
         Value::Typed(obj) => {
-            let map = obj.to_value_object();
-            let mut out = OrderedMap::with_capacity(map.len());
-            for (k, v) in map {
-                out.insert(k, coerce_json_value(&v)?);
+            let mut value = Value::Object(obj.to_value_object());
+            coerce_json_value_in_place(&mut value)?;
+            Ok(value)
+        }
+    }
+}
+
+fn coerce_json_value_in_place(value: &mut Value) -> Result<(), FieldError> {
+    match value {
+        Value::Null | Value::Boolean(_) | Value::Int(_) | Value::String(_) => Ok(()),
+        Value::Float(f) => {
+            if f.is_finite() {
+                Ok(())
+            } else {
+                Err(FieldError::new("JSON cannot represent non-finite float"))
             }
-            Ok(Value::Object(out))
+        }
+        Value::Enum(e) => Err(FieldError::new(format!(
+            "JSON cannot represent enum value `{e}`"
+        ))),
+        Value::List(items) => {
+            for item in items {
+                coerce_json_value_in_place(item)?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            for (_, v) in map.iter_mut() {
+                coerce_json_value_in_place(v)?;
+            }
+            Ok(())
+        }
+        Value::Typed(obj) => {
+            let mut materialized = Value::Object(obj.to_value_object());
+            coerce_json_value_in_place(&mut materialized)?;
+            *value = materialized;
+            Ok(())
         }
     }
 }
@@ -317,6 +348,29 @@ mod tests {
             }
         }
 
+        struct OuterTyped(Value);
+
+        impl TypedObject for OuterTyped {
+            fn type_name(&self) -> &'static str {
+                "OuterTyped"
+            }
+            fn field(&self, _name: &str) -> Option<ObjectField<'_>> {
+                None
+            }
+            fn to_value_object(&self) -> OrderedMap<String, Value> {
+                OrderedMap::from_iter([
+                    ("inner".to_owned(), self.0.clone()),
+                    ("label".to_owned(), Value::from("ok")),
+                ])
+            }
+            fn as_any(&self) -> &(dyn Any + Send + Sync) {
+                self
+            }
+            fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+                self
+            }
+        }
+
         let coercer = JsonCoercer;
         let typed = Value::List(vec![Value::Typed(Arc::new(Typed))]);
         assert_eq!(
@@ -333,5 +387,26 @@ mod tests {
             coercer.parse_value(&Value::Float(-0.0)).unwrap(),
             Value::Float(-0.0)
         );
+
+        // Nested TypedObject containing another TypedObject, valid primitives,
+        // and rejection of enum / non-finite float inside TypedObject::to_value_object.
+        let nested_typed = Value::Typed(Arc::new(OuterTyped(Value::Typed(Arc::new(Typed)))));
+        assert_eq!(
+            coercer.serialize(&nested_typed).unwrap(),
+            Value::object([
+                ("inner", Value::object([("n", Value::Int(3))])),
+                ("label", Value::from("ok")),
+            ])
+        );
+        let bad_enum_typed = Value::Typed(Arc::new(OuterTyped(Value::Enum("BAD".into()))));
+        assert!(
+            coercer
+                .serialize(&bad_enum_typed)
+                .unwrap_err()
+                .message
+                .contains("enum value `BAD`")
+        );
+        let bad_float_typed = Value::Typed(Arc::new(OuterTyped(Value::Float(f64::NAN))));
+        assert!(coercer.serialize(&bad_float_typed).is_err());
     }
 }

@@ -228,12 +228,11 @@ where
     R: AsyncStreamResolver,
 {
     fn subscribe<'a>(&'a self, ctx: ResolveContext<'a>) -> SubscribeFuture<'a> {
-        let shared = &self.shared;
         SubscribeFuture::pending(async move {
-            let ctx = Ctx::new(&ctx, shared);
+            let ctx = Ctx::new(&ctx, &self.shared);
             match self.resolver.resolve(&ctx).await {
-                Ok(stream) => Ok(map_events(stream, shared)),
-                Err(e) => Err(shared.policy.map(e)),
+                Ok(stream) => Ok(map_events(stream, &self.shared)),
+                Err(e) => Err(self.shared.policy.map(e)),
             }
         })
     }
@@ -250,12 +249,11 @@ where
     R: AsyncStreamResolver,
 {
     fn resolve_stream<'a>(&'a self, ctx: ResolveContext<'a>) -> ListStreamFuture<'a> {
-        let shared = &self.shared;
         ListStreamFuture::pending(async move {
-            let ctx = Ctx::new(&ctx, shared);
+            let ctx = Ctx::new(&ctx, &self.shared);
             match self.resolver.resolve(&ctx).await {
-                Ok(stream) => Ok(map_events(stream, shared)),
-                Err(e) => Err(shared.policy.map(e)),
+                Ok(stream) => Ok(map_events(stream, &self.shared)),
+                Err(e) => Err(self.shared.policy.map(e)),
             }
         })
     }

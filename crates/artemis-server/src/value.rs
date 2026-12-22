@@ -78,6 +78,7 @@ impl FromValue for Value {
         Ok(value.clone())
     }
 
+    #[inline]
     fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
         Ok(field.into_value())
     }
@@ -94,6 +95,7 @@ impl FromValue for bool {
         value.as_bool().ok_or_else(|| mismatch("Boolean", value))
     }
 
+    #[inline]
     fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
         match field {
             ObjectField::Boolean(b) => Ok(b),
@@ -110,6 +112,7 @@ impl FromValue for i64 {
         value.as_i64().ok_or_else(|| mismatch("Int", value))
     }
 
+    #[inline]
     fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
         match field {
             ObjectField::Int(i) => Ok(i),
@@ -128,6 +131,7 @@ impl FromValue for i32 {
             .ok_or_else(|| mismatch("Int (32-bit)", value))
     }
 
+    #[inline]
     fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
         match field {
             ObjectField::Int(i) => {
@@ -228,6 +232,7 @@ impl FromValue for String {
         }
     }
 
+    #[inline]
     fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
         match field {
             ObjectField::Str(s) | ObjectField::Enum(s) => Ok(s.to_owned()),
@@ -249,6 +254,7 @@ impl<T: FromValue> FromValue for Option<T> {
         }
     }
 
+    #[inline]
     fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
         match field {
             ObjectField::Null | ObjectField::Owned(Value::Null) => Ok(None),
