@@ -6,9 +6,11 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
+use artemis_parser as ast;
+
 use crate::{FromValue, Id, IntoResolvedValue, IntoValue, TypedObject, WithLocal};
 
-use super::ast_util::TypeRef;
+use super::ast_util::{TypeRef, ast_named_type, ast_non_null_list_type, ast_non_null_named_type};
 use super::registry::TypeRegistry;
 
 /// A Rust type that corresponds to a GraphQL type reference.
@@ -45,6 +47,43 @@ pub trait GraphQLType {
     /// Register this type's GraphQL definition (and any transitively
     /// referenced types, resolvers, scalars, or entities) into `registry`.
     fn register(registry: &mut TypeRegistry);
+
+    /// Marker set by Artemis derives for plain non-null named types so the
+    /// default [`Self::__ast_type`] and [`Self::__ast_nullable_type`] construct
+    /// AST nodes directly from [`Self::SDL_TYPE_NAME`] without emitting extra
+    /// methods per derived type.
+    #[doc(hidden)]
+    const __IS_NAMED_NON_NULL: bool = false;
+
+    /// Build the [`artemis_parser::Type`] AST directly without allocating an
+    /// intermediate [`TypeRef`].
+    #[doc(hidden)]
+    #[inline]
+    fn __ast_type() -> ast::Type {
+        if Self::__IS_NAMED_NON_NULL
+            && let Some(name) = Self::SDL_TYPE_NAME
+        {
+            return ast_non_null_named_type(name);
+        }
+        Self::type_ref().into_ast()
+    }
+
+    /// Build the nullable [`artemis_parser::Type`] AST (used by `Option<T>` to
+    /// avoid allocating and immediately unboxing a `NonNull` wrapper).
+    #[doc(hidden)]
+    #[inline]
+    fn __ast_nullable_type() -> ast::Type {
+        if Self::__IS_NAMED_NON_NULL
+            && let Some(name) = Self::SDL_TYPE_NAME
+        {
+            return ast_named_type(name);
+        }
+        match Self::__ast_type() {
+            ast::Type::NonNullNamed { name, .. } => ast::Type::Named(name),
+            ast::Type::NonNullList { inner, span } => ast::Type::List { inner, span },
+            other @ (ast::Type::Named(_) | ast::Type::List { .. }) => other,
+        }
+    }
 }
 
 /// A GraphQL type that may appear in output positions (object field return
@@ -118,6 +157,27 @@ pub fn input_type_ref<T: InputType>() -> TypeRef {
     T::type_ref()
 }
 
+/// Return the [`artemis_parser::Type`] AST of an [`OutputType`] directly.
+#[doc(hidden)]
+#[inline]
+pub fn __output_ast_type<T: OutputType>() -> ast::Type {
+    T::__ast_type()
+}
+
+/// Return the [`artemis_parser::Type`] AST of a [`ResolverOutput`] directly.
+#[doc(hidden)]
+#[inline]
+pub fn __resolver_output_ast_type<T: ResolverOutput>() -> ast::Type {
+    T::__ast_type()
+}
+
+/// Return the [`artemis_parser::Type`] AST of an [`InputType`] directly.
+#[doc(hidden)]
+#[inline]
+pub fn __input_ast_type<T: InputType>() -> ast::Type {
+    T::__ast_type()
+}
+
 /// A GraphQL object type whose fields (and optional federation entity
 /// resolvers) are registered via an instance of `Self` (for example `Query`,
 /// `Mutation`, or any `#[object] impl MyType`).
@@ -166,6 +226,12 @@ pub trait StreamItemOutput {
 
     /// Register the yielded item's GraphQL type into `registry`.
     fn register_item(registry: &mut TypeRegistry);
+
+    /// Direct AST type of one yielded item (no intermediate [`TypeRef`]).
+    #[doc(hidden)]
+    fn __item_ast_type() -> ast::Type {
+        Self::item_type_ref().into_ast()
+    }
 }
 
 impl<T: ResolverOutput> StreamItemOutput for T {
@@ -176,6 +242,11 @@ impl<T: ResolverOutput> StreamItemOutput for T {
     fn register_item(registry: &mut TypeRegistry) {
         T::register(registry);
     }
+
+    #[inline]
+    fn __item_ast_type() -> ast::Type {
+        T::__ast_type()
+    }
 }
 
 impl<T: ResolverOutput, E> StreamItemOutput for Result<T, E> {
@@ -185,6 +256,11 @@ impl<T: ResolverOutput, E> StreamItemOutput for Result<T, E> {
 
     fn register_item(registry: &mut TypeRegistry) {
         T::register(registry);
+    }
+
+    #[inline]
+    fn __item_ast_type() -> ast::Type {
+        T::__ast_type()
     }
 }
 
@@ -202,6 +278,16 @@ macro_rules! impl_builtin_scalar {
             }
 
             fn register(_registry: &mut TypeRegistry) {}
+
+            #[inline]
+            fn __ast_type() -> ast::Type {
+                ast_non_null_named_type($gql)
+            }
+
+            #[inline]
+            fn __ast_nullable_type() -> ast::Type {
+                ast_named_type($gql)
+            }
         }
 
         impl OutputType for $ty {}
@@ -227,6 +313,16 @@ impl GraphQLType for &str {
     }
 
     fn register(_registry: &mut TypeRegistry) {}
+
+    #[inline]
+    fn __ast_type() -> ast::Type {
+        ast_non_null_named_type("String")
+    }
+
+    #[inline]
+    fn __ast_nullable_type() -> ast::Type {
+        ast_named_type("String")
+    }
 }
 
 impl OutputType for &str {}
@@ -239,6 +335,16 @@ impl GraphQLType for Cow<'_, str> {
     }
 
     fn register(_registry: &mut TypeRegistry) {}
+
+    #[inline]
+    fn __ast_type() -> ast::Type {
+        ast_non_null_named_type("String")
+    }
+
+    #[inline]
+    fn __ast_nullable_type() -> ast::Type {
+        ast_named_type("String")
+    }
 }
 
 impl OutputType for Cow<'_, str> {}
@@ -261,6 +367,16 @@ impl<T: GraphQLType> GraphQLType for Option<T> {
     fn register(registry: &mut TypeRegistry) {
         T::register(registry);
     }
+
+    #[inline]
+    fn __ast_type() -> ast::Type {
+        T::__ast_nullable_type()
+    }
+
+    #[inline]
+    fn __ast_nullable_type() -> ast::Type {
+        T::__ast_nullable_type()
+    }
 }
 
 impl<T: OutputType> OutputType for Option<T> {}
@@ -279,6 +395,19 @@ impl<T: GraphQLType> GraphQLType for Vec<T> {
 
     fn register(registry: &mut TypeRegistry) {
         T::register(registry);
+    }
+
+    #[inline]
+    fn __ast_type() -> ast::Type {
+        ast_non_null_list_type(T::__ast_type())
+    }
+
+    #[inline]
+    fn __ast_nullable_type() -> ast::Type {
+        ast::Type::List {
+            inner: Box::new(T::__ast_type()),
+            span: ast::Span::default(),
+        }
     }
 }
 
@@ -299,6 +428,16 @@ impl<T: GraphQLType> GraphQLType for Box<T> {
     fn register(registry: &mut TypeRegistry) {
         T::register(registry);
     }
+
+    #[inline]
+    fn __ast_type() -> ast::Type {
+        T::__ast_type()
+    }
+
+    #[inline]
+    fn __ast_nullable_type() -> ast::Type {
+        T::__ast_nullable_type()
+    }
 }
 
 impl<T: OutputType> OutputType for Box<T> where Box<T>: IntoValue {}
@@ -318,6 +457,16 @@ impl<T: GraphQLType> GraphQLType for Arc<T> {
     fn register(registry: &mut TypeRegistry) {
         T::register(registry);
     }
+
+    #[inline]
+    fn __ast_type() -> ast::Type {
+        T::__ast_type()
+    }
+
+    #[inline]
+    fn __ast_nullable_type() -> ast::Type {
+        T::__ast_nullable_type()
+    }
 }
 
 impl<T: OutputType + TypedObject + 'static> OutputType for Arc<T> {}
@@ -335,6 +484,16 @@ impl<T: GraphQLType> GraphQLType for WithLocal<T> {
 
     fn register(registry: &mut TypeRegistry) {
         T::register(registry);
+    }
+
+    #[inline]
+    fn __ast_type() -> ast::Type {
+        T::__ast_type()
+    }
+
+    #[inline]
+    fn __ast_nullable_type() -> ast::Type {
+        T::__ast_nullable_type()
     }
 }
 

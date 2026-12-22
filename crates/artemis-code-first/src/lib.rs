@@ -19,6 +19,15 @@
 mod schema;
 mod types;
 
+#[doc(hidden)]
+pub use artemis_server::schema::{
+    __input_ast_type, __output_ast_type, __resolver_output_ast_type, ast_bool, ast_desc_enum_value,
+    ast_desc_field, ast_dir_deprecated, ast_dir_flag, ast_dir_key, ast_dir_override, ast_dir_raw,
+    ast_dir_str, ast_enum_value, ast_field, ast_field_plain, ast_float, ast_input_value,
+    ast_input_value_default, ast_int, ast_name_node, ast_named_type, ast_non_null_list_type,
+    ast_non_null_named_type, ast_simple_enum_value, ast_simple_field, ast_simple_input_value,
+    ast_str,
+};
 pub use artemis_server::schema::{
     ComplexObject, DirectiveMeta, EnumMeta, EnumValueMeta, FederationVersion, FieldMeta,
     GraphQLType, InputObjectMeta, InputType, InputValueMeta, InterfaceMeta, ObjectExtension,

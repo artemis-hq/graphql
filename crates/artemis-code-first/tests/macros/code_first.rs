@@ -828,3 +828,43 @@ fn ergonomic_scalars_coercer_output_only_and_custom_scalar_in_code_first() {
         .assert_ok()
         .assert_data(r#"{"echoTag":"out:var:y","echoStamp":"ts:99"}"#);
 }
+
+#[test]
+fn external_from_object_field_and_stateful_async_object() {
+    use artemis_code_first::{External, ExternalType};
+    use artemis_server::{FromValue, IntoValue, ObjectField};
+
+    struct ExtMarker;
+    impl ExternalType for ExtMarker {
+        const NAME: &'static str = "ExtMarker";
+    }
+
+    struct StatefulQuery {
+        tag: String,
+    }
+
+    #[object]
+    impl StatefulQuery {
+        async fn greet(&self, who: String) -> Result<String, artemis_server::Error> {
+            let t = self.tag.clone();
+            tokio::task::yield_now().await;
+            Ok(format!("{t}:{who}"))
+        }
+    }
+
+    let ext = External::<ExtMarker>::from_object_field(ObjectField::Int(7)).unwrap();
+    assert_eq!(ext.into_value(), Value::Int(7));
+    let owned =
+        External::<ExtMarker>::from_object_field(ObjectField::Owned(Value::from("ok"))).unwrap();
+    assert_eq!(owned.into_value(), Value::from("ok"));
+
+    let schema = Schema::builder()
+        .query(StatefulQuery { tag: "cf".into() })
+        .build();
+    let server = Server::builder().register(schema).build().expect("builds");
+    let tester = Tester::new(server);
+    tester
+        .execute_blocking(r#"{ greet(who: "world") }"#)
+        .assert_ok()
+        .assert_data(r#"{"greet":"cf:world"}"#);
+}

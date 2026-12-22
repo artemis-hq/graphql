@@ -7,13 +7,15 @@
 //!   user-defined Rust types, custom scalars, and input/output direction via
 //!   `artemis_server::schema::{GraphQLType, SdlOutput, SdlInput, SdlStreamOutput}`.
 
-use artemis_parser as ast;
-use proc_macro2::{Span, TokenStream};
-use quote::quote_spanned;
-use syn::spanned::Spanned;
-use syn::{GenericArgument, Ident, Lifetime, PathArguments, Type, TypeParamBound};
+use std::borrow::Cow;
 
-use crate::emit::CratePath;
+use artemis_parser as ast;
+use proc_macro2::{Delimiter, Spacing, Span, TokenStream};
+use quote::ToTokens;
+use syn::spanned::Spanned;
+use syn::{GenericArgument, Lifetime, PathArguments, Type, TypeParamBound};
+
+use crate::emit::{self, CratePath};
 use crate::sdl::{Kind, SchemaIndex, TypeRef};
 use crate::types::{ScalarKind, Shape};
 
@@ -151,16 +153,15 @@ fn scalar(index: &SchemaIndex, name: &str, kind: ScalarKind, dir: Direction) -> 
 // Compile-time `const _: ()` assertions for user-defined types & scalars
 // ---------------------------------------------------------------------------
 
-fn sdl_kind_ident(kind: Kind, span: Span) -> Ident {
-    let name = match kind {
+fn sdl_kind_name(kind: Kind) -> &'static str {
+    match kind {
         Kind::Scalar => "Scalar",
         Kind::Enum => "Enum",
         Kind::Object => "Object",
         Kind::Interface => "Interface",
         Kind::Union => "Union",
         Kind::InputObject => "InputObject",
-    };
-    Ident::new(name, span)
+    }
 }
 
 /// Whether `ty` can appear as a turbofish type argument in a `const _: ()`
@@ -186,12 +187,52 @@ fn is_assertable_type(ty: &Type) -> bool {
     }
 }
 
-/// Clone `ty` with every elided or named lifetime replaced by `'static`, so
-/// types such as `&str` or `Cow<'_, str>` are valid inside `const _: ()`.
-fn erase_lifetimes(ty: &Type) -> Type {
-    let mut ty = ty.clone();
-    erase_lifetimes_in_place(&mut ty);
-    ty
+/// Whether `ty` contains any reference or generic lifetime parameter.
+fn has_lifetime(ty: &Type) -> bool {
+    match ty {
+        Type::Reference(_) => true,
+        Type::Paren(p) => has_lifetime(&p.elem),
+        Type::Group(g) => has_lifetime(&g.elem),
+        Type::Slice(s) => has_lifetime(&s.elem),
+        Type::Array(a) => has_lifetime(&a.elem),
+        Type::Tuple(t) => t.elems.iter().any(has_lifetime),
+        Type::TraitObject(o) => o.bounds.iter().any(|b| match b {
+            TypeParamBound::Lifetime(_) => true,
+            TypeParamBound::Trait(t) => path_has_lifetime(&t.path),
+            _ => false,
+        }),
+        Type::Path(p) => {
+            p.qself.as_ref().is_some_and(|q| has_lifetime(&q.ty)) || path_has_lifetime(&p.path)
+        }
+        _ => false,
+    }
+}
+
+fn path_has_lifetime(path: &syn::Path) -> bool {
+    path.segments.iter().any(|seg| {
+        if let PathArguments::AngleBracketed(args) = &seg.arguments {
+            args.args.iter().any(|arg| match arg {
+                GenericArgument::Lifetime(_) => true,
+                GenericArgument::Type(t) => has_lifetime(t),
+                GenericArgument::AssocType(a) => has_lifetime(&a.ty),
+                _ => false,
+            })
+        } else {
+            false
+        }
+    })
+}
+
+/// Borrow `ty` unchanged when it contains no lifetimes; otherwise clone it
+/// with every elided or named lifetime replaced by `'static`, so types such
+/// as `&str` or `Cow<'_, str>` are valid inside `const _: ()`.
+fn erase_lifetimes(ty: &Type) -> Cow<'_, Type> {
+    if !has_lifetime(ty) {
+        return Cow::Borrowed(ty);
+    }
+    let mut owned = ty.clone();
+    erase_lifetimes_in_place(&mut owned);
+    Cow::Owned(owned)
 }
 
 fn static_lifetime(span: Span) -> Lifetime {
@@ -264,22 +305,54 @@ fn allowed_concrete_for<'a>(
     }
 }
 
-/// Emit `#krate::schema::#fn_name::<#ty>(...)` with every token carrying `span`
-/// so both trait-bound errors and const-eval panics underline the offending
-/// Rust type directly.
+/// Emit `const _: () = #krate::schema::#fn_name::<#ty>(...);` directly into
+/// `out` with every emitted token carrying `span` so both trait-bound errors
+/// and const-eval panics underline the offending Rust type directly.
 fn emit_schema_const_call(
     krate: CratePath<'_>,
     fn_name: &str,
     ty: &Type,
-    args: &TokenStream,
     span: Span,
     out: &mut TokenStream,
+    emit_args: impl FnOnce(&mut TokenStream),
 ) {
-    let mut krate_ts = TokenStream::new();
-    krate.emit(&mut krate_ts, span);
-    let fn_ident = Ident::new(fn_name, span);
-    out.extend(quote_spanned! { span =>
-        const _: () = #krate_ts::schema::#fn_ident::<#ty>(#args);
+    emit::ident(out, "const", span);
+    emit::ident(out, "_", span);
+    emit::punct(out, ':', Spacing::Alone, span);
+    emit::group(out, Delimiter::Parenthesis, span, |_| {});
+    emit::punct(out, '=', Spacing::Alone, span);
+    krate.emit(out, span);
+    emit::colon2(out, span);
+    emit::ident(out, "schema", span);
+    emit::colon2(out, span);
+    emit::ident(out, fn_name, span);
+    emit::colon2(out, span);
+    emit::punct(out, '<', Spacing::Alone, span);
+    ty.to_tokens(out);
+    emit::punct(out, '>', Spacing::Alone, span);
+    emit::group(out, Delimiter::Parenthesis, span, emit_args);
+    emit::punct(out, ';', Spacing::Alone, span);
+}
+
+fn emit_sdl_kind(krate: CratePath<'_>, kind: Kind, span: Span, out: &mut TokenStream) {
+    krate.emit(out, span);
+    emit::colon2(out, span);
+    emit::ident(out, "schema", span);
+    emit::colon2(out, span);
+    emit::ident(out, "SdlTypeKind", span);
+    emit::colon2(out, span);
+    emit::ident(out, sdl_kind_name(kind), span);
+}
+
+fn emit_str_slice(items: &[&str], span: Span, out: &mut TokenStream) {
+    emit::punct(out, '&', Spacing::Alone, span);
+    emit::group(out, Delimiter::Bracket, span, |g| {
+        for (i, item) in items.iter().enumerate() {
+            if i > 0 {
+                emit::punct(g, ',', Spacing::Alone, span);
+            }
+            emit::str_lit(g, item, span);
+        }
     });
 }
 
@@ -321,17 +394,16 @@ pub(crate) fn emit_named_output_assert(
     };
     let span = rust_ty.span();
     let clean_ty = erase_lifetimes(rust_ty);
-    let kind_ident = sdl_kind_ident(info.kind, span);
     let allowed = allowed_concrete_for(index, sdl_type_name, info);
-    let mut krate_ts = TokenStream::new();
-    krate.emit(&mut krate_ts, span);
-    let args = quote_spanned! { span =>
-        #coord,
-        #sdl_type_name,
-        #krate_ts::schema::SdlTypeKind::#kind_ident,
-        &[#(#allowed),*],
-    };
-    emit_schema_const_call(krate, "assert_sdl_output", &clean_ty, &args, span, out);
+    emit_schema_const_call(krate, "assert_sdl_output", &clean_ty, span, out, |a| {
+        emit::str_lit(a, coord, span);
+        emit::punct(a, ',', Spacing::Alone, span);
+        emit::str_lit(a, sdl_type_name, span);
+        emit::punct(a, ',', Spacing::Alone, span);
+        emit_sdl_kind(krate, info.kind, span, a);
+        emit::punct(a, ',', Spacing::Alone, span);
+        emit_str_slice(&allowed, span, a);
+    });
 }
 
 /// Emit a compile-time `const _: ()` assertion that input type `rust_ty`
@@ -353,15 +425,13 @@ pub(crate) fn emit_input_assert(
     };
     let span = rust_ty.span();
     let clean_ty = erase_lifetimes(rust_ty);
-    let kind_ident = sdl_kind_ident(info.kind, span);
-    let mut krate_ts = TokenStream::new();
-    krate.emit(&mut krate_ts, span);
-    let args = quote_spanned! { span =>
-        #coord,
-        #sdl_type_name,
-        #krate_ts::schema::SdlTypeKind::#kind_ident,
-    };
-    emit_schema_const_call(krate, "assert_sdl_input", &clean_ty, &args, span, out);
+    emit_schema_const_call(krate, "assert_sdl_input", &clean_ty, span, out, |a| {
+        emit::str_lit(a, coord, span);
+        emit::punct(a, ',', Spacing::Alone, span);
+        emit::str_lit(a, sdl_type_name, span);
+        emit::punct(a, ',', Spacing::Alone, span);
+        emit_sdl_kind(krate, info.kind, span, a);
+    });
 }
 
 /// Emit a compile-time `const _: ()` assertion that concrete stream type
@@ -383,23 +453,22 @@ pub(crate) fn emit_stream_output_assert(
     };
     let span = stream_ty.span();
     let clean_ty = erase_lifetimes(stream_ty);
-    let kind_ident = sdl_kind_ident(info.kind, span);
     let allowed = allowed_concrete_for(index, sdl_type_name, info);
-    let mut krate_ts = TokenStream::new();
-    krate.emit(&mut krate_ts, span);
-    let args = quote_spanned! { span =>
-        #coord,
-        #sdl_type_name,
-        #krate_ts::schema::SdlTypeKind::#kind_ident,
-        &[#(#allowed),*],
-    };
     emit_schema_const_call(
         krate,
         "assert_sdl_stream_output",
         &clean_ty,
-        &args,
         span,
         out,
+        |a| {
+            emit::str_lit(a, coord, span);
+            emit::punct(a, ',', Spacing::Alone, span);
+            emit::str_lit(a, sdl_type_name, span);
+            emit::punct(a, ',', Spacing::Alone, span);
+            emit_sdl_kind(krate, info.kind, span, a);
+            emit::punct(a, ',', Spacing::Alone, span);
+            emit_str_slice(&allowed, span, a);
+        },
     );
 }
 
@@ -419,18 +488,19 @@ pub(crate) fn emit_union_member_assert(
     let span = inner_ty.span();
     let clean_ty = erase_lifetimes(inner_ty);
     let coord = format!("union `{union_name}` variant `{variant_name}`");
-    let args = quote_spanned! { span =>
-        #coord,
-        #union_name,
-        &[#(#members),*],
-    };
     emit_schema_const_call(
         krate,
         "assert_sdl_union_member",
         &clean_ty,
-        &args,
         span,
         out,
+        |a| {
+            emit::str_lit(a, &coord, span);
+            emit::punct(a, ',', Spacing::Alone, span);
+            emit::str_lit(a, union_name, span);
+            emit::punct(a, ',', Spacing::Alone, span);
+            emit_str_slice(members, span, a);
+        },
     );
 }
 
@@ -451,19 +521,32 @@ pub(crate) fn emit_interface_member_assert(
     let span = inner_ty.span();
     let clean_ty = erase_lifetimes(inner_ty);
     let coord = format!("interface `{interface_name}` variant `{variant_name}`");
-    let args = quote_spanned! { span =>
-        #coord,
-        #interface_name,
-        &[#(#implementors),*],
-    };
     emit_schema_const_call(
         krate,
         "assert_sdl_interface_member",
         &clean_ty,
-        &args,
         span,
         out,
+        |a| {
+            emit::str_lit(a, &coord, span);
+            emit::punct(a, ',', Spacing::Alone, span);
+            emit::str_lit(a, interface_name, span);
+            emit::punct(a, ',', Spacing::Alone, span);
+            emit_str_slice(implementors, span, a);
+        },
     );
+}
+
+fn contains_self(ts: &TokenStream) -> bool {
+    use proc_macro2::TokenTree;
+    for tt in ts.clone() {
+        match tt {
+            TokenTree::Ident(id) if id == "Self" => return true,
+            TokenTree::Group(g) if contains_self(&g.stream()) => return true,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Replace every `Self` in emitted `const _: ()` assertions with `self_ty`
@@ -487,6 +570,10 @@ pub(crate) fn replace_self(ts: TokenStream, self_ty: &impl quote::ToTokens) -> T
                 tt
             })
             .collect()
+    }
+
+    if ts.is_empty() || !contains_self(&ts) {
+        return ts;
     }
 
     let mut out = TokenStream::new();

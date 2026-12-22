@@ -210,13 +210,14 @@ pub use value::{
 #[doc(hidden)]
 #[allow(missing_docs)]
 pub mod __private {
+    use std::future::Future;
     use std::marker::PhantomData;
     use std::ops::{Deref, DerefMut};
     use std::sync::Arc;
 
     use crate::{
-        AsFieldValue, Ctx, Error, FromValue, IntoValue, ObjectField, TakeFieldValue, TypedObject,
-        Value,
+        AsFieldValue, Ctx, Error, FieldError, FromValue, IntoValue, ObjectField, OrderedMap,
+        ScalarCoercer, TakeFieldValue, TypedObject, Value,
     };
 
     // --- Borrowed field dispatch (`AsFieldValue` -> `IntoValue + Clone`) ---
@@ -414,6 +415,135 @@ pub mod __private {
         fn __artemis_parent_owned(&self, ctx: &Ctx<'_>) -> Result<T, Error> {
             T::from_value(ctx.parent_value())
         }
+    }
+
+    // --- Zero-clone enum & optional input-field helpers ---
+
+    #[inline]
+    pub fn enum_object_field<'a>(
+        field: &'a ObjectField<'a>,
+        enum_type: &str,
+    ) -> Result<&'a str, Error> {
+        match field {
+            ObjectField::Enum(s) | ObjectField::Str(s) => Ok(s),
+            ObjectField::Value(v) => crate::enum_value(v, enum_type),
+            ObjectField::Owned(v) => crate::enum_value(v, enum_type),
+            other => Err(mismatch_enum_field(enum_type, other)),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn mismatch_enum_field(enum_type: &str, field: &ObjectField<'_>) -> Error {
+        let got = match field {
+            ObjectField::Null => "null",
+            ObjectField::Boolean(_) => "Boolean",
+            ObjectField::Int(_) => "Int",
+            ObjectField::Float(_) => "Float",
+            ObjectField::Str(_) => "String",
+            ObjectField::Enum(_) => "enum value",
+            ObjectField::Value(v) => return crate::enum_value(v, enum_type).unwrap_err(),
+            ObjectField::Owned(v) => return crate::enum_value(v, enum_type).unwrap_err(),
+        };
+        Error::new(format!("expected enum {enum_type}, found {got}"))
+            .with_code(crate::codes::BAD_USER_INPUT)
+    }
+
+    /// Extract a field from an object map as `Option<T>`, returning `None`
+    /// without formatting an `Error` when the field is missing or invalid
+    /// (used by entity key closures).
+    #[inline]
+    pub fn input_field_opt<T: FromValue>(
+        object: &OrderedMap<String, Value>,
+        field: &str,
+    ) -> Option<T> {
+        match object.get(field) {
+            Some(v) => T::from_value(v).ok(),
+            None => T::absent(),
+        }
+    }
+
+    /// Zero-sized pass-through [`ScalarCoercer`] for `#[derive(Scalar)]` types
+    /// without a custom coercer.
+    #[derive(Debug, Default, Clone, Copy)]
+    pub struct IdentityScalarCoercer;
+
+    impl ScalarCoercer for IdentityScalarCoercer {
+        #[inline]
+        fn serialize(&self, value: &Value) -> Result<Value, FieldError> {
+            Ok(value.clone())
+        }
+
+        #[inline]
+        fn parse_value(&self, value: &Value) -> Result<Value, FieldError> {
+            Ok(value.clone())
+        }
+    }
+
+    // --- Zero-overhead Future<Output = Result<T, Error>> passthrough vs map_future_err ---
+
+    pub struct FutureErr2<Fut, T, E>(PhantomData<fn(Fut, T, E)>);
+    pub struct FutureErr1<Fut, T, E>(FutureErr2<Fut, T, E>);
+
+    impl<Fut, T, E> FutureErr1<Fut, T, E> {
+        #[inline]
+        pub const fn for_fut(_: &Fut) -> Self
+        where
+            Fut: Future<Output = Result<T, E>>,
+        {
+            Self(FutureErr2(PhantomData))
+        }
+    }
+
+    impl<Fut, T, E> Deref for FutureErr1<Fut, T, E> {
+        type Target = FutureErr2<Fut, T, E>;
+        #[inline]
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    pub trait FutureErrTier1<Fut> {
+        fn __artemis_adapt(&self, fut: Fut) -> Fut;
+    }
+    impl<Fut, T> FutureErrTier1<Fut> for FutureErr1<Fut, T, Error>
+    where
+        Fut: Future<Output = Result<T, Error>> + Send,
+    {
+        #[inline]
+        fn __artemis_adapt(&self, fut: Fut) -> Fut {
+            fut
+        }
+    }
+
+    pub trait FutureErrTier2<Fut> {
+        type Item;
+        fn __artemis_adapt(
+            &self,
+            fut: Fut,
+        ) -> impl Future<Output = Result<Self::Item, Error>> + Send + use<Self, Fut>;
+    }
+    impl<Fut, T, E> FutureErrTier2<Fut> for FutureErr2<Fut, T, E>
+    where
+        Fut: Future<Output = Result<T, E>> + Send,
+        E: Into<Error>,
+    {
+        type Item = T;
+        #[inline]
+        fn __artemis_adapt(
+            &self,
+            fut: Fut,
+        ) -> impl Future<Output = Result<T, Error>> + Send + use<Fut, T, E> {
+            crate::map_future_err(fut)
+        }
+    }
+
+    #[inline]
+    pub fn __fe<Fut, T, E>(fut: &Fut) -> FutureErr1<Fut, T, E>
+    where
+        Fut: Future<Output = Result<T, E>>,
+    {
+        FutureErr1::for_fut(fut)
     }
 
     // --- Compile-time CustomScalar::NAME validation ---

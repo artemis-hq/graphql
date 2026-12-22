@@ -3,7 +3,8 @@
 
 use crate::Value;
 use artemis_parser::{
-    self as ast, Argument, Directive, Name, Span, StringValue, Value as AstValue, ValueKind,
+    self as ast, Argument, CompactStr, Directive, Name, Span, StringValue, Value as AstValue,
+    ValueKind,
 };
 
 /// A GraphQL type reference (`T`, `T!`, `[T]`, `[T!]!`, ...).
@@ -54,6 +55,19 @@ impl TypeRef {
                 span,
             },
             Self::NonNull(inner) => ast::Type::non_null(inner.to_ast(), span),
+        }
+    }
+
+    /// Consume `self` and convert into an [`artemis_parser::Type`] AST node.
+    pub(crate) fn into_ast(self) -> ast::Type {
+        let span = Span::default();
+        match self {
+            Self::Named(n) => ast::Type::Named(Name::new(n.as_str(), span)),
+            Self::List(inner) => ast::Type::List {
+                inner: Box::new(inner.into_ast()),
+                span,
+            },
+            Self::NonNull(inner) => ast::Type::non_null(inner.into_ast(), span),
         }
     }
 }
@@ -287,9 +301,29 @@ impl DirectiveMeta {
             span,
         }
     }
+
+    /// Consume `self` and convert to an [`artemis_parser::Directive`] AST node
+    /// without cloning argument values.
+    pub(crate) fn into_ast(self) -> Directive {
+        let span = Span::default();
+        Directive {
+            name: Name::new(self.name.as_str(), span),
+            arguments: self
+                .arguments
+                .into_iter()
+                .map(|(k, value)| Argument {
+                    name: Name::new(k.as_str(), span),
+                    value,
+                    span,
+                })
+                .collect(),
+            span,
+        }
+    }
 }
 
 /// Construct an [`artemis_parser::Name`] with an empty span.
+#[inline]
 pub(crate) fn ast_name(s: &str) -> Name {
     Name::new(s, Span::default())
 }
@@ -311,6 +345,301 @@ pub fn ast_string(value: impl Into<String>) -> AstValue {
         ValueKind::String(StringValue::new(s.as_str(), false, Span::default())),
         Span::default(),
     )
+}
+
+// ---------------------------------------------------------------------------
+// Direct AST constructors used by macro expansions (zero intermediate Meta)
+// ---------------------------------------------------------------------------
+
+/// Construct a GraphQL string literal [`AstValue`] directly from `&str`.
+#[doc(hidden)]
+#[inline]
+pub fn ast_str(value: &str) -> AstValue {
+    AstValue::new(
+        ValueKind::String(StringValue::new(value, false, Span::default())),
+        Span::default(),
+    )
+}
+
+/// Construct a GraphQL integer literal [`AstValue`] directly from base-10 digits.
+#[doc(hidden)]
+#[inline]
+pub fn ast_int(digits: &str) -> AstValue {
+    AstValue::new(ValueKind::Int(CompactStr::new(digits)), Span::default())
+}
+
+/// Construct a GraphQL float literal [`AstValue`] directly from literal text.
+#[doc(hidden)]
+#[inline]
+pub fn ast_float(digits: &str) -> AstValue {
+    AstValue::new(ValueKind::Float(CompactStr::new(digits)), Span::default())
+}
+
+/// Construct a GraphQL boolean literal [`AstValue`].
+#[doc(hidden)]
+#[inline]
+pub fn ast_bool(value: bool) -> AstValue {
+    AstValue::new(ValueKind::Boolean(value), Span::default())
+}
+
+/// Construct an [`artemis_parser::Name`] for macro-emitted interface/member lists.
+#[doc(hidden)]
+#[inline]
+pub fn ast_name_node(s: &str) -> Name {
+    Name::new(s, Span::default())
+}
+
+/// Construct a nullable named [`artemis_parser::Type`] (`Name`).
+#[doc(hidden)]
+#[inline]
+pub fn ast_named_type(name: &str) -> ast::Type {
+    ast::Type::Named(Name::new(name, Span::default()))
+}
+
+/// Construct a non-null named [`artemis_parser::Type`] (`Name!`).
+#[doc(hidden)]
+#[inline]
+pub fn ast_non_null_named_type(name: &str) -> ast::Type {
+    ast::Type::non_null(
+        ast::Type::Named(Name::new(name, Span::default())),
+        Span::default(),
+    )
+}
+
+/// Construct a non-null list [`artemis_parser::Type`] (`[T]!`).
+#[doc(hidden)]
+#[inline]
+pub fn ast_non_null_list_type(inner: ast::Type) -> ast::Type {
+    let span = Span::default();
+    ast::Type::non_null(
+        ast::Type::List {
+            inner: Box::new(inner),
+            span,
+        },
+        span,
+    )
+}
+
+/// Construct an argumentless [`Directive`] AST node (`@name`).
+#[doc(hidden)]
+#[inline]
+pub fn ast_dir_flag(name: &str) -> Directive {
+    let span = Span::default();
+    Directive {
+        name: Name::new(name, span),
+        arguments: Vec::new(),
+        span,
+    }
+}
+
+/// Construct a single-string-argument [`Directive`] AST node (`@name(arg: "value")`).
+#[doc(hidden)]
+#[inline]
+pub fn ast_dir_str(name: &str, arg: &str, value: &str) -> Directive {
+    let span = Span::default();
+    Directive {
+        name: Name::new(name, span),
+        arguments: vec![Argument {
+            name: Name::new(arg, span),
+            value: ast_str(value),
+            span,
+        }],
+        span,
+    }
+}
+
+/// Construct `@deprecated` or `@deprecated(reason: "...")`.
+#[doc(hidden)]
+#[inline]
+pub fn ast_dir_deprecated(reason: Option<&str>) -> Directive {
+    let span = Span::default();
+    let arguments = match reason {
+        Some(r) if !r.is_empty() => vec![Argument {
+            name: Name::new("reason", span),
+            value: ast_str(r),
+            span,
+        }],
+        _ => Vec::new(),
+    };
+    Directive {
+        name: Name::new("deprecated", span),
+        arguments,
+        span,
+    }
+}
+
+/// Construct `@key(fields: "...", resolvable: ...)`.
+#[doc(hidden)]
+#[inline]
+pub fn ast_dir_key(fields: &str, resolvable: Option<bool>) -> Directive {
+    let span = Span::default();
+    let mut arguments = Vec::with_capacity(1 + usize::from(resolvable.is_some()));
+    arguments.push(Argument {
+        name: Name::new("fields", span),
+        value: ast_str(fields),
+        span,
+    });
+    if let Some(r) = resolvable {
+        arguments.push(Argument {
+            name: Name::new("resolvable", span),
+            value: ast_bool(r),
+            span,
+        });
+    }
+    Directive {
+        name: Name::new("key", span),
+        arguments,
+        span,
+    }
+}
+
+/// Construct `@override(from: "...", label: "...")`.
+#[doc(hidden)]
+#[inline]
+pub fn ast_dir_override(from: &str, label: Option<&str>) -> Directive {
+    let span = Span::default();
+    let mut arguments = Vec::with_capacity(1 + usize::from(label.is_some()));
+    arguments.push(Argument {
+        name: Name::new("from", span),
+        value: ast_str(from),
+        span,
+    });
+    if let Some(l) = label {
+        arguments.push(Argument {
+            name: Name::new("label", span),
+            value: ast_str(l),
+            span,
+        });
+    }
+    Directive {
+        name: Name::new("override", span),
+        arguments,
+        span,
+    }
+}
+
+/// Parse a raw SDL directive application directly into an AST [`Directive`].
+#[doc(hidden)]
+#[inline]
+pub fn ast_dir_raw(sdl: &str) -> Directive {
+    DirectiveMeta::parse_raw(sdl).into_ast()
+}
+
+/// Construct an unadorned [`ast::FieldDefinition`] (no description, args, or directives).
+#[doc(hidden)]
+#[inline]
+pub fn ast_simple_field(name: &str, ty: ast::Type) -> ast::FieldDefinition {
+    ast_field(name, ty, None, Vec::new(), Vec::new())
+}
+
+/// Construct an [`ast::FieldDefinition`] with a description and no arguments or directives.
+#[doc(hidden)]
+#[inline]
+pub fn ast_desc_field(name: &str, ty: ast::Type, desc: &str) -> ast::FieldDefinition {
+    ast_field(name, ty, Some(desc), Vec::new(), Vec::new())
+}
+
+/// Construct an [`ast::FieldDefinition`] with optional description and arguments, and no directives.
+#[doc(hidden)]
+#[inline]
+pub fn ast_field_plain(
+    name: &str,
+    ty: ast::Type,
+    desc: Option<&str>,
+    arguments: Vec<ast::InputValueDefinition>,
+) -> ast::FieldDefinition {
+    ast_field(name, ty, desc, arguments, Vec::new())
+}
+
+/// Construct an [`ast::FieldDefinition`] directly.
+#[doc(hidden)]
+#[inline]
+pub fn ast_field(
+    name: &str,
+    ty: ast::Type,
+    desc: Option<&str>,
+    arguments: Vec<ast::InputValueDefinition>,
+    directives: Vec<Directive>,
+) -> ast::FieldDefinition {
+    let span = Span::default();
+    ast::FieldDefinition {
+        description: ast_description(desc),
+        name: Name::new(name, span),
+        arguments,
+        ty,
+        directives,
+        span,
+    }
+}
+
+/// Construct an unadorned [`ast::InputValueDefinition`] (no description, default, or directives).
+#[doc(hidden)]
+#[inline]
+pub fn ast_simple_input_value(name: &str, ty: ast::Type) -> ast::InputValueDefinition {
+    ast_input_value(name, ty, None, None, Vec::new())
+}
+
+/// Construct an [`ast::InputValueDefinition`] with only a default value.
+#[doc(hidden)]
+#[inline]
+pub fn ast_input_value_default(
+    name: &str,
+    ty: ast::Type,
+    default_value: AstValue,
+) -> ast::InputValueDefinition {
+    ast_input_value(name, ty, None, Some(default_value), Vec::new())
+}
+
+/// Construct an [`ast::InputValueDefinition`] directly.
+#[doc(hidden)]
+#[inline]
+pub fn ast_input_value(
+    name: &str,
+    ty: ast::Type,
+    desc: Option<&str>,
+    default_value: Option<AstValue>,
+    directives: Vec<Directive>,
+) -> ast::InputValueDefinition {
+    let span = Span::default();
+    ast::InputValueDefinition {
+        description: ast_description(desc),
+        name: Name::new(name, span),
+        ty,
+        default_value,
+        directives,
+        span,
+    }
+}
+
+/// Construct an unadorned [`ast::EnumValueDefinition`].
+#[doc(hidden)]
+#[inline]
+pub fn ast_simple_enum_value(name: &str) -> ast::EnumValueDefinition {
+    ast_enum_value(name, None, Vec::new())
+}
+
+/// Construct an [`ast::EnumValueDefinition`] with only a description.
+#[doc(hidden)]
+#[inline]
+pub fn ast_desc_enum_value(name: &str, desc: &str) -> ast::EnumValueDefinition {
+    ast_enum_value(name, Some(desc), Vec::new())
+}
+
+/// Construct an [`ast::EnumValueDefinition`] directly.
+#[doc(hidden)]
+#[inline]
+pub fn ast_enum_value(
+    name: &str,
+    desc: Option<&str>,
+    directives: Vec<Directive>,
+) -> ast::EnumValueDefinition {
+    let span = Span::default();
+    ast::EnumValueDefinition {
+        description: ast_description(desc),
+        name: Name::new(name, span),
+        directives,
+        span,
+    }
 }
 
 /// Parse a GraphQL constant value literal string (e.g. `"10"`, `"\"abc\""`,

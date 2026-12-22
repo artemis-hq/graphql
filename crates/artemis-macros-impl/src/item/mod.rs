@@ -988,6 +988,7 @@ fn process_marked_methods<'a>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_resolvers_body(
     errors_empty: bool,
     sdl_asserts: &TokenStream,
@@ -995,6 +996,7 @@ fn emit_resolvers_body(
     item_registered: &[usize],
     seen: &CoordIndex<'_>,
     cx: &Context<'_>,
+    self_ty: &Type,
     out: &mut TokenStream,
 ) {
     let cs = Span::call_site();
@@ -1017,6 +1019,11 @@ fn emit_resolvers_body(
             emit::ident(out, "self", cs);
             emit::punct(out, ';', Spacing::Alone, cs);
         }
+        let hoisted_fe = analyzed
+            .registered
+            .iter()
+            .any(|(idx, f, _)| f.uses_hoisted_future_err(seen.entries[*idx].0.site()))
+            && func::emit_hoisted_fe(cx.krate, out);
         emit::ident(out, "__artemis_builder", cs);
         for &target_idx in item_registered {
             let target = &seen.entries[target_idx].0;
@@ -1024,7 +1031,17 @@ fn emit_resolvers_body(
         }
         for (target_idx, f, plan) in &analyzed.registered {
             let target = &seen.entries[*target_idx].0;
-            emit_registration_chain(target, f, plan, cx, Callee::Method(f.ident), &empty, out);
+            emit_registration_chain(
+                target,
+                f,
+                plan,
+                cx,
+                Callee::Method(f.ident),
+                Some(self_ty),
+                &empty,
+                hoisted_fe,
+                out,
+            );
         }
     } else {
         // Keep `register` callable so the only errors are ours.
@@ -1104,6 +1121,7 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
             &item_registered,
             &seen,
             &cx,
+            self_ty,
             out,
         );
     });
@@ -1125,8 +1143,8 @@ pub(crate) fn resolvers(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// `#[entity]` on a free function (per-representation or batch) or on a unit
 /// struct (declarative `key = "...", loader = L` or `from_representation`).
 pub(crate) fn entity(attr: TokenStream, item: TokenStream) -> TokenStream {
-    if syn::parse2::<RawItemFn>(item.clone()).is_ok() {
-        return function(Marker::Entity, attr, item);
+    if let Ok(item_fn) = syn::parse2::<RawItemFn>(item.clone()) {
+        return function_parsed(Marker::Entity, attr, item_fn);
     }
     if let Ok(item_struct) = syn::parse2::<syn::ItemStruct>(item.clone()) {
         return entity_struct(attr, &item_struct);
@@ -1232,10 +1250,8 @@ pub(crate) fn entity_key(attr: TokenStream, item: TokenStream) -> TokenStream {
 
 /// `#[query]` / `#[mutation]` / `#[resolver]` / `#[entity]` / `#[entity_key]`
 /// on a free function: the function plus `register_<name>(builder) -> builder`.
-#[allow(clippy::too_many_lines)]
 pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> TokenStream {
-    let mut errors = Errors::default();
-    let Ok(mut item_fn) = syn::parse2::<RawItemFn>(item.clone()) else {
+    let Ok(item_fn) = syn::parse2::<RawItemFn>(item.clone()) else {
         let msg = if marker == Marker::EntityKey {
             "#[entity_key] goes on a function (or a method inside a #[resolvers] impl block); for \
              a direct key field with no function, use #[entity(Type, key = \"...\", loader = L)] \
@@ -1252,6 +1268,12 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
         out.extend(e.to_compile_error());
         return out;
     };
+    function_parsed(marker, attr, item_fn)
+}
+
+#[allow(clippy::too_many_lines)]
+fn function_parsed(marker: Marker, attr: TokenStream, mut item_fn: RawItemFn) -> TokenStream {
+    let mut errors = Errors::default();
     let (args, args_ok) = match Args::parse_tokens(attr) {
         Ok(a) => (a, true),
         Err(e) => {
@@ -1332,7 +1354,17 @@ pub(crate) fn function(marker: Marker, attr: TokenStream, item: TokenStream) -> 
         if errors.is_empty()
             && let Some((target, f, plan)) = &registered
         {
-            emit_registration_chain(target, f, plan, &cx, Callee::Free(f.ident), &empty, out);
+            emit_registration_chain(
+                target,
+                f,
+                plan,
+                &cx,
+                Callee::Free(f.ident),
+                None,
+                &empty,
+                false,
+                out,
+            );
         }
     });
     let tracking = lazy(|out| loaded.emit_tracking(out));

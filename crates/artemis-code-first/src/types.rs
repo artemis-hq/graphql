@@ -62,6 +62,11 @@ impl<T: ExternalType> FromValue for External<T> {
     fn from_value(value: &Value) -> Result<Self, Error> {
         Ok(Self::new(value.clone()))
     }
+
+    #[inline]
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        Ok(Self::new(field.into_value()))
+    }
 }
 
 impl<T: ExternalType> IntoValue for External<T> {
@@ -93,6 +98,16 @@ impl<T: ExternalType> GraphQLType for External<T> {
     }
 
     fn register(_registry: &mut TypeRegistry) {}
+
+    #[inline]
+    fn __ast_type() -> artemis_parser::Type {
+        artemis_server::schema::ast_non_null_named_type(T::NAME)
+    }
+
+    #[inline]
+    fn __ast_nullable_type() -> artemis_parser::Type {
+        artemis_server::schema::ast_named_type(T::NAME)
+    }
 }
 
 impl<T: ExternalType> OutputType for External<T> {}
