@@ -605,4 +605,106 @@ fn interface_object_collected_regardless_of_key_extension_order() {
         media.interface_object,
         "@interfaceObject on `type Media` must not be lost when `@key` is on a later `extend type Media`"
     );
+
+    let sdl_same_type_after = r#"
+        extend schema @link(
+            url: "https://specs.apollo.dev/federation/v2.3",
+            import: ["@key", "@interfaceObject"]
+        )
+        type Query { ok: Boolean }
+        type Media @key(fields: "id") @interfaceObject { id: ID! }
+    "#;
+    let subgraph2 = SubgraphBuilder::new()
+        .add_sdl(sdl_same_type_after)
+        .entity_resolver_impl("Media", RepresentationEntityResolver)
+        .build()
+        .expect("valid subgraph");
+    let media2 = subgraph2.metadata().entity("Media").expect("Media entity");
+    assert!(
+        media2.interface_object,
+        "@interfaceObject after `@key` on the same type must be recorded"
+    );
+}
+
+#[test]
+fn mixed_sync_and_async_batches_preserve_batch_error_order() {
+    let subgraph = SubgraphBuilder::new()
+        .add_sdl(ENTITY_SDL)
+        .async_entity_batch_resolver("P", |_ctx, reps| async move {
+            Ok(reps
+                .into_iter()
+                .map(|r| {
+                    Err(FieldError::new(format!(
+                        "P failed: {}",
+                        r.get("id").unwrap()
+                    )))
+                })
+                .collect())
+        })
+        .sync_entity_resolver("U", |_ctx, r| {
+            Err(FieldError::new(format!(
+                "U failed: {}",
+                r.get("id").unwrap()
+            )))
+        })
+        .async_entity_batch_resolver("N1", |_ctx, reps| async move {
+            Ok(reps
+                .into_iter()
+                .map(|r| {
+                    Err(FieldError::new(format!(
+                        "N1 failed: {}",
+                        r.get("id").unwrap()
+                    )))
+                })
+                .collect())
+        })
+        .entity_resolver_impl("Node", RepresentationEntityResolver)
+        .build()
+        .expect("valid subgraph");
+
+    let query = "query($representations: [_Any!]!) { _entities(representations: $representations) { __typename ... on P { id } ... on U { id } ... on N1 { id } } }";
+    let resp = run(
+        subgraph.schema(),
+        query,
+        Some(&reps(
+            r#"[
+              { __typename: "P", id: "0" },
+              { __typename: "U", id: "1" },
+              { __typename: "N1", id: "2" },
+              { __typename: "U", id: "3" }
+            ]"#,
+        )),
+    );
+    let msgs: Vec<&str> = resp.errors.iter().map(|e| e.message.as_str()).collect();
+    assert_eq!(
+        msgs,
+        vec![
+            "P failed: \"0\"",
+            "U failed: \"1\"",
+            "U failed: \"3\"",
+            "N1 failed: \"2\"",
+        ]
+    );
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[null,null,null,null]}"#
+    );
+
+    // Contiguous sync batch first, then async batch.
+    let resp2 = run(
+        subgraph.schema(),
+        query,
+        Some(&reps(
+            r#"[
+              { __typename: "U", id: "0" },
+              { __typename: "U", id: "1" },
+              { __typename: "P", id: "2" }
+            ]"#,
+        )),
+    );
+    let msgs2: Vec<&str> = resp2.errors.iter().map(|e| e.message.as_str()).collect();
+    assert_eq!(
+        msgs2,
+        vec!["U failed: \"0\"", "U failed: \"1\"", "P failed: \"2\""]
+    );
 }

@@ -76,9 +76,9 @@ impl StrId {
 
 /// Byte slice inside [`StringTable`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-struct StrSpan {
-    offset: u32,
-    len: u32,
+pub(crate) struct StrSpan {
+    pub(crate) offset: u32,
+    pub(crate) len: u32,
 }
 
 impl StrSpan {
@@ -86,64 +86,58 @@ impl StrSpan {
 }
 
 /// Inline byte comparison fast path for short GraphQL identifiers (`<= 16`
-/// bytes) to avoid dynamic-library `memcmp` PLT calls and register spills on
-/// every traced field.
-#[inline]
+/// bytes) using overlapping fixed-width loads so LLVM inlines the common case
+/// without dynamic-library `memcmp` PLT calls or a large jump table.
+#[allow(clippy::inline_always)]
+#[inline(always)]
 pub(crate) fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
     let len = a.len();
     if len != b.len() {
         return false;
     }
-    if std::ptr::eq(a.as_ptr(), b.as_ptr()) {
-        return true;
+    if len >= 8 {
+        if len <= 16
+            && let (Some(a_lo), Some(b_lo), Some(a_hi), Some(b_hi)) = (
+                a.first_chunk::<8>(),
+                b.first_chunk::<8>(),
+                a.last_chunk::<8>(),
+                b.last_chunk::<8>(),
+            )
+        {
+            return u64::from_ne_bytes(*a_lo) == u64::from_ne_bytes(*b_lo)
+                && u64::from_ne_bytes(*a_hi) == u64::from_ne_bytes(*b_hi);
+        }
+        return bytes_eq_long(a, b);
     }
-    match len {
-        0 => true,
-        1 => a[0] == b[0],
-        2 => u16::from_ne_bytes([a[0], a[1]]) == u16::from_ne_bytes([b[0], b[1]]),
-        3 => u16::from_ne_bytes([a[0], a[1]]) == u16::from_ne_bytes([b[0], b[1]]) && a[2] == b[2],
-        4 => {
-            u32::from_ne_bytes([a[0], a[1], a[2], a[3]])
-                == u32::from_ne_bytes([b[0], b[1], b[2], b[3]])
-        }
-        5..=7 => {
-            u32::from_ne_bytes([a[0], a[1], a[2], a[3]])
-                == u32::from_ne_bytes([b[0], b[1], b[2], b[3]])
-                && u32::from_ne_bytes([a[len - 4], a[len - 3], a[len - 2], a[len - 1]])
-                    == u32::from_ne_bytes([b[len - 4], b[len - 3], b[len - 2], b[len - 1]])
-        }
-        8 => {
-            u64::from_ne_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]])
-                == u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
-        }
-        9..=16 => {
-            let a_lo = u64::from_ne_bytes([a[0], a[1], a[2], a[3], a[4], a[5], a[6], a[7]]);
-            let b_lo = u64::from_ne_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]);
-            let o = len - 8;
-            let a_hi = u64::from_ne_bytes([
-                a[o],
-                a[o + 1],
-                a[o + 2],
-                a[o + 3],
-                a[o + 4],
-                a[o + 5],
-                a[o + 6],
-                a[o + 7],
-            ]);
-            let b_hi = u64::from_ne_bytes([
-                b[o],
-                b[o + 1],
-                b[o + 2],
-                b[o + 3],
-                b[o + 4],
-                b[o + 5],
-                b[o + 6],
-                b[o + 7],
-            ]);
-            a_lo == b_lo && a_hi == b_hi
-        }
-        _ => a == b,
+    if len >= 4
+        && let (Some(a_lo), Some(b_lo), Some(a_hi), Some(b_hi)) = (
+            a.first_chunk::<4>(),
+            b.first_chunk::<4>(),
+            a.last_chunk::<4>(),
+            b.last_chunk::<4>(),
+        )
+    {
+        return u32::from_ne_bytes(*a_lo) == u32::from_ne_bytes(*b_lo)
+            && u32::from_ne_bytes(*a_hi) == u32::from_ne_bytes(*b_hi);
     }
+    if len >= 2
+        && let (Some(a_lo), Some(b_lo), Some(a_hi), Some(b_hi)) = (
+            a.first_chunk::<2>(),
+            b.first_chunk::<2>(),
+            a.last_chunk::<2>(),
+            b.last_chunk::<2>(),
+        )
+    {
+        return u16::from_ne_bytes(*a_lo) == u16::from_ne_bytes(*b_lo)
+            && u16::from_ne_bytes(*a_hi) == u16::from_ne_bytes(*b_hi);
+    }
+    len == 0 || a[0] == b[0]
+}
+
+#[cold]
+#[inline(never)]
+fn bytes_eq_long(a: &[u8], b: &[u8]) -> bool {
+    a == b
 }
 
 #[inline]
@@ -265,15 +259,27 @@ impl StringTable {
     }
 
     #[inline]
-    fn spans_slice(&self) -> &[StrSpan] {
+    pub(crate) fn spans_slice(&self) -> &[StrSpan] {
         self.spans.as_slice()
     }
 
     #[inline]
-    fn text(&self) -> &str {
+    pub(crate) fn text(&self) -> &str {
         &self.buf
     }
 
+    #[inline]
+    pub(crate) fn get_bytes(&self, id: StrId) -> &[u8] {
+        if id.is_empty() {
+            return b"";
+        }
+        let span = self.spans.get(id);
+        let start = span.offset as usize;
+        let end = start + span.len as usize;
+        &self.buf.as_bytes()[start..end]
+    }
+
+    #[cfg(test)]
     #[inline]
     pub(crate) fn get(&self, id: StrId) -> &str {
         if id.is_empty() {
@@ -729,6 +735,16 @@ impl TraceNode {
             }
             NodeId::Index(idx) => {
                 len += 1 + varint_len_u32(idx);
+                if self.first_error == NONE {
+                    debug_assert!(
+                        self.return_type.is_empty()
+                            && self.start_time == 0
+                            && self.end_time == 0
+                            && self.parent_type.is_empty()
+                            && self.original_field_name.is_empty()
+                    );
+                    return len;
+                }
             }
         }
         if !self.return_type.is_empty() {
@@ -775,6 +791,16 @@ impl TraceNode {
             }
             NodeId::Index(idx) => {
                 w.write_tagged_varint_u32(TAG_NODE_INDEX, idx);
+                if self.first_error == NONE {
+                    debug_assert!(
+                        self.return_type.is_empty()
+                            && self.start_time == 0
+                            && self.end_time == 0
+                            && self.parent_type.is_empty()
+                            && self.original_field_name.is_empty()
+                    );
+                    return;
+                }
             }
         }
         if !self.return_type.is_empty() {
@@ -1002,18 +1028,27 @@ impl<'a> ProtoWriter<'a> {
     }
 
     #[inline]
+    #[allow(clippy::cast_possible_truncation)]
     fn write_len_prefix(&mut self, field_tag: u8, len: usize) {
-        self.write_tagged_varint_u64(field_tag, len as u64);
+        if len < 0x80 {
+            let (head, tail) = std::mem::take(&mut self.rest).split_at_mut(2);
+            head[0] = field_tag;
+            head[1] = len as u8;
+            self.rest = tail;
+        } else {
+            self.write_tagged_varint_u64(field_tag, len as u64);
+        }
     }
 
     #[inline]
     #[allow(clippy::cast_possible_truncation)]
     fn write_bytes(&mut self, field_tag: u8, bytes: &[u8]) {
-        if bytes.len() < 0x80 {
-            let (head, tail) = std::mem::take(&mut self.rest).split_at_mut(2 + bytes.len());
+        let len = bytes.len();
+        if len < 0x80 {
+            let (head, tail) = std::mem::take(&mut self.rest).split_at_mut(2 + len);
             head[0] = field_tag;
-            head[1] = bytes.len() as u8;
-            head[2..].copy_from_slice(bytes);
+            head[1] = len as u8;
+            copy_short_bytes(&mut head[2..], bytes);
             self.rest = tail;
             return;
         }
@@ -1032,6 +1067,53 @@ impl<'a> ProtoWriter<'a> {
     #[inline]
     fn write_string(&mut self, field_tag: u8, s: &str) {
         self.write_bytes(field_tag, s.as_bytes());
+    }
+}
+
+#[allow(clippy::inline_always)]
+#[inline(always)]
+fn copy_short_bytes(dst: &mut [u8], src: &[u8]) {
+    let len = src.len();
+    debug_assert_eq!(dst.len(), len);
+    if len >= 8 {
+        if len <= 16
+            && let (Some(&lo), Some(&hi)) = (src.first_chunk::<8>(), src.last_chunk::<8>())
+        {
+            if let Some(d_lo) = dst.first_chunk_mut::<8>() {
+                *d_lo = lo;
+            }
+            if let Some(d_hi) = dst.last_chunk_mut::<8>() {
+                *d_hi = hi;
+            }
+            return;
+        }
+        dst.copy_from_slice(src);
+        return;
+    }
+    if len >= 4
+        && let (Some(&lo), Some(&hi)) = (src.first_chunk::<4>(), src.last_chunk::<4>())
+    {
+        if let Some(d_lo) = dst.first_chunk_mut::<4>() {
+            *d_lo = lo;
+        }
+        if let Some(d_hi) = dst.last_chunk_mut::<4>() {
+            *d_hi = hi;
+        }
+        return;
+    }
+    if len >= 2
+        && let (Some(&lo), Some(&hi)) = (src.first_chunk::<2>(), src.last_chunk::<2>())
+    {
+        if let Some(d_lo) = dst.first_chunk_mut::<2>() {
+            *d_lo = lo;
+        }
+        if let Some(d_hi) = dst.last_chunk_mut::<2>() {
+            *d_hi = hi;
+        }
+        return;
+    }
+    if len == 1 {
+        dst[0] = src[0];
     }
 }
 

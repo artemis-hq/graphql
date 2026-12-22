@@ -66,7 +66,7 @@ use self::lifecycle::{
 };
 use self::proto::{
     MAX_NODE_CHILDREN, NONE, NodeId, SpanState, StrId, StringTable, Timestamp, TraceError,
-    TraceErrorEntry, TraceLocation, TraceNode, encode_trace, str_eq,
+    TraceErrorEntry, TraceLocation, TraceNode, bytes_eq, encode_trace, str_eq,
 };
 
 /// HTTP header name sent by Apollo Router / Gateway to request an inline trace.
@@ -383,8 +383,10 @@ struct CachedFieldMeta {
     return_type: StrId,
 }
 
-const FIELD_CACHE_BITS: u32 = 6;
-const FIELD_CACHE_SIZE: usize = 1 << FIELD_CACHE_BITS;
+const FIELD_CACHE_SET_BITS: u32 = 4;
+const FIELD_CACHE_SETS: usize = 1 << FIELD_CACHE_SET_BITS;
+#[cfg(test)]
+const FIELD_CACHE_SIZE: usize = FIELD_CACHE_SETS * 2;
 
 /// Arena-backed `Trace.Node` tree accumulated during a single traced request.
 struct TraceTree {
@@ -394,9 +396,10 @@ struct TraceTree {
     /// Lazily populated only when a wide parent (>= 16 children) sees a lookup
     /// that misses both `last_child` and sequential-index fast paths.
     child_index: Option<HashMap<(u32, NodeId), u32>>,
-    /// Direct-mapped cache avoiding repeated `StringTable::intern` and
-    /// `TypeRef` formatting for the same schema field across list/entity items.
-    field_cache: [CachedFieldMeta; FIELD_CACHE_SIZE],
+    /// 2-way set-associative cache (16 sets x 2 ways = 32 entries) avoiding
+    /// repeated `StringTable::intern` and `TypeRef` formatting for the same
+    /// schema field across list/entity items without direct-mapped thrashing.
+    field_cache: [[CachedFieldMeta; 2]; FIELD_CACHE_SETS],
     /// Most recently started field node, used as an O(depth) hint in
     /// `end_field` so synchronous fields avoid re-walking from root.
     last_started: u32,
@@ -411,7 +414,7 @@ impl TraceTree {
             strings: StringTable::new(),
             errors: Vec::new(),
             child_index: None,
-            field_cache: [CachedFieldMeta::default(); FIELD_CACHE_SIZE],
+            field_cache: [[CachedFieldMeta::default(); 2]; FIELD_CACHE_SETS],
             last_started: NONE,
         }
     }
@@ -426,24 +429,47 @@ impl TraceTree {
         return_type: &TypeRef,
     ) -> CachedFieldMeta {
         // Fibonacci multiplicative mix spreads aligned `FieldDef`/`ObjectType`
-        // pointers uniformly across all 64 direct-mapped slots.
+        // pointers uniformly across all 16 2-way sets. Within a single request
+        // `&Schema` (and static introspection `&FieldDef`s) is immovable, so
+        // `(parent_ptr, field_ptr)` uniquely identifies the field and non-zero
+        // `field_ptr` distinguishes populated slots from empty.
         #[allow(clippy::cast_possible_truncation)]
         const FIB_MUL: usize = if usize::BITS == 64 {
             0x9E37_79B9_7F4A_7C15_u64 as usize
         } else {
             0x9E37_79B9_u32 as usize
         };
-        let slot_idx = (field_ptr ^ parent_ptr.rotate_left(17)).wrapping_mul(FIB_MUL)
-            >> (usize::BITS - FIELD_CACHE_BITS);
-        let entry = self.field_cache[slot_idx];
-        if entry.field_ptr == field_ptr
-            && entry.parent_ptr == parent_ptr
-            && !entry.field_name.is_empty()
-            && str_eq(self.strings.get(entry.parent_type), parent_type)
-            && str_eq(self.strings.get(entry.field_name), field_name)
-        {
-            return entry;
+        debug_assert!(field_ptr != 0);
+        let set_idx = (field_ptr ^ parent_ptr.rotate_left(17)).wrapping_mul(FIB_MUL)
+            >> (usize::BITS - FIELD_CACHE_SET_BITS);
+        let set = &self.field_cache[set_idx];
+        if set[0].field_ptr == field_ptr && set[0].parent_ptr == parent_ptr {
+            return set[0];
         }
+        if set[1].field_ptr == field_ptr && set[1].parent_ptr == parent_ptr {
+            return set[1];
+        }
+        self.resolve_field_meta_miss(
+            set_idx,
+            parent_ptr,
+            field_ptr,
+            parent_type,
+            field_name,
+            return_type,
+        )
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn resolve_field_meta_miss(
+        &mut self,
+        set_idx: usize,
+        parent_ptr: usize,
+        field_ptr: usize,
+        parent_type: &str,
+        field_name: &str,
+        return_type: &TypeRef,
+    ) -> CachedFieldMeta {
         let meta = CachedFieldMeta {
             parent_ptr,
             field_ptr,
@@ -451,7 +477,9 @@ impl TraceTree {
             field_name: self.strings.intern(field_name),
             return_type: self.strings.intern_type_ref(return_type),
         };
-        self.field_cache[slot_idx] = meta;
+        let set = &mut self.field_cache[set_idx];
+        set[1] = set[0];
+        set[0] = meta;
         meta
     }
 
@@ -485,9 +513,10 @@ impl TraceTree {
                 None
             }
             PathSegment::Field(name) => {
+                let name_bytes = name.as_bytes();
                 if last_child != NONE
                     && let NodeId::ResponseName(name_id) = self.nodes[last_child as usize].id
-                    && str_eq(self.strings.get(name_id), name.as_str())
+                    && bytes_eq(self.strings.get_bytes(name_id), name_bytes)
                 {
                     return Some(last_child);
                 }
@@ -497,13 +526,17 @@ impl TraceTree {
                         m.get(&(parent_idx, NodeId::ResponseName(name_id))).copied()
                     });
                 }
+                let spans = self.strings.spans_slice();
+                let text = self.strings.text().as_bytes();
                 let mut cur = parent.first_child;
                 while cur != NONE {
                     let node = &self.nodes[cur as usize];
-                    if let NodeId::ResponseName(name_id) = node.id
-                        && str_eq(self.strings.get(name_id), name.as_str())
-                    {
-                        return Some(cur);
+                    if let NodeId::ResponseName(name_id) = node.id {
+                        let span = spans[name_id.0 as usize];
+                        let start = span.offset as usize;
+                        if bytes_eq(&text[start..start + span.len as usize], name_bytes) {
+                            return Some(cur);
+                        }
                     }
                     cur = node.next_sibling;
                 }
@@ -524,9 +557,38 @@ impl TraceTree {
 
     /// Find or create the node at `path` (creating any intermediate field or
     /// list-index nodes as needed) and return its arena index.
+    #[inline]
     fn ensure_node(&mut self, path: &[PathSegment]) -> u32 {
         let mut cur = 0u32;
-        for seg in path {
+        let mut matched = 0usize;
+        {
+            let nodes = self.nodes.as_slice();
+            let spans = self.strings.spans_slice();
+            let text = self.strings.text().as_bytes();
+            for seg in path {
+                let last_child = nodes[cur as usize].last_child;
+                if last_child == NONE {
+                    break;
+                }
+                let hit = match (seg, nodes[last_child as usize].id) {
+                    (PathSegment::Index(idx), NodeId::Index(existing)) => {
+                        u32::try_from(*idx).unwrap_or(u32::MAX) == existing
+                    }
+                    (PathSegment::Field(name), NodeId::ResponseName(name_id)) => {
+                        let span = spans[name_id.0 as usize];
+                        let start = span.offset as usize;
+                        bytes_eq(&text[start..start + span.len as usize], name.as_bytes())
+                    }
+                    _ => false,
+                };
+                if !hit {
+                    break;
+                }
+                cur = last_child;
+                matched += 1;
+            }
+        }
+        for seg in &path[matched..] {
             cur = self.ensure_child(cur, seg);
         }
         cur
@@ -611,10 +673,11 @@ impl TraceTree {
                 self.push_child(parent_idx, NodeId::Index(idx_u32))
             }
             PathSegment::Field(name) => {
+                let name_bytes = name.as_bytes();
                 // Fast path A: descending into the most recently created/visited field child.
                 if last_child != NONE
                     && let NodeId::ResponseName(name_id) = self.nodes[last_child as usize].id
-                    && str_eq(self.strings.get(name_id), name.as_str())
+                    && bytes_eq(self.strings.get_bytes(name_id), name_bytes)
                 {
                     return last_child;
                 }
@@ -633,13 +696,17 @@ impl TraceTree {
                     }
                     return self.push_child(parent_idx, id);
                 }
+                let spans = self.strings.spans_slice();
+                let text = self.strings.text().as_bytes();
                 let mut cur = parent.first_child;
                 while cur != NONE {
                     let node = &self.nodes[cur as usize];
-                    if let NodeId::ResponseName(name_id) = node.id
-                        && str_eq(self.strings.get(name_id), name.as_str())
-                    {
-                        return cur;
+                    if let NodeId::ResponseName(name_id) = node.id {
+                        let span = spans[name_id.0 as usize];
+                        let start = span.offset as usize;
+                        if bytes_eq(&text[start..start + span.len as usize], name_bytes) {
+                            return cur;
+                        }
                     }
                     cur = node.next_sibling;
                 }
@@ -711,6 +778,8 @@ impl TraceTree {
 
     #[inline]
     fn node_matches_path(&self, mut idx: u32, path: &[PathSegment]) -> bool {
+        let spans = self.strings.spans_slice();
+        let text = self.strings.text().as_bytes();
         for seg in path.iter().rev() {
             if idx == 0 || idx == NONE {
                 return false;
@@ -718,7 +787,9 @@ impl TraceTree {
             let node = &self.nodes[idx as usize];
             let ok = match (seg, node.id) {
                 (PathSegment::Field(name), NodeId::ResponseName(name_id)) => {
-                    str_eq(self.strings.get(name_id), name.as_str())
+                    let span = spans[name_id.0 as usize];
+                    let start = span.offset as usize;
+                    bytes_eq(&text[start..start + span.len as usize], name.as_bytes())
                 }
                 (PathSegment::Index(i), NodeId::Index(existing)) => {
                     u32::try_from(*i).unwrap_or(u32::MAX) == existing
@@ -1379,8 +1450,8 @@ mod tests {
         );
     }
 
-    /// Verifies the 64-slot (`FIELD_CACHE_SIZE`) direct-mapped metadata cache
-    /// never conflates colliding `(parent_ptr, field_ptr)` slots.
+    /// Verifies the 32-slot (16×2, `FIELD_CACHE_SIZE`) 2-way set-associative
+    /// metadata cache never conflates colliding `(parent_ptr, field_ptr)` slots.
     #[test]
     fn field_cache_collisions_keep_names_and_types_apart() {
         let mut tree = TraceTree::new();
