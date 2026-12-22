@@ -92,8 +92,13 @@ pub(crate) const fn extract_decision(facts: ExtractFacts) -> ExtractDecision {
 /// What one request's instrumentation does, decided in `on_request_start`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RequestMode {
-    /// The request span is valid or recording: emit the span tree.
+    /// The request span is recording: emit the full span tree.
     Traced,
+    /// The request span is not recording (sampled out or no-op tracer) but
+    /// carries a valid `SpanContext`: start no child spans, and make the
+    /// request span's context current while resolvers run (reusing the parent
+    /// context directly when its `SpanContext` is identical).
+    PropagateSpan,
     /// No span of ours can carry the trace (a shut-down tracer, suppressed
     /// telemetry, a tracer returning invalid spans), but the caller sent a
     /// valid trace context or suppression: start no spans, and make the
@@ -121,8 +126,10 @@ pub(crate) struct RequestFacts {
 
 /// The decision table of `spec/RequestTrace.tla` (`Decide`).
 pub(crate) const fn request_mode(facts: RequestFacts) -> RequestMode {
-    if facts.span_valid || facts.span_recording {
+    if facts.span_recording {
         RequestMode::Traced
+    } else if facts.span_valid {
+        RequestMode::PropagateSpan
     } else if facts.parent_valid || facts.parent_suppressed {
         RequestMode::PassThrough
     } else {
@@ -480,10 +487,18 @@ mod tests {
                     span_valid: true,
                     ..NOTHING
                 },
+                RequestMode::PropagateSpan,
+            ),
+            (
+                RequestFacts {
+                    span_recording: true,
+                    ..NOTHING
+                },
                 RequestMode::Traced,
             ),
             (
                 RequestFacts {
+                    span_valid: true,
                     span_recording: true,
                     ..NOTHING
                 },

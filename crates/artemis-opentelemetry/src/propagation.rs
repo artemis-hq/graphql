@@ -19,6 +19,12 @@ const SUPPORTED_VERSION: u8 = 0;
 const MAX_VERSION: u8 = 254;
 const TRACEPARENT_HEADER: &str = "traceparent";
 const TRACESTATE_HEADER: &str = "tracestate";
+#[cfg(feature = "http")]
+const TRACEPARENT_HEADER_NAME: http::header::HeaderName =
+    http::header::HeaderName::from_static(TRACEPARENT_HEADER);
+#[cfg(feature = "http")]
+const TRACESTATE_HEADER_NAME: http::header::HeaderName =
+    http::header::HeaderName::from_static(TRACESTATE_HEADER);
 
 static TRACE_CONTEXT_FIELDS: OnceLock<[String; 2]> = OnceLock::new();
 
@@ -98,12 +104,14 @@ impl ParentTraceContext {
         let facts = {
             let ext_span = extracted.span();
             let ext_sc = ext_span.span_context();
+            let extracted_valid = ext_sc.is_valid();
             let amb_span = ambient.span();
             let amb_sc = amb_span.span_context();
+            let ambient_valid = amb_sc.is_valid();
             ExtractFacts {
-                extracted_valid: ext_sc.is_valid(),
-                ambient_valid: amb_sc.is_valid(),
-                differs_from_ambient: ext_sc != amb_sc,
+                extracted_valid,
+                ambient_valid,
+                differs_from_ambient: extracted_valid && ambient_valid && ext_sc != amb_sc,
             }
         };
         match extract_decision(facts) {
@@ -189,8 +197,14 @@ pub struct HeaderMapExtractor<'a>(pub &'a http::HeaderMap);
 
 #[cfg(feature = "http")]
 impl Extractor for HeaderMapExtractor<'_> {
+    #[inline]
     fn get(&self, key: &str) -> Option<&str> {
-        self.0.get(key).and_then(|v| v.to_str().ok())
+        let value = match key {
+            TRACEPARENT_HEADER => self.0.get(&TRACEPARENT_HEADER_NAME),
+            TRACESTATE_HEADER => self.0.get(&TRACESTATE_HEADER_NAME),
+            _ => self.0.get(key),
+        };
+        value.and_then(|v| v.to_str().ok())
     }
 
     fn keys(&self) -> Vec<&str> {
@@ -217,7 +231,7 @@ impl W3cTraceContextPropagator {
     }
 
     fn extract_span_context(extractor: &dyn Extractor) -> Option<SpanContext> {
-        let header = extractor.get(TRACEPARENT_HEADER)?.trim().as_bytes();
+        let header = extractor.get(TRACEPARENT_HEADER)?.as_bytes().trim_ascii();
         let (trace_id, span_id, trace_flags) = parse_traceparent_bytes(header)?;
 
         let trace_state = extractor
@@ -275,19 +289,18 @@ const HEX_BYTE_PAIRS: &str = "000102030405060708090a0b0c0d0e0f\
 /// trailing extension bytes for versions `> 00`.
 #[inline]
 fn parse_traceparent_bytes(header: &[u8]) -> Option<(TraceId, SpanId, TraceFlags)> {
-    if header.len() < 55 || header[2] != b'-' || header[35] != b'-' || header[52] != b'-' {
+    let (prefix, rest) = header.split_first_chunk::<55>()?;
+    if prefix[2] != b'-' || prefix[35] != b'-' || prefix[52] != b'-' {
         return None;
     }
-    let extended = if header.len() == 55 {
-        false
-    } else if header[55] == b'-' {
-        true
-    } else {
-        return None;
+    let extended = match rest {
+        [] => false,
+        [b'-', ..] => true,
+        _ => return None,
     };
 
-    let v0 = HEX_NIBBLE[usize::from(header[0])];
-    let v1 = HEX_NIBBLE[usize::from(header[1])];
+    let v0 = HEX_NIBBLE[usize::from(prefix[0])];
+    let v1 = HEX_NIBBLE[usize::from(prefix[1])];
     if ((v0 | v1) & 0xF0) != 0 {
         return None;
     }
@@ -298,29 +311,26 @@ fn parse_traceparent_bytes(header: &[u8]) -> Option<(TraceId, SpanId, TraceFlags
 
     let mut err = 0u8;
     let mut trace_bytes = [0u8; 16];
-    let mut trace_or = 0u8;
     for (i, dst) in trace_bytes.iter_mut().enumerate() {
-        let hi = HEX_NIBBLE[usize::from(header[3 + i * 2])];
-        let lo = HEX_NIBBLE[usize::from(header[4 + i * 2])];
+        let hi = HEX_NIBBLE[usize::from(prefix[3 + i * 2])];
+        let lo = HEX_NIBBLE[usize::from(prefix[4 + i * 2])];
         err |= hi | lo;
-        let byte = (hi << 4) | lo;
-        trace_or |= byte;
-        *dst = byte;
+        *dst = (hi << 4) | lo;
     }
     let mut span_bytes = [0u8; 8];
-    let mut span_or = 0u8;
     for (i, dst) in span_bytes.iter_mut().enumerate() {
-        let hi = HEX_NIBBLE[usize::from(header[36 + i * 2])];
-        let lo = HEX_NIBBLE[usize::from(header[37 + i * 2])];
+        let hi = HEX_NIBBLE[usize::from(prefix[36 + i * 2])];
+        let lo = HEX_NIBBLE[usize::from(prefix[37 + i * 2])];
         err |= hi | lo;
-        let byte = (hi << 4) | lo;
-        span_or |= byte;
-        *dst = byte;
+        *dst = (hi << 4) | lo;
     }
-    let f0 = HEX_NIBBLE[usize::from(header[53])];
-    let f1 = HEX_NIBBLE[usize::from(header[54])];
+    let f0 = HEX_NIBBLE[usize::from(prefix[53])];
+    let f1 = HEX_NIBBLE[usize::from(prefix[54])];
     err |= f0 | f1;
-    if (err & 0xF0) != 0 || trace_or == 0 || span_or == 0 {
+    if (err & 0xF0) != 0
+        || u128::from_ne_bytes(trace_bytes) == 0
+        || u64::from_ne_bytes(span_bytes) == 0
+    {
         return None;
     }
 
