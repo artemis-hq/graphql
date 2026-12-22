@@ -75,7 +75,7 @@ struct ConnWake {
     readable: AtomicBool,
     /// Whether `ready_ops` has slots waiting to be drained into `Connection`.
     has_ready: AtomicBool,
-    ready_ops: Mutex<VecDeque<usize>>,
+    ready_ops: Mutex<Vec<usize>>,
     task: Mutex<Option<Waker>>,
 }
 
@@ -84,9 +84,14 @@ impl ConnWake {
         Arc::new(Self {
             readable: AtomicBool::new(true),
             has_ready: AtomicBool::new(false),
-            ready_ops: Mutex::new(VecDeque::new()),
+            ready_ops: Mutex::new(Vec::new()),
             task: Mutex::new(None),
         })
+    }
+
+    #[inline]
+    fn take_readable(&self) -> bool {
+        self.readable.load(Ordering::Relaxed) && self.readable.swap(false, Ordering::AcqRel)
     }
 
     fn set_task(&self, waker: Waker) {
@@ -111,18 +116,19 @@ impl ConnWake {
         self.ready_ops
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push_back(slot);
+            .push(slot);
         self.has_ready.store(true, Ordering::Release);
         self.wake_task();
     }
 
+    #[inline]
     fn drain_ready(&self, dst: &mut VecDeque<usize>) {
-        if self.has_ready.swap(false, Ordering::AcqRel) {
+        if self.has_ready.load(Ordering::Relaxed) && self.has_ready.swap(false, Ordering::AcqRel) {
             let mut guard = self
                 .ready_ops
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            dst.append(&mut *guard);
+            dst.extend(guard.drain(..));
         }
     }
 
@@ -202,10 +208,26 @@ struct OpSlot {
     frames: OperationFrames,
     stage: OpStage,
     state: OpState,
-    /// Present while more than one operation is active (lazily created on the
-    /// 1 -> 2 transition); when only one operation is active it is polled with
-    /// the connection's own `Context`.
-    waker: Option<Arc<OpWaker>>,
+}
+
+/// Multi-operation slot pairing an [`OpSlot`] with its per-slot [`OpWaker`],
+/// keeping single-op [`OpSlot`] smaller while keeping multi-op slots at 64 B.
+struct MultiOpSlot {
+    op: OpSlot,
+    op_waker: Arc<OpWaker>,
+}
+
+impl MultiOpSlot {
+    fn new(
+        op: OpSlot,
+        slot: usize,
+        wake: &Arc<ConnWake>,
+        local_ready: &mut VecDeque<usize>,
+    ) -> Self {
+        let op_waker = OpWaker::new(slot, Arc::clone(wake));
+        op_waker.enqueue_local(local_ready);
+        Self { op, op_waker }
+    }
 }
 
 /// What polling one operation produced.
@@ -308,7 +330,7 @@ fn drop_isolated<T>(value: T) {
 /// Multi-operation storage, boxed lazily only when a connection runs 2+
 /// operations at once.
 struct MultiOps {
-    slots: Vec<Option<OpSlot>>,
+    slots: Vec<Option<MultiOpSlot>>,
     free: Vec<usize>,
     active: usize,
     id_index: Option<HashMap<Box<str>, usize>>,
@@ -316,17 +338,12 @@ struct MultiOps {
 }
 
 impl MultiOps {
-    fn from_pair(mut first: OpSlot, mut second: OpSlot, wake: &Arc<ConnWake>) -> Box<Self> {
+    fn from_pair(first: OpSlot, second: OpSlot, wake: &Arc<ConnWake>) -> Box<Self> {
         let mut local_ready = VecDeque::with_capacity(4);
-        let w0 = first
-            .waker
-            .get_or_insert_with(|| OpWaker::new(0, Arc::clone(wake)));
-        w0.enqueue_local(&mut local_ready);
-        let w1 = OpWaker::new(1, Arc::clone(wake));
-        w1.enqueue_local(&mut local_ready);
-        second.waker = Some(w1);
+        let s0 = MultiOpSlot::new(first, 0, wake, &mut local_ready);
+        let s1 = MultiOpSlot::new(second, 1, wake, &mut local_ready);
         Box::new(Self {
-            slots: vec![Some(first), Some(second)],
+            slots: vec![Some(s0), Some(s1)],
             free: Vec::new(),
             active: 2,
             id_index: None,
@@ -340,11 +357,11 @@ impl MultiOps {
         } else {
             self.slots
                 .iter()
-                .any(|s| s.as_ref().is_some_and(|op| op.id() == id))
+                .any(|s| s.as_ref().is_some_and(|entry| entry.op.id() == id))
         }
     }
 
-    fn insert(&mut self, mut op: OpSlot, wake: &Arc<ConnWake>) {
+    fn insert(&mut self, op: OpSlot, wake: &Arc<ConnWake>) {
         let slot = if let Some(free) = self.free.pop() {
             free
         } else {
@@ -352,11 +369,9 @@ impl MultiOps {
             self.slots.push(None);
             idx
         };
-        let w = OpWaker::new(slot, Arc::clone(wake));
-        w.enqueue_local(&mut self.local_ready);
-        op.waker = Some(w);
         let id_for_index = self.id_index.is_some().then(|| Box::<str>::from(op.id()));
-        self.slots[slot] = Some(op);
+        let entry = MultiOpSlot::new(op, slot, wake, &mut self.local_ready);
+        self.slots[slot] = Some(entry);
         self.active += 1;
 
         if let Some(index) = &mut self.id_index {
@@ -364,8 +379,8 @@ impl MultiOps {
         } else if self.active > ID_INDEX_THRESHOLD {
             let mut map = HashMap::with_capacity(self.active * 2);
             for (idx, entry) in self.slots.iter().enumerate() {
-                if let Some(entry_op) = entry {
-                    map.insert(Box::<str>::from(entry_op.id()), idx);
+                if let Some(entry) = entry {
+                    map.insert(Box::<str>::from(entry.op.id()), idx);
                 }
             }
             self.id_index = Some(map);
@@ -378,26 +393,25 @@ impl MultiOps {
         } else {
             self.slots
                 .iter()
-                .position(|s| s.as_ref().is_some_and(|op| op.id() == id))?
+                .position(|s| s.as_ref().is_some_and(|entry| entry.op.id() == id))?
         };
         self.remove_slot(slot)
     }
 
     fn remove_slot(&mut self, slot: usize) -> Option<OpSlot> {
-        let op = self.slots.get_mut(slot)?.take()?;
+        let entry = self.slots.get_mut(slot)?.take()?;
         self.active -= 1;
         self.free.push(slot);
         if let Some(index) = &mut self.id_index {
-            index.remove(op.id());
+            index.remove(entry.op.id());
         }
-        Some(op)
+        Some(entry.op)
     }
 
     fn take_sole(&mut self) -> Option<OpSlot> {
         let idx = self.slots.iter().position(Option::is_some)?;
-        let mut op = self.slots[idx].take()?;
-        op.waker = None;
-        Some(op)
+        let entry = self.slots[idx].take()?;
+        Some(entry.op)
     }
 }
 
@@ -436,7 +450,6 @@ impl OpTable {
             frames,
             stage: OpStage::Registered,
             state,
-            waker: None,
         };
         match std::mem::replace(self, Self::Empty) {
             Self::Empty => *self = Self::One(op),
@@ -489,8 +502,8 @@ impl OpTable {
                 let _ = op.stage.on(OpEvent::ConnectionClosed);
             }
             Self::Many(multi) => {
-                for op in multi.slots.into_iter().flatten() {
-                    let _ = op.stage.on(OpEvent::ConnectionClosed);
+                for entry in multi.slots.into_iter().flatten() {
+                    let _ = entry.op.stage.on(OpEvent::ConnectionClosed);
                 }
             }
         }
@@ -814,7 +827,7 @@ where
             while budget > 0
                 && self.phase().is_open()
                 && self.control.len() < CONTROL_LIMIT
-                && self.wake.readable.swap(false, Ordering::AcqRel)
+                && self.wake.take_readable()
             {
                 let mut read_cx = Context::from_waker(&self.read_waker);
                 match Pin::new(&mut self.socket).poll_next(&mut read_cx) {
@@ -841,6 +854,11 @@ where
                 }
             }
             if !progress {
+                if self.phase().is_open() && self.shutdown.poll_triggered(cx) {
+                    self.shutdown.release_wait();
+                    self.on(Event::Shutdown);
+                    continue;
+                }
                 return Poll::Pending;
             }
         }
@@ -865,6 +883,10 @@ where
                 self.needs_flush,
             ) {
                 cx.waker().wake_by_ref();
+            } else if self.phase().is_open() && self.shutdown.poll_triggered(cx) {
+                self.shutdown.release_wait();
+                self.on(Event::Shutdown);
+                cx.waker().wake_by_ref();
             }
         }
         Poll::Pending
@@ -878,7 +900,9 @@ where
         let mut progress = false;
 
         // 1. Graceful shutdown (only while open -> may move to Closing).
-        if self.shutdown.poll_triggered(cx) {
+        // Cheap lock-free load here; `Notify` registration happens only right
+        // before `poll_conn` returns `Poll::Pending` without self-waking.
+        if self.shutdown.is_triggered() {
             self.shutdown.release_wait();
             if self.phase().is_open() {
                 self.on(Event::Shutdown);
@@ -1412,33 +1436,33 @@ fn poll_next_op(
                     }
                     continue;
                 };
-                let Some(op) = multi.slots.get_mut(slot).and_then(Option::as_mut) else {
+                let Some(entry) = multi.slots.get_mut(slot).and_then(Option::as_mut) else {
                     continue;
                 };
-                debug_assert!(op.stage.may_send());
-                let waker_arc = op.waker.as_ref().expect("multi-op slot has waker");
+                debug_assert!(entry.op.stage.may_send());
                 // Clear `queued` BEFORE polling so any wakeup arriving
                 // during `op.poll` re-enqueues this slot.
-                waker_arc.queued.store(false, Ordering::SeqCst);
-                let op_waker = Waker::from(Arc::clone(waker_arc));
+                entry.op_waker.queued.store(false, Ordering::SeqCst);
+                let op_waker = Waker::from(Arc::clone(&entry.op_waker));
                 let mut op_cx = Context::from_waker(&op_waker);
-                let output = poll_op_parts(&mut op.state, &op.frames, &mut op_cx, frame_buf);
+                let output =
+                    poll_op_parts(&mut entry.op.state, &entry.op.frames, &mut op_cx, frame_buf);
                 match output {
                     OpOutput::Next(text) => {
-                        op.stage = op.stage.on(OpEvent::Next);
+                        entry.op.stage = entry.op.stage.on(OpEvent::Next);
                         // Round-robin: move this slot to the back of the
                         // ready queue so other ready operations get a turn.
-                        waker_arc.enqueue_local(&mut multi.local_ready);
+                        entry.op_waker.enqueue_local(&mut multi.local_ready);
                         break Some(text);
                     }
                     OpOutput::Complete(text) => {
-                        op.stage = op.stage.on(OpEvent::Complete);
+                        entry.op.stage = entry.op.stage.on(OpEvent::Complete);
                         multi.remove_slot(slot);
                         finished = true;
                         break Some(text);
                     }
                     OpOutput::Error(text) => {
-                        op.stage = op.stage.on(OpEvent::Error);
+                        entry.op.stage = entry.op.stage.on(OpEvent::Error);
                         multi.remove_slot(slot);
                         finished = true;
                         break Some(text);

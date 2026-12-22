@@ -5,7 +5,9 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::task::{Context, Poll, Waker};
+#[cfg(test)]
+use std::task::Poll;
+use std::task::{Context, Waker};
 
 use tokio::sync::Notify;
 use tokio::sync::futures::OwnedNotified;
@@ -200,6 +202,13 @@ pub struct Shutdown {
     inner: Arc<ShutdownInner>,
 }
 
+/// Cache-line padding (`128` bytes covers both Apple Silicon 128-byte lines
+/// and x86-64 64-byte lines) so `Arc<ShutdownInner>` refcount traffic and
+/// `Notify` locks do not false-share with the packed [`DrainState`] word.
+#[repr(align(128))]
+#[derive(Debug)]
+struct CachePadded<T>(T);
+
 #[derive(Debug)]
 struct ShutdownInner {
     /// The [`DrainState`], [packed](DrainState::encode) into one word: the
@@ -207,7 +216,7 @@ struct ShutdownInner {
     /// through [`apply`](Self::apply)'s compare-and-swap over the pure
     /// [`transition`], so check and transition are atomic; reading it (every
     /// poll of every stream checks for shutdown) is one load, never a lock.
-    state: AtomicUsize,
+    state: CachePadded<AtomicUsize>,
     /// Woken (`notify_waiters`) on the transition out of `Running`.
     trigger_notify: Arc<Notify>,
     /// Woken (`notify_waiters`) on the transition into `Drained`.
@@ -215,26 +224,48 @@ struct ShutdownInner {
 }
 
 impl ShutdownInner {
-    fn load(&self) -> DrainState {
-        DrainState::decode(self.state.load(Ordering::SeqCst))
+    #[inline]
+    fn load_acquire(&self) -> DrainState {
+        DrainState::decode(self.state.0.load(Ordering::Acquire))
+    }
+
+    #[inline]
+    fn load_seqcst(&self) -> DrainState {
+        DrainState::decode(self.state.0.load(Ordering::SeqCst))
+    }
+
+    #[inline]
+    fn is_triggered_relaxed(&self) -> bool {
+        DrainState::decode(self.state.0.load(Ordering::Relaxed)).is_triggered()
+    }
+
+    #[inline]
+    fn is_triggered_seqcst(&self) -> bool {
+        self.load_seqcst().is_triggered()
     }
 
     /// Apply `event` atomically, then wake the waiters its effect names
     /// (after the new state is published, so a woken waiter observes it).
     #[deny(clippy::wildcard_enum_match_arm)]
     fn apply(&self, event: DrainEvent) -> DrainEffect {
-        let mut word = self.state.load(Ordering::SeqCst);
+        let mut word = self.state.0.load(Ordering::Relaxed);
         let effect = loop {
             let current = DrainState::decode(word);
             let (next, effect) = transition(current, event);
             if next == current {
                 break effect;
             }
-            match self.state.compare_exchange_weak(
+            let success_ord = match effect {
+                DrainEffect::None | DrainEffect::Registered => Ordering::AcqRel,
+                DrainEffect::NotifyTriggered
+                | DrainEffect::NotifyTriggeredAndDrained
+                | DrainEffect::NotifyDrained => Ordering::SeqCst,
+            };
+            match self.state.0.compare_exchange_weak(
                 word,
                 next.encode(),
-                Ordering::SeqCst,
-                Ordering::SeqCst,
+                success_ord,
+                Ordering::Relaxed,
             ) {
                 Ok(_) => break effect,
                 Err(actual) => word = actual,
@@ -257,15 +288,19 @@ impl ShutdownInner {
     }
 
     fn is_triggered(&self) -> bool {
-        self.load().is_triggered()
+        self.load_acquire().is_triggered()
     }
 
     fn is_drained(&self) -> bool {
-        self.load().is_drained()
+        self.load_acquire().is_drained()
+    }
+
+    fn is_drained_seqcst(&self) -> bool {
+        self.load_seqcst().is_drained()
     }
 
     fn active_streams(&self) -> usize {
-        self.load().active()
+        self.load_acquire().active()
     }
 }
 
@@ -280,7 +315,7 @@ impl Shutdown {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(ShutdownInner {
-                state: AtomicUsize::new(DrainState::Running { active: 0 }.encode()),
+                state: CachePadded(AtomicUsize::new(DrainState::Running { active: 0 }.encode())),
                 trigger_notify: Arc::new(Notify::new()),
                 drain_notify: Notify::new(),
             }),
@@ -332,7 +367,7 @@ impl Shutdown {
             // state before `notify_waiters`) cannot be missed between the
             // check and `.await`.
             notified.as_mut().enable();
-            if self.is_drained() {
+            if self.inner.is_drained_seqcst() {
                 return;
             }
             notified.await;
@@ -358,22 +393,17 @@ impl Shutdown {
     /// shutdown signal.
     ///
     /// If shutdown has not been triggered yet, atomically increments the
-    /// active count and returns [`StreamShutdown::Armed`] holding both an
-    /// unwind-safe RAII [`StreamGuard`] and a [`ShutdownWait`]. If shutdown
-    /// has already been triggered, does not increment the active count and
-    /// returns [`StreamShutdown::AlreadyTriggered`] so the stream closes
-    /// immediately without preventing drain.
+    /// active count and returns [`StreamShutdown::ArmedUnregistered`] holding
+    /// an unwind-safe RAII [`StreamGuard`] with zero heap allocation (the
+    /// `Notify` waiter is allocated lazily only if the stream actually parks).
+    /// If shutdown has already been triggered, does not increment the active
+    /// count and returns [`StreamShutdown::AlreadyTriggered`] so the stream
+    /// closes immediately without preventing drain.
     fn register(&self) -> StreamShutdown {
         match self.inner.apply(DrainEvent::Register) {
-            DrainEffect::Registered => StreamShutdown::Armed {
-                wait: Box::new(ShutdownWait {
-                    inner: Arc::clone(&self.inner),
-                    state: WaitState::Unregistered,
-                }),
-                guard: StreamGuard {
-                    inner: Arc::clone(&self.inner),
-                },
-            },
+            DrainEffect::Registered => StreamShutdown::ArmedUnregistered(StreamGuard {
+                inner: Arc::clone(&self.inner),
+            }),
             DrainEffect::None
             | DrainEffect::NotifyTriggered
             | DrainEffect::NotifyTriggeredAndDrained
@@ -405,21 +435,54 @@ impl Drop for StreamGuard {
     }
 }
 
+/// Boxed waiter state held by [`StreamShutdown::ArmedRegistered`] once a
+/// stream has actually parked (`Poll::Pending`). Owns the sole [`StreamGuard`]
+/// so moving between unregistered, registered, and draining needs zero extra
+/// `Arc` refcount operations.
+pub(crate) struct RegisteredShutdown {
+    guard: StreamGuard,
+    notified: Pin<Box<OwnedNotified>>,
+    last_waker: Waker,
+}
+
+/// Register `cx.waker()` on `notified`, re-arming on spurious readiness before
+/// trigger, and perform the post-registration `SeqCst` double-check
+/// (`spec/ShutdownWait.tla`, steps `P4`–`P6`).
+///
+/// Returns `Ok(notified)` if still not triggered (with `cx.waker()` now
+/// registered), or `Err(())` if shutdown was triggered.
+fn poll_and_rearm(
+    inner: &ShutdownInner,
+    mut notified: Pin<Box<OwnedNotified>>,
+    cx: &mut Context<'_>,
+) -> Result<Pin<Box<OwnedNotified>>, ()> {
+    while notified.as_mut().poll(cx).is_ready() {
+        if inner.is_triggered_seqcst() {
+            return Err(());
+        }
+        notified = Box::pin(Arc::clone(&inner.trigger_notify).notified_owned());
+    }
+    if inner.is_triggered_seqcst() {
+        return Err(());
+    }
+    Ok(notified)
+}
+
 /// Explicit per-stream shutdown tracking state shared by SSE, multipart, and
 /// WebSocket transports.
 pub(crate) enum StreamShutdown {
     /// No [`Shutdown`] handle was attached to the service.
     None,
-    /// Registered before [`Shutdown::trigger`]: polls `wait` for shutdown
-    /// while holding `guard` until the stream body / connection finishes.
-    Armed {
-        wait: Box<ShutdownWait>,
-        guard: StreamGuard,
-    },
-    /// The stream is closing/flushing its terminal frame: `wait` has been
-    /// released, while `guard` stays held until the body drops or the
-    /// connection enters `Closed`.
-    Draining { guard: StreamGuard },
+    /// Registered before [`Shutdown::trigger`] with zero heap allocation:
+    /// holds `StreamGuard`, and only allocates a `Notify` waiter if the stream
+    /// actually parks (`Poll::Pending`).
+    ArmedUnregistered(StreamGuard),
+    /// Registered before [`Shutdown::trigger`] and parked on `trigger_notify`.
+    ArmedRegistered(Box<RegisteredShutdown>),
+    /// The stream is closing/flushing its terminal frame: any `Notify` waiter
+    /// has been released, while the [`StreamGuard`] stays held until the body
+    /// drops or the connection enters `Closed`.
+    Draining(StreamGuard),
     /// Opened after [`Shutdown::trigger`] was already called: ends
     /// immediately without holding a drain guard.
     AlreadyTriggered,
@@ -427,6 +490,7 @@ pub(crate) enum StreamShutdown {
 
 impl StreamShutdown {
     /// Attach a newly opened stream/connection to `shutdown`, if configured.
+    #[inline]
     pub(crate) fn from_shutdown(shutdown: Option<&Shutdown>) -> Self {
         match shutdown {
             Some(shutdown) => shutdown.register(),
@@ -434,23 +498,95 @@ impl StreamShutdown {
         }
     }
 
-    /// Poll whether graceful shutdown has been triggered for this stream.
+    /// Cheap lock-free check (one relaxed atomic load when armed) for whether
+    /// graceful shutdown has been triggered, without registering a waker.
+    ///
+    /// Call this before polling a stream so shutdown still takes priority over
+    /// ready items, and call [`poll_triggered`](Self::poll_triggered) only when
+    /// about to return `Poll::Pending` so non-parking streams never allocate a
+    /// `Notify` waiter or lock its waitlist.
+    #[inline]
     #[deny(clippy::wildcard_enum_match_arm)]
-    pub(crate) fn poll_triggered(&mut self, cx: &mut Context<'_>) -> bool {
+    pub(crate) fn is_triggered(&self) -> bool {
         match self {
-            Self::None | Self::Draining { .. } => false,
+            Self::None | Self::Draining(_) => false,
             Self::AlreadyTriggered => true,
-            Self::Armed { wait, .. } => Pin::new(&mut **wait).poll(cx).is_ready(),
+            Self::ArmedUnregistered(guard) => guard.inner.is_triggered_relaxed(),
+            Self::ArmedRegistered(reg) => reg.guard.inner.is_triggered_relaxed(),
         }
     }
 
-    /// Release the [`ShutdownWait`] registration once the stream has emitted
+    /// Poll whether graceful shutdown has been triggered for this stream,
+    /// registering `cx.waker()` with `Notify` if not yet triggered.
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) fn poll_triggered(&mut self, cx: &mut Context<'_>) -> bool {
+        match self {
+            Self::None | Self::Draining(_) => false,
+            Self::AlreadyTriggered => true,
+            Self::ArmedUnregistered(guard) => {
+                if guard.inner.is_triggered_relaxed() {
+                    return true;
+                }
+                self.register_waiter(cx)
+            }
+            Self::ArmedRegistered(reg) => {
+                if reg.guard.inner.is_triggered_relaxed() {
+                    return true;
+                }
+                if reg.last_waker.will_wake(cx.waker()) {
+                    return false;
+                }
+                Self::reregister_waiter(reg, cx)
+            }
+        }
+    }
+
+    /// Slow path: allocate and register the `OwnedNotified` waiter on first
+    /// `Poll::Pending`, transitioning `ArmedUnregistered` -> `ArmedRegistered`.
+    #[cold]
+    fn register_waiter(&mut self, cx: &mut Context<'_>) -> bool {
+        let Self::ArmedUnregistered(guard) = self else {
+            unreachable!("register_waiter called outside ArmedUnregistered");
+        };
+        let notified = Box::pin(Arc::clone(&guard.inner.trigger_notify).notified_owned());
+        let Ok(notified) = poll_and_rearm(&guard.inner, notified, cx) else {
+            return true;
+        };
+        let last_waker = cx.waker().clone();
+        let Self::ArmedUnregistered(guard) = std::mem::replace(self, Self::None) else {
+            unreachable!();
+        };
+        *self = Self::ArmedRegistered(Box::new(RegisteredShutdown {
+            guard,
+            notified,
+            last_waker,
+        }));
+        false
+    }
+
+    /// Slow path: re-register an already-boxed waiter in place when the task's
+    /// waker changed.
+    #[cold]
+    fn reregister_waiter(reg: &mut RegisteredShutdown, cx: &mut Context<'_>) -> bool {
+        while reg.notified.as_mut().poll(cx).is_ready() {
+            if reg.guard.inner.is_triggered_seqcst() {
+                return true;
+            }
+            reg.notified = Box::pin(Arc::clone(&reg.guard.inner.trigger_notify).notified_owned());
+        }
+        reg.last_waker.clone_from(cx.waker());
+        reg.guard.inner.is_triggered_seqcst()
+    }
+
+    /// Release any `Notify` waiter registration once the stream has emitted
     /// its terminal frame or entered its closing state, while keeping any
     /// [`StreamGuard`] alive until the stream is dropped or fully closed.
     #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) fn release_wait(&mut self) {
         *self = match std::mem::replace(self, Self::None) {
-            Self::Armed { guard, .. } | Self::Draining { guard } => Self::Draining { guard },
+            Self::ArmedUnregistered(guard) | Self::Draining(guard) => Self::Draining(guard),
+            Self::ArmedRegistered(reg) => Self::Draining(reg.guard),
             Self::None | Self::AlreadyTriggered => Self::None,
         };
     }
@@ -461,18 +597,22 @@ impl StreamShutdown {
     pub(crate) const fn is_already_triggered(&self) -> bool {
         match self {
             Self::AlreadyTriggered => true,
-            Self::None | Self::Armed { .. } | Self::Draining { .. } => false,
+            Self::None
+            | Self::ArmedUnregistered(_)
+            | Self::ArmedRegistered(_)
+            | Self::Draining(_) => false,
         }
     }
 
-    /// Release any held [`ShutdownWait`] and [`StreamGuard`] once the
-    /// connection has reached its terminal `Closed` phase.
+    /// Release any held waiter and [`StreamGuard`] once the connection has
+    /// reached its terminal `Closed` phase.
     #[cfg(feature = "ws")]
     pub(crate) fn release_all(&mut self) {
         *self = Self::None;
     }
 }
 
+#[cfg(test)]
 enum WaitState {
     Unregistered,
     Registered {
@@ -483,11 +623,13 @@ enum WaitState {
 }
 
 /// Concrete `Unpin` future that resolves once [`Shutdown::trigger`] is called.
+#[cfg(test)]
 pub(crate) struct ShutdownWait {
     inner: Arc<ShutdownInner>,
     state: WaitState,
 }
 
+#[cfg(test)]
 impl Future for ShutdownWait {
     type Output = ();
 
@@ -496,7 +638,7 @@ impl Future for ShutdownWait {
         if matches!(this.state, WaitState::Done) {
             return Poll::Ready(());
         }
-        if this.inner.is_triggered() {
+        if this.inner.is_triggered_relaxed() {
             this.state = WaitState::Done;
             return Poll::Ready(());
         }
@@ -506,33 +648,23 @@ impl Future for ShutdownWait {
         {
             return Poll::Pending;
         }
-        let mut notified = match std::mem::replace(&mut this.state, WaitState::Unregistered) {
+        let notified = match std::mem::replace(&mut this.state, WaitState::Unregistered) {
             WaitState::Registered { notified, .. } => notified,
             WaitState::Unregistered => {
                 Box::pin(Arc::clone(&this.inner.trigger_notify).notified_owned())
             }
             WaitState::Done => unreachable!("checked above"),
         };
-        // Poll until `notified` registers `cx.waker()` (`Poll::Pending`),
-        // re-arming on any spurious readiness before `trigger()` is called.
-        while notified.as_mut().poll(cx).is_ready() {
-            if this.inner.is_triggered() {
-                this.state = WaitState::Done;
-                return Poll::Ready(());
-            }
-            notified = Box::pin(Arc::clone(&this.inner.trigger_notify).notified_owned());
-        }
-        // Double-check after registering so a concurrent `trigger()` cannot
-        // be missed between the initial check and `notified.poll(cx)`.
-        if this.inner.is_triggered() {
+        if let Ok(notified) = poll_and_rearm(&this.inner, notified, cx) {
+            this.state = WaitState::Registered {
+                notified,
+                last_waker: cx.waker().clone(),
+            };
+            Poll::Pending
+        } else {
             this.state = WaitState::Done;
-            return Poll::Ready(());
+            Poll::Ready(())
         }
-        this.state = WaitState::Registered {
-            notified,
-            last_waker: cx.waker().clone(),
-        };
-        Poll::Pending
     }
 }
 
@@ -1030,7 +1162,11 @@ mod tests {
                     let mut held = Vec::new();
                     for round in 0..ROUNDS {
                         let stream = shutdown.register();
-                        let armed = matches!(stream, StreamShutdown::Armed { .. });
+                        let armed = matches!(
+                            stream,
+                            StreamShutdown::ArmedUnregistered(_)
+                                | StreamShutdown::ArmedRegistered(_)
+                        );
                         // Once triggered, nothing registers again.
                         assert!(armed || shutdown.is_triggered());
                         if round % 3 == 0 {
@@ -1050,7 +1186,12 @@ mod tests {
 
         let armed = held
             .iter()
-            .filter(|stream| matches!(stream, StreamShutdown::Armed { .. }))
+            .filter(|stream| {
+                matches!(
+                    stream,
+                    StreamShutdown::ArmedUnregistered(_) | StreamShutdown::ArmedRegistered(_)
+                )
+            })
             .count();
         assert_eq!(shutdown.active_streams(), armed);
         assert_eq!(shutdown.is_drained(), armed == 0);
@@ -1062,5 +1203,85 @@ mod tests {
             waiter.as_mut().poll(&mut Context::from_waker(&waker)),
             Poll::Ready(())
         );
+    }
+
+    #[test]
+    fn stream_shutdown_lazy_unregistered_and_reregister_lifecycle() {
+        let shutdown = Shutdown::new();
+
+        // 1. Trigger while ArmedUnregistered: is_triggered observes immediately
+        // without allocating RegisteredShutdown; release_wait keeps guard until drop.
+        let mut s1 = StreamShutdown::from_shutdown(Some(&shutdown));
+        assert!(matches!(s1, StreamShutdown::ArmedUnregistered(_)));
+        assert!(!s1.is_triggered());
+        assert_eq!(shutdown.active_streams(), 1);
+
+        // 2. Spurious notify before parking on a second stream re-arms cleanly,
+        // transitions to ArmedRegistered, switches wakers in place, and wakes the new waker.
+        let mut s2 = StreamShutdown::from_shutdown(Some(&shutdown));
+        shutdown.inner.trigger_notify.notify_one();
+        let (c1, w1) = count_waker();
+        let (c2, w2) = count_waker();
+        assert!(!s2.poll_triggered(&mut Context::from_waker(&w1)));
+        assert!(matches!(s2, StreamShutdown::ArmedRegistered(_)));
+        // Same-waker fast path stays registered without extra wakes.
+        assert!(!s2.poll_triggered(&mut Context::from_waker(&w1)));
+        // Switching waker re-registers in place.
+        assert!(!s2.poll_triggered(&mut Context::from_waker(&w2)));
+        assert_eq!(shutdown.active_streams(), 2);
+
+        shutdown.trigger();
+        assert!(s1.is_triggered());
+        assert!(matches!(s1, StreamShutdown::ArmedUnregistered(_)));
+        assert_eq!(c1.0.load(Ordering::SeqCst), 0);
+        assert_eq!(c2.0.load(Ordering::SeqCst), 1);
+        assert!(s2.poll_triggered(&mut Context::from_waker(&w2)));
+
+        // Releasing wait keeps StreamGuard alive until dropped.
+        s1.release_wait();
+        s2.release_wait();
+        assert!(matches!(s1, StreamShutdown::Draining(_)));
+        assert!(matches!(s2, StreamShutdown::Draining(_)));
+        assert!(!s1.is_triggered());
+        assert!(!s1.poll_triggered(&mut Context::from_waker(&w2)));
+        assert_eq!(shutdown.active_streams(), 2);
+        assert!(!shutdown.is_drained());
+
+        drop(s1);
+        assert_eq!(shutdown.active_streams(), 1);
+        assert!(!shutdown.is_drained());
+
+        drop(s2);
+        assert_eq!(shutdown.active_streams(), 0);
+        assert!(shutdown.is_drained());
+    }
+
+    #[test]
+    fn stream_shutdown_reregister_observes_trigger_on_waker_drop() {
+        struct TriggerOnDropWaker(Shutdown);
+        #[allow(clippy::manual_noop_waker)]
+        impl Wake for TriggerOnDropWaker {
+            fn wake(self: Arc<Self>) {}
+            fn wake_by_ref(self: &Arc<Self>) {}
+        }
+        impl Drop for TriggerOnDropWaker {
+            fn drop(&mut self) {
+                self.0.trigger();
+            }
+        }
+
+        let shutdown = Shutdown::new();
+        let mut s = StreamShutdown::from_shutdown(Some(&shutdown));
+        {
+            let w1 = Waker::from(Arc::new(TriggerOnDropWaker(shutdown.clone())));
+            assert!(!s.poll_triggered(&mut Context::from_waker(&w1)));
+        }
+        assert!(!shutdown.is_triggered());
+
+        let (_, w2) = count_waker();
+        assert!(s.poll_triggered(&mut Context::from_waker(&w2)));
+        assert!(shutdown.is_triggered());
+        drop(s);
+        assert!(shutdown.is_drained());
     }
 }
