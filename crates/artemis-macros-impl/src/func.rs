@@ -25,6 +25,7 @@ use syn::spanned::Spanned;
 use syn::{FnArg, Ident, LitStr, Pat, ReturnType, Signature, Type};
 
 use crate::args::Args;
+use crate::check;
 use crate::diag::Errors;
 use crate::emit::{self, Callee, CratePath};
 use crate::names::to_camel_case_owned;
@@ -1981,8 +1982,15 @@ pub(crate) fn can_emit_detached_self_resolver(
     if !can_name_in_local_impl(self_ty) {
         return false;
     }
+    // Inside the local impl `Self` would name `__ArtemisR`, not the user's
+    // type. Checked on tokens so it also covers array lengths, const generics,
+    // and macro types.
+    let names_self = |ty: &Type| check::contains_self(&ty.to_token_stream());
+    if f.params.iter().any(|p| names_self(p.ty)) {
+        return false;
+    }
     match f.output {
-        Output::Plain(t) | Output::Result(t) => can_name_in_local_impl(t),
+        Output::Plain(t) | Output::Result(t) => can_name_in_local_impl(t) && !names_self(t),
         Output::Unit => false,
     }
 }

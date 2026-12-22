@@ -868,3 +868,57 @@ fn external_from_object_field_and_stateful_async_object() {
         .assert_ok()
         .assert_data(r#"{"greet":"cf:world"}"#);
 }
+
+#[test]
+fn stateful_async_params_may_name_self() {
+    trait HasId {
+        type Id;
+    }
+    struct SelfParamQuery;
+    impl HasId for SelfParamQuery {
+        type Id = String;
+    }
+
+    #[object]
+    impl SelfParamQuery {
+        async fn echo(&self, id: <Self as HasId>::Id) -> Result<String, Error> {
+            ready(()).await;
+            Ok(id)
+        }
+    }
+
+    let schema = Schema::builder().query(SelfParamQuery).build();
+    let server = Server::builder().register(schema).build().expect("builds");
+    Tester::new(server)
+        .execute_blocking(r#"{ echo(id: "x") }"#)
+        .assert_ok()
+        .assert_data(r#"{"echo":"x"}"#);
+}
+
+#[test]
+fn trailing_dot_float_defaults_print_valid_sdl() {
+    struct FloatQuery;
+
+    #[object]
+    impl FloatQuery {
+        #[allow(clippy::unused_self)]
+        fn sum(&self, #[graphql(default = 1.)] x: f64, #[graphql(default = -2.)] y: f64) -> f64 {
+            x + y
+        }
+    }
+
+    let schema = Schema::builder().query(FloatQuery).build();
+    let sdl = schema.to_sdl();
+    assert!(
+        sdl.contains("sum(x: Float! = 1.0, y: Float! = -2.0): Float!"),
+        "{sdl}"
+    );
+    artemis_parser::parse_type_system(&sdl)
+        .into_result()
+        .expect("printed SDL parses");
+    let server = Server::builder().register(schema).build().expect("builds");
+    Tester::new(server)
+        .execute_blocking("{ sum }")
+        .assert_ok()
+        .assert_data(r#"{"sum":-1.0}"#);
+}

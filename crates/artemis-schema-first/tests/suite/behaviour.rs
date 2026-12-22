@@ -1244,3 +1244,32 @@ fn fast_paths_from_object_field_future_err_and_detached_self() {
     let e2 = query_json(&server, "{ tier2Err }");
     assert!(e2.contains("boom2"), "{e2}");
 }
+
+#[test]
+fn stateful_async_resolver_params_may_name_self() {
+    trait HasId {
+        type Id;
+    }
+    struct SelfParam;
+    impl HasId for SelfParam {
+        type Id = String;
+    }
+
+    #[resolvers]
+    impl SelfParam {
+        #[query]
+        async fn echo(&self, id: <Self as HasId>::Id) -> Result<String, Error> {
+            Ok(id)
+        }
+    }
+
+    let server = Server::builder()
+        .sdl("type Query { echo(id: String!): String! }")
+        .register(SelfParam)
+        .build()
+        .unwrap();
+    assert_eq!(
+        query_json(&server, r#"{ echo(id: "x") }"#),
+        r#"{"data":{"echo":"x"}}"#
+    );
+}

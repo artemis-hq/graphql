@@ -2,6 +2,8 @@
 //! (`SimpleObject`, `InputObject`, `Enum`, `Scalar`) and the code-first-only
 //! macros (`#[object]`, `Union`, `Interface`).
 
+use std::borrow::Cow;
+
 use proc_macro2::{Delimiter, Spacing, Span, TokenStream};
 use quote::ToTokens;
 use syn::meta::ParseNestedMeta;
@@ -769,6 +771,17 @@ pub(crate) fn extract_rust_deprecated(attrs: &[Attribute]) -> RustDeprecation {
     RustDeprecation::None
 }
 
+/// GraphQL spelling of a Rust float literal: Rust accepts `1.`, GraphQL
+/// requires a digit after the point.
+fn float_digits(f: &syn::LitFloat) -> Cow<'_, str> {
+    let digits = f.base10_digits();
+    if digits.ends_with('.') {
+        Cow::Owned(format!("{digits}0"))
+    } else {
+        Cow::Borrowed(digits)
+    }
+}
+
 /// Emit an `artemis_parser::Value` AST expression for a `default = <expr>`
 /// attribute directly into `out`.
 pub(crate) fn emit_default_expr_to_ast(
@@ -801,7 +814,7 @@ pub(crate) fn emit_default_expr_to_ast(
     match expr {
         Expr::Lit(el) => match &el.lit {
             Lit::Int(i) => emit_str_fn("ast_int", i.base10_digits(), out),
-            Lit::Float(f) => emit_str_fn("ast_float", f.base10_digits(), out),
+            Lit::Float(f) => emit_str_fn("ast_float", &float_digits(f), out),
             Lit::Bool(b) => {
                 meta.emit(out, cs);
                 emit::colon2(out, cs);
@@ -826,7 +839,7 @@ pub(crate) fn emit_default_expr_to_ast(
                         emit_str_fn("ast_int", &s, out);
                     }
                     Lit::Float(f) => {
-                        let s = format!("-{}", f.base10_digits());
+                        let s = format!("-{}", float_digits(f));
                         emit_str_fn("ast_float", &s, out);
                     }
                     _ => emit_fallback(out),

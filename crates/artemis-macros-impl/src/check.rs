@@ -537,7 +537,8 @@ pub(crate) fn emit_interface_member_assert(
     );
 }
 
-fn contains_self(ts: &TokenStream) -> bool {
+/// Whether `ts` mentions `Self` at any nesting depth.
+pub(crate) fn contains_self(ts: &TokenStream) -> bool {
     use proc_macro2::TokenTree;
     for tt in ts.clone() {
         match tt {
