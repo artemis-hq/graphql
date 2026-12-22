@@ -318,6 +318,28 @@ const fn unsafe_ascii_string_mask(w: u64) -> u64 {
     (is_ctrl | is_quote | is_bs | w) & HI
 }
 
+/// Return a bitmask with bit 7 set in each byte lane that is `'"'` or `'\\'`.
+#[inline]
+const fn quote_or_backslash_mask(w: u64) -> u64 {
+    const LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let m = w & LO7;
+    let is_quote = !((m ^ 0x2222_2222_2222_2222) + LO7);
+    let is_bs = !((m ^ 0x5C5C_5C5C_5C5C_5C5C) + LO7);
+    (is_quote | is_bs) & !w & HI
+}
+
+/// Return a bitmask with bit 7 set in each byte lane that is `'\n'` or `'\r'`.
+#[inline]
+const fn lf_or_cr_mask(w: u64) -> u64 {
+    const LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let m = w & LO7;
+    let is_lf = !((m ^ 0x0A0A_0A0A_0A0A_0A0A) + LO7);
+    let is_cr = !((m ^ 0x0D0D_0D0D_0D0D_0D0D) + LO7);
+    (is_lf | is_cr) & !w & HI
+}
+
 /// Return a bitmask with bit 7 set in each byte lane that is `'\n'`, `'\r'`, or `'\\'`.
 #[inline]
 const fn block_special_mask(w: u64) -> u64 {
@@ -348,6 +370,89 @@ fn scan_ascii_string_safe(bytes: &[u8], mut pos: usize) -> usize {
             return pos + ((bad.trailing_zeros() as usize) >> 3);
         }
         pos += 8;
+    }
+    pos
+}
+
+#[inline]
+fn scan_until_quote_or_backslash(bytes: &[u8], mut pos: usize) -> usize {
+    while let Some(chunk_slice) = bytes.get(pos..pos + 8) {
+        let chunk = u64::from_le_bytes([
+            chunk_slice[0],
+            chunk_slice[1],
+            chunk_slice[2],
+            chunk_slice[3],
+            chunk_slice[4],
+            chunk_slice[5],
+            chunk_slice[6],
+            chunk_slice[7],
+        ]);
+        let hit = quote_or_backslash_mask(chunk);
+        if hit != 0 {
+            return pos + ((hit.trailing_zeros() as usize) >> 3);
+        }
+        pos += 8;
+    }
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b == b'"' || b == b'\\' {
+            break;
+        }
+        pos += 1;
+    }
+    pos
+}
+
+#[inline]
+fn scan_until_line_terminator(bytes: &[u8], mut pos: usize) -> usize {
+    while let Some(chunk_slice) = bytes.get(pos..pos + 8) {
+        let chunk = u64::from_le_bytes([
+            chunk_slice[0],
+            chunk_slice[1],
+            chunk_slice[2],
+            chunk_slice[3],
+            chunk_slice[4],
+            chunk_slice[5],
+            chunk_slice[6],
+            chunk_slice[7],
+        ]);
+        let hit = lf_or_cr_mask(chunk);
+        if hit != 0 {
+            return pos + ((hit.trailing_zeros() as usize) >> 3);
+        }
+        pos += 8;
+    }
+    while pos < bytes.len() && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
+        pos += 1;
+    }
+    pos
+}
+
+#[inline]
+fn scan_until_block_special(bytes: &[u8], mut pos: usize) -> usize {
+    while let Some(chunk_slice) = bytes.get(pos..pos + 8) {
+        let chunk = u64::from_le_bytes([
+            chunk_slice[0],
+            chunk_slice[1],
+            chunk_slice[2],
+            chunk_slice[3],
+            chunk_slice[4],
+            chunk_slice[5],
+            chunk_slice[6],
+            chunk_slice[7],
+        ]);
+        let hit = block_special_mask(chunk);
+        if hit != 0 {
+            return pos + ((hit.trailing_zeros() as usize) >> 3);
+        }
+        pos += 8;
+    }
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b == b'\n' || b == b'\r' || b == b'\\' {
+            break;
+        }
+        pos += 1;
     }
     pos
 }
@@ -796,11 +901,7 @@ impl<'src> Lexer<'src> {
             return Err(CommentLimitError { err, span });
         }
         self.comment_count += 1;
-        let mut pos = comment_start + 1;
-        while pos < len && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
-            pos += 1;
-        }
-        self.pos = pos;
+        self.pos = scan_until_line_terminator(bytes, comment_start + 1);
         Ok(())
     }
 
@@ -1207,21 +1308,14 @@ impl<'src> Lexer<'src> {
     }
 
     /// Scan a block string literal `"""..."""` starting at `start`.
-    #[inline]
+    #[inline(never)]
     fn lex_block_string(&mut self, start: usize) -> Result<(TokenKind, Span), LexError> {
         let bytes = self.bytes;
         let len = bytes.len();
         let mut pos = start + 3; // opening `"""`
 
         while pos < len {
-            pos = scan_ascii_string_safe(bytes, pos);
-            while pos < len {
-                let b = bytes[pos];
-                if b == b'"' || b == b'\\' {
-                    break;
-                }
-                pos += 1;
-            }
+            pos = scan_until_quote_or_backslash(bytes, pos);
             if pos >= len {
                 break;
             }
@@ -1465,7 +1559,8 @@ pub fn dedent_block_string_lines<'a>(lines: &[&'a str]) -> Vec<&'a str> {
 
 /// Decode a GraphQL block string literal (including outer `"""` delimiters)
 /// according to the specification `BlockStringValue` algorithm, borrowing when
-/// possible to avoid allocations for single-line block strings.
+/// possible to avoid allocations for single-line (and single-non-blank-line
+/// formatted) block strings.
 pub(crate) fn decode_block_string(raw: &str) -> Cow<'_, str> {
     let inner = raw
         .strip_prefix("\"\"\"")
@@ -1478,120 +1573,51 @@ pub(crate) fn decode_block_string(raw: &str) -> Cow<'_, str> {
         return Cow::Borrowed("");
     }
 
-    // Fast path for single-line block strings starting with a non-whitespace byte
-    // (vast majority of GraphQL descriptions): SWAR-scan 8 bytes at a time for
-    // `\n`, `\r`, or `\`.
-    if bytes[0] != b' ' && bytes[0] != b'\t' {
-        let mut i = 0usize;
-        let mut found_special = false;
-        while let Some(chunk_slice) = bytes.get(i..i + 8) {
-            let chunk = u64::from_le_bytes([
-                chunk_slice[0],
-                chunk_slice[1],
-                chunk_slice[2],
-                chunk_slice[3],
-                chunk_slice[4],
-                chunk_slice[5],
-                chunk_slice[6],
-                chunk_slice[7],
-            ]);
-            if block_special_mask(chunk) != 0 {
-                found_special = true;
-                break;
+    // Fast 8-byte SWAR scan for the first `\n`, `\r`, or `\`.
+    let first_special = scan_until_block_special(bytes, 0);
+    if first_special >= len {
+        // Single line with no backslashes: borrow directly unless all whitespace.
+        return if bytes[0] != b' ' && bytes[0] != b'\t' || leading_whitespace(inner) < len {
+            Cow::Borrowed(inner)
+        } else {
+            Cow::Borrowed("")
+        };
+    }
+
+    if bytes[first_special] == b'\\' {
+        let first_nl = scan_until_line_terminator(bytes, first_special + 1);
+        if first_nl >= len {
+            // Single line with a backslash: only allocate if `\"\"\"` appears.
+            if !contains_escaped_triple_quote(&bytes[first_special..]) {
+                return if leading_whitespace(inner) < len {
+                    Cow::Borrowed(inner)
+                } else {
+                    Cow::Borrowed("")
+                };
             }
-            i += 8;
+            return Cow::Owned(inner.replace("\\\"\"\"", "\"\"\""));
         }
-        if !found_special {
-            while i < len {
-                let b = bytes[i];
-                if b == b'\n' || b == b'\r' || b == b'\\' {
-                    found_special = true;
-                    break;
-                }
-                i += 1;
-            }
-        }
-        if !found_special {
-            return Cow::Borrowed(inner);
-        }
+        return decode_multiline_block_string(inner, first_nl, true);
     }
 
-    let mut has_newline = false;
-    let mut has_backslash = false;
-    let mut has_non_ws = false;
-    for &b in bytes {
-        if b == b'\n' || b == b'\r' {
-            has_newline = true;
-            break;
-        }
-        if b == b'\\' {
-            has_backslash = true;
-        }
-        if b != b' ' && b != b'\t' {
-            has_non_ws = true;
-        }
-    }
-
-    if !has_newline {
-        if !has_backslash || !contains_escaped_triple_quote(bytes) {
-            return if has_non_ws {
-                Cow::Borrowed(inner)
-            } else {
-                Cow::Borrowed("")
-            };
-        }
-        return Cow::Owned(inner.replace("\\\"\"\"", "\"\"\""));
-    }
-
-    Cow::Owned(decode_multiline_block_string(inner))
+    decode_multiline_block_string(inner, first_special, false)
 }
 
-fn decode_multiline_block_string(inner: &str) -> String {
+#[inline(never)]
+fn decode_multiline_block_string(
+    inner: &str,
+    first_nl: usize,
+    saw_backslash: bool,
+) -> Cow<'_, str> {
     const STACK_LINES: usize = 16;
-
-    let unescaped: Cow<'_, str> = if contains_escaped_triple_quote(inner.as_bytes()) {
-        Cow::Owned(inner.replace("\\\"\"\"", "\"\"\""))
-    } else {
-        Cow::Borrowed(inner)
-    };
 
     let mut stack_buf: [&str; STACK_LINES] = [""; STACK_LINES];
     let mut stack_len = 0usize;
     let mut heap_lines: Vec<&str> = Vec::new();
-
-    let bytes = unescaped.as_bytes();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'\n' => {
-                push_line(
-                    &unescaped[start..i],
-                    &mut stack_buf,
-                    &mut stack_len,
-                    &mut heap_lines,
-                );
-                i += 1;
-                start = i;
-            }
-            b'\r' => {
-                push_line(
-                    &unescaped[start..i],
-                    &mut stack_buf,
-                    &mut stack_len,
-                    &mut heap_lines,
-                );
-                i += 1;
-                if i < bytes.len() && bytes[i] == b'\n' {
-                    i += 1;
-                }
-                start = i;
-            }
-            _ => i += 1,
-        }
-    }
-    push_line(
-        &unescaped[start..],
+    let saw_backslash = split_block_lines(
+        inner,
+        first_nl,
+        saw_backslash,
         &mut stack_buf,
         &mut stack_len,
         &mut heap_lines,
@@ -1603,31 +1629,115 @@ fn decode_multiline_block_string(inner: &str) -> String {
         &heap_lines
     };
 
-    let mut common_indent: usize = usize::MAX;
-    for &line in lines.iter().skip(1) {
+    // Single pass to compute `common_indent` (lines[1..]), `first`, and `last`
+    // non-blank line indices.
+    let mut first: Option<usize> = if leading_whitespace(lines[0]) < lines[0].len() {
+        Some(0)
+    } else {
+        None
+    };
+    let mut last = 0usize;
+    let mut common_indent = usize::MAX;
+    for (idx, &line) in lines.iter().enumerate().skip(1) {
         let indent = leading_whitespace(line);
-        if indent < line.len() && indent < common_indent {
-            common_indent = indent;
+        if indent < line.len() {
+            if indent < common_indent {
+                common_indent = indent;
+            }
+            if first.is_none() {
+                first = Some(idx);
+            }
+            last = idx;
         }
     }
+
+    let Some(first) = first else {
+        return Cow::Borrowed("");
+    };
     let common = if common_indent == usize::MAX {
         0
     } else {
         common_indent
     };
 
-    let Some(first) = lines
-        .iter()
-        .position(|line| leading_whitespace(line) < line.len())
-    else {
-        return String::new();
-    };
-    let last = lines
-        .iter()
-        .rposition(|line| leading_whitespace(line) < line.len())
-        .unwrap_or(first);
+    // Fast path: formatted single-line block description (`"""\n  ...\n"""`)
+    // decodes to a contiguous subslice of `inner` with zero allocations.
+    if first == last {
+        let line = lines[first];
+        let slice = if first > 0 && common > 0 {
+            &line[common..]
+        } else {
+            line
+        };
+        if !saw_backslash || !contains_escaped_triple_quote(slice.as_bytes()) {
+            return Cow::Borrowed(slice);
+        }
+        return Cow::Owned(slice.replace("\\\"\"\"", "\"\"\""));
+    }
 
     let trimmed = &lines[first..=last];
+    Cow::Owned(join_dedented_lines(trimmed, first, common, saw_backslash))
+}
+
+#[inline]
+fn split_block_lines<'a>(
+    inner: &'a str,
+    first_nl: usize,
+    mut saw_backslash: bool,
+    stack_buf: &mut [&'a str; 16],
+    stack_len: &mut usize,
+    heap_lines: &mut Vec<&'a str>,
+) -> bool {
+    let bytes = inner.as_bytes();
+    let len = bytes.len();
+
+    push_line(&inner[..first_nl], stack_buf, stack_len, heap_lines);
+    let mut i = first_nl + 1;
+    if bytes[first_nl] == b'\r' && i < len && bytes[i] == b'\n' {
+        i += 1;
+    }
+    let mut start = i;
+
+    while i < len {
+        i = if saw_backslash {
+            scan_until_line_terminator(bytes, i)
+        } else {
+            scan_until_block_special(bytes, i)
+        };
+        if i >= len {
+            break;
+        }
+        match bytes[i] {
+            b'\n' => {
+                push_line(&inner[start..i], stack_buf, stack_len, heap_lines);
+                i += 1;
+                start = i;
+            }
+            b'\r' => {
+                push_line(&inner[start..i], stack_buf, stack_len, heap_lines);
+                i += 1;
+                if i < len && bytes[i] == b'\n' {
+                    i += 1;
+                }
+                start = i;
+            }
+            _ => {
+                // `b'\\'` encountered before any previous backslash.
+                saw_backslash = true;
+                i += 1;
+            }
+        }
+    }
+    push_line(&inner[start..], stack_buf, stack_len, heap_lines);
+    saw_backslash
+}
+
+fn join_dedented_lines(
+    trimmed: &[&str],
+    first: usize,
+    common: usize,
+    saw_backslash: bool,
+) -> String {
     let mut total_len = trimmed.len().saturating_sub(1);
     for (idx, &line) in trimmed.iter().enumerate() {
         let orig_idx = first + idx;
@@ -1639,20 +1749,66 @@ fn decode_multiline_block_string(inner: &str) -> String {
     }
 
     let mut out = String::with_capacity(total_len);
-    for (idx, &line) in trimmed.iter().enumerate() {
-        if idx > 0 {
-            out.push('\n');
-        }
-        let orig_idx = first + idx;
-        if orig_idx > 0 && common > 0 {
-            if line.len() >= common {
-                out.push_str(&line[common..]);
+    if saw_backslash {
+        for (idx, &line) in trimmed.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
             }
-        } else {
-            out.push_str(line);
+            let orig_idx = first + idx;
+            let s = if orig_idx > 0 && common > 0 {
+                if line.len() >= common {
+                    &line[common..]
+                } else {
+                    ""
+                }
+            } else {
+                line
+            };
+            push_unescaped_triple_quotes(&mut out, s);
+        }
+    } else {
+        for (idx, &line) in trimmed.iter().enumerate() {
+            if idx > 0 {
+                out.push('\n');
+            }
+            let orig_idx = first + idx;
+            if orig_idx > 0 && common > 0 {
+                if line.len() >= common {
+                    out.push_str(&line[common..]);
+                }
+            } else {
+                out.push_str(line);
+            }
         }
     }
     out
+}
+
+fn push_unescaped_triple_quotes(out: &mut String, s: &str) {
+    let bytes = s.as_bytes();
+    if !contains_escaped_triple_quote(bytes) {
+        out.push_str(s);
+        return;
+    }
+    let len = bytes.len();
+    let mut chunk_start = 0usize;
+    let mut i = 0usize;
+    while i + 3 < len {
+        if bytes[i] == b'\\' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' && bytes[i + 3] == b'"'
+        {
+            if i > chunk_start {
+                out.push_str(&s[chunk_start..i]);
+            }
+            out.push_str("\"\"\"");
+            i += 4;
+            chunk_start = i;
+        } else {
+            i += 1;
+        }
+    }
+    if chunk_start < len {
+        out.push_str(&s[chunk_start..]);
+    }
 }
 
 #[inline]
@@ -1845,6 +2001,20 @@ mod tests {
                         "unsafe_ascii_string_mask mismatch for b=0x{b:02X}, lane={lane}, fill=0x{fill:02X}"
                     );
 
+                    let expected_quote_or_bs = b == b'"' || b == b'\\';
+                    assert_eq!(
+                        (quote_or_backslash_mask(w) & bit) != 0,
+                        expected_quote_or_bs,
+                        "quote_or_backslash_mask mismatch for b=0x{b:02X}, lane={lane}, fill=0x{fill:02X}"
+                    );
+
+                    let expected_lf_or_cr = b == b'\n' || b == b'\r';
+                    assert_eq!(
+                        (lf_or_cr_mask(w) & bit) != 0,
+                        expected_lf_or_cr,
+                        "lf_or_cr_mask mismatch for b=0x{b:02X}, lane={lane}, fill=0x{fill:02X}"
+                    );
+
                     let expected_block_special = b == b'\n' || b == b'\r' || b == b'\\';
                     assert_eq!(
                         (block_special_mask(w) & bit) != 0,
@@ -1854,5 +2024,62 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn block_string_decode_borrows_and_unescapes_all_paths() {
+        // Plain single-line borrows directly.
+        let single = decode_block_string("\"\"\"Plain single-line description.\"\"\"");
+        assert!(matches!(single, Cow::Borrowed(_)));
+        assert_eq!(single, "Plain single-line description.");
+
+        // Single-line with backslash (no escaped triple quote) borrows directly.
+        let bs = decode_block_string(r#""""Path C:\Users\demo without triple quote.""""#);
+        assert!(matches!(bs, Cow::Borrowed(_)));
+        assert_eq!(bs, r"Path C:\Users\demo without triple quote.");
+
+        // Single-line with escaped triple quote allocates and unescapes.
+        let single_esc = decode_block_string(r#""""Inline \"""quoted\""" text""""#);
+        assert_eq!(single_esc, r#"Inline """quoted""" text"#);
+
+        // Formatted single-line block description borrows directly with zero allocations.
+        let formatted_single =
+            decode_block_string("\"\"\"\n  Formatted single-line description.\n  \"\"\"");
+        assert!(matches!(formatted_single, Cow::Borrowed(_)));
+        assert_eq!(formatted_single, "Formatted single-line description.");
+
+        // Formatted single-line with escaped triple quote unescapes cleanly.
+        let formatted_esc =
+            decode_block_string("\"\"\"\n  Formatted \\\"\"\"quoted\\\"\"\" line.\n\"\"\"");
+        assert_eq!(formatted_esc, "Formatted \"\"\"quoted\"\"\" line.");
+
+        // Multi-line with escaped triple quotes at start, middle, adjacent, and CRLF/CR.
+        let multi = decode_block_string(
+            "\"\"\"\r\n  \\\"\"\"start\r\n  middle \\\"\"\"\\\"\"\" end\r  plain café 🚀 line\r\n\"\"\"",
+        );
+        assert_eq!(
+            multi,
+            "\"\"\"start\nmiddle \"\"\"\"\"\" end\nplain café 🚀 line"
+        );
+
+        // Blank multi-line block string borrows empty slice.
+        let blank = decode_block_string("\"\"\"\n   \n\t\r\n  \"\"\"");
+        assert!(matches!(blank, Cow::Borrowed("")));
+    }
+
+    #[test]
+    fn swar_comment_skip_handles_long_lines_all_endings_and_eof() {
+        let src = "# a long comment line exceeding sixteen bytes with café 🚀\n\
+                   # second consecutive comment line terminated by CRLF\r\n\
+                   # third comment terminated by bare CR\r\
+                   foo # trailing comment at EOF without newline";
+        let mut lexer = Lexer::new(src);
+        let tok = lexer.next_token().expect("name token");
+        assert_eq!(tok.kind, TokenKind::Name);
+        assert_eq!(tok.text, "foo");
+        assert_eq!(lexer.comment_count(), 3);
+        let eof = lexer.next_token().expect("eof token");
+        assert_eq!(eof.kind, TokenKind::Eof);
+        assert_eq!(lexer.comment_count(), 4);
     }
 }

@@ -568,6 +568,9 @@ impl<'src> Parser<'src> {
     #[cold]
     #[inline(never)]
     fn error_expected_keyword(&mut self, tok: RawToken, kw: &str) {
+        if !self.diag.wants() {
+            return;
+        }
         self.error_unexpected(tok, &format!("'{kw}'"));
     }
 
@@ -678,6 +681,9 @@ impl<'src> Parser<'src> {
     #[cold]
     #[inline(never)]
     fn error_nesting_limit(&mut self, span: Span) {
+        if !self.diag.wants() {
+            return;
+        }
         self.push_error(
             ParseErrorKind::NestingLimitExceeded,
             format!(
@@ -1375,7 +1381,7 @@ impl<'src> Parser<'src> {
                 }
                 let name = self.parse_name()?;
                 let span = dollar.span().merge(name.span);
-                if const_only {
+                if const_only && self.diag.wants() {
                     self.push_error(
                         ParseErrorKind::InvalidSyntax,
                         format!("unexpected variable '${}' in constant value", name.value),
@@ -2205,12 +2211,14 @@ impl<'src> Parser<'src> {
     fn parse_enum_value_name(&mut self) -> Option<Name> {
         let tok = self.expect(TokenKind::Name)?;
         if matches!(self.bytes(tok), b"true" | b"false" | b"null") {
-            let text = self.text(tok);
-            self.push_error(
-                ParseErrorKind::InvalidSyntax,
-                format!("enum value cannot be named '{text}'"),
-                tok.span(),
-            );
+            if self.diag.wants() {
+                let text = self.text(tok);
+                self.push_error(
+                    ParseErrorKind::InvalidSyntax,
+                    format!("enum value cannot be named '{text}'"),
+                    tok.span(),
+                );
+            }
             return None;
         }
         Some(self.name_from_tok(tok))
@@ -2327,11 +2335,13 @@ impl<'src> Parser<'src> {
                 span: tok.span(),
             })
         } else {
-            self.push_error(
-                ParseErrorKind::InvalidSyntax,
-                format!("unknown directive location '{text}'"),
-                tok.span(),
-            );
+            if self.diag.wants() {
+                self.push_error(
+                    ParseErrorKind::InvalidSyntax,
+                    format!("unknown directive location '{text}'"),
+                    tok.span(),
+                );
+            }
             None
         }
     }
@@ -2410,7 +2420,7 @@ impl<'src> Parser<'src> {
         let end_span = directives.last().map_or(name.span, |d| d.span);
         let span = extend_span.merge(end_span);
 
-        if directives.is_empty() {
+        if directives.is_empty() && self.diag.wants() {
             self.push_error(
                 ParseErrorKind::InvalidSyntax,
                 format!(
@@ -2468,7 +2478,7 @@ impl<'src> Parser<'src> {
         let end_span = directives.last().map_or(name.span, |d| d.span);
         let span = extend_span.merge(end_span);
 
-        if directives.is_empty() {
+        if directives.is_empty() && self.diag.wants() {
             self.push_error(
                 ParseErrorKind::InvalidSyntax,
                 format!(
@@ -2506,7 +2516,11 @@ impl<'src> Parser<'src> {
         }
 
         let span = extend_span.merge(end_span);
-        if interfaces.is_empty() && directives.is_empty() && fields_end.is_none() {
+        if interfaces.is_empty()
+            && directives.is_empty()
+            && fields_end.is_none()
+            && self.diag.wants()
+        {
             self.push_error(
                 ParseErrorKind::InvalidSyntax,
                 format!(
@@ -2549,7 +2563,11 @@ impl<'src> Parser<'src> {
         }
 
         let span = extend_span.merge(end_span);
-        if interfaces.is_empty() && directives.is_empty() && fields_end.is_none() {
+        if interfaces.is_empty()
+            && directives.is_empty()
+            && fields_end.is_none()
+            && self.diag.wants()
+        {
             self.push_error(
                 ParseErrorKind::InvalidSyntax,
                 format!(
@@ -2584,7 +2602,7 @@ impl<'src> Parser<'src> {
         }
 
         let span = extend_span.merge(end_span);
-        if directives.is_empty() && !has_members_clause {
+        if directives.is_empty() && !has_members_clause && self.diag.wants() {
             self.push_error(
                 ParseErrorKind::InvalidSyntax,
                 format!(
@@ -2618,7 +2636,7 @@ impl<'src> Parser<'src> {
         }
 
         let span = extend_span.merge(end_span);
-        if directives.is_empty() && values_end.is_none() {
+        if directives.is_empty() && values_end.is_none() && self.diag.wants() {
             self.push_error(
                 ParseErrorKind::InvalidSyntax,
                 format!(
@@ -2655,7 +2673,7 @@ impl<'src> Parser<'src> {
         }
 
         let span = extend_span.merge(end_span);
-        if directives.is_empty() && fields_end.is_none() {
+        if directives.is_empty() && fields_end.is_none() && self.diag.wants() {
             self.push_error(
                 ParseErrorKind::InvalidSyntax,
                 format!(
