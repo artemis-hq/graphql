@@ -1,6 +1,7 @@
 //! Standalone request-scoped [`LoaderRegistry`] for managing heterogeneous [`DataLoader`]s.
 
 use std::any::{Any, TypeId};
+use std::borrow::Cow;
 use std::future::Future;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -29,7 +30,7 @@ where
 
 enum SmallKey {
     Type(TypeId),
-    Named(String),
+    Named(Cow<'static, str>),
 }
 
 struct SmallEntry {
@@ -40,7 +41,7 @@ struct SmallEntry {
 struct IndexedRegistry {
     loaders: Vec<Box<dyn RegisteredLoader>>,
     by_type: FastHashMap<TypeId, usize>,
-    by_name: FastHashMap<String, usize>,
+    by_name: FastHashMap<Cow<'static, str>, usize>,
 }
 
 enum RegistryStorage {
@@ -183,10 +184,17 @@ impl LoaderRegistry {
     /// Register a [`DataLoader`] under a string name (useful when registering
     /// multiple loaders sharing the same [`BatchLoader`] type `L`).
     ///
+    /// Accepts static `&'static str` slices without heap allocation as well as
+    /// owned `String`s via `Into<Cow<'static, str>>`.
+    ///
     /// If a loader with the same name was previously registered, it is replaced.
     /// If the replaced loader was its last handle, keys still queued on it are
     /// aborted (see [`DataLoader`]).
-    pub fn register_named<L>(&mut self, name: impl Into<String>, loader: DataLoader<L>) -> &mut Self
+    pub fn register_named<L>(
+        &mut self,
+        name: impl Into<Cow<'static, str>>,
+        loader: DataLoader<L>,
+    ) -> &mut Self
     where
         L: BatchLoader + 'static,
     {
@@ -195,7 +203,7 @@ impl LoaderRegistry {
             RegistryStorage::Small(entries) => {
                 if let Some(entry) = entries
                     .iter_mut()
-                    .find(|entry| matches!(&entry.key, SmallKey::Named(n) if n == &name))
+                    .find(|entry| matches!(&entry.key, SmallKey::Named(n) if *n == name))
                 {
                     entry.loader = Box::new(loader);
                     false
@@ -208,7 +216,7 @@ impl LoaderRegistry {
                 }
             }
             RegistryStorage::Indexed(indexed) => {
-                if let Some(&idx) = indexed.by_name.get(&name) {
+                if let Some(&idx) = indexed.by_name.get(name.as_ref()) {
                     indexed.loaders[idx] = Box::new(loader);
                 } else {
                     let idx = indexed.loaders.len();
@@ -225,7 +233,11 @@ impl LoaderRegistry {
     }
 
     /// Builder-style variant of [`LoaderRegistry::register_named`].
-    pub fn loader_named<L>(mut self, name: impl Into<String>, loader: DataLoader<L>) -> Self
+    pub fn loader_named<L>(
+        mut self,
+        name: impl Into<Cow<'static, str>>,
+        loader: DataLoader<L>,
+    ) -> Self
     where
         L: BatchLoader + 'static,
     {

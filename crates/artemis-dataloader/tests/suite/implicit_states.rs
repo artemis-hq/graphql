@@ -1979,3 +1979,264 @@ fn pq_rollback_keep_open_preserves_prior_queued_keys_across_all_modes() {
         }
     }
 }
+
+/// Fast-path & fallback coverage for `LoadManyAcc::SingleContiguous` on warm
+/// loaders: all-miss contiguous fast path, fallback to `SingleIndexed` on
+/// duplicate or trailing cache hit, fallback to `Multi` across distinct
+/// in-flight batches, and cancellation/abort safety.
+#[test]
+fn warm_load_many_single_contiguous_fast_path_and_fallbacks() {
+    let noop = Waker::noop();
+
+    // 1. All-miss contiguous fast path on a warm loader (exact batch order + cancel abort).
+    {
+        let backend = RecordingPanicKeyLoader::default();
+        let loader = DataLoader::new(backend.clone());
+        drop(loader.load_many([PanicCloneKey::ok(1), PanicCloneKey::ok(2)]));
+        let mut d1 = Box::pin(loader.dispatch());
+        assert_eq!(
+            d1.as_mut().poll(&mut Context::from_waker(noop)),
+            Poll::Ready(2)
+        );
+
+        let mut fut = loader.load_many([
+            PanicCloneKey::ok(10),
+            PanicCloneKey::ok(11),
+            PanicCloneKey::ok(12),
+        ]);
+        let mut d2 = Box::pin(loader.dispatch());
+        assert_eq!(
+            d2.as_mut().poll(&mut Context::from_waker(noop)),
+            Poll::Ready(3)
+        );
+        let Poll::Ready(Ok(map)) = poll_once(&mut fut, noop) else {
+            panic!("expected Ok map from warm SingleContiguous fast path");
+        };
+        assert_eq!(map.len(), 3);
+        assert_eq!(map.get(&PanicCloneKey::ok(10)), Some(&100));
+        assert_eq!(map.get(&PanicCloneKey::ok(11)), Some(&110));
+        assert_eq!(map.get(&PanicCloneKey::ok(12)), Some(&120));
+        assert_eq!(
+            *backend.batches.lock().unwrap(),
+            vec![vec![1, 2], vec![10, 11, 12]]
+        );
+    }
+
+    // 2. Fallback: SingleContiguous -> SingleIndexed on duplicate key AND on trailing cache hit.
+    {
+        let backend = RecordingPanicKeyLoader::default();
+        let loader = DataLoader::new(backend.clone());
+        loader.prime(PanicCloneKey::ok(1), 999);
+
+        // Trailing duplicate in same batch forces SingleContiguous -> SingleIndexed.
+        let mut fut_dup = loader.load_many([
+            PanicCloneKey::ok(10),
+            PanicCloneKey::ok(11),
+            PanicCloneKey::ok(10),
+        ]);
+        // Trailing primed hit after contiguous misses forces SingleContiguous -> SingleIndexed in into_state.
+        let mut fut_hit = loader.load_many([
+            PanicCloneKey::ok(20),
+            PanicCloneKey::ok(21),
+            PanicCloneKey::ok(1),
+        ]);
+        let mut d = Box::pin(loader.dispatch());
+        assert_eq!(
+            d.as_mut().poll(&mut Context::from_waker(noop)),
+            Poll::Ready(4)
+        );
+        assert_eq!(*backend.batches.lock().unwrap(), vec![vec![10, 11, 20, 21]]);
+
+        let Poll::Ready(Ok(m1)) = poll_once(&mut fut_dup, noop) else {
+            panic!("expected Ok map from duplicate fallback");
+        };
+        assert_eq!(m1.len(), 2);
+        assert_eq!(m1.get(&PanicCloneKey::ok(10)), Some(&100));
+        assert_eq!(m1.get(&PanicCloneKey::ok(11)), Some(&110));
+
+        let Poll::Ready(Ok(m2)) = poll_once(&mut fut_hit, noop) else {
+            panic!("expected Ok map from trailing-hit fallback");
+        };
+        assert_eq!(m2.len(), 3);
+        assert_eq!(m2.get(&PanicCloneKey::ok(20)), Some(&200));
+        assert_eq!(m2.get(&PanicCloneKey::ok(21)), Some(&210));
+        assert_eq!(m2.get(&PanicCloneKey::ok(1)), Some(&999));
+    }
+
+    // 3. Fallback: SingleContiguous -> Multi when spanning two distinct in-flight batches.
+    {
+        let backend = GatedLoader::default();
+        let loader = DataLoader::new(backend.clone());
+        // Start batch 1 (key 1) and leave it in flight.
+        let _f1 = loader.load(1);
+        let mut d1 = Box::pin(loader.dispatch());
+        assert!(
+            d1.as_mut()
+                .poll(&mut Context::from_waker(noop))
+                .is_pending()
+        );
+
+        // Queue misses in batch 2 (10, 11 -> SingleContiguous), then join in-flight key 1 (batch 1 -> Multi).
+        let mut fut_multi = loader.load_many([10, 11, 1]);
+        assert!(poll_once(&mut fut_multi, noop).is_pending());
+        let mut d2 = Box::pin(loader.dispatch());
+        assert_eq!(
+            d2.as_mut().poll(&mut Context::from_waker(noop)),
+            Poll::Ready(2)
+        );
+        // Batch 2 resolved, but key 1 from batch 1 is still in flight.
+        assert!(poll_once(&mut fut_multi, noop).is_pending());
+
+        backend.gate.store(true, Ordering::SeqCst);
+        assert_eq!(
+            d1.as_mut().poll(&mut Context::from_waker(noop)),
+            Poll::Ready(1)
+        );
+        let Poll::Ready(Ok(map)) = poll_once(&mut fut_multi, noop) else {
+            panic!("expected Ok map from SingleContiguous -> Multi fallback");
+        };
+        assert_eq!(map.get(&1), Some(&10));
+        assert_eq!(map.get(&10), Some(&100));
+        assert_eq!(map.get(&11), Some(&110));
+    }
+}
+
+/// Fail-fast chunk error on `LoadManyOrderedState::SingleContiguous` and
+/// `SingleSlots` when chunk 0 is still pending and chunk 1 fails: future must
+/// return `Err` immediately and unregister its waker from chunk 0.
+#[test]
+fn load_many_ordered_single_contiguous_and_slots_fail_fast_and_release_waker() {
+    let noop = Waker::noop();
+
+    for (label, keys) in [
+        ("SingleContiguous (cold)", vec![1u64, 2]),
+        ("SingleSlots (cold dup)", vec![1u64, 1, 2]),
+    ] {
+        let backend = GatedLoader::default();
+        let loader =
+            DataLoader::with_config(backend.clone(), LoaderConfig::new().max_batch_size(1));
+        let wake = Arc::new(CountingWake::default());
+        let waker = Waker::from(Arc::clone(&wake));
+
+        let mut fut = loader.load_many_ordered(keys);
+        assert!(poll_once(&mut fut, &waker).is_pending(), "{label}");
+
+        let mut dispatch = Box::pin(loader.dispatch());
+        assert!(
+            dispatch
+                .as_mut()
+                .poll(&mut Context::from_waker(noop))
+                .is_pending(),
+            "{label}"
+        );
+
+        match poll_once(&mut fut, &waker) {
+            Poll::Ready(Err(e)) => assert_eq!(e, "chunk with key 2 failed", "{label}"),
+            other => panic!("{label}: expected chunk error, got {other:?}"),
+        }
+        drop(fut);
+        assert_eq!(
+            Arc::strong_count(&wake),
+            2,
+            "{label}: finished future must not retain a waker in batch"
+        );
+
+        backend.gate.store(true, Ordering::SeqCst);
+        assert_eq!(
+            dispatch.as_mut().poll(&mut Context::from_waker(noop)),
+            Poll::Ready(2),
+            "{label}"
+        );
+        assert_eq!(
+            wake.wakes.load(Ordering::SeqCst),
+            0,
+            "{label}: finished future must not be woken"
+        );
+    }
+}
+
+/// Warm `load_many_ordered` single-`entry` path: mixed primed hits, dispatched
+/// hits, misses, duplicate misses, and `PendingTx` rollback on mid-batch
+/// `K::clone()` panic.
+#[test]
+fn warm_load_many_ordered_single_entry_and_clone_panic_rollback() {
+    let noop = Waker::noop();
+    let backend = RecordingPanicKeyLoader::default();
+    let loader = DataLoader::new(backend.clone());
+
+    loader.prime(PanicCloneKey::ok(1), 111);
+    drop(loader.load(PanicCloneKey::ok(2)));
+    let mut d1 = Box::pin(loader.dispatch());
+    assert_eq!(
+        d1.as_mut().poll(&mut Context::from_waker(noop)),
+        Poll::Ready(1)
+    );
+
+    // Mid-batch clone panic on the 2nd miss must roll back the 1st miss cleanly.
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        drop(loader.load_many_ordered([
+            PanicCloneKey::ok(1),
+            PanicCloneKey::ok(10),
+            PanicCloneKey::panic_on_clone(11, 1),
+        ]));
+    }));
+    assert!(res.is_err());
+    assert!(!loader.has_pending());
+    assert_eq!(loader.pending_len(), 0);
+    assert_eq!(loader.cache_len(), 2); // only keys 1 and 2 remain
+
+    // Subsequent warm call mixing primed (1), cached (2), new misses (10, 11), and duplicate (10).
+    let mut fut = loader.load_many_ordered([
+        PanicCloneKey::ok(1),
+        PanicCloneKey::ok(2),
+        PanicCloneKey::ok(10),
+        PanicCloneKey::ok(11),
+        PanicCloneKey::ok(10),
+    ]);
+    let mut d2 = Box::pin(loader.dispatch());
+    assert_eq!(
+        d2.as_mut().poll(&mut Context::from_waker(noop)),
+        Poll::Ready(2)
+    );
+    assert_eq!(
+        poll_once(&mut fut, noop),
+        Poll::Ready(Ok(vec![
+            Some(111),
+            Some(20),
+            Some(100),
+            Some(110),
+            Some(100)
+        ]))
+    );
+    assert_eq!(
+        *backend.batches.lock().unwrap(),
+        vec![vec![2], vec![10, 11]]
+    );
+}
+
+/// `LoaderRegistry::register_named` / `loader_named` accepts both `&'static str`
+/// (`Cow::Borrowed`) and owned `String` (`Cow::Owned`), including replacing
+/// across representations before and after `SMALL_REGISTRY_LIMIT` promotion.
+#[test]
+fn registry_named_cow_static_and_owned_replacement_across_promotion() {
+    let mut reg = LoaderRegistry::new().loader_named("alpha", DataLoader::new(Identity));
+    assert!(reg.get_named::<Identity>("alpha").is_some());
+
+    // Replace static name with owned String while in Small storage.
+    reg.register_named(String::from("alpha"), DataLoader::new(Identity));
+    assert_eq!(reg.len(), 1);
+    assert!(reg.get_named::<Identity>("alpha").is_some());
+
+    // Cross SMALL_REGISTRY_LIMIT (8) with mixed owned & static names.
+    for i in 0..9u64 {
+        reg.register_named(format!("dyn-{i}"), DataLoader::new(Identity));
+    }
+    assert_eq!(reg.len(), 10);
+
+    // Replace owned name with static str and vice versa in Indexed storage.
+    reg.register_named("dyn-0", DataLoader::new(Identity));
+    reg.register_named(String::from("alpha"), DataLoader::new(Identity));
+    assert_eq!(reg.len(), 10);
+    assert!(reg.get_named::<Identity>("dyn-0").is_some());
+    assert!(reg.get_named::<Identity>("alpha").is_some());
+}
