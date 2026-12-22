@@ -75,7 +75,7 @@ fn dropped_errors_are_not_built() {
         max_errors: 3,
         ..defaults
     };
-    let cases: [Case; 4] = [
+    let cases: [Case; 6] = [
         ("bad characters", |n| "'".repeat(n), defaults),
         (
             "bad numbers",
@@ -91,6 +91,16 @@ fn dropped_errors_are_not_built() {
             "bad unicode escapes",
             |n| format!("{{ a(x: \"{}\") }}", "\\u{110000}".repeat(n)),
             defaults,
+        ),
+        (
+            "bad enum values past cap",
+            |n| format!("enum E {{ {} }}", "true ".repeat(n)),
+            few,
+        ),
+        (
+            "empty scalar extensions past cap",
+            |n| "extend scalar S ".repeat(n),
+            few,
         ),
     ];
     for (name, make, options) in cases {

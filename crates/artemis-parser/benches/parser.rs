@@ -8,10 +8,15 @@
 //! Record a named baseline before optimizing:
 //! `cargo bench -p artemis-parser --bench parser -- --save-baseline milestone-2`
 
+mod common;
+
 use std::hint::black_box;
 
 use artemis_bench::corpora::graphql;
-use artemis_parser::{Lexer, TokenKind, parse, print_document, print_document_compact};
+use artemis_parser::{
+    Lexer, ParseOptions, TokenKind, parse, parse_with_options, print_document,
+    print_document_compact,
+};
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
 fn lex_all_count(src: &str) -> usize {
@@ -29,13 +34,17 @@ fn lex_all_count(src: &str) -> usize {
 fn bench_lex(c: &mut Criterion) {
     let medium_sdl = graphql::medium_sdl();
     let large_sdl = graphql::large_sdl();
+    let described_sdl = common::described_sdl();
+    let comment_heavy_sdl = common::comment_heavy_sdl();
 
-    let workloads: [(&str, &str); 5] = [
+    let workloads: [(&str, &str); 7] = [
         ("small_query", graphql::SMALL_QUERY),
         ("fragment_heavy_query", graphql::FRAGMENT_HEAVY_QUERY),
         ("introspection_query", graphql::INTROSPECTION_QUERY),
         ("medium_sdl", &medium_sdl),
         ("large_sdl", &large_sdl),
+        ("described_sdl", &described_sdl),
+        ("comment_heavy_sdl", &comment_heavy_sdl),
     ];
 
     let mut group = c.benchmark_group("lex");
@@ -49,11 +58,14 @@ fn bench_lex(c: &mut Criterion) {
 }
 
 fn bench_parse_executable(c: &mut Criterion) {
-    let workloads: [(&str, &str); 4] = [
+    let error_heavy = common::error_heavy_document();
+
+    let workloads: [(&str, &str); 5] = [
         ("small_query", graphql::SMALL_QUERY),
         ("fragment_heavy_query", graphql::FRAGMENT_HEAVY_QUERY),
         ("introspection_query", graphql::INTROSPECTION_QUERY),
         ("error_recovery", graphql::ERROR_RECOVERY_DOCUMENT),
+        ("error_heavy", &error_heavy),
     ];
 
     let mut group = c.benchmark_group("parse_executable");
@@ -69,11 +81,15 @@ fn bench_parse_executable(c: &mut Criterion) {
 fn bench_parse_sdl(c: &mut Criterion) {
     let medium_sdl = graphql::medium_sdl();
     let large_sdl = graphql::large_sdl();
+    let described_sdl = common::described_sdl();
+    let comment_heavy_sdl = common::comment_heavy_sdl();
 
-    let workloads: [(&str, &str); 3] = [
+    let workloads: [(&str, &str); 5] = [
         ("small_sdl", graphql::SMALL_SDL),
         ("medium_sdl", &medium_sdl),
         ("large_sdl", &large_sdl),
+        ("described_sdl", &described_sdl),
+        ("comment_heavy_sdl", &comment_heavy_sdl),
     ];
 
     let mut group = c.benchmark_group("parse_sdl");
@@ -83,12 +99,27 @@ fn bench_parse_sdl(c: &mut Criterion) {
             b.iter(|| black_box(parse(black_box(input))));
         });
     }
+    let limit_opts = ParseOptions {
+        max_tokens: Some(100_000),
+        max_comments: Some(10_000),
+        max_nesting_depth: 64,
+        ..ParseOptions::default()
+    };
+    group.throughput(Throughput::Bytes(large_sdl.len() as u64));
+    group.bench_with_input(
+        BenchmarkId::from_parameter("large_sdl_limits"),
+        &large_sdl,
+        |b, input| {
+            b.iter(|| black_box(parse_with_options(black_box(input), limit_opts)));
+        },
+    );
     group.finish();
 }
 
 fn bench_print_and_roundtrip(c: &mut Criterion) {
     let medium_sdl = graphql::medium_sdl();
     let large_sdl = graphql::large_sdl();
+    let described_sdl = common::described_sdl();
 
     let intro_doc = parse(graphql::INTROSPECTION_QUERY)
         .into_result()
@@ -98,6 +129,9 @@ fn bench_print_and_roundtrip(c: &mut Criterion) {
         .expect("valid small SDL");
     let medium_sdl_doc = parse(&medium_sdl).into_result().expect("valid medium SDL");
     let large_sdl_doc = parse(&large_sdl).into_result().expect("valid large SDL");
+    let described_sdl_doc = parse(&described_sdl)
+        .into_result()
+        .expect("valid described SDL");
 
     let mut group = c.benchmark_group("print");
     group.throughput(Throughput::Bytes(graphql::INTROSPECTION_QUERY.len() as u64));
@@ -121,6 +155,11 @@ fn bench_print_and_roundtrip(c: &mut Criterion) {
     group.throughput(Throughput::Bytes(large_sdl.len() as u64));
     group.bench_function("pretty/large_sdl", |b| {
         b.iter(|| black_box(print_document(black_box(&large_sdl_doc))));
+    });
+
+    group.throughput(Throughput::Bytes(described_sdl.len() as u64));
+    group.bench_function("pretty/described_sdl", |b| {
+        b.iter(|| black_box(print_document(black_box(&described_sdl_doc))));
     });
     group.finish();
 
