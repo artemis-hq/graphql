@@ -9,10 +9,13 @@
 mod support;
 
 use std::hint::black_box;
-use std::mem::size_of_val;
+use std::mem::{size_of, size_of_val};
 
 use artemis_bench::alloc::{CountingAllocator, measure_allocs, print_alloc_table};
-use artemis_core::{ExecutionRequest, execute, execute_document, execute_incremental, subscribe};
+use artemis_core::{
+    ExecutionRequest, OwnedResolveContext, execute, execute_document, execute_incremental,
+    subscribe,
+};
 use artemis_parser::parse;
 
 use support::instrumentation_fixtures::{HookSets, build_schema};
@@ -52,6 +55,10 @@ fn main() {
             &schema,
             ExecutionRequest::new(small_query)
         ))
+    );
+    println!(
+        "  OwnedResolveContext   = {:>5} B",
+        size_of::<OwnedResolveContext<'_>>()
     );
 
     let hooks = HookSets::new();

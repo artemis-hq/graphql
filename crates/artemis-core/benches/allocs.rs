@@ -26,14 +26,22 @@ use artemis_dataloader::{DataLoader, LoaderRegistry};
 use artemis_parser::{Definition, parse};
 
 use support::core_fixtures::{
-    ItemBatchLoader, RegistryDispatcher, SMALL_FRAG_QUERY, build_dl_schema, deep_frag_query,
-    deep_plain_query, with_directive_decls,
+    ItemBatchLoader, OwnedDetailResolver, RegistryDispatcher, SMALL_FRAG_QUERY, build_dl_schema,
+    deep_frag_query, deep_plain_query, with_directive_decls,
 };
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
 
 fn build_list_schema(list_len: usize, with_detail: bool) -> Schema {
+    build_list_schema_with_mode(list_len, with_detail, false)
+}
+
+fn build_list_schema_with_mode(
+    list_len: usize,
+    with_detail: bool,
+    use_resolve_owned: bool,
+) -> Schema {
     let items: Vec<Value> = (0..i64::try_from(list_len).unwrap())
         .map(|i| {
             if with_detail {
@@ -76,20 +84,24 @@ fn build_list_schema(list_len: usize, with_detail: bool) -> Schema {
             Ok(Value::List((*items_arc).clone()))
         });
     if with_detail {
-        builder = builder.async_resolver("Item", "detail", |ctx| {
-            let id = ctx
-                .parent
-                .as_object()
-                .and_then(|o| o.get("id"))
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            async move {
-                Ok(Value::object([(
-                    "label",
-                    Value::String(format!("async-{id}")),
-                )]))
-            }
-        });
+        if use_resolve_owned {
+            builder = builder.resolver_impl("Item", "detail", OwnedDetailResolver);
+        } else {
+            builder = builder.async_resolver("Item", "detail", |ctx| {
+                let id = ctx
+                    .parent
+                    .as_object()
+                    .and_then(|o| o.get("id"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                async move {
+                    Ok(Value::object([(
+                        "label",
+                        Value::String(format!("async-{id}")),
+                    )]))
+                }
+            });
+        }
     }
     builder.build().expect("valid list schema")
 }
@@ -130,6 +142,7 @@ fn main() {
     let medium_schema = Schema::from_sdl(&medium_sdl).expect("valid medium schema");
     let list_schema = build_list_schema(100, false);
     let async_list_schema = build_list_schema(100, true);
+    let owned_async_list_schema = build_list_schema_with_mode(100, true, true);
 
     let dl_schema = build_dl_schema(100);
 
@@ -189,6 +202,13 @@ fn main() {
         })
     });
     rows.push(("execute list_100 async (601 fields)", 601, r));
+
+    let (_, r) = measure_allocs(|| {
+        rt.block_on(async {
+            black_box(execute_document(&owned_async_list_schema, &async_list_doc, &req).await)
+        })
+    });
+    rows.push(("execute list_100 resolve_owned (601 fields)", 601, r));
 
     // 1 root field + 100 * 2 item fields = 201 resolved fields
     let (_, r) = measure_allocs(|| {
