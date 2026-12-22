@@ -1491,14 +1491,14 @@ where
             .union(InstrumentationPhases::EXECUTE)
             .union(InstrumentationPhases::FIELD),
     ) {
-        return Box::pin(subscribe_instrumented(
+        return box_subscribe_instrumented(
             schema,
             request,
             masks,
             timeout_handoff,
             event_timeout,
             timer,
-        ))
+        )
         .await;
     }
     let mut tracker = TimedExecuteTracker::new_parsing(request.data.get::<Cancellation>());
@@ -1539,6 +1539,8 @@ where
                     timeout_handoff,
                 ));
             }
+            drop(timeout_handoff);
+            drop(timer);
             return execute_single_uninstrumented(&schema, &request, prepared, &mut tracker).await;
         }
         let has_fragments = !prepared.fragments.is_empty();
@@ -1633,6 +1635,29 @@ where
         runner,
         state: SubscriptionState::Created { source },
     }))
+}
+
+#[cold]
+#[inline(never)]
+fn box_subscribe_instrumented<'s, S>(
+    schema: S,
+    request: ExecutionRequest,
+    masks: PhaseMasks,
+    timeout_handoff: Option<StreamTimeoutHandoff>,
+    event_timeout: Option<Duration>,
+    timer: Option<Arc<dyn Timer>>,
+) -> BoxFuture<'s, BoxedStreamResult<'s>>
+where
+    S: Deref<Target = Schema> + Send + Sync + 's,
+{
+    Box::pin(subscribe_instrumented(
+        schema,
+        request,
+        masks,
+        timeout_handoff,
+        event_timeout,
+        timer,
+    ))
 }
 
 #[cold]

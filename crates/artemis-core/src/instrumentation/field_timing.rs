@@ -164,7 +164,7 @@ struct CompactSession {
 impl CompactSession {
     #[inline]
     fn intern(&mut self, s: &str) -> u32 {
-        if let Some(&id) = self.strings.get(s) {
+        if let Some(&id) = self.strings.get_str(s) {
             return id;
         }
         let id = u32::try_from(self.strings.len()).expect("timing string interner overflow");
@@ -179,7 +179,14 @@ impl CompactSession {
         self.path_segs.reserve(raw.path.len());
         for seg in raw.path {
             let compact = match seg {
-                PathSegment::Field(name) => CompactPathSeg::Field(self.intern(name)),
+                PathSegment::Field(name) => {
+                    let id = if name.as_str() == raw.field_name {
+                        field_name
+                    } else {
+                        self.intern(name)
+                    };
+                    CompactPathSeg::Field(id)
+                }
                 PathSegment::Index(idx) => CompactPathSeg::Index(*idx),
             };
             self.path_segs.push(compact);

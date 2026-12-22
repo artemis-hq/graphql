@@ -29,11 +29,19 @@ use artemis_parser::parse;
 use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_main};
 
 use support::core_fixtures::{
-    ItemBatchLoader, RegistryDispatcher, SMALL_FRAG_QUERY, build_dl_schema, deep_frag_query,
-    deep_plain_query, with_directive_decls,
+    ItemBatchLoader, OwnedDetailResolver, RegistryDispatcher, SMALL_FRAG_QUERY, build_dl_schema,
+    deep_frag_query, deep_plain_query, with_directive_decls,
 };
 
 fn build_exec_schema(list_len: usize, async_resolvers: bool) -> Schema {
+    build_exec_schema_with_mode(list_len, async_resolvers, false)
+}
+
+fn build_exec_schema_with_mode(
+    list_len: usize,
+    async_resolvers: bool,
+    use_resolve_owned: bool,
+) -> Schema {
     let sdl = r"
         type Query {
             items: [Item!]!
@@ -105,20 +113,24 @@ fn build_exec_schema(list_len: usize, async_resolvers: bool) -> Schema {
         .sync_resolver("Node", "mustNotBeNull", |_| Err(FieldError::new("boom")));
 
     if async_resolvers {
-        builder = builder.async_resolver("Item", "detail", |ctx| {
-            let id = ctx
-                .parent
-                .as_object()
-                .and_then(|o| o.get("id"))
-                .and_then(Value::as_i64)
-                .unwrap_or(0);
-            async move {
-                Ok(Value::object([(
-                    "label",
-                    Value::String(format!("async-{id}")),
-                )]))
-            }
-        });
+        if use_resolve_owned {
+            builder = builder.resolver_impl("Item", "detail", OwnedDetailResolver);
+        } else {
+            builder = builder.async_resolver("Item", "detail", |ctx| {
+                let id = ctx
+                    .parent
+                    .as_object()
+                    .and_then(|o| o.get("id"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                async move {
+                    Ok(Value::object([(
+                        "label",
+                        Value::String(format!("async-{id}")),
+                    )]))
+                }
+            });
+        }
     }
 
     builder.build().expect("valid exec schema")
@@ -223,6 +235,7 @@ fn bench_execution(c: &mut Criterion) {
 
     let sync_schema = build_exec_schema(100, false);
     let async_schema = build_exec_schema(100, true);
+    let owned_async_schema = build_exec_schema_with_mode(100, true, true);
     let medium_schema = Schema::from_sdl(&with_directive_decls(&graphql::medium_sdl())).unwrap();
 
     let list_doc = parse("{ items { id title score active detail { label } } }")
@@ -254,6 +267,14 @@ fn bench_execution(c: &mut Criterion) {
         b.iter(|| {
             rt.block_on(async {
                 black_box(execute_document(&async_schema, &list_doc, &req_no_val).await)
+            })
+        });
+    });
+
+    group.bench_function("list_100_resolve_owned", |b| {
+        b.iter(|| {
+            rt.block_on(async {
+                black_box(execute_document(&owned_async_schema, &list_doc, &req_no_val).await)
             })
         });
     });

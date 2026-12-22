@@ -1,5 +1,8 @@
 //! Zero-allocation borrowed introspection execution fast path.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
 use artemis_parser as ast;
 
 use super::compile::{CollectedField, collect_compiled_fields, with_sub_selection_sets};
@@ -77,9 +80,11 @@ pub(super) fn execute_root_type_introspection<'a>(
         ExecPath::Lazy(node) => *node,
         ExecPath::Active(buf) => PathNode::Saved(buf.as_borrowed_slice()),
     };
+    let mut cache = TypeRefCache::default();
     let res = execute_introspection_plan_node(
         ctx,
         &plan,
+        &mut cache,
         root_set,
         IntrospectionTarget::NamedType(td),
         path_node,
@@ -110,6 +115,21 @@ pub(super) struct CompiledIntroField<'a> {
     child_plan: Option<usize>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum TypeCacheKey<'a> {
+    Named(usize, usize),
+    Ref(usize, &'a TypeRef),
+}
+
+/// Per-execution memo table of pure `__Type` / `TypeRef` objects (stored as
+/// `SharedSlice` so repeated occurrences of `String!`, `ID!`, `Int!`, etc.
+/// across fields, arguments, and input fields share one allocation via
+/// `Arc::clone`).
+#[derive(Default)]
+pub(super) struct TypeRefCache<'a> {
+    map: HashMap<TypeCacheKey<'a>, Value>,
+}
+
 /// Flat arena of pre-compiled introspection selection sets for one `__schema` or
 /// `__type` execution. Eliminates per-object field-cache lookups, `Rc` refcount
 /// traffic, `schema.type_def("__Type")` lookups, `CompactStr::as_str()` UTF-8
@@ -117,6 +137,12 @@ pub(super) struct CompiledIntroField<'a> {
 pub(super) struct IntrospectionPlan<'a> {
     objs: IntroSchemaObjs<'a>,
     sets: Vec<Vec<CompiledIntroField<'a>>>,
+    cacheable_type: Vec<bool>,
+    /// Canonical `set_idx` for `NamedType` cache lookups: two cacheable
+    /// `__Type` sets with identical `(response_name, op)` lists produce
+    /// identical `NamedType` objects because `ofType` is always `null` on a
+    /// named type (regardless of `child_plan`).
+    named_type_canon: Vec<usize>,
     index: OrderedMap<(usize, u8), usize>,
 }
 
@@ -125,6 +151,8 @@ impl<'a> IntrospectionPlan<'a> {
         Self {
             objs,
             sets: Vec::with_capacity(12),
+            cacheable_type: Vec::with_capacity(12),
+            named_type_canon: Vec::with_capacity(12),
             index: OrderedMap::with_capacity(12),
         }
     }
@@ -145,17 +173,74 @@ impl<'a> IntrospectionPlan<'a> {
             }
             let slot_idx = self.sets.len();
             self.sets.push(Vec::new());
+            self.cacheable_type.push(false);
+            self.named_type_canon.push(slot_idx);
             self.index.push_unique(key, slot_idx);
             let fields = self.compile_fields(ctx, obj_kind, selection_sets);
+            let cacheable = self.is_cacheable_type_set(obj_kind, &fields);
+            self.cacheable_type[slot_idx] = cacheable;
+            if cacheable {
+                self.named_type_canon[slot_idx] = self.find_named_type_canon(slot_idx, &fields);
+            }
             self.sets[slot_idx] = fields;
             slot_idx
         } else {
             let slot_idx = self.sets.len();
             self.sets.push(Vec::new());
+            self.cacheable_type.push(false);
+            self.named_type_canon.push(slot_idx);
             let fields = self.compile_fields(ctx, obj_kind, selection_sets);
+            let cacheable = self.is_cacheable_type_set(obj_kind, &fields);
+            self.cacheable_type[slot_idx] = cacheable;
+            if cacheable {
+                self.named_type_canon[slot_idx] = self.find_named_type_canon(slot_idx, &fields);
+            }
             self.sets[slot_idx] = fields;
             slot_idx
         }
+    }
+
+    fn find_named_type_canon(&self, slot_idx: usize, fields: &[CompiledIntroField<'a>]) -> usize {
+        for (idx, existing) in self.sets.iter().enumerate() {
+            if idx == slot_idx || !self.cacheable_type[idx] || existing.len() != fields.len() {
+                continue;
+            }
+            if existing
+                .iter()
+                .zip(fields)
+                .all(|(a, b)| a.response_name == b.response_name && a.op == b.op)
+            {
+                return self.named_type_canon[idx];
+            }
+        }
+        slot_idx
+    }
+
+    fn is_cacheable_type_set(
+        &self,
+        obj_kind: IntroObjKind,
+        fields: &[CompiledIntroField<'a>],
+    ) -> bool {
+        if obj_kind != IntroObjKind::Type
+            || fields.is_empty()
+            || fields.len() > crate::map::INDEX_THRESHOLD
+        {
+            return false;
+        }
+        fields.iter().all(|cf| {
+            matches!(cf.include_deprecated, IncludeDeprecatedPlan::Static(_))
+                && match cf.op {
+                    IntroFieldOp::Typename(_) | IntroFieldOp::TypeKind => true,
+                    IntroFieldOp::TypeName
+                    | IntroFieldOp::TypeDescription
+                    | IntroFieldOp::TypeSpecifiedByUrl
+                    | IntroFieldOp::TypeIsOneOf => !cf.is_non_null,
+                    IntroFieldOp::TypeOfType => {
+                        !cf.is_non_null && cf.child_plan.is_none_or(|c| self.cacheable_type[c])
+                    }
+                    _ => false,
+                }
+        })
     }
 
     pub(super) fn compile_fields(
@@ -271,9 +356,11 @@ pub(super) fn finish_intro_child(
 }
 
 #[inline]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn exec_intro_list<'a, I>(
     ctx: &'a ExecCtx<'a>,
     plan: &IntrospectionPlan<'a>,
+    cache: &mut TypeRefCache<'a>,
     child_set: usize,
     is_non_null: bool,
     path: PathNode<'_, 'a>,
@@ -287,7 +374,8 @@ where
     let mut list_bubbled = false;
     for (idx, child_target) in iter.enumerate() {
         let elem_path = PathNode::Index(&path, idx);
-        match execute_introspection_plan_node(ctx, plan, child_set, child_target, elem_path) {
+        match execute_introspection_plan_node(ctx, plan, cache, child_set, child_target, elem_path)
+        {
             Ok(v) => list_out.push(v),
             Err(NullBubble) => list_bubbled = true,
         }
@@ -307,10 +395,32 @@ where
 pub(super) fn execute_introspection_plan_node<'a>(
     ctx: &'a ExecCtx<'a>,
     plan: &IntrospectionPlan<'a>,
+    cache: &mut TypeRefCache<'a>,
     set_idx: usize,
     target: IntrospectionTarget<'a>,
     path: PathNode<'_, 'a>,
 ) -> Result<Value, NullBubble> {
+    let cache_key = if plan.cacheable_type[set_idx] {
+        match target {
+            IntrospectionTarget::NamedType(td) => Some(TypeCacheKey::Named(
+                plan.named_type_canon[set_idx],
+                std::ptr::from_ref(td) as usize,
+            )),
+            IntrospectionTarget::TypeRef(ty) => Some(TypeCacheKey::Ref(set_idx, ty)),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if let Some(key) = cache_key {
+        if let Some(cached) = cache.map.get(&key) {
+            return Ok(cached.clone());
+        }
+        return Ok(build_cached_type_object(
+            ctx, plan, cache, set_idx, target, path, key,
+        ));
+    }
+
     let fields = &plan.sets[set_idx];
     let mut entries: Vec<(String, Value)> = Vec::with_capacity(fields.len());
     let mut bubbled = false;
@@ -349,6 +459,7 @@ pub(super) fn execute_introspection_plan_node<'a>(
                 exec_intro_list(
                     ctx,
                     plan,
+                    cache,
                     child_set,
                     cf.is_non_null,
                     field_path,
@@ -369,6 +480,7 @@ pub(super) fn execute_introspection_plan_node<'a>(
                         execute_introspection_plan_node(
                             ctx,
                             plan,
+                            cache,
                             child_set,
                             IntrospectionTarget::NamedType(td),
                             field_path,
@@ -390,6 +502,7 @@ pub(super) fn execute_introspection_plan_node<'a>(
                         execute_introspection_plan_node(
                             ctx,
                             plan,
+                            cache,
                             child_set,
                             IntrospectionTarget::NamedType(td),
                             field_path,
@@ -411,6 +524,7 @@ pub(super) fn execute_introspection_plan_node<'a>(
                         execute_introspection_plan_node(
                             ctx,
                             plan,
+                            cache,
                             child_set,
                             IntrospectionTarget::NamedType(td),
                             field_path,
@@ -437,6 +551,7 @@ pub(super) fn execute_introspection_plan_node<'a>(
                 exec_intro_list(
                     ctx,
                     plan,
+                    cache,
                     child_set,
                     cf.is_non_null,
                     field_path,
@@ -461,7 +576,9 @@ pub(super) fn execute_introspection_plan_node<'a>(
                     && let Some(next) = IntrospectionTarget::from_type_ref(ctx.schema, inner)
                 {
                     finish_intro_child(
-                        execute_introspection_plan_node(ctx, plan, child_set, next, field_path),
+                        execute_introspection_plan_node(
+                            ctx, plan, cache, child_set, next, field_path,
+                        ),
                         cf.is_non_null,
                     )
                 } else {
@@ -506,6 +623,7 @@ pub(super) fn execute_introspection_plan_node<'a>(
                         exec_intro_list(
                             ctx,
                             plan,
+                            cache,
                             child_set,
                             cf.is_non_null,
                             field_path,
@@ -528,6 +646,7 @@ pub(super) fn execute_introspection_plan_node<'a>(
                         exec_intro_list(
                             ctx,
                             plan,
+                            cache,
                             child_set,
                             cf.is_non_null,
                             field_path,
@@ -546,6 +665,7 @@ pub(super) fn execute_introspection_plan_node<'a>(
                     (TypeDef::Object(o), Some(child_set)) => exec_intro_list(
                         ctx,
                         plan,
+                        cache,
                         child_set,
                         cf.is_non_null,
                         field_path,
@@ -558,6 +678,7 @@ pub(super) fn execute_introspection_plan_node<'a>(
                     (TypeDef::Interface(i), Some(child_set)) => exec_intro_list(
                         ctx,
                         plan,
+                        cache,
                         child_set,
                         cf.is_non_null,
                         field_path,
@@ -578,6 +699,7 @@ pub(super) fn execute_introspection_plan_node<'a>(
                     exec_intro_list(
                         ctx,
                         plan,
+                        cache,
                         child_set,
                         cf.is_non_null,
                         field_path,
@@ -603,6 +725,7 @@ pub(super) fn execute_introspection_plan_node<'a>(
                     exec_intro_list(
                         ctx,
                         plan,
+                        cache,
                         child_set,
                         cf.is_non_null,
                         field_path,
@@ -629,6 +752,7 @@ pub(super) fn execute_introspection_plan_node<'a>(
                     exec_intro_list(
                         ctx,
                         plan,
+                        cache,
                         child_set,
                         cf.is_non_null,
                         field_path,
@@ -669,6 +793,7 @@ pub(super) fn execute_introspection_plan_node<'a>(
                     exec_intro_list(
                         ctx,
                         plan,
+                        cache,
                         child_set,
                         cf.is_non_null,
                         field_path,
@@ -686,7 +811,9 @@ pub(super) fn execute_introspection_plan_node<'a>(
                     cf.child_plan,
                 ) {
                     finish_intro_child(
-                        execute_introspection_plan_node(ctx, plan, child_set, next, field_path),
+                        execute_introspection_plan_node(
+                            ctx, plan, cache, child_set, next, field_path,
+                        ),
                         cf.is_non_null,
                     )
                 } else {
@@ -716,7 +843,9 @@ pub(super) fn execute_introspection_plan_node<'a>(
                     cf.child_plan,
                 ) {
                     finish_intro_child(
-                        execute_introspection_plan_node(ctx, plan, child_set, next, field_path),
+                        execute_introspection_plan_node(
+                            ctx, plan, cache, child_set, next, field_path,
+                        ),
                         cf.is_non_null,
                     )
                 } else {
@@ -793,6 +922,7 @@ pub(super) fn execute_introspection_plan_node<'a>(
                     exec_intro_list(
                         ctx,
                         plan,
+                        cache,
                         child_set,
                         cf.is_non_null,
                         field_path,
@@ -851,5 +981,171 @@ pub(super) fn execute_introspection_plan_node<'a>(
         Err(NullBubble)
     } else {
         Ok(Value::Object(OrderedMap::from_unique_entries(entries)))
+    }
+}
+
+/// Build, memoize, and return a pure `__Type` / `TypeRef` object directly as a
+/// single `Arc<[(String, Value)]>` (`SharedSlice`) with no intermediate `Vec`.
+fn build_cached_type_object<'a>(
+    ctx: &'a ExecCtx<'a>,
+    plan: &IntrospectionPlan<'a>,
+    cache: &mut TypeRefCache<'a>,
+    set_idx: usize,
+    target: IntrospectionTarget<'a>,
+    path: PathNode<'_, 'a>,
+    key: TypeCacheKey<'a>,
+) -> Value {
+    let fields = &plan.sets[set_idx];
+    let entries: Arc<[(String, Value)]> = fields
+        .iter()
+        .map(|cf| {
+            let val = match (target, cf.op) {
+                (_, IntroFieldOp::Typename(tname)) => Value::String(tname.to_owned()),
+                (IntrospectionTarget::TypeRef(ty), IntroFieldOp::TypeKind) => match ty {
+                    TypeRef::List(_) => Value::Enum("LIST".to_owned()),
+                    TypeRef::NonNull(_) => Value::Enum("NON_NULL".to_owned()),
+                    TypeRef::Named(_) => Value::Null,
+                },
+                (IntrospectionTarget::TypeRef(ty), IntroFieldOp::TypeOfType) => {
+                    if let (TypeRef::List(inner) | TypeRef::NonNull(inner), Some(child_set)) =
+                        (ty, cf.child_plan)
+                        && let Some(next) = IntrospectionTarget::from_type_ref(ctx.schema, inner)
+                    {
+                        let field_path = PathNode::Field(&path, cf.response_name);
+                        execute_introspection_plan_node(
+                            ctx, plan, cache, child_set, next, field_path,
+                        )
+                        .unwrap_or(Value::Null)
+                    } else {
+                        Value::Null
+                    }
+                }
+                (IntrospectionTarget::NamedType(ty), IntroFieldOp::TypeKind) => {
+                    Value::Enum(ty.kind_name().to_owned())
+                }
+                (IntrospectionTarget::NamedType(ty), IntroFieldOp::TypeName) => {
+                    Value::String(ty.name().to_owned())
+                }
+                (IntrospectionTarget::NamedType(ty), IntroFieldOp::TypeDescription) => ty
+                    .description()
+                    .map_or(Value::Null, |d| Value::String(d.to_owned())),
+                (
+                    IntrospectionTarget::NamedType(TypeDef::Scalar(s)),
+                    IntroFieldOp::TypeSpecifiedByUrl,
+                ) => s
+                    .specified_by_url
+                    .as_ref()
+                    .map_or(Value::Null, |u| Value::String(u.clone())),
+                (
+                    IntrospectionTarget::NamedType(TypeDef::InputObject(io)),
+                    IntroFieldOp::TypeIsOneOf,
+                ) => Value::Boolean(io.is_one_of),
+                _ => Value::Null,
+            };
+            (cf.response_name.to_owned(), val)
+        })
+        .collect();
+    let len = entries.len();
+    debug_assert!(len <= crate::map::INDEX_THRESHOLD);
+    #[expect(clippy::cast_possible_truncation)]
+    let obj = Value::Object(OrderedMap::from_shared_slice(entries, 0, len as u32));
+    if cache.map.capacity() == 0 {
+        cache.map.reserve(128);
+    }
+    cache.map.insert(key, obj.clone());
+    obj
+}
+
+#[cfg(test)]
+mod type_ref_cache_tests {
+    use crate::{ExecutionRequest, Schema, execute};
+
+    #[tokio::test]
+    async fn introspection_type_ref_cache_handles_aliases_depths_and_dynamic_args() {
+        let schema = Schema::from_sdl(
+            r"
+            type Query {
+                a: String!
+                b: String!
+                c: [String!]!
+                d: [[String!]!]!
+            }
+            ",
+        )
+        .unwrap();
+
+        let query = r#"
+            query($inc: Boolean) {
+                __schema { types { name fields(includeDeprecated: $inc) { name type { ...TR } } } }
+                qType: __type(name: "Query") {
+                    kind name
+                    fields {
+                        name
+                        t: type { k: kind n: name inner: ofType { k: kind n: name inner: ofType { k: kind n: name } } }
+                    }
+                }
+            }
+            fragment TR on __Type {
+                kind name
+                ofType { kind name ofType { kind name ofType { kind name ofType { kind name } } } }
+            }
+        "#;
+
+        let resp = execute(&schema, ExecutionRequest::new(query)).await;
+        assert!(resp.errors.is_empty(), "errors: {:?}", resp.errors);
+        let data = resp
+            .data
+            .as_ref()
+            .and_then(crate::Value::as_object)
+            .unwrap();
+        let q_fields = data
+            .get("qType")
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .get("fields")
+            .unwrap()
+            .as_list()
+            .unwrap();
+        assert_eq!(q_fields.len(), 4);
+        // `a` and `b` both resolve to NON_NULL -> SCALAR String
+        assert_eq!(
+            q_fields[0].as_object().unwrap().get("t"),
+            q_fields[1].as_object().unwrap().get("t")
+        );
+        // `d` is NON_NULL(LIST(NON_NULL(LIST(NON_NULL(String))))) — verify full depth
+        let schema_types = data
+            .get("__schema")
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .get("types")
+            .unwrap()
+            .as_list()
+            .unwrap();
+        let query_obj = schema_types
+            .iter()
+            .find(|t| {
+                t.as_object().and_then(|o| o.get("name")) == Some(&crate::Value::from("Query"))
+            })
+            .unwrap()
+            .as_object()
+            .unwrap();
+        let d_type = query_obj
+            .get("fields")
+            .unwrap()
+            .as_list()
+            .unwrap()
+            .iter()
+            .find(|f| f.as_object().and_then(|o| o.get("name")) == Some(&crate::Value::from("d")))
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .get("type")
+            .unwrap();
+        assert_eq!(
+            d_type.to_json_string(),
+            r#"{"kind":"NON_NULL","name":null,"ofType":{"kind":"LIST","name":null,"ofType":{"kind":"NON_NULL","name":null,"ofType":{"kind":"LIST","name":null,"ofType":{"kind":"NON_NULL","name":null}}}}}"#
+        );
     }
 }

@@ -59,11 +59,11 @@ impl Value {
                 Self::List(items.iter().map(Self::from_json_ref).collect())
             }
             serde_json::Value::Object(map) => {
-                let mut out = OrderedMap::with_capacity(map.len());
+                let mut entries = Vec::with_capacity(map.len());
                 for (k, v) in map {
-                    out.insert(k.clone(), Self::from_json_ref(v));
+                    entries.push((k.clone(), Self::from_json_ref(v)));
                 }
-                Self::Object(out)
+                Self::Object(OrderedMap::from_unique_entries(entries))
             }
         }
     }
@@ -80,11 +80,11 @@ impl From<serde_json::Value> for Value {
                 Self::List(items.into_iter().map(Self::from).collect())
             }
             serde_json::Value::Object(map) => {
-                let mut out = OrderedMap::with_capacity(map.len());
+                let mut entries = Vec::with_capacity(map.len());
                 for (k, v) in map {
-                    out.insert(k, Self::from(v));
+                    entries.push((k, Self::from(v)));
                 }
-                Self::Object(out)
+                Self::Object(OrderedMap::from_unique_entries(entries))
             }
         }
     }

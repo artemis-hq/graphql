@@ -791,12 +791,20 @@ pub(super) enum DetachedBatchOutcome {
     Cancelled,
 }
 
+/// Dynamic future type for a detached async field resolver.
+pub(super) type DetachedResolveFut<'a> =
+    dyn std::future::Future<Output = Result<ResolvedValue, crate::error::FieldError>> + Send + 'a;
+
+/// Dynamic future type for an async list item completion.
+pub(super) type ItemOutcomeFut<'a> =
+    dyn std::future::Future<Output = Result<Value, NullBubble>> + Send + 'a;
+
 /// Pending detached + boxed work accumulated while completing a list of objects.
 struct DetachedListWork<'a> {
     items: Vec<Value>,
     bubbled: bool,
     item_non_null: bool,
-    detached_futs: Vec<BoxFuture<'a, Result<ResolvedValue, crate::error::FieldError>>>,
+    detached_futs: JoinAll<DetachedResolveFut<'a>>,
     detached_meta: Vec<PendingListDetached<'a>>,
     pending_slots: Vec<usize>,
     pending_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>>,
@@ -940,7 +948,7 @@ fn complete_object_list_step<'a>(
     // no custom resolver and no instrumentation exist in this subtree,
     // downgrade an outer `ActivePathBuf` to a zero-overhead lazy path so
     // sibling leaf fields never push/pop strings.
-    let mut list_active_buf = if len > 1 && has_custom {
+    let mut list_active_buf = if len > 1 && (has_custom || list_has_field_work) {
         match path {
             ExecPath::Lazy(node) => Some(ActivePathBuf::from_path_node(*node)),
             ExecPath::Active(_) => None,
@@ -1144,8 +1152,7 @@ fn complete_owned_hybrid_object_list<'a>(
     let local = meta.local;
     let len = items.len();
     let mut bubbled = false;
-    let mut detached_futs: Vec<BoxFuture<'a, Result<ResolvedValue, crate::error::FieldError>>> =
-        Vec::new();
+    let mut detached_futs: JoinAll<DetachedResolveFut<'a>> = JoinAll::empty();
     let mut detached_meta: Vec<PendingListDetached<'a>> = Vec::new();
     let mut pending_slots: Vec<usize> = Vec::new();
     let mut pending_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>> = Vec::new();
@@ -1952,8 +1959,7 @@ fn complete_borrowed_object_list<'a>(
     let mut bubbled = false;
     let mut pending_slots: Vec<usize> = Vec::new();
     let mut pending_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>> = Vec::new();
-    let mut detached_futs: Vec<BoxFuture<'a, Result<ResolvedValue, crate::error::FieldError>>> =
-        Vec::new();
+    let mut detached_futs: JoinAll<DetachedResolveFut<'a>> = JoinAll::empty();
     let mut detached_meta: Vec<PendingListDetached<'a>> = Vec::new();
 
     for (idx, item) in items_slice.iter().enumerate() {
@@ -2227,7 +2233,7 @@ pub(super) async fn run_single_detached_item<'a>(
 /// `on_item(list_idx, outcome)` for each finished item.
 pub(super) async fn run_pure_detached_items<'a, F>(
     ctx: &'a ExecCtx<'a>,
-    mut detached_futs: Vec<BoxFuture<'a, Result<ResolvedValue, crate::error::FieldError>>>,
+    detached_futs: JoinAll<DetachedResolveFut<'a>>,
     mut detached_meta: Vec<PendingListDetached<'a>>,
     mut on_item: F,
 ) -> DetachedBatchOutcome
@@ -2235,11 +2241,7 @@ where
     F: FnMut(usize, Result<Value, NullBubble>),
 {
     let mut phase = DetachedStagePhase::AwaitingStage1;
-    let resolved = if detached_futs.len() == 1 {
-        vec![detached_futs.pop().expect("len == 1").await]
-    } else {
-        JoinAll::new(detached_futs).await
-    };
+    let resolved = detached_futs.await;
 
     let stage1_ev = if ctx.is_cancelled() {
         DetachedStageEvent::CancelledObserved
@@ -2260,7 +2262,7 @@ where
 
     let total_detached = detached_meta.len();
     let mut child_meta: Vec<(usize, OrderedMap<String, Value>, bool, usize)> = Vec::new();
-    let mut child_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>> = Vec::new();
+    let mut child_futs: JoinAll<ItemOutcomeFut<'a>> = JoinAll::empty();
     let mut shared_path_buf: Option<ActivePathBuf<'a>> = None;
 
     for (i, (meta, res)) in detached_meta.drain(..).zip(resolved).enumerate() {
@@ -2310,7 +2312,7 @@ where
         }
     }
 
-    let child_outcomes = JoinAll::new(child_futs).await;
+    let child_outcomes = child_futs.await;
     let done_ev = if ctx.is_cancelled() {
         DetachedStageEvent::CancelledObserved
     } else {
@@ -2343,16 +2345,19 @@ where
 #[inline(never)]
 pub(super) fn merge_detached_and_pending_in_index_order<'a>(
     ctx: &'a ExecCtx<'a>,
-    detached_futs: Vec<BoxFuture<'a, Result<ResolvedValue, crate::error::FieldError>>>,
+    detached_futs: JoinAll<DetachedResolveFut<'a>>,
     detached_meta: Vec<PendingListDetached<'a>>,
     pending_slots: Vec<usize>,
     pending_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>>,
-) -> (Vec<usize>, Vec<BoxFuture<'a, Result<Value, NullBubble>>>) {
+) -> (Vec<usize>, JoinAll<ItemOutcomeFut<'a>>) {
     let total = detached_futs.len() + pending_futs.len();
     let mut merged_slots = Vec::with_capacity(total);
-    let mut merged_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>> = Vec::with_capacity(total);
+    let mut merged_futs: JoinAll<ItemOutcomeFut<'a>> = JoinAll::with_capacity(total);
 
-    let mut det_iter = detached_meta.into_iter().zip(detached_futs).peekable();
+    let mut det_iter = detached_meta
+        .into_iter()
+        .zip(detached_futs.into_futures())
+        .peekable();
     let mut pen_iter = pending_slots.into_iter().zip(pending_futs).peekable();
 
     while det_iter.peek().is_some() || pen_iter.peek().is_some() {
@@ -2403,7 +2408,7 @@ fn finalize_list_mixed_detached<'a>(
     );
 
     StepResult::Pending(Box::pin(async move {
-        let completed = JoinAll::new(merged_futs).await;
+        let completed = merged_futs.await;
         if ctx.is_cancelled() {
             return Err(NullBubble);
         }
