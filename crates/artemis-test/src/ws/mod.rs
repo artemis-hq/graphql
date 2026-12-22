@@ -31,7 +31,7 @@
 //! });
 //! ```
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
@@ -42,14 +42,16 @@ use std::task::{Context, Poll, Waker};
 use artemis_axum::ws::GraphQLWs;
 use artemis_core::Value;
 use artemis_core::json::{self, TopLevel};
-use axum::extract::ws::{CloseFrame, Message};
+use axum::extract::ws::{CloseFrame, Message, Utf8Bytes};
 use futures_core::Stream;
 use futures_sink::Sink;
 
-use crate::decode::{error_from_value, response_from_value};
+use crate::decode::{error_from_value, response_from_json, response_from_value};
 use crate::response::TestResponse;
 
 mod check;
+
+use check::{FastMap, ServerMeta, ServerOpKind};
 
 /// Endpoint liveness of the in-memory WebSocket (spec/WsSocket.tla).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -213,7 +215,7 @@ impl ViolationState {
 #[derive(Default)]
 struct Shared {
     to_server: VecDeque<Message>,
-    to_client: VecDeque<Message>,
+    to_client: VecDeque<(Message, ServerMeta)>,
     endpoints: SocketEndpoints,
     server_reader: Option<Waker>,
     client_reader: Option<Waker>,
@@ -227,12 +229,12 @@ struct Shared {
     violation: ViolationState,
     /// Active (not yet completed, errored, or cancelled) subscription count
     /// per operation id.
-    subscribed: HashMap<String, usize>,
+    subscribed: FastMap<String, usize>,
 }
 
 impl Shared {
-    fn push_to_client(&mut self, message: Message) {
-        self.to_client.push_back(message);
+    fn push_to_client(&mut self, message: Message, meta: ServerMeta) {
+        self.to_client.push_back((message, meta));
         self.sent += 1;
         if let Some(w) = self.client_reader.take() {
             w.wake();
@@ -278,7 +280,10 @@ impl Stream for ServerEnd {
                 && !answering
                 && s.checker.answers_peer_close()
             {
-                s.push_to_client(Message::Close(frame.clone().map(answer)));
+                s.push_to_client(
+                    Message::Close(frame.clone().map(answer)),
+                    ServerMeta::default(),
+                );
             }
             return Poll::Ready(Some(Ok(m)));
         }
@@ -307,17 +312,21 @@ impl Sink<Message> for ServerEnd {
         if s.endpoints.client_gone() {
             return Err(Gone);
         }
-        if let Err(e) = s.checker.write(&item) {
-            let at = s.sent;
-            let checker = &s.checker;
-            s.violation.record(at, || {
-                format!(
-                    "graphql-transport-ws violation by the server: {e}\n{}",
-                    checker.transcript()
-                )
-            });
-        }
-        s.push_to_client(item);
+        let meta = match s.checker.write(&item) {
+            Ok(meta) => meta,
+            Err(e) => {
+                let at = s.sent;
+                let checker = &s.checker;
+                s.violation.record(at, || {
+                    format!(
+                        "graphql-transport-ws violation by the server: {e}\n{}",
+                        checker.transcript()
+                    )
+                });
+                ServerMeta::default()
+            }
+        };
+        s.push_to_client(item, meta);
         Ok(())
     }
 
@@ -423,12 +432,8 @@ fn parse_op_message(text: &str) -> Option<(Option<String>, ParsedOpMsg)> {
 }
 
 struct Stashed {
-    message: WsMessage,
-    /// Operation id of `message`, if it is a per-operation message.
-    id: Option<String>,
-    /// Already-parsed operation message (so `next_for` never parses a
-    /// stashed message twice).
-    parsed: Option<ParsedOpMsg>,
+    raw: Message,
+    meta: ServerMeta,
 }
 
 /// Arrival-order buffer of stashed messages with per-operation-id index.
@@ -445,7 +450,7 @@ struct WsStash {
     /// Live (`Some`) entries currently in `slots`.
     count: usize,
     /// Per-operation-id queue of sequence numbers into `slots`.
-    by_id: HashMap<String, VecDeque<usize>>,
+    by_id: FastMap<String, VecDeque<usize>>,
 }
 
 impl WsStash {
@@ -453,23 +458,32 @@ impl WsStash {
         self.count
     }
 
-    fn push(&mut self, message: WsMessage, id: Option<String>, parsed: Option<ParsedOpMsg>) {
+    fn push(&mut self, raw: Message, meta: ServerMeta, id: Option<&str>) {
         let seq = self.head + self.slots.len();
-        if let Some(id_str) = id.as_deref() {
-            if let Some(queue) = self.by_id.get_mut(id_str) {
-                queue.push_back(seq);
-            } else {
-                let mut queue = VecDeque::new();
-                queue.push_back(seq);
-                self.by_id.insert(id_str.to_owned(), queue);
-            }
+        if let Some(id_str) = id {
+            self.index_id(id_str, seq);
         }
-        self.slots.push_back(Some(Stashed {
-            message,
-            id,
-            parsed,
-        }));
+        self.slots.push_back(Some(Stashed { raw, meta }));
         self.count += 1;
+    }
+
+    fn push_indexed(&mut self, raw: Message, meta: ServerMeta, id_range: (usize, usize)) {
+        let seq = self.head + self.slots.len();
+        if let Message::Text(text) = &raw {
+            self.index_id(&text.as_str()[id_range.0..id_range.1], seq);
+        }
+        self.slots.push_back(Some(Stashed { raw, meta }));
+        self.count += 1;
+    }
+
+    fn index_id(&mut self, id_str: &str, seq: usize) {
+        if let Some(queue) = self.by_id.get_mut(id_str) {
+            queue.push_back(seq);
+        } else {
+            let mut queue = VecDeque::new();
+            queue.push_back(seq);
+            self.by_id.insert(id_str.to_owned(), queue);
+        }
     }
 
     fn pop_front(&mut self) -> Option<Stashed> {
@@ -627,20 +641,24 @@ impl WsClient {
         }
     }
 
-    fn observe_received(&self, msg: &WsMessage, parsed: Option<(&str, &ParsedOpMsg)>) {
-        if let Some((id, parsed)) = parsed {
-            if matches!(parsed, ParsedOpMsg::Complete | ParsedOpMsg::Error(_)) {
-                lock(&self.socket).finish_op(id);
+    fn observe_received_raw(&self, raw: &Message, meta: ServerMeta) {
+        let Message::Text(text) = raw else {
+            return;
+        };
+        if let Some(kind) = meta.kind {
+            if matches!(kind, ServerOpKind::Complete | ServerOpKind::Error) {
+                if let Some((s, e)) = meta.id {
+                    lock(&self.socket).finish_op(&text.as_str()[s..e]);
+                } else if let Some((Some(id), _)) = parse_op_message(text.as_str()) {
+                    lock(&self.socket).finish_op(&id);
+                }
             }
             return;
         }
-        let WsMessage::Text(text) = msg else {
-            return;
-        };
         if lock(&self.socket).subscribed.is_empty() {
             return;
         }
-        if let Some((Some(id), parsed)) = parse_op_message(text)
+        if let Some((Some(id), parsed)) = parse_op_message(text.as_str())
             && matches!(parsed, ParsedOpMsg::Complete | ParsedOpMsg::Error(_))
         {
             lock(&self.socket).finish_op(&id);
@@ -662,26 +680,24 @@ impl WsClient {
 
     async fn recv_at(&mut self, location: &std::panic::Location<'_>) -> Option<WsMessage> {
         if let Some(stashed) = self.stash.pop_front() {
-            self.observe_received(
-                &stashed.message,
-                stashed.id.as_deref().zip(stashed.parsed.as_ref()),
-            );
-            return Some(stashed.message);
+            self.observe_received_raw(&stashed.raw, stashed.meta);
+            return Some(convert(stashed.raw));
         }
-        let msg = std::future::poll_fn(|cx| self.poll_socket_at(cx, Some(location))).await?;
-        self.observe_received(&msg, None);
-        Some(msg)
+        let (raw, meta) =
+            std::future::poll_fn(|cx| self.poll_socket_at(cx, Some(location))).await?;
+        self.observe_received_raw(&raw, meta);
+        Some(convert(raw))
     }
 
-    /// Take the next message off the socket, checking it.
+    /// Take the next raw message off the socket, checking it.
     #[track_caller]
     fn poll_socket_at(
         &mut self,
         cx: &mut Context<'_>,
         location: Option<&std::panic::Location<'_>>,
-    ) -> Poll<Option<WsMessage>> {
+    ) -> Poll<Option<(Message, ServerMeta)>> {
         let mut s = lock(&self.socket);
-        if let Some(m) = s.to_client.pop_front() {
+        if let Some(entry) = s.to_client.pop_front() {
             let index = self.received;
             self.received += 1;
             if let Some(violation) = s.violation.take_at(index) {
@@ -691,7 +707,7 @@ impl WsClient {
                     None => panic!("{violation}"),
                 }
             }
-            return Poll::Ready(Some(convert(m)));
+            return Poll::Ready(Some(entry));
         }
         if s.endpoints.server_gone() {
             return Poll::Ready(None);
@@ -708,16 +724,13 @@ impl WsClient {
     #[track_caller]
     pub fn try_recv(&mut self) -> Option<WsMessage> {
         if let Some(stashed) = self.stash.pop_front() {
-            self.observe_received(
-                &stashed.message,
-                stashed.id.as_deref().zip(stashed.parsed.as_ref()),
-            );
-            return Some(stashed.message);
+            self.observe_received_raw(&stashed.raw, stashed.meta);
+            return Some(convert(stashed.raw));
         }
         match self.poll_socket_at(&mut Context::from_waker(Waker::noop()), None) {
-            Poll::Ready(Some(m)) => {
-                self.observe_received(&m, None);
-                Some(m)
+            Poll::Ready(Some((raw, meta))) => {
+                self.observe_received_raw(&raw, meta);
+                Some(convert(raw))
             }
             Poll::Ready(None) | Poll::Pending => None,
         }
@@ -757,8 +770,16 @@ impl WsClient {
         let payload = payload.map(str::to_owned);
         async move {
             match payload {
-                Some(p) => self.send(&format!(r#"{{"type":"connection_init","payload":{p}}}"#)),
-                None => self.send(r#"{"type":"connection_init"}"#),
+                Some(p) => {
+                    let mut out = String::with_capacity(p.len() + 36);
+                    out.push_str(r#"{"type":"connection_init","payload":"#);
+                    out.push_str(&p);
+                    out.push('}');
+                    self.send_message(Message::Text(out.into()));
+                }
+                None => self.send_message(Message::Text(Utf8Bytes::from_static(
+                    r#"{"type":"connection_init"}"#,
+                ))),
             }
             self.recv_text_at(location).await
         }
@@ -771,22 +792,26 @@ impl WsClient {
 
     /// Send `subscribe` with variables (a JSON object).
     pub fn subscribe_with(&self, id: &str, query: &str, variables: Option<Value>) {
-        let mut payload = vec![("query", Value::from(query))];
+        let mut out = String::with_capacity(id.len() + query.len() + 48);
+        out.push_str(r#"{"id":"#);
+        write_json_str(&mut out, id);
+        out.push_str(r#","type":"subscribe","payload":{"query":"#);
+        write_json_str(&mut out, query);
         if let Some(v) = variables {
-            payload.push(("variables", v));
+            out.push_str(r#","variables":"#);
+            v.write_json(&mut out);
         }
-        let message = Value::object([
-            ("id", Value::from(id)),
-            ("type", Value::from("subscribe")),
-            ("payload", Value::object(payload)),
-        ]);
-        self.send(&message.to_json_string());
+        out.push_str("}}");
+        self.send_message(Message::Text(out.into()));
     }
 
     /// Send `complete` for operation `id` (cancel it).
     pub fn complete(&self, id: &str) {
-        let message = Value::object([("id", Value::from(id)), ("type", Value::from("complete"))]);
-        self.send(&message.to_json_string());
+        let mut out = String::with_capacity(id.len() + 32);
+        out.push_str(r#"{"id":"#);
+        write_json_str(&mut out, id);
+        out.push_str(r#","type":"complete"}"#);
+        self.send_message(Message::Text(out.into()));
     }
 
     /// The `next` payloads of operation `id` until its `complete`. Messages
@@ -852,71 +877,116 @@ impl WsClient {
         location: &std::panic::Location<'_>,
     ) -> Result<Option<TestResponse>, OperationError> {
         loop {
-            let (message, parsed) = if let Some(stashed) = self.stash.pop_for(id) {
-                (stashed.message, stashed.parsed)
+            let (raw, meta) = if let Some(stashed) = self.stash.pop_for(id) {
+                (stashed.raw, stashed.meta)
             } else {
-                let Some(message) =
+                let Some(entry) =
                     std::future::poll_fn(|cx| self.poll_socket_at(cx, Some(location))).await
                 else {
                     return Err(OperationError::Closed(self.close_frame.clone()));
                 };
-                (message, None)
+                entry
             };
-            let WsMessage::Text(text) = &message else {
-                if matches!(message, WsMessage::Close(_)) {
+            let Message::Text(text) = &raw else {
+                if matches!(raw, Message::Close(_)) {
                     // Keep the close frame in the stash so a subsequent `recv()`
                     // still observes it in arrival order, and remember it for
                     // other operations awaiting `Closed(...)`.
-                    self.close_frame = Some(message.clone());
-                    self.stash.push(message.clone(), None, None);
-                    return Err(OperationError::Closed(Some(message)));
+                    let ws_msg = convert(raw.clone());
+                    self.close_frame = Some(ws_msg.clone());
+                    self.stash.push(raw, meta, None);
+                    return Err(OperationError::Closed(Some(ws_msg)));
                 }
                 continue;
             };
-            let parsed = if let Some(p) = parsed {
-                p
-            } else {
-                let Some((msg_id, parsed)) = parse_op_message(text) else {
-                    panic!("not a JSON message (at {location}): {text}");
-                };
-                if msg_id.as_deref() != Some(id) {
-                    self.stash.push(message, msg_id, Some(parsed));
+            let text_str = text.as_str();
+            if let (Some(kind), Some((id_start, id_end))) = (meta.kind, meta.id) {
+                let msg_id = &text_str[id_start..id_end];
+                if msg_id != id {
+                    self.stash.push_indexed(raw, meta, (id_start, id_end));
                     continue;
                 }
-                parsed
+                return self.decode_fast_op_msg(id, kind, meta.payload, text_str, location);
+            }
+            // Fallback for escaped operation IDs or messages without pre-parsed metadata.
+            let Some((msg_id, parsed)) = parse_op_message(text_str) else {
+                panic!("not a JSON message (at {location}): {text_str}");
             };
-            match parsed {
-                ParsedOpMsg::Next(payload) => match response_from_value(payload) {
-                    Ok(r) => return Ok(Some(TestResponse::new(r))),
+            if msg_id.as_deref() != Some(id) {
+                self.stash.push(raw, meta, msg_id.as_deref());
+                continue;
+            }
+            return self.decode_parsed_op_msg(id, parsed, text_str, location);
+        }
+    }
+
+    fn decode_fast_op_msg(
+        &self,
+        id: &str,
+        kind: ServerOpKind,
+        payload_range: Option<(usize, usize)>,
+        text_str: &str,
+        location: &std::panic::Location<'_>,
+    ) -> Result<Option<TestResponse>, OperationError> {
+        match kind {
+            ServerOpKind::Next => {
+                let decoded = match payload_range {
+                    Some((ps, pe)) => response_from_json(&text_str[ps..pe]),
+                    None => response_from_value(Value::Null),
+                };
+                match decoded {
+                    Ok(r) => Ok(Some(TestResponse::new(r))),
                     Err(e) => {
                         panic!(
-                            "`next` payload is not a GraphQL response ({e}) (at {location}): {text}"
+                            "`next` payload is not a GraphQL response ({e}) (at {location}): {text_str}"
                         );
                     }
-                },
-                ParsedOpMsg::Complete => {
-                    lock(&self.socket).finish_op(id);
-                    return Ok(None);
                 }
-                ParsedOpMsg::Error(payload) => {
-                    lock(&self.socket).finish_op(id);
-                    let errors = match payload {
-                        Value::List(errors) => errors
-                            .into_iter()
-                            .map(error_from_value)
-                            .collect::<Result<Vec<_>, _>>()
-                            .unwrap_or_else(|e| {
-                                panic!("invalid `error` payload ({e}) (at {location}): {text}")
-                            }),
-                        _ => panic!("invalid `error` payload (at {location}): {text}"),
-                    };
-                    return Err(OperationError::Error(Box::new(TestResponse::new(
-                        artemis_server::Response::from_errors(errors),
-                    ))));
+            }
+            ServerOpKind::Complete => {
+                lock(&self.socket).finish_op(id);
+                Ok(None)
+            }
+            ServerOpKind::Error => {
+                lock(&self.socket).finish_op(id);
+                let payload = payload_range
+                    .and_then(|(ps, pe)| Value::from_json(&text_str[ps..pe]).ok())
+                    .unwrap_or(Value::Null);
+                Err(decode_op_error_payload(payload, text_str, location))
+            }
+            ServerOpKind::Other => {
+                panic!("unexpected message for operation {id:?} (at {location}): {text_str}");
+            }
+        }
+    }
+
+    #[cold]
+    fn decode_parsed_op_msg(
+        &self,
+        id: &str,
+        parsed: ParsedOpMsg,
+        text_str: &str,
+        location: &std::panic::Location<'_>,
+    ) -> Result<Option<TestResponse>, OperationError> {
+        match parsed {
+            ParsedOpMsg::Next(payload) => match response_from_value(payload) {
+                Ok(r) => Ok(Some(TestResponse::new(r))),
+                Err(e) => {
+                    panic!(
+                        "`next` payload is not a GraphQL response ({e}) (at {location}): {text_str}"
+                    );
                 }
-                ParsedOpMsg::Other => {
-                    panic!("unexpected message for operation {id:?} (at {location}): {text}");
-                }
+            },
+            ParsedOpMsg::Complete => {
+                lock(&self.socket).finish_op(id);
+                Ok(None)
+            }
+            ParsedOpMsg::Error(payload) => {
+                lock(&self.socket).finish_op(id);
+                Err(decode_op_error_payload(payload, text_str, location))
+            }
+            ParsedOpMsg::Other => {
+                panic!("unexpected message for operation {id:?} (at {location}): {text_str}");
             }
         }
     }
@@ -945,6 +1015,27 @@ impl WsClient {
     }
 }
 
+#[cold]
+fn decode_op_error_payload(
+    payload: Value,
+    text_str: &str,
+    location: &std::panic::Location<'_>,
+) -> OperationError {
+    let errors = match payload {
+        Value::List(errors) => errors
+            .into_iter()
+            .map(error_from_value)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap_or_else(|e| {
+                panic!("invalid `error` payload ({e}) (at {location}): {text_str}")
+            }),
+        _ => panic!("invalid `error` payload (at {location}): {text_str}"),
+    };
+    OperationError::Error(Box::new(TestResponse::new(
+        artemis_server::Response::from_errors(errors),
+    )))
+}
+
 /// The reply tungstenite sends to a close frame: the same frame, or
 /// `1002` for a code a peer may not send (RFC 6455 §7.4).
 fn answer(frame: CloseFrame) -> CloseFrame {
@@ -957,6 +1048,40 @@ fn answer(frame: CloseFrame) -> CloseFrame {
             reason: "Protocol violation".into(),
         }
     }
+}
+
+/// Write a JSON-encoded string literal (with surrounding quotes) into `out`
+/// without intermediate heap allocations.
+fn write_json_str(out: &mut String, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    out.push('"');
+    let bytes = s.as_bytes();
+    let mut start = 0;
+    for (i, &b) in bytes.iter().enumerate() {
+        let esc = match b {
+            b'"' => r#"\""#,
+            b'\\' => r"\\",
+            0x08 => r"\b",
+            0x0C => r"\f",
+            b'\n' => r"\n",
+            b'\r' => r"\r",
+            b'\t' => r"\t",
+            0..=0x1F => {
+                out.push_str(&s[start..i]);
+                out.push_str(r"\u00");
+                out.push(char::from(HEX[usize::from(b >> 4)]));
+                out.push(char::from(HEX[usize::from(b & 0x0f)]));
+                start = i + 1;
+                continue;
+            }
+            _ => continue,
+        };
+        out.push_str(&s[start..i]);
+        out.push_str(esc);
+        start = i + 1;
+    }
+    out.push_str(&s[start..]);
+    out.push('"');
 }
 
 fn convert(m: Message) -> WsMessage {
@@ -1090,14 +1215,14 @@ mod tests {
             }
         };
 
-        stash.push(WsMessage::Text("a1".into()), Some("a".into()), None);
-        stash.push(WsMessage::Text("b1".into()), Some("b".into()), None);
-        stash.push(WsMessage::Text("c1".into()), Some("c".into()), None);
+        stash.push(Message::Text("a1".into()), ServerMeta::default(), Some("a"));
+        stash.push(Message::Text("b1".into()), ServerMeta::default(), Some("b"));
+        stash.push(Message::Text("c1".into()), ServerMeta::default(), Some("c"));
         assert_invariants(&stash);
 
         // Pop front leaves a stale seq for "a" in `by_id` while "b"/"c" remain.
         assert_eq!(
-            stash.pop_front().unwrap().message,
+            convert(stash.pop_front().unwrap().raw),
             WsMessage::Text("a1".into())
         );
         assert_invariants(&stash);
@@ -1105,12 +1230,12 @@ mod tests {
         // Out-of-order pop of "c" leaves a trailing tombstone; popping "b" drains
         // the stash to 0 and must clear `by_id` (including stale "a").
         assert_eq!(
-            stash.pop_for("c").unwrap().message,
+            convert(stash.pop_for("c").unwrap().raw),
             WsMessage::Text("c1".into())
         );
         assert_invariants(&stash);
         assert_eq!(
-            stash.pop_for("b").unwrap().message,
+            convert(stash.pop_for("b").unwrap().raw),
             WsMessage::Text("b1".into())
         );
         assert_invariants(&stash);
@@ -1253,5 +1378,33 @@ mod tests {
             msg.contains(&format!("{}:{expected_line}:", file!())),
             "{msg}"
         );
+    }
+
+    #[tokio::test]
+    async fn next_for_interleaved_escaped_operation_ids_uses_fallback_cleanly() {
+        use artemis_server::{Server, stream};
+
+        let server = Server::builder()
+            .sdl("type Query { ok: Boolean } type Subscription { count(to: Int!): Int! }")
+            .query("ok", |_| Ok(true))
+            .subscription("count", |ctx| Ok(stream::iter(1..=ctx.arg::<i64>("to")?)))
+            .build()
+            .unwrap();
+        let ws = GraphQLWs::new(server);
+        let mut client = WsClient::connect(&ws);
+        assert_eq!(client.init(None).await, r#"{"type":"connection_ack"}"#);
+
+        let id_a = r#"op"a\1"#;
+        let id_b = r#"op"b\2"#;
+        client.subscribe(id_a, "subscription { count(to: 2) }");
+        client.subscribe(id_b, "subscription { count(to: 1) }");
+        // Collect `id_b` first so `id_a`'s escaped-ID frames are stashed and retrieved.
+        let b = client.collect_for(id_b).await.unwrap();
+        assert_eq!(b.len(), 1);
+        b[0].assert_data(r#"{"count":1}"#);
+        let a = client.collect_for(id_a).await.unwrap();
+        assert_eq!(a.len(), 2);
+        a[1].assert_data(r#"{"count":2}"#);
+        client.close().await;
     }
 }

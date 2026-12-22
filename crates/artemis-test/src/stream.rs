@@ -106,6 +106,7 @@ impl TestStream {
     }
 
     /// Poll the stream and record what was seen.
+    #[inline]
     #[track_caller]
     fn poll_inner(&mut self, cx: &mut Context<'_>) -> Poll<Option<TestResponse>> {
         let poll = Pin::new(&mut self.inner).poll_next(cx);
@@ -116,7 +117,7 @@ impl TestStream {
         };
         match observe(self.observed, polled) {
             Ok(observed) => self.observed = observed,
-            Err(e) => panic!("{e} (after {} responses)", self.seen),
+            Err(e) => panic_observed_violation(e, self.seen),
         }
         if polled == Polled::Item {
             self.seen += 1;
@@ -192,20 +193,21 @@ impl TestStream {
     #[track_caller]
     pub fn take(&mut self, n: usize) -> impl Future<Output = Vec<TestResponse>> + '_ {
         let location = std::panic::Location::caller();
-        async move {
-            let mut out = Vec::with_capacity(n);
+        let mut out = Vec::with_capacity(n);
+        std::future::poll_fn(move |cx| {
             while out.len() < n {
-                match self.next().await {
-                    Some(r) => out.push(r),
-                    None => panic!(
+                match self.poll_inner(cx) {
+                    Poll::Ready(Some(r)) => out.push(r),
+                    Poll::Ready(None) => panic!(
                         "expected {n} more responses, the stream ended after {} (at {location}):\n{}",
                         out.len(),
                         render(&out)
                     ),
+                    Poll::Pending => return Poll::Pending,
                 }
             }
-            out
-        }
+            Poll::Ready(std::mem::take(&mut out))
+        })
     }
 
     /// Every remaining response, until the stream ends (a subscription
@@ -213,9 +215,16 @@ impl TestStream {
     /// [`take`](Self::take)).
     pub async fn collect(mut self) -> Vec<TestResponse> {
         let mut out = Vec::new();
-        while let Some(r) = self.next().await {
-            out.push(r);
-        }
+        std::future::poll_fn(|cx| {
+            loop {
+                match self.poll_inner(cx) {
+                    Poll::Ready(Some(r)) => out.push(r),
+                    Poll::Ready(None) => return Poll::Ready(()),
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+        })
+        .await;
         out
     }
 
@@ -264,6 +273,13 @@ impl Stream for TestStream {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<TestResponse>> {
         self.poll_inner(cx)
     }
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn panic_observed_violation(e: &str, seen: usize) -> ! {
+    panic!("{e} (after {seen} responses)")
 }
 
 /// Merge `payloads`, panicking with them on failure.

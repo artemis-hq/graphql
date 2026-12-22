@@ -25,7 +25,6 @@ default = []
 # multipart): `artemis_test::http`. Drives any `tower::Service` (a
 # `GraphQL` service or an axum `Router`) without a socket.
 http = [
-    "dep:artemis-axum",
     "dep:axum",
     "dep:bytes",
     "dep:http",
@@ -36,6 +35,7 @@ http = [
 # `artemis_test::ws`. Needs a tokio runtime (the connection is spawned).
 ws = [
     "http",
+    "dep:artemis-axum",
     "artemis-axum/ws",
     "axum/ws",
     "dep:futures-core",

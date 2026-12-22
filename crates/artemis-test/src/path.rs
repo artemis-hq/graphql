@@ -21,6 +21,31 @@ pub(crate) fn segments(path: &str) -> Vec<PathSegment> {
         .collect()
 }
 
+/// Compare a dotted path string against `PathSegment`s without allocating.
+pub(crate) fn matches_segments(path: &str, segs: &[PathSegment]) -> bool {
+    if path.is_empty() {
+        return segs.is_empty();
+    }
+    let mut iter = path.split('.');
+    for seg in segs {
+        let Some(s) = iter.next() else {
+            return false;
+        };
+        let ok = if !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()) {
+            match s.parse::<usize>() {
+                Ok(i) => matches!(seg, PathSegment::Index(n) if *n == i),
+                Err(_) => matches!(seg, PathSegment::Field(f) if f == s),
+            }
+        } else {
+            matches!(seg, PathSegment::Field(f) if f == s)
+        };
+        if !ok {
+            return false;
+        }
+    }
+    iter.next().is_none()
+}
+
 /// Render path segments the way [`segments`] reads them.
 pub(crate) fn render(path: &[PathSegment]) -> String {
     let mut out = String::new();
@@ -62,6 +87,27 @@ impl fmt::Display for PathError {
 }
 
 impl std::error::Error for PathError {}
+
+/// Follow `path` from `root` without allocating; returns `None` if any step fails.
+pub(crate) fn lookup_fast<'v>(root: &'v Value, path: &str) -> Option<&'v Value> {
+    if path.is_empty() {
+        return Some(root);
+    }
+    let mut current = root;
+    for seg in path.split('.') {
+        let index = if !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()) {
+            seg.parse::<usize>().ok()
+        } else {
+            None
+        };
+        current = match (index, current) {
+            (None, Value::Object(map)) => map.get(seg)?,
+            (Some(n), Value::List(items)) => items.get(n)?,
+            _ => return None,
+        };
+    }
+    Some(current)
+}
 
 /// Follow `path` from `root` without allocating on the happy path.
 pub(crate) fn lookup<'v>(root: &'v Value, path: &str) -> Result<&'v Value, PathError> {

@@ -211,14 +211,21 @@ pub fn block_on<F: Future>(future: F) -> F::Output {
                 thread::park_timeout(RECHECK);
                 state = transition(state, signal.check());
             }
-            BlockState::Stalled => panic!(
-                "block_on: the future is pending, was not woken, and nothing holds its waker \
-                 any more: the future can never complete (a source that never produces, or a \
-                 waker dropped without waking it)"
-            ),
+            BlockState::Stalled => panic_stalled(),
             BlockState::Done => unreachable!("block_on returns when the future is ready"),
         }
     }
+}
+
+#[cold]
+#[inline(never)]
+#[track_caller]
+fn panic_stalled() -> ! {
+    panic!(
+        "block_on: the future is pending, was not woken, and nothing holds its waker \
+         any more: the future can never complete (a source that never produces, or a \
+         waker dropped without waking it)"
+    )
 }
 
 /// Poll `future` once with a waker that does nothing: `Some` if it is

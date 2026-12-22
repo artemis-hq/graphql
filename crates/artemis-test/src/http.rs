@@ -1,7 +1,7 @@
 //! In-process HTTP against an `artemis-axum` service (feature `http`).
 //!
 //! [`HttpTester`] calls any `tower::Service` taking `http::Request<Body>` —
-//! an [`artemis_axum::GraphQL`] service or an axum `Router` with it mounted
+//! an `artemis_axum::GraphQL` service or an axum `Router` with it mounted
 //! — directly, without a socket: build a GraphQL-over-HTTP request (POST or
 //! GET), send it, and read the [`HttpResponse`]: status, headers, the body
 //! decoded back into a [`TestResponse`], an event stream's events, or a
@@ -43,13 +43,14 @@ use std::convert::Infallible;
 use std::fmt;
 use std::future::Future;
 
-use artemis_axum::GRAPHQL_RESPONSE_JSON;
 use artemis_core::{OrderedMap, Value};
 use axum::body::Body;
 use bytes::Bytes;
 use http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode};
 use http_body_util::BodyExt;
 use tower::Service;
+
+const GRAPHQL_RESPONSE_JSON: &str = "application/graphql-response+json";
 
 use crate::decode::response_from_json;
 use crate::incremental::Incremental;
@@ -61,7 +62,7 @@ use crate::stream::incremental_or_panic;
 #[derive(Debug, Clone)]
 pub struct HttpTester<S> {
     service: S,
-    path: String,
+    path: Cow<'static, str>,
 }
 
 impl<S> HttpTester<S>
@@ -72,7 +73,7 @@ where
     pub fn new(service: S) -> Self {
         Self {
             service,
-            path: "/graphql".to_owned(),
+            path: Cow::Borrowed("/graphql"),
         }
     }
 
@@ -80,7 +81,7 @@ where
     /// `/graphql`.
     #[must_use]
     pub fn at(mut self, path: impl Into<String>) -> Self {
-        self.path = path.into();
+        self.path = Cow::Owned(path.into());
         self
     }
 
@@ -97,16 +98,16 @@ where
     fn request(&self, method: Method, query: impl Into<String>) -> HttpRequest<'_, S> {
         HttpRequest {
             tester: self,
-            method,
-            query: query.into(),
-            operation_name: None,
-            variables: None,
-            extensions: None,
-            headers: vec![(
-                http::header::ACCEPT,
-                HeaderValue::from_static(GRAPHQL_RESPONSE_JSON),
-            )],
-            body: None,
+            inner: HttpRequestInner {
+                method,
+                query: query.into(),
+                operation_name: None,
+                variables: None,
+                extensions: None,
+                accept: HeaderValue::from_static(GRAPHQL_RESPONSE_JSON),
+                headers: Vec::new(),
+                body: None,
+            },
         }
     }
 
@@ -145,24 +146,90 @@ where
     }
 }
 
-/// A GraphQL-over-HTTP request being built by an [`HttpTester`].
-#[must_use = "a request does nothing until it is sent"]
-pub struct HttpRequest<'t, S> {
-    tester: &'t HttpTester<S>,
+/// Non-generic request builder state so request formatting is compiled once
+/// regardless of how many `tower::Service` types use [`HttpTester`].
+struct HttpRequestInner {
     method: Method,
     query: String,
     operation_name: Option<String>,
     variables: Option<OrderedMap<String, Value>>,
     extensions: Option<OrderedMap<String, Value>>,
+    accept: HeaderValue,
     headers: Vec<(HeaderName, HeaderValue)>,
     body: Option<String>,
+}
+
+impl HttpRequestInner {
+    #[track_caller]
+    fn into_request(self, path: &str) -> http::Request<Body> {
+        let mut builder = http::Request::builder().method(self.method.clone());
+        let body = if self.method == Method::GET {
+            let mut uri = String::with_capacity(path.len() + self.query.len() + 16);
+            uri.push_str(path);
+            uri.push(if uri.contains('?') { '&' } else { '?' });
+            uri.push_str("query=");
+            percent_encode_into(&mut uri, &self.query);
+            if let Some(name) = self.operation_name {
+                uri.push_str("&operationName=");
+                percent_encode_into(&mut uri, &name);
+            }
+            if let Some(v) = self.variables {
+                uri.push_str("&variables=");
+                let encoded = Value::Object(v).to_json_string();
+                percent_encode_into(&mut uri, &encoded);
+            }
+            if let Some(e) = self.extensions {
+                uri.push_str("&extensions=");
+                let encoded = Value::Object(e).to_json_string();
+                percent_encode_into(&mut uri, &encoded);
+            }
+            builder = builder.uri(uri);
+            Body::empty()
+        } else {
+            builder = builder
+                .uri(path)
+                .header(http::header::CONTENT_TYPE, "application/json");
+            let json = self.body.unwrap_or_else(|| {
+                let mut out = String::with_capacity(self.query.len() + 32);
+                out.push_str(r#"{"query":"#);
+                Value::String(self.query).write_json(&mut out);
+                if let Some(name) = self.operation_name {
+                    out.push_str(r#","operationName":"#);
+                    Value::String(name).write_json(&mut out);
+                }
+                if let Some(v) = self.variables {
+                    out.push_str(r#","variables":"#);
+                    Value::Object(v).write_json(&mut out);
+                }
+                if let Some(e) = self.extensions {
+                    out.push_str(r#","extensions":"#);
+                    Value::Object(e).write_json(&mut out);
+                }
+                out.push('}');
+                out
+            });
+            Body::from(json)
+        };
+        builder = builder.header(http::header::ACCEPT, self.accept);
+        for (name, value) in self.headers {
+            builder = builder.header(name, value);
+        }
+        builder.body(body).expect("a valid request")
+    }
+}
+
+/// A GraphQL-over-HTTP request being built by an [`HttpTester`].
+#[must_use = "a request does nothing until it is sent"]
+pub struct HttpRequest<'t, S> {
+    tester: &'t HttpTester<S>,
+    inner: HttpRequestInner,
 }
 
 impl<S> fmt::Debug for HttpRequest<'_, S> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("HttpRequest")
-            .field("method", &self.method)
-            .field("query", &self.query)
+            .field("method", &self.inner.method)
+            .field("query", &self.inner.query)
             .finish_non_exhaustive()
     }
 }
@@ -173,7 +240,8 @@ where
 {
     /// Set one variable.
     pub fn variable(mut self, name: impl Into<String>, value: impl Into<Value>) -> Self {
-        self.variables
+        self.inner
+            .variables
             .get_or_insert_with(OrderedMap::new)
             .insert(name.into(), value.into());
         self
@@ -187,7 +255,7 @@ where
     #[track_caller]
     pub fn variables_json(mut self, json: &str) -> Self {
         match Value::from_json(json) {
-            Ok(Value::Object(map)) => self.variables = Some(map),
+            Ok(Value::Object(map)) => self.inner.variables = Some(map),
             _ => panic!("variables must be a JSON object: {json}"),
         }
         self
@@ -195,13 +263,14 @@ where
 
     /// Select the operation to run.
     pub fn operation_name(mut self, name: impl Into<String>) -> Self {
-        self.operation_name = Some(name.into());
+        self.inner.operation_name = Some(name.into());
         self
     }
 
     /// Set one entry of `extensions`.
     pub fn extension(mut self, name: impl Into<String>, value: impl Into<Value>) -> Self {
-        self.extensions
+        self.inner
+            .extensions
             .get_or_insert_with(OrderedMap::new)
             .insert(name.into(), value.into());
         self
@@ -218,69 +287,31 @@ where
         let name = HeaderName::try_from(name).expect("a valid header name");
         let value = HeaderValue::try_from(value).expect("a valid header value");
         if name == http::header::ACCEPT {
-            self.headers.retain(|(n, _)| *n != http::header::ACCEPT);
+            self.inner.accept = value;
+        } else {
+            self.inner.headers.push((name, value));
         }
-        self.headers.push((name, value));
         self
     }
 
     /// Set `Accept`.
     #[track_caller]
-    pub fn accept(self, value: &str) -> Self {
-        self.header("accept", value)
+    pub fn accept(mut self, value: &str) -> Self {
+        self.inner.accept = HeaderValue::try_from(value).expect("a valid header value");
+        self
     }
 
     /// Send `body` as the POST body instead of the JSON built from the
     /// query, variables, … (for malformed-request tests).
     pub fn raw_body(mut self, body: impl Into<String>) -> Self {
-        self.body = Some(body.into());
+        self.inner.body = Some(body.into());
         self
     }
 
     /// The `http::Request` this sends.
     #[track_caller]
     pub fn into_request(self) -> http::Request<Body> {
-        let mut params: Vec<(&str, Value)> = vec![("query", Value::from(self.query))];
-        if let Some(name) = self.operation_name {
-            params.push(("operationName", Value::from(name)));
-        }
-        if let Some(v) = self.variables {
-            params.push(("variables", Value::Object(v)));
-        }
-        if let Some(e) = self.extensions {
-            params.push(("extensions", Value::Object(e)));
-        }
-        let mut builder = http::Request::builder().method(self.method.clone());
-        let body = if self.method == Method::GET {
-            let mut uri = self.tester.path.clone();
-            uri.push(if uri.contains('?') { '&' } else { '?' });
-            for (i, (k, v)) in params.iter().enumerate() {
-                if i > 0 {
-                    uri.push('&');
-                }
-                let v = match v {
-                    Value::String(s) => s.clone(),
-                    other => other.to_json_string(),
-                };
-                uri.push_str(k);
-                uri.push('=');
-                uri.push_str(&percent_encode(&v));
-            }
-            builder = builder.uri(uri);
-            Body::empty()
-        } else {
-            builder = builder
-                .uri(self.tester.path.as_str())
-                .header(http::header::CONTENT_TYPE, "application/json");
-            let json = self
-                .body
-                .unwrap_or_else(|| Value::object(params).to_json_string());
-            Body::from(json)
-        };
-        for (name, value) in self.headers {
-            builder = builder.header(name, value);
-        }
-        builder.body(body).expect("a valid request")
+        self.inner.into_request(&self.tester.path)
     }
 
     /// Send the request and read the whole response.
@@ -572,6 +603,15 @@ impl SseItemRef<'_> {
 fn find_blank_line(bytes: &[u8], from: usize) -> Option<usize> {
     let mut i = from;
     let len = bytes.len();
+    if len.saturating_sub(i) < 32 {
+        while i + 1 < len {
+            if bytes[i] == b'\n' && bytes[i + 1] == b'\n' {
+                return Some(i);
+            }
+            i += 1;
+        }
+        return None;
+    }
     while i + 1 < len {
         // Scan for `\n`, then check the following byte.
         let rel = bytes[i..len - 1].iter().position(|&b| b == b'\n')?;
@@ -816,6 +856,25 @@ pub(crate) fn sse_stream_transition(
 /// Parse one block (up to and including its blank line) without allocating
 /// when there is at most one `data:` line.
 fn parse_block_ref(raw: &str) -> SseItemRef<'_> {
+    // Fast paths for the exact shapes GraphQL-over-SSE emits.
+    if raw == ":\n\n" {
+        return SseItemRef::Comment;
+    }
+    if raw == "event: complete\ndata:\n\n" {
+        return SseItemRef::Event {
+            event: Some("complete"),
+            data: Cow::Borrowed(""),
+        };
+    }
+    if let Some(rest) = raw.strip_prefix("event: next\ndata: ")
+        && let Some(data) = rest.strip_suffix("\n\n")
+        && !data.as_bytes().iter().any(|&b| b == b'\n' || b == b'\r')
+    {
+        return SseItemRef::Event {
+            event: Some("next"),
+            data: Cow::Borrowed(data),
+        };
+    }
     let mut event: Option<&str> = None;
     let mut data: Option<Cow<'_, str>> = None;
     for line in raw.lines() {
@@ -1129,8 +1188,7 @@ fn parse_multipart(
         let chunk = chunk
             .strip_prefix("\r\n")
             .ok_or_else(|| format!("a delimiter is not followed by CRLF: {chunk:?}"))?;
-        let (headers, payload) = chunk
-            .split_once("\r\n\r\n")
+        let (headers, payload) = split_crlf_crlf(chunk)
             .ok_or_else(|| format!("a part has no blank line after its headers: {chunk:?}"))?;
         if !headers.lines().any(|h| {
             h.as_bytes()
@@ -1147,18 +1205,34 @@ fn parse_multipart(
     Ok(parts)
 }
 
-/// Percent-encode a query-string value (everything but unreserved
-/// characters).
-fn percent_encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
+#[inline]
+fn split_crlf_crlf(s: &str) -> Option<(&str, &str)> {
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i + 3 < bytes.len() {
+        let rel = bytes[i..bytes.len() - 3].iter().position(|&b| b == b'\r')?;
+        let at = i + rel;
+        if &bytes[at..at + 4] == b"\r\n\r\n" {
+            return Some((&s[..at], &s[at + 4..]));
+        }
+        i = at + 1;
+    }
+    None
+}
+
+/// Percent-encode a query-string value directly into `out` (everything but
+/// unreserved characters).
+fn percent_encode_into(out: &mut String, s: &str) {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
             out.push(char::from(b));
         } else {
-            out.push_str(&format!("%{b:02X}"));
+            out.push('%');
+            out.push(char::from(HEX[usize::from(b >> 4)]));
+            out.push(char::from(HEX[usize::from(b & 0x0f)]));
         }
     }
-    out
 }
 
 #[cfg(test)]
@@ -1220,5 +1294,52 @@ mod tests {
         );
         assert_invariants(&dec);
         assert!(dec.finish().is_ok());
+    }
+
+    #[test]
+    fn parse_block_ref_fast_and_fallback_paths() {
+        // Fast paths.
+        assert!(matches!(parse_block_ref(":\n\n"), SseItemRef::Comment));
+        assert!(matches!(
+            parse_block_ref("event: complete\ndata:\n\n"),
+            SseItemRef::Event {
+                event: Some("complete"),
+                ref data,
+            } if data.is_empty()
+        ));
+        assert!(matches!(
+            parse_block_ref("event: next\ndata: {\"data\":{}}\n\n"),
+            SseItemRef::Event {
+                event: Some("next"),
+                ref data,
+            } if data == "{\"data\":{}}"
+        ));
+
+        // Fallback paths: CRLF, multi-line data, comment with text.
+        assert!(matches!(
+            parse_block_ref("event: next\ndata: line1\ndata: line2\n\n"),
+            SseItemRef::Event {
+                event: Some("next"),
+                ref data,
+            } if data == "line1\nline2"
+        ));
+        assert!(matches!(
+            parse_block_ref("event: next\r\ndata: {\"a\":1}\r\n\r\n"),
+            SseItemRef::Event {
+                event: Some("next"),
+                ref data,
+            } if data == "{\"a\":1}"
+        ));
+        assert!(matches!(
+            parse_block_ref(": keep-alive\n\n"),
+            SseItemRef::Comment
+        ));
+    }
+
+    #[test]
+    fn percent_encode_matches_unreserved_rfc3986() {
+        let mut out = String::new();
+        percent_encode_into(&mut out, r#"aZ09-._~ {"k":"é"}"#);
+        assert_eq!(out, "aZ09-._~%20%7B%22k%22%3A%22%C3%A9%22%7D");
     }
 }

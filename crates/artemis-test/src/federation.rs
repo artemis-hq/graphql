@@ -1,11 +1,43 @@
 //! Federation helpers: `_entities` with representations, `_service { sdl }`
 //! and a check that the served SDL is the loaded one.
 
+use std::fmt;
+
 use artemis_core::{TypeDef, Value};
 use artemis_server::{FEDERATED_TRACING_EXTENSION_KEY, Ftv1DecodeError, Ftv1Trace, decode_ftv1};
 
 use crate::response::TestResponse;
 use crate::tester::{TestRequest, Tester};
+
+const INLINE_FIELDS: usize = 4;
+type FieldEntry = (String, Value);
+
+#[allow(clippy::large_enum_variant)]
+#[derive(Clone)]
+enum RepFields {
+    Inline {
+        buf: [Option<FieldEntry>; INLINE_FIELDS],
+        len: u8,
+    },
+    Heap(Vec<FieldEntry>),
+}
+
+impl RepFields {
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => usize::from(*len),
+            Self::Heap(v) => v.len(),
+        }
+    }
+
+    fn iter(&self) -> impl Iterator<Item = &FieldEntry> {
+        let (inline, heap): (&[Option<FieldEntry>], &[FieldEntry]) = match self {
+            Self::Inline { buf, len } => (&buf[..usize::from(*len)], &[]),
+            Self::Heap(v) => (&[], v.as_slice()),
+        };
+        inline.iter().flatten().chain(heap.iter())
+    }
+}
 
 /// An entity representation (`_Any`): `__typename` and key fields, as the
 /// router sends them to `_entities`.
@@ -19,32 +51,84 @@ use crate::tester::{TestRequest, Tester};
 ///     r#"{"__typename":"Product","sku":"apollo-1"}"#
 /// );
 /// ```
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone)]
 #[must_use]
 pub struct EntityRepresentation {
     /// In the order added, repeats included (`Debug` and `==` show them;
     /// `into_value` keeps a repeated key's first position and last value).
-    fields: Vec<(String, Value)>,
+    fields: RepFields,
+}
+
+impl fmt::Debug for EntityRepresentation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        struct Fields<'a>(&'a RepFields);
+        impl fmt::Debug for Fields<'_> {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.debug_list().entries(self.0.iter()).finish()
+            }
+        }
+        f.debug_struct("EntityRepresentation")
+            .field("fields", &Fields(&self.fields))
+            .finish()
+    }
+}
+
+impl PartialEq for EntityRepresentation {
+    fn eq(&self, other: &Self) -> bool {
+        self.fields.len() == other.fields.len() && self.fields.iter().eq(other.fields.iter())
+    }
 }
 
 impl EntityRepresentation {
     /// A representation of the entity type `typename`.
     pub fn new(typename: &str) -> Self {
         Self {
-            fields: vec![("__typename".to_owned(), Value::from(typename))],
+            fields: RepFields::Inline {
+                buf: [
+                    Some(("__typename".to_owned(), Value::from(typename))),
+                    None,
+                    None,
+                    None,
+                ],
+                len: 1,
+            },
         }
     }
 
     /// Add a key (or `@requires`d) field; nested keys take a
     /// [`Value::object`].
     pub fn field(mut self, name: impl Into<String>, value: impl Into<Value>) -> Self {
-        self.fields.push((name.into(), value.into()));
+        let entry = (name.into(), value.into());
+        match &mut self.fields {
+            RepFields::Inline { buf, len } if usize::from(*len) < INLINE_FIELDS => {
+                buf[usize::from(*len)] = Some(entry);
+                *len += 1;
+            }
+            RepFields::Inline { buf, len } => {
+                let mut vec = Vec::with_capacity(INLINE_FIELDS * 2);
+                for slot in &mut buf[..usize::from(*len)] {
+                    if let Some(pair) = slot.take() {
+                        vec.push(pair);
+                    }
+                }
+                vec.push(entry);
+                self.fields = RepFields::Heap(vec);
+            }
+            RepFields::Heap(vec) => vec.push(entry),
+        }
         self
     }
 
     /// The representation as a GraphQL value.
     pub fn into_value(self) -> Value {
-        Value::object(self.fields)
+        match self.fields {
+            RepFields::Inline { buf, len } => Value::object(
+                buf.into_iter()
+                    .take(usize::from(len))
+                    .map(|slot| slot.expect("within len")),
+            ),
+            RepFields::Heap(vec) => Value::object(vec),
+        }
     }
 }
 
@@ -99,10 +183,19 @@ impl Tester {
             .into_iter()
             .map(EntityRepresentation::into_value)
             .collect();
-        self.query(format!(
-            "query($representations: [_Any!]!) {{ _entities(representations: $representations) {{ {selection} }} }}"
-        ))
-        .variable("representations", Value::List(reps))
+        self.entities_with_values(reps, selection)
+    }
+
+    fn entities_with_values(&self, reps: Vec<Value>, selection: &str) -> TestRequest<'_> {
+        const PREFIX: &str =
+            "query($representations: [_Any!]!) { _entities(representations: $representations) { ";
+        const SUFFIX: &str = " } }";
+        let mut query = String::with_capacity(PREFIX.len() + selection.len() + SUFFIX.len());
+        query.push_str(PREFIX);
+        query.push_str(selection);
+        query.push_str(SUFFIX);
+        self.query(query)
+            .variable("representations", Value::List(reps))
     }
 
     /// The SDL the subgraph serves, queried through `_service { sdl }`.
@@ -273,5 +366,43 @@ impl TestResponse {
                 "failed to decode `extensions.{FEDERATED_TRACING_EXTENSION_KEY}`: {err}\nresponse: {self:?}"
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entity_representation_inline_and_heap_spill_preserve_debug_eq_and_dedup() {
+        // Inline path (<= 4 fields) with duplicate key.
+        let inline_dup = EntityRepresentation::new("Product")
+            .field("sku", "a")
+            .field("sku", "b");
+        assert_eq!(
+            format!("{inline_dup:?}"),
+            r#"EntityRepresentation { fields: [("__typename", String("Product")), ("sku", String("a")), ("sku", String("b"))] }"#
+        );
+        assert_ne!(
+            inline_dup,
+            EntityRepresentation::new("Product").field("sku", "b")
+        );
+        assert_eq!(
+            inline_dup.clone().into_value().to_json_string(),
+            r#"{"__typename":"Product","sku":"b"}"#
+        );
+
+        // Heap spill path (> 4 fields).
+        let spilled = EntityRepresentation::new("User")
+            .field("a", 1)
+            .field("b", 2)
+            .field("c", 3)
+            .field("d", 4)
+            .field("a", 5);
+        assert_eq!(
+            spilled.clone().into_value().to_json_string(),
+            r#"{"__typename":"User","a":5,"b":2,"c":3,"d":4}"#
+        );
+        assert_eq!(spilled, spilled.clone());
     }
 }

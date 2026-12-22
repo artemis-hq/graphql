@@ -19,9 +19,55 @@
 
 use std::borrow::Cow;
 use std::collections::{HashMap, VecDeque};
+use std::hash::{BuildHasherDefault, Hasher};
 
 use artemis_core::json::DEFAULT_MAX_NESTING;
 use axum::extract::ws::Message;
+
+/// Fast deterministic hasher for internal WS operation-ID maps (test helper
+/// tables keyed by caller-chosen IDs, never exposed to untrusted input).
+#[derive(Default)]
+pub(crate) struct FastHasher(u64);
+
+impl Hasher for FastHasher {
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        const K: u64 = 0x517c_c1b7_2722_0a95;
+        let mut h = self.0;
+        for &b in bytes {
+            h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+        }
+        self.0 = h;
+    }
+}
+
+pub(crate) type FastMap<K, V> = HashMap<K, V, BuildHasherDefault<FastHasher>>;
+
+/// Kind of a valid JSON text message written by the server.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ServerOpKind {
+    Next,
+    Complete,
+    Error,
+    Other,
+}
+
+/// Zero-copy byte ranges extracted by `classify_server_with_meta` for a
+/// `Message::Text` frame so `WsClient` does not re-parse the outer JSON
+/// envelope.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct ServerMeta {
+    pub(crate) kind: Option<ServerOpKind>,
+    /// Unescaped `"id"` string byte range inside `Message::Text`.
+    pub(crate) id: Option<(usize, usize)>,
+    /// Raw JSON byte range of the `"payload"` member inside `Message::Text`.
+    pub(crate) payload: Option<(usize, usize)>,
+}
 
 /// The connection, as far as the server's frames are concerned.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -249,7 +295,7 @@ pub(crate) fn op_event(op: Op, owed: Owed, event: OpEvent) -> Result<(Op, Owed),
 #[derive(Debug)]
 pub(crate) struct Checker {
     conn: Conn,
-    ops: HashMap<String, (Op, u8)>,
+    ops: FastMap<String, (Op, u8)>,
     /// The last events (`true` = server wrote, `false` = server read), kept as
     /// raw messages and formatted only if a violation is reported.
     transcript: VecDeque<(bool, Message)>,
@@ -259,7 +305,7 @@ impl Default for Checker {
     fn default() -> Self {
         Self {
             conn: Conn::AwaitingInit,
-            ops: HashMap::new(),
+            ops: FastMap::default(),
             transcript: VecDeque::with_capacity(TRANSCRIPT),
         }
     }
@@ -324,10 +370,11 @@ impl Checker {
         Ok(())
     }
 
-    /// The server wrote `message`: `Err` with the violation.
-    pub(crate) fn write(&mut self, message: &Message) -> Result<(), String> {
+    /// The server wrote `message`: returns parsed zero-copy metadata on
+    /// success, or `Err` with the protocol violation.
+    pub(crate) fn write(&mut self, message: &Message) -> Result<ServerMeta, String> {
         self.log(true, message);
-        let frame = classify_server(message);
+        let (frame, meta) = classify_server_with_meta(message);
         let write = match &frame {
             ServerFrame::Ack => Write::Ack,
             ServerFrame::Control => Write::Control,
@@ -339,11 +386,12 @@ impl Checker {
         let closing = matches!(self.conn, Conn::Expecting { .. });
         self.conn = conn_write(self.conn, write)?;
         match frame {
-            ServerFrame::Next(id) => self.op(&id, OpEvent::Next),
-            ServerFrame::Complete(id) => self.op(&id, OpEvent::Complete),
-            ServerFrame::Error(id) => self.op(&id, OpEvent::Error { closing }),
-            _ => Ok(()),
+            ServerFrame::Next(id) => self.op(&id, OpEvent::Next)?,
+            ServerFrame::Complete(id) => self.op(&id, OpEvent::Complete)?,
+            ServerFrame::Error(id) => self.op(&id, OpEvent::Error { closing })?,
+            _ => {}
         }
+        Ok(meta)
     }
 
     /// Whether the server has read the client's close frame and not
@@ -810,20 +858,28 @@ pub(crate) fn classify_client(message: &Message) -> ClientMsg<'_> {
     }
 }
 
-/// A frame the server wrote.
-pub(crate) fn classify_server(message: &Message) -> ServerFrame<'_> {
+/// A frame the server wrote, plus zero-copy top-level byte ranges for
+/// `Message::Text` frames.
+pub(crate) fn classify_server_with_meta(message: &Message) -> (ServerFrame<'_>, ServerMeta) {
     let text = match message {
         Message::Close(frame) => {
-            return ServerFrame::Close(frame.as_ref().map_or(1005, |f| f.code));
+            return (
+                ServerFrame::Close(frame.as_ref().map_or(1005, |f| f.code)),
+                ServerMeta::default(),
+            );
         }
-        Message::Ping(_) | Message::Pong(_) => return ServerFrame::Control,
-        Message::Binary(_) => return ServerFrame::Unknown,
+        Message::Ping(_) | Message::Pong(_) => {
+            return (ServerFrame::Control, ServerMeta::default());
+        }
+        Message::Binary(_) => return (ServerFrame::Unknown, ServerMeta::default()),
         Message::Text(t) => t.as_str(),
     };
     let mut p = JsonScanner::new(text);
     p.skip_ws();
     let mut kind: Option<Cow<'_, str>> = None;
     let mut id: Option<Cow<'_, str>> = None;
+    let mut id_range: Option<(usize, usize)> = None;
+    let mut payload_range: Option<(usize, usize)> = None;
     let ok = p
         .object(|key, p| match key.as_ref() {
             "type" => {
@@ -837,26 +893,51 @@ pub(crate) fn classify_server(message: &Message) -> ServerFrame<'_> {
             }
             "id" => {
                 if p.peek() == Some(b'"') {
-                    id = Some(p.string_cow()?);
+                    let start = p.pos + 1;
+                    let s = p.string_cow()?;
+                    id_range = match &s {
+                        Cow::Borrowed(b) => Some((start, start + b.len())),
+                        Cow::Owned(_) => None,
+                    };
+                    id = Some(s);
                     Ok(())
                 } else {
                     id = None;
+                    id_range = None;
                     p.skip_value()
                 }
+            }
+            "payload" => {
+                let start = p.pos;
+                p.skip_value()?;
+                payload_range = Some((start, p.pos));
+                Ok(())
             }
             _ => p.skip_value(),
         })
         .and_then(|()| p.finish())
         .is_ok();
     if !ok {
-        return ServerFrame::Unknown;
+        return (ServerFrame::Unknown, ServerMeta::default());
     }
-    match kind.as_deref() {
+    let op_kind = match kind.as_deref() {
+        Some("next") => ServerOpKind::Next,
+        Some("complete") => ServerOpKind::Complete,
+        Some("error") => ServerOpKind::Error,
+        _ => ServerOpKind::Other,
+    };
+    let meta = ServerMeta {
+        kind: Some(op_kind),
+        id: id_range,
+        payload: payload_range,
+    };
+    let frame = match kind.as_deref() {
         Some("connection_ack") => ServerFrame::Ack,
         Some("ping" | "pong") => ServerFrame::Control,
         Some("next") => id.map_or(ServerFrame::Unknown, ServerFrame::Next),
         Some("complete") => id.map_or(ServerFrame::Unknown, ServerFrame::Complete),
         Some("error") => id.map_or(ServerFrame::Unknown, ServerFrame::Error),
         _ => ServerFrame::Unknown,
-    }
+    };
+    (frame, meta)
 }
