@@ -1449,11 +1449,9 @@ impl Stream for IncrementalStream<'_> {
                     return Self::abort_timed_out(&this.emitter, timeout, publisher, action);
                 }
 
-                let poll_res = publisher.as_mut().poll(cx);
-                panic_guard.disarm();
-
-                match poll_res {
+                match publisher.as_mut().poll(cx) {
                     Poll::Ready(()) => {
+                        panic_guard.disarm();
                         let final_payload = this.emitter.lock().payload.take();
                         if let Some(payload) = final_payload {
                             // `owned_hooks.finish(outcome, None)` and `out.finish_with`
@@ -1485,6 +1483,11 @@ impl Stream for IncrementalStream<'_> {
                     }
                     Poll::Pending => {
                         let payload = this.emitter.lock().payload.take();
+                        // Arming polls the timer, which can panic (the
+                        // built-in one does if its thread cannot start).
+                        let timed_out =
+                            payload.is_none() && Self::check_or_arm_timeout(&mut timeout, cx);
+                        panic_guard.disarm();
                         if let Some(payload) = payload {
                             let (next, action) =
                                 stream_transition(phase, StreamEvent::PublisherPendingPayload);
@@ -1498,7 +1501,7 @@ impl Stream for IncrementalStream<'_> {
                                 publisher,
                             };
                             Poll::Ready(Some(payload))
-                        } else if Self::check_or_arm_timeout(&mut timeout, cx) {
+                        } else if timed_out {
                             let (next, action) =
                                 stream_transition(phase, StreamEvent::PublisherPendingTimeout);
                             debug_assert_eq!(next, StreamPhase::Done);
@@ -1564,5 +1567,43 @@ impl Drop for IncrementalStream<'_> {
                 drop(publisher);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::timeout::resolve_timeout;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::task::Waker;
+
+    /// Panics when polled, like the built-in timer when its thread cannot start.
+    struct BrokenTimer;
+
+    impl Timer for BrokenTimer {
+        fn sleep(&self, _: std::time::Duration) -> BoxFuture<'static, ()> {
+            Box::pin(async { panic!("no timer thread") })
+        }
+    }
+
+    #[test]
+    fn a_timer_that_panics_while_arming_fails_the_publisher() {
+        let budget = resolve_timeout(None, Some(std::time::Duration::from_secs(30))).unwrap();
+        let (cancel, cancellation) = CancelGuard::new(Some(budget.deadline));
+        let timeout = StreamTimeout::new(budget, Some(Arc::new(BrokenTimer)), cancel);
+        let emitter = Emitter::new();
+        let mut stream = IncrementalStream::new(
+            Box::pin(std::future::pending()),
+            emitter.clone(),
+            Some(timeout),
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        let caught = catch_unwind(AssertUnwindSafe(|| {
+            let _ = Pin::new(&mut stream).poll_next(&mut cx);
+        }));
+        assert!(caught.is_err());
+        assert_eq!(emitter.lock().phase, PublisherPhase::Failed);
+        assert!(cancellation.is_cancelled());
+        assert!(Pin::new(&mut stream).poll_next(&mut cx).is_ready());
     }
 }

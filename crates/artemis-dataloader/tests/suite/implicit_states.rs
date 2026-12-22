@@ -1979,3 +1979,94 @@ fn pq_rollback_keep_open_preserves_prior_queued_keys_across_all_modes() {
         }
     }
 }
+
+/// A waker holding the last reference to a task that itself waits on the same
+/// batch: dropping the waker drops that future, which locks the batch again.
+struct OwnsFuture<F>(Mutex<F>);
+
+#[expect(clippy::manual_noop_waker)] // must own data, unlike `Waker::noop()`
+impl<F: Send + 'static> Wake for OwnsFuture<F> {
+    fn wake(self: Arc<Self>) {}
+}
+
+fn owning_waker(loader: &DataLoader<GatedLoader>, key: u64) -> Waker {
+    let mut inner = loader.load(key);
+    assert!(poll_once(&mut inner, Waker::noop()).is_pending());
+    Waker::from(Arc::new(OwnsFuture(Mutex::new(inner))))
+}
+
+/// Park the future `make` returns with owning wakers, replacing the first by a
+/// re-poll and the second by a drop. Returns whether that finished: it runs on
+/// a helper thread, so a deadlock fails the test instead of hanging it.
+fn displaces_owning_wakers<F: Future + Unpin + 'static>(
+    config: LoaderConfig,
+    make: fn(&DataLoader<GatedLoader>) -> F,
+) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let loader = DataLoader::with_config(GatedLoader::default(), config);
+        let mut fut = make(&loader);
+        for key in [100, 101] {
+            let waker = owning_waker(&loader, key);
+            assert!(poll_once(&mut fut, &waker).is_pending());
+            // The batch now holds the only other reference.
+            drop(waker);
+        }
+        drop(fut);
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(std::time::Duration::from_secs(5)).is_ok()
+}
+
+/// `spec/WakerDrop.tla`, `NoSelfDeadlock`: every future type that parks on a
+/// batch, replacing and unregistering a waker that owns a sibling future.
+#[test]
+fn dropping_a_displaced_waker_may_reenter_the_batch() {
+    let mut stuck = Vec::new();
+    for max_batch_size in [None, Some(1)] {
+        let config = || match max_batch_size {
+            None => LoaderConfig::new(),
+            Some(size) => LoaderConfig::new().max_batch_size(size),
+        };
+        let mut check = |name: &str, finished: bool| {
+            if !finished {
+                stuck.push(format!("{name}, max_batch_size = {max_batch_size:?}"));
+            }
+        };
+        check("load", displaces_owning_wakers(config(), |l| l.load(3)));
+        check(
+            "load_many",
+            displaces_owning_wakers(config(), |l| l.load_many([3, 4])),
+        );
+        check(
+            "load_many_ordered",
+            displaces_owning_wakers(config(), |l| l.load_many_ordered([3, 4])),
+        );
+        // Keys queued earlier or repeated make the slots non-contiguous.
+        check(
+            "load_many, indexed",
+            displaces_owning_wakers(config(), |l| {
+                drop((l.load(4), l.load(5)));
+                l.load_many([3, 4])
+            }),
+        );
+        check(
+            "load_many_ordered, repeated key",
+            displaces_owning_wakers(config(), |l| {
+                drop((l.load(4), l.load(5)));
+                l.load_many_ordered([3, 4, 3])
+            }),
+        );
+        check(
+            "load_many_ordered with a cache hit",
+            displaces_owning_wakers(config(), |l| {
+                l.prime(9, 90);
+                l.load_many_ordered([3, 9, 4])
+            }),
+        );
+    }
+    assert!(
+        stuck.is_empty(),
+        "a displaced waker must be dropped outside the batch lock: {stuck:#?}"
+    );
+}

@@ -512,7 +512,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   `CancelGuard` + `CancelledFuture` (`CancelPhase`, `CancelEvent`,
   `CancelAction`, `cancel_transition`), `TimeoutFuture` (`TimeoutPhase`,
   `TimeoutEvent`, `TimeoutAction`, `timeout_transition`, plus `CancelSlot` /
-  `CancelHandoff`), and `StdSleep` + `StdTimerSlot` + `StdTimerState`
+  `CancelHandoff`), and `StdSleep` + `StdTimerSlot` + `StdTimer`
   (`SleepPhase`, `SleepEvent`, `SleepAction`, `sleep_transition`).
   `CancelTransition` (6 pairs), `TimeoutTransition` (18 pairs), and
   `SleepTransition` (12 pairs) mirror those functions row by row. It checks
@@ -524,11 +524,25 @@ This directory holds TLA+ specifications for the explicit state machines in
   (`PanicLeavesDoneAndDisposed`), no spurious cancel on normal `Ok(output)`
   (`NoCancelOnNormalOk`), preservation of cooperative timeout cancellation
   (`CooperativeTimeoutPreservesCancelled`), cancel-before-inner-drop ordering
-  (`DropCancelsBeforeInnerDrop`), and zero leaked `STD_TIMER.entries` / wakers
+  (`DropCancelsBeforeInnerDrop`), and zero leaked timer entries / wakers
   on `StdSleep` completion or drop (`ReadySleepHasNoEntry`,
   `DroppedSleepHasNoEntry`). 133 distinct states (depth 7) with
   `MaxWakerOps = 2` (also checked at `MaxWakerOps = 3`: 164 distinct states,
   depth 8), all 12 probes reached. Regression tests live in `timeout::tests`.
+- [`TimerWorker.tla`](TimerWorker.tla) models the worker thread behind the
+  built-in timer (`WorkerPhase`, `WorkerEvent`, `WorkerAction`,
+  `worker_transition`, `StdTimer` in `src/timeout.rs`): the environment picks
+  whether each spawn succeeds and which wakers panic. `WorkerTransition`
+  (6 pairs) mirrors `worker_transition`, pinned by
+  `timeout::tests::worker_transition_matches_the_spec_table`. It checks that the
+  recorded phase never lies about the thread (`PhaseMatchesThread`), that a
+  sleep which returned `Pending` has a live worker (`PendingHasWorker`), and
+  that every armed sleep is woken unless dropped (`ArmedIsWoken`). 4,248 distinct states (depth 11)
+  with three sleeps, all 4 probes reached. Two planted bugs must each violate
+  `PendingHasWorker`: `TimerWorkerPlantUncaughtWake.cfg` (a panicking waker
+  unwinds the worker) and `TimerWorkerPlantIgnoredSpawnErr.cfg` (a failed spawn
+  is discarded). Run them with
+  `npx --yes tla@0.0.11 -deadlock -config <cfg> TimerWorker.tla`.
 - [`StreamTimeout.tla`](StreamTimeout.tla) models `IncrementalStream` +
   `StreamTimeout` + `response_stream` (`src/incremental/lifecycle.rs`,
   `src/incremental/publisher.rs`, `src/incremental/mod.rs`) and the
@@ -758,11 +772,15 @@ code or in the model.
   `headers::tests`, and
   `tests/hooks/response_headers_states.rs`).
 - `SleepPhase`, `SleepEvent`, `SleepAction`, `sleep_transition`, `StdSleep`,
-  `std_timer_loop`, `CancelPhase`, `CancelEvent`, `CancelAction`,
+  `CancelPhase`, `CancelEvent`, `CancelAction`,
   `cancel_transition`, `CancelInner`, `CancelledFuture`, `CancelGuard`,
   `CancelSlot`, `CancelHandoff`, `TimeoutPhase`, `TimeoutEvent`,
   `TimeoutAction`, `timeout_transition`, or `TimeoutFuture` in
   `src/timeout.rs` change (rerun `Timeout.tla` and `timeout::tests`).
+- `WorkerPhase`, `WorkerEvent`, `WorkerAction`, `worker_transition`,
+  `StdTimer`, or `StdTimerSlot::fire` in `src/timeout.rs` change, or the timer
+  thread runs any new user code (rerun `TimerWorker.tla` and
+  `timeout::tests`).
 - `StreamPhase`, `StreamEvent`, `StreamAction`, `stream_transition` in
   `src/incremental/lifecycle.rs`, `StreamTimeout` or `IncrementalStream` in
   `src/incremental/publisher.rs`, `execute_incremental_timed` /
@@ -946,10 +964,15 @@ code or in the model.
   multi-header case-insensitive merging are covered by `headers::tests`.
 - `Timeout.tla` models one `CancelledFuture` per `CancelInner` (`MaxWakerOps = 2`,
   also checked at `MaxWakerOps = 3`: 164 distinct states, depth 8), one
-  `TimeoutFuture`, and one `StdSleep` entry in `STD_TIMER.entries`; multi-waiter
+  `TimeoutFuture`, and one `StdSleep` entry in the timer queue, served by a worker thread that is
+  always alive (`TimerWorker.tla` checks that assumption); multi-waiter
   concurrency, lock ordering across threads, and real Tokio / `std` wall-clock
   scheduling are covered by `timeout::tests` and
   `crates/artemis-server/tests/streaming_and_lifecycle/timeout.rs`.
+- `TimerWorker.tla`: three sleeps on one worker. Arming is one atomic step
+  because the phase check, the spawn (with its one immediate retry, collapsed
+  into a single result) and the insert share one critical section. It assumes
+  `wake()` returns: a waker that blocks for ever still stalls the timer.
 - `StreamTimeout.tla` abstracts `publish`'s internal graph (covered by
   `Publisher.tla`) to initial/subsequent/terminal payload emission and models
   one timed stream or setup handoff at a time; multi-transport HTTP / multipart
