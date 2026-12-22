@@ -5,8 +5,6 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
-#[cfg(test)]
-use std::task::Poll;
 use std::task::{Context, Waker};
 
 use tokio::sync::Notify;
@@ -410,15 +408,6 @@ impl Shutdown {
             | DrainEffect::NotifyDrained => StreamShutdown::AlreadyTriggered,
         }
     }
-
-    /// A future that resolves once triggered (at once if it already was).
-    #[cfg(test)]
-    pub(crate) fn wait(&self) -> ShutdownWait {
-        ShutdownWait {
-            inner: Arc::clone(&self.inner),
-            state: WaitState::Unregistered,
-        }
-    }
 }
 
 /// Unwind-safe RAII guard representing one active stream or connection
@@ -613,65 +602,9 @@ impl StreamShutdown {
 }
 
 #[cfg(test)]
-enum WaitState {
-    Unregistered,
-    Registered {
-        notified: Pin<Box<OwnedNotified>>,
-        last_waker: Waker,
-    },
-    Done,
-}
-
-/// Concrete `Unpin` future that resolves once [`Shutdown::trigger`] is called.
-#[cfg(test)]
-pub(crate) struct ShutdownWait {
-    inner: Arc<ShutdownInner>,
-    state: WaitState,
-}
-
-#[cfg(test)]
-impl Future for ShutdownWait {
-    type Output = ();
-
-    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<()> {
-        let this = self.get_mut();
-        if matches!(this.state, WaitState::Done) {
-            return Poll::Ready(());
-        }
-        if this.inner.is_triggered_relaxed() {
-            this.state = WaitState::Done;
-            return Poll::Ready(());
-        }
-        // Already registered on this task's waker: nothing to re-register.
-        if let WaitState::Registered { last_waker, .. } = &this.state
-            && last_waker.will_wake(cx.waker())
-        {
-            return Poll::Pending;
-        }
-        let notified = match std::mem::replace(&mut this.state, WaitState::Unregistered) {
-            WaitState::Registered { notified, .. } => notified,
-            WaitState::Unregistered => {
-                Box::pin(Arc::clone(&this.inner.trigger_notify).notified_owned())
-            }
-            WaitState::Done => unreachable!("checked above"),
-        };
-        if let Ok(notified) = poll_and_rearm(&this.inner, notified, cx) {
-            this.state = WaitState::Registered {
-                notified,
-                last_waker: cx.waker().clone(),
-            };
-            Poll::Pending
-        } else {
-            this.state = WaitState::Done;
-            Poll::Ready(())
-        }
-    }
-}
-
-#[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use std::task::Wake;
+    use std::task::{Poll, Wake};
 
     use super::*;
 
@@ -696,66 +629,53 @@ mod tests {
     #[test]
     fn trigger_before_first_poll_completes_immediately() {
         let shutdown = Shutdown::new();
+        let mut wait = StreamShutdown::from_shutdown(Some(&shutdown));
         shutdown.trigger();
-        let mut wait = shutdown.wait();
         let (counter, waker) = count_waker();
         let mut cx = Context::from_waker(&waker);
 
-        assert_eq!(Pin::new(&mut wait).poll(&mut cx), Poll::Ready(()));
-        assert!(matches!(wait.state, WaitState::Done));
+        assert!(wait.poll_triggered(&mut cx));
         assert_eq!(counter.0.load(Ordering::SeqCst), 0);
     }
 
     #[test]
     fn trigger_after_register_wakes_and_transitions_to_done() {
         let shutdown = Shutdown::new();
-        let mut wait = shutdown.wait();
+        let mut wait = StreamShutdown::from_shutdown(Some(&shutdown));
         let (counter, waker) = count_waker();
         let mut cx = Context::from_waker(&waker);
 
-        assert_eq!(Pin::new(&mut wait).poll(&mut cx), Poll::Pending);
-        assert!(matches!(wait.state, WaitState::Registered { .. }));
+        assert!(!wait.poll_triggered(&mut cx));
+        assert!(matches!(wait, StreamShutdown::ArmedRegistered(_)));
 
         // Polling again with the same waker stays pending on the fast path.
-        assert_eq!(Pin::new(&mut wait).poll(&mut cx), Poll::Pending);
+        assert!(!wait.poll_triggered(&mut cx));
         assert_eq!(counter.0.load(Ordering::SeqCst), 0);
 
         shutdown.trigger();
         assert_eq!(counter.0.load(Ordering::SeqCst), 1);
 
-        assert_eq!(Pin::new(&mut wait).poll(&mut cx), Poll::Ready(()));
-        assert!(matches!(wait.state, WaitState::Done));
+        assert!(wait.poll_triggered(&mut cx));
 
         // Re-polling after completion remains fused in `Done`.
-        assert_eq!(Pin::new(&mut wait).poll(&mut cx), Poll::Ready(()));
-        assert!(matches!(wait.state, WaitState::Done));
+        assert!(wait.poll_triggered(&mut cx));
     }
 
     #[test]
     fn waker_change_reregisters_and_wakes_new_waker() {
         let shutdown = Shutdown::new();
-        let mut wait = shutdown.wait();
+        let mut wait = StreamShutdown::from_shutdown(Some(&shutdown));
         let (c1, w1) = count_waker();
         let (c2, w2) = count_waker();
 
-        assert_eq!(
-            Pin::new(&mut wait).poll(&mut Context::from_waker(&w1)),
-            Poll::Pending
-        );
-        assert_eq!(
-            Pin::new(&mut wait).poll(&mut Context::from_waker(&w2)),
-            Poll::Pending
-        );
+        assert!(!wait.poll_triggered(&mut Context::from_waker(&w1)));
+        assert!(!wait.poll_triggered(&mut Context::from_waker(&w2)));
 
         shutdown.trigger();
         assert_eq!(c1.0.load(Ordering::SeqCst), 0);
         assert_eq!(c2.0.load(Ordering::SeqCst), 1);
 
-        assert_eq!(
-            Pin::new(&mut wait).poll(&mut Context::from_waker(&w2)),
-            Poll::Ready(())
-        );
-        assert!(matches!(wait.state, WaitState::Done));
+        assert!(wait.poll_triggered(&mut Context::from_waker(&w2)));
     }
 
     #[test]
@@ -764,18 +684,17 @@ mod tests {
         // Store a spurious permit in `Notify` without transitioning out of `Running`.
         shutdown.inner.trigger_notify.notify_one();
 
-        let mut wait = shutdown.wait();
+        let mut wait = StreamShutdown::from_shutdown(Some(&shutdown));
         let (counter, waker) = count_waker();
         let mut cx = Context::from_waker(&waker);
 
-        assert_eq!(Pin::new(&mut wait).poll(&mut cx), Poll::Pending);
-        assert!(matches!(wait.state, WaitState::Registered { .. }));
+        assert!(!wait.poll_triggered(&mut cx));
+        assert!(matches!(wait, StreamShutdown::ArmedRegistered(_)));
 
         // Triggering afterwards must still wake the re-armed waiter.
         shutdown.trigger();
         assert_eq!(counter.0.load(Ordering::SeqCst), 1);
-        assert_eq!(Pin::new(&mut wait).poll(&mut cx), Poll::Ready(()));
-        assert!(matches!(wait.state, WaitState::Done));
+        assert!(wait.poll_triggered(&mut cx));
     }
 
     #[test]
@@ -801,40 +720,33 @@ mod tests {
         }
 
         let shutdown = Shutdown::new();
-        let mut wait = shutdown.wait();
+        let mut wait = StreamShutdown::from_shutdown(Some(&shutdown));
         {
-            // Dropping the sole `Waker` inside `ShutdownWait::poll` on a waker
-            // change triggers `shutdown` AFTER the fast-path atomic load and
-            // BEFORE `notified.poll(cx)`, exercising the in-poll race path.
+            // Dropping the last clone of `w1` inside `poll_triggered` on a
+            // waker change triggers `shutdown` AFTER the fast-path atomic
+            // load, exercising the in-poll race path.
             let w1 = Waker::from(Arc::new(TriggerOnDropWaker {
                 shutdown: shutdown.clone(),
                 wakes: AtomicUsize::new(0),
             }));
-            assert_eq!(
-                Pin::new(&mut wait).poll(&mut Context::from_waker(&w1)),
-                Poll::Pending
-            );
+            assert!(!wait.poll_triggered(&mut Context::from_waker(&w1)));
         }
         assert!(!shutdown.is_triggered());
 
         let (_, w2) = count_waker();
-        assert_eq!(
-            Pin::new(&mut wait).poll(&mut Context::from_waker(&w2)),
-            Poll::Ready(())
-        );
+        assert!(wait.poll_triggered(&mut Context::from_waker(&w2)));
         assert!(shutdown.is_triggered());
-        assert!(matches!(wait.state, WaitState::Done));
     }
 
     #[test]
     fn drop_while_registered_unregisters_cleanly() {
         let shutdown = Shutdown::new();
-        let mut wait = shutdown.wait();
+        let mut wait = StreamShutdown::from_shutdown(Some(&shutdown));
         let (counter, waker) = count_waker();
         let mut cx = Context::from_waker(&waker);
 
-        assert_eq!(Pin::new(&mut wait).poll(&mut cx), Poll::Pending);
-        assert!(matches!(wait.state, WaitState::Registered { .. }));
+        assert!(!wait.poll_triggered(&mut cx));
+        assert!(matches!(wait, StreamShutdown::ArmedRegistered(_)));
 
         drop(wait);
         shutdown.trigger();
@@ -1253,35 +1165,6 @@ mod tests {
 
         drop(s2);
         assert_eq!(shutdown.active_streams(), 0);
-        assert!(shutdown.is_drained());
-    }
-
-    #[test]
-    fn stream_shutdown_reregister_observes_trigger_on_waker_drop() {
-        struct TriggerOnDropWaker(Shutdown);
-        #[allow(clippy::manual_noop_waker)]
-        impl Wake for TriggerOnDropWaker {
-            fn wake(self: Arc<Self>) {}
-            fn wake_by_ref(self: &Arc<Self>) {}
-        }
-        impl Drop for TriggerOnDropWaker {
-            fn drop(&mut self) {
-                self.0.trigger();
-            }
-        }
-
-        let shutdown = Shutdown::new();
-        let mut s = StreamShutdown::from_shutdown(Some(&shutdown));
-        {
-            let w1 = Waker::from(Arc::new(TriggerOnDropWaker(shutdown.clone())));
-            assert!(!s.poll_triggered(&mut Context::from_waker(&w1)));
-        }
-        assert!(!shutdown.is_triggered());
-
-        let (_, w2) = count_waker();
-        assert!(s.poll_triggered(&mut Context::from_waker(&w2)));
-        assert!(shutdown.is_triggered());
-        drop(s);
         assert!(shutdown.is_drained());
     }
 }

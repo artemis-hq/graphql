@@ -461,7 +461,8 @@ streaming transports. "§" is the
     a bug of axum's WebSocket (tokio-tungstenite `compat.rs` `set_waker`
     keeps the read waker across writes); a precondition, now documented on
     `GraphQLWs::serve`.
-- [`ShutdownWait.tla`](ShutdownWait.tla) models `ShutdownWait::poll` one
+- [`ShutdownWait.tla`](ShutdownWait.tla) models `StreamShutdown::poll_triggered`
+  (its `register_waiter` and `reregister_waiter`; until #208 `ShutdownWait::poll`) one
   line per step against `Shutdown::trigger`'s two steps and tokio's
   `Notify` (`notify_waiters` bumps a counter a new `Notified` snapshots,
   and wakes the registered waiters); the runtime may poll spuriously or
@@ -589,7 +590,8 @@ run stops at its probe. The others take seconds.
   `clear_ready`, the `readable` gate), `poll_next_op`, the read loop of
   `poll_conn`, or `impl Drop for OpSlot` change; also for a socket type
   whose read and write wake-ups differ from tokio-tungstenite's.
-- `ShutdownWait.tla`: `Shutdown::trigger` or `ShutdownWait::poll` change,
+- `ShutdownWait.tla`: `Shutdown::trigger` or `StreamShutdown::poll_triggered`
+  (`register_waiter`, `reregister_waiter`, `poll_and_rearm`) change,
   or tokio's `Notify` changes how `notify_waiters` treats a `Notified`
   created before it (the counter snapshot).
 - `WsDriver.tla` / `WsDriverPoll.tla`: anything in `connection.rs`'s
