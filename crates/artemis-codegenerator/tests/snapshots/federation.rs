@@ -18,13 +18,14 @@
     unreachable_pub,
 )]
 
+use artemis_server::__codegen as __cg;
 use std::any::Any;
 use std::future::Future;
 use std::sync::Arc;
 use artemis_server::{
     AsFieldValue, AsyncEntityResolver, Ctx, EntityCtx, Error, FromValue, IntoValue, ObjectField,
     OrderedMap, Registration, Representation, ServerBuilder, TakeFieldValue, TypedObject, Value,
-    codes, input_field, input_object,
+    input_field, input_object,
 };
 
 // ----------------------------------------------------------------------
@@ -47,25 +48,22 @@ impl TypedObject for Account {
 
     fn field(&self, name: &str) -> Option<ObjectField<'_>> {
         match name {
-            "uid" => Some(AsFieldValue::as_field_value(&self.uid)),
-            "balance" => Some(AsFieldValue::as_field_value(&self.balance)),
+            "uid" => Some(__cg::field(&self.uid)),
+            "balance" => Some(__cg::field(&self.balance)),
             _ => None,
         }
     }
 
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
-            "uid" => Some(TakeFieldValue::take_field_value(&mut self.uid)),
-            "balance" => Some(TakeFieldValue::take_field_value(&mut self.balance)),
+            "uid" => Some(__cg::take(&mut self.uid)),
+            "balance" => Some(__cg::take(&mut self.balance)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("uid"), AsFieldValue::as_field_value(&self.uid).into_value());
-        map.insert(String::from("balance"), AsFieldValue::as_field_value(&self.balance).into_value());
-        map
+        __cg::typed_to_map(self, &["uid", "balance"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -104,6 +102,10 @@ impl FromValue for Account {
             balance: input_field(object, "Account", "balance")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __cg::from_owned_typed_or(value)
+    }
 }
 
 /// The GraphQL object type `Book`.
@@ -124,28 +126,24 @@ impl TypedObject for Book {
 
     fn field(&self, name: &str) -> Option<ObjectField<'_>> {
         match name {
-            "id" => Some(AsFieldValue::as_field_value(&self.id)),
-            "title" => Some(AsFieldValue::as_field_value(&self.title)),
-            "pages" => Some(AsFieldValue::as_field_value(&self.pages)),
+            "id" => Some(__cg::field(&self.id)),
+            "title" => Some(__cg::field(&self.title)),
+            "pages" => Some(__cg::field(&self.pages)),
             _ => None,
         }
     }
 
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
-            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
-            "title" => Some(TakeFieldValue::take_field_value(&mut self.title)),
-            "pages" => Some(TakeFieldValue::take_field_value(&mut self.pages)),
+            "id" => Some(__cg::take(&mut self.id)),
+            "title" => Some(__cg::take(&mut self.title)),
+            "pages" => Some(__cg::take(&mut self.pages)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("pages"), AsFieldValue::as_field_value(&self.pages).into_value());
-        map
+        __cg::typed_to_map(self, &["id", "title", "pages"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -185,6 +183,10 @@ impl FromValue for Book {
             pages: input_field(object, "Book", "pages")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __cg::from_owned_typed_or(value)
+    }
 }
 
 /// The GraphQL object type `Org`.
@@ -203,25 +205,22 @@ impl TypedObject for Org {
 
     fn field(&self, name: &str) -> Option<ObjectField<'_>> {
         match name {
-            "id" => Some(AsFieldValue::as_field_value(&self.id)),
-            "name" => Some(AsFieldValue::as_field_value(&self.name)),
+            "id" => Some(__cg::field(&self.id)),
+            "name" => Some(__cg::field(&self.name)),
             _ => None,
         }
     }
 
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
-            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
-            "name" => Some(TakeFieldValue::take_field_value(&mut self.name)),
+            "id" => Some(__cg::take(&mut self.id)),
+            "name" => Some(__cg::take(&mut self.name)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("name"), AsFieldValue::as_field_value(&self.name).into_value());
-        map
+        __cg::typed_to_map(self, &["id", "name"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -249,6 +248,15 @@ impl AsFieldValue for Org {
     }
 }
 
+impl TakeFieldValue for Org {
+    fn take_field_value(&mut self) -> Value {
+        Value::Typed(Arc::new(Self {
+            id: ::core::mem::take(&mut self.id),
+            name: ::core::mem::take(&mut self.name),
+        }))
+    }
+}
+
 impl FromValue for Org {
     fn from_value(value: &Value) -> Result<Self, Error> {
         if let Some(v) = value.downcast_ref::<Self>() {
@@ -259,6 +267,10 @@ impl FromValue for Org {
             id: input_field(object, "Org", "id")?,
             name: input_field(object, "Org", "name")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __cg::from_owned_typed_or(value)
     }
 }
 
@@ -280,25 +292,22 @@ impl TypedObject for Review {
 
     fn field(&self, name: &str) -> Option<ObjectField<'_>> {
         match name {
-            "id" => Some(AsFieldValue::as_field_value(&self.id)),
-            "body" => Some(AsFieldValue::as_field_value(&self.body)),
+            "id" => Some(__cg::field(&self.id)),
+            "body" => Some(__cg::field(&self.body)),
             _ => None,
         }
     }
 
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
-            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
-            "body" => Some(TakeFieldValue::take_field_value(&mut self.body)),
+            "id" => Some(__cg::take(&mut self.id)),
+            "body" => Some(__cg::take(&mut self.body)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("body"), AsFieldValue::as_field_value(&self.body).into_value());
-        map
+        __cg::typed_to_map(self, &["id", "body"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -337,6 +346,10 @@ impl FromValue for Review {
             body: input_field(object, "Review", "body")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __cg::from_owned_typed_or(value)
+    }
 }
 
 /// The GraphQL object type `User`.
@@ -359,31 +372,26 @@ impl TypedObject for User {
 
     fn field(&self, name: &str) -> Option<ObjectField<'_>> {
         match name {
-            "id" => Some(AsFieldValue::as_field_value(&self.id)),
-            "email" => Some(AsFieldValue::as_field_value(&self.email)),
-            "org" => Some(AsFieldValue::as_field_value(&self.org)),
-            "reviews" => Some(AsFieldValue::as_field_value(&self.reviews)),
+            "id" => Some(__cg::field(&self.id)),
+            "email" => Some(__cg::field(&self.email)),
+            "org" => Some(__cg::field(&self.org)),
+            "reviews" => Some(__cg::field(&self.reviews)),
             _ => None,
         }
     }
 
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
-            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
-            "email" => Some(TakeFieldValue::take_field_value(&mut self.email)),
-            "org" => Some(AsFieldValue::as_field_value(&self.org).into_value()),
-            "reviews" => Some(TakeFieldValue::take_field_value(&mut self.reviews)),
+            "id" => Some(__cg::take(&mut self.id)),
+            "email" => Some(__cg::take(&mut self.email)),
+            "org" => Some(__cg::take(&mut self.org)),
+            "reviews" => Some(__cg::take(&mut self.reviews)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(4);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("email"), AsFieldValue::as_field_value(&self.email).into_value());
-        map.insert(String::from("org"), AsFieldValue::as_field_value(&self.org).into_value());
-        map.insert(String::from("reviews"), AsFieldValue::as_field_value(&self.reviews).into_value());
-        map
+        __cg::typed_to_map(self, &["id", "email", "org", "reviews"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -424,6 +432,10 @@ impl FromValue for User {
             reviews: input_field(object, "User", "reviews")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __cg::from_owned_typed_or(value)
+    }
 }
 
 // ----------------------------------------------------------------------
@@ -454,11 +466,9 @@ impl From<Book> for Media {
 
 impl IntoValue for Media {
     fn into_value(self) -> Value {
-        let type_name = self.type_name();
-        let value = match self {
+        match self {
             Self::Book(v) => v.into_value(),
-        };
-        with_typename(value, type_name)
+        }
     }
 }
 
@@ -477,7 +487,7 @@ impl FromValue for Media {
         };
         match typename {
             Some("Book") => Book::from_value(value).map(Self::Book),
-            other => Err(unknown_abstract_type("Media", other)),
+            other => Err(__cg::unknown_abstract_type("Media", other)),
         }
     }
 }
@@ -497,10 +507,19 @@ impl AccountKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(uid) = key_field(object, "Account", "uid") {
+        if let Some(uid) = __cg::try_key_field(object, "uid") {
             return Ok(Self { uid });
         }
-        Err(missing_key("Account"))
+        Err(__cg::missing_key("Account"))
+    }
+
+    /// Like [`Self::from_representation`], consuming `representation` to move key payloads out without cloning.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(uid) = __cg::try_take_key_field(&mut object, "uid") {
+            return Ok(Self { uid });
+        }
+        Err(__cg::missing_key("Account"))
     }
 }
 
@@ -515,10 +534,19 @@ impl BookKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Book", "id") {
+        if let Some(id) = __cg::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Book"))
+        Err(__cg::missing_key("Book"))
+    }
+
+    /// Like [`Self::from_representation`], consuming `representation` to move key payloads out without cloning.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __cg::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__cg::missing_key("Book"))
     }
 }
 
@@ -533,10 +561,19 @@ impl MediaKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Media", "id") {
+        if let Some(id) = __cg::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Media"))
+        Err(__cg::missing_key("Media"))
+    }
+
+    /// Like [`Self::from_representation`], consuming `representation` to move key payloads out without cloning.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __cg::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__cg::missing_key("Media"))
     }
 }
 
@@ -551,8 +588,17 @@ impl FromValue for UserKeyOrg {
     fn from_value(value: &Value) -> Result<Self, Error> {
         let object = input_object(value, "Org")?;
         Ok(Self {
-            id: key_field(object, "Org", "id")?,
+            id: __cg::key_field(object, "Org", "id")?,
         })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        match value {
+            Value::Object(mut object) => Ok(Self {
+                id: __cg::take_key_field(&mut object, "Org", "id")?,
+            }),
+            other => Self::from_value(&other),
+        }
     }
 }
 
@@ -577,16 +623,29 @@ impl UserKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "User", "id") {
+        if let Some(id) = __cg::try_key_field(object, "id") {
             return Ok(Self::Id { id });
         }
-        if let (Ok(org), Ok(email)) = (
-            key_field(object, "User", "org"),
-            key_field(object, "User", "email"),
-        ) {
+        if let Some(org) = __cg::try_key_field(object, "org")
+            && let Some(email) = __cg::try_key_field(object, "email")
+        {
             return Ok(Self::OrgEmail { org, email });
         }
-        Err(missing_key("User"))
+        Err(__cg::missing_key("User"))
+    }
+
+    /// Like [`Self::from_representation`], consuming `representation` to move key payloads out without cloning.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __cg::try_take_key_field(&mut object, "id") {
+            return Ok(Self::Id { id });
+        }
+        if let Some(org) = __cg::try_take_key_field(&mut object, "org")
+            && let Some(email) = __cg::try_take_key_field(&mut object, "email")
+        {
+            return Ok(Self::OrgEmail { org, email });
+        }
+        Err(__cg::missing_key("User"))
     }
 }
 
@@ -803,13 +862,12 @@ where
             struct __Handler<__R>(Arc<__R>);
             impl<__R: BookEntity + Send + Sync + 'static> AsyncEntityResolver for __Handler<__R> {
                 type Output = Option<Book>;
-                async fn resolve(
+                fn resolve(
                     &self,
                     ctx: &EntityCtx<'_>,
                     representation: Representation,
-                ) -> Result<Option<Book>, Error> {
-                    let key = BookKey::from_representation(&representation)?;
-                    self.0.resolve_reference(ctx, key).await
+                ) -> impl Future<Output = Result<Option<Book>, Error>> + Send {
+                    __cg::ready_or_fut(BookKey::from_representation_owned(representation).map(|key| self.0.resolve_reference(ctx, key)))
                 }
             }
             __Handler(resolvers)
@@ -824,7 +882,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("Media", move |ctx, representation| {
-            resolvers.resolve_reference(&ctx, MediaKey::from_representation(&representation)?)
+            resolvers.resolve_reference(&ctx, MediaKey::from_representation_owned(representation)?)
         })
     }
 }
@@ -853,7 +911,7 @@ where
 {
     move |builder: ServerBuilder| {
         builder.entity("User", move |ctx, representation| {
-            resolvers.resolve_reference(&ctx, UserKey::from_representation(&representation)?)
+            resolvers.resolve_reference(&ctx, UserKey::from_representation_owned(representation)?)
         })
     }
 }
@@ -874,41 +932,4 @@ pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
             .register(register_query(Arc::clone(&resolvers)))
             .register(register_user_entity(resolvers))
     }
-}
-
-/// An object value with `__typename` set (how the executor resolves an interface or union to its concrete type).
-fn with_typename(value: Value, typename: &str) -> Value {
-    match value {
-        Value::Object(mut object) => {
-            object.insert("__typename".to_owned(), Value::from(typename));
-            Value::Object(object)
-        }
-        other => other,
-    }
-}
-
-/// The error for an interface or union value whose `__typename` is not a member.
-#[cold]
-fn unknown_abstract_type(type_name: &str, found: Option<&str>) -> Error {
-    Error::internal_message(format!("{found:?} is not a type of {type_name}"))
-}
-
-/// Key field `field`: present (even when nullable) and of the right type.
-fn key_field<T: FromValue>(
-    object: &OrderedMap<String, Value>,
-    type_name: &str,
-    field: &str,
-) -> Result<T, Error> {
-    match object.get(field) {
-        Some(v) => T::from_value(v).map_err(|e| {
-            Error::new(format!("{type_name}.{field}: {e}")).with_code(codes::BAD_USER_INPUT)
-        }),
-        None => Err(missing_key(type_name)),
-    }
-}
-
-/// The error for a representation without its key fields (as `artemis-server`'s dataloader-backed entity resolvers report it).
-fn missing_key(type_name: &str) -> Error {
-    Error::new(format!("representation of {type_name} does not contain its key fields"))
-        .with_code(codes::BAD_USER_INPUT)
 }

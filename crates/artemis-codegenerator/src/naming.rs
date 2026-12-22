@@ -12,10 +12,8 @@
 
 use std::fmt::Write as _;
 
-use artemis_parser::CompactStr;
-
 use crate::arena::{StrArena, Sym};
-use crate::hash::{FxBuildHasher, FxHashSet};
+use crate::hash::SymSet;
 
 /// Keywords that cannot be raw identifiers; they get a trailing `_`.
 const NOT_RAW: &[&str] = &["self", "Self", "super", "crate"];
@@ -325,7 +323,8 @@ pub fn rust_type_ident(pascal: &str) -> String {
 /// ```
 #[derive(Debug, Clone)]
 pub struct Namer {
-    taken: FxHashSet<CompactStr>,
+    arena: StrArena,
+    taken: SymSet,
     separator: &'static str,
 }
 
@@ -339,7 +338,8 @@ impl Namer {
     /// ```
     pub fn pascal() -> Self {
         Self {
-            taken: FxHashSet::default(),
+            arena: StrArena::default(),
+            taken: SymSet::default(),
             separator: "",
         }
     }
@@ -353,21 +353,24 @@ impl Namer {
     /// ```
     pub fn snake() -> Self {
         Self {
-            taken: FxHashSet::default(),
+            arena: StrArena::default(),
+            taken: SymSet::default(),
             separator: "_",
         }
     }
 
     pub(crate) fn pascal_with_capacity(cap: usize) -> Self {
         Self {
-            taken: FxHashSet::with_capacity_and_hasher(cap, FxBuildHasher::default()),
+            arena: StrArena::with_capacity(cap.saturating_mul(20)),
+            taken: SymSet::with_capacity(cap),
             separator: "",
         }
     }
 
     pub(crate) fn snake_with_capacity(cap: usize) -> Self {
         Self {
-            taken: FxHashSet::with_capacity_and_hasher(cap, FxBuildHasher::default()),
+            arena: StrArena::with_capacity(cap.saturating_mul(24)),
+            taken: SymSet::with_capacity(cap),
             separator: "_",
         }
     }
@@ -381,7 +384,7 @@ impl Namer {
     /// assert_eq!(types.claim("Resolvers"), "Resolvers2");
     /// ```
     pub fn reserve(&mut self, name: &str) {
-        self.taken.insert(CompactStr::new(strip_raw(name)));
+        self.taken.insert_str(strip_raw(name), &mut self.arena);
     }
 
     /// Is `name` taken?
@@ -393,7 +396,7 @@ impl Namer {
     /// assert!(!fields.is_taken("kind"));
     /// ```
     pub fn is_taken(&self, name: &str) -> bool {
-        self.taken.contains(strip_raw(name))
+        self.taken.contains(strip_raw(name), &self.arena)
     }
 
     /// Claim `name`, or the first free suffixed variant of it.
@@ -405,13 +408,28 @@ impl Namer {
     /// assert_eq!(fields.claim("foo_bar"), "foo_bar_3");
     /// ```
     pub fn claim(&mut self, name: &str) -> String {
-        String::from(self.claim_compact(name))
+        let base = strip_raw(name);
+        if self.taken.insert_str(base, &mut self.arena) {
+            return name.to_owned();
+        }
+        let stem = base.trim_end_matches('_');
+        let mut candidate = String::with_capacity(stem.len() + self.separator.len() + 4);
+        for n in 2u32.. {
+            candidate.clear();
+            candidate.push_str(stem);
+            candidate.push_str(self.separator);
+            let _ = write!(candidate, "{n}");
+            if self.taken.insert_str(&candidate, &mut self.arena) {
+                return candidate;
+            }
+        }
+        unreachable!("an unbounded range always yields a free name")
     }
 
     /// Like [`claim`](Self::claim), returning a [`Sym`] interned in `arena`.
     pub(crate) fn claim_sym(&mut self, name: &str, arena: &mut StrArena) -> Sym {
         let base = strip_raw(name);
-        if self.taken.insert(CompactStr::new(base)) {
+        if self.taken.insert_str(base, &mut self.arena) {
             return arena.push(name);
         }
         let stem = base.trim_end_matches('_');
@@ -421,29 +439,8 @@ impl Namer {
             candidate.push_str(stem);
             candidate.push_str(self.separator);
             let _ = write!(candidate, "{n}");
-            if self.taken.insert(CompactStr::new(&candidate)) {
+            if self.taken.insert_str(&candidate, &mut self.arena) {
                 return arena.push(&candidate);
-            }
-        }
-        unreachable!("an unbounded range always yields a free name")
-    }
-
-    /// Like [`claim`](Self::claim), returning a [`CompactStr`] with zero heap
-    /// allocation for identifiers up to 22 bytes.
-    pub(crate) fn claim_compact(&mut self, name: &str) -> CompactStr {
-        let base = strip_raw(name);
-        if self.taken.insert(CompactStr::new(base)) {
-            return CompactStr::new(name);
-        }
-        let stem = base.trim_end_matches('_');
-        let mut candidate = String::with_capacity(stem.len() + self.separator.len() + 4);
-        for n in 2u32.. {
-            candidate.clear();
-            candidate.push_str(stem);
-            candidate.push_str(self.separator);
-            let _ = write!(candidate, "{n}");
-            if self.taken.insert(CompactStr::new(&candidate)) {
-                return CompactStr::new(&candidate);
             }
         }
         unreachable!("an unbounded range always yields a free name")
@@ -453,7 +450,7 @@ impl Namer {
 /// Inline-first namer for per-item namespaces (struct fields, enum variants,
 /// method lists, argument structs): stores 8-byte [`Sym`]s in a stack array
 /// and writes claimed strings straight into a [`StrArena`], avoiding both
-/// per-struct `HashSet` allocations and `CompactStr` UTF-8 re-validation.
+/// per-struct `HashSet` allocations and UTF-8 re-validation.
 pub(crate) struct LocalNamer {
     taken: LocalTaken,
     separator: &'static str,
@@ -466,7 +463,7 @@ enum LocalTaken {
         items: [Sym; LOCAL_INLINE_CAP],
         len: usize,
     },
-    Set(FxHashSet<CompactStr>),
+    Set(SymSet),
 }
 
 impl LocalTaken {
@@ -496,24 +493,27 @@ impl LocalTaken {
                     items[*len] = base_sym;
                     *len += 1;
                 } else {
-                    let mut set = FxHashSet::with_capacity_and_hasher(
-                        LOCAL_INLINE_CAP * 2,
-                        FxBuildHasher::default(),
-                    );
+                    let mut set = SymSet::with_capacity(LOCAL_INLINE_CAP * 2);
                     for &sym in &items[..*len] {
-                        set.insert(CompactStr::new(arena.get(sym)));
+                        set.insert_sym(sym, arena);
                     }
-                    set.insert(CompactStr::new(base));
+                    set.insert_sym(base_sym, arena);
                     *self = Self::Set(set);
                 }
                 Some(full_sym)
             }
             Self::Set(set) => {
-                if set.contains(base) {
+                if set.contains(base, arena) {
                     return None;
                 }
-                set.insert(CompactStr::new(base));
-                Some(arena.push(full))
+                let full_sym = arena.push(full);
+                let base_sym = if full.len() == base.len() {
+                    full_sym
+                } else {
+                    full_sym.strip_prefix_bytes(2)
+                };
+                set.insert_sym(base_sym, arena);
+                Some(full_sym)
             }
         }
     }

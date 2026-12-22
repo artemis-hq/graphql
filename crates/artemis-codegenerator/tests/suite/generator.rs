@@ -635,3 +635,106 @@ fn field_type_and_arg_type_errors_are_reported() {
         ]
     );
 }
+
+#[test]
+fn abstract_enum_elides_with_typename_only_when_all_members_are_generated() {
+    let sdl = "
+        type Query { search: Search }
+        union Search = Book | Article
+        type Book { id: ID! }
+        type Article { id: ID! }
+    ";
+    let all_generated = Generator::new()
+        .schema_str("s.graphql", sdl)
+        .render()
+        .unwrap();
+    assert!(!all_generated.contains("with_typename"), "{all_generated}");
+
+    let mixed = Generator::new()
+        .schema_str("s.graphql", sdl)
+        .config(Config::new().map_type("Article", "crate::Article"))
+        .render()
+        .unwrap();
+    assert!(mixed.contains("__cg::with_typename"), "{mixed}");
+}
+
+#[test]
+fn key_fast_path_and_overlapping_multi_key_fallbacks() {
+    // Overlapping multi-key `@key(fields: "a, b")` + `@key(fields: "a c")`:
+    // first variant shares `"a"` with the second, so `from_representation_owned`
+    // must borrow (`&object`) rather than take `"a"` before the second variant.
+    let sdl = "
+        type Query { item: Item }
+        type Item @key(fields: \"a, b\") @key(fields: \"a c\") @key(fields: \"d # comment\\n\") {
+            a: ID!
+            b: ID!
+            c: ID!
+            d: ID!
+        }
+    ";
+    let code = Generator::new()
+        .schema_str("s.graphql", sdl)
+        .render()
+        .unwrap();
+    let owned_fn = &code[code.find("fn from_representation_owned").unwrap()..];
+    assert!(
+        owned_fn.contains("__cg::try_key_field(&object, \"a\")"),
+        "{owned_fn}"
+    );
+    assert!(
+        owned_fn.contains("__cg::try_take_key_field(&mut object, \"d\")"),
+        "{owned_fn}"
+    );
+
+    // Invalid numeric/malformed `@key(fields: ...)` falls back to parser diagnostics.
+    for bad in ["123", "{ id }", "id {"] {
+        let bad_sdl = format!(
+            r#"
+            type Query {{ item: Item }}
+            type Item @key(fields: "{bad}") {{ id: ID! }}
+            "#
+        );
+        let err = Generator::new()
+            .schema_str("s.graphql", &bad_sdl)
+            .render()
+            .unwrap_err();
+        assert!(
+            err.diagnostics[0].message.contains("invalid `@key(fields:"),
+            "bad={bad:?}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn duplicate_fields_detected_on_large_types_above_hash_threshold() {
+    use std::fmt::Write as _;
+
+    let mut fields = String::new();
+    for i in 0..20 {
+        let _ = writeln!(fields, "    f{i}: Int");
+    }
+    let dup_obj = format!("type Query {{ x: Big }}\ntype Big {{\n{fields}    f3: String\n}}\n");
+    let err = Generator::new()
+        .schema_str("s.graphql", &dup_obj)
+        .render()
+        .unwrap_err();
+    assert!(
+        err.diagnostics.iter().any(|d| d
+            .message
+            .contains("field `Big.f3` is declared more than once")),
+        "{err:?}"
+    );
+
+    let dup_input =
+        format!("type Query {{ x(i: BigIn): Int }}\ninput BigIn {{\n{fields}    f17: String\n}}\n");
+    let err = Generator::new()
+        .schema_str("s.graphql", &dup_input)
+        .render()
+        .unwrap_err();
+    assert!(
+        err.diagnostics.iter().any(|d| d
+            .message
+            .contains("input field `BigIn.f17` is declared more than once")),
+        "{err:?}"
+    );
+}

@@ -209,45 +209,6 @@ impl Code {
         true
     }
 
-    /// `head(items, ...)tail` on one line when it fits, else with one item
-    /// per line (rustfmt's vertical layout for parameters and arguments).
-    pub(crate) fn list<S: AsRef<str>>(&mut self, head: &str, items: &[S], tail: &str) {
-        let sep_len = items.len().saturating_sub(1) * 2;
-        let items_len: usize = items.iter().map(|s| s.as_ref().len()).sum();
-        let one_line_len = head.len() + items_len + sep_len + tail.len();
-        let has_newline = head.contains('\n')
-            || tail.contains('\n')
-            || items.iter().any(|s| s.as_ref().contains('\n'));
-        if one_line_len <= self.width() && !has_newline {
-            self.push_indent();
-            self.out.push_str(head);
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    self.out.push_str(", ");
-                }
-                self.out.push_str(item.as_ref());
-            }
-            self.out.push_str(tail);
-            self.out.push('\n');
-            if tail.ends_with('{') {
-                self.depth += 1;
-            }
-            return;
-        }
-        self.open(head);
-        for item in items {
-            self.push_indent();
-            self.out.push_str(item.as_ref());
-            self.out.push_str(",\n");
-        }
-        self.leave();
-        if tail.ends_with('{') {
-            self.open(tail);
-        } else {
-            self.line(tail);
-        }
-    }
-
     /// Does `text` fit on a line at the current depth?
     #[inline]
     pub(crate) fn fits(&self, text: &str) -> bool {

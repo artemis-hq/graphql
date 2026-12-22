@@ -6,10 +6,10 @@ use artemis_core::Value;
 use crate::hash::FxHashSet;
 use crate::paths::Rt;
 use crate::plan::{
-    AbstractItem, ArgsItem, DefaultExpr, EnumItem, EnumValueItem, FieldItem, FieldValueKind,
-    ScalarItem, StructItem, StructKind, kind_word,
+    AbstractItem, ArgsItem, DefaultExpr, EnumItem, EnumValueItem, FieldItem, FieldTakeKind,
+    FieldValueKind, ScalarItem, StructItem, StructKind, kind_word,
 };
-use crate::writer::{Code, Lit, lit_len};
+use crate::writer::{Code, lit_len};
 
 use super::Emitter;
 
@@ -113,48 +113,16 @@ impl Emitter<'_> {
             c.close("}");
         }
         c.close("}");
-        c.close("}");
-    }
-
-    fn enum_from_value(
-        &self,
-        c: &mut Code,
-        e: &EnumItem<'_>,
-        values: &[EnumValueItem<'_>],
-        e_rust: &str,
-        deprecated: bool,
-    ) {
-        let (value, error) = (self.rt(Rt::Value), self.rt(Rt::Error));
         c.blank();
-        if deprecated {
-            c.line("#[allow(deprecated)]");
-        }
         c.begin_line();
-        c.push("impl ");
-        c.push(self.rt(Rt::FromValue));
-        c.push(" for ");
-        c.push(e_rust);
-        c.push(" {");
-        c.end_open();
-        c.begin_line();
-        c.push("fn from_value(value: &");
-        c.push(value);
-        c.push(") -> ");
+        c.push("fn from_name(name: &str) -> ");
         c.push(self.rt(Rt::Result));
         c.push("<Self, ");
-        c.push(error);
+        c.push(self.rt(Rt::Error));
         c.push("> {");
         c.end_open();
-        let enum_val = self.rt(Rt::EnumValue);
         let unknown = self.rt(Rt::UnknownEnumValue);
         if values.is_empty() {
-            c.begin_line();
-            c.push("let name = ");
-            c.push(enum_val);
-            c.push("(value, ");
-            c.push_lit(e.name);
-            c.push(")?;");
-            c.end_line();
             c.begin_line();
             c.push("Err(");
             c.push(unknown);
@@ -163,13 +131,7 @@ impl Emitter<'_> {
             c.push(", name))");
             c.end_line();
         } else {
-            c.begin_line();
-            c.push("match ");
-            c.push(enum_val);
-            c.push("(value, ");
-            c.push_lit(e.name);
-            c.push(")? {");
-            c.end_open();
+            c.open("match name {");
             for v in values {
                 c.begin_line();
                 c.push_lit(v.name);
@@ -187,6 +149,62 @@ impl Emitter<'_> {
             c.end_line();
             c.close("}");
         }
+        c.close("}");
+        c.close("}");
+    }
+
+    fn enum_from_value(
+        &self,
+        c: &mut Code,
+        e: &EnumItem<'_>,
+        _values: &[EnumValueItem<'_>],
+        e_rust: &str,
+        deprecated: bool,
+    ) {
+        let (value, error, res) = (self.rt(Rt::Value), self.rt(Rt::Error), self.rt(Rt::Result));
+        let obj_field = self.rt(Rt::ObjectField);
+        c.blank();
+        if deprecated {
+            c.line("#[allow(deprecated)]");
+        }
+        c.begin_line();
+        c.push("impl ");
+        c.push(self.rt(Rt::FromValue));
+        c.push(" for ");
+        c.push(e_rust);
+        c.push(" {");
+        c.end_open();
+        c.begin_line();
+        c.push("fn from_value(value: &");
+        c.push(value);
+        c.push(") -> ");
+        c.push(res);
+        c.push("<Self, ");
+        c.push(error);
+        c.push("> {");
+        c.end_open();
+        c.begin_line();
+        c.push("Self::from_name(");
+        c.push(self.rt(Rt::EnumValue));
+        c.push("(value, ");
+        c.push_lit(e.name);
+        c.push(")?)");
+        c.end_line();
+        c.close("}");
+        c.blank();
+        c.begin_line();
+        c.push("fn from_object_field(field: ");
+        c.push(obj_field);
+        c.push("<'_>) -> ");
+        c.push(res);
+        c.push("<Self, ");
+        c.push(error);
+        c.push("> {");
+        c.end_open();
+        c.begin_line();
+        c.push(self.rt(Rt::Codegen));
+        c.push("::from_enum_field(field, Self::from_name)");
+        c.end_line();
         c.close("}");
         c.close("}");
     }
@@ -503,7 +521,8 @@ impl Emitter<'_> {
                         c.push(")?,");
                     }
                     Some(DefaultExpr::Value(default)) => {
-                        c.push("input_field_or_default(object, ");
+                        c.push(self.rt(Rt::Codegen));
+                        c.push("::input_field_or_default(object, ");
                         c.push_lit(s.name);
                         c.push(", ");
                         c.push_lit(f.key);
@@ -538,9 +557,13 @@ impl Emitter<'_> {
         let deprecated = Self::any_deprecated(fields);
         self.object_typed_object_impl(c, s, s_rust, fields, deprecated);
         self.object_value_impls(c, s_rust);
+        if s.takeable {
+            self.object_take_field_value_impl(c, s_rust, fields, deprecated);
+        }
         self.object_from_value_impl(c, s, s_rust, fields, deprecated);
     }
 
+    #[allow(clippy::too_many_lines)]
     fn object_typed_object_impl(
         &self,
         c: &mut Code,
@@ -575,7 +598,13 @@ impl Emitter<'_> {
         if has_clone_field {
             c.line("#[allow(clippy::clone_on_copy)]");
         }
-        c.open_fmt(format_args!("impl {typed_obj} for {s_rust} {{"));
+        c.begin_line();
+        c.push("impl ");
+        c.push(typed_obj);
+        c.push(" for ");
+        c.push(s_rust);
+        c.push(" {");
+        c.end_open();
         c.open("fn type_name(&self) -> &'static str {");
         c.begin_line();
         c.push_lit(s.name);
@@ -583,44 +612,87 @@ impl Emitter<'_> {
         c.close("}");
         c.blank();
         if visible_count == 0 {
-            c.open_fmt(format_args!(
-                "fn field(&self, _name: &str) -> {option}<{obj_field}<'_>> {{"
-            ));
+            c.begin_line();
+            c.push("fn field(&self, _name: &str) -> ");
+            c.push(option);
+            c.push_char('<');
+            c.push(obj_field);
+            c.push("<'_>> {");
+            c.end_open();
             c.line("None");
             c.close("}");
             c.blank();
-            c.open_fmt(format_args!(
-                "fn take_field(&mut self, _name: &str) -> {option}<{value}> {{"
-            ));
+            c.begin_line();
+            c.push("fn take_field(&mut self, _name: &str) -> ");
+            c.push(option);
+            c.push_char('<');
+            c.push(value);
+            c.push("> {");
+            c.end_open();
             c.line("None");
             c.close("}");
             c.blank();
-            c.open_fmt(format_args!(
-                "fn to_value_object(&self) -> {map}<{string}, {value}> {{"
-            ));
-            c.line_fmt(format_args!("{map}::new()"));
+            c.begin_line();
+            c.push("fn to_value_object(&self) -> ");
+            c.push(map);
+            c.push_char('<');
+            c.push(string);
+            c.push(", ");
+            c.push(value);
+            c.push("> {");
+            c.end_open();
+            c.begin_line();
+            c.push(map);
+            c.push("::new()");
+            c.end_line();
             c.close("}");
         } else {
             self.object_typed_object_field_methods(c, fields, visible_count);
         }
         if self.has_clone {
             c.blank();
-            c.open_fmt(format_args!(
-                "fn clone_arc(&self) -> {option}<{arc}<dyn {typed_obj}>> {{"
-            ));
-            c.line_fmt(format_args!("Some({arc}::new(self.clone()))"));
+            c.begin_line();
+            c.push("fn clone_arc(&self) -> ");
+            c.push(option);
+            c.push_char('<');
+            c.push(arc);
+            c.push("<dyn ");
+            c.push(typed_obj);
+            c.push(">> {");
+            c.end_open();
+            c.begin_line();
+            c.push("Some(");
+            c.push(arc);
+            c.push("::new(self.clone()))");
+            c.end_line();
             c.close("}");
         }
         c.blank();
-        c.open_fmt(format_args!(
-            "fn as_any(&self) -> &(dyn {any} + {send} + {sync}) {{"
-        ));
+        c.begin_line();
+        c.push("fn as_any(&self) -> &(dyn ");
+        c.push(any);
+        c.push(" + ");
+        c.push(send);
+        c.push(" + ");
+        c.push(sync);
+        c.push(") {");
+        c.end_open();
         c.line("self");
         c.close("}");
         c.blank();
-        c.open_fmt(format_args!(
-            "fn into_any_arc(self: {arc}<Self>) -> {arc}<dyn {any} + {send} + {sync}> {{"
-        ));
+        c.begin_line();
+        c.push("fn into_any_arc(self: ");
+        c.push(arc);
+        c.push("<Self>) -> ");
+        c.push(arc);
+        c.push("<dyn ");
+        c.push(any);
+        c.push(" + ");
+        c.push(send);
+        c.push(" + ");
+        c.push(sync);
+        c.push("> {");
+        c.end_open();
         c.line("self");
         c.close("}");
         c.close("}");
@@ -640,11 +712,15 @@ impl Emitter<'_> {
         let value = self.rt(Rt::Value);
         let option = self.rt(Rt::Option);
         let obj_field = self.rt(Rt::ObjectField);
-        let as_fv = self.rt(Rt::AsFieldValue);
+        let cg = self.rt(Rt::Codegen);
 
-        c.open_fmt(format_args!(
-            "fn field(&self, name: &str) -> {option}<{obj_field}<'_>> {{"
-        ));
+        c.begin_line();
+        c.push("fn field(&self, name: &str) -> ");
+        c.push(option);
+        c.push_char('<');
+        c.push(obj_field);
+        c.push("<'_>> {");
+        c.end_open();
         c.open("match name {");
         for f in fields {
             if f.extra_doc {
@@ -656,8 +732,8 @@ impl Emitter<'_> {
             c.push(" => Some(");
             match f.value_kind {
                 FieldValueKind::AsAndTake | FieldValueKind::AsOnly => {
-                    c.push(as_fv);
-                    c.push("::as_field_value(&self.");
+                    c.push(cg);
+                    c.push("::field(&self.");
                     c.push(f_rust);
                     c.push(")),");
                 }
@@ -675,9 +751,13 @@ impl Emitter<'_> {
         c.close("}");
 
         c.blank();
-        c.open_fmt(format_args!(
-            "fn take_field(&mut self, name: &str) -> {option}<{value}> {{"
-        ));
+        c.begin_line();
+        c.push("fn take_field(&mut self, name: &str) -> ");
+        c.push(option);
+        c.push_char('<');
+        c.push(value);
+        c.push("> {");
+        c.end_open();
         c.open("match name {");
         for f in fields {
             if f.extra_doc {
@@ -689,14 +769,14 @@ impl Emitter<'_> {
             c.push(" => Some(");
             match f.value_kind {
                 FieldValueKind::AsAndTake | FieldValueKind::CloneAsTake => {
-                    c.push(self.rt(Rt::TakeFieldValue));
-                    c.push("::take_field_value(&mut self.");
+                    c.push(cg);
+                    c.push("::take(&mut self.");
                     c.push(f_rust);
                     c.push(")),");
                 }
                 FieldValueKind::AsOnly => {
-                    c.push(as_fv);
-                    c.push("::as_field_value(&self.");
+                    c.push(cg);
+                    c.push("::field(&self.");
                     c.push(f_rust);
                     c.push(").into_value()),");
                 }
@@ -720,44 +800,137 @@ impl Emitter<'_> {
         visible_count: usize,
     ) {
         let value = self.rt(Rt::Value);
-        let as_fv = self.rt(Rt::AsFieldValue);
         let map = self.rt(Rt::OrderedMap);
         let string = self.rt(Rt::String);
+        let cg = self.rt(Rt::Codegen);
 
         c.blank();
-        c.open_fmt(format_args!(
-            "fn to_value_object(&self) -> {map}<{string}, {value}> {{"
-        ));
-        c.line_fmt(format_args!(
-            "let mut map = {map}::with_capacity({visible_count});"
-        ));
-        for f in fields {
-            if f.extra_doc {
-                continue;
-            }
-            let f_rust = self.s(f.rust);
+        c.begin_line();
+        c.push("fn to_value_object(&self) -> ");
+        c.push(map);
+        c.push_char('<');
+        c.push(string);
+        c.push(", ");
+        c.push(value);
+        c.push("> {");
+        c.end_open();
+        let names_len: usize = fields
+            .iter()
+            .filter(|f| !f.extra_doc)
+            .map(|f| lit_len(f.key))
+            .sum();
+        let one_line_len = cg.len()
+            + "::typed_to_map(self, &[".len()
+            + names_len
+            + visible_count.saturating_sub(1) * 2
+            + "])".len();
+        if c.fits_len(one_line_len) {
             c.begin_line();
-            c.push("map.insert(");
-            c.push(string);
-            c.push("::from(");
-            c.push_lit(f.key);
-            c.push("), ");
-            match f.value_kind {
-                FieldValueKind::AsAndTake | FieldValueKind::AsOnly => {
-                    c.push(as_fv);
-                    c.push("::as_field_value(&self.");
-                    c.push(f_rust);
-                    c.push(").into_value());");
+            c.push(cg);
+            c.push("::typed_to_map(self, &[");
+            let mut first = true;
+            for f in fields {
+                if f.extra_doc {
+                    continue;
                 }
-                FieldValueKind::CloneAsTake | FieldValueKind::CloneOnly => {
-                    c.push("self.");
-                    c.push(f_rust);
-                    c.push(".clone().into_value());");
+                if !first {
+                    c.push(", ");
                 }
+                first = false;
+                c.push_lit(f.key);
             }
+            c.push("])");
             c.end_line();
+        } else {
+            c.begin_line();
+            c.push(cg);
+            c.push("::typed_to_map(self, &[");
+            c.end_open();
+            for f in fields {
+                if f.extra_doc {
+                    continue;
+                }
+                c.begin_line();
+                c.push_lit(f.key);
+                c.push_char(',');
+                c.end_line();
+            }
+            c.close("])");
         }
-        c.line("map");
+        c.close("}");
+    }
+
+    fn object_take_field_value_impl(
+        &self,
+        c: &mut Code,
+        s_rust: &str,
+        fields: &[FieldItem<'_>],
+        deprecated: bool,
+    ) {
+        let value = self.rt(Rt::Value);
+        let arc = self.rt(Rt::Arc);
+        c.blank();
+        if deprecated {
+            c.line("#[allow(deprecated)]");
+        }
+        c.begin_line();
+        c.push("impl ");
+        c.push(self.rt(Rt::TakeFieldValue));
+        c.push(" for ");
+        c.push(s_rust);
+        c.push(" {");
+        c.end_open();
+        c.begin_line();
+        c.push("fn take_field_value(&mut self) -> ");
+        c.push(value);
+        c.push(" {");
+        c.end_open();
+        if fields.is_empty() {
+            c.begin_line();
+            c.push(value);
+            c.push("::Typed(");
+            c.push(arc);
+            c.push("::new(Self {}))");
+            c.end_line();
+        } else {
+            c.begin_line();
+            c.push(value);
+            c.push("::Typed(");
+            c.push(arc);
+            c.push("::new(Self {");
+            c.end_open();
+            for f in fields {
+                let f_rust = self.s(f.rust);
+                c.begin_line();
+                c.push(f_rust);
+                c.push(": ");
+                match f.take_kind {
+                    FieldTakeKind::Copy => {
+                        c.push("self.");
+                        c.push(f_rust);
+                        c.push_char(',');
+                    }
+                    FieldTakeKind::MemTake => {
+                        c.push("::core::mem::take(&mut self.");
+                        c.push(f_rust);
+                        c.push("),");
+                    }
+                    FieldTakeKind::ReplaceNull => {
+                        c.push("::core::mem::replace(&mut self.");
+                        c.push(f_rust);
+                        c.push(", ");
+                        c.push(value);
+                        c.push("::Null),");
+                    }
+                    FieldTakeKind::Unsupported => {
+                        unreachable!("takeable struct cannot have unsupported field");
+                    }
+                }
+                c.end_line();
+            }
+            c.close("}))");
+        }
+        c.close("}");
         c.close("}");
     }
 
@@ -769,34 +942,60 @@ impl Emitter<'_> {
 
         // IntoValue
         c.blank();
-        c.open_fmt(format_args!(
-            "impl {} for {s_rust} {{",
-            self.rt(Rt::IntoValue)
-        ));
-        c.open_fmt(format_args!("fn into_value(self) -> {value} {{"));
-        c.line_fmt(format_args!("{value}::Typed({arc}::new(self))"));
+        c.begin_line();
+        c.push("impl ");
+        c.push(self.rt(Rt::IntoValue));
+        c.push(" for ");
+        c.push(s_rust);
+        c.push(" {");
+        c.end_open();
+        c.begin_line();
+        c.push("fn into_value(self) -> ");
+        c.push(value);
+        c.push(" {");
+        c.end_open();
+        c.begin_line();
+        c.push(value);
+        c.push("::Typed(");
+        c.push(arc);
+        c.push("::new(self))");
+        c.end_line();
         c.close("}");
         c.close("}");
 
         // AsFieldValue
         c.blank();
-        c.open_fmt(format_args!("impl {as_fv} for {s_rust} {{"));
-        c.open_fmt(format_args!(
-            "fn as_field_value(&self) -> {obj_field}<'_> {{"
-        ));
+        c.begin_line();
+        c.push("impl ");
+        c.push(as_fv);
+        c.push(" for ");
+        c.push(s_rust);
+        c.push(" {");
+        c.end_open();
+        c.begin_line();
+        c.push("fn as_field_value(&self) -> ");
+        c.push(obj_field);
+        c.push("<'_> {");
+        c.end_open();
+        c.begin_line();
+        c.push(obj_field);
         if self.has_clone {
-            c.line_fmt(format_args!(
-                "{obj_field}::Owned({value}::Typed({arc}::new(self.clone())))"
-            ));
+            c.push("::Owned(");
+            c.push(value);
+            c.push("::Typed(");
+            c.push(arc);
+            c.push("::new(self.clone())))");
         } else {
-            c.line_fmt(format_args!(
-                "{obj_field}::Owned({value}::Object(self.to_value_object()))"
-            ));
+            c.push("::Owned(");
+            c.push(value);
+            c.push("::Object(self.to_value_object()))");
         }
+        c.end_line();
         c.close("}");
         c.close("}");
     }
 
+    #[allow(clippy::too_many_lines)]
     fn object_from_value_impl(
         &self,
         c: &mut Code,
@@ -806,36 +1005,48 @@ impl Emitter<'_> {
         deprecated: bool,
     ) {
         let value = self.rt(Rt::Value);
+        let res = self.rt(Rt::Result);
+        let err = self.rt(Rt::Error);
         c.blank();
         if deprecated {
             c.line("#[allow(deprecated)]");
         }
-        c.open_fmt(format_args!(
-            "impl {} for {s_rust} {{",
-            self.rt(Rt::FromValue)
-        ));
-        c.open_fmt(format_args!(
-            "fn from_value(value: &{value}) -> {}<Self, {}> {{",
-            self.rt(Rt::Result),
-            self.rt(Rt::Error)
-        ));
+        c.begin_line();
+        c.push("impl ");
+        c.push(self.rt(Rt::FromValue));
+        c.push(" for ");
+        c.push(s_rust);
+        c.push(" {");
+        c.end_open();
+        c.begin_line();
+        c.push("fn from_value(value: &");
+        c.push(value);
+        c.push(") -> ");
+        c.push(res);
+        c.push("<Self, ");
+        c.push(err);
+        c.push("> {");
+        c.end_open();
         if self.has_clone {
             c.open("if let Some(v) = value.downcast_ref::<Self>() {");
             c.line("return Ok(v.clone());");
             c.close("}");
             if fields.is_empty() {
-                c.line_fmt(format_args!(
-                    "{}(value, {})?;",
-                    self.rt(Rt::InputObject),
-                    Lit(s.name)
-                ));
+                c.begin_line();
+                c.push(self.rt(Rt::InputObject));
+                c.push("(value, ");
+                c.push_lit(s.name);
+                c.push(")?;");
+                c.end_line();
                 c.line("Ok(Self {})");
             } else {
-                c.line_fmt(format_args!(
-                    "let object = {}(value, {})?;",
-                    self.rt(Rt::InputObject),
-                    Lit(s.name)
-                ));
+                c.begin_line();
+                c.push("let object = ");
+                c.push(self.rt(Rt::InputObject));
+                c.push("(value, ");
+                c.push_lit(s.name);
+                c.push(")?;");
+                c.end_line();
                 c.open("Ok(Self {");
                 let input_field = self.rt(Rt::InputField);
                 for f in fields {
@@ -854,11 +1065,12 @@ impl Emitter<'_> {
             }
         } else {
             c.open("if value.as_typed().is_none() {");
-            c.line_fmt(format_args!(
-                "{}(value, {})?;",
-                self.rt(Rt::InputObject),
-                Lit(s.name)
-            ));
+            c.begin_line();
+            c.push(self.rt(Rt::InputObject));
+            c.push("(value, ");
+            c.push_lit(s.name);
+            c.push(")?;");
+            c.end_line();
             c.close("}");
             if fields.is_empty() {
                 c.line("Ok(Self {})");
@@ -881,9 +1093,28 @@ impl Emitter<'_> {
             }
         }
         c.close("}");
+        if self.has_clone {
+            let cg = self.rt(Rt::Codegen);
+            c.blank();
+            c.begin_line();
+            c.push("fn from_owned_value(value: ");
+            c.push(value);
+            c.push(") -> ");
+            c.push(res);
+            c.push("<Self, ");
+            c.push(err);
+            c.push("> {");
+            c.end_open();
+            c.begin_line();
+            c.push(cg);
+            c.push("::from_owned_typed_or(value)");
+            c.end_line();
+            c.close("}");
+        }
         c.close("}");
     }
 
+    #[allow(clippy::too_many_lines)]
     fn one_of_conversions(&self, c: &mut Code, s: &StructItem<'_>, fields: &[FieldItem<'_>]) {
         let s_rust = self.s(s.rust);
         let value = self.rt(Rt::Value);
@@ -892,11 +1123,18 @@ impl Emitter<'_> {
         if deprecated {
             c.line("#[allow(deprecated)]");
         }
-        c.open_fmt(format_args!(
-            "impl {} for {s_rust} {{",
-            self.rt(Rt::IntoValue)
-        ));
-        c.open_fmt(format_args!("fn into_value(self) -> {value} {{"));
+        c.begin_line();
+        c.push("impl ");
+        c.push(self.rt(Rt::IntoValue));
+        c.push(" for ");
+        c.push(s_rust);
+        c.push(" {");
+        c.end_open();
+        c.begin_line();
+        c.push("fn into_value(self) -> ");
+        c.push(value);
+        c.push(" {");
+        c.end_open();
         if fields.is_empty() {
             c.line("match self {}");
         } else {
@@ -921,41 +1159,64 @@ impl Emitter<'_> {
         if deprecated {
             c.line("#[allow(deprecated)]");
         }
-        c.open_fmt(format_args!(
-            "impl {} for {s_rust} {{",
-            self.rt(Rt::FromValue)
-        ));
-        c.open_fmt(format_args!(
-            "fn from_value(value: &{value}) -> {}<Self, {}> {{",
-            self.rt(Rt::Result),
-            self.rt(Rt::Error)
-        ));
-        c.line_fmt(format_args!(
-            "let object = {}(value, {})?;",
-            self.rt(Rt::InputObject),
-            Lit(s.name)
-        ));
-        c.line(
-            "let mut set = object.iter().filter(|(_, v)| !v.is_null()).map(|(k, _)| k.as_str());",
-        );
+        c.begin_line();
+        c.push("impl ");
+        c.push(self.rt(Rt::FromValue));
+        c.push(" for ");
+        c.push(s_rust);
+        c.push(" {");
+        c.end_open();
+        c.begin_line();
+        c.push("fn from_value(value: &");
+        c.push(value);
+        c.push(") -> ");
+        c.push(self.rt(Rt::Result));
+        c.push("<Self, ");
+        c.push(self.rt(Rt::Error));
+        c.push("> {");
+        c.end_open();
+        c.begin_line();
+        c.push("let object = ");
+        c.push(self.rt(Rt::InputObject));
+        c.push("(value, ");
+        c.push_lit(s.name);
+        c.push(")?;");
+        c.end_line();
+        let cg = self.rt(Rt::Codegen);
+        c.line("let mut set = object.iter().filter(|(_, v)| !v.is_null());");
         c.open("match (set.next(), set.next()) {");
-        let input_field = self.rt(Rt::InputField);
-        for f in fields {
+        if !fields.is_empty() {
+            c.open("(Some((k, v)), None) => match k.as_str() {");
+            for f in fields {
+                c.begin_line();
+                c.push_lit(f.key);
+                c.push(" => ");
+                c.push(cg);
+                c.push("::one_of_field(v, ");
+                c.push_lit(s.name);
+                c.push(", ");
+                c.push_lit(f.key);
+                c.push(").map(Self::");
+                c.push(self.s(f.rust));
+                c.push("),");
+                c.end_line();
+            }
             c.begin_line();
-            c.push("(Some(");
-            c.push_lit(f.key);
-            c.push("), None) => ");
-            c.push(input_field);
-            c.push("(object, ");
+            c.push("_ => Err(");
+            c.push(cg);
+            c.push("::one_of_error(");
             c.push_lit(s.name);
-            c.push(", ");
-            c.push_lit(f.key);
-            c.push(").map(Self::");
-            c.push(self.s(f.rust));
-            c.push("),");
+            c.push(")),");
             c.end_line();
+            c.close("},");
         }
-        c.line_fmt(format_args!("_ => Err(one_of_error({})),", Lit(s.name)));
+        c.begin_line();
+        c.push("_ => Err(");
+        c.push(cg);
+        c.push("::one_of_error(");
+        c.push_lit(s.name);
+        c.push(")),");
+        c.end_line();
         c.close("}");
         c.close("}");
         c.close("}");
@@ -964,25 +1225,48 @@ impl Emitter<'_> {
     fn box_conversions(&self, c: &mut Code, rust: &str) {
         let (value, boxed) = (self.rt(Rt::Value), self.rt(Rt::Box));
         c.blank();
-        c.open_fmt(format_args!(
-            "impl {} for {boxed}<{rust}> {{",
-            self.rt(Rt::IntoValue)
-        ));
-        c.open_fmt(format_args!("fn into_value(self) -> {value} {{"));
+        c.begin_line();
+        c.push("impl ");
+        c.push(self.rt(Rt::IntoValue));
+        c.push(" for ");
+        c.push(boxed);
+        c.push_char('<');
+        c.push(rust);
+        c.push("> {");
+        c.end_open();
+        c.begin_line();
+        c.push("fn into_value(self) -> ");
+        c.push(value);
+        c.push(" {");
+        c.end_open();
         c.line("(*self).into_value()");
         c.close("}");
         c.close("}");
         c.blank();
-        c.open_fmt(format_args!(
-            "impl {} for {boxed}<{rust}> {{",
-            self.rt(Rt::FromValue)
-        ));
-        c.open_fmt(format_args!(
-            "fn from_value(value: &{value}) -> {}<Self, {}> {{",
-            self.rt(Rt::Result),
-            self.rt(Rt::Error)
-        ));
-        c.line_fmt(format_args!("{rust}::from_value(value).map({boxed}::new)"));
+        c.begin_line();
+        c.push("impl ");
+        c.push(self.rt(Rt::FromValue));
+        c.push(" for ");
+        c.push(boxed);
+        c.push_char('<');
+        c.push(rust);
+        c.push("> {");
+        c.end_open();
+        c.begin_line();
+        c.push("fn from_value(value: &");
+        c.push(value);
+        c.push(") -> ");
+        c.push(self.rt(Rt::Result));
+        c.push("<Self, ");
+        c.push(self.rt(Rt::Error));
+        c.push("> {");
+        c.end_open();
+        c.begin_line();
+        c.push(rust);
+        c.push("::from_value(value).map(");
+        c.push(boxed);
+        c.push("::new)");
+        c.end_line();
         c.close("}");
         c.close("}");
     }
@@ -991,7 +1275,7 @@ impl Emitter<'_> {
         let a_rust = self.s(a.rust);
         let members = self.plan.members(a.members);
         self.abstract_enum_def_and_from(c, a, a_rust, members);
-        self.abstract_value_impls(c, a_rust, members);
+        self.abstract_value_impls(c, a, a_rust, members);
         self.abstract_from_value_impl(c, a, a_rust, members);
         if a.boxed {
             self.box_conversions(c, a_rust);
@@ -1099,6 +1383,7 @@ impl Emitter<'_> {
     fn abstract_value_impls(
         &self,
         c: &mut Code,
+        a: &AbstractItem<'_>,
         a_rust: &str,
         members: &[(&str, crate::arena::Sym)],
     ) {
@@ -1118,6 +1403,16 @@ impl Emitter<'_> {
         c.end_open();
         if members.is_empty() {
             c.line("match self {}");
+        } else if a.all_typed {
+            c.open("match self {");
+            for &(_, variant_sym) in members {
+                c.begin_line();
+                c.push("Self::");
+                c.push(self.s(variant_sym));
+                c.push("(v) => v.into_value(),");
+                c.end_line();
+            }
+            c.close("}");
         } else {
             c.line("let type_name = self.type_name();");
             c.open("let value = match self {");
@@ -1129,7 +1424,10 @@ impl Emitter<'_> {
                 c.end_line();
             }
             c.close("};");
-            c.line("with_typename(value, type_name)");
+            c.begin_line();
+            c.push(self.rt(Rt::Codegen));
+            c.push("::with_typename(value, type_name)");
+            c.end_line();
         }
         c.close("}");
         c.close("}");
@@ -1137,23 +1435,35 @@ impl Emitter<'_> {
         let as_fv = self.rt(Rt::AsFieldValue);
         let obj_field = self.rt(Rt::ObjectField);
         c.blank();
-        c.open_fmt(format_args!("impl {as_fv} for {a_rust} {{"));
-        c.open_fmt(format_args!(
-            "fn as_field_value(&self) -> {obj_field}<'_> {{"
-        ));
+        c.begin_line();
+        c.push("impl ");
+        c.push(as_fv);
+        c.push(" for ");
+        c.push(a_rust);
+        c.push(" {");
+        c.end_open();
+        c.begin_line();
+        c.push("fn as_field_value(&self) -> ");
+        c.push(obj_field);
+        c.push("<'_> {");
+        c.end_open();
         if members.is_empty() {
             c.line("match *self {}");
         } else if self.has_clone {
-            c.line_fmt(format_args!(
-                "{obj_field}::Owned(self.clone().into_value())"
-            ));
+            c.begin_line();
+            c.push(obj_field);
+            c.push("::Owned(self.clone().into_value())");
+            c.end_line();
         } else {
             c.open("match self {");
             for &(_, variant_sym) in members {
-                c.line_fmt(format_args!(
-                    "Self::{}(v) => {as_fv}::as_field_value(v),",
-                    self.s(variant_sym)
-                ));
+                c.begin_line();
+                c.push("Self::");
+                c.push(self.s(variant_sym));
+                c.push("(v) => ");
+                c.push(as_fv);
+                c.push("::as_field_value(v),");
+                c.end_line();
             }
             c.close("}");
         }
@@ -1213,7 +1523,9 @@ impl Emitter<'_> {
             c.end_line();
         }
         c.begin_line();
-        c.push("other => Err(unknown_abstract_type(");
+        c.push("other => Err(");
+        c.push(self.rt(Rt::Codegen));
+        c.push("::unknown_abstract_type(");
         c.push_lit(a.name);
         c.push(", other)),");
         c.end_line();

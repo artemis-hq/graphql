@@ -10,7 +10,7 @@ use artemis_parser::{self as ast, CompactStr, OperationType};
 
 use crate::arena::{IdxRange, StrArena, Sym};
 use crate::error::{Diagnostic, Location};
-use crate::hash::{FxBuildHasher, FxHashMap};
+use crate::hash::{FxHashMap, SymIndex, SymSet};
 use crate::source::Source;
 
 /// A position in one of the sources, resolved to a line and column only
@@ -372,7 +372,7 @@ pub(crate) struct Model {
     pub(crate) types: Vec<TypeDef>,
     /// Flat pool of all field arguments, indexed by [`Field::args`].
     pub(crate) all_args: Vec<InputValue>,
-    index: FxHashMap<CompactStr, usize>,
+    index: SymIndex,
     /// Single source of truth for root operation bindings `[Query, Mutation, Subscription]`.
     roots: [Option<Sym>; 3],
     /// Whether the schema is a federation subgraph, detected before merging.
@@ -549,6 +549,10 @@ fn is_federation_type(name: &str) -> bool {
         || name.starts_with("federation__")
 }
 
+/// Linear-scan threshold before promoting per-type duplicate field checks to a
+/// [`SymSet`].
+const FIELD_DEDUP_HASH_THRESHOLD: usize = 16;
+
 struct Builder<'a> {
     model: Model,
     names: FederationNames,
@@ -556,6 +560,10 @@ struct Builder<'a> {
     diags: Vec<Diagnostic>,
     source: usize,
     root_state: RootState<Sym>,
+    /// Lazy per-type duplicate-field sets for large types (e.g. `Query` with
+    /// hundreds of fields), avoiding O(F²) linear scans during `add_body`.
+    field_sets: FxHashMap<usize, SymSet>,
+    input_field_sets: FxHashMap<usize, SymSet>,
 }
 
 impl Model {
@@ -593,7 +601,7 @@ impl Model {
                 arena: StrArena::with_capacity((total_bytes / 2).max(1024)),
                 types: Vec::with_capacity(cap),
                 all_args: Vec::with_capacity(cap),
-                index: FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher::default()),
+                index: SymIndex::with_capacity(cap),
                 roots: [None, None, None],
                 federation,
             },
@@ -602,6 +610,8 @@ impl Model {
             diags,
             source: 0,
             root_state: RootState::new(),
+            field_sets: FxHashMap::default(),
+            input_field_sets: FxHashMap::default(),
         };
         for (i, doc) in docs {
             b.source = i;
@@ -622,8 +632,14 @@ impl Model {
     }
 
     #[inline]
+    fn get_index(&self, name: &str) -> Option<usize> {
+        self.index
+            .get(name, |idx| self.arena.get(self.types[idx].name))
+    }
+
+    #[inline]
     pub(crate) fn get(&self, name: &str) -> Option<&TypeDef> {
-        self.index.get(name).map(|&i| &self.types[i])
+        self.get_index(name).map(|i| &self.types[i])
     }
 
     #[inline]
@@ -701,13 +717,13 @@ impl Builder<'_> {
 
     /// The entry for `name`, checking that a definition or extension of
     /// another kind does not already exist. `None` for federation types.
-    fn entry(&mut self, name: ast::Name, kind: Kind, definition: bool) -> Option<usize> {
+    fn entry(&mut self, name: &ast::Name, kind: Kind, definition: bool) -> Option<usize> {
         let key = name.value.as_str();
         if self.model.federation.is_federated() && is_federation_type(key) {
             return None;
         }
         let pos = self.pos(name.span);
-        if let Some(&i) = self.model.index.get(key) {
+        if let Some(i) = self.model.get_index(key) {
             let existing = &self.model.types[i];
             if existing.kind != kind {
                 let message = format!(
@@ -744,8 +760,12 @@ impl Builder<'_> {
         let sym = self.model.arena.push(key);
         let mut t = TypeDef::new(sym, kind, pos);
         t.defined = definition;
-        self.model.index.insert(name.value, idx);
         self.model.types.push(t);
+        let types = &self.model.types;
+        let arena = &self.model.arena;
+        self.model
+            .index
+            .insert(arena.get(sym), idx, |i| arena.get(types[i].name));
         Some(idx)
     }
 
@@ -757,10 +777,7 @@ impl Builder<'_> {
         let desc = description(v.description.as_ref(), arena);
         let ty = TypeRef::from_ast(v.ty, arena);
         let default = v.default_value.as_ref().and_then(|d| {
-            Value::from_const_ast(d).map(|value| {
-                let printed = ast::print_value(d);
-                (value, arena.push(&printed))
-            })
+            Value::from_const_ast(d).map(|value| (value, push_printed_value(d, arena)))
         });
         let deprecated = deprecation(&v.directives, arena);
         InputValue {
@@ -827,7 +844,7 @@ impl Builder<'_> {
                 },
             ),
         };
-        let Some(i) = self.entry(name, kind, true) else {
+        let Some(i) = self.entry(&name, kind, true) else {
             return;
         };
         self.model.types[i].description = description(desc.as_ref(), &mut self.model.arena);
@@ -880,7 +897,7 @@ impl Builder<'_> {
                 },
             ),
         };
-        let Some(i) = self.entry(name, kind, false) else {
+        let Some(i) = self.entry(&name, kind, false) else {
             return;
         };
         self.add_body(i, body);
@@ -944,11 +961,31 @@ impl Builder<'_> {
                     external,
                     pos,
                 };
-                let fname_str = self.model.arena.get(field.name);
-                if self.model.types[i]
-                    .field(fname_str, &self.model.arena)
-                    .is_some()
-                {
+                let is_dup = if let Some(set) = self.field_sets.get_mut(&i) {
+                    !set.insert_sym(field.name, &self.model.arena)
+                } else {
+                    let fname_str = self.model.arena.get(field.name);
+                    if self.model.types[i]
+                        .field(fname_str, &self.model.arena)
+                        .is_some()
+                    {
+                        true
+                    } else {
+                        if self.model.types[i].fields.len() >= FIELD_DEDUP_HASH_THRESHOLD {
+                            let mut set = SymSet::with_capacity(
+                                (self.model.types[i].fields.len() + 1).max(32),
+                            );
+                            for existing in &self.model.types[i].fields {
+                                set.insert_sym(existing.name, &self.model.arena);
+                            }
+                            set.insert_sym(field.name, &self.model.arena);
+                            self.field_sets.insert(i, set);
+                        }
+                        false
+                    }
+                };
+                if is_dup {
+                    let fname_str = self.model.arena.get(field.name);
                     let message = format!(
                         "field `{}.{}` is declared more than once",
                         self.model.arena.get(self.model.types[i].name),
@@ -1010,15 +1047,33 @@ impl Builder<'_> {
                 .reserve(body.input_fields.len());
             for v in body.input_fields {
                 let v = self.input_value(v);
-                let vname = self.model.arena.get(v.name);
-                let t = &self.model.types[i];
-                if t.input_fields
-                    .iter()
-                    .any(|f| self.model.arena.get(f.name) == vname)
-                {
+                let is_dup = if let Some(set) = self.input_field_sets.get_mut(&i) {
+                    !set.insert_sym(v.name, &self.model.arena)
+                } else {
+                    let vname = self.model.arena.get(v.name);
+                    let t = &self.model.types[i];
+                    if t.input_fields
+                        .iter()
+                        .any(|f| self.model.arena.get(f.name) == vname)
+                    {
+                        true
+                    } else {
+                        if t.input_fields.len() >= FIELD_DEDUP_HASH_THRESHOLD {
+                            let mut set = SymSet::with_capacity((t.input_fields.len() + 1).max(32));
+                            for existing in &t.input_fields {
+                                set.insert_sym(existing.name, &self.model.arena);
+                            }
+                            set.insert_sym(v.name, &self.model.arena);
+                            self.input_field_sets.insert(i, set);
+                        }
+                        false
+                    }
+                };
+                if is_dup {
+                    let vname = self.model.arena.get(v.name);
                     let message = format!(
                         "input field `{}.{}` is declared more than once",
-                        self.model.arena.get(t.name),
+                        self.model.arena.get(self.model.types[i].name),
                         vname
                     );
                     self.error(v.pos, message);
@@ -1031,7 +1086,7 @@ impl Builder<'_> {
 
     fn finish(&mut self) {
         for name in BUILTIN_SCALARS {
-            if !self.model.index.contains_key(name) {
+            if self.model.get_index(name).is_none() {
                 let sym = self.model.arena.push(name);
                 let mut t = TypeDef::new(
                     sym,
@@ -1044,16 +1099,19 @@ impl Builder<'_> {
                 t.builtin = true;
                 t.defined = true;
                 let idx = self.model.types.len();
-                self.model.index.insert(CompactStr::new(name), idx);
                 self.model.types.push(t);
+                let types = &self.model.types;
+                let arena = &self.model.arena;
+                self.model
+                    .index
+                    .insert(name, idx, |i| arena.get(types[i].name));
             }
         }
         let default_root = |name: &str| {
             self.model
-                .index
-                .get(name)
-                .filter(|&&idx| self.model.types[idx].kind == Kind::Object)
-                .map(|&idx| self.model.types[idx].name)
+                .get_index(name)
+                .filter(|&idx| self.model.types[idx].kind == Kind::Object)
+                .map(|idx| self.model.types[idx].name)
         };
         let defaults = [
             default_root("Query"),
@@ -1064,7 +1122,7 @@ impl Builder<'_> {
         self.model.roots = self.root_state.roots();
         if self.model.federation.is_federated()
             && let Some(query_sym) = self.model.roots[0]
-            && let Some(&i) = self.model.index.get(self.model.arena.get(query_sym))
+            && let Some(i) = self.model.get_index(self.model.arena.get(query_sym))
         {
             let arena = &self.model.arena;
             self.model.types[i]
@@ -1199,6 +1257,56 @@ impl Builder<'_> {
             }
         }
         self.diags.extend(new_diags);
+    }
+}
+
+/// Intern the GraphQL text of `value` into `arena`, fast-pathing common
+/// scalar and simple-list defaults without allocating an intermediate `String`.
+fn push_printed_value(value: &ast::Value, arena: &mut StrArena) -> Sym {
+    match &value.kind {
+        ast::ValueKind::Null => arena.push("null"),
+        ast::ValueKind::Boolean(true) => arena.push("true"),
+        ast::ValueKind::Boolean(false) => arena.push("false"),
+        ast::ValueKind::Int(s) | ast::ValueKind::Float(s) => arena.push(s.as_str()),
+        ast::ValueKind::Enum(n) => arena.push(n.value.as_str()),
+        ast::ValueKind::List(items) if items.iter().all(is_simple_ast_value) => {
+            arena.push_with(|buf| {
+                buf.push('[');
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        buf.push_str(", ");
+                    }
+                    push_simple_ast_value(item, buf);
+                }
+                buf.push(']');
+            })
+        }
+        _ => {
+            let printed = ast::print_value(value);
+            arena.push(&printed)
+        }
+    }
+}
+
+fn is_simple_ast_value(v: &ast::Value) -> bool {
+    matches!(
+        v.kind,
+        ast::ValueKind::Null
+            | ast::ValueKind::Boolean(_)
+            | ast::ValueKind::Int(_)
+            | ast::ValueKind::Float(_)
+            | ast::ValueKind::Enum(_)
+    )
+}
+
+fn push_simple_ast_value(v: &ast::Value, buf: &mut String) {
+    match &v.kind {
+        ast::ValueKind::Null => buf.push_str("null"),
+        ast::ValueKind::Boolean(true) => buf.push_str("true"),
+        ast::ValueKind::Boolean(false) => buf.push_str("false"),
+        ast::ValueKind::Int(s) | ast::ValueKind::Float(s) => buf.push_str(s.as_str()),
+        ast::ValueKind::Enum(n) => buf.push_str(n.value.as_str()),
+        _ => unreachable!("checked by is_simple_ast_value"),
     }
 }
 

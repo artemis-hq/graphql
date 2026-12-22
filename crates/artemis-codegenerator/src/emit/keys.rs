@@ -3,31 +3,30 @@
 
 use crate::paths::Rt;
 use crate::plan::{FieldItem, KeyDoc, KeyItem, KeyShape};
-use crate::writer::{Code, Lit, lit_len};
+use crate::writer::{Code, lit_len};
 
 use super::Emitter;
 
-impl Emitter<'_> {
-    fn emit_key_derives(c: &mut Code, derives: &[&str]) {
-        if !derives.is_empty() {
-            c.begin_line();
-            c.push("#[derive(");
-            for (i, d) in derives.iter().enumerate() {
-                if i > 0 {
-                    c.push(", ");
-                }
-                c.push(d);
-            }
-            c.push(")]");
-            c.end_line();
-        }
-    }
+#[derive(Clone, Copy)]
+enum KeyReadMode {
+    BorrowedRef,
+    OwnedRef,
+    OwnedTake,
+}
 
-    pub(super) fn key(&self, c: &mut Code, k: &KeyItem<'_>) {
-        let k_rust = self.s(k.rust);
-        c.blank();
+impl Emitter<'_> {
+    fn emit_key_doc(c: &mut Code, k: &KeyItem<'_>) {
         match &k.doc {
-            KeyDoc::TopLevel(selections) => {
+            KeyDoc::Single(sel) => {
+                c.begin_line();
+                c.push("/// The key of entity `");
+                c.push(k.type_name);
+                c.push("` (`@key(fields: \"");
+                c.push(sel);
+                c.push("\")`): what a representation of it carries.");
+                c.end_line();
+            }
+            KeyDoc::Multiple(selections) => {
                 c.begin_line();
                 c.push("/// The key of entity `");
                 c.push(k.type_name);
@@ -53,24 +52,65 @@ impl Emitter<'_> {
                 c.end_line();
             }
         }
-        Self::emit_key_derives(c, &k.derives);
+    }
+
+    pub(super) fn key(&self, c: &mut Code, k: &KeyItem<'_>) {
+        let k_rust = self.s(k.rust);
+        c.blank();
+        Self::emit_key_doc(c, k);
+        let derive_line = if k.hashable {
+            self.key_hashable_derive_line.as_deref()
+        } else {
+            self.derive_line.as_deref()
+        };
+        if let Some(line) = derive_line {
+            c.line(line);
+        }
         match &k.shape {
-            KeyShape::Struct(fields) => {
-                c.open_fmt(format_args!("pub struct {k_rust} {{"));
+            KeyShape::Struct(range) => {
+                let fields = self.plan.fields(*range);
+                c.begin_line();
+                c.push("pub struct ");
+                c.push(k_rust);
+                c.push(" {");
+                c.end_open();
                 for f in fields {
                     Self::field_docs(c, f, "The key field", "field");
-                    c.line_fmt(format_args!("pub {}: {},", self.s(f.rust), self.s(f.ty)));
+                    c.begin_line();
+                    c.push("pub ");
+                    c.push(self.s(f.rust));
+                    c.push(": ");
+                    c.push(self.s(f.ty));
+                    c.push_char(',');
+                    c.end_line();
                 }
                 c.close("}");
             }
             KeyShape::Enum(variants) => {
-                c.open_fmt(format_args!("pub enum {k_rust} {{"));
-                for (variant, selection, fields) in variants {
-                    c.line_fmt(format_args!("/// `@key(fields: \"{selection}\")`"));
-                    c.open_fmt(format_args!("{} {{", self.s(*variant)));
+                c.begin_line();
+                c.push("pub enum ");
+                c.push(k_rust);
+                c.push(" {");
+                c.end_open();
+                for (variant, selection, range) in variants {
+                    let fields = self.plan.fields(*range);
+                    c.begin_line();
+                    c.push("/// `@key(fields: \"");
+                    c.push(selection);
+                    c.push("\")`");
+                    c.end_line();
+                    c.begin_line();
+                    c.push(self.s(*variant));
+                    c.push(" {");
+                    c.end_open();
                     for f in fields {
                         Self::field_docs(c, f, "The key field", "field");
-                        c.line_fmt(format_args!("{}: {},", self.s(f.rust), self.s(f.ty)));
+                        c.begin_line();
+                        c.push(self.s(f.rust));
+                        c.push(": ");
+                        c.push(self.s(f.ty));
+                        c.push_char(',');
+                        c.end_line();
                     }
                     c.close("},");
                 }
@@ -80,34 +120,102 @@ impl Emitter<'_> {
         c.blank();
         if k.top_level {
             self.key_from_representation(c, k);
-        } else if let KeyShape::Struct(fields) = &k.shape {
-            self.nested_key_from_value(c, k, fields);
+        } else if let KeyShape::Struct(range) = &k.shape {
+            self.nested_key_from_value(c, k, self.plan.fields(*range));
         }
     }
 
     fn key_from_representation(&self, c: &mut Code, k: &KeyItem<'_>) {
-        c.open_fmt(format_args!("impl {} {{", self.s(k.rust)));
+        let repr = self.rt(Rt::Representation);
+        let res = self.rt(Rt::Result);
+        let err = self.rt(Rt::Error);
+        let cg = self.rt(Rt::Codegen);
+        c.begin_line();
+        c.push("impl ");
+        c.push(self.s(k.rust));
+        c.push(" {");
+        c.end_open();
         c.line(
             "/// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).",
         );
-        c.open_fmt(format_args!(
-            "pub fn from_representation(representation: &{}) -> {}<Self, {}> {{",
-            self.rt(Rt::Representation),
-            self.rt(Rt::Result),
-            self.rt(Rt::Error)
-        ));
+        c.begin_line();
+        c.push("pub fn from_representation(representation: &");
+        c.push(repr);
+        c.push(") -> ");
+        c.push(res);
+        c.push("<Self, ");
+        c.push(err);
+        c.push("> {");
+        c.end_open();
         c.line("let object = representation.fields();");
         match &k.shape {
-            KeyShape::Struct(fields) => {
-                self.key_variant_check(c, k.type_name, None, fields);
+            KeyShape::Struct(range) => {
+                self.key_variant_check(c, None, self.plan.fields(*range), KeyReadMode::BorrowedRef);
             }
             KeyShape::Enum(variants) => {
-                for (v, _, fields) in variants {
-                    self.key_variant_check(c, k.type_name, Some(self.s(*v)), fields);
+                for (v, _, range) in variants {
+                    self.key_variant_check(
+                        c,
+                        Some(self.s(*v)),
+                        self.plan.fields(*range),
+                        KeyReadMode::BorrowedRef,
+                    );
                 }
             }
         }
-        c.line_fmt(format_args!("Err(missing_key({}))", Lit(k.type_name)));
+        c.begin_line();
+        c.push("Err(");
+        c.push(cg);
+        c.push("::missing_key(");
+        c.push_lit(k.type_name);
+        c.push("))");
+        c.end_line();
+        c.close("}");
+        c.blank();
+        c.line(
+            "/// Like [`Self::from_representation`], consuming `representation` to move key payloads out without cloning.",
+        );
+        c.begin_line();
+        c.push("pub fn from_representation_owned(representation: ");
+        c.push(repr);
+        c.push(") -> ");
+        c.push(res);
+        c.push("<Self, ");
+        c.push(err);
+        c.push("> {");
+        c.end_open();
+        c.line("let mut object = representation.into_fields();");
+        match &k.shape {
+            KeyShape::Struct(range) => {
+                self.key_variant_check(c, None, self.plan.fields(*range), KeyReadMode::OwnedTake);
+            }
+            KeyShape::Enum(variants) => {
+                for (idx, (v, _, range)) in variants.iter().enumerate() {
+                    let fields = self.plan.fields(*range);
+                    let disjoint_from_later = !fields.iter().any(|f| {
+                        variants[idx + 1..].iter().any(|(_, _, later_range)| {
+                            self.plan
+                                .fields(*later_range)
+                                .iter()
+                                .any(|lf| lf.key == f.key)
+                        })
+                    });
+                    let mode = if disjoint_from_later {
+                        KeyReadMode::OwnedTake
+                    } else {
+                        KeyReadMode::OwnedRef
+                    };
+                    self.key_variant_check(c, Some(self.s(*v)), fields, mode);
+                }
+            }
+        }
+        c.begin_line();
+        c.push("Err(");
+        c.push(cg);
+        c.push("::missing_key(");
+        c.push_lit(k.type_name);
+        c.push("))");
+        c.end_line();
         c.close("}");
         c.close("}");
     }
@@ -115,15 +223,60 @@ impl Emitter<'_> {
     fn key_variant_check(
         &self,
         c: &mut Code,
-        type_name: &str,
         variant: Option<&str>,
         fields: &[FieldItem<'_>],
+        mode: KeyReadMode,
     ) {
-        let one_line_len = self.key_variant_check_one_line_len(type_name, fields);
+        let cg = self.rt(Rt::Codegen);
+        let (helper, obj_arg) = match mode {
+            KeyReadMode::BorrowedRef => ("try_key_field", "object"),
+            KeyReadMode::OwnedRef => ("try_key_field", "&object"),
+            KeyReadMode::OwnedTake => ("try_take_key_field", "&mut object"),
+        };
+        let one_line_len = self.key_variant_check_one_line_len(cg, helper, obj_arg, fields);
         if c.fits_len(one_line_len) {
-            self.key_variant_check_header_inline(c, type_name, fields);
+            c.begin_line();
+            c.push("if ");
+            for (i, f) in fields.iter().enumerate() {
+                if i > 0 {
+                    c.push(" && ");
+                }
+                c.push("let Some(");
+                c.push(self.s(f.rust));
+                c.push(") = ");
+                c.push(cg);
+                c.push("::");
+                c.push(helper);
+                c.push_char('(');
+                c.push(obj_arg);
+                c.push(", ");
+                c.push_lit(f.key);
+                c.push_char(')');
+            }
+            c.push(" {");
+            c.end_open();
         } else {
-            self.key_variant_check_header_multiline(c, type_name, fields);
+            for (i, f) in fields.iter().enumerate() {
+                if i == 0 {
+                    c.begin_line();
+                    c.push("if let Some(");
+                } else {
+                    c.begin_line();
+                    c.push("    && let Some(");
+                }
+                c.push(self.s(f.rust));
+                c.push(") = ");
+                c.push(cg);
+                c.push("::");
+                c.push(helper);
+                c.push_char('(');
+                c.push(obj_arg);
+                c.push(", ");
+                c.push_lit(f.key);
+                c.push_char(')');
+                c.end_line();
+            }
+            c.open("{");
         }
         c.begin_line();
         c.push("return Ok(Self");
@@ -143,139 +296,67 @@ impl Emitter<'_> {
         c.close("}");
     }
 
-    fn key_variant_check_one_line_len(&self, type_name: &str, fields: &[FieldItem<'_>]) -> usize {
-        let type_lit = lit_len(type_name);
-        if fields.len() == 1 {
-            let f = &fields[0];
-            "if let Ok(".len()
-                + self.s(f.rust).len()
-                + ") = key_field(object, ".len()
-                + type_lit
-                + ", ".len()
-                + lit_len(f.key)
-                + ") {".len()
-        } else {
-            let pat_len: usize = fields
-                .iter()
-                .map(|f| "Ok(".len() + self.s(f.rust).len() + ")".len())
-                .sum::<usize>()
-                + fields.len().saturating_sub(1) * ", ".len()
-                + "()".len();
-            let scr_len: usize = fields
-                .iter()
-                .map(|f| {
-                    "key_field(object, ".len() + type_lit + ", ".len() + lit_len(f.key) + ")".len()
-                })
-                .sum::<usize>()
-                + fields.len().saturating_sub(1) * ", ".len()
-                + "()".len();
-            "if let ".len() + pat_len + " = ".len() + scr_len + " {".len()
-        }
-    }
-
-    fn key_variant_check_header_inline(
+    fn key_variant_check_one_line_len(
         &self,
-        c: &mut Code,
-        type_name: &str,
+        cg: &str,
+        helper: &str,
+        obj_arg: &str,
         fields: &[FieldItem<'_>],
-    ) {
-        c.begin_line();
-        c.push("if let ");
-        if fields.len() == 1 {
-            c.push("Ok(");
-            c.push(self.s(fields[0].rust));
-            c.push(") = key_field(object, ");
-            c.push_lit(type_name);
-            c.push(", ");
-            c.push_lit(fields[0].key);
-            c.push(") {");
-        } else {
-            c.push_char('(');
-            for (i, f) in fields.iter().enumerate() {
-                if i > 0 {
-                    c.push(", ");
-                }
-                c.push("Ok(");
-                c.push(self.s(f.rust));
-                c.push_char(')');
-            }
-            c.push(") = (");
-            for (i, f) in fields.iter().enumerate() {
-                if i > 0 {
-                    c.push(", ");
-                }
-                c.push("key_field(object, ");
-                c.push_lit(type_name);
-                c.push(", ");
-                c.push_lit(f.key);
-                c.push_char(')');
-            }
-            c.push(") {");
-        }
-        c.end_open();
-    }
-
-    fn key_variant_check_header_multiline(
-        &self,
-        c: &mut Code,
-        type_name: &str,
-        fields: &[FieldItem<'_>],
-    ) {
-        c.begin_line();
-        c.push("if let ");
-        if fields.len() == 1 {
-            c.push("Ok(");
-            c.push(self.s(fields[0].rust));
-            c.push(") = (");
-        } else {
-            c.push_char('(');
-            for (i, f) in fields.iter().enumerate() {
-                if i > 0 {
-                    c.push(", ");
-                }
-                c.push("Ok(");
-                c.push(self.s(f.rust));
-                c.push_char(')');
-            }
-            c.push(") = (");
-        }
-        c.end_line();
-        c.indent();
-        for f in fields {
-            c.begin_line();
-            c.push("key_field(object, ");
-            c.push_lit(type_name);
-            c.push(", ");
-            c.push_lit(f.key);
-            c.push("),");
-            c.end_line();
-        }
-        c.dedent();
-        c.open(") {");
+    ) -> usize {
+        let clauses: usize = fields
+            .iter()
+            .map(|f| {
+                "let Some(".len()
+                    + self.s(f.rust).len()
+                    + ") = ".len()
+                    + cg.len()
+                    + "::".len()
+                    + helper.len()
+                    + "(".len()
+                    + obj_arg.len()
+                    + ", ".len()
+                    + lit_len(f.key)
+                    + ")".len()
+            })
+            .sum();
+        "if ".len() + clauses + fields.len().saturating_sub(1) * " && ".len() + " {".len()
     }
 
     fn nested_key_from_value(&self, c: &mut Code, k: &KeyItem<'_>, fields: &[FieldItem<'_>]) {
         let value = self.rt(Rt::Value);
-        c.open_fmt(format_args!(
-            "impl {} for {} {{",
-            self.rt(Rt::FromValue),
-            self.s(k.rust)
-        ));
-        c.open_fmt(format_args!(
-            "fn from_value(value: &{value}) -> {}<Self, {}> {{",
-            self.rt(Rt::Result),
-            self.rt(Rt::Error)
-        ));
-        c.line_fmt(format_args!(
-            "let object = {}(value, {})?;",
-            self.rt(Rt::InputObject),
-            Lit(k.type_name)
-        ));
+        let res = self.rt(Rt::Result);
+        let err = self.rt(Rt::Error);
+        let cg = self.rt(Rt::Codegen);
+        c.begin_line();
+        c.push("impl ");
+        c.push(self.rt(Rt::FromValue));
+        c.push(" for ");
+        c.push(self.s(k.rust));
+        c.push(" {");
+        c.end_open();
+        c.begin_line();
+        c.push("fn from_value(value: &");
+        c.push(value);
+        c.push(") -> ");
+        c.push(res);
+        c.push("<Self, ");
+        c.push(err);
+        c.push("> {");
+        c.end_open();
+        c.begin_line();
+        c.push("let object = ");
+        c.push(self.rt(Rt::InputObject));
+        c.push("(value, ");
+        c.push_lit(k.type_name);
+        c.push(")?;");
+        c.end_line();
         c.open("Ok(Self {");
         for f in fields {
             c.begin_line();
             c.push(self.s(f.rust));
-            c.push(": key_field(object, ");
+            c.push(": ");
+            c.push(cg);
+            c.push("::key_field(object, ");
             c.push_lit(k.type_name);
             c.push(", ");
             c.push_lit(f.key);
@@ -284,49 +365,37 @@ impl Emitter<'_> {
         }
         c.close("})");
         c.close("}");
-        c.close("}");
-    }
-
-    /// `key_field` and `missing_key`, for reading entity keys.
-    pub(super) fn key_helpers(&self, c: &mut Code, object: &str) {
-        let error = self.rt(Rt::Error);
         c.blank();
-        c.line("/// Key field `field`: present (even when nullable) and of the right type.");
-        c.list(
-            &format!("fn key_field<T: {}>(", self.rt(Rt::FromValue)),
-            &[
-                format!("object: {object}"),
-                "type_name: &str".into(),
-                "field: &str".into(),
-            ],
-            &format!(") -> {}<T, {error}> {{", self.rt(Rt::Result)),
-        );
-        c.open("match object.get(field) {");
-        c.open("Some(v) => T::from_value(v).map_err(|e| {");
-        c.line_fmt(format_args!(
-            "{error}::new(format!(\"{{type_name}}.{{field}}: {{e}}\")).with_code({}::BAD_USER_INPUT)",
-            self.rt(Rt::Codes)
-        ));
+        c.begin_line();
+        c.push("fn from_owned_value(value: ");
+        c.push(value);
+        c.push(") -> ");
+        c.push(res);
+        c.push("<Self, ");
+        c.push(err);
+        c.push("> {");
+        c.end_open();
+        c.open("match value {");
+        c.begin_line();
+        c.push(value);
+        c.push("::Object(mut object) => Ok(Self {");
+        c.end_open();
+        for f in fields {
+            c.begin_line();
+            c.push(self.s(f.rust));
+            c.push(": ");
+            c.push(cg);
+            c.push("::take_key_field(&mut object, ");
+            c.push_lit(k.type_name);
+            c.push(", ");
+            c.push_lit(f.key);
+            c.push(")?,");
+            c.end_line();
+        }
         c.close("}),");
-        c.line("None => Err(missing_key(type_name)),");
+        c.line("other => Self::from_value(&other),");
         c.close("}");
         c.close("}");
-        c.blank();
-        c.line(
-            "/// The error for a representation without its key fields (as `artemis-server`'s dataloader-backed entity resolvers report it).",
-        );
-        c.open_fmt(format_args!(
-            "fn missing_key(type_name: &str) -> {error} {{"
-        ));
-        c.line_fmt(format_args!(
-            "{error}::new(format!(\"representation of {{type_name}} does not contain its key fields\"))"
-        ));
-        c.indent();
-        c.line_fmt(format_args!(
-            ".with_code({}::BAD_USER_INPUT)",
-            self.rt(Rt::Codes)
-        ));
-        c.dedent();
         c.close("}");
     }
 }

@@ -42,13 +42,13 @@ pub(crate) enum Rt {
     Representation,
     ServerBuilder,
     OrderedMap,
-    Codes,
     InputField,
     InputFieldOrElse,
     InputObject,
     ObjectFieldHelper,
     EnumValue,
     UnknownEnumValue,
+    Codegen,
 }
 
 impl Rt {
@@ -83,13 +83,13 @@ impl Rt {
         Self::Representation,
         Self::ServerBuilder,
         Self::OrderedMap,
-        Self::Codes,
         Self::InputField,
         Self::InputFieldOrElse,
         Self::InputObject,
         Self::ObjectFieldHelper,
         Self::EnumValue,
         Self::UnknownEnumValue,
+        Self::Codegen,
     ];
 
     /// The short name, the full path, and whether the short name needs a
@@ -138,7 +138,6 @@ impl Rt {
             Self::Representation => ("Representation", "::artemis_server::Representation", true),
             Self::ServerBuilder => ("ServerBuilder", "::artemis_server::ServerBuilder", true),
             Self::OrderedMap => ("OrderedMap", "::artemis_server::OrderedMap", true),
-            Self::Codes => ("codes", "::artemis_server::codes", true),
             Self::InputField => ("input_field", "::artemis_server::input_field", true),
             Self::InputFieldOrElse => (
                 "input_field_or_else",
@@ -153,6 +152,7 @@ impl Rt {
                 "::artemis_server::unknown_enum_value",
                 true,
             ),
+            Self::Codegen => ("__cg", "::artemis_server::__codegen", true),
         }
     }
 }
@@ -223,7 +223,9 @@ impl Paths {
                 }
                 continue;
             }
-            if let Some(name) = full.strip_prefix("::artemis_server::") {
+            if matches!(rt, Rt::Codegen) {
+                std.push("use artemis_server::__codegen as __cg;".to_owned());
+            } else if let Some(name) = full.strip_prefix("::artemis_server::") {
                 server.insert(name);
             } else {
                 std.push(format!("use {};", full.trim_start_matches("::")));

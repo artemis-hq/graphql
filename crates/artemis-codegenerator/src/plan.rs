@@ -50,6 +50,22 @@ pub(crate) enum FieldValueKind {
     CloneOnly,
 }
 
+/// How a field of a generated object struct can be moved out in a generated
+/// `impl TakeFieldValue for Object`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FieldTakeKind {
+    /// Copyable primitive or `Copy` generated enum (`self.field`).
+    Copy,
+    /// `Default`-movable container (`String`, `Id`, `Vec`, `Option`,
+    /// `OrderedMap`): `::core::mem::take(&mut self.field)`.
+    MemTake,
+    /// `artemis_server::Value`: `::core::mem::replace(&mut self.field, Value::Null)`.
+    ReplaceNull,
+    /// Not known to be trivially movable/copyable (disables `impl TakeFieldValue`
+    /// on the enclosing struct).
+    Unsupported,
+}
+
 /// A struct field (or a `oneOf` variant): its GraphQL name, Rust name and
 /// type, docs and default.
 #[derive(Debug, Clone, Copy)]
@@ -59,6 +75,8 @@ pub(crate) struct FieldItem<'a> {
     pub(crate) ty: Sym,
     /// How this field converts in `TypedObject::field` / `take_field`.
     pub(crate) value_kind: FieldValueKind,
+    /// How this field moves out in `impl TakeFieldValue for EnclosingStruct`.
+    pub(crate) take_kind: FieldTakeKind,
     pub(crate) description: Option<&'a str>,
     pub(crate) default_text: Option<&'a str>,
     /// `true` for fields added via `Config::extra_field`.
@@ -125,6 +143,10 @@ pub(crate) struct StructItem<'a> {
     /// `Box<Self>` appears in a recursive type: implement the conversions
     /// for it.
     pub(crate) boxed: bool,
+    /// Embedded as a non-null, non-list field of another generated object and
+    /// all of its fields can be moved out without cloning: emit `impl
+    /// TakeFieldValue`.
+    pub(crate) takeable: bool,
 }
 
 #[derive(Debug)]
@@ -138,19 +160,24 @@ pub(crate) struct AbstractItem<'a> {
     pub(crate) members: IdxRange,
     /// `Box<Self>` appears in a recursive type (see [`StructItem::boxed`]).
     pub(crate) boxed: bool,
+    /// Every concrete member is a generated `TypedObject` (not `Config::map_type`),
+    /// so `IntoValue` already carries `__typename` without `with_typename`.
+    pub(crate) all_typed: bool,
 }
 
 #[derive(Debug)]
 pub(crate) enum KeyShape<'a> {
-    Struct(Vec<FieldItem<'a>>),
+    /// Range into `Plan::all_fields`.
+    Struct(IdxRange),
     /// One variant per resolvable `@key`: (variant, the key's `fields`
-    /// selection, its fields).
-    Enum(Vec<(Sym, &'a str, Vec<FieldItem<'a>>)>),
+    /// selection, range into `Plan::all_fields`).
+    Enum(Vec<(Sym, &'a str, IdxRange)>),
 }
 
 #[derive(Debug)]
 pub(crate) enum KeyDoc<'a> {
-    TopLevel(Vec<&'a str>),
+    Single(&'a str),
+    Multiple(Vec<&'a str>),
     Nested { owner: &'a str, field: &'a str },
 }
 
@@ -160,7 +187,9 @@ pub(crate) struct KeyItem<'a> {
     pub(crate) type_name: &'a str,
     pub(crate) rust: Sym,
     pub(crate) doc: KeyDoc<'a>,
-    pub(crate) derives: Vec<&'a str>,
+    /// Every leaf field of this key is `Eq + Hash` (so the key can derive
+    /// `Eq, Hash` when `PartialEq` is derived).
+    pub(crate) hashable: bool,
     pub(crate) shape: KeyShape<'a>,
     /// The entity's top-level key (read from a representation), not a
     /// nested selection.
@@ -383,9 +412,16 @@ struct Planner<'a> {
     scratch: String,
     /// Secondary scratch buffer so `role()` lookups don't collide with `scratch`.
     coord_buf: String,
+    /// Reusable buffer for rendering typed default expressions.
+    default_buf: String,
+    /// Reusable scratch arena for `LocalNamer` inside `write_typed_default`.
+    tmp_arena: StrArena,
+    /// `true` when `config.scalars` overrides any built-in GraphQL scalar.
+    has_builtin_scalar_override: bool,
 }
 
 /// Plan the code for `model`, or return every problem found.
+#[allow(clippy::too_many_lines)]
 pub(crate) fn plan<'a>(
     model: &'a Model,
     sources: &'a [Source<'a>],
@@ -400,24 +436,58 @@ pub(crate) fn plan<'a>(
     let mut total_fields = 0usize;
     let mut total_values = 0usize;
     let mut total_members = 0usize;
+    let mut n_objects = 0usize;
+    let mut n_inputs = 0usize;
+    let mut n_enums = 0usize;
+    let mut n_abstracts = 0usize;
+    let mut n_scalars = 0usize;
+    let mut n_keys = 0usize;
+    let mut n_arg_fields = 0usize;
     for &t in &sorted {
         match t.kind {
             Kind::Object => {
+                n_objects += 1;
                 total_fields += t.fields.len();
                 for f in &t.fields {
-                    total_fields += f.args.len();
+                    if !f.args.is_empty() {
+                        n_arg_fields += 1;
+                        total_fields += f.args.len();
+                    }
                 }
                 for &(iface, _) in &t.implements {
                     implementers.entry(model.str(iface)).or_default().push(t);
                     total_members += 1;
                 }
+                if t.is_resolvable_entity() {
+                    n_keys += 1;
+                }
             }
-            Kind::InputObject => total_fields += t.input_fields.len(),
-            Kind::Enum => total_values += t.values.len(),
-            Kind::Union => total_members += t.members.len(),
-            _ => {}
+            Kind::InputObject => {
+                n_inputs += 1;
+                total_fields += t.input_fields.len();
+            }
+            Kind::Enum => {
+                n_enums += 1;
+                total_values += t.values.len();
+            }
+            Kind::Union => {
+                n_abstracts += 1;
+                total_members += t.members.len();
+            }
+            Kind::Interface => {
+                n_abstracts += 1;
+                if t.is_resolvable_entity() {
+                    n_keys += 1;
+                }
+            }
+            Kind::Scalar => n_scalars += 1,
         }
     }
+
+    let has_builtin_scalar_override = config
+        .scalars
+        .keys()
+        .any(|k| matches!(k.as_str(), "Int" | "Float" | "String" | "Boolean" | "ID"));
 
     let mut p = Planner {
         model,
@@ -436,6 +506,9 @@ pub(crate) fn plan<'a>(
         paths: None,
         scratch: String::with_capacity(64),
         coord_buf: String::with_capacity(64),
+        default_buf: String::new(),
+        tmp_arena: StrArena::default(),
+        has_builtin_scalar_override,
     };
     p.validate_config();
     p.check_scalars();
@@ -456,28 +529,28 @@ pub(crate) fn plan<'a>(
         layout: config.layout,
         derives: &config.derives,
         enum_derives: &config.enum_derives,
-        scalars: Vec::new(),
-        enums: Vec::new(),
-        inputs: Vec::new(),
-        objects: Vec::new(),
-        abstracts: Vec::new(),
-        keys: Vec::new(),
-        args: Vec::new(),
-        traits: Vec::new(),
+        scalars: Vec::with_capacity(n_scalars + config.mapped_types.len()),
+        enums: Vec::with_capacity(n_enums),
+        inputs: Vec::with_capacity(n_inputs),
+        objects: Vec::with_capacity(n_objects),
+        abstracts: Vec::with_capacity(n_abstracts),
+        keys: Vec::with_capacity(n_keys),
+        args: Vec::with_capacity(n_arg_fields),
+        traits: Vec::with_capacity(n_objects / 2 + n_keys),
         coercions: Vec::new(),
         properties: Vec::new(),
         sdl,
-        all_fields: Vec::with_capacity(total_fields),
+        all_fields: Vec::with_capacity(total_fields + n_keys),
         all_enum_values: Vec::with_capacity(total_values),
         all_methods: Vec::with_capacity(n),
         all_members: Vec::with_capacity(total_members),
         all_resolved: Vec::new(),
     };
-    let (aux, aux_args, aux_nested_keys) = p.claim_aux_names();
+    let aux_plan = p.claim_aux_names(n_arg_fields, n_keys);
     let types = &p.types;
     let fns = &p.fns;
     p.paths = Some(Paths::new(|n| types.is_taken(n) || fns.is_taken(n)));
-    p.build(&mut plan, &aux, &aux_args, &aux_nested_keys);
+    p.build(&mut plan, &aux_plan);
     p.check_attribute_targets(&plan);
     p.check_field_type_targets();
     if !p.diags.is_empty() {
@@ -488,15 +561,34 @@ pub(crate) fn plan<'a>(
     Ok(plan)
 }
 
+/// Parsed `@key(fields: ...)` selection set.
+enum ParsedKey<'a> {
+    /// One or more plain GraphQL field names separated by ASCII whitespace or
+    /// commas (no sub-selections, aliases, arguments, fragments, or comments).
+    Flat(&'a str),
+    /// General parsed executable selection set (nested selections or complex syntax).
+    Ast(ast::SelectionSet),
+    /// Parsing failed; diagnostic already recorded.
+    Invalid,
+}
+
 /// Aux names claimed for one type (indexed parallel to `Planner::sorted`).
-#[derive(Default)]
+#[derive(Default, Clone, Copy)]
 struct Aux {
     args: IdxRange,
     fields_trait: Option<(Sym, Sym)>,
     entity_trait: Option<(Sym, Sym)>,
     key: Option<Sym>,
     nested_keys: IdxRange,
-    parsed_keys: Vec<Option<ast::SelectionSet>>,
+    parsed_keys: IdxRange,
+}
+
+/// Flat pools produced by `claim_aux_names`.
+struct AuxPlan<'a> {
+    aux: Vec<Aux>,
+    args: Vec<(&'a str, Sym)>,
+    nested_keys: Vec<Sym>,
+    parsed_keys: Vec<ParsedKey<'a>>,
 }
 
 impl<'a> Planner<'a> {
@@ -1084,12 +1176,18 @@ impl<'a> Planner<'a> {
     #[inline]
     fn role(&mut self, t: &TypeDef, field: &model::Field) -> FieldRole {
         let tname = self.model.str(t.name);
+        let is_root = self.model.is_root(tname);
+        self.role_with_root(tname, is_root, field)
+    }
+
+    #[inline]
+    fn role_with_root(&mut self, tname: &str, is_root: bool, field: &model::Field) -> FieldRole {
         let mode =
             self.config
                 .field_mode_with_buf(tname, self.model.str(field.name), &mut self.coord_buf);
         classify(
             FieldFacts {
-                root: self.model.is_root(tname),
+                root: is_root,
                 args: !field.args.is_empty(),
                 external: field.external,
             },
@@ -1101,6 +1199,11 @@ impl<'a> Planner<'a> {
     #[inline]
     fn is_property(&mut self, t: &TypeDef, field: &model::Field) -> bool {
         self.role(t, field).is_property()
+    }
+
+    #[inline]
+    fn is_property_with_root(&mut self, tname: &str, is_root: bool, field: &model::Field) -> bool {
+        self.role_with_root(tname, is_root, field).is_property()
     }
 
     /// Strongly connected components over by-value containment (struct
@@ -1130,8 +1233,10 @@ impl<'a> Planner<'a> {
             edge_starts.push(edge_targets.len());
             match t.kind {
                 Kind::Object => {
+                    let tname = self.model.str(t.name);
+                    let is_root = self.model.is_root(tname);
                     for f in &t.fields {
-                        if self.is_property(t, f)
+                        if self.is_property_with_root(tname, is_root, f)
                             && !f.ty.has_list()
                             && let Some(&j) = index.get(f.ty.base(&self.model.arena))
                         {
@@ -1182,19 +1287,20 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn claim_aux_names(&mut self) -> (Vec<Aux>, Vec<(&'a str, Sym)>, Vec<Sym>) {
+    fn claim_aux_names(&mut self, n_arg_fields: usize, n_keys: usize) -> AuxPlan<'a> {
         let mut aux: Vec<Aux> = Vec::with_capacity(self.sorted.len());
-        let mut aux_args: Vec<(&'a str, Sym)> = Vec::new();
+        let mut aux_args: Vec<(&'a str, Sym)> = Vec::with_capacity(n_arg_fields);
         for idx in 0..self.sorted.len() {
             let t = self.sorted[idx];
             let tname = self.ms(t.name);
             let rust_sym = self.names[tname];
             let mut entry = Aux::default();
             if t.kind == Kind::Object {
+                let is_root = self.model.is_root(tname);
                 let args_start = aux_args.len();
                 let mut any_method = false;
                 for f in &t.fields {
-                    if !self.is_property(t, f) {
+                    if !self.is_property_with_root(tname, is_root, f) {
                         any_method = true;
                         if !f.args.is_empty() {
                             let fname = self.ms(f.name);
@@ -1247,25 +1353,33 @@ impl<'a> Planner<'a> {
         // `self.types` and `self.fns`, preserving the exact claiming order
         // (after all top-level aux names, in `sorted` entity order).
         let mut aux_nested_keys: Vec<Sym> = Vec::new();
+        let mut aux_parsed_keys: Vec<ParsedKey<'a>> = Vec::with_capacity(n_keys);
         for (idx, entry) in aux.iter_mut().enumerate() {
             let Some(entity_key) = entry.key else {
                 continue;
             };
             let t = self.sorted[idx];
             let nested_start = aux_nested_keys.len();
-            let keys: Vec<&'a model::Key> = t.keys.iter().filter(|k| k.resolvable).collect();
-            let mut parsed_keys = Vec::with_capacity(keys.len());
-            for k in keys {
+            let parsed_start = aux_parsed_keys.len();
+            for k in &t.keys {
+                if !k.resolvable {
+                    continue;
+                }
                 let parsed = self.parse_key(t, k);
-                if let Some(ref selection) = parsed {
+                if let ParsedKey::Ast(ref selection) = parsed {
                     self.claim_nested_key_names(t, entity_key, selection, &mut aux_nested_keys);
                 }
-                parsed_keys.push(parsed);
+                aux_parsed_keys.push(parsed);
             }
             entry.nested_keys = IdxRange::new(nested_start, aux_nested_keys.len());
-            entry.parsed_keys = parsed_keys;
+            entry.parsed_keys = IdxRange::new(parsed_start, aux_parsed_keys.len());
         }
-        (aux, aux_args, aux_nested_keys)
+        AuxPlan {
+            aux,
+            args: aux_args,
+            nested_keys: aux_nested_keys,
+            parsed_keys: aux_parsed_keys,
+        }
     }
 
     fn claim_nested_key_names(
@@ -1313,17 +1427,41 @@ impl<'a> Planner<'a> {
     }
 
     /// The Rust type of named type `name`.
+    #[inline]
     fn base(&self, name: &str) -> &str {
-        if let Some(scalar) = self.config.scalars.get(name)
-            && self.model.get(name).is_some_and(|t| t.builtin)
-        {
-            return scalar.rust_type.as_str();
-        }
         match name {
-            "Int" => "i32",
-            "Float" => "f64",
-            "Boolean" => "bool",
-            "String" | "ID" => self.paths().get(Rt::String),
+            "Int" => {
+                if self.has_builtin_scalar_override
+                    && let Some(scalar) = self.config.scalars.get(name)
+                {
+                    return scalar.rust_type.as_str();
+                }
+                "i32"
+            }
+            "Float" => {
+                if self.has_builtin_scalar_override
+                    && let Some(scalar) = self.config.scalars.get(name)
+                {
+                    return scalar.rust_type.as_str();
+                }
+                "f64"
+            }
+            "Boolean" => {
+                if self.has_builtin_scalar_override
+                    && let Some(scalar) = self.config.scalars.get(name)
+                {
+                    return scalar.rust_type.as_str();
+                }
+                "bool"
+            }
+            "String" | "ID" => {
+                if self.has_builtin_scalar_override
+                    && let Some(scalar) = self.config.scalars.get(name)
+                {
+                    return scalar.rust_type.as_str();
+                }
+                self.paths().get(Rt::String)
+            }
             _ => self.arena.get(self.names[name]),
         }
     }
@@ -1447,15 +1585,28 @@ impl<'a> Planner<'a> {
 
     /// Classify how an object struct field converts in `TypedObject::field`
     /// and `TypedObject::take_field`.
-    fn field_value_kind(&self, ty: &TypeRef, override_base: Option<&str>) -> FieldValueKind {
+    fn field_value_kind(
+        &self,
+        ty: &TypeRef,
+        override_base: Option<&str>,
+        takeable_objects: &FxHashSet<&str>,
+    ) -> FieldValueKind {
         let base_name = ty.base(&self.model.arena);
         let (inner_as, inner_take) = if let Some(rust_type) = override_base {
             let builtin = is_builtin_field_value_rust_type(rust_type);
             (builtin, builtin)
-        } else if let Some(mapped) = self.config.mapped_types.get(base_name) {
+        } else if !self.has_builtin_scalar_override
+            && matches!(base_name, "Int" | "Float" | "String" | "Boolean" | "ID")
+        {
+            (true, true)
+        } else if !self.config.mapped_types.is_empty()
+            && let Some(mapped) = self.config.mapped_types.get(base_name)
+        {
             let builtin = is_builtin_field_value_rust_type(mapped);
             (builtin, builtin)
-        } else if let Some(scalar) = self.config.scalars.get(base_name) {
+        } else if !self.config.scalars.is_empty()
+            && let Some(scalar) = self.config.scalars.get(base_name)
+        {
             let builtin = is_builtin_field_value_rust_type(&scalar.rust_type);
             (builtin, builtin)
         } else if matches!(base_name, "Int" | "Float" | "String" | "Boolean" | "ID") {
@@ -1463,7 +1614,8 @@ impl<'a> Planner<'a> {
         } else {
             match self.model.get(base_name).map(|t| t.kind) {
                 Some(Kind::Enum) => (true, true),
-                Some(Kind::Object | Kind::Interface | Kind::Union) => (true, false),
+                Some(Kind::Object) => (true, takeable_objects.contains(base_name)),
+                Some(Kind::Interface | Kind::Union) => (true, false),
                 _ => (false, false),
             }
         };
@@ -1483,6 +1635,136 @@ impl<'a> Planner<'a> {
         }
     }
 
+    /// Classify how a field of a generated object struct can be moved out in
+    /// `impl TakeFieldValue for Object`.
+    fn field_take_kind(
+        &self,
+        ty: &TypeRef,
+        boxed: bool,
+        override_base: Option<&str>,
+        enums_are_copy: bool,
+    ) -> FieldTakeKind {
+        if !matches!(ty, TypeRef::NonNullNamed(_)) {
+            return FieldTakeKind::MemTake;
+        }
+        if boxed {
+            return FieldTakeKind::Unsupported;
+        }
+        if let Some(rust_type) = override_base {
+            return rust_type_take_kind(rust_type);
+        }
+        let base_name = ty.base(&self.model.arena);
+        if !self.has_builtin_scalar_override {
+            match base_name {
+                "Int" | "Float" | "Boolean" => return FieldTakeKind::Copy,
+                "String" | "ID" => return FieldTakeKind::MemTake,
+                _ => {}
+            }
+        }
+        if !self.config.mapped_types.is_empty()
+            && let Some(mapped) = self.config.mapped_types.get(base_name)
+        {
+            return rust_type_take_kind(mapped);
+        }
+        if !self.config.scalars.is_empty()
+            && let Some(scalar) = self.config.scalars.get(base_name)
+        {
+            return rust_type_take_kind(&scalar.rust_type);
+        }
+        match base_name {
+            "Int" | "Float" | "Boolean" => FieldTakeKind::Copy,
+            "String" | "ID" => FieldTakeKind::MemTake,
+            _ => match self.model.get(base_name).map(|t| t.kind) {
+                Some(Kind::Enum) if enums_are_copy => FieldTakeKind::Copy,
+                _ => FieldTakeKind::Unsupported,
+            },
+        }
+    }
+
+    /// Collect generated object types that appear as a non-null, non-list
+    /// property field of another generated object and whose own fields are all
+    /// movable/copyable without cloning.
+    fn find_takeable_objects(&mut self, enums_are_copy: bool) -> FxHashSet<&'a str> {
+        let mut embedded: FxHashSet<&'a str> = FxHashSet::default();
+        for idx in 0..self.sorted.len() {
+            let t = self.sorted[idx];
+            if t.kind != Kind::Object {
+                continue;
+            }
+            let tname = self.ms(t.name);
+            if self.mapped(tname) {
+                continue;
+            }
+            let is_root = self.model.is_root(tname);
+            for f in &t.fields {
+                if !self.is_property_with_root(tname, is_root, f) {
+                    continue;
+                }
+                if let TypeRef::NonNullNamed(base_sym) = f.ty {
+                    let base = self.ms(base_sym);
+                    if !self.mapped(base)
+                        && self.model.get(base).is_some_and(|d| d.kind == Kind::Object)
+                        && !self.has_field_type_override(tname, self.ms(f.name))
+                    {
+                        embedded.insert(base);
+                    }
+                }
+            }
+        }
+        if embedded.is_empty() {
+            return embedded;
+        }
+        let mut takeable =
+            FxHashSet::with_capacity_and_hasher(embedded.len(), FxBuildHasher::default());
+        for &name in &embedded {
+            let Some(t) = self.model.get(name) else {
+                continue;
+            };
+            let is_root = self.model.is_root(name);
+            let mut ok = true;
+            for f in &t.fields {
+                if !self.is_property_with_root(name, is_root, f) {
+                    continue;
+                }
+                let fname = self.ms(f.name);
+                let boxed =
+                    !self.boxed_edges.is_empty() && self.boxed_edges.contains(&(name, fname));
+                let ov = if self.config.field_types.is_empty() {
+                    None
+                } else {
+                    self.coord_buf.clear();
+                    self.coord_buf.push_str(name);
+                    self.coord_buf.push('.');
+                    self.coord_buf.push_str(fname);
+                    self.config
+                        .field_types
+                        .get(self.coord_buf.as_str())
+                        .map(String::as_str)
+                };
+                if self.field_take_kind(&f.ty, boxed, ov, enums_are_copy)
+                    == FieldTakeKind::Unsupported
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok && !self.config.extra_fields.is_empty() {
+                for extra in &self.config.extra_fields {
+                    if extra.type_name == name
+                        && rust_type_take_kind(&extra.rust_type) == FieldTakeKind::Unsupported
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            if ok {
+                takeable.insert(name);
+            }
+        }
+        takeable
+    }
+
     // ------------------------------------------------------------------
     // Items
     // ------------------------------------------------------------------
@@ -1499,37 +1781,58 @@ impl<'a> Planner<'a> {
             .collect()
     }
 
-    /// Build a direct Rust expression for `value` of GraphQL type `ty` (for
-    /// `input_field_or_else`), avoiding a temporary `Value` + `FromValue`
-    /// round-trip. Returns `None` for custom scalars, mapped types, `@oneOf`
-    /// inputs, or deprecated enum variants / fields (which fall back to
-    /// `input_field_or_default`).
+    /// Write a direct Rust expression for `value` of GraphQL type `ty` into
+    /// `out` (for `input_field_or_else`), avoiding a temporary `Value` +
+    /// `FromValue` round-trip. Returns `false` for custom scalars, mapped
+    /// types, `@oneOf` inputs, or deprecated enum variants / fields (which
+    /// fall back to `input_field_or_default`).
     #[allow(clippy::too_many_lines)]
-    fn typed_default(
+    fn write_typed_default(
         &mut self,
         ty: &TypeRef,
         boxed: bool,
         force_non_null: bool,
         value: &Value,
-    ) -> Option<String> {
+        out: &mut String,
+    ) -> bool {
+        let start = out.len();
         let non_null = force_non_null || ty.is_non_null();
         if matches!(value, Value::Null) {
-            return (!non_null).then(|| "None".to_owned());
+            if non_null {
+                return false;
+            }
+            out.push_str("None");
+            return true;
         }
-        let expr = match ty {
+        if !non_null {
+            out.push_str("Some(");
+        }
+        let ok = match ty {
             TypeRef::List(elem) | TypeRef::NonNullList(elem) => {
                 let items: &[Value] = match value {
                     Value::List(items) => items.as_slice(),
                     other => std::slice::from_ref(other),
                 };
                 if items.is_empty() {
-                    format!("{}::new()", self.paths().get(Rt::Vec))
+                    out.push_str(self.paths().get(Rt::Vec));
+                    out.push_str("::new()");
+                    true
                 } else {
-                    let mut rendered = Vec::with_capacity(items.len());
-                    for item in items {
-                        rendered.push(self.typed_default(elem, false, false, item)?);
+                    out.push_str("vec![");
+                    let mut all_ok = true;
+                    for (i, item) in items.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        if !self.write_typed_default(elem, false, false, item, out) {
+                            all_ok = false;
+                            break;
+                        }
                     }
-                    format!("vec![{}]", rendered.join(", "))
+                    if all_ok {
+                        out.push(']');
+                    }
+                    all_ok
                 }
             }
             TypeRef::ListNamed(n)
@@ -1549,123 +1852,210 @@ impl<'a> Planner<'a> {
                     other => std::slice::from_ref(other),
                 };
                 if items.is_empty() {
-                    format!("{}::new()", self.paths().get(Rt::Vec))
+                    out.push_str(self.paths().get(Rt::Vec));
+                    out.push_str("::new()");
+                    true
                 } else {
-                    let mut rendered = Vec::with_capacity(items.len());
-                    for item in items {
-                        rendered.push(self.typed_default(&elem, false, false, item)?);
+                    out.push_str("vec![");
+                    let mut all_ok = true;
+                    for (i, item) in items.iter().enumerate() {
+                        if i > 0 {
+                            out.push_str(", ");
+                        }
+                        if !self.write_typed_default(&elem, false, false, item, out) {
+                            all_ok = false;
+                            break;
+                        }
                     }
-                    format!("vec![{}]", rendered.join(", "))
+                    if all_ok {
+                        out.push(']');
+                    }
+                    all_ok
                 }
             }
             TypeRef::Named(name_sym) | TypeRef::NonNullNamed(name_sym) => {
+                if boxed {
+                    out.push_str(self.paths().get(Rt::Box));
+                    out.push_str("::new(");
+                }
                 let name = self.model.str(*name_sym);
-                let raw = match name {
-                    "Int" if !self.config.scalars.contains_key(name) => {
-                        let i = i32::try_from(value.as_i64()?).ok()?;
-                        i.to_string()
+                let inner_ok = match name {
+                    "Int"
+                        if !self.has_builtin_scalar_override
+                            || !self.config.scalars.contains_key(name) =>
+                    {
+                        if let Some(i) = value.as_i64().and_then(|v| i32::try_from(v).ok()) {
+                            let _ = write!(out, "{i}");
+                            true
+                        } else {
+                            false
+                        }
                     }
-                    "Float" if !self.config.scalars.contains_key(name) => {
-                        let f = value.as_f64()?;
-                        format!("{f:?}")
+                    "Float"
+                        if !self.has_builtin_scalar_override
+                            || !self.config.scalars.contains_key(name) =>
+                    {
+                        if let Some(f) = value.as_f64() {
+                            let _ = write!(out, "{f:?}");
+                            true
+                        } else {
+                            false
+                        }
                     }
-                    "Boolean" if !self.config.scalars.contains_key(name) => {
-                        value.as_bool()?.to_string()
+                    "Boolean"
+                        if !self.has_builtin_scalar_override
+                            || !self.config.scalars.contains_key(name) =>
+                    {
+                        if let Some(b) = value.as_bool() {
+                            out.push_str(if b { "true" } else { "false" });
+                            true
+                        } else {
+                            false
+                        }
                     }
-                    "String" | "ID" if !self.config.scalars.contains_key(name) => {
-                        let Value::String(s) = value else {
-                            return None;
-                        };
-                        format!("{s:?}.to_owned()")
+                    "String" | "ID"
+                        if !self.has_builtin_scalar_override
+                            || !self.config.scalars.contains_key(name) =>
+                    {
+                        if let Value::String(s) = value {
+                            let _ = write!(out, "{s:?}.to_owned()");
+                            true
+                        } else {
+                            false
+                        }
                     }
                     _ => {
                         if self.mapped(name) {
-                            return None;
-                        }
-                        let def = self.model.get(name)?;
-                        match def.kind {
-                            Kind::Enum => {
-                                let Value::Enum(vname) = value else {
-                                    return None;
-                                };
-                                let mut namer = LocalNamer::pascal();
-                                let mut scratch = String::new();
-                                let mut tmp_arena = StrArena::with_capacity(def.values.len() * 12);
-                                let mut variant = None;
-                                for v in &def.values {
-                                    let vn = self.model.str(v.name);
-                                    let rust =
-                                        namer.claim_variant(vn, &mut scratch, &mut tmp_arena);
-                                    if vn == vname.as_str() {
-                                        if v.deprecated.is_some() {
-                                            return None;
+                            false
+                        } else if let Some(def) = self.model.get(name) {
+                            match def.kind {
+                                Kind::Enum => {
+                                    if let Value::Enum(vname) = value {
+                                        let arena_mark = self.tmp_arena.len();
+                                        let mut namer = LocalNamer::pascal();
+                                        let mut variant = None;
+                                        let mut deprecated = false;
+                                        for v in &def.values {
+                                            let vn = self.model.str(v.name);
+                                            let rust = namer.claim_variant(
+                                                vn,
+                                                &mut self.scratch,
+                                                &mut self.tmp_arena,
+                                            );
+                                            if vn == vname.as_str() {
+                                                if v.deprecated.is_some() {
+                                                    deprecated = true;
+                                                } else {
+                                                    variant = Some(rust);
+                                                }
+                                                break;
+                                            }
                                         }
-                                        variant = Some(rust);
-                                        break;
-                                    }
-                                }
-                                format!(
-                                    "{}::{}",
-                                    self.arena.get(self.names[name]),
-                                    tmp_arena.get(variant?)
-                                )
-                            }
-                            Kind::InputObject if !def.one_of => {
-                                let Value::Object(map) = value else {
-                                    return None;
-                                };
-                                let mut namer = LocalNamer::snake();
-                                let mut scratch = String::new();
-                                let mut tmp_arena =
-                                    StrArena::with_capacity(def.input_fields.len() * 12);
-                                let mut fields = Vec::with_capacity(def.input_fields.len());
-                                let def_name = self.model.str(def.name);
-                                for f in &def.input_fields {
-                                    if f.deprecated.is_some() {
-                                        return None;
-                                    }
-                                    let fn_str = self.model.str(f.name);
-                                    if self.has_field_type_override(def_name, fn_str) {
-                                        return None;
-                                    }
-                                    let rust =
-                                        namer.claim_field(fn_str, &mut scratch, &mut tmp_arena);
-                                    let f_boxed = !self.boxed_edges.is_empty()
-                                        && self.boxed_edges.contains(&(def_name, fn_str));
-                                    let f_expr = if let Some(v) = map.get(fn_str) {
-                                        self.typed_default(&f.ty, f_boxed, false, v)?
-                                    } else if let Some((def_val, _)) = &f.default {
-                                        self.typed_default(&f.ty, f_boxed, false, def_val)?
-                                    } else if !f.ty.is_non_null() {
-                                        "None".to_owned()
+                                        let res = if !deprecated && let Some(variant) = variant {
+                                            out.push_str(self.arena.get(self.names[name]));
+                                            out.push_str("::");
+                                            out.push_str(self.tmp_arena.get(variant));
+                                            true
+                                        } else {
+                                            false
+                                        };
+                                        self.tmp_arena.truncate(arena_mark);
+                                        res
                                     } else {
-                                        return None;
-                                    };
-                                    fields.push(format!("{}: {f_expr}", tmp_arena.get(rust)));
+                                        false
+                                    }
                                 }
-                                let ty_name = self.arena.get(self.names[name]);
-                                if fields.is_empty() {
-                                    format!("{ty_name} {{}}")
-                                } else {
-                                    format!("{ty_name} {{ {} }}", fields.join(", "))
+                                Kind::InputObject if !def.one_of => {
+                                    if let Value::Object(map) = value {
+                                        let arena_mark = self.tmp_arena.len();
+                                        let mut namer = LocalNamer::snake();
+                                        let def_name = self.model.str(def.name);
+                                        let ty_name = self.arena.get(self.names[name]);
+                                        out.push_str(ty_name);
+                                        if def.input_fields.is_empty() {
+                                            out.push_str(" {}");
+                                            self.tmp_arena.truncate(arena_mark);
+                                            true
+                                        } else {
+                                            out.push_str(" { ");
+                                            let mut all_ok = true;
+                                            for (i, f) in def.input_fields.iter().enumerate() {
+                                                if f.deprecated.is_some() {
+                                                    all_ok = false;
+                                                    break;
+                                                }
+                                                let fn_str = self.model.str(f.name);
+                                                if self.has_field_type_override(def_name, fn_str) {
+                                                    all_ok = false;
+                                                    break;
+                                                }
+                                                if i > 0 {
+                                                    out.push_str(", ");
+                                                }
+                                                let rust = namer.claim_field(
+                                                    fn_str,
+                                                    &mut self.scratch,
+                                                    &mut self.tmp_arena,
+                                                );
+                                                out.push_str(self.tmp_arena.get(rust));
+                                                out.push_str(": ");
+                                                let f_boxed = !self.boxed_edges.is_empty()
+                                                    && self
+                                                        .boxed_edges
+                                                        .contains(&(def_name, fn_str));
+                                                if let Some(v) = map.get(fn_str) {
+                                                    if !self.write_typed_default(
+                                                        &f.ty, f_boxed, false, v, out,
+                                                    ) {
+                                                        all_ok = false;
+                                                        break;
+                                                    }
+                                                } else if let Some((def_val, _)) = &f.default {
+                                                    if !self.write_typed_default(
+                                                        &f.ty, f_boxed, false, def_val, out,
+                                                    ) {
+                                                        all_ok = false;
+                                                        break;
+                                                    }
+                                                } else if !f.ty.is_non_null() {
+                                                    out.push_str("None");
+                                                } else {
+                                                    all_ok = false;
+                                                    break;
+                                                }
+                                            }
+                                            if all_ok {
+                                                out.push_str(" }");
+                                            }
+                                            self.tmp_arena.truncate(arena_mark);
+                                            all_ok
+                                        }
+                                    } else {
+                                        false
+                                    }
                                 }
+                                _ => false,
                             }
-                            _ => return None,
+                        } else {
+                            false
                         }
                     }
                 };
-                if boxed {
-                    format!("{}::new({raw})", self.paths().get(Rt::Box))
-                } else {
-                    raw
+                if inner_ok && boxed {
+                    out.push(')');
                 }
+                inner_ok
             }
         };
-        Some(if non_null {
-            expr
+        if ok {
+            if !non_null {
+                out.push(')');
+            }
+            true
         } else {
-            format!("Some({expr})")
-        })
+            out.truncate(start);
+            false
+        }
     }
 
     /// Push the fields of an input object (or arguments of a field) into
@@ -1700,10 +2090,16 @@ impl<'a> Planner<'a> {
             };
             let default = v.default.as_ref().map(|(value, _)| {
                 if for_input && !one_of && override_base.is_none() {
-                    self.typed_default(&v.ty, boxed, one_of, value)
-                        .map_or(DefaultExpr::Value(value), |s| {
-                            DefaultExpr::Typed(self.arena.push(&s))
-                        })
+                    let mut buf = std::mem::take(&mut self.default_buf);
+                    buf.clear();
+                    let ok = self.write_typed_default(&v.ty, boxed, one_of, value, &mut buf);
+                    let expr = if ok {
+                        DefaultExpr::Typed(self.arena.push(&buf))
+                    } else {
+                        DefaultExpr::Value(value)
+                    };
+                    self.default_buf = buf;
+                    expr
                 } else {
                     DefaultExpr::Value(value)
                 }
@@ -1714,6 +2110,7 @@ impl<'a> Planner<'a> {
                 rust,
                 ty,
                 value_kind: FieldValueKind::CloneOnly,
+                take_kind: FieldTakeKind::Unsupported,
                 description: self.ms_opt(v.description),
                 default_text: v.default.as_ref().map(|&(_, text)| self.ms(text)),
                 extra_doc: false,
@@ -1725,28 +2122,26 @@ impl<'a> Planner<'a> {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn build(
-        &mut self,
-        plan: &mut Plan<'a>,
-        aux: &[Aux],
-        aux_args: &[(&'a str, Sym)],
-        aux_nested_keys: &[Sym],
-    ) {
+    fn build(&mut self, plan: &mut Plan<'a>, aux_plan: &AuxPlan<'a>) {
+        let aux = &aux_plan.aux;
+        let aux_args = &aux_plan.args;
+        let aux_nested_keys = &aux_plan.nested_keys;
+        let aux_parsed_keys = &aux_plan.parsed_keys;
+        let enums_are_copy = self.config.enum_derives.iter().any(|d| d == "Copy");
+        let takeable_objects = self.find_takeable_objects(enums_are_copy);
         // Track whether each of the 3 root types (Query/Mutation/Subscription)
         // is referenced as a field type anywhere in the schema.
+        let roots = [
+            self.model.root(OperationType::Query),
+            self.model.root(OperationType::Mutation),
+            self.model.root(OperationType::Subscription),
+        ];
         let mut root_referenced = [false; 3];
         for t in &self.model.types {
             for f in &t.fields {
                 let base = f.ty.base(&self.model.arena);
-                for (i, op) in [
-                    OperationType::Query,
-                    OperationType::Mutation,
-                    OperationType::Subscription,
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    if self.model.root(op) == Some(base) {
+                for (i, &root) in roots.iter().enumerate() {
+                    if root == Some(base) {
                         root_referenced[i] = true;
                     }
                 }
@@ -1820,6 +2215,7 @@ impl<'a> Planner<'a> {
                             fields,
                             kind,
                             boxed: self.boxed_types.contains(tname),
+                            takeable: false,
                         });
                     }
                     Kind::Object => {
@@ -1829,7 +2225,7 @@ impl<'a> Planner<'a> {
                         let resolved_start = plan.all_resolved.len();
                         for f in &t.fields {
                             let fname = self.ms(f.name);
-                            let role = self.role(t, f);
+                            let role = self.role_with_root(tname, is_root, f);
                             if role.is_property() {
                                 if role
                                     == (FieldRole::Property {
@@ -1844,12 +2240,16 @@ impl<'a> Planner<'a> {
                                     namer.claim_field(fname, &mut self.scratch, &mut self.arena);
                                 let field_ov = self.field_type_override(tname, fname);
                                 let ty = self.ty_with_override(&f.ty, boxed, false, field_ov);
-                                let value_kind = self.field_value_kind(&f.ty, field_ov);
+                                let value_kind =
+                                    self.field_value_kind(&f.ty, field_ov, &takeable_objects);
+                                let take_kind =
+                                    self.field_take_kind(&f.ty, boxed, field_ov, enums_are_copy);
                                 plan.all_fields.push(FieldItem {
                                     key: fname,
                                     rust: rust_f,
                                     ty,
                                     value_kind,
+                                    take_kind,
                                     description: self.ms_opt(f.description),
                                     default_text: None,
                                     extra_doc: false,
@@ -1874,6 +2274,7 @@ impl<'a> Planner<'a> {
                                         rust: rust_f,
                                         ty,
                                         value_kind: FieldValueKind::CloneOnly,
+                                        take_kind: rust_type_take_kind(&extra.rust_type),
                                         description: None,
                                         default_text: None,
                                         extra_doc: true,
@@ -1885,14 +2286,11 @@ impl<'a> Planner<'a> {
                         }
                         let fields_range = IdxRange::new(fields_start, plan.all_fields.len());
                         let resolved_range = IdxRange::new(resolved_start, plan.all_resolved.len());
-                        let root_ref = [
-                            OperationType::Query,
-                            OperationType::Mutation,
-                            OperationType::Subscription,
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        .any(|(i, op)| root_referenced[i] && self.model.root(op) == Some(tname));
+                        let root_ref = is_root
+                            && roots
+                                .iter()
+                                .enumerate()
+                                .any(|(i, &r)| root_referenced[i] && r == Some(tname));
                         if !(is_root && fields_range.is_empty() && !root_ref) {
                             let resolved_by = entry
                                 .fields_trait
@@ -1905,6 +2303,7 @@ impl<'a> Planner<'a> {
                                 fields: fields_range,
                                 kind: StructKind::Object { resolved_by },
                                 boxed: self.boxed_types.contains(tname),
+                                takeable: takeable_objects.contains(tname),
                             });
                         }
                     }
@@ -1931,14 +2330,20 @@ impl<'a> Planner<'a> {
                                 }
                             }
                         }
+                        let members_range = IdxRange::new(members_start, plan.all_members.len());
+                        let all_typed = plan
+                            .members(members_range)
+                            .iter()
+                            .all(|&(mname, _)| !self.mapped(mname));
                         plan.abstracts.push(AbstractItem {
                             name: tname,
                             rust,
                             is_union,
                             description: self.ms_opt(t.description),
                             attrs: self.attrs(tname),
-                            members: IdxRange::new(members_start, plan.all_members.len()),
+                            members: members_range,
                             boxed: self.boxed_types.contains(tname),
+                            all_typed,
                         });
                     }
                 }
@@ -1953,7 +2358,7 @@ impl<'a> Planner<'a> {
                     key,
                     trait_name,
                     func,
-                    &entry.parsed_keys,
+                    &aux_parsed_keys[entry.parsed_keys.range()],
                     &aux_nested_keys[entry.nested_keys.range()],
                 );
             }
@@ -1978,7 +2383,7 @@ impl<'a> Planner<'a> {
         let methods_start = plan.all_methods.len();
         let mut arg_cursor = 0usize;
         for f in &t.fields {
-            let role = self.role(t, f);
+            let role = self.role_with_root(tname, is_root, f);
             let FieldRole::Method { is_async, stream } = role else {
                 continue;
             };
@@ -2071,60 +2476,92 @@ impl<'a> Planner<'a> {
         key: Sym,
         trait_name: Sym,
         func: Sym,
-        parsed_keys: &[Option<ast::SelectionSet>],
+        parsed_keys: &[ParsedKey<'a>],
         nested_keys: &[Sym],
     ) {
         let tname = self.ms(t.name);
-        let keys: Vec<&'a model::Key> = t.keys.iter().filter(|k| k.resolvable).collect();
-        let mut variants = Vec::with_capacity(keys.len());
         let mut hashable = true;
-        let mut variant_names = LocalNamer::pascal();
         let mut nested_cursor = 0usize;
-        for (&k, parsed) in keys.iter().zip(parsed_keys) {
-            let Some(selection) = parsed.as_ref() else {
-                continue;
-            };
-            let mut fields = Vec::new();
-            self.key_fields(
-                plan,
-                t,
-                selection,
-                nested_keys,
-                &mut nested_cursor,
-                &mut fields,
-                &mut hashable,
-                k.pos,
-            );
-            let joined = fields
+        let (doc, shape) = if parsed_keys.len() == 1 {
+            let k = t
+                .keys
                 .iter()
-                .map(|f: &FieldItem<'_>| f.key)
-                .collect::<Vec<_>>()
-                .join("_");
-            let variant = variant_names.claim_variant(&joined, &mut self.scratch, &mut self.arena);
-            variants.push((variant, self.ms(k.fields), fields));
-        }
-        debug_assert_eq!(nested_cursor, nested_keys.len());
-        let selections: Vec<&'a str> = keys.iter().map(|k| self.ms(k.fields)).collect();
-        let shape = if variants.len() == 1 {
-            KeyShape::Struct(variants.pop().expect("one variant").2)
+                .find(|k| k.resolvable)
+                .expect("one resolvable key");
+            let doc = KeyDoc::Single(self.ms(k.fields));
+            let shape = match &parsed_keys[0] {
+                ParsedKey::Flat(s) => {
+                    let range = self.flat_key_fields(plan, t, s, &mut hashable, k.pos);
+                    KeyShape::Struct(range)
+                }
+                ParsedKey::Ast(selection) => {
+                    let range = self.ast_key_fields_range(
+                        plan,
+                        t,
+                        selection,
+                        nested_keys,
+                        &mut nested_cursor,
+                        &mut hashable,
+                        k.pos,
+                    );
+                    KeyShape::Struct(range)
+                }
+                ParsedKey::Invalid => KeyShape::Enum(Vec::new()),
+            };
+            (doc, shape)
         } else {
-            KeyShape::Enum(variants)
+            let mut selections = Vec::with_capacity(parsed_keys.len());
+            let mut variants = Vec::with_capacity(parsed_keys.len());
+            let mut variant_names = LocalNamer::pascal();
+            let mut join_buf = String::new();
+            for (k, parsed) in t.keys.iter().filter(|k| k.resolvable).zip(parsed_keys) {
+                let k_fields = self.ms(k.fields);
+                selections.push(k_fields);
+                let range = match parsed {
+                    ParsedKey::Flat(s) => self.flat_key_fields(plan, t, s, &mut hashable, k.pos),
+                    ParsedKey::Ast(selection) => self.ast_key_fields_range(
+                        plan,
+                        t,
+                        selection,
+                        nested_keys,
+                        &mut nested_cursor,
+                        &mut hashable,
+                        k.pos,
+                    ),
+                    ParsedKey::Invalid => continue,
+                };
+                join_buf.clear();
+                for (i, f) in plan.fields(range).iter().enumerate() {
+                    if i > 0 {
+                        join_buf.push('_');
+                    }
+                    join_buf.push_str(f.key);
+                }
+                let variant =
+                    variant_names.claim_variant(&join_buf, &mut self.scratch, &mut self.arena);
+                variants.push((variant, k_fields, range));
+            }
+            let shape = if variants.len() == 1 {
+                KeyShape::Struct(variants.pop().expect("one variant").2)
+            } else {
+                KeyShape::Enum(variants)
+            };
+            (KeyDoc::Multiple(selections), shape)
         };
+        debug_assert_eq!(nested_cursor, nested_keys.len());
         plan.keys.push(KeyItem {
             type_name: tname,
             rust: key,
-            doc: KeyDoc::TopLevel(selections),
-            derives: self.key_derives(hashable),
+            doc,
+            hashable,
             shape,
             top_level: true,
         });
         self.scratch.clear();
-        let _ = write!(
-            self.scratch,
-            "{}<{}>",
-            self.paths().get(Rt::Option),
-            self.arena.get(self.names[tname])
-        );
+        self.scratch.push_str(self.paths().get(Rt::Option));
+        self.scratch.push('<');
+        self.scratch.push_str(self.arena.get(self.names[tname]));
+        self.scratch.push('>');
         let ret = self.arena.push(&self.scratch);
         let representation = t.fields.iter().any(|f| f.external);
         plan.traits.push(TraitItem {
@@ -2140,20 +2577,11 @@ impl<'a> Planner<'a> {
         });
     }
 
-    fn key_derives(&self, hashable: bool) -> Vec<&'a str> {
-        let mut derives: Vec<&'a str> = self.config.derives.iter().map(String::as_str).collect();
-        if hashable && derives.contains(&"PartialEq") {
-            for d in ["Eq", "Hash"] {
-                if !derives.contains(&d) {
-                    derives.push(d);
-                }
-            }
-        }
-        derives
-    }
-
-    fn parse_key(&mut self, t: &TypeDef, key: &model::Key) -> Option<ast::SelectionSet> {
+    fn parse_key(&mut self, t: &TypeDef, key: &model::Key) -> ParsedKey<'a> {
         let key_fields = self.ms(key.fields);
+        if is_flat_key_fields(key_fields) {
+            return ParsedKey::Flat(key_fields);
+        }
         let parsed = ast::parse_executable(&format!("{{{key_fields}}}"));
         let doc = match parsed.into_result() {
             Ok(doc) => doc,
@@ -2164,13 +2592,119 @@ impl<'a> Planner<'a> {
                     errors[0].message
                 );
                 self.diags.push(Diagnostic::new(self.loc(key.pos), message));
-                return None;
+                return ParsedKey::Invalid;
             }
         };
         match doc.definitions.into_iter().next() {
-            Some(ast::Definition::Operation(op)) => Some(op.selection_set),
-            _ => None,
+            Some(ast::Definition::Operation(op)) => ParsedKey::Ast(op.selection_set),
+            _ => ParsedKey::Invalid,
         }
+    }
+
+    /// Resolve a leaf `@key` field on `owner` and push it to `out` (or record
+    /// the diagnostic if missing or non-leaf).
+    fn push_leaf_key_field(
+        &mut self,
+        owner: &'a TypeDef,
+        name: &str,
+        namer: &mut LocalNamer,
+        out: &mut Vec<FieldItem<'a>>,
+        hashable: &mut bool,
+        pos: Pos,
+    ) {
+        if name == "__typename" {
+            return;
+        }
+        let owner_name = self.ms(owner.name);
+        let Some(field) = owner.field(name, &self.model.arena) else {
+            let help = did_you_mean(name, owner.fields.iter().map(|f| self.model.str(f.name)));
+            let mut d = Diagnostic::new(
+                self.loc(pos),
+                format!("`@key` selects `{owner_name}.{name}`, which does not exist"),
+            );
+            d.help = help;
+            self.diags.push(d);
+            return;
+        };
+        let fname = self.ms(field.name);
+        let base_name = field.ty.base(&self.model.arena);
+        let base_def = self.model.get(base_name);
+        if !matches!(base_def.map(|d| d.kind), Some(Kind::Scalar | Kind::Enum)) {
+            let message = format!(
+                "`@key` of `{owner_name}` selects `{name}` without the subfields its type `{base_name}` needs",
+            );
+            self.diags.push(Diagnostic::new(self.loc(pos), message));
+            return;
+        }
+        let field_ov = self.field_type_override(owner_name, fname);
+        let leaf_hashable = if let Some(rust) = field_ov {
+            is_hashable_rust_scalar(rust)
+        } else if !self.config.scalars.is_empty()
+            && let Some(scalar) = self.config.scalars.get(base_name)
+        {
+            is_hashable_rust_scalar(&scalar.rust_type)
+        } else {
+            matches!(base_name, "Int" | "String" | "ID" | "Boolean")
+                || base_def.is_some_and(|d| d.kind == Kind::Enum && !self.mapped(base_name))
+        };
+        *hashable &= leaf_hashable;
+        let ty = self.ty_with_override(&field.ty, false, false, field_ov);
+        let rust = namer.claim_field(fname, &mut self.scratch, &mut self.arena);
+        out.push(FieldItem {
+            key: fname,
+            rust,
+            ty,
+            value_kind: FieldValueKind::CloneOnly,
+            take_kind: FieldTakeKind::Unsupported,
+            description: None,
+            default_text: None,
+            extra_doc: false,
+            deprecated: None,
+            default: None,
+        });
+    }
+
+    fn flat_key_fields(
+        &mut self,
+        plan: &mut Plan<'a>,
+        owner: &'a TypeDef,
+        fields_str: &'a str,
+        hashable: &mut bool,
+        pos: Pos,
+    ) -> IdxRange {
+        let mut namer = LocalNamer::snake();
+        let start = plan.all_fields.len();
+        for name in flat_key_field_names(fields_str) {
+            self.push_leaf_key_field(owner, name, &mut namer, &mut plan.all_fields, hashable, pos);
+        }
+        IdxRange::new(start, plan.all_fields.len())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ast_key_fields_range(
+        &mut self,
+        plan: &mut Plan<'a>,
+        owner: &'a TypeDef,
+        selection: &ast::SelectionSet,
+        nested_keys: &[Sym],
+        nested_cursor: &mut usize,
+        hashable: &mut bool,
+        pos: Pos,
+    ) -> IdxRange {
+        let mut fields = Vec::with_capacity(selection.selections.len());
+        self.key_fields(
+            plan,
+            owner,
+            selection,
+            nested_keys,
+            nested_cursor,
+            &mut fields,
+            hashable,
+            pos,
+        );
+        let start = plan.all_fields.len();
+        plan.all_fields.extend(fields);
+        IdxRange::new(start, plan.all_fields.len())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2196,6 +2730,10 @@ impl<'a> Planner<'a> {
                 continue;
             };
             let name = f.name.value.as_str();
+            if f.selection_set.is_none() {
+                self.push_leaf_key_field(owner, name, &mut namer, out, hashable, pos);
+                continue;
+            }
             if name == "__typename" {
                 continue;
             }
@@ -2212,61 +2750,44 @@ impl<'a> Planner<'a> {
             let fname = self.ms(field.name);
             let base_name = field.ty.base(&self.model.arena);
             let base_def = self.model.get(base_name);
-            let ty = match (&f.selection_set, base_def.map(|d| d.kind)) {
-                (Some(sub), Some(Kind::Object | Kind::Interface)) => {
-                    let nested_def = base_def.expect("checked");
-                    // `nested_keys` was claimed in the exact same traversal order.
-                    let nested = nested_keys[*nested_cursor];
-                    *nested_cursor += 1;
-                    let mut fields = Vec::new();
-                    let mut nested_hashable = true;
-                    self.key_fields(
-                        plan,
-                        nested_def,
-                        sub,
-                        nested_keys,
-                        nested_cursor,
-                        &mut fields,
-                        &mut nested_hashable,
-                        pos,
-                    );
-                    *hashable &= nested_hashable;
-                    let nested_name = self.arena.get(nested).to_owned();
-                    let nested_ty = self.ty_override(&field.ty, &nested_name);
-                    plan.keys.push(KeyItem {
-                        type_name: self.ms(nested_def.name),
-                        rust: nested,
-                        doc: KeyDoc::Nested {
-                            owner: owner_name,
-                            field: fname,
-                        },
-                        derives: self.key_derives(nested_hashable),
-                        shape: KeyShape::Struct(fields),
-                        top_level: false,
-                    });
-                    nested_ty
-                }
-                (None, Some(Kind::Scalar | Kind::Enum)) => {
-                    let field_ov = self.field_type_override(owner_name, fname);
-                    let leaf_hashable = if let Some(rust) = field_ov {
-                        is_hashable_rust_scalar(rust)
-                    } else if let Some(scalar) = self.config.scalars.get(base_name) {
-                        is_hashable_rust_scalar(&scalar.rust_type)
-                    } else {
-                        matches!(base_name, "Int" | "String" | "ID" | "Boolean")
-                            || base_def
-                                .is_some_and(|d| d.kind == Kind::Enum && !self.mapped(base_name))
-                    };
-                    *hashable &= leaf_hashable;
-                    self.ty_with_override(&field.ty, false, false, field_ov)
-                }
-                _ => {
-                    let message = format!(
-                        "`@key` of `{owner_name}` selects `{name}` without the subfields its type `{base_name}` needs",
-                    );
-                    self.diags.push(Diagnostic::new(self.loc(pos), message));
-                    continue;
-                }
+            let ty = if let (Some(sub), Some(Kind::Object | Kind::Interface)) =
+                (&f.selection_set, base_def.map(|d| d.kind))
+            {
+                let nested_def = base_def.expect("checked");
+                // `nested_keys` was claimed in the exact same traversal order.
+                let nested = nested_keys[*nested_cursor];
+                *nested_cursor += 1;
+                let mut nested_hashable = true;
+                let nested_range = self.ast_key_fields_range(
+                    plan,
+                    nested_def,
+                    sub,
+                    nested_keys,
+                    nested_cursor,
+                    &mut nested_hashable,
+                    pos,
+                );
+                *hashable &= nested_hashable;
+                let nested_name = self.arena.get(nested).to_owned();
+                let nested_ty = self.ty_override(&field.ty, &nested_name);
+                plan.keys.push(KeyItem {
+                    type_name: self.ms(nested_def.name),
+                    rust: nested,
+                    doc: KeyDoc::Nested {
+                        owner: owner_name,
+                        field: fname,
+                    },
+                    hashable: nested_hashable,
+                    shape: KeyShape::Struct(nested_range),
+                    top_level: false,
+                });
+                nested_ty
+            } else {
+                let message = format!(
+                    "`@key` of `{owner_name}` selects `{name}` without the subfields its type `{base_name}` needs",
+                );
+                self.diags.push(Diagnostic::new(self.loc(pos), message));
+                continue;
             };
             let rust = namer.claim_field(fname, &mut self.scratch, &mut self.arena);
             out.push(FieldItem {
@@ -2274,6 +2795,7 @@ impl<'a> Planner<'a> {
                 rust,
                 ty,
                 value_kind: FieldValueKind::CloneOnly,
+                take_kind: FieldTakeKind::Unsupported,
                 description: None,
                 default_text: None,
                 extra_doc: false,
@@ -2281,6 +2803,47 @@ impl<'a> Planner<'a> {
                 default: None,
             });
         }
+    }
+}
+
+/// True when `s` is one or more plain GraphQL field names separated only by
+/// ASCII whitespace or commas, so `ast::parse_executable(&format!("{{{s}}}"))`
+/// would produce a flat list of plain `Field` selections with no sub-selections.
+fn is_flat_key_fields(s: &str) -> bool {
+    let mut any = false;
+    let mut in_tok = false;
+    for b in s.bytes() {
+        match b {
+            b' ' | b'\t' | b'\n' | b'\r' | b',' => {
+                in_tok = false;
+            }
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                any = true;
+                in_tok = true;
+            }
+            b'0'..=b'9' if in_tok => {}
+            _ => return false,
+        }
+    }
+    any
+}
+
+#[inline]
+fn flat_key_field_names(s: &str) -> impl Iterator<Item = &str> {
+    s.split([' ', '\t', '\n', '\r', ','])
+        .filter(|tok| !tok.is_empty())
+}
+
+fn rust_type_take_kind(rust: &str) -> FieldTakeKind {
+    match rust.trim() {
+        "bool" | "i32" | "i64" | "u32" | "u64" | "usize" | "f64" => FieldTakeKind::Copy,
+        "String"
+        | "::std::string::String"
+        | "Id"
+        | "artemis_server::Id"
+        | "::artemis_server::Id" => FieldTakeKind::MemTake,
+        "Value" | "artemis_server::Value" | "::artemis_server::Value" => FieldTakeKind::ReplaceNull,
+        _ => FieldTakeKind::Unsupported,
     }
 }
 

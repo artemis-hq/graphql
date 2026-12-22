@@ -746,3 +746,111 @@ fn entities_get_required_external_fields_and_interfaces_resolve() {
         r#"{"data":{"media":{"__typename":"Book","title":"Book q"}}}"#
     );
 }
+
+#[test]
+fn generated_fast_paths_and_fallbacks_preserve_semantics() {
+    use artemis_server::{IntoValue, ObjectField, TypedObject};
+
+    // 1. `FromValue::from_owned_value` on generated object struct: sole-owner
+    // move, shared-Arc clone fallback, `Value::Object` fallback, and error.
+    let sole = ada().into_value();
+    assert_eq!(Person::from_owned_value(sole).unwrap(), ada());
+
+    let shared = ada().into_value();
+    let keep_alive = shared.clone();
+    assert_eq!(Person::from_owned_value(shared).unwrap(), ada());
+    drop(keep_alive);
+
+    let as_obj = Value::Object(ada().to_value_object());
+    assert_eq!(Person::from_owned_value(as_obj).unwrap(), ada());
+    assert!(Person::from_owned_value(Value::Int(1)).is_err());
+
+    // 2. Generated enum `from_object_field`: `Enum`, `Str`, `Owned`, `Value`, error.
+    assert_eq!(
+        Kind::from_object_field(ObjectField::Enum("ALPHA")).unwrap(),
+        Kind::Alpha
+    );
+    assert_eq!(
+        Kind::from_object_field(ObjectField::Str("type")).unwrap(),
+        Kind::Type
+    );
+    assert_eq!(
+        Kind::from_object_field(ObjectField::Owned(Value::Enum("BETA".into()))).unwrap(),
+        Kind::Beta
+    );
+    let enum_val = Value::Enum("ALPHA".into());
+    assert_eq!(
+        Kind::from_object_field(ObjectField::Value(&enum_val)).unwrap(),
+        Kind::Alpha
+    );
+    assert!(Kind::from_object_field(ObjectField::Enum("NOPE")).is_err());
+    assert!(Kind::from_object_field(ObjectField::Int(7)).is_err());
+
+    // 3. Single-pass `@oneOf` `FromValue`: valid, null + valid, empty, unknown, two set.
+    let valid_with_null = Value::object([("text", Value::from("hi")), ("number", Value::Null)]);
+    assert_eq!(
+        Choice::from_value(&valid_with_null).unwrap(),
+        Choice::Text("hi".into())
+    );
+    assert!(Choice::from_value(&Value::empty_object()).is_err());
+    assert!(Choice::from_value(&Value::object([("unknown", Value::Int(1))])).is_err());
+    assert!(
+        Choice::from_value(&Value::object([
+            ("text", Value::from("hi")),
+            ("number", Value::Int(2)),
+        ]))
+        .is_err()
+    );
+
+    // 4. Generated `TakeFieldValue` on embedded non-null object (`User.org: Org`):
+    // `take_field` moves `Org` out and produces the same `Value::Typed` as `field`.
+    let mut user = federation::User {
+        id: "u1".into(),
+        email: "u1@example.com".into(),
+        org: federation::Org {
+            id: "o1".into(),
+            name: Some("Acme".into()),
+        },
+        reviews: Vec::new(),
+    };
+    let borrowed = user.field("org").unwrap().into_value();
+    let taken = user.take_field("org").unwrap();
+    assert_eq!(
+        taken.downcast_ref::<federation::Org>(),
+        borrowed.downcast_ref::<federation::Org>()
+    );
+    assert_eq!(
+        user.org,
+        federation::Org {
+            id: String::new(),
+            name: None,
+        }
+    );
+
+    // 5. `from_representation_owned` agrees with `from_representation` for
+    // single-key (`BookKey`) and multi-key + nested (`UserKey`).
+    let book_repr = Representation::new(Value::object([
+        ("__typename", Value::from("Book")),
+        ("id", Value::from("b9")),
+    ]))
+    .unwrap();
+    assert_eq!(
+        federation::BookKey::from_representation(&book_repr).unwrap(),
+        federation::BookKey::from_representation_owned(book_repr).unwrap()
+    );
+
+    let nested_repr = Representation::new(Value::object([
+        ("__typename", Value::from("User")),
+        ("email", Value::from("a@b.c")),
+        ("org", Value::object([("id", Value::from("o7"))])),
+    ]))
+    .unwrap();
+    assert_eq!(
+        federation::UserKey::from_representation(&nested_repr).unwrap(),
+        federation::UserKey::from_representation_owned(nested_repr).unwrap()
+    );
+
+    let missing_repr =
+        Representation::new(Value::object([("__typename", Value::from("User"))])).unwrap();
+    assert!(federation::UserKey::from_representation_owned(missing_repr).is_err());
+}

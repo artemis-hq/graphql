@@ -8,9 +8,7 @@ mod types;
 use crate::arena::Sym;
 use crate::config::Layout;
 use crate::paths::{Paths, Rt};
-use crate::plan::{
-    DefaultExpr, FieldItem, FieldValueKind, KeyShape, Plan, SdlEmbed, StructKind, TraitKind,
-};
+use crate::plan::{DefaultExpr, FieldItem, KeyShape, Plan, SdlEmbed, StructKind, TraitKind};
 use crate::writer::Code;
 
 /// Lints the generated module allows: each fires (or not) depending on
@@ -60,43 +58,64 @@ fn estimate_capacity(plan: &Plan<'_>) -> usize {
             SdlEmbed::File { name, include } => name.len() + include.len() + 64,
         })
         .sum();
-    let enum_bytes: usize = plan.enums.len() * 380 + plan.all_enum_values.len() * 110;
+    let enum_bytes: usize = plan.enums.len() * 960 + plan.all_enum_values.len() * 125;
     let input_bytes: usize = plan
         .inputs
         .iter()
-        .map(|s| 420 + s.fields.len() * 220 + if s.boxed { 240 } else { 0 })
+        .map(|s| 580 + s.fields.len() * 250 + if s.boxed { 240 } else { 0 })
         .sum();
     let object_bytes: usize = plan
         .objects
         .iter()
-        .map(|s| 900 + s.fields.len() * 260 + if s.boxed { 240 } else { 0 })
+        .map(|s| {
+            1650 + s.fields.len() * 310
+                + if s.takeable {
+                    260 + s.fields.len() * 55
+                } else {
+                    0
+                }
+                + if s.boxed { 240 } else { 0 }
+        })
         .sum();
     let abstract_bytes: usize = plan
         .abstracts
         .iter()
-        .map(|a| 520 + a.members.len() * 240 + if a.boxed { 240 } else { 0 })
+        .map(|a| 850 + a.members.len() * 320 + if a.boxed { 240 } else { 0 })
         .sum();
     let key_bytes: usize = plan
         .keys
         .iter()
         .map(|k| {
             let n = match &k.shape {
-                KeyShape::Struct(f) => f.len(),
-                KeyShape::Enum(v) => v.iter().map(|(_, _, f)| f.len() + 2).sum(),
+                KeyShape::Struct(r) => r.len(),
+                KeyShape::Enum(v) => v.iter().map(|(_, _, r)| r.len() + 2).sum(),
             };
-            520 + n * 160
+            1150 + n * 220
         })
         .sum();
-    let args_bytes: usize = plan.args.iter().map(|a| 380 + a.fields.len() * 130).sum();
+    let args_bytes: usize = plan.args.iter().map(|a| 520 + a.fields.len() * 150).sum();
     let trait_bytes: usize = plan
         .traits
         .iter()
         .map(|t| match &t.kind {
-            TraitKind::Fields { methods, .. } => 520 + methods.len() * 420,
-            TraitKind::Entity { .. } => 700,
+            TraitKind::Fields { methods, .. } => {
+                let method_bytes: usize = plan
+                    .methods(*methods)
+                    .iter()
+                    .map(|m| if m.is_async { 720 } else { 380 })
+                    .sum();
+                650 + method_bytes
+            }
+            TraitKind::Entity { is_async, .. } => {
+                if *is_async {
+                    1400
+                } else {
+                    1000
+                }
+            }
         })
         .sum();
-    let est = plan.scalars.len() * 140
+    let raw = plan.scalars.len() * 140
         + enum_bytes
         + input_bytes
         + object_bytes
@@ -107,7 +126,9 @@ fn estimate_capacity(plan: &Plan<'_>) -> usize {
         + plan.traits.len() * 110
         + sdl_bytes
         + 4096;
-    est.max(16 * 1024)
+    // Add ~10% headroom for schema doc comments and formatting so `Code::out`
+    // avoids a 2x reallocation and full-buffer copy on large schemas.
+    (raw + raw / 10).max(24 * 1024)
 }
 
 /// Pre-mark every [`Rt`] item that [`Emitter::body`] will emit so the header
@@ -140,6 +161,7 @@ fn premark_type_paths(plan: &Plan<'_>) {
             Rt::AsFieldValue,
             Rt::ObjectField,
             Rt::TakeFieldValue,
+            Rt::Codegen,
         ] {
             p.mark(rt);
         }
@@ -166,9 +188,6 @@ fn premark_input_paths(plan: &Plan<'_>) {
         match s.kind {
             StructKind::OneOfInput => {
                 any_one_of = true;
-                if !fields.is_empty() {
-                    p.mark(Rt::InputField);
-                }
             }
             StructKind::Input => {
                 for f in fields {
@@ -186,21 +205,10 @@ fn premark_input_paths(plan: &Plan<'_>) {
         }
     }
     if any_value_default {
-        for rt in [
-            Rt::OrderedMap,
-            Rt::String,
-            Rt::Value,
-            Rt::Error,
-            Rt::FromValue,
-            Rt::Result,
-            Rt::Codes,
-        ] {
-            p.mark(rt);
-        }
+        p.mark(Rt::Codegen);
     }
     if any_one_of {
-        p.mark(Rt::Error);
-        p.mark(Rt::Codes);
+        p.mark(Rt::Codegen);
     }
 }
 
@@ -234,15 +242,11 @@ fn premark_object_and_abstract_paths(plan: &Plan<'_>) {
                 Rt::ObjectFieldHelper
             });
         }
-        for f in fields {
-            if !f.extra_doc
-                && matches!(
-                    f.value_kind,
-                    FieldValueKind::AsAndTake | FieldValueKind::CloneAsTake
-                )
-            {
-                p.mark(Rt::TakeFieldValue);
-            }
+        if has_clone || fields.iter().any(|f| !f.extra_doc) {
+            p.mark(Rt::Codegen);
+        }
+        if s.takeable {
+            p.mark(Rt::TakeFieldValue);
         }
         if s.boxed {
             p.mark(Rt::Box);
@@ -257,9 +261,9 @@ fn premark_object_and_abstract_paths(plan: &Plan<'_>) {
             Rt::Result,
             Rt::Error,
             Rt::InputObject,
-            Rt::Option,
             Rt::AsFieldValue,
             Rt::ObjectField,
+            Rt::Codegen,
         ] {
             p.mark(rt);
         }
@@ -272,21 +276,15 @@ fn premark_object_and_abstract_paths(plan: &Plan<'_>) {
 fn premark_key_and_arg_paths(plan: &Plan<'_>) {
     let p = &plan.paths;
     if !plan.keys.is_empty() {
-        for rt in [
-            Rt::OrderedMap,
-            Rt::String,
-            Rt::Value,
-            Rt::Error,
-            Rt::FromValue,
-            Rt::Result,
-            Rt::Codes,
-        ] {
+        for rt in [Rt::Error, Rt::Result, Rt::Codegen] {
             p.mark(rt);
         }
         for k in &plan.keys {
             if k.top_level {
                 p.mark(Rt::Representation);
             } else if matches!(k.shape, KeyShape::Struct(_)) {
+                p.mark(Rt::FromValue);
+                p.mark(Rt::Value);
                 p.mark(Rt::InputObject);
             }
         }
@@ -307,7 +305,9 @@ fn premark_trait_paths(plan: &Plan<'_>) {
     p.mark(Rt::Arc);
     for t in &plan.traits {
         match &t.kind {
-            TraitKind::Fields { methods, .. } => {
+            TraitKind::Fields {
+                parent, methods, ..
+            } => {
                 for m in plan.methods(*methods) {
                     p.mark(Rt::Ctx);
                     p.mark(Rt::Result);
@@ -318,6 +318,9 @@ fn premark_trait_paths(plan: &Plan<'_>) {
                     }
                     if m.is_async {
                         p.mark(Rt::Future);
+                        if parent.is_some() || m.args.is_some() {
+                            p.mark(Rt::Codegen);
+                        }
                         if m.kind.is_stream() {
                             p.mark(Rt::AsyncStreamResolver);
                             p.mark(Rt::IntoEvent);
@@ -330,6 +333,7 @@ fn premark_trait_paths(plan: &Plan<'_>) {
                         if e.is_async {
                             p.mark(Rt::Future);
                             p.mark(Rt::AsyncFieldResolver);
+                            p.mark(Rt::Codegen);
                         }
                     }
                 }
@@ -348,6 +352,7 @@ fn premark_trait_paths(plan: &Plan<'_>) {
                 if *is_async {
                     p.mark(Rt::Future);
                     p.mark(Rt::AsyncEntityResolver);
+                    p.mark(Rt::Codegen);
                 }
             }
         }
@@ -449,11 +454,27 @@ fn format_derive_line<S: AsRef<str>>(derives: &[S]) -> Option<String> {
     Some(s)
 }
 
+fn format_key_hashable_derive_line(derives: &[String]) -> Option<String> {
+    if derives.is_empty() {
+        return None;
+    }
+    let mut list: Vec<&str> = derives.iter().map(String::as_str).collect();
+    if list.contains(&"PartialEq") {
+        for d in ["Eq", "Hash"] {
+            if !list.contains(&d) {
+                list.push(d);
+            }
+        }
+    }
+    format_derive_line(&list)
+}
+
 struct Emitter<'a> {
     plan: &'a Plan<'a>,
     p: &'a Paths,
     derive_line: Option<String>,
     enum_derive_line: Option<String>,
+    key_hashable_derive_line: Option<String>,
     has_clone: bool,
     /// Reusable line/expression buffers to avoid per-item `format!` allocations.
     scratch: String,
@@ -467,6 +488,7 @@ impl<'a> Emitter<'a> {
             p: &plan.paths,
             derive_line: format_derive_line(plan.derives),
             enum_derive_line: format_derive_line(plan.enum_derives),
+            key_hashable_derive_line: format_key_hashable_derive_line(plan.derives),
             has_clone: plan.derives.iter().any(|d| d == "Clone"),
             scratch: String::with_capacity(128),
             scratch2: String::with_capacity(128),
@@ -578,7 +600,6 @@ impl Emitter<'_> {
                 c.close("}");
             }
         }
-        self.helpers(c);
     }
 
     #[inline]

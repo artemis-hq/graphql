@@ -205,6 +205,10 @@ pub use value::{
     input_field_or_else, input_field_ref, input_object, object_field, unknown_enum_value,
 };
 
+#[doc(hidden)]
+#[path = "codegen_rt.rs"]
+pub mod __codegen;
+
 /// Internal dispatch helpers used by `artemis-schema-first` and
 /// `artemis-code-first` proc-macro expansions. Not part of the public API.
 #[doc(hidden)]

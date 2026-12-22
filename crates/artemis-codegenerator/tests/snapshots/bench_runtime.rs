@@ -18,13 +18,14 @@
     unreachable_pub,
 )]
 
+use artemis_server::__codegen as __cg;
 use std::any::Any;
 use std::future::Future;
 use std::sync::Arc;
 use artemis_server::{
     AsFieldValue, AsyncEntityResolver, AsyncFieldResolver, AsyncStreamResolver, Ctx, EntityCtx,
     Error, FromValue, IntoEvent, IntoValue, ObjectField, OrderedMap, Registration, Representation,
-    ServerBuilder, StreamItem, TakeFieldValue, TypedObject, Value, codes, enum_value, input_field,
+    ServerBuilder, StreamItem, TakeFieldValue, TypedObject, Value, enum_value, input_field,
     input_field_or_else, input_object, stream::Stream, unknown_enum_value,
 };
 
@@ -52,16 +53,24 @@ impl ListingStatus {
             Self::Archived => "ARCHIVED",
         }
     }
-}
 
-impl FromValue for ListingStatus {
-    fn from_value(value: &Value) -> Result<Self, Error> {
-        match enum_value(value, "ListingStatus")? {
+    fn from_name(name: &str) -> Result<Self, Error> {
+        match name {
             "DRAFT" => Ok(Self::Draft),
             "ACTIVE" => Ok(Self::Active),
             "ARCHIVED" => Ok(Self::Archived),
             other => Err(unknown_enum_value("ListingStatus", other)),
         }
+    }
+}
+
+impl FromValue for ListingStatus {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        Self::from_name(enum_value(value, "ListingStatus")?)
+    }
+
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        __cg::from_enum_field(field, Self::from_name)
     }
 }
 
@@ -177,25 +186,22 @@ impl TypedObject for Author {
 
     fn field(&self, name: &str) -> Option<ObjectField<'_>> {
         match name {
-            "id" => Some(AsFieldValue::as_field_value(&self.id)),
-            "name" => Some(AsFieldValue::as_field_value(&self.name)),
+            "id" => Some(__cg::field(&self.id)),
+            "name" => Some(__cg::field(&self.name)),
             _ => None,
         }
     }
 
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
-            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
-            "name" => Some(TakeFieldValue::take_field_value(&mut self.name)),
+            "id" => Some(__cg::take(&mut self.id)),
+            "name" => Some(__cg::take(&mut self.name)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(2);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("name"), AsFieldValue::as_field_value(&self.name).into_value());
-        map
+        __cg::typed_to_map(self, &["id", "name"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -234,6 +240,10 @@ impl FromValue for Author {
             name: input_field(object, "Author", "name")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __cg::from_owned_typed_or(value)
+    }
 }
 
 /// The GraphQL object type `Listing`. Resolved by [`ListingResolvers`]: `summary`, `badge`, `author`.
@@ -266,43 +276,43 @@ impl TypedObject for Listing {
 
     fn field(&self, name: &str) -> Option<ObjectField<'_>> {
         match name {
-            "id" => Some(AsFieldValue::as_field_value(&self.id)),
-            "sku" => Some(AsFieldValue::as_field_value(&self.sku)),
-            "title" => Some(AsFieldValue::as_field_value(&self.title)),
-            "description" => Some(AsFieldValue::as_field_value(&self.description)),
-            "category" => Some(AsFieldValue::as_field_value(&self.category)),
-            "currency" => Some(AsFieldValue::as_field_value(&self.currency)),
-            "status" => Some(AsFieldValue::as_field_value(&self.status)),
-            "price" => Some(AsFieldValue::as_field_value(&self.price)),
+            "id" => Some(__cg::field(&self.id)),
+            "sku" => Some(__cg::field(&self.sku)),
+            "title" => Some(__cg::field(&self.title)),
+            "description" => Some(__cg::field(&self.description)),
+            "category" => Some(__cg::field(&self.category)),
+            "currency" => Some(__cg::field(&self.currency)),
+            "status" => Some(__cg::field(&self.status)),
+            "price" => Some(__cg::field(&self.price)),
             _ => None,
         }
     }
 
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
-            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
-            "sku" => Some(TakeFieldValue::take_field_value(&mut self.sku)),
-            "title" => Some(TakeFieldValue::take_field_value(&mut self.title)),
-            "description" => Some(TakeFieldValue::take_field_value(&mut self.description)),
-            "category" => Some(TakeFieldValue::take_field_value(&mut self.category)),
-            "currency" => Some(TakeFieldValue::take_field_value(&mut self.currency)),
-            "status" => Some(TakeFieldValue::take_field_value(&mut self.status)),
-            "price" => Some(TakeFieldValue::take_field_value(&mut self.price)),
+            "id" => Some(__cg::take(&mut self.id)),
+            "sku" => Some(__cg::take(&mut self.sku)),
+            "title" => Some(__cg::take(&mut self.title)),
+            "description" => Some(__cg::take(&mut self.description)),
+            "category" => Some(__cg::take(&mut self.category)),
+            "currency" => Some(__cg::take(&mut self.currency)),
+            "status" => Some(__cg::take(&mut self.status)),
+            "price" => Some(__cg::take(&mut self.price)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(8);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("sku"), AsFieldValue::as_field_value(&self.sku).into_value());
-        map.insert(String::from("title"), AsFieldValue::as_field_value(&self.title).into_value());
-        map.insert(String::from("description"), AsFieldValue::as_field_value(&self.description).into_value());
-        map.insert(String::from("category"), AsFieldValue::as_field_value(&self.category).into_value());
-        map.insert(String::from("currency"), AsFieldValue::as_field_value(&self.currency).into_value());
-        map.insert(String::from("status"), AsFieldValue::as_field_value(&self.status).into_value());
-        map.insert(String::from("price"), AsFieldValue::as_field_value(&self.price).into_value());
-        map
+        __cg::typed_to_map(self, &[
+            "id",
+            "sku",
+            "title",
+            "description",
+            "category",
+            "currency",
+            "status",
+            "price",
+        ])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -348,6 +358,10 @@ impl FromValue for Listing {
             author_id: input_field(object, "Listing", "authorId")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __cg::from_owned_typed_or(value)
+    }
 }
 
 /// The GraphQL object type `Product`. Resolved by [`ProductResolvers`]: `label`, `author`, `related`.
@@ -370,28 +384,24 @@ impl TypedObject for Product {
 
     fn field(&self, name: &str) -> Option<ObjectField<'_>> {
         match name {
-            "id" => Some(AsFieldValue::as_field_value(&self.id)),
-            "name" => Some(AsFieldValue::as_field_value(&self.name)),
-            "price" => Some(AsFieldValue::as_field_value(&self.price)),
+            "id" => Some(__cg::field(&self.id)),
+            "name" => Some(__cg::field(&self.name)),
+            "price" => Some(__cg::field(&self.price)),
             _ => None,
         }
     }
 
     fn take_field(&mut self, name: &str) -> Option<Value> {
         match name {
-            "id" => Some(TakeFieldValue::take_field_value(&mut self.id)),
-            "name" => Some(TakeFieldValue::take_field_value(&mut self.name)),
-            "price" => Some(TakeFieldValue::take_field_value(&mut self.price)),
+            "id" => Some(__cg::take(&mut self.id)),
+            "name" => Some(__cg::take(&mut self.name)),
+            "price" => Some(__cg::take(&mut self.price)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(3);
-        map.insert(String::from("id"), AsFieldValue::as_field_value(&self.id).into_value());
-        map.insert(String::from("name"), AsFieldValue::as_field_value(&self.name).into_value());
-        map.insert(String::from("price"), AsFieldValue::as_field_value(&self.price).into_value());
-        map
+        __cg::typed_to_map(self, &["id", "name", "price"])
     }
 
     fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
@@ -432,6 +442,10 @@ impl FromValue for Product {
             author_id: input_field(object, "Product", "authorId")?,
         })
     }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __cg::from_owned_typed_or(value)
+    }
 }
 
 // ----------------------------------------------------------------------
@@ -449,10 +463,19 @@ impl ProductKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Product", "id") {
+        if let Some(id) = __cg::try_key_field(object, "id") {
             return Ok(Self { id });
         }
-        Err(missing_key("Product"))
+        Err(__cg::missing_key("Product"))
+    }
+
+    /// Like [`Self::from_representation`], consuming `representation` to move key payloads out without cloning.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let Some(id) = __cg::try_take_key_field(&mut object, "id") {
+            return Ok(Self { id });
+        }
+        Err(__cg::missing_key("Product"))
     }
 }
 
@@ -729,9 +752,8 @@ where
                 struct __Handler<__R>(Arc<__R>);
                 impl<__R: ListingResolvers + Send + Sync + 'static> AsyncFieldResolver for __Handler<__R> {
                     type Output = Author;
-                    async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Author, Error> {
-                        let parent = ctx.parent::<Listing>()?;
-                        self.0.author(ctx, parent).await
+                    fn resolve(&self, ctx: &Ctx<'_>) -> impl Future<Output = Result<Author, Error>> + Send {
+                        __cg::ready_or_fut(ctx.parent::<Listing>().map(|parent| self.0.author(ctx, parent)))
                     }
                 }
                 __Handler(resolvers)
@@ -754,9 +776,8 @@ where
                 struct __Handler<__R>(Arc<__R>);
                 impl<__R: ProductResolvers + Send + Sync + 'static> AsyncFieldResolver for __Handler<__R> {
                     type Output = Author;
-                    async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Author, Error> {
-                        let parent = ctx.parent::<Product>()?;
-                        self.0.author(ctx, parent).await
+                    fn resolve(&self, ctx: &Ctx<'_>) -> impl Future<Output = Result<Author, Error>> + Send {
+                        __cg::ready_or_fut(ctx.parent::<Product>().map(|parent| self.0.author(ctx, parent)))
                     }
                 }
                 __Handler(Arc::clone(&resolvers))
@@ -764,13 +785,11 @@ where
             .list_stream_impl("Product", "related", {
                 struct __Handler<__R>(Arc<__R>);
                 impl<__R: ProductResolvers + Send + Sync + 'static> AsyncStreamResolver for __Handler<__R> {
-                    async fn resolve(
+                    fn resolve(
                         &self,
                         ctx: &Ctx<'_>,
-                    ) -> Result<impl Stream<Item: IntoEvent> + Send + use<__R>, Error> {
-                        let parent = ctx.parent::<Product>()?;
-                        let args = ProductRelatedArgs::from_ctx(ctx)?;
-                        self.0.related(ctx, parent, args).await
+                    ) -> impl Future<Output = Result<impl Stream<Item: IntoEvent> + Send + use<__R>, Error>> + Send {
+                        __cg::ready_or_fut(ctx.parent::<Product>().and_then(|parent| Ok(self.0.related(ctx, parent, ProductRelatedArgs::from_ctx(ctx)?))))
                     }
                 }
                 __Handler(resolvers)
@@ -788,13 +807,12 @@ where
             struct __Handler<__R>(Arc<__R>);
             impl<__R: ProductEntity + Send + Sync + 'static> AsyncEntityResolver for __Handler<__R> {
                 type Output = Option<Product>;
-                async fn resolve(
+                fn resolve(
                     &self,
                     ctx: &EntityCtx<'_>,
                     representation: Representation,
-                ) -> Result<Option<Product>, Error> {
-                    let key = ProductKey::from_representation(&representation)?;
-                    self.0.resolve_reference(ctx, key).await
+                ) -> impl Future<Output = Result<Option<Product>, Error>> + Send {
+                    __cg::ready_or_fut(ProductKey::from_representation_owned(representation).map(|key| self.0.resolve_reference(ctx, key)))
                 }
             }
             __Handler(resolvers)
@@ -813,9 +831,8 @@ where
                 struct __Handler<__R>(Arc<__R>);
                 impl<__R: QueryResolvers + Send + Sync + 'static> AsyncFieldResolver for __Handler<__R> {
                     type Output = Option<Product>;
-                    async fn resolve(&self, ctx: &Ctx<'_>) -> Result<Option<Product>, Error> {
-                        let args = QueryProductArgs::from_ctx(ctx)?;
-                        self.0.product(ctx, args).await
+                    fn resolve(&self, ctx: &Ctx<'_>) -> impl Future<Output = Result<Option<Product>, Error>> + Send {
+                        __cg::ready_or_fut(QueryProductArgs::from_ctx(ctx).map(|args| self.0.product(ctx, args)))
                     }
                 }
                 __Handler(Arc::clone(&resolvers))
@@ -852,24 +869,4 @@ pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
             .register(register_product_entity(Arc::clone(&resolvers)))
             .register(register_query(resolvers))
     }
-}
-
-/// Key field `field`: present (even when nullable) and of the right type.
-fn key_field<T: FromValue>(
-    object: &OrderedMap<String, Value>,
-    type_name: &str,
-    field: &str,
-) -> Result<T, Error> {
-    match object.get(field) {
-        Some(v) => T::from_value(v).map_err(|e| {
-            Error::new(format!("{type_name}.{field}: {e}")).with_code(codes::BAD_USER_INPUT)
-        }),
-        None => Err(missing_key(type_name)),
-    }
-}
-
-/// The error for a representation without its key fields (as `artemis-server`'s dataloader-backed entity resolvers report it).
-fn missing_key(type_name: &str) -> Error {
-    Error::new(format!("representation of {type_name} does not contain its key fields"))
-        .with_code(codes::BAD_USER_INPUT)
 }

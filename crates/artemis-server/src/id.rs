@@ -177,6 +177,15 @@ impl FromValue for Id {
         }
     }
 
+    #[inline]
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        match value {
+            Value::String(s) => Ok(Self(s)),
+            Value::Int(i) => Ok(Self(i.to_string())),
+            other => Err(mismatch("ID", &other)),
+        }
+    }
+
     fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
         match field {
             ObjectField::Str(s) => Ok(Self(s.to_owned())),

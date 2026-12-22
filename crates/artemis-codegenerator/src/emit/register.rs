@@ -4,10 +4,8 @@ use std::fmt::Write as _;
 
 use crate::arena::Sym;
 use crate::paths::Rt;
-use crate::plan::{
-    DefaultExpr, EventMethod, Method, MethodKind, SdlEmbed, StructKind, TraitItem, TraitKind,
-};
-use crate::writer::{Code, Lit, lit_len, raw_hashes};
+use crate::plan::{EventMethod, Method, MethodKind, SdlEmbed, TraitItem, TraitKind};
+use crate::writer::{Code, Lit, is_plain_ascii_lit, lit_len, raw_hashes};
 
 use super::Emitter;
 
@@ -263,7 +261,7 @@ impl Emitter<'_> {
         c.close("}");
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn register_entity_trait(
         &self,
         c: &mut Code,
@@ -282,33 +280,80 @@ impl Emitter<'_> {
             let repr_rt = self.rt(Rt::Representation);
             let res_rt = self.rt(Rt::Result);
             let err_rt = self.rt(Rt::Error);
+            let fut_rt = self.rt(Rt::Future);
             let send = self.rt(Rt::Send);
             let sync = self.rt(Rt::Sync);
+            let cg = self.rt(Rt::Codegen);
             let handler_trait = self.rt(Rt::AsyncEntityResolver);
             c.begin_line();
             c.push("builder.entity_impl(");
             c.push_lit(type_name);
             c.push(", {");
             c.end_open();
-            c.line_fmt(format_args!("struct __Handler<__R>({arc}<__R>);"));
-            c.line_fmt(format_args!(
-                "impl<__R: {t_rust} + {send} + {sync} + 'static> {handler_trait} for __Handler<__R> {{"
-            ));
-            c.indent();
-            c.line_fmt(format_args!("type Output = {ret_str};"));
-            c.open("async fn resolve(");
+            c.begin_line();
+            c.push("struct __Handler<__R>(");
+            c.push(arc);
+            c.push("<__R>);");
+            c.end_line();
+            c.begin_line();
+            c.push("impl<__R: ");
+            c.push(t_rust);
+            c.push(" + ");
+            c.push(send);
+            c.push(" + ");
+            c.push(sync);
+            c.push(" + 'static> ");
+            c.push(handler_trait);
+            c.push(" for __Handler<__R> {");
+            c.end_open();
+            c.begin_line();
+            c.push("type Output = ");
+            c.push(ret_str);
+            c.push_char(';');
+            c.end_line();
+            c.open("fn resolve(");
             c.line("&self,");
-            c.line_fmt(format_args!("ctx: &{entity_ctx}<'_>,"));
-            c.line_fmt(format_args!("representation: {repr_rt},"));
+            c.begin_line();
+            c.push("ctx: &");
+            c.push(entity_ctx);
+            c.push("<'_>,");
+            c.end_line();
+            c.begin_line();
+            c.push("representation: ");
+            c.push(repr_rt);
+            c.push_char(',');
+            c.end_line();
             c.dedent();
-            c.open_fmt(format_args!(") -> {res_rt}<{ret_str}, {err_rt}> {{"));
-            c.line_fmt(format_args!(
-                "let key = {key_str}::from_representation(&representation)?;"
-            ));
+            c.begin_line();
+            c.push(") -> impl ");
+            c.push(fut_rt);
+            c.push("<Output = ");
+            c.push(res_rt);
+            c.push_char('<');
+            c.push(ret_str);
+            c.push(", ");
+            c.push(err_rt);
+            c.push(">> + ");
+            c.push(send);
+            c.push(" {");
+            c.end_open();
             if representation {
-                c.line("self.0.resolve_reference(ctx, key, representation).await");
+                c.begin_line();
+                c.push("let key = ");
+                c.push(key_str);
+                c.push("::from_representation(&representation);");
+                c.end_line();
+                c.begin_line();
+                c.push(cg);
+                c.push("::ready_or_fut(key.map(|key| self.0.resolve_reference(ctx, key, representation)))");
+                c.end_line();
             } else {
-                c.line("self.0.resolve_reference(ctx, key).await");
+                c.begin_line();
+                c.push(cg);
+                c.push("::ready_or_fut(");
+                c.push(key_str);
+                c.push("::from_representation_owned(representation).map(|key| self.0.resolve_reference(ctx, key)))");
+                c.end_line();
             }
             c.close("}");
             c.close("}");
@@ -330,18 +375,18 @@ impl Emitter<'_> {
             } else {
                 let invoke_len = "resolvers.resolve_reference(&ctx, ".len()
                     + key_str.len()
-                    + "::from_representation(&representation)?)".len();
+                    + "::from_representation_owned(representation)?)".len();
                 if c.fits_len(invoke_len) {
                     c.begin_line();
                     c.push("resolvers.resolve_reference(&ctx, ");
                     c.push(key_str);
-                    c.push("::from_representation(&representation)?)");
+                    c.push("::from_representation_owned(representation)?)");
                     c.end_line();
                 } else {
                     c.begin_line();
                     c.push("let key = ");
                     c.push(key_str);
-                    c.push("::from_representation(&representation)?;");
+                    c.push("::from_representation_owned(representation)?;");
                     c.end_line();
                     c.line("resolvers.resolve_reference(&ctx, key)");
                 }
@@ -383,8 +428,10 @@ impl Emitter<'_> {
             let ctx_rt = self.rt(Rt::Ctx);
             let res_rt = self.rt(Rt::Result);
             let err_rt = self.rt(Rt::Error);
+            let fut_rt = self.rt(Rt::Future);
             let send = self.rt(Rt::Send);
             let sync = self.rt(Rt::Sync);
+            let cg = self.rt(Rt::Codegen);
             let handler_trait = self.rt(Rt::AsyncFieldResolver);
             c.begin_line();
             c.push(".subscription_event_impl(");
@@ -398,20 +445,19 @@ impl Emitter<'_> {
             c.indent();
             c.line_fmt(format_args!("type Output = {m_ret};"));
             c.open_fmt(format_args!(
-                "async fn resolve(&self, ctx: &{ctx_rt}<'_>) -> {res_rt}<{m_ret}, {err_rt}> {{"
-            ));
-            c.line_fmt(format_args!(
-                "let event = <{} as {from_value}>::from_value(ctx.parent_value())?;",
-                e.ty
+                "fn resolve(&self, ctx: &{ctx_rt}<'_>) -> impl {fut_rt}<Output = {res_rt}<{m_ret}, {err_rt}>> + {send} {{"
             ));
             if let Some(args_sym) = m.args {
                 c.line_fmt(format_args!(
-                    "let args = {}::from_ctx(ctx)?;",
+                    "{cg}::ready_or_fut(<{} as {from_value}>::from_value(ctx.parent_value()).and_then(|event| Ok(self.0.{e_rust}(ctx, event, {}::from_ctx(ctx)?))))",
+                    e.ty,
                     self.s(args_sym)
                 ));
-                c.line_fmt(format_args!("self.0.{e_rust}(ctx, event, args).await"));
             } else {
-                c.line_fmt(format_args!("self.0.{e_rust}(ctx, event).await"));
+                c.line_fmt(format_args!(
+                    "{cg}::ready_or_fut(<{} as {from_value}>::from_value(ctx.parent_value()).map(|event| self.0.{e_rust}(ctx, event)))",
+                    e.ty
+                ));
             }
             c.close("}");
             c.close("}");
@@ -493,14 +539,13 @@ impl Emitter<'_> {
         self.scratch.push_str(call);
         self.scratch.push('(');
         if is_subscription {
-            let _ = write!(self.scratch, "{}, ", Lit(m.field));
+            push_lit_to_string(&mut self.scratch, m.field);
+            self.scratch.push_str(", ");
         } else {
-            let _ = write!(
-                self.scratch,
-                "{}, {}, ",
-                Lit(target.type_name),
-                Lit(m.field)
-            );
+            push_lit_to_string(&mut self.scratch, target.type_name);
+            self.scratch.push_str(", ");
+            push_lit_to_string(&mut self.scratch, m.field);
+            self.scratch.push_str(", ");
         }
 
         self.scratch2.clear();
@@ -608,6 +653,7 @@ impl Emitter<'_> {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn register_async_call(
         &self,
         c: &mut Code,
@@ -622,6 +668,7 @@ impl Emitter<'_> {
         let ctx_rt = self.rt(Rt::Ctx);
         let res_rt = self.rt(Rt::Result);
         let err_rt = self.rt(Rt::Error);
+        let fut_rt = self.rt(Rt::Future);
         let send = self.rt(Rt::Send);
         let sync = self.rt(Rt::Sync);
 
@@ -646,62 +693,128 @@ impl Emitter<'_> {
         c.push(", {");
         c.end_open();
 
-        c.line_fmt(format_args!("struct __Handler<__R>({arc}<__R>);"));
-        c.line_fmt(format_args!(
-            "impl<__R: {} + {send} + {sync} + 'static> {handler_trait} for __Handler<__R> {{",
-            target.trait_rust
-        ));
-        c.indent();
+        c.begin_line();
+        c.push("struct __Handler<__R>(");
+        c.push(arc);
+        c.push("<__R>);");
+        c.end_line();
+        c.begin_line();
+        c.push("impl<__R: ");
+        c.push(target.trait_rust);
+        c.push(" + ");
+        c.push(send);
+        c.push(" + ");
+        c.push(sync);
+        c.push(" + 'static> ");
+        c.push(handler_trait);
+        c.push(" for __Handler<__R> {");
+        c.end_open();
         if is_stream {
             let stream_rt = self.rt(Rt::Stream);
             let into_event = self.rt(Rt::IntoEvent);
-            c.open("async fn resolve(");
+            c.open("fn resolve(");
             c.line("&self,");
-            c.line_fmt(format_args!("ctx: &{ctx_rt}<'_>,"));
+            c.begin_line();
+            c.push("ctx: &");
+            c.push(ctx_rt);
+            c.push("<'_>,");
+            c.end_line();
             c.dedent();
-            c.open_fmt(format_args!(
-                ") -> {res_rt}<impl {stream_rt}<Item: {into_event}> + {send} + use<__R>, {err_rt}> {{"
-            ));
+            c.begin_line();
+            c.push(") -> impl ");
+            c.push(fut_rt);
+            c.push("<Output = ");
+            c.push(res_rt);
+            c.push("<impl ");
+            c.push(stream_rt);
+            c.push("<Item: ");
+            c.push(into_event);
+            c.push("> + ");
+            c.push(send);
+            c.push(" + use<__R>, ");
+            c.push(err_rt);
+            c.push(">> + ");
+            c.push(send);
+            c.push(" {");
+            c.end_open();
         } else {
-            c.line_fmt(format_args!("type Output = {m_ret};"));
-            c.open_fmt(format_args!(
-                "async fn resolve(&self, ctx: &{ctx_rt}<'_>) -> {res_rt}<{m_ret}, {err_rt}> {{"
-            ));
+            c.begin_line();
+            c.push("type Output = ");
+            c.push(m_ret);
+            c.push_char(';');
+            c.end_line();
+            c.begin_line();
+            c.push("fn resolve(&self, ctx: &");
+            c.push(ctx_rt);
+            c.push("<'_>) -> impl ");
+            c.push(fut_rt);
+            c.push("<Output = ");
+            c.push(res_rt);
+            c.push_char('<');
+            c.push(m_ret);
+            c.push(", ");
+            c.push(err_rt);
+            c.push(">> + ");
+            c.push(send);
+            c.push(" {");
+            c.end_open();
         }
 
-        if let Some(rust_sym) = target.parent {
-            c.begin_line();
-            c.push("let parent = ctx.parent::<");
-            c.push(self.s(rust_sym));
-            c.push(">()?;");
-            c.end_line();
+        match (target.parent, m.args) {
+            (None, None) => {
+                c.begin_line();
+                c.push("self.0.");
+                c.push(m_rust);
+                c.push("(ctx)");
+                c.end_line();
+            }
+            (Some(rust_sym), None) => {
+                let cg = self.rt(Rt::Codegen);
+                c.begin_line();
+                c.push(cg);
+                c.push("::ready_or_fut(ctx.parent::<");
+                c.push(self.s(rust_sym));
+                c.push(">().map(|parent| self.0.");
+                c.push(m_rust);
+                c.push("(ctx, parent)))");
+                c.end_line();
+            }
+            (None, Some(args_sym)) => {
+                let cg = self.rt(Rt::Codegen);
+                c.begin_line();
+                c.push(cg);
+                c.push("::ready_or_fut(");
+                c.push(self.s(args_sym));
+                c.push("::from_ctx(ctx).map(|args| self.0.");
+                c.push(m_rust);
+                c.push("(ctx, args)))");
+                c.end_line();
+            }
+            (Some(rust_sym), Some(args_sym)) => {
+                let cg = self.rt(Rt::Codegen);
+                c.begin_line();
+                c.push(cg);
+                c.push("::ready_or_fut(ctx.parent::<");
+                c.push(self.s(rust_sym));
+                c.push(">().and_then(|parent| Ok(self.0.");
+                c.push(m_rust);
+                c.push("(ctx, parent, ");
+                c.push(self.s(args_sym));
+                c.push("::from_ctx(ctx)?))))");
+                c.end_line();
+            }
         }
-        if let Some(args_sym) = m.args {
-            c.begin_line();
-            c.push("let args = ");
-            c.push(self.s(args_sym));
-            c.push("::from_ctx(ctx)?;");
-            c.end_line();
-        }
-        c.begin_line();
-        c.push("self.0.");
-        c.push(m_rust);
-        c.push("(ctx");
-        if target.parent.is_some() {
-            c.push(", parent");
-        }
-        if m.args.is_some() {
-            c.push(", args");
-        }
-        c.push(").await");
-        c.end_line();
 
         c.close("}");
         c.close("}");
         if last {
             c.line("__Handler(resolvers)");
         } else {
-            c.line_fmt(format_args!("__Handler({arc}::clone(&resolvers))"));
+            c.begin_line();
+            c.push("__Handler(");
+            c.push(arc);
+            c.push("::clone(&resolvers))");
+            c.end_line();
         }
         c.close("})");
     }
@@ -758,111 +871,15 @@ impl Emitter<'_> {
         c.close("}");
         c.close("}");
     }
+}
 
-    // ------------------------------------------------------------------
-    // Helpers
-    // ------------------------------------------------------------------
-
-    pub(super) fn helpers(&self, c: &mut Code) {
-        let object = || {
-            format!(
-                "&{}<{}, {}>",
-                self.rt(Rt::OrderedMap),
-                self.rt(Rt::String),
-                self.rt(Rt::Value)
-            )
-        };
-        let any_value_default = self.plan.inputs.iter().any(|s| {
-            matches!(s.kind, StructKind::Input)
-                && self
-                    .plan
-                    .fields(s.fields)
-                    .iter()
-                    .any(|f| matches!(f.default, Some(DefaultExpr::Value(_))))
-        });
-        if any_value_default {
-            let (value, error, object) = (self.rt(Rt::Value), self.rt(Rt::Error), object());
-            c.blank();
-            c.line("/// Input field `field`, or `default` when it is absent.");
-            c.list(
-                &format!("fn input_field_or_default<T: {}>(", self.rt(Rt::FromValue)),
-                &[
-                    format!("object: {object}"),
-                    "type_name: &str".into(),
-                    "field: &str".into(),
-                    format!("default: fn() -> {value}"),
-                ],
-                &format!(") -> {}<T, {error}> {{", self.rt(Rt::Result)),
-            );
-            c.open("match object.get(field) {");
-            c.open("Some(v) => T::from_value(v).map_err(|e| {");
-            c.line_fmt(format_args!(
-                "{error}::new(format!(\"{{type_name}}.{{field}}: {{e}}\")).with_code({}::BAD_USER_INPUT)",
-                self.rt(Rt::Codes)
-            ));
-            c.close("}),");
-            c.line("None => T::from_value(&default()),");
-            c.close("}");
-            c.close("}");
-        }
-        if !self.plan.abstracts.is_empty() {
-            let (value, error) = (self.rt(Rt::Value), self.rt(Rt::Error));
-            c.blank();
-            c.line(
-                "/// An object value with `__typename` set (how the executor resolves an interface or union to its concrete type).",
-            );
-            c.open_fmt(format_args!(
-                "fn with_typename(value: {value}, typename: &str) -> {value} {{"
-            ));
-            c.open("match value {");
-            c.open_fmt(format_args!("{value}::Object(mut object) => {{"));
-            c.line_fmt(format_args!(
-                "object.insert(\"__typename\".to_owned(), {value}::from(typename));"
-            ));
-            c.line_fmt(format_args!("{value}::Object(object)"));
-            c.close("}");
-            c.line("other => other,");
-            c.close("}");
-            c.close("}");
-            c.blank();
-            c.line(
-                "/// The error for an interface or union value whose `__typename` is not a member.",
-            );
-            c.line("#[cold]");
-            c.open_fmt(format_args!(
-                "fn unknown_abstract_type(type_name: &str, found: {}<&str>) -> {error} {{",
-                self.rt(Rt::Option)
-            ));
-            c.line_fmt(format_args!(
-                "{error}::internal_message(format!(\"{{found:?}} is not a type of {{type_name}}\"))"
-            ));
-            c.close("}");
-        }
-        if !self.plan.keys.is_empty() {
-            self.key_helpers(c, &object());
-        }
-        if self
-            .plan
-            .inputs
-            .iter()
-            .any(|s| matches!(s.kind, StructKind::OneOfInput))
-        {
-            let error = self.rt(Rt::Error);
-            c.blank();
-            c.line("/// The error for a `@oneOf` input object without exactly one field set.");
-            c.open_fmt(format_args!(
-                "fn one_of_error(type_name: &str) -> {error} {{"
-            ));
-            c.line_fmt(format_args!(
-                "{error}::new(format!(\"exactly one field of {{type_name}} must be set\"))"
-            ));
-            c.indent();
-            c.line_fmt(format_args!(
-                ".with_code({}::BAD_USER_INPUT)",
-                self.rt(Rt::Codes)
-            ));
-            c.dedent();
-            c.close("}");
-        }
+#[inline]
+fn push_lit_to_string(out: &mut String, s: &str) {
+    if is_plain_ascii_lit(s) {
+        out.push('"');
+        out.push_str(s);
+        out.push('"');
+    } else {
+        let _ = write!(out, "{}", Lit(s));
     }
 }

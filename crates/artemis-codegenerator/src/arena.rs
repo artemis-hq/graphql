@@ -8,7 +8,7 @@
 use std::ops::Range;
 
 /// A contiguous bump buffer of UTF-8 strings.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct StrArena {
     buf: String,
 }
@@ -22,6 +22,15 @@ pub(crate) struct Sym {
 
 impl Sym {
     pub(crate) const EMPTY: Self = Self { start: 0, len: 0 };
+    pub(crate) const NONE: Self = Self {
+        start: u32::MAX,
+        len: 0,
+    };
+
+    #[inline]
+    pub(crate) const fn is_none(self) -> bool {
+        self.start == u32::MAX
+    }
 
     #[inline]
     pub(crate) const fn strip_prefix_bytes(self, n: u32) -> Self {
@@ -48,11 +57,33 @@ impl StrArena {
         Sym { start, len }
     }
 
+    /// Append bytes written by `f` and return the resulting [`Sym`].
+    #[inline]
+    pub(crate) fn push_with(&mut self, f: impl FnOnce(&mut String)) -> Sym {
+        let start = self.buf.len();
+        f(&mut self.buf);
+        let len = self.buf.len() - start;
+        Sym {
+            start: u32::try_from(start).expect("arena exceeds 4 GiB"),
+            len: u32::try_from(len).expect("string exceeds 4 GiB"),
+        }
+    }
+
     /// Borrow the string for `sym` in O(1) without UTF-8 re-validation.
     #[inline]
     pub(crate) fn get(&self, sym: Sym) -> &str {
         let start = sym.start as usize;
         &self.buf[start..start + sym.len as usize]
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.buf.len()
+    }
+
+    #[inline]
+    pub(crate) fn truncate(&mut self, len: usize) {
+        self.buf.truncate(len);
     }
 }
 
