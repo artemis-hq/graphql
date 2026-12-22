@@ -397,7 +397,7 @@ impl Server {
         } else {
             self.execution_request_for_execute(request)
         };
-        run_scoped(scope, execute(self.inner.built.schema(), exec)).await
+        run_scoped!(scope, execute(self.inner.built.schema(), exec))
     }
 
     #[inline(never)]

@@ -99,7 +99,13 @@ impl AppData {
     pub(crate) fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
         match self {
             Self::Empty => None,
-            Self::One(_, arc) => arc.downcast_ref::<T>(),
+            Self::One(id, arc) => {
+                if *id == TypeId::of::<T>() {
+                    arc.downcast_ref::<T>()
+                } else {
+                    None
+                }
+            }
             Self::Many(entries) => entries
                 .get(&TypeId::of::<T>())
                 .and_then(|arc| arc.downcast_ref::<T>()),
@@ -512,6 +518,22 @@ fn wrong_parent_type<T>(parent_type: &str, field: &str, actual: &Value) -> Error
 
 #[cold]
 #[inline(never)]
+fn missing_parent_field_inner(inner: &CtxInner<'_>, name: &str) -> Error {
+    missing_parent_field(&inner.parent_type().name, &inner.field_def().name, name)
+}
+
+#[cold]
+#[inline(never)]
+fn wrong_parent_type_inner<T>(inner: &CtxInner<'_>) -> Error {
+    wrong_parent_type::<T>(
+        &inner.parent_type().name,
+        &inner.field_def().name,
+        inner.parent(),
+    )
+}
+
+#[cold]
+#[inline(never)]
 fn bad_arg_value(name: &str, e: &Error) -> Error {
     Error::new(format!("argument \"{name}\": {e}")).with_code(crate::error::codes::BAD_USER_INPUT)
 }
@@ -816,31 +838,13 @@ impl<'a> Ctx<'a> {
         match self.inner.parent() {
             Value::Object(o) => match o.get(name) {
                 Some(v) => T::from_value(v),
-                None => T::absent().ok_or_else(|| {
-                    missing_parent_field(
-                        &self.inner.parent_type().name,
-                        &self.inner.field_def().name,
-                        name,
-                    )
-                }),
+                None => T::absent().ok_or_else(|| missing_parent_field_inner(&self.inner, name)),
             },
             Value::Typed(obj) => match obj.field(name) {
                 Some(field) => T::from_object_field(field),
-                None => T::absent().ok_or_else(|| {
-                    missing_parent_field(
-                        &self.inner.parent_type().name,
-                        &self.inner.field_def().name,
-                        name,
-                    )
-                }),
+                None => T::absent().ok_or_else(|| missing_parent_field_inner(&self.inner, name)),
             },
-            _ => T::absent().ok_or_else(|| {
-                missing_parent_field(
-                    &self.inner.parent_type().name,
-                    &self.inner.field_def().name,
-                    name,
-                )
-            }),
+            _ => T::absent().ok_or_else(|| missing_parent_field_inner(&self.inner, name)),
         }
     }
 
@@ -852,31 +856,13 @@ impl<'a> Ctx<'a> {
         match self.inner.parent() {
             Value::Object(o) => match o.get(name) {
                 Some(v) => T::from_value_ref(v),
-                None => T::absent().ok_or_else(|| {
-                    missing_parent_field(
-                        &self.inner.parent_type().name,
-                        &self.inner.field_def().name,
-                        name,
-                    )
-                }),
+                None => T::absent().ok_or_else(|| missing_parent_field_inner(&self.inner, name)),
             },
             Value::Typed(obj) => match obj.field(name) {
                 Some(field) => T::from_object_field(field),
-                None => T::absent().ok_or_else(|| {
-                    missing_parent_field(
-                        &self.inner.parent_type().name,
-                        &self.inner.field_def().name,
-                        name,
-                    )
-                }),
+                None => T::absent().ok_or_else(|| missing_parent_field_inner(&self.inner, name)),
             },
-            _ => T::absent().ok_or_else(|| {
-                missing_parent_field(
-                    &self.inner.parent_type().name,
-                    &self.inner.field_def().name,
-                    name,
-                )
-            }),
+            _ => T::absent().ok_or_else(|| missing_parent_field_inner(&self.inner, name)),
         }
     }
 
@@ -888,26 +874,20 @@ impl<'a> Ctx<'a> {
     /// `#[derive(SimpleObject)]`), and returns an internal error otherwise.
     #[inline]
     pub fn parent<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
-        self.inner.parent().downcast_ref::<T>().ok_or_else(|| {
-            wrong_parent_type::<T>(
-                &self.inner.parent_type().name,
-                &self.inner.field_def().name,
-                self.inner.parent(),
-            )
-        })
+        self.inner
+            .parent()
+            .downcast_ref::<T>()
+            .ok_or_else(|| wrong_parent_type_inner::<T>(&self.inner))
     }
 
     /// Clone the shared `Arc<T>` handle to the typed parent object in O(1)
     /// without cloning `T` (for moving into an `async move` block).
     #[inline]
     pub fn parent_arc<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
-        self.inner.parent().downcast_arc::<T>().ok_or_else(|| {
-            wrong_parent_type::<T>(
-                &self.inner.parent_type().name,
-                &self.inner.field_def().name,
-                self.inner.parent(),
-            )
-        })
+        self.inner
+            .parent()
+            .downcast_arc::<T>()
+            .ok_or_else(|| wrong_parent_type_inner::<T>(&self.inner))
     }
 
     /// A coerced argument (defaults applied) as a raw [`Value`].

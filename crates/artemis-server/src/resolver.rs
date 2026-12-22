@@ -35,6 +35,14 @@ where
     fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
         Some(ResolveFuture::Ready(self.call(&ctx)))
     }
+
+    #[inline]
+    fn resolve_detached_borrowed<'a>(
+        &'a self,
+        ctx: ResolveContext<'_>,
+    ) -> Option<ResolveFuture<'a>> {
+        Some(ResolveFuture::Ready(self.call(&ctx)))
+    }
 }
 
 impl<F, T> SyncFn<F>
@@ -332,6 +340,17 @@ impl FieldResolver for PropertyResolver {
             &ctx.field_def.name,
         )))
     }
+
+    #[inline]
+    fn resolve_detached_borrowed<'a>(
+        &'a self,
+        ctx: ResolveContext<'_>,
+    ) -> Option<ResolveFuture<'a>> {
+        Some(ResolveFuture::ready_value(default_field_resolver(
+            ctx.parent,
+            &ctx.field_def.name,
+        )))
+    }
 }
 
 /// Wraps a resolver and post-processes its result (sync or async). The
@@ -389,5 +408,32 @@ where
         self.inner
             .resolve_owned(ctx)
             .map(|fut| fut.map_value(|r| (self.f)(r)))
+    }
+}
+
+#[cfg(test)]
+mod size_check {
+    use std::mem::size_of_val;
+
+    use crate::{Request, Server};
+
+    #[test]
+    fn server_execute_future_does_not_duplicate_core_execute() {
+        let server = Server::builder()
+            .sdl("type Query { ok: Boolean! }")
+            .query("ok", |_| Ok(true))
+            .build()
+            .unwrap();
+        let core_sz = size_of_val(&artemis_core::execute(
+            server.schema(),
+            artemis_core::ExecutionRequest::new("{ ok }"),
+        ));
+        let server_sz = size_of_val(&server.execute(Request::new("{ ok }")));
+        // Must not hold two copies of `artemis_core::execute`'s future
+        // (regression guard against `run_scoped` duplicating `F`).
+        assert!(
+            server_sz < core_sz + core_sz / 2,
+            "Server::execute ({server_sz} B) grew unexpectedly over core::execute ({core_sz} B)"
+        );
     }
 }
