@@ -18,9 +18,9 @@ use crate::spec::{FederationDirective, FederationSpec};
 /// `artemis_core::OrderedMap`), avoiding `RandomState` initialization and
 /// `SipHash` overhead on short GraphQL identifiers.
 #[derive(Default, Clone, Copy)]
-struct FnvBuildHasher;
+pub(crate) struct FnvBuildHasher;
 
-struct FnvHasher(u64);
+pub(crate) struct FnvHasher(u64);
 
 impl BuildHasher for FnvBuildHasher {
     type Hasher = FnvHasher;
@@ -178,18 +178,40 @@ fn transform_documents(
     };
 
     let (metadata, existing_defs, spec_def_count, has_query, promote_indices) = {
+        let key_name = spec
+            .directive_name(FederationDirective::Key)
+            .unwrap_or("key");
+        let interface_object_name = spec.directive_name(FederationDirective::InterfaceObject);
+
         let mut query_type: Option<&str> = None;
         let mut defined_types: HashSet<&str, FnvBuildHasher> =
             HashSet::with_capacity_and_hasher(definitions.len(), FnvBuildHasher);
         let mut defined_directives: Vec<&str> = Vec::new();
         let mut has_type_extensions = false;
+        let mut entity_hint = 0usize;
         for def in &definitions {
             match def {
                 ast::Definition::Type(td) => {
                     defined_types.insert(td.name().as_str());
+                    let dirs = match td {
+                        ast::TypeDefinition::Object(o) => o.directives.as_slice(),
+                        ast::TypeDefinition::Interface(i) => i.directives.as_slice(),
+                        _ => &[],
+                    };
+                    if dirs.iter().any(|d| d.name.as_str() == key_name) {
+                        entity_hint += 1;
+                    }
                 }
-                ast::Definition::TypeExtension(_) => {
+                ast::Definition::TypeExtension(ext) => {
                     has_type_extensions = true;
+                    let dirs = match ext {
+                        ast::TypeExtension::Object(o) => o.directives.as_slice(),
+                        ast::TypeExtension::Interface(i) => i.directives.as_slice(),
+                        _ => &[],
+                    };
+                    if dirs.iter().any(|d| d.name.as_str() == key_name) {
+                        entity_hint += 1;
+                    }
                 }
                 ast::Definition::Directive(dd) => {
                     defined_directives.push(dd.name.as_str());
@@ -234,12 +256,8 @@ fn transform_documents(
             }
         }
 
-        let key_name = spec
-            .directive_name(FederationDirective::Key)
-            .unwrap_or("key");
-        let interface_object_name = spec.directive_name(FederationDirective::InterfaceObject);
-        let mut entities: OrderedMap<String, EntityType> = OrderedMap::new();
-        let mut interface_objects: Vec<&str> = Vec::new();
+        let mut entities: OrderedMap<String, EntityType> = OrderedMap::with_capacity(entity_hint);
+        let mut deferred_interface_objects: Vec<&str> = Vec::new();
         for def in &definitions {
             let (name, kind, directives, fields) = match def {
                 ast::Definition::Type(ast::TypeDefinition::Object(o)) => {
@@ -269,25 +287,39 @@ fn transform_documents(
                     }
                 }
             }
-            if interface_object_name
-                .is_some_and(|n| directives.iter().any(|d| d.name.as_str() == n))
-            {
-                interface_objects.push(name.as_str());
+            if directives.is_empty() {
+                continue;
             }
-            for dir in directives.iter().filter(|d| d.name.as_str() == key_name) {
+            let mut is_interface_object = false;
+            let mut marked_interface_object = false;
+            for dir in directives {
+                let dname = dir.name.as_str();
+                if interface_object_name == Some(dname) {
+                    is_interface_object = true;
+                }
+                if dname != key_name {
+                    continue;
+                }
                 match parse_key(dir, name.as_str()) {
                     Ok(key) => {
                         if let Some(entry) = entities.get_mut(name.as_str()) {
                             entry.keys.push(key);
+                            if is_interface_object {
+                                entry.interface_object = true;
+                                marked_interface_object = true;
+                            }
                         } else {
                             let owned_name = name.as_str().to_owned();
+                            if is_interface_object {
+                                marked_interface_object = true;
+                            }
                             entities.insert(
                                 owned_name.clone(),
                                 EntityType {
                                     name: owned_name,
                                     kind,
                                     keys: vec![key],
-                                    interface_object: false,
+                                    interface_object: is_interface_object,
                                 },
                             );
                         }
@@ -295,8 +327,15 @@ fn transform_documents(
                     Err(d) => diagnostics.push(d),
                 }
             }
+            if is_interface_object && !marked_interface_object {
+                if let Some(entry) = entities.get_mut(name.as_str()) {
+                    entry.interface_object = true;
+                } else {
+                    deferred_interface_objects.push(name.as_str());
+                }
+            }
         }
-        for name in interface_objects {
+        for name in deferred_interface_objects {
             if let Some(e) = entities.get_mut(name) {
                 e.interface_object = true;
             }
