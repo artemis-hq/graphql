@@ -220,6 +220,10 @@ impl Emitter<'_> {
         c.close("}");
     }
 
+    /// `if let Some(id) = try_key_field(..) { return Ok(..); }`, or for several
+    /// fields one tuple pattern over all reads: a let-chain would need edition
+    /// 2024 in the user's crate, and its bindings would shadow `object` (a
+    /// legal key field name) in the reads after them.
     fn key_variant_check(
         &self,
         c: &mut Code,
@@ -233,50 +237,62 @@ impl Emitter<'_> {
             KeyReadMode::OwnedRef => ("try_key_field", "&object"),
             KeyReadMode::OwnedTake => ("try_take_key_field", "&mut object"),
         };
-        let one_line_len = self.key_variant_check_one_line_len(cg, helper, obj_arg, fields);
-        if c.fits_len(one_line_len) {
-            c.begin_line();
-            c.push("if ");
+        let push_read = |c: &mut Code, f: &FieldItem<'_>| {
+            c.push(cg);
+            c.push("::");
+            c.push(helper);
+            c.push_char('(');
+            c.push(obj_arg);
+            c.push(", ");
+            c.push_lit(f.key);
+            c.push_char(')');
+        };
+        let tuple = fields.len() != 1;
+        let one_line = c.fits_len(self.key_variant_check_one_line_len(cg, helper, obj_arg, fields));
+        c.begin_line();
+        c.push("if let ");
+        if tuple {
+            c.push_char('(');
+        }
+        for (i, f) in fields.iter().enumerate() {
+            if i > 0 {
+                c.push(", ");
+            }
+            c.push("Some(");
+            c.push(self.s(f.rust));
+            c.push_char(')');
+        }
+        if tuple {
+            c.push_char(')');
+        }
+        c.push(" = ");
+        if one_line || !tuple {
+            if tuple {
+                c.push_char('(');
+            }
             for (i, f) in fields.iter().enumerate() {
                 if i > 0 {
-                    c.push(" && ");
+                    c.push(", ");
                 }
-                c.push("let Some(");
-                c.push(self.s(f.rust));
-                c.push(") = ");
-                c.push(cg);
-                c.push("::");
-                c.push(helper);
-                c.push_char('(');
-                c.push(obj_arg);
-                c.push(", ");
-                c.push_lit(f.key);
+                push_read(c, f);
+            }
+            if tuple {
                 c.push_char(')');
             }
             c.push(" {");
             c.end_open();
         } else {
-            for (i, f) in fields.iter().enumerate() {
-                if i == 0 {
-                    c.begin_line();
-                    c.push("if let Some(");
-                } else {
-                    c.begin_line();
-                    c.push("    && let Some(");
-                }
-                c.push(self.s(f.rust));
-                c.push(") = ");
-                c.push(cg);
-                c.push("::");
-                c.push(helper);
-                c.push_char('(');
-                c.push(obj_arg);
-                c.push(", ");
-                c.push_lit(f.key);
-                c.push_char(')');
+            c.push_char('(');
+            c.end_line();
+            c.indent();
+            for f in fields {
+                c.begin_line();
+                push_read(c, f);
+                c.push_char(',');
                 c.end_line();
             }
-            c.open("{");
+            c.dedent();
+            c.open(") {");
         }
         c.begin_line();
         c.push("return Ok(Self");
@@ -303,23 +319,25 @@ impl Emitter<'_> {
         obj_arg: &str,
         fields: &[FieldItem<'_>],
     ) -> usize {
-        let clauses: usize = fields
+        let per_field: usize = fields
             .iter()
             .map(|f| {
-                "let Some(".len()
+                "Some()".len()
                     + self.s(f.rust).len()
-                    + ") = ".len()
                     + cg.len()
                     + "::".len()
                     + helper.len()
-                    + "(".len()
+                    + "(, )".len()
                     + obj_arg.len()
-                    + ", ".len()
                     + lit_len(f.key)
-                    + ")".len()
             })
             .sum();
-        "if ".len() + clauses + fields.len().saturating_sub(1) * " && ".len() + " {".len()
+        let separators = if fields.len() == 1 {
+            0
+        } else {
+            2 * ("()".len() + fields.len().saturating_sub(1) * ", ".len())
+        };
+        "if let  =  {".len() + per_field + separators
     }
 
     fn nested_key_from_value(&self, c: &mut Code, k: &KeyItem<'_>, fields: &[FieldItem<'_>]) {

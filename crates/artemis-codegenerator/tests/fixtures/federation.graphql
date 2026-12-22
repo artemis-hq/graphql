@@ -48,3 +48,9 @@ type Book implements Media @key(fields: "id") {
   title: String
   pages: Int
 }
+
+"A key field named like the generated code's `object` local."
+type Blob @key(fields: "object id") {
+  object: String!
+  id: ID!
+}

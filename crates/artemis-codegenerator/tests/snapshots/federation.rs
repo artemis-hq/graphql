@@ -108,6 +108,84 @@ impl FromValue for Account {
     }
 }
 
+/// A key field named like the generated code's `object` local.
+///
+/// The GraphQL object type `Blob`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Blob {
+    /// The field `object`.
+    pub object: String,
+    /// The field `id`.
+    pub id: String,
+}
+
+impl TypedObject for Blob {
+    fn type_name(&self) -> &'static str {
+        "Blob"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "object" => Some(__cg::field(&self.object)),
+            "id" => Some(__cg::field(&self.id)),
+            _ => None,
+        }
+    }
+
+    fn take_field(&mut self, name: &str) -> Option<Value> {
+        match name {
+            "object" => Some(__cg::take(&mut self.object)),
+            "id" => Some(__cg::take(&mut self.id)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        __cg::typed_to_map(self, &["object", "id"])
+    }
+
+    fn clone_arc(&self) -> Option<Arc<dyn TypedObject>> {
+        Some(Arc::new(self.clone()))
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
+impl IntoValue for Blob {
+    fn into_value(self) -> Value {
+        Value::Typed(Arc::new(self))
+    }
+}
+
+impl AsFieldValue for Blob {
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::Owned(Value::Typed(Arc::new(self.clone())))
+    }
+}
+
+impl FromValue for Blob {
+    fn from_value(value: &Value) -> Result<Self, Error> {
+        if let Some(v) = value.downcast_ref::<Self>() {
+            return Ok(v.clone());
+        }
+        let object = input_object(value, "Blob")?;
+        Ok(Self {
+            object: input_field(object, "Blob", "object")?,
+            id: input_field(object, "Blob", "id")?,
+        })
+    }
+
+    fn from_owned_value(value: Value) -> Result<Self, Error> {
+        __cg::from_owned_typed_or(value)
+    }
+}
+
 /// The GraphQL object type `Book`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Book {
@@ -523,6 +601,41 @@ impl AccountKey {
     }
 }
 
+/// The key of entity `Blob` (`@key(fields: "object id")`): what a representation of it carries.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct BlobKey {
+    /// The key field `object`.
+    pub object: String,
+    /// The key field `id`.
+    pub id: String,
+}
+
+impl BlobKey {
+    /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
+    pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
+        let object = representation.fields();
+        if let (Some(object), Some(id)) = (
+            __cg::try_key_field(object, "object"),
+            __cg::try_key_field(object, "id"),
+        ) {
+            return Ok(Self { object, id });
+        }
+        Err(__cg::missing_key("Blob"))
+    }
+
+    /// Like [`Self::from_representation`], consuming `representation` to move key payloads out without cloning.
+    pub fn from_representation_owned(representation: Representation) -> Result<Self, Error> {
+        let mut object = representation.into_fields();
+        if let (Some(object), Some(id)) = (
+            __cg::try_take_key_field(&mut object, "object"),
+            __cg::try_take_key_field(&mut object, "id"),
+        ) {
+            return Ok(Self { object, id });
+        }
+        Err(__cg::missing_key("Blob"))
+    }
+}
+
 /// The key of entity `Book` (`@key(fields: "id")`): what a representation of it carries.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct BookKey {
@@ -626,9 +739,10 @@ impl UserKey {
         if let Some(id) = __cg::try_key_field(object, "id") {
             return Ok(Self::Id { id });
         }
-        if let Some(org) = __cg::try_key_field(object, "org")
-            && let Some(email) = __cg::try_key_field(object, "email")
-        {
+        if let (Some(org), Some(email)) = (
+            __cg::try_key_field(object, "org"),
+            __cg::try_key_field(object, "email"),
+        ) {
             return Ok(Self::OrgEmail { org, email });
         }
         Err(__cg::missing_key("User"))
@@ -640,9 +754,10 @@ impl UserKey {
         if let Some(id) = __cg::try_take_key_field(&mut object, "id") {
             return Ok(Self::Id { id });
         }
-        if let Some(org) = __cg::try_take_key_field(&mut object, "org")
-            && let Some(email) = __cg::try_take_key_field(&mut object, "email")
-        {
+        if let (Some(org), Some(email)) = (
+            __cg::try_take_key_field(&mut object, "org"),
+            __cg::try_take_key_field(&mut object, "email"),
+        ) {
             return Ok(Self::OrgEmail { org, email });
         }
         Err(__cg::missing_key("User"))
@@ -713,6 +828,12 @@ pub trait AccountEntity {
     ) -> Result<Option<Account>, Error>;
 }
 
+/// The reference resolver of entity `Blob`: resolves `_entities` representations of it by key. Return `None` for an entity that does not exist.
+pub trait BlobEntity {
+    /// Resolve the entity with this key.
+    fn resolve_reference(&self, ctx: &EntityCtx<'_>, key: BlobKey) -> Result<Option<Blob>, Error>;
+}
+
 /// The reference resolver of entity `Book`: resolves `_entities` representations of it by key. Return `None` for an entity that does not exist.
 pub trait BookEntity {
     /// Resolve the entity with this key.
@@ -748,6 +869,7 @@ pub trait UserEntity {
 pub trait Resolvers:
     AccountResolvers
     + AccountEntity
+    + BlobEntity
     + BookEntity
     + MediaEntity
     + QueryResolvers
@@ -761,6 +883,7 @@ pub trait Resolvers:
 impl<T> Resolvers for T where
     T: AccountResolvers
         + AccountEntity
+        + BlobEntity
         + BookEntity
         + MediaEntity
         + QueryResolvers
@@ -824,6 +947,12 @@ type Book implements Media @key(fields: "id") {
   title: String
   pages: Int
 }
+
+"A key field named like the generated code's `object` local."
+type Blob @key(fields: "object id") {
+  object: String!
+  id: ID!
+}
 "#)
 }
 
@@ -848,6 +977,18 @@ where
         builder.entity("Account", move |ctx, representation| {
             let key = AccountKey::from_representation(&representation)?;
             resolvers.resolve_reference(&ctx, key, representation)
+        })
+    }
+}
+
+/// Register the resolvers of [`BlobEntity`] as a [`Registration`].
+pub fn register_blob_entity<R>(resolvers: Arc<R>) -> impl Registration
+where
+    R: BlobEntity + Send + Sync + 'static,
+{
+    move |builder: ServerBuilder| {
+        builder.entity("Blob", move |ctx, representation| {
+            resolvers.resolve_reference(&ctx, BlobKey::from_representation_owned(representation)?)
         })
     }
 }
@@ -927,6 +1068,7 @@ pub fn register<R: Resolvers>(resolvers: R) -> impl Registration {
         register_schema(builder)
             .register(register_account(Arc::clone(&resolvers)))
             .register(register_account_entity(Arc::clone(&resolvers)))
+            .register(register_blob_entity(Arc::clone(&resolvers)))
             .register(register_book_entity(Arc::clone(&resolvers)))
             .register(register_media_entity(Arc::clone(&resolvers)))
             .register(register_query(Arc::clone(&resolvers)))

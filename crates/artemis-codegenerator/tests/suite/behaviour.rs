@@ -666,6 +666,19 @@ impl federation::MediaEntity for Subgraph {
     }
 }
 
+impl federation::BlobEntity for Subgraph {
+    fn resolve_reference(
+        &self,
+        _: &EntityCtx<'_>,
+        key: federation::BlobKey,
+    ) -> Result<Option<federation::Blob>, Error> {
+        Ok(Some(federation::Blob {
+            object: key.object,
+            id: key.id,
+        }))
+    }
+}
+
 fn federation_server(books: &Arc<AtomicUsize>) -> Server {
     Server::builder()
         .register(federation::register(Subgraph {
@@ -694,6 +707,15 @@ fn entities_resolve_by_every_key() {
             "... on User { id email org { id } }"
         ),
         r#"{"data":{"_entities":[{"id":"u1","email":"u1@example.com","org":{"id":"o1"}},{"id":"u-by-email","email":"e@x","org":{"id":"o9"}}]}}"#
+    );
+    // A key field named like the generated code's `object` local.
+    assert_eq!(
+        entities(
+            &server,
+            r#"{ __typename: "Blob", object: "o", id: "b" }"#,
+            "... on Blob { object id }"
+        ),
+        r#"{"data":{"_entities":[{"object":"o","id":"b"}]}}"#
     );
     // A representation without a key: the runtime's error and code.
     let body = entities(

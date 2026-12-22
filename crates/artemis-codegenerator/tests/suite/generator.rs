@@ -685,6 +685,8 @@ fn key_fast_path_and_overlapping_multi_key_fallbacks() {
         owned_fn.contains("__cg::try_take_key_field(&mut object, \"d\")"),
         "{owned_fn}"
     );
+    // Let-chains need edition 2024, which the user's crate may not use.
+    assert!(!code.contains("&& let"), "{code}");
 
     // Invalid numeric/malformed `@key(fields: ...)` falls back to parser diagnostics.
     for bad in ["123", "{ id }", "id {"] {
