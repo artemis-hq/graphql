@@ -27,7 +27,7 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -91,7 +91,8 @@ pub fn is_timeout_response(response: &ExecutionResponse) -> bool {
 /// Transports running on an async runtime (such as `artemis-axum` on tokio)
 /// implement this trait over the runtime's native timer wheel. When no custom
 /// timer is configured, Artemis falls back to a lazily-started `std` timer
-/// thread that works with any executor.
+/// thread that works with any executor. If the OS refuses to start that thread,
+/// polling the sleep panics instead of waiting for a wakeup that cannot come.
 pub trait Timer: Send + Sync {
     /// Return a future that resolves after `duration` has elapsed.
     fn sleep(&self, duration: Duration) -> BoxFuture<'static, ()>;
@@ -151,83 +152,222 @@ pub fn sleep(timer: Option<&Arc<dyn Timer>>, duration: Duration) -> BoxFuture<'s
     }
 }
 
+/// Whether the built-in timer's worker thread exists.
+///
+/// The phase shares [`StdTimer::inner`]'s lock with the entries it serves, so
+/// an entry can only be inserted while a live worker is there to pop it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum WorkerPhase {
+    /// Never started, or every attempt to start it failed so far.
+    Stopped,
+    /// The thread runs [`StdTimer::run`], which never returns or unwinds.
+    Running,
+}
+
+/// Events driving [`worker_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum WorkerEvent {
+    /// A [`StdSleep`] wants to register its entry.
+    Arm,
+    /// The worker thread was spawned.
+    SpawnOk,
+    /// The OS refused to spawn the worker thread.
+    SpawnErr,
+}
+
+/// Side effect prescribed by [`worker_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum WorkerAction {
+    /// Spawn the worker thread and feed the result back as an event.
+    Spawn,
+    /// Insert the entry; the worker will wake it.
+    Insert,
+    /// Insert nothing and report the failure. The next `Arm` spawns again.
+    Fail,
+}
+
+/// Pure transition table for the timer worker (6 `(WorkerPhase, WorkerEvent)` pairs).
+///
+/// Mirrors `WorkerTransition(p, ev)` in `spec/TimerWorker.tla`.
+#[deny(clippy::wildcard_enum_match_arm)]
+pub(crate) const fn worker_transition(
+    phase: WorkerPhase,
+    event: WorkerEvent,
+) -> (WorkerPhase, WorkerAction) {
+    match phase {
+        WorkerPhase::Stopped => match event {
+            WorkerEvent::Arm => (WorkerPhase::Stopped, WorkerAction::Spawn),
+            WorkerEvent::SpawnOk => (WorkerPhase::Running, WorkerAction::Insert),
+            WorkerEvent::SpawnErr => (WorkerPhase::Stopped, WorkerAction::Fail),
+        },
+        WorkerPhase::Running => match event {
+            WorkerEvent::Arm | WorkerEvent::SpawnOk | WorkerEvent::SpawnErr => {
+                (WorkerPhase::Running, WorkerAction::Insert)
+            }
+        },
+    }
+}
+
 struct StdTimerSlot {
     fired: AtomicBool,
     waker: Mutex<Option<Waker>>,
 }
 
-struct StdTimerState {
-    entries: Mutex<BTreeMap<(Instant, u64), Arc<StdTimerSlot>>>,
-    condvar: Condvar,
-}
-
-static STD_TIMER: OnceLock<Arc<StdTimerState>> = OnceLock::new();
-static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(1);
-
-fn std_timer() -> &'static Arc<StdTimerState> {
-    STD_TIMER.get_or_init(|| {
-        let state = Arc::new(StdTimerState {
-            entries: Mutex::new(BTreeMap::new()),
-            condvar: Condvar::new(),
-        });
-        let worker = Arc::clone(&state);
-        // Spawn one shared daemon-like background thread; it sleeps on the
-        // condvar when no async timed requests are in flight.
-        let _ = std::thread::Builder::new()
-            .name("artemis-timer".to_owned())
-            .spawn(move || std_timer_loop(&worker));
-        state
-    })
-}
-
-fn std_timer_loop(state: &StdTimerState) {
-    let mut expired = Vec::new();
-    loop {
-        {
-            let mut entries = state
-                .entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            loop {
-                let Some((&(deadline, _), _)) = entries.first_key_value() else {
-                    entries = state
-                        .condvar
-                        .wait(entries)
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    continue;
-                };
-                let now = Instant::now();
-                if deadline <= now {
-                    while let Some((&(d, _), _)) = entries.first_key_value() {
-                        if d <= now {
-                            if let Some((_, slot)) = entries.pop_first() {
-                                expired.push(slot);
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    break;
-                }
-                let wait = deadline.saturating_duration_since(now);
-                let (guard, _) = state
-                    .condvar
-                    .wait_timeout(entries, wait)
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                entries = guard;
-            }
-        }
-        // Wake outside the map lock so lock ordering is strictly one-way
-        // and user wakers never run under the timer mutex.
-        for slot in expired.drain(..) {
-            slot.fired.store(true, Ordering::Release);
-            let waker = slot
+impl StdTimerSlot {
+    /// Mark the slot fired and wake its task, containing any panic.
+    ///
+    /// Wakers are user code. The one worker thread serves every built-in timer
+    /// in the process, so a panicking waker must not unwind it.
+    fn fire(self: Arc<Self>) {
+        self.fired.store(true, Ordering::Release);
+        let woken = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let waker = self
                 .waker
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take();
             if let Some(waker) = waker {
                 waker.wake();
+            }
+        }));
+        if let Err(payload) = woken {
+            // The panic hook has reported it. Leak the payload: its `Drop` is
+            // user code too and could panic again.
+            std::mem::forget(payload);
+        }
+    }
+}
+
+struct StdTimerInner {
+    worker: WorkerPhase,
+    entries: BTreeMap<(Instant, u64), Arc<StdTimerSlot>>,
+}
+
+/// Outcome of [`StdTimer::arm`].
+enum Armed {
+    /// The entry is registered and a live worker will fire it.
+    Inserted,
+    /// The deadline passed before the entry was registered.
+    Expired,
+}
+
+/// The built-in timer: a deadline queue and the worker thread that serves it.
+struct StdTimer {
+    inner: Mutex<StdTimerInner>,
+    condvar: Condvar,
+    /// Starts a thread running [`StdTimer::run`]; replaced in tests.
+    spawn: fn(&'static StdTimer) -> std::io::Result<()>,
+}
+
+static STD_TIMER: StdTimer = StdTimer::new(StdTimer::spawn_thread);
+static NEXT_TIMER_ID: AtomicU64 = AtomicU64::new(1);
+
+impl StdTimer {
+    const fn new(spawn: fn(&'static Self) -> std::io::Result<()>) -> Self {
+        Self {
+            inner: Mutex::new(StdTimerInner {
+                worker: WorkerPhase::Stopped,
+                entries: BTreeMap::new(),
+            }),
+            condvar: Condvar::new(),
+            spawn,
+        }
+    }
+
+    /// Spawn one shared daemon-like background thread; it sleeps on the
+    /// condvar when no async timed requests are in flight.
+    fn spawn_thread(&'static self) -> std::io::Result<()> {
+        std::thread::Builder::new()
+            .name("artemis-timer".to_owned())
+            .spawn(move || self.run())
+            .map(drop)
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, StdTimerInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Register `slot` to fire at `key.0`, starting the worker if needed.
+    ///
+    /// Checking the worker, spawning it and inserting the entry happen in one
+    /// critical section. A failed spawn is retried once, then returned without
+    /// inserting anything; the next call tries again.
+    fn arm(&'static self, key: (Instant, u64), slot: &Arc<StdTimerSlot>) -> std::io::Result<Armed> {
+        let mut inner = self.lock();
+        if Instant::now() >= key.0 {
+            return Ok(Armed::Expired);
+        }
+        let (_, action) = worker_transition(inner.worker, WorkerEvent::Arm);
+        match action {
+            WorkerAction::Insert => {}
+            WorkerAction::Spawn => {
+                let spawned = (self.spawn)(self).or_else(|_| (self.spawn)(self));
+                let event = match spawned {
+                    Ok(()) => WorkerEvent::SpawnOk,
+                    Err(_) => WorkerEvent::SpawnErr,
+                };
+                (inner.worker, _) = worker_transition(inner.worker, event);
+                spawned?;
+            }
+            WorkerAction::Fail => unreachable!("only SpawnErr fails"),
+        }
+        let earlier = inner
+            .entries
+            .first_key_value()
+            .is_none_or(|(&(first, _), _)| key.0 < first);
+        inner.entries.insert(key, Arc::clone(slot));
+        if earlier {
+            self.condvar.notify_one();
+        }
+        Ok(Armed::Inserted)
+    }
+
+    fn remove(&self, key: (Instant, u64)) {
+        self.lock().entries.remove(&key);
+    }
+
+    /// The worker loop. Only [`StdTimerSlot::fire`] runs user code, and it
+    /// contains panics, so `WorkerPhase::Running` stays true once set.
+    fn run(&self) -> ! {
+        let mut expired = Vec::new();
+        loop {
+            {
+                let mut inner = self.lock();
+                loop {
+                    let Some((&(deadline, _), _)) = inner.entries.first_key_value() else {
+                        inner = self
+                            .condvar
+                            .wait(inner)
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        continue;
+                    };
+                    let now = Instant::now();
+                    if deadline <= now {
+                        while let Some((&(d, _), _)) = inner.entries.first_key_value() {
+                            if d <= now {
+                                if let Some((_, slot)) = inner.entries.pop_first() {
+                                    expired.push(slot);
+                                }
+                            } else {
+                                break;
+                            }
+                        }
+                        break;
+                    }
+                    let wait = deadline.saturating_duration_since(now);
+                    let (guard, _) = self
+                        .condvar
+                        .wait_timeout(inner, wait)
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    inner = guard;
+                }
+            }
+            // Wake outside the lock so lock ordering is strictly one-way
+            // and user wakers never run under the timer mutex.
+            for slot in expired.drain(..) {
+                slot.fire();
             }
         }
     }
@@ -236,9 +376,9 @@ fn std_timer_loop(state: &StdTimerState) {
 /// Explicit lifecycle phase of [`StdSleep`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum SleepPhase {
-    /// Created, not yet inserted into `STD_TIMER.entries`.
+    /// Created, not yet inserted into the timer's `entries`.
     Unregistered,
-    /// Inserted into `STD_TIMER.entries` and waiting for its deadline.
+    /// Inserted into the timer's `entries` and waiting for its deadline.
     Armed,
     /// Completed or dropped; owns no timer entry and no stored waker.
     Done,
@@ -260,15 +400,15 @@ pub(crate) enum SleepEvent {
 /// Side effect prescribed by [`sleep_transition`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum SleepAction {
-    /// Store waker, insert into `STD_TIMER.entries`, and return `Poll::Pending`.
+    /// Store waker, insert into the timer's `entries`, and return `Poll::Pending`.
     RegisterAndPend,
     /// Update stored waker and return `Poll::Pending`.
     UpdateWakerAndPend,
     /// Clear stored waker (if armed) and return `Poll::Ready(())` without touching `entries`.
     CompleteNoRemove,
-    /// Remove from `STD_TIMER.entries`, clear stored waker, and return `Poll::Ready(())`.
+    /// Remove from the timer's `entries`, clear stored waker, and return `Poll::Ready(())`.
     RemoveAndComplete,
-    /// Remove from `STD_TIMER.entries` (if `!slot.fired`) and clear stored waker on drop.
+    /// Remove from the timer's `entries` (if `!slot.fired`) and clear stored waker on drop.
     RemoveOnDrop,
     /// No state or timer cleanup needed.
     Noop,
@@ -299,6 +439,7 @@ pub(crate) const fn sleep_transition(
 }
 
 struct StdSleep {
+    timer: &'static StdTimer,
     id: u64,
     deadline: Instant,
     slot: Arc<StdTimerSlot>,
@@ -307,7 +448,12 @@ struct StdSleep {
 
 impl StdSleep {
     fn new(deadline: Instant) -> Self {
+        Self::on(&STD_TIMER, deadline)
+    }
+
+    fn on(timer: &'static StdTimer, deadline: Instant) -> Self {
         Self {
+            timer,
             id: NEXT_TIMER_ID.fetch_add(1, Ordering::Relaxed),
             deadline,
             slot: Arc::new(StdTimerSlot {
@@ -324,10 +470,15 @@ impl StdSleep {
             .waker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        match guard.as_mut() {
-            Some(existing) => existing.clone_from(waker),
-            None => *guard = Some(waker.clone()),
-        }
+        let displaced = if guard.as_ref().is_some_and(|w| w.will_wake(waker)) {
+            None
+        } else {
+            guard.replace(waker.clone())
+        };
+        // Unlock before dropping the old waker: its `Drop` is user code, and
+        // the timer worker takes this lock to fire the slot.
+        drop(guard);
+        drop(displaced);
     }
 
     fn clear_waker(&self) {
@@ -336,18 +487,24 @@ impl StdSleep {
             .waker
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *guard = None;
+        let displaced = guard.take();
+        // Unlock before dropping the waker (see `store_waker`).
+        drop(guard);
+        drop(displaced);
     }
 
     fn remove_entry(&self) {
-        if let Some(state) = STD_TIMER.get() {
-            let mut entries = state
-                .entries
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            entries.remove(&(self.deadline, self.id));
-        }
+        self.timer.remove((self.deadline, self.id));
     }
+}
+
+/// A sleep that nothing would ever wake must not return `Poll::Pending`.
+#[cold]
+#[inline(never)]
+fn timer_unavailable(err: &std::io::Error) -> ! {
+    panic!(
+        "artemis-core: could not start the built-in timer thread, so timeouts cannot fire: {err}"
+    )
 }
 
 impl Future for StdSleep {
@@ -389,31 +546,20 @@ impl Future for StdSleep {
             }
             SleepAction::RegisterAndPend => {
                 self.store_waker(cx.waker());
-                let state = std_timer();
-                let inserted = {
-                    let mut entries = state
-                        .entries
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if Instant::now() >= self.deadline {
-                        false
-                    } else {
-                        let earlier = entries
-                            .first_key_value()
-                            .is_none_or(|(&(first, _), _)| self.deadline < first);
-                        entries.insert((self.deadline, self.id), Arc::clone(&self.slot));
-                        if earlier {
-                            state.condvar.notify_one();
-                        }
-                        true
+                match self.timer.arm((self.deadline, self.id), &self.slot) {
+                    Ok(Armed::Inserted) => {}
+                    Ok(Armed::Expired) => {
+                        let (done, _) =
+                            sleep_transition(SleepPhase::Unregistered, SleepEvent::PollExpired);
+                        self.clear_waker();
+                        self.phase = done;
+                        return Poll::Ready(());
                     }
-                };
-                if !inserted {
-                    let (done, _) =
-                        sleep_transition(SleepPhase::Unregistered, SleepEvent::PollExpired);
-                    self.clear_waker();
-                    self.phase = done;
-                    return Poll::Ready(());
+                    Err(err) => {
+                        // Still `Unregistered`: polling again retries the spawn.
+                        self.clear_waker();
+                        timer_unavailable(&err);
+                    }
                 }
                 self.phase = next;
                 // Recheck after unlocking `entries` in case the timer thread
@@ -1775,6 +1921,132 @@ mod tests {
     }
 
     #[test]
+    fn worker_transition_matches_the_spec_table() {
+        use WorkerAction as A;
+        use WorkerEvent as E;
+        use WorkerPhase as P;
+        // `WorkerTransition(p, ev)` in `spec/TimerWorker.tla`, row by row.
+        let table = [
+            (P::Stopped, E::Arm, P::Stopped, A::Spawn),
+            (P::Stopped, E::SpawnOk, P::Running, A::Insert),
+            (P::Stopped, E::SpawnErr, P::Stopped, A::Fail),
+            (P::Running, E::Arm, P::Running, A::Insert),
+            (P::Running, E::SpawnOk, P::Running, A::Insert),
+            (P::Running, E::SpawnErr, P::Running, A::Insert),
+        ];
+        for (phase, event, next, action) in table {
+            assert_eq!(worker_transition(phase, event), (next, action));
+        }
+    }
+
+    /// A waker that reports each wake on a channel, and panics if the receiver
+    /// is gone, like a channel-based executor that has shut down.
+    struct ChannelWaker(std::sync::mpsc::Sender<()>);
+
+    impl std::task::Wake for ChannelWaker {
+        fn wake(self: Arc<Self>) {
+            self.0.send(()).expect("executor is gone");
+        }
+    }
+
+    fn leak_timer(spawn: fn(&'static StdTimer) -> std::io::Result<()>) -> &'static StdTimer {
+        Box::leak(Box::new(StdTimer::new(spawn)))
+    }
+
+    #[test]
+    fn a_panicking_waker_does_not_stop_the_timer_worker() {
+        let timer = leak_timer(StdTimer::spawn_thread);
+        let deadline = Instant::now() + Duration::from_millis(500);
+        let (gone_tx, gone_rx) = std::sync::mpsc::channel();
+        let (live_tx, live_rx) = std::sync::mpsc::channel();
+        let hostile = Waker::from(Arc::new(ChannelWaker(gone_tx)));
+        let live = Waker::from(Arc::new(ChannelWaker(live_tx)));
+        drop(gone_rx);
+
+        // Same deadline, so the worker pops both in one batch, hostile first.
+        let mut first = StdSleep::on(timer, deadline);
+        let mut second = StdSleep::on(timer, deadline);
+        assert!(first.id < second.id);
+        for (sleep, waker) in [(&mut first, &hostile), (&mut second, &live)] {
+            let mut cx = Context::from_waker(waker);
+            assert!(Pin::new(sleep).poll(&mut cx).is_pending());
+        }
+        let wait = Duration::from_secs(5);
+        assert_eq!(live_rx.recv_timeout(wait), Ok(()), "rest of the batch lost");
+        assert!(first.slot.fired.load(Ordering::Acquire));
+
+        let mut later = StdSleep::on(timer, Instant::now() + Duration::from_millis(500));
+        let mut cx = Context::from_waker(&live);
+        assert!(Pin::new(&mut later).poll(&mut cx).is_pending());
+        assert_eq!(live_rx.recv_timeout(wait), Ok(()), "timer worker died");
+    }
+
+    #[test]
+    fn a_displaced_sleep_waker_is_dropped_outside_the_slot_lock() {
+        /// Counts drops that find the slot unlocked, so the timer worker
+        /// cannot be blocked by them.
+        struct ProbesSlot(Arc<StdTimerSlot>, Arc<AtomicU64>);
+        #[expect(clippy::manual_noop_waker)] // must own data, unlike `Waker::noop()`
+        impl std::task::Wake for ProbesSlot {
+            fn wake(self: Arc<Self>) {}
+        }
+        impl Drop for ProbesSlot {
+            fn drop(&mut self) {
+                if self.0.waker.try_lock().is_ok() {
+                    self.1.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+        }
+
+        let unlocked = Arc::new(AtomicU64::new(0));
+        let mut sleep = StdSleep::new(Instant::now() + Duration::from_secs(60));
+        // The second poll replaces the first waker; the drop clears the second.
+        for _ in 0..2 {
+            let probe = ProbesSlot(Arc::clone(&sleep.slot), Arc::clone(&unlocked));
+            let waker = Waker::from(Arc::new(probe));
+            let mut cx = Context::from_waker(&waker);
+            assert!(Pin::new(&mut sleep).poll(&mut cx).is_pending());
+        }
+        assert_eq!(unlocked.load(Ordering::SeqCst), 1);
+        drop(sleep);
+        assert_eq!(unlocked.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_failed_worker_spawn_is_reported_and_retried() {
+        static ATTEMPTS: AtomicU64 = AtomicU64::new(0);
+        // Refused three times: both attempts of the first poll, and the first
+        // attempt of the second poll.
+        fn flaky(timer: &'static StdTimer) -> std::io::Result<()> {
+            if ATTEMPTS.fetch_add(1, Ordering::SeqCst) < 3 {
+                return Err(std::io::Error::from(std::io::ErrorKind::WouldBlock));
+            }
+            timer.spawn_thread()
+        }
+
+        let timer = leak_timer(flaky);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let waker = Waker::from(Arc::new(ChannelWaker(tx)));
+        let mut cx = Context::from_waker(&waker);
+        let mut sleep = StdSleep::on(timer, Instant::now() + Duration::from_secs(1));
+
+        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = Pin::new(&mut sleep).poll(&mut cx);
+        }));
+        assert!(caught.is_err(), "a sleep nobody will wake must not pend");
+        assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 2);
+        assert_eq!(sleep.phase, SleepPhase::Unregistered);
+        assert!(sleep.slot.waker.lock().unwrap().is_none());
+        assert_eq!(timer.lock().worker, WorkerPhase::Stopped);
+        assert!(timer.lock().entries.is_empty());
+
+        assert!(Pin::new(&mut sleep).poll(&mut cx).is_pending());
+        assert_eq!(ATTEMPTS.load(Ordering::SeqCst), 4);
+        assert_eq!(timer.lock().worker, WorkerPhase::Running);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(5)), Ok(()));
+    }
+
+    #[test]
     fn std_sleep_cleans_up_timer_entry_when_polled_expired_before_timer_thread() {
         use std::sync::Barrier;
         use std::task::Wake;
@@ -1810,16 +2082,16 @@ mod tests {
         let mut cx = Context::from_waker(waker);
         assert!(Pin::new(&mut sleep).poll(&mut cx).is_pending());
         assert!(
-            std_timer().entries.lock().unwrap().contains_key(&key),
-            "expected registered entry in STD_TIMER.entries"
+            STD_TIMER.lock().entries.contains_key(&key),
+            "expected registered entry in the timer entries"
         );
 
         std::thread::sleep(Duration::from_millis(20));
         // Poll sees `Instant::now() >= deadline` before the timer thread pops it.
         assert_eq!(Pin::new(&mut sleep).poll(&mut cx), Poll::Ready(()));
-        let present_after_ready = std_timer().entries.lock().unwrap().contains_key(&key);
+        let present_after_ready = STD_TIMER.lock().entries.contains_key(&key);
         drop(sleep);
-        let present_after_drop = std_timer().entries.lock().unwrap().contains_key(&key);
+        let present_after_drop = STD_TIMER.lock().entries.contains_key(&key);
 
         // Resume background timer thread before asserting so we never poison/hang it on failure.
         release.wait();
@@ -1827,11 +2099,11 @@ mod tests {
 
         assert!(
             !present_after_ready,
-            "TO-4: StdSleep returning Poll::Ready must remove its entry from STD_TIMER.entries"
+            "TO-4: StdSleep returning Poll::Ready must remove its entry from the timer entries"
         );
         assert!(
             !present_after_drop,
-            "TO-4: dropping StdSleep after expired poll must not leave a dead entry in STD_TIMER.entries"
+            "TO-4: dropping StdSleep after expired poll must not leave a dead entry in the timer entries"
         );
     }
 }
