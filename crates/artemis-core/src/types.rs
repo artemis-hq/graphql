@@ -76,21 +76,45 @@ impl TypeRef {
         }
     }
 
+    /// Return the innermost named type name (alias for [`TypeRef::type_name`]).
+    #[inline]
+    pub fn named_type(&self) -> &str {
+        self.type_name()
+    }
+
     /// Return `true` if the outermost wrapper is [`TypeRef::NonNull`].
     #[inline]
     pub const fn is_non_null(&self) -> bool {
         matches!(self, Self::NonNull(_))
     }
 
-    /// Return `true` if the outermost wrapper is [`TypeRef::List`].
+    /// Return `true` if this type is a list at the top level (`[T]` or `[T]!`),
+    /// ignoring top-level nullability.
     #[inline]
     pub const fn is_list(&self) -> bool {
-        matches!(self, Self::List(_))
+        matches!(self.nullable_type(), Self::List(_))
+    }
+
+    /// Return the element type if this type is a list (`[T]` or `[T]!`),
+    /// unwrapping any top-level `NonNull` wrapper first, or `None` for a named type.
+    #[inline]
+    pub fn list_item_type(&self) -> Option<&Self> {
+        match self.nullable_type() {
+            Self::List(inner) => Some(inner),
+            Self::Named(_) | Self::NonNull(_) => None,
+        }
+    }
+
+    /// Return `true` if this type is a list (`[T]` or `[T]!`) whose element type
+    /// is non-null (`[T!]` or `[T!]!`).
+    #[inline]
+    pub fn is_list_item_non_null(&self) -> bool {
+        self.list_item_type().is_some_and(Self::is_non_null)
     }
 
     /// Unwrap one layer of `NonNull`, if present.
     #[inline]
-    pub fn nullable_type(&self) -> &Self {
+    pub const fn nullable_type(&self) -> &Self {
         match self {
             Self::NonNull(inner) => inner,
             other => other,
@@ -132,6 +156,64 @@ pub struct AppliedDirective {
     pub name: String,
     /// Raw AST arguments preserved for schema inspection / federation extensions.
     pub arguments: OrderedMap<String, Value>,
+}
+
+impl AppliedDirective {
+    /// Look up a directive argument value by name.
+    ///
+    /// Only arguments written at the application site are present: an omitted
+    /// argument returns `None` even if its definition declares a default (see
+    /// [`InputValueDef::default_value`]).
+    #[inline]
+    pub fn arg(&self, name: &str) -> Option<&Value> {
+        self.arguments.get_str(name)
+    }
+
+    /// Look up a string directive argument value by name.
+    ///
+    /// Returns `Some` only for [`Value::String`] (not [`Value::Enum`]).
+    #[inline]
+    pub fn arg_str(&self, name: &str) -> Option<&str> {
+        match self.arg(name)? {
+            Value::String(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Look up a boolean directive argument value by name.
+    #[inline]
+    pub fn arg_bool(&self, name: &str) -> Option<bool> {
+        self.arg(name).and_then(Value::as_bool)
+    }
+
+    /// Look up an integer directive argument value by name.
+    #[inline]
+    pub fn arg_int(&self, name: &str) -> Option<i64> {
+        self.arg(name).and_then(Value::as_i64)
+    }
+
+    /// Look up a numeric (`Float` or `Int`) directive argument value by name as `f64`.
+    #[inline]
+    pub fn arg_float(&self, name: &str) -> Option<f64> {
+        self.arg(name).and_then(Value::as_f64)
+    }
+
+    /// Look up an enum directive argument value by name.
+    ///
+    /// Returns `Some` only for [`Value::Enum`] (not [`Value::String`]).
+    #[inline]
+    pub fn arg_enum(&self, name: &str) -> Option<&str> {
+        match self.arg(name)? {
+            Value::Enum(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Look up a list directive argument value by name.
+    #[inline]
+    pub fn arg_list(&self, name: &str) -> Option<&[Value]> {
+        self.arg(name).and_then(Value::as_list)
+    }
 }
 
 /// Deprecation metadata parsed from `@deprecated(reason: ...)`.
@@ -447,7 +529,70 @@ impl TypeDef {
             _ => None,
         }
     }
+
+    /// Return all directives applied to this type definition.
+    #[inline]
+    pub fn directives(&self) -> &[AppliedDirective] {
+        match self {
+            Self::Scalar(t) => &t.directives,
+            Self::Object(t) => &t.directives,
+            Self::Interface(t) => &t.directives,
+            Self::Union(t) => &t.directives,
+            Self::Enum(t) => &t.directives,
+            Self::InputObject(t) => &t.directives,
+        }
+    }
 }
+
+/// Generate [`AppliedDirective`] lookup helpers on schema definition types.
+macro_rules! impl_directive_helpers {
+    ($ty:ty, |$self:ident| $slice:expr) => {
+        impl $ty {
+            /// Return the first applied directive with the given name (without `@`).
+            #[inline]
+            pub fn directive(&self, name: &str) -> Option<&AppliedDirective> {
+                let $self = self;
+                $slice.iter().find(|d| d.name == name)
+            }
+
+            /// Return an iterator over all applied directives with the given name
+            /// (without `@`), in declaration order.
+            #[inline]
+            pub fn directives_named<'a>(
+                &'a self,
+                name: &str,
+            ) -> impl Iterator<Item = &'a AppliedDirective> {
+                let $self = self;
+                $slice.iter().filter(move |d| d.name == name)
+            }
+
+            /// Return `true` if any applied directive has the given name (without `@`).
+            #[inline]
+            pub fn has_directive(&self, name: &str) -> bool {
+                self.directive(name).is_some()
+            }
+
+            /// Return `true` if any applied `@tag(name: ...)` directive matches `tag`.
+            #[inline]
+            pub fn has_tag(&self, tag: &str) -> bool {
+                self.directives_named("tag")
+                    .any(|d| d.arg_str("name") == Some(tag))
+            }
+        }
+    };
+}
+
+impl_directive_helpers!(ScalarType, |s| s.directives);
+impl_directive_helpers!(ObjectType, |s| s.directives);
+impl_directive_helpers!(InterfaceType, |s| s.directives);
+impl_directive_helpers!(UnionType, |s| s.directives);
+impl_directive_helpers!(EnumType, |s| s.directives);
+impl_directive_helpers!(EnumValueDef, |s| s.directives);
+impl_directive_helpers!(InputObjectType, |s| s.directives);
+impl_directive_helpers!(FieldDef, |s| s.directives);
+impl_directive_helpers!(InputValueDef, |s| s.directives);
+impl_directive_helpers!(DirectiveDef, |s| s.directives);
+impl_directive_helpers!(TypeDef, |s| s.directives());
 
 /// A validated, executable GraphQL schema.
 #[derive(Debug, Clone)]
@@ -678,6 +823,139 @@ impl Schema {
     /// Directives applied directly to the `schema` definition.
     pub fn applied_directives(&self) -> &[AppliedDirective] {
         &self.applied_directives
+    }
+
+    /// Return the first directive with the given name (without `@`) applied
+    /// directly to the `schema` definition or a `schema` extension.
+    #[inline]
+    pub fn applied_directive(&self, name: &str) -> Option<&AppliedDirective> {
+        self.applied_directives.iter().find(|d| d.name == name)
+    }
+
+    /// Return an iterator over all directives with the given name (without `@`)
+    /// applied directly to the `schema` definition or `schema` extensions, in
+    /// declaration order.
+    #[inline]
+    pub fn applied_directives_named<'a>(
+        &'a self,
+        name: &str,
+    ) -> impl Iterator<Item = &'a AppliedDirective> {
+        self.applied_directives
+            .iter()
+            .filter(move |d| d.name == name)
+    }
+
+    /// Return `true` if any directive with the given name (without `@`) is
+    /// applied directly to the `schema` definition or a `schema` extension.
+    #[inline]
+    pub fn has_applied_directive(&self, name: &str) -> bool {
+        self.applied_directive(name).is_some()
+    }
+
+    /// Look up an [`ObjectType`] by name.
+    ///
+    /// Returns `None` if no type with `name` exists or if it is not an object type.
+    #[inline]
+    pub fn object_type(&self, name: &str) -> Option<&ObjectType> {
+        self.type_def(name).and_then(TypeDef::as_object)
+    }
+
+    /// Look up an [`InterfaceType`] by name.
+    ///
+    /// Returns `None` if no type with `name` exists or if it is not an interface type.
+    #[inline]
+    pub fn interface_type(&self, name: &str) -> Option<&InterfaceType> {
+        self.type_def(name).and_then(TypeDef::as_interface)
+    }
+
+    /// Look up a [`UnionType`] by name.
+    ///
+    /// Returns `None` if no type with `name` exists or if it is not a union type.
+    #[inline]
+    pub fn union_type(&self, name: &str) -> Option<&UnionType> {
+        self.type_def(name).and_then(TypeDef::as_union)
+    }
+
+    /// Return an iterator over all concrete [`ObjectType`]s implementing the
+    /// named interface, in declaration order.
+    ///
+    /// Returns an empty iterator if `interface_name` does not exist or is not an
+    /// [`InterfaceType`] (for example, if it is a union or object type).
+    #[inline]
+    pub fn implementors_of<'a>(
+        &'a self,
+        interface_name: &str,
+    ) -> impl Iterator<Item = &'a ObjectType> + use<'a> {
+        let names = if self.interface_type(interface_name).is_some() {
+            self.possible_types(interface_name)
+        } else {
+            &[]
+        };
+        names.iter().filter_map(|name| self.object_type(name))
+    }
+
+    /// Return an iterator over all concrete [`ObjectType`]s belonging to
+    /// `abstract_type` (either an interface or a union), in declaration order.
+    ///
+    /// Returns an empty iterator if `abstract_type` does not exist, is not an
+    /// abstract type, or has no concrete object types.
+    #[inline]
+    pub fn possible_object_types<'a>(
+        &'a self,
+        abstract_type: &str,
+    ) -> impl Iterator<Item = &'a ObjectType> + use<'a> {
+        self.possible_types(abstract_type)
+            .iter()
+            .filter_map(|name| self.object_type(name))
+    }
+
+    /// Return an iterator over all user-defined [`ObjectType`]s in declaration
+    /// order, excluding GraphQL introspection (`__*`) types.
+    ///
+    /// Note that [`Schema::types`] includes built-in introspection types.
+    #[inline]
+    pub fn object_types(&self) -> impl Iterator<Item = &ObjectType> {
+        self.types
+            .values()
+            .filter_map(TypeDef::as_object)
+            .filter(|o| !o.name.starts_with("__"))
+    }
+
+    /// Return an iterator over all [`InterfaceType`]s in declaration order.
+    #[inline]
+    pub fn interface_types(&self) -> impl Iterator<Item = &InterfaceType> {
+        self.types.values().filter_map(TypeDef::as_interface)
+    }
+
+    /// Return an iterator over all [`UnionType`]s in declaration order.
+    #[inline]
+    pub fn union_types(&self) -> impl Iterator<Item = &UnionType> {
+        self.types.values().filter_map(TypeDef::as_union)
+    }
+
+    /// Return an iterator over all user-defined [`EnumType`]s in declaration
+    /// order, excluding GraphQL introspection (`__*`) enums.
+    ///
+    /// Note that [`Schema::types`] includes built-in introspection types.
+    #[inline]
+    pub fn enum_types(&self) -> impl Iterator<Item = &EnumType> {
+        self.types
+            .values()
+            .filter_map(TypeDef::as_enum)
+            .filter(|e| !e.name.starts_with("__"))
+    }
+
+    /// Return an iterator over all [`InputObjectType`]s in declaration order.
+    #[inline]
+    pub fn input_object_types(&self) -> impl Iterator<Item = &InputObjectType> {
+        self.types.values().filter_map(TypeDef::as_input_object)
+    }
+
+    /// Return an iterator over all [`ScalarType`]s in declaration order
+    /// (including built-in GraphQL scalars).
+    #[inline]
+    pub fn scalar_types(&self) -> impl Iterator<Item = &ScalarType> {
+        self.types.values().filter_map(TypeDef::as_scalar)
     }
 
     /// Access the schema's attached [`ResolverRegistry`].

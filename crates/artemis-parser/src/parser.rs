@@ -323,6 +323,74 @@ pub fn parse_type_with_options(
     }
 }
 
+/// Parse a GraphQL field set — a selection set body without outer `{ ... }`
+/// braces (such as the `fields` argument of Federation's `@key`, `@requires`,
+/// or `@provides`).
+///
+/// This checks syntax only: aliases, arguments, directives, and fragments are
+/// accepted, even where the consumer of the field set (such as Federation)
+/// forbids them. A field set that selects nothing is always an error.
+///
+/// Spans on all returned AST nodes are 0-based byte offsets directly into
+/// `source`.
+///
+/// ```
+/// # use artemis_parser::parse_field_set;
+/// let set = parse_field_set("id profile { profileId }").unwrap();
+/// assert_eq!(set.selections.len(), 2);
+/// assert!(parse_field_set("").is_err());
+/// ```
+pub fn parse_field_set(source: &str) -> Result<SelectionSet, Vec<ParseError>> {
+    parse_field_set_with_options(source, ParseOptions::default())
+}
+
+/// Parse a GraphQL field set (a selection set body without outer `{ ... }`
+/// braces) with explicit [`ParseOptions`].
+///
+/// The top-level selections are at depth 0, so
+/// [`ParseOptions::max_nesting_depth`] counts only the braces written in
+/// `source`. [`ParseOptions::allow_empty_selection_sets`] applies to nested
+/// selection sets; an empty `source` is rejected either way.
+///
+/// Spans on all returned AST nodes are 0-based byte offsets directly into
+/// `source`.
+pub fn parse_field_set_with_options(
+    source: &str,
+    options: ParseOptions,
+) -> Result<SelectionSet, Vec<ParseError>> {
+    if let Err(err) = check_source_length(source, options) {
+        return Err(vec![err]);
+    }
+
+    let mut parser = Parser::new(source, options);
+    if parser.at(TokenKind::Eof) {
+        if parser.diag.is_empty() {
+            parser.push_error(
+                ParseErrorKind::UnexpectedEof,
+                "expected a field selection, found <EOF>",
+                parser.current.span(),
+            );
+        }
+        return Err(parser.diag.into_vec());
+    }
+
+    let selections = parser.parse_selection_set_items();
+    if !parser.at(TokenKind::Eof) {
+        let tok = parser.current;
+        parser.error_unexpected(tok, "end of input");
+    }
+
+    if !parser.diag.is_empty() {
+        return Err(parser.diag.into_vec());
+    }
+
+    let span = match (selections.first(), selections.last()) {
+        (Some(first), Some(last)) => first.span().merge(last.span()),
+        _ => Span::empty(0),
+    };
+    Ok(SelectionSet { selections, span })
+}
+
 fn check_source_length(source: &str, options: ParseOptions) -> Result<(), ParseError> {
     if source.len() > u32::MAX as usize {
         return Err(ParseError::new(

@@ -2,6 +2,7 @@
 
 mod conformance;
 mod error_budget;
+mod field_set;
 mod graphql_lexer;
 mod graphql_parser;
 mod implicit_states;
