@@ -236,16 +236,23 @@ impl http_body::Body for MultipartBody {
         if this.stage != Stage::Streaming {
             return Poll::Ready(None);
         }
-        // The shutdown signal first, as the event stream does: a response
-        // whose work never finishes still ends.
-        if this.shutdown.poll_triggered(cx) {
+        // Check shutdown first (one relaxed atomic load when armed) so a
+        // response whose work never finishes still ends. Only register a
+        // `Notify` waiter when actually parking (`Poll::Pending`).
+        if this.shutdown.is_triggered() {
             let data = this.on(Event::Shutdown, None);
             return Poll::Ready(data.map(|bytes| Ok(Frame::data(bytes))));
         }
         let data = match this.poll_payload(cx) {
             Poll::Ready(Some(payload)) => this.on(Event::Payload, Some(&payload)),
             Poll::Ready(None) => this.on(Event::Ended, None),
-            Poll::Pending => return Poll::Pending,
+            Poll::Pending => {
+                if this.shutdown.poll_triggered(cx) {
+                    this.on(Event::Shutdown, None)
+                } else {
+                    return Poll::Pending;
+                }
+            }
         };
         Poll::Ready(data.map(|bytes| Ok(Frame::data(bytes))))
     }
@@ -402,5 +409,36 @@ mod tests {
         assert!(big_frame.len() > FRAME_SLAB_MAX_RETAIN);
         assert!((frame_buf.hint() as usize) <= FRAME_SLAB_MAX_RETAIN);
         assert!(frame_buf.capacity() <= FRAME_SLAB_MAX_RETAIN);
+    }
+
+    #[tokio::test]
+    async fn shutdown_ends_always_ready_multipart_stream_and_drains() {
+        use artemis_core::Value;
+        use http_body_util::BodyExt;
+
+        use crate::Shutdown;
+
+        struct AlwaysReady;
+        impl Stream for AlwaysReady {
+            type Item = GraphQLResponseBody;
+            fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                Poll::Ready(Some(GraphQLResponseBody::new(
+                    Some(Value::object([("n", Value::from(1))])),
+                    vec![],
+                )))
+            }
+        }
+
+        let shutdown = Shutdown::new();
+        let resp = response(ResponseStream::new(AlwaysReady), Some(&shutdown));
+        let mut body = resp.into_body();
+        let first = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert!(first.ends_with(b"{\"data\":{\"n\":1}}"));
+        shutdown.trigger();
+        let close = body.frame().await.unwrap().unwrap().into_data().unwrap();
+        assert_eq!(&close[..], CLOSE);
+        assert!(body.frame().await.is_none());
+        drop(body);
+        assert!(shutdown.is_drained());
     }
 }

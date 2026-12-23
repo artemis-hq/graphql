@@ -254,27 +254,28 @@ impl http_body::Body for EventStreamBody {
         let this = &mut *self;
         let data = match this.stage {
             Stage::Done | Stage::Aborted => return Poll::Ready(None),
-            Stage::Opening => {
-                if let KeepAlive::Pending(period) = this.keep_alive {
-                    let mut interval = tokio::time::interval_at(Instant::now() + period, period);
-                    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
-                    this.keep_alive = KeepAlive::Active(Box::new(interval));
-                }
-                this.on(Event::Polled, None)
-            }
-            Stage::Streaming if this.shutdown.poll_triggered(cx) => this.on(Event::Shutdown, None),
+            Stage::Opening => this.on(Event::Polled, None),
+            Stage::Streaming if this.shutdown.is_triggered() => this.on(Event::Shutdown, None),
             Stage::Streaming => match this.poll_response(cx) {
                 Poll::Ready(Some(response)) => this.on(Event::Response, Some(&response)),
                 Poll::Ready(None) => this.on(Event::Ended, None),
                 Poll::Pending => {
-                    let tick = match &mut this.keep_alive {
-                        KeepAlive::Active(interval) => interval.poll_tick(cx).is_ready(),
-                        KeepAlive::Off | KeepAlive::Pending(_) => false,
-                    };
-                    if !tick {
-                        return Poll::Pending;
+                    if this.shutdown.poll_triggered(cx) {
+                        this.on(Event::Shutdown, None)
+                    } else {
+                        let tick = match &mut this.keep_alive {
+                            KeepAlive::Off => false,
+                            KeepAlive::Pending(period) => {
+                                let period = *period;
+                                arm_keep_alive(&mut this.keep_alive, period, cx)
+                            }
+                            KeepAlive::Active(interval) => interval.poll_tick(cx).is_ready(),
+                        };
+                        if !tick {
+                            return Poll::Pending;
+                        }
+                        this.on(Event::KeepAlive, None)
                     }
-                    this.on(Event::KeepAlive, None)
                 }
             },
         };
@@ -295,6 +296,17 @@ impl Drop for EventStreamBody {
         }
         self.frame_buf.release();
     }
+}
+
+/// Cold first-park path: arm the SSE keep-alive interval on the first
+/// `Poll::Pending` so non-parking streams never allocate a `tokio::time::Interval`.
+#[cold]
+fn arm_keep_alive(keep_alive: &mut KeepAlive, period: Duration, cx: &mut Context<'_>) -> bool {
+    let mut interval = Box::new(tokio::time::interval_at(Instant::now() + period, period));
+    interval.set_missed_tick_behavior(MissedTickBehavior::Delay);
+    let ready = interval.poll_tick(cx).is_ready();
+    *keep_alive = KeepAlive::Active(interval);
+    ready
 }
 
 /// The `200 text/event-stream` response for `stream`, with a `:` comment
@@ -391,5 +403,92 @@ mod tests {
         assert!(big_frame.len() > FRAME_SLAB_MAX_RETAIN);
         assert!((frame_buf.hint() as usize) <= FRAME_SLAB_MAX_RETAIN);
         assert!(frame_buf.capacity() <= FRAME_SLAB_MAX_RETAIN);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn lazy_keep_alive_and_shutdown_on_ready_stream() {
+        use artemis_core::Value;
+        use http_body_util::BodyExt;
+
+        use crate::Shutdown;
+
+        struct AlwaysReady;
+        impl Stream for AlwaysReady {
+            type Item = GraphQLResponseBody;
+            fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                Poll::Ready(Some(GraphQLResponseBody::new(
+                    Some(Value::object([("n", Value::from(1))])),
+                    vec![],
+                )))
+            }
+        }
+
+        struct OnceThenPending(bool);
+        impl Stream for OnceThenPending {
+            type Item = GraphQLResponseBody;
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                if self.0 {
+                    Poll::Pending
+                } else {
+                    self.0 = true;
+                    Poll::Ready(Some(GraphQLResponseBody::new(
+                        Some(Value::object([("n", Value::from(1))])),
+                        vec![],
+                    )))
+                }
+            }
+        }
+
+        // 1. Always-ready stream with shutdown + keep-alive: triggering
+        // shutdown before ever parking still terminates with `complete`.
+        let shutdown = Shutdown::new();
+        let resp = response(
+            ResponseStream::new(AlwaysReady),
+            Some(Duration::from_secs(12)),
+            Some(&shutdown),
+        );
+        let mut body = resp.into_body();
+        assert_eq!(
+            body.frame().await.unwrap().unwrap().into_data().unwrap(),
+            &b":\n\n"[..]
+        );
+        assert_eq!(
+            body.frame().await.unwrap().unwrap().into_data().unwrap(),
+            &b"event: next\ndata: {\"data\":{\"n\":1}}\n\n"[..]
+        );
+        shutdown.trigger();
+        assert_eq!(
+            body.frame().await.unwrap().unwrap().into_data().unwrap(),
+            &b"event: complete\ndata:\n\n"[..]
+        );
+        assert!(body.frame().await.is_none());
+        drop(body);
+        assert!(shutdown.is_drained());
+
+        // 2. Stream yielding one immediate item then going idle lazily arms
+        // the keep-alive interval on first Pending and emits `:\n\n` after period.
+        let resp = response(
+            ResponseStream::new(OnceThenPending(false)),
+            Some(Duration::from_secs(5)),
+            None,
+        );
+        let mut body = resp.into_body();
+        let start = Instant::now();
+        assert_eq!(
+            body.frame().await.unwrap().unwrap().into_data().unwrap(),
+            &b":\n\n"[..]
+        );
+        assert_eq!(
+            body.frame().await.unwrap().unwrap().into_data().unwrap(),
+            &b"event: next\ndata: {\"data\":{\"n\":1}}\n\n"[..]
+        );
+        assert_eq!(
+            body.frame().await.unwrap().unwrap().into_data().unwrap(),
+            &b":\n\n"[..]
+        );
+        assert_eq!(start.elapsed(), Duration::from_secs(5));
     }
 }
