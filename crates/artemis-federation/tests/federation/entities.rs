@@ -1050,3 +1050,140 @@ fn entity_context_selection_set_lookahead_on_entities() {
         )
     );
 }
+
+#[test]
+fn entity_resolver_registry_and_default_entity_resolver() {
+    use artemis_federation::{EntityResolverRegistry, SyncEntityResolver};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        type Query { ping: Boolean }
+        type A @key(fields: "id") { id: ID! via: String! }
+        type B @key(fields: "id") { id: ID! via: String! }
+        type C @key(fields: "id") { id: ID! via: String! }
+    "#;
+
+    let mut reg = EntityResolverRegistry::new();
+    assert!(reg.is_empty());
+    reg.set_default(SyncEntityResolver(
+        |ctx: EntityContext<'_>, rep: Representation| {
+            let mut fields = rep.into_fields();
+            fields.insert(
+                "via".to_owned(),
+                Value::from(format!("default:{}", ctx.type_name)),
+            );
+            Ok(Value::Object(fields))
+        },
+    ));
+    assert!(!reg.is_empty());
+    assert!(reg.default_resolver().is_some());
+    assert_eq!(reg.len(), 0);
+    assert!(reg.get("A").is_some());
+    let debug = format!("{reg:?}");
+    assert!(debug.contains("has_default: true"), "{debug}");
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_ref = Arc::clone(&calls);
+    let sg = SubgraphBuilder::new()
+        .add_sdl(sdl)
+        .require_entity_resolvers(true)
+        .default_entity_resolver(SyncEntityResolver(
+            move |ctx: EntityContext<'_>, rep: Representation| {
+                calls_ref.fetch_add(1, Ordering::Relaxed);
+                let mut fields = rep.into_fields();
+                fields.insert(
+                    "via".to_owned(),
+                    Value::from(format!("default:{}", ctx.type_name)),
+                );
+                Ok(Value::Object(fields))
+            },
+        ))
+        .sync_entity_resolver("B", |_ctx, rep| {
+            let mut fields = rep.into_fields();
+            fields.insert("via".to_owned(), Value::from("override:B"));
+            Ok(Value::Object(fields))
+        })
+        .build()
+        .expect("default entity resolver satisfies require_entity_resolvers");
+
+    let q = r"query($representations: [_Any!]!) {
+        _entities(representations: $representations) {
+            __typename
+            ... on A { id via }
+            ... on B { id via }
+            ... on C { id via }
+        }
+    }";
+    let vars = r#"[
+        { __typename: "A", id: "1" },
+        { __typename: "B", id: "2" },
+        { __typename: "C", id: "3" }
+    ]"#;
+    assert_eq!(
+        run_ok(sg.schema(), q, Some(&reps(vars))),
+        r#"{"_entities":[{"__typename":"A","id":"1","via":"default:A"},{"__typename":"B","id":"2","via":"override:B"},{"__typename":"C","id":"3","via":"default:C"}]}"#
+    );
+    assert_eq!(calls.load(Ordering::Relaxed), 2);
+}
+
+#[test]
+fn subgraph_entity_resolver_for_types() {
+    use artemis_federation::SyncEntityResolver;
+
+    let sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        type Query { ping: Boolean }
+        type A @key(fields: "id") { id: ID! via: String! }
+        type B @key(fields: "id") { id: ID! via: String! }
+        type C @key(fields: "id") { id: ID! via: String! }
+    "#;
+    let q = r"query($representations: [_Any!]!) {
+        _entities(representations: $representations) {
+            __typename
+            ... on A { id via }
+            ... on B { id via }
+            ... on C { id via }
+        }
+    }";
+    let vars = r#"[
+        { __typename: "A", id: "1" },
+        { __typename: "B", id: "2" },
+        { __typename: "C", id: "3" }
+    ]"#;
+
+    let shared = Arc::new(SyncEntityResolver(
+        |ctx: EntityContext<'_>, rep: Representation| {
+            let mut fields = rep.into_fields();
+            fields.insert(
+                "via".to_owned(),
+                Value::from(format!("shared:{}", ctx.type_name)),
+            );
+            Ok(Value::Object(fields))
+        },
+    ));
+    let err = SubgraphBuilder::new()
+        .add_sdl(sdl)
+        .require_entity_resolvers(true)
+        .entity_resolver_for_types(["A", "B"], Arc::clone(&shared))
+        .build()
+        .unwrap_err();
+    assert_eq!(err.diagnostics.len(), 1, "{err}");
+    assert!(err.diagnostics[0].message.contains("\"C\""), "{err}");
+
+    let sg2 = SubgraphBuilder::new()
+        .add_sdl(sdl)
+        .require_entity_resolvers(true)
+        .entity_resolver_for_types(["A", "B"], shared)
+        .sync_entity_resolver("C", |_ctx, rep| {
+            let mut fields = rep.into_fields();
+            fields.insert("via".to_owned(), Value::from("single:C"));
+            Ok(Value::Object(fields))
+        })
+        .build()
+        .expect("all types covered");
+    assert_eq!(
+        run_ok(sg2.schema(), q, Some(&reps(vars))),
+        r#"{"_entities":[{"__typename":"A","id":"1","via":"shared:A"},{"__typename":"B","id":"2","via":"shared:B"},{"__typename":"C","id":"3","via":"single:C"}]}"#
+    );
+}

@@ -39,8 +39,8 @@ use crate::value::FromValue;
 use super::Requirements;
 use super::{
     EntityFactory, EntityMake, EntityRegistration, FieldRegistration, LoaderEntityFactory,
-    PlainEntity, ScalarRegistration, ScalarRegistrationMode, ServerBuilder, SubscribeRegistration,
-    Target,
+    MultiEntityRegistration, PlainEntity, ScalarRegistration, ScalarRegistrationMode,
+    ServerBuilder, SubscribeRegistration, Target,
 };
 
 impl ServerBuilder {
@@ -702,6 +702,46 @@ impl ServerBuilder {
         R: IntoEntityResolver<M>,
     {
         self.push_built_entity(type_name, resolver.into_built(marker::Token(())))
+    }
+
+    /// Register one shared trait-based entity resolver (any
+    /// `artemis-federation` [`EntityResolver`] or
+    /// [`crate::AsyncEntityResolver`]) for every entity type in `types`.
+    ///
+    /// The resolver is instantiated once and shared by `Arc` across all listed
+    /// entity types; registering the same type twice fails
+    /// [`ServerBuilder::build`] with [`DiagnosticCode::DuplicateEntityResolver`].
+    pub fn entity_resolver_for_types<I, S, R, M>(mut self, types: I, resolver: R) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+        M: marker::Sealed,
+        R: IntoEntityResolver<M>,
+    {
+        let type_names: Vec<String> = types.into_iter().map(Into::into).collect();
+        self.multi_entities.push(MultiEntityRegistration {
+            type_names,
+            make: resolver.into_built(marker::Token(())).make,
+        });
+        self
+    }
+
+    /// Register a fallback default entity resolver (any `artemis-federation`
+    /// [`EntityResolver`] or [`crate::AsyncEntityResolver`]) used for any
+    /// resolvable entity type without an explicit per-type registration.
+    ///
+    /// Explicit registrations always take precedence over the default resolver,
+    /// and a registered default satisfies [`Requirements::entity_resolvers`].
+    /// Registering more than one default fails [`ServerBuilder::build`] with
+    /// [`DiagnosticCode::DuplicateEntityResolver`].
+    pub fn default_entity_resolver<R, M>(mut self, resolver: R) -> Self
+    where
+        M: marker::Sealed,
+        R: IntoEntityResolver<M>,
+    {
+        self.default_entities
+            .push(resolver.into_built(marker::Token(())).make);
+        self
     }
 
     /// Register an async batch entity resolver: one call per request with

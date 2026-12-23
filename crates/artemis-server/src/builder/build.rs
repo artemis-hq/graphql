@@ -119,10 +119,22 @@ impl ServerBuilder {
                 registry,
                 keep_scalars: masks.scalars,
                 keep_entities: masks.entities,
+                keep_multi_entities: masks.multi_entities,
+                keep_default_entity: masks.keep_default_entity,
             },
             &shared,
             &mut diags,
         );
+
+        if let (Some(built_schema), Some(registered)) = (built.as_ref(), masks.filtered.as_ref()) {
+            super::verify::verify_filtered_requirements(
+                &self.requirements,
+                built_schema.schema(),
+                built_schema.federation_metadata(),
+                registered,
+                &mut diags,
+            );
+        }
 
         // 5. Directive wiring: a name is only reported unknown when the
         //    stage knows every directive the schema declares.
@@ -232,6 +244,8 @@ impl ServerBuilder {
             registry,
             keep_scalars,
             keep_entities,
+            keep_multi_entities,
+            keep_default_entity,
         } = inputs;
         let mut built: Option<BuiltSchema> = None;
         if stage == Stage::Linked {
@@ -259,6 +273,26 @@ impl ServerBuilder {
                 if kept {
                     sb = sb.entity_resolver_impl(reg.type_name, reg.make.make(shared));
                 }
+            }
+            for (group, group_keep) in std::mem::take(&mut self.multi_entities)
+                .into_iter()
+                .zip(keep_multi_entities)
+            {
+                if group_keep.iter().any(|&k| k) {
+                    let resolver = group.make.make(shared);
+                    for (type_name, kept) in group.type_names.into_iter().zip(group_keep) {
+                        if kept {
+                            sb = sb.entity_resolver_impl(type_name, Arc::clone(&resolver));
+                        }
+                    }
+                }
+            }
+            if keep_default_entity
+                && let Some(default_make) = std::mem::take(&mut self.default_entities)
+                    .into_iter()
+                    .next()
+            {
+                sb = sb.default_entity_resolver(default_make.make(shared));
             }
             match sb.build() {
                 Ok(subgraph) => {
@@ -506,6 +540,8 @@ struct SchemaBuildInputs {
     registry: ResolverRegistry,
     keep_scalars: Vec<bool>,
     keep_entities: Vec<bool>,
+    keep_multi_entities: Vec<Vec<bool>>,
+    keep_default_entity: bool,
 }
 
 /// Stage 1: parse every user and default SDL source (AST sources pass through

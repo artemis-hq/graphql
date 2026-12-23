@@ -147,22 +147,22 @@ mod value;
 #[cfg(feature = "serde-json")]
 pub use artemis_core::JsonConversionError;
 pub use artemis_core::{
-    APOLLO_MANIFEST_FORMAT, APOLLO_MANIFEST_VERSION, APQ_VERSION, ApqConfig,
+    APOLLO_MANIFEST_FORMAT, APOLLO_MANIFEST_VERSION, APQ_VERSION, AppliedDirective, ApqConfig,
     CACHE_CONTROL_DIRECTIVE_NAME, CACHE_CONTROL_DIRECTIVE_SDL, CACHE_CONTROL_EXTENSION_KEY,
     CACHE_CONTROL_HEADER_NAME, CacheControlInstrumentation, CacheControlOptions, CacheControlScope,
     CacheHint, CachePolicy, Cancellation, CancelledFuture, DEFAULT_DOCUMENT_CACHE_MAX_BYTES,
     DEFAULT_DOCUMENT_CACHE_MAX_DOCUMENT_BYTES, DEFAULT_DOCUMENT_CACHE_MAX_ENTRIES,
     DEFAULT_MAX_COMMENTS, DEFAULT_MAX_DEPTH, DEFAULT_MAX_SOURCE_LENGTH, DEFAULT_MAX_TOKENS,
     DEFAULT_PARSE_OPTIONS, DocumentCache, DocumentCacheConfig, DocumentCacheObserver,
-    DocumentCacheStats, DocumentKey, FieldError, HeaderOp, LocalContext, LocalContextTree,
-    LocalContextUpdate, ManifestError, ManifestOperation, ObjectField, OperationManifest,
-    OperationStore, OperationTypes, OrderedMap, ParseOptions, PathSegment, PersistedOperations,
-    RequestOutcome, ResolvedValue, ResponseHeader, ResponseHeaderSink, ResponseHeaders,
-    ResponseHeadersHandle, ScalarCoercer, SchemaValidationOptions, SelectedField,
-    SelectionSetLookahead, Sha256, StoredOperation, Timer, TrustedOperationsConfig, TypedObject,
-    Value, is_timeout_response, persisted_query_not_found_response,
-    persisted_query_not_supported_response, request_timeout_error, request_timeout_response,
-    sha256, sha256_hex,
+    DocumentCacheStats, DocumentKey, FieldDef, FieldError, HeaderOp, LocalContext,
+    LocalContextTree, LocalContextUpdate, ManifestError, ManifestOperation, ObjectField,
+    ObjectType, OperationManifest, OperationStore, OperationTypes, OrderedMap, ParseOptions,
+    PathSegment, PersistedOperations, RequestOutcome, ResolvedValue, ResponseHeader,
+    ResponseHeaderSink, ResponseHeaders, ResponseHeadersHandle, ScalarCoercer, Schema,
+    SchemaValidationOptions, SelectedField, SelectionSetLookahead, Sha256, StoredOperation, Timer,
+    TrustedOperationsConfig, TypeDef, TypeRef, TypedObject, Value, is_timeout_response,
+    persisted_query_not_found_response, persisted_query_not_supported_response,
+    request_timeout_error, request_timeout_response, sha256, sha256_hex,
 };
 pub use artemis_federation::{
     FEDERATED_TRACING_EXTENSION_KEY, FEDERATED_TRACING_HEADER_NAME, FEDERATED_TRACING_HEADER_VALUE,
@@ -170,7 +170,7 @@ pub use artemis_federation::{
     FederatedTracingRequest, Ftv1DecodeError, Ftv1Error, Ftv1Location, Ftv1Node, Ftv1NodeId,
     Ftv1Timestamp, Ftv1Trace, Representation, decode_ftv1, decode_ftv1_bytes,
 };
-pub use builder::{FederationMode, Requirements, ServerBuilder};
+pub use builder::{FederationMode, FilteredRequirements, Requirements, ServerBuilder};
 pub use context::{ContextData, Ctx, EntityCtx, FromCtx, FromEntityCtx};
 pub use diagnostics::{BuildError, Diagnostic, DiagnosticCode};
 pub use directive::{DirectiveSite, DirectiveTarget, DirectiveWiring};
