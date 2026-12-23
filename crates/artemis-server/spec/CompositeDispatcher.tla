@@ -63,6 +63,7 @@ Init ==
 StepBoth(outcome) ==
     /\ phase = "BothPending"
     /\ firstLive /\ secondLive
+    /\ Transition(phase, "PollEntered") = <<phase, "PollBoth">>
     /\ LET res == Transition(phase, outcome)
        IN /\ phase' = res[1]
           /\ firstLive' = (outcome \in {"SecondReadyFirstPending", "StillPending"})
@@ -72,6 +73,7 @@ StepBoth(outcome) ==
 StepFirst(outcome) ==
     /\ phase = "FirstPending"
     /\ firstLive /\ ~secondLive
+    /\ Transition(phase, "PollEntered") = <<phase, "PollFirst">>
     /\ LET res == Transition(phase, outcome)
        IN /\ phase' = res[1]
           /\ firstLive' = (outcome = "StillPending")
@@ -81,6 +83,7 @@ StepFirst(outcome) ==
 StepSecond(outcome) ==
     /\ phase = "SecondPending"
     /\ ~firstLive /\ secondLive
+    /\ Transition(phase, "PollEntered") = <<phase, "PollSecond">>
     /\ LET res == Transition(phase, outcome)
        IN /\ phase' = res[1]
           /\ firstLive' = FALSE
@@ -128,5 +131,10 @@ SinglePendingMatchesPhase ==
     /\ (phase = "SecondPending" => (~firstLive /\ secondLive))
     /\ (phase = "BothPending" => (firstLive /\ secondLive))
 NeverRepollsFinishedChild == trapped => (~firstLive /\ ~secondLive)
+
+\* Reachability probes: each is supposed to be reported as violated.
+ProbeFirstPending == phase /= "FirstPending"
+ProbeSecondPending == phase /= "SecondPending"
+ProbeRepollTrapped == ~trapped
 
 =============================================================================

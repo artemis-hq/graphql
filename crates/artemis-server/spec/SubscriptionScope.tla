@@ -25,9 +25,14 @@
 \*     registry: the event's data (the subscription's, with the new
 \*     `RequestScope` replacing the subscription's) and dispatcher. It is
 \*     dropped with the execution: when the event's response is produced or
-\*     the stream is dropped mid-event. Without loaders no event scope is
-\*     set and the event runs with the subscription's data (there is no
-\*     loader to load from).
+\*     the stream is dropped mid-event. Without loaders no registry is
+\*     created and the event runs with the subscription's data (there is no
+\*     server loader to load from).
+\*   - attached to the request (`Request::dispatcher`): one dispatcher for
+\*     the subscribe step, the source and every event, whose caches outlive
+\*     an event by design. It is not a `RequestScope` and is not modelled
+\*     here (CompositeDispatcher.tla models its composition with one); it
+\*     only makes `Server::subscribe` pick another `EventLoaders` variant.
 \*
 \* Since PR #34 the code creates registries lazily and skips the event scope
 \* for events artemis-core completes on its compiled plan (no resolver runs);
@@ -153,7 +158,7 @@ StartEvent(s) ==
     /\ srcLoaded' = [srcLoaded EXCEPT ![s] = FALSE]
     /\ events' = [events EXCEPT ![s] = events[s] + 1]
     /\ phase' = [phase EXCEPT ![s] = "executing"]
-    /\ IF hasLoaders   \* event_scope is set exactly when the server has loaders
+    /\ IF hasLoaders   \* a registry is created exactly when the server has loaders
        THEN /\ evReg' = [evReg EXCEPT ![s] = nextReg]
             /\ alive' = alive \cup {nextReg}
             /\ nextReg' = nextReg + 1

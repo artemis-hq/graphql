@@ -5,9 +5,10 @@ use std::time::{Duration, Instant};
 
 use artemis_core::persisted::ServerPersistedResolution;
 use artemis_core::{
-    BatchDispatcher, DocumentCache, ExecutionRequest, ExecutionResponse, Instrumentation,
-    LocalContext, OperationTypes, OrderedMap, ParseOptions, PersistedOperations, RequestData,
-    Schema, TimeoutBudget, Timer, Value, execute, request_timeout_response, resolve_timeout,
+    BatchDispatcher, DocumentCache, EventScope, ExecutionRequest, ExecutionResponse,
+    Instrumentation, LocalContext, OperationTypes, OrderedMap, ParseOptions, PersistedOperations,
+    RequestData, Schema, TimeoutBudget, Timer, Value, execute, request_timeout_response,
+    resolve_timeout,
 };
 use artemis_dataloader::LoaderRegistry;
 use artemis_federation::{Subgraph, SubgraphMetadata};
@@ -19,7 +20,7 @@ use crate::context::{Shared, thread_inst_stripe};
 use crate::error::ErrorPolicy;
 use crate::pipeline::{Pipeline, Route};
 use crate::scope::{RequestScope, ScopeStorage, acquire_scope, run_scoped};
-use crate::subscription::{ResponseStream, ServerSchema};
+use crate::subscription::{EventLoaders, ResponseStream, ServerSchema};
 use crate::value::IntoValue;
 
 /// The response to a [`Request`]: `artemis-core`'s spec-shaped execution
@@ -249,6 +250,9 @@ impl Request {
     /// dataloaders, both dispatchers are composed and dispatched concurrently
     /// in the same wave; when only one is present, zero extra indirection is
     /// added.
+    ///
+    /// For a subscription, the attached dispatcher is shared by the subscribe
+    /// step and every event (see [`Server::subscribe`]).
     pub fn dispatcher(mut self, dispatcher: Arc<dyn BatchDispatcher>) -> Self {
         crate::composite::attach_dispatcher(&mut self.dispatcher, dispatcher);
         self
@@ -264,6 +268,13 @@ impl Request {
     /// dispatcher or server-registered loaders via
     /// [`crate::CompositeDispatcher`]; assigning directly to the public
     /// `dispatcher` field replaces or clears it).
+    ///
+    /// Request data holds one value per type: attaching a second registry
+    /// makes `ctx.data::<LoaderRegistry>()` return the second, while the first
+    /// is still dispatched for loaders already taken from it. In a
+    /// subscription the registry, caches included, is shared by every event
+    /// (see [`Server::subscribe`]); register loaders on the
+    /// [`ServerBuilder`] for fresh ones per event.
     pub fn loader_registry(mut self, registry: Arc<LoaderRegistry>) -> Self {
         crate::composite::attach_dispatcher(
             &mut self.dispatcher,
@@ -509,7 +520,11 @@ impl Server {
     /// while the stream waits for the source). Every
     /// event is executed in a fresh request scope: new dataloaders (so loads
     /// batch within the event and nothing is served from an earlier event's
-    /// cache), the subscription's data and extensions. A source item that is
+    /// cache), the subscription's data and extensions. A dispatcher or
+    /// registry attached to the request ([`Request::dispatcher`],
+    /// [`Request::loader_registry`]) is not recreated: it serves the
+    /// subscribe step, the source and every event, so a registry's loaders
+    /// keep their caches from one event to the next. A source item that is
     /// an error ends the stream with one response carrying it.
     ///
     /// Dropping (or [closing](artemis_core::ResponseStream::close)) the
@@ -544,22 +559,20 @@ impl Server {
     /// ```
     #[allow(clippy::result_large_err)] // the request error is the response itself
     pub async fn subscribe(&self, request: Request) -> Result<ResponseStream, Response> {
-        let extra_dispatcher = request.dispatcher.clone();
+        let event_scope: Option<Arc<dyn EventScope>> =
+            match (&self.inner.event_loaders, &request.dispatcher) {
+                (Some(shared), None) => Some(Arc::clone(shared)),
+                (Some(_), Some(attached)) => Some(Arc::new(EventLoaders::PerEventAndAttached {
+                    server_id: self.inner.shared.server_id,
+                    attached: Arc::clone(attached),
+                })),
+                (None, Some(attached)) => Some(Arc::new(EventLoaders::Attached {
+                    attached: Arc::clone(attached),
+                })),
+                (None, None) => None,
+            };
         let mut exec = self.execution_request(request);
-        match (&self.inner.event_loaders, extra_dispatcher) {
-            (Some(_), Some(extra)) => {
-                exec.event_scope = Some(Arc::new(
-                    crate::subscription::EventLoaders::with_extra_dispatcher(
-                        self.inner.shared.server_id,
-                        extra,
-                    ),
-                ));
-            }
-            (Some(scope), None) => {
-                exec.event_scope = Some(Arc::clone(scope));
-            }
-            (None, _) => {}
-        }
+        exec.event_scope = event_scope;
         artemis_core::subscribe(ServerSchema(Arc::clone(&self.inner)), exec).await
     }
 

@@ -782,3 +782,174 @@ fn subscription_combines_per_event_context_loader_and_request_registry() {
         vec![("subreg".to_owned(), vec![1])]
     );
 }
+
+/// A request-attached dispatcher that, like the server's own lazy scope, only
+/// reports itself active once a resolver has taken its loader.
+struct LazilyActiveDispatcher {
+    registry: LoaderRegistry,
+    active: AtomicBool,
+}
+
+impl LazilyActiveDispatcher {
+    fn loader(&self) -> DataLoader<RegistryLoader> {
+        self.active.store(true, Ordering::SeqCst);
+        self.registry.get::<RegistryLoader>().expect("reg").clone()
+    }
+}
+
+impl BatchDispatcher for LazilyActiveDispatcher {
+    fn has_pending(&self) -> bool {
+        self.registry.has_pending()
+    }
+
+    fn dispatch(&self) -> BoxFuture<'_, usize> {
+        Box::pin(self.registry.dispatch_all())
+    }
+
+    fn is_active(&self) -> bool {
+        self.active.load(Ordering::SeqCst)
+    }
+}
+
+/// `is_active()` only decides whether the *source* is driven: a dispatcher
+/// still inactive when the subscribe step returns must keep driving events,
+/// whether or not the server registers loaders of its own.
+#[test]
+fn subscription_events_keep_a_dispatcher_that_was_inactive_at_subscribe_time() {
+    for server_has_loaders in [false, true] {
+        let scope_log: BatchLog = Arc::default();
+        let reg_log: BatchLog = Arc::default();
+        let mut builder = Server::builder()
+            .sdl(
+                "type Query { ok: Boolean } \
+                 type Subscription { tick: Tick! } \
+                 type Tick { reg: String! }",
+            )
+            .query("ok", |_| Ok(true))
+            .subscription("tick", |_| {
+                Ok(stream::iter(
+                    [1, 2].map(|id| Value::object([("id", Value::Int(id))])),
+                ))
+            })
+            .resolver("Tick", "reg", |ctx| {
+                let id: i64 = ctx.parent_field("id")?;
+                let loader = ctx.data::<LazilyActiveDispatcher>()?.loader();
+                Ok(async move { loader.load(id).await?.ok_or_else(missing) })
+            });
+        if server_has_loaders {
+            builder = builder.loader(TaggedLoader {
+                tag: "srv".to_owned(),
+                log: Arc::clone(&scope_log),
+            });
+        }
+        let server = builder.build().expect("server");
+
+        let lazy = Arc::new(LazilyActiveDispatcher {
+            registry: LoaderRegistry::new().loader(DataLoader::new(RegistryLoader {
+                prefix: "lazy".to_owned(),
+                log: Arc::clone(&reg_log),
+            })),
+            active: AtomicBool::new(false),
+        });
+        let mut req = Request::new("subscription { tick { reg } }")
+            .dispatcher(Arc::clone(&lazy) as Arc<dyn BatchDispatcher>);
+        req.data.insert_arc(lazy);
+
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let mut subscribe = Box::pin(server.subscribe(req));
+        let Poll::Ready(Ok(mut events)) = subscribe.as_mut().poll(&mut cx) else {
+            panic!("subscribe resolver is synchronous");
+        };
+        for expected in ["lazy:1", "lazy:2"] {
+            // Every loader is ready at once, so one poll must finish the event;
+            // `Pending` means nothing drives the attached dispatcher.
+            let next = std::pin::pin!(events.next()).poll(&mut cx);
+            let Poll::Ready(Some(event)) = next else {
+                panic!("event stalled (server_has_loaders: {server_has_loaders})");
+            };
+            assert_eq!(
+                event.to_json_string(),
+                format!(r#"{{"data":{{"tick":{{"reg":"{expected}"}}}}}}"#)
+            );
+        }
+        assert_eq!(
+            *reg_log.lock().unwrap(),
+            vec![("lazy".to_owned(), vec![1]), ("lazy".to_owned(), vec![2])]
+        );
+        assert!(scope_log.lock().unwrap().is_empty());
+    }
+}
+
+/// A composed wave (server loader and attached registry both in flight) that
+/// is dropped, or whose registry half panics, drops the other half's batch
+/// too and leaves the server usable.
+#[test]
+fn composed_wave_drop_and_panic_release_both_dispatchers() {
+    let started = Arc::new(AtomicBool::new(false));
+    let dropped = Arc::new(AtomicBool::new(false));
+    let (st, dr) = (Arc::clone(&started), Arc::clone(&dropped));
+    let server = Server::builder()
+        .sdl("type Query { hang: String regHang: String regBoom: String }")
+        .loader_factory(move || {
+            DataLoader::new(PendingForeverLoader {
+                started: Arc::clone(&st),
+                dropped: Arc::clone(&dr),
+            })
+        })
+        .query("hang", |ctx| {
+            let loader = ctx.loader::<PendingForeverLoader>()?;
+            Ok(async move { Ok(loader.load(1).await?) })
+        })
+        .query("regHang", |ctx| {
+            let registry = ctx.data::<LoaderRegistry>()?;
+            let loader = registry.get::<PendingForeverLoader>().expect("reg").clone();
+            Ok(async move { Ok(loader.load(1).await?) })
+        })
+        .query("regBoom", |ctx| {
+            let registry = ctx.data::<LoaderRegistry>()?;
+            let loader = registry.get::<PanicOnceLoader>().expect("reg").clone();
+            Ok(async move { Ok(loader.load(9).await?) })
+        })
+        .build()
+        .expect("server");
+
+    let reg_started = Arc::new(AtomicBool::new(false));
+    let reg_dropped = Arc::new(AtomicBool::new(false));
+    let registry = Arc::new(
+        LoaderRegistry::new()
+            .loader(DataLoader::new(PendingForeverLoader {
+                started: Arc::clone(&reg_started),
+                dropped: Arc::clone(&reg_dropped),
+            }))
+            .loader(DataLoader::new(PanicOnceLoader {
+                should_panic: Arc::new(AtomicBool::new(true)),
+            })),
+    );
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+
+    let request = Request::new("{ hang regHang }").loader_registry(Arc::clone(&registry));
+    let mut fut = Box::pin(server.execute(request));
+    assert!(fut.as_mut().poll(&mut cx).is_pending());
+    assert!(started.swap(false, Ordering::SeqCst));
+    assert!(reg_started.load(Ordering::SeqCst));
+    assert!(!dropped.load(Ordering::SeqCst) && !reg_dropped.load(Ordering::SeqCst));
+    drop(fut);
+    assert!(dropped.swap(false, Ordering::SeqCst));
+    assert!(reg_dropped.load(Ordering::SeqCst));
+
+    let request = Request::new("{ hang regBoom }").loader_registry(Arc::clone(&registry));
+    let mut fut = Box::pin(server.execute(request));
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _ = fut.as_mut().poll(&mut cx);
+    }));
+    assert!(caught.is_err());
+    drop(fut);
+    assert!(
+        started.load(Ordering::SeqCst),
+        "both halves were dispatched"
+    );
+    assert!(dropped.load(Ordering::SeqCst));
+
+    let request = Request::new("{ regBoom }").loader_registry(registry);
+    assert_eq!(data(&server, request), r#"{"regBoom":"ok:9"}"#);
+}

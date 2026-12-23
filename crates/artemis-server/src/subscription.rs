@@ -25,11 +25,12 @@ use std::sync::Arc;
 
 use artemis_core::incremental::{ListStreamFuture, ListStreamResolver};
 use artemis_core::{
-    EventContext, EventScope, RequestData, ResolveContext, ResolvedValue, Schema, Stream,
-    SubscribeFuture, SubscriptionResolver,
+    BatchDispatcher, EventContext, EventScope, RequestData, ResolveContext, ResolvedValue, Schema,
+    Stream, SubscribeFuture, SubscriptionResolver,
 };
 use futures_util::{FutureExt, StreamExt};
 
+use crate::composite::compose_dispatchers;
 use crate::context::{Ctx, Shared};
 use crate::error::Error;
 use crate::handler::AsyncCtxFn;
@@ -259,40 +260,47 @@ where
     }
 }
 
-/// The per-event scope of a server with dataloaders: a fresh lazy scope (and
-/// batch dispatcher) for every event, bound to the owning server and optionally
-/// composed with a subscription-level [`artemis_core::BatchDispatcher`].
-pub(crate) struct EventLoaders {
-    server_id: ServerId,
-    extra_dispatcher: Option<Arc<dyn artemis_core::BatchDispatcher>>,
-}
-
-impl EventLoaders {
-    pub(crate) const fn new(server_id: ServerId) -> Self {
-        Self {
-            server_id,
-            extra_dispatcher: None,
-        }
-    }
-
-    pub(crate) fn with_extra_dispatcher(
+/// What each event of a subscription executes with, decided once per
+/// [`crate::Server::subscribe`] call from the server's loaders and the
+/// request's [`crate::Request::dispatcher`]. With neither, no event scope is
+/// installed.
+pub(crate) enum EventLoaders {
+    /// The server registers loaders: a fresh lazy [`RequestScope`], bound to
+    /// the owning server, for every event.
+    PerEvent { server_id: ServerId },
+    /// As `PerEvent`, composed with the dispatcher attached to the request,
+    /// which lives as long as the subscription.
+    PerEventAndAttached {
         server_id: ServerId,
-        extra_dispatcher: Arc<dyn artemis_core::BatchDispatcher>,
-    ) -> Self {
-        Self {
-            server_id,
-            extra_dispatcher: Some(extra_dispatcher),
-        }
-    }
+        attached: Arc<dyn BatchDispatcher>,
+    },
+    /// The server registers no loader: only the attached dispatcher.
+    ///
+    /// Without an event scope `artemis-core` would run events with the
+    /// request's own dispatcher, but it drops that one if it is not
+    /// [active](BatchDispatcher::is_active) once the subscribe step returns
+    /// (a decision about driving the source), and a load made by an event
+    /// would then never be dispatched.
+    Attached { attached: Arc<dyn BatchDispatcher> },
 }
 
 impl EventScope for EventLoaders {
     fn event_context(&self, subscription_data: &RequestData) -> EventContext {
         let mut data = subscription_data.clone();
-        let scope = Arc::new(RequestScope::new(self.server_id));
-        data.insert_arc(Arc::clone(&scope));
-        let dispatcher =
-            crate::composite::compose_dispatchers(Some(scope), self.extra_dispatcher.clone());
+        let mut fresh_scope = |server_id| {
+            let scope = Arc::new(RequestScope::new(server_id));
+            data.insert_arc(Arc::clone(&scope));
+            scope
+        };
+        let (scope, attached) = match self {
+            Self::PerEvent { server_id } => (Some(fresh_scope(*server_id)), None),
+            Self::PerEventAndAttached {
+                server_id,
+                attached,
+            } => (Some(fresh_scope(*server_id)), Some(Arc::clone(attached))),
+            Self::Attached { attached } => (None, Some(Arc::clone(attached))),
+        };
+        let dispatcher = compose_dispatchers(scope, attached);
         EventContext { data, dispatcher }
     }
 

@@ -64,7 +64,9 @@ assert_eq!(batches.load(Ordering::SeqCst), 1);
 - `loader` registers a cloneable batch loader. `loader_with_config`
   also sets a `LoaderConfig` (maximum batch size, caching). `loader_factory` and
   `loader_factory_named` take a factory. `loader_factory_with_data` builds the loader
-  from request data, for example the caller's credentials.
+  from request data, for example the caller's credentials, and
+  `loader_factory_with_context` from request and application data
+  (`LoaderContext`). Both have a `loader_factory_named_with_*` form.
 - `ctx.loader::<L>()` gets this request scope's loader.
 - `entity_loader::<L>("Product", "sku")` serves federation `_entities`
   through a loader by naming the `@key` field (with `entity_loader_with_key`
@@ -131,8 +133,12 @@ chunked-dispatch, and waiter lifecycles live in `artemis-dataloader`'s internal
 
 ## A known sharp edge
 
-A `DataLoader` that is not in the request scope is never dispatched
-by the executor, so a load on it waits forever. Get loaders with
-`ctx.loader`, not from a `DataLoader` created elsewhere. This is documented
+A `DataLoader` that is neither in the request scope nor attached to the
+request is never dispatched by the executor, so a load on it waits forever.
+Get loaders with `ctx.loader`, or put them in a `LoaderRegistry` attached with
+`Request::loader_registry` (any other `BatchDispatcher` goes through
+`Request::dispatcher`). Attached dispatchers run in the same waves as the
+server's own loaders. In a subscription they are shared by every event, caches
+included, while the server's loaders are fresh for each event. This is documented
 behaviour (`ProbeForeignLoaderStuck` in `artemis-server`'s specs). It is not
 treated as a bug.
