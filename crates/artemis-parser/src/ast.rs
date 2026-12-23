@@ -547,6 +547,63 @@ pub struct Directive {
     pub span: Span,
 }
 
+impl Directive {
+    /// Look up a directive argument value by name.
+    #[inline]
+    pub fn arg(&self, name: &str) -> Option<&Value> {
+        self.arguments
+            .iter()
+            .find(|a| a.name.as_str() == name)
+            .map(|a| &a.value)
+    }
+
+    /// Look up a string directive argument value by name.
+    ///
+    /// Returns `Some` only for [`ValueKind::String`] (not [`ValueKind::Enum`]).
+    #[inline]
+    pub fn arg_str(&self, name: &str) -> Option<&str> {
+        match &self.arg(name)?.kind {
+            ValueKind::String(s) => Some(s.value.as_str()),
+            _ => None,
+        }
+    }
+
+    /// Look up a boolean directive argument value by name.
+    #[inline]
+    pub fn arg_bool(&self, name: &str) -> Option<bool> {
+        match &self.arg(name)?.kind {
+            ValueKind::Boolean(b) => Some(*b),
+            _ => None,
+        }
+    }
+
+    /// Look up an integer directive argument value by name, parsed as `i64`.
+    #[inline]
+    pub fn arg_int(&self, name: &str) -> Option<i64> {
+        self.arg(name).and_then(Value::to_i64)
+    }
+
+    /// Look up a numeric (`Float` or `Int`) directive argument value by name,
+    /// returning `Some` if it parses as a finite `f64`.
+    #[inline]
+    pub fn arg_float(&self, name: &str) -> Option<f64> {
+        self.arg(name)
+            .and_then(Value::to_f64)
+            .filter(|f| f.is_finite())
+    }
+
+    /// Look up an enum directive argument value by name.
+    ///
+    /// Returns `Some` only for [`ValueKind::Enum`] (not [`ValueKind::String`]).
+    #[inline]
+    pub fn arg_enum(&self, name: &str) -> Option<&str> {
+        match &self.arg(name)?.kind {
+            ValueKind::Enum(n) => Some(n.as_str()),
+            _ => None,
+        }
+    }
+}
+
 /// A `schema` definition.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SchemaDefinition {

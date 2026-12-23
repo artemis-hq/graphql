@@ -323,6 +323,58 @@ pub fn parse_type_with_options(
     }
 }
 
+/// Parse a GraphQL field set — a selection set body without outer `{ ... }`
+/// braces (such as the `fields` argument of Federation's `@key`, `@requires`,
+/// or `@provides`).
+///
+/// Spans on all returned AST nodes are 0-based byte offsets directly into
+/// `source`.
+pub fn parse_field_set(source: &str) -> Result<SelectionSet, Vec<ParseError>> {
+    parse_field_set_with_options(source, ParseOptions::default())
+}
+
+/// Parse a GraphQL field set (a selection set body without outer `{ ... }`
+/// braces) with explicit [`ParseOptions`].
+///
+/// Spans on all returned AST nodes are 0-based byte offsets directly into
+/// `source`.
+pub fn parse_field_set_with_options(
+    source: &str,
+    options: ParseOptions,
+) -> Result<SelectionSet, Vec<ParseError>> {
+    if let Err(err) = check_source_length(source, options) {
+        return Err(vec![err]);
+    }
+
+    let mut parser = Parser::new(source, options);
+    if parser.at(TokenKind::Eof) {
+        if parser.diag.is_empty() {
+            parser.push_error(
+                ParseErrorKind::UnexpectedEof,
+                "expected a field selection, found <EOF>",
+                parser.current.span(),
+            );
+        }
+        return Err(parser.diag.into_vec());
+    }
+
+    let selections = parser.parse_selection_set_items();
+    if !parser.at(TokenKind::Eof) {
+        let tok = parser.current;
+        parser.error_unexpected(tok, "end of input");
+    }
+
+    if !parser.diag.is_empty() {
+        return Err(parser.diag.into_vec());
+    }
+
+    let span = match (selections.first(), selections.last()) {
+        (Some(first), Some(last)) => first.span().merge(last.span()),
+        _ => Span::empty(0),
+    };
+    Ok(SelectionSet { selections, span })
+}
+
 fn check_source_length(source: &str, options: ParseOptions) -> Result<(), ParseError> {
     if source.len() > u32::MAX as usize {
         return Err(ParseError::new(
