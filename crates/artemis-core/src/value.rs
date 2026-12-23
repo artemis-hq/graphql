@@ -60,7 +60,11 @@ impl ObjectField<'_> {
 pub trait TypedObject: Any + Send + Sync {
     /// Concrete GraphQL object type name (used for `__typename`, federation
     /// `_entities`, and default abstract type resolution).
-    fn type_name(&self) -> &'static str;
+    ///
+    /// Implementations may return a `&'static str` literal (remaining
+    /// source-compatible via return-type lifetime subtyping) or borrow from
+    /// an owned field such as `String`.
+    fn type_name(&self) -> &str;
 
     /// Read a visible GraphQL field by name, returning `None` if this object
     /// has no visible field of that name.
@@ -1685,5 +1689,83 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn dynamic_typed_object_with_owned_string_typename() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct DynObject {
+            type_name: String,
+            fields: OrderedMap<String, Value>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Drop for DynObject {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        impl TypedObject for DynObject {
+            fn type_name(&self) -> &str {
+                &self.type_name
+            }
+
+            fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+                self.fields.get(name).map(ObjectField::Value)
+            }
+
+            fn to_value_object(&self) -> OrderedMap<String, Value> {
+                self.fields.clone()
+            }
+
+            fn as_any(&self) -> &(dyn Any + Send + Sync) {
+                self
+            }
+
+            fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+                self
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let prefix = "Dynamic";
+        let suffix = "Widget";
+        let obj = Arc::new(DynObject {
+            type_name: format!("{prefix}{suffix}"),
+            fields: OrderedMap::from_iter([
+                ("id".to_owned(), Value::from("w1")),
+                ("count".to_owned(), Value::Int(3)),
+            ]),
+            dropped: Arc::clone(&dropped),
+        });
+        let weak = Arc::downgrade(&obj);
+        let expected_arc = Arc::clone(&obj);
+        let dyn_ref: &dyn TypedObject = obj.as_ref();
+        assert_eq!(dyn_ref.type_name(), "DynamicWidget");
+        assert!(format!("{dyn_ref:?}").starts_with("DynamicWidget("));
+
+        let val = Value::Typed(obj);
+        assert_eq!(crate::default_type_resolver(&val), Some("DynamicWidget"));
+        assert_eq!(
+            val.field("id").map(ObjectField::into_value),
+            Some(Value::from("w1"))
+        );
+        assert_eq!(val.to_json_string(), r#"{"id":"w1","count":3}"#);
+        assert_eq!(
+            val.downcast_ref::<DynObject>().map(TypedObject::type_name),
+            Some("DynamicWidget")
+        );
+        assert!(Arc::ptr_eq(
+            &val.downcast_arc::<DynObject>().unwrap(),
+            &expected_arc
+        ));
+
+        drop(expected_arc);
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(val);
+        assert!(weak.upgrade().is_none());
+        assert!(dropped.load(Ordering::SeqCst));
     }
 }

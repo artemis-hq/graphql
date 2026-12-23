@@ -789,3 +789,57 @@ fn instrumentation_and_field_wrapper_see_and_modify_local_context() {
         ]
     );
 }
+
+#[test]
+fn request_local_arc_and_mixed_shadowing_across_layers() {
+    let root_tenant = Arc::new(Tenant("root-arc".into()));
+    let child_b_tenant = Arc::new(Tenant("child-b-arc".into()));
+    let root_check = Arc::clone(&root_tenant);
+    let b_check = Arc::clone(&child_b_tenant);
+    let b_for_resolver = Arc::clone(&child_b_tenant);
+
+    let schema = SchemaBuilder::new()
+        .add_sdl(
+            r"
+            type Query {
+                a: Leaf!
+                b: Leaf!
+                c: Leaf!
+            }
+            type Leaf {
+                tenant: String!
+            }
+            ",
+        )
+        .sync_scoped_resolver("Query", "a", |_| {
+            Ok(ResolvedValue::new(empty_obj()).with_local(Tenant("a-direct".into())))
+        })
+        .sync_scoped_resolver("Query", "b", move |_| {
+            Ok(ResolvedValue::new(empty_obj()).with_local(Arc::clone(&b_for_resolver)))
+        })
+        .sync_resolver("Query", "c", |_| Ok(empty_obj()))
+        .sync_resolver("Leaf", "tenant", move |ctx| {
+            let t = ctx.local_opt::<Tenant>().expect("tenant");
+            let t_arc = ctx.local_arc::<Tenant>().expect("tenant arc");
+            assert!(ctx.local_context.contains::<Tenant>());
+            match t.0.as_str() {
+                "root-arc" => assert!(Arc::ptr_eq(&t_arc, &root_check)),
+                "child-b-arc" => assert!(Arc::ptr_eq(&t_arc, &b_check)),
+                "a-direct" => assert_eq!(t_arc.0, "a-direct"),
+                other => panic!("unexpected tenant: {other}"),
+            }
+            Ok(Value::from(t.0.as_str()))
+        })
+        .build()
+        .expect("schema");
+
+    let resp = block_on(execute(
+        &schema,
+        ExecutionRequest::new("{ a { tenant } b { tenant } c { tenant } }").local(root_tenant),
+    ));
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"a":{"tenant":"a-direct"},"b":{"tenant":"child-b-arc"},"c":{"tenant":"root-arc"}}"#
+    );
+}

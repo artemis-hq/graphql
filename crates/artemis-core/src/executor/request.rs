@@ -504,12 +504,19 @@ impl ExecutionRequest {
     }
 
     /// Insert a request-scoped context value.
+    ///
+    /// Passing an `Arc<T>` is transparently found by
+    /// [`RequestData::get::<T>()`], [`RequestData::get_arc::<T>()`],
+    /// `data_opt::<T>()`, and `data_arc::<T>()`; prefer
+    /// [`ExecutionRequest::data_arc`] to avoid the extra outer `Arc` wrapper.
+    /// Direct `T` entries take precedence over wrapped `Arc<T>` entries.
     pub fn data<T: Send + Sync + 'static>(mut self, value: T) -> Self {
         self.data.insert(value);
         self
     }
 
-    /// Insert an `Arc`-wrapped request-scoped context value.
+    /// Insert an `Arc`-wrapped request-scoped context value without an extra
+    /// outer `Arc` wrapper. Keyed by the inner type `T`, not `Arc<T>`.
     pub fn data_arc<T: Send + Sync + 'static>(mut self, value: Arc<T>) -> Self {
         self.data.insert_arc(value);
         self
@@ -522,12 +529,18 @@ impl ExecutionRequest {
     }
 
     /// Layer a typed value onto the initial subtree-scoped [`LocalContext`].
+    ///
+    /// Passing an `Arc<T>` is transparently found by `local_opt::<T>()` and
+    /// `local_arc::<T>()`; prefer [`ExecutionRequest::local_arc`] to avoid
+    /// the extra outer `Arc` wrapper.
     pub fn local<T: Send + Sync + 'static>(mut self, value: T) -> Self {
         self.local_context.insert(value);
         self
     }
 
-    /// Layer an `Arc`-wrapped value onto the initial subtree-scoped [`LocalContext`].
+    /// Layer an `Arc`-wrapped value onto the initial subtree-scoped
+    /// [`LocalContext`] without an extra outer `Arc` wrapper. Keyed by `T`,
+    /// not `Arc<T>`.
     pub fn local_arc<T: Send + Sync + 'static>(mut self, value: Arc<T>) -> Self {
         self.local_context.insert_arc(value);
         self

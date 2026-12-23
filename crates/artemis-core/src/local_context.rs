@@ -76,6 +76,11 @@ impl fmt::Debug for LocalContext {
     }
 }
 
+enum FoundLocal<'a> {
+    Direct(&'a Arc<dyn Any + Send + Sync>),
+    WrappedArc(&'a Arc<dyn Any + Send + Sync>),
+}
+
 impl LocalContext {
     /// Create an empty `LocalContext`.
     #[inline]
@@ -91,12 +96,18 @@ impl LocalContext {
 
     /// Builder-style: layer `value` on top of `self`, shadowing any existing
     /// value of type `T`.
+    ///
+    /// Passing an `Arc<T>` is transparently found by
+    /// [`LocalContext::get::<T>()`], [`LocalContext::get_arc::<T>()`], and
+    /// [`LocalContext::contains::<T>()`]; prefer [`LocalContext::with_arc`]
+    /// to avoid an extra outer `Arc` wrapper.
     #[inline]
     pub fn with<T: Send + Sync + 'static>(self, value: T) -> Self {
         self.with_arc(Arc::new(value))
     }
 
-    /// Builder-style: layer an already `Arc`-wrapped value on top of `self`.
+    /// Builder-style: layer an already `Arc`-wrapped value on top of `self`
+    /// without an extra outer `Arc` wrapper. Keyed by `T`, not `Arc<T>`.
     #[inline]
     pub fn with_arc<T: Send + Sync + 'static>(self, value: Arc<T>) -> Self {
         Self {
@@ -110,12 +121,18 @@ impl LocalContext {
 
     /// Layer `value` onto `self` in place, shadowing any existing value of
     /// type `T`.
+    ///
+    /// Passing an `Arc<T>` is transparently found by
+    /// [`LocalContext::get::<T>()`], [`LocalContext::get_arc::<T>()`], and
+    /// [`LocalContext::contains::<T>()`]; prefer [`LocalContext::insert_arc`]
+    /// to avoid an extra outer `Arc` wrapper.
     #[inline]
     pub fn insert<T: Send + Sync + 'static>(&mut self, value: T) -> &mut Self {
         self.insert_arc(Arc::new(value))
     }
 
-    /// Layer an already `Arc`-wrapped value onto `self` in place.
+    /// Layer an already `Arc`-wrapped value onto `self` in place without an
+    /// extra outer `Arc` wrapper. Keyed by `T`, not `Arc<T>`.
     #[inline]
     pub fn insert_arc<T: Send + Sync + 'static>(&mut self, value: Arc<T>) -> &mut Self {
         let parent = self.head.take();
@@ -127,40 +144,50 @@ impl LocalContext {
         self
     }
 
+    /// Return `true` if a value of type `T` (or a wrapped `Arc<T>` fallback)
+    /// is present in any layer.
+    #[inline]
+    pub fn contains<T: Send + Sync + 'static>(&self) -> bool {
+        if self.head.is_none() {
+            return false;
+        }
+        self.find_entry(TypeId::of::<T>(), TypeId::of::<Arc<T>>())
+            .is_some()
+    }
+
     /// Retrieve a reference to the nearest (most deeply nested) value of type `T`.
+    ///
+    /// A wrapped `Arc<T>` (from `with(arc)` / `insert(arc)`) counts as a value
+    /// of type `T`: whichever of the two was layered last wins.
     #[inline]
     pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
-        let target = TypeId::of::<T>();
-        let mut cur = self.head.as_deref();
-        while let Some(node) = cur {
-            match node {
-                LocalNode::Single {
-                    type_id,
-                    value,
-                    parent,
-                } => {
-                    if *type_id == target
-                        && let Some(v) = value.downcast_ref::<T>()
-                    {
-                        return Some(v);
-                    }
-                    cur = parent.as_deref();
-                }
-                LocalNode::Many { entries, parent } => {
-                    if let Some(v) = entries.get(&target).and_then(|v| v.downcast_ref::<T>()) {
-                        return Some(v);
-                    }
-                    cur = parent.as_deref();
-                }
-            }
+        self.head.as_ref()?;
+        match self.find_entry(TypeId::of::<T>(), TypeId::of::<Arc<T>>())? {
+            FoundLocal::Direct(v) => v.downcast_ref::<T>(),
+            FoundLocal::WrappedArc(v) => v.downcast_ref::<Arc<T>>().map(Arc::as_ref),
         }
-        None
     }
 
     /// Retrieve a cloned `Arc<T>` for the nearest value of type `T`.
+    ///
+    /// A wrapped `Arc<T>` (from `with(arc)` / `insert(arc)`) counts as a value
+    /// of type `T`: whichever of the two was layered last wins.
     #[inline]
     pub fn get_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
-        let target = TypeId::of::<T>();
+        self.head.as_ref()?;
+        match self.find_entry(TypeId::of::<T>(), TypeId::of::<Arc<T>>())? {
+            FoundLocal::Direct(v) => Arc::clone(v).downcast::<T>().ok(),
+            FoundLocal::WrappedArc(v) => v.downcast_ref::<Arc<T>>().map(Arc::clone),
+        }
+    }
+
+    /// Find the most recently layered direct `T` or wrapped `Arc<T>` entry.
+    ///
+    /// Entries of a `Many` layer are ordered oldest to newest (see
+    /// [`overlay_entry`]), so a composed update resolves exactly like the
+    /// separate layers it was composed from.
+    #[inline(never)]
+    fn find_entry(&self, direct_id: TypeId, arc_id: TypeId) -> Option<FoundLocal<'_>> {
         let mut cur = self.head.as_deref();
         while let Some(node) = cur {
             match node {
@@ -169,19 +196,33 @@ impl LocalContext {
                     value,
                     parent,
                 } => {
-                    if *type_id == target
-                        && let Ok(v) = Arc::clone(value).downcast::<T>()
-                    {
-                        return Some(v);
+                    if *type_id == direct_id {
+                        return Some(FoundLocal::Direct(value));
+                    }
+                    if *type_id == arc_id {
+                        return Some(FoundLocal::WrappedArc(value));
                     }
                     cur = parent.as_deref();
                 }
                 LocalNode::Many { entries, parent } => {
-                    if let Some(v) = entries
-                        .get(&target)
-                        .and_then(|v| Arc::clone(v).downcast::<T>().ok())
-                    {
-                        return Some(v);
+                    if entries.len() <= crate::map::INDEX_THRESHOLD {
+                        for (k, v) in entries.as_slice().iter().rev() {
+                            if *k == direct_id {
+                                return Some(FoundLocal::Direct(v));
+                            }
+                            if *k == arc_id {
+                                return Some(FoundLocal::WrappedArc(v));
+                            }
+                        }
+                    } else {
+                        match (entries.get_full(&direct_id), entries.get_full(&arc_id)) {
+                            (Some((direct_pos, _)), Some((arc_pos, v))) if arc_pos > direct_pos => {
+                                return Some(FoundLocal::WrappedArc(v));
+                            }
+                            (Some((_, v)), _) => return Some(FoundLocal::Direct(v)),
+                            (None, Some((_, v))) => return Some(FoundLocal::WrappedArc(v)),
+                            (None, None) => {}
+                        }
                     }
                     cur = parent.as_deref();
                 }
@@ -246,7 +287,9 @@ pub enum LocalContextUpdate {
         /// The stored value.
         value: Arc<dyn Any + Send + Sync>,
     },
-    /// Layer multiple typed values on top of the inherited [`LocalContext`].
+    /// Layer multiple typed values on top of the inherited [`LocalContext`],
+    /// ordered oldest to newest: if the map holds both a `T` and an `Arc<T>`
+    /// entry, the later one answers lookups of `T`.
     ExtendMany(OrderedMap<TypeId, Arc<dyn Any + Send + Sync>>),
     /// Replace the inherited [`LocalContext`] completely (use
     /// [`LocalContext::new`] to clear all inherited entries).
@@ -364,7 +407,7 @@ impl LocalContextUpdate {
                 }
             }
             Self::ExtendMany(mut map) => {
-                map.insert(new_id, new_val);
+                overlay_entry(&mut map, new_id, new_val);
                 canonical_extend_map(map).expect("map has at least one entry after insert")
             }
             Self::Replace(ctx) => Self::Replace(LocalContext {
@@ -414,7 +457,7 @@ impl LocalContextUpdate {
                 let mut map = OrderedMap::with_capacity(other.len() + 1);
                 map.push_unique(type_id, value);
                 for (k, v) in other {
-                    map.insert(k, v);
+                    overlay_entry(&mut map, k, v);
                 }
                 canonical_extend_map(map).expect("map has at least one entry")
             }
@@ -422,12 +465,12 @@ impl LocalContextUpdate {
                 if map.is_empty() {
                     return Self::ExtendOne { type_id, value };
                 }
-                map.insert(type_id, value);
+                overlay_entry(&mut map, type_id, value);
                 canonical_extend_map(map).expect("map has at least one entry")
             }
             (Self::ExtendMany(mut map), Self::ExtendMany(other)) => {
                 for (k, v) in other {
-                    map.insert(k, v);
+                    overlay_entry(&mut map, k, v);
                 }
                 canonical_extend_map(map).unwrap_or_else(|| Self::ExtendMany(OrderedMap::new()))
             }
@@ -447,6 +490,20 @@ impl LocalContextUpdate {
             (Some(a), Some(b)) => Some(Self::compose(a, b)),
         }
     }
+}
+
+/// Set `type_id` to `value` as the newest entry of `entries`.
+///
+/// Unlike [`OrderedMap::insert`], a replaced key moves to the end: `T` and
+/// `Arc<T>` are distinct keys that both answer lookups of `T`, so
+/// [`LocalContext::get`] relies on entry order to tell which was layered last.
+fn overlay_entry(
+    entries: &mut OrderedMap<TypeId, Arc<dyn Any + Send + Sync>>,
+    type_id: TypeId,
+    value: Arc<dyn Any + Send + Sync>,
+) {
+    entries.shift_remove(&type_id);
+    entries.insert(type_id, value);
 }
 
 fn canonical_extend_map(
@@ -1232,32 +1289,18 @@ fn apply_extend_to_child(
         }
         LocalContextTree::Scoped { update, items } => {
             let next_items = items.and_then(|its| apply_extend_to_items(its, ext));
-            let next_update = match update {
-                LocalContextUpdate::Replace(ctx) => {
-                    Some(LocalContextUpdate::Replace(ctx.apply_ref(ext)))
-                }
-                LocalContextUpdate::ExtendOne { type_id, value } => {
-                    if ext.contains_type_id(type_id) {
-                        None
-                    } else {
-                        Some(LocalContextUpdate::ExtendOne { type_id, value })
-                    }
-                }
-                LocalContextUpdate::ExtendMany(entries)
-                    if !entries.keys().any(|k| ext.contains_type_id(*k)) =>
-                {
-                    Some(LocalContextUpdate::ExtendMany(entries))
-                }
+            // An unshadowed child entry may still be the `T` / `Arc<T>`
+            // counterpart of an `ext` entry, which erased keys cannot reveal,
+            // so re-layer `ext` on top instead of keeping the child as is.
+            let fully_shadowed = match &update {
+                LocalContextUpdate::Replace(_) => false,
+                LocalContextUpdate::ExtendOne { type_id, .. } => ext.contains_type_id(*type_id),
                 LocalContextUpdate::ExtendMany(entries) => {
-                    let mut remaining = OrderedMap::with_capacity(entries.len());
-                    for (k, v) in entries {
-                        if !ext.contains_type_id(k) {
-                            remaining.push_unique(k, v);
-                        }
-                    }
-                    canonical_extend_map(remaining)
+                    entries.keys().all(|k| ext.contains_type_id(*k))
                 }
             };
+            let next_update =
+                (!fully_shadowed).then(|| LocalContextUpdate::compose(update, ext.clone()));
             match (next_update, next_items) {
                 (Some(update), items) => Some(LocalContextTree::Scoped { update, items }),
                 (None, Some(items)) => Some(LocalContextTree::List(items)),
@@ -1498,5 +1541,121 @@ mod tests {
         assert!(locals[0].is_none());
         assert!(locals[1].is_some());
         assert!(locals[2].is_none());
+    }
+
+    #[test]
+    fn local_context_contains_wrapped_arc_and_nearest_layer_shadowing() {
+        use std::any::{Any, TypeId};
+        use std::sync::Arc;
+
+        #[derive(Debug, PartialEq, Eq)]
+        struct Tag(&'static str);
+        struct Pad<const N: usize>;
+
+        fn many_update(
+            extra: bool,
+            direct: Option<Tag>,
+            wrapped: Option<Arc<Tag>>,
+        ) -> super::LocalContextUpdate {
+            let mut map: crate::map::OrderedMap<TypeId, Arc<dyn Any + Send + Sync>> =
+                crate::map::OrderedMap::new();
+            map.insert(TypeId::of::<Pad<0>>(), Arc::new(Pad::<0>));
+            map.insert(TypeId::of::<Pad<1>>(), Arc::new(Pad::<1>));
+            if extra {
+                map.insert(TypeId::of::<Pad<2>>(), Arc::new(Pad::<2>));
+                map.insert(TypeId::of::<Pad<3>>(), Arc::new(Pad::<3>));
+                map.insert(TypeId::of::<Pad<4>>(), Arc::new(Pad::<4>));
+                map.insert(TypeId::of::<Pad<5>>(), Arc::new(Pad::<5>));
+                map.insert(TypeId::of::<Pad<6>>(), Arc::new(Pad::<6>));
+                map.insert(TypeId::of::<Pad<7>>(), Arc::new(Pad::<7>));
+                map.insert(TypeId::of::<Pad<8>>(), Arc::new(Pad::<8>));
+                map.insert(TypeId::of::<Pad<9>>(), Arc::new(Pad::<9>));
+                map.insert(TypeId::of::<Pad<10>>(), Arc::new(Pad::<10>));
+                map.insert(TypeId::of::<Pad<11>>(), Arc::new(Pad::<11>));
+                map.insert(TypeId::of::<Pad<12>>(), Arc::new(Pad::<12>));
+            }
+            if let Some(d) = direct {
+                map.insert(TypeId::of::<Tag>(), Arc::new(d));
+            }
+            if let Some(w) = wrapped {
+                map.insert(TypeId::of::<Arc<Tag>>(), Arc::new(w));
+            }
+            super::LocalContextUpdate::ExtendMany(map)
+        }
+
+        let empty = super::LocalContext::new();
+        assert!(!empty.contains::<Tag>());
+        assert_eq!(empty.get::<Tag>(), None);
+        assert!(empty.get_arc::<Tag>().is_none());
+
+        // Single-layer shadowing: parent T -> child Arc<T>.
+        let child_arc = Arc::new(Tag("child-arc"));
+        let shadowed_by_arc = super::LocalContext::new()
+            .with(Tag("parent-direct"))
+            .with(Arc::clone(&child_arc));
+        assert!(shadowed_by_arc.contains::<Tag>());
+        assert!(shadowed_by_arc.contains::<Arc<Tag>>());
+        assert_eq!(shadowed_by_arc.get::<Tag>(), Some(&Tag("child-arc")));
+        assert!(Arc::ptr_eq(
+            &shadowed_by_arc.get_arc::<Tag>().unwrap(),
+            &child_arc
+        ));
+
+        // Single-layer shadowing: parent Arc<T> -> child T.
+        let parent_arc = Arc::new(Tag("parent-arc"));
+        let shadowed_by_direct = super::LocalContext::new()
+            .with(Arc::clone(&parent_arc))
+            .with(Tag("child-direct"));
+        assert_eq!(shadowed_by_direct.get::<Tag>(), Some(&Tag("child-direct")));
+        assert_eq!(
+            shadowed_by_direct.get_arc::<Tag>().as_deref(),
+            Some(&Tag("child-direct"))
+        );
+
+        // Parent with_arc(Arc<T>) shadowed by child with(Arc<T>), and with_arc does not match Arc<T>.
+        let base_arc_only = super::LocalContext::new().with_arc(Arc::clone(&parent_arc));
+        assert!(base_arc_only.contains::<Tag>());
+        assert!(!base_arc_only.contains::<Arc<Tag>>());
+        let child_over_with_arc = base_arc_only.with(Arc::clone(&child_arc));
+        assert!(Arc::ptr_eq(
+            &child_over_with_arc.get_arc::<Tag>().unwrap(),
+            &child_arc
+        ));
+
+        // Parent Many layer with T shadowed by child Single layer with Arc<T>.
+        for large in [false, true] {
+            let parent_many = super::LocalContext::new().apply(many_update(
+                large,
+                Some(Tag("many-direct")),
+                None,
+            ));
+            assert!(parent_many.contains::<Tag>());
+            let child_over_many = parent_many.with(Arc::clone(&child_arc));
+            assert_eq!(child_over_many.get::<Tag>(), Some(&Tag("child-arc")));
+            assert!(Arc::ptr_eq(
+                &child_over_many.get_arc::<Tag>().unwrap(),
+                &child_arc
+            ));
+
+            // Within one Many layer the newest of T and Arc<T> wins, exactly as
+            // if the entries had been applied as separate layers.
+            let arc_newest = many_update(
+                large,
+                Some(Tag("same-direct")),
+                Some(Arc::clone(&parent_arc)),
+            );
+            let ctx = super::LocalContext::new().apply(arc_newest.clone());
+            assert!(ctx.contains::<Tag>());
+            assert!(Arc::ptr_eq(&ctx.get_arc::<Tag>().unwrap(), &parent_arc));
+            assert_eq!(ctx.get::<Tag>(), Some(&Tag("parent-arc")));
+            assert!(Arc::ptr_eq(ctx.get::<Arc<Tag>>().unwrap(), &parent_arc));
+
+            // Re-layering T makes it the newest again, although its key was
+            // already present ahead of Arc<T>.
+            let ctx = super::LocalContext::new().apply(arc_newest.and_with(Tag("re-layered")));
+            assert_eq!(ctx.get::<Tag>(), Some(&Tag("re-layered")));
+            assert_eq!(ctx.get_arc::<Tag>().as_deref(), Some(&Tag("re-layered")));
+            assert!(Arc::ptr_eq(ctx.get::<Arc<Tag>>().unwrap(), &parent_arc));
+        }
     }
 }

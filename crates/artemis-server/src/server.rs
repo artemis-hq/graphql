@@ -174,6 +174,12 @@ impl Request {
     /// Stored internally in an `Arc<T>` keyed by `TypeId::of::<T>()` and
     /// reached with [`Ctx::data::<T>()`](crate::Ctx::data) (borrowing `&T`) or
     /// [`Ctx::data_arc::<T>()`](crate::Ctx::data_arc) (cloning `Arc<T>`).
+    /// Passing an `Arc<T>` here is transparently found by
+    /// [`Ctx::data::<T>()`](crate::Ctx::data),
+    /// [`Ctx::data_opt::<T>()`](crate::Ctx::data_opt), and
+    /// [`Ctx::data_arc::<T>()`](crate::Ctx::data_arc); prefer
+    /// [`Request::data_arc`] to avoid the extra outer `Arc` wrapper. Direct
+    /// `T` entries take precedence over wrapped `Arc<T>` entries.
     pub fn data<T: Send + Sync + 'static>(mut self, value: T) -> Self {
         self.data.insert(value);
         self
@@ -193,13 +199,20 @@ impl Request {
 
     /// Layer a typed value onto the request's initial subtree-scoped
     /// [`LocalContext`].
+    ///
+    /// Passing an `Arc<T>` here is transparently found by
+    /// [`Ctx::local::<T>()`](crate::Ctx::local),
+    /// [`Ctx::local_opt::<T>()`](crate::Ctx::local_opt), and
+    /// [`Ctx::local_arc::<T>()`](crate::Ctx::local_arc); prefer
+    /// [`Request::local_arc`] to avoid the extra outer `Arc` wrapper.
     pub fn local<T: Send + Sync + 'static>(mut self, value: T) -> Self {
         self.local_context.insert(value);
         self
     }
 
     /// Layer an already shared `Arc<T>` onto the request's initial
-    /// subtree-scoped [`LocalContext`].
+    /// subtree-scoped [`LocalContext`] without an extra outer `Arc` wrapper.
+    /// Keyed by `T`, not `Arc<T>`.
     pub fn local_arc<T: Send + Sync + 'static>(mut self, value: Arc<T>) -> Self {
         self.local_context.insert_arc(value);
         self

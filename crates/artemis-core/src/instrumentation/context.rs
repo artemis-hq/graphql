@@ -114,6 +114,18 @@ impl<'a> ExecutionInfo<'a> {
         self.data
     }
 
+    /// Look up a request-scoped context value by type.
+    #[inline]
+    pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.data.get::<T>()
+    }
+
+    /// Look up a cloned `Arc<T>` from request-scoped context data.
+    #[inline]
+    pub fn data_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.data.get_arc::<T>()
+    }
+
     /// Request-scoped `extensions` map (for example `persistedQuery`).
     #[inline]
     pub const fn extensions(&self) -> &'a OrderedMap<String, Value> {
@@ -173,6 +185,18 @@ impl<'a> FieldInstrumentationContext<'a> {
         self.data
     }
 
+    /// Look up a request-scoped context value by type.
+    #[inline]
+    pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.data.get::<T>()
+    }
+
+    /// Look up a cloned `Arc<T>` from request-scoped context data.
+    #[inline]
+    pub fn data_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.data.get_arc::<T>()
+    }
+
     /// Subtree-scoped local context inherited by this field.
     #[inline]
     pub const fn local_context(&self) -> &'a LocalContext {
@@ -183,6 +207,12 @@ impl<'a> FieldInstrumentationContext<'a> {
     #[inline]
     pub fn local<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
         self.local_context.get::<T>()
+    }
+
+    /// Look up a cloned `Arc<T>` from subtree-scoped local context.
+    #[inline]
+    pub fn local_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.local_context.get_arc::<T>()
     }
 
     /// Request-scoped `extensions` map.
@@ -619,6 +649,18 @@ impl<'a> RequestContext<'a> {
         self.data.get()
     }
 
+    /// Look up a request-scoped context value by type.
+    #[inline]
+    pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.data.get().get::<T>()
+    }
+
+    /// Look up a cloned `Arc<T>` from request-scoped context data.
+    #[inline]
+    pub fn data_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.data.get().get_arc::<T>()
+    }
+
     /// Mutable access to request-scoped context data.
     #[inline]
     pub fn data_mut(&mut self) -> &mut RequestData {
@@ -882,6 +924,18 @@ impl<'a> RequestEndContext<'a> {
         self.data
     }
 
+    /// Look up a request-scoped context value by type.
+    #[inline]
+    pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.data.get::<T>()
+    }
+
+    /// Look up a cloned `Arc<T>` from request-scoped context data.
+    #[inline]
+    pub fn data_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.data.get_arc::<T>()
+    }
+
     /// Request `extensions` map.
     #[inline]
     pub const fn extensions(&self) -> &'a OrderedMap<String, Value> {
@@ -939,6 +993,18 @@ pub struct ParseContext<'a> {
 }
 
 impl<'a> ParseContext<'a> {
+    /// Look up a request-scoped context value by type.
+    #[inline]
+    pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.data.get::<T>()
+    }
+
+    /// Look up a cloned `Arc<T>` from request-scoped context data.
+    #[inline]
+    pub fn data_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.data.get_arc::<T>()
+    }
+
     /// Retrieve this instrumentation's per-request state set in
     /// [`Instrumentation::on_request_start`], downcast to `T`.
     #[inline]
@@ -1208,6 +1274,18 @@ pub struct ValidateContext<'a> {
 }
 
 impl<'a> ValidateContext<'a> {
+    /// Look up a request-scoped context value by type.
+    #[inline]
+    pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.data.get::<T>()
+    }
+
+    /// Look up a cloned `Arc<T>` from request-scoped context data.
+    #[inline]
+    pub fn data_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.data.get_arc::<T>()
+    }
+
     /// Shared `Arc<ast::Document>` handle when the document was parsed (or
     /// supplied by [`Instrumentation::wrap_parse`]), allowing a validation cache
     /// to store it via `Arc::clone` without cloning the AST.
@@ -1297,6 +1375,18 @@ pub struct SubscribeContext<'a> {
 }
 
 impl<'a> SubscribeContext<'a> {
+    /// Look up a request-scoped context value by type.
+    #[inline]
+    pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.data.get::<T>()
+    }
+
+    /// Look up a cloned `Arc<T>` from request-scoped context data.
+    #[inline]
+    pub fn data_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.data.get_arc::<T>()
+    }
+
     /// Retrieve this instrumentation's per-request state set in
     /// [`Instrumentation::on_request_start`], downcast to `T`.
     #[inline]
@@ -1320,6 +1410,18 @@ impl<'a> ExecuteContext<'a> {
     #[inline]
     pub const fn data(&self) -> &'a RequestData {
         self.info.data()
+    }
+
+    /// Look up a request-scoped context value by type.
+    #[inline]
+    pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.data().get::<T>()
+    }
+
+    /// Look up a cloned `Arc<T>` from request-scoped context data.
+    #[inline]
+    pub fn data_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.data().get_arc::<T>()
     }
 
     /// Request `extensions` map.
