@@ -16,8 +16,8 @@ use crate::check;
 use crate::diag::Errors;
 use crate::emit::{self, lazy};
 use crate::meta::{
-    ArgDefault, DirectiveMask, Directives, MetaPath, emit_opt_desc, emit_type_fn,
-    extract_doc_comment, push_syn_err,
+    ArgDefault, DirectiveMask, Directives, MetaPath, emit_fed_imports_slice, emit_opt_str,
+    emit_type_fn, emit_vec_or_empty, extract_doc_comment, push_syn_err,
 };
 use crate::names::did_you_mean;
 use crate::sdl::Kind;
@@ -398,10 +398,22 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
     });
 
     let meta = MetaPath::ServerSchema(krate);
-    let register_field_types = lazy(|out| {
+    let mut fed_imports = Vec::new();
+    container.directives.collect_fed_imports(&mut fed_imports);
+    for f in fields.iter().filter(|f| !f.skip && !f.unchecked) {
+        f.directives.collect_fed_imports(&mut fed_imports);
+    }
+    let register_body = lazy(|out| {
+        let cs = Span::call_site();
+        let has_schema_fields = fields.iter().any(|f| !f.skip && !f.unchecked);
+        let m = if has_schema_fields || !container.directives.items.is_empty() {
+            meta.emit_use_alias("__artemis_s", out)
+        } else {
+            meta
+        };
         for f in fields.iter().filter(|f| !f.skip && !f.unchecked) {
             emit_type_fn(
-                meta,
+                m,
                 "register_input",
                 f.ty,
                 Some("__artemis_registry"),
@@ -409,33 +421,84 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
                 out,
             );
         }
-    });
-    let field_meta_exprs = lazy(|out| {
-        let cs = Span::call_site();
-        for f in fields.iter().filter(|f| !f.skip && !f.unchecked) {
-            emit::punct(out, '.', Spacing::Alone, cs);
-            emit::ident(out, "field", cs);
-            emit::group(out, Delimiter::Parenthesis, cs, |a| {
-                meta.emit(a, cs);
-                emit::colon2(a, cs);
-                emit::ident(a, "InputValueMeta", cs);
-                emit::colon2(a, cs);
-                emit::ident(a, "new", cs);
-                emit::group(a, Delimiter::Parenthesis, cs, |n| {
-                    emit::str_lit(n, &f.name, cs);
-                    emit::punct(n, ',', Spacing::Alone, cs);
-                    emit_type_fn(meta, "input_type_ref", f.ty, None, false, n);
-                });
-                emit_opt_desc(f.desc.as_deref(), a);
-                if let Some(FieldDefault::Explicit(arg_def)) = &f.default {
-                    arg_def.emit_call(meta, krate, a);
+        let is_plain_container = container_desc.is_none()
+            && container.directives.items.is_empty()
+            && fed_imports.is_empty();
+        emit::ident(out, "__artemis_registry", cs);
+        emit::punct(out, '.', Spacing::Alone, cs);
+        emit::ident(
+            out,
+            if is_plain_container {
+                "__register_plain_input_object_ast"
+            } else {
+                "__register_input_object_ast"
+            },
+            cs,
+        );
+        emit::group(out, Delimiter::Parenthesis, cs, |a| {
+            emit::str_lit(a, &type_name, cs);
+            if !is_plain_container {
+                emit::punct(a, ',', Spacing::Alone, cs);
+                emit_opt_str(container_desc.as_deref(), a);
+                emit::punct(a, ',', Spacing::Alone, cs);
+                container.directives.emit_ast_vec(m, a);
+            }
+            emit::punct(a, ',', Spacing::Alone, cs);
+            emit_vec_or_empty(!has_schema_fields, a, |items| {
+                let mut first = true;
+                for f in fields.iter().filter(|f| !f.skip && !f.unchecked) {
+                    if !first {
+                        emit::punct(items, ',', Spacing::Alone, cs);
+                    }
+                    first = false;
+                    let explicit_def = match &f.default {
+                        Some(FieldDefault::Explicit(d)) => Some(d),
+                        _ => None,
+                    };
+                    m.emit(items, cs);
+                    emit::colon2(items, cs);
+                    if f.desc.is_none() && explicit_def.is_none() && f.directives.items.is_empty() {
+                        emit::ident(items, "ast_simple_input_value", cs);
+                        emit::group(items, Delimiter::Parenthesis, cs, |n| {
+                            emit::str_lit(n, &f.name, cs);
+                            emit::punct(n, ',', Spacing::Alone, cs);
+                            emit_type_fn(m, "__input_ast_type", f.ty, None, false, n);
+                        });
+                    } else if let Some(def) = explicit_def
+                        && f.desc.is_none()
+                        && f.directives.items.is_empty()
+                    {
+                        emit::ident(items, "ast_input_value_default", cs);
+                        emit::group(items, Delimiter::Parenthesis, cs, |n| {
+                            emit::str_lit(n, &f.name, cs);
+                            emit::punct(n, ',', Spacing::Alone, cs);
+                            emit_type_fn(m, "__input_ast_type", f.ty, None, false, n);
+                            emit::punct(n, ',', Spacing::Alone, cs);
+                            def.emit_ast_expr(m, krate, n);
+                        });
+                    } else {
+                        emit::ident(items, "ast_input_value", cs);
+                        emit::group(items, Delimiter::Parenthesis, cs, |n| {
+                            emit::str_lit(n, &f.name, cs);
+                            emit::punct(n, ',', Spacing::Alone, cs);
+                            emit_type_fn(m, "__input_ast_type", f.ty, None, false, n);
+                            emit::punct(n, ',', Spacing::Alone, cs);
+                            emit_opt_str(f.desc.as_deref(), n);
+                            emit::punct(n, ',', Spacing::Alone, cs);
+                            ArgDefault::emit_opt_ast_expr(explicit_def, m, krate, n);
+                            emit::punct(n, ',', Spacing::Alone, cs);
+                            f.directives.emit_ast_vec(m, n);
+                        });
+                    }
                 }
-                f.directives.emit_calls(meta, a);
             });
-        }
+            if !is_plain_container {
+                emit::punct(a, ',', Spacing::Alone, cs);
+                emit_fed_imports_slice(&fed_imports, a);
+            }
+        });
+        emit::punct(out, ';', Spacing::Alone, cs);
     });
-    let container_desc_call = lazy(|out| emit_opt_desc(container_desc.as_deref(), out));
-    let container_dir_calls = lazy(|out| container.directives.emit_calls(meta, out));
     let tracking = lazy(|out| loaded.emit_tracking(out));
 
     quote! {
@@ -461,6 +524,7 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
         impl #meta::GraphQLType for #ident {
             const SDL_TYPE_NAME: ::core::option::Option<&'static str> =
                 ::core::option::Option::Some(#type_name);
+            const __IS_NAMED_NON_NULL: bool = true;
 
             fn type_name() -> ::std::borrow::Cow<'static, str> {
                 ::std::borrow::Cow::Borrowed(#type_name)
@@ -471,13 +535,7 @@ pub(crate) fn input_object(item: TokenStream) -> TokenStream {
                 if !__artemis_registry.begin_type(#type_name) {
                     return;
                 }
-                #register_field_types
-                __artemis_registry.register_input_object(
-                    #meta::InputObjectMeta::new(#type_name)
-                        #container_desc_call
-                        #container_dir_calls
-                        #field_meta_exprs
-                );
+                #register_body
             }
         }
 

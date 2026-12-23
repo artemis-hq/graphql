@@ -133,13 +133,16 @@ fn emit_closure_arg(
 /// When `f.is_self_arc()` is true, the closure argument is wrapped in
 /// `{ let __artemis_this = Arc::clone(&__artemis_this); <closure> }` so every
 /// registration chains cleanly without per-method `let __artemis_builder` bindings.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn emit_registration_chain(
     target: &Target,
     f: &Func<'_>,
     plan: &RegistrationPlan,
     cx: &Context<'_>,
     callee: Callee<'_>,
+    self_ty: Option<&syn::Type>,
     empty: &TokenStream,
+    hoisted_fe: bool,
     out: &mut TokenStream,
 ) {
     let cs = Span::call_site();
@@ -153,35 +156,65 @@ pub(super) fn emit_registration_chain(
         type_name,
         site: target.site(),
         empty,
+        hoisted_fe,
     };
     let is_self_arc = f.is_self_arc();
+    let detached_self = func::can_emit_detached_self_resolver(f, g.site, self_ty);
     emit::punct(out, '.', Spacing::Alone, cs);
     match target {
         Target::Root { root, field, .. } => {
-            let method = match root {
-                Root::Query => "query",
-                Root::Mutation => "mutation",
-                Root::Subscription => "subscription",
+            let method = match (root, detached_self) {
+                (Root::Query, true) => "query_impl",
+                (Root::Query, false) => "query",
+                (Root::Mutation, true) => "mutation_impl",
+                (Root::Mutation, false) => "mutation",
+                (Root::Subscription, _) => "subscription",
             };
             emit::ident(out, method, cs);
             emit::group(out, Delimiter::Parenthesis, cs, |args| {
                 emit::str_lit(args, field, cs);
                 emit::punct(args, ',', Spacing::Alone, cs);
-                emit_closure_arg(is_self_arc, args, |a| {
-                    func::emit_resolver_closure(&g, f, a);
-                });
+                if detached_self {
+                    func::emit_detached_self_resolver(
+                        &g,
+                        f,
+                        self_ty.expect("checked by can_emit_detached_self_resolver"),
+                        args,
+                    );
+                } else {
+                    emit_closure_arg(is_self_arc, args, |a| {
+                        func::emit_resolver_closure(&g, f, a);
+                    });
+                }
             });
         }
         Target::Field { ty, field, .. } => {
-            emit::ident(out, "resolver", cs);
+            emit::ident(
+                out,
+                if detached_self {
+                    "resolver_impl"
+                } else {
+                    "resolver"
+                },
+                cs,
+            );
             emit::group(out, Delimiter::Parenthesis, cs, |args| {
                 emit::str_lit(args, ty, cs);
                 emit::punct(args, ',', Spacing::Alone, cs);
                 emit::str_lit(args, field, cs);
                 emit::punct(args, ',', Spacing::Alone, cs);
-                emit_closure_arg(is_self_arc, args, |a| {
-                    func::emit_resolver_closure(&g, f, a);
-                });
+                if detached_self {
+                    func::emit_detached_self_resolver(
+                        &g,
+                        f,
+                        self_ty.expect("checked by can_emit_detached_self_resolver"),
+                        args,
+                    );
+                } else {
+                    emit_closure_arg(is_self_arc, args, |a| {
+                        func::emit_resolver_closure(&g, f, a);
+                    });
+                }
             });
         }
         Target::Entity { ty, mode, .. } => match (mode, plan) {

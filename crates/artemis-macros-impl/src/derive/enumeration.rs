@@ -12,8 +12,8 @@ use super::attrs::{
 use crate::diag::Errors;
 use crate::emit::{self, CratePath, lazy};
 use crate::meta::{
-    DirectiveMask, Directives, MetaPath, emit_opt_desc, extract_doc_comment, ident_name,
-    parse_rename_rule,
+    DirectiveMask, Directives, MetaPath, emit_fed_imports_slice, emit_opt_str, emit_vec_or_empty,
+    extract_doc_comment, ident_name, parse_rename_rule,
 };
 use crate::names::{RenameRule, did_you_mean, strip_raw_owned};
 use crate::sdl::{Kind, SchemaSource};
@@ -45,16 +45,19 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
     const VARIANT_ALLOWED: &[&str] = &["name", "deprecation", "inaccessible", "tag", "directive"];
 
     let mut errors = Errors::default();
-    let e: ItemEnum = match syn::parse2::<Item>(item) {
-        Ok(Item::Enum(e)) => e,
-        Ok(other) => {
-            return wrong_item(
-                &other,
-                "`Enum` can only be derived for enums with unit variants",
-                FALLBACK_TRAITS,
-            );
-        }
-        Err(e) => return e.to_compile_error(),
+    let e: ItemEnum = match syn::parse2::<ItemEnum>(item.clone()) {
+        Ok(e) => e,
+        Err(_) => match syn::parse2::<Item>(item) {
+            Ok(Item::Enum(e)) => e,
+            Ok(other) => {
+                return wrong_item(
+                    &other,
+                    "`Enum` can only be derived for enums with unit variants",
+                    FALLBACK_TRAITS,
+                );
+            }
+            Err(e) => return e.to_compile_error(),
+        },
     };
     reject_generics(&e.generics, "Enum", &mut errors);
 
@@ -245,35 +248,89 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
     });
 
     let meta = MetaPath::ServerSchema(krate);
-    let value_meta_exprs = lazy(|out| {
+    let mut fed_imports = Vec::new();
+    directives.collect_fed_imports(&mut fed_imports);
+    for v in &variants {
+        v.directives.collect_fed_imports(&mut fed_imports);
+    }
+    let register_body = lazy(|out| {
         let cs = Span::call_site();
-        for v in &variants {
-            emit::punct(out, '.', Spacing::Alone, cs);
-            emit::ident(out, "value", cs);
-            emit::group(out, Delimiter::Parenthesis, cs, |a| {
-                meta.emit(a, cs);
-                emit::colon2(a, cs);
-                emit::ident(a, "EnumValueMeta", cs);
-                emit::colon2(a, cs);
-                emit::ident(a, "new", cs);
-                emit::group(a, Delimiter::Parenthesis, cs, |n| {
-                    emit::str_lit(n, &v.name, cs);
-                });
-                emit_opt_desc(v.desc.as_deref(), a);
-                v.directives.emit_calls(meta, a);
+        let m = meta.emit_use_alias("__artemis_s", out);
+        let is_plain_container =
+            container_desc.is_none() && directives.items.is_empty() && fed_imports.is_empty();
+        emit::ident(out, "__artemis_registry", cs);
+        emit::punct(out, '.', Spacing::Alone, cs);
+        emit::ident(
+            out,
+            if is_plain_container {
+                "__register_plain_enum_ast"
+            } else {
+                "__register_enum_ast"
+            },
+            cs,
+        );
+        emit::group(out, Delimiter::Parenthesis, cs, |a| {
+            emit::str_lit(a, &type_name, cs);
+            if !is_plain_container {
+                emit::punct(a, ',', Spacing::Alone, cs);
+                emit_opt_str(container_desc.as_deref(), a);
+                emit::punct(a, ',', Spacing::Alone, cs);
+                directives.emit_ast_vec(m, a);
+            }
+            emit::punct(a, ',', Spacing::Alone, cs);
+            emit_vec_or_empty(variants.is_empty(), a, |items| {
+                for (i, v) in variants.iter().enumerate() {
+                    if i > 0 {
+                        emit::punct(items, ',', Spacing::Alone, cs);
+                    }
+                    m.emit(items, cs);
+                    emit::colon2(items, cs);
+                    if v.desc.is_none() && v.directives.items.is_empty() {
+                        emit::ident(items, "ast_simple_enum_value", cs);
+                        emit::group(items, Delimiter::Parenthesis, cs, |n| {
+                            emit::str_lit(n, &v.name, cs);
+                        });
+                    } else if let Some(desc) = v.desc.as_deref()
+                        && v.directives.items.is_empty()
+                    {
+                        emit::ident(items, "ast_desc_enum_value", cs);
+                        emit::group(items, Delimiter::Parenthesis, cs, |n| {
+                            emit::str_lit(n, &v.name, cs);
+                            emit::punct(n, ',', Spacing::Alone, cs);
+                            emit::str_lit(n, desc, cs);
+                        });
+                    } else {
+                        emit::ident(items, "ast_enum_value", cs);
+                        emit::group(items, Delimiter::Parenthesis, cs, |n| {
+                            emit::str_lit(n, &v.name, cs);
+                            emit::punct(n, ',', Spacing::Alone, cs);
+                            emit_opt_str(v.desc.as_deref(), n);
+                            emit::punct(n, ',', Spacing::Alone, cs);
+                            v.directives.emit_ast_vec(m, n);
+                        });
+                    }
+                }
             });
-        }
+            if !is_plain_container {
+                emit::punct(a, ',', Spacing::Alone, cs);
+                emit_fed_imports_slice(&fed_imports, a);
+            }
+        });
+        emit::punct(out, ';', Spacing::Alone, cs);
     });
-    let container_desc_call = lazy(|out| emit_opt_desc(container_desc.as_deref(), out));
-    let container_dir_calls = lazy(|out| directives.emit_calls(meta, out));
     let tracking = lazy(|out| loaded.emit_tracking(out));
 
     quote! {
         #[automatically_derived]
         #[allow(deprecated)]
         impl #krate::FromValue for #ident {
+            #[inline]
             fn from_value(__artemis_value: &#krate::Value) -> ::core::result::Result<Self, #krate::Error> {
-                match #krate::enum_value(__artemis_value, #type_name)? {
+                Self::from_object_field(#krate::ObjectField::Value(__artemis_value))
+            }
+
+            fn from_object_field(__artemis_field: #krate::ObjectField<'_>) -> ::core::result::Result<Self, #krate::Error> {
+                match #krate::__private::enum_object_field(&__artemis_field, #type_name)? {
                     #from
                     __artemis_other => ::core::result::Result::Err(#krate::unknown_enum_value(#type_name, __artemis_other)),
                 }
@@ -284,7 +341,7 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
         impl #krate::IntoValue for #ident {
             #[inline]
             fn into_value(self) -> #krate::Value {
-                #krate::Value::Enum(::std::string::String::from(match self { #into }))
+                <Self as #krate::AsFieldValue>::as_field_value(&self).into_value()
             }
         }
         #[automatically_derived]
@@ -299,6 +356,7 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
         impl #meta::GraphQLType for #ident {
             const SDL_TYPE_NAME: ::core::option::Option<&'static str> =
                 ::core::option::Option::Some(#type_name);
+            const __IS_NAMED_NON_NULL: bool = true;
 
             fn type_name() -> ::std::borrow::Cow<'static, str> {
                 ::std::borrow::Cow::Borrowed(#type_name)
@@ -308,12 +366,7 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
                 if !__artemis_registry.begin_type(#type_name) {
                     return;
                 }
-                __artemis_registry.register_enum(
-                    #meta::EnumMeta::new(#type_name)
-                        #container_desc_call
-                        #container_dir_calls
-                        #value_meta_exprs
-                );
+                #register_body
             }
         }
         #[automatically_derived]

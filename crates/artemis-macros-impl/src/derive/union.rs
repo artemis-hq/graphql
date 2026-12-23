@@ -1,7 +1,6 @@
 //! `#[derive(Union)]`.
 
 use proc_macro2::{Delimiter, Spacing, Span, TokenStream};
-use quote::quote;
 
 use super::attrs::{fallback, finish_errors, load_schema_source, parse_member_variants, sdl_type};
 use super::shared::{
@@ -11,7 +10,10 @@ use super::shared::{
 use crate::check;
 use crate::diag::Errors;
 use crate::emit::{self, lazy};
-use crate::meta::{DirectiveMask, MetaPath, emit_opt_desc, emit_type_fn, extract_doc_comment};
+use crate::meta::{
+    DirectiveMask, MetaPath, emit_fed_imports_slice, emit_opt_str, emit_type_fn, emit_vec_or_empty,
+    extract_doc_comment,
+};
 use crate::sdl::Kind;
 
 // ---------------------------------------------------------------------------
@@ -19,6 +21,7 @@ use crate::sdl::Kind;
 // ---------------------------------------------------------------------------
 
 /// `#[derive(Union)]`.
+#[expect(clippy::too_many_lines)]
 pub(crate) fn union(item: TokenStream) -> TokenStream {
     let mut errors = Errors::default();
     let e = match parse_abstract_enum(item, "Union", &mut errors) {
@@ -81,41 +84,72 @@ pub(crate) fn union(item: TokenStream) -> TokenStream {
     }
 
     let meta = MetaPath::ServerSchema(krate);
-    let register_members = lazy(|out| {
-        for m in members.iter().filter(|m| !m.unchecked) {
+    let mut fed_imports = Vec::new();
+    container.directives.collect_fed_imports(&mut fed_imports);
+    let register_body = lazy(|out| {
+        let cs = Span::call_site();
+        let has_members = members.iter().any(|m| !m.unchecked);
+        let m = if has_members || !container.directives.items.is_empty() {
+            meta.emit_use_alias("__artemis_s", out)
+        } else {
+            meta
+        };
+        for member in members.iter().filter(|m| !m.unchecked) {
             emit_type_fn(
-                meta,
+                m,
                 "register_output",
-                m.inner_ty,
+                member.inner_ty,
                 Some("__artemis_registry"),
                 true,
                 out,
             );
         }
-    });
-
-    let member_calls = lazy(|out| {
-        let cs = Span::call_site();
-        for m in members.iter().filter(|m| !m.unchecked) {
-            emit::punct(out, '.', Spacing::Alone, cs);
-            emit::ident(out, "member", cs);
-            emit::group(out, Delimiter::Parenthesis, cs, |a| {
-                emit_graphql_type_name_call(m.inner_ty, meta, a);
-            });
-        }
-    });
-
-    let container_desc_call = lazy(|out| emit_opt_desc(container_desc.as_deref(), out));
-    let container_dir_calls = lazy(|out| container.directives.emit_calls(meta, out));
-    let register_body = quote! {
-        #register_members
-        __artemis_registry.register_union(
-            #meta::UnionMeta::new(#type_name)
-                #container_desc_call
-                #container_dir_calls
-                #member_calls
+        let is_plain_container = container_desc.is_none()
+            && container.directives.items.is_empty()
+            && fed_imports.is_empty();
+        emit::ident(out, "__artemis_registry", cs);
+        emit::punct(out, '.', Spacing::Alone, cs);
+        emit::ident(
+            out,
+            if is_plain_container {
+                "__register_plain_union_ast"
+            } else {
+                "__register_union_ast"
+            },
+            cs,
         );
-    };
+        emit::group(out, Delimiter::Parenthesis, cs, |a| {
+            emit::str_lit(a, &type_name, cs);
+            if !is_plain_container {
+                emit::punct(a, ',', Spacing::Alone, cs);
+                emit_opt_str(container_desc.as_deref(), a);
+                emit::punct(a, ',', Spacing::Alone, cs);
+                container.directives.emit_ast_vec(m, a);
+            }
+            emit::punct(a, ',', Spacing::Alone, cs);
+            emit_vec_or_empty(!has_members, a, |items| {
+                let mut first = true;
+                for member in members.iter().filter(|m| !m.unchecked) {
+                    if !first {
+                        emit::punct(items, ',', Spacing::Alone, cs);
+                    }
+                    first = false;
+                    m.emit(items, cs);
+                    emit::colon2(items, cs);
+                    emit::ident(items, "ast_name_node", cs);
+                    emit::group(items, Delimiter::Parenthesis, cs, |n| {
+                        emit::punct(n, '&', Spacing::Alone, cs);
+                        emit_graphql_type_name_call(member.inner_ty, m, n);
+                    });
+                }
+            });
+            if !is_plain_container {
+                emit::punct(a, ',', Spacing::Alone, cs);
+                emit_fed_imports_slice(&fed_imports, a);
+            }
+        });
+        emit::punct(out, ';', Spacing::Alone, cs);
+    });
 
     emit_abstract_derive_impls(
         ident,

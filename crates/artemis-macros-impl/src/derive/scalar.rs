@@ -12,7 +12,8 @@ use super::attrs::{
 use crate::diag::Errors;
 use crate::emit::{self, CratePath, lazy};
 use crate::meta::{
-    DirectiveMask, Directives, MetaPath, emit_opt_desc, extract_doc_comment, ident_name,
+    DirectiveMask, Directives, MetaPath, emit_fed_imports_slice, emit_opt_str, extract_doc_comment,
+    ident_name,
 };
 use crate::sdl::{Kind, SchemaSource};
 
@@ -497,16 +498,19 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
     ];
 
     let mut errors = Errors::default();
-    let s: ItemStruct = match syn::parse2::<Item>(item) {
-        Ok(Item::Struct(s)) => s,
-        Ok(other) => {
-            return wrong_item(
-                &other,
-                "`Scalar` can only be derived for structs: `struct Sku(String);`",
-                FALLBACK_TRAITS,
-            );
-        }
-        Err(e) => return e.to_compile_error(),
+    let s: ItemStruct = match syn::parse2::<ItemStruct>(item.clone()) {
+        Ok(s) => s,
+        Err(_) => match syn::parse2::<Item>(item) {
+            Ok(Item::Struct(s)) => s,
+            Ok(other) => {
+                return wrong_item(
+                    &other,
+                    "`Scalar` can only be derived for structs: `struct Sku(String);`",
+                    FALLBACK_TRAITS,
+                );
+            }
+            Err(e) => return e.to_compile_error(),
+        },
     };
     reject_generics(&s.generics, "Scalar", &mut errors);
 
@@ -658,30 +662,34 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
     let ident = &s.ident;
     let vis = &s.vis;
     let meta = MetaPath::ServerSchema(krate);
-    let container_desc_call = lazy(|out| emit_opt_desc(container_desc.as_deref(), out));
-    let container_dir_calls = lazy(|out| directives.emit_calls(meta, out));
+    let mut fed_imports = Vec::new();
+    directives.collect_fed_imports(&mut fed_imports);
     let tracking = lazy(|out| loaded.emit_tracking(out));
 
-    let value_impls = emit_value_impls(ident, krate, &value_conv, output_only);
-    let graphql_type_impl = emit_graphql_type_impl(
-        ident,
-        krate,
-        meta,
-        &type_name,
-        attr_name_override.as_deref(),
-        &coercer,
-        &container_desc_call,
-        &container_dir_calls,
-    );
-    let register = emit_register_scalar(ident, vis, krate, &type_name, &coercer);
-    let input_type_impl = if output_only {
-        TokenStream::new()
-    } else {
-        quote! {
-            #[automatically_derived]
-            impl #meta::InputType for #ident {}
+    let value_impls = lazy(|out| emit_value_impls(ident, krate, &value_conv, output_only, out));
+    let graphql_type_impl = lazy(|out| {
+        emit_graphql_type_impl(
+            ident,
+            krate,
+            meta,
+            &type_name,
+            attr_name_override.as_deref(),
+            &coercer,
+            container_desc.as_deref(),
+            &directives,
+            &fed_imports,
+            out,
+        );
+    });
+    let register = lazy(|out| emit_register_scalar(ident, vis, krate, &type_name, &coercer, out));
+    let input_type_impl = lazy(|out| {
+        if !output_only {
+            out.extend(quote! {
+                #[automatically_derived]
+                impl #meta::InputType for #ident {}
+            });
         }
-    };
+    });
 
     quote! {
         #value_impls
@@ -700,7 +708,8 @@ fn emit_value_impls(
     krate: CratePath<'_>,
     value_conv: &ResolvedValueConv<'_>,
     output_only: bool,
-) -> TokenStream {
+    out: &mut TokenStream,
+) {
     match value_conv {
         ResolvedValueConv::Newtype {
             inner_ty,
@@ -727,25 +736,30 @@ fn emit_value_impls(
                     }
                 }
             });
-            let from_impl = if output_only {
-                TokenStream::new()
-            } else {
-                quote! {
-                    #[automatically_derived]
-                    impl #krate::FromValue for #ident {
-                        #[inline]
-                        fn from_value(__artemis_value: &#krate::Value) -> ::core::result::Result<Self, #krate::Error> {
-                            <#inner_ty as #krate::FromValue>::from_value(__artemis_value).map(#wrap)
-                        }
+            let from_impl = lazy(|f| {
+                if !output_only {
+                    f.extend(quote! {
+                        #[automatically_derived]
+                        impl #krate::FromValue for #ident {
+                            #[inline]
+                            fn from_value(__artemis_value: &#krate::Value) -> ::core::result::Result<Self, #krate::Error> {
+                                <#inner_ty as #krate::FromValue>::from_value(__artemis_value).map(#wrap)
+                            }
 
-                        #[inline]
-                        fn absent() -> ::core::option::Option<Self> {
-                            <#inner_ty as #krate::FromValue>::absent().map(#wrap)
+                            #[inline]
+                            fn from_object_field(__artemis_field: #krate::ObjectField<'_>) -> ::core::result::Result<Self, #krate::Error> {
+                                <#inner_ty as #krate::FromValue>::from_object_field(__artemis_field).map(#wrap)
+                            }
+
+                            #[inline]
+                            fn absent() -> ::core::option::Option<Self> {
+                                <#inner_ty as #krate::FromValue>::absent().map(#wrap)
+                            }
                         }
-                    }
+                    });
                 }
-            };
-            quote! {
+            });
+            out.extend(quote! {
                 #from_impl
                 #[automatically_derived]
                 impl #krate::IntoValue for #ident {
@@ -770,24 +784,26 @@ fn emit_value_impls(
                         #krate::__private::Take1::new(&mut self.#access).__artemis_take()
                     }
                 }
-            }
+            });
         }
         ResolvedValueConv::InlineFns {
             to_value,
             from_value,
         } => {
-            let from_impl = from_value.as_ref().map(|from_fn| {
-                quote! {
-                    #[automatically_derived]
-                    impl #krate::FromValue for #ident {
-                        #[inline]
-                        fn from_value(__artemis_value: &#krate::Value) -> ::core::result::Result<Self, #krate::Error> {
-                            (#from_fn)(__artemis_value)
+            let from_impl = lazy(|f| {
+                if let Some(from_fn) = from_value.as_ref() {
+                    f.extend(quote! {
+                        #[automatically_derived]
+                        impl #krate::FromValue for #ident {
+                            #[inline]
+                            fn from_value(__artemis_value: &#krate::Value) -> ::core::result::Result<Self, #krate::Error> {
+                                (#from_fn)(__artemis_value)
+                            }
                         }
-                    }
+                    });
                 }
             });
-            quote! {
+            out.extend(quote! {
                 #from_impl
                 #[automatically_derived]
                 impl #krate::IntoValue for #ident {
@@ -810,23 +826,23 @@ fn emit_value_impls(
                         (#to_value)(self)
                     }
                 }
-            }
+            });
         }
         ResolvedValueConv::CustomTrait => {
-            let from_impl = if output_only {
-                TokenStream::new()
-            } else {
-                quote! {
-                    #[automatically_derived]
-                    impl #krate::FromValue for #ident {
-                        #[inline]
-                        fn from_value(__artemis_value: &#krate::Value) -> ::core::result::Result<Self, #krate::Error> {
-                            <Self as #krate::CustomScalar>::from_scalar_value(__artemis_value)
+            let from_impl = lazy(|f| {
+                if !output_only {
+                    f.extend(quote! {
+                        #[automatically_derived]
+                        impl #krate::FromValue for #ident {
+                            #[inline]
+                            fn from_value(__artemis_value: &#krate::Value) -> ::core::result::Result<Self, #krate::Error> {
+                                <Self as #krate::CustomScalar>::from_scalar_value(__artemis_value)
+                            }
                         }
-                    }
+                    });
                 }
-            };
-            quote! {
+            });
+            out.extend(quote! {
                 #from_impl
                 #[automatically_derived]
                 impl #krate::IntoValue for #ident {
@@ -849,92 +865,124 @@ fn emit_value_impls(
                         <Self as #krate::CustomScalar>::to_value(self)
                     }
                 }
-            }
+            });
         }
     }
 }
 
-#[expect(clippy::too_many_arguments)]
+#[expect(clippy::too_many_arguments, clippy::too_many_lines)]
 #[deny(clippy::wildcard_enum_match_arm)]
-fn emit_graphql_type_impl<D: ToTokens, C: ToTokens>(
+fn emit_graphql_type_impl(
     ident: &Ident,
     krate: CratePath<'_>,
     meta: MetaPath<'_>,
     type_name: &str,
     attr_name_override: Option<&str>,
     coercer: &ScalarCoercer,
-    container_desc_call: &D,
-    container_dir_calls: &C,
-) -> TokenStream {
-    // `name`: the GraphQL name expression inside the impl; `prelude`: items
-    // emitted before the impl; `register_coercer`: the code-first coercer
-    // registration inside `GraphQLType::register`.
-    let (name, prelude, register_coercer) = match coercer {
-        ScalarCoercer::CustomTrait => {
-            let attr_name_opt = if let Some(name) = attr_name_override {
-                quote!(::core::option::Option::Some(#name))
+    container_desc: Option<&str>,
+    directives: &Directives,
+    fed_imports: &[&'static str],
+    out: &mut TokenStream,
+) {
+    let is_custom = matches!(coercer, ScalarCoercer::CustomTrait);
+    let name = lazy(|n| {
+        let cs = Span::call_site();
+        if is_custom {
+            emit::punct(n, '<', Spacing::Alone, cs);
+            emit::ident(n, "Self", cs);
+            emit::ident(n, "as", cs);
+            krate.emit(n, cs);
+            emit::colon2(n, cs);
+            emit::ident(n, "CustomScalar", cs);
+            emit::punct(n, '>', Spacing::Alone, cs);
+            emit::colon2(n, cs);
+            emit::ident(n, "NAME", cs);
+        } else {
+            emit::str_lit(n, type_name, cs);
+        }
+    });
+    let prelude = lazy(|p| {
+        if is_custom {
+            let attr_name_opt = lazy(|o| emit_opt_str(attr_name_override, o));
+            p.extend(quote! {
+                const _: () = #krate::__private::assert_custom_scalar_name(
+                    <#ident as #krate::CustomScalar>::NAME,
+                    #attr_name_opt,
+                );
+            });
+        }
+    });
+    let register_scalar_call = lazy(|r| {
+        let cs = Span::call_site();
+        let is_plain =
+            container_desc.is_none() && directives.items.is_empty() && fed_imports.is_empty();
+        emit::ident(r, "__artemis_registry", cs);
+        emit::punct(r, '.', Spacing::Alone, cs);
+        emit::ident(
+            r,
+            if is_plain {
+                "__register_plain_scalar_ast"
             } else {
-                quote!(::core::option::Option::None)
-            };
-            (
-                quote!(<Self as #krate::CustomScalar>::NAME),
-                quote! {
-                    const _: () = #krate::__private::assert_custom_scalar_name(
-                        <#ident as #krate::CustomScalar>::NAME,
-                        #attr_name_opt,
-                    );
-                },
-                quote! {
-                    __artemis_registry.add_registration(|__artemis_builder: #krate::ServerBuilder| {
-                        __artemis_builder.scalar_impl(
-                            <Self as #krate::CustomScalar>::NAME,
-                            <Self as #krate::CustomScalar>::coercer(),
-                        )
-                    });
-                },
-            )
+                "__register_scalar_ast"
+            },
+            cs,
+        );
+        emit::group(r, Delimiter::Parenthesis, cs, |a| {
+            name.to_tokens(a);
+            if !is_plain {
+                emit::punct(a, ',', Spacing::Alone, cs);
+                emit_opt_str(container_desc, a);
+                emit::punct(a, ',', Spacing::Alone, cs);
+                directives.emit_ast_vec(meta, a);
+                emit::punct(a, ',', Spacing::Alone, cs);
+                emit_fed_imports_slice(fed_imports, a);
+            }
+        });
+        emit::punct(r, ';', Spacing::Alone, cs);
+    });
+    let register_coercer = lazy(|c| match coercer {
+        ScalarCoercer::CustomTrait => {
+            c.extend(quote! {
+                __artemis_registry.add_registration(|__artemis_builder: #krate::ServerBuilder| {
+                    __artemis_builder.scalar_impl(
+                        <Self as #krate::CustomScalar>::NAME,
+                        <Self as #krate::CustomScalar>::coercer(),
+                    )
+                });
+            });
         }
         ScalarCoercer::Closures {
             serialize: ser,
             parse: par,
-        } => (
-            quote!(#type_name),
-            TokenStream::new(),
-            quote! {
+        } => {
+            c.extend(quote! {
                 __artemis_registry.add_registration(|__artemis_builder: #krate::ServerBuilder| {
                     __artemis_builder.scalar(#type_name, #ser, #par)
                 });
-            },
-        ),
-        ScalarCoercer::CoercerImpl(expr) => (
-            quote!(#type_name),
-            TokenStream::new(),
-            quote! {
+            });
+        }
+        ScalarCoercer::CoercerImpl(expr) => {
+            c.extend(quote! {
                 __artemis_registry.add_registration(|__artemis_builder: #krate::ServerBuilder| {
                     __artemis_builder.scalar_impl(#type_name, #expr)
                 });
-            },
-        ),
-        ScalarCoercer::Identity => (
-            quote!(#type_name),
-            TokenStream::new(),
-            quote! {
+            });
+        }
+        ScalarCoercer::Identity => {
+            c.extend(quote! {
                 __artemis_registry.add_registration(|__artemis_builder: #krate::ServerBuilder| {
-                    __artemis_builder.scalar(
-                        #type_name,
-                        |__artemis_value: &#krate::Value| ::core::result::Result::<_, #krate::Error>::Ok(__artemis_value.clone()),
-                        |__artemis_value: &#krate::Value| ::core::result::Result::<_, #krate::Error>::Ok(__artemis_value.clone()),
-                    )
+                    __artemis_builder.scalar_impl(#type_name, #krate::__private::IdentityScalarCoercer)
                 });
-            },
-        ),
-    };
-    quote! {
+            });
+        }
+    });
+    out.extend(quote! {
         #prelude
         #[automatically_derived]
         impl #meta::GraphQLType for #ident {
             const SDL_TYPE_NAME: ::core::option::Option<&'static str> =
                 ::core::option::Option::Some(#name);
+            const __IS_NAMED_NON_NULL: bool = true;
 
             fn type_name() -> ::std::borrow::Cow<'static, str> {
                 ::std::borrow::Cow::Borrowed(#name)
@@ -944,15 +992,11 @@ fn emit_graphql_type_impl<D: ToTokens, C: ToTokens>(
                 if !__artemis_registry.begin_type(#name) {
                     return;
                 }
-                __artemis_registry.register_scalar(
-                    #meta::ScalarMeta::new(#name)
-                        #container_desc_call
-                        #container_dir_calls
-                );
+                #register_scalar_call
                 #register_coercer
             }
         }
-    }
+    });
 }
 
 fn emit_register_scalar(
@@ -961,9 +1005,10 @@ fn emit_register_scalar(
     krate: CratePath<'_>,
     type_name: &str,
     coercer: &ScalarCoercer,
-) -> TokenStream {
+    out: &mut TokenStream,
+) {
     match coercer {
-        ScalarCoercer::Identity => TokenStream::new(),
+        ScalarCoercer::Identity => {}
         ScalarCoercer::Closures {
             serialize: ser,
             parse: par,
@@ -972,7 +1017,7 @@ fn emit_register_scalar(
             let doc = format!(
                 "Registers the `{type_name}` scalar's coercion (`serialize` / `parse`) on a `ServerBuilder`: pass it to `ServerBuilder::register`.",
             );
-            quote! {
+            out.extend(quote! {
                 #[automatically_derived]
                 impl #ident {
                     #[doc = #doc]
@@ -980,14 +1025,14 @@ fn emit_register_scalar(
                         __artemis_builder.scalar(#name, #ser, #par)
                     }
                 }
-            }
+            });
         }
         ScalarCoercer::CoercerImpl(expr) => {
             let name = LitStr::new(type_name, Span::call_site());
             let doc = format!(
                 "Registers the `{type_name}` scalar's `ScalarCoercer` on a `ServerBuilder`: pass it to `ServerBuilder::register`.",
             );
-            quote! {
+            out.extend(quote! {
                 #[automatically_derived]
                 impl #ident {
                     #[doc = #doc]
@@ -995,11 +1040,11 @@ fn emit_register_scalar(
                         __artemis_builder.scalar_impl(#name, #expr)
                     }
                 }
-            }
+            });
         }
         ScalarCoercer::CustomTrait => {
             let doc = "Registers this `CustomScalar`'s `ScalarCoercer` on a `ServerBuilder`: pass it to `ServerBuilder::register`.";
-            quote! {
+            out.extend(quote! {
                 #[automatically_derived]
                 impl #ident {
                     #[doc = #doc]
@@ -1010,7 +1055,7 @@ fn emit_register_scalar(
                         )
                     }
                 }
-            }
+            });
         }
     }
 }

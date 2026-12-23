@@ -15,7 +15,12 @@ mod sdl_check;
 mod types;
 
 pub use ast_util::{
-    DirectiveMeta, FederationVersion, TypeRef, ast_string, parse_const_value, value_to_ast,
+    DirectiveMeta, FederationVersion, TypeRef, ast_bool, ast_desc_enum_value, ast_desc_field,
+    ast_dir_deprecated, ast_dir_flag, ast_dir_key, ast_dir_override, ast_dir_raw, ast_dir_str,
+    ast_enum_value, ast_field, ast_field_plain, ast_float, ast_input_value,
+    ast_input_value_default, ast_int, ast_name_node, ast_named_type, ast_non_null_list_type,
+    ast_non_null_named_type, ast_simple_enum_value, ast_simple_field, ast_simple_input_value,
+    ast_str, ast_string, parse_const_value, value_to_ast,
 };
 pub use registry::{
     BuilderStep, EnumMeta, EnumValueMeta, FieldMeta, InputObjectMeta, InputValueMeta,
@@ -27,7 +32,8 @@ pub use sdl_check::{
     assert_sdl_union_member,
 };
 pub use types::{
-    ComplexObject, GraphQLType, InputType, ObjectExtension, ObjectType, OutputType, ResolverOutput,
-    StreamItemOutput, SubscriptionType, input_type_ref, output_type_ref, register_input,
-    register_output, register_resolver_output, resolver_output_type_ref,
+    __input_ast_type, __output_ast_type, __resolver_output_ast_type, ComplexObject, GraphQLType,
+    InputType, ObjectExtension, ObjectType, OutputType, ResolverOutput, StreamItemOutput,
+    SubscriptionType, input_type_ref, output_type_ref, register_input, register_output,
+    register_resolver_output, resolver_output_type_ref,
 };

@@ -9,7 +9,7 @@ repository.workspace = true
 readme = "README.md"
 keywords = ["graphql", "federation", "code-first", "schema", "macros"]
 categories = ["web-programming", "asynchronous"]
-exclude = ["spec/"]
+exclude = ["spec/", "benches/"]
 
 [package.metadata.docs.rs]
 all-features = true
@@ -31,8 +31,11 @@ artemis-schema-first = { workspace = true, optional = true }
 artemis-server = { workspace = true }
 
 [dev-dependencies]
+artemis-bench = { workspace = true }
+artemis-core = { workspace = true }
 artemis-dataloader = { workspace = true }
 artemis-test = { workspace = true }
+criterion = { workspace = true }
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "sync", "time"] }
 trybuild = { workspace = true }
 
@@ -42,4 +45,14 @@ required-features = ["macros"]
 
 [[test]]
 name = "ui"
+required-features = ["macros"]
+
+[[bench]]
+name = "code_first"
+harness = false
+required-features = ["macros"]
+
+[[bench]]
+name = "code_first_allocs"
+harness = false
 required-features = ["macros"]

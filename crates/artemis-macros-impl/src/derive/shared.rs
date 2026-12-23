@@ -60,18 +60,21 @@ pub(super) fn parse_abstract_enum(
     derive_name: &str,
     errors: &mut Errors,
 ) -> Result<ItemEnum, TokenStream> {
-    let e = match syn::parse2::<Item>(item) {
-        Ok(Item::Enum(e)) => e,
-        Ok(other) => {
-            return Err(wrong_item(
-                &other,
-                &format!(
-                    "`{derive_name}` can only be derived for enums with single-field tuple variants"
-                ),
-                ABSTRACT_FALLBACK_TRAITS,
-            ));
-        }
-        Err(e) => return Err(e.to_compile_error()),
+    let e = match syn::parse2::<ItemEnum>(item.clone()) {
+        Ok(e) => e,
+        Err(_) => match syn::parse2::<Item>(item) {
+            Ok(Item::Enum(e)) => e,
+            Ok(other) => {
+                return Err(wrong_item(
+                    &other,
+                    &format!(
+                        "`{derive_name}` can only be derived for enums with single-field tuple variants"
+                    ),
+                    ABSTRACT_FALLBACK_TRAITS,
+                ));
+            }
+            Err(e) => return Err(e.to_compile_error()),
+        },
     };
     reject_generics(&e.generics, derive_name, errors);
     Ok(e)
@@ -153,14 +156,14 @@ pub(super) fn emit_graphql_type_name_call(ty: &Type, meta: MetaPath<'_>, out: &m
 /// Emit `IntoValue` (for `T` and `Box<T>`), `GraphQLType`, `OutputType`, and
 /// schema tracking for `Union` and `Interface`.
 #[allow(clippy::too_many_arguments)]
-pub(super) fn emit_abstract_derive_impls(
+pub(super) fn emit_abstract_derive_impls<R: ToTokens>(
     ident: &Ident,
     type_name: &str,
     krate: CratePath<'_>,
     meta: MetaPath<'_>,
     members: &[MemberVariant<'_>],
     sdl_asserts: &TokenStream,
-    register_body: &TokenStream,
+    register_body: &R,
     loaded: &Loaded,
 ) -> TokenStream {
     let into_value_body = emit_abstract_into_value_body(members, meta, krate);
@@ -187,6 +190,7 @@ pub(super) fn emit_abstract_derive_impls(
         impl #meta::GraphQLType for #ident {
             const SDL_TYPE_NAME: ::core::option::Option<&'static str> =
                 ::core::option::Option::Some(#type_name);
+            const __IS_NAMED_NON_NULL: bool = true;
 
             fn type_name() -> ::std::borrow::Cow<'static, str> {
                 ::std::borrow::Cow::Borrowed(#type_name)
@@ -219,16 +223,19 @@ pub(super) fn parse_struct_item(
     fallback_traits: &[Trait],
     errors: &mut Errors,
 ) -> Result<ItemStruct, TokenStream> {
-    let s = match syn::parse2::<Item>(item) {
-        Ok(Item::Struct(s)) => s,
-        Ok(other) => {
-            return Err(wrong_item(
-                &other,
-                &format!("`{derive_name}` can only be derived for structs with named fields"),
-                fallback_traits,
-            ));
-        }
-        Err(e) => return Err(e.to_compile_error()),
+    let s = match syn::parse2::<ItemStruct>(item.clone()) {
+        Ok(s) => s,
+        Err(_) => match syn::parse2::<Item>(item) {
+            Ok(Item::Struct(s)) => s,
+            Ok(other) => {
+                return Err(wrong_item(
+                    &other,
+                    &format!("`{derive_name}` can only be derived for structs with named fields"),
+                    fallback_traits,
+                ));
+            }
+            Err(e) => return Err(e.to_compile_error()),
+        },
     };
     reject_generics(&s.generics, derive_name, errors);
     Ok(s)

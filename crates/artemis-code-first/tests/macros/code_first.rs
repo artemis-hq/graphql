@@ -828,3 +828,97 @@ fn ergonomic_scalars_coercer_output_only_and_custom_scalar_in_code_first() {
         .assert_ok()
         .assert_data(r#"{"echoTag":"out:var:y","echoStamp":"ts:99"}"#);
 }
+
+#[test]
+fn external_from_object_field_and_stateful_async_object() {
+    use artemis_code_first::{External, ExternalType};
+    use artemis_server::{FromValue, IntoValue, ObjectField};
+
+    struct ExtMarker;
+    impl ExternalType for ExtMarker {
+        const NAME: &'static str = "ExtMarker";
+    }
+
+    struct StatefulQuery {
+        tag: String,
+    }
+
+    #[object]
+    impl StatefulQuery {
+        async fn greet(&self, who: String) -> Result<String, artemis_server::Error> {
+            let t = self.tag.clone();
+            tokio::task::yield_now().await;
+            Ok(format!("{t}:{who}"))
+        }
+    }
+
+    let ext = External::<ExtMarker>::from_object_field(ObjectField::Int(7)).unwrap();
+    assert_eq!(ext.into_value(), Value::Int(7));
+    let owned =
+        External::<ExtMarker>::from_object_field(ObjectField::Owned(Value::from("ok"))).unwrap();
+    assert_eq!(owned.into_value(), Value::from("ok"));
+
+    let schema = Schema::builder()
+        .query(StatefulQuery { tag: "cf".into() })
+        .build();
+    let server = Server::builder().register(schema).build().expect("builds");
+    let tester = Tester::new(server);
+    tester
+        .execute_blocking(r#"{ greet(who: "world") }"#)
+        .assert_ok()
+        .assert_data(r#"{"greet":"cf:world"}"#);
+}
+
+#[test]
+fn stateful_async_params_may_name_self() {
+    trait HasId {
+        type Id;
+    }
+    struct SelfParamQuery;
+    impl HasId for SelfParamQuery {
+        type Id = String;
+    }
+
+    #[object]
+    impl SelfParamQuery {
+        async fn echo(&self, id: <Self as HasId>::Id) -> Result<String, Error> {
+            ready(()).await;
+            Ok(id)
+        }
+    }
+
+    let schema = Schema::builder().query(SelfParamQuery).build();
+    let server = Server::builder().register(schema).build().expect("builds");
+    Tester::new(server)
+        .execute_blocking(r#"{ echo(id: "x") }"#)
+        .assert_ok()
+        .assert_data(r#"{"echo":"x"}"#);
+}
+
+#[test]
+fn trailing_dot_float_defaults_print_valid_sdl() {
+    struct FloatQuery;
+
+    #[object]
+    impl FloatQuery {
+        #[allow(clippy::unused_self)]
+        fn sum(&self, #[graphql(default = 1.)] x: f64, #[graphql(default = -2.)] y: f64) -> f64 {
+            x + y
+        }
+    }
+
+    let schema = Schema::builder().query(FloatQuery).build();
+    let sdl = schema.to_sdl();
+    assert!(
+        sdl.contains("sum(x: Float! = 1.0, y: Float! = -2.0): Float!"),
+        "{sdl}"
+    );
+    artemis_parser::parse_type_system(&sdl)
+        .into_result()
+        .expect("printed SDL parses");
+    let server = Server::builder().register(schema).build().expect("builds");
+    Tester::new(server)
+        .execute_blocking("{ sum }")
+        .assert_ok()
+        .assert_data(r#"{"sum":-1.0}"#);
+}

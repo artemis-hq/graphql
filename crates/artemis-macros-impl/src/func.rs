@@ -25,6 +25,7 @@ use syn::spanned::Spanned;
 use syn::{FnArg, Ident, LitStr, Pat, ReturnType, Signature, Type};
 
 use crate::args::Args;
+use crate::check;
 use crate::diag::Errors;
 use crate::emit::{self, Callee, CratePath};
 use crate::names::to_camel_case_owned;
@@ -1155,6 +1156,52 @@ pub(crate) struct Gen<'a> {
     pub(crate) site: Site,
     /// Reusable empty `TokenStream` for `()` groups (zero heap alloc per empty call).
     pub(crate) empty: &'a TokenStream,
+    /// Whether `FutureErrTier1`/`FutureErrTier2`/`__artemis_fe` were already
+    /// imported in the enclosing function body.
+    pub(crate) hoisted_fe: bool,
+}
+
+impl Func<'_> {
+    /// Whether `emit_closure_body` for this function at `site` calls
+    /// `emit_direct_async_fut` for a `Result` output, so the enclosing
+    /// registration block can hoist the autoref specialization imports once
+    /// without ever producing an unused-import warning.
+    pub(crate) fn uses_hoisted_future_err(&self, site: Site) -> bool {
+        matches!(site, Site::Resolver | Site::EntitySingle)
+            && self.is_async
+            && matches!(self.receiver, Receiver::None)
+            && matches!(self.output, Output::Result(_))
+            && !self.params.iter().any(|p| is_typed_parent_ref(p).is_some())
+    }
+}
+
+/// Emit `use ::artemis_server::__private::{__fe as __artemis_fe, FutureErrTier1 as _, FutureErrTier2 as _};`
+/// once per registration block when `krate` is the default absolute path.
+pub(crate) fn emit_hoisted_fe(krate: CratePath<'_>, out: &mut TokenStream) -> bool {
+    if !matches!(krate, CratePath::Default) {
+        return false;
+    }
+    let cs = Span::call_site();
+    emit::ident(out, "use", cs);
+    krate.emit(out, cs);
+    emit::colon2(out, cs);
+    emit::ident(out, "__private", cs);
+    emit::colon2(out, cs);
+    emit::group(out, Delimiter::Brace, cs, |u| {
+        emit::ident(u, "__fe", cs);
+        emit::ident(u, "as", cs);
+        emit::ident(u, "__artemis_fe", cs);
+        emit::punct(u, ',', Spacing::Alone, cs);
+        emit::ident(u, "FutureErrTier1", cs);
+        emit::ident(u, "as", cs);
+        emit::ident(u, "_", cs);
+        emit::punct(u, ',', Spacing::Alone, cs);
+        emit::ident(u, "FutureErrTier2", cs);
+        emit::ident(u, "as", cs);
+        emit::ident(u, "_", cs);
+    });
+    emit::punct(out, ';', Spacing::Alone, cs);
+    true
 }
 
 #[derive(Clone, Copy)]
@@ -1816,6 +1863,281 @@ fn emit_post_collapsed(f: &Func<'_>, out: &mut TokenStream) {
     emit::punct(out, ';', Spacing::Alone, cs);
 }
 
+/// Emit the future expression for a direct-async call (no outer `async move`
+/// wrapper): when the function returns `Result<T, E>`, autoref specialization
+/// passes `Future<Output = Result<T, Error>>` through unchanged (0 B wrapper
+/// overhead) and falls back to `map_future_err` for other `E: Into<Error>`.
+fn emit_direct_async_fut(
+    g: &Gen<'_>,
+    f: &Func<'_>,
+    allow_hoisted: bool,
+    emit_inner_call: impl FnOnce(&mut TokenStream),
+    out: &mut TokenStream,
+) {
+    let cs = Span::call_site();
+    let hoisted = allow_hoisted && g.hoisted_fe;
+    if matches!(f.output, Output::Result(_)) {
+        emit::group(out, Delimiter::Brace, cs, |blk| {
+            if !hoisted {
+                emit::ident(blk, "use", cs);
+                g.krate.emit(blk, cs);
+                emit::colon2(blk, cs);
+                emit::ident(blk, "__private", cs);
+                emit::colon2(blk, cs);
+                emit::group(blk, Delimiter::Brace, cs, |u| {
+                    emit::ident(u, "FutureErrTier1", cs);
+                    emit::ident(u, "as", cs);
+                    emit::ident(u, "_", cs);
+                    emit::punct(u, ',', Spacing::Alone, cs);
+                    emit::ident(u, "FutureErrTier2", cs);
+                    emit::ident(u, "as", cs);
+                    emit::ident(u, "_", cs);
+                });
+                emit::punct(blk, ';', Spacing::Alone, cs);
+            }
+            emit::ident(blk, "let", cs);
+            emit::ident(blk, "__artemis_fut", cs);
+            emit::punct(blk, '=', Spacing::Alone, cs);
+            emit_inner_call(blk);
+            emit::punct(blk, ';', Spacing::Alone, cs);
+            if hoisted {
+                emit::ident(blk, "__artemis_fe", cs);
+            } else {
+                g.krate.emit(blk, cs);
+                emit::colon2(blk, cs);
+                emit::ident(blk, "__private", cs);
+                emit::colon2(blk, cs);
+                emit::ident(blk, "__fe", cs);
+            }
+            emit::group(blk, Delimiter::Parenthesis, cs, |a| {
+                emit::punct(a, '&', Spacing::Alone, cs);
+                emit::ident(a, "__artemis_fut", cs);
+            });
+            emit::punct(blk, '.', Spacing::Alone, cs);
+            emit::ident(blk, "__artemis_adapt", cs);
+            emit::group(blk, Delimiter::Parenthesis, cs, |a| {
+                emit::ident(a, "__artemis_fut", cs);
+            });
+        });
+    } else {
+        g.krate.emit(out, cs);
+        emit::colon2(out, cs);
+        emit::ident(out, "map_future_ok", cs);
+        emit::group(out, Delimiter::Parenthesis, cs, emit_inner_call);
+    }
+}
+
+/// Whether `ty` can be named inside a local `impl DetachedFieldResolver` block
+/// (no `Self`, no lifetimes, no `impl Trait` / `_` / `!`).
+fn can_name_in_local_impl(ty: &Type) -> bool {
+    match ty {
+        Type::Paren(p) => can_name_in_local_impl(&p.elem),
+        Type::Group(g) => can_name_in_local_impl(&g.elem),
+        Type::Slice(s) => can_name_in_local_impl(&s.elem),
+        Type::Array(a) => can_name_in_local_impl(&a.elem),
+        Type::Tuple(t) => t.elems.iter().all(can_name_in_local_impl),
+        Type::Path(p) => {
+            p.qself
+                .as_ref()
+                .is_none_or(|q| can_name_in_local_impl(&q.ty))
+                && p.path.segments.iter().all(|seg| {
+                    seg.ident != "Self"
+                        && match &seg.arguments {
+                            syn::PathArguments::None => true,
+                            syn::PathArguments::AngleBracketed(a) => {
+                                a.args.pairs().all(|pair| match *pair.value() {
+                                    syn::GenericArgument::Lifetime(_) => false,
+                                    syn::GenericArgument::Type(t) => can_name_in_local_impl(t),
+                                    syn::GenericArgument::AssocType(at) => {
+                                        can_name_in_local_impl(&at.ty)
+                                    }
+                                    _ => true,
+                                })
+                            }
+                            syn::PathArguments::Parenthesized(_) => false,
+                        }
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Whether a stateful `&self` async field resolver can be emitted as a local
+/// `DetachedFieldResolver` (zero per-call `Arc::clone`, no outer `async move`
+/// future wrapper, stays on `resolve_detached_borrowed`).
+pub(crate) fn can_emit_detached_self_resolver(
+    f: &Func<'_>,
+    site: Site,
+    self_ty: Option<&Type>,
+) -> bool {
+    if !f.is_self_arc() || !f.is_async || site != Site::Resolver {
+        return false;
+    }
+    if f.params.iter().any(|p| is_typed_parent_ref(p).is_some()) {
+        return false;
+    }
+    let Some(self_ty) = self_ty else {
+        return false;
+    };
+    if !can_name_in_local_impl(self_ty) {
+        return false;
+    }
+    // Inside the local impl `Self` would name `__ArtemisR`, not the user's
+    // type. Checked on tokens so it also covers array lengths, const generics,
+    // and macro types.
+    let names_self = |ty: &Type| check::contains_self(&ty.to_token_stream());
+    if f.params.iter().any(|p| names_self(p.ty)) {
+        return false;
+    }
+    match f.output {
+        Output::Plain(t) | Output::Result(t) => can_name_in_local_impl(t) && !names_self(t),
+        Output::Unit => false,
+    }
+}
+
+/// Emit `{ struct __ArtemisR(Arc<SelfTy>); impl DetachedFieldResolver for __ArtemisR { ... } __ArtemisR(Arc::clone(&__artemis_this)) }`
+/// for a stateful `&self` async field resolver.
+#[allow(clippy::too_many_lines)]
+pub(crate) fn emit_detached_self_resolver(
+    g: &Gen<'_>,
+    f: &Func<'_>,
+    self_ty: &Type,
+    out: &mut TokenStream,
+) {
+    let cs = Span::call_site();
+    let krate = g.krate;
+    let ctx = "__artemis_ctx";
+    let rep = "__artemis_none";
+    let out_ty = match f.output {
+        Output::Plain(t) | Output::Result(t) => t,
+        Output::Unit => unreachable!("checked by can_emit_detached_self_resolver"),
+    };
+    emit::group(out, Delimiter::Brace, cs, |blk| {
+        emit::ident(blk, "struct", cs);
+        emit::ident(blk, "__ArtemisR", cs);
+        emit::group(blk, Delimiter::Parenthesis, cs, |fields| {
+            emit::path(fields, &["std", "sync", "Arc"], cs);
+            emit::punct(fields, '<', Spacing::Alone, cs);
+            self_ty.to_tokens(fields);
+            emit::punct(fields, '>', Spacing::Alone, cs);
+        });
+        emit::punct(blk, ';', Spacing::Alone, cs);
+
+        emit::ident(blk, "impl", cs);
+        krate.emit(blk, cs);
+        emit::colon2(blk, cs);
+        emit::ident(blk, "DetachedFieldResolver", cs);
+        emit::ident(blk, "for", cs);
+        emit::ident(blk, "__ArtemisR", cs);
+        emit::group(blk, Delimiter::Brace, cs, |imp| {
+            emit::ident(imp, "type", cs);
+            emit::ident(imp, "Output", cs);
+            emit::punct(imp, '=', Spacing::Alone, cs);
+            out_ty.to_tokens(imp);
+            emit::punct(imp, ';', Spacing::Alone, cs);
+
+            emit::ident(imp, "fn", cs);
+            emit::ident(imp, "resolve", cs);
+            emit::punct(imp, '<', Spacing::Alone, cs);
+            emit::punct(imp, '\'', Spacing::Joint, cs);
+            emit::ident(imp, "__artemis_a", cs);
+            emit::punct(imp, '>', Spacing::Alone, cs);
+            emit::group(imp, Delimiter::Parenthesis, cs, |params| {
+                emit::punct(params, '&', Spacing::Alone, cs);
+                emit::punct(params, '\'', Spacing::Joint, cs);
+                emit::ident(params, "__artemis_a", cs);
+                emit::ident(params, "self", cs);
+                emit::punct(params, ',', Spacing::Alone, cs);
+                emit::ident(params, ctx, cs);
+                emit::punct(params, ':', Spacing::Alone, cs);
+                emit::punct(params, '&', Spacing::Alone, cs);
+                krate.emit(params, cs);
+                emit::colon2(params, cs);
+                emit::ident(params, "Ctx", cs);
+                emit::punct(params, '<', Spacing::Alone, cs);
+                emit::punct(params, '\'', Spacing::Joint, cs);
+                emit::ident(params, "_", cs);
+                emit::punct(params, '>', Spacing::Alone, cs);
+            });
+            emit::punct(imp, '-', Spacing::Joint, cs);
+            emit::punct(imp, '>', Spacing::Alone, cs);
+            emit::path(imp, &["core", "result", "Result"], cs);
+            emit::punct(imp, '<', Spacing::Alone, cs);
+            emit::ident(imp, "impl", cs);
+            emit::path(imp, &["core", "future", "Future"], cs);
+            emit::punct(imp, '<', Spacing::Alone, cs);
+            emit::ident(imp, "Output", cs);
+            emit::punct(imp, '=', Spacing::Alone, cs);
+            emit::path(imp, &["core", "result", "Result"], cs);
+            emit::punct(imp, '<', Spacing::Alone, cs);
+            emit::ident(imp, "Self", cs);
+            emit::colon2(imp, cs);
+            emit::ident(imp, "Output", cs);
+            emit::punct(imp, ',', Spacing::Alone, cs);
+            krate.emit(imp, cs);
+            emit::colon2(imp, cs);
+            emit::ident(imp, "Error", cs);
+            emit::punct(imp, '>', Spacing::Alone, cs);
+            emit::punct(imp, '>', Spacing::Alone, cs);
+            emit::punct(imp, '+', Spacing::Alone, cs);
+            emit::path(imp, &["core", "marker", "Send"], cs);
+            emit::punct(imp, '+', Spacing::Alone, cs);
+            emit::ident(imp, "use", cs);
+            emit::punct(imp, '<', Spacing::Alone, cs);
+            emit::punct(imp, '\'', Spacing::Joint, cs);
+            emit::ident(imp, "__artemis_a", cs);
+            emit::punct(imp, '>', Spacing::Alone, cs);
+            emit::punct(imp, ',', Spacing::Alone, cs);
+            krate.emit(imp, cs);
+            emit::colon2(imp, cs);
+            emit::ident(imp, "Error", cs);
+            emit::punct(imp, '>', Spacing::Alone, cs);
+
+            emit::group(imp, Delimiter::Brace, cs, |body| {
+                emit::path(body, &["core", "result", "Result", "Ok"], cs);
+                emit::group(body, Delimiter::Parenthesis, cs, |ok| {
+                    emit_direct_async_fut(
+                        g,
+                        f,
+                        false,
+                        |inner| {
+                            emit::punct(inner, '<', Spacing::Alone, cs);
+                            self_ty.to_tokens(inner);
+                            emit::punct(inner, '>', Spacing::Alone, cs);
+                            emit::colon2(inner, cs);
+                            f.ident.to_tokens(inner);
+                            emit::group(inner, Delimiter::Parenthesis, cs, |args| {
+                                emit::punct(args, '&', Spacing::Alone, cs);
+                                emit::ident(args, "self", cs);
+                                emit::punct(args, '.', Spacing::Alone, cs);
+                                args.append(proc_macro2::Literal::usize_unsuffixed(0));
+                                for p in &f.params {
+                                    emit::punct(args, ',', Spacing::Alone, cs);
+                                    emit_extraction_expr(g, true, p, ctx, rep, args);
+                                    if matches!(param_kind(p), ParamKind::Bound { fallible: true })
+                                    {
+                                        emit::punct(args, '?', Spacing::Alone, cs);
+                                    }
+                                }
+                            });
+                        },
+                        ok,
+                    );
+                });
+            });
+        });
+
+        emit::ident(blk, "__ArtemisR", cs);
+        emit::group(blk, Delimiter::Parenthesis, cs, |a| {
+            emit::path(a, &["std", "sync", "Arc", "clone"], cs);
+            emit::group(a, Delimiter::Parenthesis, cs, |c| {
+                emit::punct(c, '&', Spacing::Alone, cs);
+                emit::ident(c, "__artemis_this", cs);
+            });
+        });
+    });
+}
+
 /// Emit the body of a resolver or single-entity closure (sync or async).
 fn emit_closure_body(g: &Gen<'_>, f: &Func<'_>, ctx: &str, rep: &str, body: &mut TokenStream) {
     let cs = Span::call_site();
@@ -1834,22 +2156,13 @@ fn emit_closure_body(g: &Gen<'_>, f: &Func<'_>, ctx: &str, rep: &str, body: &mut
     emit::path(body, &["core", "result", "Result", "Ok"], cs);
     emit::group(body, Delimiter::Parenthesis, cs, |ok| {
         if direct_async {
-            // Return the async fn's future directly (through a zero-state-machine
-            // map combinator) — no outer `async move` wrapper.
-            g.krate.emit(ok, cs);
-            emit::colon2(ok, cs);
-            emit::ident(
+            emit_direct_async_fut(
+                g,
+                f,
+                true,
+                |inner| emit_call(g, f, ctx, rep, inline, inner),
                 ok,
-                if matches!(f.output, Output::Result(_)) {
-                    "map_future_err"
-                } else {
-                    "map_future_ok"
-                },
-                cs,
             );
-            emit::group(ok, Delimiter::Parenthesis, cs, |inner| {
-                emit_call(g, f, ctx, rep, inline, inner);
-            });
         } else {
             emit::ident(ok, "async", cs);
             emit::ident(ok, "move", cs);
@@ -2109,26 +2422,32 @@ pub(crate) fn emit_entity_batch_closure(
     });
 }
 
-/// Emit `krate::input_field(rep.fields(), type_name, name)` (type inferred) at `span`.
-fn emit_inferred_input_field(
+/// Emit `krate::__private::input_field_opt(rep.fields(), name)` (or with `::<T>`) at `span`.
+fn emit_input_field_opt(
     out: &mut TokenStream,
     krate: CratePath<'_>,
+    ty: Option<&Type>,
     rep_ident: &str,
-    type_name: &str,
     field_name: &str,
     empty: &TokenStream,
     span: Span,
 ) {
     krate.emit(out, span);
     emit::colon2(out, span);
-    emit::ident(out, "input_field", span);
+    emit::ident(out, "__private", span);
+    emit::colon2(out, span);
+    emit::ident(out, "input_field_opt", span);
+    if let Some(ty) = ty {
+        emit::colon2(out, span);
+        emit::punct(out, '<', Spacing::Alone, span);
+        ty.to_tokens(out);
+        emit::punct(out, '>', Spacing::Alone, span);
+    }
     emit::group(out, Delimiter::Parenthesis, span, |g| {
         emit::ident(g, rep_ident, span);
         emit::punct(g, '.', Spacing::Alone, span);
         emit::ident(g, "fields", span);
         emit::empty_parens(g, empty, span);
-        emit::punct(g, ',', Spacing::Alone, span);
-        emit::str_lit(g, type_name, span);
         emit::punct(g, ',', Spacing::Alone, span);
         emit::str_lit(g, field_name, span);
     });
@@ -2142,7 +2461,7 @@ fn emit_inferred_input_field(
 /// emits `ServerBuilder::entity_loader` / `entity_loader_named` directly.
 pub(crate) fn emit_declared_key_closure(
     krate: CratePath<'_>,
-    type_name: &str,
+    _type_name: &str,
     keys: &[LitStr],
     empty: &TokenStream,
     out: &mut TokenStream,
@@ -2167,18 +2486,7 @@ pub(crate) fn emit_declared_key_closure(
                         emit::punct(tup, ',', Spacing::Alone, cs);
                     }
                     let span = key.span();
-                    emit_inferred_input_field(
-                        tup,
-                        krate,
-                        rep,
-                        type_name,
-                        &key.value(),
-                        empty,
-                        span,
-                    );
-                    emit::punct(tup, '.', Spacing::Alone, span);
-                    emit::ident(tup, "ok", span);
-                    emit::empty_parens(tup, empty, span);
+                    emit_input_field_opt(tup, krate, None, rep, &key.value(), empty, span);
                     emit::punct(tup, '?', Spacing::Alone, span);
                 }
             });
@@ -2218,19 +2526,15 @@ pub(crate) fn emit_entity_key_closure(
                             }
                             first = false;
                             let span = p.ty.span();
-                            emit_input_field(
+                            emit_input_field_opt(
                                 args,
                                 g.krate,
-                                p.ty,
+                                Some(p.ty),
                                 rep,
-                                g.type_name,
                                 name,
                                 g.empty,
                                 span,
                             );
-                            emit::punct(args, '.', Spacing::Alone, span);
-                            emit::ident(args, "ok", span);
-                            emit::empty_parens(args, g.empty, span);
                             emit::punct(args, '?', Spacing::Alone, span);
                         }
                         Role::Representation { by_ref: true } => {

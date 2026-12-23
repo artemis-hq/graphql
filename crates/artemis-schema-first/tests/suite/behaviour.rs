@@ -1152,3 +1152,124 @@ fn scalar_coercer_output_only_custom_scalar_and_inline_fns_work_in_schema_first(
         r#"{"data":{"article":{"body":"<b>hello</b>","snippet":"<p>world</p>","price":"19.95"}}}"#
     );
 }
+
+#[test]
+fn fast_paths_from_object_field_future_err_and_detached_self() {
+    use artemis_server::{Error, FromValue, ObjectField};
+
+    #[derive(Debug, PartialEq, Eq, Enum)]
+    enum Color {
+        Red,
+        Blue,
+    }
+
+    #[derive(Debug, PartialEq, Eq, Scalar)]
+    struct Rank(i64);
+
+    struct CustomErr(&'static str);
+    impl From<CustomErr> for Error {
+        fn from(e: CustomErr) -> Self {
+            Error::new(e.0)
+        }
+    }
+
+    struct StatefulRes {
+        prefix: String,
+    }
+
+    #[resolvers]
+    impl StatefulRes {
+        #[query]
+        async fn tier1_ok() -> Result<String, Error> {
+            Ok("t1".into())
+        }
+
+        #[query]
+        async fn tier1_err() -> Result<String, Error> {
+            Err(Error::new("boom1"))
+        }
+
+        #[query]
+        async fn tier2_err() -> Result<String, CustomErr> {
+            Err(CustomErr("boom2"))
+        }
+
+        #[query]
+        async fn stateful_self(&self, name: String) -> Result<String, Error> {
+            let p = self.prefix.clone();
+            tokio::task::yield_now().await;
+            Ok(format!("{p}:{name}"))
+        }
+    }
+
+    // Enum::from_object_field across all ObjectField variants and error paths.
+    assert_eq!(
+        Color::from_object_field(ObjectField::Enum("RED")).unwrap(),
+        Color::Red
+    );
+    let v = Value::Enum("BLUE".into());
+    assert_eq!(
+        Color::from_object_field(ObjectField::Value(&v)).unwrap(),
+        Color::Blue
+    );
+    assert_eq!(
+        Color::from_object_field(ObjectField::Owned(Value::String("RED".into()))).unwrap(),
+        Color::Red
+    );
+    assert!(Color::from_object_field(ObjectField::Int(1)).is_err());
+    assert!(Color::from_object_field(ObjectField::Enum("GREEN")).is_err());
+
+    // Scalar::from_object_field across borrowed primitive and error paths.
+    assert_eq!(
+        Rank::from_object_field(ObjectField::Int(42)).unwrap(),
+        Rank(42)
+    );
+    assert!(Rank::from_object_field(ObjectField::Str("nope")).is_err());
+
+    let sdl = "type Query { tier1Ok: String! tier1Err: String! tier2Err: String! statefulSelf(name: String!): String! }";
+    let server = Server::builder()
+        .sdl(sdl)
+        .register(StatefulRes {
+            prefix: "hi".into(),
+        })
+        .build()
+        .unwrap();
+
+    assert_eq!(
+        query_json(&server, r#"{ tier1Ok statefulSelf(name: "bob") }"#),
+        r#"{"data":{"tier1Ok":"t1","statefulSelf":"hi:bob"}}"#
+    );
+    let e1 = query_json(&server, "{ tier1Err }");
+    assert!(e1.contains("boom1"), "{e1}");
+    let e2 = query_json(&server, "{ tier2Err }");
+    assert!(e2.contains("boom2"), "{e2}");
+}
+
+#[test]
+fn stateful_async_resolver_params_may_name_self() {
+    trait HasId {
+        type Id;
+    }
+    struct SelfParam;
+    impl HasId for SelfParam {
+        type Id = String;
+    }
+
+    #[resolvers]
+    impl SelfParam {
+        #[query]
+        async fn echo(&self, id: <Self as HasId>::Id) -> Result<String, Error> {
+            Ok(id)
+        }
+    }
+
+    let server = Server::builder()
+        .sdl("type Query { echo(id: String!): String! }")
+        .register(SelfParam)
+        .build()
+        .unwrap();
+    assert_eq!(
+        query_json(&server, r#"{ echo(id: "x") }"#),
+        r#"{"data":{"echo":"x"}}"#
+    );
+}
