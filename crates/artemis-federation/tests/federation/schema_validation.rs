@@ -1008,4 +1008,151 @@ fn nested_requires_mixed_branches_inline_fragments_and_provides() {
         codes(&provides_nested_missing),
         [DiagnosticCode::ProvidesFieldsMissingExternal]
     );
+    let provides_fragment = |sdl: &str| sdl.replace("sub { leaf }", "... on U { sub { leaf } }");
+    let provides_fragment_ok = provides_fragment(&provides_nested_ok);
+    assert!(
+        codes(&provides_fragment_ok).is_empty(),
+        "{:?}",
+        build(&provides_fragment_ok).err()
+    );
+    assert_eq!(
+        codes(&provides_fragment(&provides_nested_missing)),
+        [DiagnosticCode::ProvidesFieldsMissingExternal]
+    );
+}
+
+#[test]
+fn nested_requires_rejects_typename_only_key_branches() {
+    let sdl = |requires: &str| {
+        product_module_sdl().replace(
+            "listingVariant { listing { primaryClass { classId } } }",
+            requires,
+        )
+    };
+
+    // `__typename` is never @external, so a key branch selecting nothing else requires
+    // nothing external and is reported on its innermost composite field.
+    for (requires, field) in [
+        (
+            "listingVariant { __typename }",
+            "ProductModule.listingVariant",
+        ),
+        (
+            "listingVariant { ... on MarketplaceListingVariant { __typename } }",
+            "ProductModule.listingVariant",
+        ),
+        (
+            "listingVariant { listing { __typename } }",
+            "MarketplaceListingVariant.listing",
+        ),
+    ] {
+        let err = build(&sdl(requires)).unwrap_err();
+        let found: Vec<_> = err.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(
+            found,
+            [DiagnosticCode::RequiresFieldsMissingExternal],
+            "{requires}"
+        );
+        let msg = &err.diagnostics[0].message;
+        assert!(msg.contains(&format!("field \"{field}\"")), "{msg}");
+    }
+
+    // Next to a selection that reaches an @external field, `__typename` is harmless.
+    let beside_external =
+        sdl("listingVariant { __typename listing { __typename primaryClass { classId } } }");
+    assert!(
+        codes(&beside_external).is_empty(),
+        "{:?}",
+        build(&beside_external).err()
+    );
+}
+
+#[test]
+fn nested_requires_traverses_interface_fragments() {
+    let sdl = |requires: &str| {
+        format!(
+            "{FED}
+            type Query {{ item: Item }}
+            interface HasInner {{ inner: Inner! }}
+            interface HasDetails {{ details: Details local: Details note: String }}
+            type Details {{ label: String }}
+            type Inner implements HasDetails {{
+              id: ID!
+              details: Details @external
+              local: Details
+              note: String @external
+            }}
+            type Item implements HasInner @key(fields: \"inner {{ id }}\") {{
+              inner: Inner!
+              summary: String @requires(fields: \"{requires}\")
+            }}"
+        )
+    };
+
+    for requires in [
+        // The enclosing entity's @key still applies inside a fragment on its interface.
+        "... on HasInner { inner { note } }",
+        "... on HasInner { ... on Item { inner { note } } }",
+        // An interface field cannot be @external itself; an @external implementation of a
+        // composite one satisfies the path.
+        "inner { ... on HasDetails { details { label } } }",
+        "... on HasInner { inner { ... on HasDetails { details { label } } } }",
+    ] {
+        let sdl = sdl(requires);
+        assert!(
+            codes(&sdl).is_empty(),
+            "{requires}: {:?}",
+            build(&sdl).err()
+        );
+    }
+
+    for (requires, field) in [
+        ("... on HasInner { inner { id } }", "Inner.id"),
+        (
+            "inner { ... on HasDetails { local { label } } }",
+            "HasDetails.local",
+        ),
+        // Apollo does not extend the implementation rule to leaves.
+        ("inner { ... on HasDetails { note } }", "HasDetails.note"),
+    ] {
+        let err = build(&sdl(requires)).unwrap_err();
+        let found: Vec<_> = err.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(
+            found,
+            [DiagnosticCode::RequiresFieldsMissingExternal],
+            "{requires}"
+        );
+        let msg = &err.diagnostics[0].message;
+        assert!(msg.contains(&format!("field \"{field}\"")), "{msg}");
+    }
+}
+
+#[test]
+fn nested_requires_combines_multiple_keys_and_recursive_types() {
+    // `pair` is part of both keys of `Node`, and `Node` nests within itself through `child`.
+    let sdl = |requires: &str| {
+        format!(
+            "{FED}
+            type Query {{ node: Node }}
+            type Tag {{ id: ID! ext: String @external }}
+            type Pair {{ left: Tag right: Tag }}
+            type Node @key(fields: \"pair {{ left {{ id }} }}\") @key(fields: \"pair {{ right {{ id }} }} child {{ id }}\") {{
+              id: ID!
+              pair: Pair
+              child: Node
+              summary: String @requires(fields: \"{requires}\")
+            }}"
+        )
+    };
+    let ok = sdl("child { child { pair { left { ext } right { ext } } } }");
+    assert!(codes(&ok).is_empty(), "{:?}", build(&ok).err());
+    assert_eq!(
+        codes(&sdl(
+            "child { child { pair { left { ext id } right { id ext } } } }"
+        )),
+        [
+            DiagnosticCode::RequiresFieldsMissingExternal,
+            DiagnosticCode::RequiresFieldsMissingExternal,
+        ]
+    );
 }
