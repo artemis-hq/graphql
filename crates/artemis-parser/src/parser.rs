@@ -327,14 +327,30 @@ pub fn parse_type_with_options(
 /// braces (such as the `fields` argument of Federation's `@key`, `@requires`,
 /// or `@provides`).
 ///
+/// This checks syntax only: aliases, arguments, directives, and fragments are
+/// accepted, even where the consumer of the field set (such as Federation)
+/// forbids them. A field set that selects nothing is always an error.
+///
 /// Spans on all returned AST nodes are 0-based byte offsets directly into
 /// `source`.
+///
+/// ```
+/// # use artemis_parser::parse_field_set;
+/// let set = parse_field_set("id profile { profileId }").unwrap();
+/// assert_eq!(set.selections.len(), 2);
+/// assert!(parse_field_set("").is_err());
+/// ```
 pub fn parse_field_set(source: &str) -> Result<SelectionSet, Vec<ParseError>> {
     parse_field_set_with_options(source, ParseOptions::default())
 }
 
 /// Parse a GraphQL field set (a selection set body without outer `{ ... }`
 /// braces) with explicit [`ParseOptions`].
+///
+/// The top-level selections are at depth 0, so
+/// [`ParseOptions::max_nesting_depth`] counts only the braces written in
+/// `source`. [`ParseOptions::allow_empty_selection_sets`] applies to nested
+/// selection sets; an empty `source` is rejected either way.
 ///
 /// Spans on all returned AST nodes are 0-based byte offsets directly into
 /// `source`.

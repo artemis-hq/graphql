@@ -427,3 +427,72 @@ fn schema_type_graph_lookups_and_iterators() {
     assert!(scalars.contains(&"String"));
     assert!(scalars.contains(&"ID"));
 }
+
+#[test]
+fn directive_lookups_do_not_borrow_the_name() {
+    let schema = tagged_schema();
+    let user = schema.object_type("User").expect("User object");
+
+    // The directives outlive the temporary name they were looked up by.
+    let (on_type, on_schema) = {
+        let name = String::from("tag");
+        (
+            user.directives_named(&name).last(),
+            schema.applied_directives_named(&name).last(),
+        )
+    };
+    assert_eq!(on_type.and_then(|d| d.arg_str("name")), Some("obj-ext"));
+    assert_eq!(on_schema.and_then(|d| d.arg_str("name")), Some("ext-root"));
+}
+
+#[test]
+fn applied_directive_args_exclude_definition_defaults() {
+    let schema = Schema::from_sdl(
+        r"
+        directive @cache(ttl: Int = 60, scope: String) on OBJECT
+        type Query @cache(scope: null) { id: ID }
+        ",
+    )
+    .expect("valid schema");
+    let cache = schema.query_type().directive("cache").expect("@cache");
+
+    assert_eq!(cache.arg("ttl"), None);
+    assert_eq!(cache.arg_int("ttl"), None);
+    assert_eq!(cache.arg("scope"), Some(&Value::Null));
+    assert_eq!(cache.arg_str("scope"), None);
+}
+
+#[test]
+fn implementors_include_extensions_and_exclude_sub_interfaces() {
+    let schema = Schema::from_sdl(
+        r"
+        interface Node { id: ID! }
+        interface Entity implements Node { id: ID! }
+        type User { id: ID! }
+        extend type User implements Node
+        type Post implements Entity & Node { id: ID! }
+        type Query { node: Node }
+        ",
+    )
+    .expect("valid schema");
+    let names = |interface: &str| -> Vec<&str> {
+        schema
+            .implementors_of(interface)
+            .map(|o| o.name.as_str())
+            .collect()
+    };
+
+    assert_eq!(names("Node"), ["User", "Post"]);
+    assert_eq!(names("Entity"), ["Post"]);
+}
+
+#[test]
+fn type_ref_list_check_is_const() {
+    const fn is_list(ty: &TypeRef) -> bool {
+        ty.is_list()
+    }
+    assert!(is_list(&TypeRef::non_null(TypeRef::list(TypeRef::named(
+        "ID"
+    )))));
+    assert!(!is_list(&TypeRef::non_null(TypeRef::named("ID"))));
+}

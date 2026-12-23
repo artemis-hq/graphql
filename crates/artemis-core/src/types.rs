@@ -91,7 +91,7 @@ impl TypeRef {
     /// Return `true` if this type is a list at the top level (`[T]` or `[T]!`),
     /// ignoring top-level nullability.
     #[inline]
-    pub fn is_list(&self) -> bool {
+    pub const fn is_list(&self) -> bool {
         matches!(self.nullable_type(), Self::List(_))
     }
 
@@ -114,7 +114,7 @@ impl TypeRef {
 
     /// Unwrap one layer of `NonNull`, if present.
     #[inline]
-    pub fn nullable_type(&self) -> &Self {
+    pub const fn nullable_type(&self) -> &Self {
         match self {
             Self::NonNull(inner) => inner,
             other => other,
@@ -160,6 +160,10 @@ pub struct AppliedDirective {
 
 impl AppliedDirective {
     /// Look up a directive argument value by name.
+    ///
+    /// Only arguments written at the application site are present: an omitted
+    /// argument returns `None` even if its definition declares a default (see
+    /// [`InputValueDef::default_value`]).
     #[inline]
     pub fn arg(&self, name: &str) -> Option<&Value> {
         self.arguments.get_str(name)
@@ -556,7 +560,7 @@ macro_rules! impl_directive_helpers {
             #[inline]
             pub fn directives_named<'a>(
                 &'a self,
-                name: &'a str,
+                name: &str,
             ) -> impl Iterator<Item = &'a AppliedDirective> {
                 let $self = self;
                 $slice.iter().filter(move |d| d.name == name)
@@ -834,7 +838,7 @@ impl Schema {
     #[inline]
     pub fn applied_directives_named<'a>(
         &'a self,
-        name: &'a str,
+        name: &str,
     ) -> impl Iterator<Item = &'a AppliedDirective> {
         self.applied_directives
             .iter()

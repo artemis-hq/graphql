@@ -549,6 +549,9 @@ pub struct Directive {
 
 impl Directive {
     /// Look up a directive argument value by name.
+    ///
+    /// Only arguments written at the application site are present; defaults
+    /// from the directive definition are not applied.
     #[inline]
     pub fn arg(&self, name: &str) -> Option<&Value> {
         self.arguments

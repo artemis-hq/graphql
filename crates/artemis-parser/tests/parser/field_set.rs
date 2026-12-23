@@ -142,6 +142,12 @@ fn parse_field_set_rejects_empty_braces_stray_close_and_invalid_syntax() {
             .any(|e| e.kind == ParseErrorKind::UnexpectedToken)
     );
 
+    // A lexical error that leaves no tokens is reported alone, without a
+    // second "found <EOF>" error.
+    let lexical = parse_field_set("?").expect_err("lexical error must fail");
+    assert_eq!(lexical.len(), 1);
+    assert_eq!(lexical[0].kind, ParseErrorKind::UnexpectedCharacter);
+
     let stray = parse_field_set("id }").expect_err("stray closing brace must fail");
     assert_eq!(stray.len(), 1);
     assert_eq!(stray[0].kind, ParseErrorKind::UnexpectedToken);
@@ -202,6 +208,17 @@ fn parse_field_set_with_options_enforces_limits() {
             .iter()
             .any(|e| e.kind == ParseErrorKind::TokenLimitExceeded)
     );
+
+    let zero_comments = parse_field_set_with_options(
+        "# note\nid",
+        ParseOptions {
+            max_comments: Some(0),
+            ..ParseOptions::default()
+        },
+    )
+    .expect_err("max_comments 0 must fail");
+    assert_eq!(zero_comments.len(), 1);
+    assert_eq!(zero_comments[0].kind, ParseErrorKind::CommentLimitExceeded);
 
     let source_too_big = parse_field_set_with_options(
         "id name",
