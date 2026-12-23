@@ -547,16 +547,19 @@ impl EntityResolver for RepresentationEntityResolver {
     }
 }
 
-/// Map from entity type name to its [`EntityResolver`].
+/// Map from entity type name to its [`EntityResolver`], with an optional
+/// fallback default resolver for entity types without an explicit entry.
 #[derive(Default, Clone)]
 pub struct EntityResolverRegistry {
     resolvers: OrderedMap<String, Arc<dyn EntityResolver>>,
+    default_resolver: Option<Arc<dyn EntityResolver>>,
 }
 
 impl std::fmt::Debug for EntityResolverRegistry {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("EntityResolverRegistry")
             .field("types", &self.resolvers.keys().collect::<Vec<_>>())
+            .field("has_default", &self.default_resolver.is_some())
             .finish()
     }
 }
@@ -579,6 +582,39 @@ impl EntityResolverRegistry {
         self
     }
 
+    /// Register one shared `resolver` (owned, `Arc<R>`, or
+    /// `Arc<dyn EntityResolver>`) for every entity type in `types` (replacing
+    /// any previous registration for those types).
+    pub fn register_for_types<I, S>(
+        &mut self,
+        types: I,
+        resolver: impl EntityResolver + 'static,
+    ) -> &mut Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let shared = resolver.into_shared();
+        for type_name in types {
+            self.resolvers.insert(type_name.into(), Arc::clone(&shared));
+        }
+        self
+    }
+
+    /// Set a fallback default [`EntityResolver`] used for any resolvable entity
+    /// type without an explicit per-type registration.
+    ///
+    /// Explicit registrations always take precedence over the default resolver.
+    pub fn set_default(&mut self, resolver: impl EntityResolver + 'static) -> &mut Self {
+        self.default_resolver = Some(resolver.into_shared());
+        self
+    }
+
+    /// Return the configured fallback default [`EntityResolver`], if any.
+    pub fn default_resolver(&self) -> Option<&Arc<dyn EntityResolver>> {
+        self.default_resolver.as_ref()
+    }
+
     /// Register a synchronous per-representation closure.
     pub fn register_sync<F>(&mut self, type_name: impl Into<String>, f: F) -> &mut Self
     where
@@ -599,24 +635,28 @@ impl EntityResolverRegistry {
         self.register_impl(type_name, AsyncBatchEntityResolver(f))
     }
 
-    /// The resolver for `type_name`.
+    /// The resolver for `type_name`, checking explicit per-type registrations
+    /// first and falling back to [`Self::default_resolver`].
     pub fn get(&self, type_name: &str) -> Option<&Arc<dyn EntityResolver>> {
-        self.resolvers.get(type_name)
+        self.resolvers
+            .get(type_name)
+            .or(self.default_resolver.as_ref())
     }
 
-    /// Registered type names.
+    /// Explicitly registered per-type names (does not include the fallback
+    /// default resolver).
     pub fn type_names(&self) -> impl Iterator<Item = &str> {
         self.resolvers.keys().map(String::as_str)
     }
 
-    /// Number of registered resolvers.
+    /// Number of explicitly registered per-type resolvers.
     pub fn len(&self) -> usize {
         self.resolvers.len()
     }
 
-    /// `true` if nothing is registered.
+    /// `true` if no per-type resolvers and no default resolver are registered.
     pub fn is_empty(&self) -> bool {
-        self.resolvers.is_empty()
+        self.resolvers.is_empty() && self.default_resolver.is_none()
     }
 }
 

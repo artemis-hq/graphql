@@ -16,9 +16,9 @@ use std::time::Duration;
 use artemis_core::incremental::ListStreamResolver;
 use artemis_core::{
     ApqConfig, CacheControlOptions, DEFAULT_MAX_DEPTH, DEFAULT_PARSE_OPTIONS, DocumentCache,
-    DocumentCacheConfig, FieldResolver, Instrumentation, ParseOptions, PersistedOperations,
-    ResolverRegistry, SchemaBuilder, SchemaValidationOptions, Stream, SubscriptionResolver, Timer,
-    TrustedOperationsConfig,
+    DocumentCacheConfig, FieldDef, FieldResolver, Instrumentation, ObjectType, ParseOptions,
+    PersistedOperations, ResolverRegistry, SchemaBuilder, SchemaValidationOptions, Stream,
+    SubscriptionResolver, Timer, TrustedOperationsConfig,
 };
 #[cfg(doc)]
 use artemis_core::{CACHE_CONTROL_DIRECTIVE_SDL, CacheControlInstrumentation};
@@ -124,6 +124,186 @@ impl Requirements {
             entity_resolvers: false,
             scalars: false,
         }
+    }
+
+    /// Skip startup requirement checks for schema elements carrying
+    /// `@tag(name: tag)`.
+    #[must_use]
+    pub fn ignore_tag(self, tag: impl Into<String>) -> FilteredRequirements {
+        FilteredRequirements::from(self).ignore_tag(tag)
+    }
+
+    /// Skip startup requirement checks for the named type (fields on that type,
+    /// entity resolvers for it, or a custom scalar of that name).
+    #[must_use]
+    pub fn ignore_type(self, type_name: impl Into<String>) -> FilteredRequirements {
+        FilteredRequirements::from(self).ignore_type(type_name)
+    }
+
+    /// Skip startup requirement checks for any field where `predicate(object, field)`
+    /// returns `true`.
+    #[must_use]
+    pub fn ignore_field_when<F>(self, predicate: F) -> FilteredRequirements
+    where
+        F: Fn(&ObjectType, &FieldDef) -> bool + Send + Sync + 'static,
+    {
+        FilteredRequirements::from(self).ignore_field_when(predicate)
+    }
+
+    /// Skip startup requirement checks for any object entity where
+    /// `predicate(object)` returns `true`.
+    #[must_use]
+    pub fn ignore_entity_when<F>(self, predicate: F) -> FilteredRequirements
+    where
+        F: Fn(&ObjectType) -> bool + Send + Sync + 'static,
+    {
+        FilteredRequirements::from(self).ignore_entity_when(predicate)
+    }
+}
+
+type FieldReqPredicate = Arc<dyn Fn(&ObjectType, &FieldDef) -> bool + Send + Sync>;
+type EntityReqPredicate = Arc<dyn Fn(&ObjectType) -> bool + Send + Sync>;
+
+/// Startup [`Requirements`] extended with composable tag, type, and predicate
+/// filters so shared multi-subgraph schemas keep strict build-time validation
+/// on owned fields and entities while ignoring unowned ones.
+///
+/// Created directly via [`FilteredRequirements::default`] /
+/// [`FilteredRequirements::from`] or fluently from [`Requirements`] (for
+/// example `Requirements::default().ignore_tag("internal").ignore_type("Mutation")`).
+///
+/// Filters only silence missing-registration diagnostics: a registration that
+/// does not match the schema still fails the build. Tag and predicate filters
+/// are evaluated against the built schema, so if the SDL itself is invalid,
+/// [`ServerBuilder::build`] reports those errors first and any missing
+/// registrations once the schema builds.
+#[derive(Clone, Default)]
+pub struct FilteredRequirements {
+    pub(crate) base: Requirements,
+    pub(crate) ignored_tags: Vec<String>,
+    pub(crate) ignored_types: Vec<String>,
+    pub(crate) field_predicates: Vec<FieldReqPredicate>,
+    pub(crate) entity_predicates: Vec<EntityReqPredicate>,
+}
+
+impl std::fmt::Debug for FilteredRequirements {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("FilteredRequirements")
+            .field("base", &self.base)
+            .field("ignored_tags", &self.ignored_tags)
+            .field("ignored_types", &self.ignored_types)
+            .field("field_predicate_count", &self.field_predicates.len())
+            .field("entity_predicate_count", &self.entity_predicates.len())
+            .finish()
+    }
+}
+
+impl From<Requirements> for FilteredRequirements {
+    fn from(base: Requirements) -> Self {
+        Self {
+            base,
+            ignored_tags: Vec::new(),
+            ignored_types: Vec::new(),
+            field_predicates: Vec::new(),
+            entity_predicates: Vec::new(),
+        }
+    }
+}
+
+impl FilteredRequirements {
+    /// Return the underlying [`Requirements`] flags.
+    #[inline]
+    pub const fn requirements(&self) -> Requirements {
+        self.base
+    }
+
+    /// Set whether root operation fields require resolvers.
+    #[must_use]
+    pub const fn root_fields(mut self, required: bool) -> Self {
+        self.base.root_fields = required;
+        self
+    }
+
+    /// Set whether object fields declaring arguments require resolvers.
+    #[must_use]
+    pub const fn fields_with_arguments(mut self, required: bool) -> Self {
+        self.base.fields_with_arguments = required;
+        self
+    }
+
+    /// Set whether resolvable entity types require entity resolvers.
+    #[must_use]
+    pub const fn entity_resolvers(mut self, required: bool) -> Self {
+        self.base.entity_resolvers = required;
+        self
+    }
+
+    /// Set whether custom scalars require implementations.
+    #[must_use]
+    pub const fn scalars(mut self, required: bool) -> Self {
+        self.base.scalars = required;
+        self
+    }
+
+    /// Skip startup requirement checks for schema elements carrying
+    /// `@tag(name: tag)` (including federated aliases such as `@federation__tag`).
+    #[must_use]
+    pub fn ignore_tag(mut self, tag: impl Into<String>) -> Self {
+        self.ignored_tags.push(tag.into());
+        self
+    }
+
+    /// Skip startup requirement checks for the named type (fields on that type,
+    /// entity resolvers for it, or a custom scalar of that name).
+    #[must_use]
+    pub fn ignore_type(mut self, type_name: impl Into<String>) -> Self {
+        self.ignored_types.push(type_name.into());
+        self
+    }
+
+    /// Skip startup requirement checks for any field where `predicate(object, field)`
+    /// returns `true`.
+    #[must_use]
+    pub fn ignore_field_when<F>(mut self, predicate: F) -> Self
+    where
+        F: Fn(&ObjectType, &FieldDef) -> bool + Send + Sync + 'static,
+    {
+        self.field_predicates.push(Arc::new(predicate));
+        self
+    }
+
+    /// Skip startup requirement checks for any object entity where
+    /// `predicate(object)` returns `true`.
+    #[must_use]
+    pub fn ignore_entity_when<F>(mut self, predicate: F) -> Self
+    where
+        F: Fn(&ObjectType) -> bool + Send + Sync + 'static,
+    {
+        self.entity_predicates.push(Arc::new(predicate));
+        self
+    }
+
+    /// `true` if a filter can only be evaluated against the built schema.
+    #[inline]
+    pub(crate) const fn needs_schema(&self) -> bool {
+        !self.ignored_tags.is_empty()
+            || !self.field_predicates.is_empty()
+            || !self.entity_predicates.is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn ignores_type(&self, type_name: &str) -> bool {
+        self.ignored_types.iter().any(|t| t == type_name)
+    }
+
+    #[inline]
+    pub(crate) fn ignores_field(&self, obj: &ObjectType, field: &FieldDef) -> bool {
+        self.field_predicates.iter().any(|p| p(obj, field))
+    }
+
+    #[inline]
+    pub(crate) fn ignores_entity(&self, obj: &ObjectType) -> bool {
+        self.entity_predicates.iter().any(|p| p(obj))
     }
 }
 
@@ -241,6 +421,11 @@ impl EntityMake {
 
 struct EntityRegistration {
     type_name: String,
+    make: EntityMake,
+}
+
+struct MultiEntityRegistration {
+    type_names: Vec<String>,
     make: EntityMake,
 }
 
@@ -420,7 +605,7 @@ pub struct ServerBuilder {
     default_sources: Vec<SdlSource>,
     read_errors: Vec<Diagnostic>,
     federation: FederationMode,
-    requirements: Requirements,
+    requirements: FilteredRequirements,
     fields: Vec<FieldRegistration>,
     subscribe_resolvers: Vec<SubscribeRegistration>,
     defaults: Vec<(Target, String)>,
@@ -428,6 +613,8 @@ pub struct ServerBuilder {
     scalars: Vec<ScalarRegistration>,
     directives: Vec<(String, Arc<dyn DirectiveWiring>)>,
     entities: Vec<EntityRegistration>,
+    multi_entities: Vec<MultiEntityRegistration>,
+    default_entities: Vec<EntityMake>,
     loaders: Vec<LoaderFactory>,
     app: AppData,
     app_types: Vec<(TypeId, &'static str)>,
@@ -590,10 +777,11 @@ impl ServerBuilder {
         self
     }
 
-    /// Choose which fields must have resolvers (see
-    /// [`Requirements`]).
-    pub fn requirements(mut self, requirements: Requirements) -> Self {
-        self.requirements = requirements;
+    /// Choose which fields, entities, and scalars must have resolvers or
+    /// implementations (accepts either [`Requirements`] or
+    /// [`FilteredRequirements`]).
+    pub fn requirements(mut self, requirements: impl Into<FilteredRequirements>) -> Self {
+        self.requirements = requirements.into();
         self
     }
 

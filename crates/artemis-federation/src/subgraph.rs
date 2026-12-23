@@ -204,6 +204,31 @@ impl SubgraphBuilder {
         self
     }
 
+    /// Register one shared [`EntityResolver`] (owned, `Arc<R>`, or
+    /// `Arc<dyn EntityResolver>`) for every entity type in `types`.
+    pub fn entity_resolver_for_types<I, S>(
+        mut self,
+        types: I,
+        resolver: impl EntityResolver + 'static,
+    ) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.entity_resolvers.register_for_types(types, resolver);
+        self
+    }
+
+    /// Register a fallback default [`EntityResolver`] used for any resolvable
+    /// entity type without an explicit per-type registration.
+    ///
+    /// Explicit registrations always take precedence over the default resolver,
+    /// and a registered default satisfies [`Self::require_entity_resolvers`].
+    pub fn default_entity_resolver(mut self, resolver: impl EntityResolver + 'static) -> Self {
+        self.entity_resolvers.set_default(resolver);
+        self
+    }
+
     /// Register a synchronous per-representation entity resolver closure.
     pub fn sync_entity_resolver<F>(mut self, type_name: impl Into<String>, f: F) -> Self
     where
