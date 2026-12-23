@@ -260,14 +260,29 @@ where
 }
 
 /// The per-event scope of a server with dataloaders: a fresh lazy scope (and
-/// batch dispatcher) for every event, bound to the owning server.
+/// batch dispatcher) for every event, bound to the owning server and optionally
+/// composed with a subscription-level [`artemis_core::BatchDispatcher`].
 pub(crate) struct EventLoaders {
     server_id: ServerId,
+    extra_dispatcher: Option<Arc<dyn artemis_core::BatchDispatcher>>,
 }
 
 impl EventLoaders {
     pub(crate) const fn new(server_id: ServerId) -> Self {
-        Self { server_id }
+        Self {
+            server_id,
+            extra_dispatcher: None,
+        }
+    }
+
+    pub(crate) fn with_extra_dispatcher(
+        server_id: ServerId,
+        extra_dispatcher: Arc<dyn artemis_core::BatchDispatcher>,
+    ) -> Self {
+        Self {
+            server_id,
+            extra_dispatcher: Some(extra_dispatcher),
+        }
     }
 }
 
@@ -276,10 +291,9 @@ impl EventScope for EventLoaders {
         let mut data = subscription_data.clone();
         let scope = Arc::new(RequestScope::new(self.server_id));
         data.insert_arc(Arc::clone(&scope));
-        EventContext {
-            data,
-            dispatcher: Some(scope),
-        }
+        let dispatcher =
+            crate::composite::compose_dispatchers(Some(scope), self.extra_dispatcher.clone());
+        EventContext { data, dispatcher }
     }
 
     #[inline]

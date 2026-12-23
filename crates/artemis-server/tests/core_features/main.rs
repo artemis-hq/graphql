@@ -5,6 +5,7 @@
 #[path = "../common/mod.rs"]
 mod common;
 
+mod composite_dispatcher;
 mod context;
 mod dataloader;
 mod end_to_end;
