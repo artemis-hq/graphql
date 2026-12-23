@@ -8,7 +8,7 @@ use super::compile::{
     with_sub_selection_sets,
 };
 use super::complete::{
-    DetachedBatchOutcome, DetachedDispatchStrategy, DetachedResolveFut, DetachedWorkShape,
+    DetachedBatchOutcome, DetachedDispatchStrategy, DetachedFutSlot, DetachedWorkShape,
     complete_value_step, detached_dispatch_strategy, merge_detached_and_pending_in_index_order,
     push_non_null_error, run_pure_detached_items, run_single_detached_item,
 };
@@ -265,7 +265,7 @@ pub(super) enum PendingStreamItems<'a> {
         meta: PendingListDetached<'a>,
     },
     ManyDetached {
-        detached_futs: JoinAll<DetachedResolveFut<'a>>,
+        detached_futs: Vec<DetachedFutSlot<'a>>,
         detached_meta: Vec<PendingListDetached<'a>>,
         slots: Vec<usize>,
         futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>>,
@@ -307,10 +307,8 @@ impl<'a> PendingStreamItems<'a> {
                 fut: df0,
                 meta: dm0,
             } => {
-                let mut detached_futs = JoinAll::with_capacity(1);
-                detached_futs.push(df0);
                 *self = Self::ManyDetached {
-                    detached_futs,
+                    detached_futs: vec![DetachedFutSlot::Stage1(df0)],
                     detached_meta: vec![dm0],
                     slots: vec![slot],
                     futs: vec![fut],
@@ -361,11 +359,11 @@ impl<'a> PendingStreamItems<'a> {
                 meta: dm0,
             } => {
                 let cap = (rem_hint + 1).max(2);
-                let mut detached_futs = JoinAll::with_capacity(cap);
+                let mut detached_futs = Vec::with_capacity(cap);
                 let mut detached_meta = Vec::with_capacity(cap);
-                detached_futs.push(df0);
+                detached_futs.push(DetachedFutSlot::Stage1(df0));
                 detached_meta.push(dm0);
-                detached_futs.push(dfut);
+                detached_futs.push(DetachedFutSlot::Stage1(dfut));
                 detached_meta.push(dmeta);
                 *self = Self::ManyDetached {
                     detached_futs,
@@ -376,9 +374,9 @@ impl<'a> PendingStreamItems<'a> {
             }
             Self::One { slot, fut } => {
                 let cap = rem_hint.max(2);
-                let mut detached_futs = JoinAll::with_capacity(cap);
+                let mut detached_futs = Vec::with_capacity(cap);
                 let mut detached_meta = Vec::with_capacity(cap);
-                detached_futs.push(dfut);
+                detached_futs.push(DetachedFutSlot::Stage1(dfut));
                 detached_meta.push(dmeta);
                 *self = Self::ManyDetached {
                     detached_futs,
@@ -389,9 +387,9 @@ impl<'a> PendingStreamItems<'a> {
             }
             Self::Many { slots, futs } => {
                 let cap = rem_hint.max(2);
-                let mut detached_futs = JoinAll::with_capacity(cap);
+                let mut detached_futs = Vec::with_capacity(cap);
                 let mut detached_meta = Vec::with_capacity(cap);
-                detached_futs.push(dfut);
+                detached_futs.push(DetachedFutSlot::Stage1(dfut));
                 detached_meta.push(dmeta);
                 *self = Self::ManyDetached {
                     detached_futs,
@@ -406,7 +404,7 @@ impl<'a> PendingStreamItems<'a> {
                 slots,
                 futs,
             } => {
-                detached_futs.push(dfut);
+                detached_futs.push(DetachedFutSlot::Stage1(dfut));
                 detached_meta.push(dmeta);
                 *self = Self::ManyDetached {
                     detached_futs,

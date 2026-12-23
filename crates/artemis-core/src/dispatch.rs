@@ -143,13 +143,6 @@ impl<F: Future + ?Sized> JoinAll<F> {
     }
 
     #[inline]
-    pub(crate) fn reserve(&mut self, additional: usize) {
-        if let JoinAllState::Polling { slots, .. } = &mut self.state {
-            slots.reserve(additional);
-        }
-    }
-
-    #[inline]
     pub(crate) fn push(&mut self, fut: Pin<Box<F>>) {
         match &mut self.state {
             JoinAllState::Polling { slots, remaining } => {
@@ -171,19 +164,6 @@ impl<F: Future + ?Sized> JoinAll<F> {
     #[inline]
     pub(crate) fn is_empty(&self) -> bool {
         self.len() == 0
-    }
-
-    /// Consume an unpolled `JoinAll` back into its pending futures (used on
-    /// cold merge paths).
-    pub(crate) fn into_futures(self) -> impl Iterator<Item = Pin<Box<F>>> {
-        let slots = match self.state {
-            JoinAllState::Polling { slots, .. } => slots,
-            JoinAllState::Done => Vec::new(),
-        };
-        slots.into_iter().map(|slot| match slot {
-            JoinSlot::Pending(fut) => fut,
-            JoinSlot::Ready(_) => unreachable!("into_futures called on polled JoinAll"),
-        })
     }
 }
 
@@ -1194,15 +1174,5 @@ mod tests {
         assert_eq!(outputs.len(), 3);
         let collected: Vec<usize> = outputs.collect();
         assert_eq!(collected, vec![10, 20, 30]);
-
-        // Unpolled `into_futures` round-trips pending futures cleanly.
-        let mut unpolled = JoinAll::<dyn Future<Output = usize> + Send>::with_capacity(2);
-        unpolled.push(Box::pin(async { 1usize }));
-        unpolled.push(Box::pin(async { 2usize }));
-        let mut sum = 0;
-        for fut in unpolled.into_futures() {
-            sum += fut.await;
-        }
-        assert_eq!(sum, 3);
     }
 }
