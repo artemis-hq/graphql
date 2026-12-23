@@ -455,6 +455,13 @@ fn sample_updates() -> Vec<LocalContextUpdate> {
         LocalContextUpdate::extend(Tenant("u-t".to_owned())),
         LocalContextUpdate::extend(Locale("u-l".to_owned())),
         LocalContextUpdate::extend(Tenant("u-t2".to_owned())).and_with(Locale("u-l2".to_owned())),
+        // `Arc<Tenant>` is keyed separately but also answers `get::<Tenant>()`,
+        // so its order relative to a direct `Tenant` must survive composition.
+        LocalContextUpdate::extend(Arc::new(Tenant("u-arc".to_owned()))),
+        LocalContextUpdate::extend(Tenant("u-t3".to_owned()))
+            .and_with(Arc::new(Tenant("u-arc3".to_owned()))),
+        LocalContextUpdate::extend(Arc::new(Tenant("u-arc4".to_owned())))
+            .and_with(Tenant("u-t4".to_owned())),
         LocalContextUpdate::clear(),
         LocalContextUpdate::replace(LocalContext::new().with(Locale("u-rep".to_owned()))),
     ]
@@ -527,6 +534,19 @@ fn tree_bimodule_laws_and_canonicality_hold_on_nested_lists() {
         Some(Box::new(LocalContextTree::scoped(
             LocalContextUpdate::extend(Tenant("obj-t".to_owned())),
         ))),
+        LocalContextTree::list(vec![
+            LocalContextTree::list(vec![
+                Some(LocalContextTree::scoped(LocalContextUpdate::extend(
+                    Arc::new(Tenant("a00-arc".to_owned())),
+                ))),
+                Some(LocalContextTree::scoped(
+                    LocalContextUpdate::extend(Tenant("a01-t".to_owned()))
+                        .and_with(ItemTag("a01-tag".to_owned())),
+                )),
+            ]),
+            None,
+        ])
+        .map(Box::new),
         matrix,
     ];
     let updates = sample_updates();

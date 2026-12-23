@@ -195,19 +195,20 @@ ListFixed(its) ==
     LET ci == CanonicalizeItems(its) IN
     IF ci.has THEN ListTree(ci.items) ELSE NoTree
 
-\* apply_extend_to_child on leaf items (src/local_context.rs)
+\* apply_extend_to_child on leaf items (src/local_context.rs). `ext` is
+\* re-layered on top of a surviving child because `T` and `Arc<T>` are separate
+\* keys that both answer lookups of `T` (order between them is checked in
+\* tests/local_context/states.rs, not here, where keys are independent).
 PushExtendLeaf(child, ext) ==
     IF child.kind = "None" THEN NoTree
     ELSE IF child.update.kind = "Replace" THEN
         ScopedNoItems(Repl(ApplyUpd(child.update.ctx, ext)))
     ELSE IF child.update.kind = "ExtendOne" THEN
         IF UpdateContainsKey(ext, child.update.key) THEN NoTree
-        ELSE child
+        ELSE ScopedNoItems(Compose(child.update, ext))
     ELSE \* ExtendMany
-        LET rem == [k \in Keys |->
-            IF UpdateContainsKey(ext, k) THEN 0 ELSE child.update.entries[k]]
-            cu == CanonicalExtendMap(rem)
-        IN IF cu.kind = "None" THEN NoTree ELSE ScopedNoItems(cu)
+        IF \A k \in Dom(child.update.entries) : UpdateContainsKey(ext, k) THEN NoTree
+        ELSE ScopedNoItems(Compose(child.update, ext))
 
 PushExtendItems(its, ext) ==
     LET mapped == [i \in 1..Len(its) |-> PushExtendLeaf(its[i], ext)] IN

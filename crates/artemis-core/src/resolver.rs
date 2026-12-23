@@ -273,18 +273,20 @@ impl RequestData {
         self.entries.get(&arc_id).map(FoundEntry::WrappedArc)
     }
 
-    /// Remove and return a stored value of type `T`, if present.
+    /// Remove and return the stored value of type `T`, if present.
     ///
-    /// Removes a direct `T` entry first; if absent, removes a wrapped `Arc<T>`
-    /// entry and returns its inner `Arc<T>`.
+    /// Returns what [`RequestData::get_arc::<T>()`] would have returned and
+    /// removes both the direct `T` entry and any wrapped `Arc<T>` entry, so no
+    /// value of type `T` can be found afterwards.
     pub fn remove<T: Send + Sync + 'static>(&mut self) -> Option<Arc<T>> {
-        if let Some(arc) = self.entries.shift_remove(&TypeId::of::<T>()) {
+        let direct = self.entries.shift_remove(&TypeId::of::<T>());
+        let wrapped = self.entries.shift_remove(&TypeId::of::<Arc<T>>());
+        if let Some(arc) = direct {
             return arc.downcast::<T>().ok();
         }
-        self.entries
-            .shift_remove(&TypeId::of::<Arc<T>>())
+        wrapped
             .and_then(|outer| outer.downcast::<Arc<T>>().ok())
-            .map(|arc| Arc::try_unwrap(arc).unwrap_or_else(|a| Arc::clone(a.as_ref())))
+            .map(Arc::unwrap_or_clone)
     }
 }
 
@@ -2398,15 +2400,14 @@ mod request_data_tests {
                 // Explicit Arc<Svc> lookup still finds the wrapped entry.
                 assert!(Arc::ptr_eq(data.get::<Arc<Svc>>().unwrap(), &wrapped));
 
-                // Removing Svc removes the direct entry first; wrapped fallback remains.
-                let removed_direct = data.remove::<Svc>().expect("direct removed");
-                assert!(Arc::ptr_eq(&removed_direct, &direct));
-                assert_eq!(data.get::<Svc>(), Some(&Svc(1)));
-                assert!(Arc::ptr_eq(&data.get_arc::<Svc>().unwrap(), &wrapped));
-
-                let removed_wrapped = data.remove::<Svc>().expect("wrapped removed");
-                assert!(Arc::ptr_eq(&removed_wrapped, &wrapped));
+                // Removing Svc returns the direct entry and leaves no wrapped
+                // Arc<Svc> behind for a later lookup to resurrect.
+                let removed = data.remove::<Svc>().expect("direct removed");
+                assert!(Arc::ptr_eq(&removed, &direct));
                 assert!(!data.contains::<Svc>());
+                assert!(data.get::<Svc>().is_none());
+                assert!(data.get_arc::<Svc>().is_none());
+                assert!(data.remove::<Svc>().is_none());
             }
         }
     }
