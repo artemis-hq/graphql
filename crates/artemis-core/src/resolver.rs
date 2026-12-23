@@ -127,6 +127,11 @@ impl Future for ResolveFuture<'_> {
     }
 }
 
+enum FoundEntry<'a> {
+    Direct(&'a Arc<dyn Any + Send + Sync>),
+    WrappedArc(&'a Arc<dyn Any + Send + Sync>),
+}
+
 /// Request-scoped heterogeneous context container (e.g. auth claims, DB pool,
 /// standalone `artemis_dataloader::LoaderRegistry`), indexed by concrete Rust
 /// [`TypeId`].
@@ -149,19 +154,47 @@ impl RequestData {
         Self::default()
     }
 
+    /// Return the number of stored entries.
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    /// Return `true` if no entries are stored.
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
     /// Insert a value of type `T`, replacing any existing value of the same type.
+    ///
+    /// If an `Arc<T>` is passed here by mistake, [`RequestData::get::<T>()`],
+    /// [`RequestData::get_arc::<T>()`], [`RequestData::contains::<T>()`], and
+    /// [`RequestData::remove::<T>()`] transparently find it; prefer
+    /// [`RequestData::insert_arc`] to avoid the extra outer `Arc` wrapper.
+    /// Direct `T` entries (via `insert` or `insert_arc`) take precedence over
+    /// wrapped `Arc<T>` entries.
     pub fn insert<T: Send + Sync + 'static>(&mut self, value: T) -> &mut Self {
         self.entries.insert(TypeId::of::<T>(), Arc::new(value));
         self
     }
 
-    /// Insert an already `Arc`-wrapped value of type `T`.
+    /// Insert an already `Arc`-wrapped value of type `T` without an extra
+    /// outer `Arc` wrapper.
+    ///
+    /// Keyed by the inner type `T`, **not** `Arc<T>`. Direct `T` entries take
+    /// precedence over any wrapped `Arc<T>` entry inserted via
+    /// [`RequestData::insert`].
     pub fn insert_arc<T: Send + Sync + 'static>(&mut self, value: Arc<T>) -> &mut Self {
         self.entries.insert(TypeId::of::<T>(), value);
         self
     }
 
     /// Builder-style variant of [`RequestData::insert`].
+    ///
+    /// Passing an `Arc<T>` is transparently found by
+    /// [`RequestData::get::<T>()`] / [`RequestData::get_arc::<T>()`]; prefer
+    /// [`RequestData::with_arc`] to avoid the extra outer `Arc` wrapper.
     pub fn with<T: Send + Sync + 'static>(mut self, value: T) -> Self {
         self.insert(value);
         self
@@ -173,39 +206,85 @@ impl RequestData {
         self
     }
 
+    /// Return `true` if a value of type `T` (or a wrapped `Arc<T>` fallback)
+    /// is present.
+    #[inline]
+    pub fn contains<T: Send + Sync + 'static>(&self) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+        self.find_entry(TypeId::of::<T>(), TypeId::of::<Arc<T>>())
+            .is_some()
+    }
+
     /// Retrieve a reference to a stored value of type `T`.
+    ///
+    /// Direct `T` entries (via [`RequestData::insert`] or
+    /// [`RequestData::insert_arc`]) take precedence; if absent, a wrapped
+    /// `Arc<T>` inserted via `insert(Arc::new(value))` is transparently
+    /// unwrapped.
     #[inline]
     pub fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
         if self.entries.is_empty() {
             return None;
         }
-        self.get_any(TypeId::of::<T>())?.downcast_ref::<T>()
-    }
-
-    #[inline(never)]
-    fn get_any(&self, id: TypeId) -> Option<&(dyn Any + Send + Sync)> {
-        self.entries.get(&id).map(Arc::as_ref)
+        match self.find_entry(TypeId::of::<T>(), TypeId::of::<Arc<T>>())? {
+            FoundEntry::Direct(entry) => entry.downcast_ref::<T>(),
+            FoundEntry::WrappedArc(entry) => entry.downcast_ref::<Arc<T>>().map(Arc::as_ref),
+        }
     }
 
     /// Retrieve a cloned `Arc<T>` for a stored value of type `T`.
+    ///
+    /// Direct `T` entries take precedence; if absent, a wrapped `Arc<T>`
+    /// inserted via `insert(Arc::new(value))` is transparently cloned (same
+    /// inner allocation).
     #[inline]
     pub fn get_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
         if self.entries.is_empty() {
             return None;
         }
-        self.get_any_arc(TypeId::of::<T>())?.downcast::<T>().ok()
+        match self.find_entry(TypeId::of::<T>(), TypeId::of::<Arc<T>>())? {
+            FoundEntry::Direct(entry) => Arc::clone(entry).downcast::<T>().ok(),
+            FoundEntry::WrappedArc(entry) => entry.downcast_ref::<Arc<T>>().map(Arc::clone),
+        }
     }
 
     #[inline(never)]
-    fn get_any_arc(&self, id: TypeId) -> Option<Arc<dyn Any + Send + Sync>> {
-        self.entries.get(&id).cloned()
+    fn find_entry(&self, direct_id: TypeId, arc_id: TypeId) -> Option<FoundEntry<'_>> {
+        if self.entries.is_empty() {
+            return None;
+        }
+        if self.entries.len() <= crate::map::INDEX_THRESHOLD {
+            let mut wrapped = None;
+            for (k, v) in self.entries.as_slice() {
+                if *k == direct_id {
+                    return Some(FoundEntry::Direct(v));
+                }
+                if *k == arc_id {
+                    wrapped = Some(v);
+                }
+            }
+            return wrapped.map(FoundEntry::WrappedArc);
+        }
+        if let Some(entry) = self.entries.get(&direct_id) {
+            return Some(FoundEntry::Direct(entry));
+        }
+        self.entries.get(&arc_id).map(FoundEntry::WrappedArc)
     }
 
     /// Remove and return a stored value of type `T`, if present.
+    ///
+    /// Removes a direct `T` entry first; if absent, removes a wrapped `Arc<T>`
+    /// entry and returns its inner `Arc<T>`.
     pub fn remove<T: Send + Sync + 'static>(&mut self) -> Option<Arc<T>> {
+        if let Some(arc) = self.entries.shift_remove(&TypeId::of::<T>()) {
+            return arc.downcast::<T>().ok();
+        }
         self.entries
-            .shift_remove(&TypeId::of::<T>())
-            .and_then(|arc| arc.downcast::<T>().ok())
+            .shift_remove(&TypeId::of::<Arc<T>>())
+            .and_then(|outer| outer.downcast::<Arc<T>>().ok())
+            .map(|arc| Arc::try_unwrap(arc).unwrap_or_else(|a| Arc::clone(a.as_ref())))
     }
 }
 
@@ -677,6 +756,18 @@ impl<'a> OwnedResolveContext<'a> {
         self.exec.data
     }
 
+    /// Look up a request-scoped context value by type.
+    #[inline]
+    pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.exec.data.get::<T>()
+    }
+
+    /// Look up a cloned `Arc<T>` from request-scoped context data.
+    #[inline]
+    pub fn data_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.exec.data.get_arc::<T>()
+    }
+
     /// Request-scoped `extensions` map, including any mutations made by
     /// `REQUEST`-phase [`crate::Instrumentation::on_request_start`] hooks via
     /// [`crate::RequestContext::extensions_mut`].
@@ -689,6 +780,18 @@ impl<'a> OwnedResolveContext<'a> {
     #[inline]
     pub const fn local_context(&self) -> &LocalContext {
         &self.local_context
+    }
+
+    /// Look up a subtree-scoped local context value by type.
+    #[inline]
+    pub fn local_opt<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.local_context.get::<T>()
+    }
+
+    /// Look up a cloned `Arc<T>` from subtree-scoped local context.
+    #[inline]
+    pub fn local_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.local_context.get_arc::<T>()
     }
 
     /// Current response path to this field (materialized lazily on first call).
@@ -1056,7 +1159,8 @@ where
 }
 
 /// Default abstract type resolver: inspects the `__typename` string field on a
-/// [`Value::Object`].
+/// [`Value::Object`] or calls [`TypedObject::type_name`](crate::TypedObject::type_name)
+/// on a [`Value::Typed`].
 #[inline]
 pub fn default_type_resolver(value: &Value) -> Option<&str> {
     match value {
@@ -2105,5 +2209,216 @@ mod owned_resolve_context_tests {
             resp.to_json_string(),
             r#"{"data":{"items":[{"d3":"items.0.d3|none|0","child":{"d4":"items.0.child.d4|ok|1","child":{"d5":"items.0.child.child.d5|deep|1"}}}],"aliasedFb":"aliasedFb|42"}}"#
         );
+    }
+
+    #[tokio::test]
+    async fn owned_and_borrowed_context_data_and_local_accessors() {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Svc(&'static str);
+        #[derive(Debug, PartialEq, Eq)]
+        struct DirectSvc(u32);
+        #[derive(Debug, PartialEq, Eq)]
+        struct Tag(&'static str);
+        #[derive(Debug, PartialEq, Eq)]
+        struct DirectTag(u32);
+
+        struct CheckOwnedAccessors {
+            svc: Arc<Svc>,
+            tag: Arc<Tag>,
+        }
+
+        impl FieldResolver for CheckOwnedAccessors {
+            fn resolve<'a>(&'a self, _ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+                ResolveFuture::ready::<Value>(Err(FieldError::new("expected resolve_owned")))
+            }
+
+            fn resolve_owned<'a>(
+                &'a self,
+                ctx: &mut Option<OwnedResolveContext<'a>>,
+            ) -> Option<ResolveFuture<'a>> {
+                let ctx = ctx.take()?;
+                let expected_svc = Arc::clone(&self.svc);
+                let expected_tag = Arc::clone(&self.tag);
+                Some(ResolveFuture::pending(async move {
+                    assert_eq!(ctx.data_opt::<Svc>(), Some(&Svc("wrapped-svc")));
+                    assert!(Arc::ptr_eq(
+                        &ctx.data_arc::<Svc>().expect("svc arc"),
+                        &expected_svc
+                    ));
+                    assert_eq!(ctx.data_opt::<DirectSvc>(), Some(&DirectSvc(7)));
+                    assert_eq!(ctx.data_arc::<DirectSvc>().as_deref(), Some(&DirectSvc(7)));
+                    assert_eq!(ctx.local_opt::<Tag>(), Some(&Tag("wrapped-tag")));
+                    assert!(Arc::ptr_eq(
+                        &ctx.local_arc::<Tag>().expect("tag arc"),
+                        &expected_tag
+                    ));
+                    assert_eq!(ctx.local_opt::<DirectTag>(), Some(&DirectTag(9)));
+                    assert_eq!(ctx.local_arc::<DirectTag>().as_deref(), Some(&DirectTag(9)));
+                    Ok(ResolvedValue::new(Value::from("owned-ok")))
+                }))
+            }
+        }
+
+        let svc = Arc::new(Svc("wrapped-svc"));
+        let tag = Arc::new(Tag("wrapped-tag"));
+        let svc_check = Arc::clone(&svc);
+        let tag_check = Arc::clone(&tag);
+
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { owned: String! borrowed: String! }")
+            .resolver_impl(
+                "Query",
+                "owned",
+                CheckOwnedAccessors {
+                    svc: Arc::clone(&svc),
+                    tag: Arc::clone(&tag),
+                },
+            )
+            .sync_resolver("Query", "borrowed", move |ctx| {
+                assert_eq!(ctx.data_opt::<Svc>(), Some(&Svc("wrapped-svc")));
+                assert!(Arc::ptr_eq(
+                    &ctx.data_arc::<Svc>().expect("svc arc"),
+                    &svc_check
+                ));
+                assert_eq!(ctx.data_opt::<DirectSvc>(), Some(&DirectSvc(7)));
+                assert_eq!(ctx.local_opt::<Tag>(), Some(&Tag("wrapped-tag")));
+                assert!(Arc::ptr_eq(
+                    &ctx.local_arc::<Tag>().expect("tag arc"),
+                    &tag_check
+                ));
+                assert_eq!(ctx.local_opt::<DirectTag>(), Some(&DirectTag(9)));
+                Ok(Value::from("borrowed-ok"))
+            })
+            .build()
+            .unwrap();
+
+        let req = ExecutionRequest::new("{ owned borrowed }")
+            .data(svc)
+            .data(DirectSvc(7))
+            .local(tag)
+            .local(DirectTag(9));
+        let resp = execute(&schema, req).await;
+        assert!(resp.errors.is_empty(), "errors: {:?}", resp.errors);
+        assert_eq!(
+            resp.to_json_string(),
+            r#"{"data":{"owned":"owned-ok","borrowed":"borrowed-ok"}}"#
+        );
+    }
+}
+
+#[cfg(test)]
+mod request_data_tests {
+    use super::*;
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct Svc(u32);
+
+    struct Pad<const N: usize>;
+
+    fn fill_past_threshold(data: &mut RequestData) {
+        data.insert(Pad::<0>)
+            .insert(Pad::<1>)
+            .insert(Pad::<2>)
+            .insert(Pad::<3>)
+            .insert(Pad::<4>)
+            .insert(Pad::<5>)
+            .insert(Pad::<6>)
+            .insert(Pad::<7>)
+            .insert(Pad::<8>)
+            .insert(Pad::<9>)
+            .insert(Pad::<10>)
+            .insert(Pad::<11>)
+            .insert(Pad::<12>);
+        assert!(data.len() > crate::map::INDEX_THRESHOLD);
+    }
+
+    #[test]
+    fn len_is_empty_contains_and_wrapped_arc_fallback_small_and_large() {
+        for large in [false, true] {
+            let mut data = RequestData::new();
+            assert!(data.is_empty());
+            assert_eq!(data.len(), 0);
+            assert!(!data.contains::<Svc>());
+            assert_eq!(data.get::<Svc>(), None);
+            assert!(data.get_arc::<Svc>().is_none());
+
+            if large {
+                fill_past_threshold(&mut data);
+            }
+            let base_len = data.len();
+
+            let svc = Arc::new(Svc(42));
+            data.insert(Arc::clone(&svc));
+            assert!(!data.is_empty());
+            assert_eq!(data.len(), base_len + 1);
+            assert!(data.contains::<Svc>());
+            assert!(data.contains::<Arc<Svc>>());
+            assert_eq!(data.get::<Svc>(), Some(&Svc(42)));
+            let got_arc = data.get_arc::<Svc>().expect("wrapped arc found");
+            assert!(Arc::ptr_eq(&got_arc, &svc));
+            let got_explicit_arc = data.get::<Arc<Svc>>().expect("explicit Arc<Svc>");
+            assert!(Arc::ptr_eq(got_explicit_arc, &svc));
+
+            // Cloned RequestData exercises the Arc::try_unwrap fallback inside remove.
+            let mut cloned = data.clone();
+            let removed_cloned = cloned.remove::<Svc>().expect("removed inner arc");
+            assert!(Arc::ptr_eq(&removed_cloned, &svc));
+            assert_eq!(cloned.len(), base_len);
+            assert!(!cloned.contains::<Svc>());
+
+            // Unique owner unwraps cleanly and returns the exact same inner Arc.
+            let removed = data.remove::<Svc>().expect("removed inner arc");
+            assert!(Arc::ptr_eq(&removed, &svc));
+            assert_eq!(data.len(), base_len);
+            assert!(!data.contains::<Svc>());
+        }
+    }
+
+    #[test]
+    fn direct_entry_takes_precedence_over_wrapped_arc_in_both_orders_and_sizes() {
+        for large in [false, true] {
+            for direct_first in [false, true] {
+                let mut data = RequestData::new();
+                if large {
+                    fill_past_threshold(&mut data);
+                }
+                let wrapped = Arc::new(Svc(1));
+                let direct = Arc::new(Svc(2));
+                if direct_first {
+                    data.insert_arc(Arc::clone(&direct))
+                        .insert(Arc::clone(&wrapped));
+                } else {
+                    data.insert(Arc::clone(&wrapped))
+                        .insert_arc(Arc::clone(&direct));
+                }
+
+                assert!(data.contains::<Svc>());
+                assert_eq!(data.get::<Svc>(), Some(&Svc(2)));
+                assert!(Arc::ptr_eq(&data.get_arc::<Svc>().unwrap(), &direct));
+                // Explicit Arc<Svc> lookup still finds the wrapped entry.
+                assert!(Arc::ptr_eq(data.get::<Arc<Svc>>().unwrap(), &wrapped));
+
+                // Removing Svc removes the direct entry first; wrapped fallback remains.
+                let removed_direct = data.remove::<Svc>().expect("direct removed");
+                assert!(Arc::ptr_eq(&removed_direct, &direct));
+                assert_eq!(data.get::<Svc>(), Some(&Svc(1)));
+                assert!(Arc::ptr_eq(&data.get_arc::<Svc>().unwrap(), &wrapped));
+
+                let removed_wrapped = data.remove::<Svc>().expect("wrapped removed");
+                assert!(Arc::ptr_eq(&removed_wrapped, &wrapped));
+                assert!(!data.contains::<Svc>());
+            }
+        }
+    }
+
+    #[test]
+    fn insert_arc_is_not_matched_as_nested_arc() {
+        let mut data = RequestData::new();
+        let svc = Arc::new(Svc(99));
+        data.insert_arc(Arc::clone(&svc));
+        assert!(data.contains::<Svc>());
+        assert!(!data.contains::<Arc<Svc>>());
+        assert_eq!(data.get::<Arc<Svc>>(), None);
+        assert!(Arc::ptr_eq(&data.get_arc::<Svc>().unwrap(), &svc));
     }
 }

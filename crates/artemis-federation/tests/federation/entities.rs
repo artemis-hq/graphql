@@ -1219,3 +1219,57 @@ fn registry_register_for_types_replaces_and_wins_over_the_default() {
     assert_eq!(err.diagnostics.len(), 1, "{err}");
     assert_eq!(err.diagnostics[0].code, DiagnosticCode::UnknownEntityType);
 }
+
+#[test]
+fn entity_context_data_and_local_accept_wrapped_arc() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct Svc(&'static str);
+    #[derive(Debug, PartialEq, Eq)]
+    struct Tag(&'static str);
+
+    let svc = Arc::new(Svc("fed-svc"));
+    let tag = Arc::new(Tag("fed-tag"));
+    let svc_check = Arc::clone(&svc);
+    let tag_check = Arc::clone(&tag);
+
+    let subgraph = SubgraphBuilder::new()
+        .add_sdl(SDL)
+        .sync_entity_resolver("A", move |ctx, rep| {
+            assert_eq!(ctx.data_opt::<Svc>(), Some(&Svc("fed-svc")));
+            assert!(Arc::ptr_eq(
+                &ctx.data_arc::<Svc>().expect("entity data_arc"),
+                &svc_check
+            ));
+            assert_eq!(ctx.local_opt::<Tag>(), Some(&Tag("fed-tag")));
+            assert!(Arc::ptr_eq(
+                &ctx.local_arc::<Tag>().expect("entity local_arc"),
+                &tag_check
+            ));
+            let id = rep.get("id").and_then(Value::as_str).unwrap_or_default();
+            Ok(Value::object([
+                ("id", Value::from(id)),
+                ("name", Value::from("ok")),
+            ]))
+        })
+        .build()
+        .expect("subgraph builds");
+
+    let mut vars = artemis_core::OrderedMap::new();
+    vars.insert(
+        "representations".to_owned(),
+        Value::List(vec![Value::object([
+            ("__typename", Value::from("A")),
+            ("id", Value::from("1")),
+        ])]),
+    );
+    let req = artemis_core::ExecutionRequest::new(Q)
+        .variables(vars)
+        .data(svc)
+        .local(tag);
+    let resp = artemis_test::block_on(artemis_core::execute(subgraph.schema(), req));
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[{"__typename":"A","id":"1","name":"ok"}]}"#
+    );
+}

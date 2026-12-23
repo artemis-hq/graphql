@@ -2597,3 +2597,80 @@ async fn wrapped_list_pending_unknown_field_keeps_paths_and_bases_aligned() {
         .collect();
     assert_eq!(wrapped_only_items, expected_item_paths);
 }
+
+#[tokio::test]
+async fn instrumentation_contexts_expose_data_opt_and_data_arc() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct DirectCfg(u32);
+    #[derive(Debug, PartialEq, Eq)]
+    struct WrappedSvc(&'static str);
+
+    struct DataInspector {
+        expected_svc: Arc<WrappedSvc>,
+        seen_request: AtomicBool,
+        seen_execute: AtomicBool,
+        seen_field: AtomicBool,
+    }
+
+    impl Instrumentation for DataInspector {
+        fn on_request_start(&self, ctx: &mut RequestContext<'_>) -> RequestAction {
+            assert_eq!(ctx.data_opt::<DirectCfg>(), Some(&DirectCfg(7)));
+            assert_eq!(ctx.data_arc::<DirectCfg>().as_deref(), Some(&DirectCfg(7)));
+            assert_eq!(ctx.data_opt::<WrappedSvc>(), Some(&WrappedSvc("svc")));
+            assert!(Arc::ptr_eq(
+                &ctx.data_arc::<WrappedSvc>().expect("req wrapped arc"),
+                &self.expected_svc
+            ));
+            self.seen_request.store(true, Ordering::SeqCst);
+            RequestAction::Continue
+        }
+
+        fn on_execute_start(&self, info: &ExecutionInfo<'_>) {
+            assert_eq!(info.data_opt::<DirectCfg>(), Some(&DirectCfg(7)));
+            assert_eq!(info.data_arc::<DirectCfg>().as_deref(), Some(&DirectCfg(7)));
+            assert_eq!(info.data_opt::<WrappedSvc>(), Some(&WrappedSvc("svc")));
+            assert!(Arc::ptr_eq(
+                &info.data_arc::<WrappedSvc>().expect("exec wrapped arc"),
+                &self.expected_svc
+            ));
+            self.seen_execute.store(true, Ordering::SeqCst);
+        }
+
+        fn on_field_start(
+            &self,
+            ctx: &FieldInstrumentationContext<'_>,
+        ) -> Option<Box<dyn std::any::Any + Send>> {
+            assert_eq!(ctx.data_opt::<DirectCfg>(), Some(&DirectCfg(7)));
+            assert_eq!(ctx.data_arc::<DirectCfg>().as_deref(), Some(&DirectCfg(7)));
+            assert_eq!(ctx.data_opt::<WrappedSvc>(), Some(&WrappedSvc("svc")));
+            assert!(Arc::ptr_eq(
+                &ctx.data_arc::<WrappedSvc>().expect("field wrapped arc"),
+                &self.expected_svc
+            ));
+            self.seen_field.store(true, Ordering::SeqCst);
+            None
+        }
+    }
+
+    let svc = Arc::new(WrappedSvc("svc"));
+    let inst = Arc::new(DataInspector {
+        expected_svc: Arc::clone(&svc),
+        seen_request: AtomicBool::new(false),
+        seen_execute: AtomicBool::new(false),
+        seen_field: AtomicBool::new(false),
+    });
+
+    let schema = simple_schema();
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new("{ hello }")
+            .data(DirectCfg(7))
+            .data(svc)
+            .instrumentation(Arc::clone(&inst) as Arc<dyn Instrumentation>),
+    )
+    .await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert!(inst.seen_request.load(Ordering::SeqCst));
+    assert!(inst.seen_execute.load(Ordering::SeqCst));
+    assert!(inst.seen_field.load(Ordering::SeqCst));
+}

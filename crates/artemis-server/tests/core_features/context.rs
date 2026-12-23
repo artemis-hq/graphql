@@ -880,3 +880,211 @@ fn ctx_selection_set_works_in_sync_and_async_fn_resolvers() {
         r#"{"summarySync":{"title":"ok"},"items":[{"itemId":"1","expensive":"computed","detail":{"summary":"full-summary"}}]}"#
     );
 }
+
+fn assert_wrapped_svc(
+    label: &'static str,
+    svc: &str,
+    svc_arc: &Arc<WrappedSvcTest>,
+    expected_app: &Arc<WrappedSvcTest>,
+    expected_req: &Arc<WrappedSvcTest>,
+) {
+    match svc {
+        "app-wrapped" => assert!(Arc::ptr_eq(svc_arc, expected_app), "{label}: app ptr"),
+        "req-wrapped" => assert!(Arc::ptr_eq(svc_arc, expected_req), "{label}: req ptr"),
+        "app-direct" | "req-direct" => {}
+        other => panic!("{label}: unexpected svc {other}"),
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct WrappedSvcTest(&'static str);
+
+#[derive(Debug, PartialEq, Eq)]
+struct WrappedTagTest(&'static str);
+
+fn build_wrapped_arc_server(
+    label: &'static str,
+    extra_app_entries: bool,
+    direct_first: bool,
+    app_svc: &Arc<WrappedSvcTest>,
+    req_svc: &Arc<WrappedSvcTest>,
+    app_tag: &Arc<WrappedTagTest>,
+) -> Server {
+    struct Pad<const N: usize>;
+
+    let mut builder = Server::builder().sdl(
+        r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        type Query {
+            check: String!
+        }
+        type Item @key(fields: "id") { id: ID! info: String! }
+        "#,
+    );
+    if extra_app_entries {
+        builder = builder
+            .app_data(Pad::<0>)
+            .app_data(Pad::<1>)
+            .app_data(Pad::<2>)
+            .app_data(Pad::<3>)
+            .app_data(Pad::<4>)
+            .app_data(Pad::<5>)
+            .app_data(Pad::<6>)
+            .app_data(Pad::<7>)
+            .app_data(Pad::<8>)
+            .app_data(Pad::<9>)
+            .app_data(Pad::<10>)
+            .app_data(Pad::<11>)
+            .app_data(Pad::<12>);
+    }
+    if direct_first {
+        builder = builder
+            .app_data(WrappedSvcTest("app-direct"))
+            .app_data(Arc::clone(app_svc));
+    } else {
+        builder = builder.app_data(Arc::clone(app_svc));
+    }
+    let (app_q, req_q, tag_q) = (
+        Arc::clone(app_svc),
+        Arc::clone(req_svc),
+        Arc::clone(app_tag),
+    );
+    let (app_e, req_e, tag_e) = (
+        Arc::clone(app_svc),
+        Arc::clone(req_svc),
+        Arc::clone(app_tag),
+    );
+    builder
+        .query("check", move |ctx| {
+            let svc = ctx.data::<WrappedSvcTest>()?;
+            let svc_opt = ctx.data_opt::<WrappedSvcTest>().expect("data_opt");
+            let svc_arc = ctx.data_arc::<WrappedSvcTest>()?;
+            let svc_arc_opt = ctx.data_arc_opt::<WrappedSvcTest>().expect("data_arc_opt");
+            let owned = ctx.context_data();
+            assert_eq!(owned.data::<WrappedSvcTest>()?, svc);
+            assert_eq!(owned.data_opt::<WrappedSvcTest>(), Some(svc_opt));
+            assert!(Arc::ptr_eq(&owned.data_arc::<WrappedSvcTest>()?, &svc_arc));
+            assert!(Arc::ptr_eq(
+                &owned.data_arc_opt::<WrappedSvcTest>().unwrap(),
+                &svc_arc_opt
+            ));
+            assert_wrapped_svc(label, svc.0, &svc_arc, &app_q, &req_q);
+            if let Some(tag) = ctx.local_opt::<WrappedTagTest>() {
+                assert_eq!(ctx.local::<WrappedTagTest>()?, tag);
+                assert!(Arc::ptr_eq(&ctx.local_arc::<WrappedTagTest>()?, &tag_q));
+            }
+            Ok(svc.0)
+        })
+        .entity("Item", move |ctx, rep| {
+            let id = rep
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let svc = ctx.data::<WrappedSvcTest>()?;
+            assert_eq!(ctx.data_opt::<WrappedSvcTest>(), Some(svc));
+            let svc_arc = ctx.data_arc::<WrappedSvcTest>()?;
+            assert!(Arc::ptr_eq(
+                &ctx.data_arc_opt::<WrappedSvcTest>().unwrap(),
+                &svc_arc
+            ));
+            assert_wrapped_svc(label, svc.0, &svc_arc, &app_e, &req_e);
+            if let Some(tag) = ctx.local_opt::<WrappedTagTest>() {
+                assert_eq!(ctx.local::<WrappedTagTest>()?, tag);
+                assert!(Arc::ptr_eq(&ctx.local_arc::<WrappedTagTest>()?, &tag_e));
+            }
+            Ok(Value::object([
+                ("id", Value::from(id.as_str())),
+                ("info", Value::from(svc.0)),
+            ]))
+        })
+        .build()
+        .expect("server builds")
+}
+
+fn check_wrapped_arc_entity_and_ctx(
+    label: &'static str,
+    extra_app_entries: bool,
+    direct_first: bool,
+) {
+    let app_svc = Arc::new(WrappedSvcTest("app-wrapped"));
+    let req_svc = Arc::new(WrappedSvcTest("req-wrapped"));
+    let app_tag = Arc::new(WrappedTagTest("req-tag"));
+    let server = build_wrapped_arc_server(
+        label,
+        extra_app_entries,
+        direct_first,
+        &app_svc,
+        &req_svc,
+        &app_tag,
+    );
+
+    let query = r#"{ check _entities(representations: [{ __typename: "Item", id: "1" }]) { ... on Item { info } } }"#;
+    let expected_app = if direct_first {
+        "app-direct"
+    } else {
+        "app-wrapped"
+    };
+    assert_eq!(
+        data(&server, Request::new(query)),
+        format!(r#"{{"check":"{expected_app}","_entities":[{{"info":"{expected_app}"}}]}}"#),
+        "{label}: app data"
+    );
+    assert_eq!(
+        data(
+            &server,
+            Request::new(query)
+                .data(Arc::clone(&req_svc))
+                .local(Arc::clone(&app_tag))
+        ),
+        r#"{"check":"req-wrapped","_entities":[{"info":"req-wrapped"}]}"#,
+        "{label}: request wrapped Arc shadows app"
+    );
+    assert_eq!(
+        data(
+            &server,
+            Request::new(query).data(WrappedSvcTest("req-direct"))
+        ),
+        r#"{"check":"req-direct","_entities":[{"info":"req-direct"}]}"#,
+        "{label}: request direct shadows app"
+    );
+}
+
+#[test]
+fn app_data_and_request_data_wrapped_arc_across_ctx_entity_ctx_and_context_data() {
+    // AppData::One (wrapped Arc only).
+    check_wrapped_arc_entity_and_ctx("one", false, false);
+    // AppData::Many small (<= 12) with direct + wrapped Arc precedence.
+    check_wrapped_arc_entity_and_ctx("many-small-precedence", false, true);
+    // AppData::Many large (> 12) with wrapped Arc only and with direct + wrapped Arc precedence.
+    check_wrapped_arc_entity_and_ctx("many-large-wrapped", true, false);
+    check_wrapped_arc_entity_and_ctx("many-large-precedence", true, true);
+}
+
+#[test]
+fn app_data_many_small_wrapped_arc_without_direct() {
+    #[derive(Debug, PartialEq, Eq)]
+    struct Svc(&'static str);
+    #[derive(Debug, PartialEq, Eq)]
+    struct Other(u32);
+
+    let svc = Arc::new(Svc("small-many"));
+    let expected = Arc::clone(&svc);
+    let server = Server::builder()
+        .sdl("type Query { svc: String! }")
+        .app_data(Other(1))
+        .app_data(svc)
+        .query("svc", move |ctx| {
+            let s = ctx.data::<Svc>()?;
+            assert!(Arc::ptr_eq(&ctx.data_arc::<Svc>()?, &expected));
+            assert_eq!(ctx.data::<Other>()?.0, 1);
+            Ok(s.0)
+        })
+        .build()
+        .expect("server builds");
+
+    assert_eq!(
+        data(&server, Request::new("{ svc }")),
+        r#"{"svc":"small-many"}"#
+    );
+}

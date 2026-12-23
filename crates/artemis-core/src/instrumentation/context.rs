@@ -114,6 +114,18 @@ impl<'a> ExecutionInfo<'a> {
         self.data
     }
 
+    /// Look up a request-scoped context value by type.
+    #[inline]
+    pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.data.get::<T>()
+    }
+
+    /// Look up a cloned `Arc<T>` from request-scoped context data.
+    #[inline]
+    pub fn data_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.data.get_arc::<T>()
+    }
+
     /// Request-scoped `extensions` map (for example `persistedQuery`).
     #[inline]
     pub const fn extensions(&self) -> &'a OrderedMap<String, Value> {
@@ -171,6 +183,18 @@ impl<'a> FieldInstrumentationContext<'a> {
     #[inline]
     pub const fn data(&self) -> &'a RequestData {
         self.data
+    }
+
+    /// Look up a request-scoped context value by type.
+    #[inline]
+    pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.data.get::<T>()
+    }
+
+    /// Look up a cloned `Arc<T>` from request-scoped context data.
+    #[inline]
+    pub fn data_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.data.get_arc::<T>()
     }
 
     /// Subtree-scoped local context inherited by this field.
@@ -617,6 +641,18 @@ impl<'a> RequestContext<'a> {
     #[inline]
     pub fn data(&self) -> &RequestData {
         self.data.get()
+    }
+
+    /// Look up a request-scoped context value by type.
+    #[inline]
+    pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.data.get().get::<T>()
+    }
+
+    /// Look up a cloned `Arc<T>` from request-scoped context data.
+    #[inline]
+    pub fn data_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.data.get().get_arc::<T>()
     }
 
     /// Mutable access to request-scoped context data.

@@ -50,6 +50,15 @@ use crate::value::{FromValue, FromValueRef};
 /// Small-table linear scan threshold for loader index lookup on [`Shared`].
 const LOADER_HASH_THRESHOLD: usize = 8;
 
+/// Small-table linear scan threshold for `AppData::Many` lookup (matching
+/// `artemis_core::map::INDEX_THRESHOLD`).
+const APP_DATA_INDEX_THRESHOLD: usize = 12;
+
+enum FoundAppEntry<'a> {
+    Direct(&'a Arc<dyn Any + Send + Sync>),
+    WrappedArc(&'a Arc<dyn Any + Send + Sync>),
+}
+
 /// Immutable application-level DI storage on [`Shared`].
 ///
 /// The common cases (zero or one `app_data` value) avoid `OrderedMap`'s heap
@@ -96,36 +105,61 @@ impl AppData {
     }
 
     #[inline]
-    pub(crate) fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
+    fn find_entry(&self, direct_id: TypeId, arc_id: TypeId) -> Option<FoundAppEntry<'_>> {
         match self {
             Self::Empty => None,
             Self::One(id, arc) => {
-                if *id == TypeId::of::<T>() {
-                    arc.downcast_ref::<T>()
+                if *id == direct_id {
+                    Some(FoundAppEntry::Direct(arc))
+                } else if *id == arc_id {
+                    Some(FoundAppEntry::WrappedArc(arc))
                 } else {
                     None
                 }
             }
-            Self::Many(entries) => entries
-                .get(&TypeId::of::<T>())
-                .and_then(|arc| arc.downcast_ref::<T>()),
+            Self::Many(entries) => Self::find_in_many(entries, direct_id, arc_id),
+        }
+    }
+
+    #[inline(never)]
+    fn find_in_many(
+        entries: &OrderedMap<TypeId, Arc<dyn Any + Send + Sync>>,
+        direct_id: TypeId,
+        arc_id: TypeId,
+    ) -> Option<FoundAppEntry<'_>> {
+        if entries.len() <= APP_DATA_INDEX_THRESHOLD
+            && let Some(slice) = entries.try_as_slice()
+        {
+            let mut wrapped = None;
+            for (k, v) in slice {
+                if *k == direct_id {
+                    return Some(FoundAppEntry::Direct(v));
+                }
+                if *k == arc_id {
+                    wrapped = Some(v);
+                }
+            }
+            return wrapped.map(FoundAppEntry::WrappedArc);
+        }
+        if let Some(entry) = entries.get(&direct_id) {
+            return Some(FoundAppEntry::Direct(entry));
+        }
+        entries.get(&arc_id).map(FoundAppEntry::WrappedArc)
+    }
+
+    #[inline]
+    pub(crate) fn get<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        match self.find_entry(TypeId::of::<T>(), TypeId::of::<Arc<T>>())? {
+            FoundAppEntry::Direct(arc) => arc.downcast_ref::<T>(),
+            FoundAppEntry::WrappedArc(arc) => arc.downcast_ref::<Arc<T>>().map(Arc::as_ref),
         }
     }
 
     #[inline]
     pub(crate) fn get_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
-        match self {
-            Self::Empty => None,
-            Self::One(id, arc) => {
-                if *id == TypeId::of::<T>() {
-                    Arc::clone(arc).downcast::<T>().ok()
-                } else {
-                    None
-                }
-            }
-            Self::Many(entries) => entries
-                .get(&TypeId::of::<T>())
-                .and_then(|arc| Arc::clone(arc).downcast::<T>().ok()),
+        match self.find_entry(TypeId::of::<T>(), TypeId::of::<Arc<T>>())? {
+            FoundAppEntry::Direct(arc) => Arc::clone(arc).downcast::<T>().ok(),
+            FoundAppEntry::WrappedArc(arc) => arc.downcast_ref::<Arc<T>>().map(Arc::clone),
         }
     }
 }
@@ -960,14 +994,16 @@ impl<'a> Ctx<'a> {
     /// An injected value of type `T`: request data first, then application
     /// data, failing with an internal error when absent.
     ///
-    /// Values registered with [`crate::ServerBuilder::app_data`],
-    /// [`crate::ServerBuilder::app_data_arc`], [`crate::Request::data`], or
-    /// [`crate::Request::data_arc`] are always keyed by the inner type `T`,
-    /// never by `Arc<T>`. To obtain a cloned `Arc<T>` instead of borrowing
-    /// `&T`, call [`Ctx::data_arc::<T>()`](Ctx::data_arc) (or
-    /// [`Ctx::data_arc_opt::<T>()`](Ctx::data_arc_opt)) — calling
+    /// Values registered with [`crate::ServerBuilder::app_data_arc`] or
+    /// [`crate::Request::data_arc`] are keyed by the inner type `T`, not
+    /// `Arc<T>`, so call [`Ctx::data_arc::<T>()`](Ctx::data_arc) (or
+    /// [`Ctx::data_arc_opt::<T>()`](Ctx::data_arc_opt)) to clone `Arc<T>` —
     /// `ctx.data::<Arc<T>>()` will not find a value registered via
-    /// `app_data_arc(Arc<T>)`.
+    /// `app_data_arc(Arc<T>)` or `Request::data_arc(Arc<T>)`. Values passed
+    /// as `app_data(Arc<T>)` or `Request::data(Arc<T>)` are transparently
+    /// found by `data::<T>()` / `data_opt::<T>()` / `data_arc::<T>()` /
+    /// `data_arc_opt::<T>()` (direct `T` entries take precedence; prefer
+    /// `app_data_arc` / `data_arc` to avoid an extra outer `Arc`).
     #[inline]
     pub fn data<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
         self.data_opt::<T>().ok_or_else(missing_data::<T>)
@@ -976,7 +1012,8 @@ impl<'a> Ctx<'a> {
     /// Like [`Ctx::data`], returning `None` when absent.
     ///
     /// Keyed by `T`, not `Arc<T>` — use [`Ctx::data_arc_opt`] to get an
-    /// optional `Arc<T>`.
+    /// optional `Arc<T>`. Values passed as `app_data(Arc<T>)` or
+    /// `Request::data(Arc<T>)` are transparently unwrapped.
     #[inline]
     pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
         lookup::<T>(self.inner.data(), &self.shared.app)
@@ -987,9 +1024,9 @@ impl<'a> Ctx<'a> {
     /// internal error when absent.
     ///
     /// Works identically whether the value was registered with
-    /// [`crate::ServerBuilder::app_data`] / [`crate::Request::data`] or
-    /// [`crate::ServerBuilder::app_data_arc`] / [`crate::Request::data_arc`].
-    /// Pass the inner type `T`, not `Arc<T>`.
+    /// [`crate::ServerBuilder::app_data`] / [`crate::Request::data`] (including
+    /// when wrapped in `Arc<T>`) or [`crate::ServerBuilder::app_data_arc`] /
+    /// [`crate::Request::data_arc`]. Pass the inner type `T`, not `Arc<T>`.
     #[inline]
     pub fn data_arc<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
         self.data_arc_opt::<T>().ok_or_else(missing_data::<T>)
@@ -1269,11 +1306,12 @@ impl<'a> EntityCtx<'a> {
     /// An injected value of type `T` (request data, then application data),
     /// failing with an internal error when absent.
     ///
-    /// Values registered with [`crate::ServerBuilder::app_data`],
-    /// [`crate::ServerBuilder::app_data_arc`], [`crate::Request::data`], or
+    /// Values registered with [`crate::ServerBuilder::app_data_arc`] or
     /// [`crate::Request::data_arc`] are keyed by `T`, not `Arc<T>`. Use
     /// [`EntityCtx::data_arc::<T>()`](EntityCtx::data_arc) to obtain an
-    /// `Arc<T>`.
+    /// `Arc<T>`. Values passed as `app_data(Arc<T>)` or `Request::data(Arc<T>)`
+    /// are transparently unwrapped (direct `T` entries take precedence; prefer
+    /// `app_data_arc` / `data_arc` to avoid an extra outer `Arc`).
     #[inline]
     pub fn data<T: Send + Sync + 'static>(&self) -> Result<&'a T, Error> {
         self.data_opt::<T>().ok_or_else(missing_data::<T>)
@@ -1282,7 +1320,8 @@ impl<'a> EntityCtx<'a> {
     /// Like [`EntityCtx::data`], returning `None` when absent.
     ///
     /// Keyed by `T`, not `Arc<T>` — use [`EntityCtx::data_arc_opt`] to get an
-    /// optional `Arc<T>`.
+    /// optional `Arc<T>`. Values passed as `app_data(Arc<T>)` or
+    /// `Request::data(Arc<T>)` are transparently unwrapped.
     #[inline]
     pub fn data_opt<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
         lookup::<T>(self.inner.data, &self.shared.app)
@@ -1292,7 +1331,8 @@ impl<'a> EntityCtx<'a> {
     /// `T`), failing with an internal error when absent.
     ///
     /// Works identically for values registered with `app_data` / `Request::data`
-    /// or `app_data_arc` / `Request::data_arc`. Pass `T`, not `Arc<T>`.
+    /// (including when wrapped in `Arc<T>`) or `app_data_arc` /
+    /// `Request::data_arc`. Pass `T`, not `Arc<T>`.
     #[inline]
     pub fn data_arc<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
         self.data_arc_opt::<T>().ok_or_else(missing_data::<T>)
@@ -1551,8 +1591,11 @@ impl ContextData {
     /// An injected value of type `T`: request data first, then application
     /// data, failing with an internal error when absent.
     ///
-    /// Keyed by `T`, not `Arc<T>` — call [`ContextData::data_arc`] to clone an
-    /// `Arc<T>`.
+    /// Values registered with `app_data_arc` / `Request::data_arc` are keyed by
+    /// `T`, not `Arc<T>` — call [`ContextData::data_arc`] to clone an `Arc<T>`.
+    /// Values passed as `app_data(Arc<T>)` or `Request::data(Arc<T>)` are
+    /// transparently unwrapped (direct `T` entries take precedence; prefer
+    /// `app_data_arc` / `data_arc` to avoid an extra outer `Arc`).
     #[inline]
     pub fn data<T: Send + Sync + 'static>(&self) -> Result<&T, Error> {
         self.data_opt::<T>().ok_or_else(missing_data::<T>)
@@ -1566,6 +1609,10 @@ impl ContextData {
 
     /// An injected value as a shared `Arc<T>` (cloning only the `Arc`, never
     /// `T`), failing with an internal error when absent.
+    ///
+    /// Works identically for values registered with `app_data` / `Request::data`
+    /// (including when wrapped in `Arc<T>`) or `app_data_arc` /
+    /// `Request::data_arc`. Pass `T`, not `Arc<T>`.
     #[inline]
     pub fn data_arc<T: Send + Sync + 'static>(&self) -> Result<Arc<T>, Error> {
         self.data_arc_opt::<T>().ok_or_else(missing_data::<T>)
