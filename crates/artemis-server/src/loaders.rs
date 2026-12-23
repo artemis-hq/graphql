@@ -5,7 +5,7 @@ use std::any::{Any, TypeId, type_name};
 use std::fmt;
 use std::marker::PhantomData;
 
-use artemis_core::RequestData;
+use crate::context::LoaderContext;
 use artemis_dataloader::{BatchLoader, DataLoader, Dispatchable};
 
 /// A type-erased per-request [`DataLoader`] stored inside [`crate::context::RequestScope`].
@@ -95,7 +95,7 @@ impl fmt::Display for LoaderLookup<'_> {
 /// rather than a closure so its vtable also answers [`Create::loader_type`]
 /// without a field per factory.
 trait Create: Send + Sync {
-    fn create(&self, data: &RequestData) -> Box<dyn ScopedLoader>;
+    fn create(&self, ctx: LoaderContext<'_>) -> Box<dyn ScopedLoader>;
     fn loader_type(&self) -> LoaderType;
 }
 
@@ -107,11 +107,11 @@ struct LoaderCreate<L, F> {
 impl<L, F> Create for LoaderCreate<L, F>
 where
     L: BatchLoader + 'static,
-    F: Fn(&RequestData) -> DataLoader<L> + Send + Sync + 'static,
+    F: Fn(LoaderContext<'_>) -> DataLoader<L> + Send + Sync + 'static,
 {
     #[inline]
-    fn create(&self, data: &RequestData) -> Box<dyn ScopedLoader> {
-        Box::new((self.f)(data))
+    fn create(&self, ctx: LoaderContext<'_>) -> Box<dyn ScopedLoader> {
+        Box::new((self.f)(ctx))
     }
 
     fn loader_type(&self) -> LoaderType {
@@ -129,7 +129,15 @@ impl LoaderFactory {
     pub(crate) fn typed<L, F>(f: F) -> Self
     where
         L: BatchLoader + 'static,
-        F: Fn(&RequestData) -> DataLoader<L> + Send + Sync + 'static,
+        F: Fn(&artemis_core::RequestData) -> DataLoader<L> + Send + Sync + 'static,
+    {
+        Self::typed_with_context(move |ctx| f(ctx.request_data()))
+    }
+
+    pub(crate) fn typed_with_context<L, F>(f: F) -> Self
+    where
+        L: BatchLoader + 'static,
+        F: Fn(LoaderContext<'_>) -> DataLoader<L> + Send + Sync + 'static,
     {
         Self {
             key: LoaderKey::of::<L>(),
@@ -143,7 +151,15 @@ impl LoaderFactory {
     pub(crate) fn named<L, F>(name: String, f: F) -> Self
     where
         L: BatchLoader + 'static,
-        F: Fn(&RequestData) -> DataLoader<L> + Send + Sync + 'static,
+        F: Fn(&artemis_core::RequestData) -> DataLoader<L> + Send + Sync + 'static,
+    {
+        Self::named_with_context(name, move |ctx| f(ctx.request_data()))
+    }
+
+    pub(crate) fn named_with_context<L, F>(name: String, f: F) -> Self
+    where
+        L: BatchLoader + 'static,
+        F: Fn(LoaderContext<'_>) -> DataLoader<L> + Send + Sync + 'static,
     {
         Self {
             key: LoaderKey::Named(name),
@@ -160,7 +176,7 @@ impl LoaderFactory {
     }
 
     #[inline]
-    pub(crate) fn create(&self, data: &RequestData) -> Box<dyn ScopedLoader> {
-        self.create.create(data)
+    pub(crate) fn create(&self, ctx: LoaderContext<'_>) -> Box<dyn ScopedLoader> {
+        self.create.create(ctx)
     }
 }

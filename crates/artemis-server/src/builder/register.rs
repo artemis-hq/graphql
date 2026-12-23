@@ -15,7 +15,7 @@ use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig};
 use artemis_federation::{EntityResolver, Representation, RepresentationEntityResolver};
 use artemis_parser::OperationType;
 
-use crate::context::{Ctx, EntityCtx, Shared};
+use crate::context::{Ctx, EntityCtx, LoaderContext, Shared};
 #[cfg(doc)]
 use crate::diagnostics::DiagnosticCode;
 use crate::directive::DirectiveWiring;
@@ -996,17 +996,59 @@ impl ServerBuilder {
         self
     }
 
+    /// Register a [`DataLoader`] whose factory receives a [`LoaderContext`]
+    /// with both per-request [`RequestData`] and server-wide application data
+    /// (request data shadows application data).
+    pub fn loader_factory_with_context<L, F>(mut self, factory: F) -> Self
+    where
+        L: BatchLoader + 'static,
+        F: Fn(LoaderContext<'_>) -> DataLoader<L> + Send + Sync + 'static,
+    {
+        self.loaders
+            .push(LoaderFactory::typed_with_context(factory));
+        self
+    }
+
     /// Register a [`DataLoader`] under `name` (for several loaders sharing the
     /// same [`BatchLoader`] type), reached with [`Ctx::loader_named`].
-    pub fn loader_factory_named<L, F>(mut self, name: impl Into<String>, factory: F) -> Self
+    pub fn loader_factory_named<L, F>(self, name: impl Into<String>, factory: F) -> Self
     where
         L: BatchLoader + 'static,
         F: Fn() -> DataLoader<L> + Send + Sync + 'static,
     {
+        self.loader_factory_named_with_data(name, move |_| factory())
+    }
+
+    /// Register a named [`DataLoader`] whose factory sees the request's
+    /// [`RequestData`], reached with [`Ctx::loader_named`].
+    pub fn loader_factory_named_with_data<L, F>(
+        mut self,
+        name: impl Into<String>,
+        factory: F,
+    ) -> Self
+    where
+        L: BatchLoader + 'static,
+        F: Fn(&RequestData) -> DataLoader<L> + Send + Sync + 'static,
+    {
         self.loaders
-            .push(LoaderFactory::named(name.into(), move |_: &RequestData| {
-                factory()
-            }));
+            .push(LoaderFactory::named(name.into(), factory));
+        self
+    }
+
+    /// Register a named [`DataLoader`] whose factory receives a
+    /// [`LoaderContext`] (request data shadowing application data), reached
+    /// with [`Ctx::loader_named`].
+    pub fn loader_factory_named_with_context<L, F>(
+        mut self,
+        name: impl Into<String>,
+        factory: F,
+    ) -> Self
+    where
+        L: BatchLoader + 'static,
+        F: Fn(LoaderContext<'_>) -> DataLoader<L> + Send + Sync + 'static,
+    {
+        self.loaders
+            .push(LoaderFactory::named_with_context(name.into(), factory));
         self
     }
 }

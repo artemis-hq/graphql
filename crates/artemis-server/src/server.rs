@@ -5,19 +5,22 @@ use std::time::{Duration, Instant};
 
 use artemis_core::persisted::ServerPersistedResolution;
 use artemis_core::{
-    DocumentCache, ExecutionRequest, ExecutionResponse, Instrumentation, LocalContext,
-    OperationTypes, OrderedMap, ParseOptions, PersistedOperations, RequestData, Schema,
-    TimeoutBudget, Timer, Value, execute, request_timeout_response, resolve_timeout,
+    BatchDispatcher, DocumentCache, EventScope, ExecutionRequest, ExecutionResponse,
+    Instrumentation, LocalContext, OperationTypes, OrderedMap, ParseOptions, PersistedOperations,
+    RequestData, Schema, TimeoutBudget, Timer, Value, execute, request_timeout_response,
+    resolve_timeout,
 };
+use artemis_dataloader::LoaderRegistry;
 use artemis_federation::{Subgraph, SubgraphMetadata};
 
 use crate::builder::ServerBuilder;
+use crate::composite::{LoaderRegistryDispatcher, compose_dispatchers};
 pub(crate) use crate::context::INST_STRIPES;
 use crate::context::{Shared, thread_inst_stripe};
 use crate::error::ErrorPolicy;
 use crate::pipeline::{Pipeline, Route};
 use crate::scope::{RequestScope, ScopeStorage, acquire_scope, run_scoped};
-use crate::subscription::{ResponseStream, ServerSchema};
+use crate::subscription::{EventLoaders, ResponseStream, ServerSchema};
 use crate::value::IntoValue;
 
 /// The response to a [`Request`]: `artemis-core`'s spec-shaped execution
@@ -75,6 +78,10 @@ pub struct Request {
     /// `artemis-axum` attach their runtime timer here when the server has no
     /// custom timer).
     pub timer: Option<Arc<dyn Timer>>,
+    /// Optional per-request [`BatchDispatcher`] composed with any
+    /// server-registered dataloaders so both dispatch concurrently in the same
+    /// executor wave.
+    pub dispatcher: Option<Arc<dyn BatchDispatcher>>,
 }
 
 impl std::fmt::Debug for Request {
@@ -92,6 +99,7 @@ impl std::fmt::Debug for Request {
             .field("timeout", &self.timeout)
             .field("deadline", &self.deadline)
             .field("has_timer", &self.timer.is_some())
+            .field("has_dispatcher", &self.dispatcher.is_some())
             .finish()
     }
 }
@@ -112,6 +120,7 @@ impl Request {
             timeout: None,
             deadline: None,
             timer: None,
+            dispatcher: None,
         }
     }
 
@@ -229,6 +238,49 @@ impl Request {
     /// this request's timeout.
     pub fn timer(mut self, timer: impl Timer + 'static) -> Self {
         self.timer = Some(timer.into_shared());
+        self
+    }
+
+    /// Attach a per-request [`BatchDispatcher`] for executor-driven batching.
+    ///
+    /// Calling this method multiple times or combining it with
+    /// [`Request::loader_registry`] composes the dispatchers via
+    /// [`crate::CompositeDispatcher`] (assigning directly to the public
+    /// `dispatcher` field replaces or clears it). When the server also registers
+    /// dataloaders, both dispatchers are composed and dispatched concurrently
+    /// in the same wave; when only one is present, zero extra indirection is
+    /// added.
+    ///
+    /// For a subscription, the attached dispatcher is shared by the subscribe
+    /// step and every event (see [`Server::subscribe`]).
+    pub fn dispatcher(mut self, dispatcher: Arc<dyn BatchDispatcher>) -> Self {
+        crate::composite::attach_dispatcher(&mut self.dispatcher, dispatcher);
+        self
+    }
+
+    /// Attach a per-request [`LoaderRegistry`] for both executor-driven wave
+    /// batching and resolver access.
+    ///
+    /// This inserts `registry` into [`Request::data`] (keyed by
+    /// `LoaderRegistry`, readable via `ctx.data::<LoaderRegistry>()` /
+    /// `ctx.data_arc::<LoaderRegistry>()`) **and** attaches it via
+    /// [`Request::dispatcher`] (composing with any previously attached
+    /// dispatcher or server-registered loaders via
+    /// [`crate::CompositeDispatcher`]; assigning directly to the public
+    /// `dispatcher` field replaces or clears it).
+    ///
+    /// Request data holds one value per type: attaching a second registry
+    /// makes `ctx.data::<LoaderRegistry>()` return the second, while the first
+    /// is still dispatched for loaders already taken from it. In a
+    /// subscription the registry, caches included, is shared by every event
+    /// (see [`Server::subscribe`]); register loaders on the
+    /// [`ServerBuilder`] for fresh ones per event.
+    pub fn loader_registry(mut self, registry: Arc<LoaderRegistry>) -> Self {
+        crate::composite::attach_dispatcher(
+            &mut self.dispatcher,
+            Arc::new(LoaderRegistryDispatcher(Arc::clone(&registry))),
+        );
+        self.data.insert_arc(registry);
         self
     }
 }
@@ -468,7 +520,11 @@ impl Server {
     /// while the stream waits for the source). Every
     /// event is executed in a fresh request scope: new dataloaders (so loads
     /// batch within the event and nothing is served from an earlier event's
-    /// cache), the subscription's data and extensions. A source item that is
+    /// cache), the subscription's data and extensions. A dispatcher or
+    /// registry attached to the request ([`Request::dispatcher`],
+    /// [`Request::loader_registry`]) is not recreated: it serves the
+    /// subscribe step, the source and every event, so a registry's loaders
+    /// keep their caches from one event to the next. A source item that is
     /// an error ends the stream with one response carrying it.
     ///
     /// Dropping (or [closing](artemis_core::ResponseStream::close)) the
@@ -503,10 +559,20 @@ impl Server {
     /// ```
     #[allow(clippy::result_large_err)] // the request error is the response itself
     pub async fn subscribe(&self, request: Request) -> Result<ResponseStream, Response> {
+        let event_scope: Option<Arc<dyn EventScope>> =
+            match (&self.inner.event_loaders, &request.dispatcher) {
+                (Some(shared), None) => Some(Arc::clone(shared)),
+                (Some(_), Some(attached)) => Some(Arc::new(EventLoaders::PerEventAndAttached {
+                    server_id: self.inner.shared.server_id,
+                    attached: Arc::clone(attached),
+                })),
+                (None, Some(attached)) => Some(Arc::new(EventLoaders::Attached {
+                    attached: Arc::clone(attached),
+                })),
+                (None, None) => None,
+            };
         let mut exec = self.execution_request(request);
-        if let Some(scope) = &self.inner.event_loaders {
-            exec.event_scope = Some(Arc::clone(scope));
-        }
+        exec.event_scope = event_scope;
         artemis_core::subscribe(ServerSchema(Arc::clone(&self.inner)), exec).await
     }
 
@@ -584,6 +650,7 @@ impl Server {
             timeout,
             deadline,
             timer,
+            dispatcher,
         } = request;
         let shared = &self.inner.shared;
         let has_loaders = !shared.loaders.is_empty();
@@ -594,20 +661,20 @@ impl Server {
         exec.extensions = extensions;
         exec.root_value = root_value;
         exec.local_context = local_context;
-        let out_scope = match acquire_scope(has_loaders, scope_in_data, shared.server_id) {
-            (None, ScopeStorage::None) => None,
-            (Some(scope), ScopeStorage::InData) => {
-                data.insert_arc(Arc::clone(&scope));
-                exec.dispatcher = Some(scope);
-                None
-            }
-            (Some(scope), ScopeStorage::ThreadLocal) => {
-                let cloned = Arc::clone(&scope);
-                exec.dispatcher = Some(cloned);
-                Some(scope)
-            }
-            _ => unreachable!(),
-        };
+        let (scope_disp, out_scope) =
+            match acquire_scope(has_loaders, scope_in_data, shared.server_id) {
+                (None, ScopeStorage::None) => (None, None),
+                (Some(scope), ScopeStorage::InData) => {
+                    data.insert_arc(Arc::clone(&scope));
+                    (Some(scope), None)
+                }
+                (Some(scope), ScopeStorage::ThreadLocal) => {
+                    let cloned = Arc::clone(&scope);
+                    (Some(cloned), Some(scope))
+                }
+                _ => unreachable!(),
+            };
+        exec.dispatcher = compose_dispatchers(scope_disp, dispatcher);
         exec.data = data;
         exec.parse_options = self.inner.parse_options;
         exec.max_depth = self.inner.max_depth;

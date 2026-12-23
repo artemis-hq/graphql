@@ -16,7 +16,7 @@ pre-fix models are preserved in git history.
 | `artemis-dataloader` | `KeyCache`, `BatchWaiters`, `WakerDrop`, `ChunkedDispatch`, `LoadManyFuture`, `WaveDispatch`, `PendingQueue` |
 | `artemis-core` | `DispatchDriver`, `DefaultCoercion`, `FieldTiming`, `SubscriptionStream`, `IncrementalDispatch`, `Publisher`, `HookClose`, `RequestEntry`, `RequestInstrumentations`, `ParseValidation`, `PersistedApq`, `PersistedOperations`, `DocumentCacheTable`, `LocalContextTree`, `StreamLocal`, `StreamBatchHandoff`, `IncrementalExecuteHandoff`, `SubscriptionEventLocal`, `ResolverRegistry`, `CacheControl`, `ResponseHeaders`, `Timeout`, `TimerWorker`, `StreamTimeout`, `TimedExecute`, `DetachedListWork`, `WrappedField` |
 | `artemis-federation` | `Entities`, `LinkResolution`, `TraceLifecycle`, `TraceTree`, `TraceEncoder` |
-| `artemis-server` | `Build`, `RequestScope`, `SubscriptionScope`, `Pipeline`, `JoinAllFutures` |
+| `artemis-server` | `Build`, `RequestScope`, `SubscriptionScope`, `Pipeline`, `JoinAllFutures`, `CompositeDispatcher` |
 | `artemis-opentelemetry` | `ParentContext`, `SpanLifecycle`, `RequestTrace`, `OperationMetadata`, `Traceparent` |
 | `artemis-axum` | `HttpRequest`, `Negotiation`, `ExtractorResponse`, `RequestTimeout`, `ResponseBuf`, `SseResponse`, `MultipartBody`, `ShutdownWait`, `WsConnection`, `WsDriver`, `WsDriverPoll`, `WsFrameBuf`, `WsOpTable` |
 | `artemis-macros-impl` | `AttrArgs`, `Params`, `ObjectAttrs`, `InputFields`, `Expansion`, `EntityJoin`, `SchemaSource`, `MacroSdlCache` |

@@ -589,15 +589,17 @@ enum SchemaInput {
 ///   [`instrumentation`](ServerBuilder::instrumentation) accept owned values,
 ///   `Arc<T>`, and `Arc<dyn Trait>` directly without a separate `_arc` method.
 /// - **`_factory`** (`loader_factory`, `loader_factory_named`,
-///   `loader_factory_with_data`): takes a per-request factory closure
-///   returning [`DataLoader`] instead of a cloneable [`BatchLoader`].
+///   `loader_factory_with_data`, `loader_factory_with_context`,
+///   `loader_factory_named_with_data`, `loader_factory_named_with_context`):
+///   takes a per-request factory closure returning [`DataLoader`] instead of a
+///   cloneable [`BatchLoader`].
 /// - **`_named`** (`sdl_named`, `default_sdl_named`, `loader_factory_named`,
 ///   `entity_loader_named`, `entity_loader_named_with_key`): registers under a
 ///   string name.
 /// - **`_with_*`** (`loader_with_config`, `loader_factory_with_data`,
-///   `entity_loader_with_key`, `entity_loader_named_with_key`): takes an extra
-///   configuration or closure (such as a custom key projection for compound
-///   keys).
+///   `loader_factory_with_context`, `entity_loader_with_key`,
+///   `entity_loader_named_with_key`): takes an extra configuration or closure
+///   (such as a custom key projection for compound keys).
 #[derive(Default)]
 #[must_use]
 pub struct ServerBuilder {

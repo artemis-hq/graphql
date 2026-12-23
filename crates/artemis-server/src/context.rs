@@ -155,6 +155,41 @@ impl ScopedLoaders {
     }
 }
 
+/// Request- and application-level context passed to per-request dataloader
+/// factories registered with [`crate::ServerBuilder::loader_factory_with_context`]
+/// or [`crate::ServerBuilder::loader_factory_named_with_context`].
+#[derive(Clone, Copy)]
+pub struct LoaderContext<'a> {
+    request: &'a RequestData,
+    app: &'a AppData,
+}
+
+impl<'a> LoaderContext<'a> {
+    #[inline]
+    pub(crate) const fn new(request: &'a RequestData, app: &'a AppData) -> Self {
+        Self { request, app }
+    }
+
+    /// Look up a context value by type (request data shadows application data).
+    #[inline]
+    pub fn data<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        lookup::<T>(self.request, self.app)
+    }
+
+    /// Look up a cloned `Arc<T>` from request or application data (request data
+    /// shadows application data).
+    #[inline]
+    pub fn data_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        lookup_arc::<T>(self.request, self.app)
+    }
+
+    /// Access the raw per-request [`RequestData`] map.
+    #[inline]
+    pub const fn request_data(&self) -> &'a RequestData {
+        self.request
+    }
+}
+
 /// State shared by all requests of a server.
 pub(crate) struct Shared {
     pub(crate) server_id: ServerId,
@@ -252,12 +287,13 @@ impl Shared {
 
     /// Fresh per-request loader instances in registration order.
     pub(crate) fn new_scoped_loaders(&self, data: &RequestData) -> ScopedLoaders {
+        let ctx = LoaderContext::new(data, &self.app);
         if let [only] = &*self.loaders {
-            return ScopedLoaders::Single(only.create(data));
+            return ScopedLoaders::Single(only.create(ctx));
         }
         let mut out = Vec::with_capacity(self.loaders.len());
         for factory in &self.loaders {
-            out.push(factory.create(data));
+            out.push(factory.create(ctx));
         }
         ScopedLoaders::Many(out.into_boxed_slice())
     }

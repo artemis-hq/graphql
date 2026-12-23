@@ -188,6 +188,18 @@ TLA+ specifications for the state machines in `artemis-server`.
   106,508 distinct states. Regression tests live in
   `tests/streaming_and_lifecycle/subscription_states.rs`
   (`dropping_mid_wave_cancels_the_events_batch`).
+- [`CompositeDispatcher.tla`](CompositeDispatcher.tla) models
+  `CompositeDispatchFuture` (`src/composite.rs`), one wave over two
+  dispatchers: the server's `RequestScope` and the one attached with
+  `Request::dispatcher` / `Request::loader_registry`, or two attached ones.
+  `composite_transition` (`Transition`) moves `BothPending` through
+  `FirstPending` or `SecondPending` to `Done`; the active state is moved out
+  before a child is polled, so a panic or a drop leaves `Done`, which owns no
+  child, and polling `Done` traps. It checks `DoneOwnsNoFutures`,
+  `SinglePendingMatchesPhase` and `NeverRepollsFinishedChild`; an undefined
+  transition fails `TypeOK`. 5 distinct states, all 3 probes reached; no
+  property violated. Regression tests live in `composite::tests` and
+  `tests/core_features/composite_dispatcher.rs`.
 
 Historical pre-refactor models are preserved in git history. Regression tests
 for the original `Build` violations live in
@@ -211,6 +223,9 @@ npx --yes tla@0.0.11 -continue crates/artemis-server/spec/RequestScope.tla \
 npx --yes tla@0.0.22 -continue crates/artemis-server/spec/JoinAllFutures.tla \
   | grep "violated" | sort | uniq -c
 
+npx --yes tla@0.0.22 -continue crates/artemis-server/spec/CompositeDispatcher.tla \
+  | grep "violated" | sort | uniq -c
+
 npx --yes tla@0.0.11 -continue crates/artemis-server/spec/Pipeline.tla \
   | grep "violated" | sort | uniq -c
 
@@ -221,8 +236,8 @@ npx --yes tla@0.0.11 -continue crates/artemis-server/spec/SubscriptionScope.tla 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 13 probes in
 `Build.cfg`, all 11 in `BuildSubscriptions.cfg`, all 12 in `RequestScope.cfg`,
-all 12 in `JoinAllFutures.cfg`, all 16 in `Pipeline.cfg` and all 8 in
-`SubscriptionScope.cfg` must appear). Any other name in
+all 12 in `JoinAllFutures.cfg`, all 3 in `CompositeDispatcher.cfg`, all 16 in
+`Pipeline.cfg` and all 8 in `SubscriptionScope.cfg` must appear). Any other name in
 the list is a bug in the code or in the model; drop the `grep` to see its
 shortest counterexample trace. A temporal violation prints `Temporal property
 ... was violated`. `Build.tla` takes two to four minutes (124,416
@@ -271,6 +286,9 @@ about a minute.
   `JoinAction` in `src/join.rs` change; `JoinAllSum` or `RequestScope::dispatch`
   in `src/context.rs` change; `JoinAll`, `Slot`, `EntityAsyncFn`,
   `EntityTryAsyncFn`, or `BorrowingEntityAsyncFn` in `src/entity.rs` change.
+- `CompositeDispatcher.tla`: `composite_transition`, `CompositePhase`,
+  `CompositeEvent`, `CompositeAction` or `CompositeDispatchFuture` in
+  `src/composite.rs` change.
 
 ## What they do not cover
 
@@ -333,6 +351,15 @@ about a minute.
   load through a loader taken during the subscribe step, which activates
   the scope (`tests/streaming_and_lifecycle/subscription_plan_equivalence.rs`
   `source_loads_are_dispatched_on_both_paths`).
+- `SubscriptionScope.tla` does not model a dispatcher attached to the request:
+  `EventLoaders` hands the same one to every event, so its caches outlive an
+  event by design (`NoCacheAcrossEvents` is about the server's own loaders).
+  That events keep it even if it was not `is_active` when the subscribe step
+  returned is checked by `tests/core_features/composite_dispatcher.rs`.
+- `CompositeDispatcher.tla` covers one wave. Which children a wave includes
+  (`CompositeDispatcher::dispatch` skips an idle one) is decided by a
+  `has_pending` read of each; keys queued after it are left to the next wave
+  of `artemis-core`'s `DispatchDriver`, as with a single dispatcher.
 - Not modelled because they hold no state: the error-mapping pipeline
   (`ErrorPolicy::map` is a pure fold over the cause chain: `FieldError` /
   `GraphQLError`, then mappers in registration order, per error from the

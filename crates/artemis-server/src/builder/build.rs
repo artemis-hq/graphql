@@ -513,8 +513,9 @@ impl ServerBuilder {
         };
         let event_loaders: Option<Arc<dyn artemis_core::EventScope>> = (!shared.loaders.is_empty())
             .then(|| {
-                Arc::new(crate::subscription::EventLoaders::new(shared.server_id))
-                    as Arc<dyn artemis_core::EventScope>
+                Arc::new(crate::subscription::EventLoaders::PerEvent {
+                    server_id: shared.server_id,
+                }) as Arc<dyn artemis_core::EventScope>
             });
         Server::from_inner(ServerInner {
             built,
