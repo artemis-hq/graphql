@@ -539,6 +539,102 @@ fn allows_implementer_deprecation_when_opted_in_and_preserves_other_checks() {
 }
 
 #[test]
+fn implementer_deprecation_opt_in_keeps_every_other_interface_check() {
+    use artemis_core::SchemaValidationOptions;
+
+    // Usable in const context; the setter can also restore the strict default.
+    const OPTS: SchemaValidationOptions =
+        SchemaValidationOptions::new().allow_implementer_deprecation(true);
+    assert_eq!(
+        OPTS.allow_implementer_deprecation(false),
+        SchemaValidationOptions::default()
+    );
+
+    // (field of `J`, field of its implementer `T`, the only expected error)
+    let cases = [
+        (
+            "f: Int g: Int",
+            "f: Int @deprecated",
+            "Interface field \"J.g\" expected but \"T\" does not provide it.",
+        ),
+        (
+            "f: Int",
+            "f: String @deprecated",
+            "Interface field \"J.f\" expects type \"Int\" but \"T.f\" is type \"String\".",
+        ),
+        (
+            "f: Int!",
+            "f: Int @deprecated",
+            "Interface field \"J.f\" expects type \"Int!\" but \"T.f\" is type \"Int\".",
+        ),
+        (
+            "f(x: Int): Int",
+            "f: Int @deprecated",
+            "Interface field argument \"J.f(x:)\" expected but \"T.f\" does not provide it.",
+        ),
+        (
+            "f(x: Int): Int",
+            "f(x: String): Int @deprecated",
+            "Interface field argument \"J.f(x:)\" expects type \"Int\" but \"T.f(x:)\" is type \"String\".",
+        ),
+        (
+            "f: Int",
+            "f(y: Int!): Int @deprecated",
+            "Object field argument \"T.f(y:)\" is of required type \"Int!\" but is not also provided by the Interface field \"J.f\".",
+        ),
+    ];
+    for kind in ["type", "interface"] {
+        for (iface_fields, impl_fields, expected) in cases {
+            let sdl = format!(
+                "type Query {{ a: Int }} interface J {{ {iface_fields} }} {kind} T implements J {{ {impl_fields} }}"
+            );
+            let err = SchemaBuilder::new()
+                .add_sdl(&sdl)
+                .validation_options(OPTS)
+                .build()
+                .unwrap_err();
+            let messages: Vec<&str> = err.errors.iter().map(|e| e.message.as_str()).collect();
+            assert_eq!(messages, [expected], "{sdl}");
+        }
+    }
+}
+
+#[test]
+fn implementer_deprecation_opt_in_covers_extensions_and_multiple_interfaces() {
+    use artemis_core::SchemaValidationOptions;
+
+    let sdl = "
+        type Query { a: Int }
+        interface A { f: Int }
+        interface B { f: Int g: Int }
+        interface I { a: Int }
+        extend interface I implements A { f: Int @deprecated }
+        type T { a: Int }
+        extend type T implements A & B { f: Int @deprecated g: Int @deprecated }
+    ";
+    let err = Schema::from_sdl(sdl).unwrap_err();
+    let mut messages: Vec<&str> = err.errors.iter().map(|e| e.message.as_str()).collect();
+    messages.sort_unstable();
+    assert_eq!(
+        messages,
+        [
+            "Interface field \"I.f\" cannot be deprecated because interface field \"A.f\" is not deprecated.",
+            "Object field \"T.f\" cannot be deprecated because interface field \"A.f\" is not deprecated.",
+            "Object field \"T.f\" cannot be deprecated because interface field \"B.f\" is not deprecated.",
+            "Object field \"T.g\" cannot be deprecated because interface field \"B.g\" is not deprecated.",
+        ]
+    );
+
+    let schema = SchemaBuilder::new()
+        .add_sdl(sdl)
+        .validation_options(SchemaValidationOptions::new().allow_implementer_deprecation(true))
+        .build()
+        .expect("extension fields should be allowed when opted in");
+    let t = schema.type_def("T").and_then(TypeDef::as_object).unwrap();
+    assert!(t.fields.get("f").unwrap().deprecation.is_some());
+}
+
+#[test]
 fn rejects_one_of_on_input_object_extension() {
     assert_invalid_both(
         "input In { a: Int } type Query { f(i: In): Int } extend input In @oneOf",

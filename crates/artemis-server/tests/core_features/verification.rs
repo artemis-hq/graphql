@@ -913,6 +913,11 @@ fn server_schema_validation_options_allow_implementer_deprecation() {
             .entity_from_representation("Widget"),
     );
     assert_eq!(problems(&err)[0].0, C::InvalidSchema);
+    assert!(
+        err.to_string()
+            .contains("cannot be deprecated because interface field"),
+        "{err}"
+    );
 
     let fed = Server::builder()
         .sdl(fed_sdl)
@@ -935,5 +940,23 @@ fn server_schema_validation_options_allow_implementer_deprecation() {
         message(&bad_err, C::InvalidSchema)
             .contains("expects type \"Int\" but \"Query.f\" is type \"String\""),
         "{bad_err}"
+    );
+
+    let bad_fed_sdl = fed_sdl.replace(
+        "implements Node { id: ID! label: String @deprecated }",
+        "implements Node { id: ID! label: Int @deprecated }",
+    );
+    let bad_fed_err = build_err(
+        Server::builder()
+            .sdl(bad_fed_sdl)
+            .schema_validation_options(opts)
+            .query("widget", |_| Ok(Value::Null))
+            .entity_from_representation("Widget"),
+    );
+    assert!(
+        bad_fed_err
+            .to_string()
+            .contains("expects type \"String\" but \"LabeledNode.label\" is type \"Int\""),
+        "{bad_fed_err}"
     );
 }

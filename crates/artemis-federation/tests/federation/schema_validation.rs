@@ -736,4 +736,21 @@ fn subgraph_validation_options_allow_implementer_deprecation() {
             .contains("expects type \"String\" but \"Item.title\" is type \"Int\""),
         "{err}"
     );
+
+    // Interface -> interface violations also remain rejected.
+    let missing_sdl = sdl.replace(
+        "implements Node { id: ID! title: String @deprecated }",
+        "implements Node { title: String @deprecated }",
+    );
+    let err = SubgraphBuilder::new()
+        .add_sdl(&missing_sdl)
+        .validation_options(opts)
+        .build()
+        .unwrap_err();
+    assert!(err.has(DiagnosticCode::InvalidSchema), "{err}");
+    assert!(
+        err.to_string()
+            .contains("Interface field \"Node.id\" expected but \"NamedNode\""),
+        "{err}"
+    );
 }
