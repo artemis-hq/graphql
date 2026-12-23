@@ -10,11 +10,14 @@
 \*
 \* Decide(t, p) is `request_mode` over its four inputs (span valid, span
 \* recording, parent valid, parent suppressed; 16 inputs):
-\*   traced       the request span is valid or recording: the span tree;
-\*   passThrough  it is neither, but the parent carries a valid span or
-\*                suppression: no spans, `wrap_execute` / `wrap_subscribe`
-\*                attach the parent context itself;
-\*   skip         nothing to record or carry: RequestAction::Skip.
+\*   traced        the request span is recording: the full span tree;
+\*   propagateSpan the request span is non-recording (sampled out or no-op
+\*                 tracer) but carries a valid SpanContext: no child spans,
+\*                 `wrap_execute` / `wrap_subscribe` attach that context;
+\*   passThrough   it is neither, but the parent carries a valid span or
+\*                 suppression: no spans, `wrap_execute` / `wrap_subscribe`
+\*                 attach the parent context itself;
+\*   skip          nothing to record or carry: RequestAction::Skip.
 \* The pre-fix model (git history) violated PropagatesIncomingTrace
 \* (suppressed parent with a span) and RequestContextAgrees (shut-down
 \* tracer with a valid parent).
@@ -36,7 +39,8 @@ SpanRecording(t, p) == t = "recording" /\ ~ParentSuppressed(p)
 
 \* request_mode(RequestFacts { .. })
 Mode(spanValid, spanRecording, parentValid, parentSuppressed) ==
-    IF spanValid \/ spanRecording THEN "traced"
+    IF spanRecording THEN "traced"
+    ELSE IF spanValid THEN "propagateSpan"
     ELSE IF parentValid \/ parentSuppressed THEN "passThrough"
     ELSE "skip"
 
@@ -45,7 +49,7 @@ Decide(t, p) ==
 
 VARIABLES
     tracer, parent,
-    mode,      \* "unstarted" | "skip" | "passThrough" | "traced"
+    mode,      \* "unstarted" | "skip" | "passThrough" | "propagateSpan" | "traced"
     req,       \* request span: "none" | "open" | "ended" | "cancelled"
     reqEnds,   \* end() calls on the request span
     execs,     \* executions started and not yet closed (<= 2: @defer)
@@ -66,7 +70,7 @@ View(valid, inTrace, suppressed) ==
 
 TypeOK ==
     /\ tracer \in Tracers /\ parent \in Parents
-    /\ mode \in {"unstarted", "skip", "passThrough", "traced"}
+    /\ mode \in {"unstarted", "skip", "passThrough", "propagateSpan", "traced"}
     /\ req \in {"none", "open", "ended", "cancelled"}
     /\ reqEnds \in 0..3
     /\ execs \in 0..MaxExecs /\ started \in 0..MaxExecs
@@ -86,21 +90,22 @@ RequestStart ==
     /\ LET m == Decide(tracer, parent) IN
        /\ mode' = m
        /\ req' = IF m = "traced" THEN "open" ELSE "none"
-       \* RequestTraceContext: the request cx when traced, else the parent.
-       /\ stored' = IF m = "traced" THEN "request" ELSE "parent"
+       \* RequestTraceContext: the request cx when traced/propagateSpan, else the parent.
+       /\ stored' = IF m \in {"traced", "propagateSpan"} THEN "request" ELSE "parent"
     /\ UNCHANGED <<tracer, parent, reqEnds, execs, started, seen, observed, closed>>
 
 \* An execution (or subscription event, or deferred fragment) starts and a
 \* resolver inside it reads Context::current().
 Execute ==
-    /\ mode \in {"skip", "passThrough", "traced"} /\ ~closed
+    /\ mode \in {"skip", "passThrough", "propagateSpan", "traced"} /\ ~closed
     /\ started < MaxExecs
     /\ started' = started + 1
     /\ execs' = execs + 1
     /\ observed' = TRUE
     /\ seen' =
-         CASE mode = "traced"
-              \* wrap_execute: exec_cx = request_cx.with_span(execute span)
+         CASE mode \in {"traced", "propagateSpan"}
+              \* traced: exec_cx = request_cx.with_span(execute span)
+              \* propagateSpan: next.run(ctx).with_context(propagate_cx)
               -> View(SpanValid(tracer, parent),
                       ParentValid(parent) /\ SpanValid(tracer, parent),
                       ParentSuppressed(parent))
@@ -119,7 +124,7 @@ ExecuteClose ==
 \* on_request_end or on_request_cancelled (a SpanGuard on the request span): core
 \* closes every execution first and calls exactly one, only after Continue.
 RequestClose(kind) ==
-    /\ mode \in {"skip", "passThrough", "traced"} /\ ~closed /\ execs = 0
+    /\ mode \in {"skip", "passThrough", "propagateSpan", "traced"} /\ ~closed /\ execs = 0
     /\ closed' = TRUE
     /\ IF mode = "traced"
        THEN /\ req' = kind /\ reqEnds' = reqEnds + 1
@@ -128,7 +133,7 @@ RequestClose(kind) ==
 
 \* A dropped request: every open execution is cancelled, then the request.
 Cancel ==
-    /\ mode \in {"skip", "passThrough", "traced"} /\ ~closed /\ execs > 0
+    /\ mode \in {"skip", "passThrough", "propagateSpan", "traced"} /\ ~closed /\ execs > 0
     /\ execs' = 0
     /\ UNCHANGED <<tracer, parent, mode, req, reqEnds, started, seen, observed, stored, closed>>
 
@@ -143,7 +148,7 @@ Spec == Init /\ [][Next]_vars
 \* Lifecycle: the request span is ended once, never while an execution runs.
 RequestEndedOnce == closed /\ mode = "traced" => reqEnds = 1
 NoEndWhileExecuting == req \in {"ended", "cancelled"} => execs = 0
-NoSpanWhenSkipped == mode \in {"skip", "passThrough"} => req = "none"
+NoSpanWhenSkipped == mode \in {"skip", "passThrough", "propagateSpan"} => req = "none"
 
 \* Propagation: when the caller sent a valid trace context, a resolver's
 \* Context::current() carries a valid span of that trace, so

@@ -23,7 +23,7 @@ use opentelemetry::trace::{
     TraceId, TraceState, Tracer, TracerProvider,
 };
 use opentelemetry::{Context, KeyValue};
-use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider, SpanData};
+use opentelemetry_sdk::trace::{InMemorySpanExporter, Sampler, SdkTracerProvider, SpanData};
 
 const TRACE_ID: &str = "0af7651916cd43dd8448eb211c80319c";
 const PARENT_ID: &str = "b7ad6b7169203331";
@@ -1179,5 +1179,144 @@ async fn suppressed_parent_skips_custom_attribute_hooks() {
     assert!(
         spans.is_empty(),
         "suppressed request emitted spans: {spans:?}"
+    );
+}
+
+/// Trace (`spec/RequestTrace.tla`, `RequestMode::PropagateSpan`): when a
+/// sampler drops the request (`Sampler::AlwaysOff`), `request_attributes`
+/// still runs for the head-based sampler, no spans are exported,
+/// `field_attributes` and `response_attributes` are skipped, and resolvers
+/// still see the valid unsampled `SpanContext` agreeing with
+/// `RequestTraceContext` across both queries and subscriptions.
+#[tokio::test]
+async fn unsampled_request_propagates_valid_span_context_and_skips_field_and_response_hooks() {
+    let exporter = InMemorySpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_sampler(Sampler::AlwaysOff)
+        .with_simple_exporter(exporter.clone())
+        .build();
+
+    let req_calls = Arc::new(AtomicUsize::new(0));
+    let resp_calls = Arc::new(AtomicUsize::new(0));
+    let field_calls = Arc::new(AtomicUsize::new(0));
+    let req_cb = Arc::clone(&req_calls);
+    let resp_cb = Arc::clone(&resp_calls);
+    let field_cb = Arc::clone(&field_calls);
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let inst = OpenTelemetryInstrumentation::new(provider.tracer("test"))
+        .field_spans(FieldSpans::All)
+        .request_attributes(move |_ctx, attrs| {
+            req_cb.fetch_add(1, Ordering::Relaxed);
+            attrs.push(KeyValue::new("custom.req", true));
+        })
+        .response_attributes(move |_ctx, _resp, attrs| {
+            resp_cb.fetch_add(1, Ordering::Relaxed);
+            attrs.push(KeyValue::new("custom.resp", true));
+        })
+        .field_attributes(move |_candidate, _data, attrs| {
+            field_cb.fetch_add(1, Ordering::Relaxed);
+            attrs.push(KeyValue::new("custom.field", true));
+        });
+    let server = observing_server(inst, Arc::clone(&seen));
+
+    let resp = server.execute(Request::new("{ probe }")).await;
+    assert!(resp.is_ok(), "{:?}", resp.errors);
+
+    let mut sub = server
+        .subscribe(Request::new("subscription { ticks }"))
+        .await
+        .expect("subscribed");
+    while sub.next().await.is_some() {}
+
+    assert_eq!(req_calls.load(Ordering::Relaxed), 2);
+    assert_eq!(resp_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(field_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(exporter.get_finished_spans().unwrap().len(), 0);
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    for s in seen.iter() {
+        assert!(s.valid, "resolver lost unsampled span context: {s:?}");
+        assert_eq!(
+            s.request_context_span.as_deref(),
+            Some(s.span_id.as_str()),
+            "RequestTraceContext and Context::current() must agree: {s:?}"
+        );
+        let injected = s.injected.as_deref().expect("traceparent injected");
+        assert!(
+            injected.ends_with("-00"),
+            "unsampled trace must inject -00 flags: {injected}"
+        );
+    }
+}
+
+/// Trace (`spec/RequestTrace.tla`, `RequestMode::PropagateSpan`): a no-op
+/// tracer with an incoming valid `ParentTraceContext` reuses the parent
+/// context directly, propagates the incoming trace to resolvers, and skips
+/// `field_attributes` and `response_attributes`.
+#[tokio::test]
+async fn noop_tracer_with_valid_parent_propagates_parent_and_skips_field_hooks() {
+    use opentelemetry::trace::noop::NoopTracerProvider;
+
+    let provider = NoopTracerProvider::new();
+    let resp_calls = Arc::new(AtomicUsize::new(0));
+    let field_calls = Arc::new(AtomicUsize::new(0));
+    let resp_cb = Arc::clone(&resp_calls);
+    let field_cb = Arc::clone(&field_calls);
+
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen_cb = Arc::clone(&seen);
+    let server = Server::builder()
+        .sdl("type Query { probe: Int! }")
+        .query("probe", move |ctx| {
+            let cx = current_context();
+            let sc = cx.span().span_context().clone();
+            let mut carrier = HashMap::new();
+            inject_current_context(&mut carrier);
+            seen_cb.lock().unwrap().push(Seen {
+                span_id: sc.span_id().to_string(),
+                trace_id: sc.trace_id().to_string(),
+                valid: sc.is_valid(),
+                suppressed: cx.is_telemetry_suppressed(),
+                injected: carrier.get("traceparent").cloned(),
+                request_context_span: ctx
+                    .data_opt::<RequestTraceContext>()
+                    .map(|r| r.span_context().span_id().to_string()),
+            });
+            Ok(1_i64)
+        })
+        .instrumentation(
+            OpenTelemetryInstrumentation::new(provider.tracer("noop"))
+                .field_spans(FieldSpans::All)
+                .response_attributes(move |_ctx, _resp, attrs| {
+                    resp_cb.fetch_add(1, Ordering::Relaxed);
+                    attrs.push(KeyValue::new("custom.resp", true));
+                })
+                .field_attributes(move |_candidate, _data, attrs| {
+                    field_cb.fetch_add(1, Ordering::Relaxed);
+                    attrs.push(KeyValue::new("custom.field", true));
+                }),
+        )
+        .build()
+        .expect("valid server");
+
+    let resp = server
+        .execute(Request::new("{ probe }").data(incoming_parent("01")))
+        .await;
+    assert!(resp.is_ok(), "{:?}", resp.errors);
+    assert_eq!(resp_calls.load(Ordering::Relaxed), 0);
+    assert_eq!(field_calls.load(Ordering::Relaxed), 0);
+
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 1);
+    let s = &seen[0];
+    assert!(s.valid);
+    assert_eq!(s.trace_id, TRACE_ID);
+    assert_eq!(s.span_id, PARENT_ID);
+    assert_eq!(s.request_context_span.as_deref(), Some(PARENT_ID));
+    assert_eq!(
+        s.injected.as_deref(),
+        Some(format!("00-{TRACE_ID}-{PARENT_ID}-01").as_str())
     );
 }

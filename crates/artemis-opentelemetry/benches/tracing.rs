@@ -32,7 +32,7 @@ use criterion::{Criterion, criterion_group, criterion_main};
 use opentelemetry::propagation::TextMapPropagator;
 use opentelemetry::trace::TracerProvider;
 use opentelemetry::trace::noop::NoopTracerProvider;
-use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+use opentelemetry_sdk::trace::{InMemorySpanExporter, Sampler, SdkTracerProvider};
 
 use support::{
     FAIL_QUERY, LIST_100_QUERY, LIST_100_RESOLVER_QUERY, LIST_1000_QUERY, MEDIUM_DOC, SMALL_QUERY,
@@ -40,6 +40,7 @@ use support::{
     build_small_server, header_fixtures,
 };
 
+#[allow(clippy::too_many_lines)]
 fn bench_workload(
     c: &mut Criterion,
     rt: &tokio::runtime::Runtime,
@@ -54,6 +55,9 @@ fn bench_workload(
 ) {
     let noop_provider = NoopTracerProvider::new();
     let sdk_provider = SdkTracerProvider::builder().build();
+    let unsampled_provider = SdkTracerProvider::builder()
+        .with_sampler(Sampler::AlwaysOff)
+        .build();
     let exporter = InMemorySpanExporter::default();
     let inmem_provider = SdkTracerProvider::builder()
         .with_simple_exporter(exporter.clone())
@@ -92,6 +96,18 @@ fn bench_workload(
     ));
     let inmem_all = build_sdk(Some(
         OpenTelemetryInstrumentation::new(inmem_provider.tracer("bench"))
+            .field_spans(FieldSpans::All),
+    ));
+    let unsampled_off = build_sdk(Some(
+        OpenTelemetryInstrumentation::new(unsampled_provider.tracer("bench"))
+            .field_spans(FieldSpans::Off),
+    ));
+    let unsampled_resolvers = build_sdk(Some(
+        OpenTelemetryInstrumentation::new(unsampled_provider.tracer("bench"))
+            .field_spans(FieldSpans::Resolvers),
+    ));
+    let unsampled_all = build_sdk(Some(
+        OpenTelemetryInstrumentation::new(unsampled_provider.tracer("bench"))
             .field_spans(FieldSpans::All),
     ));
 
@@ -135,6 +151,21 @@ fn bench_workload(
             let resp = rt.block_on(async { inmem_all.execute(Request::new(query)).await });
             exporter.reset();
             black_box(resp)
+        });
+    });
+    group.bench_function("unsampled/off", |b| {
+        b.iter(|| {
+            rt.block_on(async { black_box(unsampled_off.execute(Request::new(query)).await) })
+        });
+    });
+    group.bench_function("unsampled/resolvers", |b| {
+        b.iter(|| {
+            rt.block_on(async { black_box(unsampled_resolvers.execute(Request::new(query)).await) })
+        });
+    });
+    group.bench_function("unsampled/all", |b| {
+        b.iter(|| {
+            rt.block_on(async { black_box(unsampled_all.execute(Request::new(query)).await) })
         });
     });
     group.finish();
