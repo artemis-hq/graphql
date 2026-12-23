@@ -8,4 +8,4 @@ re-exported alongside `#[object]` by `artemis-code-first`. This is a lockstep
 implementation detail of `artemis-code-first`; depend on `artemis-code-first`
 directly.
 
-Artemis is in beta (`0.1.0-beta`): its API can still change before `0.1.0`.
+Artemis is in release candidate (`0.1.0-rc`): its API can still change before `0.1.0`.

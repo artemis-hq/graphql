@@ -6,6 +6,61 @@ the workspace shares one version. The format follows
 
 ## [Unreleased]
 
+## [0.1.0-rc.1] - 2026-12-23
+
+### Added
+
+- `artemis-server`, `artemis-axum`: request-context-aware dataloader
+  factories (`LoaderContext`, `ServerBuilder::loader_with_context`) and
+  composable `BatchDispatcher` chains (`CompositeDispatcher`,
+  `ServerBuilder::and_dispatcher` / `with_dispatcher`, verified by
+  `spec/CompositeDispatcher.tla`).
+- `artemis-federation`, `artemis-server`: default and multi-type
+  `EntityResolver` registration (`SubgraphBuilder::default_entity_resolver`,
+  `ServerBuilder::entity_resolver_for_types`, `default_entity_resolver`) and
+  `FilteredRequirements` (`ignore_type`, tag/predicate filtering) for
+  selective startup verification.
+- `artemis-core`, `artemis-federation`, `artemis-server`:
+  `SchemaValidationOptions` with `allow_implementer_deprecation` for opting in
+  to deprecated implementer fields on non-deprecated interface fields.
+- `artemis-parser`, `artemis-core`: `artemis_parser::parse_field_set` and
+  schema/directive inspection helpers (`directives_named`,
+  `applied_directives_named`, `TypeRef::is_list`).
+
+### Changed
+
+- `artemis-core`, `artemis-server`: relaxed `TypedObject::type_name` from
+  `&'static str` to `&str` and unified `T` / `Arc<T>` context lookups across
+  `RequestData`, `LocalContext`, `Ctx`, and `EntityCtx` (preserving layering
+  order across composition and removal).
+- `artemis-parser`, `artemis-dataloader`, `artemis-core`, `artemis-federation`,
+  `artemis-server`: post-refactor performance optimization pass across the
+  stack — 8-byte SWAR block-string/comment/line-terminator scanning and
+  streaming triple-quote printing in `artemis-parser`; zero-copy `SharedSlice`
+  subscription projection, zero-copy `JoinAllOutputs` draining, smaller
+  `OwnedResolveContext` (200 B -> 160 B), and memoized introspection plans in
+  `artemis-core`; single-copy `Server::execute` future (`4,200 B -> 2,248 B`)
+  and synchronous `EntityFn` batch fast path in `artemis-server`; 2-way
+  pointer-keyed `ftv1` field metadata cache in `artemis-federation`; and
+  zero-redundant-branch `PendingQueue` fast path in `artemis-dataloader`.
+
+### Fixed
+
+- `artemis-core`: advanced detached list and `@stream` items individually on
+  Stage-1 completion via an explicit SoA `PureDetachedFuture` state machine,
+  fixing `@stream` error-order parity between the fast path and general
+  incremental executor while reducing detached-list heap bytes.
+- `artemis-codegenerator`: validated GraphQL `InputObjectDefaultValueHasCycle`
+  during `Model::build` with a 3-state DFS, reporting a `CodegenError`
+  diagnostic with SDL source location and cycle chain instead of overflowing
+  the stack on cyclic input object defaults.
+- `artemis-federation`: allowed nested `@requires` traversal through
+  composite `@key` paths during field-set validation.
+- `artemis-core`, `artemis-dataloader`: hardened the built-in `std` timer
+  worker as an explicit state machine (`spec/TimerWorker.tla`) and dropped
+  displaced `StdSleep` and batch waiter wakers outside locks
+  (`spec/WakerDrop.tla`) to prevent deadlocks and unwound timer threads.
+
 ## [0.1.0-beta.1] - 2026-12-21
 
 ### Added
@@ -506,7 +561,8 @@ First alpha prerelease on crates.io (`MIT OR Apache-2.0`).
 
 See [docs/known-limitations.md](docs/known-limitations.md).
 
-[Unreleased]: https://github.com/artemis-hq/graphql/compare/v0.1.0-beta.1...HEAD
+[Unreleased]: https://github.com/artemis-hq/graphql/compare/v0.1.0-rc.1...HEAD
+[0.1.0-rc.1]: https://github.com/artemis-hq/graphql/compare/v0.1.0-beta.1...v0.1.0-rc.1
 [0.1.0-beta.1]: https://github.com/artemis-hq/graphql/compare/v0.1.0-alpha.4...v0.1.0-beta.1
 [0.1.0-alpha.4]: https://github.com/artemis-hq/graphql/compare/v0.1.0-alpha.3...v0.1.0-alpha.4
 [0.1.0-alpha.3]: https://github.com/artemis-hq/graphql/compare/v0.1.0-alpha.2...v0.1.0-alpha.3
