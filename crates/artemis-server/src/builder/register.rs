@@ -711,6 +711,7 @@ impl ServerBuilder {
     /// The resolver is instantiated once and shared by `Arc` across all listed
     /// entity types; registering the same type twice fails
     /// [`ServerBuilder::build`] with [`DiagnosticCode::DuplicateEntityResolver`].
+    /// An empty `types` registers nothing.
     pub fn entity_resolver_for_types<I, S, R, M>(mut self, types: I, resolver: R) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -719,6 +720,9 @@ impl ServerBuilder {
         R: IntoEntityResolver<M>,
     {
         let type_names: Vec<String> = types.into_iter().map(Into::into).collect();
+        if type_names.is_empty() {
+            return self;
+        }
         self.multi_entities.push(MultiEntityRegistration {
             type_names,
             make: resolver.into_built(marker::Token(())).make,

@@ -148,29 +148,29 @@ enum ScalarCheck {
     Reject,
 }
 
-/// Registered item sets captured during Stage 3 only when
-/// [`FilteredRequirements::has_filters`] is `true`, so Stage 4 can enforce
-/// tag, type, and predicate filters against the built [`Schema`].
-pub(super) struct RegisteredForFilter {
-    resolved_fields: FastHashSet<(String, String)>,
-    subscribed_fields: FastHashSet<(String, String)>,
-    defaulted_fields: FastHashSet<(String, String)>,
-    implemented_scalars: FastHashSet<String>,
-    resolved_entities: FastHashSet<String>,
-    has_default_entity: bool,
+/// A schema element that is required but has no registration.
+enum Required {
+    Field { type_name: String, field: String },
+    Scalar(String),
+    Entity(String),
 }
 
-impl RegisteredForFilter {
-    fn new() -> Self {
-        Self {
-            resolved_fields: FastHashSet::with_hasher(FnvBuildHasher),
-            subscribed_fields: FastHashSet::with_hasher(FnvBuildHasher),
-            defaulted_fields: FastHashSet::with_hasher(FnvBuildHasher),
-            implemented_scalars: FastHashSet::with_hasher(FnvBuildHasher),
-            resolved_entities: FastHashSet::with_hasher(FnvBuildHasher),
-            has_default_entity: false,
+impl Required {
+    /// The type [`FilteredRequirements::ignore_type`] matches against.
+    fn type_name(&self) -> &str {
+        match self {
+            Self::Field { type_name, .. } => type_name,
+            Self::Scalar(name) | Self::Entity(name) => name,
         }
     }
+}
+
+/// A missing registration Stage 3 found but cannot report yet: whether a tag
+/// or predicate filter ignores the element is only known once the
+/// [`Schema`] is built (see [`report_held`]).
+pub(super) struct HeldDiagnostic {
+    element: Required,
+    diagnostic: Diagnostic,
 }
 
 /// Per-registration validity masks produced by [`ServerBuilder::verify_registrations`].
@@ -183,7 +183,8 @@ pub(super) struct VerifiedMasks {
     pub(super) multi_entities: Vec<Vec<bool>>,
     pub(super) keep_default_entity: bool,
     pub(super) wirings: Vec<bool>,
-    pub(super) filtered: Option<RegisteredForFilter>,
+    /// Missing registrations still subject to the tag and predicate filters.
+    pub(super) held: Vec<HeldDiagnostic>,
 }
 
 impl ServerBuilder {
@@ -198,11 +199,9 @@ impl ServerBuilder {
         diags: &mut Vec<Diagnostic>,
     ) -> (VerifiedMasks, Vec<RegisteredMapper>) {
         let schema_known = stage.index_complete();
-        let mut filtered = self
-            .requirements
-            .has_filters()
-            .then(RegisteredForFilter::new);
         let mut v = Verifier {
+            requirements: &self.requirements,
+            held: Vec::new(),
             index,
             known: schema_known,
             federated: stage.federation() == Federation::On,
@@ -213,14 +212,13 @@ impl ServerBuilder {
         };
 
         let (fields, subscribe_resolvers) =
-            self.verify_fields_and_subscriptions(&mut v, index, schema_known, filtered.as_mut());
-        let (type_resolvers, scalars) =
-            self.verify_types_scalars_and_loaders(&mut v, schema_known, filtered.as_mut());
-        let (entities, multi_entities, keep_default_entity) =
-            self.verify_entities(&mut v, stage, filtered.as_mut());
+            self.verify_fields_and_subscriptions(&mut v, index, schema_known);
+        let (type_resolvers, scalars) = self.verify_types_scalars_and_loaders(&mut v, schema_known);
+        let (entities, multi_entities, keep_default_entity) = self.verify_entities(&mut v, stage);
         let wirings = self.verify_directives(&mut v);
         self.verify_app_data(&mut v);
-        let mappers = verify_mappers(std::mem::take(&mut self.mappers), v.diags);
+        let Verifier { held, diags, .. } = v;
+        let mappers = verify_mappers(std::mem::take(&mut self.mappers), diags);
 
         (
             VerifiedMasks {
@@ -232,7 +230,7 @@ impl ServerBuilder {
                 multi_entities,
                 keep_default_entity,
                 wirings,
-                filtered,
+                held,
             },
             mappers,
         )
@@ -243,7 +241,6 @@ impl ServerBuilder {
         v: &mut Verifier<'_>,
         index: &SchemaIndex,
         schema_known: bool,
-        filtered: Option<&mut RegisteredForFilter>,
     ) -> (Vec<bool>, Vec<bool>) {
         // Registrations are checked by reference against borrowed names, so
         // verifying them allocates nothing unless a diagnostic is reported;
@@ -309,17 +306,7 @@ impl ServerBuilder {
                 defaulted.insert((type_name, field.as_str()));
             }
         }
-        if let Some(reg) = filtered {
-            for &(t, f) in seen.keys() {
-                reg.resolved_fields.insert((t.to_owned(), f.to_owned()));
-            }
-            for &(t, f) in subscribed.keys() {
-                reg.subscribed_fields.insert((t.to_owned(), f.to_owned()));
-            }
-            for &(t, f) in &defaulted {
-                reg.defaulted_fields.insert((t.to_owned(), f.to_owned()));
-            }
-        } else if schema_known {
+        if schema_known {
             let has_resolver = |t: &str, f: &str| seen.contains_key(&(t, f));
             let has_subscribe_resolver = |t: &str, f: &str| subscribed.contains_key(&(t, f));
             v.check_required(
@@ -409,7 +396,6 @@ impl ServerBuilder {
         &self,
         v: &mut Verifier<'_>,
         schema_known: bool,
-        filtered: Option<&mut RegisteredForFilter>,
     ) -> (Vec<bool>, Vec<bool>) {
         let mut keep_type_resolvers = Vec::with_capacity(self.type_resolvers.len());
         if !self.type_resolvers.is_empty() {
@@ -471,11 +457,7 @@ impl ServerBuilder {
                     ScalarCheck::Skip | ScalarCheck::Reject => {}
                 }
             }
-            if let Some(reg) = filtered {
-                for name in implemented_scalars {
-                    reg.implemented_scalars.insert(name.to_owned());
-                }
-            } else if schema_known && self.requirements.base.scalars {
+            if schema_known && self.requirements.base.scalars {
                 v.check_scalars_implemented(&implemented_scalars);
             }
         }
@@ -548,7 +530,6 @@ impl ServerBuilder {
         &self,
         v: &mut Verifier<'_>,
         stage: Stage,
-        filtered: Option<&mut RegisteredForFilter>,
     ) -> (Vec<bool>, Vec<Vec<bool>>, bool) {
         let mut keep_entities = Vec::with_capacity(self.entities.len());
         let mut keep_multi = Vec::with_capacity(self.multi_entities.len());
@@ -602,13 +583,7 @@ impl ServerBuilder {
                     ));
                 }
             }
-            let has_default = !self.default_entities.is_empty();
-            if let Some(reg) = filtered {
-                reg.has_default_entity = has_default;
-                for name in seen_entities {
-                    reg.resolved_entities.insert(name.to_owned());
-                }
-            } else if self.requirements.base.entity_resolvers && !has_default {
+            if self.requirements.base.entity_resolvers && !keep_default_entity {
                 v.check_entities_resolved(&seen_entities);
             }
         }
@@ -682,10 +657,29 @@ struct Verifier<'a> {
     known: bool,
     federated: bool,
     metadata: Option<&'a SubgraphMetadata>,
+    requirements: &'a FilteredRequirements,
+    held: Vec<HeldDiagnostic>,
     diags: &'a mut Vec<Diagnostic>,
 }
 
 impl<'a> Verifier<'a> {
+    /// Report that `element` lacks its required registration, unless an
+    /// ignored type covers it. With tag or predicate filters the diagnostic is
+    /// held until [`report_held`] can evaluate them.
+    fn missing(&mut self, element: Required, diagnostic: Diagnostic) {
+        if self.requirements.ignores_type(element.type_name()) {
+            return;
+        }
+        if self.requirements.needs_schema() {
+            self.held.push(HeldDiagnostic {
+                element,
+                diagnostic,
+            });
+        } else {
+            self.diags.push(diagnostic);
+        }
+    }
+
     fn resolve_target<'t>(&mut self, target: &'t Target, field: &str) -> Option<&'t str>
     where
         'a: 't,
@@ -883,7 +877,11 @@ impl<'a> Verifier<'a> {
                 for f in self.index.type_fields(t) {
                     let fname = self.index.field_name(f);
                     if !has_subscribe_resolver(type_name, fname) {
-                        self.diags.push(
+                        self.missing(
+                            Required::Field {
+                                type_name: type_name.to_owned(),
+                                field: fname.to_owned(),
+                            },
                             Diagnostic::new(
                                 DiagnosticCode::MissingSubscribeResolver,
                                 "no subscribe resolver is registered: a subscription field's \
@@ -914,7 +912,11 @@ impl<'a> Verifier<'a> {
                 {
                     continue;
                 }
-                self.diags.push(
+                self.missing(
+                    Required::Field {
+                        type_name: type_name.to_owned(),
+                        field: fname.to_owned(),
+                    },
                     Diagnostic::new(
                         DiagnosticCode::MissingResolver,
                         format!(
@@ -1023,7 +1025,8 @@ impl<'a> Verifier<'a> {
                 && !federation_scalar
                 && !implemented.contains(name)
             {
-                self.diags.push(
+                self.missing(
+                    Required::Scalar(name.to_owned()),
                     Diagnostic::new(
                         DiagnosticCode::MissingScalar,
                         "no implementation is registered for this custom scalar (register one \
@@ -1121,7 +1124,8 @@ impl<'a> Verifier<'a> {
         };
         for e in metadata.entities.values() {
             if e.is_resolvable() && !registered.contains(e.name.as_str()) {
-                self.diags.push(
+                self.missing(
+                    Required::Entity(e.name.clone()),
                     Diagnostic::new(
                         DiagnosticCode::MissingEntityResolver,
                         "this entity type has a resolvable @key but no entity resolver (register \
@@ -1155,197 +1159,45 @@ fn has_any_tag(
     })
 }
 
-fn is_external_directive(
-    directives: &[AppliedDirective],
+/// Report the diagnostics Stage 3 held, except those for elements a tag or
+/// predicate filter ignores. Runs against the built [`Schema`], so filters see
+/// merged extensions and directive arguments.
+pub(super) fn report_held(
+    held: Vec<HeldDiagnostic>,
+    req: &FilteredRequirements,
+    schema: &Schema,
+    metadata: Option<&SubgraphMetadata>,
+    diags: &mut Vec<Diagnostic>,
+) {
+    diags.extend(
+        held.into_iter()
+            .filter(|h| !is_filtered_out(&h.element, req, schema, metadata))
+            .map(|h| h.diagnostic),
+    );
+}
+
+fn is_filtered_out(
+    element: &Required,
+    req: &FilteredRequirements,
+    schema: &Schema,
     metadata: Option<&SubgraphMetadata>,
 ) -> bool {
-    let Some(m) = metadata else {
-        return false;
-    };
-    directives
-        .iter()
-        .any(|d| m.spec.directive_for_local_name(&d.name) == Some(FederationDirective::External))
-}
-
-fn is_federation_scalar_name(name: &str) -> bool {
-    name.starts_with('_')
-        || name.starts_with("link__")
-        || name.starts_with("federation__")
-        || name == "FieldSet"
-}
-
-/// Enforce [`FilteredRequirements`] against the built [`Schema`] so tag,
-/// type, and closure predicates see merged extensions and directive arguments.
-pub(super) fn verify_filtered_requirements(
-    req: &FilteredRequirements,
-    schema: &Schema,
-    metadata: Option<&SubgraphMetadata>,
-    registered: &RegisteredForFilter,
-    diags: &mut Vec<Diagnostic>,
-) {
-    if req.base.root_fields || req.base.fields_with_arguments {
-        verify_filtered_fields(req, schema, metadata, registered, diags);
-    }
-    if req.base.scalars {
-        verify_filtered_scalars(req, schema, metadata, registered, diags);
-    }
-    if req.base.entity_resolvers && !registered.has_default_entity {
-        verify_filtered_entities(req, schema, metadata, registered, diags);
-    }
-}
-
-fn verify_filtered_fields(
-    req: &FilteredRequirements,
-    schema: &Schema,
-    metadata: Option<&SubgraphMetadata>,
-    registered: &RegisteredForFilter,
-    diags: &mut Vec<Diagnostic>,
-) {
-    let base = req.base;
-    let subscription_root = schema.subscription_type_name();
-    let query_root = schema.query_type_name();
-    let mutation_root = schema.mutation_type_name();
-    let federated = metadata.is_some();
-
-    for obj in schema.object_types() {
-        if req.ignores_type(&obj.name) || has_any_tag(&obj.directives, &req.ignored_tags, metadata)
-        {
-            continue;
-        }
-        let obj_external = is_external_directive(&obj.directives, metadata);
-        if subscription_root == Some(obj.name.as_str()) {
-            if !base.root_fields {
-                continue;
-            }
-            for field in obj.fields.values() {
-                if has_any_tag(&field.directives, &req.ignored_tags, metadata)
-                    || req.ignores_field(obj, field)
-                {
-                    continue;
-                }
-                let key = (obj.name.clone(), field.name.clone());
-                if !registered.subscribed_fields.contains(&key) {
-                    diags.push(
-                        Diagnostic::new(
-                            DiagnosticCode::MissingSubscribeResolver,
-                            "no subscribe resolver is registered: a subscription field's \
-                             events come from a source stream (register one with \
-                             ServerBuilder::subscription)",
-                        )
-                        .at(format!("{}.{}", obj.name, field.name)),
-                    );
-                }
-            }
-            continue;
-        }
-
-        let is_root = obj.name == query_root || mutation_root == Some(obj.name.as_str());
-        for field in obj.fields.values() {
-            if federated
-                && is_root
-                && obj.name == query_root
-                && matches!(field.name.as_str(), "_service" | "_entities")
-            {
-                continue;
-            }
-            let reason = if is_root && base.root_fields {
-                "root fields have no parent object for the default property resolver to read"
-            } else if !field.arguments.is_empty() && base.fields_with_arguments {
-                "the field declares arguments, which the default property resolver ignores"
-            } else {
-                continue;
-            };
-            if has_any_tag(&field.directives, &req.ignored_tags, metadata)
-                || req.ignores_field(obj, field)
-                || obj_external
-                || is_external_directive(&field.directives, metadata)
-            {
-                continue;
-            }
-            let key = (obj.name.clone(), field.name.clone());
-            if registered.resolved_fields.contains(&key)
-                || registered.defaulted_fields.contains(&key)
-            {
-                continue;
-            }
-            diags.push(
-                Diagnostic::new(
-                    DiagnosticCode::MissingResolver,
-                    format!(
-                        "no resolver is registered: {reason} (register one, or declare the \
-                         field with ServerBuilder::property_field)"
-                    ),
-                )
-                .at(format!("{}.{}", obj.name, field.name)),
-            );
-        }
-    }
-}
-
-fn verify_filtered_scalars(
-    req: &FilteredRequirements,
-    schema: &Schema,
-    metadata: Option<&SubgraphMetadata>,
-    registered: &RegisteredForFilter,
-    diags: &mut Vec<Diagnostic>,
-) {
-    let federated = metadata.is_some();
-    for scalar in schema.scalar_types() {
-        if is_builtin_scalar(&scalar.name)
-            || (federated && is_federation_scalar_name(&scalar.name))
-            || req.ignores_type(&scalar.name)
-            || has_any_tag(&scalar.directives, &req.ignored_tags, metadata)
-            || registered.implemented_scalars.contains(&scalar.name)
-        {
-            continue;
-        }
-        diags.push(
-            Diagnostic::new(
-                DiagnosticCode::MissingScalar,
-                "no implementation is registered for this custom scalar (register one \
-                 with ServerBuilder::scalar)",
-            )
-            .at(scalar.name.clone()),
-        );
-    }
-}
-
-fn verify_filtered_entities(
-    req: &FilteredRequirements,
-    schema: &Schema,
-    metadata: Option<&SubgraphMetadata>,
-    registered: &RegisteredForFilter,
-    diags: &mut Vec<Diagnostic>,
-) {
-    let Some(meta) = metadata else {
-        return;
-    };
-    for entity in meta.entities.values() {
-        if !entity.is_resolvable()
-            || registered.resolved_entities.contains(&entity.name)
-            || req.ignores_type(&entity.name)
-        {
-            continue;
-        }
-        if let Some(td) = schema.type_def(&entity.name) {
-            if has_any_tag(td.directives(), &req.ignored_tags, metadata) {
-                continue;
-            }
-            if let Some(obj) = td.as_object()
-                && req.ignores_entity(obj)
-            {
-                continue;
-            }
-        }
-        diags.push(
-            Diagnostic::new(
-                DiagnosticCode::MissingEntityResolver,
-                "this entity type has a resolvable @key but no entity resolver (register \
-                 one with ServerBuilder::entity / entity_batch / entity_loader, or \
-                 entity_from_representation if its fields come from the representation)",
-            )
-            .at(entity.name.clone()),
-        );
+    let tagged =
+        |directives: &[AppliedDirective]| has_any_tag(directives, &req.ignored_tags, metadata);
+    match element {
+        Required::Field { type_name, field } => schema.object_type(type_name).is_some_and(|obj| {
+            tagged(&obj.directives)
+                || obj
+                    .fields
+                    .get(field)
+                    .is_some_and(|f| tagged(&f.directives) || req.ignores_field(obj, f))
+        }),
+        Required::Scalar(name) => schema
+            .type_def(name)
+            .is_some_and(|t| tagged(t.directives())),
+        Required::Entity(name) => schema.type_def(name).is_some_and(|t| {
+            tagged(t.directives()) || t.as_object().is_some_and(|obj| req.ignores_entity(obj))
+        }),
     }
 }
 

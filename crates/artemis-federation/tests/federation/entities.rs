@@ -1187,3 +1187,35 @@ fn subgraph_entity_resolver_for_types() {
         r#"{"_entities":[{"__typename":"A","id":"1","via":"shared:A"},{"__typename":"B","id":"2","via":"shared:B"},{"__typename":"C","id":"3","via":"single:C"}]}"#
     );
 }
+
+#[test]
+fn registry_register_for_types_replaces_and_wins_over_the_default() {
+    use artemis_federation::{
+        DiagnosticCode, EntityResolverRegistry, RepresentationEntityResolver,
+    };
+
+    let resolver = || -> Arc<dyn EntityResolver> { Arc::new(Recording::default()) };
+    let (first, second, default) = (resolver(), resolver(), resolver());
+    let mut reg = EntityResolverRegistry::new();
+    reg.register_for_types(Vec::<String>::new(), Arc::clone(&first));
+    assert!(reg.is_empty());
+
+    reg.set_default(Arc::clone(&default))
+        .register_for_types(["A", "B"], Arc::clone(&first))
+        .register_for_types(["B"], Arc::clone(&second));
+    assert_eq!(reg.len(), 2);
+    assert_eq!(reg.type_names().collect::<Vec<_>>(), ["A", "B"]);
+    for (name, expected) in [("A", &first), ("B", &second), ("C", &default)] {
+        assert!(Arc::ptr_eq(reg.get(name).unwrap(), expected), "{name}");
+    }
+
+    // A default does not excuse registering a type that is not an entity.
+    let err = SubgraphBuilder::new()
+        .add_sdl("type Query { ping: Boolean } type A @key(fields: \"id\") { id: ID! }")
+        .default_entity_resolver(RepresentationEntityResolver)
+        .entity_resolver_for_types(["A", "Nope"], RepresentationEntityResolver)
+        .build()
+        .unwrap_err();
+    assert_eq!(err.diagnostics.len(), 1, "{err}");
+    assert_eq!(err.diagnostics[0].code, DiagnosticCode::UnknownEntityType);
+}

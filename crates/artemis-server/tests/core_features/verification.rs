@@ -1187,3 +1187,165 @@ fn server_entity_resolver_for_types_and_diagnostics() {
     );
     assert_eq!(problems(&off_err), [(C::FederationDisabled, None)]);
 }
+
+/// The problems reported for `sdl` when a filter that matches nothing is
+/// configured, asserted equal to the ones reported without any filter.
+fn assert_noop_filter_parity(sdl: &str, req: Requirements) -> Vec<(C, Option<String>)> {
+    let unfiltered = problems(&build_err(Server::builder().sdl(sdl).requirements(req)));
+    for (what, filtered) in [
+        ("type", req.ignore_type("NoSuchType")),
+        ("tag", req.ignore_tag("no-such-tag")),
+        ("field predicate", req.ignore_field_when(|_, _| false)),
+        ("entity predicate", req.ignore_entity_when(|_| false)),
+    ] {
+        let got = problems(&build_err(
+            Server::builder().sdl(sdl).requirements(filtered),
+        ));
+        assert_eq!(got, unfiltered, "{what} filter");
+    }
+    unfiltered
+}
+
+#[test]
+fn filtered_requirements_that_match_nothing_report_what_unfiltered_ones_do() {
+    let strict = Requirements {
+        scalars: true,
+        ..Requirements::default()
+    };
+
+    // Renamed federation and link namespaces: the scalars the federation
+    // transform adds (`fed__FieldSet`, ...) are not the user's to implement.
+    let problems = assert_noop_filter_parity(
+        r#"
+        extend schema
+          @link(url: "https://specs.apollo.dev/link/v1.0")
+          @link(url: "https://specs.apollo.dev/federation/v2.7", as: "fed",
+                import: ["@key", { name: "FieldSet", as: "Keys" }])
+        scalar Date
+        type Query { today: Date }
+        type Subscription { ticks: Int }
+        type A @key(fields: "id") { id: ID! n(x: Int): Int ext(x: Int): Int @fed__external }
+        "#,
+        strict,
+    );
+    assert_eq!(
+        problems,
+        [
+            (C::MissingResolver, Some("Query.today".to_owned())),
+            (
+                C::MissingSubscribeResolver,
+                Some("Subscription.ticks".to_owned())
+            ),
+            (C::MissingResolver, Some("A.n".to_owned())),
+            (C::MissingScalar, Some("Date".to_owned())),
+            (C::MissingEntityResolver, Some("A".to_owned())),
+        ]
+    );
+
+    // `@external` on an object type.
+    assert_noop_filter_parity(
+        r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key", "@external"])
+        type Query { a: A }
+        type A @key(fields: "id") { id: ID! }
+        type P @external { n(x: Int): Int }
+        "#,
+        strict,
+    );
+
+    // Not a subgraph.
+    assert_noop_filter_parity(
+        "scalar Date scalar Unused type Query { a(d: Date): Int } type Mutation { m: Int }",
+        strict,
+    );
+}
+
+#[test]
+fn ignore_type_still_reports_missing_resolvers_when_the_schema_is_invalid() {
+    let sdl = "type Query { a: Nope b: Int } type Mutation { m: Int }";
+    let err = build_err(
+        Server::builder()
+            .sdl(sdl)
+            .requirements(Requirements::default().ignore_type("Mutation"))
+            .query("a", |_| Ok(Value::Null)),
+    );
+    assert_eq!(
+        problems(&err),
+        [
+            (C::MissingResolver, Some("Query.b".to_owned())),
+            (C::InvalidSchema, None),
+        ]
+    );
+}
+
+#[test]
+fn entity_resolver_for_no_types_registers_nothing() {
+    let none: [&str; 0] = [];
+    Server::builder()
+        .sdl("type Query { ping: Boolean }")
+        .query("ping", |_| Ok(true))
+        .entity_resolver_for_types(none, artemis_federation::RepresentationEntityResolver)
+        .build()
+        .expect("no entity type was registered");
+}
+
+#[test]
+fn ignore_tag_covers_types_fields_and_the_namespaced_directive() {
+    // `@tag` is not imported, so it is spelled `@federation__tag`. A tag on an
+    // object covers its fields, one added by an extension counts, and another
+    // tag name does not.
+    let sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        type Query {
+            hidden: Int @federation__tag(name: "internal")
+            shown: Int @federation__tag(name: "public")
+        }
+        type Subscription {
+            hidden: Int @federation__tag(name: "internal")
+            shown: Int
+        }
+        type Admin { n(x: Int): Int }
+        extend type Admin @federation__tag(name: "internal")
+        interface Node @key(fields: "id") @federation__tag(name: "internal") { id: ID! }
+        type Item implements Node @key(fields: "id") { id: ID! }
+    "#;
+    let err = build_err(
+        Server::builder()
+            .sdl(sdl)
+            .requirements(Requirements::default().ignore_tag("internal")),
+    );
+    assert_eq!(
+        problems(&err),
+        [
+            (C::MissingResolver, Some("Query.shown".to_owned())),
+            (
+                C::MissingSubscribeResolver,
+                Some("Subscription.shown".to_owned())
+            ),
+            (C::MissingEntityResolver, Some("Item".to_owned())),
+        ]
+    );
+}
+
+#[test]
+fn entity_resolver_for_types_rejects_unknown_and_repeated_types() {
+    let err = build_err(
+        Server::builder()
+            .sdl(MULTI_ENTITY_SDL)
+            .query("ping", |_| Ok(true))
+            .entity_resolver_for_types(
+                ["BlockA", "BlockA", "Nope", "Query"],
+                artemis_federation::RepresentationEntityResolver,
+            )
+            // A default does not excuse a registration that matches nothing.
+            .default_entity_resolver(artemis_federation::RepresentationEntityResolver),
+    );
+    assert_eq!(
+        problems(&err),
+        [
+            (C::DuplicateEntityResolver, Some("BlockA".to_owned())),
+            (C::NotAnEntityType, Some("Nope".to_owned())),
+            (C::NotAnEntityType, Some("Query".to_owned())),
+        ]
+    );
+}

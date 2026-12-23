@@ -126,12 +126,15 @@ impl ServerBuilder {
             &mut diags,
         );
 
-        if let (Some(built_schema), Some(registered)) = (built.as_ref(), masks.filtered.as_ref()) {
-            super::verify::verify_filtered_requirements(
+        // Without a schema the held diagnostics are dropped: reporting an
+        // element a filter may ignore would be wrong, and the build already
+        // fails with the schema's own errors.
+        if let Some(built) = &built {
+            super::verify::report_held(
+                masks.held,
                 &self.requirements,
-                built_schema.schema(),
-                built_schema.federation_metadata(),
-                registered,
+                built.schema(),
+                built.federation_metadata(),
                 &mut diags,
             );
         }

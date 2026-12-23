@@ -171,6 +171,12 @@ type EntityReqPredicate = Arc<dyn Fn(&ObjectType) -> bool + Send + Sync>;
 /// Created directly via [`FilteredRequirements::default`] /
 /// [`FilteredRequirements::from`] or fluently from [`Requirements`] (for
 /// example `Requirements::default().ignore_tag("internal").ignore_type("Mutation")`).
+///
+/// Filters only silence missing-registration diagnostics: a registration that
+/// does not match the schema still fails the build. Tag and predicate filters
+/// are evaluated against the built schema, so if the SDL itself is invalid,
+/// [`ServerBuilder::build`] reports those errors first and any missing
+/// registrations once the schema builds.
 #[derive(Clone, Default)]
 pub struct FilteredRequirements {
     pub(crate) base: Requirements,
@@ -277,10 +283,10 @@ impl FilteredRequirements {
         self
     }
 
+    /// `true` if a filter can only be evaluated against the built schema.
     #[inline]
-    pub(crate) fn has_filters(&self) -> bool {
+    pub(crate) const fn needs_schema(&self) -> bool {
         !self.ignored_tags.is_empty()
-            || !self.ignored_types.is_empty()
             || !self.field_predicates.is_empty()
             || !self.entity_predicates.is_empty()
     }
