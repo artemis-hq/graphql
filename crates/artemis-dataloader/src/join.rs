@@ -30,10 +30,15 @@ pub(crate) enum WavePass {
 /// are appended mid-wave.
 ///
 /// Structural invariant between polls:
+/// - `Single` holds exactly one active future.
 /// - `Inline` has at least one `Some` slot.
 /// - `Spilled` has `!pending.is_empty()`.
 /// - `Completed` owns zero futures and is entered atomically on completion or unwind.
 pub(crate) enum ActiveDispatches<'a> {
+    Single {
+        pending: DispatchFuture<'a>,
+        total: usize,
+    },
     Inline {
         pending: [Option<DispatchFuture<'a>>; INLINE_JOIN_CAP],
         total: usize,
@@ -46,11 +51,12 @@ pub(crate) enum ActiveDispatches<'a> {
 }
 
 impl<'a> ActiveDispatches<'a> {
+    #[inline]
     pub(crate) fn single(fut: DispatchFuture<'a>) -> Self {
-        let mut pending: [Option<DispatchFuture<'a>>; INLINE_JOIN_CAP] =
-            [const { None }; INLINE_JOIN_CAP];
-        pending[0] = Some(fut);
-        Self::Inline { pending, total: 0 }
+        Self::Single {
+            pending: fut,
+            total: 0,
+        }
     }
 
     #[cfg(test)]
@@ -73,6 +79,23 @@ impl<'a> ActiveDispatches<'a> {
 
     pub(crate) fn push(&mut self, fut: DispatchFuture<'a>, spill_cap: usize) {
         match self {
+            Self::Single { .. } => {
+                let Self::Single {
+                    pending: existing,
+                    total,
+                } = std::mem::replace(self, Self::Completed)
+                else {
+                    unreachable!("matched Single above");
+                };
+                let mut slots: [Option<DispatchFuture<'a>>; INLINE_JOIN_CAP] =
+                    [const { None }; INLINE_JOIN_CAP];
+                slots[0] = Some(existing);
+                slots[1] = Some(fut);
+                *self = Self::Inline {
+                    pending: slots,
+                    total,
+                };
+            }
             Self::Inline { pending, total } => {
                 if let Some(empty_slot) = pending.iter_mut().find(|slot| slot.is_none()) {
                     *empty_slot = Some(fut);
@@ -102,10 +125,20 @@ impl<'a> ActiveDispatches<'a> {
         // panic and the caller catches it, `self` is already `Completed` and
         // all sibling waves drop immediately during unwind (WD-2).
         let mut state = std::mem::replace(self, Self::Completed);
+        if let Self::Single { mut pending, total } = state {
+            return match pending.as_mut().poll(cx) {
+                Poll::Ready(n) => WavePass::AllDone(total.saturating_add(n)),
+                Poll::Pending => {
+                    *self = Self::Single { pending, total };
+                    WavePass::PendingQuiet
+                }
+            };
+        }
         let mut any_pending = false;
         let mut any_progressed = false;
         let mut saw_empty_wave = false;
         let finished_total = match &mut state {
+            Self::Single { .. } => unreachable!("handled above"),
             Self::Inline { pending, total } => {
                 for slot in pending.iter_mut() {
                     if let Some(fut) = slot {
@@ -217,5 +250,32 @@ mod tests {
                 "WD-2: expected completed panic, got {msg:?} (spilled={spilled})"
             );
         }
+    }
+
+    /// WD-2 for `ActiveDispatches::Single`: caught panic transitions to `Completed`
+    /// and drops the future; `push` from `Single` promotes to `Inline` cleanly.
+    #[test]
+    fn wd2_active_dispatches_single_panic_and_promotion_to_inline() {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // Single future panicking transitions to Completed immediately.
+        let panicker: DispatchFuture<'static> = Box::pin(async {
+            panic!("boom in single dispatch");
+        });
+        let mut active = ActiveDispatches::single(panicker);
+        assert!(catch_unwind(AssertUnwindSafe(|| active.poll_pass(&mut cx))).is_err());
+        let repoll = catch_unwind(AssertUnwindSafe(|| active.poll_pass(&mut cx)));
+        let msg = repoll
+            .expect_err("re-poll after single panic must panic on Completed")
+            .downcast_ref::<&str>()
+            .copied()
+            .unwrap_or("");
+        assert!(msg.contains("ActiveDispatches polled after completion"));
+
+        // Single -> Inline promotion via push preserves both futures and sums totals.
+        let mut promoted = ActiveDispatches::single(Box::pin(std::future::ready(3)));
+        promoted.push(Box::pin(std::future::ready(7)), 4);
+        assert_eq!(promoted.poll_pass(&mut cx), WavePass::AllDone(10));
     }
 }

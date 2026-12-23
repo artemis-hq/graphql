@@ -1043,6 +1043,7 @@ where
 {
     let try_chunked = |keys: &mut Vec<K>| -> Outcome<Result<HashMap<K, V>, u32>, E> {
         if let Some(chunked) = batch.chunked.get() {
+            let mut first_pending = None;
             for offset in 0..keys.len() {
                 let slot_idx = start_slot + u32::try_from(offset).expect("batch exceeds u32::MAX");
                 let (chunk_idx, _) = batch.chunk_layout.split_index(slot_idx);
@@ -1050,8 +1051,15 @@ where
                     Some(FastOutcome::Resolved(_)) => {}
                     Some(FastOutcome::Failed(err)) => return Outcome::Err(err.clone()),
                     Some(FastOutcome::Aborted) => return Outcome::Aborted,
-                    None => return Outcome::Ok(Err(slot_idx)),
+                    None => {
+                        if first_pending.is_none() {
+                            first_pending = Some(slot_idx);
+                        }
+                    }
                 }
+            }
+            if let Some(wait_slot) = first_pending {
+                return Outcome::Ok(Err(wait_slot));
             }
             let mut results = HashMap::with_capacity(keys.len());
             for (offset, key) in keys.drain(..).enumerate() {
@@ -1455,14 +1463,22 @@ fn poll_ordered_slots_slow<V: Clone, E: Clone>(
 ) -> Poll<Outcome<Vec<Option<V>>, E>> {
     let try_chunked = || -> Outcome<Result<Vec<Option<V>>, u32>, E> {
         if let Some(chunked) = batch.chunked.get() {
+            let mut first_pending = None;
             for &slot_idx in slots {
                 let (chunk_idx, _) = batch.chunk_layout.split_index(slot_idx);
                 match chunked.chunks[chunk_idx].get() {
                     Some(FastOutcome::Resolved(_)) => {}
                     Some(FastOutcome::Failed(err)) => return Outcome::Err(err.clone()),
                     Some(FastOutcome::Aborted) => return Outcome::Aborted,
-                    None => return Outcome::Ok(Err(slot_idx)),
+                    None => {
+                        if first_pending.is_none() {
+                            first_pending = Some(slot_idx);
+                        }
+                    }
                 }
+            }
+            if let Some(wait_slot) = first_pending {
+                return Outcome::Ok(Err(wait_slot));
             }
             let mut out = Vec::with_capacity(slots.len());
             for &slot_idx in slots {
@@ -1544,6 +1560,7 @@ fn poll_ordered_contiguous_slow<V: Clone, E: Clone>(
 ) -> Poll<Outcome<Vec<Option<V>>, E>> {
     let try_chunked = || -> Outcome<Result<Vec<Option<V>>, u32>, E> {
         if let Some(chunked) = batch.chunked.get() {
+            let mut first_pending = None;
             for offset in 0..len {
                 let slot_idx = start_slot + offset;
                 let (chunk_idx, _) = batch.chunk_layout.split_index(slot_idx);
@@ -1551,8 +1568,15 @@ fn poll_ordered_contiguous_slow<V: Clone, E: Clone>(
                     Some(FastOutcome::Resolved(_)) => {}
                     Some(FastOutcome::Failed(err)) => return Outcome::Err(err.clone()),
                     Some(FastOutcome::Aborted) => return Outcome::Aborted,
-                    None => return Outcome::Ok(Err(slot_idx)),
+                    None => {
+                        if first_pending.is_none() {
+                            first_pending = Some(slot_idx);
+                        }
+                    }
                 }
+            }
+            if let Some(wait_slot) = first_pending {
+                return Outcome::Ok(Err(wait_slot));
             }
             let mut out = Vec::with_capacity(len as usize);
             for offset in 0..len {

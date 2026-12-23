@@ -65,6 +65,26 @@ impl BatchLoader for IdentityLoader {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct StringIdentityLoader;
+
+impl BatchLoader for StringIdentityLoader {
+    type Key = String;
+    type Value = u64;
+    type Error = ();
+
+    fn load_batch(
+        &self,
+        keys: &[String],
+    ) -> impl Future<Output = Result<HashMap<String, u64>, ()>> + Send {
+        let mut map = HashMap::with_capacity(keys.len());
+        for k in keys {
+            map.insert(k.clone(), k.len() as u64);
+        }
+        std::future::ready(Ok(map))
+    }
+}
+
 fn measure_load_dispatch(keys: &[u64], config: LoaderConfig) -> artemis_bench::alloc::AllocReport {
     let (_, report) = measure_allocs(|| {
         let loader = DataLoader::with_config(IdentityLoader, config);
@@ -79,6 +99,7 @@ fn measure_load_dispatch(keys: &[u64], config: LoaderConfig) -> artemis_bench::a
     report
 }
 
+#[allow(clippy::too_many_lines)]
 fn main() {
     let small_keys = unique_keys(100);
     let medium_keys = unique_keys(1_000);
@@ -167,6 +188,61 @@ fn main() {
         black_box((n, sum))
     });
     rows.push(("registry dispatch_all 3 loaders (1k)", 1_000, report));
+
+    // Wave 2 on a warm loader: Wave 1 populates cache, then Wave 2 loads disjoint keys.
+    let wave2_keys: Vec<u64> = (10_000..10_100).collect();
+    let warm_wave = DataLoader::new(IdentityLoader);
+    drop(warm_wave.load_many(small_keys.iter().copied()));
+    let _ = block_on(warm_wave.dispatch());
+    let (_, report) = measure_allocs(|| {
+        let futs: Vec<_> = wave2_keys.iter().map(|&k| warm_wave.load(k)).collect();
+        let n = block_on(warm_wave.dispatch());
+        let mut sum = 0u64;
+        for fut in futs {
+            sum = sum.wrapping_add(block_on(fut).unwrap().unwrap_or(0));
+        }
+        black_box((n, sum))
+    });
+    rows.push(("wave2 warm load+dispatch (100)", 100, report));
+
+    let warm_many = DataLoader::new(IdentityLoader);
+    drop(warm_many.load_many(small_keys.iter().copied()));
+    let _ = block_on(warm_many.dispatch());
+    let (_, report) = measure_allocs(|| {
+        let fut = warm_many.load_many(wave2_keys.iter().copied());
+        let n = block_on(warm_many.dispatch());
+        let map = block_on(fut).unwrap();
+        black_box((n, map.len()))
+    });
+    rows.push(("wave2 warm load_many+dispatch (100)", 100, report));
+
+    let warm_ordered = DataLoader::new(IdentityLoader);
+    drop(warm_ordered.load_many_ordered(small_keys.iter().copied()));
+    let _ = block_on(warm_ordered.dispatch());
+    let (_, report) = measure_allocs(|| {
+        let fut = warm_ordered.load_many_ordered(wave2_keys.iter().copied());
+        let n = block_on(warm_ordered.dispatch());
+        let vals = block_on(fut).unwrap();
+        black_box((n, vals.len()))
+    });
+    rows.push(("wave2 warm load_many_ordered (100)", 100, report));
+
+    let string_keys: Vec<String> = (0..100u64).map(|k| format!("user-id-{k:06}")).collect();
+    let (_, report) = measure_allocs(|| {
+        let loader = DataLoader::new(StringIdentityLoader);
+        let futs: Vec<_> = string_keys
+            .iter()
+            .cloned()
+            .map(|k| loader.load(k))
+            .collect();
+        let n = block_on(loader.dispatch());
+        let mut sum = 0u64;
+        for fut in futs {
+            sum = sum.wrapping_add(block_on(fut).unwrap().unwrap_or(0));
+        }
+        black_box((n, sum))
+    });
+    rows.push(("string keys load+dispatch (100)", 100, report));
 
     println!("\n=== artemis-dataloader deterministic allocation report ===");
     print_alloc_table(&rows);

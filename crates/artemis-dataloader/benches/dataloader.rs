@@ -82,6 +82,26 @@ impl BatchLoader for ModLoader {
     }
 }
 
+#[derive(Clone, Copy, Default)]
+struct StringIdentityLoader;
+
+impl BatchLoader for StringIdentityLoader {
+    type Key = String;
+    type Value = u64;
+    type Error = ();
+
+    fn load_batch(
+        &self,
+        keys: &[String],
+    ) -> impl Future<Output = Result<HashMap<String, u64>, ()>> + Send {
+        let mut map = HashMap::with_capacity(keys.len());
+        for k in keys {
+            map.insert(k.clone(), k.len() as u64);
+        }
+        std::future::ready(Ok(map))
+    }
+}
+
 fn bench_enqueue_load_vs_load_many(c: &mut Criterion) {
     let mut group = c.benchmark_group("enqueue");
     for &size in &[100usize, 1_000] {
@@ -330,6 +350,97 @@ fn bench_nested_registry_levels(c: &mut Criterion) {
     group.finish();
 }
 
+fn bench_warm_wave_and_string_keys(c: &mut Criterion) {
+    let mut group = c.benchmark_group("warm_wave_and_strings");
+    let wave1 = unique_keys(100);
+    let wave2: Vec<u64> = (10_000..10_100).collect();
+    let wave1_1k = unique_keys(1_000);
+    let wave2_1k: Vec<u64> = (10_000..11_000).collect();
+    let str_keys: Vec<String> = (0..1_000u64).map(|k| format!("user-id-{k:06}")).collect();
+
+    // Post-dispatch cache hits (entries from dispatch(), not prime_many()).
+    let dispatched_warm = DataLoader::new(IdentityLoader);
+    drop(dispatched_warm.load_many(wave1_1k.iter().copied()));
+    let _ = block_on(dispatched_warm.dispatch());
+
+    group.throughput(Throughput::Elements(1_000));
+    group.bench_function("post_dispatch_hit_load_1000", |b| {
+        b.iter(|| {
+            let mut sum = 0u64;
+            for &k in &wave1_1k {
+                if let Ok(Some(v)) = block_on(dispatched_warm.load(k)) {
+                    sum = sum.wrapping_add(v);
+                }
+            }
+            black_box(sum)
+        });
+    });
+
+    group.bench_function("post_dispatch_hit_load_many_ordered_1000", |b| {
+        b.iter(|| {
+            let vals =
+                block_on(dispatched_warm.load_many_ordered(wave1_1k.iter().copied())).unwrap();
+            black_box(vals.len())
+        });
+    });
+
+    group.throughput(Throughput::Elements(100));
+    group.bench_function("wave2_warm_load_100", |b| {
+        b.iter(|| {
+            let loader = DataLoader::new(IdentityLoader);
+            drop(loader.load_many(wave1.iter().copied()));
+            let _ = block_on(loader.dispatch());
+            let futs: Vec<_> = wave2.iter().map(|&k| loader.load(k)).collect();
+            let n = block_on(loader.dispatch());
+            let mut sum = 0u64;
+            for fut in futs {
+                sum = sum.wrapping_add(block_on(fut).unwrap().unwrap_or(0));
+            }
+            black_box((n, sum))
+        });
+    });
+
+    group.throughput(Throughput::Elements(1_000));
+    group.bench_function("wave2_warm_load_many_1000", |b| {
+        b.iter(|| {
+            let loader = DataLoader::new(IdentityLoader);
+            drop(loader.load_many(wave1.iter().copied()));
+            let _ = block_on(loader.dispatch());
+            let fut = loader.load_many(wave2_1k.iter().copied());
+            let n = block_on(loader.dispatch());
+            let map = block_on(fut).unwrap();
+            black_box((n, map.len()))
+        });
+    });
+
+    group.bench_function("wave2_warm_load_many_ordered_1000", |b| {
+        b.iter(|| {
+            let loader = DataLoader::new(IdentityLoader);
+            drop(loader.load_many_ordered(wave1.iter().copied()));
+            let _ = block_on(loader.dispatch());
+            let fut = loader.load_many_ordered(wave2_1k.iter().copied());
+            let n = block_on(loader.dispatch());
+            let vals = block_on(fut).unwrap();
+            black_box((n, vals.len()))
+        });
+    });
+
+    group.bench_function("string_keys_load_dispatch_1000", |b| {
+        b.iter(|| {
+            let loader = DataLoader::new(StringIdentityLoader);
+            let futs: Vec<_> = str_keys.iter().cloned().map(|k| loader.load(k)).collect();
+            let n = block_on(loader.dispatch());
+            let mut sum = 0u64;
+            for fut in futs {
+                sum = sum.wrapping_add(block_on(fut).unwrap().unwrap_or(0));
+            }
+            black_box((n, sum))
+        });
+    });
+
+    group.finish();
+}
+
 criterion_group!(
     benches,
     bench_enqueue_load_vs_load_many,
@@ -337,5 +448,6 @@ criterion_group!(
     bench_duplication_and_batch_size,
     bench_dispatch_scaling,
     bench_nested_registry_levels,
+    bench_warm_wave_and_string_keys,
 );
 criterion_main!(benches);
