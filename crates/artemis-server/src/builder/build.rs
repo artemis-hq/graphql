@@ -240,15 +240,18 @@ impl ServerBuilder {
             let scalar_shared = Arc::clone(shared);
             let incremental = self.incremental_delivery;
             let scalars = std::mem::take(&mut self.scalars);
-            sb = sb.resolvers(registry).map_schema_builder(move |mut b| {
-                b = b.incremental_delivery(incremental);
-                for (reg, kept) in scalars.into_iter().zip(keep_scalars) {
-                    if kept {
-                        b = (reg.install)(&scalar_shared, b);
+            sb = sb
+                .resolvers(registry)
+                .validation_options(self.schema_validation_options)
+                .map_schema_builder(move |mut b| {
+                    b = b.incremental_delivery(incremental);
+                    for (reg, kept) in scalars.into_iter().zip(keep_scalars) {
+                        if kept {
+                            b = (reg.install)(&scalar_shared, b);
+                        }
                     }
-                }
-                b
-            });
+                    b
+                });
             for (reg, kept) in std::mem::take(&mut self.entities)
                 .into_iter()
                 .zip(keep_entities)
@@ -279,6 +282,7 @@ impl ServerBuilder {
             match sb
                 .resolvers(registry)
                 .incremental_delivery(self.incremental_delivery)
+                .validation_options(self.schema_validation_options)
                 .build()
             {
                 Ok(schema) => built = Some(BuiltSchema::Plain(schema)),

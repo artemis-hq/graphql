@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use artemis_parser as ast;
 
-use super::{PendingArgValues, PendingDirectiveArgs};
+use super::{PendingArgValues, PendingDirectiveArgs, SchemaValidationOptions};
 use crate::coerce::{coerce_ast_value, coerce_input_value};
 use crate::error::GraphQLError;
 use crate::map::OrderedMap;
@@ -22,6 +22,7 @@ use crate::value::Value;
 pub(super) fn validate_schema(
     schema: &Schema,
     pending_dir_args: &[PendingDirectiveArgs<'_>],
+    options: SchemaValidationOptions,
     errors: &mut Vec<GraphQLError>,
 ) {
     // 1. Validate root operation types.
@@ -157,6 +158,7 @@ pub(super) fn validate_schema(
                     false,
                     &o.interfaces,
                     &o.fields,
+                    options,
                     errors,
                 );
             }
@@ -179,6 +181,7 @@ pub(super) fn validate_schema(
                     true,
                     &i.interfaces,
                     &i.fields,
+                    options,
                     errors,
                 );
             }
@@ -676,6 +679,7 @@ fn validate_implemented_interfaces(
     is_interface: bool,
     interfaces: &[String],
     fields: &OrderedMap<String, FieldDef>,
+    options: SchemaValidationOptions,
     errors: &mut Vec<GraphQLError>,
 ) {
     if interfaces.is_empty() {
@@ -744,7 +748,10 @@ fn validate_implemented_interfaces(
                 )));
             }
 
-            if impl_field.deprecation.is_some() && ifield.deprecation.is_none() {
+            if !options.allows_implementer_deprecation()
+                && impl_field.deprecation.is_some()
+                && ifield.deprecation.is_none()
+            {
                 errors.push(GraphQLError::new(format!(
                     "{} field \"{type_name}.{ifield_name}\" cannot be deprecated because interface field \"{iface_name}.{ifield_name}\" is not deprecated.",
                     if is_interface { "Interface" } else { "Object" }

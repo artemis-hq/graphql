@@ -871,3 +871,92 @@ fn sdl_path_root_symlink_to_directory_and_missing_root() {
         [(C::SdlRead, Some(missing.display().to_string()))]
     );
 }
+
+#[test]
+fn server_schema_validation_options_allow_implementer_deprecation() {
+    use artemis_server::SchemaValidationOptions;
+
+    let opts = SchemaValidationOptions::new().allow_implementer_deprecation(true);
+
+    // Plain server: rejected by default, accepted when opted in.
+    let plain_sdl = "interface I { f: Int } type Query implements I { f: Int @deprecated }";
+    let err = build_err(Server::builder().sdl(plain_sdl).query("f", |_| Ok(1)));
+    assert_eq!(problems(&err), [(C::InvalidSchema, None)]);
+    assert!(
+        message(&err, C::InvalidSchema).contains("cannot be deprecated because interface field"),
+        "{err}"
+    );
+
+    let plain = Server::builder()
+        .sdl(plain_sdl)
+        .schema_validation_options(opts)
+        .query("f", |_| Ok(7))
+        .build()
+        .expect("plain server should allow implementer deprecation when opted in");
+    assert_eq!(data(&plain, Request::new("{ f }")), r#"{"f":7}"#);
+
+    // Federated server: rejected by default, accepted when opted in.
+    let fed_sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        interface Node { id: ID! label: String }
+        interface LabeledNode implements Node { id: ID! label: String @deprecated }
+        type Widget implements Node & LabeledNode @key(fields: "id") {
+            id: ID!
+            label: String @deprecated
+        }
+        type Query { widget: Widget }
+    "#;
+    let err = build_err(
+        Server::builder()
+            .sdl(fed_sdl)
+            .query("widget", |_| Ok(Value::Null))
+            .entity_from_representation("Widget"),
+    );
+    assert_eq!(problems(&err)[0].0, C::InvalidSchema);
+    assert!(
+        err.to_string()
+            .contains("cannot be deprecated because interface field"),
+        "{err}"
+    );
+
+    let fed = Server::builder()
+        .sdl(fed_sdl)
+        .schema_validation_options(opts)
+        .query("widget", |_| Ok(Value::Null))
+        .entity_from_representation("Widget")
+        .build()
+        .expect("federated server should allow implementer deprecation when opted in");
+    assert!(fed.is_federated());
+
+    // Incompatible return types remain rejected.
+    let bad_err = build_err(
+        Server::builder()
+            .sdl("interface I { f: Int } type Query implements I { f: String @deprecated }")
+            .schema_validation_options(opts)
+            .query("f", |_| Ok("x")),
+    );
+    assert_eq!(problems(&bad_err), [(C::InvalidSchema, None)]);
+    assert!(
+        message(&bad_err, C::InvalidSchema)
+            .contains("expects type \"Int\" but \"Query.f\" is type \"String\""),
+        "{bad_err}"
+    );
+
+    let bad_fed_sdl = fed_sdl.replace(
+        "implements Node { id: ID! label: String @deprecated }",
+        "implements Node { id: ID! label: Int @deprecated }",
+    );
+    let bad_fed_err = build_err(
+        Server::builder()
+            .sdl(bad_fed_sdl)
+            .schema_validation_options(opts)
+            .query("widget", |_| Ok(Value::Null))
+            .entity_from_representation("Widget"),
+    );
+    assert!(
+        bad_fed_err
+            .to_string()
+            .contains("expects type \"String\" but \"LabeledNode.label\" is type \"Int\""),
+        "{bad_fed_err}"
+    );
+}

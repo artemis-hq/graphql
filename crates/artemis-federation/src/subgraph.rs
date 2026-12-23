@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use artemis_core::{
     FieldError, FieldResolver, ResolveContext, ResolverRegistry, ScalarCoercer, Schema,
-    SchemaBuilder, TypeResolver, Value,
+    SchemaBuilder, SchemaValidationOptions, TypeResolver, Value,
 };
 use artemis_parser as ast;
 
@@ -185,6 +185,12 @@ impl SubgraphBuilder {
         coercer: impl ScalarCoercer + 'static,
     ) -> Self {
         self.map_schema_builder(|b| b.scalar_coercer(scalar_name, coercer))
+    }
+
+    /// Configure GraphQL schema validation options (default: strict
+    /// specification compliance via [`SchemaValidationOptions::default`]).
+    pub fn validation_options(self, options: SchemaValidationOptions) -> Self {
+        self.map_schema_builder(|b| b.validation_options(options))
     }
 
     /// Register an [`EntityResolver`] (owned, `Arc<R>`, or
