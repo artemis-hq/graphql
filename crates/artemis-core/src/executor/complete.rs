@@ -1,6 +1,9 @@
 //! Value, non-null, object, abstract, and list completion steps.
 
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 
 use artemis_parser as ast;
 
@@ -791,9 +794,18 @@ pub(super) enum DetachedBatchOutcome {
     Cancelled,
 }
 
-/// Dynamic future type for a detached async field resolver.
-pub(super) type DetachedResolveFut<'a> =
-    dyn std::future::Future<Output = Result<ResolvedValue, crate::error::FieldError>> + Send + 'a;
+/// Hot per-item poll slot (24 bytes: 16-byte fat pointer + discriminant) kept
+/// separate from [`PendingListDetached`] so Poll 1 scans a compact array without
+/// pulling cold metadata into cache.
+pub(super) enum DetachedFutSlot<'a> {
+    /// Awaiting Stage 1 (`BoxFuture<Result<ResolvedValue, FieldError>>`).
+    Stage1(BoxFuture<'a, Result<ResolvedValue, crate::error::FieldError>>),
+    /// Stage 1 resolved and Stage 2 (`complete_detached_field_step`) yielded
+    /// an async child completion future.
+    Stage2(BoxFuture<'a, Result<Value, NullBubble>>),
+    /// Item finished (synchronously in Stage 2 or after Stage 2 child resolved).
+    Done,
+}
 
 /// Dynamic future type for an async list item completion.
 pub(super) type ItemOutcomeFut<'a> =
@@ -804,7 +816,7 @@ struct DetachedListWork<'a> {
     items: Vec<Value>,
     bubbled: bool,
     item_non_null: bool,
-    detached_futs: JoinAll<DetachedResolveFut<'a>>,
+    detached_futs: Vec<DetachedFutSlot<'a>>,
     detached_meta: Vec<PendingListDetached<'a>>,
     pending_slots: Vec<usize>,
     pending_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>>,
@@ -1152,7 +1164,7 @@ fn complete_owned_hybrid_object_list<'a>(
     let local = meta.local;
     let len = items.len();
     let mut bubbled = false;
-    let mut detached_futs: JoinAll<DetachedResolveFut<'a>> = JoinAll::empty();
+    let mut detached_futs: Vec<DetachedFutSlot<'a>> = Vec::new();
     let mut detached_meta: Vec<PendingListDetached<'a>> = Vec::new();
     let mut pending_slots: Vec<usize> = Vec::new();
     let mut pending_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>> = Vec::new();
@@ -1236,7 +1248,7 @@ fn complete_owned_hybrid_object_list<'a>(
                     slot_idx,
                     pending,
                 );
-                detached_futs.push(fut);
+                detached_futs.push(DetachedFutSlot::Stage1(fut));
                 detached_meta.push(meta_entry);
             }
             HybridStep::Pending(fut) => {
@@ -1959,7 +1971,7 @@ fn complete_borrowed_object_list<'a>(
     let mut bubbled = false;
     let mut pending_slots: Vec<usize> = Vec::new();
     let mut pending_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>> = Vec::new();
-    let mut detached_futs: JoinAll<DetachedResolveFut<'a>> = JoinAll::empty();
+    let mut detached_futs: Vec<DetachedFutSlot<'a>> = Vec::new();
     let mut detached_meta: Vec<PendingListDetached<'a>> = Vec::new();
 
     for (idx, item) in items_slice.iter().enumerate() {
@@ -2033,7 +2045,7 @@ fn complete_borrowed_object_list<'a>(
                         pending,
                     );
                     out.push(Value::Null);
-                    detached_futs.push(fut);
+                    detached_futs.push(DetachedFutSlot::Stage1(fut));
                     detached_meta.push(meta_entry);
                 }
                 HybridStep::Pending(fut) => {
@@ -2227,115 +2239,274 @@ pub(super) async fn run_single_detached_item<'a>(
     finish_detached_item_object(meta.result_map, meta.bubbled, meta.slot_idx, outcome)
 }
 
-/// Run a pure-detached batch of items through its explicit two-stage lifecycle
-/// (`Stage 1 JoinAll(detached_futs) -> cancel guard -> Stage 2
-/// complete_detached_field_step -> Stage 2 JoinAll(child_futs)`), invoking
-/// `on_item(list_idx, outcome)` for each finished item.
+/// Explicit future state for [`PureDetachedFuture`].
+enum PureDetachedFutureState<'a, F> {
+    /// One or more items are still in `Stage1` or `Stage2`.
+    Polling {
+        futs: Vec<DetachedFutSlot<'a>>,
+        meta: Vec<PendingListDetached<'a>>,
+        remaining: usize,
+        on_item: F,
+    },
+    /// Terminal state: all items completed, cancelled, or unwound.
+    Done,
+}
+
+/// Unboxed concurrent driver for pure-detached list / stream items.
+///
+/// Keeps hot poll slots (`Vec<DetachedFutSlot>`, 24 B/item) separate from cold
+/// metadata (`Vec<PendingListDetached>`) while advancing each item's
+/// `Stage1 -> cancel check -> Stage2 -> Stage2 child` immediately when its own
+/// Stage 1 future resolves. Matches `JoinAll` of per-item boxed futures on
+/// error order, sibling interleaving, and Stage-2 scheduling with zero
+/// per-item wrapper boxes and zero Stage-2 child Vec allocations.
+struct PureDetachedFuture<'a, F> {
+    ctx: &'a ExecCtx<'a>,
+    state: PureDetachedFutureState<'a, F>,
+}
+
+impl<F> Unpin for PureDetachedFuture<'_, F> {}
+
+impl<'a, F> Future for PureDetachedFuture<'a, F>
+where
+    F: FnMut(usize, Result<Value, NullBubble>),
+{
+    type Output = DetachedBatchOutcome;
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    #[expect(clippy::too_many_lines)]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        let ctx = this.ctx;
+        // Move `Polling` out before polling children so cancellation or unwind
+        // leaves `Done` and drops all remaining sibling futures immediately.
+        let mut state = std::mem::replace(&mut this.state, PureDetachedFutureState::Done);
+        match &mut state {
+            PureDetachedFutureState::Done => {
+                panic!("PureDetachedFuture polled after completion")
+            }
+            PureDetachedFutureState::Polling {
+                futs,
+                meta,
+                remaining,
+                on_item,
+            } => {
+                if ctx.is_cancelled() {
+                    return Poll::Ready(DetachedBatchOutcome::Cancelled);
+                }
+                let mut shared_path_buf: Option<ActivePathBuf<'a>> = None;
+                for (slot, item_meta) in futs.iter_mut().zip(meta.iter_mut()) {
+                    match slot {
+                        DetachedFutSlot::Done => {}
+                        DetachedFutSlot::Stage1(fut) => {
+                            let Poll::Ready(res) = fut.as_mut().poll(cx) else {
+                                continue;
+                            };
+                            *slot = DetachedFutSlot::Done;
+                            let stage1_ev = if ctx.is_cancelled() {
+                                DetachedStageEvent::CancelledObserved
+                            } else {
+                                DetachedStageEvent::Stage1Resolved
+                            };
+                            let (phase, action) = detached_stage_transition(
+                                DetachedStagePhase::AwaitingStage1,
+                                stage1_ev,
+                            );
+                            match action {
+                                DetachedStageAction::RunStage2Step => {}
+                                DetachedStageAction::AbortCancelled => {
+                                    return Poll::Ready(DetachedBatchOutcome::Cancelled);
+                                }
+                                DetachedStageAction::AwaitChildren
+                                | DetachedStageAction::FinalizeOk
+                                | DetachedStageAction::Invalid => {
+                                    unreachable!(
+                                        "AwaitingStage1 only yields RunStage2Step or AbortCancelled"
+                                    );
+                                }
+                            }
+
+                            match complete_detached_field_step(
+                                ctx,
+                                item_meta,
+                                res,
+                                &mut shared_path_buf,
+                            ) {
+                                StepResult::Ready(outcome) => {
+                                    let ev = if ctx.is_cancelled() {
+                                        DetachedStageEvent::CancelledObserved
+                                    } else {
+                                        DetachedStageEvent::Stage2AllSync
+                                    };
+                                    let (_next, action) = detached_stage_transition(phase, ev);
+                                    match action {
+                                        DetachedStageAction::FinalizeOk => {
+                                            let result_map =
+                                                std::mem::take(&mut item_meta.result_map);
+                                            let item_res = finish_detached_item_object(
+                                                result_map,
+                                                item_meta.bubbled,
+                                                item_meta.slot_idx,
+                                                outcome,
+                                            );
+                                            on_item(item_meta.list_idx, item_res);
+                                            *remaining -= 1;
+                                        }
+                                        DetachedStageAction::AbortCancelled => {
+                                            return Poll::Ready(DetachedBatchOutcome::Cancelled);
+                                        }
+                                        DetachedStageAction::RunStage2Step
+                                        | DetachedStageAction::AwaitChildren
+                                        | DetachedStageAction::Invalid => {
+                                            unreachable!(
+                                                "CompletingStage2/Ready only yields FinalizeOk or AbortCancelled"
+                                            );
+                                        }
+                                    }
+                                }
+                                StepResult::Pending(mut child_fut) => {
+                                    let ev = if ctx.is_cancelled() {
+                                        DetachedStageEvent::CancelledObserved
+                                    } else {
+                                        DetachedStageEvent::Stage2HasChildren
+                                    };
+                                    let (child_phase, action) =
+                                        detached_stage_transition(phase, ev);
+                                    match action {
+                                        DetachedStageAction::AwaitChildren => {}
+                                        DetachedStageAction::AbortCancelled => {
+                                            return Poll::Ready(DetachedBatchOutcome::Cancelled);
+                                        }
+                                        DetachedStageAction::RunStage2Step
+                                        | DetachedStageAction::FinalizeOk
+                                        | DetachedStageAction::Invalid => {
+                                            unreachable!(
+                                                "CompletingStage2/Pending only yields AwaitChildren or AbortCancelled"
+                                            );
+                                        }
+                                    }
+                                    // Poll the Stage 2 child future in this same poll pass so
+                                    // sibling DataLoader keys coalesce in Wave 2 and already-ready
+                                    // children finish without an extra poll round-trip.
+                                    match child_fut.as_mut().poll(cx) {
+                                        Poll::Ready(outcome) => {
+                                            let done_ev = if ctx.is_cancelled() {
+                                                DetachedStageEvent::CancelledObserved
+                                            } else {
+                                                DetachedStageEvent::Stage2ChildrenResolved
+                                            };
+                                            let (_final, action) =
+                                                detached_stage_transition(child_phase, done_ev);
+                                            match action {
+                                                DetachedStageAction::FinalizeOk => {
+                                                    let result_map =
+                                                        std::mem::take(&mut item_meta.result_map);
+                                                    let item_res = finish_detached_item_object(
+                                                        result_map,
+                                                        item_meta.bubbled,
+                                                        item_meta.slot_idx,
+                                                        outcome,
+                                                    );
+                                                    on_item(item_meta.list_idx, item_res);
+                                                    *remaining -= 1;
+                                                }
+                                                DetachedStageAction::AbortCancelled => {
+                                                    return Poll::Ready(
+                                                        DetachedBatchOutcome::Cancelled,
+                                                    );
+                                                }
+                                                DetachedStageAction::RunStage2Step
+                                                | DetachedStageAction::AwaitChildren
+                                                | DetachedStageAction::Invalid => {
+                                                    unreachable!(
+                                                        "AwaitingStage2Children only yields FinalizeOk or AbortCancelled"
+                                                    );
+                                                }
+                                            }
+                                        }
+                                        Poll::Pending => {
+                                            *slot = DetachedFutSlot::Stage2(child_fut);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        DetachedFutSlot::Stage2(fut) => {
+                            let Poll::Ready(outcome) = fut.as_mut().poll(cx) else {
+                                continue;
+                            };
+                            *slot = DetachedFutSlot::Done;
+                            let done_ev = if ctx.is_cancelled() {
+                                DetachedStageEvent::CancelledObserved
+                            } else {
+                                DetachedStageEvent::Stage2ChildrenResolved
+                            };
+                            let (_final, action) = detached_stage_transition(
+                                DetachedStagePhase::AwaitingStage2Children,
+                                done_ev,
+                            );
+                            match action {
+                                DetachedStageAction::FinalizeOk => {
+                                    let result_map = std::mem::take(&mut item_meta.result_map);
+                                    let item_res = finish_detached_item_object(
+                                        result_map,
+                                        item_meta.bubbled,
+                                        item_meta.slot_idx,
+                                        outcome,
+                                    );
+                                    on_item(item_meta.list_idx, item_res);
+                                    *remaining -= 1;
+                                }
+                                DetachedStageAction::AbortCancelled => {
+                                    return Poll::Ready(DetachedBatchOutcome::Cancelled);
+                                }
+                                DetachedStageAction::RunStage2Step
+                                | DetachedStageAction::AwaitChildren
+                                | DetachedStageAction::Invalid => {
+                                    unreachable!(
+                                        "AwaitingStage2Children only yields FinalizeOk or AbortCancelled"
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+
+                if *remaining > 0 {
+                    this.state = state;
+                    return Poll::Pending;
+                }
+            }
+        }
+        Poll::Ready(DetachedBatchOutcome::Completed)
+    }
+}
+
+/// Run a pure-detached batch of items through its explicit per-item two-stage
+/// lifecycle (`Stage 1 -> cancel guard -> Stage 2 complete_detached_field_step
+/// -> Stage 2 child`), invoking `on_item(list_idx, outcome)` as each item
+/// finishes.
 pub(super) async fn run_pure_detached_items<'a, F>(
     ctx: &'a ExecCtx<'a>,
-    detached_futs: JoinAll<DetachedResolveFut<'a>>,
-    mut detached_meta: Vec<PendingListDetached<'a>>,
-    mut on_item: F,
+    detached_futs: Vec<DetachedFutSlot<'a>>,
+    detached_meta: Vec<PendingListDetached<'a>>,
+    on_item: F,
 ) -> DetachedBatchOutcome
 where
     F: FnMut(usize, Result<Value, NullBubble>),
 {
-    let mut phase = DetachedStagePhase::AwaitingStage1;
-    let resolved = detached_futs.await;
-
-    let stage1_ev = if ctx.is_cancelled() {
-        DetachedStageEvent::CancelledObserved
-    } else {
-        DetachedStageEvent::Stage1Resolved
-    };
-    let (next_phase, action) = detached_stage_transition(phase, stage1_ev);
-    phase = next_phase;
-    match action {
-        DetachedStageAction::RunStage2Step => {}
-        DetachedStageAction::AbortCancelled => return DetachedBatchOutcome::Cancelled,
-        DetachedStageAction::AwaitChildren
-        | DetachedStageAction::FinalizeOk
-        | DetachedStageAction::Invalid => {
-            unreachable!("AwaitingStage1 only yields RunStage2Step or AbortCancelled");
-        }
+    debug_assert_eq!(detached_futs.len(), detached_meta.len());
+    let remaining = detached_futs.len();
+    PureDetachedFuture {
+        ctx,
+        state: PureDetachedFutureState::Polling {
+            futs: detached_futs,
+            meta: detached_meta,
+            remaining,
+            on_item,
+        },
     }
-
-    let total_detached = detached_meta.len();
-    let mut child_meta: Vec<(usize, OrderedMap<String, Value>, bool, usize)> = Vec::new();
-    let mut child_futs: JoinAll<ItemOutcomeFut<'a>> = JoinAll::empty();
-    let mut shared_path_buf: Option<ActivePathBuf<'a>> = None;
-
-    for (i, (meta, res)) in detached_meta.drain(..).zip(resolved).enumerate() {
-        if ctx.is_cancelled() {
-            let (_next_phase, cancel_action) =
-                detached_stage_transition(phase, DetachedStageEvent::CancelledObserved);
-            debug_assert_eq!(cancel_action, DetachedStageAction::AbortCancelled);
-            return DetachedBatchOutcome::Cancelled;
-        }
-        match complete_detached_field_step(ctx, &meta, res, &mut shared_path_buf) {
-            StepResult::Ready(outcome) => {
-                let item_res = finish_detached_item_object(
-                    meta.result_map,
-                    meta.bubbled,
-                    meta.slot_idx,
-                    outcome,
-                );
-                on_item(meta.list_idx, item_res);
-            }
-            StepResult::Pending(fut) => {
-                if child_futs.is_empty() && total_detached - i > 1 {
-                    child_meta.reserve(total_detached - i);
-                    child_futs.reserve(total_detached - i);
-                }
-                child_meta.push((meta.list_idx, meta.result_map, meta.bubbled, meta.slot_idx));
-                child_futs.push(fut);
-            }
-        }
-    }
-    drop(shared_path_buf);
-
-    let stage2_ev = if ctx.is_cancelled() {
-        DetachedStageEvent::CancelledObserved
-    } else if child_futs.is_empty() {
-        DetachedStageEvent::Stage2AllSync
-    } else {
-        DetachedStageEvent::Stage2HasChildren
-    };
-    let (next_phase, action) = detached_stage_transition(phase, stage2_ev);
-    phase = next_phase;
-    match action {
-        DetachedStageAction::FinalizeOk => return DetachedBatchOutcome::Completed,
-        DetachedStageAction::AbortCancelled => return DetachedBatchOutcome::Cancelled,
-        DetachedStageAction::AwaitChildren => {}
-        DetachedStageAction::RunStage2Step | DetachedStageAction::Invalid => {
-            unreachable!("CompletingStage2 yields FinalizeOk, AwaitChildren, or AbortCancelled");
-        }
-    }
-
-    let child_outcomes = child_futs.await;
-    let done_ev = if ctx.is_cancelled() {
-        DetachedStageEvent::CancelledObserved
-    } else {
-        DetachedStageEvent::Stage2ChildrenResolved
-    };
-    let (_final_phase, done_action) = detached_stage_transition(phase, done_ev);
-    match done_action {
-        DetachedStageAction::FinalizeOk => {}
-        DetachedStageAction::AbortCancelled => return DetachedBatchOutcome::Cancelled,
-        DetachedStageAction::RunStage2Step
-        | DetachedStageAction::AwaitChildren
-        | DetachedStageAction::Invalid => {
-            unreachable!("AwaitingStage2Children yields FinalizeOk or AbortCancelled");
-        }
-    }
-
-    for ((list_idx, result_map, item_bubbled, slot_idx), outcome) in
-        child_meta.into_iter().zip(child_outcomes)
-    {
-        let item_res = finish_detached_item_object(result_map, item_bubbled, slot_idx, outcome);
-        on_item(list_idx, item_res);
-    }
-    DetachedBatchOutcome::Completed
+    .await
 }
 
 /// Merge detached items and multi-pending items into a single list-index-ordered
@@ -2345,7 +2516,7 @@ where
 #[inline(never)]
 pub(super) fn merge_detached_and_pending_in_index_order<'a>(
     ctx: &'a ExecCtx<'a>,
-    detached_futs: JoinAll<DetachedResolveFut<'a>>,
+    detached_futs: Vec<DetachedFutSlot<'a>>,
     detached_meta: Vec<PendingListDetached<'a>>,
     pending_slots: Vec<usize>,
     pending_futs: Vec<BoxFuture<'a, Result<Value, NullBubble>>>,
@@ -2354,10 +2525,7 @@ pub(super) fn merge_detached_and_pending_in_index_order<'a>(
     let mut merged_slots = Vec::with_capacity(total);
     let mut merged_futs: JoinAll<ItemOutcomeFut<'a>> = JoinAll::with_capacity(total);
 
-    let mut det_iter = detached_meta
-        .into_iter()
-        .zip(detached_futs.into_futures())
-        .peekable();
+    let mut det_iter = detached_meta.into_iter().zip(detached_futs).peekable();
     let mut pen_iter = pending_slots.into_iter().zip(pending_futs).peekable();
 
     while det_iter.peek().is_some() || pen_iter.peek().is_some() {
@@ -2367,7 +2535,12 @@ pub(super) fn merge_detached_and_pending_in_index_order<'a>(
             (None, _) => false,
         };
         if take_det {
-            let (meta, fut) = det_iter.next().expect("peeked Some");
+            let (meta, slot) = det_iter.next().expect("peeked Some");
+            let DetachedFutSlot::Stage1(fut) = slot else {
+                unreachable!(
+                    "merge_detached_and_pending_in_index_order only receives Stage1 slots"
+                );
+            };
             merged_slots.push(meta.list_idx);
             merged_futs.push(Box::pin(run_single_detached_item(ctx, meta, fut)));
         } else {

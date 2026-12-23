@@ -122,3 +122,92 @@ async fn divergence_2_general_path_orders_item_errors_like_execute() {
     request.root_value = Value::from_json(root).unwrap();
     assert_eq!(execute(&schema, request).await.to_json_string(), expected);
 }
+
+/// Divergence 3: `run_pure_detached_items` awaited ALL Stage-1 detached
+/// resolver futures before running Stage-2 `complete_detached_field_step` on
+/// any of them, delaying earlier-resolving items' errors (and Stage-2 child
+/// work) until the slowest item in the batch finished. The general incremental
+/// executor (`complete_delegated_items`), multi-pending lists, mixed detached
+/// lists, `@defer` spine lists, and sibling async fields all complete each
+/// item as soon as its own Stage-1 future resolves.
+#[test]
+fn divergence_3_detached_stream_items_match_general_completion_order() {
+    use crate::harness::{Case, Kind, Mode, check, run, wire};
+
+    let b = SchemaBuilder::new()
+        .add_sdl(
+            r"
+            type O1 { f0: [ID]! }
+            type Query {
+                f15: [O1]
+                other: [ID]!
+            }
+            ",
+        )
+        .incremental_delivery(true);
+    let b = wire(b, "O1", "f0", Kind::Async);
+    let schema = wire(b, "Query", "other", Kind::Async).build().unwrap();
+
+    // 1. Exact minimised case from `ARTEMIS_INCR_DIFF_SEED=0x2222bbcc`:
+    //    item 0 resolves at tick 2, item 1 resolves at tick 0, both fail with
+    //    non-null error on `O1.f0`.
+    let minimised = Case::new(
+        r#"query Q($no: Boolean!, $cnt: Int!) { ... on Query { a14: f15 @stream(initialCount: $cnt, label: "L4") @skip(if: $no) { a15: f0 } } }"#,
+        r#"{"f15":[{"f0":{"$at":2}},{}]}"#,
+    )
+    .var("no", Value::Boolean(false))
+    .var("cnt", Value::Int(2));
+    let taken = check(&schema, &minimised);
+    assert!(taken.get(FastPath::CompiledItems) > 0);
+    // Pin completion order on `Mode::Eager`: item 1 (tick 0) before item 0 (tick 2).
+    let (eager_fast, _) = run(&schema, &minimised, false, Mode::Eager, None);
+    let first_json = eager_fast.payloads.unwrap()[0]
+        .lines()
+        .next()
+        .unwrap()
+        .to_owned();
+    let idx_1 = first_json.find(r#"["a14",1,"a15"]"#).unwrap();
+    let idx_0 = first_json.find(r#"["a14",0,"a15"]"#).unwrap();
+    assert!(
+        idx_1 < idx_0,
+        "expected item 1 (tick 0) before item 0 (tick 2): {first_json}"
+    );
+
+    // 2. Sibling field failing at tick 1 between item 1 (tick 0) and item 0
+    //    (tick 2), reproducing the unminimised `0x2222bbcc` interleaving.
+    let interleaved = Case::new(
+        r#"query Q($cnt: Int!) { other a14: f15 @stream(initialCount: $cnt, label: "L4") { a15: f0 } }"#,
+        r#"{"other":{"$at":1},"f15":[{"f0":{"$at":2}},{}]}"#,
+    )
+    .var("cnt", Value::Int(2));
+    let taken = check(&schema, &interleaved);
+    assert!(taken.get(FastPath::CompiledItems) > 0);
+
+    // 3. Nearby matrix: `initialCount` 0, 1, and 2 across:
+    //    - item 0 slower than item 1, both failing
+    //    - item 1 slower than item 0, both failing
+    //    - item 0 failing while item 1 succeeds (either resolution order)
+    //    - item 0 succeeding while item 1 fails (either resolution order)
+    //    - both succeeding (either resolution order)
+    let roots = [
+        r#"{"f15":[{"f0":{"$at":2}},{}]}"#,
+        r#"{"f15":[{},{"f0":{"$at":2}}]}"#,
+        r#"{"f15":[{"f0":{"$at":2}},{"f0":{"$at":0,"$v":["ok"]}}]}"#,
+        r#"{"f15":[{"f0":{"$at":0}},{"f0":{"$at":2,"$v":["ok"]}}]}"#,
+        r#"{"f15":[{"f0":{"$at":2,"$v":["ok"]}},{"f0":{"$at":0}}]}"#,
+        r#"{"f15":[{"f0":{"$at":0,"$v":["ok"]}},{"f0":{"$at":2}}]}"#,
+        r#"{"f15":[{"f0":{"$at":2,"$v":["a"]}},{"f0":{"$at":0,"$v":["b"]}}]}"#,
+    ];
+    let query =
+        r#"query Q($cnt: Int!) { a14: f15 @stream(initialCount: $cnt, label: "L4") { a15: f0 } }"#;
+    for cnt in [0, 1, 2] {
+        for root in roots {
+            let case = Case::new(query, root).var("cnt", Value::Int(cnt));
+            let taken = check(&schema, &case);
+            assert!(
+                taken.get(FastPath::CompiledItems) > 0,
+                "expected CompiledItems fast path for cnt={cnt} root={root}"
+            );
+        }
+    }
+}
