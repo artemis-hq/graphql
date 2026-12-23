@@ -8,6 +8,7 @@ use artemis_core::{FieldDef, OrderedMap, Schema, TypeDef, Value};
 use artemis_parser as ast;
 
 use crate::error::{Diagnostic, DiagnosticCode};
+use crate::metadata::EntityType;
 
 /// A parsed field set such as `"sku variation { id }"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -121,7 +122,8 @@ impl FieldSet {
     ///
     /// `is_external(parent, field)` decides whether a field counts as
     /// `@external`; when `require_external` is set (federation v2 `@requires`
-    /// and `@provides`), every top-level field must be external.
+    /// and `@provides`), every top-level field must be external (without entity
+    /// `@key` traversal metadata).
     pub fn validate(
         &self,
         schema: &Schema,
@@ -138,6 +140,7 @@ impl FieldSet {
             usage,
             require_external,
             is_external,
+            None,
             &context,
             &mut out,
         );
@@ -172,11 +175,12 @@ impl FieldSet {
         let v = Validator {
             schema,
             usage,
-            require_external,
             is_external,
+            entities: None,
             context,
             source,
         };
+        let ext = ExternalCheck::initial(usage, require_external);
         let bytes = source.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
@@ -191,7 +195,7 @@ impl FieldSet {
             while i < bytes.len() && (bytes[i] == b'_' || bytes[i].is_ascii_alphanumeric()) {
                 i += 1;
             }
-            v.field(parent, &source[start..i], false, &[], 0, out);
+            v.field(parent, &source[start..i], false, &[], ext, out);
         }
         true
     }
@@ -204,6 +208,7 @@ impl FieldSet {
         usage: FieldSetUsage,
         require_external: bool,
         is_external: &dyn Fn(&TypeDef, &FieldDef) -> bool,
+        entities: Option<&OrderedMap<String, EntityType>>,
         context: &dyn fmt::Display,
         out: &mut Vec<Diagnostic>,
     ) {
@@ -217,12 +222,13 @@ impl FieldSet {
         let v = Validator {
             schema,
             usage,
-            require_external,
             is_external,
+            entities,
             context,
             source: &self.source,
         };
-        v.selections(parent, &self.selections, 0, out);
+        let ext = ExternalCheck::initial(usage, require_external);
+        v.selections(parent, &self.selections, ext, out);
     }
 
     /// Project `value` (typically an entity representation) onto this field
@@ -411,16 +417,202 @@ fn project(selections: &[FieldSetSelection], v: &Value) -> Option<Value> {
     }
 }
 
+/// State machine tracking whether the current selection path must still reach
+/// an `@external` field.
+///
+/// # States
+/// - `NotRequired`: `@key` field sets or federation v1 (`require_external == false`).
+/// - `ProvidesTopLevel`: federation v2 `@provides` at depth 0; top-level fields
+///   must be `@external`, and descendants transition to `Satisfied`.
+/// - `RequiresPending`: federation v2 `@requires` before encountering an
+///   `@external` field, carrying active inherited composite `@key` sub-selection
+///   slices for the current parent type.
+/// - `Satisfied`: the `@external` check is already satisfied (or a missing-`@external`
+///   diagnostic was already emitted on an ancestor composite field). Descendants
+///   still validate field existence, arguments, and selection shape without
+///   emitting duplicate missing-`@external` diagnostics.
+///
+/// # Events
+/// - [`FieldExternalEvent::External`]: the field (or its enclosing object) is `@external`,
+///   or it is a composite interface field with an `@external` implementation.
+/// - [`FieldExternalEvent::CompositeKeyPath`]: not `@external`, composite target
+///   whose sub-selections include a field other than `__typename`, and matched at
+///   least one composite `@key` path.
+/// - [`FieldExternalEvent::Local`]: not `@external` and not a traversable composite
+///   `@key` path.
+/// - [`FieldExternalEvent::EnterFragment`]: an inline fragment was entered; it selects
+///   on the same object, so every state is kept and no diagnostic is emitted.
+///
+/// # Invariants
+/// - `NotRequired` and `Satisfied` are absorbing states and never emit diagnostics.
+/// - `ProvidesTopLevel` always transitions to `Satisfied` after a depth-0 field, preserving
+///   depth-0-only `@provides` validation.
+/// - `RequiresPending` remains pending only along non-`@external` composite `@key`
+///   paths; every other field transitions to `Satisfied` (emitting
+///   [`DiagnosticCode::RequiresFieldsMissingExternal`] when non-`@external`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExternalCheck<'k, 'a> {
+    /// `@key` or federation v1: `@external` is never required.
+    NotRequired,
+    /// Federation v2 `@provides` at depth 0.
+    ProvidesTopLevel,
+    /// Federation v2 `@requires` awaiting an `@external` field along active `@key` paths.
+    RequiresPending {
+        /// Inherited `@key` sub-selection slices active at the current parent type.
+        key_paths: &'k [&'a [FieldSetSelection]],
+    },
+    /// Requirement satisfied or missing-`@external` already reported on an ancestor.
+    Satisfied,
+}
+
+/// Event describing how the current field (or inline fragment) relates to `@external` and `@key`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FieldExternalEvent<'next, 'a> {
+    /// The field, its enclosing object type, or (for a composite interface field) one of
+    /// its implementations is marked `@external`.
+    External,
+    /// Non-`@external` composite field selecting more than `__typename` and matching a `@key` path.
+    CompositeKeyPath(&'next [&'a [FieldSetSelection]]),
+    /// Non-`@external` field that cannot continue along a composite `@key` path.
+    Local,
+    /// Inline fragment, with the `@key` paths that apply inside it.
+    EnterFragment(&'next [&'a [FieldSetSelection]]),
+}
+
+/// Output effect of one [`ExternalCheck::transition`] step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExternalCheckEffect {
+    /// No missing-`@external` diagnostic should be emitted.
+    Ok,
+    /// Emit a missing-`@external` diagnostic with this code.
+    EmitMissingExternal(DiagnosticCode),
+}
+
+impl<'a> ExternalCheck<'_, 'a> {
+    /// Compute the initial [`ExternalCheck`] state for a field set validation run.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    const fn initial(usage: FieldSetUsage, require_external: bool) -> ExternalCheck<'static, 'a> {
+        if !require_external {
+            return ExternalCheck::NotRequired;
+        }
+        match usage {
+            FieldSetUsage::Key => ExternalCheck::NotRequired,
+            FieldSetUsage::Requires => ExternalCheck::RequiresPending { key_paths: &[] },
+            FieldSetUsage::Provides => ExternalCheck::ProvidesTopLevel,
+        }
+    }
+
+    /// Pure transition table advancing [`ExternalCheck`] for one field.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn transition<'next>(
+        self,
+        event: FieldExternalEvent<'next, 'a>,
+    ) -> (ExternalCheck<'next, 'a>, ExternalCheckEffect) {
+        match self {
+            Self::NotRequired => match event {
+                FieldExternalEvent::External
+                | FieldExternalEvent::CompositeKeyPath(_)
+                | FieldExternalEvent::Local
+                | FieldExternalEvent::EnterFragment(_) => {
+                    (ExternalCheck::NotRequired, ExternalCheckEffect::Ok)
+                }
+            },
+            Self::Satisfied => match event {
+                FieldExternalEvent::External
+                | FieldExternalEvent::CompositeKeyPath(_)
+                | FieldExternalEvent::Local
+                | FieldExternalEvent::EnterFragment(_) => {
+                    (ExternalCheck::Satisfied, ExternalCheckEffect::Ok)
+                }
+            },
+            Self::ProvidesTopLevel => match event {
+                FieldExternalEvent::External => (ExternalCheck::Satisfied, ExternalCheckEffect::Ok),
+                FieldExternalEvent::CompositeKeyPath(_) | FieldExternalEvent::Local => (
+                    ExternalCheck::Satisfied,
+                    ExternalCheckEffect::EmitMissingExternal(
+                        DiagnosticCode::ProvidesFieldsMissingExternal,
+                    ),
+                ),
+                FieldExternalEvent::EnterFragment(_) => {
+                    (ExternalCheck::ProvidesTopLevel, ExternalCheckEffect::Ok)
+                }
+            },
+            Self::RequiresPending { key_paths: _ } => match event {
+                FieldExternalEvent::External => (ExternalCheck::Satisfied, ExternalCheckEffect::Ok),
+                FieldExternalEvent::CompositeKeyPath(next)
+                | FieldExternalEvent::EnterFragment(next) => (
+                    ExternalCheck::RequiresPending { key_paths: next },
+                    ExternalCheckEffect::Ok,
+                ),
+                FieldExternalEvent::Local => (
+                    ExternalCheck::Satisfied,
+                    ExternalCheckEffect::EmitMissingExternal(
+                        DiagnosticCode::RequiresFieldsMissingExternal,
+                    ),
+                ),
+            },
+        }
+    }
+}
+
+/// Collect sub-selection slices for every composite field named `field_name` in
+/// `key_selections`, looking through overlapping inline fragments without
+/// short-circuiting so all matching key branches are preserved.
+#[deny(clippy::wildcard_enum_match_arm)]
+fn collect_key_sub_selections<'a>(
+    schema: &Schema,
+    parent: &TypeDef,
+    key_selections: &'a [FieldSetSelection],
+    field_name: &str,
+    out: &mut Vec<&'a [FieldSetSelection]>,
+) -> bool {
+    let mut matched = false;
+    for sel in key_selections {
+        match sel {
+            FieldSetSelection::Field {
+                name, selections, ..
+            } => {
+                if name == field_name && !selections.is_empty() {
+                    out.push(selections.as_slice());
+                    matched = true;
+                }
+            }
+            FieldSetSelection::InlineFragment {
+                type_condition,
+                selections,
+            } => {
+                let overlaps = type_condition
+                    .as_deref()
+                    .is_none_or(|cond| schema.types_overlap(parent.name(), cond));
+                if overlaps {
+                    matched |=
+                        collect_key_sub_selections(schema, parent, selections, field_name, out);
+                }
+            }
+        }
+    }
+    matched
+}
+
+/// `true` if `selections` include a field other than `__typename`, looking
+/// through inline fragments.
+fn selects_field(selections: &[FieldSetSelection]) -> bool {
+    selections.iter().any(|sel| match sel {
+        FieldSetSelection::Field { name, .. } => name != "__typename",
+        FieldSetSelection::InlineFragment { selections, .. } => selects_field(selections),
+    })
+}
+
 struct Validator<'a> {
     schema: &'a Schema,
     usage: FieldSetUsage,
-    require_external: bool,
     is_external: &'a dyn Fn(&TypeDef, &FieldDef) -> bool,
+    entities: Option<&'a OrderedMap<String, EntityType>>,
     context: &'a dyn fmt::Display,
     source: &'a str,
 }
 
-impl Validator<'_> {
+impl<'a> Validator<'a> {
     fn err(&self, out: &mut Vec<Diagnostic>, code: DiagnosticCode, msg: impl fmt::Display) {
         out.push(Diagnostic::new(
             code,
@@ -433,11 +625,121 @@ impl Validator<'_> {
         ));
     }
 
+    fn collect_composite_key_paths(
+        &self,
+        parent: &TypeDef,
+        field_name: &str,
+        key_paths: &[&'a [FieldSetSelection]],
+        next_key_paths: &mut Vec<&'a [FieldSetSelection]>,
+    ) -> bool {
+        let mut matched = false;
+        for &path in key_paths {
+            matched |=
+                collect_key_sub_selections(self.schema, parent, path, field_name, next_key_paths);
+        }
+        if let Some(entity) = self.entities.and_then(|e| e.get(parent.name())) {
+            for key in &entity.keys {
+                matched |= collect_key_sub_selections(
+                    self.schema,
+                    parent,
+                    key.fields.selections(),
+                    field_name,
+                    next_key_paths,
+                );
+            }
+        }
+        matched
+    }
+
+    /// `true` if `parent` is an interface and one of its object types marks
+    /// `field_name` as `@external`. `@external` is not allowed on interface
+    /// fields, so this is how a path through one can reach an external field.
+    fn has_external_implementation(&self, parent: &TypeDef, field_name: &str) -> bool {
+        parent.is_abstract_type()
+            && self
+                .schema
+                .possible_types(parent.name())
+                .iter()
+                .filter_map(|name| self.schema.type_def(name))
+                .any(|ty| {
+                    ty.fields()
+                        .and_then(|fields| fields.get(field_name))
+                        .is_some_and(|field| (self.is_external)(ty, field))
+                })
+    }
+
+    /// Classify entering an inline fragment on `target` inside `parent`.
+    ///
+    /// The fragment selects on the same object, so the `@key`s of `parent` keep
+    /// applying even when `target` is an interface without them.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn classify_fragment_event<'next>(
+        &self,
+        ext: ExternalCheck<'next, 'a>,
+        parent: &TypeDef,
+        target: &TypeDef,
+        fragment_key_paths: &'next mut Vec<&'a [FieldSetSelection]>,
+    ) -> FieldExternalEvent<'next, 'a> {
+        match ext {
+            ExternalCheck::NotRequired
+            | ExternalCheck::ProvidesTopLevel
+            | ExternalCheck::Satisfied => FieldExternalEvent::EnterFragment(&[]),
+            ExternalCheck::RequiresPending { key_paths } => {
+                if parent.name() == target.name() {
+                    return FieldExternalEvent::EnterFragment(key_paths);
+                }
+                let Some(entity) = self.entities.and_then(|e| e.get(parent.name())) else {
+                    return FieldExternalEvent::EnterFragment(key_paths);
+                };
+                fragment_key_paths.extend_from_slice(key_paths);
+                fragment_key_paths.extend(entity.keys.iter().map(|key| key.fields.selections()));
+                FieldExternalEvent::EnterFragment(fragment_key_paths.as_slice())
+            }
+        }
+    }
+
+    /// Classify `field`; `sub_selections` is empty unless its type is composite.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn classify_external_event<'next>(
+        &self,
+        ext: ExternalCheck<'_, 'a>,
+        parent: &TypeDef,
+        name: &str,
+        field: &FieldDef,
+        sub_selections: &[FieldSetSelection],
+        next_key_paths: &'next mut Vec<&'a [FieldSetSelection]>,
+    ) -> FieldExternalEvent<'next, 'a> {
+        match ext {
+            ExternalCheck::NotRequired | ExternalCheck::Satisfied => FieldExternalEvent::Local,
+            ExternalCheck::ProvidesTopLevel => {
+                if (self.is_external)(parent, field) {
+                    FieldExternalEvent::External
+                } else {
+                    FieldExternalEvent::Local
+                }
+            }
+            ExternalCheck::RequiresPending { key_paths } => {
+                if (self.is_external)(parent, field)
+                    || (!sub_selections.is_empty()
+                        && self.has_external_implementation(parent, name))
+                {
+                    FieldExternalEvent::External
+                } else if selects_field(sub_selections)
+                    && self.collect_composite_key_paths(parent, name, key_paths, next_key_paths)
+                {
+                    FieldExternalEvent::CompositeKeyPath(next_key_paths.as_slice())
+                } else {
+                    FieldExternalEvent::Local
+                }
+            }
+        }
+    }
+
     fn selections(
         &self,
         parent: &TypeDef,
         selections: &[FieldSetSelection],
-        depth: usize,
+        ext: ExternalCheck<'_, 'a>,
         out: &mut Vec<Diagnostic>,
     ) {
         for sel in selections {
@@ -446,7 +748,7 @@ impl Validator<'_> {
                     name,
                     has_arguments,
                     selections,
-                } => self.field(parent, name, *has_arguments, selections, depth, out),
+                } => self.field(parent, name, *has_arguments, selections, ext, out),
                 FieldSetSelection::InlineFragment {
                     type_condition,
                     selections,
@@ -478,7 +780,12 @@ impl Validator<'_> {
                             }
                         },
                     };
-                    self.selections(target, selections, depth, out);
+                    let mut fragment_key_paths = Vec::new();
+                    let event =
+                        self.classify_fragment_event(ext, parent, target, &mut fragment_key_paths);
+                    let (fragment_ext, effect) = ext.transition(event);
+                    debug_assert_eq!(effect, ExternalCheckEffect::Ok);
+                    self.selections(target, selections, fragment_ext, out);
                 }
             }
         }
@@ -491,7 +798,7 @@ impl Validator<'_> {
         name: &str,
         has_arguments: bool,
         selections: &[FieldSetSelection],
-        depth: usize,
+        ext: ExternalCheck<'_, 'a>,
         out: &mut Vec<Diagnostic>,
     ) {
         let invalid = self.usage.invalid_code();
@@ -515,7 +822,7 @@ impl Validator<'_> {
         if has_arguments {
             let code = match self.usage {
                 FieldSetUsage::Key => DiagnosticCode::KeyFieldsHasArgs,
-                _ => invalid,
+                FieldSetUsage::Requires | FieldSetUsage::Provides => invalid,
             };
             self.err(
                 out,
@@ -535,24 +842,38 @@ impl Validator<'_> {
                 ),
             );
         }
-        if depth == 0 && self.require_external && !(self.is_external)(parent, field) {
-            let code = match self.usage {
-                FieldSetUsage::Requires => DiagnosticCode::RequiresFieldsMissingExternal,
-                FieldSetUsage::Provides => DiagnosticCode::ProvidesFieldsMissingExternal,
-                FieldSetUsage::Key => invalid,
-            };
-            self.err(
-                out,
-                code,
-                format_args!(
-                    "field \"{}.{name}\" should not be part of a @{} since it is already \
-                     provided by this subgraph (it is not marked @external)",
-                    parent.name(),
-                    self.usage.directive()
-                ),
-            );
+        let target = self.schema.type_def(field.ty.type_name());
+        let sub_selections = if target.is_some_and(TypeDef::is_composite_type) {
+            selections
+        } else {
+            &[]
+        };
+        let mut next_key_paths = Vec::new();
+        let event = self.classify_external_event(
+            ext,
+            parent,
+            name,
+            field,
+            sub_selections,
+            &mut next_key_paths,
+        );
+        let (child_ext, effect) = ext.transition(event);
+        match effect {
+            ExternalCheckEffect::Ok => {}
+            ExternalCheckEffect::EmitMissingExternal(code) => {
+                self.err(
+                    out,
+                    code,
+                    format_args!(
+                        "field \"{}.{name}\" should not be part of a @{} since it is already \
+                         provided by this subgraph (it is not marked @external)",
+                        parent.name(),
+                        self.usage.directive()
+                    ),
+                );
+            }
         }
-        let Some(target) = self.schema.type_def(field.ty.type_name()) else {
+        let Some(target) = target else {
             return;
         };
         if self.usage == FieldSetUsage::Key && target.is_abstract_type() {
@@ -582,7 +903,7 @@ impl Validator<'_> {
                     ),
                 );
             } else {
-                self.selections(target, selections, depth + 1, out);
+                self.selections(target, selections, child_ext, out);
             }
         } else if !selections.is_empty() {
             self.err(
@@ -595,5 +916,128 @@ impl Validator<'_> {
                 ),
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        DiagnosticCode, ExternalCheck, ExternalCheckEffect, FieldExternalEvent, FieldSetSelection,
+        FieldSetUsage,
+    };
+
+    #[test]
+    fn external_check_initial_states() {
+        assert_eq!(
+            ExternalCheck::initial(FieldSetUsage::Key, false),
+            ExternalCheck::NotRequired
+        );
+        assert_eq!(
+            ExternalCheck::initial(FieldSetUsage::Key, true),
+            ExternalCheck::NotRequired
+        );
+        assert_eq!(
+            ExternalCheck::initial(FieldSetUsage::Requires, false),
+            ExternalCheck::NotRequired
+        );
+        assert_eq!(
+            ExternalCheck::initial(FieldSetUsage::Provides, false),
+            ExternalCheck::NotRequired
+        );
+        assert_eq!(
+            ExternalCheck::initial(FieldSetUsage::Requires, true),
+            ExternalCheck::RequiresPending { key_paths: &[] }
+        );
+        assert_eq!(
+            ExternalCheck::initial(FieldSetUsage::Provides, true),
+            ExternalCheck::ProvidesTopLevel
+        );
+    }
+
+    #[test]
+    fn external_check_transition_table() {
+        let leaf = [FieldSetSelection::Field {
+            name: "id".to_owned(),
+            has_arguments: false,
+            selections: Vec::new(),
+        }];
+        let next_paths: [&[FieldSetSelection]; 1] = [leaf.as_slice()];
+
+        let events = [
+            FieldExternalEvent::External,
+            FieldExternalEvent::CompositeKeyPath(&next_paths),
+            FieldExternalEvent::Local,
+            FieldExternalEvent::EnterFragment(&next_paths),
+        ];
+
+        for event in events {
+            assert_eq!(
+                ExternalCheck::NotRequired.transition(event),
+                (ExternalCheck::NotRequired, ExternalCheckEffect::Ok)
+            );
+            assert_eq!(
+                ExternalCheck::Satisfied.transition(event),
+                (ExternalCheck::Satisfied, ExternalCheckEffect::Ok)
+            );
+        }
+
+        assert_eq!(
+            ExternalCheck::ProvidesTopLevel.transition(FieldExternalEvent::External),
+            (ExternalCheck::Satisfied, ExternalCheckEffect::Ok)
+        );
+        assert_eq!(
+            ExternalCheck::ProvidesTopLevel
+                .transition(FieldExternalEvent::CompositeKeyPath(&next_paths)),
+            (
+                ExternalCheck::Satisfied,
+                ExternalCheckEffect::EmitMissingExternal(
+                    DiagnosticCode::ProvidesFieldsMissingExternal
+                )
+            )
+        );
+        assert_eq!(
+            ExternalCheck::ProvidesTopLevel.transition(FieldExternalEvent::Local),
+            (
+                ExternalCheck::Satisfied,
+                ExternalCheckEffect::EmitMissingExternal(
+                    DiagnosticCode::ProvidesFieldsMissingExternal
+                )
+            )
+        );
+
+        assert_eq!(
+            ExternalCheck::ProvidesTopLevel
+                .transition(FieldExternalEvent::EnterFragment(&next_paths)),
+            (ExternalCheck::ProvidesTopLevel, ExternalCheckEffect::Ok)
+        );
+
+        let pending = ExternalCheck::RequiresPending { key_paths: &[] };
+        assert_eq!(
+            pending.transition(FieldExternalEvent::External),
+            (ExternalCheck::Satisfied, ExternalCheckEffect::Ok)
+        );
+        for event in [
+            FieldExternalEvent::CompositeKeyPath(&next_paths),
+            FieldExternalEvent::EnterFragment(&next_paths),
+        ] {
+            assert_eq!(
+                pending.transition(event),
+                (
+                    ExternalCheck::RequiresPending {
+                        key_paths: &next_paths
+                    },
+                    ExternalCheckEffect::Ok
+                )
+            );
+        }
+        assert_eq!(
+            pending.transition(FieldExternalEvent::Local),
+            (
+                ExternalCheck::Satisfied,
+                ExternalCheckEffect::EmitMissingExternal(
+                    DiagnosticCode::RequiresFieldsMissingExternal
+                )
+            )
+        );
     }
 }

@@ -5,13 +5,15 @@
 use std::collections::HashSet;
 use std::fmt;
 
-use artemis_core::{AppliedDirective, FieldDef, Schema, TypeDef, Value, is_introspection_type};
+use artemis_core::{
+    AppliedDirective, FieldDef, OrderedMap, Schema, TypeDef, Value, is_introspection_type,
+};
 use artemis_parser as ast;
 
 use crate::error::{Diagnostic, DiagnosticCode};
 use crate::field_set::{FieldSet, FieldSetUsage};
 use crate::link::LINK_SPEC_IDENTITY;
-use crate::metadata::SubgraphMetadata;
+use crate::metadata::{EntityType, SubgraphMetadata};
 use crate::spec::{FEDERATION_SPEC_IDENTITY, FederationDirective};
 use crate::transform::FnvBuildHasher;
 
@@ -61,6 +63,7 @@ pub(crate) fn validate_subgraph(schema: &Schema, metadata: &SubgraphMetadata) ->
                 FieldSetUsage::Key,
                 false,
                 &is_external,
+                None,
                 &ctx,
                 &mut out,
             );
@@ -92,6 +95,7 @@ pub(crate) fn validate_subgraph(schema: &Schema, metadata: &SubgraphMetadata) ->
                     usage,
                     fed2,
                     &is_external,
+                    &metadata.entities,
                     &mut out,
                 );
             }
@@ -114,6 +118,7 @@ fn validate_field_set_directive(
     usage: FieldSetUsage,
     fed2: bool,
     is_external: &dyn Fn(&TypeDef, &FieldDef) -> bool,
+    entities: &OrderedMap<String, EntityType>,
     out: &mut Vec<Diagnostic>,
 ) {
     let ctx = FieldSetContext::Field(type_name, field_name);
@@ -174,7 +179,16 @@ fn validate_field_set_directive(
             return;
         }
     };
-    fs.validate_into(schema, target, usage, fed2, is_external, &ctx, out);
+    fs.validate_into(
+        schema,
+        target,
+        usage,
+        fed2,
+        is_external,
+        Some(entities),
+        &ctx,
+        out,
+    );
 }
 
 const fn invalid_code(usage: FieldSetUsage) -> DiagnosticCode {
