@@ -915,4 +915,12 @@ impl FieldResolver for EventValue {
     fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
         Some(ResolveFuture::ready_value(Ok(ctx.parent.clone())))
     }
+
+    #[inline]
+    fn resolve_detached_borrowed<'a>(
+        &'a self,
+        ctx: ResolveContext<'_>,
+    ) -> Option<ResolveFuture<'a>> {
+        Some(ResolveFuture::ready_value(Ok(ctx.parent.clone())))
+    }
 }

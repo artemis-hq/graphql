@@ -28,13 +28,14 @@
 //! | Active instrumentation                    | no        |
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use artemis_parser as ast;
 
 use crate::coerce::{serialize_leaf_value, serialize_leaf_value_owned};
 use crate::error::{GraphQLError, PathSegment, SourceLocation};
 use crate::executor::{ExecutionResponse, collect_fields};
-use crate::map::OrderedMap;
+use crate::map::{INDEX_THRESHOLD, OrderedMap, PROJECTED_INLINE_CAP, fast_str_eq};
 use crate::resolver::{FieldEntry, RequestData, ResolverRegistry};
 use crate::subscription::EventScope;
 use crate::types::{FieldDef, ObjectType, Schema, TypeDef, TypeRef, is_introspection_type};
@@ -212,17 +213,57 @@ impl LeafPlan {
     }
 }
 
+/// Bit-packed compile-time properties of a [`SubPlanObject`].
+#[derive(Clone, Copy)]
+struct SubPlanObjectFlags(u8);
+
+impl SubPlanObjectFlags {
+    /// Every non-`__typename` field selects a distinct `field_idx`.
+    const UNIQUE_FIELDS: u8 = 1 << 0;
+    /// At least one field has an alias (prevents in-place key reuse).
+    const ANY_ALIAS: u8 = 1 << 1;
+    /// At least one field is `__typename`.
+    const HAS_TYPENAME: u8 = 1 << 2;
+    /// Every selected field is a leaf scalar/enum (no nested objects, lists, or `__typename`).
+    const ALL_LEAVES: u8 = 1 << 3;
+
+    const EMPTY: Self = Self(0);
+
+    #[inline]
+    const fn with(self, flag: u8, enabled: bool) -> Self {
+        if enabled {
+            Self(self.0 | flag)
+        } else {
+            Self(self.0 & !flag)
+        }
+    }
+
+    #[inline]
+    const fn unique_fields(self) -> bool {
+        (self.0 & Self::UNIQUE_FIELDS) != 0
+    }
+
+    #[inline]
+    const fn any_alias(self) -> bool {
+        (self.0 & Self::ANY_ALIAS) != 0
+    }
+
+    #[inline]
+    const fn has_typename(self) -> bool {
+        (self.0 & Self::HAS_TYPENAME) != 0
+    }
+
+    #[inline]
+    const fn all_leaves(self) -> bool {
+        (self.0 & Self::ALL_LEAVES) != 0
+    }
+}
+
 /// Precompiled selection set for a concrete GraphQL [`ObjectType`].
 struct SubPlanObject {
     type_idx: u32,
     fields: Box<[SubPlanField]>,
-    /// `true` when every non-`__typename` field selects a distinct `field_idx`
-    /// (safe to consume an owned `Value::Object` in-place or by draining).
-    unique_fields: bool,
-    /// `true` if any field has an alias (prevents in-place key reuse).
-    any_alias: bool,
-    /// `true` if any field is `__typename`.
-    has_typename: bool,
+    flags: SubPlanObjectFlags,
 }
 
 /// Compact 8-byte source location (`line == 0` encodes `None`), keeping
@@ -748,12 +789,17 @@ fn compile_object<'d>(
             )?;
             fields.push(entry);
         }
+        let all_leaves = fields
+            .iter()
+            .all(|f| matches!(f.kind, SubPlanKind::Leaf(_)));
         return Some(SubPlanObject {
             type_idx,
             fields: fields.into_boxed_slice(),
-            unique_fields,
-            any_alias,
-            has_typename,
+            flags: SubPlanObjectFlags::EMPTY
+                .with(SubPlanObjectFlags::UNIQUE_FIELDS, unique_fields)
+                .with(SubPlanObjectFlags::ANY_ALIAS, any_alias)
+                .with(SubPlanObjectFlags::HAS_TYPENAME, has_typename)
+                .with(SubPlanObjectFlags::ALL_LEAVES, all_leaves),
         });
     }
 
@@ -789,12 +835,17 @@ fn compile_object<'d>(
         fields.push(entry);
     }
 
+    let all_leaves = fields
+        .iter()
+        .all(|f| matches!(f.kind, SubPlanKind::Leaf(_)));
     Some(SubPlanObject {
         type_idx,
         fields: fields.into_boxed_slice(),
-        unique_fields,
-        any_alias,
-        has_typename,
+        flags: SubPlanObjectFlags::EMPTY
+            .with(SubPlanObjectFlags::UNIQUE_FIELDS, unique_fields)
+            .with(SubPlanObjectFlags::ANY_ALIAS, any_alias)
+            .with(SubPlanObjectFlags::HAS_TYPENAME, has_typename)
+            .with(SubPlanObjectFlags::ALL_LEAVES, all_leaves),
     })
 }
 
@@ -976,12 +1027,135 @@ fn complete_value_borrowed(
     }
 }
 
+enum SharedLeafPlan {
+    Empty,
+    Narrow {
+        start: u32,
+        end: u32,
+    },
+    Project {
+        indices: [u8; PROJECTED_INLINE_CAP],
+        len: u8,
+    },
+    Fallback,
+}
+
+#[cold]
+#[inline(never)]
+fn find_sub_entry_miss(
+    active: &[(String, Value)],
+    idx: usize,
+    field_name: &str,
+    hints: &mut [usize],
+) -> Option<usize> {
+    let pos = active
+        .iter()
+        .position(|(k, _)| fast_str_eq(k, field_name))?;
+    if let Some(slot) = hints.get_mut(idx) {
+        *slot = pos;
+    }
+    Some(pos)
+}
+
+/// Validate a read-only `SharedSlice` against an unaliased all-leaf
+/// `SubPlanObject` without cloning keys/values or touching `Arc` refcounts.
+#[expect(clippy::cast_possible_truncation, clippy::inline_always)]
+#[inline(always)]
+fn plan_sub_shared_leaf(
+    active: &[(String, Value)],
+    start: usize,
+    end: usize,
+    obj_fields: &[(String, FieldDef)],
+    fields: &[SubPlanField],
+    hints: &mut [usize],
+) -> SharedLeafPlan {
+    let n = fields.len();
+    if n == 0 {
+        return SharedLeafPlan::Empty;
+    }
+    let mut indices = [0u8; PROJECTED_INLINE_CAP];
+    let can_project = n <= PROJECTED_INLINE_CAP && end <= 256;
+    let mut first_abs = 0usize;
+    let mut contiguous = n <= INDEX_THRESHOLD;
+    let active_len = active.len();
+    let has_hints = hints.len() >= n;
+
+    for (idx, f) in fields.iter().enumerate() {
+        let SubPlanKind::Leaf(leaf) = f.kind else {
+            return SharedLeafPlan::Fallback;
+        };
+        let field_name = obj_fields[f.field_idx as usize].0.as_str();
+        let h = if has_hints { hints[idx] } else { idx };
+        let rel_pos = if h < active_len && fast_str_eq(&active[h].0, field_name) {
+            h
+        } else if let Some(pos) = find_sub_entry_miss(active, idx, field_name, hints) {
+            pos
+        } else {
+            return SharedLeafPlan::Fallback;
+        };
+        if !leaf.is_valid_in_place(&active[rel_pos].1) {
+            return SharedLeafPlan::Fallback;
+        }
+        let abs_pos = start + rel_pos;
+        if idx == 0 {
+            first_abs = abs_pos;
+        } else if abs_pos != first_abs + idx {
+            contiguous = false;
+        }
+        if can_project {
+            indices[idx] = abs_pos as u8;
+        }
+    }
+
+    if contiguous {
+        SharedLeafPlan::Narrow {
+            start: first_abs as u32,
+            end: (first_abs + n) as u32,
+        }
+    } else if can_project {
+        SharedLeafPlan::Project {
+            indices,
+            len: n as u8,
+        }
+    } else {
+        SharedLeafPlan::Fallback
+    }
+}
+
+enum SubSlotHints {
+    Inline([usize; 16]),
+    Heap(Vec<usize>),
+}
+
+impl SubSlotHints {
+    #[inline]
+    fn new(len: usize) -> Self {
+        if len <= 16 {
+            let mut arr = [0usize; 16];
+            for (i, slot) in arr.iter_mut().take(len).enumerate() {
+                *slot = i;
+            }
+            Self::Inline(arr)
+        } else {
+            Self::Heap((0..len).collect())
+        }
+    }
+
+    #[inline]
+    fn as_mut_slice(&mut self, len: usize) -> &mut [usize] {
+        match self {
+            Self::Inline(arr) => &mut arr[..len],
+            Self::Heap(v) => v.as_mut_slice(),
+        }
+    }
+}
+
 enum TypedAccess<'a> {
     Unique(&'a mut dyn crate::value::TypedObject),
     Shared(&'a dyn crate::value::TypedObject),
 }
 
-#[allow(clippy::too_many_lines)]
+#[inline]
 fn complete_object_owned(
     schema: &Schema,
     obj_plan: &SubPlanObject,
@@ -989,14 +1163,27 @@ fn complete_object_owned(
     path: &PlanPath<'_, '_>,
     errors: &mut Vec<GraphQLError>,
 ) -> Result<Value, NullBubble> {
+    complete_object_owned_with_hints(schema, obj_plan, value, &mut [], path, errors)
+}
+
+#[allow(clippy::too_many_lines)]
+fn complete_object_owned_with_hints(
+    schema: &Schema,
+    obj_plan: &SubPlanObject,
+    value: Value,
+    hints: &mut [usize],
+    path: &PlanPath<'_, '_>,
+    errors: &mut Vec<GraphQLError>,
+) -> Result<Value, NullBubble> {
     let mut parent_map = match value {
         Value::Object(map) => map,
         Value::Typed(mut arc) => {
-            if !obj_plan.unique_fields {
-                return complete_object_borrowed(
+            if !obj_plan.flags.unique_fields() {
+                return complete_object_borrowed_with_hints(
                     schema,
                     obj_plan,
                     &Value::Typed(arc),
+                    hints,
                     path,
                     errors,
                 );
@@ -1046,13 +1233,18 @@ fn complete_object_owned(
                 Ok(Value::Object(OrderedMap::from_unique_entries(entries)))
             };
         }
-        other => return complete_object_borrowed(schema, obj_plan, &other, path, errors),
+        other => {
+            return complete_object_borrowed_with_hints(
+                schema, obj_plan, &other, hints, path, errors,
+            );
+        }
     };
-    if !obj_plan.unique_fields {
-        return complete_object_borrowed(
+    if !obj_plan.flags.unique_fields() {
+        return complete_object_borrowed_with_hints(
             schema,
             obj_plan,
             &Value::Object(parent_map),
+            hints,
             path,
             errors,
         );
@@ -1062,25 +1254,125 @@ fn complete_object_owned(
     let obj_fields = obj.fields.as_slice();
     let fields = &obj_plan.fields;
 
-    let in_place = !obj_plan.any_alias
+    // Zero-allocation, zero-refcount-churn narrowing / inline projection for
+    // copy-on-write `SharedSlice` all-leaf objects (matches executor fast path).
+    if let Some((data, start, end)) = parent_map.as_shared_slice() {
+        if obj_plan.flags.all_leaves() && !obj_plan.flags.any_alias() {
+            match plan_sub_shared_leaf(&data[start..end], start, end, obj_fields, fields, hints) {
+                SharedLeafPlan::Empty => return Ok(Value::Object(OrderedMap::new())),
+                SharedLeafPlan::Narrow { start, end } => {
+                    parent_map.narrow_shared_slice(start, end);
+                    return Ok(Value::Object(parent_map));
+                }
+                SharedLeafPlan::Project { indices, len } => {
+                    parent_map.convert_shared_to_projected(indices, len);
+                    return Ok(Value::Object(parent_map));
+                }
+                SharedLeafPlan::Fallback => {}
+            }
+        }
+        // Avoid materializing a shared `SharedSlice` (which deep-clones every
+        // entry including unselected fields and nested lists): execute via the
+        // borrowed path so nested shared objects/lists stay zero-copy.
+        if Arc::strong_count(data) > 1 || Arc::weak_count(data) > 0 {
+            return complete_object_borrowed_with_hints(
+                schema,
+                obj_plan,
+                &Value::Object(parent_map),
+                hints,
+                path,
+                errors,
+            );
+        }
+    }
+
+    let in_place = !obj_plan.flags.any_alias()
         && parent_map.try_as_slice().is_some_and(|parent_slice| {
             parent_slice.len() >= fields.len()
-                && if obj_plan.has_typename {
+                && if obj_plan.flags.has_typename() {
                     parent_slice[..fields.len()]
                         .iter()
                         .zip(fields.iter())
-                        .all(|((k, _), f)| k == f.field_name(obj))
+                        .all(|((k, _), f)| fast_str_eq(k, f.field_name(obj)))
                 } else {
                     parent_slice[..fields.len()]
                         .iter()
                         .zip(fields.iter())
-                        .all(|((k, _), f)| k == &obj_fields[f.field_idx as usize].0)
+                        .all(|((k, _), f)| fast_str_eq(k, &obj_fields[f.field_idx as usize].0))
                 }
         });
 
     let mut bubbled = false;
 
     if in_place {
+        if let Some((slice, start, end)) = parent_map.try_unique_shared_mut() {
+            let active = &mut slice[start as usize..*end as usize];
+            for (idx, f) in fields.iter().enumerate() {
+                let slot = &mut active[idx].1;
+                match &f.kind {
+                    SubPlanKind::Leaf(leaf) => {
+                        if leaf.is_valid_in_place(slot) {
+                            continue;
+                        }
+                        let field_name = obj_fields[f.field_idx as usize].0.as_str();
+                        let raw_val = std::mem::replace(slot, Value::Null);
+                        let field_path = PlanPath::Field(path, field_name);
+                        match complete_value_owned(
+                            schema,
+                            &f.kind,
+                            f.non_null,
+                            &obj.name,
+                            field_name,
+                            f.location.to_option(),
+                            &field_path,
+                            raw_val,
+                            errors,
+                        ) {
+                            Ok(v) => *slot = v,
+                            Err(NullBubble) => bubbled = true,
+                        }
+                    }
+                    SubPlanKind::Typename => {
+                        let keep = matches!(slot, Value::String(s) if *s == obj.name);
+                        if !keep {
+                            *slot = Value::String(obj.name.clone());
+                        }
+                    }
+                    _ => {
+                        let field_name = obj_fields[f.field_idx as usize].0.as_str();
+                        let raw_val = std::mem::replace(slot, Value::Null);
+                        let field_path = PlanPath::Field(path, field_name);
+                        match complete_value_owned(
+                            schema,
+                            &f.kind,
+                            f.non_null,
+                            &obj.name,
+                            field_name,
+                            f.location.to_option(),
+                            &field_path,
+                            raw_val,
+                            errors,
+                        ) {
+                            Ok(v) => *slot = v,
+                            Err(NullBubble) => bubbled = true,
+                        }
+                    }
+                }
+            }
+            for entry in &mut active[fields.len()..] {
+                entry.0 = String::new();
+                entry.1 = Value::Null;
+            }
+            #[expect(clippy::cast_possible_truncation)]
+            {
+                *end = start + fields.len() as u32;
+            }
+            return if bubbled {
+                Err(NullBubble)
+            } else {
+                Ok(Value::Object(parent_map))
+            };
+        }
         parent_map.truncate(fields.len());
         let slice = parent_map.as_mut_slice();
         for (idx, f) in fields.iter().enumerate() {
@@ -1193,6 +1485,7 @@ fn complete_object_owned(
     }
 }
 
+#[inline]
 fn complete_object_borrowed(
     schema: &Schema,
     obj_plan: &SubPlanObject,
@@ -1200,8 +1493,49 @@ fn complete_object_borrowed(
     path: &PlanPath<'_, '_>,
     errors: &mut Vec<GraphQLError>,
 ) -> Result<Value, NullBubble> {
+    complete_object_borrowed_with_hints(schema, obj_plan, value, &mut [], path, errors)
+}
+
+fn complete_object_borrowed_with_hints(
+    schema: &Schema,
+    obj_plan: &SubPlanObject,
+    value: &Value,
+    hints: &mut [usize],
+    path: &PlanPath<'_, '_>,
+    errors: &mut Vec<GraphQLError>,
+) -> Result<Value, NullBubble> {
     let obj = schema.object_at(obj_plan.type_idx);
     let parent_map = value.as_object();
+    if obj_plan.flags.all_leaves()
+        && !obj_plan.flags.any_alias()
+        && let Some((data, start, end)) = parent_map.and_then(OrderedMap::as_shared_slice)
+    {
+        match plan_sub_shared_leaf(
+            &data[start..end],
+            start,
+            end,
+            obj.fields.as_slice(),
+            &obj_plan.fields,
+            hints,
+        ) {
+            SharedLeafPlan::Empty => return Ok(Value::Object(OrderedMap::new())),
+            SharedLeafPlan::Narrow { start, end } => {
+                return Ok(Value::Object(OrderedMap::from_shared_slice(
+                    Arc::clone(data),
+                    start,
+                    end,
+                )));
+            }
+            SharedLeafPlan::Project { indices, len } => {
+                return Ok(Value::Object(OrderedMap::from_projected(
+                    Arc::clone(data),
+                    indices,
+                    len,
+                )));
+            }
+            SharedLeafPlan::Fallback => {}
+        }
+    }
     let mut result_map = OrderedMap::with_capacity(obj_plan.fields.len());
     let mut bubbled = false;
 
@@ -1230,7 +1564,7 @@ fn complete_object_borrowed(
             )
         } else {
             let raw_val = parent_map
-                .and_then(|m| m.get(field_name))
+                .and_then(|m| m.get_str(field_name))
                 .unwrap_or(&Value::Null);
             complete_value_borrowed(
                 schema,
@@ -1277,6 +1611,8 @@ fn complete_list_of_object_owned(
         return Ok(Value::List(items));
     }
 
+    let mut slot_hints = SubSlotHints::new(obj_plan.fields.len());
+    let hints = slot_hints.as_mut_slice(obj_plan.fields.len());
     let mut bubbled = false;
     for (idx, slot) in items.iter_mut().enumerate() {
         let item = std::mem::replace(slot, Value::Null);
@@ -1288,7 +1624,7 @@ fn complete_list_of_object_owned(
             }
             continue;
         }
-        match complete_object_owned(schema, obj_plan, item, &item_path, errors) {
+        match complete_object_owned_with_hints(schema, obj_plan, item, hints, &item_path, errors) {
             Ok(v) => *slot = v,
             Err(NullBubble) => {
                 if item_non_null {
@@ -1325,6 +1661,8 @@ fn complete_list_of_object_borrowed(
         return Ok(Value::List(Vec::new()));
     }
 
+    let mut slot_hints = SubSlotHints::new(obj_plan.fields.len());
+    let hints = slot_hints.as_mut_slice(obj_plan.fields.len());
     let mut out = Vec::with_capacity(items.len());
     let mut bubbled = false;
     for (idx, item) in items.iter().enumerate() {
@@ -1337,7 +1675,9 @@ fn complete_list_of_object_borrowed(
             out.push(Value::Null);
             continue;
         }
-        if let Ok(v) = complete_object_borrowed(schema, obj_plan, item, &item_path, errors) {
+        if let Ok(v) =
+            complete_object_borrowed_with_hints(schema, obj_plan, item, hints, &item_path, errors)
+        {
             out.push(v);
         } else {
             if item_non_null {
@@ -1454,5 +1794,116 @@ fn complete_list_of_leaf_borrowed(
         Err(NullBubble)
     } else {
         Ok(Value::List(out))
+    }
+}
+
+#[cfg(test)]
+mod shared_slice_fast_path_tests {
+    use super::*;
+    use crate::subscription::{event_stream, iter, subscribe};
+    use crate::{ExecutionRequest, SchemaBuilder};
+
+    async fn run_one_sub_event(query: &str, event: Value) -> ExecutionResponse {
+        let schema = SchemaBuilder::new()
+            .add_sdl(
+                r"
+                type Query { ok: Boolean }
+                type Subscription { evt: Payload! }
+                type Payload {
+                    a: Int!
+                    b: String!
+                    c: Boolean!
+                    d: Int
+                    nested: Nested
+                }
+                type Nested { x: Int! y: String! }
+                ",
+            )
+            .sync_subscription("Subscription", "evt", move |_| {
+                Ok(event_stream(iter([Ok(event.clone())])))
+            })
+            .build()
+            .unwrap();
+        let mut stream = subscribe(&schema, ExecutionRequest::new(query))
+            .await
+            .expect("subscribe");
+        stream.next().await.expect("one event")
+    }
+
+    #[tokio::test]
+    async fn shared_slice_narrow_project_nested_and_fallbacks_match() {
+        let nested_arc: Arc<[(String, Value)]> = Arc::from([
+            ("x".to_owned(), Value::Int(7)),
+            ("y".to_owned(), Value::from("hi")),
+        ]);
+        let payload_arc: Arc<[(String, Value)]> = Arc::from([
+            ("a".to_owned(), Value::Int(1)),
+            ("b".to_owned(), Value::from("two")),
+            ("c".to_owned(), Value::Boolean(true)),
+            ("d".to_owned(), Value::Int(4)),
+            (
+                "nested".to_owned(),
+                Value::Object(OrderedMap::from_shared_slice(Arc::clone(&nested_arc), 0, 2)),
+            ),
+        ]);
+        // Keep `payload_arc` alive so `strong_count > 1` hits the read-only SharedSlice path.
+        let shared_event = Value::Object(OrderedMap::from_shared_slice(
+            Arc::clone(&payload_arc),
+            0,
+            5,
+        ));
+
+        // Contiguous narrow subset (b, c)
+        let r_narrow =
+            run_one_sub_event("subscription { evt { b c } }", shared_event.clone()).await;
+        assert_eq!(r_narrow.errors.len(), 0, "errors: {:?}", r_narrow.errors);
+        assert_eq!(
+            r_narrow.to_json_string(),
+            r#"{"data":{"evt":{"b":"two","c":true}}}"#
+        );
+
+        // Non-contiguous projection (c, a)
+        let r_proj = run_one_sub_event("subscription { evt { c a } }", shared_event.clone()).await;
+        assert_eq!(r_proj.errors.len(), 0, "errors: {:?}", r_proj.errors);
+        assert_eq!(
+            r_proj.to_json_string(),
+            r#"{"data":{"evt":{"c":true,"a":1}}}"#
+        );
+
+        // Nested shared child object
+        let r_nested = run_one_sub_event(
+            "subscription { evt { a nested { y x } } }",
+            shared_event.clone(),
+        )
+        .await;
+        assert_eq!(r_nested.errors.len(), 0, "errors: {:?}", r_nested.errors);
+        assert_eq!(
+            r_nested.to_json_string(),
+            r#"{"data":{"evt":{"a":1,"nested":{"y":"hi","x":7}}}}"#
+        );
+
+        // Alias fallback
+        let r_alias = run_one_sub_event(
+            "subscription { evt { first: a second: c } }",
+            shared_event.clone(),
+        )
+        .await;
+        assert_eq!(r_alias.errors.len(), 0, "errors: {:?}", r_alias.errors);
+        assert_eq!(
+            r_alias.to_json_string(),
+            r#"{"data":{"evt":{"first":1,"second":true}}}"#
+        );
+
+        // Non-null error fallback (missing required field `a` on shared slice)
+        let missing_arc: Arc<[(String, Value)]> =
+            Arc::from([("b".to_owned(), Value::from("only"))]);
+        let missing_event = Value::Object(OrderedMap::from_shared_slice(
+            Arc::clone(&missing_arc),
+            0,
+            1,
+        ));
+        let r_err = run_one_sub_event("subscription { evt { a b } }", missing_event).await;
+        assert_eq!(r_err.data, Some(Value::Null));
+        assert_eq!(r_err.errors.len(), 1);
     }
 }

@@ -32,7 +32,6 @@
 //! change both together.
 
 use std::cell::{Cell, RefCell};
-use std::future::Future;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 
@@ -288,6 +287,15 @@ impl RequestScope {
 
     #[inline]
     pub(crate) fn loaders(&self, shared: &Shared, data: &RequestData) -> &ScopedLoaders {
+        if let Some(loaders) = self.loaders.get() {
+            return loaders;
+        }
+        self.init_loaders_cold(shared, data)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn init_loaders_cold(&self, shared: &Shared, data: &RequestData) -> &ScopedLoaders {
         self.loaders.get_or_init(|| shared.new_scoped_loaders(data))
     }
 }
@@ -530,29 +538,31 @@ impl Drop for ScopeGuard<'_> {
     }
 }
 
-/// Drive `future` with `scope` bound to thread-local `ACTIVE_SCOPE` on every
-/// poll, structurally guaranteeing `future` (and its `exec.dispatcher` `Arc`)
-/// is dropped **before** [`ScopeOwner::finish`] attempts to recycle `scope`
+/// Drive `$future` with `$scope` bound to thread-local `ACTIVE_SCOPE` on every
+/// poll, structurally guaranteeing `$future` (and its `exec.dispatcher` `Arc`)
+/// is dropped **before** [`ScopeOwner::finish`] attempts to recycle `$scope`
 /// on normal completion, cancellation, or panic unwind.
-#[inline]
-pub(crate) async fn run_scoped<F, T>(scope: Option<Arc<RequestScope>>, future: F) -> T
-where
-    F: Future<Output = T>,
-{
-    let Some(scope) = scope else {
-        return future.await;
-    };
-    let mut owner = ScopeOwner::new(scope);
-    let output = {
-        let mut fut = std::pin::pin!(future);
-        std::future::poll_fn(|cx| {
-            let _guard = owner.enter();
-            fut.as_mut().poll(cx)
-        })
-        .await
-    };
-    // `fut` was dropped at the end of the inner block, releasing
-    // `exec.dispatcher`'s `Arc` before `owner.finish()` checks uniqueness.
-    owner.finish();
-    output
+///
+/// Expanded inline as a macro (rather than an `async fn` taking `F` by value
+/// and re-pinning it with `pin!`) so rustc stores only a single copy of
+/// `$future` in the enclosing async state machine instead of duplicating it.
+macro_rules! run_scoped {
+    ($scope:expr, $future:expr) => {{
+        let mut owner = ($scope).map($crate::scope::ScopeOwner::new);
+        let output = {
+            let mut fut = std::pin::pin!($future);
+            std::future::poll_fn(|cx| {
+                let _guard = owner.as_mut().map($crate::scope::ScopeOwner::enter);
+                fut.as_mut().poll(cx)
+            })
+            .await
+        };
+        // `fut` was dropped at the end of the inner block, releasing
+        // `exec.dispatcher`'s `Arc` before `owner.finish()` checks uniqueness.
+        if let Some(mut owner) = owner {
+            owner.finish();
+        }
+        output
+    }};
 }
+pub(crate) use run_scoped;

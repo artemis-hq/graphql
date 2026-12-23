@@ -144,7 +144,7 @@ impl SourceLocation {
         start_line: usize,
         start_line_offset: usize,
     ) -> (Self, usize) {
-        const LO: u64 = 0x0101_0101_0101_0101;
+        const LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
         const HI: u64 = 0x8080_8080_8080_8080;
         const LF_MASK: u64 = 0x0A0A_0A0A_0A0A_0A0A;
         const CR_MASK: u64 = 0x0D0D_0D0D_0D0D_0D0D;
@@ -155,6 +155,7 @@ impl SourceLocation {
         }
 
         let bytes = source.as_bytes();
+        let prefix = &bytes[..target];
         let (mut line, mut line_start, mut i) = if target >= start_line_offset {
             (start_line, start_line_offset, start_line_offset)
         } else {
@@ -162,24 +163,25 @@ impl SourceLocation {
         };
 
         while i < target {
-            while i + 8 <= target {
-                let chunk = u64::from_ne_bytes([
-                    bytes[i],
-                    bytes[i + 1],
-                    bytes[i + 2],
-                    bytes[i + 3],
-                    bytes[i + 4],
-                    bytes[i + 5],
-                    bytes[i + 6],
-                    bytes[i + 7],
+            while let Some(chunk_slice) = prefix.get(i..i + 8) {
+                let chunk = u64::from_le_bytes([
+                    chunk_slice[0],
+                    chunk_slice[1],
+                    chunk_slice[2],
+                    chunk_slice[3],
+                    chunk_slice[4],
+                    chunk_slice[5],
+                    chunk_slice[6],
+                    chunk_slice[7],
                 ]);
-                let x_lf = chunk ^ LF_MASK;
-                let x_cr = chunk ^ CR_MASK;
-                let has_lf = x_lf.wrapping_sub(LO) & !x_lf & HI;
-                let has_cr = x_cr.wrapping_sub(LO) & !x_cr & HI;
-                if (has_lf | has_cr) == 0 {
+                let m = chunk & LO7;
+                let is_lf = !((m ^ LF_MASK) + LO7);
+                let is_cr = !((m ^ CR_MASK) + LO7);
+                let hit = (is_lf | is_cr) & !chunk & HI;
+                if hit == 0 {
                     i += 8;
                 } else {
+                    i += (hit.trailing_zeros() as usize) >> 3;
                     break;
                 }
             }
@@ -223,5 +225,72 @@ impl SourceLocation {
 impl fmt::Display for SourceLocation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(f, "{}:{}", self.line, self.column)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SourceLocation;
+
+    fn naive_location(source: &str, byte_offset: usize) -> SourceLocation {
+        let mut target = byte_offset.min(source.len());
+        while target > 0 && !source.is_char_boundary(target) {
+            target -= 1;
+        }
+        let bytes = source.as_bytes();
+        let mut line = 1usize;
+        let mut line_start = 0usize;
+        let mut i = 0usize;
+        while i < target {
+            match bytes[i] {
+                b'\n' => {
+                    line += 1;
+                    i += 1;
+                    line_start = i;
+                }
+                b'\r' => {
+                    line += 1;
+                    i += 1;
+                    if i < bytes.len() && bytes[i] == b'\n' {
+                        if i < target {
+                            i += 1;
+                        } else {
+                            line -= 1;
+                            break;
+                        }
+                    }
+                    line_start = i;
+                }
+                _ => i += 1,
+            }
+        }
+        let column = source[line_start..target].chars().count() + 1;
+        SourceLocation::new(line, column)
+    }
+
+    #[test]
+    fn from_offset_since_matches_scalar_across_swar_boundaries() {
+        // Includes CRLF straddling the 8-byte boundary (offset 7..9), bare CR,
+        // LF, long ASCII lines, and multi-byte UTF-8 characters.
+        let src = "1234567\r\nabcdefghij\nline3\rline4_café_🚀\r\nend";
+        let mut last_line = 1usize;
+        let mut last_line_start = 0usize;
+        for offset in 0..=src.len() + 2 {
+            let expected = naive_location(src, offset);
+            assert_eq!(
+                SourceLocation::from_offset(src, offset),
+                expected,
+                "from_offset mismatch at {offset}"
+            );
+            let (inc, new_start) =
+                SourceLocation::from_offset_since(src, offset, last_line, last_line_start);
+            assert_eq!(inc, expected, "incremental mismatch at {offset}");
+            last_line = inc.line;
+            last_line_start = new_start;
+        }
+        // Jumping backwards resets cleanly to line 1.
+        let (back, start) = SourceLocation::from_offset_since(src, 3, last_line, last_line_start);
+        assert_eq!(back, SourceLocation::new(1, 4));
+        assert_eq!(start, 0);
     }
 }

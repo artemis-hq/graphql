@@ -15,7 +15,8 @@ use super::complete::{
     push_non_null_error,
 };
 use super::introspection::{
-    IntrospectionPlan, execute_introspection_plan_node, execute_root_type_introspection,
+    IntrospectionPlan, TypeRefCache, execute_introspection_plan_node,
+    execute_root_type_introspection,
 };
 use super::path::{
     ActivePathBuf, ExecCtx, ExecPath, FieldNodes, FieldOutcome, InstStates, NullBubble, PathNode,
@@ -632,15 +633,39 @@ pub(super) fn execute_compiled_fields_step<'a>(
         } else if let ValueInput::Owned(Value::Object(parent_map)) = parent_value {
             match mode {
                 OwnedParentMode::AllDefault => {
-                    if all_leaves && !ctx.has_field_callbacks {
-                        return StepResult::Ready(execute_all_leaf_fields_owned(
+                    if all_leaves {
+                        if !ctx.has_field_callbacks {
+                            return StepResult::Ready(execute_all_leaf_fields_owned(
+                                ctx,
+                                object_type,
+                                parent_map,
+                                collected,
+                                hints,
+                                path,
+                            ));
+                        }
+                        match try_execute_all_leaf_shared_owned_with_callbacks(
                             ctx,
                             object_type,
                             parent_map,
                             collected,
                             hints,
                             path,
-                        ));
+                            local,
+                        ) {
+                            Ok(val) => return StepResult::Ready(Ok(val)),
+                            Err(parent_map) => {
+                                return execute_compiled_fields_owned::<false>(
+                                    ctx,
+                                    object_type,
+                                    parent_map,
+                                    collected,
+                                    hints,
+                                    path,
+                                    local,
+                                );
+                            }
+                        }
                     }
                     return execute_compiled_fields_owned::<false>(
                         ctx,
@@ -1733,6 +1758,176 @@ pub(super) fn execute_all_leaf_map_in_place<'a>(
     }
 }
 
+/// Fire `on_field_start` / `on_field_end` callbacks synchronously for a
+/// validated default leaf field without cloning the field value or allocating
+/// an output map.
+#[inline]
+fn fire_leaf_field_callbacks<'a>(
+    ctx: &'a ExecCtx<'a>,
+    object_type: &'a ObjectType,
+    cf: &CollectedField<'a>,
+    val: &Value,
+    path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
+) {
+    let field_def = cf.field_def.expect("AllDefault guarantees field_def");
+    path.with_field(cf.response_name, |field_path| {
+        let p = field_path.as_cow();
+        let mut inst_ctx = FieldInstrumentationContext {
+            execution_id: ctx.execution_id,
+            parent_type: object_type,
+            field_def,
+            response_name: cf.response_name,
+            path: p.as_ref(),
+            has_custom_resolver: false,
+            data: ctx.data,
+            local_context: local,
+            extensions: ctx.extensions,
+            request_state: None,
+        };
+        let inst_states = InstStates::start(
+            ctx.instrumentations,
+            ctx.field_cb_mask,
+            ctx.request_states,
+            &mut inst_ctx,
+        );
+        inst_states.end(
+            ctx.instrumentations,
+            ctx.field_cb_mask,
+            ctx.request_states,
+            &mut inst_ctx,
+            Ok(val),
+        );
+    });
+}
+
+/// Zero-copy all-leaf fast path for owned `SharedSlice` maps when field
+/// callbacks (`on_field_start` / `on_field_end`) are active: validates the
+/// slice, fires callbacks in selection order against the backing values, and
+/// narrows/projects the map in place without allocating.
+#[inline]
+fn try_execute_all_leaf_shared_owned_with_callbacks<'a>(
+    ctx: &'a ExecCtx<'a>,
+    object_type: &'a ObjectType,
+    mut parent_map: OrderedMap<String, Value>,
+    collected: &[CollectedField<'a>],
+    hints: &mut [usize],
+    path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
+) -> Result<Value, OrderedMap<String, Value>> {
+    let any_alias = collected.iter().any(|cf| cf.is_aliased);
+    let plan = match parent_map.as_shared_slice() {
+        Some((data, start, end)) => {
+            let plan =
+                plan_all_leaf_shared(&data[start..end], start, end, collected, hints, any_alias);
+            match plan {
+                SharedLeafPlan::Narrow {
+                    start: new_start,
+                    end: _,
+                } => {
+                    for (i, cf) in collected.iter().enumerate() {
+                        fire_leaf_field_callbacks(
+                            ctx,
+                            object_type,
+                            cf,
+                            &data[new_start as usize + i].1,
+                            path,
+                            local,
+                        );
+                    }
+                }
+                SharedLeafPlan::Project { indices, len: _ } => {
+                    for (i, cf) in collected.iter().enumerate() {
+                        fire_leaf_field_callbacks(
+                            ctx,
+                            object_type,
+                            cf,
+                            &data[indices[i] as usize].1,
+                            path,
+                            local,
+                        );
+                    }
+                }
+                SharedLeafPlan::Empty | SharedLeafPlan::Fallback => {}
+            }
+            plan
+        }
+        None => SharedLeafPlan::Fallback,
+    };
+    match plan {
+        SharedLeafPlan::Narrow {
+            start: new_start,
+            end: new_end,
+        } => {
+            parent_map.narrow_shared_slice(new_start, new_end);
+            Ok(Value::Object(parent_map))
+        }
+        SharedLeafPlan::Project { indices, len } => {
+            parent_map.convert_shared_to_projected(indices, len);
+            Ok(Value::Object(parent_map))
+        }
+        SharedLeafPlan::Empty => Ok(Value::empty_object()),
+        SharedLeafPlan::Fallback => Err(parent_map),
+    }
+}
+
+/// Zero-copy all-leaf fast path for borrowed `SharedSlice` maps when field
+/// callbacks (`on_field_start` / `on_field_end`) are active.
+#[inline]
+fn try_execute_all_leaf_shared_borrowed_with_callbacks<'a>(
+    ctx: &'a ExecCtx<'a>,
+    object_type: &'a ObjectType,
+    parent_map: &OrderedMap<String, Value>,
+    collected: &[CollectedField<'a>],
+    hints: &mut [usize],
+    path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
+) -> Option<Value> {
+    let (data, start, end) = parent_map.as_shared_slice()?;
+    let any_alias = collected.iter().any(|cf| cf.is_aliased);
+    match plan_all_leaf_shared(&data[start..end], start, end, collected, hints, any_alias) {
+        SharedLeafPlan::Narrow {
+            start: new_start,
+            end: new_end,
+        } => {
+            for (i, cf) in collected.iter().enumerate() {
+                fire_leaf_field_callbacks(
+                    ctx,
+                    object_type,
+                    cf,
+                    &data[new_start as usize + i].1,
+                    path,
+                    local,
+                );
+            }
+            Some(Value::Object(OrderedMap::from_shared_slice(
+                Arc::clone(data),
+                new_start,
+                new_end,
+            )))
+        }
+        SharedLeafPlan::Project { indices, len } => {
+            for (i, cf) in collected.iter().enumerate() {
+                fire_leaf_field_callbacks(
+                    ctx,
+                    object_type,
+                    cf,
+                    &data[indices[i] as usize].1,
+                    path,
+                    local,
+                );
+            }
+            Some(Value::Object(OrderedMap::from_projected(
+                Arc::clone(data),
+                indices,
+                len,
+            )))
+        }
+        SharedLeafPlan::Empty => Some(Value::empty_object()),
+        SharedLeafPlan::Fallback => None,
+    }
+}
+
 pub(super) fn execute_all_leaf_fields_owned<'a>(
     ctx: &'a ExecCtx<'a>,
     object_type: &'a ObjectType,
@@ -1880,17 +2075,30 @@ pub(super) fn execute_compiled_fields_borrowed_object_dispatch<'a>(
 ) -> StepResult<'a, Result<Value, NullBubble>> {
     match mode {
         OwnedParentMode::AllDefault => {
-            if all_leaves && !ctx.has_field_callbacks {
-                let any_alias = collected.iter().any(|cf| cf.is_aliased);
-                return StepResult::Ready(execute_all_leaf_fields_borrowed(
+            if all_leaves {
+                if !ctx.has_field_callbacks {
+                    let any_alias = collected.iter().any(|cf| cf.is_aliased);
+                    return StepResult::Ready(execute_all_leaf_fields_borrowed(
+                        ctx,
+                        object_type,
+                        parent_map,
+                        collected,
+                        hints,
+                        path,
+                        any_alias,
+                    ));
+                }
+                if let Some(val) = try_execute_all_leaf_shared_borrowed_with_callbacks(
                     ctx,
                     object_type,
                     parent_map,
                     collected,
                     hints,
                     path,
-                    any_alias,
-                ));
+                    local,
+                ) {
+                    return StepResult::Ready(Ok(val));
+                }
             }
             execute_compiled_fields_shared::<false>(
                 ctx,
@@ -4282,19 +4490,19 @@ pub(super) fn fill_pending_slots(
     mut result_map: OrderedMap<String, Value>,
     bubbled: bool,
     slots: Vec<usize>,
-    results: Vec<FieldOutcome>,
+    results: impl IntoIterator<Item = FieldOutcome>,
 ) -> Result<Value, NullBubble> {
-    if bubbled
-        || results
-            .iter()
-            .any(|res| matches!(res, FieldOutcome::NullBubble))
-    {
+    if bubbled {
         return Err(NullBubble);
     }
     for (slot_idx, res) in slots.into_iter().zip(results) {
-        if let FieldOutcome::Value(val) = res {
-            debug_assert!(slot_idx < result_map.len(), "pending slot out of range");
-            result_map.set_value_at(slot_idx, val);
+        match res {
+            FieldOutcome::Value(val) => {
+                debug_assert!(slot_idx < result_map.len(), "pending slot out of range");
+                result_map.set_value_at(slot_idx, val);
+            }
+            FieldOutcome::Omit => {}
+            FieldOutcome::NullBubble => return Err(NullBubble),
         }
     }
     Ok(Value::Object(result_map))
@@ -4464,9 +4672,11 @@ pub(super) fn execute_field_step<'a>(
                     ExecPath::Lazy(node) => *node,
                     ExecPath::Active(buf) => PathNode::Saved(buf.as_borrowed_slice()),
                 };
+                let mut cache = TypeRefCache::default();
                 let outcome = execute_introspection_plan_node(
                     ctx,
                     &plan,
+                    &mut cache,
                     root_set,
                     IntrospectionTarget::Schema,
                     path_node,
@@ -4705,11 +4915,13 @@ pub(super) fn box_borrowed_async_fallback<'a>(
         parent: owned_parent,
         field_nodes,
         arguments,
-        saved_path,
+        parent_path,
         local_context: owned_local,
         ..
     } = owned;
-    let owned_path = saved_path.to_vec();
+    let arguments = arguments.map_or_else(OrderedMap::new, |b| *b);
+    let owned_path = parent_path.to_vec_with_trailing_field(cf.response_name);
+    let saved_path = parent_path.into_default_cap_with_field(cf.response_name);
     let owned_nodes = FieldNodes::from_owned_nodes(field_nodes);
     let named_return_type = cf.named_return_type;
     let child_selection = cf.child_selection.clone();
@@ -4771,7 +4983,7 @@ pub(super) fn box_borrowed_async_fallback<'a>(
             owned_nodes,
             named_return_type,
             child_selection.as_deref(),
-            saved_path.into_default_cap(),
+            saved_path,
             &owned_local,
             inst_states,
             outcome,
@@ -4801,8 +5013,8 @@ pub(super) fn resolve_hybrid_owned_or_borrowed_async<'a>(
         parent_type: object_type,
         field_def,
         field_nodes: cf.nodes.to_owned_nodes(),
-        arguments,
-        saved_path: field_path.to_saved_cap(),
+        arguments: (!arguments.is_empty()).then(|| Box::new(arguments)),
+        parent_path: field_path.to_saved_parent_cap(cf.response_name),
         path_cache: OnceLock::new(),
         local_context: local.clone(),
     });
@@ -4878,8 +5090,8 @@ pub(super) fn execute_field_step_owned_or_borrowed_async<'a>(
         parent_type,
         field_def,
         field_nodes: cf.nodes.to_owned_nodes(),
-        arguments,
-        saved_path: path.to_saved_cap(),
+        arguments: (!arguments.is_empty()).then(|| Box::new(arguments)),
+        parent_path: path.to_saved_parent_cap(cf.response_name),
         path_cache: OnceLock::new(),
         local_context: local.clone(),
     });
@@ -4933,5 +5145,137 @@ pub(super) fn typed_default_field<'p>(
         None | Some(ObjectField::Null) => ValueInput::Borrowed(&NULL_VALUE),
         Some(ObjectField::Value(v)) => ValueInput::Borrowed(v),
         Some(other) => ValueInput::Owned(other.into_value()),
+    }
+}
+
+#[cfg(test)]
+mod shared_leaf_callback_tests {
+    use std::sync::{Arc, Mutex};
+
+    use crate::error::{GraphQLError, PathSegment};
+    use crate::instrumentation::{
+        FieldInstrumentationContext, Instrumentation, InstrumentationPhases,
+    };
+    use crate::map::OrderedMap;
+    use crate::{ExecutionRequest, FieldTimingInstrumentation, SchemaBuilder, Value, execute};
+
+    struct RecordCallbacks(Arc<Mutex<Vec<(String, String, String)>>>);
+
+    impl Instrumentation for RecordCallbacks {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::FIELD
+        }
+
+        fn on_field_end(
+            &self,
+            ctx: &FieldInstrumentationContext<'_>,
+            _state: Option<Box<dyn std::any::Any + Send>>,
+            result: Result<&Value, &GraphQLError>,
+        ) {
+            let path = ctx
+                .path
+                .iter()
+                .map(|s| match s {
+                    PathSegment::Field(f) => f.clone(),
+                    PathSegment::Index(i) => i.to_string(),
+                })
+                .collect::<Vec<_>>()
+                .join(".");
+            let val = match result {
+                Ok(v) => v.to_json_string(),
+                Err(e) => format!("ERR:{}", e.message),
+            };
+            self.0
+                .lock()
+                .unwrap()
+                .push((path, ctx.field_def.name.clone(), val));
+        }
+    }
+
+    #[tokio::test]
+    async fn shared_slice_all_leaf_callbacks_cover_narrow_project_and_fallbacks() {
+        let item0: Arc<[(String, Value)]> = Arc::from([
+            ("a".to_owned(), Value::Int(1)),
+            ("b".to_owned(), Value::from("x")),
+            ("c".to_owned(), Value::Boolean(true)),
+        ]);
+        let item1: Arc<[(String, Value)]> = Arc::from([
+            ("a".to_owned(), Value::Int(2)),
+            ("b".to_owned(), Value::from("y")),
+            ("c".to_owned(), Value::Boolean(false)),
+        ]);
+        let list_items = vec![
+            Value::Object(OrderedMap::from_shared_slice(Arc::clone(&item0), 0, 3)),
+            Value::Object(OrderedMap::from_shared_slice(Arc::clone(&item1), 0, 3)),
+        ];
+        let items_arc = Arc::new(list_items);
+
+        let schema = SchemaBuilder::new()
+            .add_sdl(
+                r"
+                type Query { items: [Item!]! }
+                type Item { a: Int! b: String! c: Boolean! }
+                ",
+            )
+            .sync_resolver("Query", "items", move |_| {
+                Ok(Value::List((*items_arc).clone()))
+            })
+            .build()
+            .unwrap();
+
+        // 1. Contiguous narrow (`b c`) + FieldTimingInstrumentation
+        let recorded = Arc::new(Mutex::new(Vec::new()));
+        let timing = Arc::new(FieldTimingInstrumentation::new(false));
+        let req = ExecutionRequest::new("{ items { b c } }")
+            .instrumentation(Arc::new(RecordCallbacks(Arc::clone(&recorded))))
+            .instrumentation(Arc::clone(&timing) as Arc<dyn Instrumentation>);
+        let resp = execute(&schema, req).await;
+        assert_eq!(resp.errors.len(), 0, "errors: {:?}", resp.errors);
+        assert_eq!(
+            resp.to_json_string(),
+            r#"{"data":{"items":[{"b":"x","c":true},{"b":"y","c":false}]}}"#
+        );
+        let events = recorded.lock().unwrap().clone();
+        assert_eq!(
+            events,
+            vec![
+                (
+                    "items".into(),
+                    "items".into(),
+                    r#"[{"a":1,"b":"x","c":true},{"a":2,"b":"y","c":false}]"#.into(),
+                ),
+                ("items.0.b".into(), "b".into(), "\"x\"".into()),
+                ("items.0.c".into(), "c".into(), "true".into()),
+                ("items.1.b".into(), "b".into(), "\"y\"".into()),
+                ("items.1.c".into(), "c".into(), "false".into()),
+            ]
+        );
+        assert_eq!(timing.timings().len(), 5);
+
+        // 2. Non-contiguous projection (`c a`)
+        recorded.lock().unwrap().clear();
+        let req = ExecutionRequest::new("{ items { c a } }")
+            .instrumentation(Arc::new(RecordCallbacks(Arc::clone(&recorded))));
+        let resp = execute(&schema, req).await;
+        assert_eq!(resp.errors.len(), 0, "errors: {:?}", resp.errors);
+        assert_eq!(
+            resp.to_json_string(),
+            r#"{"data":{"items":[{"c":true,"a":1},{"c":false,"a":2}]}}"#
+        );
+        assert_eq!(recorded.lock().unwrap().len(), 5);
+
+        // 3. Aliased fallback (`first: a`)
+        recorded.lock().unwrap().clear();
+        let req = ExecutionRequest::new("{ items { first: a } }")
+            .instrumentation(Arc::new(RecordCallbacks(Arc::clone(&recorded))));
+        let resp = execute(&schema, req).await;
+        assert_eq!(resp.errors.len(), 0, "errors: {:?}", resp.errors);
+        assert_eq!(
+            resp.to_json_string(),
+            r#"{"data":{"items":[{"first":1},{"first":2}]}}"#
+        );
+        let events = recorded.lock().unwrap().clone();
+        assert_eq!(events[1].0, "items.0.first");
+        assert_eq!(events[1].1, "a");
     }
 }

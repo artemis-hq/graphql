@@ -17,19 +17,23 @@ use artemis_bench::corpora::federation::{ENTITIES_QUERY, EntityMix, PRODUCTS_SDL
 use artemis_bench::corpora::graphql;
 use artemis_core::{ExecutionRequest, execute_document};
 use artemis_federation::{
-    FederatedTracingInstrumentation, FederatedTracingRequest, SubgraphBuilder, TransformedSubgraph,
+    FederatedTracingInstrumentation, FederatedTracingOptions, FederatedTracingRequest,
+    SubgraphBuilder, TransformedSubgraph, auto_import_federation_directives,
 };
-use artemis_parser::parse;
+use artemis_parser::{parse, parse_type_system};
 
 #[global_allocator]
 static ALLOC: CountingAllocator = CountingAllocator;
 
+#[allow(clippy::too_many_lines)]
 fn main() {
     let rt = tokio::runtime::Builder::new_current_thread()
         .build()
         .unwrap();
     let medium_sdl = graphql::medium_sdl();
+    let large_sdl = graphql::large_sdl();
     let subgraph = support::products_subgraph();
+    let mixed_async_subgraph = support::products_mixed_async_subgraph();
     let entities_doc = parse(ENTITIES_QUERY).into_result().unwrap();
     let service_doc = parse("{ _service { sdl } }").into_result().unwrap();
     let plain = ExecutionRequest::new("").validate(false);
@@ -56,6 +60,30 @@ fn main() {
     let (_, r) =
         measure_allocs(|| black_box(SubgraphBuilder::new().add_sdl(&medium_sdl).build().unwrap()));
     rows.push(("build medium_sdl".to_owned(), 1, r));
+    let (_, r) =
+        measure_allocs(|| black_box(TransformedSubgraph::from_sdl(black_box(&large_sdl)).unwrap()));
+    rows.push(("transform large_sdl".to_owned(), 1, r));
+    let (_, r) =
+        measure_allocs(|| black_box(SubgraphBuilder::new().add_sdl(&large_sdl).build().unwrap()));
+    rows.push(("build large_sdl".to_owned(), 1, r));
+
+    let medium_bare_sdl = medium_sdl.replace(
+        r#"import: ["@key", "@shareable", "@external", "@requires", "@provides", "@tag"]"#,
+        r#"import: ["@key"]"#,
+    );
+    let large_bare_sdl = large_sdl.replace(
+        r#"import: ["@key", "@shareable", "@external", "@requires", "@provides", "@tag"]"#,
+        r#"import: ["@key"]"#,
+    );
+    for (label, src) in [
+        ("auto_import medium_sdl", medium_bare_sdl.as_str()),
+        ("auto_import large_sdl", large_bare_sdl.as_str()),
+    ] {
+        let mut docs = vec![parse_type_system(src).into_result().unwrap()];
+        let (res, r) = measure_allocs(|| black_box(auto_import_federation_directives(&mut docs)));
+        assert!(res.is_ok(), "{:?}", res.err());
+        rows.push((label.to_owned(), 1, r));
+    }
 
     let (_, r) = measure_allocs(|| {
         rt.block_on(async {
@@ -85,6 +113,26 @@ fn main() {
         }
     }
 
+    let req_mixed_async = support::entities_request(100, EntityMix::MixedTypes);
+    let (resp, r) = measure_allocs(|| {
+        rt.block_on(async {
+            black_box(
+                execute_document(
+                    mixed_async_subgraph.schema(),
+                    &entities_doc,
+                    &req_mixed_async,
+                )
+                .await,
+            )
+        })
+    });
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    rows.push((
+        "_entities mixed_sync_async x100 (per rep)".to_owned(),
+        100,
+        r,
+    ));
+
     let tracer: Arc<dyn artemis_core::Instrumentation> =
         Arc::new(FederatedTracingInstrumentation::new());
     let shared: Arc<[Arc<dyn artemis_core::Instrumentation>]> = Arc::from([tracer]);
@@ -113,6 +161,25 @@ fn main() {
     assert!(resp.extensions.get("ftv1").is_some());
     rows.push((
         "_entities mixed_types x100 ftv1 present (per rep)".to_owned(),
+        100,
+        r,
+    ));
+
+    let custom_only_tracer: Arc<dyn artemis_core::Instrumentation> =
+        Arc::new(FederatedTracingInstrumentation::with_options(
+            FederatedTracingOptions::new().include_trivial_fields(false),
+        ));
+    let req_custom_only = support::entities_request(100, EntityMix::MixedTypes)
+        .data(FederatedTracingRequest::Ftv1)
+        .shared_instrumentations(Arc::from([custom_only_tracer]));
+    let (resp, r) = measure_allocs(|| {
+        rt.block_on(async {
+            black_box(execute_document(subgraph.schema(), &entities_doc, &req_custom_only).await)
+        })
+    });
+    assert!(resp.extensions.get("ftv1").is_some());
+    rows.push((
+        "_entities mixed_types x100 ftv1 custom_only (per rep)".to_owned(),
         100,
         r,
     ));

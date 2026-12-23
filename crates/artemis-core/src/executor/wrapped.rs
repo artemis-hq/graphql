@@ -13,7 +13,7 @@ use super::path::{
     StepResult, ValueInput, any_wrapper_wraps_field,
 };
 use crate::coerce::{coerce_argument_values, serialize_leaf_value_owned};
-use crate::dispatch::JoinAll;
+use crate::dispatch::{JoinAll, JoinAllOutputs};
 use crate::error::{GraphQLError, PathSegment, SourceLocation};
 use crate::instrumentation::{
     DeferredFieldEnds, DynFieldBase, FieldLayerStep, FieldWrapContext, run_field_layer_root,
@@ -398,12 +398,21 @@ impl<T> PendingFieldEnds<T> {
 
     /// Record the next pending sibling; `len` is the number of siblings
     /// pushed before it.
+    #[cfg(test)]
     #[inline]
     fn push(&mut self, len: usize, end: Option<T>) {
+        self.push_with_cap(len, len + 1, end);
+    }
+
+    /// Like [`Self::push`], pre-allocating `cap_hint` slots when transitioning
+    /// from [`Self::Untracked`] to [`Self::Tracked`] so large async lists
+    /// avoid repeated reallocations.
+    #[inline]
+    fn push_with_cap(&mut self, len: usize, cap_hint: usize, end: Option<T>) {
         match self {
             Self::Untracked => {
                 if let Some(end) = end {
-                    let mut v = Vec::with_capacity(len + 1);
+                    let mut v = Vec::with_capacity(cap_hint.max(len + 1));
                     v.resize_with(len, || SiblingEnd::NoCallbacks);
                     v.push(SiblingEnd::AwaitingResolve(end));
                     *self = Self::Tracked(v);
@@ -584,8 +593,12 @@ fn resolve_coerced_args<'r>(
     }
 }
 
-type ResolveJoin<'a> = JoinAll<dyn std::future::Future<Output = ResolvedFieldResult> + Send + 'a>;
-type CompJoin<'a> = JoinAll<dyn std::future::Future<Output = FieldOutcome> + Send + 'a>;
+type ResolveFut<'a> = dyn std::future::Future<Output = ResolvedFieldResult> + Send + 'a;
+type CompFut<'a> = dyn std::future::Future<Output = FieldOutcome> + Send + 'a;
+type ResolveJoin<'a> = JoinAll<ResolveFut<'a>>;
+type CompJoin<'a> = JoinAll<CompFut<'a>>;
+type ResolveOutputs<'a> = JoinAllOutputs<ResolveFut<'a>>;
+type CompOutputs<'a> = JoinAllOutputs<CompFut<'a>>;
 
 /// [`poll_resolves_and_comps`] while both pending sibling resolves and
 /// already-started child completions are in flight: each finished half's
@@ -596,23 +609,23 @@ enum ResolvesAndCompsState<'r, 'c> {
         comps: CompJoin<'c>,
     },
     OnlyComps {
-        resolved: Vec<ResolvedFieldResult>,
+        resolved: ResolveOutputs<'r>,
         comps: CompJoin<'c>,
     },
     OnlyResolves {
         resolves: ResolveJoin<'r>,
-        comp_outcomes: Vec<FieldOutcome>,
+        comp_outcomes: CompOutputs<'c>,
     },
     Done,
 }
 
-impl ResolvesAndCompsState<'_, '_> {
+impl<'r, 'c> ResolvesAndCompsState<'r, 'c> {
     #[deny(clippy::wildcard_enum_match_arm)]
     fn poll_step(
         &mut self,
         cx: &mut std::task::Context<'_>,
         end_field: &mut impl FnMut(usize, &ResolvedFieldResult),
-    ) -> std::task::Poll<(Vec<ResolvedFieldResult>, Vec<FieldOutcome>)> {
+    ) -> std::task::Poll<(ResolveOutputs<'r>, CompOutputs<'c>)> {
         use std::task::Poll;
         // Move the joins out before polling so an unwind (a panicking
         // resolver or `on_field_end`) leaves `Done` and drops both batches.
@@ -677,25 +690,27 @@ impl ResolvesAndCompsState<'_, '_> {
 /// Poll pending sibling resolves (firing `end_field` as each finishes) and any
 /// already-started child completions concurrently so `DataLoader` waves batch
 /// across both.
-async fn poll_resolves_and_comps(
-    pending_resolves: Vec<BoxFuture<'_, ResolvedFieldResult>>,
-    pending_comps: Vec<BoxFuture<'_, FieldOutcome>>,
+async fn poll_resolves_and_comps<'r, 'c>(
+    mut pending_resolves: ResolveJoin<'r>,
+    pending_comps: Vec<BoxFuture<'c, FieldOutcome>>,
     mut end_field: impl FnMut(usize, &ResolvedFieldResult),
-) -> (Vec<ResolvedFieldResult>, Option<Vec<FieldOutcome>>) {
+) -> (ResolveOutputs<'r>, Option<CompOutputs<'c>>) {
     if pending_resolves.is_empty() {
         if pending_comps.is_empty() {
-            return (Vec::new(), None);
+            return (JoinAllOutputs::empty(), None);
         }
-        return (Vec::new(), Some(JoinAll::new(pending_comps).await));
+        return (
+            JoinAllOutputs::empty(),
+            Some(JoinAll::new(pending_comps).await),
+        );
     }
     if pending_comps.is_empty() {
-        let mut res_join = JoinAll::new(pending_resolves);
-        let res = std::future::poll_fn(|cx| res_join.poll_with(cx, &mut end_field)).await;
+        let res = std::future::poll_fn(|cx| pending_resolves.poll_with(cx, &mut end_field)).await;
         return (res, None);
     }
 
     let mut state = ResolvesAndCompsState::Both {
-        resolves: JoinAll::new(pending_resolves),
+        resolves: pending_resolves,
         comps: JoinAll::new(pending_comps),
     };
     let (resolved, comp_outcomes) =
@@ -707,7 +722,7 @@ async fn poll_resolves_and_comps(
 fn apply_object_comp_outcomes(
     result: &mut ObjectResult,
     slots: Vec<ResultSlot>,
-    outcomes: Vec<FieldOutcome>,
+    outcomes: impl IntoIterator<Item = FieldOutcome>,
 ) {
     for (slot, outcome) in slots.into_iter().zip(outcomes) {
         match outcome {
@@ -769,7 +784,10 @@ fn complete_wrapped_object_pending<'a>(
     saved_parent_path: &SavedPath<'a>,
     owned_local: &LocalContext,
     entries: &[WrappedFieldEntry<'a>],
-    pending: (Vec<PendingObjectResolveMeta>, Vec<ResolvedFieldResult>),
+    pending: (
+        Vec<PendingObjectResolveMeta>,
+        impl IntoIterator<Item = ResolvedFieldResult>,
+    ),
     state: &mut WrappedObjectState<'a, '_>,
 ) -> Result<(), NullBubble> {
     let (pending_resolve_meta, resolved_vals) = pending;
@@ -857,9 +875,7 @@ pub(super) fn execute_compiled_fields_wrapped<'a>(
         let mut pending_ends = PendingFieldEnds::new();
 
         let resolved_vals = {
-            let mut pending_resolves: Vec<
-                BoxFuture<'_, Result<ResolvedValue, crate::error::FieldError>>,
-            > = Vec::new();
+            let mut pending_resolves: ResolveJoin<'_> = JoinAll::empty();
 
             for (idx, entry) in entries.iter_mut().enumerate() {
                 if ctx.is_cancelled() {
@@ -969,7 +985,7 @@ pub(super) fn execute_compiled_fields_wrapped<'a>(
                             has_custom_resolver,
                         });
                         let pending_idx = pending_resolve_meta.len();
-                        pending_ends.push(pending_idx, end);
+                        pending_ends.push_with_cap(pending_idx, n, end);
                         pending_resolve_meta.push((slot, idx));
                         pending_resolves.push(fut);
                     }
@@ -1027,7 +1043,7 @@ pub(super) fn execute_compiled_fields_wrapped<'a>(
                         outcomes,
                     );
                 }
-                resolved
+                resolved.collect()
             }
         };
 
@@ -1195,7 +1211,7 @@ fn apply_list_comp_outcomes(
     item_non_null: bool,
     list_bubbled: &mut bool,
     comp_meta: Vec<(usize, ResultSlot)>,
-    outcomes: Vec<FieldOutcome>,
+    outcomes: impl IntoIterator<Item = FieldOutcome>,
 ) {
     for ((item_idx, slot), outcome) in comp_meta.into_iter().zip(outcomes) {
         match outcome {
@@ -1329,7 +1345,7 @@ type PendingListResolveMeta = (usize, ResultSlot, usize, ListFieldPath);
 fn complete_wrapped_list_pending<'a>(
     env: &WrappedListTailEnv<'a, '_>,
     pending_resolve_meta: Vec<PendingListResolveMeta>,
-    resolved_vals: Vec<Result<ResolvedValue, crate::error::FieldError>>,
+    resolved_vals: impl IntoIterator<Item = Result<ResolvedValue, crate::error::FieldError>>,
     state: &mut WrappedListOut<'a, '_>,
 ) -> Result<(), NullBubble> {
     for ((r_item_idx, slot, rf_idx, _), res) in pending_resolve_meta.into_iter().zip(resolved_vals)
@@ -1460,15 +1476,13 @@ async fn finish_wrapped_list_async_tail<'a>(
         first.f_idx,
     );
 
-    let mut pending_resolve_meta: Vec<PendingListResolveMeta> =
-        Vec::with_capacity(rem_total.min(64) + 1);
+    let cap_hint = rem_total + 1;
+    let mut pending_resolve_meta: Vec<PendingListResolveMeta> = Vec::with_capacity(cap_hint);
     let mut pending_ends = PendingFieldEnds::new();
 
     let resolved_vals = {
-        let mut pending_resolves: Vec<
-            BoxFuture<'_, Result<ResolvedValue, crate::error::FieldError>>,
-        > = Vec::with_capacity(rem_total.min(64) + 1);
-        pending_ends.push(0, first.end);
+        let mut pending_resolves: ResolveJoin<'_> = JoinAll::with_capacity(cap_hint);
+        pending_ends.push_with_cap(0, cap_hint, first.end);
         pending_resolve_meta.push((
             first.item_idx,
             first.slot,
@@ -1651,7 +1665,7 @@ async fn finish_wrapped_list_async_tail<'a>(
                             has_custom_resolver: chas_custom,
                         });
                         let pending_idx = pending_resolve_meta.len();
-                        pending_ends.push(pending_idx, end);
+                        pending_ends.push_with_cap(pending_idx, cap_hint, end);
                         pending_resolve_meta.push((
                             cur_item_idx,
                             slot,
@@ -2540,12 +2554,13 @@ mod tests {
             comp_gate_c.notified().await;
             FieldOutcome::Value(Value::Int(2))
         })];
-        let (res, comp_out) = poll_resolves_and_comps(resolves, comps, move |i, _| {
-            assert_eq!(i, 0);
-            ended_c.fetch_add(1, Ordering::SeqCst);
-            comp_gate.notify_one();
-        })
-        .await;
+        let (res, comp_out) =
+            poll_resolves_and_comps(super::JoinAll::new(resolves), comps, move |i, _| {
+                assert_eq!(i, 0);
+                ended_c.fetch_add(1, Ordering::SeqCst);
+                comp_gate.notify_one();
+            })
+            .await;
         assert_eq!(ended.load(Ordering::SeqCst), 1);
         assert_eq!(res.len(), 1);
         assert_eq!(comp_out.unwrap().len(), 1);
@@ -2565,11 +2580,12 @@ mod tests {
             res_gate.notify_one();
             FieldOutcome::Value(Value::Int(4))
         })];
-        let (res2, comp_out2) = poll_resolves_and_comps(resolves2, comps2, move |i, _| {
-            assert_eq!(i, 0);
-            second_count_c.fetch_add(1, Ordering::SeqCst);
-        })
-        .await;
+        let (res2, comp_out2) =
+            poll_resolves_and_comps(super::JoinAll::new(resolves2), comps2, move |i, _| {
+                assert_eq!(i, 0);
+                second_count_c.fetch_add(1, Ordering::SeqCst);
+            })
+            .await;
         assert_eq!(second_count.load(Ordering::SeqCst), 1);
         assert_eq!(res2.len(), 1);
         assert_eq!(comp_out2.unwrap().len(), 1);
@@ -2587,7 +2603,7 @@ mod tests {
             Box::pin(std::future::pending()),
         ];
         let comps3: Vec<BoxFuture<'static, FieldOutcome>> = vec![Box::pin(std::future::pending())];
-        let fut = poll_resolves_and_comps(resolves3, comps3, move |i, _| {
+        let fut = poll_resolves_and_comps(super::JoinAll::new(resolves3), comps3, move |i, _| {
             assert_eq!(i, 0);
             calls_c.fetch_add(1, Ordering::SeqCst);
             fast_done_c.notify_one();

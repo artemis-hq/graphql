@@ -13,6 +13,7 @@ use crate::field_set::{FieldSet, FieldSetUsage};
 use crate::link::LINK_SPEC_IDENTITY;
 use crate::metadata::SubgraphMetadata;
 use crate::spec::{FEDERATION_SPEC_IDENTITY, FederationDirective};
+use crate::transform::FnvBuildHasher;
 
 const BUILTIN_DIRECTIVES: [&str; 5] = ["include", "skip", "deprecated", "specifiedBy", "oneOf"];
 
@@ -228,18 +229,19 @@ pub(crate) fn check_unknown_directives_ast(
     metadata: &SubgraphMetadata,
     out: &mut Vec<Diagnostic>,
 ) {
-    let mut declared: HashSet<&str> = HashSet::new();
+    let mut declared: HashSet<&str, FnvBuildHasher> =
+        HashSet::with_capacity_and_hasher(28, FnvBuildHasher);
+    declared.extend(BUILTIN_DIRECTIVES);
     for def in &doc.definitions {
         if let ast::Definition::Directive(dd) = def {
             declared.insert(dd.name.as_str());
         }
     }
-    let is_known = |name: &str| declared.contains(name) || BUILTIN_DIRECTIVES.contains(&name);
 
     let mut check_list = |dirs: &[ast::Directive], loc: fmt::Arguments<'_>| {
         for d in dirs {
             let name = d.name.as_str();
-            if !is_known(name) {
+            if !declared.contains(name) {
                 push_unknown_directive(metadata, out, name, loc);
             }
         }

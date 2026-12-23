@@ -10,6 +10,7 @@ unit test that pins them, or the tests that cover the behaviour.
 | --- | --- | --- | --- |
 | `KeyCache.tla` | a key's cache entry, the pending queue, dispatches in flight | `transition` (`NextPhase`, `EvictionEffects`) | not pinned |
 | `BatchWaiters.tla` | a batch from queued to settled; each future's entry in the batch's waiter list | `batch_transition` (`BatchNext`, `BatchFx`), `waiter_transition` (`WaiterNext`, `WaiterFx`) | regression tests in `tests/suite/implicit_states.rs` |
+| `WakerDrop.tla` | a waker displaced from the waiter list: re-entrant locking when its drop frees another future on the batch | none (lock discipline of `Waiter::park` and `Batch::unregister`) | `dropping_a_displaced_waker_may_reenter_the_batch` in `tests/suite/implicit_states.rs` |
 | `ChunkedDispatch.tla` | chunked `dispatch_chunked()` storage mode (`Unified` vs `Chunked` vs `Settled`) and prefix flush across chunk groups | `chunk_dispatch_transition` (`ChunkDispatchNext`, `ChunkDispatchFx`) | regression tests in `tests/suite/implicit_states.rs` |
 | `LoadManyFuture.tla` | single-enum lifecycle of `LoadManyFuture` (`LoadManyState`) and `LoadManyOrderedFuture` (`LoadManyOrderedState`), including cached errors and `aborted()` unwinds | single-enum state (`Ready`, pending variants, `Completed`) in `src/slot.rs` | regression tests in `tests/suite/implicit_states.rs` |
 | `WaveDispatch.tla` | chained / re-entrant wave-driver loop shared by `DataLoader::dispatch` (`LoaderWaves`) and `LoaderRegistry::dispatch_all` (`DispatchAllFuture` + `ActiveDispatches`) | `wave_transition` (`WaveTransition`) | regression tests in `tests/suite/implicit_states.rs` |
@@ -36,6 +37,15 @@ and the `has_waiters` / `OnceLock` Dekker handshake (modeled sequentially
 consistent, which is what the first-waiter `SeqCst` fence under `Batch::state`
 in `lock_and_mark_waiters` / `mark_has_waiters_locked` paired with
 `has_waiters_after_publish` provides).
+
+`WakerDrop.tla` covers up to three futures registered on one batch whose wakers
+own each other in any acyclic way, while the caller drops or re-polls them and
+the publisher takes the whole list. It checks that no thread waits for a batch
+lock it already holds (`NoSelfDeadlock`), that no waker is dropped inside the
+critical section (`NoWakerDropUnderLock`), and that every call returns
+(`CallsReturn`). `WakerDropPlantDropLocked.cfg` drops the waker before
+unlocking and must violate `NoSelfDeadlock`; run it with
+`npx --yes tla@0.0.11 -deadlock -config WakerDropPlantDropLocked.cfg WakerDrop.tla`.
 
 `ChunkedDispatch.tla` covers `dispatch_chunked()`, `run_chunk_group()`, and
 `poll_group_slots()` across two chunk groups (5 chunks: Group 0 = chunks 1..2,
@@ -82,7 +92,7 @@ preserved in git history.
 Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by `npx`.
 
 ```bash
-for spec in KeyCache BatchWaiters ChunkedDispatch LoadManyFuture WaveDispatch PendingQueue; do
+for spec in KeyCache BatchWaiters WakerDrop ChunkedDispatch LoadManyFuture WaveDispatch PendingQueue; do
   npx --yes tla@0.0.15 -continue crates/artemis-dataloader/spec/$spec.tla \
     | grep "is violated" | sort | uniq -c
 done
@@ -90,8 +100,8 @@ done
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all nine in
-`KeyCache.cfg`, all fifteen in `BatchWaiters.cfg`, all seven in
-`ChunkedDispatch.cfg`, all four in `LoadManyFuture.cfg`, all seven in
+`KeyCache.cfg`, all fifteen in `BatchWaiters.cfg`, all four in
+`WakerDrop.cfg`, all seven in `ChunkedDispatch.cfg`, all four in `LoadManyFuture.cfg`, all seven in
 `WaveDispatch.cfg`, and all eight in `PendingQueue.cfg` must appear). Any
 other name in the list is a bug in the code or in the model; drop the `grep` to
 see its trace. `BatchWaiters.tla` also checks the temporal property
@@ -119,6 +129,11 @@ see its trace. `BatchWaiters.tla` also checks the temporal property
 - a future type gains a new way to wait on a `Batch`, or a new place takes a
   batch out of `pending_batch` (anything that owns a batch must apply
   `batch_transition`).
+
+`WakerDrop.tla`:
+
+- `Waiter::park`, `BatchInner::unregister` or `Batch::unregister` change, or
+  anything else drops or runs a waker taken from `BatchInner`.
 
 `ChunkedDispatch.tla`:
 
@@ -163,6 +178,10 @@ see its trace. `BatchWaiters.tla` also checks the temporal property
   heap waiter storage (`Waiters::Empty | NonEmpty { first, extra }` makes
   `first = None, extra != []` unrepresentable in Rust and is covered by unit
   tests). Polls of a finished future panic and are not modeled.
+- `WakerDrop.tla`: one batch, 3 futures, 3 top-level calls (3,958 distinct states, depth 19). Each
+  waker owns at most one future. It ignores chunks, shared entries and the
+  lock-free fast path (`BatchWaiters.tla`), and wakers that panic when woken
+  or dropped.
 - `ChunkedDispatch.tla`: 2 chunk groups (5 chunks: 2 in Group 0, 3 in Group 1;
   1,211 distinct states, depth 13), abstracting `CHUNK_GROUP_SIZE = 4`. It does
   not model panics inside user `Hash`/`Eq`/`Clone` during `scatter_chunk_group_into`

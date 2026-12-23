@@ -3,6 +3,7 @@
 //! mapping a linked spec's element names to the names they have locally
 //! (imported, renamed with `as`, or namespaced as `namespace__name`).
 
+use std::borrow::Borrow;
 use std::collections::BTreeSet;
 use std::fmt;
 
@@ -376,28 +377,40 @@ impl Link {
         docs: &[ast::Document],
         version: Version,
     ) -> Vec<String> {
-        let applied = collect_applied_directives(docs);
-        let declared = collect_declared_directives(docs);
-        let claimed = directives_claimed_by_other_links(docs);
+        let links = Links::collect(docs, &mut Vec::new());
+        self.import_used_federation_directives_with_links(docs, version, &links)
+    }
+
+    pub(crate) fn import_used_federation_directives_with_links(
+        &mut self,
+        docs: &[ast::Document],
+        version: Version,
+        links: &Links,
+    ) -> Vec<String> {
+        let mut applied = BTreeSet::new();
+        let mut declared = BTreeSet::new();
+        collect_applied_and_declared_directives_ref(docs, &mut applied, Some(&mut declared));
         let mut added = Vec::new();
         for name in applied {
-            let Some(fed_dir) = FederationDirective::from_spec_name(&name) else {
+            let Some(fed_dir) = FederationDirective::from_spec_name(name) else {
                 continue;
             };
             if fed_dir.min_version() > version
-                || declared.contains(name.as_str())
-                || claimed.contains(name.as_str())
+                || declared.contains(name)
+                || is_claimed_by_other_links(name, links)
             {
                 continue;
             }
             let already_present = self.imports.iter().any(|imp| {
-                imp.name.strip_prefix('@') == Some(name.as_str())
-                    || imp.local_name().strip_prefix('@') == Some(name.as_str())
+                imp.name.strip_prefix('@') == Some(name)
+                    || imp.local_name().strip_prefix('@') == Some(name)
             });
             if already_present {
                 continue;
             }
-            let import_name = format!("@{name}");
+            let mut import_name = String::with_capacity(name.len() + 1);
+            import_name.push('@');
+            import_name.push_str(name);
             self.imports.push(LinkImport {
                 name: import_name.clone(),
                 alias: None,
@@ -406,29 +419,43 @@ impl Link {
         }
         added
     }
+
+    /// Borrowed local name of this spec's eponymous directive (without `@`),
+    /// if the link URL carries a valid GraphQL spec name.
+    fn eponymous_directive_name(&self) -> Option<&str> {
+        let spec_name = self.url.name.as_deref()?;
+        for imp in &self.imports {
+            if let Some(n) = imp.name.strip_prefix('@')
+                && n == spec_name
+            {
+                return Some(imp.local_name().trim_start_matches('@'));
+            }
+        }
+        Some(self.namespace().unwrap_or(spec_name))
+    }
 }
 
-/// Local directive names (without `@`) owned by `@link`s in `docs` that do not
+/// Whether `name` (without `@`) is owned by a `@link` in `links` that does not
 /// link the federation spec: the link directive itself, every directive they
 /// import, and each spec's eponymous directive.
-fn directives_claimed_by_other_links(docs: &[ast::Document]) -> BTreeSet<String> {
-    let links = Links::collect(docs, &mut Vec::new());
-    let mut claimed = BTreeSet::new();
-    claimed.insert(links.link_directive_name.clone());
+fn is_claimed_by_other_links(name: &str, links: &Links) -> bool {
+    if name == links.link_directive_name {
+        return true;
+    }
     for link in &links.links {
         if link.url.identity == crate::spec::FEDERATION_SPEC_IDENTITY {
             continue;
         }
-        if let Some(spec_name) = link.url.name.as_deref() {
-            claimed.insert(link.directive_name(spec_name));
+        if link.eponymous_directive_name() == Some(name) {
+            return true;
         }
         for imp in &link.imports {
-            if let Some(local) = imp.local_name().strip_prefix('@') {
-                claimed.insert(local.to_owned());
+            if imp.local_name().strip_prefix('@') == Some(name) {
+                return true;
             }
         }
     }
-    claimed
+    false
 }
 
 fn parse_imports(value: &ast::Value) -> Result<Vec<LinkImport>, String> {
@@ -697,8 +724,14 @@ pub fn is_graphql_name(s: &str) -> bool {
 ///   rejecting conflicting aliases or duplicate local names.
 ///
 /// Returns `Ok(None)` when `links` is empty.
-#[allow(clippy::too_many_lines)]
 pub fn merge_federation_links(links: &[Link]) -> Result<Option<Link>, Vec<Diagnostic>> {
+    merge_federation_links_slice(links)
+}
+
+#[allow(clippy::too_many_lines)]
+pub(crate) fn merge_federation_links_slice<L: Borrow<Link>>(
+    links: &[L],
+) -> Result<Option<Link>, Vec<Diagnostic>> {
     use crate::spec::{FEDERATION_SPEC_IDENTITY, MAX_FEDERATION_VERSION, MIN_FEDERATION_VERSION};
 
     if links.is_empty() {
@@ -710,8 +743,11 @@ pub fn merge_federation_links(links: &[Link]) -> Result<Option<Link>, Vec<Diagno
     let mut best_version: Option<Version> = None;
     let mut seen_major: Option<u32> = None;
     let mut has_mixed_majors = false;
+    let mut total_imports = 0usize;
 
     for link in links {
+        let link = link.borrow();
+        total_imports += link.imports.len();
         if link.url.identity != FEDERATION_SPEC_IDENTITY {
             diagnostics.push(Diagnostic::new(
                 DiagnosticCode::InvalidLinkDirectiveUsage,
@@ -732,6 +768,7 @@ pub fn merge_federation_links(links: &[Link]) -> Result<Option<Link>, Vec<Diagno
     }
 
     for link in links {
+        let link = link.borrow();
         if link.url.identity != FEDERATION_SPEC_IDENTITY {
             continue;
         }
@@ -769,9 +806,11 @@ pub fn merge_federation_links(links: &[Link]) -> Result<Option<Link>, Vec<Diagno
         }
     }
 
-    let base_ns = links[0].namespace().unwrap_or("federation");
-    let mut all_explicit_default_alias = links[0].alias.as_deref() == Some("federation");
+    let first_link = links[0].borrow();
+    let base_ns = first_link.namespace().unwrap_or("federation");
+    let mut all_explicit_default_alias = first_link.alias.as_deref() == Some("federation");
     for link in &links[1..] {
+        let link = link.borrow();
         let ns = link.namespace().unwrap_or("federation");
         if ns != base_ns {
             diagnostics.push(Diagnostic::new(
@@ -793,6 +832,7 @@ pub fn merge_federation_links(links: &[Link]) -> Result<Option<Link>, Vec<Diagno
 
     let mut merged_purpose: Option<LinkPurpose> = None;
     for link in links {
+        let link = link.borrow();
         if let Some(purpose) = link.purpose {
             match merged_purpose {
                 None => merged_purpose = Some(purpose),
@@ -811,8 +851,9 @@ pub fn merge_federation_links(links: &[Link]) -> Result<Option<Link>, Vec<Diagno
         }
     }
 
-    let mut merged_imports: Vec<LinkImport> = Vec::new();
+    let mut merged_imports: Vec<LinkImport> = Vec::with_capacity(total_imports);
     for link in links {
+        let link = link.borrow();
         for imp in &link.imports {
             let local = imp.local_name();
             if let Some(existing) = merged_imports.iter_mut().find(|e| e.name == imp.name) {
@@ -904,18 +945,23 @@ fn merge_federation_links_in_documents_with(
 ) -> Result<Option<Link>, Vec<Diagnostic>> {
     let mut diagnostics = Vec::new();
     let links = Links::collect(docs, &mut diagnostics);
-    let fed_links: Vec<Link> = links
-        .links_for(crate::spec::FEDERATION_SPEC_IDENTITY)
-        .cloned()
-        .collect();
-    if fed_links.is_empty() {
+    let mut fed_iter = links.links_for(crate::spec::FEDERATION_SPEC_IDENTITY);
+    let Some(first) = fed_iter.next() else {
         return if diagnostics.is_empty() {
             Ok(None)
         } else {
             Err(diagnostics)
         };
-    }
-    let merged = match merge_federation_links(&fed_links) {
+    };
+    let (multiple_fed_links, merged_res) = match fed_iter.next() {
+        None => (false, merge_federation_links_slice(&[first])),
+        Some(second) => {
+            let mut refs = vec![first, second];
+            refs.extend(fed_iter);
+            (true, merge_federation_links_slice(&refs))
+        }
+    };
+    let merged = match merged_res {
         Ok(merged) => merged,
         Err(errs) => {
             diagnostics.extend(errs);
@@ -925,7 +971,7 @@ fn merge_federation_links_in_documents_with(
     if !diagnostics.is_empty() {
         return Err(diagnostics);
     }
-    // `merge_federation_links` returns `Some` with a validated v2.x version
+    // `merge_federation_links_slice` returns `Some` with a validated v2.x version
     // for a non-empty set of federation links; the fallbacks keep this total.
     let Some(mut merged) = merged else {
         return Ok(None);
@@ -939,10 +985,10 @@ fn merge_federation_links_in_documents_with(
     let added = match mode {
         LinkMerge::MergeOnly => false,
         LinkMerge::AutoImport => !merged
-            .import_used_federation_directives(docs, version)
+            .import_used_federation_directives_with_links(docs, version, &links)
             .is_empty(),
     };
-    if fed_links.len() > 1 || added {
+    if multiple_fed_links || added {
         rewrite_federation_links_in_docs(docs, &links.link_directive_name, &merged);
     }
     Ok(Some(merged))
@@ -956,111 +1002,119 @@ fn merge_federation_links_in_documents_with(
 /// `type`, `interface`, `union`, `enum`, and `input` definitions and
 /// extensions, object/interface fields, field and directive arguments, input
 /// object fields, enum values, and `directive` definitions and extensions.
-#[deny(clippy::wildcard_enum_match_arm)]
 pub fn collect_applied_directives(docs: &[ast::Document]) -> BTreeSet<String> {
-    let mut names = BTreeSet::new();
+    let mut refs = BTreeSet::new();
+    collect_applied_and_declared_directives_ref(docs, &mut refs, None);
+    refs.into_iter().map(str::to_owned).collect()
+}
+
+/// Single-pass borrowed scan collecting all applied directive names (and
+/// optionally all user-declared `directive @...` names) without allocating
+/// duplicate `String`s.
+#[deny(clippy::wildcard_enum_match_arm)]
+fn collect_applied_and_declared_directives_ref<'a>(
+    docs: &'a [ast::Document],
+    applied: &mut BTreeSet<&'a str>,
+    mut declared: Option<&mut BTreeSet<&'a str>>,
+) {
     for doc in docs {
         for def in &doc.definitions {
             match def {
-                ast::Definition::Schema(s) => record_directives(&s.directives, &mut names),
-                ast::Definition::SchemaExtension(s) => record_directives(&s.directives, &mut names),
-                ast::Definition::Type(td) => collect_type_def_directives(td, &mut names),
-                ast::Definition::TypeExtension(te) => collect_type_ext_directives(te, &mut names),
+                ast::Definition::Schema(s) => record_directives_ref(&s.directives, applied),
+                ast::Definition::SchemaExtension(s) => {
+                    record_directives_ref(&s.directives, applied);
+                }
+                ast::Definition::Type(td) => collect_type_def_directives_ref(td, applied),
+                ast::Definition::TypeExtension(te) => collect_type_ext_directives_ref(te, applied),
                 ast::Definition::Directive(dd) => {
-                    record_directives(&dd.directives, &mut names);
-                    record_input_value_directives(&dd.arguments, &mut names);
+                    if let Some(decl) = declared.as_deref_mut() {
+                        decl.insert(dd.name.as_str());
+                    }
+                    record_directives_ref(&dd.directives, applied);
+                    record_input_value_directives_ref(&dd.arguments, applied);
                 }
                 ast::Definition::DirectiveExtension(de) => {
-                    record_directives(&de.directives, &mut names);
+                    record_directives_ref(&de.directives, applied);
                 }
                 ast::Definition::Operation(_) | ast::Definition::Fragment(_) => {}
             }
         }
     }
-    names
 }
 
-/// Collect the bare names (without `@`) of all user `directive @...`
-/// definitions declared in `docs`.
-fn collect_declared_directives(docs: &[ast::Document]) -> BTreeSet<&str> {
-    let mut names = BTreeSet::new();
-    for doc in docs {
-        for def in &doc.definitions {
-            if let ast::Definition::Directive(dd) = def {
-                names.insert(dd.name.as_str());
-            }
-        }
-    }
-    names
-}
-
-fn record_directives(directives: &[ast::Directive], out: &mut BTreeSet<String>) {
+fn record_directives_ref<'a>(directives: &'a [ast::Directive], out: &mut BTreeSet<&'a str>) {
     for dir in directives {
-        out.insert(dir.name.as_str().to_owned());
+        out.insert(dir.name.as_str());
     }
 }
 
-fn record_input_value_directives(values: &[ast::InputValueDefinition], out: &mut BTreeSet<String>) {
+fn record_input_value_directives_ref<'a>(
+    values: &'a [ast::InputValueDefinition],
+    out: &mut BTreeSet<&'a str>,
+) {
     for val in values {
-        record_directives(&val.directives, out);
+        record_directives_ref(&val.directives, out);
     }
 }
 
-fn record_field_directives(fields: &[ast::FieldDefinition], out: &mut BTreeSet<String>) {
+fn record_field_directives_ref<'a>(
+    fields: &'a [ast::FieldDefinition],
+    out: &mut BTreeSet<&'a str>,
+) {
     for field in fields {
-        record_directives(&field.directives, out);
-        record_input_value_directives(&field.arguments, out);
+        record_directives_ref(&field.directives, out);
+        record_input_value_directives_ref(&field.arguments, out);
     }
 }
 
 #[deny(clippy::wildcard_enum_match_arm)]
-fn collect_type_def_directives(td: &ast::TypeDefinition, out: &mut BTreeSet<String>) {
+fn collect_type_def_directives_ref<'a>(td: &'a ast::TypeDefinition, out: &mut BTreeSet<&'a str>) {
     match td {
-        ast::TypeDefinition::Scalar(s) => record_directives(&s.directives, out),
+        ast::TypeDefinition::Scalar(s) => record_directives_ref(&s.directives, out),
         ast::TypeDefinition::Object(o) => {
-            record_directives(&o.directives, out);
-            record_field_directives(&o.fields, out);
+            record_directives_ref(&o.directives, out);
+            record_field_directives_ref(&o.fields, out);
         }
         ast::TypeDefinition::Interface(i) => {
-            record_directives(&i.directives, out);
-            record_field_directives(&i.fields, out);
+            record_directives_ref(&i.directives, out);
+            record_field_directives_ref(&i.fields, out);
         }
-        ast::TypeDefinition::Union(u) => record_directives(&u.directives, out),
+        ast::TypeDefinition::Union(u) => record_directives_ref(&u.directives, out),
         ast::TypeDefinition::Enum(e) => {
-            record_directives(&e.directives, out);
+            record_directives_ref(&e.directives, out);
             for val in &e.values {
-                record_directives(&val.directives, out);
+                record_directives_ref(&val.directives, out);
             }
         }
         ast::TypeDefinition::InputObject(io) => {
-            record_directives(&io.directives, out);
-            record_input_value_directives(&io.fields, out);
+            record_directives_ref(&io.directives, out);
+            record_input_value_directives_ref(&io.fields, out);
         }
     }
 }
 
 #[deny(clippy::wildcard_enum_match_arm)]
-fn collect_type_ext_directives(te: &ast::TypeExtension, out: &mut BTreeSet<String>) {
+fn collect_type_ext_directives_ref<'a>(te: &'a ast::TypeExtension, out: &mut BTreeSet<&'a str>) {
     match te {
-        ast::TypeExtension::Scalar(s) => record_directives(&s.directives, out),
+        ast::TypeExtension::Scalar(s) => record_directives_ref(&s.directives, out),
         ast::TypeExtension::Object(o) => {
-            record_directives(&o.directives, out);
-            record_field_directives(&o.fields, out);
+            record_directives_ref(&o.directives, out);
+            record_field_directives_ref(&o.fields, out);
         }
         ast::TypeExtension::Interface(i) => {
-            record_directives(&i.directives, out);
-            record_field_directives(&i.fields, out);
+            record_directives_ref(&i.directives, out);
+            record_field_directives_ref(&i.fields, out);
         }
-        ast::TypeExtension::Union(u) => record_directives(&u.directives, out),
+        ast::TypeExtension::Union(u) => record_directives_ref(&u.directives, out),
         ast::TypeExtension::Enum(e) => {
-            record_directives(&e.directives, out);
+            record_directives_ref(&e.directives, out);
             for val in &e.values {
-                record_directives(&val.directives, out);
+                record_directives_ref(&val.directives, out);
             }
         }
         ast::TypeExtension::InputObject(io) => {
-            record_directives(&io.directives, out);
-            record_input_value_directives(&io.fields, out);
+            record_directives_ref(&io.directives, out);
+            record_input_value_directives_ref(&io.fields, out);
         }
     }
 }

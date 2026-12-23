@@ -680,6 +680,44 @@ impl<'a> ExecPath<'_, '_, 'a> {
         }
     }
 
+    /// Snapshot all segments *preceding* the trailing field segment (whose
+    /// name is already carried on `OwnedResolveContext::field_nodes`).
+    #[inline]
+    pub(super) fn to_saved_parent_cap<const N: usize>(
+        &self,
+        expected_field: &str,
+    ) -> SavedPath<'a, N> {
+        match self {
+            Self::Lazy(PathNode::Field(parent, name)) => {
+                debug_assert_eq!(*name, expected_field);
+                parent.to_saved_cap()
+            }
+            Self::Lazy(PathNode::Saved(slice)) => {
+                debug_assert!(matches!(
+                    slice.last(),
+                    Some(BorrowedPathSeg::Field(name)) if *name == expected_field
+                ));
+                SavedPath::from_borrowed_slice(&slice[..slice.len().saturating_sub(1)])
+            }
+            Self::Lazy(node) => {
+                debug_assert!(
+                    false,
+                    "to_saved_parent_cap expects a field path ending in `{expected_field}`"
+                );
+                node.to_saved_cap()
+            }
+            Self::Active(buf) => {
+                debug_assert!(matches!(
+                    buf.borrowed.last(),
+                    Some(BorrowedPathSeg::Field(name)) if *name == expected_field
+                ));
+                SavedPath::from_borrowed_slice(
+                    &buf.borrowed[..buf.borrowed.len().saturating_sub(1)],
+                )
+            }
+        }
+    }
+
     #[inline]
     pub(super) fn to_saved(&self) -> SavedPath<'a> {
         self.to_saved_cap()

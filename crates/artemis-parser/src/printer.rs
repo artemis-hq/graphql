@@ -24,6 +24,15 @@ thread_local! {
     static PRINT_STAGE: RefCell<[u8; STAGE_CAP]> = const { RefCell::new([0u8; STAGE_CAP]) };
 }
 
+/// Return a bitmask with bit 7 set in each byte lane that is `'"'`.
+#[inline]
+const fn quote_mask(w: u64) -> u64 {
+    const LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let m = w & LO7;
+    !((m ^ 0x2222_2222_2222_2222) + LO7) & !w & HI
+}
+
 /// Return a bitmask with bit 7 set in each byte lane that is `< 0x20` or `'"'`.
 /// Non-ASCII UTF-8 bytes (`>= 0x80`) have bit 7 clear (always safe in block strings).
 #[inline]
@@ -34,6 +43,15 @@ const fn block_print_special_mask(w: u64) -> u64 {
     let is_ctrl = !(m + 0x6060_6060_6060_6060);
     let is_quote = !((m ^ 0x2222_2222_2222_2222) + LO7);
     (is_ctrl | is_quote) & !w & HI
+}
+
+/// Return a bitmask with bit 7 set in each byte lane that is `'\n'`.
+#[inline]
+const fn lf_mask(w: u64) -> u64 {
+    const LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    let m = w & LO7;
+    !((m ^ 0x0A0A_0A0A_0A0A_0A0A) + LO7) & !w & HI
 }
 
 /// Return a bitmask with bit 7 set in each byte lane that is NOT a plain
@@ -50,21 +68,112 @@ const fn quoted_unsafe_ascii_mask(w: u64) -> u64 {
     (is_ctrl | is_del | is_quote | is_bs | w) & HI
 }
 
-/// Byte classification for single-line block-string fast checks:
-/// 0 = plain printable non-space, 1 = space/tab, 2 = `"`, 3 = `\n`, 4 = invalid control.
-const BLOCK_PRINT_CLASS: [u8; 256] = {
-    let mut table = [0u8; 256];
-    let mut b = 0usize;
-    while b < 0x20 {
-        table[b] = 4;
-        b += 1;
+#[inline]
+fn scan_block_print_special(bytes: &[u8], mut pos: usize) -> usize {
+    while let Some(chunk_slice) = bytes.get(pos..pos + 8) {
+        let chunk = u64::from_le_bytes([
+            chunk_slice[0],
+            chunk_slice[1],
+            chunk_slice[2],
+            chunk_slice[3],
+            chunk_slice[4],
+            chunk_slice[5],
+            chunk_slice[6],
+            chunk_slice[7],
+        ]);
+        let hit = block_print_special_mask(chunk);
+        if hit != 0 {
+            return pos + ((hit.trailing_zeros() as usize) >> 3);
+        }
+        pos += 8;
     }
-    table[b'\t' as usize] = 1;
-    table[b'\n' as usize] = 3;
-    table[b' ' as usize] = 1;
-    table[b'"' as usize] = 2;
-    table
-};
+    while pos < bytes.len() {
+        let b = bytes[pos];
+        if b < 0x20 || b == b'"' {
+            break;
+        }
+        pos += 1;
+    }
+    pos
+}
+
+#[inline]
+fn scan_until_lf(bytes: &[u8], mut pos: usize) -> usize {
+    while let Some(chunk_slice) = bytes.get(pos..pos + 8) {
+        let chunk = u64::from_le_bytes([
+            chunk_slice[0],
+            chunk_slice[1],
+            chunk_slice[2],
+            chunk_slice[3],
+            chunk_slice[4],
+            chunk_slice[5],
+            chunk_slice[6],
+            chunk_slice[7],
+        ]);
+        let hit = lf_mask(chunk);
+        if hit != 0 {
+            return pos + ((hit.trailing_zeros() as usize) >> 3);
+        }
+        pos += 8;
+    }
+    while pos < bytes.len() && bytes[pos] != b'\n' {
+        pos += 1;
+    }
+    pos
+}
+
+#[inline]
+fn scan_quoted_safe(bytes: &[u8]) -> usize {
+    let len = bytes.len();
+    let mut i = 0usize;
+    while let Some(chunk_slice) = bytes.get(i..i + 8) {
+        let chunk = u64::from_le_bytes([
+            chunk_slice[0],
+            chunk_slice[1],
+            chunk_slice[2],
+            chunk_slice[3],
+            chunk_slice[4],
+            chunk_slice[5],
+            chunk_slice[6],
+            chunk_slice[7],
+        ]);
+        let bad = quoted_unsafe_ascii_mask(chunk);
+        if bad != 0 {
+            i += (bad.trailing_zeros() as usize) >> 3;
+            break;
+        }
+        i += 8;
+    }
+    while i < len && QUOTED_SAFE[bytes[i] as usize] {
+        i += 1;
+    }
+    i
+}
+
+#[inline]
+fn scan_until_quote(bytes: &[u8], mut pos: usize) -> usize {
+    while let Some(chunk_slice) = bytes.get(pos..pos + 8) {
+        let chunk = u64::from_le_bytes([
+            chunk_slice[0],
+            chunk_slice[1],
+            chunk_slice[2],
+            chunk_slice[3],
+            chunk_slice[4],
+            chunk_slice[5],
+            chunk_slice[6],
+            chunk_slice[7],
+        ]);
+        let hit = quote_mask(chunk);
+        if hit != 0 {
+            return pos + ((hit.trailing_zeros() as usize) >> 3);
+        }
+        pos += 8;
+    }
+    while pos < bytes.len() && bytes[pos] != b'"' {
+        pos += 1;
+    }
+    pos
+}
 
 /// Bytes that can be emitted verbatim inside a quoted GraphQL string literal
 /// (printable ASCII other than `"` and `\`, plus non-`0xC2` UTF-8 bytes).
@@ -196,53 +305,95 @@ pub fn print_string(s: &str) -> String {
 /// Return `true` if `s` can be faithfully printed as a GraphQL block string
 /// (`"""..."""`) and decoded back identically by `BlockStringValue`.
 pub fn is_printable_as_block_string(s: &str) -> bool {
-    is_printable_block_bytes(s.as_bytes())
+    !matches!(analyze_block_bytes(s.as_bytes()), BlockKind::NotPrintable)
 }
 
-fn is_printable_block_bytes(bytes: &[u8]) -> bool {
-    if bytes.is_empty() {
-        return true;
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockKind {
+    NotPrintable,
+    PlainSingleLine,
+    SingleLine { has_quote: bool },
+    MultiLine { has_quote: bool },
+}
+
+#[inline]
+fn analyze_block_bytes(bytes: &[u8]) -> BlockKind {
+    let len = bytes.len();
+    if len == 0 {
+        return BlockKind::PlainSingleLine;
     }
 
+    let i = scan_block_print_special(bytes, 0);
+    if i >= len {
+        return if bytes[0] != b' ' && bytes[0] != b'\t' {
+            BlockKind::PlainSingleLine
+        } else if is_all_ws(bytes) {
+            BlockKind::NotPrintable
+        } else {
+            BlockKind::SingleLine { has_quote: false }
+        };
+    }
+
+    analyze_block_bytes_slow(bytes, i)
+}
+
+#[inline(never)]
+fn analyze_block_bytes_slow(bytes: &[u8], mut i: usize) -> BlockKind {
+    let len = bytes.len();
+    let mut has_quote = false;
     let mut has_newline = false;
-    let mut has_non_ws = false;
-    for &b in bytes {
-        if b < 0x20 {
-            if b == b'\n' {
-                has_newline = true;
-            } else if b != b'\t' {
-                return false;
+    let mut last_nl = 0usize;
+    let mut has_zero_indent_after_first = false;
+
+    loop {
+        match bytes[i] {
+            b'"' => {
+                has_quote = true;
+                i += 1;
             }
-        } else if b != b' ' {
-            has_non_ws = true;
+            b'\t' => {
+                i += 1;
+            }
+            b'\n' => {
+                if !has_newline {
+                    if is_all_ws(&bytes[..i]) {
+                        return BlockKind::NotPrintable;
+                    }
+                    has_newline = true;
+                }
+                if let Some(&next) = bytes.get(i + 1)
+                    && next != b' '
+                    && next != b'\t'
+                    && next != b'\n'
+                {
+                    has_zero_indent_after_first = true;
+                }
+                last_nl = i;
+                i += 1;
+            }
+            _ => return BlockKind::NotPrintable,
+        }
+        i = scan_block_print_special(bytes, i);
+        if i >= len {
+            break;
         }
     }
 
     if !has_newline {
-        return has_non_ws;
+        return if matches!(bytes[0], b' ' | b'\t') && is_all_ws(bytes) {
+            BlockKind::NotPrintable
+        } else {
+            BlockKind::SingleLine { has_quote }
+        };
     }
 
-    let mut lines = bytes.split(|&b| b == b'\n');
-    let first = lines.next().unwrap_or(b"");
-    if is_all_ws(first) {
-        return false;
+    if is_all_ws(&bytes[last_nl + 1..]) {
+        return BlockKind::NotPrintable;
     }
-
-    let mut has_zero_indent_after_first = false;
-    let mut last = first;
-    for line in lines {
-        last = line;
-        if !is_all_ws(line) && !matches!(line.first(), Some(b' ' | b'\t')) {
-            has_zero_indent_after_first = true;
-        }
+    if matches!(bytes[0], b' ' | b'\t') && !has_zero_indent_after_first {
+        return BlockKind::NotPrintable;
     }
-
-    if is_all_ws(last) {
-        return false;
-    }
-
-    let first_zero_indent = !matches!(first.first(), Some(b' ' | b'\t'));
-    first_zero_indent || has_zero_indent_after_first
+    BlockKind::MultiLine { has_quote }
 }
 
 #[inline]
@@ -250,26 +401,10 @@ fn is_all_ws(bytes: &[u8]) -> bool {
     bytes.iter().all(|&b| b == b' ' || b == b'\t')
 }
 
-#[inline]
-fn contains_triple_quote(bytes: &[u8]) -> bool {
-    if bytes.len() < 3 {
-        return false;
-    }
-    let mut i = 0;
-    let limit = bytes.len() - 2;
-    while i < limit {
-        if bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
-            return true;
-        }
-        i += 1;
-    }
-    false
-}
-
 /// Output sink abstraction allowing `print_document*` to write UTF-8 bytes
-/// directly into a `Vec<u8>` (bypassing per-identifier UTF-8 re-validation on
-/// `CompactStr` and per-char UTF-8 encoding) while `fmt::Display` writes into
-/// any `fmt::Formatter`.
+/// directly into a staged byte buffer (bypassing per-identifier UTF-8
+/// re-validation on `CompactStr` and per-char UTF-8 encoding) while
+/// `fmt::Display` writes into any `fmt::Formatter`.
 trait Sink {
     fn write_str(&mut self, s: &str);
     fn write_compact(&mut self, s: &CompactStr);
@@ -288,6 +423,11 @@ trait Sink {
         self.write_utf8_bytes(prefix);
         self.write_utf8_bytes(bytes);
         self.write_utf8_bytes(suffix);
+    }
+
+    #[inline]
+    fn write_quoted_compact(&mut self, s: &CompactStr) {
+        self.write_wrapped_utf8(b"\"", s.as_bytes(), b"\"");
     }
 
     #[inline]
@@ -361,7 +501,7 @@ const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 /// final byte length once in [`Self::into_string`]; larger documents reserve
 /// `estimated_cap` once on the first flush.
 struct BufferedSink<'a> {
-    out: Vec<u8>,
+    out: String,
     estimated_cap: usize,
     stage: &'a mut [u8; STAGE_CAP],
     pos: usize,
@@ -371,7 +511,7 @@ impl<'a> BufferedSink<'a> {
     #[inline]
     fn new(stage: &'a mut [u8; STAGE_CAP], estimated_cap: usize) -> Self {
         Self {
-            out: Vec::new(),
+            out: String::new(),
             estimated_cap,
             stage,
             pos: 0,
@@ -385,7 +525,9 @@ impl<'a> BufferedSink<'a> {
         if self.out.is_empty() {
             self.out.reserve(self.estimated_cap.max(pos));
         }
-        self.out.extend_from_slice(&self.stage[..pos]);
+        if let Ok(s) = std::str::from_utf8(&self.stage[..pos]) {
+            self.out.push_str(s);
+        }
         self.pos = 0;
     }
 
@@ -397,14 +539,16 @@ impl<'a> BufferedSink<'a> {
             self.out.reserve(self.estimated_cap.max(pos + bytes.len()));
         }
         if pos > 0 {
-            self.out.extend_from_slice(&self.stage[..pos]);
+            if let Ok(s) = std::str::from_utf8(&self.stage[..pos]) {
+                self.out.push_str(s);
+            }
             self.pos = 0;
         }
         if bytes.len() <= STAGE_CAP / 2 {
             self.stage[..bytes.len()].copy_from_slice(bytes);
             self.pos = bytes.len();
-        } else {
-            self.out.extend_from_slice(bytes);
+        } else if let Ok(s) = std::str::from_utf8(bytes) {
+            self.out.push_str(s);
         }
     }
 
@@ -501,11 +645,12 @@ impl<'a> BufferedSink<'a> {
                 .map(str::to_owned)
                 .unwrap_or_default()
         } else {
-            if pos > 0 {
-                self.out.extend_from_slice(&self.stage[..pos]);
+            if pos > 0
+                && let Ok(s) = std::str::from_utf8(&self.stage[..pos])
+            {
+                self.out.push_str(s);
             }
-            // Invariant: every slice written to `out` is valid UTF-8.
-            String::from_utf8(self.out).unwrap_or_default()
+            self.out
         }
     }
 }
@@ -547,12 +692,34 @@ impl Sink for BufferedSink<'_> {
                 self.flush();
                 pos = 0;
             }
-            self.stage[pos..pos + INLINE_CAP].copy_from_slice(inline_buf);
+            let stage = &mut *self.stage;
+            stage[pos..pos + INLINE_CAP].copy_from_slice(inline_buf);
             let end = pos + len.min(INLINE_CAP);
-            self.stage[end] = suffix;
+            stage[end] = suffix;
             self.pos = end + 1;
         } else {
             self.write_compact_heap_and_byte(s, suffix);
+        }
+    }
+
+    #[inline]
+    fn write_quoted_compact(&mut self, s: &CompactStr) {
+        const MAX_NEEDED: usize = 1 + INLINE_CAP + 1;
+        if let Some((len, inline_buf)) = s.as_inline() {
+            let mut pos = self.pos;
+            if pos > STAGE_CAP - MAX_NEEDED {
+                self.flush();
+                pos = 0;
+            }
+            let stage = &mut *self.stage;
+            stage[pos] = b'"';
+            pos += 1;
+            stage[pos..pos + INLINE_CAP].copy_from_slice(inline_buf);
+            let end = pos + len.min(INLINE_CAP);
+            stage[end] = b'"';
+            self.pos = end + 1;
+        } else {
+            self.write_wrapped_utf8(b"\"", s.as_bytes(), b"\"");
         }
     }
 
@@ -571,11 +738,12 @@ impl Sink for BufferedSink<'_> {
                 self.flush();
                 pos = 0;
             }
-            self.stage[pos..pos + P].copy_from_slice(prefix);
+            let stage = &mut *self.stage;
+            stage[pos..pos + P].copy_from_slice(prefix);
             pos += P;
-            self.stage[pos..pos + len].copy_from_slice(bytes);
+            stage[pos..pos + len].copy_from_slice(bytes);
             pos += len;
-            self.stage[pos..pos + S].copy_from_slice(suffix);
+            stage[pos..pos + S].copy_from_slice(suffix);
             self.pos = pos + S;
         } else {
             self.write_wrapped_utf8_slow(prefix, bytes, suffix);
@@ -593,9 +761,10 @@ impl Sink for BufferedSink<'_> {
                 self.flush();
                 pos = 0;
             }
-            self.stage[pos..pos + P].copy_from_slice(prefix);
+            let stage = &mut *self.stage;
+            stage[pos..pos + P].copy_from_slice(prefix);
             pos += P;
-            self.stage[pos..pos + INLINE_CAP].copy_from_slice(sbuf);
+            stage[pos..pos + INLINE_CAP].copy_from_slice(sbuf);
             self.pos = pos + slen.min(INLINE_CAP);
         } else {
             self.write_prefixed_compact_slow(prefix, s);
@@ -616,19 +785,17 @@ impl Sink for BufferedSink<'_> {
                 self.flush();
                 pos = 0;
             }
-            self.stage[pos] = b'\n';
-            self.stage[pos + 1] = b' ';
-            self.stage[pos + 2] = b' ';
+            let stage = &mut *self.stage;
+            stage[pos..pos + 3].copy_from_slice(b"\n  ");
             pos += 3;
-            self.stage[pos..pos + INLINE_CAP].copy_from_slice(nbuf);
+            stage[pos..pos + INLINE_CAP].copy_from_slice(nbuf);
             pos += nlen.min(INLINE_CAP);
-            self.stage[pos] = b':';
-            self.stage[pos + 1] = b' ';
+            stage[pos..pos + 2].copy_from_slice(b": ");
             pos += 2;
-            self.stage[pos..pos + INLINE_CAP].copy_from_slice(tbuf);
+            stage[pos..pos + INLINE_CAP].copy_from_slice(tbuf);
             pos += tlen.min(INLINE_CAP);
             if non_null {
-                self.stage[pos] = b'!';
+                stage[pos] = b'!';
                 pos += 1;
             }
             self.pos = pos;
@@ -652,18 +819,20 @@ impl Sink for BufferedSink<'_> {
                 self.flush();
                 pos = 0;
             }
-            self.stage[pos..pos + INLINE_CAP].copy_from_slice(nbuf);
+            let stage = &mut *self.stage;
+            stage[pos..pos + INLINE_CAP].copy_from_slice(nbuf);
             pos += nlen.min(INLINE_CAP);
-            self.stage[pos] = b':';
-            pos += 1;
-            if !compact {
-                self.stage[pos] = b' ';
+            if compact {
+                stage[pos] = b':';
                 pos += 1;
+            } else {
+                stage[pos..pos + 2].copy_from_slice(b": ");
+                pos += 2;
             }
-            self.stage[pos..pos + INLINE_CAP].copy_from_slice(tbuf);
+            stage[pos..pos + INLINE_CAP].copy_from_slice(tbuf);
             pos += tlen.min(INLINE_CAP);
             if non_null {
-                self.stage[pos] = b'!';
+                stage[pos] = b'!';
                 pos += 1;
             }
             self.pos = pos;
@@ -686,18 +855,19 @@ impl Sink for BufferedSink<'_> {
                 self.flush();
                 pos = 0;
             }
-            self.stage[pos] = b'[';
+            let stage = &mut *self.stage;
+            stage[pos] = b'[';
             pos += 1;
-            self.stage[pos..pos + INLINE_CAP].copy_from_slice(nbuf);
+            stage[pos..pos + INLINE_CAP].copy_from_slice(nbuf);
             pos += nlen.min(INLINE_CAP);
             if item_non_null {
-                self.stage[pos] = b'!';
+                stage[pos] = b'!';
                 pos += 1;
             }
-            self.stage[pos] = b']';
+            stage[pos] = b']';
             pos += 1;
             if list_non_null {
-                self.stage[pos] = b'!';
+                stage[pos] = b'!';
                 pos += 1;
             }
             self.pos = pos;
@@ -1284,42 +1454,13 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
                 self.write_str("\"\"\"\"\"\"");
                 return;
             }
-            // Fast 8-byte SWAR scan for plain single-line block strings starting with
-            // a non-whitespace byte (the vast majority of GraphQL descriptions).
-            if bytes[0] != b' ' && bytes[0] != b'\t' {
-                let len = bytes.len();
-                let mut i = 0usize;
-                let mut special = false;
-                while let Some(chunk_slice) = bytes.get(i..i + 8) {
-                    let chunk = u64::from_le_bytes([
-                        chunk_slice[0],
-                        chunk_slice[1],
-                        chunk_slice[2],
-                        chunk_slice[3],
-                        chunk_slice[4],
-                        chunk_slice[5],
-                        chunk_slice[6],
-                        chunk_slice[7],
-                    ]);
-                    if block_print_special_mask(chunk) != 0 {
-                        special = true;
-                        break;
-                    }
-                    i += 8;
-                }
-                if !special {
-                    while i < len {
-                        let b = bytes[i];
-                        if b < 0x20 || b == b'"' {
-                            special = true;
-                            break;
-                        }
-                        i += 1;
-                    }
-                }
-                if !special {
+            match analyze_block_bytes(bytes) {
+                BlockKind::PlainSingleLine => {
                     if DEFAULT_INDENT && self.indent_level == 0 {
                         self.out.write_wrapped_utf8(b"\"\"\"\n", bytes, b"\n\"\"\"");
+                    } else if DEFAULT_INDENT && self.indent_level == 1 {
+                        self.out
+                            .write_wrapped_utf8(b"\"\"\"\n  ", bytes, b"\n  \"\"\"");
                     } else {
                         self.write_str("\"\"\"");
                         self.write_newline_indent();
@@ -1327,39 +1468,17 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
                         self.write_newline_indent();
                         self.write_str("\"\"\"");
                     }
-                    return;
                 }
-            }
-
-            // Fallback single-pass scan for strings with quotes, leading spaces,
-            // newlines, or control characters.
-            let mut has_non_ws = false;
-            let mut has_quote = false;
-            let mut special = 0u8;
-            for &b in bytes {
-                let cls = BLOCK_PRINT_CLASS[b as usize];
-                if cls == 0 {
-                    has_non_ws = true;
-                } else if cls == 2 {
-                    has_non_ws = true;
-                    has_quote = true;
-                } else if cls >= 3 {
-                    special = cls;
-                    break;
-                }
-            }
-
-            if special == 0 {
-                if !has_non_ws {
-                    self.write_quoted_bytes(bytes);
-                    return;
-                }
-                if !has_quote || !contains_triple_quote(bytes) {
+                BlockKind::SingleLine { has_quote } => {
                     let has_leading_space = matches!(bytes[0], b' ' | b'\t');
                     if has_leading_space {
                         let has_trailing = matches!(bytes[bytes.len() - 1], b'"' | b'\\');
                         self.write_str("\"\"\"");
-                        self.out.write_utf8_bytes(bytes);
+                        if has_quote {
+                            self.write_block_line_escaped(bytes);
+                        } else {
+                            self.out.write_utf8_bytes(bytes);
+                        }
                         if has_trailing {
                             self.write_newline_indent();
                         }
@@ -1367,53 +1486,51 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
                     } else {
                         self.write_str("\"\"\"");
                         self.write_newline_indent();
-                        self.out.write_utf8_bytes(bytes);
+                        if has_quote {
+                            self.write_block_line_escaped(bytes);
+                        } else {
+                            self.out.write_utf8_bytes(bytes);
+                        }
                         self.write_newline_indent();
                         self.write_str("\"\"\"");
                     }
-                    return;
+                }
+                BlockKind::MultiLine { has_quote } => {
+                    self.write_block_string_multiline(bytes, has_quote);
+                }
+                BlockKind::NotPrintable => {
+                    self.write_quoted_compact(&sv.value);
                 }
             }
-
-            if special != 4 && is_printable_block_bytes(bytes) {
-                self.write_block_string(sv.value.as_str());
-            } else {
-                self.write_quoted_bytes(bytes);
-            }
         } else {
-            self.write_quoted_bytes(bytes);
+            self.write_quoted_compact(&sv.value);
         }
     }
 
+    #[inline]
+    fn write_quoted_compact(&mut self, s: &CompactStr) {
+        let bytes = s.as_bytes();
+        let i = scan_quoted_safe(bytes);
+        if i == bytes.len() {
+            self.out.write_quoted_compact(s);
+            return;
+        }
+        self.write_quoted_bytes_escaped(bytes, i);
+    }
+
     fn write_quoted_bytes(&mut self, bytes: &[u8]) {
-        let len = bytes.len();
-        let mut i = 0usize;
-        while let Some(chunk_slice) = bytes.get(i..i + 8) {
-            let chunk = u64::from_le_bytes([
-                chunk_slice[0],
-                chunk_slice[1],
-                chunk_slice[2],
-                chunk_slice[3],
-                chunk_slice[4],
-                chunk_slice[5],
-                chunk_slice[6],
-                chunk_slice[7],
-            ]);
-            let bad = quoted_unsafe_ascii_mask(chunk);
-            if bad != 0 {
-                i += (bad.trailing_zeros() as usize) >> 3;
-                break;
-            }
-            i += 8;
-        }
-        while i < len && QUOTED_SAFE[bytes[i] as usize] {
-            i += 1;
-        }
-        if i == len {
+        let i = scan_quoted_safe(bytes);
+        if i == bytes.len() {
             self.out.write_wrapped_utf8(b"\"", bytes, b"\"");
             return;
         }
+        self.write_quoted_bytes_escaped(bytes, i);
+    }
 
+    #[cold]
+    #[inline(never)]
+    fn write_quoted_bytes_escaped(&mut self, bytes: &[u8], mut i: usize) {
+        let len = bytes.len();
         self.write_ascii(b'"');
         let mut chunk_start = 0usize;
         while i < len {
@@ -1460,43 +1577,56 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
         self.write_ascii(b'"');
     }
 
-    fn write_block_string(&mut self, s: &str) {
-        if s.is_empty() {
-            self.write_str("\"\"\"\"\"\"");
-            return;
-        }
-
-        let escaped = if contains_triple_quote(s.as_bytes()) {
-            std::borrow::Cow::Owned(s.replace("\"\"\"", "\\\"\"\""))
-        } else {
-            std::borrow::Cow::Borrowed(s)
-        };
-
-        let is_single_line = !escaped.as_bytes().contains(&b'\n');
-        let has_leading_space = escaped.starts_with(' ') || escaped.starts_with('\t');
-        let has_trailing_quote_or_slash = escaped.ends_with('"') || escaped.ends_with('\\');
-
-        if is_single_line && has_leading_space {
-            // Keep on the opening line so `BlockStringValue` does not strip leading whitespace.
-            self.write_str("\"\"\"");
-            self.write_str(&escaped);
-            if has_trailing_quote_or_slash {
-                self.write_newline_indent();
-            }
-            self.write_str("\"\"\"");
-            return;
-        }
-
+    #[inline(never)]
+    fn write_block_string_multiline(&mut self, bytes: &[u8], has_quote: bool) {
         self.write_str("\"\"\"\n");
-        for line in escaped.split('\n') {
+        let len = bytes.len();
+        let mut start = 0usize;
+        loop {
+            let nl = scan_until_lf(bytes, start);
+            let line = &bytes[start..nl];
             if !line.is_empty() {
                 self.write_indent();
-                self.write_str(line);
+                if has_quote {
+                    self.write_block_line_escaped(line);
+                } else {
+                    self.out.write_utf8_bytes(line);
+                }
             }
             self.write_ascii(b'\n');
+            if nl >= len {
+                break;
+            }
+            start = nl + 1;
         }
         self.write_indent();
         self.write_str("\"\"\"");
+    }
+
+    #[inline(never)]
+    fn write_block_line_escaped(&mut self, bytes: &[u8]) {
+        let len = bytes.len();
+        let mut chunk_start = 0usize;
+        let mut i = 0usize;
+        while i + 2 < len {
+            i = scan_until_quote(bytes, i);
+            if i + 2 >= len {
+                break;
+            }
+            if bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+                if i > chunk_start {
+                    self.out.write_utf8_bytes(&bytes[chunk_start..i]);
+                }
+                self.write_str("\\\"\"\"");
+                i += 3;
+                chunk_start = i;
+            } else {
+                i += 1;
+            }
+        }
+        if chunk_start < len {
+            self.out.write_utf8_bytes(&bytes[chunk_start..]);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -1603,32 +1733,22 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
         }
         self.write_str(" {");
         self.indent_level += 1;
+        let fast_indented = !COMPACT && DEFAULT_INDENT && self.indent_level == 1;
         for (i, field) in fields.iter().enumerate() {
-            if !COMPACT
-                && DEFAULT_INDENT
-                && self.indent_level == 1
+            if fast_indented
                 && field.description.is_none()
                 && field.arguments.is_empty()
                 && field.directives.is_empty()
             {
-                match &field.ty {
-                    Type::Named(ty_name) => {
-                        self.out.write_indented_typed_field(
-                            &field.name.value,
-                            &ty_name.value,
-                            false,
-                        );
-                        continue;
-                    }
-                    Type::NonNullNamed { name: ty_name, .. } => {
-                        self.out.write_indented_typed_field(
-                            &field.name.value,
-                            &ty_name.value,
-                            true,
-                        );
-                        continue;
-                    }
-                    Type::List { .. } | Type::NonNullList { .. } => {}
+                let simple_ty = match &field.ty {
+                    Type::Named(ty_name) => Some((&ty_name.value, false)),
+                    Type::NonNullNamed { name: ty_name, .. } => Some((&ty_name.value, true)),
+                    Type::List { .. } | Type::NonNullList { .. } => None,
+                };
+                if let Some((ty_name, non_null)) = simple_ty {
+                    self.out
+                        .write_indented_typed_field(&field.name.value, ty_name, non_null);
+                    continue;
                 }
             }
             if COMPACT {
@@ -1748,13 +1868,9 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
         }
         self.write_str(" {");
         self.indent_level += 1;
+        let fast_indented = !COMPACT && DEFAULT_INDENT && self.indent_level == 1;
         for (i, val) in values.iter().enumerate() {
-            if !COMPACT
-                && DEFAULT_INDENT
-                && self.indent_level == 1
-                && val.description.is_none()
-                && val.directives.is_empty()
-            {
+            if fast_indented && val.description.is_none() && val.directives.is_empty() {
                 self.out.write_prefixed_compact(b"\n  ", &val.name.value);
                 continue;
             }
@@ -1796,32 +1912,22 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
         }
         self.write_str(" {");
         self.indent_level += 1;
+        let fast_indented = !COMPACT && DEFAULT_INDENT && self.indent_level == 1;
         for (i, field) in fields.iter().enumerate() {
-            if !COMPACT
-                && DEFAULT_INDENT
-                && self.indent_level == 1
+            if fast_indented
                 && field.description.is_none()
                 && field.default_value.is_none()
                 && field.directives.is_empty()
             {
-                match &field.ty {
-                    Type::Named(ty_name) => {
-                        self.out.write_indented_typed_field(
-                            &field.name.value,
-                            &ty_name.value,
-                            false,
-                        );
-                        continue;
-                    }
-                    Type::NonNullNamed { name: ty_name, .. } => {
-                        self.out.write_indented_typed_field(
-                            &field.name.value,
-                            &ty_name.value,
-                            true,
-                        );
-                        continue;
-                    }
-                    Type::List { .. } | Type::NonNullList { .. } => {}
+                let simple_ty = match &field.ty {
+                    Type::Named(ty_name) => Some((&ty_name.value, false)),
+                    Type::NonNullNamed { name: ty_name, .. } => Some((&ty_name.value, true)),
+                    Type::List { .. } | Type::NonNullList { .. } => None,
+                };
+                if let Some((ty_name, non_null)) = simple_ty {
+                    self.out
+                        .write_indented_typed_field(&field.name.value, ty_name, non_null);
+                    continue;
                 }
             }
             if COMPACT {
@@ -2029,6 +2135,20 @@ mod tests {
                     let w = u64::from_le_bytes(arr);
                     let bit = 1u64 << (lane * 8 + 7);
 
+                    let expected_quote = b == b'"';
+                    assert_eq!(
+                        (quote_mask(w) & bit) != 0,
+                        expected_quote,
+                        "quote_mask mismatch for b=0x{b:02X}, lane={lane}, fill=0x{fill:02X}"
+                    );
+
+                    let expected_lf = b == b'\n';
+                    assert_eq!(
+                        (lf_mask(w) & bit) != 0,
+                        expected_lf,
+                        "lf_mask mismatch for b=0x{b:02X}, lane={lane}, fill=0x{fill:02X}"
+                    );
+
                     let expected_block_special = b < 0x20 || b == b'"';
                     assert_eq!(
                         (block_print_special_mask(w) & bit) != 0,
@@ -2046,5 +2166,63 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn streaming_block_string_escape_and_multiflush_utf8_roundtrip() {
+        use std::fmt::Write as _;
+
+        use crate::parse;
+
+        // Overlapping/adjacent triple quotes, leading space + trailing slash/quote,
+        // and multiline block strings with blank lines.
+        let cases = [
+            "\"\"\"",
+            "\"\"\"\"",
+            "\"\"\"\"\"\"",
+            "  leading with \"\"\" and trailing\\",
+            "  leading with \"\"\"",
+            "first line with \"\"\" quotes\n\n  indented \"\"\"\"\"\" line\nlast line",
+            "0123456789abcdef\n\"\"\"at_start\nplain_line_longer_than_eight_bytes\nend\"\"\"",
+        ];
+        for s in cases {
+            let doc = Document {
+                definitions: vec![Definition::Type(TypeDefinition::Scalar(
+                    ScalarTypeDefinition {
+                        description: Some(StringValue::new(s, true, crate::Span::empty(0))),
+                        name: Name::new("S", crate::Span::empty(0)),
+                        directives: Vec::new(),
+                        span: crate::Span::empty(0),
+                    },
+                ))],
+                span: crate::Span::empty(0),
+            };
+            let printed = print_document(&doc);
+            let reparsed = parse(&printed).into_result().expect("valid printed SDL");
+            let Definition::Type(TypeDefinition::Scalar(sc)) = &reparsed.definitions[0] else {
+                panic!("expected scalar");
+            };
+            assert_eq!(
+                sc.description.as_ref().expect("desc").value.as_str(),
+                s,
+                "mismatch for {s:?}, printed={printed:?}"
+            );
+        }
+
+        // Document larger than STAGE_CAP (4096B) with multi-byte UTF-8 strings so
+        // per-flush UTF-8 validation handles multiple flushes cleanly.
+        let mut big = String::new();
+        for i in 0..80 {
+            let _ = write!(
+                big,
+                "\"\"\"\nDescription {i} with café 日本語 🚀 and \\\"\"\"quotes\\\"\"\"\n\"\"\"\nscalar S{i}\n\n"
+            );
+        }
+        assert!(big.len() > STAGE_CAP);
+        let parsed = parse(&big).into_result().expect("valid big UTF-8 SDL");
+        let printed = print_document(&parsed);
+        assert!(printed.len() > STAGE_CAP);
+        let reparsed = parse(&printed).into_result().expect("reparsed big SDL");
+        assert_eq!(parsed.definitions.len(), reparsed.definitions.len());
     }
 }

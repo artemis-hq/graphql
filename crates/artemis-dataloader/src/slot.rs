@@ -233,35 +233,35 @@ impl BatchInner {
         }
     }
 
-    fn unregister(&mut self, waiter_id: NonZeroU32) {
-        let became_empty = match &mut self.waiters {
-            Waiters::Empty => false,
+    /// Release one future's hold on `waiter_id`. Returns the entry's waker if
+    /// that was the last hold; see [`Waiter::park`] for where to drop it.
+    #[must_use = "drop the waker after releasing the batch lock"]
+    fn unregister(&mut self, waiter_id: NonZeroU32) -> Option<Waker> {
+        match &mut self.waiters {
+            Waiters::Empty => return None,
             Waiters::NonEmpty { first, extra } => {
                 if first.id == waiter_id {
                     first.count -= 1;
-                    if first.count == 0 {
-                        if let Some(replacement) = extra.pop() {
-                            *first = replacement;
-                            false
-                        } else {
-                            true
-                        }
-                    } else {
-                        false
+                    if first.count > 0 {
+                        return None;
+                    }
+                    if let Some(replacement) = extra.pop() {
+                        return Some(std::mem::replace(first, replacement).waker);
                     }
                 } else {
-                    if let Some(pos) = extra.iter().position(|e| e.id == waiter_id) {
-                        extra[pos].count -= 1;
-                        if extra[pos].count == 0 {
-                            extra.swap_remove(pos);
-                        }
+                    let pos = extra.iter().position(|e| e.id == waiter_id)?;
+                    extra[pos].count -= 1;
+                    if extra[pos].count > 0 {
+                        return None;
                     }
-                    false
+                    return Some(extra.swap_remove(pos).waker);
                 }
             }
-        };
-        if became_empty {
-            self.waiters = Waiters::Empty;
+        }
+        // `first` was the only entry and nobody holds it any more.
+        match self.take_all() {
+            Waiters::Empty => None,
+            Waiters::NonEmpty { first, .. } => Some(first.waker),
         }
     }
 
@@ -533,7 +533,10 @@ impl<V, E> Batch<V, E> {
             .state
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.unregister(waiter_id);
+        let displaced = guard.unregister(waiter_id);
+        // Unlock before dropping the waker (see `Waiter::park`).
+        drop(guard);
+        drop(displaced);
     }
 }
 
@@ -645,7 +648,7 @@ fn poll_pending_slow<V: Clone, E: Clone>(
     waiter: &mut Waiter,
     cx: &mut Context<'_>,
 ) -> Option<Outcome<Option<V>, E>> {
-    let mut guard = batch.lock_and_mark_waiters();
+    let guard = batch.lock_and_mark_waiters();
 
     if let Some(out) = batch.try_read_outcome(slot_idx) {
         // `slot_idx` is published, so `Finish` is guaranteed a no-op by
@@ -654,7 +657,7 @@ fn poll_pending_slow<V: Clone, E: Clone>(
         return Some(out);
     }
 
-    waiter.park(&mut guard, batch.chunk_of(slot_idx), cx.waker());
+    drop(waiter.park(guard, batch.chunk_of(slot_idx), cx.waker()));
     None
 }
 
@@ -749,15 +752,25 @@ impl Waiter {
     }
 
     /// `WaiterEvent::Park`: the poll returns `Pending` and waits on
-    /// `chunk_idx`. Called with the batch lock held; refreshes this future's
-    /// entry if the publisher has not taken it, else joins or inserts one.
+    /// `chunk_idx`. Refreshes this future's entry if the publisher has not
+    /// taken it, else joins or inserts one.
     ///
-    /// Panic-safe: any potentially unwinding operation (`Waker::clone`,
-    /// `Waker::clone_from`, waiter id allocation, or `Vec::push`) runs before
+    /// Consumes the batch lock and returns the waker this displaced, so it can
+    /// only be dropped after unlocking: it may be the last reference to a task
+    /// that owns another future on this batch, whose `Drop` locks it again.
+    ///
+    /// Panic-safe: any potentially unwinding operation (`Waker::clone`, waiter
+    /// id allocation, or `Vec::push`) runs before
     /// modifying `existing.chunk_idx`, decrementing a shared entry's `count`,
     /// or updating `*self`, so a subsequent `Drop` never double-decrements a
     /// shared entry or sees a mismatched chunk.
-    fn park(&mut self, guard: &mut BatchInner, chunk_idx: u32, waker: &Waker) {
+    #[must_use = "drop the displaced waker once this future's state is updated"]
+    fn park(
+        &mut self,
+        mut guard: MutexGuard<'_, BatchInner>,
+        chunk_idx: u32,
+        waker: &Waker,
+    ) -> Option<Waker> {
         // Every phase parks the same way (verified at compile time below),
         // so the phase is not computed at runtime here.
         const {
@@ -777,13 +790,15 @@ impl Waiter {
         let old_id = if let Self::Registered(id) = *self
             && let Some(existing) = guard.find_by_id_mut(id)
         {
-            if existing.chunk_idx == chunk_idx && waker.will_wake(&existing.waker) {
-                return;
+            let same_waker = waker.will_wake(&existing.waker);
+            if existing.chunk_idx == chunk_idx && same_waker {
+                return None;
             }
             if existing.count == 1 {
-                existing.waker.clone_from(waker);
+                let displaced =
+                    (!same_waker).then(|| std::mem::replace(&mut existing.waker, waker.clone()));
                 existing.chunk_idx = chunk_idx;
-                return;
+                return displaced;
             }
             Some(id)
         } else {
@@ -792,9 +807,7 @@ impl Waiter {
 
         let id = guard.insert_waiter(chunk_idx, waker);
         *self = Self::Registered(id);
-        if let Some(old_id) = old_id {
-            guard.unregister(old_id);
-        }
+        old_id.and_then(|old_id| guard.unregister(old_id))
     }
 
     /// `WaiterEvent::Finish` or `WaiterEvent::Drop`, for a future registered
@@ -873,12 +886,13 @@ impl SlotWaiter {
     fn park<V, E>(
         &mut self,
         batch: &Batch<V, E>,
-        guard: &mut BatchInner,
+        guard: MutexGuard<'_, BatchInner>,
         slot_idx: u32,
         waker: &Waker,
     ) {
-        self.waiter.park(guard, batch.chunk_of(slot_idx), waker);
+        let displaced = self.waiter.park(guard, batch.chunk_of(slot_idx), waker);
         self.slot = slot_idx;
+        drop(displaced);
     }
 
     #[inline]
@@ -1071,7 +1085,7 @@ where
         }
     }
 
-    let mut guard = batch.lock_and_mark_waiters();
+    let guard = batch.lock_and_mark_waiters();
 
     if let Some(outcome) = batch.fast_outcome.get() {
         let res = resolve_contiguous_fast(outcome, start_slot, keys);
@@ -1095,7 +1109,7 @@ where
         Outcome::Ok(Err(slot)) => slot,
     };
 
-    waiter.park(batch, &mut guard, wait_slot, cx.waker());
+    waiter.park(batch, guard, wait_slot, cx.waker());
     Poll::Pending
 }
 
@@ -1147,7 +1161,7 @@ where
         }
     }
 
-    let mut guard = batch.lock_and_mark_waiters();
+    let guard = batch.lock_and_mark_waiters();
 
     if let Some(outcome) = batch.fast_outcome.get() {
         let res = resolve_indexed_fast(outcome, entries, results);
@@ -1174,7 +1188,7 @@ where
     }
 
     let wait_slot = entries[0].1;
-    waiter.park(batch, &mut guard, wait_slot, cx.waker());
+    waiter.park(batch, guard, wait_slot, cx.waker());
     Poll::Pending
 }
 
@@ -1487,7 +1501,7 @@ fn poll_ordered_slots_slow<V: Clone, E: Clone>(
         }
     }
 
-    let mut guard = batch.lock_and_mark_waiters();
+    let guard = batch.lock_and_mark_waiters();
 
     if let Some(outcome) = batch.fast_outcome.get() {
         let res = resolve_ordered_slots_fast(outcome, slots);
@@ -1511,7 +1525,7 @@ fn poll_ordered_slots_slow<V: Clone, E: Clone>(
         Outcome::Ok(Err(slot)) => slot,
     };
 
-    waiter.park(batch, &mut guard, wait_slot, cx.waker());
+    waiter.park(batch, guard, wait_slot, cx.waker());
     Poll::Pending
 }
 
@@ -1585,7 +1599,7 @@ fn poll_ordered_contiguous_slow<V: Clone, E: Clone>(
         }
     }
 
-    let mut guard = batch.lock_and_mark_waiters();
+    let guard = batch.lock_and_mark_waiters();
 
     if let Some(outcome) = batch.fast_outcome.get() {
         let res = resolve_ordered_contiguous_fast(outcome, start_slot, len);
@@ -1609,7 +1623,7 @@ fn poll_ordered_contiguous_slow<V: Clone, E: Clone>(
         Outcome::Ok(Err(slot)) => slot,
     };
 
-    waiter.park(batch, &mut guard, wait_slot, cx.waker());
+    waiter.park(batch, guard, wait_slot, cx.waker());
     Poll::Pending
 }
 
@@ -1656,7 +1670,7 @@ fn poll_ordered_indexed_slow<V: Clone, E: Clone>(
         }
     }
 
-    let mut guard = batch.lock_and_mark_waiters();
+    let guard = batch.lock_and_mark_waiters();
 
     if let Some(outcome) = batch.fast_outcome.get() {
         let res = resolve_ordered_indexed_fast(outcome, entries);
@@ -1697,7 +1711,7 @@ fn poll_ordered_indexed_slow<V: Clone, E: Clone>(
             .expect("SingleIndexed must contain at least one pending slot")
     };
 
-    waiter.park(batch, &mut guard, wait_slot, cx.waker());
+    waiter.park(batch, guard, wait_slot, cx.waker());
     Poll::Pending
 }
 

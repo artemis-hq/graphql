@@ -162,30 +162,31 @@ pub async fn execute(schema: &Schema, mut request: ExecutionRequest) -> Executio
     if let Some(budget) = resolve_timeout(request.deadline, request.timeout) {
         return execute_timed(schema, request, budget).await;
     }
-    let (states, masks) = if request.has_instrumentations() {
-        let masks = PhaseMasks::from_slice(request.normalize_instrumentations());
-        if masks.active.intersects(
-            InstrumentationPhases::REQUEST
-                .union(InstrumentationPhases::EXECUTE)
-                .union(InstrumentationPhases::FIELD),
-        ) {
+    let (request, states, masks) = 'prep: {
+        let fut = {
+            if !request.has_instrumentations() {
+                break 'prep (request, None, PhaseMasks::EMPTY);
+            }
+            let masks = PhaseMasks::from_slice(request.normalize_instrumentations());
+            if !masks.active.intersects(
+                InstrumentationPhases::REQUEST
+                    .union(InstrumentationPhases::EXECUTE)
+                    .union(InstrumentationPhases::FIELD),
+            ) {
+                break 'prep (request, None, masks);
+            }
+            // Extract `fut` out of this block so `StartExecute` (which holds
+            // an `ExecutionRequest` in sibling variants) drops before `.await`.
             match start_execute_instrumented(schema, request, masks) {
-                StartExecute::Uninstrumented(req) => {
-                    request = req;
-                    (None, PhaseMasks::EMPTY)
-                }
+                StartExecute::Uninstrumented(req) => break 'prep (req, None, PhaseMasks::EMPTY),
                 StartExecute::ParseValidateOnly(req, states, masks) => {
-                    request = req;
-                    (Some(states), masks)
+                    break 'prep (req, Some(states), masks);
                 }
                 StartExecute::ShortCircuit(response) => return response,
-                StartExecute::Instrumented(fut) => return fut.await,
+                StartExecute::Instrumented(fut) => fut,
             }
-        } else {
-            (None, masks)
-        }
-    } else {
-        (None, PhaseMasks::EMPTY)
+        };
+        return fut.await;
     };
 
     let states_ref = states.as_ref().unwrap_or(&EMPTY_REQUEST_STATES);
@@ -337,30 +338,31 @@ fn execute_timed(
 #[inline(never)]
 #[expect(clippy::too_many_lines)]
 async fn execute_inner(schema: &Schema, mut request: ExecutionRequest) -> ExecutionResponse {
-    let (states, masks) = if request.has_instrumentations() {
-        let masks = PhaseMasks::from_slice(request.normalize_instrumentations());
-        if masks.active.intersects(
-            InstrumentationPhases::REQUEST
-                .union(InstrumentationPhases::EXECUTE)
-                .union(InstrumentationPhases::FIELD),
-        ) {
+    let (request, states, masks) = 'prep: {
+        let fut = {
+            if !request.has_instrumentations() {
+                break 'prep (request, None, PhaseMasks::EMPTY);
+            }
+            let masks = PhaseMasks::from_slice(request.normalize_instrumentations());
+            if !masks.active.intersects(
+                InstrumentationPhases::REQUEST
+                    .union(InstrumentationPhases::EXECUTE)
+                    .union(InstrumentationPhases::FIELD),
+            ) {
+                break 'prep (request, None, masks);
+            }
+            // Extract `fut` out of this block so `StartExecute` (which holds
+            // an `ExecutionRequest` in sibling variants) drops before `.await`.
             match start_execute_instrumented(schema, request, masks) {
-                StartExecute::Uninstrumented(req) => {
-                    request = req;
-                    (None, PhaseMasks::EMPTY)
-                }
+                StartExecute::Uninstrumented(req) => break 'prep (req, None, PhaseMasks::EMPTY),
                 StartExecute::ParseValidateOnly(req, states, masks) => {
-                    request = req;
-                    (Some(states), masks)
+                    break 'prep (req, Some(states), masks);
                 }
                 StartExecute::ShortCircuit(response) => return response,
-                StartExecute::Instrumented(fut) => return fut.await,
+                StartExecute::Instrumented(fut) => fut,
             }
-        } else {
-            (None, masks)
-        }
-    } else {
-        (None, PhaseMasks::EMPTY)
+        };
+        return fut.await;
     };
 
     let mut tracker = TimedExecuteTracker::new_parsing(request.data.get::<Cancellation>());
@@ -765,26 +767,33 @@ async fn execute_document_inner(
 ) -> ExecutionResponse {
     let resolved = request.resolve_instrumentations();
     let all_insts = resolved.as_slice();
-    let (states, masks, overrides) = if all_insts.is_empty() {
-        (None, PhaseMasks::EMPTY, None)
-    } else {
-        let masks = PhaseMasks::from_slice(all_insts);
-        if masks.active.intersects(
-            InstrumentationPhases::REQUEST
-                .union(InstrumentationPhases::EXECUTE)
-                .union(InstrumentationPhases::FIELD),
-        ) {
+    let (states, masks, overrides) = 'prep: {
+        let fut = {
+            if all_insts.is_empty() {
+                break 'prep (None, PhaseMasks::EMPTY, None);
+            }
+            let masks = PhaseMasks::from_slice(all_insts);
+            if !masks.active.intersects(
+                InstrumentationPhases::REQUEST
+                    .union(InstrumentationPhases::EXECUTE)
+                    .union(InstrumentationPhases::FIELD),
+            ) {
+                break 'prep (None, masks, None);
+            }
+            // Extract `fut` out of this block so `StartExecuteDocument` drops
+            // prior to `.await`.
             match start_execute_document_instrumented(schema, document, request, all_insts, masks) {
-                StartExecuteDocument::Uninstrumented(ov) => (None, PhaseMasks::EMPTY, Some(ov)),
+                StartExecuteDocument::Uninstrumented(ov) => {
+                    break 'prep (None, PhaseMasks::EMPTY, Some(ov));
+                }
                 StartExecuteDocument::ParseValidateOnly(states, masks, ov) => {
-                    (Some(states), masks, Some(ov))
+                    break 'prep (Some(states), masks, Some(ov));
                 }
                 StartExecuteDocument::ShortCircuit(response) => return response,
-                StartExecuteDocument::Instrumented(fut) => return fut.await,
+                StartExecuteDocument::Instrumented(fut) => fut,
             }
-        } else {
-            (None, masks, None)
-        }
+        };
+        return fut.await;
     };
     let overrides = overrides
         .unwrap_or_else(|| crate::instrumentation::RequestRefOverrides::unchanged(request));
@@ -825,6 +834,7 @@ async fn execute_document_inner(
         Err(response) => return response,
     };
     drop(states);
+    drop(resolved);
     if prepared.operation.operation_type == ast::OperationType::Subscription {
         return tracker.finish_request_error(
             ExecutionResponse::from_errors(vec![GraphQLError::new(

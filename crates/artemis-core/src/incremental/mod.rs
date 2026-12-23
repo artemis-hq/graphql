@@ -192,13 +192,7 @@ where
             .union(InstrumentationPhases::EXECUTE)
             .union(InstrumentationPhases::FIELD),
     ) {
-        return Box::pin(execute_incremental_instrumented(
-            schema,
-            request,
-            masks,
-            timeout_handoff,
-        ))
-        .await;
+        return box_execute_incremental_instrumented(schema, request, masks, timeout_handoff).await;
     }
 
     let mut tracker = TimedExecuteTracker::new_parsing(request.data.get::<Cancellation>());
@@ -246,7 +240,27 @@ where
             timeout_handoff,
         ));
     }
+    drop(timeout_handoff);
     execute_single_uninstrumented(&schema, &request, prepared, &mut tracker).await
+}
+
+#[cold]
+#[inline(never)]
+fn box_execute_incremental_instrumented<'s, S>(
+    schema: S,
+    request: ExecutionRequest,
+    masks: PhaseMasks,
+    timeout_handoff: Option<StreamTimeoutHandoff>,
+) -> BoxFuture<'s, BoxedStreamResult<'s>>
+where
+    S: Deref<Target = Schema> + Send + Sync + 's,
+{
+    Box::pin(execute_incremental_instrumented(
+        schema,
+        request,
+        masks,
+        timeout_handoff,
+    ))
 }
 
 enum IncrementalBranch {

@@ -4,6 +4,18 @@
 const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 const INVALID: u8 = 0xFF;
 
+/// Two-character base64 lookup table mapping every 12-bit input pair to its
+/// 2 ASCII output bytes (8 KB static table, L1-resident, zero bounds checks).
+const PAIR_TABLE: [[u8; 2]; 4096] = {
+    let mut table = [[0u8; 2]; 4096];
+    let mut i = 0usize;
+    while i < 4096 {
+        table[i] = [ALPHABET[i >> 6], ALPHABET[i & 0x3F]];
+        i += 1;
+    }
+    table
+};
+
 const DECODE_TABLE: [u8; 256] = {
     let mut table = [INVALID; 256];
     let mut i = 0usize;
@@ -28,11 +40,11 @@ fn encode_chunks(src: &[u8], dst: &mut [u8]) {
     let (in_chunks, _) = src.as_chunks::<3>();
     let (out_chunks, _) = dst.as_chunks_mut::<4>();
     for (&[a, b, c], out) in in_chunks.iter().zip(out_chunks.iter_mut()) {
-        let n = (u32::from(a) << 16) | (u32::from(b) << 8) | u32::from(c);
-        out[0] = ALPHABET[((n >> 18) & 0x3F) as usize];
-        out[1] = ALPHABET[((n >> 12) & 0x3F) as usize];
-        out[2] = ALPHABET[((n >> 6) & 0x3F) as usize];
-        out[3] = ALPHABET[(n & 0x3F) as usize];
+        let hi = (usize::from(a) << 4) | (usize::from(b) >> 4);
+        let lo = ((usize::from(b) & 0x0F) << 8) | usize::from(c);
+        let p0 = PAIR_TABLE[hi];
+        let p1 = PAIR_TABLE[lo];
+        *out = [p0[0], p0[1], p1[0], p1[1]];
     }
 }
 

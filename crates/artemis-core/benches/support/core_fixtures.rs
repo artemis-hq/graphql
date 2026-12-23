@@ -5,7 +5,10 @@ use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
-use artemis_core::{BatchDispatcher, BoxFuture, FieldError, Schema, SchemaBuilder, Value};
+use artemis_core::{
+    BatchDispatcher, BoxFuture, FieldError, FieldResolver, OwnedResolveContext, ResolveContext,
+    ResolveFuture, ResolvedValue, Schema, SchemaBuilder, Value,
+};
 use artemis_dataloader::{BatchLoader, LoaderRegistry};
 
 pub(crate) struct RegistryDispatcher(pub(crate) Arc<LoaderRegistry>);
@@ -102,6 +105,47 @@ pub(crate) fn deep_frag_query(num_frags: usize) -> String {
     let last = num_frags.saturating_sub(1);
     let _ = writeln!(s, "fragment F{last} on Node {{ child {{ id }} }}");
     s
+}
+
+/// Async field resolver modeling `artemis-server`'s `BorrowingAsyncFn`:
+/// moves [`OwnedResolveContext`] into a single `async move` future via
+/// [`FieldResolver::resolve_owned`].
+pub(crate) struct OwnedDetailResolver;
+
+impl FieldResolver for OwnedDetailResolver {
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        let id = ctx
+            .parent
+            .as_object()
+            .and_then(|o| o.get("id"))
+            .and_then(Value::as_i64)
+            .unwrap_or(0);
+        ResolveFuture::pending(async move {
+            Ok(ResolvedValue::new(Value::object([(
+                "label",
+                Value::String(format!("async-{id}")),
+            )])))
+        })
+    }
+
+    fn resolve_owned<'a>(
+        &'a self,
+        ctx: &mut Option<OwnedResolveContext<'a>>,
+    ) -> Option<ResolveFuture<'a>> {
+        let ctx = ctx.take()?;
+        Some(ResolveFuture::pending(async move {
+            let id = ctx
+                .parent()
+                .as_object()
+                .and_then(|o| o.get("id"))
+                .and_then(Value::as_i64)
+                .unwrap_or(0);
+            Ok(ResolvedValue::new(Value::object([(
+                "label",
+                Value::String(format!("async-{id}")),
+            )])))
+        }))
+    }
 }
 
 pub(crate) fn build_dl_schema(list_len: i64) -> Schema {

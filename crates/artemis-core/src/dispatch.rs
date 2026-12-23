@@ -75,9 +75,65 @@ enum JoinSlot<F: Future + ?Sized> {
     Ready(F::Output),
 }
 
+/// Zero-copy draining iterator over the outputs of a completed [`JoinAll`].
+///
+/// Reuses the `Vec<JoinSlot<F>>` allocation directly instead of allocating a
+/// second `Vec<F::Output>` and copying every completed value.
+pub(crate) struct JoinAllOutputs<F: Future + ?Sized> {
+    slots: std::vec::IntoIter<JoinSlot<F>>,
+}
+
+impl<F: Future + ?Sized> JoinAllOutputs<F> {
+    #[inline]
+    pub(crate) fn empty() -> Self {
+        Self {
+            slots: Vec::new().into_iter(),
+        }
+    }
+}
+
+impl<F: Future + ?Sized> Iterator for JoinAllOutputs<F> {
+    type Item = F::Output;
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        self.slots.next().map(|slot| match slot {
+            JoinSlot::Ready(v) => v,
+            JoinSlot::Pending(_) => unreachable!("all slots are Ready when JoinAll completes"),
+        })
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        self.slots.size_hint()
+    }
+}
+
+impl<F: Future + ?Sized> ExactSizeIterator for JoinAllOutputs<F> {}
+
 impl<F: Future + ?Sized> Unpin for JoinAll<F> {}
 
 impl<F: Future + ?Sized> JoinAll<F> {
+    #[inline]
+    pub(crate) const fn empty() -> Self {
+        Self {
+            state: JoinAllState::Polling {
+                slots: Vec::new(),
+                remaining: 0,
+            },
+        }
+    }
+
+    #[inline]
+    pub(crate) fn with_capacity(cap: usize) -> Self {
+        Self {
+            state: JoinAllState::Polling {
+                slots: Vec::with_capacity(cap),
+                remaining: 0,
+            },
+        }
+    }
+
     pub(crate) fn new(futures: Vec<Pin<Box<F>>>) -> Self {
         let remaining = futures.len();
         let slots = futures.into_iter().map(JoinSlot::Pending).collect();
@@ -85,10 +141,54 @@ impl<F: Future + ?Sized> JoinAll<F> {
             state: JoinAllState::Polling { slots, remaining },
         }
     }
+
+    #[inline]
+    pub(crate) fn reserve(&mut self, additional: usize) {
+        if let JoinAllState::Polling { slots, .. } = &mut self.state {
+            slots.reserve(additional);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, fut: Pin<Box<F>>) {
+        match &mut self.state {
+            JoinAllState::Polling { slots, remaining } => {
+                slots.push(JoinSlot::Pending(fut));
+                *remaining += 1;
+            }
+            JoinAllState::Done => panic!("JoinAll::push called after completion"),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        match &self.state {
+            JoinAllState::Polling { slots, .. } => slots.len(),
+            JoinAllState::Done => 0,
+        }
+    }
+
+    #[inline]
+    pub(crate) fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Consume an unpolled `JoinAll` back into its pending futures (used on
+    /// cold merge paths).
+    pub(crate) fn into_futures(self) -> impl Iterator<Item = Pin<Box<F>>> {
+        let slots = match self.state {
+            JoinAllState::Polling { slots, .. } => slots,
+            JoinAllState::Done => Vec::new(),
+        };
+        slots.into_iter().map(|slot| match slot {
+            JoinSlot::Pending(fut) => fut,
+            JoinSlot::Ready(_) => unreachable!("into_futures called on polled JoinAll"),
+        })
+    }
 }
 
 impl<F: Future + ?Sized> Future for JoinAll<F> {
-    type Output = Vec<F::Output>;
+    type Output = JoinAllOutputs<F>;
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         self.get_mut().poll_with(cx, |_, _| {})
@@ -104,7 +204,7 @@ impl<F: Future + ?Sized> JoinAll<F> {
         &mut self,
         cx: &mut Context<'_>,
         mut on_ready: impl FnMut(usize, &F::Output),
-    ) -> Poll<Vec<F::Output>> {
+    ) -> Poll<JoinAllOutputs<F>> {
         // Move `Polling` out before polling children: if any child panics and
         // the unwind is caught, `self.state` is already `Done` and all sibling
         // child futures drop immediately during unwind.
@@ -131,20 +231,14 @@ impl<F: Future + ?Sized> JoinAll<F> {
             }
         }
 
-        // All slots are Ready: `self.state` is already `Done`; consume `slots` by value.
+        // All slots are Ready: `self.state` is already `Done`; return a
+        // zero-copy draining iterator over `slots`.
         match state {
             JoinAllState::Polling { slots, remaining } => {
                 debug_assert_eq!(remaining, 0);
-                let out = slots
-                    .into_iter()
-                    .map(|slot| match slot {
-                        JoinSlot::Ready(v) => v,
-                        JoinSlot::Pending(_) => {
-                            unreachable!("all slots are Ready when remaining == 0")
-                        }
-                    })
-                    .collect();
-                Poll::Ready(out)
+                Poll::Ready(JoinAllOutputs {
+                    slots: slots.into_iter(),
+                })
             }
             JoinAllState::Done => unreachable!("checked above"),
         }
@@ -432,20 +526,24 @@ enum ChainedPass {
     PendingQuiet,
 }
 
+struct ChainedWaves {
+    primary: Option<BoxFuture<'static, usize>>,
+    chained: Vec<BoxFuture<'static, usize>>,
+    total: usize,
+}
+
 enum ChainedStorage {
     /// Only the primary wave is active (zero `Vec` allocation for unchained waves).
     Primary {
         primary: BoxFuture<'static, usize>,
         total: usize,
     },
-    /// Primary (optional) plus at least one chained follow-up wave.
+    /// Primary (optional) plus at least one chained follow-up wave. Boxed so
+    /// the common single-wave `Primary` path (and `DispatchDriver` inline in
+    /// top-level futures) stays 24 bytes instead of 56 bytes.
     ///
-    /// Invariant: `!chained.is_empty()`.
-    Chained {
-        primary: Option<BoxFuture<'static, usize>>,
-        chained: Vec<BoxFuture<'static, usize>>,
-        total: usize,
-    },
+    /// Invariant: `!waves.chained.is_empty()`.
+    Chained(Box<ChainedWaves>),
     /// Completed (or unwound via panic); holds no live wave futures.
     Done,
 }
@@ -454,23 +552,15 @@ impl ChainedStorage {
     fn push_chained(&mut self, fut: BoxFuture<'static, usize>) {
         match std::mem::replace(self, Self::Done) {
             Self::Primary { primary, total } => {
-                *self = Self::Chained {
+                *self = Self::Chained(Box::new(ChainedWaves {
                     primary: Some(primary),
                     chained: vec![fut],
                     total,
-                };
+                }));
             }
-            Self::Chained {
-                primary,
-                mut chained,
-                total,
-            } => {
-                chained.push(fut);
-                *self = Self::Chained {
-                    primary,
-                    chained,
-                    total,
-                };
+            Self::Chained(mut waves) => {
+                waves.chained.push(fut);
+                *self = Self::Chained(waves);
             }
             Self::Done => unreachable!("push_chained only valid while active"),
         }
@@ -486,11 +576,12 @@ impl ChainedStorage {
                 }
                 Poll::Pending => ChainedPass::PendingQuiet,
             },
-            Self::Chained {
-                primary,
-                chained,
-                total,
-            } => {
+            Self::Chained(waves) => {
+                let ChainedWaves {
+                    primary,
+                    chained,
+                    total,
+                } = &mut **waves;
                 let mut any_pending = false;
                 let mut any_progressed = false;
                 let mut saw_empty_wave = false;
@@ -1080,5 +1171,38 @@ mod tests {
             msg.contains("DispatchDriver polled after completion"),
             "CD-5: re-poll must report DispatchDriver polled after completion, got {msg:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn join_all_direct_push_and_zero_copy_outputs() {
+        let empty = JoinAll::<dyn Future<Output = usize> + Send>::empty();
+        assert!(empty.is_empty());
+        assert_eq!(empty.await.len(), 0);
+
+        let mut join = JoinAll::<dyn Future<Output = usize> + Send>::with_capacity(3);
+        join.push(Box::pin(async {
+            tokio::task::yield_now().await;
+            10usize
+        }));
+        join.push(Box::pin(async { 20usize }));
+        join.push(Box::pin(async {
+            tokio::task::yield_now().await;
+            30usize
+        }));
+        assert_eq!(join.len(), 3);
+        let outputs = join.await;
+        assert_eq!(outputs.len(), 3);
+        let collected: Vec<usize> = outputs.collect();
+        assert_eq!(collected, vec![10, 20, 30]);
+
+        // Unpolled `into_futures` round-trips pending futures cleanly.
+        let mut unpolled = JoinAll::<dyn Future<Output = usize> + Send>::with_capacity(2);
+        unpolled.push(Box::pin(async { 1usize }));
+        unpolled.push(Box::pin(async { 2usize }));
+        let mut sum = 0;
+        for fut in unpolled.into_futures() {
+            sum += fut.await;
+        }
+        assert_eq!(sum, 3);
     }
 }

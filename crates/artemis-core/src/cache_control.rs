@@ -427,12 +427,12 @@ fn parse_cache_control(directives: &[AppliedDirective]) -> DirectiveHint {
         if d.name != CACHE_CONTROL_DIRECTIVE_NAME {
             continue;
         }
-        if let Some(val) = d.arguments.get("maxAge")
+        if let Some(val) = d.arguments.get_str("maxAge")
             && let Some(n) = val.as_i64()
         {
             hint.max_age = Some(u64::try_from(n).unwrap_or(0));
         }
-        if let Some(val) = d.arguments.get("scope") {
+        if let Some(val) = d.arguments.get_str("scope") {
             let parsed = match val {
                 Value::Enum(s) | Value::String(s) => CacheControlScope::parse(s),
                 _ => None,
@@ -441,7 +441,7 @@ fn parse_cache_control(directives: &[AppliedDirective]) -> DirectiveHint {
                 hint.scope = parsed;
             }
         }
-        if let Some(val) = d.arguments.get("inheritMaxAge")
+        if let Some(val) = d.arguments.get_str("inheritMaxAge")
             && let Some(b) = val.as_bool()
         {
             hint.inherit_max_age = b;
@@ -1387,9 +1387,6 @@ impl FieldWrapper for CacheControlInstrumentation {
             return next.resolve(ctx);
         };
         let execution_id = ctx.execution_id;
-        if !state.is_recording(execution_id) {
-            return next.resolve(ctx);
-        }
 
         let schema = ctx.resolve.schema;
         let field_def = ctx.resolve.field_def;
@@ -1403,6 +1400,9 @@ impl FieldWrapper for CacheControlInstrumentation {
         match schema.type_def(return_type_name) {
             // Leaf types (Scalar / Enum): the type is never consulted; a
             // non-root leaf without a hint inherits its parent's `maxAge`.
+            // `record_concrete` skips locking when `policy` is empty and
+            // verifies the session phase under the same single lock when
+            // recording.
             Some(TypeDef::Scalar(_) | TypeDef::Enum(_)) => {
                 let policy = field_policy(field_dir, None, is_root, options.default_max_age);
                 record_concrete(state, policy, options, ctx, next)
@@ -1420,6 +1420,9 @@ impl FieldWrapper for CacheControlInstrumentation {
             // Federation's `_Entity`): inspect concrete resolved object types
             // once the resolver completes, before child fields execute.
             Some(ty @ (TypeDef::Interface(_) | TypeDef::Union(_))) => {
+                if !state.is_recording(execution_id) {
+                    return next.resolve(ctx);
+                }
                 let field = AbstractField {
                     schema,
                     data: ctx.resolve.data,
@@ -1431,7 +1434,7 @@ impl FieldWrapper for CacheControlInstrumentation {
                     abstract_dir: type_cache_control(ty),
                 };
                 let representations = (is_root && field_def.name == "_entities")
-                    .then(|| ctx.resolve.arguments.get("representations"))
+                    .then(|| ctx.resolve.arguments.get_str("representations"))
                     .flatten()
                     .and_then(Value::as_list);
                 next.resolve(ctx).map(move |res| {

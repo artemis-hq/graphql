@@ -304,9 +304,8 @@ impl FederationSpec {
     #[allow(clippy::too_many_lines)]
     pub fn from_links(links: &Links) -> Result<Self, Vec<Diagnostic>> {
         let mut diagnostics = Vec::new();
-        let fed_links: Vec<Link> = links.links_for(FEDERATION_SPEC_IDENTITY).cloned().collect();
-        let link = crate::link::merge_federation_links(&fed_links)?;
-        let Some(link) = link else {
+        let mut fed_iter = links.links_for(FEDERATION_SPEC_IDENTITY);
+        let Some(first) = fed_iter.next() else {
             let mut directives: [Option<Cow<'static, str>>; FederationDirective::ALL.len()] =
                 std::array::from_fn(|_| None);
             for d in FederationDirective::ALL {
@@ -324,6 +323,15 @@ impl FederationSpec {
                 types,
             });
         };
+        let link = match fed_iter.next() {
+            None => crate::link::merge_federation_links_slice(&[first])?,
+            Some(second) => {
+                let mut refs = vec![first, second];
+                refs.extend(fed_iter);
+                crate::link::merge_federation_links_slice(&refs)?
+            }
+        }
+        .expect("non-empty federation links merge to Some");
 
         let version = link
             .url

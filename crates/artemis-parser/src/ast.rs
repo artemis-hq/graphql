@@ -1206,4 +1206,20 @@ mod tests {
         assert_eq!(double_nn_list, nn_list);
         assert_eq!(double_nn_list.span(), list_first_span);
     }
+
+    #[test]
+    fn ast_node_sizes_do_not_grow() {
+        use std::mem::size_of;
+        assert!(size_of::<Name>() <= 32);
+        assert!(size_of::<super::StringValue>() <= 40);
+        assert!(size_of::<Type>() <= 40);
+        assert!(size_of::<super::Value>() <= 48);
+        assert!(size_of::<super::Field>() <= 152);
+        assert!(size_of::<super::Selection>() <= 152);
+        assert!(size_of::<super::FieldDefinition>() <= 168);
+        assert!(size_of::<super::InputValueDefinition>() <= 192);
+        assert!(size_of::<super::OperationDefinition>() <= 168);
+        assert!(size_of::<super::ObjectTypeDefinition>() <= 152);
+        assert!(size_of::<super::Definition>() <= 176);
+    }
 }

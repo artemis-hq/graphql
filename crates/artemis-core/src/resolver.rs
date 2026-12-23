@@ -492,10 +492,17 @@ pub(crate) enum BorrowedPathSeg<'a> {
 /// Default inline capacity of [`SavedPath`] for detached async continuations.
 pub(crate) const SAVED_PATH_INLINE_CAP: usize = 3;
 
-/// Inline capacity of [`OwnedResolveContext`]'s path snapshot: covers two-level
-/// list traversals such as `["posts", i, "author", "org"]` with zero heap
-/// allocation without growing detached-closure continuations.
-pub(crate) const OWNED_CTX_PATH_INLINE_CAP: usize = 4;
+/// Inline capacity of [`OwnedResolveContext`]'s parent-path snapshot: excludes
+/// the current field's own response name (reconstructed lazily from
+/// `field_nodes.first()` when [`OwnedResolveContext::path`] is read), so
+/// capacity `3` covers full depth-4 traversals such as
+/// `["posts", i, "author", "org"]` with zero heap allocation while saving
+/// 16 bytes inside every boxed `resolve_owned` future.
+pub(crate) const OWNED_CTX_PARENT_PATH_INLINE_CAP: usize = 3;
+
+/// Shared empty argument map returned by [`OwnedResolveContext::arguments`]
+/// when the resolved field has no arguments.
+static EMPTY_OWNED_ARGS: OrderedMap<String, Value> = OrderedMap::new();
 
 /// Zero-allocation snapshot of a response path for depths `<= N`, spilling to
 /// the heap only for deeper async continuations.
@@ -543,17 +550,53 @@ impl<'a, const N: usize> SavedPath<'a, N> {
         out
     }
 
+    pub(crate) fn to_vec_with_trailing_field(&self, field: &str) -> Vec<PathSegment> {
+        let slice = self.as_slice();
+        let mut out = Vec::with_capacity(slice.len() + 1);
+        for seg in slice {
+            match *seg {
+                BorrowedPathSeg::Field(name) => out.push(PathSegment::Field(name.to_owned())),
+                BorrowedPathSeg::Index(idx) => out.push(PathSegment::Index(idx)),
+            }
+        }
+        out.push(PathSegment::Field(field.to_owned()));
+        out
+    }
+
     #[inline]
-    pub(crate) fn into_default_cap(self) -> SavedPath<'a, SAVED_PATH_INLINE_CAP> {
+    pub(crate) fn into_default_cap_with_field(
+        self,
+        field: &'a str,
+    ) -> SavedPath<'a, SAVED_PATH_INLINE_CAP> {
         match self {
-            Self::Inline { len, segs } => SavedPath::from_borrowed_slice(&segs[..usize::from(len)]),
-            Self::Heap(v) => SavedPath::Heap(v),
+            Self::Inline { len, segs } => {
+                let n = usize::from(len);
+                if n < SAVED_PATH_INLINE_CAP {
+                    let mut out = [BorrowedPathSeg::Index(0); SAVED_PATH_INLINE_CAP];
+                    out[..n].copy_from_slice(&segs[..n]);
+                    out[n] = BorrowedPathSeg::Field(field);
+                    #[allow(clippy::cast_possible_truncation)]
+                    SavedPath::Inline {
+                        len: (n + 1) as u8,
+                        segs: out,
+                    }
+                } else {
+                    let mut v = Vec::with_capacity(n + 1);
+                    v.extend_from_slice(&segs[..n]);
+                    v.push(BorrowedPathSeg::Field(field));
+                    SavedPath::Heap(v)
+                }
+            }
+            Self::Heap(mut v) => {
+                v.push(BorrowedPathSeg::Field(field));
+                SavedPath::Heap(v)
+            }
         }
     }
 }
 
 /// Execution context that owns the per-field values (`parent`, `arguments`,
-/// `local_context`) and an inline response-path snapshot so an async
+/// `local_context`) and an inline parent-path snapshot so an async
 /// [`FieldResolver`] whose future borrows [`ResolveContext`] can move it into
 /// one `async move` future via [`FieldResolver::resolve_owned`], staying on
 /// the executor's single-box detached list-join path without allocating a
@@ -564,8 +607,12 @@ pub struct OwnedResolveContext<'a> {
     pub(crate) parent_type: &'a ObjectType,
     pub(crate) field_def: &'a FieldDef,
     pub(crate) field_nodes: OwnedFieldNodes<'a>,
-    pub(crate) arguments: OrderedMap<String, Value>,
-    pub(crate) saved_path: SavedPath<'a, OWNED_CTX_PATH_INLINE_CAP>,
+    /// Boxed when non-empty so argument-free async fields (the common case)
+    /// spend 8 bytes instead of 32 bytes inside every boxed resolver future.
+    pub(crate) arguments: Option<Box<OrderedMap<String, Value>>>,
+    /// Parent segments preceding this field's own response name (reconstructed
+    /// from `field_nodes.first()` on demand).
+    pub(crate) parent_path: SavedPath<'a, OWNED_CTX_PARENT_PATH_INLINE_CAP>,
     // Double-boxed to keep `path_cache` 16 bytes (instead of 24–32) while unpopulated.
     #[allow(clippy::box_collection)]
     pub(crate) path_cache: OnceLock<Box<Vec<PathSegment>>>,
@@ -600,13 +647,16 @@ impl<'a> OwnedResolveContext<'a> {
     /// All coerced field arguments.
     #[inline]
     pub const fn arguments(&self) -> &OrderedMap<String, Value> {
-        &self.arguments
+        match &self.arguments {
+            Some(args) => args,
+            None => &EMPTY_OWNED_ARGS,
+        }
     }
 
     /// Look up a coerced field argument by name.
     #[inline]
     pub fn arg_value(&self, name: &str) -> Option<&Value> {
-        self.arguments.get(name)
+        self.arguments.as_deref().and_then(|a| a.get_str(name))
     }
 
     /// Lazy lookahead view over this field's selection set (zero allocation).
@@ -645,7 +695,14 @@ impl<'a> OwnedResolveContext<'a> {
     #[inline]
     pub fn path(&self) -> &[PathSegment] {
         self.path_cache
-            .get_or_init(|| Box::new(self.saved_path.to_vec()))
+            .get_or_init(|| {
+                let first = self.field_nodes.first();
+                let rname = first
+                    .alias
+                    .as_ref()
+                    .map_or(first.name.as_str(), ast::Name::as_str);
+                Box::new(self.parent_path.to_vec_with_trailing_field(rname))
+            })
             .as_slice()
     }
 
@@ -712,7 +769,7 @@ impl<'a> OwnedResolveContext<'a> {
             field_def: self.field_def,
             field_node: self.field_nodes.first(),
             field_nodes: self.field_nodes.as_slice(),
-            arguments: &self.arguments,
+            arguments: self.arguments(),
             variables: self.exec.variables,
             extensions: self.exec.extensions,
             path: self.path(),
@@ -1927,5 +1984,126 @@ mod default_field_resolver_owned_tests {
             Value::from(2)
         );
         assert_eq!(Arc::strong_count(&data), 1);
+    }
+}
+
+#[cfg(test)]
+mod owned_resolve_context_tests {
+    use super::*;
+    use crate::{ExecutionRequest, SchemaBuilder, execute};
+
+    struct InspectOwnedResolver;
+
+    impl FieldResolver for InspectOwnedResolver {
+        fn resolve<'a>(&'a self, _ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+            ResolveFuture::ready::<Value>(Err(FieldError::new("expected resolve_owned")))
+        }
+
+        fn resolve_owned<'a>(
+            &'a self,
+            ctx: &mut Option<OwnedResolveContext<'a>>,
+        ) -> Option<ResolveFuture<'a>> {
+            let ctx = ctx.take()?;
+            Some(ResolveFuture::pending(async move {
+                let tag = ctx
+                    .arg_value("tag")
+                    .and_then(Value::as_str)
+                    .unwrap_or("none")
+                    .to_owned();
+                let arg_count = ctx.arguments().len();
+                let path_str = ctx
+                    .path()
+                    .iter()
+                    .map(|seg| match seg {
+                        PathSegment::Field(s) => s.clone(),
+                        PathSegment::Index(i) => i.to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(".");
+                let via_rctx = ctx.as_resolve_context().path.len();
+                assert_eq!(via_rctx, ctx.path().len());
+                Ok(ResolvedValue::new(Value::String(format!(
+                    "{path_str}|{tag}|{arg_count}"
+                ))))
+            }))
+        }
+    }
+
+    struct BorrowedFallbackResolver;
+
+    impl FieldResolver for BorrowedFallbackResolver {
+        fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+            ResolveFuture::pending(async move {
+                let path_str = ctx
+                    .path
+                    .iter()
+                    .map(|seg| match seg {
+                        PathSegment::Field(s) => s.clone(),
+                        PathSegment::Index(i) => i.to_string(),
+                    })
+                    .collect::<Vec<_>>()
+                    .join(".");
+                let n = ctx.arg_value("n").and_then(Value::as_i64).unwrap_or(-1);
+                Ok(ResolvedValue::new(Value::String(format!("{path_str}|{n}"))))
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn owned_resolve_context_args_aliases_depths_and_fallback() {
+        let schema = SchemaBuilder::new()
+            .add_sdl(
+                r"
+                type Query {
+                    items: [L1!]!
+                    fb(n: Int): String!
+                }
+                type L1 {
+                    leaf(tag: String): String!
+                    child: L2!
+                }
+                type L2 {
+                    leaf(tag: String): String!
+                    child: L3!
+                }
+                type L3 {
+                    leaf(tag: String): String!
+                }
+                ",
+            )
+            .sync_resolver("Query", "items", |_| {
+                Ok(Value::List(vec![Value::object([(
+                    "child",
+                    Value::object([("child", Value::empty_object())]),
+                )])]))
+            })
+            .resolver_impl("L1", "leaf", InspectOwnedResolver)
+            .resolver_impl("L2", "leaf", InspectOwnedResolver)
+            .resolver_impl("L3", "leaf", InspectOwnedResolver)
+            .resolver_impl("Query", "fb", BorrowedFallbackResolver)
+            .build()
+            .unwrap();
+
+        // Exercises depth 3 (inline), depth 4 (inline with parent_path cap 3),
+        // depth 5 (heap spill), alias in path(), empty & non-empty arguments,
+        // and fallback when `resolve_owned` returns `None`.
+        let query = r#"{
+            items {
+                d3: leaf
+                child {
+                    d4: leaf(tag: "ok")
+                    child {
+                        d5: leaf(tag: "deep")
+                    }
+                }
+            }
+            aliasedFb: fb(n: 42)
+        }"#;
+        let resp = execute(&schema, ExecutionRequest::new(query)).await;
+        assert!(resp.errors.is_empty(), "errors: {:?}", resp.errors);
+        assert_eq!(
+            resp.to_json_string(),
+            r#"{"data":{"items":[{"d3":"items.0.d3|none|0","child":{"d4":"items.0.child.d4|ok|1","child":{"d5":"items.0.child.child.d5|deep|1"}}}],"aliasedFb":"aliasedFb|42"}}"#
+        );
     }
 }
