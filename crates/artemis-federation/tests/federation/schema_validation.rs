@@ -754,3 +754,258 @@ fn subgraph_validation_options_allow_implementer_deprecation() {
         "{err}"
     );
 }
+
+fn product_module_sdl() -> String {
+    format!(
+        "{FED}
+        type Query {{ module: ProductModule }}
+        type PrimaryClass @key(fields: \"classId\", resolvable: false) {{
+          classId: Int! @external
+        }}
+        type Listing @key(fields: \"sku\", resolvable: false) {{
+          sku: String!
+          primaryClass: PrimaryClass @external
+        }}
+        type MarketplaceListingVariant @key(fields: \"listing {{ sku }}\", resolvable: false) {{
+          listing: Listing!
+        }}
+        type ProductModule @key(fields: \"blockId listingVariant {{ listing {{ sku }} }}\") {{
+          blockId: Int!
+          listingVariant: MarketplaceListingVariant!
+          recommendedTitle: String
+            @requires(fields: \"listingVariant {{ listing {{ primaryClass {{ classId }} }} }}\")
+        }}"
+    )
+}
+
+#[test]
+fn nested_requires_traverses_composite_keys_to_external_fields() {
+    let real_world = product_module_sdl();
+    assert!(
+        codes(&real_world).is_empty(),
+        "{:?}",
+        build(&real_world).err()
+    );
+
+    // Multi-level traversal through value objects that have no @key of their own;
+    // only the root entity declares @key(fields: "a { b { id } }").
+    let value_objects = format!(
+        "{FED}
+        type Query {{ root: Root }}
+        type Leaf {{
+          id: ID!
+          secret: String @external
+        }}
+        type Mid {{
+          b: Leaf!
+        }}
+        type Root @key(fields: \"a {{ b {{ id }} }}\") {{
+          a: Mid!
+          computed: String @requires(fields: \"a {{ b {{ secret }} }}\")
+        }}"
+    );
+    assert!(
+        codes(&value_objects).is_empty(),
+        "{:?}",
+        build(&value_objects).err()
+    );
+
+    // Selecting an @external composite object at depth 0 allows non-@external subfields.
+    let external_composite = format!(
+        "{FED}
+        type Query {{ item: Item }}
+        type Details {{
+          label: String
+          count: Int
+        }}
+        type Item @key(fields: \"id\") {{
+          id: ID!
+          details: Details @external
+          summary: String @requires(fields: \"details {{ label count }}\")
+        }}"
+    );
+    assert!(
+        codes(&external_composite).is_empty(),
+        "{:?}",
+        build(&external_composite).err()
+    );
+}
+
+#[test]
+fn nested_requires_rejects_local_and_key_only_fields() {
+    let real_world = product_module_sdl();
+
+    // Non-@key, non-@external composite field fails once with no cascading duplicate errors.
+    let local_composite = format!(
+        "{FED}
+        type Query {{ item: Item }}
+        type LocalInfo {{
+          a: String
+          b: Int
+        }}
+        type Item @key(fields: \"id\") {{
+          id: ID!
+          localObj: LocalInfo
+          summary: String @requires(fields: \"localObj {{ a b }}\")
+        }}"
+    );
+    let err = build(&local_composite).unwrap_err();
+    let found: Vec<_> = err.diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(found, [DiagnosticCode::RequiresFieldsMissingExternal]);
+    assert!(
+        err.diagnostics[0].message.contains("Item.localObj"),
+        "{}",
+        err.diagnostics[0].message
+    );
+
+    // Still checks field existence inside a non-@external composite without double-reporting
+    // RequiresFieldsMissingExternal.
+    let local_composite_bad_child =
+        local_composite.replace("localObj { a b }", "localObj { nonexistent }");
+    assert_eq!(
+        codes(&local_composite_bad_child),
+        [
+            DiagnosticCode::RequiresFieldsMissingExternal,
+            DiagnosticCode::RequiresInvalidFields,
+        ]
+    );
+
+    // Non-@key, non-@external composite field nested under a valid @key field fails.
+    let nested_non_key = format!(
+        "{FED}
+        type Query {{ item: Item }}
+        type Extra {{
+          note: String
+        }}
+        type Inner @key(fields: \"id\") {{
+          id: ID!
+          extra: Extra
+        }}
+        type Item @key(fields: \"inner {{ id }}\") {{
+          inner: Inner!
+          summary: String @requires(fields: \"inner {{ extra {{ note }} }}\")
+        }}"
+    );
+    let err = build(&nested_non_key).unwrap_err();
+    let found: Vec<_> = err.diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(found, [DiagnosticCode::RequiresFieldsMissingExternal]);
+    assert!(
+        err.diagnostics[0].message.contains("Inner.extra"),
+        "{}",
+        err.diagnostics[0].message
+    );
+
+    // Selecting only @key leaves with no @external field anywhere fails.
+    let only_nested_key_leaf = real_world.replace(
+        "listingVariant { listing { primaryClass { classId } } }",
+        "listingVariant { listing { sku } }",
+    );
+    assert_eq!(
+        codes(&only_nested_key_leaf),
+        [DiagnosticCode::RequiresFieldsMissingExternal]
+    );
+
+    let only_root_key_leaf = real_world.replace(
+        "listingVariant { listing { primaryClass { classId } } }",
+        "blockId",
+    );
+    assert_eq!(
+        codes(&only_root_key_leaf),
+        [DiagnosticCode::RequiresFieldsMissingExternal]
+    );
+
+    let both_key_leaves = real_world.replace(
+        "listingVariant { listing { primaryClass { classId } } }",
+        "blockId listingVariant { listing { sku } }",
+    );
+    assert_eq!(
+        codes(&both_key_leaves),
+        [
+            DiagnosticCode::RequiresFieldsMissingExternal,
+            DiagnosticCode::RequiresFieldsMissingExternal,
+        ]
+    );
+}
+
+#[test]
+fn nested_requires_mixed_branches_inline_fragments_and_provides() {
+    let real_world = product_module_sdl();
+
+    // Mixing a valid @key -> @external branch with an invalid local branch reports only
+    // the invalid branch (root-level sibling).
+    let mixed_root = real_world.replace(
+        "listingVariant { listing { primaryClass { classId } } }",
+        "blockId listingVariant { listing { primaryClass { classId } } }",
+    );
+    let err = build(&mixed_root).unwrap_err();
+    let found: Vec<_> = err.diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(found, [DiagnosticCode::RequiresFieldsMissingExternal]);
+    let msg = &err.diagnostics[0].message;
+    let (_, detail) = msg.split_once("): ").expect("diagnostic detail");
+    assert!(detail.contains("ProductModule.blockId"), "{msg}");
+    assert!(!detail.contains("primaryClass"), "{msg}");
+    assert!(!detail.contains("classId"), "{msg}");
+
+    // Mixing a valid @key -> @external branch with an invalid nested sibling under @key.
+    let mixed_nested = real_world.replace(
+        "listingVariant { listing { primaryClass { classId } } }",
+        "listingVariant { listing { sku primaryClass { classId } } }",
+    );
+    let err = build(&mixed_nested).unwrap_err();
+    let found: Vec<_> = err.diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(found, [DiagnosticCode::RequiresFieldsMissingExternal]);
+    let msg = &err.diagnostics[0].message;
+    let (_, detail) = msg.split_once("): ").expect("diagnostic detail");
+    assert!(detail.contains("Listing.sku"), "{msg}");
+    assert!(!detail.contains("primaryClass"), "{msg}");
+    assert!(!detail.contains("classId"), "{msg}");
+
+    // Inline fragments inside @key and @requires preserve traversal through @key to @external.
+    let inline_fragments = format!(
+        "{FED}
+        type Query {{ module: ProductModule }}
+        type PrimaryClass @key(fields: \"classId\", resolvable: false) {{
+          classId: Int! @external
+        }}
+        type Listing @key(fields: \"sku\", resolvable: false) {{
+          sku: String!
+          primaryClass: PrimaryClass @external
+        }}
+        type MarketplaceListingVariant @key(fields: \"... on MarketplaceListingVariant {{ listing {{ sku }} }}\", resolvable: false) {{
+          listing: Listing!
+        }}
+        type ProductModule @key(fields: \"... on ProductModule {{ listingVariant {{ listing {{ sku }} }} }}\") {{
+          listingVariant: MarketplaceListingVariant!
+          recommendedTitle: String
+            @requires(fields: \"... on ProductModule {{ listingVariant {{ ... on MarketplaceListingVariant {{ listing {{ primaryClass {{ classId }} }} }} }} }}\")
+        }}"
+    );
+    assert!(
+        codes(&inline_fragments).is_empty(),
+        "{:?}",
+        build(&inline_fragments).err()
+    );
+
+    // @provides keeps depth-0-only semantics unchanged.
+    let provides_nested_ok = format!(
+        "{FED}
+        type Query {{ t: T }}
+        type Sub {{ leaf: String }}
+        type U @key(fields: \"id\") {{ id: ID! sub: Sub @external }}
+        type T @key(fields: \"id\") {{
+          id: ID!
+          owner: U @provides(fields: \"sub {{ leaf }}\")
+        }}"
+    );
+    assert!(
+        codes(&provides_nested_ok).is_empty(),
+        "{:?}",
+        build(&provides_nested_ok).err()
+    );
+
+    let provides_nested_missing = provides_nested_ok.replace("sub: Sub @external", "sub: Sub");
+    assert_eq!(
+        codes(&provides_nested_missing),
+        [DiagnosticCode::ProvidesFieldsMissingExternal]
+    );
+}
