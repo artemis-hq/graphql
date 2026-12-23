@@ -93,10 +93,44 @@ pub(crate) fn build_schema_from_ast(document: &ast::Document) -> Result<Schema, 
             directives: state.directives,
             resolvers: ResolverRegistry::new(),
             incremental_delivery: false,
+            validation_options: SchemaValidationOptions::default(),
             errors: state.errors,
         },
         &state.pending_dir_args,
     )
+}
+
+/// Configuration options for GraphQL schema validation
+/// ([`SchemaBuilder::validation_options`]).
+///
+/// [`Default::default()`] enforces strict GraphQL specification validation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct SchemaValidationOptions {
+    allow_implementer_deprecation: bool,
+}
+
+impl SchemaValidationOptions {
+    /// Create validation options with strict GraphQL specification defaults.
+    pub const fn new() -> Self {
+        Self {
+            allow_implementer_deprecation: false,
+        }
+    }
+
+    /// Allow an implementing object or interface field to carry `@deprecated`
+    /// even when the parent interface field is not deprecated (default `false`).
+    #[must_use]
+    pub const fn allow_implementer_deprecation(mut self, allow: bool) -> Self {
+        self.allow_implementer_deprecation = allow;
+        self
+    }
+
+    /// Return `true` if implementer-only `@deprecated` fields are permitted.
+    #[inline]
+    pub const fn allows_implementer_deprecation(&self) -> bool {
+        self.allow_implementer_deprecation
+    }
 }
 
 /// Programmatic and SDL-driven builder for constructing a validated [`Schema`].
@@ -113,6 +147,7 @@ pub struct SchemaBuilder {
     scalar_coercers: HashMap<String, Arc<dyn ScalarCoercer>>,
     resolvers: ResolverRegistry,
     incremental_delivery: bool,
+    validation_options: SchemaValidationOptions,
 }
 
 impl SchemaBuilder {
@@ -430,6 +465,13 @@ impl SchemaBuilder {
         self
     }
 
+    /// Configure schema validation options (default: strict specification
+    /// compliance via [`SchemaValidationOptions::default`]).
+    pub fn validation_options(mut self, options: SchemaValidationOptions) -> Self {
+        self.validation_options = options;
+        self
+    }
+
     /// Assemble and validate the [`Schema`].
     pub fn build(self) -> Result<Schema, SchemaError> {
         let errors = self.parse_errors;
@@ -544,6 +586,7 @@ impl SchemaBuilder {
                 directives: state.directives,
                 resolvers: self.resolvers,
                 incremental_delivery: self.incremental_delivery,
+                validation_options: self.validation_options,
                 errors: state.errors,
             },
             &state.pending_dir_args,
@@ -705,6 +748,7 @@ struct SchemaAssembly {
     directives: OrderedMap<String, DirectiveDef>,
     resolvers: ResolverRegistry,
     incremental_delivery: bool,
+    validation_options: SchemaValidationOptions,
     errors: Vec<GraphQLError>,
 }
 
@@ -723,6 +767,7 @@ fn finalize_schema(
         directives,
         resolvers,
         incremental_delivery,
+        validation_options,
         mut errors,
     } = assembly;
 
@@ -781,7 +826,7 @@ fn finalize_schema(
     coerce_schema_defaults(&mut schema, &mut errors);
 
     // Run comprehensive spec schema validation.
-    validate_schema(&schema, pending_dir_args, &mut errors);
+    validate_schema(&schema, pending_dir_args, validation_options, &mut errors);
 
     if errors.is_empty() {
         Ok(schema)

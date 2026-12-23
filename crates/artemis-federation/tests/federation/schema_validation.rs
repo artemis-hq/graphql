@@ -690,3 +690,50 @@ fn merging_mixed_majors_reports_unsupported_v2_separately() {
         "{messages:?}"
     );
 }
+
+#[test]
+fn subgraph_validation_options_allow_implementer_deprecation() {
+    use artemis_federation::SchemaValidationOptions;
+
+    let sdl = format!(
+        "{FED}
+        interface Node {{ id: ID! title: String }}
+        interface NamedNode implements Node {{ id: ID! title: String @deprecated }}
+        type Item implements Node & NamedNode @key(fields: \"id\") {{
+          id: ID!
+          title: String @deprecated
+        }}
+        type Query {{ item: Item }}"
+    );
+
+    let err = SubgraphBuilder::new().add_sdl(&sdl).build().unwrap_err();
+    assert!(err.has(DiagnosticCode::InvalidSchema), "{err}");
+    assert!(
+        err.to_string()
+            .contains("cannot be deprecated because interface field"),
+        "{err}"
+    );
+
+    let opts = SchemaValidationOptions::new().allow_implementer_deprecation(true);
+    SubgraphBuilder::new()
+        .add_sdl(&sdl)
+        .validation_options(opts)
+        .build()
+        .expect("federated subgraph should allow implementer deprecation when opted in");
+
+    let bad_sdl = sdl.replace(
+        "title: String @deprecated\n        }",
+        "title: Int @deprecated\n        }",
+    );
+    let err = SubgraphBuilder::new()
+        .add_sdl(&bad_sdl)
+        .validation_options(opts)
+        .build()
+        .unwrap_err();
+    assert!(err.has(DiagnosticCode::InvalidSchema), "{err}");
+    assert!(
+        err.to_string()
+            .contains("expects type \"String\" but \"Item.title\" is type \"Int\""),
+        "{err}"
+    );
+}

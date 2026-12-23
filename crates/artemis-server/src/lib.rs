@@ -158,10 +158,11 @@ pub use artemis_core::{
     LocalContextUpdate, ManifestError, ManifestOperation, ObjectField, OperationManifest,
     OperationStore, OperationTypes, OrderedMap, ParseOptions, PathSegment, PersistedOperations,
     RequestOutcome, ResolvedValue, ResponseHeader, ResponseHeaderSink, ResponseHeaders,
-    ResponseHeadersHandle, ScalarCoercer, SelectedField, SelectionSetLookahead, Sha256,
-    StoredOperation, Timer, TrustedOperationsConfig, TypedObject, Value, is_timeout_response,
-    persisted_query_not_found_response, persisted_query_not_supported_response,
-    request_timeout_error, request_timeout_response, sha256, sha256_hex,
+    ResponseHeadersHandle, ScalarCoercer, SchemaValidationOptions, SelectedField,
+    SelectionSetLookahead, Sha256, StoredOperation, Timer, TrustedOperationsConfig, TypedObject,
+    Value, is_timeout_response, persisted_query_not_found_response,
+    persisted_query_not_supported_response, request_timeout_error, request_timeout_response,
+    sha256, sha256_hex,
 };
 pub use artemis_federation::{
     FEDERATED_TRACING_EXTENSION_KEY, FEDERATED_TRACING_HEADER_NAME, FEDERATED_TRACING_HEADER_VALUE,

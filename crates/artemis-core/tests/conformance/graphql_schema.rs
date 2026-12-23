@@ -469,6 +469,76 @@ fn rejects_deprecated_implementation_field_when_interface_field_is_not_deprecate
 }
 
 #[test]
+fn allows_implementer_deprecation_when_opted_in_and_preserves_other_checks() {
+    use artemis_core::SchemaValidationOptions;
+
+    let opts = SchemaValidationOptions::new().allow_implementer_deprecation(true);
+    assert!(opts.allows_implementer_deprecation());
+    assert!(!SchemaValidationOptions::default().allows_implementer_deprecation());
+
+    // Object -> interface implementer-only @deprecated is rejected by default and accepted with opt-in.
+    let obj_sdl = "interface I { f: Int } type Query implements I { f: Int @deprecated }";
+    assert!(
+        SchemaBuilder::new()
+            .add_sdl(obj_sdl)
+            .validation_options(SchemaValidationOptions::default())
+            .build()
+            .is_err()
+    );
+    SchemaBuilder::new()
+        .add_sdl(obj_sdl)
+        .validation_options(opts)
+        .build()
+        .expect("object implementer @deprecated should be allowed when opted in");
+
+    // Interface -> interface implementer-only @deprecated is accepted with opt-in.
+    let iface_sdl = "interface J { f: Int } interface I implements J { f: Int @deprecated } type Query implements I & J { f: Int @deprecated }";
+    assert!(Schema::from_sdl(iface_sdl).is_err());
+    SchemaBuilder::new()
+        .add_sdl(iface_sdl)
+        .validation_options(opts)
+        .build()
+        .expect("interface implementer @deprecated should be allowed when opted in");
+
+    // Genuine interface contract violations are still rejected.
+    let missing_field = SchemaBuilder::new()
+        .add_sdl("interface I { f: Int g: String } type Query implements I { f: Int @deprecated }")
+        .validation_options(opts)
+        .build()
+        .unwrap_err();
+    assert!(
+        missing_field
+            .to_string()
+            .contains("Interface field \"I.g\" expected"),
+        "{missing_field}"
+    );
+
+    let wrong_type = SchemaBuilder::new()
+        .add_sdl("interface I { f: Int } type Query implements I { f: String @deprecated }")
+        .validation_options(opts)
+        .build()
+        .unwrap_err();
+    assert!(
+        wrong_type
+            .to_string()
+            .contains("expects type \"Int\" but \"Query.f\" is type \"String\""),
+        "{wrong_type}"
+    );
+
+    let missing_arg = SchemaBuilder::new()
+        .add_sdl("interface I { f(x: Int): Int } type Query implements I { f: Int @deprecated }")
+        .validation_options(opts)
+        .build()
+        .unwrap_err();
+    assert!(
+        missing_arg
+            .to_string()
+            .contains("Interface field argument \"I.f(x:)\" expected"),
+        "{missing_arg}"
+    );
+}
+
+#[test]
 fn rejects_one_of_on_input_object_extension() {
     assert_invalid_both(
         "input In { a: Int } type Query { f(i: In): Int } extend input In @oneOf",

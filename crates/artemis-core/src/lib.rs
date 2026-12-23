@@ -116,7 +116,7 @@ pub use resolver::{
     OwnedResolveContext, RequestData, ResolveContext, ResolveFuture, ResolverRegistry,
     SyncResolver, SyncScopedResolver, TypeResolver, default_field_resolver, default_type_resolver,
 };
-pub use schema_builder::SchemaBuilder;
+pub use schema_builder::{SchemaBuilder, SchemaValidationOptions};
 #[cfg(feature = "serde-json")]
 pub use serde_json_interop::JsonConversionError;
 pub use sha256::{Sha256, sha256, sha256_hex};

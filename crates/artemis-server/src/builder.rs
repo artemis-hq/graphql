@@ -17,7 +17,8 @@ use artemis_core::incremental::ListStreamResolver;
 use artemis_core::{
     ApqConfig, CacheControlOptions, DEFAULT_MAX_DEPTH, DEFAULT_PARSE_OPTIONS, DocumentCache,
     DocumentCacheConfig, FieldResolver, Instrumentation, ParseOptions, PersistedOperations,
-    ResolverRegistry, SchemaBuilder, Stream, SubscriptionResolver, Timer, TrustedOperationsConfig,
+    ResolverRegistry, SchemaBuilder, SchemaValidationOptions, Stream, SubscriptionResolver, Timer,
+    TrustedOperationsConfig,
 };
 #[cfg(doc)]
 use artemis_core::{CACHE_CONTROL_DIRECTIVE_SDL, CacheControlInstrumentation};
@@ -444,6 +445,7 @@ pub struct ServerBuilder {
     max_depth: MaxDepthSetting,
     introspection: IntrospectionSetting,
     incremental_delivery: bool,
+    schema_validation_options: SchemaValidationOptions,
     timeout: Option<Duration>,
     timer: Option<Arc<dyn Timer>>,
 }
@@ -592,6 +594,14 @@ impl ServerBuilder {
     /// [`Requirements`]).
     pub fn requirements(mut self, requirements: Requirements) -> Self {
         self.requirements = requirements;
+        self
+    }
+
+    /// Configure GraphQL schema validation options for both standalone and
+    /// federated schemas (default: strict specification compliance via
+    /// [`SchemaValidationOptions::default`]).
+    pub fn schema_validation_options(mut self, options: SchemaValidationOptions) -> Self {
+        self.schema_validation_options = options;
         self
     }
 
