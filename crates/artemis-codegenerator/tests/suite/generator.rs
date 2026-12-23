@@ -635,3 +635,173 @@ fn field_type_and_arg_type_errors_are_reported() {
         ]
     );
 }
+
+#[test]
+fn cyclic_input_default_self_cycle_is_rejected() {
+    let sdl = "type Query { f(i: In): Int }\ninput In {\n  x: In = {}\n}\n";
+    let err = Generator::new()
+        .schema_str("s.graphql", sdl)
+        .render()
+        .unwrap_err();
+    assert_eq!(err.diagnostics.len(), 1, "{err}");
+    assert_eq!(
+        err.diagnostics[0].location,
+        Location::Sdl {
+            source: "s.graphql".into(),
+            line: 3,
+            column: 11,
+        }
+    );
+    assert_eq!(
+        err.diagnostics[0].message,
+        "default value of input field `In.x` contains a cycle: `In.x -> In.x`"
+    );
+    assert!(err.diagnostics[0].help.is_some());
+}
+
+#[test]
+fn cyclic_input_default_mutual_cycle_is_rejected() {
+    let sdl =
+        "type Query { f(i: In): Int }\ninput In {\n  x: B = {}\n}\ninput B {\n  y: In = {}\n}\n";
+    let err = Generator::new()
+        .schema_str("s.graphql", sdl)
+        .render()
+        .unwrap_err();
+    assert_eq!(err.diagnostics.len(), 1, "{err}");
+    assert_eq!(
+        err.diagnostics[0].location,
+        Location::Sdl {
+            source: "s.graphql".into(),
+            line: 3,
+            column: 10,
+        }
+    );
+    assert_eq!(
+        err.diagnostics[0].message,
+        "default value of input field `In.x` contains a cycle: `In.x -> B.y -> In.x`"
+    );
+}
+
+#[test]
+fn cyclic_input_default_through_lists_is_rejected() {
+    for (sdl, expected_col) in [
+        (
+            "type Query { f(i: In): Int }\ninput In {\n  x: [In!] = [{}]\n}\n",
+            14,
+        ),
+        (
+            "type Query { f(i: In): Int }\ninput In {\n  x: [[In!]] = [[{}]]\n}\n",
+            16,
+        ),
+        (
+            "type Query { f(i: In): Int }\ninput In {\n  x: [In!] = {}\n}\n",
+            14,
+        ),
+        (
+            "type Query { f(i: In): Int }\ninput In {\n  x: [In] = [null, {}, {}]\n}\n",
+            13,
+        ),
+    ] {
+        let err = Generator::new()
+            .schema_str("s.graphql", sdl)
+            .render()
+            .unwrap_err();
+        assert_eq!(err.diagnostics.len(), 1, "{sdl}\n{err}");
+        assert_eq!(
+            err.diagnostics[0].location,
+            Location::Sdl {
+                source: "s.graphql".into(),
+                line: 3,
+                column: expected_col,
+            },
+            "{sdl}"
+        );
+        assert_eq!(
+            err.diagnostics[0].message,
+            "default value of input field `In.x` contains a cycle: `In.x -> In.x`",
+            "{sdl}"
+        );
+    }
+}
+
+#[test]
+fn cyclic_input_default_through_explicit_field_is_rejected() {
+    // Explicit nested field on another type whose value omits `A.b`.
+    let sdl =
+        "type Query { f(i: A): Int }\ninput A {\n  b: B = { c: {} }\n}\ninput B {\n  c: A\n}\n";
+    let err = Generator::new()
+        .schema_str("s.graphql", sdl)
+        .render()
+        .unwrap_err();
+    assert_eq!(err.diagnostics.len(), 1, "{err}");
+    assert_eq!(
+        err.diagnostics[0].location,
+        Location::Sdl {
+            source: "s.graphql".into(),
+            line: 3,
+            column: 10,
+        }
+    );
+    assert_eq!(
+        err.diagnostics[0].message,
+        "default value of input field `A.b` contains a cycle: `A.b -> B.c -> A.b`"
+    );
+
+    // Explicit self-field whose value omits `In.x`.
+    let sdl_self = "type Query { f(i: In): Int }\ninput In {\n  x: In = { x: {} }\n}\n";
+    let err_self = Generator::new()
+        .schema_str("s.graphql", sdl_self)
+        .render()
+        .unwrap_err();
+    assert_eq!(err_self.diagnostics.len(), 1, "{err_self}");
+    assert_eq!(
+        err_self.diagnostics[0].location,
+        Location::Sdl {
+            source: "s.graphql".into(),
+            line: 3,
+            column: 11,
+        }
+    );
+    assert_eq!(
+        err_self.diagnostics[0].message,
+        "default value of input field `In.x` contains a cycle: `In.x -> In.x -> In.x`"
+    );
+
+    // Cycle reached from a non-cyclic wrapper still locates the cycle itself.
+    let sdl_lasso = "type Query { f(w: Wrap): Int }\ninput Wrap {\n  inner: In = {}\n}\ninput In {\n  x: In = {}\n}\n";
+    let err_lasso = Generator::new()
+        .schema_str("s.graphql", sdl_lasso)
+        .render()
+        .unwrap_err();
+    assert_eq!(err_lasso.diagnostics.len(), 1, "{err_lasso}");
+    assert_eq!(
+        err_lasso.diagnostics[0].location,
+        Location::Sdl {
+            source: "s.graphql".into(),
+            line: 6,
+            column: 11,
+        }
+    );
+    assert_eq!(
+        err_lasso.diagnostics[0].message,
+        "default value of input field `In.x` contains a cycle: `In.x -> In.x`"
+    );
+}
+
+#[test]
+fn non_cyclic_recursive_input_defaults_remain_valid() {
+    for sdl in [
+        "type Query { f(i: In): Int }\ninput In { x: In = { x: null } }\n",
+        "type Query { f(i: In): Int }\ninput In { x: In = null }\n",
+        "type Query { f(i: In): Int }\ninput In { x: [In!] = [] }\n",
+        "type Query { f(i: In): Int }\ninput In { x: In = { x: { x: null } } }\n",
+        "type Query { f(a: A): Int }\ninput A { b: B = { a: { b: null } } }\ninput B { a: A = {} }\n",
+        "type Query { f(a: A): Int }\ninput A { b1: B = {}, b2: B = {} }\ninput B { c: C = {} }\ninput C { v: Int = 1 }\n",
+    ] {
+        let code = Generator::new()
+            .schema_str("s.graphql", sdl)
+            .render()
+            .unwrap_or_else(|e| panic!("expected valid schema:\n{sdl}\ngot:\n{e}"));
+        assert!(code.contains("pub mod schema"), "{sdl}");
+    }
+}

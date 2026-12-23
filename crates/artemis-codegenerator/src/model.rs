@@ -3,14 +3,14 @@
 //! including federation subgraphs that extend types they do not define),
 //! references checked, and federation `@key`s and `@external`s recorded.
 
-use std::fmt;
+use std::fmt::{self, Write as _};
 
 use artemis_core::Value;
 use artemis_parser::{self as ast, CompactStr, OperationType};
 
 use crate::arena::{IdxRange, StrArena, Sym};
 use crate::error::{Diagnostic, Location};
-use crate::hash::{FxBuildHasher, FxHashMap};
+use crate::hash::{FxBuildHasher, FxHashMap, FxHashSet};
 use crate::source::Source;
 
 /// A position in one of the sources, resolved to a line and column only
@@ -136,6 +136,15 @@ impl fmt::Display for TypeRefDisplay<'_> {
     }
 }
 
+/// A default value on an input field or argument, with its GraphQL text for
+/// documentation and its source position for diagnostics.
+#[derive(Debug, Clone)]
+pub(crate) struct DefaultValue {
+    pub(crate) value: Value,
+    pub(crate) text: Sym,
+    pub(crate) pos: Pos,
+}
+
 /// An argument or input field.
 #[derive(Debug, Clone)]
 pub(crate) struct InputValue {
@@ -143,8 +152,7 @@ pub(crate) struct InputValue {
     pub(crate) description: Option<Sym>,
     pub(crate) ty: TypeRef,
     pub(crate) ty_pos: Pos,
-    /// The default value, and its GraphQL text for documentation.
-    pub(crate) default: Option<(Value, Sym)>,
+    pub(crate) default: Option<DefaultValue>,
     pub(crate) deprecated: Option<Sym>,
     pub(crate) pos: Pos,
 }
@@ -757,9 +765,17 @@ impl Builder<'_> {
         let desc = description(v.description.as_ref(), arena);
         let ty = TypeRef::from_ast(v.ty, arena);
         let default = v.default_value.as_ref().and_then(|d| {
+            let default_pos = Pos {
+                source: self.source,
+                offset: d.span.start,
+            };
             Value::from_const_ast(d).map(|value| {
                 let printed = ast::print_value(d);
-                (value, arena.push(&printed))
+                DefaultValue {
+                    value,
+                    text: arena.push(&printed),
+                    pos: default_pos,
+                }
             })
         });
         let deprecated = deprecation(&v.directives, arena);
@@ -1072,6 +1088,7 @@ impl Builder<'_> {
                 .retain(|f| !matches!(arena.get(f.name), "_service" | "_entities"));
         }
         self.check_references();
+        self.check_input_default_cycles();
     }
 
     fn check_type(
@@ -1199,6 +1216,173 @@ impl Builder<'_> {
             }
         }
         self.diags.extend(new_diags);
+    }
+
+    /// Reject input-object field defaults whose expansion cycles
+    /// (GraphQL spec, Input Objects type validation:
+    /// `InputObjectDefaultValueHasCycle`).
+    fn check_input_default_cycles(&mut self) {
+        let has_candidate = self.model.types.iter().any(|t| {
+            t.kind == Kind::InputObject
+                && t.input_fields.iter().any(|f| {
+                    f.default.is_some()
+                        && self
+                            .model
+                            .get(f.ty.base(&self.model.arena))
+                            .is_some_and(|target| target.kind == Kind::InputObject)
+                })
+        });
+        if !has_candidate {
+            return;
+        }
+
+        let mut checker = DefaultCycleChecker {
+            model: &self.model,
+            sources: self.sources,
+            state: FxHashMap::default(),
+            reported: FxHashSet::default(),
+            trace: Vec::new(),
+            diags: Vec::new(),
+        };
+        for (type_idx, ty) in self.model.types.iter().enumerate() {
+            if ty.kind != Kind::InputObject {
+                continue;
+            }
+            for (field_idx, field) in ty.input_fields.iter().enumerate() {
+                if field.default.is_some() {
+                    checker.visit_field_default(type_idx, field_idx);
+                }
+            }
+        }
+        self.diags.extend(checker.diags);
+    }
+}
+
+/// Explicit 3-state DFS visit state for [`DefaultCycleChecker`].
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DefaultVisit {
+    Unvisited,
+    /// Active on the current DFS path at `trace_idx`.
+    Visiting(usize),
+    /// Fully explored (acyclic or cycle already reported).
+    Visited,
+}
+
+struct DefaultCycleChecker<'a> {
+    model: &'a Model,
+    sources: &'a [Source<'a>],
+    state: FxHashMap<(usize, usize), DefaultVisit>,
+    reported: FxHashSet<(usize, usize)>,
+    trace: Vec<(usize, usize)>,
+    diags: Vec<Diagnostic>,
+}
+
+impl DefaultCycleChecker<'_> {
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn visit_field_default(&mut self, type_idx: usize, field_idx: usize) {
+        let key = (type_idx, field_idx);
+        let visit = self
+            .state
+            .get(&key)
+            .copied()
+            .unwrap_or(DefaultVisit::Unvisited);
+        match visit {
+            DefaultVisit::Visited => return,
+            DefaultVisit::Visiting(cycle_start) => {
+                if self.reported.insert(key) {
+                    let (entry_t, entry_f) = self.trace[cycle_start];
+                    let entry_field = &self.model.types[entry_t].input_fields[entry_f];
+                    let pos = entry_field
+                        .default
+                        .as_ref()
+                        .map_or(entry_field.pos, |d| d.pos);
+                    let entry_name = format!(
+                        "{}.{}",
+                        self.model.str(self.model.types[entry_t].name),
+                        self.model.str(entry_field.name),
+                    );
+                    let mut chain = String::new();
+                    for &(ti, fi) in &self.trace[cycle_start..] {
+                        let tn = self.model.str(self.model.types[ti].name);
+                        let fn_ = self.model.str(self.model.types[ti].input_fields[fi].name);
+                        let _ = write!(chain, "{tn}.{fn_} -> ");
+                    }
+                    chain.push_str(&entry_name);
+                    self.diags.push(
+                        Diagnostic::new(
+                            location(self.sources, pos),
+                            format!(
+                                "default value of input field `{entry_name}` contains a cycle: `{chain}`"
+                            ),
+                        )
+                        .help("break the cycle by setting a field (for example to `null`) or removing one of the default values"),
+                    );
+                }
+                return;
+            }
+            DefaultVisit::Unvisited => {}
+        }
+
+        let field = &self.model.types[type_idx].input_fields[field_idx];
+        let Some(default) = &field.default else {
+            self.state.insert(key, DefaultVisit::Visited);
+            return;
+        };
+        let target_name = field.ty.base(&self.model.arena);
+        let Some(&target_idx) = self.model.index.get(target_name) else {
+            self.state.insert(key, DefaultVisit::Visited);
+            return;
+        };
+        if self.model.types[target_idx].kind != Kind::InputObject {
+            self.state.insert(key, DefaultVisit::Visited);
+            return;
+        }
+
+        let start = self.trace.len();
+        self.trace.push(key);
+        self.state.insert(key, DefaultVisit::Visiting(start));
+        self.walk_value(target_idx, &default.value);
+        self.trace.pop();
+        self.state.insert(key, DefaultVisit::Visited);
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn walk_value(&mut self, target_type_idx: usize, value: &Value) {
+        match value {
+            Value::List(items) => {
+                for item in items {
+                    self.walk_value(target_type_idx, item);
+                }
+            }
+            Value::Object(map) => {
+                let field_count = self.model.types[target_type_idx].input_fields.len();
+                for fi in 0..field_count {
+                    let field = &self.model.types[target_type_idx].input_fields[fi];
+                    let base_name = field.ty.base(&self.model.arena);
+                    let Some(&base_idx) = self.model.index.get(base_name) else {
+                        continue;
+                    };
+                    if self.model.types[base_idx].kind != Kind::InputObject {
+                        continue;
+                    }
+                    let fname = self.model.str(field.name);
+                    if let Some(explicit_val) = map.get(fname) {
+                        self.trace.push((target_type_idx, fi));
+                        self.walk_value(base_idx, explicit_val);
+                        self.trace.pop();
+                    } else if field.default.is_some() {
+                        self.visit_field_default(target_type_idx, fi);
+                    }
+                }
+            }
+            Value::Null
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::String(_)
+            | Value::Boolean(_)
+            | Value::Enum(_)
+            | Value::Typed(_) => {}
+        }
     }
 }
 

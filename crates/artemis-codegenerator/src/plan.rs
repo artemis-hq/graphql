@@ -1634,8 +1634,8 @@ impl<'a> Planner<'a> {
                                         && self.boxed_edges.contains(&(def_name, fn_str));
                                     let f_expr = if let Some(v) = map.get(fn_str) {
                                         self.typed_default(&f.ty, f_boxed, false, v)?
-                                    } else if let Some((def_val, _)) = &f.default {
-                                        self.typed_default(&f.ty, f_boxed, false, def_val)?
+                                    } else if let Some(def) = &f.default {
+                                        self.typed_default(&f.ty, f_boxed, false, &def.value)?
                                     } else if !f.ty.is_non_null() {
                                         "None".to_owned()
                                     } else {
@@ -1698,14 +1698,14 @@ impl<'a> Planner<'a> {
                 Some(fname) => self.arg_type_override(tname, fname, vname),
                 None => self.field_type_override(tname, vname),
             };
-            let default = v.default.as_ref().map(|(value, _)| {
+            let default = v.default.as_ref().map(|def| {
                 if for_input && !one_of && override_base.is_none() {
-                    self.typed_default(&v.ty, boxed, one_of, value)
-                        .map_or(DefaultExpr::Value(value), |s| {
+                    self.typed_default(&v.ty, boxed, one_of, &def.value)
+                        .map_or(DefaultExpr::Value(&def.value), |s| {
                             DefaultExpr::Typed(self.arena.push(&s))
                         })
                 } else {
-                    DefaultExpr::Value(value)
+                    DefaultExpr::Value(&def.value)
                 }
             });
             let ty = self.ty_with_override(&v.ty, boxed, one_of, override_base);
@@ -1715,7 +1715,7 @@ impl<'a> Planner<'a> {
                 ty,
                 value_kind: FieldValueKind::CloneOnly,
                 description: self.ms_opt(v.description),
-                default_text: v.default.as_ref().map(|&(_, text)| self.ms(text)),
+                default_text: v.default.as_ref().map(|def| self.ms(def.text)),
                 extra_doc: false,
                 deprecated: self.ms_opt(v.deprecated),
                 default,
