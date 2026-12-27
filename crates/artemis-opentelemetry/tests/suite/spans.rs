@@ -1828,3 +1828,136 @@ async fn field_spans_resolvers_with_ftv1_records_individual_async_sibling_durati
         );
     }
 }
+
+#[tokio::test]
+async fn cached_field_path_handles_same_field_at_different_paths_and_aliases() {
+    let (provider, exporter) = test_tracer();
+    let server = build_server(
+        OpenTelemetryInstrumentation::new(provider.tracer("test")).field_spans(FieldSpans::All),
+    );
+
+    // Run twice so the second request exercises the cached index-free path fast path
+    // AND the fallback when the same `User.id` / `Item.id` appears under aliases and lists.
+    for _ in 0..2 {
+        let resp = server
+            .execute(Request::new(
+                r#"{
+                    user(id: "1") { id name }
+                    other: user(id: "2") { id myName: name }
+                    items { id }
+                }"#,
+            ))
+            .await;
+        assert!(resp.is_ok(), "{:?}", resp.errors);
+
+        let spans = exporter.get_finished_spans().unwrap();
+        let mut paths: Vec<&str> = spans
+            .iter()
+            .filter_map(|s| attr_str(s, semconv::GRAPHQL_FIELD_PATH))
+            .collect();
+        paths.sort_unstable();
+        assert_eq!(
+            paths,
+            vec![
+                "items",
+                "items.0.id",
+                "items.1.id",
+                "other",
+                "other.id",
+                "other.myName",
+                "user",
+                "user.id",
+                "user.name",
+            ]
+        );
+        exporter.reset();
+    }
+}
+
+#[cfg(feature = "http")]
+#[test]
+fn header_map_extractor_handles_standard_and_fallback_keys() {
+    use artemis_opentelemetry::HeaderMapExtractor;
+
+    let mut headers = axum::http::HeaderMap::new();
+    headers.insert(
+        "traceparent",
+        "00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01"
+            .parse()
+            .unwrap(),
+    );
+    headers.insert("tracestate", "rojo=00f067aa0ba902b7".parse().unwrap());
+    headers.insert("x-custom-trace", "abc".parse().unwrap());
+
+    let ext = HeaderMapExtractor(&headers);
+    assert_eq!(
+        ext.get("traceparent"),
+        Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+    );
+    assert_eq!(ext.get("tracestate"), Some("rojo=00f067aa0ba902b7"));
+    // Mixed-case and non-standard keys take the HeaderMap fallback path.
+    assert_eq!(
+        ext.get("Traceparent"),
+        Some("00-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01")
+    );
+    assert_eq!(ext.get("x-custom-trace"), Some("abc"));
+    assert_eq!(ext.get("missing"), None);
+}
+
+#[tokio::test]
+async fn unvalidated_execution_applies_resolved_operation_name_in_wrap_execute() {
+    let (provider, exporter) = test_tracer();
+    let server = Server::builder()
+        .sdl("type Query { ok: Int! }")
+        .query("ok", |_| Ok(1_i64))
+        .build()
+        .expect("valid server");
+    let inst = Arc::new(
+        OpenTelemetryInstrumentation::new(provider.tracer("test"))
+            .include_operation_name_in_span_name(true),
+    );
+
+    // `validate(false)` with no document cache means `wrap_parse` sees
+    // `validated = false` and `wrap_validate` does not run, so `wrap_execute`
+    // is the first hook to initialize operation metadata via
+    // `OperationResolution::Resolved`.
+    let resp = artemis_core::execute(
+        server.schema(),
+        artemis_core::ExecutionRequest::new("query DirectExec { ok }")
+            .validate(false)
+            .instrumentation(Arc::clone(&inst) as Arc<dyn artemis_core::Instrumentation>),
+    )
+    .await;
+    assert!(resp.is_ok(), "{:?}", resp.errors);
+    let spans = exporter.get_finished_spans().unwrap();
+    let root = find_span(&spans, "query DirectExec");
+    assert_eq!(
+        attr_str(root, semconv::GRAPHQL_OPERATION_TYPE),
+        Some("query")
+    );
+    assert_eq!(
+        attr_str(root, semconv::GRAPHQL_OPERATION_NAME),
+        Some("DirectExec")
+    );
+    let exec = find_span(&spans, semconv::SPAN_EXECUTE);
+    assert_eq!(
+        attr_str(exec, semconv::GRAPHQL_OPERATION_NAME),
+        Some("DirectExec")
+    );
+    exporter.reset();
+
+    // Anonymous operation through the same path omits `graphql.operation.name`.
+    let resp = artemis_core::execute(
+        server.schema(),
+        artemis_core::ExecutionRequest::new("{ ok }")
+            .validate(false)
+            .instrumentation(inst as Arc<dyn artemis_core::Instrumentation>),
+    )
+    .await;
+    assert!(resp.is_ok(), "{:?}", resp.errors);
+    let spans = exporter.get_finished_spans().unwrap();
+    let root = find_span(&spans, "query");
+    assert_eq!(attr_str(root, semconv::GRAPHQL_OPERATION_NAME), None);
+    let exec = find_span(&spans, semconv::SPAN_EXECUTE);
+    assert_eq!(attr_str(exec, semconv::GRAPHQL_OPERATION_NAME), None);
+}

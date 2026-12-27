@@ -69,10 +69,14 @@ model's table; the unit test that pins the two is named where there is one.
   the incoming parent (absent or malformed, valid and sampled, valid and
   unsampled, suppressed, suppressed with a valid span). `Decide` is
   `request_mode` (`src/lifecycle.rs`) over its four inputs (16 rows):
-  `traced` (the request span is valid or recording), `passThrough` (it is
-  neither, but the parent carries a valid span or suppression: no spans,
-  and `wrap_execute` / `wrap_subscribe` attach the parent context itself),
-  `skip` (nothing to record or carry: `RequestAction::Skip`). It checks that
+  `traced` (the request span is recording), `propagateSpan` (the request span
+  is non-recording — sampled out or a no-op tracer — but carries a valid
+  `SpanContext`: no child spans, and `wrap_execute` / `wrap_subscribe` attach
+  that context, reusing the parent context directly when identical),
+  `passThrough` (it is neither, but the parent carries a valid span or
+  suppression: no spans, and `wrap_execute` / `wrap_subscribe` attach the
+  parent context itself), `skip` (nothing to record or carry:
+  `RequestAction::Skip`). It checks that
   the request span ends once and after its executions
   (`RequestEndedOnce`, `NoEndWhileExecuting`, `NoSpanWhenSkipped`), that a
   valid incoming trace reaches resolvers, unsampled included

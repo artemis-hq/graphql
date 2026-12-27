@@ -270,12 +270,12 @@ impl OpenTelemetryOptions {
     /// Attach custom attributes to child field spans at span creation time.
     ///
     /// The callback is invoked **only** for fields selected by
-    /// [`Self::field_spans`], right before their span is started, appending
-    /// into the creation-time attribute list (so samplers see it). When
+    /// [`Self::field_spans`] on recording requests, right before their span is
+    /// started, appending into the creation-time attribute list. When
     /// [`FieldSpans::Off`] (the default) is active, when a field does not
-    /// match [`FieldSpans`], or when the request emits no spans (suppressed
-    /// or pass-through telemetry), this callback is never called.
-    /// [`FieldSpanCandidate::depth`] matches the depth seen by
+    /// match [`FieldSpans`], or when the request emits no spans (unsampled,
+    /// suppressed, skipped, or pass-through telemetry), this callback is never
+    /// called. [`FieldSpanCandidate::depth`] matches the depth seen by
     /// [`FieldSpans`] (root fields are depth 1).
     ///
     /// When unset (the default), no extra work or allocation is performed.
@@ -402,35 +402,39 @@ where
         &self,
         request: &TracedRequest,
         document: &ast::Document,
-        document_arc: Option<&Arc<ast::Document>>,
-        requested_operation_name: Option<&str>,
-        known_operation_type: Option<ast::OperationType>,
+        resolution: OperationResolution<'_>,
     ) -> Option<StringValue> {
-        let want_sanitized = request.request_recording
-            && self.options.document_recording == DocumentRecording::Sanitized;
+        let want_sanitized = self.options.document_recording == DocumentRecording::Sanitized;
 
-        let (operation_type, operation_name_val, sanitized_doc) =
-            if let Some(doc_arc) = document_arc {
-                cached_doc_metadata(
-                    doc_arc,
-                    requested_operation_name,
-                    known_operation_type,
-                    want_sanitized,
-                )
-            } else {
-                let selected = selected_operation(document, requested_operation_name);
-                let op_type = known_operation_type.or_else(|| selected.map(|op| op.operation_type));
-                let op_name = requested_operation_name
+        let (operation_type, operation_name_val, sanitized_doc) = match resolution {
+            OperationResolution::FromDocument {
+                document_arc: Some(doc_arc),
+                requested_name,
+            } => cached_doc_metadata(doc_arc, requested_name, want_sanitized),
+            OperationResolution::FromDocument {
+                document_arc: None,
+                requested_name,
+            } => {
+                let selected = selected_operation(document, requested_name);
+                let op_type = selected.map(|op| op.operation_type);
+                let op_name = requested_name
                     .or_else(|| selected.and_then(|op| op.name.as_ref().map(ast::Name::as_str)))
                     .map(|name| StringValue::from(Arc::<str>::from(name)));
                 let sanitized = want_sanitized
                     .then(|| StringValue::from(Arc::<str>::from(sanitize_document(document))));
                 (op_type, op_name, sanitized)
-            };
+            }
+            OperationResolution::Resolved {
+                operation_type,
+                operation_name,
+            } => {
+                let op_name = operation_name.map(|name| StringValue::from(Arc::<str>::from(name)));
+                let sanitized = want_sanitized
+                    .then(|| StringValue::from(Arc::<str>::from(sanitize_document(document))));
+                (Some(operation_type), op_name, sanitized)
+            }
+        };
 
-        if !request.request_recording {
-            return operation_name_val;
-        }
         let span = request.request_cx().span();
         let doc_attr = sanitized_doc.map(|doc| KeyValue::new(semconv::GRAPHQL_DOCUMENT, doc));
 
@@ -481,21 +485,11 @@ where
         &self,
         request: &TracedRequest,
         document: &ast::Document,
-        document_arc: Option<&Arc<ast::Document>>,
-        requested_operation_name: Option<&str>,
-        known_operation_type: Option<ast::OperationType>,
+        resolution: OperationResolution<'_>,
     ) -> Option<StringValue> {
         request
             .operation_name
-            .get_or_init(|| {
-                self.apply_operation_metadata(
-                    request,
-                    document,
-                    document_arc,
-                    requested_operation_name,
-                    known_operation_type,
-                )
-            })
+            .get_or_init(|| self.apply_operation_metadata(request, document, resolution))
             .clone()
     }
 
@@ -514,6 +508,18 @@ where
     }
 }
 
+#[derive(Clone, Copy)]
+enum OperationResolution<'a> {
+    FromDocument {
+        document_arc: Option<&'a Arc<ast::Document>>,
+        requested_name: Option<&'a str>,
+    },
+    Resolved {
+        operation_type: ast::OperationType,
+        operation_name: Option<&'a str>,
+    },
+}
+
 const FIELD_META_CACHE_SIZE: usize = 64;
 const FIELD_META_CACHE_MASK: usize = FIELD_META_CACHE_SIZE - 1;
 
@@ -525,6 +531,9 @@ struct CachedFieldMeta {
     parent_type: StringValue,
     field_name: StringValue,
     return_type: StringValue,
+    /// Cached dot-joined path for index-free paths (e.g., `"item.id"` or an
+    /// aliased root field), reused across requests without re-allocating.
+    cached_path: Option<StringValue>,
 }
 
 const DOC_CACHE_SIZE: usize = 16;
@@ -557,7 +566,6 @@ impl ThreadLocalCache {
 fn cached_doc_metadata(
     doc_arc: &Arc<ast::Document>,
     requested_operation_name: Option<&str>,
-    known_operation_type: Option<ast::OperationType>,
     want_sanitized: bool,
 ) -> (
     Option<ast::OperationType>,
@@ -607,25 +615,19 @@ fn cached_doc_metadata(
 
         let entry = tl.doc_meta[idx].as_ref().expect("populated above");
         let (op_type, op_name) = match requested_operation_name {
-            None => (
-                known_operation_type.or(entry.sole_op_type),
-                entry.sole_op_name.clone(),
-            ),
+            None => (entry.sole_op_type, entry.sole_op_name.clone()),
             Some(req_name)
                 if entry
                     .sole_op_name
                     .as_ref()
                     .is_some_and(|n| n.as_str() == req_name) =>
             {
-                (
-                    known_operation_type.or(entry.sole_op_type),
-                    entry.sole_op_name.clone(),
-                )
+                (entry.sole_op_type, entry.sole_op_name.clone())
             }
             Some(req_name) => {
                 let selected = selected_operation(doc_arc, Some(req_name));
                 (
-                    known_operation_type.or_else(|| selected.map(|op| op.operation_type)),
+                    selected.map(|op| op.operation_type),
                     Some(StringValue::from(Arc::<str>::from(req_name))),
                 )
             }
@@ -651,32 +653,51 @@ fn type_ref_matches(ty: &TypeRef, s: &str) -> bool {
     }
 }
 
+#[inline]
+fn path_matches_str(path: &[PathSegment], s: &str) -> bool {
+    let mut rest = s;
+    for (i, seg) in path.iter().enumerate() {
+        if i > 0 {
+            let Some(after_dot) = rest.strip_prefix('.') else {
+                return false;
+            };
+            rest = after_dot;
+        }
+        match seg {
+            PathSegment::Field(name) => {
+                let Some(after) = rest.strip_prefix(name.as_str()) else {
+                    return false;
+                };
+                rest = after;
+            }
+            PathSegment::Index(_) => return false,
+        }
+    }
+    rest.is_empty()
+}
+
 #[cold]
-fn lookup_cross_request_or_insert_field_meta(
-    cache: &mut [Option<CachedFieldMeta>; FIELD_META_CACHE_SIZE],
+fn lookup_cross_request_or_insert_field_meta<'a>(
+    cache: &'a mut [Option<CachedFieldMeta>; FIELD_META_CACHE_SIZE],
     indices: [usize; 2],
     execution_id: ExecutionId,
     parent_ptr: usize,
     field_ptr: usize,
     parent_type: &ObjectType,
     field_def: &FieldDef,
-) -> (String, StringValue, StringValue, StringValue) {
+) -> &'a mut CachedFieldMeta {
     let [idx0, idx1] = indices;
     for idx in indices {
-        if let Some(entry) = &mut cache[idx]
+        if let Some(entry) = &cache[idx]
             && entry.parent_type.as_str() == parent_type.name
             && entry.field_name.as_str() == field_def.name
             && type_ref_matches(&field_def.ty, entry.return_type.as_str())
         {
+            let entry = cache[idx].as_mut().expect("checked Some above");
             entry.execution_id = execution_id;
             entry.parent_ptr = parent_ptr;
             entry.field_ptr = field_ptr;
-            return (
-                entry.span_name.as_ref().to_owned(),
-                entry.parent_type.clone(),
-                entry.field_name.clone(),
-                entry.return_type.clone(),
-            );
+            return entry;
         }
     }
 
@@ -699,16 +720,16 @@ fn lookup_cross_request_or_insert_field_meta(
     } else {
         idx1
     };
-    cache[slot] = Some(CachedFieldMeta {
+    cache[slot].insert(CachedFieldMeta {
         execution_id,
         parent_ptr,
         field_ptr,
-        span_name: span_name.clone().into_boxed_str(),
-        parent_type: parent_val.clone(),
-        field_name: field_val.clone(),
-        return_type: return_val.clone(),
-    });
-    (span_name, parent_val, field_val, return_val)
+        span_name: span_name.into_boxed_str(),
+        parent_type: parent_val,
+        field_name: field_val,
+        return_type: return_val,
+        cached_path: None,
+    })
 }
 
 #[inline]
@@ -717,6 +738,7 @@ fn field_span_name_and_attrs(
     parent_type: &ObjectType,
     field_def: &FieldDef,
     path: &[PathSegment],
+    has_field_attrs: bool,
 ) -> (String, Vec<KeyValue>) {
     const KEY_PARENT_TYPE: Key = Key::from_static_str(semconv::GRAPHQL_FIELD_PARENT_TYPE);
     const KEY_FIELD_NAME: Key = Key::from_static_str(semconv::GRAPHQL_FIELD_NAME);
@@ -728,49 +750,44 @@ fn field_span_name_and_attrs(
     let idx0 =
         (field_ptr.wrapping_shr(4) ^ field_ptr.wrapping_shr(10) ^ field_ptr.wrapping_shr(16))
             & FIELD_META_CACHE_MASK;
-    let indices = [idx0, (idx0 + 1) & FIELD_META_CACHE_MASK];
+    let idx1 = (idx0 + 1) & FIELD_META_CACHE_MASK;
 
     TL_CACHE.with(|cell| {
-        let mut tl = cell.borrow_mut();
-        let (span_name, parent_val, field_val, return_val) = {
-            let cache = &mut tl.field_meta;
-            let mut found = None;
-            for idx in indices {
-                if let Some(entry) = &cache[idx]
-                    && entry.execution_id == execution_id
-                    && entry.field_ptr == field_ptr
-                    && entry.parent_ptr == parent_ptr
-                {
-                    found = Some((
-                        entry.span_name.as_ref().to_owned(),
-                        entry.parent_type.clone(),
-                        entry.field_name.clone(),
-                        entry.return_type.clone(),
-                    ));
-                    break;
-                }
-            }
-            if let Some(hit) = found {
-                hit
-            } else {
-                lookup_cross_request_or_insert_field_meta(
-                    cache,
-                    indices,
-                    execution_id,
-                    parent_ptr,
-                    field_ptr,
-                    parent_type,
-                    field_def,
-                )
-            }
+        let tl = &mut *cell.borrow_mut();
+        let cache = &mut tl.field_meta;
+        let hit_idx = if let Some(entry) = &cache[idx0]
+            && entry.execution_id == execution_id
+            && entry.field_ptr == field_ptr
+            && entry.parent_ptr == parent_ptr
+        {
+            Some(idx0)
+        } else if let Some(entry) = &cache[idx1]
+            && entry.execution_id == execution_id
+            && entry.field_ptr == field_ptr
+            && entry.parent_ptr == parent_ptr
+        {
+            Some(idx1)
+        } else {
+            None
+        };
+        let entry = match hit_idx {
+            Some(idx) => cache[idx].as_mut().expect("checked Some above"),
+            None => lookup_cross_request_or_insert_field_meta(
+                cache,
+                [idx0, idx1],
+                execution_id,
+                parent_ptr,
+                field_ptr,
+                parent_type,
+                field_def,
+            ),
         };
 
         let path_val = match path {
             [] => StringValue::from(""),
             [PathSegment::Field(name)] if name.as_str() == field_def.name.as_str() => {
-                field_val.clone()
+                entry.field_name.clone()
             }
-            [PathSegment::Field(name)] => StringValue::from(Arc::<str>::from(name.as_str())),
             [
                 PathSegment::Field(root),
                 PathSegment::Index(idx),
@@ -786,19 +803,39 @@ fn field_span_name_and_attrs(
                 StringValue::from(Arc::<str>::from(buf.as_str()))
             }
             _ => {
-                let buf = &mut tl.path_buf;
-                buf.clear();
-                write_path(buf, path);
-                StringValue::from(Arc::<str>::from(buf.as_str()))
+                if let Some(cached) = &entry.cached_path
+                    && path_matches_str(path, cached.as_str())
+                {
+                    cached.clone()
+                } else {
+                    let buf = &mut tl.path_buf;
+                    buf.clear();
+                    write_path(buf, path);
+                    let val = StringValue::from(Arc::<str>::from(buf.as_str()));
+                    if !path.iter().any(|seg| matches!(seg, PathSegment::Index(_))) {
+                        entry.cached_path = Some(val.clone());
+                    }
+                    val
+                }
             }
         };
 
-        let attrs = vec![
-            KeyValue::new(KEY_PARENT_TYPE, parent_val),
-            KeyValue::new(KEY_FIELD_NAME, field_val),
-            KeyValue::new(KEY_RETURN_TYPE, return_val),
-            KeyValue::new(KEY_FIELD_PATH, path_val),
-        ];
+        let span_name = entry.span_name.as_ref().to_owned();
+        let attrs = if has_field_attrs {
+            let mut attrs = Vec::with_capacity(8);
+            attrs.push(KeyValue::new(KEY_PARENT_TYPE, entry.parent_type.clone()));
+            attrs.push(KeyValue::new(KEY_FIELD_NAME, entry.field_name.clone()));
+            attrs.push(KeyValue::new(KEY_RETURN_TYPE, entry.return_type.clone()));
+            attrs.push(KeyValue::new(KEY_FIELD_PATH, path_val));
+            attrs
+        } else {
+            vec![
+                KeyValue::new(KEY_PARENT_TYPE, entry.parent_type.clone()),
+                KeyValue::new(KEY_FIELD_NAME, entry.field_name.clone()),
+                KeyValue::new(KEY_RETURN_TYPE, entry.return_type.clone()),
+                KeyValue::new(KEY_FIELD_PATH, path_val),
+            ]
+        };
         (span_name, attrs)
     })
 }
@@ -815,12 +852,9 @@ enum RequestState {
 struct TracedRequest {
     /// RAII owner of `parent.with_span(request span)`: guarantees the request
     /// span ends once even if dropped without `on_request_end` or
-    /// `on_request_cancelled`, and ignores duplicate close hooks.
+    /// `on_request_cancelled`, and ignores duplicate close hooks. Only created
+    /// when `RequestMode::Traced` (the request span is recording).
     span: SharedSpanGuard,
-    /// Whether the request span was recording when started in
-    /// `on_request_start` (avoids an extra `SpanRef::is_recording()` lock in
-    /// `apply_operation_metadata`).
-    request_recording: bool,
     /// `graphql.operation.name`, set (and the request span's metadata
     /// applied) by the first hook that knows the document; later callers
     /// wait for it.
@@ -828,10 +862,9 @@ struct TracedRequest {
 }
 
 impl TracedRequest {
-    const fn new(request_cx: Context, request_recording: bool) -> Self {
+    const fn new(request_cx: Context) -> Self {
         Self {
             span: SharedSpanGuard::open(request_cx),
-            request_recording,
             operation_name: OnceLock::new(),
         }
     }
@@ -913,13 +946,15 @@ where
         };
 
         let path = ctx.resolve.path;
+        let field_attrs_hook = self.options.field_attributes.as_ref();
         let (span_name, mut attrs) = field_span_name_and_attrs(
             ctx.execution_id,
             ctx.resolve.parent_type,
             ctx.resolve.field_def,
             path,
+            field_attrs_hook.is_some(),
         );
-        if let Some(hook) = &self.options.field_attributes {
+        if let Some(hook) = field_attrs_hook {
             let candidate = FieldSpanCandidate {
                 parent_type: ctx.resolve.parent_type,
                 field_def: ctx.resolve.field_def,
@@ -1014,8 +1049,15 @@ where
             self.options.request_attributes.as_ref()
         };
         if has_operation_name || has_raw_doc || request_attrs_hook.is_some() {
-            let mut attrs =
-                Vec::with_capacity(usize::from(has_operation_name) + usize::from(has_raw_doc));
+            let initial_cap = if has_operation_name || has_raw_doc {
+                // Reserve space for `graphql.operation.type` and
+                // `graphql.operation.name` added in `apply_operation_metadata`
+                // so `SdkSpan::set_attributes` does not reallocate.
+                usize::from(has_operation_name) + usize::from(has_raw_doc) + 2
+            } else {
+                0
+            };
+            let mut attrs = Vec::with_capacity(initial_cap);
             if let Some(operation_name) = ctx.operation_name() {
                 attrs.push(KeyValue::new(
                     semconv::GRAPHQL_OPERATION_NAME,
@@ -1045,13 +1087,32 @@ where
         };
         match request_mode(facts) {
             RequestMode::Traced => {
-                let traced = TracedRequest::new(parent_cx.with_span(span), facts.span_recording);
+                let traced = TracedRequest::new(parent_cx.with_span(span));
                 // Expose the request span's context via `RequestData` as an
                 // explicit fallback for resolvers that cannot use task-local
                 // `Context::current()`.
                 ctx.data_mut()
                     .insert(RequestTraceContext(traced.request_cx().clone()));
                 ctx.set_state(RequestState::Traced(traced));
+                RequestAction::Continue
+            }
+            RequestMode::PropagateSpan => {
+                // Non-recording span (sampled out or no-op tracer) with a valid
+                // `SpanContext`: propagate that context without starting child
+                // spans or boxing the non-recording span in a `Mutex`. Reuse
+                // `parent_cx` directly when `NoopTracer` echoed the parent's
+                // `SpanContext`.
+                let propagate_cx = if span.span_context() == parent_cx.span().span_context() {
+                    drop(span);
+                    parent_cx
+                } else {
+                    let sc = span.span_context().clone();
+                    drop(span);
+                    parent_cx.with_remote_span_context(sc)
+                };
+                ctx.data_mut()
+                    .insert(RequestTraceContext(propagate_cx.clone()));
+                ctx.set_state(RequestState::PassThrough(propagate_cx));
                 RequestAction::Continue
             }
             RequestMode::PassThrough => {
@@ -1085,7 +1146,14 @@ where
                 // If validation will be skipped (e.g. cached validated doc or
                 // `validate: false`), apply the metadata now.
                 if res.validated {
-                    let _ = self.operation_name(state, doc, Some(doc), ctx.operation_name, None);
+                    let _ = self.operation_name(
+                        state,
+                        doc,
+                        OperationResolution::FromDocument {
+                            document_arc: Some(doc),
+                            requested_name: ctx.operation_name,
+                        },
+                    );
                 }
                 guard.complete();
             }
@@ -1105,9 +1173,10 @@ where
         let _ = self.operation_name(
             state,
             ctx.document,
-            ctx.document_arc(),
-            ctx.operation_name,
-            None,
+            OperationResolution::FromDocument {
+                document_arc: ctx.document_arc(),
+                requested_name: ctx.operation_name,
+            },
         );
         let guard = self.start_detached(state, semconv::SPAN_VALIDATE);
         let res = next.run(ctx);
@@ -1120,6 +1189,8 @@ where
         ctx: SubscribeContext<'a>,
         next: NextSubscribe<'a>,
     ) -> BoxFuture<'a, Result<EventStream, ExecutionResponse>> {
+        const KEY_OP_TYPE: Key = Key::from_static_str(semconv::GRAPHQL_OPERATION_TYPE);
+        const KEY_OP_NAME: Key = Key::from_static_str(semconv::GRAPHQL_OPERATION_NAME);
         let state = match ctx.state::<RequestState>() {
             Some(RequestState::Traced(state)) => state,
             Some(RequestState::PassThrough(parent_cx)) => {
@@ -1128,26 +1199,30 @@ where
             }
             None => return next.run(ctx),
         };
-        let cached_operation_name = self.operation_name(
+        let resolved_name = ctx
+            .operation
+            .name
+            .as_ref()
+            .map(ast::Name::as_str)
+            .or(ctx.operation_name);
+        let operation_name_val = self.operation_name(
             state,
             ctx.document,
-            None,
-            ctx.operation_name,
-            Some(ctx.operation.operation_type),
+            OperationResolution::Resolved {
+                operation_type: ctx.operation.operation_type,
+                operation_name: resolved_name,
+            },
         );
-        let operation_name_val = cached_operation_name.or_else(|| {
-            ctx.operation_name
-                .or_else(|| ctx.operation.name.as_ref().map(ast::Name::as_str))
-                .map(|name| StringValue::from(Arc::<str>::from(name)))
-        });
-        let mut attrs = Vec::with_capacity(1 + usize::from(operation_name_val.is_some()));
-        attrs.push(KeyValue::new(
-            semconv::GRAPHQL_OPERATION_TYPE,
-            ctx.operation.operation_type.as_str(),
-        ));
-        if let Some(name_val) = operation_name_val {
-            attrs.push(KeyValue::new(semconv::GRAPHQL_OPERATION_NAME, name_val));
-        }
+        let attrs = match operation_name_val {
+            Some(name_val) => vec![
+                KeyValue::new(KEY_OP_TYPE, ctx.operation.operation_type.as_str()),
+                KeyValue::new(KEY_OP_NAME, name_val),
+            ],
+            None => vec![KeyValue::new(
+                KEY_OP_TYPE,
+                ctx.operation.operation_type.as_str(),
+            )],
+        };
 
         let mut builder = self.tracer.span_builder(semconv::SPAN_SUBSCRIBE);
         builder.span_kind = Some(SpanKind::Internal);
@@ -1171,6 +1246,8 @@ where
         ctx: ExecuteContext<'a>,
         next: NextExecute<'a>,
     ) -> ExecuteAction<'a> {
+        const KEY_OP_TYPE: Key = Key::from_static_str(semconv::GRAPHQL_OPERATION_TYPE);
+        const KEY_OP_NAME: Key = Key::from_static_str(semconv::GRAPHQL_OPERATION_NAME);
         let state = match ctx.state::<RequestState>() {
             Some(RequestState::Traced(state)) => state,
             Some(RequestState::PassThrough(parent_cx)) => {
@@ -1184,9 +1261,10 @@ where
         let operation_name_val = self.operation_name(
             state,
             ctx.info.document,
-            None,
-            ctx.info.operation_name,
-            Some(ctx.info.operation_type),
+            OperationResolution::Resolved {
+                operation_type: ctx.info.operation_type,
+                operation_name: ctx.info.resolved_operation_name(),
+            },
         );
 
         let span_name = if ctx.info.operation_type == ast::OperationType::Subscription {
@@ -1195,14 +1273,13 @@ where
             semconv::SPAN_EXECUTE
         };
 
-        let mut attrs = Vec::with_capacity(1 + usize::from(operation_name_val.is_some()));
-        attrs.push(KeyValue::new(
-            semconv::GRAPHQL_OPERATION_TYPE,
-            ctx.info.operation_type.as_str(),
-        ));
-        if let Some(name_val) = operation_name_val {
-            attrs.push(KeyValue::new(semconv::GRAPHQL_OPERATION_NAME, name_val));
-        }
+        let attrs = match operation_name_val {
+            Some(name_val) => vec![
+                KeyValue::new(KEY_OP_TYPE, ctx.info.operation_type.as_str()),
+                KeyValue::new(KEY_OP_NAME, name_val),
+            ],
+            None => vec![KeyValue::new(KEY_OP_TYPE, ctx.info.operation_type.as_str())],
+        };
 
         let mut builder = self.tracer.span_builder(span_name);
         builder.span_kind = Some(SpanKind::Internal);
@@ -1238,11 +1315,7 @@ where
         };
         let response_ref = response.as_deref();
         let errors = response_ref.map_or(&[][..], |resp| &resp.errors[..]);
-        let response_hook = if state.request_recording {
-            self.options.response_attributes.as_ref()
-        } else {
-            None
-        };
+        let response_hook = self.options.response_attributes.as_ref();
         if errors.is_empty() {
             if let Some(hook) = response_hook {
                 state.span.complete_with(|slot| {

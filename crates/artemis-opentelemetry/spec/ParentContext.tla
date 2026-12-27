@@ -32,7 +32,8 @@ ExtractDecision(extractedValid, ambientValid, differsFromAmbient) ==
 
 \* lifecycle::request_mode (src/lifecycle.rs)
 RequestMode(spanValid, spanRecording, parentValid, parentSuppressed) ==
-    IF spanValid \/ spanRecording THEN "traced"
+    IF spanRecording THEN "traced"
+    ELSE IF spanValid THEN "propagateSpan"
     ELSE IF parentValid \/ parentSuppressed THEN "passThrough"
     ELSE "skip"
 
@@ -47,7 +48,7 @@ VARIABLES
     step,         \* "init" | "extracted" | "resolved" | "running" | "done"
     ext,          \* ParentTraceContext::extract / extract_with result
     res,          \* resolve_parent_context result
-    mode,         \* "unstarted" | "traced" | "passThrough" | "skip"
+    mode,         \* "unstarted" | "traced" | "propagateSpan" | "passThrough" | "skip"
     seen,         \* what resolvers observe as Context::current()
     hasState,     \* BOOLEAN: TracedRequest currently alive
     spanPhase,    \* "None" | "Open" | "Ended" (SharedSpanGuard::phase)
@@ -86,7 +87,7 @@ TypeOK ==
                 values : BOOLEAN, propValues : BOOLEAN]
     /\ res \in [source : {"none", "ParentTraceContext", "RawContext", "Ambient"},
                 valid : BOOLEAN, suppressed : BOOLEAN, values : BOOLEAN]
-    /\ mode \in {"unstarted", "traced", "passThrough", "skip"}
+    /\ mode \in {"unstarted", "traced", "propagateSpan", "passThrough", "skip"}
     /\ seen \in [suppressed : BOOLEAN, values : BOOLEAN]
     /\ hasState \in BOOLEAN
     /\ spanPhase \in {"None", "Open", "Ended"}

@@ -15,15 +15,16 @@ use std::hint::black_box;
 
 use artemis_bench::alloc::{CountingAllocator, measure_allocs, print_alloc_table};
 use artemis_opentelemetry::{
-    DocumentRecording, FieldSpans, OpenTelemetryInstrumentation, ParentTraceContext,
-    W3cTraceContextPropagator, sanitize_document,
+    DocumentRecording, FieldSpans, OpenTelemetryInstrumentation, OpenTelemetryOptions,
+    ParentTraceContext, W3cTraceContextPropagator, sanitize_document,
 };
 use artemis_parser::parse;
 use artemis_server::{Request, Server};
+use opentelemetry::KeyValue;
 use opentelemetry::propagation::TextMapPropagator;
 use opentelemetry::trace::noop::NoopTracerProvider;
 use opentelemetry::trace::{Tracer, TracerProvider};
-use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+use opentelemetry_sdk::trace::{InMemorySpanExporter, Sampler, SdkTracerProvider};
 
 use support::{
     FAIL_QUERY, LIST_100_QUERY, LIST_100_RESOLVER_QUERY, LIST_1000_QUERY, MEDIUM_DOC, SMALL_QUERY,
@@ -38,6 +39,7 @@ struct Case {
     name: String,
     ops: u64,
     query: &'static str,
+    parent: Option<ParentTraceContext>,
     expect_ok: bool,
     server: Server,
     resets_exporter: bool,
@@ -67,6 +69,7 @@ fn push_provider_matrix<P>(
             name: format!("{workload} {provider_label} ({mode_label})"),
             ops,
             query,
+            parent: None,
             expect_ok: true,
             server: build(Some(
                 OpenTelemetryInstrumentation::new(provider.tracer("bench")).field_spans(mode),
@@ -83,10 +86,15 @@ fn main() {
         .unwrap();
     let noop_provider = NoopTracerProvider::new();
     let sdk_provider = SdkTracerProvider::builder().build();
+    let unsampled_provider = SdkTracerProvider::builder()
+        .with_sampler(Sampler::AlwaysOff)
+        .build();
     let exporter = InMemorySpanExporter::default();
     let exporting_provider = SdkTracerProvider::builder()
         .with_simple_exporter(exporter.clone())
         .build();
+    let headers = header_fixtures();
+    let valid_parent = ParentTraceContext::from_headers(&headers.valid).unwrap();
 
     let mut cases: Vec<Case> = Vec::new();
 
@@ -95,6 +103,7 @@ fn main() {
         name: "small uninstrumented".to_owned(),
         ops: 5,
         query: SMALL_QUERY,
+        parent: None,
         expect_ok: true,
         server: build_small_server::<opentelemetry::trace::noop::NoopTracer>(None),
         resets_exporter: false,
@@ -129,12 +138,23 @@ fn main() {
         &exporting_provider,
         true,
     );
+    push_provider_matrix(
+        &mut cases,
+        "small",
+        5,
+        SMALL_QUERY,
+        build_small_server,
+        "unsampled",
+        &unsampled_provider,
+        false,
+    );
 
     // Verify MaxDepth(0) matches Off
     cases.push(Case {
         name: "small sdk (MaxDepth(0))".to_owned(),
         ops: 5,
         query: SMALL_QUERY,
+        parent: None,
         expect_ok: true,
         server: build_small_server(Some(
             OpenTelemetryInstrumentation::new(sdk_provider.tracer("bench"))
@@ -143,11 +163,12 @@ fn main() {
         resets_exporter: false,
     });
 
-    // Document recording & span name options & error events
+    // Document recording & span name options & custom hooks & error events
     cases.push(Case {
         name: "small sdk (Doc::Sanitized)".to_owned(),
         ops: 5,
         query: SMALL_QUERY,
+        parent: None,
         expect_ok: true,
         server: build_small_server(Some(
             OpenTelemetryInstrumentation::new(sdk_provider.tracer("bench"))
@@ -159,6 +180,7 @@ fn main() {
         name: "small sdk (Doc::Raw + OpName)".to_owned(),
         ops: 5,
         query: SMALL_QUERY,
+        parent: None,
         expect_ok: true,
         server: build_small_server(Some(
             OpenTelemetryInstrumentation::new(sdk_provider.tracer("bench"))
@@ -168,9 +190,35 @@ fn main() {
         resets_exporter: false,
     });
     cases.push(Case {
+        name: "small sdk (CustomHooks All)".to_owned(),
+        ops: 5,
+        query: SMALL_QUERY,
+        parent: None,
+        expect_ok: true,
+        server: build_small_server(Some(OpenTelemetryInstrumentation::with_options(
+            sdk_provider.tracer("bench"),
+            OpenTelemetryOptions::new()
+                .field_spans(FieldSpans::All)
+                .request_attributes(|_ctx, attrs| {
+                    attrs.push(KeyValue::new("tenant.id", "acme"));
+                })
+                .response_attributes(|_ctx, _resp, attrs| {
+                    attrs.push(KeyValue::new("response.ok", true));
+                })
+                .field_attributes(|candidate, _data, attrs| {
+                    attrs.push(KeyValue::new(
+                        "custom.has_resolver",
+                        candidate.has_custom_resolver,
+                    ));
+                }),
+        ))),
+        resets_exporter: false,
+    });
+    cases.push(Case {
         name: "error inmem (Resolvers)".to_owned(),
         ops: 1,
         query: FAIL_QUERY,
+        parent: None,
         expect_ok: false,
         server: build_small_server(Some(
             OpenTelemetryInstrumentation::new(exporting_provider.tracer("bench"))
@@ -184,6 +232,7 @@ fn main() {
         name: "list_100 uninstrumented".to_owned(),
         ops: 401,
         query: LIST_100_QUERY,
+        parent: None,
         expect_ok: true,
         server: build_list_100_server::<opentelemetry::trace::noop::NoopTracer>(None),
         resets_exporter: false,
@@ -218,12 +267,23 @@ fn main() {
         &exporting_provider,
         true,
     );
+    push_provider_matrix(
+        &mut cases,
+        "list_100",
+        401,
+        LIST_100_QUERY,
+        build_list_100_server,
+        "unsampled",
+        &unsampled_provider,
+        false,
+    );
 
     // list_100_resolvers (401 fields: 101 resolvers + 300 default)
     cases.push(Case {
         name: "list_100_res uninstrumented".to_owned(),
         ops: 401,
         query: LIST_100_RESOLVER_QUERY,
+        parent: None,
         expect_ok: true,
         server: build_list_100_resolver_server::<opentelemetry::trace::noop::NoopTracer>(None),
         resets_exporter: false,
@@ -238,12 +298,23 @@ fn main() {
         &exporting_provider,
         true,
     );
+    push_provider_matrix(
+        &mut cases,
+        "list_100_res",
+        401,
+        LIST_100_RESOLVER_QUERY,
+        build_list_100_resolver_server,
+        "unsampled",
+        &unsampled_provider,
+        false,
+    );
 
     // list_1000 (6,001 fields: 1 resolver + 6,000 default)
     cases.push(Case {
         name: "list_1000 uninstrumented".to_owned(),
         ops: 6001,
         query: LIST_1000_QUERY,
+        parent: None,
         expect_ok: true,
         server: build_list_1000_server::<opentelemetry::trace::noop::NoopTracer>(None),
         resets_exporter: false,
@@ -278,17 +349,47 @@ fn main() {
         &exporting_provider,
         true,
     );
+    push_provider_matrix(
+        &mut cases,
+        "list_1000",
+        6001,
+        LIST_1000_QUERY,
+        build_list_1000_server,
+        "unsampled",
+        &unsampled_provider,
+        false,
+    );
+    cases.push(Case {
+        name: "list_1000 noop+parent (All)".to_owned(),
+        ops: 6001,
+        query: LIST_1000_QUERY,
+        parent: Some(valid_parent),
+        expect_ok: true,
+        server: build_list_1000_server(Some(
+            OpenTelemetryInstrumentation::new(noop_provider.tracer("bench"))
+                .field_spans(FieldSpans::All),
+        )),
+        resets_exporter: false,
+    });
 
     let mut rows = Vec::new();
     for case in &cases {
+        let make_req = || {
+            let req = Request::new(case.query);
+            if let Some(parent) = &case.parent {
+                req.data(parent.clone())
+            } else {
+                req
+            }
+        };
         for _ in 0..3 {
-            let _ = rt.block_on(case.server.execute(Request::new(case.query)));
+            let _ = rt.block_on(case.server.execute(make_req()));
             if case.resets_exporter {
                 exporter.reset();
             }
         }
         let (resp, report) = measure_allocs(|| {
-            rt.block_on(async { black_box(case.server.execute(Request::new(case.query)).await) })
+            rt.block_on(async { black_box(case.server.execute(make_req()).await) })
         });
         assert_eq!(resp.is_ok(), case.expect_ok, "case {}", case.name);
         if case.resets_exporter {
@@ -298,7 +399,6 @@ fn main() {
     }
 
     // Micro-benchmarks for per-request fixed work
-    let headers = header_fixtures();
     let small_doc = parse(SMALL_QUERY).into_result().unwrap();
     let medium_doc = parse(MEDIUM_DOC).into_result().unwrap();
 
