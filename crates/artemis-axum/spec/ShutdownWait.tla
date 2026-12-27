@@ -1,6 +1,8 @@
 ---------------------------- MODULE ShutdownWait ----------------------------
-\* `ShutdownWait` (src/shutdown.rs since PR #38): the future a WebSocket
-\* connection and an SSE body poll to notice `Shutdown::trigger`. It is an
+\* `StreamShutdown::poll_triggered` (src/shutdown.rs; until PR #208 the
+\* `ShutdownWait` future, whose name the module keeps): what a WebSocket
+\* connection, an SSE body and a multipart body poll, before parking, to
+\* notice `Shutdown::trigger`. It is an
 \* atomic fast path (until B11 an `AtomicBool`; since, the phase tag of
 \* the drain tracker's packed `DrainState` word, whose compare-and-swap out
 \* of `Running` is `trigger`'s store) plus a lazily created, boxed
@@ -17,7 +19,10 @@
 \* task only if it is the task's current waker: the runtime (hyper for an
 \* SSE body) may poll with a new waker, and the old one is then stale.
 \*
-\* One poll is one step per line of `ShutdownWait::poll`, so `trigger`'s
+\* One poll is one step per line of `poll_triggered` (P3 is
+\* `register_waiter`'s; a waker change goes through `reregister_waiter`,
+\* which stores `last_waker`, a local of the task, before the double check
+\* rather than after), so `trigger`'s
 \* two steps interleave with every point of it. The task is polled when
 \* woken, and also spuriously or with a new waker at any time.
 EXTENDS Naturals
@@ -31,7 +36,7 @@ VARIABLES
     nf,         \* our OwnedNotified: "none" | "init" | "waiting" | "done"
     snap,       \* the counter it captured
     nfWaker,    \* the waker it registered ("A" | "B" | "none")
-    lastWaker,  \* ShutdownWait.last_waker
+    lastWaker,  \* RegisteredShutdown.last_waker
     cur,        \* the task's current waker
     switches,
     pc,         \* the poll: "idle" (not polling) or the next line
@@ -63,7 +68,7 @@ NotifyWaiters ==
 Ret(r) == /\ pc' = "idle" /\ ready' = r
 Go(p) == /\ pc' = p /\ UNCHANGED ready
 
-\* ShutdownWait::poll, line by line.
+\* StreamShutdown::poll_triggered, line by line.
 P1 == \* fast path: `triggered.load`
     /\ pc = "start"
     /\ IF triggered THEN Ret(TRUE) ELSE Go("fast")

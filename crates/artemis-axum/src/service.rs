@@ -805,13 +805,8 @@ impl GraphQL {
     {
         let (parts, body) = request.into_parts();
         let is_head = parts.method == Method::HEAD;
-        let response = run_prepared(&self.config, self.prepare_request(parts, body)).await;
-        if is_head {
-            // RFC 9110 §9.3.2: the response GET would get, without content.
-            without_body(response)
-        } else {
-            response
-        }
+        let prepared = self.prepare_request(parts, body);
+        run_prepared(&self.config, prepared, is_head).await
     }
 
     /// Synchronous prefix of [`GraphQL::handle`]: negotiation, method dispatch,
@@ -903,10 +898,18 @@ impl GraphQL {
 
     #[inline]
     fn capture_parts(&self, parts: Parts) -> RequestParts {
-        if !self.config.context.is_empty() || self.config.server.has_federated_tracing() {
-            RequestParts::Full(Box::new(parts))
+        if self.config.context.is_empty() {
+            let federated_trace = if self.config.server.has_federated_tracing() {
+                federated_tracing_request(&parts.headers)
+            } else {
+                None
+            };
+            RequestParts::RecycledHeaders {
+                headers: reclaim_headers(parts.headers),
+                federated_trace,
+            }
         } else {
-            RequestParts::RecycledHeaders(reclaim_headers(parts.headers))
+            RequestParts::Full(Box::new(parts))
         }
     }
 
@@ -933,111 +936,117 @@ impl GraphQL {
 /// intermediate `Parts`, `Params`, and `Request` values are not duplicated
 /// across nested `async fn` frames, and only `stage` + `Server::execute` stay
 /// live across the execution `.await`.
-async fn run_prepared<B>(config: &Arc<GraphQLConfig>, prepared: Prepared<B>) -> Response
+async fn run_prepared<B>(
+    config: &Arc<GraphQLConfig>,
+    prepared: Prepared<B>,
+    is_head: bool,
+) -> Response
 where
     B: http_body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
 {
-    let (stage, mut request, headers) = {
-        let (method, stage, parts, params, budget) = match prepared {
-            Prepared::Ready(response) => return response,
-            Prepared::Post(post) => {
-                let PreparedPost {
-                    stage,
-                    declared,
-                    parts,
-                    body,
-                    budget,
-                } = post;
-                let body_res = match budget {
-                    None => read_body(config.body_limit, declared, body).await,
-                    Some(b) => read_body_with_timeout_boxed(config, declared, body, b).await,
-                };
-                match decode_post_body(stage, body_res) {
-                    Ok((delivery, params)) => (
-                        MethodKind::Post,
-                        Stage::Decoded(delivery),
+    let response = {
+        let (stage, mut request, headers) = {
+            let (method, stage, parts, params, budget) = match prepared {
+                Prepared::Ready(response) => return maybe_without_body(response, is_head),
+                Prepared::Post(post) => {
+                    let PreparedPost {
+                        stage,
+                        declared,
                         parts,
-                        params,
+                        body,
                         budget,
-                    ),
-                    Err(rejection) => {
-                        return rejection.into_response_with_headers(parts.into_headers());
+                    } = post;
+                    let body_res = match budget {
+                        None => read_body(config.body_limit, declared, body).await,
+                        Some(b) => read_body_with_timeout_boxed(config, declared, body, b).await,
+                    };
+                    match decode_post_body(stage, body_res) {
+                        Ok((delivery, params)) => (
+                            MethodKind::Post,
+                            Stage::Decoded(delivery),
+                            parts,
+                            params,
+                            budget,
+                        ),
+                        Err(rejection) => {
+                            return maybe_without_body(
+                                rejection.into_response_with_headers(parts.into_headers()),
+                                is_head,
+                            );
+                        }
                     }
                 }
-            }
-            Prepared::Decoded {
-                method,
-                stage,
-                parts,
-                params,
-                budget,
-            } => (method, stage, parts, params, budget),
-        };
-        match apply_context_start(config, method, stage, parts, params, budget) {
-            ContextStep::Done(res, headers) => match res {
-                Ok((stage, request)) => (stage, request, headers),
-                Err(response) => return response,
-            },
-            ContextStep::Async {
-                method,
-                stage,
-                budget,
-                fut,
-            } => {
-                let hooked = fut.await;
-                match finish_context(
+                Prepared::Decoded {
+                    method,
+                    stage,
+                    parts,
+                    params,
+                    budget,
+                } => (method, stage, parts, params, budget),
+            };
+            match apply_context_start(config, method, stage, parts, params, budget) {
+                ContextStep::Done(res, headers) => match res {
+                    Ok((stage, request)) => (stage, request, headers),
+                    Err(response) => return maybe_without_body(response, is_head),
+                },
+                ContextStep::Async {
                     method,
                     stage,
                     budget,
-                    config.timeout_policy(),
-                    hooked,
-                    HeaderMap::new(),
-                ) {
-                    Ok((stage, request)) => (stage, request, HeaderMap::new()),
-                    Err(response) => return response,
+                    fut,
+                } => {
+                    let hooked = fut.await;
+                    match finish_context(
+                        method,
+                        stage,
+                        budget,
+                        config.timeout_policy(),
+                        hooked,
+                        HeaderMap::new(),
+                    ) {
+                        Ok((stage, request)) => (stage, request, HeaderMap::new()),
+                        Err(response) => return maybe_without_body(response, is_head),
+                    }
                 }
             }
-        }
-    };
-    attach_transport_timer(config, &mut request);
-    let unsupported = params::unsupported_persisted(&request, &config.server);
-    match stage {
-        Stage::Executing(Delivery::Single(_)) => {
-            if unsupported {
-                let response = persisted_query_not_supported_response();
-                return finish_executed(
+        };
+        attach_transport_timer(config, &mut request);
+        let unsupported = params::unsupported_persisted(&request, &config.server);
+        match stage {
+            Stage::Executing(Delivery::Single(_)) => {
+                let response = if unsupported {
+                    persisted_query_not_supported_response()
+                } else {
+                    config.server.execute(request).await
+                };
+                finish_executed(
                     stage.on(Event::of_response(&response)),
                     &response,
                     headers,
                     &config.on_response,
-                );
+                )
             }
-            let response = config.server.execute(request).await;
-            finish_executed(
-                stage.on(Event::of_response(&response)),
-                &response,
-                headers,
-                &config.on_response,
-            )
+            #[cfg(feature = "sse")]
+            Stage::Executing(Delivery::EventStream) => {
+                drop(headers);
+                execute_sse_boxed(config, stage, request, unsupported).await
+            }
+            Stage::Executing(Delivery::Multipart) => {
+                drop(headers);
+                execute_multipart_boxed(config, stage, request, unsupported).await
+            }
+            stage => unreachable!("after the context hook: {stage:?}"),
         }
-        #[cfg(feature = "sse")]
-        Stage::Executing(Delivery::EventStream) => {
-            drop(headers);
-            execute_sse_boxed(config, stage, request, unsupported).await
-        }
-        Stage::Executing(Delivery::Multipart) => {
-            drop(headers);
-            execute_multipart_boxed(config, stage, request, unsupported).await
-        }
-        stage => unreachable!("after the context hook: {stage:?}"),
-    }
+    };
+    maybe_without_body(response, is_head)
 }
 
-/// Service-level POST future: owns `Arc<GraphQLConfig>` directly in a single
-/// flat async state machine with no outer wrapper, no `MethodKind`/`is_head`,
-/// and every decode/hook temporary dropped before `Server::execute`.
-async fn run_post_service<B>(
+/// Service-level POST future for `Delivery::Single`: owns `Arc<GraphQLConfig>`
+/// directly in a flat async state machine with no streaming branches, no
+/// `MethodKind`/`is_head`, and every decode/hook temporary dropped before
+/// `Server::execute`.
+async fn run_post_single_service<B>(
     config: Arc<GraphQLConfig>,
     post: PreparedPost<B>,
 ) -> Result<Response, Infallible>
@@ -1097,39 +1106,152 @@ where
         }
     };
     attach_transport_timer(&config, &mut request);
-    let unsupported = params::unsupported_persisted(&request, &config.server);
-    let response = match stage {
-        Stage::Executing(Delivery::Single(_)) => {
-            if unsupported {
-                let response = persisted_query_not_supported_response();
-                finish_executed(
-                    stage.on(Event::of_response(&response)),
-                    &response,
-                    headers,
-                    &config.on_response,
-                )
-            } else {
-                let response = config.server.execute(request).await;
-                finish_executed(
-                    stage.on(Event::of_response(&response)),
-                    &response,
-                    headers,
-                    &config.on_response,
-                )
+    let response = if params::unsupported_persisted(&request, &config.server) {
+        persisted_query_not_supported_response()
+    } else {
+        config.server.execute(request).await
+    };
+    Ok(finish_executed(
+        stage.on(Event::of_response(&response)),
+        &response,
+        headers,
+        &config.on_response,
+    ))
+}
+
+/// Service-level POST future for `Delivery::EventStream`: runs body read,
+/// context hook, and `Server::subscribe` in one boxed future without double
+/// boxing `execute_sse_boxed`.
+#[cfg(feature = "sse")]
+async fn run_post_sse_service<B>(
+    config: Arc<GraphQLConfig>,
+    post: PreparedPost<B>,
+) -> Result<Response, Infallible>
+where
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    let (stage, mut request) = {
+        let PreparedPost {
+            stage,
+            declared,
+            parts,
+            body,
+            budget,
+        } = post;
+        let body_res = match budget {
+            None => read_body(config.body_limit, declared, body).await,
+            Some(b) => read_body_with_timeout_boxed(&config, declared, body, b).await,
+        };
+        let (delivery, params) = match decode_post_body(stage, body_res) {
+            Ok(v) => v,
+            Err(rejection) => {
+                return Ok(rejection.into_response_with_headers(parts.into_headers()));
+            }
+        };
+        match apply_context_start(
+            &config,
+            MethodKind::Post,
+            Stage::Decoded(delivery),
+            parts,
+            params,
+            budget,
+        ) {
+            ContextStep::Done(res, _headers) => match res {
+                Ok((stage, request)) => (stage, request),
+                Err(response) => return Ok(response),
+            },
+            ContextStep::Async {
+                method,
+                stage,
+                budget,
+                fut,
+            } => {
+                let hooked = fut.await;
+                match finish_context(
+                    method,
+                    stage,
+                    budget,
+                    config.timeout_policy(),
+                    hooked,
+                    HeaderMap::new(),
+                ) {
+                    Ok((stage, request)) => (stage, request),
+                    Err(response) => return Ok(response),
+                }
             }
         }
-        #[cfg(feature = "sse")]
-        Stage::Executing(Delivery::EventStream) => {
-            drop(headers);
-            execute_sse_boxed(&config, stage, request, unsupported).await
-        }
-        Stage::Executing(Delivery::Multipart) => {
-            drop(headers);
-            execute_multipart_boxed(&config, stage, request, unsupported).await
-        }
-        stage => unreachable!("after the context hook: {stage:?}"),
     };
-    Ok(response)
+    attach_transport_timer(&config, &mut request);
+    let unsupported = params::unsupported_persisted(&request, &config.server);
+    Ok(execute_sse_inline(&config, stage, request, unsupported).await)
+}
+
+/// Service-level POST future for `Delivery::Multipart`: runs body read,
+/// context hook, and `Server::execute_incremental` in one boxed future without
+/// double boxing `execute_multipart_boxed`.
+async fn run_post_multipart_service<B>(
+    config: Arc<GraphQLConfig>,
+    post: PreparedPost<B>,
+) -> Result<Response, Infallible>
+where
+    B: http_body::Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<BoxError>,
+{
+    let (stage, mut request) = {
+        let PreparedPost {
+            stage,
+            declared,
+            parts,
+            body,
+            budget,
+        } = post;
+        let body_res = match budget {
+            None => read_body(config.body_limit, declared, body).await,
+            Some(b) => read_body_with_timeout_boxed(&config, declared, body, b).await,
+        };
+        let (delivery, params) = match decode_post_body(stage, body_res) {
+            Ok(v) => v,
+            Err(rejection) => {
+                return Ok(rejection.into_response_with_headers(parts.into_headers()));
+            }
+        };
+        match apply_context_start(
+            &config,
+            MethodKind::Post,
+            Stage::Decoded(delivery),
+            parts,
+            params,
+            budget,
+        ) {
+            ContextStep::Done(res, _headers) => match res {
+                Ok((stage, request)) => (stage, request),
+                Err(response) => return Ok(response),
+            },
+            ContextStep::Async {
+                method,
+                stage,
+                budget,
+                fut,
+            } => {
+                let hooked = fut.await;
+                match finish_context(
+                    method,
+                    stage,
+                    budget,
+                    config.timeout_policy(),
+                    hooked,
+                    HeaderMap::new(),
+                ) {
+                    Ok((stage, request)) => (stage, request),
+                    Err(response) => return Ok(response),
+                }
+            }
+        }
+    };
+    attach_transport_timer(&config, &mut request);
+    let unsupported = params::unsupported_persisted(&request, &config.server);
+    Ok(execute_multipart_inline(&config, stage, request, unsupported).await)
 }
 
 #[inline]
@@ -1467,7 +1589,7 @@ fn context_chain_boxed(state: ChainState) -> BoxFuture<Result<Request, Response>
 fn expect_full_parts(parts: RequestParts) -> Box<Parts> {
     match parts {
         RequestParts::Full(parts) => parts,
-        RequestParts::RecycledHeaders(_) => {
+        RequestParts::RecycledHeaders { .. } => {
             unreachable!("parts retained whenever a context hook is set")
         }
     }
@@ -1588,7 +1710,6 @@ fn run_borrowed_start(
 }
 
 #[inline]
-#[deny(clippy::wildcard_enum_match_arm)]
 fn apply_context_start(
     config: &GraphQLConfig,
     method: MethodKind,
@@ -1597,61 +1718,79 @@ fn apply_context_start(
     params: params::Params,
     budget: Option<TimeoutBudget>,
 ) -> ContextStep {
-    let mut request = match &parts {
-        RequestParts::Full(parts) => {
-            attach_federated_trace(config, &parts.headers, params.into_request())
+    if matches!(config.context, ContextHooks::None) {
+        let (headers, federated_trace) = match parts {
+            RequestParts::RecycledHeaders {
+                headers,
+                federated_trace,
+            } => (headers, federated_trace),
+            RequestParts::Full(parts) => {
+                let trace = config
+                    .server
+                    .has_federated_tracing()
+                    .then(|| federated_tracing_request(&parts.headers))
+                    .flatten();
+                (reclaim_headers(parts.headers), trace)
+            }
+        };
+        let mut request = params.into_request();
+        if let Some(trace) = federated_trace {
+            request.data.insert(trace);
         }
-        RequestParts::RecycledHeaders(_) => params.into_request(),
-    };
+        let stage = stage.on(Event::Context(true));
+        method.restrict(&mut request);
+        apply_request_budget(&mut request, budget, config.timeout_policy());
+        return ContextStep::Done(Ok((stage, request)), headers);
+    }
+    apply_context_hooks_start(config, method, stage, parts, params, budget)
+}
+
+#[cold]
+#[inline(never)]
+#[deny(clippy::wildcard_enum_match_arm)]
+fn apply_context_hooks_start(
+    config: &GraphQLConfig,
+    method: MethodKind,
+    stage: Stage,
+    parts: RequestParts,
+    params: params::Params,
+    budget: Option<TimeoutBudget>,
+) -> ContextStep {
     let policy = config.timeout_policy();
-    // GET and HEAD may not run a mutation: the server refuses one it
-    // resolves after the check above could see it (a persisted
-    // operation registered since, a custom resolver).
+    let parts = expect_full_parts(parts);
+    let mut request = attach_federated_trace(config, &parts.headers, params.into_request());
     method.restrict(&mut request);
     apply_request_budget(&mut request, budget, policy);
     match &config.context {
-        ContextHooks::None => ContextStep::Done(
-            finish_context(
-                method,
-                stage,
-                budget,
-                policy,
-                ContextResult::Ok(request),
-                HeaderMap::new(),
-            ),
-            parts.into_headers(),
-        ),
-        ContextHooks::Owned(owned) => {
-            let parts = expect_full_parts(parts);
-            match owned {
-                ContextHook::Sync(hook) => {
-                    let hooked = hook(*parts, request);
-                    ContextStep::Done(
-                        finish_context(
-                            method,
-                            stage,
-                            budget,
-                            policy,
-                            ContextResult::from(hooked),
-                            HeaderMap::new(),
-                        ),
+        ContextHooks::None => unreachable!("handled inline in apply_context_start"),
+        ContextHooks::Owned(owned) => match owned {
+            ContextHook::Sync(hook) => {
+                let hooked = hook(*parts, request);
+                ContextStep::Done(
+                    finish_context(
+                        method,
+                        stage,
+                        budget,
+                        policy,
+                        ContextResult::from(hooked),
                         HeaderMap::new(),
-                    )
-                }
-                ContextHook::Async(hook) => {
-                    finish_async_context_step(config, method, stage, budget, policy, parts, |p| {
-                        hook(*p, request)
-                    })
-                }
+                    ),
+                    HeaderMap::new(),
+                )
             }
-        }
+            ContextHook::Async(hook) => {
+                finish_async_context_step(config, method, stage, budget, policy, parts, |p| {
+                    hook(*p, request)
+                })
+            }
+        },
         ContextHooks::Borrowed(borrowed) => run_borrowed_start(
             config,
             method,
             stage,
             budget,
             policy,
-            expect_full_parts(parts),
+            parts,
             borrowed,
             TailHookRef::None,
             request,
@@ -1662,7 +1801,7 @@ fn apply_context_start(
             stage,
             budget,
             policy,
-            expect_full_parts(parts),
+            parts,
             borrowed,
             TailHookRef::Owned(owned),
             request,
@@ -1765,7 +1904,7 @@ fn finish_context(
     }
 }
 
-async fn run_decoded_service(
+async fn run_decoded_single_service(
     config: Arc<GraphQLConfig>,
     method: MethodKind,
     stage: Stage,
@@ -1774,26 +1913,193 @@ async fn run_decoded_service(
     budget: Option<TimeoutBudget>,
     is_head: bool,
 ) -> Result<Response, Infallible> {
-    let response = run_prepared(
-        &config,
-        Prepared::<axum::body::Body>::Decoded {
-            method,
-            stage,
-            parts,
-            params,
-            budget,
-        },
-    )
-    .await;
-    Ok(if is_head {
-        without_body(response)
+    let (stage, mut request, headers) =
+        match apply_context_start(&config, method, stage, parts, params, budget) {
+            ContextStep::Done(res, headers) => match res {
+                Ok((stage, request)) => (stage, request, headers),
+                Err(response) => return Ok(maybe_without_body(response, is_head)),
+            },
+            ContextStep::Async {
+                method,
+                stage,
+                budget,
+                fut,
+            } => {
+                let hooked = fut.await;
+                match finish_context(
+                    method,
+                    stage,
+                    budget,
+                    config.timeout_policy(),
+                    hooked,
+                    HeaderMap::new(),
+                ) {
+                    Ok((stage, request)) => (stage, request, HeaderMap::new()),
+                    Err(response) => return Ok(maybe_without_body(response, is_head)),
+                }
+            }
+        };
+    attach_transport_timer(&config, &mut request);
+    let response = if params::unsupported_persisted(&request, &config.server) {
+        persisted_query_not_supported_response()
     } else {
-        response
-    })
+        config.server.execute(request).await
+    };
+    Ok(maybe_without_body(
+        finish_executed(
+            stage.on(Event::of_response(&response)),
+            &response,
+            headers,
+            &config.on_response,
+        ),
+        is_head,
+    ))
+}
+
+#[cfg(feature = "sse")]
+async fn run_decoded_sse_service(
+    config: Arc<GraphQLConfig>,
+    method: MethodKind,
+    stage: Stage,
+    parts: RequestParts,
+    params: params::Params,
+    budget: Option<TimeoutBudget>,
+    is_head: bool,
+) -> Result<Response, Infallible> {
+    let (stage, mut request) =
+        match apply_context_start(&config, method, stage, parts, params, budget) {
+            ContextStep::Done(res, _headers) => match res {
+                Ok((stage, request)) => (stage, request),
+                Err(response) => return Ok(maybe_without_body(response, is_head)),
+            },
+            ContextStep::Async {
+                method,
+                stage,
+                budget,
+                fut,
+            } => {
+                let hooked = fut.await;
+                match finish_context(
+                    method,
+                    stage,
+                    budget,
+                    config.timeout_policy(),
+                    hooked,
+                    HeaderMap::new(),
+                ) {
+                    Ok((stage, request)) => (stage, request),
+                    Err(response) => return Ok(maybe_without_body(response, is_head)),
+                }
+            }
+        };
+    attach_transport_timer(&config, &mut request);
+    let unsupported = params::unsupported_persisted(&request, &config.server);
+    Ok(maybe_without_body(
+        execute_sse_inline(&config, stage, request, unsupported).await,
+        is_head,
+    ))
+}
+
+async fn run_decoded_multipart_service(
+    config: Arc<GraphQLConfig>,
+    method: MethodKind,
+    stage: Stage,
+    parts: RequestParts,
+    params: params::Params,
+    budget: Option<TimeoutBudget>,
+    is_head: bool,
+) -> Result<Response, Infallible> {
+    let (stage, mut request) =
+        match apply_context_start(&config, method, stage, parts, params, budget) {
+            ContextStep::Done(res, _headers) => match res {
+                Ok((stage, request)) => (stage, request),
+                Err(response) => return Ok(maybe_without_body(response, is_head)),
+            },
+            ContextStep::Async {
+                method,
+                stage,
+                budget,
+                fut,
+            } => {
+                let hooked = fut.await;
+                match finish_context(
+                    method,
+                    stage,
+                    budget,
+                    config.timeout_policy(),
+                    hooked,
+                    HeaderMap::new(),
+                ) {
+                    Ok((stage, request)) => (stage, request),
+                    Err(response) => return Ok(maybe_without_body(response, is_head)),
+                }
+            }
+        };
+    attach_transport_timer(&config, &mut request);
+    let unsupported = params::unsupported_persisted(&request, &config.server);
+    Ok(maybe_without_body(
+        execute_multipart_inline(&config, stage, request, unsupported).await,
+        is_head,
+    ))
+}
+
+#[cfg(feature = "sse")]
+fn finish_sse_stream(
+    config: &GraphQLConfig,
+    stage: Stage,
+    stream: artemis_server::ResponseStream,
+) -> Response {
+    match stage.on(Event::Streamed) {
+        Stage::Done(Reply::EventStream) => {
+            crate::sse::response(stream, config.sse_keep_alive, config.shutdown.as_ref())
+        }
+        stage => unreachable!("after subscribing: {stage:?}"),
+    }
+}
+
+#[cfg(feature = "sse")]
+fn finish_sse_result(
+    config: &GraphQLConfig,
+    stage: Stage,
+    result: Result<artemis_server::ResponseStream, artemis_server::Response>,
+) -> Response {
+    let stream = match result {
+        Ok(stream) => stream,
+        // A GET's mutation, refused by the server: `405`, as
+        // the decode-time check answers it, not an event.
+        Err(response) if Event::of_response(&response) == Event::Refused => {
+            return finish_executed(
+                stage.on(Event::Refused),
+                &response,
+                HeaderMap::new(),
+                &config.on_response,
+            );
+        }
+        Err(response) => artemis_server::ResponseStream::once(response),
+    };
+    finish_sse_stream(config, stage, stream)
+}
+
+#[cfg(feature = "sse")]
+async fn execute_sse_inline(
+    config: &GraphQLConfig,
+    stage: Stage,
+    request: Request,
+    unsupported: bool,
+) -> Response {
+    if unsupported {
+        return finish_sse_stream(
+            config,
+            stage,
+            artemis_server::ResponseStream::once(persisted_query_not_supported_response()),
+        );
+    }
+    let result = config.server.subscribe(request).await;
+    finish_sse_result(config, stage, result)
 }
 
 /// Outlined and boxed so `Server::subscribe`'s state machine does not bloat
-/// every single-response HTTP request's future.
+/// `GraphQL::handle`'s single-response HTTP request future.
 #[cfg(feature = "sse")]
 #[cold]
 fn execute_sse_boxed(
@@ -1803,38 +2109,53 @@ fn execute_sse_boxed(
     unsupported: bool,
 ) -> BoxFuture<Response> {
     let config = Arc::clone(config);
-    Box::pin(async move {
-        // Any operation streams; a request error is the stream's
-        // only response (GraphQL over SSE, distinct connections).
-        let stream = if unsupported {
-            artemis_server::ResponseStream::once(persisted_query_not_supported_response())
-        } else {
-            match config.server.subscribe(request).await {
-                Ok(stream) => stream,
-                // A GET's mutation, refused by the server: `405`, as
-                // the decode-time check answers it, not an event.
-                Err(response) if Event::of_response(&response) == Event::Refused => {
-                    return finish_executed(
-                        stage.on(Event::Refused),
-                        &response,
-                        HeaderMap::new(),
-                        &config.on_response,
-                    );
-                }
-                Err(response) => artemis_server::ResponseStream::once(response),
+    Box::pin(async move { execute_sse_inline(&config, stage, request, unsupported).await })
+}
+
+fn finish_multipart_result(
+    config: &GraphQLConfig,
+    stage: Stage,
+    result: Result<artemis_server::ResponseStream, artemis_server::Response>,
+) -> Response {
+    match result {
+        Ok(stream) => match stage.on(Event::Streamed) {
+            Stage::Done(Reply::Multipart) => {
+                crate::multipart::response(stream, config.shutdown.as_ref())
             }
-        };
-        match stage.on(Event::Streamed) {
-            Stage::Done(Reply::EventStream) => {
-                crate::sse::response(stream, config.sse_keep_alive, config.shutdown.as_ref())
-            }
-            stage => unreachable!("after subscribing: {stage:?}"),
+            stage => unreachable!("after executing: {stage:?}"),
+        },
+        // A request error has no payloads: one GraphQL response.
+        Err(response) => {
+            let event = match Event::of_response(&response) {
+                Event::Executed(Outcome::Data) => Event::Executed(Outcome::RequestError),
+                event => event,
+            };
+            finish_executed(
+                stage.on(event),
+                &response,
+                HeaderMap::new(),
+                &config.on_response,
+            )
         }
-    })
+    }
+}
+
+async fn execute_multipart_inline(
+    config: &GraphQLConfig,
+    stage: Stage,
+    request: Request,
+    unsupported: bool,
+) -> Response {
+    let result = if unsupported {
+        Err(persisted_query_not_supported_response())
+    } else {
+        config.server.execute_incremental(request).await
+    };
+    finish_multipart_result(config, stage, result)
 }
 
 /// Outlined and boxed so `Server::execute_incremental`'s state machine does
-/// not bloat every single-response HTTP request's future.
+/// not bloat `GraphQL::handle`'s single-response HTTP request future.
 #[cold]
 fn execute_multipart_boxed(
     config: &Arc<GraphQLConfig>,
@@ -1843,34 +2164,7 @@ fn execute_multipart_boxed(
     unsupported: bool,
 ) -> BoxFuture<Response> {
     let config = Arc::clone(config);
-    Box::pin(async move {
-        let result = if unsupported {
-            Err(persisted_query_not_supported_response())
-        } else {
-            config.server.execute_incremental(request).await
-        };
-        match result {
-            Ok(stream) => match stage.on(Event::Streamed) {
-                Stage::Done(Reply::Multipart) => {
-                    crate::multipart::response(stream, config.shutdown.as_ref())
-                }
-                stage => unreachable!("after executing: {stage:?}"),
-            },
-            // A request error has no payloads: one GraphQL response.
-            Err(response) => {
-                let event = match Event::of_response(&response) {
-                    Event::Executed(Outcome::Data) => Event::Executed(Outcome::RequestError),
-                    event => event,
-                };
-                finish_executed(
-                    stage.on(event),
-                    &response,
-                    HeaderMap::new(),
-                    &config.on_response,
-                )
-            }
-        }
-    })
+    Box::pin(async move { execute_multipart_inline(&config, stage, request, unsupported).await })
 }
 
 fn attach_federated_trace(
@@ -1940,7 +2234,10 @@ where
 
 enum RequestParts {
     Full(Box<Parts>),
-    RecycledHeaders(HeaderMap),
+    RecycledHeaders {
+        headers: HeaderMap,
+        federated_trace: Option<artemis_server::FederatedTracingRequest>,
+    },
 }
 
 impl RequestParts {
@@ -1948,7 +2245,7 @@ impl RequestParts {
     fn into_headers(self) -> HeaderMap {
         match self {
             Self::Full(parts) => reclaim_headers(parts.headers),
-            Self::RecycledHeaders(headers) => headers,
+            Self::RecycledHeaders { headers, .. } => headers,
         }
     }
 }
@@ -2004,6 +2301,16 @@ fn finish_executed(
     http_response
 }
 
+/// Strip the body for a `HEAD` request while preserving `Content-Length`.
+#[inline]
+fn maybe_without_body(response: Response, is_head: bool) -> Response {
+    if is_head {
+        without_body(response)
+    } else {
+        response
+    }
+}
+
 /// A HEAD response: GET's status and headers, with `Content-Length` kept
 /// and no content (RFC 9110 §9.3.2).
 fn without_body(response: Response) -> Response {
@@ -2031,30 +2338,59 @@ where
         let (parts, body) = request.into_parts();
         let is_head = parts.method == Method::HEAD;
         match self.prepare_request(parts, body) {
-            Prepared::Ready(response) => {
-                let response = if is_head {
-                    without_body(response)
-                } else {
-                    response
-                };
-                Box::pin(std::future::ready(Ok(response)))
-            }
-            Prepared::Post(post) => Box::pin(run_post_service(Arc::clone(&self.config), post)),
+            Prepared::Ready(response) => Box::pin(std::future::ready(Ok(maybe_without_body(
+                response, is_head,
+            )))),
+            Prepared::Post(post) => match post.stage {
+                Stage::ReadingBody(Delivery::Single(_)) => {
+                    Box::pin(run_post_single_service(Arc::clone(&self.config), post))
+                }
+                #[cfg(feature = "sse")]
+                Stage::ReadingBody(Delivery::EventStream) => {
+                    Box::pin(run_post_sse_service(Arc::clone(&self.config), post))
+                }
+                Stage::ReadingBody(Delivery::Multipart) => {
+                    Box::pin(run_post_multipart_service(Arc::clone(&self.config), post))
+                }
+                stage => unreachable!("PreparedPost must be in ReadingBody: {stage:?}"),
+            },
             Prepared::Decoded {
                 method,
                 stage,
                 parts,
                 params,
                 budget,
-            } => Box::pin(run_decoded_service(
-                Arc::clone(&self.config),
-                method,
-                stage,
-                parts,
-                params,
-                budget,
-                is_head,
-            )),
+            } => match stage {
+                Stage::Decoded(Delivery::Single(_)) => Box::pin(run_decoded_single_service(
+                    Arc::clone(&self.config),
+                    method,
+                    stage,
+                    parts,
+                    params,
+                    budget,
+                    is_head,
+                )),
+                #[cfg(feature = "sse")]
+                Stage::Decoded(Delivery::EventStream) => Box::pin(run_decoded_sse_service(
+                    Arc::clone(&self.config),
+                    method,
+                    stage,
+                    parts,
+                    params,
+                    budget,
+                    is_head,
+                )),
+                Stage::Decoded(Delivery::Multipart) => Box::pin(run_decoded_multipart_service(
+                    Arc::clone(&self.config),
+                    method,
+                    stage,
+                    parts,
+                    params,
+                    budget,
+                    is_head,
+                )),
+                stage => unreachable!("Prepared::Decoded must be in Decoded: {stage:?}"),
+            },
         }
     }
 }

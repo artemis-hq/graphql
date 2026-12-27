@@ -205,6 +205,7 @@ impl FrameBuf {
     /// Rewind the reusable slab to offset 0 before a write batch if all prior
     /// frames split from it have been dropped.
     #[cfg(feature = "ws")]
+    #[inline]
     pub(crate) fn rewind(&mut self) {
         let (next, action) = self.stage.on(Event::Rewind);
         self.stage = next;
@@ -257,25 +258,21 @@ impl FrameBuf {
         let guard = FrameWriteGuard {
             frame_buf: self,
             prev_stage,
-            committed: false,
         };
 
         let needed = estimate(guard.frame_buf.hint);
         if needed > FRAME_SLAB_MAX_RETAIN {
-            let mut overflow = BytesMut::with_capacity(needed);
-            write(&mut overflow);
-            let frame = overflow.split().freeze();
-            if record_hint {
-                guard.frame_buf.record_hint(frame.len());
-            }
-            // Keep any previously-held bounded slab untouched; stay Empty if
-            // there was none.
-            let retained = prev_stage == Stage::Ready;
-            guard.commit(retained);
-            return frame;
+            return write_frame_overflow(guard, prev_stage, record_hint, needed, write);
         }
 
-        guard.frame_buf.reserve_for(needed, policy);
+        let spare = guard
+            .frame_buf
+            .buf
+            .capacity()
+            .saturating_sub(guard.frame_buf.buf.len());
+        if spare < needed {
+            guard.frame_buf.reserve_for(needed, policy);
+        }
         write(&mut guard.frame_buf.buf);
         // Check capacity BEFORE `split()`, because `split()` reduces the
         // remaining capacity view even when the underlying `Shared` allocation
@@ -354,22 +351,42 @@ impl FrameBuf {
     }
 }
 
+/// Cold one-shot overflow path for frames whose upfront estimate exceeds
+/// [`FRAME_SLAB_MAX_RETAIN`], keeping any existing bounded slab untouched.
+#[cold]
+fn write_frame_overflow(
+    guard: FrameWriteGuard<'_>,
+    prev_stage: Stage,
+    record_hint: bool,
+    needed: usize,
+    write: impl FnOnce(&mut BytesMut),
+) -> Bytes {
+    let mut overflow = BytesMut::with_capacity(needed);
+    write(&mut overflow);
+    let frame = overflow.split().freeze();
+    if record_hint {
+        guard.frame_buf.record_hint(frame.len());
+    }
+    let retained = prev_stage == Stage::Ready;
+    guard.commit(retained);
+    frame
+}
+
 /// RAII guard for an in-progress frame write on [`FrameBuf`].
 ///
-/// On panic unwind (whenever [`FrameWriteGuard::commit`] was not reached),
+/// On normal completion [`FrameWriteGuard::commit`] transitions the buffer and
+/// forgets the guard so `Drop` never runs on the hot path. On panic unwind,
 /// `Drop` always clears any partial bytes from `buf` (`buf.len() == 0`), drops
 /// the slab if it grew past [`FRAME_SLAB_MAX_RETAIN`], and transitions the
 /// buffer cleanly out of [`Stage::Writing`].
 struct FrameWriteGuard<'a> {
     frame_buf: &'a mut FrameBuf,
     prev_stage: Stage,
-    committed: bool,
 }
 
 impl FrameWriteGuard<'_> {
     #[inline]
-    fn commit(mut self, retained: bool) {
-        self.committed = true;
+    fn commit(self, retained: bool) {
         let (next, action) = self.frame_buf.stage.on(Event::Commit { retained });
         self.frame_buf.stage = next;
         match action {
@@ -382,15 +399,13 @@ impl FrameWriteGuard<'_> {
             }
             _ => unreachable!("unexpected action {action:?} on Commit"),
         }
+        std::mem::forget(self);
     }
 }
 
 impl Drop for FrameWriteGuard<'_> {
-    #[inline]
+    #[cold]
     fn drop(&mut self) {
-        if self.committed {
-            return;
-        }
         let oversized = self.frame_buf.buf.capacity() > FRAME_SLAB_MAX_RETAIN
             || (self.frame_buf.slab_cap as usize) > FRAME_SLAB_MAX_RETAIN;
         self.frame_buf.buf.clear();

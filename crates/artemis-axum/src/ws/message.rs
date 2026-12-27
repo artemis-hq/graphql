@@ -120,91 +120,106 @@ fn plain_non_empty_str(bytes: &[u8]) -> Option<&str> {
     std::str::from_utf8(bytes).ok()
 }
 
-/// Decode a `subscribe` payload JSON object directly via
+/// Decode a `subscribe` payload JSON object directly into [`Params`] via
 /// [`json::parse_object_members`], keeping the same member-order validation
-/// semantics as [`subscribe_payload`] (repeated keys keep first position and
-/// last value). Returns `None` on JSON syntax errors (including extra
-/// top-level members after `payload`) so the caller falls back to
-/// [`decode_general`].
+/// semantics as [`subscribe_payload`] (repeated keys keep first-appearance
+/// type-error order and last value). Returns `None` on JSON syntax errors
+/// (including extra top-level members after `payload`) so the caller falls
+/// back to [`decode_general`].
 fn decode_subscribe_payload_members(payload: &[u8]) -> Option<Result<Params, Invalid>> {
-    const KEYS: [&str; 5] = [
-        "query",
-        "operationName",
-        "variables",
-        "extensions",
-        "documentId",
-    ];
-    let mut slots: [Option<Value>; 5] = Default::default();
-    let mut order = [0usize; 5];
+    let mut params = Params::default();
+    let mut order = [0u8; 5];
     let mut seen = 0usize;
+    let mut seen_mask = 0u8;
+    let mut bad_mask = 0u8;
+    let mut has_query = false;
     let top = json::parse_object_members(payload, |key, value| {
-        let Some(i) = KEYS.iter().position(|k| *k == key) else {
-            return;
+        let idx: u8 = match key {
+            "query" => 0,
+            "operationName" => 1,
+            "variables" => 2,
+            "extensions" => 3,
+            "documentId" => 4,
+            _ => return,
         };
-        if slots[i].is_none() {
-            order[seen] = i;
+        let bit = 1u8 << idx;
+        if seen_mask & bit == 0 {
+            seen_mask |= bit;
+            order[seen] = idx;
             seen += 1;
         }
-        slots[i] = Some(value);
+        bad_mask &= !bit;
+        match idx {
+            0 => match value {
+                Value::String(q) => {
+                    params.query = q;
+                    has_query = true;
+                }
+                Value::Null => {
+                    params.query.clear();
+                    has_query = false;
+                }
+                _ => bad_mask |= bit,
+            },
+            1 => match value {
+                Value::String(name) => params.operation_name = Some(name),
+                Value::Null => params.operation_name = None,
+                _ => bad_mask |= bit,
+            },
+            2 => match value {
+                Value::Object(map) => params.variables = map,
+                Value::Null => params.variables = OrderedMap::new(),
+                _ => bad_mask |= bit,
+            },
+            3 => match value {
+                Value::Object(map) => params.extensions = map,
+                Value::Null => params.extensions = OrderedMap::new(),
+                _ => bad_mask |= bit,
+            },
+            _ => match value {
+                Value::String(id) => params.document_id = (!id.is_empty()).then_some(id),
+                Value::Null => params.document_id = None,
+                _ => bad_mask |= bit,
+            },
+        }
     })
     .ok()?;
     if top != TopLevel::Object {
         return None;
     }
-    let mut params = Params::default();
-    let mut query = None;
-    for &i in &order[..seen] {
-        let value = slots[i].take().unwrap_or(Value::Null);
-        match i {
-            0 => match value {
-                Value::String(q) => query = Some(q),
-                Value::Null => query = None,
-                _ => {
-                    return Some(Err(invalid(
-                        "Subscribe message payload 'query' property must be a string",
-                    )));
-                }
-            },
-            1 => {
-                params.operation_name = match value {
-                    Value::String(name) => Some(name),
-                    Value::Null => None,
-                    _ => {
-                        return Some(Err(invalid(
-                            "Subscribe message payload 'operationName' property must be a string or null",
-                        )));
-                    }
-                };
-            }
-            2 => match record_or_null(value, "variables") {
-                Ok(v) => params.variables = v,
-                Err(e) => return Some(Err(e)),
-            },
-            3 => match record_or_null(value, "extensions") {
-                Ok(v) => params.extensions = v,
-                Err(e) => return Some(Err(e)),
-            },
-            _ => {
-                params.document_id = match value {
-                    Value::String(id) => (!id.is_empty()).then_some(id),
-                    Value::Null => None,
-                    _ => {
-                        return Some(Err(invalid(
-                            "Subscribe message payload 'documentId' property must be a string or null",
-                        )));
-                    }
-                };
-            }
-        }
+    if bad_mask != 0 {
+        return Some(Err(first_subscribe_type_error(&order[..seen], bad_mask)));
     }
-    if let Some(q) = query {
-        params.query = q;
-    } else if !has_persisted_identifier(params.document_id.as_deref(), &params.extensions) {
+    if !has_query && !has_persisted_identifier(params.document_id.as_deref(), &params.extensions) {
         return Some(Err(invalid(
             "Subscribe message payload 'query' property must be a string",
         )));
     }
     Some(Ok(params))
+}
+
+#[cold]
+fn first_subscribe_type_error(order: &[u8], bad_mask: u8) -> Invalid {
+    for &idx in order {
+        if bad_mask & (1u8 << idx) != 0 {
+            return match idx {
+                0 => invalid("Subscribe message payload 'query' property must be a string"),
+                1 => invalid(
+                    "Subscribe message payload 'operationName' property must be a string or null",
+                ),
+                2 => invalid(
+                    "Subscribe message payload 'variables' property must be an object or null",
+                ),
+                3 => invalid(
+                    "Subscribe message payload 'extensions' property must be an object or null",
+                ),
+                _ => invalid(
+                    "Subscribe message payload 'documentId' property must be a string or null",
+                ),
+            };
+        }
+    }
+    unreachable!("bad_mask is non-zero so at least one seen key is bad")
 }
 
 fn decode_general(frame: &[u8]) -> Result<ClientMessage<'_>, Invalid> {
@@ -592,6 +607,42 @@ mod tests {
             frame_buf.capacity() <= FRAME_SLAB_MAX_RETAIN,
             "retained buf capacity {} exceeded retention cap {FRAME_SLAB_MAX_RETAIN}",
             frame_buf.capacity()
+        );
+    }
+
+    #[test]
+    fn fast_subscribe_repeated_keys_match_general_semantics() {
+        use super::{ClientMessage, decode};
+
+        // Later valid value clears an earlier type error on the same key.
+        let ok =
+            decode(br#"{"id":"1","type":"subscribe","payload":{"query":123,"query":"{ hello }"}}"#)
+                .expect("later valid query succeeds");
+        match ok {
+            ClientMessage::Subscribe { id, params } => {
+                assert_eq!(id, "1");
+                assert_eq!(params.query, "{ hello }");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Later type error on an earlier key reports in first-appearance order.
+        let err = decode(
+            br#"{"id":"1","type":"subscribe","payload":{"query":"{ a }","variables":123,"query":456}}"#,
+        )
+        .unwrap_err();
+        assert_eq!(
+            err.0,
+            "Subscribe message payload 'query' property must be a string"
+        );
+
+        // Null clears a previous valid query.
+        let err =
+            decode(br#"{"id":"1","type":"subscribe","payload":{"query":"{ a }","query":null}}"#)
+                .unwrap_err();
+        assert_eq!(
+            err.0,
+            "Subscribe message payload 'query' property must be a string"
         );
     }
 }
