@@ -704,10 +704,21 @@ const fn string_stops(w: u64) -> u64 {
 }
 
 /// The index of the first byte at or after `i` that ends a run of plain
+/// string content ([`stops_string`]), or `bytes.len()`.
+#[inline]
+fn scan_string(bytes: &[u8], i: usize) -> usize {
+    #[cfg(target_arch = "x86_64")]
+    if bytes.len().saturating_sub(i) >= 32 {
+        return avx2::scan_string(bytes, i);
+    }
+    scan_string_swar(bytes, i)
+}
+
+/// The index of the first byte at or after `i` that ends a run of plain
 /// string content ([`stops_string`]), or `bytes.len()`. Scans eight bytes
 /// at a time.
 #[inline]
-fn scan_string(bytes: &[u8], mut i: usize) -> usize {
+fn scan_string_swar(bytes: &[u8], mut i: usize) -> usize {
     while let Some(chunk) = bytes.get(i..i + 8) {
         let mut word = [0u8; 8];
         word.copy_from_slice(chunk);
@@ -721,6 +732,65 @@ fn scan_string(bytes: &[u8], mut i: usize) -> usize {
         i += 1;
     }
     i
+}
+
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code)]
+mod avx2 {
+    use std::arch::x86_64::{
+        __m256i, _mm256_cmpeq_epi8, _mm256_loadu_si256, _mm256_min_epu8, _mm256_movemask_epi8,
+        _mm256_or_si256, _mm256_set1_epi8,
+    };
+
+    use super::scan_string_swar;
+
+    #[inline]
+    pub(super) fn scan_string(bytes: &[u8], i: usize) -> usize {
+        #[cfg(target_feature = "avx2")]
+        {
+            // SAFETY: AVX2 is enabled at compile time.
+            unsafe { scan_string_avx2(bytes, i) }
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        {
+            if std::arch::is_x86_feature_detected!("avx2") {
+                // SAFETY: AVX2 support was verified by the runtime check above.
+                unsafe { scan_string_avx2(bytes, i) }
+            } else {
+                scan_string_swar(bytes, i)
+            }
+        }
+    }
+
+    #[target_feature(enable = "avx2")]
+    pub(super) unsafe fn scan_string_avx2(bytes: &[u8], mut i: usize) -> usize {
+        let Some(tail) = bytes.get(i..) else {
+            return i;
+        };
+        let (chunks, _) = tail.as_chunks::<32>();
+        let ctrl_max = _mm256_set1_epi8(0x1F);
+        let quote = _mm256_set1_epi8(b'"'.cast_signed());
+        let backslash = _mm256_set1_epi8(b'\\'.cast_signed());
+
+        for chunk in chunks {
+            // SAFETY: `chunk` is `&[u8; 32]`, so 32 bytes are valid for an
+            // unaligned 256-bit load (`_mm256_loadu_si256` has no alignment
+            // requirement).
+            #[allow(clippy::cast_ptr_alignment)]
+            let v = unsafe { _mm256_loadu_si256(chunk.as_ptr().cast::<__m256i>()) };
+            let is_ctrl = _mm256_cmpeq_epi8(_mm256_min_epu8(v, ctrl_max), v);
+            let is_quote = _mm256_cmpeq_epi8(v, quote);
+            let is_bs = _mm256_cmpeq_epi8(v, backslash);
+            let stops = _mm256_or_si256(_mm256_or_si256(is_ctrl, is_quote), is_bs);
+            let mask = _mm256_movemask_epi8(stops);
+            if mask != 0 {
+                return i + mask.trailing_zeros() as usize;
+            }
+            i += 32;
+        }
+
+        scan_string_swar(bytes, i)
+    }
 }
 
 #[cfg(test)]
@@ -945,6 +1015,40 @@ mod tests {
         }
     }
 
+    #[cfg(target_arch = "x86_64")]
+    #[allow(unsafe_code)]
+    fn assert_avx2_matches_swar(bytes: &[u8], from: usize, swar: usize) {
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: AVX2 support was verified by the runtime check above.
+            let simd = unsafe { avx2::scan_string_avx2(bytes, from) };
+            assert_eq!(
+                simd,
+                swar,
+                "scan_string_avx2 mismatch for len={} from={from}",
+                bytes.len()
+            );
+        }
+    }
+
+    fn assert_scan_eq(bytes: &[u8], from: usize, expected: usize) {
+        let swar = scan_string_swar(bytes, from);
+        assert_eq!(
+            swar,
+            expected,
+            "scan_string_swar mismatch for len={} from={from}",
+            bytes.len()
+        );
+        let dispatched = scan_string(bytes, from);
+        assert_eq!(
+            dispatched,
+            expected,
+            "scan_string mismatch for len={} from={from}",
+            bytes.len()
+        );
+        #[cfg(target_arch = "x86_64")]
+        assert_avx2_matches_swar(bytes, from, swar);
+    }
+
     #[test]
     fn string_scan_finds_the_first_stop() {
         // Every stop byte at every offset of buffers spanning several words,
@@ -954,7 +1058,7 @@ mod tests {
         for len in 0..24 {
             for &fill in &fillers {
                 let plain = vec![fill; len];
-                assert_eq!(scan_string(&plain, 0), len);
+                assert_scan_eq(&plain, 0, len);
                 for at in 0..len {
                     for &stop in &stops {
                         let mut bytes = plain.clone();
@@ -964,7 +1068,7 @@ mod tests {
                             bytes[len - 1] = b'"';
                         }
                         for from in 0..=at {
-                            assert_eq!(scan_string(&bytes, from), at, "{bytes:?} from {from}");
+                            assert_scan_eq(&bytes, from, at);
                         }
                     }
                 }
@@ -975,6 +1079,174 @@ mod tests {
             let stop = b == b'"' || b == b'\\';
             assert_eq!(scan_string(&[b; 9], 0) == 0, stop, "{b:#x}");
         }
+    }
+
+    #[test]
+    fn string_scan_exhaustive_lengths_offsets_and_bytes() {
+        const OFFSETS: [usize; 6] = [0, 1, 7, 15, 31, 32];
+
+        // Every non-stop byte across lengths 0..=128 and starting offsets.
+        for b in 0x00..=0xFF_u8 {
+            if stops_string(b) {
+                continue;
+            }
+            let buf = [b; 128];
+            for len in 0..=128 {
+                let slice = &buf[..len];
+                for from in OFFSETS {
+                    if from <= len {
+                        assert_scan_eq(slice, from, len);
+                    }
+                }
+            }
+        }
+
+        // Every stop byte (0x00..=0x1F, '"', '\\') at every stop position
+        // 0..len across lengths 0..=128 and starting offsets, using a mixed
+        // filler containing ASCII, 0x7F, 0x80, and 0xFF alongside a trailing
+        // stop so the earliest stop must win across chunk boundaries.
+        let all_stops: Vec<u8> = (0x00..=0x1F).chain(*b"\"\\").collect();
+        let pattern = [b'a', 0x7F, 0x80, 0xFF];
+        let mut mixed = [0u8; 128];
+        for (idx, slot) in mixed.iter_mut().enumerate() {
+            *slot = pattern[idx % pattern.len()];
+        }
+        for len in 0..=128 {
+            for from in OFFSETS {
+                if from <= len {
+                    assert_scan_eq(&mixed[..len], from, len);
+                }
+            }
+            for at in 0..len {
+                let saved_at = mixed[at];
+                let has_later = at + 1 < len;
+                let saved_last = mixed[len - 1];
+                if has_later {
+                    mixed[len - 1] = b'"';
+                }
+                for &stop in &all_stops {
+                    mixed[at] = stop;
+                    for from in OFFSETS {
+                        if from <= at {
+                            assert_scan_eq(&mixed[..len], from, at);
+                        }
+                    }
+                }
+                mixed[at] = saved_at;
+                if has_later {
+                    mixed[len - 1] = saved_last;
+                }
+            }
+        }
+
+        // Homogeneous fillers (ASCII and high-bit boundaries) across all
+        // lengths 0..=128, every position 0..len, and representative stops.
+        for fill in pattern {
+            let mut buf = [fill; 128];
+            for len in 0..=128 {
+                for at in 0..len {
+                    for stop in [0x00, 0x1F, b'"', b'\\'] {
+                        buf[at] = stop;
+                        for from in OFFSETS {
+                            if from <= at {
+                                assert_scan_eq(&buf[..len], from, at);
+                            }
+                        }
+                    }
+                    buf[at] = fill;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn long_strings_parse_and_object_members_at_chunk_boundaries() {
+        // Plain long strings (ASCII and multibyte UTF-8) across 64..=512 bytes.
+        for len in [64, 96, 128, 255, 256, 512] {
+            let plain = "x".repeat(len);
+            let json_str = format!("\"{plain}\"");
+            assert_eq!(ok(&json_str), Value::String(plain.clone()));
+
+            let obj = format!("{{\"{plain}\":\"{plain}\"}}");
+            let (seen, top) = members(&obj).unwrap();
+            assert_eq!(top, TopLevel::Object);
+            assert_eq!(seen, vec![(plain.clone(), Value::String(plain))]);
+        }
+
+        // Long UTF-8 string with multibyte bytes (>= 0x80) spanning many 32-byte chunks.
+        let utf8 = "héllo_世界_😀_".repeat(32);
+        assert!(utf8.len() > 400);
+        assert_eq!(ok(&format!("\"{utf8}\"")), Value::String(utf8.clone()));
+
+        // Escapes placed at AVX2 chunk boundaries (31, 32, 33, 63, 64) in
+        // both values and object keys of long strings (64..=512 bytes).
+        let boundary_offsets = [31, 32, 33, 63, 64];
+        for total_len in [64, 128, 256, 512] {
+            for &pos in &boundary_offsets {
+                for (esc, decoded_ch) in [
+                    (r#"\""#, "\""),
+                    (r"\\", "\\"),
+                    (r"\n", "\n"),
+                    (r"\u00e9", "é"),
+                ] {
+                    let prefix = "a".repeat(pos);
+                    let suffix = "b".repeat(total_len - pos);
+                    let raw = format!("\"{prefix}{esc}{suffix}\"");
+                    let expected = format!("{prefix}{decoded_ch}{suffix}");
+                    assert_eq!(ok(&raw), Value::String(expected.clone()));
+
+                    let obj = format!("{{{raw}:{raw}}}");
+                    let (seen, top) = members(&obj).unwrap();
+                    assert_eq!(top, TopLevel::Object);
+                    assert_eq!(seen, vec![(expected.clone(), Value::String(expected))]);
+                }
+            }
+        }
+
+        // Multiple escapes spaced across several 32-byte chunks.
+        let multi_raw = format!(
+            "\"{}\\\"{}\\\\{}\\n{}\"",
+            "a".repeat(33),
+            "b".repeat(64),
+            "c".repeat(31),
+            "d".repeat(65),
+        );
+        let multi_expected = format!(
+            "{}\"{}\\{}\n{}",
+            "a".repeat(33),
+            "b".repeat(64),
+            "c".repeat(31),
+            "d".repeat(65),
+        );
+        assert_eq!(ok(&multi_raw), Value::String(multi_expected));
+
+        // Unescaped control characters at boundary offsets 31, 32, 33, 63, 64.
+        for &pos in &boundary_offsets {
+            for ctrl in ['\x00', '\x01', '\n', '\x1f'] {
+                let mut raw = String::with_capacity(130);
+                raw.push('"');
+                raw.push_str(&"a".repeat(pos));
+                raw.push(ctrl);
+                raw.push_str(&"b".repeat(128 - pos));
+                raw.push('"');
+
+                let e = err(&raw);
+                assert_eq!(e.message(), "unescaped control character in string");
+                assert_eq!(e.offset(), 1 + pos);
+
+                let obj = format!("{{\"k\":{raw}}}");
+                let obj_err = members(&obj).unwrap_err();
+                assert_eq!(obj_err, parse_slice(obj.as_bytes()).unwrap_err());
+                assert_eq!(obj_err.message(), "unescaped control character in string");
+                assert_eq!(obj_err.offset(), 6 + pos);
+            }
+        }
+
+        // Unterminated long string reports exact EOF offset.
+        let unterminated = format!("\"{}", "z".repeat(256));
+        let e = err(&unterminated);
+        assert_eq!(e.message(), "unterminated string");
+        assert_eq!(e.offset(), 257);
     }
 
     /// `parse_object_members`, as `(members, top level)`.
