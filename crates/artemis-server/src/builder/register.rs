@@ -544,6 +544,39 @@ impl ServerBuilder {
         self
     }
 
+    /// Register a fallback closure `(value, abstract_type, request_data) ->
+    /// Option<concrete type name>` used for any interface or union without an
+    /// explicit per-type resolver (or whose per-type resolver returns `None`).
+    ///
+    /// Explicit per-type registrations always take precedence over the default
+    /// type resolver; returning `None` falls back to the built-in `__typename`
+    /// / [`artemis_core::TypedObject::type_name`] lookup. Registering more than
+    /// one default fails [`ServerBuilder::build`] with
+    /// [`DiagnosticCode::DuplicateTypeResolver`].
+    pub fn default_type_resolver<F>(self, f: F) -> Self
+    where
+        F: Fn(&Value, &str, &RequestData) -> Option<String> + Send + Sync + 'static,
+    {
+        self.default_type_resolver_impl(FnTypeResolver(f))
+    }
+
+    /// Register a fallback [`TypeResolver`] implementation used for any
+    /// interface or union without an explicit per-type resolver (or whose
+    /// per-type resolver returns `None`).
+    ///
+    /// Explicit per-type registrations always take precedence over the default
+    /// type resolver; returning `None` falls back to the built-in `__typename`
+    /// / [`artemis_core::TypedObject::type_name`] lookup. Registering more than
+    /// one default fails [`ServerBuilder::build`] with
+    /// [`DiagnosticCode::DuplicateTypeResolver`].
+    pub fn default_type_resolver_impl(mut self, resolver: impl TypeResolver + 'static) -> Self {
+        self.default_type_resolvers
+            .push(Box::new(move |registry: &mut ResolverRegistry| {
+                registry.register_default_type_resolver_impl(resolver);
+            }));
+        self
+    }
+
     // ------------------------------------------------------------------
     // Scalars and directives
     // ------------------------------------------------------------------

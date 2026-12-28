@@ -442,6 +442,27 @@ impl SchemaBuilder {
         self
     }
 
+    /// Register a fallback closure as the default [`TypeResolver`] used for any
+    /// abstract type without a matching per-type resolver (or whose per-type
+    /// resolver returns `None`).
+    pub fn default_type_resolver<F>(mut self, f: F) -> Self
+    where
+        F: Fn(&Value, &str, &crate::resolver::RequestData) -> Option<String>
+            + Send
+            + Sync
+            + 'static,
+    {
+        self.resolvers.register_default_type_resolver(f);
+        self
+    }
+
+    /// Register a fallback [`TypeResolver`] used for any abstract type without
+    /// a matching per-type resolver (or whose per-type resolver returns `None`).
+    pub fn default_type_resolver_impl(mut self, resolver: impl TypeResolver + 'static) -> Self {
+        self.resolvers.register_default_type_resolver_impl(resolver);
+        self
+    }
+
     /// Enable or disable incremental delivery (default: disabled).
     ///
     /// When enabled, the schema declares the built-in `@defer` and `@stream`

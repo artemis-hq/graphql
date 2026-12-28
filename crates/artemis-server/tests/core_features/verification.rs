@@ -1349,3 +1349,172 @@ fn entity_resolver_for_types_rejects_unknown_and_repeated_types() {
         ]
     );
 }
+
+const DEFAULT_TYPE_RESOLVER_SDL: &str = r"
+    type Query {
+        node: Node
+        overridden: OverriddenNode
+        results: [SearchResult!]!
+    }
+    interface Node { id: ID! }
+    interface OverriddenNode { id: ID! }
+    union SearchResult = Book | Author
+    type Book implements Node & OverriddenNode { id: ID! title: String! }
+    type Author implements Node & OverriddenNode { id: ID! name: String! }
+";
+
+const DEFAULT_TYPE_RESOLVER_QUERY: &str = r"{
+    node { __typename id ... on Book { title } }
+    overridden { __typename id ... on Author { name } }
+    results {
+        __typename
+        ... on Book { title }
+        ... on Author { name }
+    }
+}";
+
+#[test]
+fn server_default_type_resolver_closure_and_override() {
+    let server = Server::builder()
+        .sdl(DEFAULT_TYPE_RESOLVER_SDL)
+        .query("node", |_| {
+            Ok(Value::object([
+                ("kind", Value::from("Book")),
+                ("id", Value::from("b1")),
+                ("title", Value::from("Dune")),
+            ]))
+        })
+        .query("overridden", |_| {
+            Ok(Value::object([
+                ("kind", Value::from("Book")),
+                ("override_kind", Value::from("Author")),
+                ("id", Value::from("a1")),
+                ("name", Value::from("Frank")),
+            ]))
+        })
+        .query("results", |_| {
+            Ok(Value::List(vec![
+                Value::object([
+                    ("kind", Value::from("Book")),
+                    ("id", Value::from("b2")),
+                    ("title", Value::from("Foundation")),
+                ]),
+                // No `kind` -> default returns None -> built-in `__typename` fallback
+                Value::object([
+                    ("__typename", Value::from("Author")),
+                    ("id", Value::from("a2")),
+                    ("name", Value::from("Isaac")),
+                ]),
+            ]))
+        })
+        .type_resolver("OverriddenNode", |val, _, _| {
+            val.as_object()
+                .and_then(|o| o.get("override_kind"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .default_type_resolver(|val, _, _| {
+            val.as_object()
+                .and_then(|o| o.get("kind"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .build()
+        .expect("default_type_resolver builds cleanly");
+
+    assert_eq!(
+        data(&server, Request::new(DEFAULT_TYPE_RESOLVER_QUERY)),
+        r#"{"node":{"__typename":"Book","id":"b1","title":"Dune"},"overridden":{"__typename":"Author","id":"a1","name":"Frank"},"results":[{"__typename":"Book","title":"Foundation"},{"__typename":"Author","name":"Isaac"}]}"#
+    );
+}
+
+#[test]
+fn server_default_type_resolver_impl_and_duplicates() {
+    use std::borrow::Cow;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct BorrowingDefaultTypeResolver {
+        cow_calls: AtomicUsize,
+    }
+
+    impl artemis_server::TypeResolver for BorrowingDefaultTypeResolver {
+        fn resolve_type(
+            &self,
+            _value: &Value,
+            _abstract_type: &str,
+            _data: &artemis_server::RequestData,
+        ) -> Option<String> {
+            panic!("expected resolve_type_cow fast path");
+        }
+
+        fn resolve_type_cow<'v>(
+            &self,
+            value: &'v Value,
+            _abstract_type: &str,
+            _data: &artemis_server::RequestData,
+        ) -> Option<Cow<'v, str>> {
+            self.cow_calls.fetch_add(1, Ordering::SeqCst);
+            value
+                .as_object()
+                .and_then(|o| o.get("kind"))
+                .and_then(Value::as_str)
+                .map(Cow::Borrowed)
+        }
+    }
+
+    let resolver = Arc::new(BorrowingDefaultTypeResolver {
+        cow_calls: AtomicUsize::new(0),
+    });
+    let server = Server::builder()
+        .sdl(DEFAULT_TYPE_RESOLVER_SDL)
+        .query("node", |_| {
+            Ok(Value::object([
+                ("kind", Value::from("Book")),
+                ("id", Value::from("b1")),
+                ("title", Value::from("Dune")),
+            ]))
+        })
+        .query("overridden", |_| {
+            Ok(Value::object([
+                ("kind", Value::from("Author")),
+                ("id", Value::from("a1")),
+                ("name", Value::from("Frank")),
+            ]))
+        })
+        .query("results", |_| {
+            Ok(Value::List(vec![Value::object([
+                ("kind", Value::from("Book")),
+                ("id", Value::from("b2")),
+                ("title", Value::from("Foundation")),
+            ])]))
+        })
+        .default_type_resolver_impl(Arc::clone(&resolver))
+        .build()
+        .expect("default_type_resolver_impl builds cleanly");
+
+    assert_eq!(
+        data(&server, Request::new(DEFAULT_TYPE_RESOLVER_QUERY)),
+        r#"{"node":{"__typename":"Book","id":"b1","title":"Dune"},"overridden":{"__typename":"Author","id":"a1","name":"Frank"},"results":[{"__typename":"Book","title":"Foundation"}]}"#
+    );
+    assert_eq!(resolver.cow_calls.load(Ordering::SeqCst), 3);
+
+    // Duplicate default type resolver emits `DuplicateTypeResolver` with `coordinate: None`,
+    // matching `default_entity_resolver` policy.
+    let dup_err = build_err(
+        library()
+            .type_resolver("SearchResult", |_, _, _| Some("Book".to_owned()))
+            .type_resolver("SearchResult", |_, _, _| Some("Book".to_owned()))
+            .default_type_resolver(|_, _, _| Some("Book".to_owned()))
+            .default_type_resolver_impl(artemis_server::FnTypeResolver(
+                |_: &Value, _: &str, _: &artemis_server::RequestData| Some("Author".to_owned()),
+            )),
+    );
+    assert_eq!(
+        problems(&dup_err),
+        [
+            (C::DuplicateTypeResolver, Some("SearchResult".to_owned())),
+            (C::DuplicateTypeResolver, None),
+        ]
+    );
+}

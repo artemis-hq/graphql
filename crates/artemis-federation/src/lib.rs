@@ -69,8 +69,8 @@ pub mod transform;
 mod validate;
 
 pub use artemis_core::{
-    CacheHint, SchemaValidationOptions, SelectedField, SelectionSetLookahead, SyncFieldResolver,
-    SyncFieldResolverAdapter,
+    CacheHint, FnTypeResolver, SchemaValidationOptions, SelectedField, SelectionSetLookahead,
+    SyncFieldResolver, SyncFieldResolverAdapter, TypeResolver,
 };
 pub use entity::{
     AnyCoercer, AsyncBatchEntityResolver, EntityBatchResult, EntityContext, EntityResolver,

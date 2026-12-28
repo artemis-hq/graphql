@@ -5,8 +5,8 @@ use std::future::Future;
 use std::sync::Arc;
 
 use artemis_core::{
-    FieldError, FieldResolver, ResolveContext, ResolverRegistry, ScalarCoercer, Schema,
-    SchemaBuilder, SchemaValidationOptions, SyncFieldResolver, TypeResolver, Value,
+    FieldError, FieldResolver, RequestData, ResolveContext, ResolverRegistry, ScalarCoercer,
+    Schema, SchemaBuilder, SchemaValidationOptions, SyncFieldResolver, TypeResolver, Value,
 };
 use artemis_parser as ast;
 
@@ -187,6 +187,23 @@ impl SubgraphBuilder {
         resolver: impl TypeResolver + 'static,
     ) -> Self {
         self.map_schema_builder(|b| b.type_resolver_impl(abstract_type, resolver))
+    }
+
+    /// Register a fallback closure as the default [`TypeResolver`] used for any
+    /// interface or union without an explicit per-type resolver (or whose
+    /// per-type resolver returns `None`).
+    pub fn default_type_resolver<F>(self, f: F) -> Self
+    where
+        F: Fn(&Value, &str, &RequestData) -> Option<String> + Send + Sync + 'static,
+    {
+        self.map_schema_builder(|b| b.default_type_resolver(f))
+    }
+
+    /// Register a fallback [`TypeResolver`] used for any interface or union
+    /// without an explicit per-type resolver (or whose per-type resolver
+    /// returns `None`).
+    pub fn default_type_resolver_impl(self, resolver: impl TypeResolver + 'static) -> Self {
+        self.map_schema_builder(|b| b.default_type_resolver_impl(resolver))
     }
 
     /// Register a custom scalar coercer.
@@ -465,6 +482,114 @@ mod tests {
         assert_eq!(
             resp.data.unwrap().to_json_string(),
             r#"{"ping":"tag:root","_entities":[{"id":"42","tag":"tag:42"}]}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn subgraph_builder_default_type_resolver_and_impl() {
+        use std::borrow::Cow;
+
+        struct KindTypeResolver;
+        impl TypeResolver for KindTypeResolver {
+            fn resolve_type(
+                &self,
+                _value: &Value,
+                _abstract_type: &str,
+                _data: &RequestData,
+            ) -> Option<String> {
+                panic!("expected resolve_type_cow fast path");
+            }
+
+            fn resolve_type_cow<'v>(
+                &self,
+                value: &'v Value,
+                _abstract_type: &str,
+                _data: &RequestData,
+            ) -> Option<Cow<'v, str>> {
+                value
+                    .as_object()
+                    .and_then(|o| o.get("kind"))
+                    .and_then(Value::as_str)
+                    .map(Cow::Borrowed)
+            }
+        }
+
+        let sdl = r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            type Query {
+                node: Node
+                hit: Hit
+            }
+            interface Node { id: ID! }
+            union Hit = User | Post
+            type User implements Node @key(fields: "id") { id: ID! name: String! }
+            type Post implements Node @key(fields: "id") { id: ID! title: String! }
+        "#;
+
+        let query = r"{
+            node { __typename id ... on User { name } }
+            hit { __typename ... on Post { title } }
+        }";
+
+        // Closure form: `default_type_resolver`
+        let subgraph_fn = SubgraphBuilder::new()
+            .add_sdl(sdl)
+            .sync_resolver("Query", "node", |_| {
+                Ok(Value::object([
+                    ("kind", Value::from("User")),
+                    ("id", Value::from("1")),
+                    ("name", Value::from("Ada")),
+                ]))
+            })
+            .sync_resolver("Query", "hit", |_| {
+                Ok(Value::object([
+                    ("kind", Value::from("Post")),
+                    ("id", Value::from("2")),
+                    ("title", Value::from("Hello")),
+                ]))
+            })
+            .default_type_resolver(|val, _, _| {
+                val.as_object()
+                    .and_then(|o| o.get("kind"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .build()
+            .expect("valid subgraph");
+
+        let resp_fn = execute(subgraph_fn.schema(), ExecutionRequest::new(query)).await;
+        assert!(resp_fn.errors.is_empty(), "{:?}", resp_fn.errors);
+        assert_eq!(
+            resp_fn.data.unwrap().to_json_string(),
+            r#"{"node":{"__typename":"User","id":"1","name":"Ada"},"hit":{"__typename":"Post","title":"Hello"}}"#
+        );
+
+        // Trait form: `default_type_resolver_impl` (zero-alloc `resolve_type_cow`)
+        let subgraph_impl = SubgraphBuilder::new()
+            .add_sdl(sdl)
+            .sync_resolver("Query", "node", |_| {
+                Ok(Value::object([
+                    ("kind", Value::from("User")),
+                    ("id", Value::from("1")),
+                    ("name", Value::from("Ada")),
+                ]))
+            })
+            .sync_resolver("Query", "hit", |_| {
+                Ok(Value::object([
+                    ("kind", Value::from("Post")),
+                    ("id", Value::from("2")),
+                    ("title", Value::from("Hello")),
+                ]))
+            })
+            .default_type_resolver_impl(KindTypeResolver)
+            .build()
+            .expect("valid subgraph");
+
+        let resp_impl = execute(subgraph_impl.schema(), ExecutionRequest::new(query)).await;
+        assert!(resp_impl.errors.is_empty(), "{:?}", resp_impl.errors);
+        assert_eq!(
+            resp_impl.data.unwrap().to_json_string(),
+            r#"{"node":{"__typename":"User","id":"1","name":"Ada"},"hit":{"__typename":"Post","title":"Hello"}}"#
         );
     }
 }

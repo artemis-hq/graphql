@@ -105,7 +105,7 @@ use crate::instrumentation::{
     InstrumentationPhases, NextField, RequestAction, RequestContext, ValidationCacheability,
 };
 use crate::map::OrderedMap;
-use crate::resolver::{RequestData, ResolveFuture, default_type_resolver};
+use crate::resolver::{RequestData, ResolveFuture, ResolverRegistry};
 use crate::types::{AppliedDirective, FieldDef, ObjectType, Schema, TypeDef, is_builtin_scalar};
 use crate::value::Value;
 
@@ -466,18 +466,17 @@ fn type_cache_control(ty: &TypeDef) -> DirectiveHint {
     parse_cache_control(directives)
 }
 
+#[inline]
 fn resolve_concrete_type<'v>(
     schema: &Schema,
+    request_resolvers: Option<&ResolverRegistry>,
     data: &RequestData,
     abstract_type: &str,
     value: &'v Value,
 ) -> Option<Cow<'v, str>> {
-    if let Some(tr) = schema.resolvers().type_resolver(abstract_type)
-        && let Some(name) = tr.resolve_type(value, abstract_type, data)
-    {
-        return Some(Cow::Owned(name));
-    }
-    default_type_resolver(value).map(Cow::Borrowed)
+    schema
+        .resolvers()
+        .resolve_abstract_type(request_resolvers, abstract_type, value, data)
 }
 
 /// The cache policy of one resolved field, before it restricts the overall
@@ -1191,6 +1190,7 @@ pub fn record_entity_cache_hint(
 /// resolved value.
 struct AbstractField<'s> {
     schema: &'s Schema,
+    request_resolvers: Option<&'s ResolverRegistry>,
     data: &'s RequestData,
     options: CacheControlOptions,
     is_root: bool,
@@ -1275,9 +1275,13 @@ impl AbstractField<'_> {
     fn concrete_hint(&self, item: &Value, representation: Option<&Value>) -> DirectiveHint {
         let schema = self.schema;
         if !matches!(item, Value::Null) {
-            if let Some(name) =
-                resolve_concrete_type(schema, self.data, self.abstract_type_name, item)
-                && let Some(obj) = schema.type_def(&name).and_then(TypeDef::as_object)
+            if let Some(name) = resolve_concrete_type(
+                schema,
+                self.request_resolvers,
+                self.data,
+                self.abstract_type_name,
+                item,
+            ) && let Some(obj) = schema.type_def(&name).and_then(TypeDef::as_object)
             {
                 return parse_cache_control(&obj.directives);
             }
@@ -1425,6 +1429,7 @@ impl FieldWrapper for CacheControlInstrumentation {
                 }
                 let field = AbstractField {
                     schema,
+                    request_resolvers: ctx.request_resolvers,
                     data: ctx.resolve.data,
                     options,
                     is_root,
@@ -1733,6 +1738,7 @@ mod tests {
                 response_headers: &headers,
             },
             extensions: &exts,
+            request_resolvers: None,
             request_state: req_state,
         };
         let FieldLayerStep::Pending { fut: late_fut, .. } =
@@ -1780,6 +1786,7 @@ mod tests {
                 response_headers: &headers,
             },
             extensions: &exts,
+            request_resolvers: None,
             request_state: req_state,
         };
         let FieldLayerStep::Pending { fut: fut2, .. } =
@@ -1985,5 +1992,107 @@ mod tests {
             resp2.headers.get(CACHE_CONTROL_HEADER_NAME),
             Some("max-age=45, public")
         );
+    }
+
+    #[tokio::test]
+    async fn cache_control_respects_default_type_resolver_and_resolve_type_cow() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::resolver::TypeResolver;
+        use crate::{ExecutionRequest, SchemaBuilder, execute};
+
+        struct KindCowResolver {
+            field: &'static str,
+            cow_calls: AtomicUsize,
+        }
+
+        impl TypeResolver for KindCowResolver {
+            fn resolve_type(
+                &self,
+                _value: &Value,
+                _abstract_type: &str,
+                _data: &RequestData,
+            ) -> Option<String> {
+                panic!("cache_control must call resolve_type_cow, not resolve_type");
+            }
+
+            fn resolve_type_cow<'v>(
+                &self,
+                value: &'v Value,
+                _abstract_type: &str,
+                _data: &RequestData,
+            ) -> Option<Cow<'v, str>> {
+                self.cow_calls.fetch_add(1, Ordering::SeqCst);
+                value
+                    .as_object()
+                    .and_then(|o| o.get(self.field))
+                    .and_then(Value::as_str)
+                    .map(Cow::Borrowed)
+            }
+        }
+
+        let schema_tr = Arc::new(KindCowResolver {
+            field: "kind",
+            cow_calls: AtomicUsize::new(0),
+        });
+        let sdl = format!(
+            r"
+            {CACHE_CONTROL_DIRECTIVE_SDL}
+            type Query {{
+                item: Item
+            }}
+            interface Item {{ id: ID! }}
+            type PublicItem implements Item @cacheControl(maxAge: 60, scope: PUBLIC) {{ id: ID! }}
+            type SecretItem implements Item @cacheControl(maxAge: 15, scope: PRIVATE) {{ id: ID! }}
+            "
+        );
+        let schema = SchemaBuilder::new()
+            .add_sdl(&sdl)
+            .sync_resolver("Query", "item", |_| {
+                Ok(Value::object([
+                    ("kind", Value::from("SecretItem")),
+                    ("req_kind", Value::from("PublicItem")),
+                    ("id", Value::from("1")),
+                ]))
+            })
+            .default_type_resolver_impl(Arc::clone(&schema_tr))
+            .build()
+            .unwrap();
+
+        let cc: Arc<dyn Instrumentation> = Arc::new(CacheControlInstrumentation::new());
+
+        // 1. Schema-level default_type_resolver identifies SecretItem -> max-age=15, private.
+        let resp = execute(
+            &schema,
+            ExecutionRequest::new("{ item { __typename id } }").instrumentation(Arc::clone(&cc)),
+        )
+        .await;
+        assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+        assert_eq!(
+            resp.headers.get(CACHE_CONTROL_HEADER_NAME),
+            Some("max-age=15, private")
+        );
+        assert!(schema_tr.cow_calls.load(Ordering::SeqCst) >= 2);
+
+        // 2. Request-level default_type_resolver overrides schema default -> PublicItem (max-age=60, public).
+        let req_tr = Arc::new(KindCowResolver {
+            field: "req_kind",
+            cow_calls: AtomicUsize::new(0),
+        });
+        let mut req_resolvers = ResolverRegistry::new();
+        req_resolvers.register_default_type_resolver_impl(Arc::clone(&req_tr));
+        let resp2 = execute(
+            &schema,
+            ExecutionRequest::new("{ item { __typename id } }")
+                .resolvers(Arc::new(req_resolvers))
+                .instrumentation(Arc::clone(&cc)),
+        )
+        .await;
+        assert!(resp2.errors.is_empty(), "{:?}", resp2.errors);
+        assert_eq!(
+            resp2.headers.get(CACHE_CONTROL_HEADER_NAME),
+            Some("max-age=60, public")
+        );
+        assert!(req_tr.cow_calls.load(Ordering::SeqCst) >= 2);
     }
 }

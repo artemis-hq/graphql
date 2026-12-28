@@ -925,6 +925,7 @@ pub(super) fn execute_compiled_fields_wrapped<'a>(
                     has_custom_resolver,
                     resolve: rctx,
                     extensions: ctx.extensions,
+                    request_resolvers: ctx.request_resolvers,
                     request_state: None,
                 };
                 match run_field_layer_root(
@@ -1618,6 +1619,7 @@ async fn finish_wrapped_list_async_tail<'a>(
                     has_custom_resolver: chas_custom,
                     resolve: crctx,
                     extensions: ctx.extensions,
+                    request_resolvers: ctx.request_resolvers,
                     request_state: None,
                 };
                 match run_field_layer_root(
@@ -1995,6 +1997,7 @@ pub(super) fn execute_list_objects_wrapped<'a>(
                     has_custom_resolver,
                     resolve: rctx,
                     extensions: ctx.extensions,
+                    request_resolvers: ctx.request_resolvers,
                     request_state: None,
                 };
                 match run_field_layer_root(
@@ -2257,6 +2260,7 @@ pub(super) fn execute_field_wrapped<'a>(
             has_custom_resolver,
             resolve: rctx,
             extensions: ctx.extensions,
+            request_resolvers: ctx.request_resolvers,
             request_state: None,
         };
         let mut base = WrappedFieldBase {

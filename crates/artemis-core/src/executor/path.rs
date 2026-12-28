@@ -18,8 +18,7 @@ use crate::local_context::LocalContextTree;
 use crate::map::OrderedMap;
 use crate::resolver::{
     BorrowedPathSeg, BoxFuture, FieldEntry, FieldEntryKind, FieldResolver, OwnedFieldNodes,
-    RequestData, ResolvedLookup, ResolverRegistry, SavedPath, default_type_resolver,
-    resolve_stream_lookup,
+    RequestData, ResolvedLookup, ResolverRegistry, SavedPath, resolve_stream_lookup,
 };
 use crate::timeout::Cancellation;
 use crate::types::{FieldDef, ObjectType, Schema};
@@ -1084,22 +1083,17 @@ impl<'a> ExecCtx<'a> {
         }
     }
 
+    #[inline]
     pub(crate) fn resolve_abstract_type<'v>(
         &self,
         abstract_type: &str,
         value: &'v Value,
     ) -> Option<Cow<'v, str>> {
-        if let Some(req_reg) = self.request_resolvers
-            && let Some(tr) = req_reg.type_resolver(abstract_type)
-            && let Some(name) = tr.resolve_type(value, abstract_type, self.data)
-        {
-            return Some(Cow::Owned(name));
-        }
-        if let Some(tr) = self.schema.resolvers().type_resolver(abstract_type)
-            && let Some(name) = tr.resolve_type(value, abstract_type, self.data)
-        {
-            return Some(Cow::Owned(name));
-        }
-        default_type_resolver(value).map(Cow::Borrowed)
+        self.schema.resolvers().resolve_abstract_type(
+            self.request_resolvers,
+            abstract_type,
+            value,
+            self.data,
+        )
     }
 }
