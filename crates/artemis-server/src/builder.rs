@@ -25,7 +25,7 @@ use artemis_core::{CACHE_CONTROL_DIRECTIVE_SDL, CacheControlInstrumentation};
 use artemis_dataloader::BatchLoader;
 #[cfg(doc)]
 use artemis_dataloader::DataLoader;
-use artemis_federation::{EntityResolver, FederatedTracingOptions};
+use artemis_federation::{EntityResolver, FederatedTracingOptions, FederationValidationOptions};
 use artemis_parser::{self as ast, OperationType};
 
 #[cfg(doc)]
@@ -639,6 +639,7 @@ pub struct ServerBuilder {
     introspection: IntrospectionSetting,
     incremental_delivery: bool,
     schema_validation_options: SchemaValidationOptions,
+    federation_validation_options: FederationValidationOptions,
     timeout: Option<Duration>,
     timer: Option<Arc<dyn Timer>>,
 }
@@ -796,6 +797,26 @@ impl ServerBuilder {
     /// [`SchemaValidationOptions::default`]).
     pub fn schema_validation_options(mut self, options: SchemaValidationOptions) -> Self {
         self.schema_validation_options = options;
+        self
+    }
+
+    /// Configure Apollo Federation validation options for federated schemas
+    /// (default: strict Federation v2 validation via
+    /// [`FederationValidationOptions::default`]).
+    pub fn federation_validation_options(mut self, options: FederationValidationOptions) -> Self {
+        self.federation_validation_options = options;
+        self
+    }
+
+    /// Convenience setter for
+    /// [`FederationValidationOptions::allow_nested_external_requires`].
+    ///
+    /// When `true`, `@requires(fields: ...)` may traverse non-`@external`,
+    /// non-`@key` composite fields as long as every selected leaf reaches an
+    /// `@external` field (or type) along the path (default: `false`).
+    pub fn allow_nested_external_requires(mut self, allow: bool) -> Self {
+        self.federation_validation_options
+            .allow_nested_external_requires = allow;
         self
     }
 
