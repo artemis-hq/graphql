@@ -707,9 +707,21 @@ const fn string_stops(w: u64) -> u64 {
 /// string content ([`stops_string`]), or `bytes.len()`.
 #[inline]
 fn scan_string(bytes: &[u8], i: usize) -> usize {
+    /// How much is scanned inline before calling the AVX2 kernel. `bytes`
+    /// is the rest of the document, not of the string, so its length says
+    /// nothing about the run's: most keys and values end within this probe
+    /// and never pay for the call, which cannot be inlined.
     #[cfg(target_arch = "x86_64")]
-    if bytes.len().saturating_sub(i) >= 32 {
-        return avx2::scan_string(bytes, i);
+    const PROBE: usize = 16;
+
+    #[cfg(target_arch = "x86_64")]
+    if bytes.len().saturating_sub(i) >= PROBE + avx2::WIDTH {
+        let probed = i + PROBE;
+        let end = scan_string_swar(&bytes[..probed], i);
+        if end < probed {
+            return end;
+        }
+        return avx2::scan_string(bytes, probed);
     }
     scan_string_swar(bytes, i)
 }
@@ -744,36 +756,36 @@ mod avx2 {
 
     use super::scan_string_swar;
 
+    /// Bytes per vector.
+    pub(super) const WIDTH: usize = size_of::<__m256i>();
+
+    /// [`scan_string_avx2`] where the CPU has AVX2, else
+    /// [`scan_string_swar`]. The check is a constant when AVX2 is enabled at
+    /// compile time, and a cached load otherwise.
     #[inline]
     pub(super) fn scan_string(bytes: &[u8], i: usize) -> usize {
-        #[cfg(target_feature = "avx2")]
-        {
-            // SAFETY: AVX2 is enabled at compile time.
+        if std::arch::is_x86_feature_detected!("avx2") {
+            // SAFETY: the CPU supports AVX2, as just checked.
             unsafe { scan_string_avx2(bytes, i) }
-        }
-        #[cfg(not(target_feature = "avx2"))]
-        {
-            if std::arch::is_x86_feature_detected!("avx2") {
-                // SAFETY: AVX2 support was verified by the runtime check above.
-                unsafe { scan_string_avx2(bytes, i) }
-            } else {
-                scan_string_swar(bytes, i)
-            }
+        } else {
+            scan_string_swar(bytes, i)
         }
     }
 
+    /// [`scan_string_swar`], 32 bytes at a time. Safe but for needing AVX2:
+    /// any `bytes` and `i` will do.
     #[target_feature(enable = "avx2")]
-    pub(super) unsafe fn scan_string_avx2(bytes: &[u8], mut i: usize) -> usize {
+    pub(super) fn scan_string_avx2(bytes: &[u8], mut i: usize) -> usize {
         let Some(tail) = bytes.get(i..) else {
             return i;
         };
-        let (chunks, _) = tail.as_chunks::<32>();
+        let (chunks, _) = tail.as_chunks::<WIDTH>();
         let ctrl_max = _mm256_set1_epi8(0x1F);
         let quote = _mm256_set1_epi8(b'"'.cast_signed());
         let backslash = _mm256_set1_epi8(b'\\'.cast_signed());
 
         for chunk in chunks {
-            // SAFETY: `chunk` is `&[u8; 32]`, so 32 bytes are valid for an
+            // SAFETY: `chunk` is `&[u8; WIDTH]`, so 32 bytes are valid for an
             // unaligned 256-bit load (`_mm256_loadu_si256` has no alignment
             // requirement).
             #[allow(clippy::cast_ptr_alignment)]
@@ -786,7 +798,7 @@ mod avx2 {
             if mask != 0 {
                 return i + mask.trailing_zeros() as usize;
             }
-            i += 32;
+            i += WIDTH;
         }
 
         scan_string_swar(bytes, i)
@@ -1155,6 +1167,15 @@ mod tests {
                     }
                     buf[at] = fill;
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn string_scan_past_the_end_stays_put() {
+        for len in [0, 1, 31, 32, 64] {
+            for past in [1, 8, 32, 100] {
+                assert_scan_eq(&vec![b'"'; len], len + past, len + past);
             }
         }
     }
