@@ -9,8 +9,8 @@ written in this repository: the parser, the executor, the dataloader,
 federation, the server framework and the axum transport. It plays the role
 that graphql-java, java-dataloader, federation-jvm and DGS play on the JVM.
 
-> **Status:** release candidate (`0.1.0-rc.1` on crates.io).
-> The API can still change before `0.1.0`. See
+> **Status:** `0.1.0` on crates.io (`0.x`: breaking API changes may still
+> occur in minor releases). See
 > [known limitations and what is unverified](docs/known-limitations.md)
 > before relying on it.
 
@@ -65,14 +65,14 @@ Add the Artemis crates from crates.io:
 
 ```toml
 [dependencies]
-artemis-server = "0.1.0-rc.1"
-artemis-schema-first = "0.1.0-rc.1"
-artemis-axum = "0.1.0-rc.1"
+artemis-server = "0.1.0"
+artemis-schema-first = "0.1.0"
+artemis-axum = "0.1.0"
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 
 [dev-dependencies]
-artemis-test = "0.1.0-rc.1"
+artemis-test = "0.1.0"
 ```
 
 A schema, a typed domain struct, its resolver, and a test:
