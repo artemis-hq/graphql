@@ -32,6 +32,15 @@
 \*       * Recycling during TLS teardown drops instead of touching SPARE_SCOPE.
 \*   - run_scoped structurally drops the execution future (exec.dispatcher)
 \*     BEFORE ScopeOwner::finish checks Arc::get_mut uniqueness and unusedness.
+\*   - Per-request `Request::loader_registry` fallback (`loader_of` /
+\*     `named_loader_of` in `src/context.rs`): only consulted on a miss from
+\*     the server's `RequestScope` (unregistered loader or `DecideLookup =
+\*     "Missing"`). It reads solely from the current request's `RequestData`
+\*     (never `SCOPE_TLS`, never recycled into `SPARE_SCOPE`, and never shared
+\*     across servers), and `Request::loader_registry` pairs insertion into
+\*     `RequestData` with `LoaderRegistryDispatcher` on `Request::dispatcher`
+\*     (composed via `CompositeDispatcher.tla`), so all `RequestScope` safety
+\*     invariants below remain unchanged.
 EXTENDS Naturals, FiniteSets
 
 Scopes == {1, 2}

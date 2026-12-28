@@ -276,14 +276,29 @@ impl Request {
     ///
     /// This inserts `registry` into [`Request::data`] (keyed by
     /// `LoaderRegistry`, readable via `ctx.data::<LoaderRegistry>()` /
-    /// `ctx.data_arc::<LoaderRegistry>()`) **and** attaches it via
-    /// [`Request::dispatcher`] (composing with any previously attached
-    /// dispatcher or server-registered loaders via
+    /// `ctx.data_arc::<LoaderRegistry>()` **and** resolved automatically by
+    /// [`crate::Ctx::loader`], [`crate::Ctx::loader_named`],
+    /// [`crate::EntityCtx::loader`], and [`crate::EntityCtx::loader_named`])
+    /// **and** attaches it via [`Request::dispatcher`] (composing with any
+    /// previously attached dispatcher or server-registered loaders via
     /// [`crate::CompositeDispatcher`]; assigning directly to the public
     /// `dispatcher` field replaces or clears it).
     ///
+    /// # Precedence and manual `Request::data` insertion
+    ///
+    /// - When the same loader type `L` (or `(name, L)` pair) is registered on
+    ///   both [`ServerBuilder`] and `Request::loader_registry`, the
+    ///   server-registered loader takes precedence.
+    /// - Always use `Request::loader_registry` rather than inserting a
+    ///   `LoaderRegistry` into [`Request::data`] manually (via
+    ///   [`Request::data`] or [`Request::data_arc`]): manual insertion makes
+    ///   the registry visible to `Ctx::loader` / `Ctx::loader_named` without
+    ///   attaching a dispatcher, so queued loads will not be dispatched by the
+    ///   executor unless you also attach a matching [`Request::dispatcher`].
+    ///
     /// Request data holds one value per type: attaching a second registry
-    /// makes `ctx.data::<LoaderRegistry>()` return the second, while the first
+    /// makes `ctx.data::<LoaderRegistry>()` (and `Ctx::loader` /
+    /// `Ctx::loader_named` fallback lookups) see the second, while the first
     /// is still dispatched for loaders already taken from it. In a
     /// subscription the registry, caches included, is shared by every event
     /// (see [`Server::subscribe`]); register loaders on the
