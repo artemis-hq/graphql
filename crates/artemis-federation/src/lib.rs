@@ -75,7 +75,7 @@ pub use entity::{
     SyncScopedEntityResolver, coerce_any,
 };
 pub use error::{Diagnostic, DiagnosticCode, FederationError};
-pub use field_set::{FieldSet, FieldSetSelection, FieldSetUsage};
+pub use field_set::{FederationValidationOptions, FieldSet, FieldSetSelection, FieldSetUsage};
 pub use link::{
     Link, LinkImport, LinkPurpose, LinkUrl, Links, Version, auto_import_federation_directives,
     collect_applied_directives, merge_federation_links, merge_federation_links_in_documents,

@@ -1156,3 +1156,388 @@ fn nested_requires_combines_multiple_keys_and_recursive_types() {
         ]
     );
 }
+
+fn protection_non_key_requires_sdl() -> String {
+    format!(
+        "{FED}
+        type Query {{ protection: Protection }}
+        type Pricing {{ amount: Int! }}
+        type Protection @key(fields: \"serviceId\") {{
+          serviceId: ID!
+          listingVariant: ListingVariant
+          pricing: Pricing @requires(fields: \"listingVariant {{ listing {{ primaryClass {{ classId }} }} }}\")
+        }}
+        type ListingVariant @key(fields: \"id\", resolvable: false) {{
+          id: ID!
+          listing: Listing @external
+        }}
+        type Listing {{
+          primaryClass: ProductClass @external
+        }}
+        type ProductClass {{
+          classId: Int! @external
+        }}"
+    )
+}
+
+#[test]
+fn nested_external_requires_strict_default_and_opt_in() {
+    use artemis_federation::FederationValidationOptions;
+
+    let sdl = protection_non_key_requires_sdl();
+
+    // Default (strict) mode rejects non-@key, non-@external root field in @requires.
+    let err = SubgraphBuilder::new().add_sdl(&sdl).build().unwrap_err();
+    let found: Vec<_> = err.diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(found, [DiagnosticCode::RequiresFieldsMissingExternal]);
+    assert!(
+        err.diagnostics[0]
+            .message
+            .contains("Protection.listingVariant"),
+        "{}",
+        err.diagnostics[0].message
+    );
+
+    // Explicit default options remain strict.
+    let err = SubgraphBuilder::new()
+        .add_sdl(&sdl)
+        .federation_validation_options(FederationValidationOptions::default())
+        .build()
+        .unwrap_err();
+    assert!(err.has(DiagnosticCode::RequiresFieldsMissingExternal));
+
+    // Opt-in via convenience setter accepts traversal through non-@key composite.
+    SubgraphBuilder::new()
+        .add_sdl(&sdl)
+        .allow_nested_external_requires(true)
+        .build()
+        .expect("opt-in should accept non-key composite traversing to @external");
+
+    // Opt-in via options struct also succeeds.
+    SubgraphBuilder::new()
+        .add_sdl(&sdl)
+        .federation_validation_options(
+            FederationValidationOptions::new().allow_nested_external_requires(true),
+        )
+        .build()
+        .expect("options struct should accept non-key composite traversing to @external");
+
+    // Works when only the deepest leaf carries @external (intermediate composites are local).
+    let leaf_only_external = sdl
+        .replace("listing: Listing @external", "listing: Listing")
+        .replace(
+            "primaryClass: ProductClass @external",
+            "primaryClass: ProductClass",
+        );
+    assert_eq!(
+        codes(&leaf_only_external),
+        [DiagnosticCode::RequiresFieldsMissingExternal]
+    );
+    SubgraphBuilder::new()
+        .add_sdl(&leaf_only_external)
+        .allow_nested_external_requires(true)
+        .build()
+        .expect("deepest @external leaf should satisfy nested traversal");
+
+    // Works when an enclosing composite object type itself is marked @external.
+    let external_type = format!(
+        "{FED}
+        type Query {{ protection: Protection }}
+        type Pricing {{ amount: Int! }}
+        type Protection @key(fields: \"serviceId\") {{
+          serviceId: ID!
+          listingVariant: ListingVariant
+          pricing: Pricing @requires(fields: \"listingVariant {{ listing {{ primaryClass {{ classId }} }} }}\")
+        }}
+        type ListingVariant @key(fields: \"id\", resolvable: false) {{
+          id: ID!
+          listing: Listing
+        }}
+        type Listing {{
+          primaryClass: ProductClass
+        }}
+        type ProductClass @external {{
+          classId: Int!
+        }}"
+    );
+    assert_eq!(
+        codes(&external_type),
+        [DiagnosticCode::RequiresFieldsMissingExternal]
+    );
+    SubgraphBuilder::new()
+        .add_sdl(&external_type)
+        .allow_nested_external_requires(true)
+        .build()
+        .expect("enclosing @external object type should satisfy nested traversal");
+}
+
+#[test]
+fn nested_external_requires_multi_branch_and_typename_only() {
+    let make_sdl = |requires: &str| {
+        format!(
+            "{FED}
+            type Query {{ protection: Protection }}
+            type Pricing {{ amount: Int! }}
+            type Protection @key(fields: \"serviceId\") {{
+              serviceId: ID!
+              listingVariant: ListingVariant
+              pricing: Pricing @requires(fields: \"{requires}\")
+            }}
+            type ListingVariant @key(fields: \"id\", resolvable: false) {{
+              id: ID!
+              listing: Listing
+            }}
+            type Listing {{
+              sku: String!
+              primaryClass: ProductClass
+              secondaryClass: SecondaryClass
+            }}
+            type ProductClass {{
+              classId: Int! @external
+              localTag: String
+            }}
+            type SecondaryClass {{
+              code: String! @external
+              localNote: String
+            }}"
+        )
+    };
+
+    // Multi-branch selection where every branch reaches an @external field succeeds.
+    SubgraphBuilder::new()
+        .add_sdl(&make_sdl(
+            "listingVariant { __typename listing { primaryClass { classId } secondaryClass { code } } }",
+        ))
+        .allow_nested_external_requires(true)
+        .build()
+        .expect("multi-branch selection with all @external leaves should succeed");
+
+    // One branch reaching a non-@external leaf fails on the offending leaf.
+    let err = SubgraphBuilder::new()
+        .add_sdl(&make_sdl(
+            "listingVariant { listing { primaryClass { classId } secondaryClass { localNote } } }",
+        ))
+        .allow_nested_external_requires(true)
+        .build()
+        .unwrap_err();
+    let found: Vec<_> = err.diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(found, [DiagnosticCode::RequiresFieldsMissingExternal]);
+    let (_, detail) = err.diagnostics[0]
+        .message
+        .split_once("): ")
+        .expect("diagnostic detail");
+    assert!(detail.contains("SecondaryClass.localNote"), "{detail}");
+    assert!(!detail.contains("classId"), "{detail}");
+
+    // Intermediate sibling non-@external leaf fails on that leaf while valid branch passes.
+    let err = SubgraphBuilder::new()
+        .add_sdl(&make_sdl(
+            "listingVariant { id listing { primaryClass { classId } } }",
+        ))
+        .allow_nested_external_requires(true)
+        .build()
+        .unwrap_err();
+    let found: Vec<_> = err.diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(found, [DiagnosticCode::RequiresFieldsMissingExternal]);
+    assert!(
+        err.diagnostics[0].message.contains("ListingVariant.id"),
+        "{}",
+        err.diagnostics[0].message
+    );
+
+    // Selecting only `{ __typename }` on a non-@external composite is still rejected.
+    for (requires, expected_field) in [
+        ("listingVariant { __typename }", "Protection.listingVariant"),
+        (
+            "listingVariant { ... on ListingVariant { __typename } }",
+            "Protection.listingVariant",
+        ),
+        (
+            "listingVariant { listing { __typename } }",
+            "ListingVariant.listing",
+        ),
+    ] {
+        let err = SubgraphBuilder::new()
+            .add_sdl(&make_sdl(requires))
+            .allow_nested_external_requires(true)
+            .build()
+            .unwrap_err();
+        let found: Vec<_> = err.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(
+            found,
+            [DiagnosticCode::RequiresFieldsMissingExternal],
+            "{requires}"
+        );
+        assert!(
+            err.diagnostics[0]
+                .message
+                .contains(&format!("field \"{expected_field}\"")),
+            "{}",
+            err.diagnostics[0].message
+        );
+    }
+}
+
+#[test]
+fn nested_external_requires_inline_fragments_and_provides_unchanged() {
+    let make_sdl = |requires: &str| {
+        format!(
+            "{FED}
+            type Query {{ protection: Protection }}
+            interface Variant {{ id: ID! }}
+            type Details {{
+              extCode: String! @external
+              localCode: String!
+            }}
+            type SubVariant implements Variant {{
+              id: ID!
+              externalField: String! @external
+              localLeaf: String!
+              details: Details
+            }}
+            type OtherVariant implements Variant {{
+              id: ID!
+              otherExternal: Int! @external
+            }}
+            union VariantUnion = SubVariant | OtherVariant
+            type Protection @key(fields: \"serviceId\") {{
+              serviceId: ID!
+              variant: Variant
+              variantUnion: VariantUnion
+              pricing: String @requires(fields: \"{requires}\")
+            }}"
+        )
+    };
+
+    // Valid inline fragments through interface and union non-@key composites.
+    for requires in [
+        "variant { ... on SubVariant { externalField } }",
+        "variant { ... on SubVariant { externalField } ... on OtherVariant { otherExternal } }",
+        "variant { ... on SubVariant { details { extCode } } }",
+        "variantUnion { ... on SubVariant { externalField } ... on OtherVariant { otherExternal } }",
+        "variantUnion { ... on SubVariant { details { extCode } } }",
+    ] {
+        SubgraphBuilder::new()
+            .add_sdl(&make_sdl(requires))
+            .allow_nested_external_requires(true)
+            .build()
+            .unwrap_or_else(|e| panic!("{requires} should succeed: {e}"));
+    }
+
+    // Inline fragments reaching non-@external leaves still fail on the offending leaf.
+    for (requires, expected_field) in [
+        (
+            "variant { ... on SubVariant { localLeaf } }",
+            "SubVariant.localLeaf",
+        ),
+        (
+            "variant { ... on SubVariant { externalField localLeaf } }",
+            "SubVariant.localLeaf",
+        ),
+        (
+            "variant { ... on SubVariant { details { localCode } } }",
+            "Details.localCode",
+        ),
+        (
+            "variantUnion { ... on SubVariant { localLeaf } }",
+            "SubVariant.localLeaf",
+        ),
+    ] {
+        let err = SubgraphBuilder::new()
+            .add_sdl(&make_sdl(requires))
+            .allow_nested_external_requires(true)
+            .build()
+            .unwrap_err();
+        let found: Vec<_> = err.diagnostics.iter().map(|d| d.code).collect();
+        assert_eq!(
+            found,
+            [DiagnosticCode::RequiresFieldsMissingExternal],
+            "{requires}"
+        );
+        assert!(
+            err.diagnostics[0]
+                .message
+                .contains(&format!("field \"{expected_field}\"")),
+            "{}",
+            err.diagnostics[0].message
+        );
+    }
+
+    // `@provides` depth-0 `@external` validation is NOT relaxed.
+    let provides_sdl = format!(
+        "{FED}
+        type Query {{ t: T }}
+        type Sub {{ extLeaf: String @external }}
+        type U @key(fields: \"id\") {{ id: ID! sub: Sub }}
+        type T @key(fields: \"id\") {{
+          id: ID!
+          owner: U @provides(fields: \"sub {{ extLeaf }}\")
+        }}"
+    );
+    let err = SubgraphBuilder::new()
+        .add_sdl(&provides_sdl)
+        .allow_nested_external_requires(true)
+        .build()
+        .unwrap_err();
+    let found: Vec<_> = err.diagnostics.iter().map(|d| d.code).collect();
+    assert_eq!(found, [DiagnosticCode::ProvidesFieldsMissingExternal]);
+}
+
+#[test]
+fn nested_external_requires_mixes_with_composite_key_paths() {
+    let make_sdl = |requires: &str| {
+        format!(
+            "{FED}
+            type Query {{ protection: Protection }}
+            type Protection @key(fields: \"variant {{ id }}\") {{
+              variant: Variant
+              pricing: String @requires(fields: \"{requires}\")
+            }}
+            type Variant {{ id: ID! listing: Listing }}
+            type Listing @key(fields: \"meta {{ id }}\") {{
+              meta: Meta
+              code: String @external
+            }}
+            type Meta {{ id: ID! ext: String @external local: String }}"
+        )
+    };
+    let relaxed = |requires: &str| {
+        SubgraphBuilder::new()
+            .add_sdl(&make_sdl(requires))
+            .allow_nested_external_requires(true)
+            .build()
+    };
+
+    // `variant` follows a composite `@key`, `listing` does not, and `meta`
+    // follows the `@key` of the entity reached through `listing`.
+    for requires in [
+        "variant { listing { code } }",
+        "variant { listing { meta { ext } } }",
+    ] {
+        assert_eq!(
+            codes(&make_sdl(requires)),
+            [DiagnosticCode::RequiresFieldsMissingExternal],
+            "{requires}"
+        );
+        relaxed(requires).unwrap_or_else(|e| panic!("{requires} should succeed: {e}"));
+    }
+
+    // Local leaves and unknown fields below the relaxed path are still reported.
+    for (requires, code, detail) in [
+        (
+            "variant { listing { meta { local } } }",
+            DiagnosticCode::RequiresFieldsMissingExternal,
+            "field \"Meta.local\"",
+        ),
+        (
+            "variant { listing { nope } }",
+            DiagnosticCode::RequiresInvalidFields,
+            "Cannot query field \"nope\" on type \"Listing\"",
+        ),
+    ] {
+        let err = relaxed(requires).unwrap_err();
+        assert_eq!(err.diagnostics.len(), 1, "{requires}: {err}");
+        assert_eq!(err.diagnostics[0].code, code, "{requires}");
+        assert!(err.diagnostics[0].message.contains(detail), "{err}");
+    }
+}

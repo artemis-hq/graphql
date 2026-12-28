@@ -24,8 +24,12 @@ repository rather than run as published. Read them with this page in mind.
   through `artemis-axum`. They have not been run against a real Apollo Router,
   Apollo Studio, or a live OTLP collector.
 - **Composition-only rules are out of scope.** `@external` is enforced only
-  on top-level `@requires` / `@provides` fields, and only in Federation 2
-  (#16).
+  in Federation 2 (#16). `@provides` checks its top-level fields. `@requires`
+  checks each path until it reaches an `@external` field, and by default may
+  pass through a field that is not `@external` only along a composite `@key`.
+  `ServerBuilder::allow_nested_external_requires(true)` lets it pass through
+  any composite field, as long as every selected leaf is `@external` or below
+  an `@external` field.
 - **Router behaviour with `@defer`** in subgraph responses comes from memory
   of Apollo Router's documentation. It was not verified against a source
   (#39).

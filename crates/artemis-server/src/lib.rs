@@ -170,8 +170,8 @@ pub use artemis_dataloader::LoaderRegistry;
 pub use artemis_federation::{
     FEDERATED_TRACING_EXTENSION_KEY, FEDERATED_TRACING_HEADER_NAME, FEDERATED_TRACING_HEADER_VALUE,
     FederatedTracingErrorPolicy, FederatedTracingInstrumentation, FederatedTracingOptions,
-    FederatedTracingRequest, Ftv1DecodeError, Ftv1Error, Ftv1Location, Ftv1Node, Ftv1NodeId,
-    Ftv1Timestamp, Ftv1Trace, Representation, decode_ftv1, decode_ftv1_bytes,
+    FederatedTracingRequest, FederationValidationOptions, Ftv1DecodeError, Ftv1Error, Ftv1Location,
+    Ftv1Node, Ftv1NodeId, Ftv1Timestamp, Ftv1Trace, Representation, decode_ftv1, decode_ftv1_bytes,
 };
 pub use builder::{FederationMode, FilteredRequirements, Requirements, ServerBuilder};
 pub use composite::CompositeDispatcher;
