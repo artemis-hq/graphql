@@ -550,8 +550,10 @@ impl ServerBuilder {
     ///
     /// Explicit per-type registrations always take precedence over the default
     /// type resolver; returning `None` falls back to the built-in `__typename`
-    /// / [`artemis_core::TypedObject::type_name`] lookup. Registering more than
-    /// one default fails [`ServerBuilder::build`] with
+    /// / [`artemis_core::TypedObject::type_name`] lookup. In federated
+    /// subgraphs, the synthetic `_Entity` union is exempt unless an explicit
+    /// per-type `"_Entity"` resolver is registered. Registering more than one
+    /// default fails [`ServerBuilder::build`] with
     /// [`DiagnosticCode::DuplicateTypeResolver`].
     pub fn default_type_resolver<F>(self, f: F) -> Self
     where
@@ -566,8 +568,10 @@ impl ServerBuilder {
     ///
     /// Explicit per-type registrations always take precedence over the default
     /// type resolver; returning `None` falls back to the built-in `__typename`
-    /// / [`artemis_core::TypedObject::type_name`] lookup. Registering more than
-    /// one default fails [`ServerBuilder::build`] with
+    /// / [`artemis_core::TypedObject::type_name`] lookup. In federated
+    /// subgraphs, the synthetic `_Entity` union is exempt unless an explicit
+    /// per-type `"_Entity"` resolver is registered. Registering more than one
+    /// default fails [`ServerBuilder::build`] with
     /// [`DiagnosticCode::DuplicateTypeResolver`].
     pub fn default_type_resolver_impl(mut self, resolver: impl TypeResolver + 'static) -> Self {
         self.default_type_resolvers

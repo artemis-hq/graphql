@@ -1,6 +1,7 @@
 //! [`SubgraphBuilder`] and [`Subgraph`]: building an executable federated
 //! subgraph schema from SDL, resolvers, and entity resolvers.
 
+use std::borrow::Cow;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -194,6 +195,11 @@ impl SubgraphBuilder {
     /// Register a fallback closure as the default [`TypeResolver`] used for any
     /// interface or union without an explicit per-type resolver (or whose
     /// per-type resolver returns `None`).
+    ///
+    /// Federation's synthetic `_Entity` union is exempt: unless an explicit
+    /// per-type `"_Entity"` resolver is registered, `_entities` always resolves
+    /// concrete entity types via `__typename` /
+    /// [`TypedObject::type_name`](artemis_core::TypedObject::type_name).
     pub fn default_type_resolver<F>(self, f: F) -> Self
     where
         F: Fn(&Value, &str, &RequestData) -> Option<String> + Send + Sync + 'static,
@@ -204,6 +210,11 @@ impl SubgraphBuilder {
     /// Register a fallback [`TypeResolver`] used for any interface or union
     /// without an explicit per-type resolver (or whose per-type resolver
     /// returns `None`).
+    ///
+    /// Federation's synthetic `_Entity` union is exempt: unless an explicit
+    /// per-type `"_Entity"` resolver is registered, `_entities` always resolves
+    /// concrete entity types via `__typename` /
+    /// [`TypedObject::type_name`](artemis_core::TypedObject::type_name).
     pub fn default_type_resolver_impl(self, resolver: impl TypeResolver + 'static) -> Self {
         self.map_schema_builder(|b| b.default_type_resolver_impl(resolver))
     }
@@ -339,35 +350,12 @@ impl SubgraphBuilder {
         let sdl = Arc::new(transformed.sdl);
 
         let mut diagnostics = Vec::new();
-        for type_name in self.entity_resolvers.type_names() {
-            match metadata.entity(type_name) {
-                Some(e) if e.is_resolvable() => {}
-                Some(_) => diagnostics.push(Diagnostic::new(
-                    DiagnosticCode::UnknownEntityType,
-                    format!(
-                        "An entity resolver is registered for \"{type_name}\", but all of its \
-                         keys are resolvable: false"
-                    ),
-                )),
-                None => diagnostics.push(Diagnostic::new(
-                    DiagnosticCode::UnknownEntityType,
-                    format!(
-                        "An entity resolver is registered for \"{type_name}\", which is not an \
-                         entity type (no @key) in this subgraph"
-                    ),
-                )),
-            }
-        }
-        if self.require_entity_resolvers {
-            for e in metadata.entities.values() {
-                if e.is_resolvable() && self.entity_resolvers.get(&e.name).is_none() {
-                    diagnostics.push(Diagnostic::new(
-                        DiagnosticCode::MissingEntityResolver,
-                        format!("Entity type \"{}\" has no entity resolver", e.name),
-                    ));
-                }
-            }
-        }
+        Self::check_entity_resolvers(
+            &self.entity_resolvers,
+            self.require_entity_resolvers,
+            &metadata,
+            &mut diagnostics,
+        );
 
         if metadata.spec.is_v2() {
             let before = diagnostics.len();
@@ -398,6 +386,12 @@ impl SubgraphBuilder {
                     metadata: Arc::clone(&metadata),
                 },
             );
+            // Exempt federation's synthetic `_Entity` union from schema-wide
+            // and request-wide `default_type_resolver` fallbacks unless the
+            // caller explicitly registered a per-type `_Entity` resolver.
+            if !builder.has_type_resolver("_Entity") {
+                builder = builder.type_resolver_impl("_Entity", EntityUnionTypeResolver);
+            }
         }
         let schema = match builder.build() {
             Ok(schema) => schema,
@@ -420,6 +414,74 @@ impl SubgraphBuilder {
             sdl,
             metadata,
         })
+    }
+
+    fn check_entity_resolvers(
+        entity_resolvers: &EntityResolverRegistry,
+        require_entity_resolvers: bool,
+        metadata: &SubgraphMetadata,
+        diagnostics: &mut Vec<Diagnostic>,
+    ) {
+        for type_name in entity_resolvers.type_names() {
+            match metadata.entity(type_name) {
+                Some(e) if e.is_resolvable() => {}
+                Some(_) => diagnostics.push(Diagnostic::new(
+                    DiagnosticCode::UnknownEntityType,
+                    format!(
+                        "An entity resolver is registered for \"{type_name}\", but all of its \
+                         keys are resolvable: false"
+                    ),
+                )),
+                None => diagnostics.push(Diagnostic::new(
+                    DiagnosticCode::UnknownEntityType,
+                    format!(
+                        "An entity resolver is registered for \"{type_name}\", which is not an \
+                         entity type (no @key) in this subgraph"
+                    ),
+                )),
+            }
+        }
+        if require_entity_resolvers {
+            for e in metadata.entities.values() {
+                if e.is_resolvable() && entity_resolvers.get(&e.name).is_none() {
+                    diagnostics.push(Diagnostic::new(
+                        DiagnosticCode::MissingEntityResolver,
+                        format!("Entity type \"{}\" has no entity resolver", e.name),
+                    ));
+                }
+            }
+        }
+    }
+}
+
+/// Built-in [`TypeResolver`] for Apollo Federation's synthetic `_Entity` union.
+///
+/// Always resolves via [`artemis_core::default_type_resolver`] (`__typename` /
+/// [`TypedObject::type_name`](artemis_core::TypedObject::type_name)) without
+/// allocating, preventing a schema-wide or request-wide `default_type_resolver`
+/// inspecting domain discriminator fields (such as `"kind"`) from hijacking
+/// `_entities` resolution.
+struct EntityUnionTypeResolver;
+
+impl TypeResolver for EntityUnionTypeResolver {
+    #[inline]
+    fn resolve_type(
+        &self,
+        value: &Value,
+        _abstract_type: &str,
+        _data: &RequestData,
+    ) -> Option<String> {
+        artemis_core::default_type_resolver(value).map(str::to_owned)
+    }
+
+    #[inline]
+    fn resolve_type_cow<'v>(
+        &self,
+        value: &'v Value,
+        _abstract_type: &str,
+        _data: &RequestData,
+    ) -> Option<Cow<'v, str>> {
+        artemis_core::default_type_resolver(value).map(Cow::Borrowed)
     }
 }
 
@@ -615,6 +677,112 @@ mod tests {
         assert_eq!(
             resp_impl.data.unwrap().to_json_string(),
             r#"{"node":{"__typename":"User","id":"1","name":"Ada"},"hit":{"__typename":"Post","title":"Hello"}}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn default_type_resolver_exempts_federation_entity_union() {
+        let sdl = r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            type Query { hit: Hit }
+            union Hit = Product | User
+            type Product @key(fields: "id") { id: ID! kind: String! }
+            type User @key(fields: "id") { id: ID! name: String! }
+        "#;
+
+        // Schema-level default type resolver reads `kind`, which on `Product`
+        // can collide with another entity name ("User") or a non-type domain
+        // value ("PHYSICAL"). `_entities` must still resolve as `Product` via
+        // `__typename`, while `Hit` continues using `default_type_resolver`.
+        let subgraph = SubgraphBuilder::new()
+            .add_sdl(sdl)
+            .sync_resolver("Query", "hit", |_| {
+                Ok(Value::object([
+                    ("kind", Value::from("User")),
+                    ("id", Value::from("u1")),
+                    ("name", Value::from("Ada")),
+                ]))
+            })
+            .sync_entity_resolver("Product", |_ctx, rep| {
+                let id = rep.get("id").and_then(Value::as_str).unwrap_or_default();
+                let kind = if id == "1" { "User" } else { "PHYSICAL" };
+                Ok(Value::object([
+                    ("id", Value::from(id)),
+                    ("kind", Value::from(kind)),
+                ]))
+            })
+            .default_type_resolver(|val, _, _| {
+                val.as_object()
+                    .and_then(|o| o.get("kind"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .build()
+            .expect("valid subgraph");
+
+        let query = r#"{
+            hit { __typename ... on User { name } }
+            _entities(representations: [
+                { __typename: "Product", id: "1" },
+                { __typename: "Product", id: "2" }
+            ]) {
+                __typename
+                ... on Product { id kind }
+            }
+        }"#;
+
+        // Schema-level default_type_resolver must not hijack `_Entity`.
+        let resp = execute(subgraph.schema(), ExecutionRequest::new(query)).await;
+        assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+        assert_eq!(
+            resp.data.unwrap().to_json_string(),
+            r#"{"hit":{"__typename":"User","name":"Ada"},"_entities":[{"__typename":"Product","id":"1","kind":"User"},{"__typename":"Product","id":"2","kind":"PHYSICAL"}]}"#
+        );
+
+        // Request-level default_type_resolver must also not hijack `_Entity`.
+        let mut req_resolvers = ResolverRegistry::new();
+        req_resolvers.register_default_type_resolver(|_, _, _| Some("User".to_owned()));
+        let req_resp = execute(
+            subgraph.schema(),
+            ExecutionRequest::new(query).resolvers(Arc::new(req_resolvers)),
+        )
+        .await;
+        assert!(req_resp.errors.is_empty(), "{:?}", req_resp.errors);
+        assert_eq!(
+            req_resp.data.unwrap().to_json_string(),
+            r#"{"hit":{"__typename":"User","name":"Ada"},"_entities":[{"__typename":"Product","id":"1","kind":"User"},{"__typename":"Product","id":"2","kind":"PHYSICAL"}]}"#
+        );
+
+        // An explicit per-type `_Entity` resolver still overrides the built-in
+        // `_Entity` resolver when a caller opts in explicitly.
+        let custom_entity_subgraph = SubgraphBuilder::new()
+            .add_sdl(sdl)
+            .sync_entity_resolver("Product", |_ctx, _rep| {
+                Ok(Value::object([
+                    ("id", Value::from("1")),
+                    ("name", Value::from("Overridden")),
+                ]))
+            })
+            .type_resolver_impl(
+                "_Entity",
+                artemis_core::FnTypeResolver(|_: &Value, _: &str, _: &RequestData| {
+                    Some("User".to_owned())
+                }),
+            )
+            .build()
+            .expect("valid subgraph");
+
+        let custom_resp = execute(
+            custom_entity_subgraph.schema(),
+            ExecutionRequest::new(
+                r#"{ _entities(representations: [{ __typename: "Product", id: "1" }]) { __typename ... on User { name } } }"#,
+            ),
+        )
+        .await;
+        assert!(custom_resp.errors.is_empty(), "{:?}", custom_resp.errors);
+        assert_eq!(
+            custom_resp.data.unwrap().to_json_string(),
+            r#"{"_entities":[{"__typename":"User","name":"Overridden"}]}"#
         );
     }
 }

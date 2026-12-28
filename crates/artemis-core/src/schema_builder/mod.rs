@@ -442,6 +442,13 @@ impl SchemaBuilder {
         self
     }
 
+    /// Return `true` if a per-type [`TypeResolver`] has been registered for
+    /// `abstract_type`.
+    #[inline]
+    pub fn has_type_resolver(&self, abstract_type: &str) -> bool {
+        self.resolvers.type_resolver(abstract_type).is_some()
+    }
+
     /// Register a fallback closure as the default [`TypeResolver`] used for any
     /// abstract type without a matching per-type resolver (or whose per-type
     /// resolver returns `None`).
