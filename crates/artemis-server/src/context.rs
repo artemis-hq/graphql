@@ -520,7 +520,10 @@ fn lookup_arc<T: Send + Sync + 'static>(data: &RequestData, app: &AppData) -> Op
 #[inline(never)]
 fn missing_data<T>() -> Error {
     let name = type_name::<T>();
-    if name.starts_with("alloc::sync::Arc<") || name.starts_with("std::sync::Arc<") {
+    let arc_prefix = type_name::<Arc<()>>()
+        .strip_suffix("()>")
+        .unwrap_or("alloc::sync::Arc<");
+    if name.starts_with(arc_prefix) && name.ends_with('>') {
         return Error::internal_message(format!(
             "no context value of type `{name}` was provided: values registered with \
              ServerBuilder::app_data / app_data_arc or Request::data / data_arc are keyed \
