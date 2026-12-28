@@ -45,7 +45,7 @@ use crate::server::BuiltSchema;
 use crate::subscription::IntoEvent;
 use crate::value::FromValue;
 
-use super::verify::{check_entity_key_against_metadata, check_entity_loader};
+use super::verify::{check_entity_key_against_metadata, check_entity_loader, is_federation_field};
 use super::{
     EntityFactory, EntityMake, EntityRegistration, FastHashMap, FastHashSet, FieldKind,
     FieldRegistration, InstallTypeResolver, LoaderEntityFactory, Make, MultiEntityRegistration,
@@ -207,12 +207,11 @@ impl<'a> SchemaWiringContext<'a> {
     /// [`property_field`](Self::property_field) /
     /// [`default_resolver`](Self::default_resolver) declaration (from static
     /// registrations, an earlier `wire_schema` callback, or federation's
-    /// built-in `_service` / `_entities` fields).
+    /// built-in `Query._service`, `Query._entities`, and `_Service.sdl` fields).
     #[inline]
     pub fn has_resolver(&self, type_name: &str, field_name: &str) -> bool {
         if self.is_federated()
-            && type_name == self.schema.query_type_name()
-            && matches!(field_name, "_service" | "_entities")
+            && is_federation_field(Some(self.schema.query_type_name()), type_name, field_name)
         {
             return true;
         }
@@ -1267,8 +1266,10 @@ pub(super) fn apply_schema_wirers(
                         &mut static_state.entities,
                         diags,
                     );
+                    // Covered even if invalid: its own diagnostic says what
+                    // is wrong, and "no entity resolver" would be untrue.
+                    coverage.entities.insert(reg.type_name.clone());
                     if valid {
-                        coverage.entities.insert(reg.type_name.clone());
                         wired_entities.push((reg.type_name, reg.make.make(shared)));
                     }
                 }
@@ -1284,8 +1285,8 @@ pub(super) fn apply_schema_wirers(
                             &mut static_state.entities,
                             diags,
                         );
+                        coverage.entities.insert(type_name.clone());
                         if valid {
-                            coverage.entities.insert(type_name.clone());
                             valid_names.push(type_name);
                         }
                     }
@@ -1446,10 +1447,7 @@ fn check_field_on_schema(
     diags: &mut Vec<Diagnostic>,
 ) -> bool {
     let coordinate = || format!("{type_name}.{field}");
-    if federated
-        && type_name == schema.query_type_name()
-        && matches!(field, "_service" | "_entities")
-    {
+    if federated && is_federation_field(Some(schema.query_type_name()), type_name, field) {
         diags.push(
             Diagnostic::new(
                 DiagnosticCode::ReservedField,

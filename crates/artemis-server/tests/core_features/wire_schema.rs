@@ -873,7 +873,8 @@ fn server_builder_transformed_subgraph_single_pass_with_wire_schema() {
         }
     "#;
 
-    let transformed = TransformedSubgraph::from_sdl(sdl).expect("valid federation SDL");
+    let parsed: Result<_, artemis_server::FederationError> = TransformedSubgraph::from_sdl(sdl);
+    let transformed = parsed.expect("valid federation SDL");
     // Caller can inspect SubgraphMetadata externally before building!
     assert!(transformed.metadata.entity("User").is_some());
 
@@ -961,4 +962,78 @@ fn server_builder_transformed_subgraph_rejects_conflicts_and_federation_off() {
         .build()
         .unwrap_err();
     assert!(err3.has(DiagnosticCode::FederationDisabled), "{err3}");
+}
+
+#[test]
+fn transformed_subgraph_service_sdl_declares_injected_cache_control() {
+    let sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        type Query { ok: Boolean! @cacheControl(maxAge: 60) }
+        type User @key(fields: "id") { id: ID! }
+    "#;
+    let build = |builder: artemis_server::ServerBuilder| {
+        builder
+            .cache_control(CacheControlOptions::new())
+            .query("ok", |_| Ok(true))
+            .entity_from_representation("User")
+            .build()
+            .expect("valid subgraph")
+    };
+    let from_sdl = build(Server::builder().sdl(sdl));
+    let transformed = TransformedSubgraph::from_sdl(sdl).expect("valid federation SDL");
+    let from_transformed = build(Server::builder().transformed_subgraph(transformed));
+
+    let served = from_transformed.service_sdl().unwrap();
+    assert!(served.contains("directive @cacheControl"), "{served}");
+    assert_eq!(from_sdl.service_sdl(), Some(served));
+}
+
+#[test]
+fn wired_entity_with_invalid_key_is_not_also_reported_missing() {
+    let sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        type Query { ok: Boolean! }
+        type User @key(fields: "id") { id: ID! }
+    "#;
+    let err = Server::builder()
+        .sdl(sdl)
+        .query("ok", |_| Ok(true))
+        .loader(UserLoader)
+        .wire_schema(|w| {
+            w.entity_loader::<UserLoader>("User", "wrongKey");
+        })
+        .build()
+        .unwrap_err();
+    assert!(err.has(DiagnosticCode::NotAnEntityKey), "{err}");
+    assert!(!err.has(DiagnosticCode::MissingEntityResolver), "{err}");
+}
+
+#[test]
+fn service_sdl_field_is_reserved() {
+    let sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        type Query { ok: Boolean! }
+    "#;
+
+    let err = Server::builder()
+        .sdl(sdl)
+        .query("ok", |_| Ok(true))
+        .wire_schema(|w| {
+            assert!(w.has_resolver("_Service", "sdl"));
+            w.sync_resolver("_Service", "sdl", |_| Ok("hijacked"));
+        })
+        .build()
+        .unwrap_err();
+    assert!(err.has(DiagnosticCode::ReservedField), "{err}");
+
+    // A pre-transformed document declares `_Service`, so static registrations
+    // can name it too.
+    let transformed = TransformedSubgraph::from_sdl(sdl).expect("valid federation SDL");
+    let err = Server::builder()
+        .transformed_subgraph(transformed)
+        .query("ok", |_| Ok(true))
+        .sync_resolver("_Service", "sdl", |_| Ok("hijacked"))
+        .build()
+        .unwrap_err();
+    assert!(err.has(DiagnosticCode::ReservedField), "{err}");
 }

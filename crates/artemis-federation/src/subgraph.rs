@@ -517,6 +517,11 @@ impl Subgraph {
     /// Replace the [`EntityResolverRegistry`] backing `Query._entities`.
     ///
     /// No-op when the subgraph has no resolvable entities (no `_Entity` union).
+    ///
+    /// Unlike [`SubgraphBuilder::build`], this does not check that every
+    /// registered name is a resolvable entity type, nor apply
+    /// [`SubgraphBuilder::require_entity_resolvers`]: check the names against
+    /// [`Self::metadata`] first.
     pub fn set_entity_resolvers(&mut self, registry: EntityResolverRegistry) {
         if self.metadata.has_entity_union() {
             self.schema.resolvers_mut().register_resolver_impl(

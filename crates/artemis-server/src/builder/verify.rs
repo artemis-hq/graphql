@@ -739,6 +739,17 @@ fn verify_mappers(
     mappers
 }
 
+/// `true` if `type_name.field` is served by the federation support of a
+/// subgraph whose query root is `query_root`: `_service` and `_entities` on
+/// the query root, and `_Service.sdl`.
+pub(super) fn is_federation_field(query_root: Option<&str>, type_name: &str, field: &str) -> bool {
+    match field {
+        "_service" | "_entities" => query_root == Some(type_name),
+        "sdl" => type_name == "_Service",
+        _ => false,
+    }
+}
+
 /// Verify that an entity resolver's referenced dataloader (if any) is
 /// registered with matching key/value types.
 pub(super) fn check_entity_loader(
@@ -850,8 +861,8 @@ impl<'a> Verifier<'a> {
             return true;
         }
         let coordinate = || format!("{type_name}.{field}");
-        let is_query = self.index.root(OperationType::Query) == Some(type_name);
-        if self.federated && is_query && matches!(field, "_service" | "_entities") {
+        let query_root = self.index.root(OperationType::Query);
+        if self.federated && is_federation_field(query_root, type_name, field) {
             self.diags.push(
                 Diagnostic::new(
                     DiagnosticCode::ReservedField,

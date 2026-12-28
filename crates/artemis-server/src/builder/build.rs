@@ -100,12 +100,14 @@ impl ServerBuilder {
         //     runs once the merged, validated `Schema` is built, before
         //     missing-registration requirements are finalized and before
         //     directive wirings wrap field resolvers. Zero cost when unused.
-        let wired_coverage = if has_schema_wirers && let Some(built_schema) = built.as_mut() {
+        let wired_coverage = if let Some(static_wiring) = masks.static_wiring
+            && let Some(built_schema) = built.as_mut()
+        {
             Some(super::wire::apply_schema_wirers(
                 std::mem::take(&mut self.schema_wirers),
                 built_schema,
                 &shared,
-                masks.static_wiring.unwrap_or_default(),
+                static_wiring,
                 static_entity_registry,
                 &mut diags,
             ))
@@ -250,7 +252,7 @@ impl ServerBuilder {
             && !fed_off
         {
             if self.cache_control.is_some() {
-                inject_cache_control_into_doc(&mut transformed.document);
+                inject_cache_control_into_transformed(&mut transformed);
             }
             let index = SchemaIndex::new(std::slice::from_ref(&transformed.document));
             let stage = advance(Stage::Loading, BuildEvent::PreTransformed);
@@ -816,10 +818,15 @@ fn inject_cache_control(docs: &mut Vec<ast::Document>) {
 }
 
 /// Inject the built-in `@cacheControl` directive into an already-transformed
-/// single [`ast::Document`].
-fn inject_cache_control_into_doc(doc: &mut ast::Document) {
-    if let Some(cc_doc) = build_cache_control_doc(std::slice::from_ref(doc)) {
-        doc.definitions.extend(cc_doc.definitions);
+/// subgraph: into its executable document and into the SDL `_service { sdl }`
+/// serves, which composition rejects if it applies an undeclared directive.
+fn inject_cache_control_into_transformed(transformed: &mut TransformedSubgraph) {
+    if let Some(cc_doc) = build_cache_control_doc(std::slice::from_ref(&transformed.document)) {
+        if !transformed.sdl.is_empty() {
+            transformed.sdl.push('\n');
+        }
+        transformed.sdl.push_str(&ast::print_document(&cc_doc));
+        transformed.document.definitions.extend(cc_doc.definitions);
     }
 }
 
