@@ -348,7 +348,9 @@ async fn a_ready_stream_does_not_starve_a_deferred_load() {
     let schema = SchemaBuilder::new()
         .add_sdl("type Query { user: User numbers: [Int] } type User { id: Int! bio: String! }")
         .incremental_delivery(true)
-        .sync_resolver("Query", "user", |_| Ok(Value::object([("id", Value::Int(1))])))
+        .sync_resolver("Query", "user", |_| {
+            Ok(Value::object([("id", Value::Int(1))]))
+        })
         .async_resolver("User", "bio", |ctx| {
             let reg = ctx.data_arc::<LoaderRegistry>().unwrap();
             async move {
@@ -359,9 +361,9 @@ async fn a_ready_stream_does_not_starve_a_deferred_load() {
         })
         // An endless async list whose items are always ready.
         .sync_list_stream("Query", "numbers", |_| {
-            Ok(artemis_core::incremental::item_stream(artemis_core::subscription::iter(
-                (0..).map(|i| Ok(Value::Int(i))),
-            )))
+            Ok(artemis_core::incremental::item_stream(
+                artemis_core::subscription::iter((0..).map(|i| Ok(Value::Int(i)))),
+            ))
         })
         .build()
         .unwrap();

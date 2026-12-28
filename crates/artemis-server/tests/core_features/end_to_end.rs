@@ -238,7 +238,10 @@ fn subgraph(db: &Arc<Db>) -> Server {
         .query("reviews", |ctx| {
             let first: usize = ctx.arg("first")?;
             let db = ctx.data::<Db>()?;
-            Ok(reviews_where(db, |_| true).into_iter().take(first).collect::<Vec<_>>())
+            Ok(reviews_where(db, |_| true)
+                .into_iter()
+                .take(first)
+                .collect::<Vec<_>>())
         })
         .query("me", |ctx| {
             let viewer = ctx.data_opt::<Viewer>().map(|v| v.0);
@@ -255,14 +258,29 @@ fn subgraph(db: &Arc<Db>) -> Server {
             let viewer = ctx
                 .data_opt::<Viewer>()
                 .ok_or_else(|| Error::new("Not signed in").with_code(codes::UNAUTHENTICATED))?;
-            let input = ctx.arg_value("input").and_then(Value::as_object).cloned().unwrap_or_default();
+            let input = ctx
+                .arg_value("input")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
             let db = ctx.data::<Db>()?;
             let row = ReviewRow {
                 id: i64::try_from(db.next_id.fetch_add(1, Ordering::SeqCst))?,
                 author: viewer.0,
-                product: input.get("productUpc").and_then(Value::as_str).unwrap_or_default().to_owned(),
-                body: input.get("body").and_then(Value::as_str).unwrap_or_default().to_owned(),
-                rating: input.get("rating").and_then(Value::as_i64).unwrap_or_default(),
+                product: input
+                    .get("productUpc")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                body: input
+                    .get("body")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned(),
+                rating: input
+                    .get("rating")
+                    .and_then(Value::as_i64)
+                    .unwrap_or_default(),
             };
             let value = row.to_value();
             db.reviews.lock().unwrap().push(row);
@@ -290,7 +308,12 @@ fn subgraph(db: &Arc<Db>) -> Server {
             Ok(async move { Ok(users.load(author).await?) })
         })
         .resolver("Review", "product", |ctx| {
-            Ok(Value::object([("upc", ctx.parent_field_value("productUpc").cloned().unwrap_or(Value::Null))]))
+            Ok(Value::object([(
+                "upc",
+                ctx.parent_field_value("productUpc")
+                    .cloned()
+                    .unwrap_or(Value::Null),
+            )]))
         })
         .resolver("User", "reviews", |ctx| {
             let id: String = ctx.parent_field("id")?;
@@ -306,13 +329,22 @@ fn subgraph(db: &Arc<Db>) -> Server {
             let upc: String = ctx.parent_field("upc")?;
             let db = ctx.data::<Db>()?;
             let reviews = db.reviews.lock().unwrap();
-            let ratings: Vec<i64> = reviews.iter().filter(|r| r.product == upc).map(|r| r.rating).collect();
+            let ratings: Vec<i64> = reviews
+                .iter()
+                .filter(|r| r.product == upc)
+                .map(|r| r.rating)
+                .collect();
             #[allow(clippy::cast_precision_loss)]
-            Ok((!ratings.is_empty()).then(|| ratings.iter().sum::<i64>() as f64 / ratings.len() as f64))
+            Ok((!ratings.is_empty())
+                .then(|| ratings.iter().sum::<i64>() as f64 / ratings.len() as f64))
         })
         // Entities
         .entity("Review", |ctx, rep| {
-            let id = rep.get("id").and_then(Value::as_str).unwrap_or_default().to_owned();
+            let id = rep
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
             let db = ctx.data::<Db>()?;
             Ok(reviews_where(db, |r| r.id.to_string() == id).pop())
         })

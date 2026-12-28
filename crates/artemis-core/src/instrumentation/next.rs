@@ -444,8 +444,8 @@ impl<'a> NextField<'a> {
                 slot_has_field_callbacks(self.instrumentations, self.states, self.field_cb_mask, i)
             })
         };
-        let inner_may_suspend = if has_inner_callbacks {
-            !self.base.is_always_sync()
+        let inner_may_suspend = has_inner_callbacks
+            && (!self.base.is_always_sync()
                 || has_matching_inner_wrapper(
                     self.instrumentations,
                     self.states,
@@ -455,10 +455,7 @@ impl<'a> NextField<'a> {
                     ctx.resolve.field_def,
                     ctx.has_custom_resolver,
                     field_depth_of_path(ctx.resolve.path),
-                )
-        } else {
-            false
-        };
+                ));
         let layer = FieldLayer {
             instrumentations: self.instrumentations,
             states: self.states,
