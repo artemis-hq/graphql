@@ -3,6 +3,8 @@
 use std::fmt;
 use std::ops::Range;
 
+use crate::simd::scan_until_line_terminator;
+
 /// A half-open byte range `[start, end)` within a GraphQL source document.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub struct Span {
@@ -144,11 +146,6 @@ impl SourceLocation {
         start_line: usize,
         start_line_offset: usize,
     ) -> (Self, usize) {
-        const LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
-        const HI: u64 = 0x8080_8080_8080_8080;
-        const LF_MASK: u64 = 0x0A0A_0A0A_0A0A_0A0A;
-        const CR_MASK: u64 = 0x0D0D_0D0D_0D0D_0D0D;
-
         let mut target = byte_offset.min(source.len());
         while target > 0 && !source.is_char_boundary(target) {
             target -= 1;
@@ -163,28 +160,7 @@ impl SourceLocation {
         };
 
         while i < target {
-            while let Some(chunk_slice) = prefix.get(i..i + 8) {
-                let chunk = u64::from_le_bytes([
-                    chunk_slice[0],
-                    chunk_slice[1],
-                    chunk_slice[2],
-                    chunk_slice[3],
-                    chunk_slice[4],
-                    chunk_slice[5],
-                    chunk_slice[6],
-                    chunk_slice[7],
-                ]);
-                let m = chunk & LO7;
-                let is_lf = !((m ^ LF_MASK) + LO7);
-                let is_cr = !((m ^ CR_MASK) + LO7);
-                let hit = (is_lf | is_cr) & !chunk & HI;
-                if hit == 0 {
-                    i += 8;
-                } else {
-                    i += (hit.trailing_zeros() as usize) >> 3;
-                    break;
-                }
-            }
+            i = scan_until_line_terminator(prefix, i);
             if i >= target {
                 break;
             }
@@ -292,5 +268,35 @@ mod tests {
         let (back, start) = SourceLocation::from_offset_since(src, 3, last_line, last_line_start);
         assert_eq!(back, SourceLocation::new(1, 4));
         assert_eq!(start, 0);
+    }
+
+    #[test]
+    fn from_offset_since_matches_scalar_across_32_byte_simd_boundaries() {
+        // CRLF straddling the 32-byte boundary (offset 31..33), long line (>64B)
+        // with LF and bare CR, and multi-byte UTF-8.
+        let mut src = String::new();
+        src.push_str(&"a".repeat(31));
+        src.push_str("\r\n");
+        src.push_str(&"b".repeat(64));
+        src.push('\n');
+        src.push_str(&"c".repeat(33));
+        src.push('\r');
+        src.push_str("line_café_🚀\r\ntail");
+
+        let mut last_line = 1usize;
+        let mut last_line_start = 0usize;
+        for offset in 0..=src.len() + 2 {
+            let expected = naive_location(&src, offset);
+            assert_eq!(
+                SourceLocation::from_offset(&src, offset),
+                expected,
+                "from_offset mismatch at {offset}"
+            );
+            let (inc, new_start) =
+                SourceLocation::from_offset_since(&src, offset, last_line, last_line_start);
+            assert_eq!(inc, expected, "incremental mismatch at {offset}");
+            last_line = inc.line;
+            last_line_start = new_start;
+        }
     }
 }

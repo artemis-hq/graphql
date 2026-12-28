@@ -5,6 +5,10 @@ use std::fmt;
 
 use crate::diagnostics::Diagnostics;
 use crate::error::{ParseError, ParseErrorKind};
+use crate::simd::{
+    scan_ascii_string_safe, scan_until_block_special, scan_until_line_terminator,
+    scan_until_quote_or_backslash,
+};
 use crate::span::Span;
 
 /// A lexical error, built only if someone will read it.
@@ -304,158 +308,6 @@ const DISPATCH: [u8; 256] = {
     table[b'\'' as usize] = D_SQUOTE;
     table
 };
-
-/// Return a bitmask with bit 7 set in each byte lane that is NOT a plain
-/// printable ASCII string byte (`0x20..=0x7F` excluding `"` and `\`).
-#[inline]
-const fn unsafe_ascii_string_mask(w: u64) -> u64 {
-    const LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
-    const HI: u64 = 0x8080_8080_8080_8080;
-    let m = w & LO7;
-    let is_ctrl = !(m + 0x6060_6060_6060_6060);
-    let is_quote = !((m ^ 0x2222_2222_2222_2222) + LO7);
-    let is_bs = !((m ^ 0x5C5C_5C5C_5C5C_5C5C) + LO7);
-    (is_ctrl | is_quote | is_bs | w) & HI
-}
-
-/// Return a bitmask with bit 7 set in each byte lane that is `'"'` or `'\\'`.
-#[inline]
-const fn quote_or_backslash_mask(w: u64) -> u64 {
-    const LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
-    const HI: u64 = 0x8080_8080_8080_8080;
-    let m = w & LO7;
-    let is_quote = !((m ^ 0x2222_2222_2222_2222) + LO7);
-    let is_bs = !((m ^ 0x5C5C_5C5C_5C5C_5C5C) + LO7);
-    (is_quote | is_bs) & !w & HI
-}
-
-/// Return a bitmask with bit 7 set in each byte lane that is `'\n'` or `'\r'`.
-#[inline]
-const fn lf_or_cr_mask(w: u64) -> u64 {
-    const LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
-    const HI: u64 = 0x8080_8080_8080_8080;
-    let m = w & LO7;
-    let is_lf = !((m ^ 0x0A0A_0A0A_0A0A_0A0A) + LO7);
-    let is_cr = !((m ^ 0x0D0D_0D0D_0D0D_0D0D) + LO7);
-    (is_lf | is_cr) & !w & HI
-}
-
-/// Return a bitmask with bit 7 set in each byte lane that is `'\n'`, `'\r'`, or `'\\'`.
-#[inline]
-const fn block_special_mask(w: u64) -> u64 {
-    const LO7: u64 = 0x7F7F_7F7F_7F7F_7F7F;
-    const HI: u64 = 0x8080_8080_8080_8080;
-    let m = w & LO7;
-    let is_lf = !((m ^ 0x0A0A_0A0A_0A0A_0A0A) + LO7);
-    let is_cr = !((m ^ 0x0D0D_0D0D_0D0D_0D0D) + LO7);
-    let is_bs = !((m ^ 0x5C5C_5C5C_5C5C_5C5C) + LO7);
-    (is_lf | is_cr | is_bs) & !w & HI
-}
-
-#[inline]
-fn scan_ascii_string_safe(bytes: &[u8], mut pos: usize) -> usize {
-    while let Some(chunk_slice) = bytes.get(pos..pos + 8) {
-        let chunk = u64::from_le_bytes([
-            chunk_slice[0],
-            chunk_slice[1],
-            chunk_slice[2],
-            chunk_slice[3],
-            chunk_slice[4],
-            chunk_slice[5],
-            chunk_slice[6],
-            chunk_slice[7],
-        ]);
-        let bad = unsafe_ascii_string_mask(chunk);
-        if bad != 0 {
-            return pos + ((bad.trailing_zeros() as usize) >> 3);
-        }
-        pos += 8;
-    }
-    pos
-}
-
-#[inline]
-fn scan_until_quote_or_backslash(bytes: &[u8], mut pos: usize) -> usize {
-    while let Some(chunk_slice) = bytes.get(pos..pos + 8) {
-        let chunk = u64::from_le_bytes([
-            chunk_slice[0],
-            chunk_slice[1],
-            chunk_slice[2],
-            chunk_slice[3],
-            chunk_slice[4],
-            chunk_slice[5],
-            chunk_slice[6],
-            chunk_slice[7],
-        ]);
-        let hit = quote_or_backslash_mask(chunk);
-        if hit != 0 {
-            return pos + ((hit.trailing_zeros() as usize) >> 3);
-        }
-        pos += 8;
-    }
-    while pos < bytes.len() {
-        let b = bytes[pos];
-        if b == b'"' || b == b'\\' {
-            break;
-        }
-        pos += 1;
-    }
-    pos
-}
-
-#[inline]
-fn scan_until_line_terminator(bytes: &[u8], mut pos: usize) -> usize {
-    while let Some(chunk_slice) = bytes.get(pos..pos + 8) {
-        let chunk = u64::from_le_bytes([
-            chunk_slice[0],
-            chunk_slice[1],
-            chunk_slice[2],
-            chunk_slice[3],
-            chunk_slice[4],
-            chunk_slice[5],
-            chunk_slice[6],
-            chunk_slice[7],
-        ]);
-        let hit = lf_or_cr_mask(chunk);
-        if hit != 0 {
-            return pos + ((hit.trailing_zeros() as usize) >> 3);
-        }
-        pos += 8;
-    }
-    while pos < bytes.len() && bytes[pos] != b'\n' && bytes[pos] != b'\r' {
-        pos += 1;
-    }
-    pos
-}
-
-#[inline]
-fn scan_until_block_special(bytes: &[u8], mut pos: usize) -> usize {
-    while let Some(chunk_slice) = bytes.get(pos..pos + 8) {
-        let chunk = u64::from_le_bytes([
-            chunk_slice[0],
-            chunk_slice[1],
-            chunk_slice[2],
-            chunk_slice[3],
-            chunk_slice[4],
-            chunk_slice[5],
-            chunk_slice[6],
-            chunk_slice[7],
-        ]);
-        let hit = block_special_mask(chunk);
-        if hit != 0 {
-            return pos + ((hit.trailing_zeros() as usize) >> 3);
-        }
-        pos += 8;
-    }
-    while pos < bytes.len() {
-        let b = bytes[pos];
-        if b == b'\n' || b == b'\r' || b == b'\\' {
-            break;
-        }
-        pos += 1;
-    }
-    pos
-}
 
 /// Bytes that can be scanned unconditionally inside a single-line string literal.
 ///
@@ -1982,6 +1834,9 @@ fn format_char_for_error(ch: char) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::simd::{
+        block_special_mask, lf_or_cr_mask, quote_or_backslash_mask, unsafe_ascii_string_mask,
+    };
 
     #[test]
     fn swar_masks_match_scalar_classification_for_all_bytes_and_lanes() {
