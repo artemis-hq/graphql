@@ -102,7 +102,7 @@ fn load_many_finishing_early_on_an_error_releases_its_waker() {
     let mut fut = loader.load_many([1, 2]);
     assert!(poll_once(&mut fut, &waker).is_pending());
 
-    let mut dispatch = Box::pin(loader.dispatch());
+    let mut dispatch = std::pin::pin!(loader.dispatch());
     assert!(
         dispatch
             .as_mut()
@@ -147,7 +147,7 @@ fn load_many_ordered_finishing_early_on_an_error_releases_its_waker() {
     let mut fut = loader.load_many_ordered([99, 1, 2]);
     assert!(poll_once(&mut fut, &waker).is_pending());
 
-    let mut dispatch = Box::pin(loader.dispatch());
+    let mut dispatch = std::pin::pin!(loader.dispatch());
     assert!(
         dispatch
             .as_mut()
@@ -336,7 +336,7 @@ fn panicking_waker_clone_on_shared_entry_repark_still_wakes_sibling() {
             "dropping the unwound future must leave the shared entry alive for its sibling"
         );
 
-        let mut dispatch = Box::pin(loader.dispatch());
+        let mut dispatch = std::pin::pin!(loader.dispatch());
         assert_eq!(
             dispatch
                 .as_mut()
@@ -387,7 +387,7 @@ fn panicking_waker_clone_on_shared_entry_repark_still_wakes_sibling() {
         }));
         assert!(panicked.is_err());
 
-        let mut dispatch = Box::pin(loader.dispatch());
+        let mut dispatch = std::pin::pin!(loader.dispatch());
         assert_eq!(
             dispatch
                 .as_mut()
@@ -423,7 +423,7 @@ fn waker_change_on_shared_entry_splits_and_wakes_both_tasks() {
         assert_eq!(Arc::strong_count(&counter1), 3);
         assert_eq!(Arc::strong_count(&counter2), 3);
 
-        let mut dispatch = Box::pin(loader.dispatch());
+        let mut dispatch = std::pin::pin!(loader.dispatch());
         assert_eq!(
             dispatch
                 .as_mut()
@@ -462,7 +462,7 @@ fn waker_change_on_shared_entry_splits_and_wakes_both_tasks() {
         assert_eq!(Arc::strong_count(&counter2), 3);
         assert_eq!(Arc::strong_count(&counter3), 3);
 
-        let mut dispatch = Box::pin(loader.dispatch());
+        let mut dispatch = std::pin::pin!(loader.dispatch());
         assert_eq!(
             dispatch
                 .as_mut()
@@ -571,7 +571,7 @@ fn deduplicated_waiters_across_chunks_wake_independently() {
         }
         assert_eq!(Arc::strong_count(&counter_a), 4);
 
-        let mut dispatch = Box::pin(loader.dispatch());
+        let mut dispatch = std::pin::pin!(loader.dispatch());
         assert!(
             dispatch
                 .as_mut()
@@ -655,7 +655,7 @@ fn dropping_inline_first_waiter_promotes_extra_and_preserves_dedup() {
     assert!(poll_once(&mut c1_b, &waker_b).is_pending());
     assert_eq!(Arc::strong_count(&counter_b), 3);
 
-    let mut dispatch = Box::pin(loader.dispatch());
+    let mut dispatch = std::pin::pin!(loader.dispatch());
     assert_eq!(
         dispatch.as_mut().poll(&mut Context::from_waker(noop)),
         Poll::Ready(4)
@@ -860,7 +860,7 @@ fn chunked_dispatch_three_groups_transitions_once_without_reinit() {
     let noop = Waker::noop();
 
     let mut futs: Vec<_> = (0..9).map(|k| loader.load(k)).collect();
-    let mut dispatch = Box::pin(loader.dispatch());
+    let mut dispatch = std::pin::pin!(loader.dispatch());
     assert_eq!(
         dispatch.as_mut().poll(&mut Context::from_waker(noop)),
         Poll::Ready(9)
@@ -941,7 +941,7 @@ fn load_many_and_ordered_cached_error_drops_prior_hits_immediately() {
 
     // Populate a cached error for key 20.
     let mut err_fut = loader.load(20);
-    let mut d = Box::pin(loader.dispatch());
+    let mut d = std::pin::pin!(loader.dispatch());
     assert_eq!(
         d.as_mut().poll(&mut Context::from_waker(noop)),
         Poll::Ready(1)
@@ -1062,7 +1062,7 @@ fn aborted_poll_unwind_completes_futures_and_releases_values_and_wakers() {
 
         // Enqueue key 1 in Batch A and start dispatching it (stays Pending).
         let _keep_a = loader.load(1);
-        let mut dispatch_a = Box::pin(loader.dispatch());
+        let mut dispatch_a = std::pin::pin!(loader.dispatch());
         assert!(
             dispatch_a
                 .as_mut()
@@ -1229,7 +1229,7 @@ fn wd1_loader_dispatch_does_not_spuriously_yield_after_mixed_empty_and_progress_
                     std::future::poll_fn(|_cx| {
                         let n = k10_polls.fetch_add(1, Ordering::SeqCst) + 1;
                         if n >= 3 {
-                            let mut drain = Box::pin(handle.dispatch());
+                            let mut drain = std::pin::pin!(handle.dispatch());
                             let noop = Waker::noop();
                             let _ = drain.as_mut().poll(&mut Context::from_waker(noop));
                             Poll::Ready(())
@@ -1263,7 +1263,7 @@ fn wd1_loader_dispatch_does_not_spuriously_yield_after_mixed_empty_and_progress_
     let noop = Waker::noop();
     let mut cx = Context::from_waker(noop);
 
-    let mut dispatch = Box::pin(loader.dispatch());
+    let mut dispatch = std::pin::pin!(loader.dispatch());
     // Poll 1: `first` (k1) queues k10, spawns `nested[0]` (k10, poll #1 -> Pending).
     assert_eq!(dispatch.as_mut().poll(&mut cx), Poll::Pending);
     assert_eq!(k10_polls.load(Ordering::SeqCst), 1);
@@ -1289,7 +1289,7 @@ fn wd1_loader_dispatch_does_not_spuriously_yield_after_mixed_empty_and_progress_
         "WD-1: k20 must be dispatched in the same poll after Pass 2 progressed"
     );
 
-    let mut f1 = Box::pin(f1);
+    let mut f1 = std::pin::pin!(f1);
     assert_eq!(f1.as_mut().poll(&mut cx), Poll::Ready(Ok(Some(300))));
     *self_handle.lock().unwrap() = None;
 }
@@ -1352,7 +1352,7 @@ fn wd1_registry_dispatch_all_does_not_spuriously_yield_after_mixed_empty_and_pro
                 std::future::poll_fn(|_cx| {
                     let n = polls.fetch_add(1, Ordering::SeqCst) + 1;
                     if n >= 3 {
-                        let mut drain = Box::pin(drain_target.dispatch());
+                        let mut drain = std::pin::pin!(drain_target.dispatch());
                         let noop = Waker::noop();
                         let _ = drain.as_mut().poll(&mut Context::from_waker(noop));
                         Poll::Ready(())
@@ -1414,7 +1414,7 @@ fn wd1_registry_dispatch_all_does_not_spuriously_yield_after_mixed_empty_and_pro
     let noop = Waker::noop();
     let mut cx = Context::from_waker(noop);
 
-    let mut dispatch = Box::pin(registry.dispatch_all());
+    let mut dispatch = std::pin::pin!(registry.dispatch_all());
     // Poll 1: Top queues Mid(1), spawns Mid wave (poll #1 -> Pending).
     assert_eq!(dispatch.as_mut().poll(&mut cx), Poll::Pending);
     assert_eq!(mid_polls.load(Ordering::SeqCst), 1);
@@ -1438,7 +1438,7 @@ fn wd1_registry_dispatch_all_does_not_spuriously_yield_after_mixed_empty_and_pro
         "WD-1: Leaf must be dispatched in the same poll after Pass 2 progressed"
     );
 
-    let mut f_top = Box::pin(f_top);
+    let mut f_top = std::pin::pin!(f_top);
     assert_eq!(f_top.as_mut().poll(&mut cx), Poll::Ready(Ok(Some(120))));
 }
 
@@ -1603,7 +1603,7 @@ fn pq1_uncached_no_dedup_load_many_and_ordered_unwind_leaves_no_orphans() {
             1,
             "PQ-1: orphaned key from panicked load_many remained in pending_keys"
         );
-        let mut d = Box::pin(loader.dispatch());
+        let mut d = std::pin::pin!(loader.dispatch());
         assert_eq!(
             d.as_mut().poll(&mut Context::from_waker(noop)),
             Poll::Ready(1)
@@ -1633,7 +1633,7 @@ fn pq1_uncached_no_dedup_load_many_and_ordered_unwind_leaves_no_orphans() {
             1,
             "PQ-1: orphaned key from panicked load_many_ordered remained in pending_keys"
         );
-        let mut d = Box::pin(loader.dispatch());
+        let mut d = std::pin::pin!(loader.dispatch());
         assert_eq!(
             d.as_mut().poll(&mut Context::from_waker(noop)),
             Poll::Ready(1)
@@ -1658,7 +1658,7 @@ fn pq1_uncached_no_dedup_load_many_and_ordered_unwind_leaves_no_orphans() {
 
         let mut f3 = loader.load(PanicCloneKey::ok(3));
         assert_eq!(loader.pending_len(), 1);
-        let mut d = Box::pin(loader.dispatch());
+        let mut d = std::pin::pin!(loader.dispatch());
         assert_eq!(
             d.as_mut().poll(&mut Context::from_waker(noop)),
             Poll::Ready(1)
@@ -1725,7 +1725,7 @@ fn pq2_clone_panic_before_push_does_not_leave_stale_batch_or_wedge_loader() {
             assert_eq!(loader.pending_len(), 0);
 
             // Empty dispatch must not leave any stale pending_batch behind.
-            let mut d0 = Box::pin(loader.dispatch());
+            let mut d0 = std::pin::pin!(loader.dispatch());
             assert_eq!(
                 d0.as_mut().poll(&mut Context::from_waker(noop)),
                 Poll::Ready(0)
@@ -1738,7 +1738,7 @@ fn pq2_clone_panic_before_push_does_not_leave_stale_batch_or_wedge_loader() {
                 "PQ-2 ({label}/{entrypoint}): loader wedged after empty dispatch following clone panic"
             );
             assert_eq!(loader.pending_len(), 1);
-            let mut d1 = Box::pin(loader.dispatch());
+            let mut d1 = std::pin::pin!(loader.dispatch());
             assert_eq!(
                 d1.as_mut().poll(&mut Context::from_waker(noop)),
                 Poll::Ready(1),
@@ -1780,7 +1780,7 @@ fn pq3_warm_miss_second_clone_panic_does_not_corrupt_dup_flag_or_return_none() {
 
         let mut f1 = loader.load(PanicCloneKey::ok(1));
         assert_eq!(loader.pending_len(), 1);
-        let mut d = Box::pin(loader.dispatch());
+        let mut d = std::pin::pin!(loader.dispatch());
         assert_eq!(
             d.as_mut().poll(&mut Context::from_waker(noop)),
             Poll::Ready(1)
@@ -1813,7 +1813,7 @@ fn pq3_warm_miss_second_clone_panic_does_not_corrupt_dup_flag_or_return_none() {
 
         let mut f1 = loader.load(PanicCloneKey::ok(1));
         assert_eq!(loader.pending_len(), 2);
-        let mut d = Box::pin(loader.dispatch());
+        let mut d = std::pin::pin!(loader.dispatch());
         assert_eq!(
             d.as_mut().poll(&mut Context::from_waker(noop)),
             Poll::Ready(2)
@@ -1848,7 +1848,7 @@ fn pq4_cached_error_early_return_rolls_back_earlier_misses() {
 
     // Populate a cached error for key 20.
     let mut err_fut = loader.load(20);
-    let mut d = Box::pin(loader.dispatch());
+    let mut d = std::pin::pin!(loader.dispatch());
     assert_eq!(
         d.as_mut().poll(&mut Context::from_waker(noop)),
         Poll::Ready(1)
@@ -1908,7 +1908,7 @@ fn pq4_cached_error_early_return_rolls_back_earlier_misses() {
     );
     assert_eq!(loader.cache_len(), 2); // keys 20 and 5
 
-    let mut d2 = Box::pin(loader.dispatch());
+    let mut d2 = std::pin::pin!(loader.dispatch());
     assert_eq!(
         d2.as_mut().poll(&mut Context::from_waker(noop)),
         Poll::Ready(1)
@@ -1967,7 +1967,7 @@ fn pq_rollback_keep_open_preserves_prior_queued_keys_across_all_modes() {
                 );
             }
 
-            let mut d = Box::pin(loader.dispatch());
+            let mut d = std::pin::pin!(loader.dispatch());
             assert_eq!(
                 d.as_mut().poll(&mut Context::from_waker(noop)),
                 Poll::Ready(1)
@@ -1993,7 +1993,7 @@ fn warm_load_many_single_contiguous_fast_path_and_fallbacks() {
         let backend = RecordingPanicKeyLoader::default();
         let loader = DataLoader::new(backend.clone());
         drop(loader.load_many([PanicCloneKey::ok(1), PanicCloneKey::ok(2)]));
-        let mut d1 = Box::pin(loader.dispatch());
+        let mut d1 = std::pin::pin!(loader.dispatch());
         assert_eq!(
             d1.as_mut().poll(&mut Context::from_waker(noop)),
             Poll::Ready(2)
@@ -2004,7 +2004,7 @@ fn warm_load_many_single_contiguous_fast_path_and_fallbacks() {
             PanicCloneKey::ok(11),
             PanicCloneKey::ok(12),
         ]);
-        let mut d2 = Box::pin(loader.dispatch());
+        let mut d2 = std::pin::pin!(loader.dispatch());
         assert_eq!(
             d2.as_mut().poll(&mut Context::from_waker(noop)),
             Poll::Ready(3)
@@ -2040,7 +2040,7 @@ fn warm_load_many_single_contiguous_fast_path_and_fallbacks() {
             PanicCloneKey::ok(21),
             PanicCloneKey::ok(1),
         ]);
-        let mut d = Box::pin(loader.dispatch());
+        let mut d = std::pin::pin!(loader.dispatch());
         assert_eq!(
             d.as_mut().poll(&mut Context::from_waker(noop)),
             Poll::Ready(4)
@@ -2069,7 +2069,7 @@ fn warm_load_many_single_contiguous_fast_path_and_fallbacks() {
         let loader = DataLoader::new(backend.clone());
         // Start batch 1 (key 1) and leave it in flight.
         let _f1 = loader.load(1);
-        let mut d1 = Box::pin(loader.dispatch());
+        let mut d1 = std::pin::pin!(loader.dispatch());
         assert!(
             d1.as_mut()
                 .poll(&mut Context::from_waker(noop))
@@ -2079,7 +2079,7 @@ fn warm_load_many_single_contiguous_fast_path_and_fallbacks() {
         // Queue misses in batch 2 (10, 11 -> SingleContiguous), then join in-flight key 1 (batch 1 -> Multi).
         let mut fut_multi = loader.load_many([10, 11, 1]);
         assert!(poll_once(&mut fut_multi, noop).is_pending());
-        let mut d2 = Box::pin(loader.dispatch());
+        let mut d2 = std::pin::pin!(loader.dispatch());
         assert_eq!(
             d2.as_mut().poll(&mut Context::from_waker(noop)),
             Poll::Ready(2)
@@ -2121,7 +2121,7 @@ fn load_many_ordered_single_contiguous_and_slots_fail_fast_and_release_waker() {
         let mut fut = loader.load_many_ordered(keys);
         assert!(poll_once(&mut fut, &waker).is_pending(), "{label}");
 
-        let mut dispatch = Box::pin(loader.dispatch());
+        let mut dispatch = std::pin::pin!(loader.dispatch());
         assert!(
             dispatch
                 .as_mut()
@@ -2166,7 +2166,7 @@ fn warm_load_many_ordered_single_entry_and_clone_panic_rollback() {
 
     loader.prime(PanicCloneKey::ok(1), 111);
     drop(loader.load(PanicCloneKey::ok(2)));
-    let mut d1 = Box::pin(loader.dispatch());
+    let mut d1 = std::pin::pin!(loader.dispatch());
     assert_eq!(
         d1.as_mut().poll(&mut Context::from_waker(noop)),
         Poll::Ready(1)
@@ -2193,7 +2193,7 @@ fn warm_load_many_ordered_single_entry_and_clone_panic_rollback() {
         PanicCloneKey::ok(11),
         PanicCloneKey::ok(10),
     ]);
-    let mut d2 = Box::pin(loader.dispatch());
+    let mut d2 = std::pin::pin!(loader.dispatch());
     assert_eq!(
         d2.as_mut().poll(&mut Context::from_waker(noop)),
         Poll::Ready(2)

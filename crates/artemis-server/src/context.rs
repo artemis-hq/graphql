@@ -2038,7 +2038,7 @@ mod join_all_sum_tests {
 
         let mut cx = Context::from_waker(Waker::noop());
         let mut req0 = Box::pin(l0.load(1));
-        let mut req1 = Box::pin(l1.load(2));
+        let mut req1 = std::pin::pin!(l1.load(2));
         assert!(matches!(req0.as_mut().poll(&mut cx), Poll::Pending));
         assert!(matches!(req1.as_mut().poll(&mut cx), Poll::Pending));
 

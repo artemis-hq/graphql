@@ -302,7 +302,9 @@ async fn dropping_a_stream_mid_execution_cancels_the_execution_and_drops_the_sou
     let schema = SchemaBuilder::new()
         .add_sdl("type Query { a: Int } type Subscription { slow: Int }")
         .sync_subscription("Subscription", "slow", move |_| {
-            Ok(subscription::event_stream(rx.lock().unwrap().take().unwrap()))
+            Ok(subscription::event_stream(
+                rx.lock().unwrap().take().unwrap(),
+            ))
         })
         // The per-event step never finishes.
         .async_resolver("Subscription", "slow", |_| std::future::pending())

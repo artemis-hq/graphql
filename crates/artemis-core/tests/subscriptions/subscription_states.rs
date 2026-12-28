@@ -141,7 +141,9 @@ fn abandoning_next_mid_event_loses_nothing() {
     let schema = SchemaBuilder::new()
         .add_sdl("type Query { a: Int } type Subscription { n: Int }")
         .sync_subscription("Subscription", "n", move |_| {
-            Ok(subscription::event_stream(rx.lock().unwrap().take().unwrap()))
+            Ok(subscription::event_stream(
+                rx.lock().unwrap().take().unwrap(),
+            ))
         })
         // Each event's resolver waits until `open` is raised.
         .async_resolver("Subscription", "n", move |ctx| {
@@ -177,7 +179,7 @@ fn abandoning_next_mid_event_loses_nothing() {
     {
         // A `next()` that is polled once (event 1 starts executing), then
         // dropped.
-        let mut next = Box::pin(stream.next());
+        let mut next = std::pin::pin!(stream.next());
         let waker = std::task::Waker::noop();
         let mut cx = std::task::Context::from_waker(waker);
         assert!(next.as_mut().poll(&mut cx).is_pending());

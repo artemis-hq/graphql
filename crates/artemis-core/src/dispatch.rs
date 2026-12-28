@@ -916,7 +916,7 @@ mod tests {
         });
         let disp_dyn: Arc<dyn BatchDispatcher> = dispatcher.clone();
 
-        let mut fut = Box::pin(ChainedDispatch::run(&disp_dyn, Some(&cancel)));
+        let mut fut = std::pin::pin!(ChainedDispatch::run(&disp_dyn, Some(&cancel)));
         let waker = Waker::noop();
         let mut cx = Context::from_waker(waker);
         let poll = fut.as_mut().poll(&mut cx);

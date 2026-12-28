@@ -341,101 +341,6 @@ fn parse_traceparent_bytes(header: &[u8]) -> Option<(TraceId, SpanId, TraceFlags
     Some((trace_id, span_id, trace_flags))
 }
 
-#[cfg(test)]
-mod traceparent_spec_tests {
-    use super::*;
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum TraceparentPhase {
-        Version(u8),
-        TraceId(u8),
-        ParentId(u8),
-        Flags(u8),
-        Extension,
-        Reject,
-    }
-
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    enum TraceparentByte {
-        Hex,
-        Dash,
-        Other,
-    }
-
-    const fn traceparent_step(phase: TraceparentPhase, byte: TraceparentByte) -> TraceparentPhase {
-        use TraceparentByte as B;
-        use TraceparentPhase as P;
-        match (phase, byte) {
-            (P::Version(n), B::Hex) if n < 2 => P::Version(n + 1),
-            (P::Version(2), B::Dash) => P::TraceId(0),
-            (P::TraceId(n), B::Hex) if n < 32 => P::TraceId(n + 1),
-            (P::TraceId(32), B::Dash) => P::ParentId(0),
-            (P::ParentId(n), B::Hex) if n < 16 => P::ParentId(n + 1),
-            (P::ParentId(16), B::Dash) => P::Flags(0),
-            (P::Flags(n), B::Hex) if n < 2 => P::Flags(n + 1),
-            (P::Flags(2), B::Dash) | (P::Extension, _) => P::Extension,
-            _ => P::Reject,
-        }
-    }
-
-    const fn classify(byte: u8) -> TraceparentByte {
-        match byte {
-            b'0'..=b'9' | b'a'..=b'f' => TraceparentByte::Hex,
-            b'-' => TraceparentByte::Dash,
-            _ => TraceparentByte::Other,
-        }
-    }
-
-    fn scan_traceparent(header: &[u8]) -> TraceparentPhase {
-        let mut phase = TraceparentPhase::Version(0);
-        for &byte in header {
-            phase = traceparent_step(phase, classify(byte));
-            if phase == TraceparentPhase::Reject || phase == TraceparentPhase::Extension {
-                break;
-            }
-        }
-        phase
-    }
-
-    #[test]
-    fn fast_parser_matches_tla_scanner_syntax_at_every_position() {
-        let base = *b"01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
-        assert!(parse_traceparent_bytes(&base).is_some());
-        assert_eq!(scan_traceparent(&base), TraceparentPhase::Flags(2));
-
-        // Perturb every single position with a non-matching byte class.
-        for pos in 0..base.len() {
-            for &ch in b"-0Ag+ " {
-                let mut mutated = base;
-                mutated[pos] = ch;
-                let spec_ok = matches!(
-                    scan_traceparent(&mutated),
-                    TraceparentPhase::Flags(2) | TraceparentPhase::Extension
-                );
-                assert_eq!(
-                    parse_traceparent_bytes(&mutated).is_some(),
-                    spec_ok,
-                    "mismatch at pos {pos} byte {:?}",
-                    ch as char
-                );
-            }
-        }
-        // Truncations and extensions.
-        for len in 0..base.len() {
-            assert!(parse_traceparent_bytes(&base[..len]).is_none());
-        }
-        let mut ext_ok = base.to_vec();
-        ext_ok.extend_from_slice(b"-foo");
-        assert!(parse_traceparent_bytes(&ext_ok).is_some());
-        assert_eq!(scan_traceparent(&ext_ok), TraceparentPhase::Extension);
-
-        let mut ext_bad = base.to_vec();
-        ext_bad.push(b'x');
-        assert!(parse_traceparent_bytes(&ext_bad).is_none());
-        assert_eq!(scan_traceparent(&ext_bad), TraceparentPhase::Reject);
-    }
-}
-
 impl TextMapPropagator for W3cTraceContextPropagator {
     fn inject_context(&self, cx: &Context, injector: &mut dyn Injector) {
         let span = cx.span();
@@ -574,5 +479,100 @@ impl Injector for ProbeInjector<'_> {
     fn set(&mut self, key: &str, value: String) {
         self.wrote = true;
         self.inner.set(key, value);
+    }
+}
+
+#[cfg(test)]
+mod traceparent_spec_tests {
+    use super::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum TraceparentPhase {
+        Version(u8),
+        TraceId(u8),
+        ParentId(u8),
+        Flags(u8),
+        Extension,
+        Reject,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum TraceparentByte {
+        Hex,
+        Dash,
+        Other,
+    }
+
+    const fn traceparent_step(phase: TraceparentPhase, byte: TraceparentByte) -> TraceparentPhase {
+        use TraceparentByte as B;
+        use TraceparentPhase as P;
+        match (phase, byte) {
+            (P::Version(n), B::Hex) if n < 2 => P::Version(n + 1),
+            (P::Version(2), B::Dash) => P::TraceId(0),
+            (P::TraceId(n), B::Hex) if n < 32 => P::TraceId(n + 1),
+            (P::TraceId(32), B::Dash) => P::ParentId(0),
+            (P::ParentId(n), B::Hex) if n < 16 => P::ParentId(n + 1),
+            (P::ParentId(16), B::Dash) => P::Flags(0),
+            (P::Flags(n), B::Hex) if n < 2 => P::Flags(n + 1),
+            (P::Flags(2), B::Dash) | (P::Extension, _) => P::Extension,
+            _ => P::Reject,
+        }
+    }
+
+    const fn classify(byte: u8) -> TraceparentByte {
+        match byte {
+            b'0'..=b'9' | b'a'..=b'f' => TraceparentByte::Hex,
+            b'-' => TraceparentByte::Dash,
+            _ => TraceparentByte::Other,
+        }
+    }
+
+    fn scan_traceparent(header: &[u8]) -> TraceparentPhase {
+        let mut phase = TraceparentPhase::Version(0);
+        for &byte in header {
+            phase = traceparent_step(phase, classify(byte));
+            if phase == TraceparentPhase::Reject || phase == TraceparentPhase::Extension {
+                break;
+            }
+        }
+        phase
+    }
+
+    #[test]
+    fn fast_parser_matches_tla_scanner_syntax_at_every_position() {
+        let base = *b"01-0af7651916cd43dd8448eb211c80319c-b7ad6b7169203331-01";
+        assert!(parse_traceparent_bytes(&base).is_some());
+        assert_eq!(scan_traceparent(&base), TraceparentPhase::Flags(2));
+
+        // Perturb every single position with a non-matching byte class.
+        for pos in 0..base.len() {
+            for &ch in b"-0Ag+ " {
+                let mut mutated = base;
+                mutated[pos] = ch;
+                let spec_ok = matches!(
+                    scan_traceparent(&mutated),
+                    TraceparentPhase::Flags(2) | TraceparentPhase::Extension
+                );
+                assert_eq!(
+                    parse_traceparent_bytes(&mutated).is_some(),
+                    spec_ok,
+                    "mismatch at pos {pos} byte {:?}",
+                    ch as char
+                );
+            }
+        }
+        // Truncations and extensions.
+        for len in 0..base.len() {
+            assert!(parse_traceparent_bytes(&base[..len]).is_none());
+        }
+        let mut ext_ok = base.to_vec();
+        ext_ok.extend_from_slice(b"-foo");
+        assert!(parse_traceparent_bytes(&ext_ok).is_some());
+        assert_eq!(scan_traceparent(&ext_ok), TraceparentPhase::Extension);
+
+        let mut ext_bad = base.to_vec();
+        ext_bad.push(b'x');
+        assert!(parse_traceparent_bytes(&ext_bad).is_none());
+        assert_eq!(scan_traceparent(&ext_bad), TraceparentPhase::Reject);
     }
 }

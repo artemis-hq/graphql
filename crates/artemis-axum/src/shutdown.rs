@@ -813,7 +813,7 @@ mod tests {
         assert!(!shutdown.is_drained());
         assert_eq!(shutdown.active_streams(), 0);
 
-        let mut fut = Box::pin(shutdown.trigger_and_wait());
+        let mut fut = std::pin::pin!(shutdown.trigger_and_wait());
         let (counter, waker) = count_waker();
         let mut cx = Context::from_waker(&waker);
         assert_eq!(fut.as_mut().poll(&mut cx), Poll::Ready(()));
@@ -826,7 +826,7 @@ mod tests {
     #[test]
     fn wait_drained_before_trigger_wakes_when_triggered_with_zero_streams() {
         let shutdown = Shutdown::new();
-        let mut waiter = Box::pin(shutdown.wait_drained());
+        let mut waiter = std::pin::pin!(shutdown.wait_drained());
         let (counter, waker) = count_waker();
         let mut cx = Context::from_waker(&waker);
 
@@ -846,7 +846,7 @@ mod tests {
         let s2 = shutdown.register();
         assert_eq!(shutdown.active_streams(), 2);
 
-        let mut w_before = Box::pin(shutdown.wait_drained());
+        let mut w_before = std::pin::pin!(shutdown.wait_drained());
         let (c1, wk1) = count_waker();
         assert_eq!(
             w_before.as_mut().poll(&mut Context::from_waker(&wk1)),
@@ -861,8 +861,8 @@ mod tests {
         assert_eq!(c1.0.load(Ordering::SeqCst), 0);
 
         // Additional concurrent waiters after trigger + duplicate triggers.
-        let mut w_after1 = Box::pin(shutdown.wait_drained());
-        let mut w_after2 = Box::pin(shutdown.trigger_and_wait());
+        let mut w_after1 = std::pin::pin!(shutdown.wait_drained());
+        let mut w_after2 = std::pin::pin!(shutdown.trigger_and_wait());
         let (c2, wk2) = count_waker();
         let (c3, wk3) = count_waker();
         assert_eq!(
@@ -935,7 +935,7 @@ mod tests {
         assert!(shutdown.is_drained());
         assert_eq!(shutdown.active_streams(), 0);
 
-        let mut immediate = Box::pin(shutdown.wait_drained());
+        let mut immediate = std::pin::pin!(shutdown.wait_drained());
         assert_eq!(
             immediate.as_mut().poll(&mut Context::from_waker(&wk)),
             Poll::Ready(())
@@ -951,7 +951,7 @@ mod tests {
         let stream = shutdown.register();
         assert_eq!(shutdown.active_streams(), 1);
 
-        let mut waiter = Box::pin(shutdown.trigger_and_wait());
+        let mut waiter = std::pin::pin!(shutdown.trigger_and_wait());
         let (counter, waker) = count_waker();
         let mut cx = Context::from_waker(&waker);
         assert_eq!(waiter.as_mut().poll(&mut cx), Poll::Pending);
@@ -1031,7 +1031,7 @@ mod tests {
             Poll::Pending
         );
         let (counter, waker) = count_waker();
-        let mut kept = Box::pin(shutdown.wait_drained());
+        let mut kept = std::pin::pin!(shutdown.wait_drained());
         assert_eq!(
             kept.as_mut().poll(&mut Context::from_waker(&waker)),
             Poll::Pending
@@ -1058,7 +1058,7 @@ mod tests {
 
         let shutdown = Shutdown::new();
         let (counter, waker) = count_waker();
-        let mut waiter = Box::pin(shutdown.wait_drained());
+        let mut waiter = std::pin::pin!(shutdown.wait_drained());
         assert_eq!(
             waiter.as_mut().poll(&mut Context::from_waker(&waker)),
             Poll::Pending

@@ -601,7 +601,7 @@ fn drop_mid_await_and_panic_in_load_batch_do_not_poison_tls_scope() {
         .expect("cancel server");
 
     {
-        let mut fut = Box::pin(cancel_server.execute(Request::new("{ hang }")));
+        let mut fut = std::pin::pin!(cancel_server.execute(Request::new("{ hang }")));
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
         assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
@@ -856,7 +856,7 @@ fn subscription_events_keep_a_dispatcher_that_was_inactive_at_subscribe_time() {
         req.data.insert_arc(lazy);
 
         let mut cx = Context::from_waker(std::task::Waker::noop());
-        let mut subscribe = Box::pin(server.subscribe(req));
+        let mut subscribe = std::pin::pin!(server.subscribe(req));
         let Poll::Ready(Ok(mut events)) = subscribe.as_mut().poll(&mut cx) else {
             panic!("subscribe resolver is synchronous");
         };

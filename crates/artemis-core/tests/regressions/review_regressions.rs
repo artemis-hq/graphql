@@ -450,9 +450,7 @@ async fn error_order_is_independent_of_parent_representation() {
     let schema = SchemaBuilder::new()
         .add_sdl(sdl)
         .sync_resolver("Query", "linearObj", move |_| Ok(linear_for_res.clone()))
-        .sync_resolver("Query", "sharedObj", move |_| {
-            Ok((*shared_for_res).clone())
-        })
+        .sync_resolver("Query", "sharedObj", move |_| Ok((*shared_for_res).clone()))
         .sync_resolver("Query", "uniqueObj", |_| {
             let mk_child = || Value::object([("id", Value::Null), ("f0", Value::from("ok"))]);
             Ok(Value::object([
@@ -460,9 +458,7 @@ async fn error_order_is_independent_of_parent_representation() {
                 ("children", Value::List(vec![mk_child()])),
             ]))
         })
-        .sync_resolver("Query", "hashedObj", move |_| {
-            Ok((*hashed_for_res).clone())
-        })
+        .sync_resolver("Query", "hashedObj", move |_| Ok((*hashed_for_res).clone()))
         .sync_resolver("Query", "projectedObj", move |_| {
             Ok((*projected_for_res).clone())
         })

@@ -17,12 +17,15 @@ error[E0046]: not all trait items implemented, missing: `posts`
 error[E0053]: method `friend` has an incompatible type for trait
   --> tests/ui/mistyped_resolvers.rs:26:58
    |
+25 | impl schema::PersonResolvers for WholeStream {
 26 |     fn friend(&self, _: &Ctx<'_>, _: &schema::Person) -> Result<String, Error> {
    |                                                          ^^^^^^^^^^^^^^^^^^^^^ expected `Option<Person>`, found `std::string::String`
    |
 note: type in trait
   --> tests/ui/../snapshots/behaviour.rs
    |
+   | pub trait PersonResolvers {
+   |     /// Resolves `Person.friend: Person`.
    |     fn friend(&self, ctx: &Ctx<'_>, parent: &Person) -> Result<Option<Person>, Error>;
    |                                                         ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
    = note: expected signature `fn(&WholeStream, &Ctx<'_>, &Person) -> Result<Option<Person>, Error>`
