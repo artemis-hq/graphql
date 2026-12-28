@@ -6,6 +6,44 @@ the workspace shares one version. The format follows
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-28
+
+First `0.1.0` release of the Artemis GraphQL stack on crates.io (`MIT OR Apache-2.0`).
+
+### Added
+
+- `artemis-federation`, `artemis-server`: `ServerBuilder::wire_schema` hook
+  and `SubgraphBuilder::transformed_subgraph` input for composing custom
+  schema wiring around federated subgraph transformation.
+- `artemis-core`, `artemis-federation`, `artemis-server`: fallback
+  `default_type_resolver` registration and zero-allocation
+  `TypeResolver::resolve_type_cow` for interface and union resolution.
+- `artemis-core`, `artemis-server`: `SyncFieldResolver` trait and
+  `sync_resolver` registration helpers for non-allocating synchronous field
+  resolvers.
+- `artemis-federation`: opt-in validation for nested `@external` `@requires`
+  field paths.
+- `artemis-core`: `TypedObject` parent downcast helpers on `ResolveContext`
+  and `OwnedResolveContext`.
+- `artemis-server`: fallback to `Request::loader_registry` during `Ctx` and
+  `EntityCtx` dataloader lookups.
+
+### Changed
+
+- `artemis-axum`, `artemis-opentelemetry`: post-refactor performance
+  optimization pass — eliminated hot-path shutdown, boxing, and decode
+  overhead in `artemis-axum`, and routed non-recording/unsampled spans through
+  `RequestMode::PropagateSpan` with cached field paths in
+  `artemis-opentelemetry`.
+- `artemis-parser`, `artemis-core`, `artemis-federation`: runtime-dispatched
+  AVX2 acceleration on `x86_64` for parser lexer/printer/span byte scanners,
+  JSON string decoding and escape scanning, and `ftv1` base64 chunk encoding,
+  with portable 64-bit SWAR/scalar fallbacks for short inputs and non-AVX2
+  targets.
+- Updated workspace formatting, Clippy lints, `Arc` `type_name` diagnostic
+  detection, and `trybuild` UI snapshots for Rust `1.101.0` (while keeping
+  MSRV `1.88`), and bumped the `graphql-tla` conformance pin to `f9a1971`.
+
 ## [0.1.0-rc.1] - 2026-12-23
 
 ### Added
@@ -561,7 +599,8 @@ First alpha prerelease on crates.io (`MIT OR Apache-2.0`).
 
 See [docs/known-limitations.md](docs/known-limitations.md).
 
-[Unreleased]: https://github.com/artemis-hq/graphql/compare/v0.1.0-rc.1...HEAD
+[Unreleased]: https://github.com/artemis-hq/graphql/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/artemis-hq/graphql/compare/v0.1.0-rc.1...v0.1.0
 [0.1.0-rc.1]: https://github.com/artemis-hq/graphql/compare/v0.1.0-beta.1...v0.1.0-rc.1
 [0.1.0-beta.1]: https://github.com/artemis-hq/graphql/compare/v0.1.0-alpha.4...v0.1.0-beta.1
 [0.1.0-alpha.4]: https://github.com/artemis-hq/graphql/compare/v0.1.0-alpha.3...v0.1.0-alpha.4
