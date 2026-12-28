@@ -159,12 +159,12 @@ pub use artemis_core::{
     FieldError, HeaderOp, LocalContext, LocalContextTree, LocalContextUpdate, ManifestError,
     ManifestOperation, ObjectField, ObjectType, OperationManifest, OperationStore, OperationTypes,
     OrderedMap, ParseOptions, PathSegment, PersistedOperations, RequestData, RequestOutcome,
-    ResolvedValue, ResponseHeader, ResponseHeaderSink, ResponseHeaders, ResponseHeadersHandle,
-    ScalarCoercer, Schema, SchemaValidationOptions, SelectedField, SelectionSetLookahead, Sha256,
-    StoredOperation, SyncFieldResolver, SyncFieldResolverAdapter, Timer, TrustedOperationsConfig,
-    TypeDef, TypeRef, TypedObject, Value, is_timeout_response, persisted_query_not_found_response,
-    persisted_query_not_supported_response, request_timeout_error, request_timeout_response,
-    sha256, sha256_hex,
+    ResolveContext, ResolvedValue, ResponseHeader, ResponseHeaderSink, ResponseHeaders,
+    ResponseHeadersHandle, ScalarCoercer, Schema, SchemaValidationOptions, SelectedField,
+    SelectionSetLookahead, Sha256, StoredOperation, SyncFieldResolver, SyncFieldResolverAdapter,
+    Timer, TrustedOperationsConfig, TypeDef, TypeRef, TypedObject, Value, is_timeout_response,
+    persisted_query_not_found_response, persisted_query_not_supported_response,
+    request_timeout_error, request_timeout_response, sha256, sha256_hex,
 };
 pub use artemis_dataloader::LoaderRegistry;
 pub use artemis_federation::{

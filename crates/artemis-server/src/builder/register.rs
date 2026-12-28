@@ -7,8 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 #[cfg(doc)]
 use artemis_core::{
-    FieldError, FieldResolver, ResolveContext, SubscriptionResolver,
-    incremental::ListStreamResolver,
+    FieldResolver, ResolveContext, SubscriptionResolver, incremental::ListStreamResolver,
 };
 use artemis_core::{
     FnTypeResolver, RequestData, ResolverRegistry, ScalarCoercer, SchemaBuilder, SyncFieldResolver,
@@ -237,10 +236,11 @@ impl ServerBuilder {
     /// and returns `Result<Value, FieldError>` without going through [`Ctx`] or
     /// the server's error-mapping layer. The resolver is wrapped in
     /// [`SyncFieldResolverAdapter`] so it automatically participates in the
-    /// executor's zero-allocation `resolve_detached` fast path.
+    /// executor's `resolve_detached` fast path without boxing a future.
     ///
-    /// Pass an owned value, `Arc<R>`, or `Arc<dyn SyncFieldResolver>` to share
-    /// a single resolver instance across multiple fields without cloning state.
+    /// Pass an owned value, or an `Arc<R>` / `Arc<dyn SyncFieldResolver>` to
+    /// share a single resolver instance across multiple fields without cloning
+    /// its state.
     pub fn sync_resolver_impl(
         self,
         type_name: impl Into<String>,
