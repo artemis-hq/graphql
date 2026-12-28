@@ -1056,8 +1056,9 @@ impl FieldResolver for Arc<dyn FieldResolver> {
     forward_field_resolver_arc!();
 }
 
-/// Synchronous field resolver whose result never suspends and requires
-/// zero per-call heap allocation.
+/// Synchronous field resolver whose result never suspends, so the executor
+/// needs no boxed future to run it (allocations made by `resolve_sync` itself
+/// are up to the implementation).
 ///
 /// Implement this trait for struct-based synchronous resolvers (for example
 /// directive-backed, config-holding, or precompiled field resolvers) instead of
@@ -1503,7 +1504,7 @@ impl ResolverRegistry {
     /// Register a [`SyncFieldResolver`] (owned, `Arc<R>`, or
     /// `Arc<dyn SyncFieldResolver>`) for `type_name.field_name`, wrapped in
     /// [`SyncFieldResolverAdapter`] so it automatically participates in the
-    /// executor's zero-allocation `resolve_detached` fast path.
+    /// executor's `resolve_detached` fast path without boxing a future.
     pub fn register_sync_resolver_impl(
         &mut self,
         type_name: impl Into<String>,
