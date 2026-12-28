@@ -953,3 +953,562 @@ fn composed_wave_drop_and_panic_release_both_dispatchers() {
     let request = Request::new("{ regBoom }").loader_registry(registry);
     assert_eq!(data(&server, request), r#"{"regBoom":"ok:9"}"#);
 }
+
+#[test]
+fn loader_registry_without_server_loaders_resolves_typed_and_named_in_single_wave() {
+    let typed_log: BatchLog = Arc::default();
+    let named_log: BatchLog = Arc::default();
+
+    // Server has ZERO `ServerBuilder::loader*` registrations.
+    let server = Server::builder()
+        .sdl("type Query { t1: String! t2: String! n1: String! n2: String! }")
+        .query("t1", |ctx| {
+            let loader = ctx.loader::<RegistryLoader>()?;
+            Ok(async move { loader.load(1).await?.ok_or_else(missing) })
+        })
+        .query("t2", |ctx| {
+            let loader = ctx.loader::<RegistryLoader>()?;
+            Ok(async move { loader.load(2).await?.ok_or_else(missing) })
+        })
+        .query("n1", |ctx| {
+            let loader = ctx.loader_named::<RegistryLoader>("custom")?;
+            Ok(async move { loader.load(10).await?.ok_or_else(missing) })
+        })
+        .query("n2", |ctx| {
+            let loader = ctx.loader_named::<RegistryLoader>("custom")?;
+            Ok(async move { loader.load(20).await?.ok_or_else(missing) })
+        })
+        .build()
+        .expect("server");
+
+    let registry = Arc::new(
+        LoaderRegistry::new()
+            .loader(DataLoader::new(RegistryLoader {
+                prefix: "typed".to_owned(),
+                log: Arc::clone(&typed_log),
+            }))
+            .loader_named(
+                "custom",
+                DataLoader::new(RegistryLoader {
+                    prefix: "custom".to_owned(),
+                    log: Arc::clone(&named_log),
+                }),
+            ),
+    );
+
+    let got = data(
+        &server,
+        Request::new("{ t1 t2 n1 n2 }").loader_registry(registry),
+    );
+    assert_eq!(
+        got,
+        r#"{"t1":"typed:1","t2":"typed:2","n1":"custom:10","n2":"custom:20"}"#
+    );
+    // All sibling loads coalesce and dispatch in a single wave per loader.
+    assert_eq!(
+        *typed_log.lock().unwrap(),
+        vec![("typed".to_owned(), vec![1, 2])]
+    );
+    assert_eq!(
+        *named_log.lock().unwrap(),
+        vec![("custom".to_owned(), vec![10, 20])]
+    );
+}
+
+#[test]
+fn mixed_server_factory_and_request_registry_resolve_via_ctx_loader_in_same_wave() {
+    let scope_log: BatchLog = Arc::default();
+    let registry_log: BatchLog = Arc::default();
+    let named_log: BatchLog = Arc::default();
+    let factory_calls = Arc::new(AtomicUsize::new(0));
+    let sl = Arc::clone(&scope_log);
+    let fc = Arc::clone(&factory_calls);
+
+    // Single server-registered typed loader exercises `Shared::single_typed_loader`.
+    let server = Server::builder()
+        .sdl("type Query { s1: String! s2: String! r1: String! r2: String! rn: String! chain: String! }")
+        .loader_factory(move || {
+            fc.fetch_add(1, Ordering::SeqCst);
+            DataLoader::new(TaggedLoader {
+                tag: "srv".to_owned(),
+                log: Arc::clone(&sl),
+            })
+        })
+        .query("s1", |ctx| {
+            let loader = ctx.loader::<TaggedLoader>()?;
+            Ok(async move { loader.load(1).await?.ok_or_else(missing) })
+        })
+        .query("s2", |ctx| {
+            let loader = ctx.loader::<TaggedLoader>()?;
+            Ok(async move { loader.load(2).await?.ok_or_else(missing) })
+        })
+        .query("r1", |ctx| {
+            let loader = ctx.loader::<RegistryLoader>()?;
+            Ok(async move { loader.load(3).await?.ok_or_else(missing) })
+        })
+        .query("r2", |ctx| {
+            let loader = ctx.loader::<RegistryLoader>()?;
+            Ok(async move { loader.load(4).await?.ok_or_else(missing) })
+        })
+        .query("rn", |ctx| {
+            let loader = ctx.loader_named::<RegistryLoader>("extra")?;
+            Ok(async move { loader.load(9).await?.ok_or_else(missing) })
+        })
+        .query("chain", |ctx| {
+            let srv = ctx.loader::<TaggedLoader>()?;
+            let reg = ctx.loader::<RegistryLoader>()?;
+            Ok(async move {
+                let first = reg.load(5).await?.ok_or_else(missing)?;
+                let len = i64::try_from(first.len()).unwrap_or(0);
+                srv.load(len).await?.ok_or_else(missing)
+            })
+        })
+        .build()
+        .expect("server");
+
+    // Touching only the registry loader must not instantiate the server's lazy factory.
+    let reg_only_log: BatchLog = Arc::default();
+    let reg_only = Arc::new(
+        LoaderRegistry::new().loader(DataLoader::new(RegistryLoader {
+            prefix: "reg".to_owned(),
+            log: Arc::clone(&reg_only_log),
+        })),
+    );
+    assert_eq!(
+        data(&server, Request::new("{ r1 r2 }").loader_registry(reg_only)),
+        r#"{"r1":"reg:3","r2":"reg:4"}"#
+    );
+    assert_eq!(factory_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        *reg_only_log.lock().unwrap(),
+        vec![("reg".to_owned(), vec![3, 4])]
+    );
+
+    let registry = Arc::new(
+        LoaderRegistry::new()
+            .loader(DataLoader::new(RegistryLoader {
+                prefix: "reg".to_owned(),
+                log: Arc::clone(&registry_log),
+            }))
+            .loader_named(
+                "extra",
+                DataLoader::new(RegistryLoader {
+                    prefix: "ext".to_owned(),
+                    log: Arc::clone(&named_log),
+                }),
+            ),
+    );
+    assert_eq!(
+        data(
+            &server,
+            Request::new("{ s1 s2 r1 r2 rn chain }").loader_registry(registry)
+        ),
+        r#"{"s1":"srv:1","s2":"srv:2","r1":"reg:3","r2":"reg:4","rn":"ext:9","chain":"srv:5"}"#
+    );
+    assert_eq!(factory_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *scope_log.lock().unwrap(),
+        vec![("srv".to_owned(), vec![1, 2]), ("srv".to_owned(), vec![5])]
+    );
+    assert_eq!(
+        *registry_log.lock().unwrap(),
+        vec![("reg".to_owned(), vec![3, 4, 5])]
+    );
+    assert_eq!(
+        *named_log.lock().unwrap(),
+        vec![("ext".to_owned(), vec![9])]
+    );
+}
+
+#[test]
+fn single_server_loader_takes_precedence_over_request_loader_registry() {
+    let single_srv_log: BatchLog = Arc::default();
+    let single_reg_log: BatchLog = Arc::default();
+    let ssl = Arc::clone(&single_srv_log);
+    let single_server = Server::builder()
+        .sdl("type Query { item: String! }")
+        .loader_factory(move || {
+            DataLoader::new(TaggedLoader {
+                tag: "srv-single".to_owned(),
+                log: Arc::clone(&ssl),
+            })
+        })
+        .query("item", |ctx| {
+            let loader = ctx.loader::<TaggedLoader>()?;
+            Ok(async move { loader.load(1).await?.ok_or_else(missing) })
+        })
+        .build()
+        .expect("single_server");
+
+    let single_reg = Arc::new(LoaderRegistry::new().loader(DataLoader::new(TaggedLoader {
+        tag: "reg-single".to_owned(),
+        log: Arc::clone(&single_reg_log),
+    })));
+    assert_eq!(
+        data(
+            &single_server,
+            Request::new("{ item }").loader_registry(single_reg)
+        ),
+        r#"{"item":"srv-single:1"}"#
+    );
+    assert_eq!(
+        *single_srv_log.lock().unwrap(),
+        vec![("srv-single".to_owned(), vec![1])]
+    );
+    assert!(single_reg_log.lock().unwrap().is_empty());
+}
+
+#[test]
+fn multi_server_loaders_take_precedence_and_named_type_mismatch_falls_back() {
+    let srv_typed_log: BatchLog = Arc::default();
+    let srv_named_log: BatchLog = Arc::default();
+    let reg_typed_log: BatchLog = Arc::default();
+    let reg_named_same_log: BatchLog = Arc::default();
+    let reg_named_other_type_log: BatchLog = Arc::default();
+    let (stl, snl) = (Arc::clone(&srv_typed_log), Arc::clone(&srv_named_log));
+
+    let multi_server = Server::builder()
+        .sdl("type Query { typed: String! namedSame: String! namedOtherType: String! }")
+        .loader_factory(move || {
+            DataLoader::new(TaggedLoader {
+                tag: "srv-typed".to_owned(),
+                log: Arc::clone(&stl),
+            })
+        })
+        .loader_factory_named("shared", move || {
+            DataLoader::new(TaggedLoader {
+                tag: "srv-named".to_owned(),
+                log: Arc::clone(&snl),
+            })
+        })
+        .query("typed", |ctx| {
+            let loader = ctx.loader::<TaggedLoader>()?;
+            Ok(async move { loader.load(1).await?.ok_or_else(missing) })
+        })
+        .query("namedSame", |ctx| {
+            let loader = ctx.loader_named::<TaggedLoader>("shared")?;
+            Ok(async move { loader.load(2).await?.ok_or_else(missing) })
+        })
+        .query("namedOtherType", |ctx| {
+            let loader = ctx.loader_named::<RegistryLoader>("shared")?;
+            Ok(async move { loader.load(3).await?.ok_or_else(missing) })
+        })
+        .build()
+        .expect("multi_server");
+
+    let reg_collision = Arc::new(
+        LoaderRegistry::new()
+            .loader(DataLoader::new(TaggedLoader {
+                tag: "reg-typed".to_owned(),
+                log: Arc::clone(&reg_typed_log),
+            }))
+            .loader_named(
+                "shared",
+                DataLoader::new(TaggedLoader {
+                    tag: "reg-named".to_owned(),
+                    log: Arc::clone(&reg_named_same_log),
+                }),
+            ),
+    );
+    assert_eq!(
+        data(
+            &multi_server,
+            Request::new("{ typed namedSame }").loader_registry(reg_collision)
+        ),
+        r#"{"typed":"srv-typed:1","namedSame":"srv-named:2"}"#
+    );
+    assert_eq!(
+        *srv_typed_log.lock().unwrap(),
+        vec![("srv-typed".to_owned(), vec![1])]
+    );
+    assert_eq!(
+        *srv_named_log.lock().unwrap(),
+        vec![("srv-named".to_owned(), vec![2])]
+    );
+    assert!(reg_typed_log.lock().unwrap().is_empty());
+    assert!(reg_named_same_log.lock().unwrap().is_empty());
+
+    // Named loader with matching name on server but different `BatchLoader` type falls
+    // back to the request's `LoaderRegistry` when the registry has that `(name, L)`.
+    let reg_other_type = Arc::new(LoaderRegistry::new().loader_named(
+        "shared",
+        DataLoader::new(RegistryLoader {
+            prefix: "reg-other-type".to_owned(),
+            log: Arc::clone(&reg_named_other_type_log),
+        }),
+    ));
+    assert_eq!(
+        data(
+            &multi_server,
+            Request::new("{ namedOtherType }").loader_registry(reg_other_type)
+        ),
+        r#"{"namedOtherType":"reg-other-type:3"}"#
+    );
+    assert_eq!(
+        *reg_named_other_type_log.lock().unwrap(),
+        vec![("reg-other-type".to_owned(), vec![3])]
+    );
+}
+
+#[test]
+fn missing_loader_returns_exact_descriptive_error_with_or_without_registry() {
+    let factory_calls = Arc::new(AtomicUsize::new(0));
+    let fc = Arc::clone(&factory_calls);
+    let unused_log: BatchLog = Arc::default();
+    let ul = Arc::clone(&unused_log);
+
+    let bare_server = Server::builder()
+        .sdl("type Query { typed: String named: String }")
+        .expose_internal_errors(true)
+        .query("typed", |ctx| {
+            let loader = ctx.loader::<RegistryLoader>()?;
+            Ok(async move { Ok(loader.load(1).await?) })
+        })
+        .query("named", |ctx| {
+            let loader = ctx.loader_named::<RegistryLoader>("missing")?;
+            Ok(async move { Ok(loader.load(1).await?) })
+        })
+        .build()
+        .expect("bare_server");
+
+    let single_server = Server::builder()
+        .sdl("type Query { typed: String named: String }")
+        .expose_internal_errors(true)
+        .loader_factory(move || {
+            fc.fetch_add(1, Ordering::SeqCst);
+            DataLoader::new(TaggedLoader {
+                tag: "srv".to_owned(),
+                log: Arc::clone(&ul),
+            })
+        })
+        .query("typed", |ctx| {
+            let loader = ctx.loader::<RegistryLoader>()?;
+            Ok(async move { Ok(loader.load(1).await?) })
+        })
+        .query("named", |ctx| {
+            let loader = ctx.loader_named::<RegistryLoader>("missing")?;
+            Ok(async move { Ok(loader.load(1).await?) })
+        })
+        .build()
+        .expect("single_server");
+
+    let expected_typed = format!(
+        "no dataloader `{}` is registered (register it with ServerBuilder::loader)",
+        std::any::type_name::<RegistryLoader>()
+    );
+    let expected_named = format!(
+        "no dataloader named \"missing\" of type `{}` is registered",
+        std::any::type_name::<RegistryLoader>()
+    );
+
+    let unrelated_registry = || {
+        Arc::new(
+            LoaderRegistry::new()
+                .loader(DataLoader::new(TaggedLoader {
+                    tag: "other".to_owned(),
+                    log: Arc::default(),
+                }))
+                .loader_named(
+                    "other",
+                    DataLoader::new(RegistryLoader {
+                        prefix: "other".to_owned(),
+                        log: Arc::default(),
+                    }),
+                ),
+        )
+    };
+
+    for server in [&bare_server, &single_server] {
+        // Without a LoaderRegistry attached.
+        let r_typed = run(server, Request::new("{ typed }"));
+        assert_eq!(r_typed.errors.len(), 1, "{:?}", r_typed.errors);
+        assert_eq!(r_typed.errors[0].message, expected_typed);
+
+        let r_named = run(server, Request::new("{ named }"));
+        assert_eq!(r_named.errors.len(), 1, "{:?}", r_named.errors);
+        assert_eq!(r_named.errors[0].message, expected_named);
+
+        // With a LoaderRegistry attached that does not contain the requested loader.
+        let r_typed_reg = run(
+            server,
+            Request::new("{ typed }").loader_registry(unrelated_registry()),
+        );
+        assert_eq!(r_typed_reg.errors.len(), 1, "{:?}", r_typed_reg.errors);
+        assert_eq!(r_typed_reg.errors[0].message, expected_typed);
+
+        let r_named_reg = run(
+            server,
+            Request::new("{ named }").loader_registry(unrelated_registry()),
+        );
+        assert_eq!(r_named_reg.errors.len(), 1, "{:?}", r_named_reg.errors);
+        assert_eq!(r_named_reg.errors[0].message, expected_named);
+    }
+
+    assert_eq!(
+        factory_calls.load(Ordering::SeqCst),
+        0,
+        "missing-loader fallback must not initialize unrelated server factories"
+    );
+}
+
+#[test]
+fn subscription_resolves_ctx_loader_from_request_loader_registry_across_events() {
+    let reg_log: BatchLog = Arc::default();
+    let named_log: BatchLog = Arc::default();
+
+    let reg_only_server = Server::builder()
+        .sdl(
+            "type Query { ok: Boolean } \
+             type Subscription { tick: Tick! } \
+             type Tick { typed: String! named: String! }",
+        )
+        .query("ok", |_| Ok(true))
+        .subscription("tick", |ctx| {
+            let setup_loader = ctx.loader::<RegistryLoader>()?;
+            Ok(async move {
+                let prefix = setup_loader.load(0).await?.ok_or_else(missing)?;
+                assert_eq!(prefix, "subreg:0");
+                Ok(stream::iter([
+                    Value::object([("id", Value::Int(1))]),
+                    Value::object([("id", Value::Int(1))]),
+                    Value::object([("id", Value::Int(2))]),
+                ]))
+            })
+        })
+        .resolver("Tick", "typed", |ctx| {
+            let id: i64 = ctx.parent_field("id")?;
+            let loader = ctx.loader::<RegistryLoader>()?;
+            Ok(async move { loader.load(id).await?.ok_or_else(missing) })
+        })
+        .resolver("Tick", "named", |ctx| {
+            let id: i64 = ctx.parent_field("id")?;
+            let loader = ctx.loader_named::<RegistryLoader>("alt")?;
+            Ok(async move { loader.load(id).await?.ok_or_else(missing) })
+        })
+        .build()
+        .expect("reg_only_server");
+
+    let reg = Arc::new(
+        LoaderRegistry::new()
+            .loader(DataLoader::new(RegistryLoader {
+                prefix: "subreg".to_owned(),
+                log: Arc::clone(&reg_log),
+            }))
+            .loader_named(
+                "alt",
+                DataLoader::new(RegistryLoader {
+                    prefix: "subnamed".to_owned(),
+                    log: Arc::clone(&named_log),
+                }),
+            ),
+    );
+    let events = artemis_test::block_on(async {
+        let mut s = reg_only_server
+            .subscribe(Request::new("subscription { tick { typed named } }").loader_registry(reg))
+            .await
+            .expect("subscribed");
+        let mut out = Vec::new();
+        while let Some(ev) = s.next().await {
+            out.push(ev.to_json_string());
+        }
+        out
+    });
+    assert_eq!(
+        events,
+        vec![
+            r#"{"data":{"tick":{"typed":"subreg:1","named":"subnamed:1"}}}"#,
+            r#"{"data":{"tick":{"typed":"subreg:1","named":"subnamed:1"}}}"#,
+            r#"{"data":{"tick":{"typed":"subreg:2","named":"subnamed:2"}}}"#,
+        ]
+    );
+    // Attached registry keeps its cache across events: key 1 loads once, key 2 loads once.
+    assert_eq!(
+        *reg_log.lock().unwrap(),
+        vec![
+            ("subreg".to_owned(), vec![0]),
+            ("subreg".to_owned(), vec![1]),
+            ("subreg".to_owned(), vec![2]),
+        ]
+    );
+    assert_eq!(
+        *named_log.lock().unwrap(),
+        vec![
+            ("subnamed".to_owned(), vec![1]),
+            ("subnamed".to_owned(), vec![2]),
+        ]
+    );
+}
+
+#[test]
+fn subscription_combines_per_event_server_loader_and_registry_via_ctx_loader() {
+    let srv_log: BatchLog = Arc::default();
+    let mix_reg_log: BatchLog = Arc::default();
+    let sl = Arc::clone(&srv_log);
+    let mixed_server = Server::builder()
+        .sdl(
+            "type Query { ok: Boolean } \
+             type Subscription { tick: Tick! } \
+             type Tick { srv: String! reg: String! }",
+        )
+        .query("ok", |_| Ok(true))
+        .loader_factory(move || {
+            DataLoader::new(TaggedLoader {
+                tag: "ev-srv".to_owned(),
+                log: Arc::clone(&sl),
+            })
+        })
+        .subscription("tick", |_| {
+            Ok(stream::iter([
+                Value::object([("id", Value::Int(1))]),
+                Value::object([("id", Value::Int(1))]),
+            ]))
+        })
+        .resolver("Tick", "srv", |ctx| {
+            let id: i64 = ctx.parent_field("id")?;
+            let loader = ctx.loader::<TaggedLoader>()?;
+            Ok(async move { loader.load(id).await?.ok_or_else(missing) })
+        })
+        .resolver("Tick", "reg", |ctx| {
+            let id: i64 = ctx.parent_field("id")?;
+            let loader = ctx.loader::<RegistryLoader>()?;
+            Ok(async move { loader.load(id).await?.ok_or_else(missing) })
+        })
+        .build()
+        .expect("mixed_server");
+
+    let mix_reg = Arc::new(
+        LoaderRegistry::new().loader(DataLoader::new(RegistryLoader {
+            prefix: "ev-reg".to_owned(),
+            log: Arc::clone(&mix_reg_log),
+        })),
+    );
+    let mixed_events = artemis_test::block_on(async {
+        let mut s = mixed_server
+            .subscribe(Request::new("subscription { tick { srv reg } }").loader_registry(mix_reg))
+            .await
+            .expect("subscribed");
+        let mut out = Vec::new();
+        while let Some(ev) = s.next().await {
+            out.push(ev.to_json_string());
+        }
+        out
+    });
+    assert_eq!(
+        mixed_events,
+        vec![
+            r#"{"data":{"tick":{"srv":"ev-srv:1","reg":"ev-reg:1"}}}"#,
+            r#"{"data":{"tick":{"srv":"ev-srv:1","reg":"ev-reg:1"}}}"#,
+        ]
+    );
+    assert_eq!(
+        *srv_log.lock().unwrap(),
+        vec![
+            ("ev-srv".to_owned(), vec![1]),
+            ("ev-srv".to_owned(), vec![1]),
+        ]
+    );
+    assert_eq!(
+        *mix_reg_log.lock().unwrap(),
+        vec![("ev-reg".to_owned(), vec![1])]
+    );
+}

@@ -115,7 +115,11 @@ TLA+ specifications for the state machines in `artemis-server`.
     holds under `&mut RequestScope`, unbinding `owner` to `ServerId::UNBOUND`.
   - `decide_lookup(data_match, active_match)` (`DecideLookup`): `RequestData`,
     `ActiveTls`, or `Missing`, requiring `RequestScope::owner == shared.server_id`
-    on both slots.
+    on both slots. Only on a server-scope miss (loader not registered on
+    `ServerBuilder`, or `loader_at` returning `None`) do `loader_of` /
+    `named_loader_of` fall back to the request's own `RequestData` for an
+    attached `Request::loader_registry` (which never enters `SCOPE_TLS` and is
+    paired with `LoaderRegistryDispatcher` via `CompositeDispatcher.tla`).
   The model runs two requests across two servers (`S1`, `S2`) sharing two heap
   `RequestScope` instances on one thread plus a concurrent worker thread that
   can clone `Arc<RequestScope>`, initialize its `OnceLock`, and drop its clone

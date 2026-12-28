@@ -34,7 +34,7 @@ use artemis_core::{
     OrderedMap, OwnedResolveContext, PathSegment, RequestData, ResolveContext,
     ResponseHeadersHandle, Schema, SelectionSetLookahead, Value,
 };
-use artemis_dataloader::{BatchLoader, DataLoader};
+use artemis_dataloader::{BatchLoader, DataLoader, LoaderRegistry};
 use artemis_federation::EntityContext;
 use artemis_parser as ast;
 
@@ -678,22 +678,37 @@ where
 }
 
 #[inline]
+fn loader_from_registry<L>(data: &RequestData) -> Option<DataLoader<L>>
+where
+    L: BatchLoader + 'static,
+{
+    data.get::<LoaderRegistry>()?.get::<L>().cloned()
+}
+
+#[inline]
+fn named_loader_from_registry<L>(data: &RequestData, name: &str) -> Option<DataLoader<L>>
+where
+    L: BatchLoader + 'static,
+{
+    data.get::<LoaderRegistry>()?.get_named::<L>(name).cloned()
+}
+
+#[inline]
 fn loader_of<L>(data: &RequestData, shared: &Shared) -> Result<DataLoader<L>, Error>
 where
     L: BatchLoader + 'static,
 {
     let idx = if let Some(only_id) = shared.single_typed_loader {
-        if only_id == TypeId::of::<DataLoader<L>>() {
-            0
-        } else {
-            return Err(missing_loader::<L>());
-        }
+        (only_id == TypeId::of::<DataLoader<L>>()).then_some(0)
     } else {
-        shared
-            .typed_loader_idx::<L>()
-            .ok_or_else(missing_loader::<L>)?
+        shared.typed_loader_idx::<L>()
     };
-    loader_at(data, shared, idx).ok_or_else(missing_loader::<L>)
+    if let Some(idx) = idx
+        && let Some(loader) = loader_at(data, shared, idx)
+    {
+        return Ok(loader);
+    }
+    loader_from_registry::<L>(data).ok_or_else(missing_loader::<L>)
 }
 
 #[inline]
@@ -705,10 +720,12 @@ fn named_loader_of<L>(
 where
     L: BatchLoader + 'static,
 {
-    let idx = shared
-        .named_loader_idx(name)
-        .ok_or_else(|| missing_named_loader::<L>(name))?;
-    loader_at(data, shared, idx).ok_or_else(|| missing_named_loader::<L>(name))
+    if let Some(idx) = shared.named_loader_idx(name)
+        && let Some(loader) = loader_at(data, shared, idx)
+    {
+        return Ok(loader);
+    }
+    named_loader_from_registry::<L>(data, name).ok_or_else(|| missing_named_loader::<L>(name))
 }
 
 enum CtxInner<'a> {
@@ -1106,11 +1123,25 @@ impl<'a> Ctx<'a> {
     /// an async block). Loads it queues are dispatched by the executor once
     /// the current level of resolvers has yielded.
     ///
-    /// Only the loaders of the request's own scope are dispatched: a
-    /// `DataLoader` reached any other way (injected as application or
-    /// request data, kept from another request, or used by a spawned task
-    /// after this request finished) is not, and its loads wait until
-    /// something calls its `dispatch()` (see `spec/RequestScope.tla`).
+    /// Lookup checks loaders registered on [`crate::ServerBuilder`] first
+    /// (O(1) slot lookup on the request's `RequestScope`), and if no
+    /// matching server-registered loader exists, falls back to a per-request
+    /// [`LoaderRegistry`] in [`crate::Request::data`] (as attached by
+    /// [`crate::Request::loader_registry`]). When the same loader type `L` is
+    /// registered on both [`crate::ServerBuilder`] and
+    /// [`crate::Request::loader_registry`], the server-registered loader wins.
+    ///
+    /// Always attach a per-request registry with
+    /// [`crate::Request::loader_registry`] rather than inserting it into
+    /// [`crate::Request::data`] directly: only loaders owned by the request's
+    /// scope or attached via [`crate::Request::loader_registry`] /
+    /// [`crate::Request::dispatcher`] are driven by the executor. A
+    /// `LoaderRegistry` inserted manually into `Request::data` without a
+    /// matching dispatcher is still returned by `Ctx::loader`, and any other
+    /// `DataLoader` (injected as application/request data, kept from another
+    /// request, or used after this request finished) is not dispatched
+    /// automatically — its loads wait until something calls its `dispatch()`
+    /// (see `spec/RequestScope.tla`).
     #[inline]
     pub fn loader<L>(&self) -> Result<DataLoader<L>, Error>
     where
@@ -1120,6 +1151,15 @@ impl<'a> Ctx<'a> {
     }
 
     /// This request's dataloader registered under `name`.
+    ///
+    /// Checks named loaders registered on [`crate::ServerBuilder`] first, and
+    /// if no matching server-registered loader of type `L` exists under
+    /// `name`, falls back to [`LoaderRegistry::get_named`] on a per-request
+    /// [`LoaderRegistry`] in [`crate::Request::data`] (as attached by
+    /// [`crate::Request::loader_registry`]). When both register `(name, L)`,
+    /// the server-registered loader wins. See [`Ctx::loader`] for the
+    /// dispatcher caveat when inserting a `LoaderRegistry` into
+    /// [`crate::Request::data`] manually.
     #[inline]
     pub fn loader_named<L>(&self, name: &str) -> Result<DataLoader<L>, Error>
     where
@@ -1406,6 +1446,10 @@ impl<'a> EntityCtx<'a> {
     }
 
     /// This request's dataloader for `L`.
+    ///
+    /// Checks loaders registered on [`crate::ServerBuilder`] first and falls
+    /// back to an attached [`crate::Request::loader_registry`] in request
+    /// data; server-registered loaders take precedence. See [`Ctx::loader`].
     #[inline]
     pub fn loader<L>(&self) -> Result<DataLoader<L>, Error>
     where
@@ -1415,6 +1459,11 @@ impl<'a> EntityCtx<'a> {
     }
 
     /// This request's dataloader registered under `name`.
+    ///
+    /// Checks named loaders registered on [`crate::ServerBuilder`] first and
+    /// falls back to an attached [`crate::Request::loader_registry`] in
+    /// request data; server-registered loaders take precedence. See
+    /// [`Ctx::loader_named`].
     #[inline]
     pub fn loader_named<L>(&self, name: &str) -> Result<DataLoader<L>, Error>
     where

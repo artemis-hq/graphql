@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use crate::common::v;
-use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig};
+use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig, LoaderRegistry};
 use artemis_server::{EntityCtx, Representation, Request, Server, Value};
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(2);
@@ -443,4 +443,113 @@ async fn federated_entities_chained_dataloaders_and_1500_fanout_through_request_
     tokio::time::timeout(TEST_TIMEOUT, run)
         .await
         .expect("chained Wayfair storefront federation test timed out");
+}
+
+#[tokio::test]
+async fn federated_entity_ctx_resolves_typed_and_named_loaders_from_request_loader_registry() {
+    let typed_log = BatchLog::default();
+    let named_log = BatchLog::default();
+    let sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        type Query { ping: Boolean }
+        type TypeA @key(fields: "id") { id: ID! title: String! }
+        type TypeB @key(fields: "id") { id: ID! title: String! }
+    "#;
+
+    // Zero `ServerBuilder::loader*` registrations: both entity resolvers
+    // pull their loaders from `Request::loader_registry(...)` via `EntityCtx`.
+    let server = Server::builder()
+        .sdl(sdl)
+        .query("ping", |_| Ok(true))
+        .entity_batch("TypeA", |ctx: EntityCtx<'_>, reps: Vec<Representation>| {
+            let loader = ctx.loader::<BlockDataLoader>();
+            async move {
+                let loader = loader?;
+                let keys: Vec<String> = reps
+                    .iter()
+                    .filter_map(|r| r.get("id").and_then(Value::as_str).map(str::to_owned))
+                    .collect();
+                let values = loader.load_many_ordered(keys).await?;
+                Ok(values
+                    .into_iter()
+                    .map(|opt| Ok(opt.unwrap_or(Value::Null)))
+                    .collect())
+            }
+        })
+        .entity("TypeB", |ctx: EntityCtx<'_>, rep: Representation| {
+            let loader = ctx.loader_named::<BlockDataLoader>("custom");
+            async move {
+                let loader = loader?;
+                let id = rep
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                Ok(loader.load(id).await?.unwrap_or(Value::Null))
+            }
+        })
+        .build()
+        .expect("federated server builds");
+
+    let registry = Arc::new(
+        LoaderRegistry::new()
+            .loader(DataLoader::new(BlockDataLoader {
+                async_yield: true,
+                log: typed_log.clone(),
+            }))
+            .loader_named(
+                "custom",
+                DataLoader::new(BlockDataLoader {
+                    async_yield: true,
+                    log: named_log.clone(),
+                }),
+            ),
+    );
+    let query = "query ($representations: [_Any!]!) { \
+        _entities(representations: $representations) { \
+            __typename ... on TypeA { id title } ... on TypeB { id title } \
+        } \
+    }";
+    let req = Request::new(query)
+        .variable(
+            "representations",
+            v(r#"[
+                { __typename: "TypeA", id: "a1" }, { __typename: "TypeB", id: "b1" },
+                { __typename: "TypeA", id: "a2" }, { __typename: "TypeB", id: "b2" }
+            ]"#),
+        )
+        .loader_registry(registry);
+
+    let resp = tokio::time::timeout(TEST_TIMEOUT, server.execute(req))
+        .await
+        .expect("federated EntityCtx loader_registry test timed out");
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    let data = resp.data.unwrap();
+    let entities = data
+        .as_object()
+        .unwrap()
+        .get("_entities")
+        .unwrap()
+        .as_list()
+        .unwrap();
+    let titles: Vec<&str> = entities
+        .iter()
+        .map(|e| {
+            e.as_object()
+                .unwrap()
+                .get("title")
+                .unwrap()
+                .as_str()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(titles, vec!["title-a1", "title-b1", "title-a2", "title-b2"]);
+    assert_eq!(
+        typed_log.batches(),
+        vec![vec!["a1".to_owned(), "a2".to_owned()]]
+    );
+    assert_eq!(
+        named_log.batches(),
+        vec![vec!["b1".to_owned(), "b2".to_owned()]]
+    );
 }
