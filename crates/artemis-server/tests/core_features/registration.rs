@@ -1068,3 +1068,199 @@ fn async_fn_verification_detects_duplicates_and_non_list_streams() {
     );
     assert!(err.to_string().contains("list"), "{err}");
 }
+
+mod sync_resolver_helpers {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use artemis_core::{FieldError, ResolveContext};
+    use artemis_server::{SyncFieldResolver, Value};
+
+    pub(super) struct ItemLabelResolver {
+        pub(super) prefix: String,
+        pub(super) calls: AtomicUsize,
+    }
+
+    impl SyncFieldResolver for ItemLabelResolver {
+        fn resolve_sync(&self, ctx: ResolveContext<'_>) -> Result<Value, FieldError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if ctx.field_def.name == "failSync" {
+                return Err(FieldError::new("sync trait failure"));
+            }
+            let suffix = ctx
+                .arg_value("suffix")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if let Some(id) = ctx
+                .parent
+                .as_object()
+                .and_then(|o| o.get("id"))
+                .and_then(Value::as_str)
+            {
+                return Ok(Value::String(format!("{}{id}{suffix}", self.prefix)));
+            }
+            Ok(Value::String(format!("{}root{suffix}", self.prefix)))
+        }
+    }
+
+    #[derive(Debug)]
+    pub(super) struct DomainErr(pub(super) &'static str);
+    impl std::fmt::Display for DomainErr {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+    impl std::error::Error for DomainErr {}
+
+    pub(super) struct AppPrefix(pub(super) &'static str);
+}
+
+#[test]
+fn sync_resolver_and_sync_resolver_impl_execute_and_satisfy_requirements() {
+    use artemis_core::FieldError;
+    use artemis_server::Requirements;
+    use sync_resolver_helpers::{AppPrefix, DomainErr, ItemLabelResolver};
+
+    let shared_sync = Arc::new(ItemLabelResolver {
+        prefix: "sync:".to_owned(),
+        calls: AtomicUsize::new(0),
+    });
+
+    let server = Server::builder()
+        .sdl(
+            "
+            type Query {
+                rootSync(suffix: String!): String!
+                items: [Item!]!
+                greet(name: String!): String!
+                failSync: String
+                failClosure: String
+            }
+            type Item {
+                id: ID!
+                label(suffix: String = \"\"): String!
+                shout: String!
+            }
+            ",
+        )
+        .requirements(Requirements::default())
+        .app_data(AppPrefix("app:"))
+        .map_error(|e: &DomainErr| FieldError::new(format!("mapped:{}", e.0)))
+        .sync_resolver_impl("Query", "rootSync", Arc::clone(&shared_sync))
+        .sync_resolver_impl("Query", "failSync", Arc::clone(&shared_sync))
+        .sync_resolver("Query", "items", |_ctx| {
+            Ok(vec![
+                Value::object([("id", Value::from("1"))]),
+                Value::object([("id", Value::from("2"))]),
+                Value::object([("id", Value::from("3"))]),
+                Value::object([("id", Value::from("4"))]),
+            ])
+        })
+        .sync_resolver("Query", "greet", |ctx| {
+            let prefix = ctx.data::<AppPrefix>()?;
+            let name: String = ctx.arg("name")?;
+            Ok(format!("{}{name}", prefix.0))
+        })
+        .sync_resolver("Query", "failClosure", |_ctx| -> Result<String, Error> {
+            Err(Error::internal(DomainErr("bad input")))
+        })
+        .sync_resolver_impl("Item", "label", Arc::clone(&shared_sync))
+        .sync_resolver("Item", "shout", |ctx| {
+            let id = ctx.parent_field_ref::<&str>("id")?;
+            let prefix = ctx.data::<AppPrefix>()?;
+            Ok(format!("{}ITEM_{id}", prefix.0))
+        })
+        .build()
+        .expect("sync_resolver and sync_resolver_impl satisfy Requirements::default()");
+
+    let resp = run(
+        &server,
+        Request::new(
+            r##"{
+                rootSync(suffix: "!")
+                greet(name: "Ada")
+                items { id label(suffix: "#") shout }
+                failSync
+                failClosure
+            }"##,
+        ),
+    );
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"rootSync":"sync:root!","greet":"app:Ada","items":[{"id":"1","label":"sync:1#","shout":"app:ITEM_1"},{"id":"2","label":"sync:2#","shout":"app:ITEM_2"},{"id":"3","label":"sync:3#","shout":"app:ITEM_3"},{"id":"4","label":"sync:4#","shout":"app:ITEM_4"}],"failSync":null,"failClosure":null}"#
+    );
+    assert_eq!(resp.errors.len(), 2, "{:?}", resp.errors);
+    assert_eq!(resp.errors[0].message, "sync trait failure");
+    assert_eq!(resp.errors[1].message, "mapped:bad input");
+    // rootSync (1) + 4 list items (4) + failSync (1) = 6 invocations on shared Arc.
+    assert_eq!(shared_sync.calls.load(Ordering::SeqCst), 6);
+}
+
+#[test]
+fn sync_resolver_and_sync_resolver_impl_verification_parity() {
+    use artemis_core::{FieldError, ResolveContext};
+    use artemis_server::{Requirements, SyncFieldResolver};
+
+    struct ConstSync(i64);
+    impl SyncFieldResolver for ConstSync {
+        fn resolve_sync(&self, _ctx: ResolveContext<'_>) -> Result<Value, FieldError> {
+            Ok(Value::Int(self.0))
+        }
+    }
+
+    // Duplicate between `sync_resolver` and `resolver`.
+    let err = build_err(
+        Server::builder()
+            .sdl("type Query { a: Int }")
+            .resolver("Query", "a", |_| Ok(1))
+            .sync_resolver("Query", "a", |_| Ok(2)),
+    );
+    assert!(err.to_string().contains("DUPLICATE_RESOLVER"), "{err}");
+
+    // Duplicate between `sync_resolver_impl` and `sync_resolver`.
+    let err = build_err(
+        Server::builder()
+            .sdl("type Query { a: Int }")
+            .sync_resolver("Query", "a", |_| Ok(1))
+            .sync_resolver_impl("Query", "a", ConstSync(2)),
+    );
+    assert!(err.to_string().contains("DUPLICATE_RESOLVER"), "{err}");
+
+    // Duplicate between `sync_resolver_impl` and `property_field`.
+    let err = build_err(
+        Server::builder()
+            .sdl("type Query { a: Int }")
+            .sync_resolver_impl("Query", "a", ConstSync(1))
+            .property_field("Query", "a"),
+    );
+    assert!(err.to_string().contains("DUPLICATE_RESOLVER"), "{err}");
+
+    // Unknown field is rejected.
+    let err = build_err(
+        Server::builder()
+            .sdl("type Query { a: Int }")
+            .sync_resolver_impl("Query", "a", ConstSync(1))
+            .sync_resolver_impl("Query", "missing", ConstSync(2)),
+    );
+    assert!(err.to_string().contains("UNKNOWN_FIELD"), "{err}");
+
+    // Root subscription field is rejected.
+    let err = build_err(
+        Server::builder()
+            .sdl("type Query { a: Int } type Subscription { ticks: Int }")
+            .sync_resolver("Query", "a", |_| Ok(1))
+            .sync_resolver_impl("Subscription", "ticks", ConstSync(1)),
+    );
+    assert!(
+        err.to_string().contains("RESOLVER_ON_SUBSCRIPTION_FIELD"),
+        "{err}"
+    );
+
+    // FilteredRequirements works identically with `sync_resolver` / `sync_resolver_impl`.
+    let server = Server::builder()
+        .sdl("type Query { owned: Int ignored(x: Int): Int }")
+        .requirements(Requirements::default().ignore_field_when(|_, f| f.name == "ignored"))
+        .sync_resolver_impl("Query", "owned", ConstSync(7))
+        .build()
+        .expect("filtered requirements satisfied");
+    assert_eq!(data(&server, Request::new("{ owned }")), r#"{"owned":7}"#);
+}

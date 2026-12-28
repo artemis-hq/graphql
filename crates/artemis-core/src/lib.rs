@@ -114,7 +114,8 @@ pub use persisted::{
 pub use resolver::{
     AsyncFnResolver, AsyncScopedResolver, BoxFuture, FieldResolver, FnTypeResolver,
     OwnedResolveContext, RequestData, ResolveContext, ResolveFuture, ResolverRegistry,
-    SyncResolver, SyncScopedResolver, TypeResolver, default_field_resolver, default_type_resolver,
+    SyncFieldResolver, SyncFieldResolverAdapter, SyncResolver, SyncScopedResolver, TypeResolver,
+    default_field_resolver, default_type_resolver,
 };
 pub use schema_builder::{SchemaBuilder, SchemaValidationOptions};
 #[cfg(feature = "serde-json")]

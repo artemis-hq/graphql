@@ -567,6 +567,9 @@ enum SchemaInput {
 ///   `map_error`): closure form; for non-closure registrations (`loader`,
 ///   `app_data`, `instrumentation`, `document_cache`, `directive`), the
 ///   primary owned or config form.
+/// - **`sync_`** (`sync_resolver`, `sync_resolver_impl`): the synchronous-only
+///   counterpart of the method without the prefix; `sync_resolver_impl` takes
+///   a [`SyncFieldResolver`](crate::SyncFieldResolver).
 /// - **`_async_fn`** (`resolver_async_fn`, `query_async_fn`,
 ///   `mutation_async_fn`, `subscription_async_fn`,
 ///   `subscription_event_async_fn`, `entity_async_fn`,
