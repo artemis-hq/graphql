@@ -835,3 +835,112 @@ fn server_builder_wires_selective_federated_tracing_options() {
     assert!(user.child_field("id").is_none());
     assert_eq!(user.child_field("bio").unwrap().parent_type, "User");
 }
+
+#[test]
+fn server_builder_allow_nested_external_requires() {
+    use artemis_server::{DiagnosticCode, FederationValidationOptions, ServerBuilder};
+
+    let sdl = r#"
+        extend schema @link(
+            url: "https://specs.apollo.dev/federation/v2.3",
+            import: ["@key", "@external", "@requires"]
+        )
+        type Query { ok: Boolean }
+        type Pricing { amount: Int! }
+        type Protection @key(fields: "serviceId") {
+            serviceId: ID!
+            listingVariant: ListingVariant
+            pricing: Pricing @requires(fields: "listingVariant { listing { primaryClass { classId } } }")
+        }
+        type ListingVariant @key(fields: "id", resolvable: false) {
+            id: ID!
+            listing: Listing @external
+        }
+        type Listing {
+            primaryClass: ProductClass @external
+        }
+        type ProductClass {
+            classId: Int! @external
+        }
+    "#;
+
+    let make_builder = || {
+        ServerBuilder::new()
+            .sdl(sdl)
+            .query("ok", |_| Ok(true))
+            .entity("Protection", |_ctx, rep| {
+                let service_id = rep.get("serviceId").cloned().unwrap_or(Value::Null);
+                let listing_variant = rep.get("listingVariant").cloned().unwrap_or(Value::Null);
+                Ok(Value::object([
+                    ("serviceId", service_id),
+                    ("listingVariant", listing_variant),
+                ]))
+            })
+            .resolver("Protection", "pricing", |ctx| {
+                let class_id = ctx
+                    .parent_value()
+                    .as_object()
+                    .and_then(|o| o.get("listingVariant"))
+                    .and_then(Value::as_object)
+                    .and_then(|o| o.get("listing"))
+                    .and_then(Value::as_object)
+                    .and_then(|o| o.get("primaryClass"))
+                    .and_then(Value::as_object)
+                    .and_then(|o| o.get("classId"))
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                Ok(Value::object([("amount", Value::Int(class_id * 10))]))
+            })
+    };
+
+    // Strict default rejects non-@key, non-@external root field in `@requires`.
+    let err = make_builder().build().unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::Federation
+                && d.message.contains("REQUIRES_FIELDS_MISSING_EXTERNAL")
+                && d.message.contains("Protection.listingVariant")),
+        "{err}"
+    );
+
+    // Explicit default options remain strict.
+    let err = make_builder()
+        .federation_validation_options(FederationValidationOptions::default())
+        .build()
+        .unwrap_err();
+    assert!(
+        err.diagnostics
+            .iter()
+            .any(|d| d.code == DiagnosticCode::Federation
+                && d.message.contains("REQUIRES_FIELDS_MISSING_EXTERNAL")),
+        "{err}"
+    );
+
+    // Convenience setter enables nested `@external` traversal and executes cleanly.
+    let server = make_builder()
+        .allow_nested_external_requires(true)
+        .build()
+        .expect("server should build with allow_nested_external_requires(true)");
+
+    let json = entities(
+        &server,
+        r#"[{
+            __typename: "Protection",
+            serviceId: "svc-1",
+            listingVariant: { listing: { primaryClass: { classId: 42 } } }
+        }]"#,
+        "... on Protection { serviceId pricing { amount } }",
+    );
+    assert_eq!(
+        json,
+        r#"{"_entities":[{"serviceId":"svc-1","pricing":{"amount":420}}]}"#
+    );
+
+    // Explicit options struct also builds cleanly.
+    let opts = FederationValidationOptions::new().allow_nested_external_requires(true);
+    let _server = make_builder()
+        .federation_validation_options(opts)
+        .build()
+        .expect("server should build with FederationValidationOptions");
+}

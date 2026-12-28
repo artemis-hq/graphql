@@ -15,6 +15,7 @@ use crate::entity::{
     EntityResolverRegistry, Representation,
 };
 use crate::error::{Diagnostic, DiagnosticCode, FederationError};
+use crate::field_set::FederationValidationOptions;
 use crate::metadata::SubgraphMetadata;
 use crate::transform::{TransformedSubgraph, parse_sdl};
 use crate::validate::{check_unknown_directives_ast, validate_subgraph};
@@ -57,6 +58,7 @@ pub struct SubgraphBuilder {
     schema_builder: SchemaBuilder,
     entity_resolvers: EntityResolverRegistry,
     require_entity_resolvers: bool,
+    federation_validation_options: FederationValidationOptions,
     transformed: Option<TransformedSubgraph>,
 }
 
@@ -191,6 +193,25 @@ impl SubgraphBuilder {
     /// specification compliance via [`SchemaValidationOptions::default`]).
     pub fn validation_options(self, options: SchemaValidationOptions) -> Self {
         self.map_schema_builder(|b| b.validation_options(options))
+    }
+
+    /// Configure Apollo Federation validation options (default: strict
+    /// Federation v2 validation via [`FederationValidationOptions::default`]).
+    pub fn federation_validation_options(mut self, options: FederationValidationOptions) -> Self {
+        self.federation_validation_options = options;
+        self
+    }
+
+    /// Convenience setter for
+    /// [`FederationValidationOptions::allow_nested_external_requires`].
+    ///
+    /// When `true`, `@requires(fields: ...)` may traverse non-`@external`,
+    /// non-`@key` composite fields as long as every selected leaf reaches an
+    /// `@external` field (or type) along the path (default: `false`).
+    pub fn allow_nested_external_requires(mut self, allow: bool) -> Self {
+        self.federation_validation_options
+            .allow_nested_external_requires = allow;
+        self
     }
 
     /// Register an [`EntityResolver`] (owned, `Arc<R>`, or
@@ -358,7 +379,11 @@ impl SubgraphBuilder {
             }
         };
 
-        diagnostics.extend(validate_subgraph(&schema, &metadata));
+        diagnostics.extend(validate_subgraph(
+            &schema,
+            &metadata,
+            self.federation_validation_options,
+        ));
         if !diagnostics.is_empty() {
             return Err(FederationError::new(diagnostics));
         }

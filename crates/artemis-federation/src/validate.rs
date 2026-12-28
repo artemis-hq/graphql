@@ -11,7 +11,7 @@ use artemis_core::{
 use artemis_parser as ast;
 
 use crate::error::{Diagnostic, DiagnosticCode};
-use crate::field_set::{FieldSet, FieldSetUsage};
+use crate::field_set::{FederationValidationOptions, FieldSet, FieldSetUsage};
 use crate::link::LINK_SPEC_IDENTITY;
 use crate::metadata::{EntityType, SubgraphMetadata};
 use crate::spec::{FEDERATION_SPEC_IDENTITY, FederationDirective};
@@ -35,7 +35,11 @@ impl fmt::Display for FieldSetContext<'_> {
 }
 
 /// Run every schema-level federation check.
-pub(crate) fn validate_subgraph(schema: &Schema, metadata: &SubgraphMetadata) -> Vec<Diagnostic> {
+pub(crate) fn validate_subgraph(
+    schema: &Schema,
+    metadata: &SubgraphMetadata,
+    options: FederationValidationOptions,
+) -> Vec<Diagnostic> {
     let mut out = Vec::new();
     let spec = &metadata.spec;
     let fed2 = spec.is_v2();
@@ -62,6 +66,7 @@ pub(crate) fn validate_subgraph(schema: &Schema, metadata: &SubgraphMetadata) ->
                 &entity.name,
                 FieldSetUsage::Key,
                 false,
+                options,
                 &is_external,
                 None,
                 &ctx,
@@ -94,6 +99,7 @@ pub(crate) fn validate_subgraph(schema: &Schema, metadata: &SubgraphMetadata) ->
                     dir,
                     usage,
                     fed2,
+                    options,
                     &is_external,
                     &metadata.entities,
                     &mut out,
@@ -117,6 +123,7 @@ fn validate_field_set_directive(
     dir: &AppliedDirective,
     usage: FieldSetUsage,
     fed2: bool,
+    options: FederationValidationOptions,
     is_external: &dyn Fn(&TypeDef, &FieldDef) -> bool,
     entities: &OrderedMap<String, EntityType>,
     out: &mut Vec<Diagnostic>,
@@ -163,6 +170,7 @@ fn validate_field_set_directive(
         target,
         usage,
         fed2,
+        options,
         is_external,
         &ctx,
         out,
@@ -184,6 +192,7 @@ fn validate_field_set_directive(
         target,
         usage,
         fed2,
+        options,
         is_external,
         Some(entities),
         &ctx,

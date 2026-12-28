@@ -260,6 +260,7 @@ impl ServerBuilder {
             sb = sb
                 .resolvers(registry)
                 .validation_options(self.schema_validation_options)
+                .federation_validation_options(self.federation_validation_options)
                 .map_schema_builder(move |mut b| {
                     b = b.incremental_delivery(incremental);
                     for (reg, kept) in scalars.into_iter().zip(keep_scalars) {

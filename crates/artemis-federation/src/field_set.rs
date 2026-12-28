@@ -10,6 +10,44 @@ use artemis_parser as ast;
 use crate::error::{Diagnostic, DiagnosticCode};
 use crate::metadata::EntityType;
 
+/// Configuration options for Apollo Federation subgraph validation
+/// ([`crate::SubgraphBuilder::federation_validation_options`]).
+///
+/// [`Default::default()`] enforces strict Federation v2 validation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct FederationValidationOptions {
+    /// Allow `@requires(fields: ...)` to traverse non-`@external`, non-`@key`
+    /// composite fields as long as every selected leaf reaches an `@external`
+    /// field (or type) along the path. Matches Apollo Rover / `graphql-java`
+    /// compatibility for legacy subgraphs. Default: `false` (strict).
+    pub allow_nested_external_requires: bool,
+}
+
+impl FederationValidationOptions {
+    /// Create federation validation options with strict Federation v2 defaults.
+    pub const fn new() -> Self {
+        Self {
+            allow_nested_external_requires: false,
+        }
+    }
+
+    /// Allow `@requires(fields: ...)` to traverse non-`@external`, non-`@key`
+    /// composite fields as long as every selected leaf reaches an `@external`
+    /// field (or type) along the path (default `false`).
+    #[must_use]
+    pub const fn allow_nested_external_requires(mut self, allow: bool) -> Self {
+        self.allow_nested_external_requires = allow;
+        self
+    }
+
+    /// Return `true` if `@requires` may traverse non-`@external`, non-`@key`
+    /// composite fields to reach nested `@external` fields.
+    #[inline]
+    pub const fn allows_nested_external_requires(&self) -> bool {
+        self.allow_nested_external_requires
+    }
+}
+
 /// A parsed field set such as `"sku variation { id }"`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FieldSet {
@@ -133,12 +171,37 @@ impl FieldSet {
         is_external: &dyn Fn(&TypeDef, &FieldDef) -> bool,
         context: &str,
     ) -> Vec<Diagnostic> {
+        self.validate_with_options(
+            schema,
+            parent_type,
+            usage,
+            require_external,
+            FederationValidationOptions::default(),
+            is_external,
+            context,
+        )
+    }
+
+    /// Validate this field set against `parent_type` in `schema` using
+    /// explicit [`FederationValidationOptions`].
+    #[allow(clippy::too_many_arguments)]
+    pub fn validate_with_options(
+        &self,
+        schema: &Schema,
+        parent_type: &str,
+        usage: FieldSetUsage,
+        require_external: bool,
+        options: FederationValidationOptions,
+        is_external: &dyn Fn(&TypeDef, &FieldDef) -> bool,
+        context: &str,
+    ) -> Vec<Diagnostic> {
         let mut out = Vec::new();
         self.validate_into(
             schema,
             parent_type,
             usage,
             require_external,
+            options,
             is_external,
             None,
             &context,
@@ -158,6 +221,7 @@ impl FieldSet {
         parent_type: &str,
         usage: FieldSetUsage,
         require_external: bool,
+        options: FederationValidationOptions,
         is_external: &dyn Fn(&TypeDef, &FieldDef) -> bool,
         context: &dyn fmt::Display,
         out: &mut Vec<Diagnostic>,
@@ -175,6 +239,7 @@ impl FieldSet {
         let v = Validator {
             schema,
             usage,
+            options,
             is_external,
             entities: None,
             context,
@@ -207,6 +272,7 @@ impl FieldSet {
         parent_type: &str,
         usage: FieldSetUsage,
         require_external: bool,
+        options: FederationValidationOptions,
         is_external: &dyn Fn(&TypeDef, &FieldDef) -> bool,
         entities: Option<&OrderedMap<String, EntityType>>,
         context: &dyn fmt::Display,
@@ -222,6 +288,7 @@ impl FieldSet {
         let v = Validator {
             schema,
             usage,
+            options,
             is_external,
             entities,
             context,
@@ -438,17 +505,24 @@ fn project(selections: &[FieldSetSelection], v: &Value) -> Option<Value> {
 /// - [`FieldExternalEvent::CompositeKeyPath`]: not `@external`, composite target
 ///   whose sub-selections include a field other than `__typename`, and matched at
 ///   least one composite `@key` path.
+/// - [`FieldExternalEvent::NestedCompositePath`]: not `@external`, composite target
+///   whose sub-selections include a field other than `__typename`, did not match a
+///   composite `@key` path, and [`FederationValidationOptions::allow_nested_external_requires`]
+///   is enabled.
 /// - [`FieldExternalEvent::Local`]: not `@external` and not a traversable composite
-///   `@key` path.
+///   path.
 /// - [`FieldExternalEvent::EnterFragment`]: an inline fragment was entered; it selects
 ///   on the same object, so every state is kept and no diagnostic is emitted.
 ///
 /// # Invariants
 /// - `NotRequired` and `Satisfied` are absorbing states and never emit diagnostics.
 /// - `ProvidesTopLevel` always transitions to `Satisfied` after a depth-0 field, preserving
-///   depth-0-only `@provides` validation.
+///   depth-0-only `@provides` validation (never relaxed by
+///   [`FederationValidationOptions::allow_nested_external_requires`]).
 /// - `RequiresPending` remains pending only along non-`@external` composite `@key`
-///   paths; every other field transitions to `Satisfied` (emitting
+///   paths (or non-`@key` composite paths with non-`__typename` sub-selections when
+///   [`FederationValidationOptions::allow_nested_external_requires`] is enabled);
+///   every other field transitions to `Satisfied` (emitting
 ///   [`DiagnosticCode::RequiresFieldsMissingExternal`] when non-`@external`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExternalCheck<'k, 'a> {
@@ -473,7 +547,10 @@ enum FieldExternalEvent<'next, 'a> {
     External,
     /// Non-`@external` composite field selecting more than `__typename` and matching a `@key` path.
     CompositeKeyPath(&'next [&'a [FieldSetSelection]]),
-    /// Non-`@external` field that cannot continue along a composite `@key` path.
+    /// Non-`@external`, non-`@key` composite field selecting more than `__typename`, allowed when
+    /// [`FederationValidationOptions::allow_nested_external_requires`] is enabled.
+    NestedCompositePath,
+    /// Non-`@external` field that cannot continue pending traversal.
     Local,
     /// Inline fragment, with the `@key` paths that apply inside it.
     EnterFragment(&'next [&'a [FieldSetSelection]]),
@@ -512,6 +589,7 @@ impl<'a> ExternalCheck<'_, 'a> {
             Self::NotRequired => match event {
                 FieldExternalEvent::External
                 | FieldExternalEvent::CompositeKeyPath(_)
+                | FieldExternalEvent::NestedCompositePath
                 | FieldExternalEvent::Local
                 | FieldExternalEvent::EnterFragment(_) => {
                     (ExternalCheck::NotRequired, ExternalCheckEffect::Ok)
@@ -520,6 +598,7 @@ impl<'a> ExternalCheck<'_, 'a> {
             Self::Satisfied => match event {
                 FieldExternalEvent::External
                 | FieldExternalEvent::CompositeKeyPath(_)
+                | FieldExternalEvent::NestedCompositePath
                 | FieldExternalEvent::Local
                 | FieldExternalEvent::EnterFragment(_) => {
                     (ExternalCheck::Satisfied, ExternalCheckEffect::Ok)
@@ -527,7 +606,9 @@ impl<'a> ExternalCheck<'_, 'a> {
             },
             Self::ProvidesTopLevel => match event {
                 FieldExternalEvent::External => (ExternalCheck::Satisfied, ExternalCheckEffect::Ok),
-                FieldExternalEvent::CompositeKeyPath(_) | FieldExternalEvent::Local => (
+                FieldExternalEvent::CompositeKeyPath(_)
+                | FieldExternalEvent::NestedCompositePath
+                | FieldExternalEvent::Local => (
                     ExternalCheck::Satisfied,
                     ExternalCheckEffect::EmitMissingExternal(
                         DiagnosticCode::ProvidesFieldsMissingExternal,
@@ -542,6 +623,10 @@ impl<'a> ExternalCheck<'_, 'a> {
                 FieldExternalEvent::CompositeKeyPath(next)
                 | FieldExternalEvent::EnterFragment(next) => (
                     ExternalCheck::RequiresPending { key_paths: next },
+                    ExternalCheckEffect::Ok,
+                ),
+                FieldExternalEvent::NestedCompositePath => (
+                    ExternalCheck::RequiresPending { key_paths: &[] },
                     ExternalCheckEffect::Ok,
                 ),
                 FieldExternalEvent::Local => (
@@ -606,6 +691,7 @@ fn selects_field(selections: &[FieldSetSelection]) -> bool {
 struct Validator<'a> {
     schema: &'a Schema,
     usage: FieldSetUsage,
+    options: FederationValidationOptions,
     is_external: &'a dyn Fn(&TypeDef, &FieldDef) -> bool,
     entities: Option<&'a OrderedMap<String, EntityType>>,
     context: &'a dyn fmt::Display,
@@ -724,10 +810,14 @@ impl<'a> Validator<'a> {
                         && self.has_external_implementation(parent, name))
                 {
                     FieldExternalEvent::External
-                } else if selects_field(sub_selections)
-                    && self.collect_composite_key_paths(parent, name, key_paths, next_key_paths)
-                {
-                    FieldExternalEvent::CompositeKeyPath(next_key_paths.as_slice())
+                } else if selects_field(sub_selections) {
+                    if self.collect_composite_key_paths(parent, name, key_paths, next_key_paths) {
+                        FieldExternalEvent::CompositeKeyPath(next_key_paths.as_slice())
+                    } else if self.options.allow_nested_external_requires {
+                        FieldExternalEvent::NestedCompositePath
+                    } else {
+                        FieldExternalEvent::Local
+                    }
                 } else {
                     FieldExternalEvent::Local
                 }
@@ -921,10 +1011,31 @@ impl<'a> Validator<'a> {
 
 #[cfg(test)]
 mod tests {
+    use artemis_core::SchemaBuilder;
+
     use super::{
-        DiagnosticCode, ExternalCheck, ExternalCheckEffect, FieldExternalEvent, FieldSetSelection,
-        FieldSetUsage,
+        DiagnosticCode, ExternalCheck, ExternalCheckEffect, FederationValidationOptions,
+        FieldExternalEvent, FieldSet, FieldSetSelection, FieldSetUsage,
     };
+
+    #[test]
+    fn federation_validation_options_defaults_and_const_builders() {
+        const DEFAULT_OPTS: FederationValidationOptions = FederationValidationOptions::new();
+        const OPT_IN: FederationValidationOptions =
+            FederationValidationOptions::new().allow_nested_external_requires(true);
+
+        const {
+            assert!(!DEFAULT_OPTS.allow_nested_external_requires);
+            assert!(!DEFAULT_OPTS.allows_nested_external_requires());
+            assert!(OPT_IN.allow_nested_external_requires);
+            assert!(OPT_IN.allows_nested_external_requires());
+        }
+        assert_eq!(DEFAULT_OPTS, FederationValidationOptions::default());
+        assert_eq!(
+            OPT_IN.allow_nested_external_requires(false),
+            FederationValidationOptions::default()
+        );
+    }
 
     #[test]
     fn external_check_initial_states() {
@@ -966,6 +1077,7 @@ mod tests {
         let events = [
             FieldExternalEvent::External,
             FieldExternalEvent::CompositeKeyPath(&next_paths),
+            FieldExternalEvent::NestedCompositePath,
             FieldExternalEvent::Local,
             FieldExternalEvent::EnterFragment(&next_paths),
         ];
@@ -985,25 +1097,21 @@ mod tests {
             ExternalCheck::ProvidesTopLevel.transition(FieldExternalEvent::External),
             (ExternalCheck::Satisfied, ExternalCheckEffect::Ok)
         );
-        assert_eq!(
-            ExternalCheck::ProvidesTopLevel
-                .transition(FieldExternalEvent::CompositeKeyPath(&next_paths)),
-            (
-                ExternalCheck::Satisfied,
-                ExternalCheckEffect::EmitMissingExternal(
-                    DiagnosticCode::ProvidesFieldsMissingExternal
+        for event in [
+            FieldExternalEvent::CompositeKeyPath(&next_paths),
+            FieldExternalEvent::NestedCompositePath,
+            FieldExternalEvent::Local,
+        ] {
+            assert_eq!(
+                ExternalCheck::ProvidesTopLevel.transition(event),
+                (
+                    ExternalCheck::Satisfied,
+                    ExternalCheckEffect::EmitMissingExternal(
+                        DiagnosticCode::ProvidesFieldsMissingExternal
+                    )
                 )
-            )
-        );
-        assert_eq!(
-            ExternalCheck::ProvidesTopLevel.transition(FieldExternalEvent::Local),
-            (
-                ExternalCheck::Satisfied,
-                ExternalCheckEffect::EmitMissingExternal(
-                    DiagnosticCode::ProvidesFieldsMissingExternal
-                )
-            )
-        );
+            );
+        }
 
         assert_eq!(
             ExternalCheck::ProvidesTopLevel
@@ -1011,7 +1119,9 @@ mod tests {
             (ExternalCheck::ProvidesTopLevel, ExternalCheckEffect::Ok)
         );
 
-        let pending = ExternalCheck::RequiresPending { key_paths: &[] };
+        let pending = ExternalCheck::RequiresPending {
+            key_paths: &next_paths,
+        };
         assert_eq!(
             pending.transition(FieldExternalEvent::External),
             (ExternalCheck::Satisfied, ExternalCheckEffect::Ok)
@@ -1031,6 +1141,13 @@ mod tests {
             );
         }
         assert_eq!(
+            pending.transition(FieldExternalEvent::NestedCompositePath),
+            (
+                ExternalCheck::RequiresPending { key_paths: &[] },
+                ExternalCheckEffect::Ok
+            )
+        );
+        assert_eq!(
             pending.transition(FieldExternalEvent::Local),
             (
                 ExternalCheck::Satisfied,
@@ -1038,6 +1155,114 @@ mod tests {
                     DiagnosticCode::RequiresFieldsMissingExternal
                 )
             )
+        );
+    }
+
+    #[test]
+    fn field_set_validate_with_options_nested_external_requires() {
+        let schema = SchemaBuilder::new()
+            .add_sdl(
+                r"
+                type Query { protection: Protection }
+                type Protection {
+                    serviceId: ID!
+                    listingVariant: ListingVariant
+                }
+                type ListingVariant {
+                    id: ID!
+                    listing: Listing
+                }
+                type Listing {
+                    classId: Int!
+                    localCode: String
+                }
+                ",
+            )
+            .build()
+            .expect("valid schema");
+
+        let is_external = |parent: &artemis_core::TypeDef, field: &artemis_core::FieldDef| {
+            parent.name() == "Listing" && field.name == "classId"
+        };
+
+        let fs = FieldSet::parse("listingVariant { listing { classId } }").expect("valid");
+        let strict = fs.validate(
+            &schema,
+            "Protection",
+            FieldSetUsage::Requires,
+            true,
+            &is_external,
+            "On field \"Protection.pricing\"",
+        );
+        assert_eq!(strict.len(), 1);
+        assert_eq!(
+            strict[0].code,
+            DiagnosticCode::RequiresFieldsMissingExternal
+        );
+        assert!(strict[0].message.contains("Protection.listingVariant"));
+
+        let opt_in = FederationValidationOptions {
+            allow_nested_external_requires: true,
+        };
+        let relaxed = fs.validate_with_options(
+            &schema,
+            "Protection",
+            FieldSetUsage::Requires,
+            true,
+            opt_in,
+            &is_external,
+            "On field \"Protection.pricing\"",
+        );
+        assert!(relaxed.is_empty(), "{relaxed:?}");
+
+        // Non-@external leaf still fails on the offending leaf.
+        let bad_leaf =
+            FieldSet::parse("listingVariant { listing { classId localCode } }").expect("valid");
+        let diags = bad_leaf.validate_with_options(
+            &schema,
+            "Protection",
+            FieldSetUsage::Requires,
+            true,
+            opt_in,
+            &is_external,
+            "On field \"Protection.pricing\"",
+        );
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].code, DiagnosticCode::RequiresFieldsMissingExternal);
+        assert!(diags[0].message.contains("Listing.localCode"), "{diags:?}");
+
+        // `__typename`-only selection still fails.
+        let typename_only = FieldSet::parse("listingVariant { __typename }").expect("valid");
+        let diags = typename_only.validate_with_options(
+            &schema,
+            "Protection",
+            FieldSetUsage::Requires,
+            true,
+            opt_in,
+            &is_external,
+            "On field \"Protection.pricing\"",
+        );
+        assert_eq!(diags.len(), 1, "{diags:?}");
+        assert_eq!(diags[0].code, DiagnosticCode::RequiresFieldsMissingExternal);
+        assert!(
+            diags[0].message.contains("Protection.listingVariant"),
+            "{diags:?}"
+        );
+
+        // `@provides` is never relaxed by `allow_nested_external_requires`.
+        let provides_diags = fs.validate_with_options(
+            &schema,
+            "Protection",
+            FieldSetUsage::Provides,
+            true,
+            opt_in,
+            &is_external,
+            "On field \"Query.protection\"",
+        );
+        assert_eq!(provides_diags.len(), 1, "{provides_diags:?}");
+        assert_eq!(
+            provides_diags[0].code,
+            DiagnosticCode::ProvidesFieldsMissingExternal
         );
     }
 }
