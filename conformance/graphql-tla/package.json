@@ -6,6 +6,6 @@
     "node": ">=22"
   },
   "devDependencies": {
-    "@0no-co/graphql-tla": "https://codeload.github.com/JoviDeCroock/graphql-tla/tar.gz/28655edaf38f1a1c3fe20c0796678e83b095889e"
+    "@0no-co/graphql-tla": "https://codeload.github.com/JoviDeCroock/graphql-tla/tar.gz/f9a19712236fc1889e4ec0d9b12563ff2ad7ea41"
   }
 }

@@ -19,10 +19,11 @@ The kit needs Node 22 or later. `@0no-co/graphql-tla` is pinned in
 with `npm ci`.
 
 The pin is not a published release. It is the source tarball of commit
-`28655ed`, the head of
-[graphql-tla#10](https://github.com/JoviDeCroock/graphql-tla/pull/10), which
-adds incremental delivery and was not merged when the pin was made. Move the
-pin to a published version once one has it.
+`f9a1971` on `main` (which merges
+[graphql-tla#10](https://github.com/JoviDeCroock/graphql-tla/pull/10),
+incremental delivery, along with the follow-up review fixes and `Float`
+coercion vectors), since no npm release has been published after `0.1.0`.
+Move the pin to a published version once one has it.
 
 Run all six areas in strict mode with one command:
 
@@ -55,20 +56,20 @@ profile):
 
 | Area | Result | Notes |
 |---|---|---|
-| `execution` | 7723 / 7723 | 36 subscription streams; `parentValue` tested (42,038 cases); incremental delivery (below); 142 negative controls |
+| `execution` | 7754 / 7754 | 36 subscription streams; `parentValue` tested (42,038 cases); incremental delivery (below); 163 negative controls |
 | `validate` | 3357 / 3357 | 31 rules; 13 unspecified not graded; 15 negative controls |
 | `parse` | 2832 / 2832 | 15 lone-surrogate vectors not graded; 32 negative controls |
 | `schema` | 501 / 501 | 62 / 62 checks; 4 unspecified not graded; 1015 negative controls |
 | `introspect` | 71 / 71 | September 2026 profile; 353 negative controls |
-| `coerce` | 2225 / 2225 | `absent-vs-null`, `nested-fields`, `subscription-source`, `request-extensions`; 19 lone-surrogate vectors not graded; 37,988 negative controls |
+| `coerce` | 2227 / 2227 | `absent-vs-null`, `nested-fields`, `subscription-source`, `request-extensions`; 19 lone-surrogate vectors not graded; 38,024 negative controls |
 
 ### Incremental delivery
 
 The adapter claims `incremental-defer` and `incremental-stream`, so the
-execution area also runs the kit's 17 `defer*` and `stream*` fixtures that
+execution area also runs the kit's 18 `defer*` and `stream*` fixtures that
 need nothing else (`deferFragmentArguments` also needs `fragment-arguments`
 and is skipped). The kit checks every incremental stream Artemis answers with
-against `Incremental.tla`. All of them pass: 15,676 cases under
+against `Incremental.tla`. All of them pass: 17,222 cases under
 `incrementalDefer` and 11,554 under `incrementalStream`.
 
 Both checks are informational in the kit, because the proposal is in no
