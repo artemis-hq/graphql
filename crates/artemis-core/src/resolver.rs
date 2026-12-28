@@ -24,7 +24,7 @@ use crate::map::OrderedMap;
 use crate::subscription::{AsyncSubscriber, EventStream, SubscriptionResolver, SyncSubscriber};
 use crate::timeout::Cancellation;
 use crate::types::{FieldDef, ObjectType, Schema};
-use crate::value::{ObjectField, Value};
+use crate::value::{ObjectField, TypedObject, Value};
 
 /// Heap-allocated, `Send` boxed future used for async resolvers and batch dispatch.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -336,6 +336,24 @@ impl<'a> ResolveContext<'a> {
     #[inline]
     pub fn arg_value(&self, name: &str) -> Option<&'a Value> {
         self.arguments.get(name)
+    }
+
+    /// Downcast `self.parent` to `&'a T` when it is a [`Value::Typed`] holding a `T`.
+    #[inline]
+    pub fn parent_downcast<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.parent.downcast_ref::<T>()
+    }
+
+    /// Clone `Arc<T>` from `self.parent` when it is a [`Value::Typed`] holding a `T`.
+    #[inline]
+    pub fn parent_downcast_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.parent.downcast_arc::<T>()
+    }
+
+    /// Return the underlying [`TypedObject`] trait object if `self.parent` is [`Value::Typed`].
+    #[inline]
+    pub fn parent_typed(&self) -> Option<&'a dyn TypedObject> {
+        self.parent.as_typed().map(Arc::as_ref)
     }
 
     /// Request-scoped `extensions` map, including any mutations made by
@@ -711,6 +729,24 @@ impl<'a> OwnedResolveContext<'a> {
     #[inline]
     pub const fn parent(&self) -> &Value {
         &self.parent
+    }
+
+    /// Downcast `self.parent()` to `&T` when it is a [`Value::Typed`] holding a `T`.
+    #[inline]
+    pub fn parent_downcast<T: Send + Sync + 'static>(&self) -> Option<&T> {
+        self.parent.downcast_ref::<T>()
+    }
+
+    /// Clone `Arc<T>` from `self.parent()` when it is a [`Value::Typed`] holding a `T`.
+    #[inline]
+    pub fn parent_downcast_arc<T: Send + Sync + 'static>(&self) -> Option<Arc<T>> {
+        self.parent.downcast_arc::<T>()
+    }
+
+    /// Return the underlying [`TypedObject`] trait object if `self.parent()` is [`Value::Typed`].
+    #[inline]
+    pub fn parent_typed(&self) -> Option<&dyn TypedObject> {
+        self.parent.as_typed().map(Arc::as_ref)
     }
 
     /// The concrete parent object type definition.
@@ -1161,7 +1197,7 @@ where
 }
 
 /// Default abstract type resolver: inspects the `__typename` string field on a
-/// [`Value::Object`] or calls [`TypedObject::type_name`](crate::TypedObject::type_name)
+/// [`Value::Object`] or calls [`TypedObject::type_name`]
 /// on a [`Value::Typed`].
 #[inline]
 pub fn default_type_resolver(value: &Value) -> Option<&str> {
@@ -2421,5 +2457,307 @@ mod request_data_tests {
         assert!(!data.contains::<Arc<Svc>>());
         assert_eq!(data.get::<Arc<Svc>>(), None);
         assert!(Arc::ptr_eq(&data.get_arc::<Svc>().unwrap(), &svc));
+    }
+}
+
+#[cfg(test)]
+mod parent_downcast_tests {
+    use super::*;
+    use crate::{ExecutionRequest, SchemaBuilder, execute};
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ParentA {
+        id: String,
+        secret: u32,
+    }
+
+    impl TypedObject for ParentA {
+        fn type_name(&self) -> &'static str {
+            "Node"
+        }
+
+        fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+            match name {
+                "id" => Some(ObjectField::Str(&self.id)),
+                _ => None,
+            }
+        }
+
+        fn to_value_object(&self) -> OrderedMap<String, Value> {
+            OrderedMap::from_iter([("id".to_owned(), Value::from(self.id.as_str()))])
+        }
+
+        fn as_any(&self) -> &(dyn Any + Send + Sync) {
+            self
+        }
+
+        fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+            self
+        }
+    }
+
+    #[derive(Debug, PartialEq, Eq)]
+    struct ParentB {
+        label: String,
+    }
+
+    impl TypedObject for ParentB {
+        fn type_name(&self) -> &'static str {
+            "Other"
+        }
+
+        fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+            match name {
+                "label" => Some(ObjectField::Str(&self.label)),
+                _ => None,
+            }
+        }
+
+        fn to_value_object(&self) -> OrderedMap<String, Value> {
+            OrderedMap::from_iter([("label".to_owned(), Value::from(self.label.as_str()))])
+        }
+
+        fn as_any(&self) -> &(dyn Any + Send + Sync) {
+            self
+        }
+
+        fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+            self
+        }
+    }
+
+    // Compile-time lifetime check: `parent_downcast` borrows with `'a`, not `&self`,
+    // so the returned reference outlives the anonymous `&ResolveContext<'a>` borrow.
+    fn borrow_parent_with_ctx_lifetime<'a>(ctx: &ResolveContext<'a>) -> &'a ParentA {
+        let borrowed: &'a ParentA = ctx.parent_downcast::<ParentA>().unwrap();
+        borrowed
+    }
+
+    // Compile-time lifetime check: `parent_typed` borrows with `'a`, not `&self`.
+    fn borrow_parent_typed_with_ctx_lifetime<'a>(ctx: &ResolveContext<'a>) -> &'a dyn TypedObject {
+        let typed: &'a dyn TypedObject = ctx.parent_typed().unwrap();
+        typed
+    }
+
+    struct BorrowedParentCheckResolver {
+        expected_a: Arc<ParentA>,
+    }
+
+    impl FieldResolver for BorrowedParentCheckResolver {
+        fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+            let expected_a = Arc::clone(&self.expected_a);
+            ResolveFuture::pending(async move {
+                let outcome = match ctx.arg_value("case").and_then(Value::as_str).unwrap() {
+                    "match" => {
+                        let ref_a = ctx.parent_downcast::<ParentA>().expect("ParentA ref");
+                        assert!(std::ptr::eq(ref_a, Arc::as_ptr(&expected_a)));
+                        assert_eq!(ref_a.secret, 42);
+
+                        let arc_a = ctx.parent_downcast_arc::<ParentA>().expect("ParentA arc");
+                        assert!(Arc::ptr_eq(&arc_a, &expected_a));
+
+                        let typed = ctx.parent_typed().expect("ParentA typed");
+                        assert_eq!(typed.type_name(), "Node");
+                        assert_eq!(
+                            typed.field("id").map(ObjectField::into_value),
+                            Some(Value::from("a1"))
+                        );
+
+                        // Exercise the `'a`-preserving lifetime helpers.
+                        let id_from_ref = borrow_parent_with_ctx_lifetime(&ctx).id.clone();
+                        let tn_from_typed = borrow_parent_typed_with_ctx_lifetime(&ctx)
+                            .type_name()
+                            .to_owned();
+                        format!("{id_from_ref}:{tn_from_typed}:{}", ref_a.secret)
+                    }
+                    "mismatch" => {
+                        assert!(ctx.parent_downcast::<ParentA>().is_none());
+                        assert!(ctx.parent_downcast_arc::<ParentA>().is_none());
+                        let typed = ctx.parent_typed().expect("ParentB typed");
+                        assert_eq!(typed.type_name(), "Other");
+                        format!("mismatch:{}", typed.type_name())
+                    }
+                    "object" => {
+                        assert!(ctx.parent_downcast::<ParentA>().is_none());
+                        assert!(ctx.parent_downcast_arc::<ParentA>().is_none());
+                        assert!(ctx.parent_typed().is_none());
+                        "object:none".to_owned()
+                    }
+                    "null" => {
+                        assert!(ctx.parent_downcast::<ParentA>().is_none());
+                        assert!(ctx.parent_downcast_arc::<ParentA>().is_none());
+                        assert!(ctx.parent_typed().is_none());
+                        "null:none".to_owned()
+                    }
+                    other => panic!("unexpected case: {other}"),
+                };
+                Ok(ResolvedValue::new(Value::String(outcome)))
+            })
+        }
+    }
+
+    struct OwnedParentCheckResolver {
+        expected_a: Arc<ParentA>,
+    }
+
+    impl FieldResolver for OwnedParentCheckResolver {
+        fn resolve<'a>(&'a self, _ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+            ResolveFuture::ready::<Value>(Err(FieldError::new("expected resolve_owned")))
+        }
+
+        fn resolve_owned<'a>(
+            &'a self,
+            ctx: &mut Option<OwnedResolveContext<'a>>,
+        ) -> Option<ResolveFuture<'a>> {
+            let ctx = ctx.take()?;
+            let expected_a = Arc::clone(&self.expected_a);
+            Some(ResolveFuture::pending(async move {
+                let outcome = match ctx.arg_value("case").and_then(Value::as_str).unwrap() {
+                    "match" => {
+                        let ref_a = ctx.parent_downcast::<ParentA>().expect("ParentA ref");
+                        assert!(std::ptr::eq(ref_a, Arc::as_ptr(&expected_a)));
+                        assert_eq!(ref_a.secret, 42);
+
+                        let arc_a = ctx.parent_downcast_arc::<ParentA>().expect("ParentA arc");
+                        assert!(Arc::ptr_eq(&arc_a, &expected_a));
+
+                        let typed = ctx.parent_typed().expect("ParentA typed");
+                        assert_eq!(typed.type_name(), "Node");
+                        assert_eq!(
+                            typed.field("id").map(ObjectField::into_value),
+                            Some(Value::from("a1"))
+                        );
+
+                        // Parity with `as_resolve_context()`.
+                        let rctx = ctx.as_resolve_context();
+                        assert!(std::ptr::eq(
+                            rctx.parent_downcast::<ParentA>().unwrap(),
+                            Arc::as_ptr(&expected_a)
+                        ));
+                        assert_eq!(rctx.parent_typed().unwrap().type_name(), "Node");
+
+                        format!("{}:{}:{}", ref_a.id, typed.type_name(), ref_a.secret)
+                    }
+                    "mismatch" => {
+                        assert!(ctx.parent_downcast::<ParentA>().is_none());
+                        assert!(ctx.parent_downcast_arc::<ParentA>().is_none());
+                        let typed = ctx.parent_typed().expect("ParentB typed");
+                        assert_eq!(typed.type_name(), "Other");
+                        format!("mismatch:{}", typed.type_name())
+                    }
+                    "object" => {
+                        assert!(ctx.parent_downcast::<ParentA>().is_none());
+                        assert!(ctx.parent_downcast_arc::<ParentA>().is_none());
+                        assert!(ctx.parent_typed().is_none());
+                        "object:none".to_owned()
+                    }
+                    "null" => {
+                        assert!(ctx.parent_downcast::<ParentA>().is_none());
+                        assert!(ctx.parent_downcast_arc::<ParentA>().is_none());
+                        assert!(ctx.parent_typed().is_none());
+                        "null:none".to_owned()
+                    }
+                    other => panic!("unexpected case: {other}"),
+                };
+                Ok(ResolvedValue::new(Value::String(outcome)))
+            }))
+        }
+    }
+
+    #[tokio::test]
+    async fn resolve_context_and_owned_context_parent_downcast_helpers() {
+        let parent_a = Arc::new(ParentA {
+            id: "a1".to_owned(),
+            secret: 42,
+        });
+        let parent_b = Arc::new(ParentB {
+            label: "b1".to_owned(),
+        });
+
+        let a_for_query = Arc::clone(&parent_a);
+        let b_for_query = Arc::clone(&parent_b);
+
+        let schema = SchemaBuilder::new()
+            .add_sdl(
+                r"
+                type Query {
+                    typedA: Node!
+                    typedB: Node!
+                    plainObj: Node!
+                    rootBorrowed(case: String!): String!
+                    rootOwned(case: String!): String!
+                }
+                type Node {
+                    borrowed(case: String!): String!
+                    owned(case: String!): String!
+                }
+                ",
+            )
+            .sync_resolver("Query", "typedA", move |_| {
+                Ok(Value::Typed(
+                    Arc::clone(&a_for_query) as Arc<dyn TypedObject>
+                ))
+            })
+            .sync_resolver("Query", "typedB", move |_| {
+                Ok(Value::Typed(
+                    Arc::clone(&b_for_query) as Arc<dyn TypedObject>
+                ))
+            })
+            .sync_resolver("Query", "plainObj", |_| {
+                Ok(Value::object([("id", Value::from("plain"))]))
+            })
+            .resolver_impl(
+                "Query",
+                "rootBorrowed",
+                BorrowedParentCheckResolver {
+                    expected_a: Arc::clone(&parent_a),
+                },
+            )
+            .resolver_impl(
+                "Query",
+                "rootOwned",
+                OwnedParentCheckResolver {
+                    expected_a: Arc::clone(&parent_a),
+                },
+            )
+            .resolver_impl(
+                "Node",
+                "borrowed",
+                BorrowedParentCheckResolver {
+                    expected_a: Arc::clone(&parent_a),
+                },
+            )
+            .resolver_impl(
+                "Node",
+                "owned",
+                OwnedParentCheckResolver {
+                    expected_a: Arc::clone(&parent_a),
+                },
+            )
+            .build()
+            .unwrap();
+
+        let query = r#"{
+            typedA {
+                borrowed(case: "match")
+                owned(case: "match")
+            }
+            typedB {
+                borrowed(case: "mismatch")
+                owned(case: "mismatch")
+            }
+            plainObj {
+                borrowed(case: "object")
+                owned(case: "object")
+            }
+            rootBorrowed(case: "null")
+            rootOwned(case: "null")
+        }"#;
+        let resp = execute(&schema, ExecutionRequest::new(query)).await;
+        assert!(resp.errors.is_empty(), "errors: {:?}", resp.errors);
+        assert_eq!(
+            resp.to_json_string(),
+            r#"{"data":{"typedA":{"borrowed":"a1:Node:42","owned":"a1:Node:42"},"typedB":{"borrowed":"mismatch:Other","owned":"mismatch:Other"},"plainObj":{"borrowed":"object:none","owned":"object:none"},"rootBorrowed":"null:none","rootOwned":"null:none"}}"#
+        );
     }
 }
