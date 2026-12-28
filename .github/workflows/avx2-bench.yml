@@ -1,0 +1,100 @@
+name: AVX2 Benchmarks (x86_64)
+
+on:
+  workflow_dispatch:
+    inputs:
+      baseline_ref:
+        description: "Git ref to benchmark as the pre-AVX2 baseline (default: commit before PRs #219-#222)"
+        required: false
+        default: "90978d1"
+        type: string
+      rustflags:
+        description: "Optional RUSTFLAGS for the candidate run (e.g. '-C target-feature=+avx2' or '-C target-cpu=x86-64-v3')"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  avx2-bench:
+    name: x86_64 AVX2 Verification & Criterion A/B
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Report runner CPU capabilities
+        run: |
+          {
+            echo "## Runner CPU"
+            echo '```text'
+            lscpu | grep -E 'Model name|Architecture|CPU\(s\)|Flags' || true
+            echo '```'
+            if grep -qw avx2 /proc/cpuinfo; then
+              echo "AVX2 detected on runner: **yes**"
+            else
+              echo "AVX2 detected on runner: **NO**"
+              exit 1
+            fi
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Verify AVX2 tests (runtime-detected and compile-time +avx2)
+        run: |
+          cargo test -p artemis-core --lib json -- --nocapture
+          cargo test -p artemis-core --lib value -- --nocapture
+          cargo test -p artemis-parser --lib simd -- --nocapture
+          cargo test -p artemis-federation --lib tracing::base64 -- --nocapture
+          RUSTFLAGS="-C target-feature=+avx2" cargo test -p artemis-core --lib json -- --nocapture
+          RUSTFLAGS="-C target-feature=+avx2" cargo test -p artemis-core --lib value -- --nocapture
+          RUSTFLAGS="-C target-feature=+avx2" cargo test -p artemis-parser --lib simd -- --nocapture
+          RUSTFLAGS="-C target-feature=+avx2" cargo test -p artemis-federation --lib tracing::base64 -- --nocapture
+
+      - name: Record Criterion baseline
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          BASELINE_REF: ${{ inputs.baseline_ref }}
+        run: |
+          git worktree add --detach ../baseline "$BASELINE_REF"
+          cd ../baseline
+          cargo bench -p artemis-core --bench json -- --save-baseline before --noplot
+          cargo bench -p artemis-core --bench core -- '^serialize/' --save-baseline before --noplot
+          cargo bench -p artemis-parser --bench parser -- '^(lex|print)/' --save-baseline before --noplot
+          cargo bench -p artemis-federation --bench federation -- '^ftv1/' --save-baseline before --noplot
+
+      - name: Run Criterion candidate against baseline
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target
+          BASELINE_REF: ${{ inputs.baseline_ref }}
+          RUSTFLAGS: ${{ inputs.rustflags }}
+        run: |
+          {
+            echo "## Criterion A/B ($BASELINE_REF -> HEAD, RUSTFLAGS='$RUSTFLAGS')"
+            echo '```text'
+            echo "=== artemis-core: json_decode ==="
+            cargo bench -p artemis-core --bench json -- --baseline before --noplot
+            echo ""
+            echo "=== artemis-core: serialize ==="
+            cargo bench -p artemis-core --bench core -- '^serialize/' --baseline before --noplot
+            echo ""
+            echo "=== artemis-parser: lex & print ==="
+            cargo bench -p artemis-parser --bench parser -- '^(lex|print)/' --baseline before --noplot
+            echo ""
+            echo "=== artemis-federation: ftv1 ==="
+            cargo bench -p artemis-federation --bench federation -- '^ftv1/' --baseline before --noplot
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Clean up baseline worktree
+        if: always()
+        run: git worktree remove --force ../baseline || true
