@@ -36,7 +36,7 @@ pub(crate) const fn encoded_len(input_len: usize) -> usize {
 }
 
 #[inline]
-fn encode_chunks(src: &[u8], dst: &mut [u8]) {
+fn encode_chunks_scalar(src: &[u8], dst: &mut [u8]) {
     let (in_chunks, _) = src.as_chunks::<3>();
     let (out_chunks, _) = dst.as_chunks_mut::<4>();
     for (&[a, b, c], out) in in_chunks.iter().zip(out_chunks.iter_mut()) {
@@ -46,6 +46,121 @@ fn encode_chunks(src: &[u8], dst: &mut [u8]) {
         let p1 = PAIR_TABLE[lo];
         *out = [p0[0], p0[1], p1[0], p1[1]];
     }
+}
+
+/// AVX2 base64 encoder (Wojciech Muła / Klomp algorithm): processes 24 input
+/// bytes into 32 ASCII output bytes per iteration, then delegates any `< 28`
+/// byte tail to [`encode_chunks_scalar`].
+#[cfg(target_arch = "x86_64")]
+#[allow(unsafe_code, clippy::cast_ptr_alignment)]
+#[target_feature(enable = "avx2")]
+unsafe fn encode_chunks_avx2(src: &[u8], dst: &mut [u8]) {
+    use std::arch::x86_64::{
+        __m128i, __m256i, _mm_loadu_si128, _mm256_add_epi8, _mm256_and_si256, _mm256_cmpgt_epi8,
+        _mm256_mulhi_epu16, _mm256_mullo_epi16, _mm256_or_si256, _mm256_set_m128i,
+        _mm256_set1_epi8, _mm256_set1_epi32, _mm256_setr_epi8, _mm256_shuffle_epi8,
+        _mm256_storeu_si256, _mm256_sub_epi8, _mm256_subs_epu8,
+    };
+
+    // Per 128-bit lane, rearrange each 3-byte group `(b0, b1, b2)` into
+    // `[b1, b0, b2, b1]` so every 6-bit sextet sits in a 16-bit word ready for
+    // parallel shift-by-multiply unpacking.
+    let shuf = _mm256_setr_epi8(
+        1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10, 1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10,
+        9, 11, 10,
+    );
+
+    // Sextet -> ASCII delta table indexed by `subs_epu8(idx, 51) - cmpgt_epi8(idx, 25)`:
+    //   idx  0..=25 -> lut[0]      = +65 ('A'..'Z')
+    //   idx 26..=51 -> lut[1]      = +71 ('a'..'z')
+    //   idx 52..=61 -> lut[2..=11] =  -4 ('0'..'9')
+    //   idx      62 -> lut[12]     = -19 ('+')
+    //   idx      63 -> lut[13]     = -16 ('/')
+    let lut = _mm256_setr_epi8(
+        65, 71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -19, -16, 0, 0, 65, 71, -4, -4, -4, -4, -4,
+        -4, -4, -4, -4, -4, -19, -16, 0, 0,
+    );
+
+    let mask_ac = _mm256_set1_epi32(0x0FC0_FC00);
+    let mul_ac = _mm256_set1_epi32(0x0400_0040);
+    let mask_bd = _mm256_set1_epi32(0x003F_03F0);
+    let mul_bd = _mm256_set1_epi32(0x0100_0010);
+    let c51 = _mm256_set1_epi8(51);
+    let c25 = _mm256_set1_epi8(25);
+
+    let mut src_pos = 0usize;
+    let mut dst_pos = 0usize;
+
+    // Two 16-byte loads at `src_pos` and `src_pos + 12` read `[src_pos..src_pos + 28]`,
+    // placing bytes `[0..12]` in lane 0 and bytes `[12..24]` in lane 1 with no
+    // out-of-bounds reads before `src` or past `src.len()`.
+    while src_pos + 28 <= src.len() && dst_pos + 32 <= dst.len() {
+        // SAFETY: `src_pos + 28 <= src.len()`, so both 16-byte unaligned loads
+        // `[src_pos..src_pos + 16]` and `[src_pos + 12..src_pos + 28]` are in bounds.
+        let (lo, hi) = unsafe {
+            let p = src.as_ptr().add(src_pos);
+            (
+                _mm_loadu_si128(p.cast::<__m128i>()),
+                _mm_loadu_si128(p.add(12).cast::<__m128i>()),
+            )
+        };
+        let input = _mm256_set_m128i(hi, lo);
+        let shuffled = _mm256_shuffle_epi8(input, shuf);
+
+        // Extract sextets `a` (bits 15..10 -> 5..0) and `c` (bits 27..22 -> 21..16).
+        let t0 = _mm256_and_si256(shuffled, mask_ac);
+        let t1 = _mm256_mulhi_epu16(t0, mul_ac);
+
+        // Extract sextets `b` (bits 9..4 -> 13..8) and `d` (bits 21..16 -> 29..24).
+        let t2 = _mm256_and_si256(shuffled, mask_bd);
+        let t3 = _mm256_mullo_epi16(t2, mul_bd);
+
+        let indices = _mm256_or_si256(t1, t3);
+
+        // Map 6-bit indices `0..64` to RFC 4648 ASCII bytes.
+        let ge52 = _mm256_subs_epu8(indices, c51);
+        let ge26 = _mm256_cmpgt_epi8(indices, c25);
+        let lut_idx = _mm256_sub_epi8(ge52, ge26);
+        let offsets = _mm256_shuffle_epi8(lut, lut_idx);
+        let ascii = _mm256_add_epi8(indices, offsets);
+
+        // SAFETY: `dst_pos + 32 <= dst.len()`, so this 32-byte unaligned store is in bounds.
+        unsafe {
+            _mm256_storeu_si256(dst.as_mut_ptr().add(dst_pos).cast::<__m256i>(), ascii);
+        }
+
+        src_pos += 24;
+        dst_pos += 32;
+    }
+
+    encode_chunks_scalar(&src[src_pos..], &mut dst[dst_pos..]);
+}
+
+#[inline]
+fn encode_chunks(src: &[u8], dst: &mut [u8]) {
+    #[cfg(target_arch = "x86_64")]
+    if src.len() >= 32 && dst.len() >= (src.len() / 3) * 4 {
+        #[cfg(target_feature = "avx2")]
+        {
+            #[allow(unsafe_code)]
+            // SAFETY: AVX2 is guaranteed available at compile time via `target_feature`.
+            unsafe {
+                encode_chunks_avx2(src, dst);
+            }
+            return;
+        }
+        #[cfg(not(target_feature = "avx2"))]
+        if std::arch::is_x86_feature_detected!("avx2") {
+            #[allow(unsafe_code)]
+            // SAFETY: Runtime feature detection above confirmed AVX2 support.
+            unsafe {
+                encode_chunks_avx2(src, dst);
+            }
+            return;
+        }
+    }
+
+    encode_chunks_scalar(src, dst);
 }
 
 /// Encode the first `input_len` bytes of `buf` as standard base64 with `=`
@@ -178,12 +293,19 @@ pub(crate) fn decode(input: &str) -> Result<Vec<u8>, &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{decode, encode_in_place, encoded_len};
+    use super::{
+        ALPHABET, decode, encode_chunks, encode_chunks_scalar, encode_in_place, encoded_len,
+    };
+    use base64::Engine as _;
 
     fn encode(input: &[u8]) -> String {
         let mut buf = vec![0u8; encoded_len(input.len())];
         buf[..input.len()].copy_from_slice(input);
         encode_in_place(buf, input.len())
+    }
+
+    fn pack_sextets(s0: u8, s1: u8, s2: u8, s3: u8) -> [u8; 3] {
+        [(s0 << 2) | (s1 >> 4), (s1 << 4) | (s2 >> 2), (s2 << 6) | s3]
     }
 
     #[test]
@@ -203,19 +325,150 @@ mod tests {
     }
 
     #[test]
-    fn in_place_matches_reference_across_lengths() {
-        use base64::Engine as _;
-        let mut input = Vec::with_capacity(257);
-        for len in 0_usize..=257 {
+    fn in_place_and_chunks_match_reference_across_lengths() {
+        let mut input = Vec::with_capacity(512);
+        for len in 0_usize..=512 {
             let actual = encode(&input);
             let expected = base64::engine::general_purpose::STANDARD.encode(&input);
-            assert_eq!(actual, expected, "mismatch at length {len}");
+            assert_eq!(actual, expected, "encode_in_place mismatch at length {len}");
             assert_eq!(
                 decode(&actual).unwrap(),
                 input,
                 "decode round-trip mismatch at length {len}"
             );
+
+            let full_bytes = (len / 3) * 3;
+            let chunk_out_len = (len / 3) * 4;
+            let mut chunk_out = vec![0u8; chunk_out_len];
+            encode_chunks(&input, &mut chunk_out);
+            let expected_chunks =
+                base64::engine::general_purpose::STANDARD.encode(&input[..full_bytes]);
+            assert_eq!(
+                chunk_out.as_slice(),
+                expected_chunks.as_bytes(),
+                "encode_chunks mismatch at length {len}"
+            );
+
+            let mut scalar_out = vec![0u8; chunk_out_len];
+            encode_chunks_scalar(&input, &mut scalar_out);
+            assert_eq!(
+                chunk_out, scalar_out,
+                "encode_chunks vs scalar mismatch at length {len}"
+            );
+
             input.push(u8::try_from(len.wrapping_mul(37).wrapping_add(13) & 0xFF).unwrap());
+        }
+    }
+
+    #[test]
+    fn all_64_sextets_in_every_avx2_lane_position() {
+        // 12 groups of 3 bytes = 36 input bytes (>= 32 so `encode_chunks` enters
+        // the AVX2 path on x86_64) -> 48 output bytes; positions 0..32 cover all
+        // 4 sextet lanes across all 8 groups of a 256-bit vector iteration.
+        const GROUPS: usize = 12;
+        const AVX2_POSITIONS: usize = 32;
+
+        for bg in [0u8, 63u8] {
+            for pos in 0..AVX2_POSITIONS {
+                for val in 0u8..64 {
+                    let mut sextets = [bg; GROUPS * 4];
+                    sextets[pos] = val;
+
+                    let mut src = [0u8; GROUPS * 3];
+                    for (g, chunk) in src.chunks_exact_mut(3).enumerate() {
+                        let base = g * 4;
+                        chunk.copy_from_slice(&pack_sextets(
+                            sextets[base],
+                            sextets[base + 1],
+                            sextets[base + 2],
+                            sextets[base + 3],
+                        ));
+                    }
+
+                    let mut dst = [0u8; GROUPS * 4];
+                    encode_chunks(&src, &mut dst);
+                    let expected = base64::engine::general_purpose::STANDARD.encode(src);
+                    assert_eq!(
+                        dst.as_slice(),
+                        expected.as_bytes(),
+                        "sextet {val} at pos {pos} (bg={bg}) mismatch"
+                    );
+                    assert_eq!(
+                        dst[pos],
+                        ALPHABET[usize::from(val)],
+                        "wrong character for sextet {val} at pos {pos}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[allow(unsafe_code)]
+    #[test]
+    fn avx2_matches_scalar_directly() {
+        if !std::arch::is_x86_feature_detected!("avx2") {
+            return;
+        }
+
+        // Lengths 0..=512 (every multiple of 3, plus boundary non-multiples around 28..33).
+        let lengths = (0_usize..=512)
+            .step_by(3)
+            .chain([27, 28, 29, 30, 31, 32, 33]);
+        for len in lengths {
+            let input: Vec<u8> = (0..len)
+                .map(|i| u8::try_from(i.wrapping_mul(37).wrapping_add(13) & 0xFF).unwrap())
+                .collect();
+            let out_len = (len / 3) * 4;
+            let mut avx2_out = vec![0u8; out_len];
+            let mut scalar_out = vec![0u8; out_len];
+
+            // SAFETY: Runtime check above confirmed AVX2 support.
+            unsafe {
+                super::encode_chunks_avx2(&input, &mut avx2_out);
+            }
+            encode_chunks_scalar(&input, &mut scalar_out);
+            assert_eq!(avx2_out, scalar_out, "AVX2 vs scalar mismatch at len {len}");
+        }
+
+        // Patterned inputs: constant bytes, incrementing bytes, and all 64 sextets.
+        let mut all_sextets = Vec::with_capacity(48 * 2);
+        for chunk in (0u8..64).collect::<Vec<_>>().chunks_exact(4) {
+            all_sextets.extend_from_slice(&pack_sextets(chunk[0], chunk[1], chunk[2], chunk[3]));
+        }
+        // Repeat so all 64 sextets also span multiple AVX2 iterations.
+        let all_sextets_x2 = [all_sextets.as_slice(), all_sextets.as_slice()].concat();
+
+        let inc_bytes: Vec<u8> = (0u8..=255).chain(0u8..=255).take(264).collect();
+        let patterns: &[(&str, Vec<u8>)] = &[
+            ("zeros", vec![0x00; 96]),
+            ("ones", vec![0xFF; 96]),
+            ("0x55", vec![0x55; 96]),
+            ("0xAA", vec![0xAA; 96]),
+            ("incrementing", inc_bytes),
+            ("all_64_sextets", all_sextets_x2),
+        ];
+
+        for (name, input) in patterns {
+            let out_len = (input.len() / 3) * 4;
+            let mut avx2_out = vec![0u8; out_len];
+            let mut scalar_out = vec![0u8; out_len];
+
+            // SAFETY: Runtime check above confirmed AVX2 support.
+            unsafe {
+                super::encode_chunks_avx2(input, &mut avx2_out);
+            }
+            encode_chunks_scalar(input, &mut scalar_out);
+            assert_eq!(
+                avx2_out, scalar_out,
+                "AVX2 vs scalar mismatch on pattern {name}"
+            );
+            let expected = base64::engine::general_purpose::STANDARD.encode(input);
+            assert_eq!(
+                avx2_out.as_slice(),
+                expected.as_bytes(),
+                "AVX2 vs reference mismatch on pattern {name}"
+            );
         }
     }
 
