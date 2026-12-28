@@ -506,6 +506,35 @@ impl Subgraph {
         &self.schema
     }
 
+    /// Mutably access the executable schema's attached [`ResolverRegistry`].
+    ///
+    /// Lets callers wire or wrap field, subscription, and type resolvers on a
+    /// built subgraph without cloning its composition SDL or metadata.
+    pub fn resolvers_mut(&mut self) -> &mut ResolverRegistry {
+        self.schema.resolvers_mut()
+    }
+
+    /// Replace the [`EntityResolverRegistry`] backing `Query._entities`.
+    ///
+    /// No-op when the subgraph has no resolvable entities (no `_Entity` union).
+    ///
+    /// Unlike [`SubgraphBuilder::build`], this does not check that every
+    /// registered name is a resolvable entity type, nor apply
+    /// [`SubgraphBuilder::require_entity_resolvers`]: check the names against
+    /// [`Self::metadata`] first.
+    pub fn set_entity_resolvers(&mut self, registry: EntityResolverRegistry) {
+        if self.metadata.has_entity_union() {
+            self.schema.resolvers_mut().register_resolver_impl(
+                self.metadata.query_type.clone(),
+                "_entities",
+                EntitiesResolver {
+                    registry: Arc::new(registry),
+                    metadata: Arc::clone(&self.metadata),
+                },
+            );
+        }
+    }
+
     /// Consume into the executable schema.
     pub fn into_schema(self) -> Schema {
         self.schema
@@ -783,6 +812,46 @@ mod tests {
         assert_eq!(
             custom_resp.data.unwrap().to_json_string(),
             r#"{"_entities":[{"__typename":"User","name":"Overridden"}]}"#
+        );
+    }
+
+    #[tokio::test]
+    async fn subgraph_resolvers_mut_and_set_entity_resolvers() {
+        let mut subgraph = SubgraphBuilder::new()
+            .add_sdl(
+                r#"
+                extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+                type Query { ping: String! }
+                type User @key(fields: "id") { id: ID! name: String! }
+                "#,
+            )
+            .build()
+            .expect("valid subgraph");
+
+        subgraph
+            .resolvers_mut()
+            .register_sync_resolver("Query", "ping", |_| Ok(Value::from("wired")));
+        let mut entities = EntityResolverRegistry::new();
+        entities.register_sync("User", |_ctx, rep| {
+            let id = rep.get("id").cloned().unwrap_or(Value::Null);
+            Ok(Value::object([
+                ("id", id),
+                ("name", Value::from("Wired User")),
+            ]))
+        });
+        subgraph.set_entity_resolvers(entities);
+
+        let resp = execute(
+            subgraph.schema(),
+            ExecutionRequest::new(
+                r#"{ ping _entities(representations: [{ __typename: "User", id: "5" }]) { ... on User { id name } } }"#,
+            ),
+        )
+        .await;
+        assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+        assert_eq!(
+            resp.data.unwrap().to_json_string(),
+            r#"{"ping":"wired","_entities":[{"id":"5","name":"Wired User"}]}"#
         );
     }
 }

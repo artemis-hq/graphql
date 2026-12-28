@@ -6,6 +6,7 @@
 \* `transition(stage, event)` (= Transition below):
 \*   Loading --SourcesParsed{federated}--> Plain | Subgraph
 \*   Loading --SourcesIncomplete(f)-----> Incomplete(f)          (terminal)
+\*   Loading --PreTransformed-----------> Linked
 \*   Subgraph --TransformSucceeded/Failed--> Linked | Unlinked   (Unlinked terminal)
 \*   Plain | Linked --SchemaBuilt/Rejected--> Built{fed} | Rejected{fed}
 \* Federation is decided by `decide_federation(mode, detection)` (= Decide),
@@ -15,11 +16,13 @@
 \* `entities_known`, `builds_schema`, `directives` = FederationOf,
 \* IndexComplete, EntitiesKnown, BuildsSchema, DirectivesOf).
 \*
-\* Inputs are abstracted: two sources, a federation
-\* marker in the second, the mode, and one registration of each
-\* schema-dependent kind. The second source also declares the subscription
-\* root `type Subscription { f: Int }`, and `sub` is how its field is
-\* registered (the three subscription diagnostics; builder/verify.rs
+\* Inputs are abstracted: an input mode (`sdl`, or `transformed_subgraph` ok /
+\* conflicting with SDL / combined with FederationMode::Off), two SDL sources,
+\* a federation marker in the second, the mode, one registration of each
+\* schema-dependent kind, and an optional `wire_schema` callback (`none`,
+\* `fillsMissing`, `invalidCoord`, `fails`). The second source also declares
+\* the subscription root `type Subscription { f: Int }`, and `sub` is how its
+\* field is registered (the three subscription diagnostics; builder/verify.rs
 \* `check_field_kind`, `check_subscription_root`, the event-resolver check
 \* and `check_required`, all gated on `index_complete`):
 \*   "ok"             subscription("f")
@@ -35,24 +38,29 @@ Modes == {"Auto", "Enabled", "Disabled"}
 Entities == {"none", "fn", "namedOk", "namedWrongType"}
 Wirings == {"none", "builtin", "incrementalOn", "incrementalOff", "declared", "undeclared"}
 AllSubCases == {"ok", "missing", "resolverOnRoot", "eventOnly", "outside"}
+AllInputCases == {"sdl", "preTransformedOk", "preTransformedConflict", "preTransformedFedOff"}
+AllSchemaWireCases == {"none", "fillsMissing", "invalidCoord", "fails"}
 
-\* The inputs a run explores (Build.cfg: every entity and wiring case, the
-\* subscription registered correctly; BuildSubscriptions.cfg: every
-\* subscription case against every stage, with fewer entity and wiring
-\* cases, which no subscription check reads). Two runs instead of one
-\* product keep each to minutes.
-CONSTANTS EntityCases, WiringCases, SubCases
+\* The inputs a run explores:
+\*   Build.cfg:              every entity and wiring case (SDL input, no wire_schema)
+\*   BuildSubscriptions.cfg: every subscription case against every stage
+\*   BuildWireSchema.cfg:    every preTransformed input and wire_schema case
+\* Separate configs keep every run to minutes.
+CONSTANTS EntityCases, WiringCases, SubCases, InputCases, SchemaWireCases
 ASSUME EntityCases \subseteq Entities /\ WiringCases \subseteq Wirings
        /\ SubCases \subseteq AllSubCases
+       /\ InputCases \subseteq AllInputCases
+       /\ SchemaWireCases \subseteq AllSchemaWireCases
 SubCodes == {"SubscriptionFieldResolver", "NotASubscriptionField", "MissingSubscribeResolver"}
-Codes == {"SdlRead", "SdlSyntax", "Federation", "UnknownType",
+Codes == {"SdlRead", "SdlSyntax", "ConflictingSchemaSource", "Federation", "UnknownType",
           "FederationDisabled", "MissingLoader", "NotAnEntityType",
-          "MissingEntityResolver", "InvalidSchema", "UnknownDirective"} \cup SubCodes
+          "MissingEntityResolver", "InvalidSchema", "SchemaWiringFailed",
+          "UnknownDirective"} \cup SubCodes
 Stages == {"Loading", "IncompleteOn", "IncompleteOff", "IncompleteUnknown",
            "Plain", "Subgraph", "Linked", "Unlinked",
            "BuiltPlain", "RejectedPlain", "BuiltSubgraph", "RejectedSubgraph"}
 Events == {"ParsedPlain", "ParsedSubgraph", "IncompleteOn", "IncompleteOff",
-           "IncompleteUnknown", "TransformSucceeded", "TransformFailed",
+           "IncompleteUnknown", "PreTransformed", "TransformSucceeded", "TransformFailed",
            "SchemaBuilt", "SchemaRejected"}
 
 \* decide_federation(mode, detection)
@@ -70,6 +78,7 @@ Transition(s, e) ==
       [] s = "Loading" /\ e = "IncompleteOn"           -> "IncompleteOn"
       [] s = "Loading" /\ e = "IncompleteOff"          -> "IncompleteOff"
       [] s = "Loading" /\ e = "IncompleteUnknown"      -> "IncompleteUnknown"
+      [] s = "Loading" /\ e = "PreTransformed"         -> "Linked"
       [] s = "Subgraph" /\ e = "TransformSucceeded"    -> "Linked"
       [] s = "Subgraph" /\ e = "TransformFailed"       -> "Unlinked"
       [] s = "Plain" /\ e = "SchemaBuilt"              -> "BuiltPlain"
@@ -92,30 +101,46 @@ DirectivesOf(s) ==
 Terminal == {"IncompleteOn", "IncompleteOff", "IncompleteUnknown", "Unlinked",
              "BuiltPlain", "RejectedPlain", "BuiltSubgraph", "RejectedSubgraph"}
 
-VARIABLES s1, s2, marker, mode, invalid, transformFails, bookResolver,
-          entity, wiring, sub,
-          phase, diags, stage
+VARIABLES inputKind, s1, s2, marker, mode, invalid, transformFails, bookResolver,
+          entity, wiring, sub, schemaWire,
+          phase, diags, heldSub, heldEntity, stage
 
-inputs == <<s1, s2, marker, mode, invalid, transformFails, bookResolver, entity, wiring, sub>>
-vars == <<inputs, phase, diags, stage>>
+inputs == <<inputKind, s1, s2, marker, mode, invalid, transformFails, bookResolver,
+            entity, wiring, sub, schemaWire>>
+vars == <<inputs, phase, diags, heldSub, heldEntity, stage>>
 
 TypeOK ==
+    /\ inputKind \in AllInputCases
     /\ s1 \in Loads /\ s2 \in Loads /\ marker \in Markers /\ mode \in Modes
     /\ invalid \in BOOLEAN /\ transformFails \in BOOLEAN /\ bookResolver \in BOOLEAN
     /\ entity \in Entities /\ wiring \in Wirings /\ sub \in AllSubCases
-    /\ phase \in {"load", "transform", "verify", "build", "wire", "done"}
+    /\ schemaWire \in AllSchemaWireCases
+    /\ phase \in {"load", "transform", "verify", "build", "wireSchema", "wire", "done"}
     /\ diags \subseteq Codes
+    /\ heldSub \in BOOLEAN /\ heldEntity \in BOOLEAN
     /\ stage \in Stages
 
-AllParsed == s1 = "ok" /\ s2 = "ok"
-TrulyFederated == mode = "Enabled" \/ (mode = "Auto" /\ marker /= "none")
+AllParsed ==
+    (inputKind = "sdl" /\ s1 = "ok" /\ s2 = "ok") \/ inputKind = "preTransformedOk"
+TrulyFederated ==
+    (inputKind = "sdl" /\ (mode = "Enabled" \/ (mode = "Auto" /\ marker /= "none")))
+    \/ (inputKind /= "sdl" /\ mode /= "Disabled")
 BookIsEntity == marker /= "none"
 
 Init ==
-    /\ s1 \in Loads /\ s2 \in Loads /\ marker \in Markers /\ mode \in Modes
-    /\ invalid \in BOOLEAN /\ transformFails \in BOOLEAN /\ bookResolver \in BOOLEAN
+    /\ inputKind \in InputCases
+    /\ s1 \in (IF inputKind = "sdl" THEN Loads ELSE {"ok"})
+    /\ s2 \in (IF inputKind = "sdl" THEN Loads ELSE {"ok"})
+    /\ marker \in (IF inputKind = "sdl" THEN Markers ELSE {"link"})
+    /\ mode \in (CASE inputKind = "preTransformedOk" -> {"Auto", "Enabled"}
+                   [] inputKind = "preTransformedFedOff" -> {"Disabled"}
+                   [] OTHER -> Modes)
+    /\ invalid \in BOOLEAN
+    /\ transformFails \in (IF inputKind = "sdl" THEN BOOLEAN ELSE {FALSE})
+    /\ bookResolver \in BOOLEAN
     /\ entity \in EntityCases /\ wiring \in WiringCases /\ sub \in SubCases
-    /\ phase = "load" /\ diags = {} /\ stage = "Loading"
+    /\ schemaWire \in SchemaWireCases
+    /\ phase = "load" /\ diags = {} /\ heldSub = FALSE /\ heldEntity = FALSE /\ stage = "Loading"
 
 \* Every marker is detected under any link-directive name (sdl.rs
 \* is_federation_link); only what parsed is seen.
@@ -125,17 +150,28 @@ Detection ==
 
 Load ==
     /\ phase = "load"
-    /\ diags' = (IF s1 = "unreadable" \/ s2 = "unreadable" THEN {"SdlRead"} ELSE {})
-                \cup (IF s1 = "broken" \/ s2 = "broken" THEN {"SdlSyntax"} ELSE {})
-    /\ LET f == Decide(mode, Detection)
-           e == IF AllParsed
-                  THEN (IF f = "On" THEN "ParsedSubgraph" ELSE "ParsedPlain")
-                  ELSE CASE f = "On" -> "IncompleteOn"
-                         [] f = "Off" -> "IncompleteOff"
-                         [] OTHER -> "IncompleteUnknown"
-       IN stage' = Transition(stage, e)
+    /\ CASE inputKind = "sdl" ->
+            /\ diags' = (IF s1 = "unreadable" \/ s2 = "unreadable" THEN {"SdlRead"} ELSE {})
+                        \cup (IF s1 = "broken" \/ s2 = "broken" THEN {"SdlSyntax"} ELSE {})
+            /\ LET f == Decide(mode, Detection)
+                   e == IF AllParsed
+                          THEN (IF f = "On" THEN "ParsedSubgraph" ELSE "ParsedPlain")
+                          ELSE CASE f = "On" -> "IncompleteOn"
+                                 [] f = "Off" -> "IncompleteOff"
+                                 [] OTHER -> "IncompleteUnknown"
+               IN stage' = Transition(stage, e)
+         [] inputKind = "preTransformedOk" ->
+            /\ diags' = {}
+            /\ stage' = Transition(stage, "PreTransformed")
+         [] inputKind = "preTransformedConflict" ->
+            /\ diags' = {"ConflictingSchemaSource"}
+                        \cup (IF mode = "Disabled" THEN {"FederationDisabled"} ELSE {})
+            /\ stage' = Transition(stage, IF mode = "Disabled" THEN "IncompleteOff" ELSE "IncompleteOn")
+         [] inputKind = "preTransformedFedOff" ->
+            /\ diags' = {"FederationDisabled"}
+            /\ stage' = Transition(stage, "IncompleteOff")
     /\ phase' = "transform"
-    /\ UNCHANGED inputs
+    /\ UNCHANGED <<inputs, heldSub, heldEntity>>
 
 Transform ==
     /\ phase = "transform"
@@ -145,27 +181,30 @@ Transform ==
               /\ diags' = diags \cup (IF transformFails THEN {"Federation"} ELSE {})
          ELSE UNCHANGED <<stage, diags>>
     /\ phase' = "verify"
-    /\ UNCHANGED inputs
+    /\ UNCHANGED <<inputs, heldSub, heldEntity>>
 
 Verify ==
     /\ phase = "verify"
     /\ LET known == IndexComplete(stage)
            off == FederationOf(stage) = "Off"
+           defer == schemaWire /= "none"
            unknownBook == known /\ bookResolver /\ s2 /= "ok"
            fedOff == off /\ entity /= "none"
            wrongLoader == ~off /\ entity = "namedWrongType"
            notEntity == EntitiesKnown(stage) /\ entity /= "none" /\ ~BookIsEntity
            missingEntity == EntitiesKnown(stage) /\ entity = "none" /\ BookIsEntity
-       IN diags' = diags
-            \cup (IF unknownBook THEN {"UnknownType"} ELSE {})
-            \cup (IF fedOff THEN {"FederationDisabled"} ELSE {})
-            \cup (IF wrongLoader THEN {"MissingLoader"} ELSE {})
-            \cup (IF notEntity THEN {"NotAnEntityType"} ELSE {})
-            \cup (IF missingEntity THEN {"MissingEntityResolver"} ELSE {})
-            \cup (IF known /\ sub = "resolverOnRoot" THEN {"SubscriptionFieldResolver"} ELSE {})
-            \cup (IF known /\ sub = "outside" THEN {"NotASubscriptionField"} ELSE {})
-            \cup (IF known /\ sub \in {"missing", "resolverOnRoot", "eventOnly"}
-                   THEN {"MissingSubscribeResolver"} ELSE {})
+           missingSub == known /\ sub \in {"missing", "resolverOnRoot", "eventOnly"}
+       IN /\ diags' = diags
+               \cup (IF unknownBook THEN {"UnknownType"} ELSE {})
+               \cup (IF fedOff THEN {"FederationDisabled"} ELSE {})
+               \cup (IF wrongLoader THEN {"MissingLoader"} ELSE {})
+               \cup (IF notEntity THEN {"NotAnEntityType"} ELSE {})
+               \cup (IF missingEntity /\ ~defer THEN {"MissingEntityResolver"} ELSE {})
+               \cup (IF known /\ sub = "resolverOnRoot" THEN {"SubscriptionFieldResolver"} ELSE {})
+               \cup (IF known /\ sub = "outside" THEN {"NotASubscriptionField"} ELSE {})
+               \cup (IF missingSub /\ ~defer THEN {"MissingSubscribeResolver"} ELSE {})
+          /\ heldEntity' = (missingEntity /\ defer)
+          /\ heldSub' = (missingSub /\ defer)
     /\ phase' = "build"
     /\ UNCHANGED <<inputs, stage>>
 
@@ -176,8 +215,27 @@ Build ==
          THEN /\ stage' = Transition(stage, IF SchemaInvalid THEN "SchemaRejected" ELSE "SchemaBuilt")
               /\ diags' = diags \cup (IF SchemaInvalid THEN {"InvalidSchema"} ELSE {})
          ELSE UNCHANGED <<stage, diags>>
+    /\ phase' = "wireSchema"
+    /\ UNCHANGED <<inputs, heldSub, heldEntity>>
+
+\* Step 4a (`apply_schema_wirers`) + Step 4b (`report_held`).
+\* Runs only when the executable schema was built; without a built schema
+\* `wire_schema` does not run and held diagnostics are dropped.
+WireSchema ==
+    /\ phase = "wireSchema"
+    /\ IF stage \in {"BuiltPlain", "BuiltSubgraph"}
+         THEN LET fills == schemaWire = "fillsMissing"
+                  wireDiags ==
+                      (IF schemaWire = "invalidCoord" THEN {"UnknownType"} ELSE {})
+                      \cup (IF schemaWire = "fails" THEN {"SchemaWiringFailed"} ELSE {})
+                  keptEntity == IF heldEntity /\ ~fills THEN {"MissingEntityResolver"} ELSE {}
+                  keptSub == IF heldSub /\ ~(fills /\ sub \in {"missing", "eventOnly"})
+                             THEN {"MissingSubscribeResolver"} ELSE {}
+              IN diags' = diags \cup wireDiags \cup keptEntity \cup keptSub
+         ELSE UNCHANGED diags
+    /\ heldSub' = FALSE /\ heldEntity' = FALSE
     /\ phase' = "wire"
-    /\ UNCHANGED inputs
+    /\ UNCHANGED <<inputs, stage>>
 
 Wire ==
     /\ phase = "wire"
@@ -187,19 +245,19 @@ Wire ==
        IN diags' = diags \cup (IF k /= "Unknown" /\ wiring /= "none" /\ ~declared
                                  THEN {"UnknownDirective"} ELSE {})
     /\ phase' = "done"
-    /\ UNCHANGED <<inputs, stage>>
+    /\ UNCHANGED <<inputs, heldSub, heldEntity, stage>>
 
 Done == phase = "done"
 Ok == Done /\ diags = {}
 Terminated == Done /\ UNCHANGED vars
 
-Next == Load \/ Transform \/ Verify \/ Build \/ Wire \/ Terminated
+Next == Load \/ Transform \/ Verify \/ Build \/ WireSchema \/ Wire \/ Terminated
 
-Spec == Init /\ [][Next]_vars /\ WF_vars(Load \/ Transform \/ Verify \/ Build \/ Wire)
+Spec == Init /\ [][Next]_vars /\ WF_vars(Load \/ Transform \/ Verify \/ Build \/ WireSchema \/ Wire)
 
 -----------------------------------------------------------------------------
 SchemaIndependent ==
-    {"SdlRead", "SdlSyntax", "MissingLoader"}
+    {"SdlRead", "SdlSyntax", "ConflictingSchemaSource", "MissingLoader"}
     \cup (IF mode = "Disabled" THEN {"FederationDisabled"} ELSE {})
 
 \* Every step is a defined transition (the code's `advance` would panic).
@@ -226,11 +284,42 @@ SchemaErrorsReported ==
 EntitiesChecked ==
     (Done /\ EntitiesKnown(stage) /\ entity /= "none" /\ ~BookIsEntity) => "NotAnEntityType" \in diags
 
-\* A complete SDL gets the subscription checks; a correct registration
-\* none of them; a server that builds subscribes every root field.
-SubscriptionMisuseReported == (Done /\ AllParsed /\ sub /= "ok") => diags \cap SubCodes /= {}
+\* A complete SDL gets the subscription checks (except when `wire_schema`
+\* supplied the missing subscribe resolver, or the schema failed to build
+\* while missing diagnostics were held for `wire_schema`); a correct
+\* registration gets none; a server that builds subscribes every root field.
+SubscriptionMisuseReported ==
+    (Done /\ AllParsed /\ sub /= "ok"
+     /\ ~(schemaWire = "fillsMissing" /\ sub \in {"missing", "eventOnly"}
+          /\ stage \in {"BuiltPlain", "BuiltSubgraph"})
+     /\ ~(schemaWire /= "none" /\ sub \in {"missing", "eventOnly"}
+          /\ stage \notin {"BuiltPlain", "BuiltSubgraph"}))
+        => diags \cap SubCodes /= {}
 SubscriptionOkIsQuiet == sub = "ok" => diags \cap SubCodes = {}
-OkSubscribes == Ok => sub = "ok"
+OkSubscribes ==
+    Ok => (sub = "ok" \/ (schemaWire = "fillsMissing" /\ sub \in {"missing", "eventOnly"}))
+
+\* PreTransformed & wire_schema invariants.
+PreTransformedNeverUnlinked == (inputKind = "preTransformedOk") => stage /= "Unlinked"
+ConflictIsIncomplete ==
+    (inputKind \in {"preTransformedConflict", "preTransformedFedOff"} /\ Done)
+        => (stage \in {"IncompleteOn", "IncompleteOff"} /\ ~Ok)
+WireSchemaOnlyOnBuilt ==
+    ("SchemaWiringFailed" \in diags) => stage \in {"BuiltPlain", "BuiltSubgraph"}
+WireSchemaFillsMissingEntity ==
+    (Done /\ schemaWire = "fillsMissing" /\ stage = "BuiltSubgraph"
+     /\ entity = "none" /\ BookIsEntity)
+        => "MissingEntityResolver" \notin diags
+WireSchemaFillsMissingSub ==
+    (Done /\ schemaWire = "fillsMissing" /\ stage \in {"BuiltPlain", "BuiltSubgraph"}
+     /\ sub \in {"missing", "eventOnly"})
+        => "MissingSubscribeResolver" \notin diags
+WireSchemaInvalidCaught ==
+    (Done /\ schemaWire = "invalidCoord" /\ stage \in {"BuiltPlain", "BuiltSubgraph"})
+        => "UnknownType" \in diags
+WireSchemaFailureCaught ==
+    (Done /\ schemaWire = "fails" /\ stage \in {"BuiltPlain", "BuiltSubgraph"})
+        => "SchemaWiringFailed" \in diags
 
 Finishes == <>Done
 
@@ -249,4 +338,12 @@ ProbeSubscriptionQuietOnIncomplete == ~(Done /\ ~AllParsed /\ sub = "resolverOnR
 ProbeBuiltinWiringOnRejected == ~(Done /\ stage = "RejectedPlain" /\ wiring = "builtin")
 ProbeIncrementalWiringOnRejected == ~(Done /\ stage = "RejectedPlain" /\ wiring = "incrementalOn")
 ProbeIncrementalOffRejected == ~(Done /\ stage = "RejectedPlain" /\ wiring = "incrementalOff" /\ "UnknownDirective" \in diags)
+ProbePreTransformedBuilt == ~(Ok /\ inputKind = "preTransformedOk" /\ stage = "BuiltSubgraph")
+ProbePreTransformedConflict == ~(Done /\ inputKind = "preTransformedConflict" /\ "ConflictingSchemaSource" \in diags)
+ProbePreTransformedFedOff == ~(Done /\ inputKind = "preTransformedFedOff" /\ "FederationDisabled" \in diags)
+ProbeWireSchemaFillsMissing == ~(Ok /\ schemaWire = "fillsMissing" /\ entity = "none" /\ sub = "missing" /\ stage = "BuiltSubgraph")
+ProbeWireSchemaFillsEventOnly == ~(Ok /\ schemaWire = "fillsMissing" /\ sub = "eventOnly")
+ProbeWireSchemaInvalid == ~(Done /\ schemaWire = "invalidCoord" /\ "UnknownType" \in diags)
+ProbeWireSchemaFails == ~(Done /\ schemaWire = "fails" /\ "SchemaWiringFailed" \in diags)
+ProbeWireSchemaSkippedOnRejected == ~(Done /\ schemaWire = "fails" /\ stage = "RejectedPlain" /\ "SchemaWiringFailed" \notin diags)
 =============================================================================

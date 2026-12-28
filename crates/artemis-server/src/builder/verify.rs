@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 
 use artemis_core::{AppliedDirective, Schema, is_builtin_scalar};
 use artemis_federation::{
-    FederationDirective, FieldSetSelection, SubgraphMetadata, TransformedSubgraph,
+    FederationDirective, FederationType, FieldSetSelection, SubgraphMetadata, TransformedSubgraph,
 };
 use artemis_parser::OperationType;
 
@@ -17,6 +17,7 @@ use crate::lifecycle::{Federation, Stage};
 use crate::loaders::{LoaderFactory, LoaderKey};
 use crate::sdl::{FnvBuildHasher, Kind, SchemaIndex};
 
+use super::wire::{StaticWiringState, WiredCoverage};
 use super::{
     EntityMake, FastHashMap, FastHashSet, FieldKind, FilteredRequirements, Requirements,
     ScalarRegistrationMode, ServerBuilder, Target,
@@ -148,26 +149,71 @@ enum ScalarCheck {
     Reject,
 }
 
-/// A schema element that is required but has no registration.
+/// A schema element that is required but has no registration yet.
 enum Required {
-    Field { type_name: String, field: String },
+    Field {
+        type_name: String,
+        field: String,
+    },
+    SubscribeField {
+        type_name: String,
+        field: String,
+    },
+    /// A static `subscription_event` missing its paired subscribe resolver:
+    /// satisfied if `wire_schema` registers a subscribe resolver, never
+    /// filtered out by [`FilteredRequirements`].
+    SubscribeEvent {
+        type_name: String,
+        field: String,
+    },
     Scalar(String),
     Entity(String),
 }
 
 impl Required {
     /// The type [`FilteredRequirements::ignore_type`] matches against.
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn type_name(&self) -> &str {
         match self {
-            Self::Field { type_name, .. } => type_name,
+            Self::Field { type_name, .. }
+            | Self::SubscribeField { type_name, .. }
+            | Self::SubscribeEvent { type_name, .. } => type_name,
             Self::Scalar(name) | Self::Entity(name) => name,
+        }
+    }
+
+    /// `true` if `wire_schema` can satisfy this requirement after the schema is built.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    const fn can_be_wired(&self) -> bool {
+        match self {
+            Self::Field { .. }
+            | Self::SubscribeField { .. }
+            | Self::SubscribeEvent { .. }
+            | Self::Entity(_) => true,
+            Self::Scalar(_) => false,
+        }
+    }
+
+    /// `true` if `wired` registered a resolver satisfying this requirement.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn is_satisfied_by_wiring(&self, wired: &WiredCoverage) -> bool {
+        match self {
+            Self::Field { type_name, field } => {
+                wired.fields.contains(type_name, field) || wired.defaults.contains(type_name, field)
+            }
+            Self::SubscribeField { type_name, field }
+            | Self::SubscribeEvent { type_name, field } => {
+                wired.subscribes.contains(type_name, field)
+            }
+            Self::Scalar(_) => false,
+            Self::Entity(name) => wired.has_default_entity || wired.entities.contains(name),
         }
     }
 }
 
-/// A missing registration Stage 3 found but cannot report yet: whether a tag
-/// or predicate filter ignores the element is only known once the
-/// [`Schema`] is built (see [`report_held`]).
+/// A missing registration Stage 3 found but cannot report yet: whether a
+/// `wire_schema` callback satisfies it or a tag/predicate filter ignores it is
+/// only known once the [`Schema`] is built (see [`report_held`]).
 pub(super) struct HeldDiagnostic {
     element: Required,
     diagnostic: Diagnostic,
@@ -184,8 +230,11 @@ pub(super) struct VerifiedMasks {
     pub(super) multi_entities: Vec<Vec<bool>>,
     pub(super) keep_default_entity: bool,
     pub(super) wirings: Vec<bool>,
-    /// Missing registrations still subject to the tag and predicate filters.
+    /// Missing registrations still subject to `wire_schema` coverage and tag/predicate filters.
     pub(super) held: Vec<HeldDiagnostic>,
+    /// Snapshot of static registrations for `wire_schema` duplicate detection
+    /// and `has_*` queries (`None` when no `wire_schema` callbacks are registered).
+    pub(super) static_wiring: Option<StaticWiringState>,
 }
 
 impl ServerBuilder {
@@ -197,11 +246,14 @@ impl ServerBuilder {
         index: &SchemaIndex,
         stage: Stage,
         transformed: Option<&TransformedSubgraph>,
+        has_schema_wirers: bool,
         diags: &mut Vec<Diagnostic>,
     ) -> (VerifiedMasks, Vec<RegisteredMapper>) {
         let schema_known = stage.index_complete();
+        let mut static_wiring = has_schema_wirers.then(StaticWiringState::default);
         let mut v = Verifier {
             requirements: &self.requirements,
+            defer_missing: has_schema_wirers,
             held: Vec::new(),
             index,
             known: schema_known,
@@ -212,11 +264,16 @@ impl ServerBuilder {
             diags,
         };
 
-        let (fields, subscribe_resolvers) =
-            self.verify_fields_and_subscriptions(&mut v, index, schema_known);
+        let (fields, subscribe_resolvers) = self.verify_fields_and_subscriptions(
+            &mut v,
+            index,
+            schema_known,
+            static_wiring.as_mut(),
+        );
         let (type_resolvers, keep_default_type_resolver, scalars) =
-            self.verify_types_scalars_and_loaders(&mut v, schema_known);
-        let (entities, multi_entities, keep_default_entity) = self.verify_entities(&mut v, stage);
+            self.verify_types_scalars_and_loaders(&mut v, schema_known, static_wiring.as_mut());
+        let (entities, multi_entities, keep_default_entity) =
+            self.verify_entities(&mut v, stage, static_wiring.as_mut());
         let wirings = self.verify_directives(&mut v);
         self.verify_app_data(&mut v);
         let Verifier { held, diags, .. } = v;
@@ -234,6 +291,7 @@ impl ServerBuilder {
                 keep_default_entity,
                 wirings,
                 held,
+                static_wiring,
             },
             mappers,
         )
@@ -244,6 +302,7 @@ impl ServerBuilder {
         v: &mut Verifier<'_>,
         index: &SchemaIndex,
         schema_known: bool,
+        static_wiring: Option<&mut StaticWiringState>,
     ) -> (Vec<bool>, Vec<bool>) {
         // Registrations are checked by reference against borrowed names, so
         // verifying them allocates nothing unless a diagnostic is reported;
@@ -307,6 +366,21 @@ impl ServerBuilder {
                 && v.check_field_kind(type_name, field, FieldKind::Resolver)
             {
                 defaulted.insert((type_name, field.as_str()));
+            }
+        }
+        if let Some(state) = static_wiring {
+            for &(type_name, field) in seen.keys() {
+                state.fields.insert(type_name.to_owned(), field.to_owned());
+            }
+            for &(type_name, field) in subscribed.keys() {
+                state
+                    .subscribes
+                    .insert(type_name.to_owned(), field.to_owned());
+            }
+            for &(type_name, field) in &defaulted {
+                state
+                    .defaults
+                    .insert(type_name.to_owned(), field.to_owned());
             }
         }
         if schema_known {
@@ -379,7 +453,9 @@ impl ServerBuilder {
                     continue;
                 };
                 if !subscribed.contains_key(&(type_name, reg.field.as_str())) {
-                    v.diags.push(
+                    v.missing_subscription_event(
+                        type_name,
+                        &reg.field,
                         Diagnostic::new(
                             DiagnosticCode::MissingSubscribeResolver,
                             "an event resolver is registered but no subscribe resolver creates \
@@ -399,6 +475,7 @@ impl ServerBuilder {
         &self,
         v: &mut Verifier<'_>,
         schema_known: bool,
+        mut static_wiring: Option<&mut StaticWiringState>,
     ) -> (Vec<bool>, bool, Vec<bool>) {
         let mut keep_type_resolvers = Vec::with_capacity(self.type_resolvers.len());
         if !self.type_resolvers.is_empty() {
@@ -418,6 +495,11 @@ impl ServerBuilder {
                 }
                 keep_type_resolvers.push(v.check_abstract(name));
             }
+            if let Some(state) = static_wiring.as_mut() {
+                state
+                    .type_resolvers
+                    .extend(seen_type_resolvers.into_iter().map(str::to_owned));
+            }
         }
         let keep_default_type_resolver = if self.default_type_resolvers.is_empty() {
             false
@@ -427,6 +509,9 @@ impl ServerBuilder {
                     DiagnosticCode::DuplicateTypeResolver,
                     "more than one default type resolver is registered; register at most one",
                 ));
+            }
+            if let Some(state) = static_wiring {
+                state.has_default_type_resolver = true;
             }
             true
         };
@@ -513,29 +598,7 @@ impl ServerBuilder {
             );
             return false;
         }
-        if let Some((lookup, needed)) = make.loader() {
-            let registered = self.loaders.iter().find(|f| lookup.matches(&f.key));
-            let problem = match registered.map(LoaderFactory::loader_type) {
-                None => Some(format!(
-                    "the entity resolver uses dataloader {lookup}, which is not \
-                     registered (register it with ServerBuilder::loader)"
-                )),
-                // Only a named loader can have other types: a typed
-                // key is its type.
-                Some(registered) if registered != needed => Some(format!(
-                    "the entity resolver uses dataloader {lookup} of type `{}`, but \
-                     the loader registered under that name has type `{}`",
-                    needed.name, registered.name
-                )),
-                Some(_) => None,
-            };
-            if let Some(message) = problem {
-                v.diags.push(
-                    Diagnostic::new(DiagnosticCode::MissingLoader, message)
-                        .at(type_name.to_owned()),
-                );
-            }
-        }
+        check_entity_loader(type_name, make, &self.loaders, v.diags);
         let valid_entity = v.check_entity(type_name);
         let valid_key = !valid_entity
             || make
@@ -548,6 +611,7 @@ impl ServerBuilder {
         &self,
         v: &mut Verifier<'_>,
         stage: Stage,
+        static_wiring: Option<&mut StaticWiringState>,
     ) -> (Vec<bool>, Vec<Vec<bool>>, bool) {
         let mut keep_entities = Vec::with_capacity(self.entities.len());
         let mut keep_multi = Vec::with_capacity(self.multi_entities.len());
@@ -600,6 +664,12 @@ impl ServerBuilder {
                         "more than one default entity resolver is registered; register at most one",
                     ));
                 }
+            }
+            if let Some(state) = static_wiring {
+                state
+                    .entities
+                    .extend(seen_entities.iter().copied().map(str::to_owned));
+                state.has_default_entity_resolver = keep_default_entity;
             }
             if self.requirements.base.entity_resolvers && !keep_default_entity {
                 v.check_entities_resolved(&seen_entities);
@@ -669,6 +739,49 @@ fn verify_mappers(
     mappers
 }
 
+/// `true` if `type_name.field` is served by the federation support of a
+/// subgraph whose query root is `query_root`: `_service` and `_entities` on
+/// the query root, and `_Service.sdl`.
+pub(super) fn is_federation_field(query_root: Option<&str>, type_name: &str, field: &str) -> bool {
+    match field {
+        "_service" | "_entities" => query_root == Some(type_name),
+        "sdl" => type_name == "_Service",
+        _ => false,
+    }
+}
+
+/// Verify that an entity resolver's referenced dataloader (if any) is
+/// registered with matching key/value types.
+pub(super) fn check_entity_loader(
+    type_name: &str,
+    make: &EntityMake,
+    loaders: &[LoaderFactory],
+    diags: &mut Vec<Diagnostic>,
+) {
+    if let Some((lookup, needed)) = make.loader() {
+        let registered = loaders.iter().find(|f| lookup.matches(&f.key));
+        let problem = match registered.map(LoaderFactory::loader_type) {
+            None => Some(format!(
+                "the entity resolver uses dataloader {lookup}, which is not \
+                 registered (register it with ServerBuilder::loader)"
+            )),
+            // Only a named loader can have other types: a typed
+            // key is its type.
+            Some(registered) if registered != needed => Some(format!(
+                "the entity resolver uses dataloader {lookup} of type `{}`, but \
+                 the loader registered under that name has type `{}`",
+                needed.name, registered.name
+            )),
+            Some(_) => None,
+        };
+        if let Some(message) = problem {
+            diags.push(
+                Diagnostic::new(DiagnosticCode::MissingLoader, message).at(type_name.to_owned()),
+            );
+        }
+    }
+}
+
 /// Registration checks against the SDL index and federation metadata.
 struct Verifier<'a> {
     index: &'a SchemaIndex,
@@ -676,21 +789,40 @@ struct Verifier<'a> {
     federated: bool,
     metadata: Option<&'a SubgraphMetadata>,
     requirements: &'a FilteredRequirements,
+    defer_missing: bool,
     held: Vec<HeldDiagnostic>,
     diags: &'a mut Vec<Diagnostic>,
 }
 
 impl<'a> Verifier<'a> {
     /// Report that `element` lacks its required registration, unless an
-    /// ignored type covers it. With tag or predicate filters the diagnostic is
-    /// held until [`report_held`] can evaluate them.
+    /// ignored type covers it. With tag/predicate filters or `wire_schema`
+    /// callbacks, the diagnostic is held until [`report_held`] runs after
+    /// schema construction and `wire_schema` wiring.
     fn missing(&mut self, element: Required, diagnostic: Diagnostic) {
         if self.requirements.ignores_type(element.type_name()) {
             return;
         }
-        if self.requirements.needs_schema() {
+        if self.requirements.needs_schema() || (self.defer_missing && element.can_be_wired()) {
             self.held.push(HeldDiagnostic {
                 element,
+                diagnostic,
+            });
+        } else {
+            self.diags.push(diagnostic);
+        }
+    }
+
+    /// Report a static `subscription_event` missing its subscribe resolver.
+    /// Held when `wire_schema` callbacks exist (which may still register the
+    /// subscribe resolver); never filtered out by [`FilteredRequirements`].
+    fn missing_subscription_event(&mut self, type_name: &str, field: &str, diagnostic: Diagnostic) {
+        if self.defer_missing {
+            self.held.push(HeldDiagnostic {
+                element: Required::SubscribeEvent {
+                    type_name: type_name.to_owned(),
+                    field: field.to_owned(),
+                },
                 diagnostic,
             });
         } else {
@@ -729,8 +861,8 @@ impl<'a> Verifier<'a> {
             return true;
         }
         let coordinate = || format!("{type_name}.{field}");
-        let is_query = self.index.root(OperationType::Query) == Some(type_name);
-        if self.federated && is_query && matches!(field, "_service" | "_entities") {
+        let query_root = self.index.root(OperationType::Query);
+        if self.federated && is_federation_field(query_root, type_name, field) {
             self.diags.push(
                 Diagnostic::new(
                     DiagnosticCode::ReservedField,
@@ -880,6 +1012,7 @@ impl<'a> Verifier<'a> {
         has_subscribe_resolver: &dyn Fn(&str, &str) -> bool,
         defaulted: &FastHashSet<(&str, &str)>,
     ) {
+        let query_root = self.index.root(OperationType::Query);
         let subscription_root = self.index.root(OperationType::Subscription);
         for (type_name, t) in self.index.types() {
             if t.kind != Kind::Object {
@@ -896,7 +1029,7 @@ impl<'a> Verifier<'a> {
                     let fname = self.index.field_name(f);
                     if !has_subscribe_resolver(type_name, fname) {
                         self.missing(
-                            Required::Field {
+                            Required::SubscribeField {
                                 type_name: type_name.to_owned(),
                                 field: fname.to_owned(),
                             },
@@ -913,6 +1046,7 @@ impl<'a> Verifier<'a> {
                 continue;
             }
             let is_root = self.index.is_root(type_name);
+            let is_query_root = query_root == Some(type_name);
             for f in self.index.type_fields(t) {
                 // Most fields can never be required: decide that before
                 // looking the field up.
@@ -924,7 +1058,8 @@ impl<'a> Verifier<'a> {
                     continue;
                 };
                 let fname = self.index.field_name(f);
-                if has_resolver(type_name, fname)
+                if (self.federated && is_query_root && matches!(fname, "_service" | "_entities"))
+                    || has_resolver(type_name, fname)
                     || defaulted.contains(&(type_name, fname))
                     || self.is_external(f)
                 {
@@ -1037,7 +1172,15 @@ impl<'a> Verifier<'a> {
                 && (name.starts_with('_')
                     || name.starts_with("link__")
                     || name.starts_with("federation__")
-                    || name == "FieldSet");
+                    || name == "FieldSet"
+                    || self.metadata.is_some_and(|m| {
+                        let link_prefix = m.spec.link_directive_name();
+                        name.strip_prefix(link_prefix)
+                            .is_some_and(|rest| rest == "__Import")
+                            || FederationType::ALL
+                                .into_iter()
+                                .any(|ft| m.spec.type_name(ft) == Some(name))
+                    }));
             if t.kind == Kind::Scalar
                 && !is_builtin_scalar(name)
                 && !federation_scalar
@@ -1094,46 +1237,10 @@ impl<'a> Verifier<'a> {
     }
 
     fn check_entity_key(&mut self, type_name: &str, key_field: &str) -> bool {
-        let Some(entity) = self.metadata.and_then(|m| m.entity(type_name)) else {
+        let Some(metadata) = self.metadata else {
             return true;
         };
-        if entity
-            .keys
-            .iter()
-            .filter(|k| k.resolvable)
-            .any(|k| field_set_has_top_field(k.fields.selections(), key_field))
-        {
-            return true;
-        }
-        let has_unresolvable = entity.keys.iter().any(|k| !k.resolvable);
-        let available_keys = entity
-            .keys
-            .iter()
-            .filter(|k| k.resolvable)
-            .map(|k| format!("@key(fields: \"{}\")", k.fields.source()))
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut candidates = Vec::new();
-        for k in entity.keys.iter().filter(|k| k.resolvable) {
-            collect_top_fields(k.fields.selections(), &mut candidates);
-        }
-        let qualifier = if has_unresolvable {
-            "resolvable @key"
-        } else {
-            "@key"
-        };
-        self.diags.push(
-            Diagnostic::new(
-                DiagnosticCode::NotAnEntityKey,
-                format!(
-                    "\"{key_field}\" is not part of any {qualifier} on \"{type_name}\" \
-                     (available keys: {available_keys}).{}",
-                    hint(key_field, candidates),
-                ),
-            )
-            .at(format!("{type_name}.{key_field}")),
-        );
-        false
+        check_entity_key_against_metadata(metadata, type_name, key_field, self.diags)
     }
 
     fn check_entities_resolved(&mut self, registered: &FastHashSet<&str>) {
@@ -1177,23 +1284,29 @@ fn has_any_tag(
     })
 }
 
-/// Report the diagnostics Stage 3 held, except those for elements a tag or
-/// predicate filter ignores. Runs against the built [`Schema`], so filters see
-/// merged extensions and directive arguments.
+/// Report the diagnostics Stage 3 held, except those satisfied by
+/// `wire_schema` callbacks or ignored by a tag/predicate filter. Runs against
+/// the built [`Schema`], so filters see merged extensions and directive
+/// arguments.
 pub(super) fn report_held(
     held: Vec<HeldDiagnostic>,
     req: &FilteredRequirements,
     schema: &Schema,
     metadata: Option<&SubgraphMetadata>,
+    wired: Option<&WiredCoverage>,
     diags: &mut Vec<Diagnostic>,
 ) {
     diags.extend(
         held.into_iter()
-            .filter(|h| !is_filtered_out(&h.element, req, schema, metadata))
+            .filter(|h| {
+                !wired.is_some_and(|w| h.element.is_satisfied_by_wiring(w))
+                    && !is_filtered_out(&h.element, req, schema, metadata)
+            })
             .map(|h| h.diagnostic),
     );
 }
 
+#[deny(clippy::wildcard_enum_match_arm)]
 fn is_filtered_out(
     element: &Required,
     req: &FilteredRequirements,
@@ -1203,13 +1316,16 @@ fn is_filtered_out(
     let tagged =
         |directives: &[AppliedDirective]| has_any_tag(directives, &req.ignored_tags, metadata);
     match element {
-        Required::Field { type_name, field } => schema.object_type(type_name).is_some_and(|obj| {
-            tagged(&obj.directives)
-                || obj
-                    .fields
-                    .get(field)
-                    .is_some_and(|f| tagged(&f.directives) || req.ignores_field(obj, f))
-        }),
+        Required::Field { type_name, field } | Required::SubscribeField { type_name, field } => {
+            schema.object_type(type_name).is_some_and(|obj| {
+                tagged(&obj.directives)
+                    || obj
+                        .fields
+                        .get(field)
+                        .is_some_and(|f| tagged(&f.directives) || req.ignores_field(obj, f))
+            })
+        }
+        Required::SubscribeEvent { .. } => false,
         Required::Scalar(name) => schema
             .type_def(name)
             .is_some_and(|t| tagged(t.directives())),
@@ -1217,6 +1333,56 @@ fn is_filtered_out(
             tagged(t.directives()) || t.as_object().is_some_and(|obj| req.ignores_entity(obj))
         }),
     }
+}
+
+/// Check that `key_field` appears as a top-level field of at least one
+/// resolvable `@key` on `type_name` in `metadata`.
+pub(super) fn check_entity_key_against_metadata(
+    metadata: &SubgraphMetadata,
+    type_name: &str,
+    key_field: &str,
+    diags: &mut Vec<Diagnostic>,
+) -> bool {
+    let Some(entity) = metadata.entity(type_name) else {
+        return true;
+    };
+    if entity
+        .keys
+        .iter()
+        .filter(|k| k.resolvable)
+        .any(|k| field_set_has_top_field(k.fields.selections(), key_field))
+    {
+        return true;
+    }
+    let has_unresolvable = entity.keys.iter().any(|k| !k.resolvable);
+    let available_keys = entity
+        .keys
+        .iter()
+        .filter(|k| k.resolvable)
+        .map(|k| format!("@key(fields: \"{}\")", k.fields.source()))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut candidates = Vec::new();
+    for k in entity.keys.iter().filter(|k| k.resolvable) {
+        collect_top_fields(k.fields.selections(), &mut candidates);
+    }
+    let qualifier = if has_unresolvable {
+        "resolvable @key"
+    } else {
+        "@key"
+    };
+    diags.push(
+        Diagnostic::new(
+            DiagnosticCode::NotAnEntityKey,
+            format!(
+                "\"{key_field}\" is not part of any {qualifier} on \"{type_name}\" \
+                 (available keys: {available_keys}).{}",
+                hint(key_field, candidates),
+            ),
+        )
+        .at(format!("{type_name}.{key_field}")),
+    );
+    false
 }
 
 fn field_set_has_top_field(selections: &[FieldSetSelection], field: &str) -> bool {

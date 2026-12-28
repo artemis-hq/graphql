@@ -4,10 +4,15 @@ TLA+ specifications for the state machines in `artemis-server`.
 
 - [`Build.tla`](Build.tla) models `ServerBuilder::build` (`src/builder/build.rs`).
   The build's state is one `Stage` (`src/lifecycle.rs`): `Loading`, then
-  `Incomplete(federation)` (a source unreadable or with a syntax error, or
-  none added; terminal), or `Plain` / `Subgraph` once every source parsed;
+  `Incomplete(federation)` (a source unreadable or with a syntax error, none
+  added, or a conflicting `transformed_subgraph` input; terminal), `Plain` /
+  `Subgraph` once every SDL source parsed, or `Linked` directly via
+  `PreTransformed` when `ServerBuilder::transformed_subgraph` is supplied;
   a subgraph goes to `Linked` or `Unlinked` (terminal) through the
-  federation transform; `Plain` and `Linked` end `Built` or `Rejected`. It
+  federation transform; `Plain` and `Linked` end `Built` or `Rejected`.
+  Once built, `wire_schema` / `try_wire_schema` callbacks run against the
+  built schema (`WireSchema`) before held missing-registration diagnostics
+  are finalized and before directive wirings (`Wire`) run. It
   only moves through `lifecycle::transition` (`Transition`). Federation is
   decided by `decide_federation(mode, detection)` (`Decide`), where detection
   is `Detected` (a marker in what parsed), `NotDetected` (all parsed, none)
@@ -221,6 +226,10 @@ npx --yes tla@0.0.11 -continue \
   -config crates/artemis-server/spec/BuildSubscriptions.cfg \
   crates/artemis-server/spec/Build.tla | grep "is violated" | sort | uniq -c
 
+npx --yes tla@0.0.11 -continue \
+  -config crates/artemis-server/spec/BuildWireSchema.cfg \
+  crates/artemis-server/spec/Build.tla | grep "is violated" | sort | uniq -c
+
 npx --yes tla@0.0.11 -continue crates/artemis-server/spec/RequestScope.tla \
   | grep "is violated" | sort | uniq -c
 
@@ -239,18 +248,21 @@ npx --yes tla@0.0.11 -continue crates/artemis-server/spec/SubscriptionScope.tla 
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 13 probes in
-`Build.cfg`, all 11 in `BuildSubscriptions.cfg`, all 12 in `RequestScope.cfg`,
+`Build.cfg`, all 11 in `BuildSubscriptions.cfg`, all 8 in
+`BuildWireSchema.cfg`, all 12 in `RequestScope.cfg`,
 all 12 in `JoinAllFutures.cfg`, all 3 in `CompositeDispatcher.cfg`, all 16 in
 `Pipeline.cfg` and all 8 in `SubscriptionScope.cfg` must appear). Any other name in
 the list is a bug in the code or in the model; drop the `grep` to see its
 shortest counterexample trace. A temporal violation prints `Temporal property
-... was violated`. `Build.tla` takes two to four minutes (124,416
+... was violated`. `Build.tla` takes two to five minutes (145,152
 distinct states: every combination of inputs including incremental-delivery
-built-in directive wirings times six build steps, with the subscription
+built-in directive wirings times seven build steps, with the subscription
 registered correctly). `BuildSubscriptions.cfg` holds the entity and wiring
 inputs to two and one cases and varies the subscription registration over
-all five cases (51,840 distinct states, under a minute); every input at once
-does not finish in 30 minutes. `RequestScope.tla` takes ~1 second (4,224
+all five cases (60,480 distinct states, under a minute); every input at once
+does not finish in 30 minutes. `BuildWireSchema.cfg` varies the
+`transformed_subgraph` input and the `wire_schema` callback (149,184 distinct
+states, under a minute). `RequestScope.tla` takes ~1 second (4,224
 distinct states), `JoinAllFutures.tla` takes <1 second (332 distinct states),
 `Pipeline.tla` seconds (5,366) and `SubscriptionScope.tla` explores 106,508 in
 about a minute.

@@ -82,6 +82,9 @@ pub(crate) enum BuildEvent {
     },
     /// A source was unreadable or had a syntax error, or none was added.
     SourcesIncomplete(Federation),
+    /// A pre-transformed [`artemis_federation::TransformedSubgraph`] was supplied
+    /// without conflicting SDL sources or [`FederationMode::Off`].
+    PreTransformed,
     TransformSucceeded,
     TransformFailed,
     SchemaBuilt,
@@ -99,6 +102,7 @@ pub(crate) const fn transition(stage: Stage, event: BuildEvent) -> Option<Stage>
             E::SourcesParsed { federated: false } => S::Plain,
             E::SourcesParsed { federated: true } => S::Subgraph,
             E::SourcesIncomplete(f) => S::Incomplete(f),
+            E::PreTransformed => S::Linked,
             E::TransformSucceeded | E::TransformFailed | E::SchemaBuilt | E::SchemaRejected => {
                 return None;
             }
@@ -108,6 +112,7 @@ pub(crate) const fn transition(stage: Stage, event: BuildEvent) -> Option<Stage>
             E::TransformFailed => S::Unlinked,
             E::SourcesParsed { .. }
             | E::SourcesIncomplete(_)
+            | E::PreTransformed
             | E::SchemaBuilt
             | E::SchemaRejected => return None,
         },
@@ -116,6 +121,7 @@ pub(crate) const fn transition(stage: Stage, event: BuildEvent) -> Option<Stage>
             E::SchemaRejected => S::Rejected { federated: false },
             E::SourcesParsed { .. }
             | E::SourcesIncomplete(_)
+            | E::PreTransformed
             | E::TransformSucceeded
             | E::TransformFailed => return None,
         },
@@ -124,12 +130,14 @@ pub(crate) const fn transition(stage: Stage, event: BuildEvent) -> Option<Stage>
             E::SchemaRejected => S::Rejected { federated: true },
             E::SourcesParsed { .. }
             | E::SourcesIncomplete(_)
+            | E::PreTransformed
             | E::TransformSucceeded
             | E::TransformFailed => return None,
         },
         S::Incomplete(_) | S::Unlinked | S::Built { .. } | S::Rejected { .. } => match event {
             E::SourcesParsed { .. }
             | E::SourcesIncomplete(_)
+            | E::PreTransformed
             | E::TransformSucceeded
             | E::TransformFailed
             | E::SchemaBuilt

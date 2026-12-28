@@ -7,11 +7,11 @@ use artemis_core::persisted::ServerPersistedResolution;
 use artemis_core::{
     BatchDispatcher, DocumentCache, EventScope, ExecutionRequest, ExecutionResponse,
     Instrumentation, LocalContext, OperationTypes, OrderedMap, ParseOptions, PersistedOperations,
-    RequestData, Schema, TimeoutBudget, Timer, Value, execute, request_timeout_response,
-    resolve_timeout,
+    RequestData, ResolverRegistry, Schema, TimeoutBudget, Timer, Value, execute,
+    request_timeout_response, resolve_timeout,
 };
 use artemis_dataloader::LoaderRegistry;
-use artemis_federation::{Subgraph, SubgraphMetadata};
+use artemis_federation::{EntityResolverRegistry, Subgraph, SubgraphMetadata};
 
 use crate::builder::ServerBuilder;
 use crate::composite::{LoaderRegistryDispatcher, compose_dispatchers};
@@ -313,33 +313,36 @@ impl Request {
     }
 }
 
-/// Federation details of a subgraph server when directive wirings required
-/// mutating the built [`Schema`].
-#[derive(Debug)]
-pub(crate) struct FederationInfo {
-    pub(crate) sdl: String,
-    pub(crate) metadata: SubgraphMetadata,
-}
-
 /// The server's executable schema and optional federation metadata.
 ///
 /// Storing [`Subgraph`] directly avoids cloning its `sdl` and `metadata` at
-/// startup whenever no directive wirings need `&mut Schema`.
+/// startup even when schema-wiring hooks or directive wirings mutate resolvers.
 pub(crate) enum BuiltSchema {
     Plain(Schema),
     Federated(Subgraph),
-    FederatedWired {
-        schema: Schema,
-        info: Box<FederationInfo>,
-    },
 }
 
 impl BuiltSchema {
     #[inline]
     pub(crate) fn schema(&self) -> &Schema {
         match self {
-            Self::Plain(s) | Self::FederatedWired { schema: s, .. } => s,
+            Self::Plain(s) => s,
             Self::Federated(sg) => sg.schema(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn resolvers_mut(&mut self) -> &mut ResolverRegistry {
+        match self {
+            Self::Plain(s) => s.resolvers_mut(),
+            Self::Federated(sg) => sg.resolvers_mut(),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn set_entity_resolvers(&mut self, registry: EntityResolverRegistry) {
+        if let Self::Federated(sg) = self {
+            sg.set_entity_resolvers(registry);
         }
     }
 
@@ -353,7 +356,6 @@ impl BuiltSchema {
         match self {
             Self::Plain(_) => None,
             Self::Federated(sg) => Some(sg.sdl()),
-            Self::FederatedWired { info, .. } => Some(info.sdl.as_str()),
         }
     }
 
@@ -362,7 +364,6 @@ impl BuiltSchema {
         match self {
             Self::Plain(_) => None,
             Self::Federated(sg) => Some(sg.metadata()),
-            Self::FederatedWired { info, .. } => Some(&info.metadata),
         }
     }
 }
