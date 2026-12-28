@@ -1056,6 +1056,47 @@ impl FieldResolver for Arc<dyn FieldResolver> {
     forward_field_resolver_arc!();
 }
 
+/// Synchronous field resolver whose result never suspends and requires
+/// zero per-call heap allocation.
+///
+/// Implement this trait for struct-based synchronous resolvers (for example
+/// directive-backed, config-holding, or precompiled field resolvers) instead of
+/// implementing [`FieldResolver`] directly: you implement a single method and
+/// automatically participate in the executor's `resolve_detached` fast path via
+/// [`SyncFieldResolverAdapter`].
+///
+/// `Arc<T>` implements `SyncFieldResolver` for any `T: SyncFieldResolver + ?Sized`,
+/// so a single resolver instance (concrete `Arc<R>` or `Arc<dyn SyncFieldResolver>`)
+/// can be shared across multiple fields without cloning its state.
+pub trait SyncFieldResolver: Send + Sync {
+    /// Resolve a field value synchronously given the current [`ResolveContext`].
+    fn resolve_sync(&self, ctx: ResolveContext<'_>) -> Result<Value, FieldError>;
+}
+
+impl<T: SyncFieldResolver + ?Sized> SyncFieldResolver for Arc<T> {
+    #[inline]
+    fn resolve_sync(&self, ctx: ResolveContext<'_>) -> Result<Value, FieldError> {
+        (**self).resolve_sync(ctx)
+    }
+}
+
+/// Zero-cost adapter lifting any [`SyncFieldResolver`] into a [`FieldResolver`]
+/// that automatically participates in the executor's `resolve_detached` fast path.
+#[derive(Debug, Clone, Copy)]
+pub struct SyncFieldResolverAdapter<R>(pub R);
+
+impl<R: SyncFieldResolver> FieldResolver for SyncFieldResolverAdapter<R> {
+    #[inline]
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        ResolveFuture::ready_value(self.0.resolve_sync(ctx))
+    }
+
+    #[inline]
+    fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
+        Some(ResolveFuture::ready_value(self.0.resolve_sync(ctx)))
+    }
+}
+
 /// Adapter wrapping a synchronous closure returning [`Value`] as a
 /// [`FieldResolver`] with zero per-call heap allocation.
 pub struct SyncResolver<F>(pub F);
@@ -1415,6 +1456,19 @@ impl ResolverRegistry {
             FieldEntry::Field(resolver.into_shared()),
         );
         self
+    }
+
+    /// Register a [`SyncFieldResolver`] (owned, `Arc<R>`, or
+    /// `Arc<dyn SyncFieldResolver>`) for `type_name.field_name`, wrapped in
+    /// [`SyncFieldResolverAdapter`] so it automatically participates in the
+    /// executor's zero-allocation `resolve_detached` fast path.
+    pub fn register_sync_resolver_impl(
+        &mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        resolver: impl SyncFieldResolver + 'static,
+    ) -> &mut Self {
+        self.register_resolver_impl(type_name, field_name, SyncFieldResolverAdapter(resolver))
     }
 
     /// Convenience helper to register a synchronous resolver closure.
@@ -2759,5 +2813,184 @@ mod parent_downcast_tests {
             resp.to_json_string(),
             r#"{"data":{"typedA":{"borrowed":"a1:Node:42","owned":"a1:Node:42"},"typedB":{"borrowed":"mismatch:Other","owned":"mismatch:Other"},"plainObj":{"borrowed":"object:none","owned":"object:none"},"rootBorrowed":"null:none","rootOwned":"null:none"}}"#
         );
+    }
+}
+
+#[cfg(test)]
+mod sync_field_resolver_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::{ExecutionRequest, SchemaBuilder, execute};
+
+    #[derive(Debug)]
+    struct PrefixSyncResolver {
+        prefix: String,
+        calls: AtomicUsize,
+    }
+
+    impl SyncFieldResolver for PrefixSyncResolver {
+        fn resolve_sync(&self, ctx: ResolveContext<'_>) -> Result<Value, FieldError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if ctx.field_def.name == "fail" {
+                return Err(FieldError::new(format!("{}boom", self.prefix)));
+            }
+            if let Some(name) = ctx.arg_value("name").and_then(Value::as_str) {
+                return Ok(Value::String(format!(
+                    "{}{}:{name}",
+                    self.prefix, ctx.field_def.name
+                )));
+            }
+            if let Some(id) = ctx
+                .parent
+                .as_object()
+                .and_then(|o| o.get("id"))
+                .and_then(Value::as_str)
+            {
+                return Ok(Value::String(format!(
+                    "{}{}:{id}",
+                    self.prefix, ctx.field_def.name
+                )));
+            }
+            Ok(Value::String(format!(
+                "{}{}",
+                self.prefix, ctx.field_def.name
+            )))
+        }
+    }
+
+    #[tokio::test]
+    async fn adapter_implements_resolve_and_resolve_detached_with_ready_future() {
+        struct VerifyAdapter {
+            adapter: SyncFieldResolverAdapter<PrefixSyncResolver>,
+            verified: Arc<AtomicUsize>,
+        }
+
+        impl FieldResolver for VerifyAdapter {
+            fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+                // Verify `resolve_detached` returns `Some(ResolveFuture::Ready(...))`.
+                let detached = self
+                    .adapter
+                    .resolve_detached(ctx.with_arguments(ctx.arguments));
+                assert!(
+                    matches!(detached, Some(ResolveFuture::Ready(_))),
+                    "resolve_detached must return Some(ResolveFuture::Ready(...))"
+                );
+
+                // Verify `resolve_detached_borrowed` also returns `Some(ResolveFuture::Ready(...))`.
+                let borrowed = self
+                    .adapter
+                    .resolve_detached_borrowed(ctx.with_arguments(ctx.arguments));
+                assert!(
+                    matches!(borrowed, Some(ResolveFuture::Ready(_))),
+                    "resolve_detached_borrowed must return Some(ResolveFuture::Ready(...))"
+                );
+
+                // Verify `resolve` returns `ResolveFuture::Ready(...)`.
+                let fut = self.adapter.resolve(ctx);
+                assert!(
+                    matches!(fut, ResolveFuture::Ready(_)),
+                    "resolve must return ResolveFuture::Ready(...)"
+                );
+
+                self.verified.fetch_add(1, Ordering::SeqCst);
+                fut
+            }
+        }
+
+        let verified = Arc::new(AtomicUsize::new(0));
+        let ok_verifier = VerifyAdapter {
+            adapter: SyncFieldResolverAdapter(PrefixSyncResolver {
+                prefix: "ok:".to_owned(),
+                calls: AtomicUsize::new(0),
+            }),
+            verified: Arc::clone(&verified),
+        };
+        let err_verifier = VerifyAdapter {
+            adapter: SyncFieldResolverAdapter(PrefixSyncResolver {
+                prefix: "err:".to_owned(),
+                calls: AtomicUsize::new(0),
+            }),
+            verified: Arc::clone(&verified),
+        };
+
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { greet(name: String!): String! fail: String }")
+            .resolver_impl("Query", "greet", ok_verifier)
+            .resolver_impl("Query", "fail", err_verifier)
+            .build()
+            .unwrap();
+
+        let resp = execute(
+            &schema,
+            ExecutionRequest::new(r#"{ greet(name: "Ada") fail }"#),
+        )
+        .await;
+        assert_eq!(verified.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            resp.data.as_ref().unwrap().to_json_string(),
+            r#"{"greet":"ok:greet:Ada","fail":null}"#
+        );
+        assert_eq!(resp.errors.len(), 1);
+        assert_eq!(resp.errors[0].message, "err:boom");
+    }
+
+    #[tokio::test]
+    async fn shared_arc_sync_field_resolver_executes_across_multiple_fields() {
+        let shared = Arc::new(PrefixSyncResolver {
+            prefix: "p:".to_owned(),
+            calls: AtomicUsize::new(0),
+        });
+        let dyn_shared: Arc<dyn SyncFieldResolver> = Arc::clone(&shared) as _;
+
+        let mut registry = ResolverRegistry::new();
+        registry
+            .register_sync_resolver_impl("Query", "alpha", Arc::clone(&shared))
+            .register_sync_resolver_impl("Query", "fail", Arc::clone(&dyn_shared));
+
+        let schema = SchemaBuilder::new()
+            .add_sdl(
+                "
+                type Query {
+                    alpha(name: String!): String!
+                    beta: String!
+                    items: [Item!]!
+                    fail: String
+                }
+                type Item {
+                    id: ID!
+                    label: String!
+                }
+                ",
+            )
+            .resolvers(registry)
+            .sync_resolver_impl("Query", "beta", Arc::clone(&shared))
+            .sync_resolver("Query", "items", |_| {
+                Ok(Value::List(vec![
+                    Value::object([("id", Value::from("1"))]),
+                    Value::object([("id", Value::from("2"))]),
+                    Value::object([("id", Value::from("3"))]),
+                ]))
+            })
+            .sync_resolver_impl("Item", "label", Arc::clone(&shared))
+            .build()
+            .unwrap();
+
+        // All four registrations + local `shared` + `dyn_shared` share the same instance.
+        assert_eq!(Arc::strong_count(&shared), 6);
+
+        let resp = execute(
+            &schema,
+            ExecutionRequest::new(r#"{ alpha(name: "x") beta items { id label } fail }"#),
+        )
+        .await;
+        assert_eq!(
+            resp.data.as_ref().unwrap().to_json_string(),
+            r#"{"alpha":"p:alpha:x","beta":"p:beta","items":[{"id":"1","label":"p:label:1"},{"id":"2","label":"p:label:2"},{"id":"3","label":"p:label:3"}],"fail":null}"#
+        );
+        assert_eq!(resp.errors.len(), 1);
+        assert_eq!(resp.errors[0].message, "p:boom");
+        // alpha (1) + beta (1) + 3 items (3) + fail (1) = 6 calls on the same shared instance.
+        assert_eq!(shared.calls.load(Ordering::SeqCst), 6);
     }
 }

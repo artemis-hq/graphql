@@ -21,7 +21,7 @@ use crate::coerce::{
 use crate::error::{GraphQLError, SchemaError};
 use crate::introspection::introspection_types;
 use crate::map::OrderedMap;
-use crate::resolver::{FieldResolver, ResolverRegistry, TypeResolver};
+use crate::resolver::{FieldResolver, ResolverRegistry, SyncFieldResolver, TypeResolver};
 use crate::types::{
     AppliedDirective, DirectiveDef, InputValueDef, ScalarCoercer, Schema, TypeDef,
     builtin_directive_defs, builtin_scalar_bit, builtin_scalar_defs, incremental_directive_defs,
@@ -230,6 +230,19 @@ impl SchemaBuilder {
     ) -> Self {
         self.resolvers
             .register_resolver_impl(type_name, field_name, resolver);
+        self
+    }
+
+    /// Register a [`SyncFieldResolver`] (owned, `Arc<R>`, or
+    /// `Arc<dyn SyncFieldResolver>`) for `type_name.field_name`.
+    pub fn sync_resolver_impl(
+        mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        resolver: impl SyncFieldResolver + 'static,
+    ) -> Self {
+        self.resolvers
+            .register_sync_resolver_impl(type_name, field_name, resolver);
         self
     }
 

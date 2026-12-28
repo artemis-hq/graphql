@@ -6,10 +6,13 @@ use std::marker::PhantomData;
 use std::sync::{Arc, OnceLock};
 
 #[cfg(doc)]
-use artemis_core::{FieldResolver, SubscriptionResolver, incremental::ListStreamResolver};
 use artemis_core::{
-    FnTypeResolver, RequestData, ResolverRegistry, ScalarCoercer, SchemaBuilder, TypeResolver,
-    Value,
+    FieldError, FieldResolver, ResolveContext, SubscriptionResolver,
+    incremental::ListStreamResolver,
+};
+use artemis_core::{
+    FnTypeResolver, RequestData, ResolverRegistry, ScalarCoercer, SchemaBuilder, SyncFieldResolver,
+    SyncFieldResolverAdapter, TypeResolver, Value,
 };
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig};
 use artemis_federation::{EntityResolver, Representation, RepresentationEntityResolver};
@@ -38,9 +41,9 @@ use crate::value::FromValue;
 #[cfg(doc)]
 use super::Requirements;
 use super::{
-    EntityFactory, EntityMake, EntityRegistration, FieldRegistration, LoaderEntityFactory,
-    MultiEntityRegistration, PlainEntity, ScalarRegistration, ScalarRegistrationMode,
-    ServerBuilder, SubscribeRegistration, Target,
+    EntityFactory, EntityMake, EntityRegistration, FieldKind, FieldRegistration,
+    LoaderEntityFactory, Make, MultiEntityRegistration, PlainEntity, ScalarRegistration,
+    ScalarRegistrationMode, ServerBuilder, SubscribeRegistration, Target,
 };
 
 impl ServerBuilder {
@@ -179,6 +182,78 @@ impl ServerBuilder {
             Target::Type(type_name.into()),
             field_name,
             resolver.into_built(false, marker::Token(())),
+        )
+    }
+
+    /// Register a synchronous field resolver closure for `type_name.field_name`.
+    ///
+    /// This is the synchronous-only specialization of [`resolver`](Self::resolver):
+    /// like `resolver`, the closure receives [`Ctx`] (giving typed arguments,
+    /// typed parents, application/request data, and error mapping through the
+    /// server's error policy) and returns `Result<T, Error>` for any
+    /// [`IntoResolvedValue`]. It runs with zero future boxing on the executor's
+    /// `resolve_detached` / `resolve_detached_borrowed` fast path.
+    ///
+    /// For struct-based synchronous resolvers operating directly on
+    /// `artemis-core`'s [`ResolveContext`] and returning
+    /// `Result<Value, FieldError>`, use
+    /// [`sync_resolver_impl`](Self::sync_resolver_impl) with
+    /// [`SyncFieldResolver`].
+    ///
+    /// ```
+    /// # use artemis_server::Server;
+    /// let server = Server::builder()
+    ///     .sdl("type Query { greeting(name: String!): String! }")
+    ///     .sync_resolver("Query", "greeting", |ctx| {
+    ///         let name: String = ctx.arg("name")?;
+    ///         Ok(format!("Hello, {name}!"))
+    ///     })
+    ///     .build()
+    ///     .unwrap();
+    /// ```
+    pub fn sync_resolver<F, T>(
+        self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        f: F,
+    ) -> Self
+    where
+        F: Fn(Ctx<'_>) -> Result<T, Error> + Send + Sync + 'static,
+        T: IntoResolvedValue + 'static,
+    {
+        self.push_built_field(
+            Target::Type(type_name.into()),
+            field_name,
+            <T as FieldItem<marker::Value>>::build_sync(f, marker::Token(())),
+        )
+    }
+
+    /// Register a synchronous trait-based field resolver ([`SyncFieldResolver`])
+    /// for `type_name.field_name`.
+    ///
+    /// Like the `artemis-core` [`FieldResolver`] path of
+    /// [`resolver_impl`](Self::resolver_impl),
+    /// [`SyncFieldResolver::resolve_sync`] receives [`ResolveContext`] directly
+    /// and returns `Result<Value, FieldError>` without going through [`Ctx`] or
+    /// the server's error-mapping layer. The resolver is wrapped in
+    /// [`SyncFieldResolverAdapter`] so it automatically participates in the
+    /// executor's zero-allocation `resolve_detached` fast path.
+    ///
+    /// Pass an owned value, `Arc<R>`, or `Arc<dyn SyncFieldResolver>` to share
+    /// a single resolver instance across multiple fields without cloning state.
+    pub fn sync_resolver_impl(
+        self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        resolver: impl SyncFieldResolver + 'static,
+    ) -> Self {
+        self.push_built_field(
+            Target::Type(type_name.into()),
+            field_name,
+            marker::BuiltField {
+                kind: FieldKind::Resolver,
+                make: Make::FieldReady(Arc::new(SyncFieldResolverAdapter(resolver))),
+            },
         )
     }
 

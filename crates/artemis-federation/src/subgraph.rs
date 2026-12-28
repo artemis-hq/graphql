@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use artemis_core::{
     FieldError, FieldResolver, ResolveContext, ResolverRegistry, ScalarCoercer, Schema,
-    SchemaBuilder, SchemaValidationOptions, TypeResolver, Value,
+    SchemaBuilder, SchemaValidationOptions, SyncFieldResolver, TypeResolver, Value,
 };
 use artemis_parser as ast;
 
@@ -140,6 +140,17 @@ impl SubgraphBuilder {
         resolver: impl FieldResolver + 'static,
     ) -> Self {
         self.map_schema_builder(|b| b.resolver_impl(type_name, field_name, resolver))
+    }
+
+    /// Register a [`SyncFieldResolver`] (owned, `Arc<R>`, or
+    /// `Arc<dyn SyncFieldResolver>`) for `type_name.field_name`.
+    pub fn sync_resolver_impl(
+        self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        resolver: impl SyncFieldResolver + 'static,
+    ) -> Self {
+        self.map_schema_builder(|b| b.sync_resolver_impl(type_name, field_name, resolver))
     }
 
     /// Register a synchronous field resolver closure.
@@ -404,5 +415,56 @@ impl Subgraph {
     /// Federation metadata (version, links, entities).
     pub fn metadata(&self) -> &SubgraphMetadata {
         &self.metadata
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use artemis_core::{ExecutionRequest, execute};
+
+    struct TagSyncResolver(&'static str);
+
+    impl SyncFieldResolver for TagSyncResolver {
+        fn resolve_sync(&self, ctx: ResolveContext<'_>) -> Result<Value, FieldError> {
+            let id = ctx
+                .parent
+                .as_object()
+                .and_then(|o| o.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("root");
+            Ok(Value::String(format!("{}:{id}", self.0)))
+        }
+    }
+
+    #[tokio::test]
+    async fn subgraph_builder_sync_resolver_impl_resolves_entity_field() {
+        let resolver = Arc::new(TagSyncResolver("tag"));
+        let subgraph = SubgraphBuilder::new()
+            .add_sdl(
+                r#"
+                extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+                type Query { ping: String! }
+                type User @key(fields: "id") { id: ID! tag: String! }
+                "#,
+            )
+            .sync_resolver_impl("Query", "ping", Arc::clone(&resolver))
+            .sync_resolver_impl("User", "tag", Arc::clone(&resolver))
+            .sync_entity_resolver("User", |_ctx, rep| Ok(rep.into_value()))
+            .build()
+            .expect("valid subgraph");
+
+        let resp = execute(
+            subgraph.schema(),
+            ExecutionRequest::new(
+                r#"{ ping _entities(representations: [{ __typename: "User", id: "42" }]) { ... on User { id tag } } }"#,
+            ),
+        )
+        .await;
+        assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+        assert_eq!(
+            resp.data.unwrap().to_json_string(),
+            r#"{"ping":"tag:root","_entities":[{"id":"42","tag":"tag:42"}]}"#
+        );
     }
 }
