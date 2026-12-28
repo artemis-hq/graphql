@@ -299,4 +299,23 @@ mod tests {
             last_line_start = new_start;
         }
     }
+
+    #[test]
+    fn line_terminators_at_every_simd_lane_match_scalar() {
+        // Slide each terminator across the 32- and 64-byte chunk edges, so
+        // `\r\n` is split at every one of them, and check every offset,
+        // including the one between `\r` and `\n`.
+        for terminator in ["\n", "\r", "\r\n", "\n\r", "\r\r\n"] {
+            for lead in 0..=100 {
+                let src = format!("{}{terminator}{}", "a".repeat(lead), "b".repeat(70));
+                for offset in 0..=src.len() {
+                    assert_eq!(
+                        SourceLocation::from_offset(&src, offset),
+                        naive_location(&src, offset),
+                        "mismatch for {terminator:?} after {lead} bytes at {offset}"
+                    );
+                }
+            }
+        }
+    }
 }

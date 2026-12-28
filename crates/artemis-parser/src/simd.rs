@@ -1,6 +1,6 @@
 //! Byte-scanning hot loops with runtime-dispatched (and compile-time-bypassed)
 //! AVX2 acceleration on `x86_64`, falling back cleanly to 8-byte SWAR loops for
-//! inputs shorter than 32 bytes, chunk tails, and non-AVX2 CPUs.
+//! short scans, chunk tails, and non-AVX2 CPUs.
 
 // =============================================================================
 // 8-byte SWAR Bitmask Helpers
@@ -250,14 +250,7 @@ mod avx2 {
         _mm256_min_epu8, _mm256_movemask_epi8, _mm256_or_si256, _mm256_set1_epi8,
     };
 
-    /// Outcome of scanning full 32-byte chunks with AVX2.
-    pub(super) enum ScanStep {
-        /// A stop byte was found at this absolute byte index.
-        Found(usize),
-        /// No stop byte was found in the scanned 32-byte chunks; continue with
-        /// SWAR/scalar scanning from this absolute byte index.
-        Continue(usize),
-    }
+    use super::ScanStep;
 
     /// Perform an unaligned 32-byte AVX2 load from a statically sized array.
     #[target_feature(enable = "avx2")]
@@ -516,19 +509,66 @@ mod avx2 {
 // Crate-Internal Entry Points
 // =============================================================================
 
+/// Outcome of scanning a run of full chunks.
+#[cfg(target_arch = "x86_64")]
+enum ScanStep {
+    /// A stop byte was found at this absolute byte index.
+    Found(usize),
+    /// No stop byte was found in the scanned chunks; continue with SWAR/scalar
+    /// scanning from this absolute byte index.
+    Continue(usize),
+}
+
+/// Run `wide` (an AVX2 scanner) over the 32-byte chunks of `bytes[pos..]`, but
+/// only once the scan is known to be long.
+///
+/// Callers often pass the whole rest of a document, so the bytes remaining say
+/// nothing about how soon the scan stops. With runtime dispatch, `wide` costs a
+/// feature check plus a call that cannot be inlined, so the first 32 bytes are
+/// scanned with the SWAR `mask` and short tokens never pay for it. When AVX2 is
+/// enabled at compile time, `wide` inlines and is used straight away.
+#[cfg(target_arch = "x86_64")]
+#[inline]
+fn scan_wide(
+    bytes: &[u8],
+    pos: usize,
+    mask: impl Fn(u64) -> u64,
+    wide: impl Fn(&[u8], usize) -> ScanStep,
+) -> ScanStep {
+    const PROBE: usize = if cfg!(target_feature = "avx2") { 0 } else { 32 };
+
+    let Some(tail) = bytes.get(pos..) else {
+        return ScanStep::Continue(pos);
+    };
+    if tail.len() < PROBE + 32 {
+        return ScanStep::Continue(pos);
+    }
+    let mut next = pos;
+    let (words, _) = tail[..PROBE].as_chunks::<8>();
+    for &word in words {
+        let hit = mask(u64::from_le_bytes(word));
+        if hit != 0 {
+            return ScanStep::Found(next + ((hit.trailing_zeros() as usize) >> 3));
+        }
+        next += 8;
+    }
+    wide(bytes, next)
+}
+
 /// Scan forward in 32-byte (AVX2) and 8-byte (SWAR) chunks, stopping at the
 /// first byte that is `< 0x20`, `'"'`, `'\\'`, or `>= 0x80` (or at the start
 /// of the `< 8`-byte tail).
 #[inline]
 pub(crate) fn scan_ascii_string_safe(bytes: &[u8], pos: usize) -> usize {
     #[cfg(target_arch = "x86_64")]
-    let pos = if bytes.len().saturating_sub(pos) >= 32 {
-        match avx2::scan_ascii_string_safe(bytes, pos) {
-            avx2::ScanStep::Found(idx) => return idx,
-            avx2::ScanStep::Continue(next) => next,
-        }
-    } else {
-        pos
+    let pos = match scan_wide(
+        bytes,
+        pos,
+        unsafe_ascii_string_mask,
+        avx2::scan_ascii_string_safe,
+    ) {
+        ScanStep::Found(idx) => return idx,
+        ScanStep::Continue(next) => next,
     };
     scan_ascii_string_safe_swar(bytes, pos)
 }
@@ -537,13 +577,14 @@ pub(crate) fn scan_ascii_string_safe(bytes: &[u8], pos: usize) -> usize {
 #[inline]
 pub(crate) fn scan_until_quote_or_backslash(bytes: &[u8], pos: usize) -> usize {
     #[cfg(target_arch = "x86_64")]
-    let pos = if bytes.len().saturating_sub(pos) >= 32 {
-        match avx2::scan_until_quote_or_backslash(bytes, pos) {
-            avx2::ScanStep::Found(idx) => return idx,
-            avx2::ScanStep::Continue(next) => next,
-        }
-    } else {
-        pos
+    let pos = match scan_wide(
+        bytes,
+        pos,
+        quote_or_backslash_mask,
+        avx2::scan_until_quote_or_backslash,
+    ) {
+        ScanStep::Found(idx) => return idx,
+        ScanStep::Continue(next) => next,
     };
     scan_until_quote_or_backslash_swar(bytes, pos)
 }
@@ -552,13 +593,9 @@ pub(crate) fn scan_until_quote_or_backslash(bytes: &[u8], pos: usize) -> usize {
 #[inline]
 pub(crate) fn scan_until_line_terminator(bytes: &[u8], pos: usize) -> usize {
     #[cfg(target_arch = "x86_64")]
-    let pos = if bytes.len().saturating_sub(pos) >= 32 {
-        match avx2::scan_until_line_terminator(bytes, pos) {
-            avx2::ScanStep::Found(idx) => return idx,
-            avx2::ScanStep::Continue(next) => next,
-        }
-    } else {
-        pos
+    let pos = match scan_wide(bytes, pos, lf_or_cr_mask, avx2::scan_until_line_terminator) {
+        ScanStep::Found(idx) => return idx,
+        ScanStep::Continue(next) => next,
     };
     scan_until_line_terminator_swar(bytes, pos)
 }
@@ -567,13 +604,14 @@ pub(crate) fn scan_until_line_terminator(bytes: &[u8], pos: usize) -> usize {
 #[inline]
 pub(crate) fn scan_until_block_special(bytes: &[u8], pos: usize) -> usize {
     #[cfg(target_arch = "x86_64")]
-    let pos = if bytes.len().saturating_sub(pos) >= 32 {
-        match avx2::scan_until_block_special(bytes, pos) {
-            avx2::ScanStep::Found(idx) => return idx,
-            avx2::ScanStep::Continue(next) => next,
-        }
-    } else {
-        pos
+    let pos = match scan_wide(
+        bytes,
+        pos,
+        block_special_mask,
+        avx2::scan_until_block_special,
+    ) {
+        ScanStep::Found(idx) => return idx,
+        ScanStep::Continue(next) => next,
     };
     scan_until_block_special_swar(bytes, pos)
 }
@@ -583,13 +621,14 @@ pub(crate) fn scan_until_block_special(bytes: &[u8], pos: usize) -> usize {
 #[inline]
 pub(crate) fn scan_block_print_special(bytes: &[u8], pos: usize) -> usize {
     #[cfg(target_arch = "x86_64")]
-    let pos = if bytes.len().saturating_sub(pos) >= 32 {
-        match avx2::scan_block_print_special(bytes, pos) {
-            avx2::ScanStep::Found(idx) => return idx,
-            avx2::ScanStep::Continue(next) => next,
-        }
-    } else {
-        pos
+    let pos = match scan_wide(
+        bytes,
+        pos,
+        block_print_special_mask,
+        avx2::scan_block_print_special,
+    ) {
+        ScanStep::Found(idx) => return idx,
+        ScanStep::Continue(next) => next,
     };
     scan_block_print_special_swar(bytes, pos)
 }
@@ -598,13 +637,9 @@ pub(crate) fn scan_block_print_special(bytes: &[u8], pos: usize) -> usize {
 #[inline]
 pub(crate) fn scan_until_lf(bytes: &[u8], pos: usize) -> usize {
     #[cfg(target_arch = "x86_64")]
-    let pos = if bytes.len().saturating_sub(pos) >= 32 {
-        match avx2::scan_until_lf(bytes, pos) {
-            avx2::ScanStep::Found(idx) => return idx,
-            avx2::ScanStep::Continue(next) => next,
-        }
-    } else {
-        pos
+    let pos = match scan_wide(bytes, pos, lf_mask, avx2::scan_until_lf) {
+        ScanStep::Found(idx) => return idx,
+        ScanStep::Continue(next) => next,
     };
     scan_until_lf_swar(bytes, pos)
 }
@@ -615,13 +650,14 @@ pub(crate) fn scan_until_lf(bytes: &[u8], pos: usize) -> usize {
 #[inline]
 pub(crate) fn scan_quoted_ascii_safe(bytes: &[u8], pos: usize) -> usize {
     #[cfg(target_arch = "x86_64")]
-    let pos = if bytes.len().saturating_sub(pos) >= 32 {
-        match avx2::scan_quoted_ascii_safe(bytes, pos) {
-            avx2::ScanStep::Found(idx) => return idx,
-            avx2::ScanStep::Continue(next) => next,
-        }
-    } else {
-        pos
+    let pos = match scan_wide(
+        bytes,
+        pos,
+        quoted_unsafe_ascii_mask,
+        avx2::scan_quoted_ascii_safe,
+    ) {
+        ScanStep::Found(idx) => return idx,
+        ScanStep::Continue(next) => next,
     };
     scan_quoted_ascii_safe_swar(bytes, pos)
 }
@@ -630,13 +666,9 @@ pub(crate) fn scan_quoted_ascii_safe(bytes: &[u8], pos: usize) -> usize {
 #[inline]
 pub(crate) fn scan_until_quote(bytes: &[u8], pos: usize) -> usize {
     #[cfg(target_arch = "x86_64")]
-    let pos = if bytes.len().saturating_sub(pos) >= 32 {
-        match avx2::scan_until_quote(bytes, pos) {
-            avx2::ScanStep::Found(idx) => return idx,
-            avx2::ScanStep::Continue(next) => next,
-        }
-    } else {
-        pos
+    let pos = match scan_wide(bytes, pos, quote_mask, avx2::scan_until_quote) {
+        ScanStep::Found(idx) => return idx,
+        ScanStep::Continue(next) => next,
     };
     scan_until_quote_swar(bytes, pos)
 }
@@ -846,9 +878,11 @@ mod tests {
 
     #[test]
     fn scanners_classify_every_byte_value_at_every_32_byte_lane() {
-        let mut buf = [b'z'; 96];
+        // Long enough that every offset reaches a full 32-byte chunk after the
+        // 32-byte SWAR probe.
+        let mut buf = [b'z'; 128];
         for offset in [0usize, 1, 7, 15, 31, 32] {
-            for chunk_idx in 0..2 {
+            for chunk_idx in 0..3 {
                 let base = offset + chunk_idx * 32;
                 if base + 32 > buf.len() {
                     continue;
@@ -903,35 +937,35 @@ mod tests {
         // No hits in 2 full 32-byte chunks -> Continue(64).
         assert!(matches!(
             avx2::scan_ascii_string_safe(&buf, 0),
-            avx2::ScanStep::Continue(64)
+            ScanStep::Continue(64)
         ));
         assert!(matches!(
             avx2::scan_quoted_ascii_safe(&buf, 0),
-            avx2::ScanStep::Continue(64)
+            ScanStep::Continue(64)
         ));
         assert!(matches!(
             avx2::scan_until_lf(&buf, 0),
-            avx2::ScanStep::Continue(64)
+            ScanStep::Continue(64)
         ));
         assert!(matches!(
             avx2::scan_until_quote(&buf, 0),
-            avx2::ScanStep::Continue(64)
+            ScanStep::Continue(64)
         ));
         assert!(matches!(
             avx2::scan_until_line_terminator(&buf, 0),
-            avx2::ScanStep::Continue(64)
+            ScanStep::Continue(64)
         ));
         assert!(matches!(
             avx2::scan_until_quote_or_backslash(&buf, 0),
-            avx2::ScanStep::Continue(64)
+            ScanStep::Continue(64)
         ));
         assert!(matches!(
             avx2::scan_until_block_special(&buf, 0),
-            avx2::ScanStep::Continue(64)
+            ScanStep::Continue(64)
         ));
         assert!(matches!(
             avx2::scan_block_print_special(&buf, 0),
-            avx2::ScanStep::Continue(64)
+            ScanStep::Continue(64)
         ));
 
         // 0x7F is safe for `scan_ascii_string_safe` and `scan_block_print_special`,
@@ -939,30 +973,30 @@ mod tests {
         buf[33] = 0x7F;
         assert!(matches!(
             avx2::scan_ascii_string_safe(&buf, 0),
-            avx2::ScanStep::Continue(64)
+            ScanStep::Continue(64)
         ));
         assert!(matches!(
             avx2::scan_block_print_special(&buf, 0),
-            avx2::ScanStep::Continue(64)
+            ScanStep::Continue(64)
         ));
         assert!(matches!(
             avx2::scan_quoted_ascii_safe(&buf, 0),
-            avx2::ScanStep::Found(33)
+            ScanStep::Found(33)
         ));
 
         // 0x80 is safe for `scan_block_print_special`, but stops both ASCII string scanners.
         buf[33] = 0x80;
         assert!(matches!(
             avx2::scan_block_print_special(&buf, 0),
-            avx2::ScanStep::Continue(64)
+            ScanStep::Continue(64)
         ));
         assert!(matches!(
             avx2::scan_ascii_string_safe(&buf, 0),
-            avx2::ScanStep::Found(33)
+            ScanStep::Found(33)
         ));
         assert!(matches!(
             avx2::scan_quoted_ascii_safe(&buf, 0),
-            avx2::ScanStep::Found(33)
+            ScanStep::Found(33)
         ));
 
         // Tail-only hit at index 66 is outside the 2 full 32-byte chunks -> Continue(64).
@@ -970,7 +1004,7 @@ mod tests {
         buf[66] = b'"';
         assert!(matches!(
             avx2::scan_until_quote(&buf, 0),
-            avx2::ScanStep::Continue(64)
+            ScanStep::Continue(64)
         ));
     }
 }

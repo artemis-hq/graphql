@@ -1425,7 +1425,7 @@ pub(crate) fn decode_block_string(raw: &str) -> Cow<'_, str> {
         return Cow::Borrowed("");
     }
 
-    // Fast 8-byte SWAR scan for the first `\n`, `\r`, or `\`.
+    // Fast vectorized scan (see `crate::simd`) for the first `\n`, `\r`, or `\`.
     let first_special = scan_until_block_special(bytes, 0);
     if first_special >= len {
         // Single line with no backslashes: borrow directly unless all whitespace.
