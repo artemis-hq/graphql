@@ -6,11 +6,11 @@ use std::sync::Arc;
 use artemis_core::{
     CACHE_CONTROL_DIRECTIVE_NAME, CACHE_CONTROL_DIRECTIVE_SDL, CacheControlInstrumentation,
     DocumentCache, FieldResolver, Instrumentation, PersistedOperations, ResolveContext,
-    ResolveFuture, ResolverRegistry, Schema, SchemaBuilder, TypeDef, is_introspection_type,
+    ResolveFuture, ResolverRegistry, SchemaBuilder, TypeDef, is_introspection_type,
 };
 use artemis_federation::{
-    FederatedTracingInstrumentation, FederatedTracingOptions, FederationError, SubgraphBuilder,
-    TransformedSubgraph,
+    EntityResolverRegistry, FederatedTracingInstrumentation, FederatedTracingOptions,
+    FederationError, SubgraphBuilder, TransformedSubgraph,
 };
 use artemis_parser as ast;
 
@@ -27,64 +27,32 @@ use crate::pipeline::{
 };
 use crate::resolver::PropertyResolver;
 use crate::sdl::{FnvBuildHasher, SchemaIndex, SdlSource};
-use crate::server::{BuiltSchema, FederationInfo, INST_STRIPES, Server, ServerInner};
+use crate::server::{BuiltSchema, INST_STRIPES, Server, ServerInner};
 
 use super::{
-    DocumentCacheSetting, FastHashSet, Make, SchemaInput, ServerBuilder, SubscribeResolverMake,
-    Target,
+    DocumentCacheSetting, FastHashSet, FederationMode, Make, SchemaInput, ServerBuilder,
+    SubscribeResolverMake, Target, TransformedInput,
 };
 
 impl ServerBuilder {
     /// Build the schema, verify every registration against it, and return
     /// the [`Server`] — or a [`BuildError`] listing every problem found.
     pub fn build(mut self) -> Result<Server, BuildError> {
-        // 1. Parse every user and default SDL source (AST sources pass through
-        //    directly), merge fallback scalar/directive definitions from
-        //    `default_sdl`, and inject the built-in `@cacheControl` directive
-        //    when enabled.
-        let has_default_sources = !self.default_sources.is_empty();
-        let (mut docs, mut diags, complete) = parse_sources(
-            std::mem::take(&mut self.sources),
-            std::mem::take(&mut self.default_sources),
-            std::mem::take(&mut self.read_errors),
-        );
-        if self.cache_control.is_some() && complete {
-            inject_cache_control(&mut docs);
-        }
-
-        let index = SchemaIndex::new(&docs);
-        let detection = match (index.federation_detected, complete) {
-            (true, _) => Detection::Detected,
-            (false, true) => Detection::NotDetected,
-            (false, false) => Detection::Unknown,
-        };
-        let federation = decide_federation(self.federation, detection);
-        if has_default_sources && complete && federation == Federation::On {
-            // Fold a `default_sdl` federation `@link` into the user's so the
-            // served subgraph SDL carries a single merged link. On failure the
-            // documents are left untouched and the federation transform below
-            // re-resolves the same links (`FederationSpec::from_links`) and
-            // reports the incompatibility, so the diagnostics are not lost.
-            let _ = artemis_federation::merge_federation_links_in_documents(&mut docs);
-        }
-        let stage = advance(
-            Stage::Loading,
-            if complete {
-                BuildEvent::SourcesParsed {
-                    federated: federation == Federation::On,
-                }
-            } else {
-                BuildEvent::SourcesIncomplete(federation)
-            },
-        );
-
-        // 2. Federation transform.
-        let (stage, transformed) = apply_federation(stage, &mut docs, &mut diags);
+        // 1 & 2. Load SDL sources (or accept a pre-transformed subgraph),
+        //        build `SchemaIndex`, decide federation, and run the
+        //        federation transform when needed.
+        let (stage, docs, index, transformed, mut diags) = self.load_and_transform();
         let federated = stage.federation() == Federation::On;
+        let has_schema_wirers = !self.schema_wirers.is_empty();
 
-        // 3. Verify registrations.
-        let (masks, mappers) =
-            self.verify_registrations(&index, stage, transformed.as_ref(), &mut diags);
+        // 3. Verify static registrations.
+        let (masks, mappers) = self.verify_registrations(
+            &index,
+            stage,
+            transformed.as_ref(),
+            has_schema_wirers,
+            &mut diags,
+        );
 
         // 4. Build the executable schema with the valid registrations, so
         //    schema errors are reported alongside registration errors.
@@ -112,7 +80,7 @@ impl ServerBuilder {
         };
         drop(index);
 
-        let (stage, mut built) = self.build_executable_schema(
+        let (stage, mut built, static_entity_registry) = self.build_executable_schema(
             stage,
             SchemaBuildInputs {
                 docs,
@@ -122,26 +90,48 @@ impl ServerBuilder {
                 keep_entities: masks.entities,
                 keep_multi_entities: masks.multi_entities,
                 keep_default_entity: masks.keep_default_entity,
+                defer_entity_install: has_schema_wirers,
             },
             &shared,
             &mut diags,
         );
 
-        // Without a schema the held diagnostics are dropped: reporting an
-        // element a filter may ignore would be wrong, and the build already
-        // fails with the schema's own errors.
+        // 4a. Schema-aware programmatic wiring (`wire_schema` / `try_wire_schema`):
+        //     runs once the merged, validated `Schema` is built, before
+        //     missing-registration requirements are finalized and before
+        //     directive wirings wrap field resolvers. Zero cost when unused.
+        let wired_coverage = if has_schema_wirers && let Some(built_schema) = built.as_mut() {
+            Some(super::wire::apply_schema_wirers(
+                std::mem::take(&mut self.schema_wirers),
+                built_schema,
+                &shared,
+                masks.static_wiring.unwrap_or_default(),
+                static_entity_registry,
+                &mut diags,
+            ))
+        } else {
+            None
+        };
+
+        // 4b. Finalize held missing-registration diagnostics against the built
+        //     schema, any `wire_schema` registrations, and `FilteredRequirements`.
+        //     Without a schema the held diagnostics are dropped: reporting an
+        //     element a filter or wiring hook would satisfy would be wrong,
+        //     and the build already fails with the schema's own errors.
         if let Some(built) = &built {
             super::verify::report_held(
                 masks.held,
                 &self.requirements,
                 built.schema(),
                 built.federation_metadata(),
+                wired_coverage.as_ref(),
                 &mut diags,
             );
         }
 
         // 5. Directive wiring: a name is only reported unknown when the
-        //    stage knows every directive the schema declares.
+        //    stage knows every directive the schema declares. Runs after
+        //    `wire_schema` so directive wirings wrap wired resolvers too.
         self.wire_directives(
             stage,
             &mut built,
@@ -161,6 +151,118 @@ impl ServerBuilder {
         }
         let built = built.expect("schema built when there are no diagnostics");
         Ok(self.finish_server(built, shared, persisted_operations))
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn load_and_transform(
+        &mut self,
+    ) -> (
+        Stage,
+        Vec<ast::Document>,
+        SchemaIndex,
+        Option<TransformedSubgraph>,
+        Vec<Diagnostic>,
+    ) {
+        match std::mem::take(&mut self.transformed) {
+            TransformedInput::None => {
+                let has_default_sources = !self.default_sources.is_empty();
+                let (mut docs, mut diags, complete) = parse_sources(
+                    std::mem::take(&mut self.sources),
+                    std::mem::take(&mut self.default_sources),
+                    std::mem::take(&mut self.read_errors),
+                );
+                if self.cache_control.is_some() && complete {
+                    inject_cache_control(&mut docs);
+                }
+
+                let index = SchemaIndex::new(&docs);
+                let detection = match (index.federation_detected, complete) {
+                    (true, _) => Detection::Detected,
+                    (false, true) => Detection::NotDetected,
+                    (false, false) => Detection::Unknown,
+                };
+                let federation = decide_federation(self.federation, detection);
+                if has_default_sources && complete && federation == Federation::On {
+                    // Fold a `default_sdl` federation `@link` into the user's so the
+                    // served subgraph SDL carries a single merged link. On failure the
+                    // documents are left untouched and the federation transform below
+                    // re-resolves the same links (`FederationSpec::from_links`) and
+                    // reports the incompatibility, so the diagnostics are not lost.
+                    let _ = artemis_federation::merge_federation_links_in_documents(&mut docs);
+                }
+                let stage = advance(
+                    Stage::Loading,
+                    if complete {
+                        BuildEvent::SourcesParsed {
+                            federated: federation == Federation::On,
+                        }
+                    } else {
+                        BuildEvent::SourcesIncomplete(federation)
+                    },
+                );
+
+                let (stage, transformed) = apply_federation(stage, &mut docs, &mut diags);
+                (stage, docs, index, transformed, diags)
+            }
+            TransformedInput::One(transformed) => self.load_pre_transformed(Some(*transformed)),
+            TransformedInput::Multiple => self.load_pre_transformed(None),
+        }
+    }
+
+    fn load_pre_transformed(
+        &mut self,
+        transformed: Option<TransformedSubgraph>,
+    ) -> (
+        Stage,
+        Vec<ast::Document>,
+        SchemaIndex,
+        Option<TransformedSubgraph>,
+        Vec<Diagnostic>,
+    ) {
+        let mut diags = std::mem::take(&mut self.read_errors);
+        let has_other_sources =
+            !self.sources.is_empty() || !self.default_sources.is_empty() || !diags.is_empty();
+        self.sources.clear();
+        self.default_sources.clear();
+        if transformed.is_none() {
+            diags.push(Diagnostic::new(
+                DiagnosticCode::ConflictingSchemaSource,
+                "ServerBuilder::transformed_subgraph can only be called once",
+            ));
+        }
+        if has_other_sources {
+            diags.push(Diagnostic::new(
+                DiagnosticCode::ConflictingSchemaSource,
+                "cannot combine ServerBuilder::transformed_subgraph with sdl / \
+                 sdl_named / sdl_document / sdl_path / default_sdl",
+            ));
+        }
+        let fed_off = self.federation == FederationMode::Off;
+        if fed_off {
+            diags.push(Diagnostic::new(
+                DiagnosticCode::FederationDisabled,
+                "ServerBuilder::transformed_subgraph supplies a federation subgraph \
+                 and cannot be combined with FederationMode::Off",
+            ));
+        }
+        if let Some(mut transformed) = transformed
+            && !has_other_sources
+            && !fed_off
+        {
+            if self.cache_control.is_some() {
+                inject_cache_control_into_doc(&mut transformed.document);
+            }
+            let index = SchemaIndex::new(std::slice::from_ref(&transformed.document));
+            let stage = advance(Stage::Loading, BuildEvent::PreTransformed);
+            return (stage, Vec::new(), index, Some(transformed), diags);
+        }
+        let fed = if fed_off {
+            Federation::Off
+        } else {
+            Federation::On
+        };
+        let stage = advance(Stage::Loading, BuildEvent::SourcesIncomplete(fed));
+        (stage, Vec::new(), SchemaIndex::default(), None, diags)
     }
 
     fn build_resolver_registry(
@@ -240,15 +342,54 @@ impl ServerBuilder {
         registry
     }
 
+    fn build_entity_registry(
+        &mut self,
+        shared: &Arc<Shared>,
+        keep_entities: Vec<bool>,
+        keep_multi_entities: Vec<Vec<bool>>,
+        keep_default_entity: bool,
+    ) -> EntityResolverRegistry {
+        let mut entity_registry = EntityResolverRegistry::new();
+        for (reg, kept) in std::mem::take(&mut self.entities)
+            .into_iter()
+            .zip(keep_entities)
+        {
+            if kept {
+                entity_registry.register_impl(reg.type_name, reg.make.make(shared));
+            }
+        }
+        for (group, group_keep) in std::mem::take(&mut self.multi_entities)
+            .into_iter()
+            .zip(keep_multi_entities)
+        {
+            if group_keep.iter().any(|&k| k) {
+                let resolver = group.make.make(shared);
+                for (type_name, kept) in group.type_names.into_iter().zip(group_keep) {
+                    if kept {
+                        entity_registry.register_impl(type_name, Arc::clone(&resolver));
+                    }
+                }
+            }
+        }
+        if keep_default_entity
+            && let Some(default_make) = std::mem::take(&mut self.default_entities)
+                .into_iter()
+                .next()
+        {
+            entity_registry.set_default(default_make.make(shared));
+        }
+        entity_registry
+    }
+
     fn build_executable_schema(
         &mut self,
         mut stage: Stage,
         inputs: SchemaBuildInputs,
         shared: &Arc<Shared>,
         diags: &mut Vec<Diagnostic>,
-    ) -> (Stage, Option<BuiltSchema>) {
+    ) -> (Stage, Option<BuiltSchema>, EntityResolverRegistry) {
         if !stage.builds_schema() {
-            return (stage, None);
+            return (stage, None, EntityResolverRegistry::new());
         }
         let SchemaBuildInputs {
             docs,
@@ -258,8 +399,10 @@ impl ServerBuilder {
             keep_entities,
             keep_multi_entities,
             keep_default_entity,
+            defer_entity_install,
         } = inputs;
         let mut built: Option<BuiltSchema> = None;
+        let mut deferred_entities = EntityResolverRegistry::new();
         if stage == Stage::Linked {
             let mut sb = SubgraphBuilder::new()
                 .add_transformed(transformed.expect("a linked subgraph has its transform"));
@@ -279,33 +422,16 @@ impl ServerBuilder {
                     }
                     b
                 });
-            for (reg, kept) in std::mem::take(&mut self.entities)
-                .into_iter()
-                .zip(keep_entities)
-            {
-                if kept {
-                    sb = sb.entity_resolver_impl(reg.type_name, reg.make.make(shared));
-                }
-            }
-            for (group, group_keep) in std::mem::take(&mut self.multi_entities)
-                .into_iter()
-                .zip(keep_multi_entities)
-            {
-                if group_keep.iter().any(|&k| k) {
-                    let resolver = group.make.make(shared);
-                    for (type_name, kept) in group.type_names.into_iter().zip(group_keep) {
-                        if kept {
-                            sb = sb.entity_resolver_impl(type_name, Arc::clone(&resolver));
-                        }
-                    }
-                }
-            }
-            if keep_default_entity
-                && let Some(default_make) = std::mem::take(&mut self.default_entities)
-                    .into_iter()
-                    .next()
-            {
-                sb = sb.default_entity_resolver(default_make.make(shared));
+            let entity_registry = self.build_entity_registry(
+                shared,
+                keep_entities,
+                keep_multi_entities,
+                keep_default_entity,
+            );
+            if defer_entity_install {
+                deferred_entities = entity_registry;
+            } else {
+                sb = sb.entity_resolvers(entity_registry);
             }
             match sb.build() {
                 Ok(subgraph) => {
@@ -346,7 +472,7 @@ impl ServerBuilder {
             BuildEvent::SchemaRejected
         };
         stage = advance(stage, event);
-        (stage, built)
+        (stage, built, deferred_entities)
     }
 
     fn wire_directives(
@@ -408,27 +534,9 @@ impl ServerBuilder {
             }
         }
         if !valid_wirings.is_empty()
-            && let Some(built_schema) = built.take()
+            && let Some(built_schema) = built.as_mut()
         {
-            let mut built_schema = match built_schema {
-                BuiltSchema::Federated(subgraph) => {
-                    let info = FederationInfo {
-                        sdl: subgraph.sdl().to_owned(),
-                        metadata: subgraph.metadata().clone(),
-                    };
-                    BuiltSchema::FederatedWired {
-                        schema: subgraph.into_schema(),
-                        info: Box::new(info),
-                    }
-                }
-                other => other,
-            };
-            let schema_mut = match &mut built_schema {
-                BuiltSchema::Plain(s) | BuiltSchema::FederatedWired { schema: s, .. } => s,
-                BuiltSchema::Federated(_) => unreachable!(),
-            };
-            apply_wirings(schema_mut, federated, &valid_wirings, diags);
-            *built = Some(built_schema);
+            apply_wirings(built_schema, federated, &valid_wirings, diags);
         }
     }
 
@@ -556,6 +664,7 @@ struct SchemaBuildInputs {
     keep_entities: Vec<bool>,
     keep_multi_entities: Vec<Vec<bool>>,
     keep_default_entity: bool,
+    defer_entity_install: bool,
 }
 
 /// Stage 1: parse every user and default SDL source (AST sources pass through
@@ -701,9 +810,23 @@ fn merge_default_documents(
 /// Inject the built-in `@cacheControl` directive (and `CacheControlScope` enum
 /// if not already declared) into a complete set of parsed SDL documents.
 fn inject_cache_control(docs: &mut Vec<ast::Document>) {
+    if let Some(cc_doc) = build_cache_control_doc(docs) {
+        docs.push(cc_doc);
+    }
+}
+
+/// Inject the built-in `@cacheControl` directive into an already-transformed
+/// single [`ast::Document`].
+fn inject_cache_control_into_doc(doc: &mut ast::Document) {
+    if let Some(cc_doc) = build_cache_control_doc(std::slice::from_ref(doc)) {
+        doc.definitions.extend(cc_doc.definitions);
+    }
+}
+
+fn build_cache_control_doc(docs: &[ast::Document]) -> Option<ast::Document> {
     let mut has_directive = false;
     let mut has_scope_enum = false;
-    for doc in docs.iter() {
+    for doc in docs {
         for def in &doc.definitions {
             match def {
                 ast::Definition::Directive(d)
@@ -718,22 +841,24 @@ fn inject_cache_control(docs: &mut Vec<ast::Document>) {
             }
         }
     }
-    if !has_directive {
-        // A schema declaring only `enum CacheControlScope` gets just
-        // the directive, which refers to it.
-        let sdl = if has_scope_enum {
-            let at = CACHE_CONTROL_DIRECTIVE_SDL
-                .find("directive")
-                .expect("built-in @cacheControl SDL declares the directive");
-            &CACHE_CONTROL_DIRECTIVE_SDL[at..]
-        } else {
-            CACHE_CONTROL_DIRECTIVE_SDL
-        };
-        let cc_doc = ast::parse_type_system(sdl)
-            .into_result()
-            .expect("built-in @cacheControl SDL is valid");
-        docs.push(cc_doc);
+    if has_directive {
+        return None;
     }
+    // A schema declaring only `enum CacheControlScope` gets just
+    // the directive, which refers to it.
+    let sdl = if has_scope_enum {
+        let at = CACHE_CONTROL_DIRECTIVE_SDL
+            .find("directive")
+            .expect("built-in @cacheControl SDL declares the directive");
+        &CACHE_CONTROL_DIRECTIVE_SDL[at..]
+    } else {
+        CACHE_CONTROL_DIRECTIVE_SDL
+    };
+    Some(
+        ast::parse_type_system(sdl)
+            .into_result()
+            .expect("built-in @cacheControl SDL is valid"),
+    )
 }
 
 /// Stage 2: run the federation subgraph transform when `stage == Stage::Subgraph`.
@@ -852,99 +977,101 @@ fn push_federation_diags(diags: &mut Vec<Diagnostic>, e: FederationError) {
 }
 
 fn apply_wirings(
-    schema: &mut Schema,
+    built: &mut BuiltSchema,
     federated: bool,
     wirings: &[(String, Arc<dyn DirectiveWiring>)],
     diags: &mut Vec<Diagnostic>,
 ) {
-    let wiring_for = |name: &str| wirings.iter().find(|(n, _)| n == name).map(|(_, w)| w);
-    let query = schema.query_type_name().to_owned();
-    let subscription = schema.subscription_type_name().map(str::to_owned);
-    let mut updates = Vec::new();
-    let mut arg_sites = Vec::new();
-    for (type_name, def) in schema.types() {
-        let TypeDef::Object(object) = def else {
-            continue;
-        };
-        if is_introspection_type(type_name) {
-            continue;
-        }
-        for field in object.fields.values() {
-            if federated
-                && *type_name == query
-                && matches!(field.name.as_str(), "_service" | "_entities")
-            {
+    let updates = {
+        let schema = built.schema();
+        let wiring_for = |name: &str| wirings.iter().find(|(n, _)| n == name).map(|(_, w)| w);
+        let query = schema.query_type_name().to_owned();
+        let subscription = schema.subscription_type_name().map(str::to_owned);
+        let mut updates = Vec::new();
+        let mut arg_sites = Vec::new();
+        for (type_name, def) in schema.types() {
+            let TypeDef::Object(object) = def else {
+                continue;
+            };
+            if is_introspection_type(type_name) {
                 continue;
             }
-            arg_sites.clear();
-            for arg in field.arguments.values() {
-                for d in &arg.directives {
-                    if let Some(w) = wiring_for(&d.name) {
-                        arg_sites.push((d, arg, w));
+            for field in object.fields.values() {
+                if federated
+                    && *type_name == query
+                    && matches!(field.name.as_str(), "_service" | "_entities")
+                {
+                    continue;
+                }
+                arg_sites.clear();
+                for arg in field.arguments.values() {
+                    for d in &arg.directives {
+                        if let Some(w) = wiring_for(&d.name) {
+                            arg_sites.push((d, arg, w));
+                        }
                     }
                 }
-            }
-            // Wrap innermost-to-outermost: Field -> Argument (reversed so
-            // declaration order runs outside-in on entry) -> Object.
-            // Request entry therefore runs Object -> Argument -> Field -> FieldResolver.
-            let sites = field
-                .directives
-                .iter()
-                .filter_map(|d| {
-                    wiring_for(&d.name).map(|w| (d, DirectiveTarget::FieldDefinition, None, w))
-                })
-                .chain(
-                    arg_sites
-                        .iter()
-                        .rev()
-                        .map(|&(d, arg, w)| (d, DirectiveTarget::ArgumentDefinition, Some(arg), w)),
-                )
-                .chain(object.directives.iter().filter_map(|d| {
-                    wiring_for(&d.name).map(|w| (d, DirectiveTarget::Object, None, w))
-                }));
-            let mut resolver: Option<Arc<dyn FieldResolver>> = None;
-            for (directive, location, argument, wiring) in sites {
-                let current = resolver.take().unwrap_or_else(|| {
-                    schema
-                        .resolvers()
-                        .field_resolver(type_name, &field.name)
-                        .cloned()
-                        .unwrap_or_else(|| {
-                            if subscription.as_deref() == Some(type_name.as_str()) {
-                                // Without an event resolver the event is the
-                                // root subscription field's value.
-                                Arc::new(EventValue)
-                            } else {
-                                Arc::new(PropertyResolver)
-                            }
-                        })
-                });
-                let site = DirectiveSite {
-                    schema,
-                    type_name,
-                    field,
-                    argument,
-                    directive,
-                    location,
-                };
-                match wiring.wire_field(&site, current) {
-                    Ok(r) => resolver = Some(r),
-                    Err(message) => {
-                        diags.push(
-                            Diagnostic::new(DiagnosticCode::DirectiveWiringFailed, message)
-                                .at(format!("@{} on {}", directive.name, site.coordinate())),
-                        );
-                        break;
+                // Wrap innermost-to-outermost: Field -> Argument (reversed so
+                // declaration order runs outside-in on entry) -> Object.
+                // Request entry therefore runs Object -> Argument -> Field -> FieldResolver.
+                let sites = field
+                    .directives
+                    .iter()
+                    .filter_map(|d| {
+                        wiring_for(&d.name).map(|w| (d, DirectiveTarget::FieldDefinition, None, w))
+                    })
+                    .chain(
+                        arg_sites.iter().rev().map(|&(d, arg, w)| {
+                            (d, DirectiveTarget::ArgumentDefinition, Some(arg), w)
+                        }),
+                    )
+                    .chain(object.directives.iter().filter_map(|d| {
+                        wiring_for(&d.name).map(|w| (d, DirectiveTarget::Object, None, w))
+                    }));
+                let mut resolver: Option<Arc<dyn FieldResolver>> = None;
+                for (directive, location, argument, wiring) in sites {
+                    let current = resolver.take().unwrap_or_else(|| {
+                        schema
+                            .resolvers()
+                            .field_resolver(type_name, &field.name)
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                if subscription.as_deref() == Some(type_name.as_str()) {
+                                    // Without an event resolver the event is the
+                                    // root subscription field's value.
+                                    Arc::new(EventValue)
+                                } else {
+                                    Arc::new(PropertyResolver)
+                                }
+                            })
+                    });
+                    let site = DirectiveSite {
+                        schema,
+                        type_name,
+                        field,
+                        argument,
+                        directive,
+                        location,
+                    };
+                    match wiring.wire_field(&site, current) {
+                        Ok(r) => resolver = Some(r),
+                        Err(message) => {
+                            diags.push(
+                                Diagnostic::new(DiagnosticCode::DirectiveWiringFailed, message)
+                                    .at(format!("@{} on {}", directive.name, site.coordinate())),
+                            );
+                            break;
+                        }
                     }
                 }
-            }
-            if let Some(r) = resolver {
-                updates.push((type_name.clone(), field.name.clone(), r));
+                if let Some(r) = resolver {
+                    updates.push((type_name.clone(), field.name.clone(), r));
+                }
             }
         }
-    }
-    drop(arg_sites);
-    let registry = schema.resolvers_mut();
+        updates
+    };
+    let registry = built.resolvers_mut();
     // `register_resolver_impl` atomically replaces any `FieldEntry::ListStream` entry
     // with the directive-wrapped `FieldEntry::Field` (which wraps the prior
     // `CollectListStream` fallback), so `@stream` runs the directive rather

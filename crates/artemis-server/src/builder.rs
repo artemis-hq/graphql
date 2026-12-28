@@ -3,6 +3,9 @@
 mod build;
 mod register;
 mod verify;
+mod wire;
+
+pub use wire::SchemaWiringContext;
 
 use std::any::{TypeId, type_name};
 use std::collections::{HashMap, HashSet};
@@ -25,7 +28,9 @@ use artemis_core::{CACHE_CONTROL_DIRECTIVE_SDL, CacheControlInstrumentation};
 use artemis_dataloader::BatchLoader;
 #[cfg(doc)]
 use artemis_dataloader::DataLoader;
-use artemis_federation::{EntityResolver, FederatedTracingOptions, FederationValidationOptions};
+use artemis_federation::{
+    EntityResolver, FederatedTracingOptions, FederationValidationOptions, TransformedSubgraph,
+};
 use artemis_parser::{self as ast, OperationType};
 
 #[cfg(doc)]
@@ -342,6 +347,7 @@ pub(crate) enum SubscribeResolverMake {
 }
 type InstallScalar = Box<dyn FnOnce(&Arc<Shared>, SchemaBuilder) -> SchemaBuilder>;
 type InstallTypeResolver = Box<dyn FnOnce(&mut ResolverRegistry)>;
+type SchemaWirer = Box<dyn FnOnce(&mut SchemaWiringContext<'_>)>;
 
 /// Whether a registered scalar implementation must be declared in the schema
 /// or should be installed only when declared.
@@ -549,6 +555,16 @@ enum SchemaInput {
     Ast(ast::Document),
 }
 
+/// Explicit state of [`ServerBuilder::transformed_subgraph`] input (avoids
+/// pairing `Option<TransformedSubgraph>` with a separate count).
+#[derive(Default)]
+enum TransformedInput {
+    #[default]
+    None,
+    One(Box<TransformedSubgraph>),
+    Multiple,
+}
+
 /// Builds a [`Server`]: load SDL, register resolvers and everything else
 /// against type and field names, then [`build`](ServerBuilder::build),
 /// which verifies every registration against the schema and fails with all
@@ -608,6 +624,7 @@ enum SchemaInput {
 pub struct ServerBuilder {
     sources: Vec<SchemaInput>,
     default_sources: Vec<SdlSource>,
+    transformed: TransformedInput,
     read_errors: Vec<Diagnostic>,
     federation: FederationMode,
     requirements: FilteredRequirements,
@@ -618,6 +635,7 @@ pub struct ServerBuilder {
     default_type_resolvers: Vec<InstallTypeResolver>,
     scalars: Vec<ScalarRegistration>,
     directives: Vec<(String, Arc<dyn DirectiveWiring>)>,
+    schema_wirers: Vec<SchemaWirer>,
     entities: Vec<EntityRegistration>,
     multi_entities: Vec<MultiEntityRegistration>,
     default_entities: Vec<EntityMake>,
@@ -722,6 +740,69 @@ impl ServerBuilder {
     /// re-parsing.
     pub fn sdl_document(mut self, doc: ast::Document) -> Self {
         self.sources.push(SchemaInput::Ast(doc));
+        self
+    }
+
+    /// Supply a pre-transformed federation [`TransformedSubgraph`] (from
+    /// [`TransformedSubgraph::from_sdl`] or
+    /// [`TransformedSubgraph::from_documents`]), skipping SDL re-parsing and
+    /// federation re-transformation during [`ServerBuilder::build`].
+    ///
+    /// Matches [`artemis_federation::SubgraphBuilder::add_transformed`]: useful
+    /// when a caller inspects [`artemis_federation::SubgraphMetadata`]
+    /// externally before building the server. Cannot be combined with
+    /// [`sdl`](Self::sdl) / [`sdl_named`](Self::sdl_named) /
+    /// [`sdl_document`](Self::sdl_document) / [`sdl_path`](Self::sdl_path) /
+    /// [`sdl_paths`](Self::sdl_paths) / [`default_sdl`](Self::default_sdl),
+    /// with a second `transformed_subgraph` call, or with
+    /// [`FederationMode::Off`].
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub fn transformed_subgraph(mut self, transformed: TransformedSubgraph) -> Self {
+        self.transformed = match self.transformed {
+            TransformedInput::None => TransformedInput::One(Box::new(transformed)),
+            TransformedInput::One(_) | TransformedInput::Multiple => TransformedInput::Multiple,
+        };
+        self
+    }
+
+    /// Register a schema-aware programmatic wiring callback that runs once
+    /// during [`ServerBuilder::build`], right after the merged, validated
+    /// [`artemis_core::Schema`] (and optional
+    /// [`artemis_federation::SubgraphMetadata`]) has been constructed and
+    /// before [`Requirements`] / [`FilteredRequirements`] verification and
+    /// [`DirectiveWiring`] wrapping run.
+    ///
+    /// Callbacks compose in registration order and receive a
+    /// [`SchemaWiringContext`] for inspecting the real merged schema
+    /// (`ctx.schema().object_types()`, `field.has_tag(...)`, custom directives,
+    /// `TypeRef`, etc.) and registering field, sync, subscription, type,
+    /// default-type, and entity resolvers in a single build pass without
+    /// parsing or validating the SDL twice.
+    ///
+    /// Zero overhead when unused.
+    pub fn wire_schema<F>(mut self, f: F) -> Self
+    where
+        F: FnOnce(&mut SchemaWiringContext<'_>) + 'static,
+    {
+        self.schema_wirers.push(Box::new(f));
+        self
+    }
+
+    /// Fallible variant of [`wire_schema`](Self::wire_schema): returning
+    /// `Err(e)` records a
+    /// [`DiagnosticCode::SchemaWiringFailed`](crate::DiagnosticCode::SchemaWiringFailed)
+    /// diagnostic in [`crate::BuildError`] while continuing to collect any
+    /// other startup diagnostics.
+    pub fn try_wire_schema<F, E>(mut self, f: F) -> Self
+    where
+        F: FnOnce(&mut SchemaWiringContext<'_>) -> Result<(), E> + 'static,
+        E: std::fmt::Display,
+    {
+        self.schema_wirers.push(Box::new(move |ctx| {
+            if let Err(err) = f(ctx) {
+                ctx.report_error(err.to_string());
+            }
+        }));
         self
     }
 

@@ -172,9 +172,12 @@ pub use artemis_federation::{
     FEDERATED_TRACING_EXTENSION_KEY, FEDERATED_TRACING_HEADER_NAME, FEDERATED_TRACING_HEADER_VALUE,
     FederatedTracingErrorPolicy, FederatedTracingInstrumentation, FederatedTracingOptions,
     FederatedTracingRequest, FederationValidationOptions, Ftv1DecodeError, Ftv1Error, Ftv1Location,
-    Ftv1Node, Ftv1NodeId, Ftv1Timestamp, Ftv1Trace, Representation, decode_ftv1, decode_ftv1_bytes,
+    Ftv1Node, Ftv1NodeId, Ftv1Timestamp, Ftv1Trace, Representation, SubgraphMetadata,
+    TransformedSubgraph, decode_ftv1, decode_ftv1_bytes,
 };
-pub use builder::{FederationMode, FilteredRequirements, Requirements, ServerBuilder};
+pub use builder::{
+    FederationMode, FilteredRequirements, Requirements, SchemaWiringContext, ServerBuilder,
+};
 pub use composite::CompositeDispatcher;
 pub use context::{ContextData, Ctx, EntityCtx, FromCtx, FromEntityCtx, LoaderContext};
 pub use diagnostics::{BuildError, Diagnostic, DiagnosticCode};

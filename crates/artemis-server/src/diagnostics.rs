@@ -9,6 +9,10 @@ use std::fmt;
 pub enum DiagnosticCode {
     /// No SDL was added.
     NoSchema,
+    /// Conflicting schema sources were added (for example combining
+    /// [`crate::ServerBuilder::transformed_subgraph`] with SDL sources or
+    /// calling it more than once).
+    ConflictingSchemaSource,
     /// An SDL file or directory could not be read.
     SdlRead,
     /// An SDL source has a syntax error.
@@ -53,6 +57,9 @@ pub enum DiagnosticCode {
     DuplicateDirectiveWiring,
     /// A directive wiring rejected a site it was applied to.
     DirectiveWiringFailed,
+    /// A [`crate::ServerBuilder::wire_schema`] /
+    /// [`crate::ServerBuilder::try_wire_schema`] callback reported an error.
+    SchemaWiringFailed,
     /// An entity resolver names a type that is not a resolvable entity
     /// (no `@key`, or only `resolvable: false` keys).
     NotAnEntityType,
@@ -99,6 +106,7 @@ impl DiagnosticCode {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::NoSchema => "NO_SCHEMA",
+            Self::ConflictingSchemaSource => "CONFLICTING_SCHEMA_SOURCE",
             Self::SdlRead => "SDL_READ",
             Self::SdlSyntax => "SDL_SYNTAX",
             Self::InvalidSchema => "INVALID_SCHEMA",
@@ -117,6 +125,7 @@ impl DiagnosticCode {
             Self::UnknownDirective => "UNKNOWN_DIRECTIVE",
             Self::DuplicateDirectiveWiring => "DUPLICATE_DIRECTIVE_WIRING",
             Self::DirectiveWiringFailed => "DIRECTIVE_WIRING_FAILED",
+            Self::SchemaWiringFailed => "SCHEMA_WIRING_FAILED",
             Self::NotAnEntityType => "NOT_AN_ENTITY_TYPE",
             Self::NotAnEntityKey => "NOT_AN_ENTITY_KEY",
             Self::DuplicateEntityResolver => "DUPLICATE_ENTITY_RESOLVER",

@@ -4,10 +4,15 @@ TLA+ specifications for the state machines in `artemis-server`.
 
 - [`Build.tla`](Build.tla) models `ServerBuilder::build` (`src/builder/build.rs`).
   The build's state is one `Stage` (`src/lifecycle.rs`): `Loading`, then
-  `Incomplete(federation)` (a source unreadable or with a syntax error, or
-  none added; terminal), or `Plain` / `Subgraph` once every source parsed;
+  `Incomplete(federation)` (a source unreadable or with a syntax error, none
+  added, or a conflicting `transformed_subgraph` input; terminal), `Plain` /
+  `Subgraph` once every SDL source parsed, or `Linked` directly via
+  `PreTransformed` when `ServerBuilder::transformed_subgraph` is supplied;
   a subgraph goes to `Linked` or `Unlinked` (terminal) through the
-  federation transform; `Plain` and `Linked` end `Built` or `Rejected`. It
+  federation transform; `Plain` and `Linked` end `Built` or `Rejected`.
+  Once built, `wire_schema` / `try_wire_schema` callbacks run against the
+  built schema (`WireSchema`) before held missing-registration diagnostics
+  are finalized and before directive wirings (`Wire`) run. It
   only moves through `lifecycle::transition` (`Transition`). Federation is
   decided by `decide_federation(mode, detection)` (`Decide`), where detection
   is `Detected` (a marker in what parsed), `NotDetected` (all parsed, none)
@@ -219,6 +224,10 @@ npx --yes tla@0.0.11 -continue crates/artemis-server/spec/Build.tla \
 
 npx --yes tla@0.0.11 -continue \
   -config crates/artemis-server/spec/BuildSubscriptions.cfg \
+  crates/artemis-server/spec/Build.tla | grep "is violated" | sort | uniq -c
+
+npx --yes tla@0.0.11 -continue \
+  -config crates/artemis-server/spec/BuildWireSchema.cfg \
   crates/artemis-server/spec/Build.tla | grep "is violated" | sort | uniq -c
 
 npx --yes tla@0.0.11 -continue crates/artemis-server/spec/RequestScope.tla \
