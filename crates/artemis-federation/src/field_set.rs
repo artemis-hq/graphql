@@ -15,6 +15,7 @@ use crate::metadata::EntityType;
 ///
 /// [`Default::default()`] enforces strict Federation v2 validation.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
 pub struct FederationValidationOptions {
     /// Allow `@requires(fields: ...)` to traverse non-`@external`, non-`@key`
     /// composite fields as long as every selected leaf reaches an `@external`

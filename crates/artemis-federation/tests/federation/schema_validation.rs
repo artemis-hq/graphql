@@ -1216,9 +1216,9 @@ fn nested_external_requires_strict_default_and_opt_in() {
     // Opt-in via options struct also succeeds.
     SubgraphBuilder::new()
         .add_sdl(&sdl)
-        .federation_validation_options(FederationValidationOptions {
-            allow_nested_external_requires: true,
-        })
+        .federation_validation_options(
+            FederationValidationOptions::new().allow_nested_external_requires(true),
+        )
         .build()
         .expect("options struct should accept non-key composite traversing to @external");
 
@@ -1481,4 +1481,63 @@ fn nested_external_requires_inline_fragments_and_provides_unchanged() {
         .unwrap_err();
     let found: Vec<_> = err.diagnostics.iter().map(|d| d.code).collect();
     assert_eq!(found, [DiagnosticCode::ProvidesFieldsMissingExternal]);
+}
+
+#[test]
+fn nested_external_requires_mixes_with_composite_key_paths() {
+    let make_sdl = |requires: &str| {
+        format!(
+            "{FED}
+            type Query {{ protection: Protection }}
+            type Protection @key(fields: \"variant {{ id }}\") {{
+              variant: Variant
+              pricing: String @requires(fields: \"{requires}\")
+            }}
+            type Variant {{ id: ID! listing: Listing }}
+            type Listing @key(fields: \"meta {{ id }}\") {{
+              meta: Meta
+              code: String @external
+            }}
+            type Meta {{ id: ID! ext: String @external local: String }}"
+        )
+    };
+    let relaxed = |requires: &str| {
+        SubgraphBuilder::new()
+            .add_sdl(&make_sdl(requires))
+            .allow_nested_external_requires(true)
+            .build()
+    };
+
+    // `variant` follows a composite `@key`, `listing` does not, and `meta`
+    // follows the `@key` of the entity reached through `listing`.
+    for requires in [
+        "variant { listing { code } }",
+        "variant { listing { meta { ext } } }",
+    ] {
+        assert_eq!(
+            codes(&make_sdl(requires)),
+            [DiagnosticCode::RequiresFieldsMissingExternal],
+            "{requires}"
+        );
+        relaxed(requires).unwrap_or_else(|e| panic!("{requires} should succeed: {e}"));
+    }
+
+    // Local leaves and unknown fields below the relaxed path are still reported.
+    for (requires, code, detail) in [
+        (
+            "variant { listing { meta { local } } }",
+            DiagnosticCode::RequiresFieldsMissingExternal,
+            "field \"Meta.local\"",
+        ),
+        (
+            "variant { listing { nope } }",
+            DiagnosticCode::RequiresInvalidFields,
+            "Cannot query field \"nope\" on type \"Listing\"",
+        ),
+    ] {
+        let err = relaxed(requires).unwrap_err();
+        assert_eq!(err.diagnostics.len(), 1, "{requires}: {err}");
+        assert_eq!(err.diagnostics[0].code, code, "{requires}");
+        assert!(err.diagnostics[0].message.contains(detail), "{err}");
+    }
 }
