@@ -539,7 +539,17 @@ const JSON_ESCAPE: [u8; 256] = {
 
 const JSON_STAGE_CAP: usize = 2048;
 
-/// Bitmask of lanes in an 8-byte native-endian word containing any byte `< 0x20`, `"` (`0x22`), or `\` (`0x5C`).
+/// Bytes checked one at a time after each escape before
+/// [`JsonSink::write_json_string_escaped`] switches to [`scan_unescaped_prefix`].
+const ESCAPE_PROBE_LEN: usize = 8;
+
+/// Bitmask of lanes in an 8-byte word containing any byte `< 0x20`, `"` (`0x22`), or `\` (`0x5C`).
+///
+/// The mask is nonzero iff some lane matches, in any byte order. Only its
+/// lowest set bit locates a match exactly: the subtraction borrows into higher
+/// lanes, which may then be flagged falsely (e.g. the `#` in `"#`). To find the
+/// first match in memory order, load the word with `from_le_bytes` and use
+/// `trailing_zeros`.
 #[inline]
 const fn chunk_escape_mask(w: u64) -> u64 {
     const LO: u64 = 0x0101_0101_0101_0101;
@@ -651,7 +661,7 @@ mod avx2 {
     ///
     /// # Safety
     /// Caller must ensure the CPU supports AVX2 (or `target_feature = "avx2"`
-    /// is enabled at compile time) and `bytes.len() >= 32`.
+    /// is enabled at compile time).
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn bytes_need_json_escape_avx2(bytes: &[u8]) -> bool {
         debug_assert!(bytes.len() >= 32);
@@ -661,12 +671,13 @@ mod avx2 {
                 return true;
             }
         }
-        if !remainder.is_empty()
-            && let Some(tail) = bytes.last_chunk::<32>()
-        {
-            return escape_mask_chunk(tail) != 0;
+        if remainder.is_empty() {
+            return false;
         }
-        false
+        match bytes.last_chunk::<32>() {
+            Some(tail) => escape_mask_chunk(tail) != 0,
+            None => super::bytes_need_json_escape_swar(bytes),
+        }
     }
 
     /// Return the length of the leading prefix of `bytes` (`len >= 32`) that
@@ -674,7 +685,7 @@ mod avx2 {
     ///
     /// # Safety
     /// Caller must ensure the CPU supports AVX2 (or `target_feature = "avx2"`
-    /// is enabled at compile time) and `bytes.len() >= 32`.
+    /// is enabled at compile time).
     #[target_feature(enable = "avx2")]
     pub(super) unsafe fn scan_unescaped_prefix_avx2(bytes: &[u8]) -> usize {
         debug_assert!(bytes.len() >= 32);
@@ -685,13 +696,15 @@ mod avx2 {
                 return idx * 32 + (mask.trailing_zeros() as usize);
             }
         }
-        if !remainder.is_empty()
-            && let Some(tail) = bytes.last_chunk::<32>()
-        {
-            let mask = escape_mask_chunk(tail);
-            if mask != 0 {
-                return (bytes.len() - 32) + (mask.trailing_zeros() as usize);
-            }
+        if remainder.is_empty() {
+            return bytes.len();
+        }
+        let Some(tail) = bytes.last_chunk::<32>() else {
+            return super::scan_unescaped_prefix_swar(bytes);
+        };
+        let mask = escape_mask_chunk(tail);
+        if mask != 0 {
+            return (bytes.len() - 32) + (mask.trailing_zeros() as usize);
         }
         bytes.len()
     }
@@ -701,13 +714,13 @@ mod avx2 {
         debug_assert!(bytes.len() >= 32);
         #[cfg(target_feature = "avx2")]
         {
-            // SAFETY: `avx2` is enabled at compile time and `bytes.len() >= 32`.
+            // SAFETY: `avx2` is enabled at compile time.
             unsafe { bytes_need_json_escape_avx2(bytes) }
         }
         #[cfg(not(target_feature = "avx2"))]
         {
             if std::arch::is_x86_feature_detected!("avx2") {
-                // SAFETY: AVX2 support was verified at runtime and `bytes.len() >= 32`.
+                // SAFETY: AVX2 support was verified at runtime.
                 unsafe { bytes_need_json_escape_avx2(bytes) }
             } else {
                 super::bytes_need_json_escape_swar(bytes)
@@ -720,13 +733,13 @@ mod avx2 {
         debug_assert!(bytes.len() >= 32);
         #[cfg(target_feature = "avx2")]
         {
-            // SAFETY: `avx2` is enabled at compile time and `bytes.len() >= 32`.
+            // SAFETY: `avx2` is enabled at compile time.
             unsafe { scan_unescaped_prefix_avx2(bytes) }
         }
         #[cfg(not(target_feature = "avx2"))]
         {
             if std::arch::is_x86_feature_detected!("avx2") {
-                // SAFETY: AVX2 support was verified at runtime and `bytes.len() >= 32`.
+                // SAFETY: AVX2 support was verified at runtime.
                 unsafe { scan_unescaped_prefix_avx2(bytes) }
             } else {
                 super::scan_unescaped_prefix_swar(bytes)
@@ -737,7 +750,7 @@ mod avx2 {
     #[cfg(test)]
     pub(super) fn test_kernels(bytes: &[u8]) -> Option<(bool, usize)> {
         if bytes.len() >= 32 && std::arch::is_x86_feature_detected!("avx2") {
-            // SAFETY: AVX2 support and `bytes.len() >= 32` were verified above.
+            // SAFETY: AVX2 support was verified above.
             Some(unsafe {
                 (
                     bytes_need_json_escape_avx2(bytes),
@@ -1144,7 +1157,15 @@ impl<O: JsonOut> JsonSink<'_, O> {
         let bytes = s.as_bytes();
         let mut pos = 0usize;
         while pos < bytes.len() {
-            let safe = scan_unescaped_prefix(&bytes[pos..]);
+            // Probe a few bytes with the table first: in escape-dense strings
+            // (embedded JSON, runs of newlines) the next escape is usually
+            // close, and a word/vector scan per escape costs more than it saves.
+            let rest = &bytes[pos..];
+            let (probe, tail) = rest.split_at(rest.len().min(ESCAPE_PROBE_LEN));
+            let safe = probe
+                .iter()
+                .position(|&b| JSON_ESCAPE[usize::from(b)] != 0)
+                .unwrap_or_else(|| probe.len() + scan_unescaped_prefix(tail));
             if safe > 0 {
                 self.push_str(&s[pos..pos + safe]);
                 pos += safe;
@@ -1701,6 +1722,25 @@ mod tests {
                 val.write_json_bytes(|chunk| bytes.extend_from_slice(chunk));
                 assert_eq!(bytes, expected.as_bytes());
                 assert_eq!(Value::from_json(&encoded).unwrap(), val);
+            }
+        }
+    }
+
+    #[test]
+    fn json_encode_every_gap_between_escapes() {
+        // Every distance between consecutive escapes, covering the handoff from
+        // the table probe to the word/vector scan and its overlapping tail.
+        // Multibyte filler checks that splits stay on `char` boundaries.
+        for filler in ['x', '#', '\u{7f}', 'é', '€', '😀'] {
+            for gap in 0usize..=80 {
+                let run = filler.to_string().repeat(gap);
+                let s = format!("{run}\"{run}\n{run}\u{1}{run}");
+                let expected = format!("\"{run}\\\"{run}\\n{run}\\u0001{run}\"");
+                assert_eq!(
+                    Value::String(s).to_json_string(),
+                    expected,
+                    "filler={filler:?} gap={gap}"
+                );
             }
         }
     }
