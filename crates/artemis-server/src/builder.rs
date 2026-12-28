@@ -563,10 +563,10 @@ enum SchemaInput {
 /// Registration methods follow one rule across families:
 ///
 /// - **Bare name** (`resolver`, `query`, `mutation`, `subscription`,
-///   `subscription_event`, `entity`, `entity_batch`, `type_resolver`, `scalar`,
-///   `map_error`): closure form; for non-closure registrations (`loader`,
-///   `app_data`, `instrumentation`, `document_cache`, `directive`), the
-///   primary owned or config form.
+///   `subscription_event`, `entity`, `entity_batch`, `type_resolver`,
+///   `default_type_resolver`, `scalar`, `map_error`): closure form; for
+///   non-closure registrations (`loader`, `app_data`, `instrumentation`,
+///   `document_cache`, `directive`), the primary owned or config form.
 /// - **`sync_`** (`sync_resolver`, `sync_resolver_impl`): the synchronous-only
 ///   counterpart of the method without the prefix; `sync_resolver_impl` takes
 ///   a [`SyncFieldResolver`](crate::SyncFieldResolver).
@@ -579,8 +579,8 @@ enum SchemaInput {
 ///   `AsyncEntityResolver`).
 /// - **`_impl`** (`resolver_impl`, `query_impl`, `mutation_impl`,
 ///   `list_stream_impl`, `subscription_impl`, `subscription_event_impl`,
-///   `entity_impl`, `type_resolver_impl`, `scalar_impl`,
-///   `scalar_impl_if_declared`, `map_error_impl`): takes a trait
+///   `entity_impl`, `type_resolver_impl`, `default_type_resolver_impl`,
+///   `scalar_impl`, `scalar_impl_if_declared`, `map_error_impl`): takes a trait
 ///   implementation instead of a closure.
 /// - **`_if_declared`** (`scalar_if_declared`, `scalar_impl_if_declared`):
 ///   installs the registration only if the schema declares the custom scalar,
@@ -615,6 +615,7 @@ pub struct ServerBuilder {
     subscribe_resolvers: Vec<SubscribeRegistration>,
     defaults: Vec<(Target, String)>,
     type_resolvers: Vec<(String, InstallTypeResolver)>,
+    default_type_resolvers: Vec<InstallTypeResolver>,
     scalars: Vec<ScalarRegistration>,
     directives: Vec<(String, Arc<dyn DirectiveWiring>)>,
     entities: Vec<EntityRegistration>,

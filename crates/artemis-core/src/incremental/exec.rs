@@ -3065,6 +3065,7 @@ async fn spine_field<'x, 'a: 'x>(
                 has_custom_resolver,
                 resolve: rctx,
                 extensions: ctx.extensions,
+                request_resolvers: ctx.request_resolvers,
                 request_state: None,
             };
             let mut base = crate::executor::WrappedFieldBase {
@@ -3340,37 +3341,38 @@ fn complete_non_null<'x, 'a: 'x>(
                         .await
                     }
                     Some(TypeDef::Interface(_) | TypeDef::Union(_)) => {
-                        let Some(concrete_name) = ctx
-                            .resolve_abstract_type(type_name, &value)
-                            .map(std::borrow::Cow::into_owned)
-                        else {
-                            let mut err = GraphQLError::new(format!(
-                                "Abstract type \"{type_name}\" must resolve to an Object type at runtime for field \"{parent_type_name}.{field_name}\"."
-                            ))
-                            .with_path(path);
-                            if let Some(loc) = ctx.location(nodes[0].span) {
-                                err = err.with_location(loc);
+                        let obj = {
+                            let Some(concrete_name) = ctx.resolve_abstract_type(type_name, &value)
+                            else {
+                                let mut err = GraphQLError::new(format!(
+                                    "Abstract type \"{type_name}\" must resolve to an Object type at runtime for field \"{parent_type_name}.{field_name}\"."
+                                ))
+                                .with_path(path);
+                                if let Some(loc) = ctx.location(nodes[0].span) {
+                                    err = err.with_location(loc);
+                                }
+                                ctx.push_error(err);
+                                return Err(NullBubble);
+                            };
+                            if !ctx.schema.is_possible_type(type_name, &concrete_name) {
+                                let mut err = GraphQLError::new(format!(
+                                    "Runtime Object type \"{concrete_name}\" is not a possible type for \"{type_name}\"."
+                                ))
+                                .with_path(path);
+                                if let Some(loc) = ctx.location(nodes[0].span) {
+                                    err = err.with_location(loc);
+                                }
+                                ctx.push_error(err);
+                                return Err(NullBubble);
                             }
-                            ctx.push_error(err);
-                            return Err(NullBubble);
-                        };
-                        if !ctx.schema.is_possible_type(type_name, &concrete_name) {
-                            let mut err = GraphQLError::new(format!(
-                                "Runtime Object type \"{concrete_name}\" is not a possible type for \"{type_name}\"."
-                            ))
-                            .with_path(path);
-                            if let Some(loc) = ctx.location(nodes[0].span) {
-                                err = err.with_location(loc);
-                            }
-                            ctx.push_error(err);
-                            return Err(NullBubble);
-                        }
-                        let Some(obj) = ctx
-                            .schema
-                            .type_def(&concrete_name)
-                            .and_then(TypeDef::as_object)
-                        else {
-                            return Ok(Value::Null);
+                            let Some(obj) = ctx
+                                .schema
+                                .type_def(&concrete_name)
+                                .and_then(TypeDef::as_object)
+                            else {
+                                return Ok(Value::Null);
+                            };
+                            obj
                         };
                         let owned_local = local_tree.map(|t| t.split_for_value(local).0);
                         let child_local = owned_local.as_ref().unwrap_or(local);

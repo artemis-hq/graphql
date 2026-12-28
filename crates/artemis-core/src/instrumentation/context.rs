@@ -12,7 +12,7 @@ use crate::error::{GraphQLError, PathSegment};
 use crate::executor::{ExecutionRequest, ExecutionResponse};
 use crate::local_context::LocalContext;
 use crate::map::OrderedMap;
-use crate::resolver::{BoxFuture, RequestData, ResolveContext};
+use crate::resolver::{BoxFuture, RequestData, ResolveContext, ResolverRegistry};
 use crate::types::{FieldDef, ObjectType, Schema};
 use crate::value::Value;
 
@@ -1477,6 +1477,7 @@ pub struct FieldWrapContext<'a> {
     pub resolve: ResolveContext<'a>,
     /// Request `extensions` map.
     pub extensions: &'a OrderedMap<String, Value>,
+    pub(crate) request_resolvers: Option<&'a ResolverRegistry>,
     pub(crate) request_state: Option<&'a (dyn Any + Send + Sync)>,
 }
 
@@ -1501,6 +1502,7 @@ impl<'a> FieldWrapContext<'a> {
             has_custom_resolver: self.has_custom_resolver,
             resolve: self.resolve.reborrow_with_parent(parent),
             extensions: self.extensions,
+            request_resolvers: self.request_resolvers,
             request_state: self.request_state,
         }
     }

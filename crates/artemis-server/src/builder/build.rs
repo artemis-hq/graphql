@@ -99,6 +99,7 @@ impl ServerBuilder {
             masks.fields,
             masks.subscribe_resolvers,
             masks.type_resolvers,
+            masks.keep_default_type_resolver,
         );
 
         // Release `SchemaIndex` before Step 4 allocates the executable `Schema`,
@@ -169,6 +170,7 @@ impl ServerBuilder {
         keep_fields: Vec<bool>,
         keep_subscribe_resolvers: Vec<bool>,
         keep_type_resolvers: Vec<bool>,
+        keep_default_type_resolver: bool,
     ) -> ResolverRegistry {
         let mut registry = ResolverRegistry::new();
         for (reg, kept) in std::mem::take(&mut self.fields)
@@ -227,6 +229,13 @@ impl ServerBuilder {
             if kept {
                 install(&mut registry);
             }
+        }
+        if keep_default_type_resolver
+            && let Some(install) = std::mem::take(&mut self.default_type_resolvers)
+                .into_iter()
+                .next()
+        {
+            install(&mut registry);
         }
         registry
     }

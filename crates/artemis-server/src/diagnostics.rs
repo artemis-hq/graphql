@@ -37,7 +37,8 @@ pub enum DiagnosticCode {
     /// A type resolver is registered on a type that is not an interface or
     /// union.
     NotAnAbstractType,
-    /// Two type resolvers are registered for the same abstract type.
+    /// Two type resolvers are registered for the same abstract type, or more
+    /// than one default type resolver is registered.
     DuplicateTypeResolver,
     /// A scalar implementation names a type that is not a custom scalar.
     NotACustomScalar,

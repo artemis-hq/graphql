@@ -1219,6 +1219,43 @@ pub trait TypeResolver: Send + Sync {
         abstract_type: &str,
         data: &RequestData,
     ) -> Option<String>;
+
+    /// Borrowing fast path avoiding a per-object `String` allocation when the
+    /// concrete type name can be borrowed from `value` or `'static`.
+    ///
+    /// Defaults to calling [`TypeResolver::resolve_type`] and wrapping in [`Cow::Owned`].
+    #[inline]
+    fn resolve_type_cow<'v>(
+        &self,
+        value: &'v Value,
+        abstract_type: &str,
+        data: &RequestData,
+    ) -> Option<Cow<'v, str>> {
+        self.resolve_type(value, abstract_type, data)
+            .map(Cow::Owned)
+    }
+}
+
+impl<T: TypeResolver + ?Sized> TypeResolver for Arc<T> {
+    #[inline]
+    fn resolve_type(
+        &self,
+        value: &Value,
+        abstract_type: &str,
+        data: &RequestData,
+    ) -> Option<String> {
+        (**self).resolve_type(value, abstract_type, data)
+    }
+
+    #[inline]
+    fn resolve_type_cow<'v>(
+        &self,
+        value: &'v Value,
+        abstract_type: &str,
+        data: &RequestData,
+    ) -> Option<Cow<'v, str>> {
+        (**self).resolve_type_cow(value, abstract_type, data)
+    }
 }
 
 /// Adapter wrapping a closure as a [`TypeResolver`].
@@ -1385,6 +1422,7 @@ pub struct ResolverRegistry {
     fields: OrderedMap<String, OrderedMap<String, FieldEntry>>,
     subscriptions: OrderedMap<String, OrderedMap<String, Arc<dyn SubscriptionResolver>>>,
     types: OrderedMap<String, Arc<dyn TypeResolver>>,
+    default_type_resolver: Option<Arc<dyn TypeResolver>>,
 }
 
 impl std::fmt::Debug for ResolverRegistry {
@@ -1407,6 +1445,10 @@ impl std::fmt::Debug for ResolverRegistry {
                     .sum::<usize>(),
             )
             .field("type_resolvers", &self.types.len())
+            .field(
+                "has_default_type_resolver",
+                &self.default_type_resolver.is_some(),
+            )
             .field("list_stream_resolvers", &list_stream_count)
             .finish()
     }
@@ -1683,6 +1725,26 @@ impl ResolverRegistry {
         self
     }
 
+    /// Register a fallback closure as the default [`TypeResolver`] used for
+    /// any abstract type without a matching per-type resolver (or whose
+    /// per-type resolver returns `None`).
+    pub fn register_default_type_resolver<F>(&mut self, f: F) -> &mut Self
+    where
+        F: Fn(&Value, &str, &RequestData) -> Option<String> + Send + Sync + 'static,
+    {
+        self.register_default_type_resolver_impl(FnTypeResolver(f))
+    }
+
+    /// Register a fallback [`TypeResolver`] used for any abstract type without
+    /// a matching per-type resolver (or whose per-type resolver returns `None`).
+    pub fn register_default_type_resolver_impl(
+        &mut self,
+        resolver: impl TypeResolver + 'static,
+    ) -> &mut Self {
+        self.default_type_resolver = Some(Arc::new(resolver));
+        self
+    }
+
     /// Look up all registered field entries for `type_name` without allocating.
     #[inline]
     pub(crate) fn get_type_fields(
@@ -1716,10 +1778,60 @@ impl ResolverRegistry {
         self.types.get(abstract_type)
     }
 
+    /// Look up the fallback default [`TypeResolver`], if registered.
+    #[inline]
+    pub fn default_type_resolver(&self) -> Option<&Arc<dyn TypeResolver>> {
+        self.default_type_resolver.as_ref()
+    }
+
+    /// Resolve the concrete object type name for `value` implementing
+    /// `abstract_type`, applying the 5-step precedence order:
+    ///
+    /// 1. Request-scoped per-type [`TypeResolver::resolve_type_cow`]
+    /// 2. Schema-scoped per-type [`TypeResolver::resolve_type_cow`]
+    /// 3. Request-scoped default [`TypeResolver::resolve_type_cow`]
+    /// 4. Schema-scoped default [`TypeResolver::resolve_type_cow`]
+    /// 5. Built-in [`default_type_resolver`] (`__typename` / `TypedObject::type_name`)
+    #[inline]
+    pub(crate) fn resolve_abstract_type<'v>(
+        &self,
+        request_resolvers: Option<&Self>,
+        abstract_type: &str,
+        value: &'v Value,
+        data: &RequestData,
+    ) -> Option<Cow<'v, str>> {
+        if let Some(req_reg) = request_resolvers
+            && let Some(tr) = req_reg.type_resolver(abstract_type)
+            && let Some(name) = tr.resolve_type_cow(value, abstract_type, data)
+        {
+            return Some(name);
+        }
+        if let Some(tr) = self.type_resolver(abstract_type)
+            && let Some(name) = tr.resolve_type_cow(value, abstract_type, data)
+        {
+            return Some(name);
+        }
+        if let Some(req_reg) = request_resolvers
+            && let Some(tr) = req_reg.default_type_resolver()
+            && let Some(name) = tr.resolve_type_cow(value, abstract_type, data)
+        {
+            return Some(name);
+        }
+        if let Some(tr) = self.default_type_resolver()
+            && let Some(name) = tr.resolve_type_cow(value, abstract_type, data)
+        {
+            return Some(name);
+        }
+        default_type_resolver(value).map(Cow::Borrowed)
+    }
+
     /// Return `true` if no field, subscription or type resolvers are registered.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.fields.is_empty() && self.subscriptions.is_empty() && self.types.is_empty()
+        self.fields.is_empty()
+            && self.subscriptions.is_empty()
+            && self.types.is_empty()
+            && self.default_type_resolver.is_none()
     }
 }
 
@@ -2993,5 +3105,303 @@ mod sync_field_resolver_tests {
         assert_eq!(resp.errors[0].message, "p:boom");
         // alpha (1) + beta (1) + 3 items (3) + fail (1) = 6 calls on the same shared instance.
         assert_eq!(shared.calls.load(Ordering::SeqCst), 6);
+    }
+}
+
+#[cfg(test)]
+mod default_type_resolver_tests {
+    use super::*;
+    use crate::{ExecutionRequest, SchemaBuilder, execute};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct BorrowingKindResolver {
+        field: &'static str,
+        cow_calls: AtomicUsize,
+        owned_calls: AtomicUsize,
+    }
+
+    impl BorrowingKindResolver {
+        fn new(field: &'static str) -> Self {
+            Self {
+                field,
+                cow_calls: AtomicUsize::new(0),
+                owned_calls: AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl TypeResolver for BorrowingKindResolver {
+        fn resolve_type(
+            &self,
+            _value: &Value,
+            _abstract_type: &str,
+            _data: &RequestData,
+        ) -> Option<String> {
+            self.owned_calls.fetch_add(1, Ordering::SeqCst);
+            panic!("resolve_type must not be called when resolve_type_cow is overridden");
+        }
+
+        fn resolve_type_cow<'v>(
+            &self,
+            value: &'v Value,
+            _abstract_type: &str,
+            _data: &RequestData,
+        ) -> Option<Cow<'v, str>> {
+            self.cow_calls.fetch_add(1, Ordering::SeqCst);
+            value
+                .as_object()
+                .and_then(|o| o.get(self.field))
+                .and_then(Value::as_str)
+                .map(Cow::Borrowed)
+        }
+    }
+
+    struct TypedArticle {
+        id: &'static str,
+        title: &'static str,
+    }
+
+    impl TypedObject for TypedArticle {
+        fn type_name(&self) -> &'static str {
+            "Article"
+        }
+
+        fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+            match name {
+                "id" => Some(ObjectField::Str(self.id)),
+                "title" => Some(ObjectField::Str(self.title)),
+                _ => None,
+            }
+        }
+
+        fn to_value_object(&self) -> OrderedMap<String, Value> {
+            let mut map = OrderedMap::with_capacity(2);
+            map.insert("id".to_owned(), Value::from(self.id));
+            map.insert("title".to_owned(), Value::from(self.title));
+            map
+        }
+
+        fn as_any(&self) -> &(dyn Any + Send + Sync) {
+            self
+        }
+
+        fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+            self
+        }
+    }
+
+    #[test]
+    fn registry_default_type_resolver_is_empty_and_debug() {
+        let mut reg = ResolverRegistry::new();
+        assert!(reg.is_empty());
+        assert!(reg.default_type_resolver().is_none());
+        assert!(format!("{reg:?}").contains("has_default_type_resolver: false"));
+
+        reg.register_default_type_resolver(|_, _, _| Some("Article".to_owned()));
+        assert!(!reg.is_empty());
+        assert!(reg.default_type_resolver().is_some());
+        assert!(format!("{reg:?}").contains("has_default_type_resolver: true"));
+    }
+
+    #[test]
+    fn resolve_type_cow_borrows_without_alloc_including_through_arc() {
+        let concrete = Arc::new(BorrowingKindResolver::new("kind"));
+        let dyn_arc: Arc<dyn TypeResolver> = Arc::clone(&concrete) as _;
+        let val = Value::object([("kind", Value::from("Article"))]);
+        let data = RequestData::new();
+
+        // Direct call
+        let direct = concrete.resolve_type_cow(&val, "Node", &data);
+        assert!(matches!(direct, Some(Cow::Borrowed("Article"))));
+
+        // Through Arc<Concrete>
+        let via_arc = TypeResolver::resolve_type_cow(&concrete, &val, "Node", &data);
+        assert!(matches!(via_arc, Some(Cow::Borrowed("Article"))));
+
+        // Through Arc<dyn TypeResolver>
+        let via_dyn = TypeResolver::resolve_type_cow(&dyn_arc, &val, "Node", &data);
+        assert!(matches!(via_dyn, Some(Cow::Borrowed("Article"))));
+
+        assert_eq!(concrete.cow_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(concrete.owned_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn single_default_type_resolver_serves_multiple_interfaces_and_unions() {
+        let resolver = Arc::new(BorrowingKindResolver::new("kind"));
+        let schema = SchemaBuilder::new()
+            .add_sdl(
+                r"
+                type Query {
+                    node: Node
+                    media: Media
+                    search: [SearchResult!]!
+                }
+                interface Node { id: ID! }
+                interface Media { title: String! }
+                union SearchResult = Article | Video | Author
+                type Article implements Node & Media { id: ID! title: String! }
+                type Video implements Node & Media { id: ID! title: String! duration: Int! }
+                type Author implements Node { id: ID! name: String! }
+                ",
+            )
+            .sync_resolver("Query", "node", |_| {
+                Ok(Value::object([
+                    ("kind", Value::from("Author")),
+                    ("id", Value::from("u1")),
+                    ("name", Value::from("Ada")),
+                ]))
+            })
+            .sync_resolver("Query", "media", |_| {
+                Ok(Value::object([
+                    ("kind", Value::from("Video")),
+                    ("id", Value::from("v1")),
+                    ("title", Value::from("Demo")),
+                    ("duration", Value::Int(90)),
+                ]))
+            })
+            .sync_resolver("Query", "search", |_| {
+                Ok(Value::List(vec![
+                    Value::object([
+                        ("kind", Value::from("Article")),
+                        ("id", Value::from("a1")),
+                        ("title", Value::from("News")),
+                    ]),
+                    Value::object([
+                        ("kind", Value::from("Video")),
+                        ("id", Value::from("v2")),
+                        ("title", Value::from("Clip")),
+                        ("duration", Value::Int(12)),
+                    ]),
+                ]))
+            })
+            .default_type_resolver_impl(Arc::clone(&resolver))
+            .build()
+            .unwrap();
+
+        let query = r"{
+            node { __typename id ... on Author { name } }
+            media { __typename title ... on Video { duration } }
+            search {
+                __typename
+                ... on Article { title }
+                ... on Video { duration }
+            }
+        }";
+        let resp = execute(&schema, ExecutionRequest::new(query)).await;
+        assert!(resp.errors.is_empty(), "errors: {:?}", resp.errors);
+        assert_eq!(
+            resp.data.as_ref().unwrap().to_json_string(),
+            r#"{"node":{"__typename":"Author","id":"u1","name":"Ada"},"media":{"__typename":"Video","title":"Demo","duration":90},"search":[{"__typename":"Article","title":"News"},{"__typename":"Video","duration":12}]}"#
+        );
+        // 4 abstract values resolved via borrowing `resolve_type_cow`, 0 calls to `resolve_type`.
+        assert_eq!(resolver.cow_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(resolver.owned_calls.load(Ordering::SeqCst), 0);
+    }
+
+    fn field_str_resolver(
+        key: &'static str,
+    ) -> impl Fn(&Value, &str, &RequestData) -> Option<String> + Send + Sync + 'static {
+        move |v: &Value, _: &str, _: &RequestData| {
+            v.as_object()
+                .and_then(|o| o.get(key))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        }
+    }
+
+    #[tokio::test]
+    async fn abstract_type_resolution_five_step_precedence_and_none_fallback() {
+        let schema = SchemaBuilder::new()
+            .add_sdl(
+                r"
+                type Query {
+                    items: [Item!]!
+                    unionItems: [Choice!]!
+                }
+                interface Item { id: ID! }
+                union Choice = Article | Video
+                type Article implements Item { id: ID! title: String }
+                type Video implements Item { id: ID! duration: Int }
+                ",
+            )
+            .sync_resolver("Query", "items", |_| {
+                Ok(Value::List(vec![
+                    // Step 1: request per-type
+                    Value::object([
+                        ("req_type", Value::from("Article")),
+                        ("schema_type", Value::from("Video")),
+                        ("id", Value::from("1")),
+                    ]),
+                    // Step 2: schema per-type (request per-type returns None)
+                    Value::object([
+                        ("schema_type", Value::from("Video")),
+                        ("req_default", Value::from("Article")),
+                        ("id", Value::from("2")),
+                    ]),
+                    // Step 3: request default (per-type resolvers return None)
+                    Value::object([
+                        ("req_default", Value::from("Article")),
+                        ("schema_default", Value::from("Video")),
+                        ("id", Value::from("3")),
+                    ]),
+                    // Step 4: schema default (request default returns None)
+                    Value::object([
+                        ("schema_default", Value::from("Video")),
+                        ("__typename", Value::from("Article")),
+                        ("id", Value::from("4")),
+                    ]),
+                    // Step 5a: built-in __typename
+                    Value::object([
+                        ("__typename", Value::from("Article")),
+                        ("id", Value::from("5")),
+                    ]),
+                    // Step 5b: built-in TypedObject::type_name
+                    Value::Typed(Arc::new(TypedArticle {
+                        id: "6",
+                        title: "Typed",
+                    })),
+                ]))
+            })
+            .sync_resolver("Query", "unionItems", |_| {
+                Ok(Value::List(vec![
+                    Value::object([
+                        ("req_default", Value::from("Article")),
+                        ("schema_default", Value::from("Video")),
+                        ("id", Value::from("u1")),
+                    ]),
+                    Value::object([
+                        ("schema_default", Value::from("Video")),
+                        ("id", Value::from("u2")),
+                    ]),
+                    Value::object([
+                        ("__typename", Value::from("Article")),
+                        ("id", Value::from("u3")),
+                    ]),
+                ]))
+            })
+            .type_resolver_impl("Item", FnTypeResolver(field_str_resolver("schema_type")))
+            .default_type_resolver(field_str_resolver("schema_default"))
+            .build()
+            .unwrap();
+
+        let mut req_resolvers = ResolverRegistry::new();
+        req_resolvers
+            .register_type_resolver_impl("Item", FnTypeResolver(field_str_resolver("req_type")))
+            .register_default_type_resolver(field_str_resolver("req_default"));
+
+        let resp = execute(
+            &schema,
+            ExecutionRequest::new(
+                "{ items { __typename id ... on Article { title } } unionItems { __typename } }",
+            )
+            .resolvers(Arc::new(req_resolvers)),
+        )
+        .await;
+        assert!(resp.errors.is_empty(), "errors: {:?}", resp.errors);
+        assert_eq!(
+            resp.data.as_ref().unwrap().to_json_string(),
+            r#"{"items":[{"__typename":"Article","id":"1","title":null},{"__typename":"Video","id":"2"},{"__typename":"Article","id":"3","title":null},{"__typename":"Video","id":"4"},{"__typename":"Article","id":"5","title":null},{"__typename":"Article","id":"6","title":"Typed"}],"unionItems":[{"__typename":"Article"},{"__typename":"Video"},{"__typename":"Article"}]}"#
+        );
     }
 }

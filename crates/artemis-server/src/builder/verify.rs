@@ -178,6 +178,7 @@ pub(super) struct VerifiedMasks {
     pub(super) fields: Vec<bool>,
     pub(super) subscribe_resolvers: Vec<bool>,
     pub(super) type_resolvers: Vec<bool>,
+    pub(super) keep_default_type_resolver: bool,
     pub(super) scalars: Vec<bool>,
     pub(super) entities: Vec<bool>,
     pub(super) multi_entities: Vec<Vec<bool>>,
@@ -213,7 +214,8 @@ impl ServerBuilder {
 
         let (fields, subscribe_resolvers) =
             self.verify_fields_and_subscriptions(&mut v, index, schema_known);
-        let (type_resolvers, scalars) = self.verify_types_scalars_and_loaders(&mut v, schema_known);
+        let (type_resolvers, keep_default_type_resolver, scalars) =
+            self.verify_types_scalars_and_loaders(&mut v, schema_known);
         let (entities, multi_entities, keep_default_entity) = self.verify_entities(&mut v, stage);
         let wirings = self.verify_directives(&mut v);
         self.verify_app_data(&mut v);
@@ -225,6 +227,7 @@ impl ServerBuilder {
                 fields,
                 subscribe_resolvers,
                 type_resolvers,
+                keep_default_type_resolver,
                 scalars,
                 entities,
                 multi_entities,
@@ -396,7 +399,7 @@ impl ServerBuilder {
         &self,
         v: &mut Verifier<'_>,
         schema_known: bool,
-    ) -> (Vec<bool>, Vec<bool>) {
+    ) -> (Vec<bool>, bool, Vec<bool>) {
         let mut keep_type_resolvers = Vec::with_capacity(self.type_resolvers.len());
         if !self.type_resolvers.is_empty() {
             let mut seen_type_resolvers: FastHashSet<&str> =
@@ -416,6 +419,17 @@ impl ServerBuilder {
                 keep_type_resolvers.push(v.check_abstract(name));
             }
         }
+        let keep_default_type_resolver = if self.default_type_resolvers.is_empty() {
+            false
+        } else {
+            if self.default_type_resolvers.len() > 1 {
+                v.diags.push(Diagnostic::new(
+                    DiagnosticCode::DuplicateTypeResolver,
+                    "more than one default type resolver is registered; register at most one",
+                ));
+            }
+            true
+        };
 
         let mut keep_scalars = vec![false; self.scalars.len()];
         {
@@ -475,7 +489,11 @@ impl ServerBuilder {
             }
         }
 
-        (keep_type_resolvers, keep_scalars)
+        (
+            keep_type_resolvers,
+            keep_default_type_resolver,
+            keep_scalars,
+        )
     }
 
     fn verify_one_entity<'a>(
