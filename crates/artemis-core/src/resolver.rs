@@ -471,12 +471,19 @@ impl<'a> ResolveContext<'a> {
     /// then restricts the overall response policy like any other field
     /// (`min` `maxAge`, `PRIVATE` wins over `PUBLIC`), so it never loosens the
     /// response past another field's hint. In a list, each item is its own
-    /// field path.
+    /// field path. A call made after the instrumentation has recorded the field
+    /// (by an outer [`FieldWrapper`](crate::FieldWrapper), once its
+    /// `next.resolve(ctx)` completed) can only tighten the recorded policy.
     ///
     /// A no-op when
     /// [`CacheControlInstrumentation`](crate::CacheControlInstrumentation) is
     /// not installed (a single request-data lookup) and on mutations,
     /// subscriptions, and incremental (`@defer` / `@stream`) executions.
+    ///
+    /// The hint goes to the execution owning
+    /// [`response_headers`](Self::response_headers), so a hand-built context
+    /// must reuse the executor's sink: with a standalone
+    /// [`ResponseHeaderSink::new`] the hint is dropped.
     #[inline]
     pub fn set_cache_hint(&self, hint: CacheHint) {
         record_dynamic_cache_hint(

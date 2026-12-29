@@ -881,3 +881,220 @@ async fn inner_field_wrapper_overrides_default_resolved_abstract_field_without_d
         "must emit exactly one extension hint for path [\"node\"]"
     );
 }
+
+#[tokio::test]
+async fn outer_post_await_hint_on_abstract_list_tightens_every_item_hint() {
+    let schema = SchemaBuilder::new()
+        .add_sdl(CACHE_CONTROL_DIRECTIVE_SDL)
+        .add_sdl(
+            r"
+            interface Node { id: ID! }
+            type PublicNode implements Node @cacheControl(maxAge: 60, scope: PUBLIC) {
+                id: ID!
+            }
+            type Query {
+                nodes: [Node!]!
+            }
+            ",
+        )
+        .build()
+        .expect("valid schema");
+
+    let node = |id: &'static str| {
+        Value::object([
+            ("__typename", Value::from("PublicNode")),
+            ("id", Value::from(id)),
+        ])
+    };
+    let outer: Arc<dyn Instrumentation> = Arc::new(HintFieldWrapper {
+        target_field: "nodes",
+        hint: CacheHint::max_age_only(5).scope(CacheControlScope::Private),
+        after_resolve: true,
+    });
+    let cc: Arc<dyn Instrumentation> = Arc::new(CacheControlInstrumentation::with_options(
+        CacheControlOptions::new().include_extension(true),
+    ));
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new("{ nodes { id } }")
+            .root_value(Value::object([(
+                "nodes",
+                Value::List(vec![node("1"), node("2")]),
+            )]))
+            .instrumentation(outer)
+            .instrumentation(cc),
+    )
+    .await;
+    assert!(resp.is_ok(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.headers.get("cache-control"),
+        Some("max-age=5, private")
+    );
+    let hints: Vec<String> = resp
+        .extensions
+        .get("cacheControl")
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("hints"))
+        .and_then(Value::as_list)
+        .expect("hints")
+        .iter()
+        .map(Value::to_json_string)
+        .collect();
+    assert_eq!(
+        hints,
+        vec![
+            r#"{"path":["nodes",0],"maxAge":5,"scope":"PRIVATE"}"#,
+            r#"{"path":["nodes",1],"maxAge":5,"scope":"PRIVATE"}"#,
+        ],
+        "a late hint applies to every resolved item, with no extra field-level entry"
+    );
+}
+
+/// `(Cache-Control header, extensions.cacheControl.hints as JSON)` of `query`.
+async fn header_and_hints(
+    schema: &artemis_core::Schema,
+    query: &str,
+    root_value: Value,
+    outer: Vec<Arc<dyn Instrumentation>>,
+) -> (Option<String>, Vec<String>) {
+    let mut request = ExecutionRequest::new(query).root_value(root_value);
+    for inst in outer {
+        request = request.instrumentation(inst);
+    }
+    let cc: Arc<dyn Instrumentation> = Arc::new(CacheControlInstrumentation::with_options(
+        CacheControlOptions::new().include_extension(true),
+    ));
+    let resp = execute(schema, request.instrumentation(cc)).await;
+    assert!(resp.is_ok(), "{:?}", resp.errors);
+    let hints = resp
+        .extensions
+        .get("cacheControl")
+        .and_then(Value::as_object)
+        .and_then(|o| o.get("hints"))
+        .and_then(Value::as_list)
+        .expect("hints")
+        .iter()
+        .map(Value::to_json_string)
+        .collect();
+    (resp.headers.get("cache-control").map(str::to_owned), hints)
+}
+
+#[tokio::test]
+async fn repeated_post_await_hints_are_last_write_wins_but_never_relax_recorded_policy() {
+    let schema = SchemaBuilder::new()
+        .add_sdl(CACHE_CONTROL_DIRECTIVE_SDL)
+        .add_sdl("type Query { secret: String! @cacheControl(maxAge: 60, scope: PUBLIC) }")
+        .sync_resolver("Query", "secret", |ctx| {
+            ctx.set_cache_hint(CacheHint::max_age_only(30));
+            Ok(Value::from("sensitive"))
+        })
+        .build()
+        .expect("valid schema");
+    let late = |hint| -> Arc<dyn Instrumentation> {
+        Arc::new(HintFieldWrapper {
+            target_field: "secret",
+            hint,
+            after_resolve: true,
+        })
+    };
+
+    // The first instrumentation is outermost, so it writes last.
+    let (header, hints) = header_and_hints(
+        &schema,
+        "{ secret }",
+        Value::Null,
+        vec![
+            late(CacheHint::max_age_only(20)),
+            late(CacheHint::private().max_age(5)),
+        ],
+    )
+    .await;
+    assert_eq!(header.as_deref(), Some("max-age=20, private"));
+    assert_eq!(
+        hints,
+        [r#"{"path":["secret"],"maxAge":20,"scope":"PRIVATE"}"#]
+    );
+
+    let (header, hints) = header_and_hints(
+        &schema,
+        "{ secret }",
+        Value::Null,
+        vec![late(CacheHint::public().max_age(3600))],
+    )
+    .await;
+    assert_eq!(header.as_deref(), Some("max-age=30, public"));
+    assert_eq!(
+        hints,
+        [r#"{"path":["secret"],"maxAge":30,"scope":"PUBLIC"}"#]
+    );
+}
+
+#[tokio::test]
+async fn mixed_entity_batch_folds_every_post_applied_and_unmatched_hint() {
+    let schema = SchemaBuilder::new()
+        .add_sdl(CACHE_CONTROL_DIRECTIVE_SDL)
+        .add_sdl(
+            r"
+            scalar _Any
+            union _Entity = Product | User
+            type Product @cacheControl(maxAge: 60) { id: ID! }
+            type User @cacheControl(maxAge: 90) { id: ID! }
+            type Query { _entities(representations: [_Any!]!): [_Entity]! }
+            ",
+        )
+        .sync_resolver("Query", "_entities", |ctx| {
+            record_entity_cache_hint_for(
+                ctx.data,
+                ctx.response_headers,
+                "_entities",
+                "Product",
+                CacheHint::max_age_only(50),
+            );
+            let entity = |ty: &'static str| {
+                Value::object([("__typename", Value::from(ty)), ("id", Value::from("1"))])
+            };
+            Ok(Value::List(vec![
+                entity("Product"),
+                entity("User"),
+                entity("Product"),
+            ]))
+        })
+        .build()
+        .expect("valid schema");
+    let late = |type_name, hint| -> Arc<dyn Instrumentation> {
+        Arc::new(PostResolveEntityHintWrapper {
+            response_name: "_entities",
+            type_name,
+            hint,
+        })
+    };
+
+    // `Product` is re-opened twice after both its items applied it; the looser
+    // last write must not undo the stricter one. `Missing` matches no item.
+    let (header, hints) = header_and_hints(
+        &schema,
+        r#"{ _entities(representations: [
+            { __typename: "Product", id: "1" }
+            { __typename: "User", id: "1" }
+            { __typename: "Product", id: "1" }
+        ]) { __typename } }"#,
+        Value::Null,
+        vec![
+            late("Product", CacheHint::public().max_age(40)),
+            late("Product", CacheHint::private().max_age(20)),
+            late("Missing", CacheHint::max_age_only(10)),
+        ],
+    )
+    .await;
+    assert_eq!(header.as_deref(), Some("max-age=10, private"));
+    assert_eq!(
+        hints,
+        [
+            r#"{"path":["_entities",0],"maxAge":50}"#,
+            r#"{"path":["_entities",1],"maxAge":90}"#,
+            r#"{"path":["_entities",2],"maxAge":50}"#,
+            r#"{"path":["_entities"],"maxAge":10,"scope":"PRIVATE"}"#,
+        ],
+        "late entity hints share one batch-level entry"
+    );
+}

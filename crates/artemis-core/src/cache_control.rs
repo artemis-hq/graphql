@@ -52,10 +52,13 @@
 //!   or relax its `scope` to `PUBLIC`; the overridden field policy then
 //!   restricts the overall policy like any other field, so it can never loosen
 //!   the response past another field's hint. Repeated calls on the same field
-//!   path are last-write-wins per provided component. Each list item is its
-//!   own response path (`["posts", 0, "price"]`); a hint set by the resolver of
-//!   an interface / union list field applies to every resolved item. Entity
-//!   resolver hints apply to every `_entities` item of the batch's type under
+//!   path are last-write-wins per provided component, up to the point where
+//!   this instrumentation records the field; a later call (from an outer
+//!   [`FieldWrapper`], after its `next.resolve(ctx).await`) can only tighten
+//!   the already recorded policy, never relax it (several such calls are
+//!   last-write-wins among themselves). Each list item is its own response path
+//!   (`["posts", 0, "price"]`); a hint set by the resolver of an interface /
+//!   union list field applies to every resolved item. Entity resolver hints apply to every `_entities` item of the batch's type under
 //!   that response key, and repeated calls within one batch combine
 //!   conservatively (`min` `maxAge`, `PRIVATE` wins over `PUBLIC`). Dynamic
 //!   hints recorded on fields [`FieldWrapper::wraps_field`] skips (unannotated
@@ -93,7 +96,7 @@
 //! [Apollo Cache Control]: https://www.apollographql.com/docs/apollo-server/performance/caching/
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use artemis_parser as ast;
@@ -572,6 +575,30 @@ struct RecordedHint {
 }
 
 impl RecordedHint {
+    /// Response path of the field this hint was recorded for: an abstract list
+    /// field records one hint per item, at the field's path plus list indices.
+    #[inline]
+    fn field_path(&self) -> &[PathSegment] {
+        let len = self
+            .path
+            .iter()
+            .rposition(|seg| matches!(seg, PathSegment::Field(_)))
+            .map_or(0, |idx| idx + 1);
+        &self.path[..len]
+    }
+
+    /// Tighten this hint by a `late` one written after it was recorded.
+    #[inline]
+    fn restrict(&mut self, late: CacheHint) {
+        let mut hint = CacheHint {
+            max_age: self.max_age,
+            scope: self.scope,
+        };
+        hint.restrict(late);
+        self.max_age = hint.max_age;
+        self.scope = hint.scope;
+    }
+
     fn into_value(self) -> Value {
         let cap = 1 + usize::from(self.max_age.is_some()) + usize::from(self.scope.is_some());
         let mut obj = OrderedMap::with_capacity(cap);
@@ -746,37 +773,39 @@ impl CacheControlTracker {
         }
     }
 
-    /// Restrict overall policy by `policy` and, when collecting extension
-    /// hints, either restrict an existing recorded hint at `path` in place
-    /// (avoiding duplicate entries when a dynamic hint arrived after the
-    /// field was already recorded) or append a new entry.
+    /// Tighten every already recorded extension hint whose field has an
+    /// unapplied entry in `dynamic_hints` (one written after the field was
+    /// recorded), returning those fields' paths so [`Self::finish`] does not
+    /// append a duplicate hint for them. One lookup per recorded hint.
     #[deny(clippy::wildcard_enum_match_arm)]
-    fn record_or_restrict(
+    fn restrict_recorded_hints(
         &mut self,
-        policy: FieldPolicy,
-        include_extension: bool,
-        path: Vec<PathSegment>,
-    ) {
-        self.restrict(policy.max_age, policy.scope);
-        if include_extension && (policy.max_age.is_some() || policy.scope.is_some()) {
-            if let Some(existing) = self.hints.iter_mut().find(|h| h.path == path) {
-                if let Some(ma) = policy.max_age {
-                    existing.max_age = Some(existing.max_age.map_or(ma, |cur| cur.min(ma)));
+        dynamic_hints: &OrderedMap<Vec<PathSegment>, HintEntry>,
+    ) -> HashSet<Vec<PathSegment>> {
+        let mut restricted = HashSet::new();
+        if dynamic_hints.is_empty() {
+            return restricted;
+        }
+        for recorded in &mut self.hints {
+            let field_path = recorded.field_path();
+            let Some(entry) = dynamic_hints.get(field_path) else {
+                continue;
+            };
+            let (_, action) = hint_transition(entry.phase(), HintEvent::Finish);
+            match action {
+                HintAction::FoldOnFinish => {
+                    if !restricted.contains(field_path) {
+                        restricted.insert(field_path.to_vec());
+                    }
+                    recorded.restrict(entry.hint());
                 }
-                if let Some(sc) = policy.scope {
-                    existing.scope = Some(match existing.scope {
-                        Some(CacheControlScope::Private) => CacheControlScope::Private,
-                        Some(CacheControlScope::Public) | None => sc,
-                    });
+                HintAction::Ignore => {}
+                HintAction::InsertPending | HintAction::MergePending | HintAction::TakeApplied => {
+                    unreachable!("HintEvent::Finish only produces FoldOnFinish or Ignore")
                 }
-            } else {
-                self.hints.push(RecordedHint {
-                    path,
-                    max_age: policy.max_age,
-                    scope: policy.scope,
-                });
             }
         }
+        restricted
     }
 
     /// Record a dynamic hint at `path`: last-write-wins per provided
@@ -908,12 +937,18 @@ impl CacheControlTracker {
         include_extension: bool,
     ) -> (Option<u64>, CacheControlScope, Vec<RecordedHint>) {
         let dynamic_hints = std::mem::take(&mut self.dynamic_hints);
+        let restricted = if include_extension {
+            self.restrict_recorded_hints(&dynamic_hints)
+        } else {
+            HashSet::new()
+        };
         for (path, entry) in dynamic_hints {
             let (_, action) = hint_transition(entry.phase(), HintEvent::Finish);
             match action {
                 HintAction::FoldOnFinish => {
                     let policy = FieldPolicy::from(entry.hint());
-                    self.record_or_restrict(policy, include_extension, path);
+                    let append = include_extension && !restricted.contains(&path);
+                    self.record(policy, append, || path);
                 }
                 HintAction::Ignore => {}
                 HintAction::InsertPending | HintAction::MergePending | HintAction::TakeApplied => {
@@ -926,12 +961,19 @@ impl CacheControlTracker {
             let (_, action) = hint_transition(entry.state.phase(), HintEvent::Finish);
             match action {
                 HintAction::FoldOnFinish => {
-                    let policy = FieldPolicy::from(entry.state.hint());
-                    self.record_or_restrict(
-                        policy,
-                        include_extension,
-                        vec![PathSegment::Field(entry.response_name)],
-                    );
+                    let hint = entry.state.hint();
+                    let path = [PathSegment::Field(entry.response_name)];
+                    // At most one entry per batch type, so scanning is cheap.
+                    let recorded = if include_extension {
+                        self.hints.iter_mut().find(|h| h.path == path)
+                    } else {
+                        None
+                    };
+                    let append = include_extension && recorded.is_none();
+                    if let Some(recorded) = recorded {
+                        recorded.restrict(hint);
+                    }
+                    self.record(FieldPolicy::from(hint), append, || path.into());
                 }
                 HintAction::Ignore => {}
                 HintAction::InsertPending | HintAction::MergePending | HintAction::TakeApplied => {
@@ -1258,6 +1300,21 @@ impl CacheControlState {
         Self::record_locked(&mut self.lock(), id, f);
     }
 
+    /// Tighten every active session by `hint`, for a caller that cannot name
+    /// its execution.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn restrict_all(&self, hint: CacheHint) {
+        match &mut *self.lock() {
+            CacheControlSessions::Empty => {}
+            CacheControlSessions::One(_, tracker) => tracker.restrict(hint.max_age, hint.scope),
+            CacheControlSessions::Many(map) => {
+                for tracker in map.values_mut() {
+                    tracker.restrict(hint.max_age, hint.scope);
+                }
+            }
+        }
+    }
+
     #[inline]
     #[deny(clippy::wildcard_enum_match_arm)]
     fn record_locked(
@@ -1347,20 +1404,25 @@ pub fn record_entity_cache_hint_for(
     });
 }
 
-/// Legacy untargeted entity cache hint entry point retained for backwards
-/// compatibility; superseded by [`record_entity_cache_hint_for`].
+/// Untargeted predecessor of [`record_entity_cache_hint_for`], kept for source
+/// compatibility.
 ///
-/// Without an execution-scoped [`crate::ResponseHeaderSink`], an untargeted
-/// write cannot safely identify its owning execution when `RequestData` is
-/// shared, so this function is a safe no-op.
+/// Without a [`ResponseHeaderSink`](crate::ResponseHeaderSink) the calling
+/// execution is unknown, so `hint` fails closed: it tightens the overall policy
+/// of every query active on `data` (`min` `maxAge`, `PRIVATE` wins). It never
+/// raises an entity type's static `maxAge`, relaxes its scope, or adds an
+/// `extensions.cacheControl` entry.
 #[doc(hidden)]
-#[inline]
+#[deprecated(note = "use `record_entity_cache_hint_for`, which targets the calling execution")]
 pub fn record_entity_cache_hint(
-    _data: &RequestData,
+    data: &RequestData,
     _response_name: &str,
     _type_name: &str,
-    _hint: CacheHint,
+    hint: CacheHint,
 ) {
+    if let Some(state) = data.get::<CacheControlState>() {
+        state.restrict_all(hint);
+    }
 }
 
 /// Static inputs for recording an abstract (interface / union) field's
@@ -1582,9 +1644,9 @@ impl FieldWrapper for CacheControlInstrumentation {
                 let policy = field_policy(field_dir, None, is_root, options.default_max_age);
                 record_concrete(state, policy, options, ctx, next)
             }
-            // Concrete object return type: statically known, so the returned
-            // future is wrapped only for a custom resolver (which may set a
-            // dynamic hint).
+            // Concrete object return type: statically known, but recorded once
+            // the field resolves, as a resolver or an inner `FieldWrapper` may
+            // set a dynamic hint.
             Some(TypeDef::Object(obj)) => {
                 let type_dir = parse_cache_control(&obj.directives);
                 let policy =
@@ -2420,6 +2482,51 @@ mod tests {
             Some("max-age=25, public"),
             "exec2 must receive only its own hints (45 dynamic + 25 entity) without foreign contamination"
         );
+    }
+
+    #[test]
+    #[allow(deprecated)]
+    fn untargeted_entity_hint_tightens_every_active_session_and_never_relaxes() {
+        let state = Arc::new(CacheControlState::new());
+        let mut data = RequestData::new();
+        data.insert_arc(Arc::clone(&state));
+        let legacy = |hint| record_entity_cache_hint(&data, "_entities", "User", hint);
+        let start = |id| {
+            let _ = state.apply_lifecycle(id, CacheControlEvent::ExecuteStartTrackable);
+            state.record_with(id, |tracker| {
+                tracker.restrict(Some(60), Some(CacheControlScope::Public));
+            });
+        };
+        let end = |id| {
+            state
+                .apply_lifecycle(id, CacheControlEvent::ExecuteEndEligible)
+                .map(|tracker| {
+                    let (max_age, scope, hints) = tracker.finish(true);
+                    assert!(hints.is_empty());
+                    (max_age, scope)
+                })
+        };
+        let (exec1, exec2) = (ExecutionId::next(), ExecutionId::next());
+
+        // No active session: ignored.
+        legacy(CacheHint::no_cache());
+
+        // One session: a looser hint is a no-op, a stricter one applies.
+        start(exec1);
+        legacy(CacheHint::public().max_age(3600));
+        assert_eq!(end(exec1), Some((Some(60), CacheControlScope::Public)));
+
+        // Overlapping sessions: the caller is ambiguous, so both tighten.
+        start(exec1);
+        start(exec2);
+        legacy(CacheHint::private().max_age(5));
+        assert_eq!(end(exec1), Some((Some(5), CacheControlScope::Private)));
+        assert_eq!(end(exec2), Some((Some(5), CacheControlScope::Private)));
+
+        // After every session ended: ignored, and nothing leaks into the next.
+        legacy(CacheHint::no_cache());
+        start(exec1);
+        assert_eq!(end(exec1), Some((Some(60), CacheControlScope::Public)));
     }
 
     #[test]

@@ -981,7 +981,12 @@ code or in the model.
   `crates/artemis-server/tests/core_features/scalars_directives.rs`.
 - `CacheControl.tla` bounds concurrent units to 3 (`Units = {1, 2, 3}`),
   `maxAge` values to `{0, 10, 60}`, and existing resolver `Cache-Control`
-  headers to five representative 0–2 entry shapes; full `@cacheControl`
+  headers to five representative 0–2 entry shapes. Each dynamic scenario writes
+  one post-`Applied` hint, stricter than the recorded policy, on one path, so
+  repeated or looser late writes, per-item hints of abstract lists, the entity
+  `restrict` merge (the model uses `replace`), and the deprecated untargeted
+  `record_entity_cache_hint` (which only tightens active sessions) are covered
+  by `cache_control::tests` and `tests/hooks/cache_control_states.rs`; full `@cacheControl`
   directive precedence, `_entities` concrete resolution, and HTTP transport
   integration are covered by `crates/artemis-server/tests/persisted_and_cache/cache_control.rs`
   and `crates/artemis-axum/tests/http/response_headers.rs`.

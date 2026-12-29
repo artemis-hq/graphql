@@ -130,7 +130,7 @@ VARIABLES
     absPhase,       \* [Units -> "none" | "pending" | "inflight" | "done"]
     dynStep,        \* [Units -> "none" | "init" | "hint_written" | "applied" | "reapplied" | "done"]
     lateFlags,      \* [absWrite, absIgnored, hintReopened, hintMultiApplied : BOOLEAN]
-    emittedHdr,     \* [Units -> "none" | "p60" | "p10priv" | "p0priv" | "custom_kept" | "wiped_custom" | "removed"]
+    emittedHdr,     \* [Units -> "none" | "p60" | "p60priv" | "p10pub" | "p10priv" | "p0pub" | "p0priv" | "custom_kept" | "wiped_custom" | "removed"]
     emittedExt,     \* [Units -> "none" | "own" | "foreign" | "empty"]
     emittedPathCnt  \* [Units -> 0..2]
 
@@ -199,10 +199,12 @@ FoldHeaders(hdrs, phase, ma, sc) ==
         IN FoldHeaders(Tail(hdrs), nPhase, nMa, nSc)
 
 FormatPolicy(ma, sc) ==
-    IF ma = "0" /\ sc = "private" THEN "p0priv"
-    ELSE IF ma = "0" THEN "p0priv"
-    ELSE IF ma = "10" /\ sc = "private" THEN "p10priv"
-    ELSE "p60"
+    CASE ma = "0"  /\ sc = "private" -> "p0priv"
+      [] ma = "0"  /\ sc = "public"  -> "p0pub"
+      [] ma = "10" /\ sc = "private" -> "p10priv"
+      [] ma = "10" /\ sc = "public"  -> "p10pub"
+      [] ma = "60" /\ sc = "private" -> "p60priv"
+      [] ma = "60" /\ sc = "public"  -> "p60"
 
 MergeAndEmitHeader(u, ma, sc) ==
     IF ma = "none" THEN "none"
@@ -221,6 +223,9 @@ OverrideAge(staticAge, hintAge) == IF hintAge # "none" THEN hintAge ELSE staticA
 OverrideScope(staticSc, hintSc) == IF hintSc  # "none" THEN hintSc  ELSE staticSc
 
 \* Record a hint into session `s` via HintTransition(s.hintPhase, "Record") (replace semantics).
+\* Entity hints merge with `CacheHint::restrict` instead; the only merge explored here
+\* (10/public, then 0/private) gives the same result under both rules, so the model
+\* does not tell them apart.
 ApplyHintRecord(s, owner, newAge, newSc) ==
     LET tr == HintTransition(s.hintPhase, "Record")
         nPhase == tr[1]
@@ -260,7 +265,8 @@ TypeOK ==
     /\ lateFlags.absIgnored \in BOOLEAN
     /\ lateFlags.hintReopened \in BOOLEAN
     /\ lateFlags.hintMultiApplied \in BOOLEAN
-    /\ emittedHdr \in [Units -> {"none", "p60", "p10priv", "p0priv", "custom_kept", "wiped_custom", "removed"}]
+    /\ emittedHdr \in [Units -> {"none", "p60", "p60priv", "p10pub", "p10priv", "p0pub", "p0priv",
+                               "custom_kept", "wiped_custom", "removed"}]
     /\ emittedExt \in [Units -> {"none", "own", "foreign", "empty"}]
     /\ emittedPathCnt \in [Units -> 0..2]
 
@@ -446,7 +452,7 @@ ExecuteEnd(u) ==
                 finSc  == IF hAct = "FoldOnFinish" /\ tr.hintScope # "none"
                           THEN MergeScope(tr.scope, tr.hintScope)
                           ELSE tr.scope
-                \* record_or_restrict updates the existing RecordedHint at `path` in place!
+                \* finish() restricts the existing RecordedHint(s) of the field in place!
                 finCnt == IF hAct = "FoldOnFinish" /\ tr.pathHints = 0 THEN 1 ELSE tr.pathHints
             IN
             /\ sessions' = Remove(sessions, u)
