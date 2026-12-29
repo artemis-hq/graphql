@@ -1517,13 +1517,10 @@ impl FieldResolver for AssertDetachedOnly {
         ctx: ResolveContext<'_>,
     ) -> Option<ResolveFuture<'a>> {
         let fut = self.inner.resolve_detached_borrowed(ctx)?;
-        match &fut {
-            ResolveFuture::Ready(_) => {
-                self.ready_hits.fetch_add(1, Ordering::SeqCst);
-            }
-            ResolveFuture::Pending(_) => {
-                self.pending_hits.fetch_add(1, Ordering::SeqCst);
-            }
+        if fut.is_ready() {
+            self.ready_hits.fetch_add(1, Ordering::SeqCst);
+        } else {
+            self.pending_hits.fetch_add(1, Ordering::SeqCst);
         }
         Some(fut)
     }

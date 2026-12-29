@@ -743,9 +743,9 @@ impl FieldWrapper for DropEntitiesMidAwait {
         ctx: FieldWrapContext<'a>,
         next: NextField<'a>,
     ) -> ResolveFuture<'a> {
-        let mut fut = next.resolve(ctx);
-        match &mut fut {
-            ResolveFuture::Pending(inner) => {
+        let fut = next.resolve(ctx);
+        match fut.into_step() {
+            artemis_core::ResolveStep::Pending(mut inner) => {
                 // Poll once to ensure the async future is genuinely mid-`.await`.
                 let waker = std::task::Waker::noop();
                 let mut cx = std::task::Context::from_waker(waker);
@@ -755,12 +755,12 @@ impl FieldWrapper for DropEntitiesMidAwait {
                     "expected _entities future to suspend mid-await"
                 );
                 // Drop the suspended future mid-`.await`.
-                drop(fut);
+                drop(inner);
                 self.cancelled_count.fetch_add(1, Ordering::Relaxed);
-                ResolveFuture::Ready(Ok(ResolvedValue::new(Value::List(Vec::new()))))
+                ResolveFuture::ok(Value::List(Vec::new()))
             }
-            ResolveFuture::Ready(_) => {
-                panic!("expected ResolveFuture::Pending for async fallback test")
+            artemis_core::ResolveStep::Ready(_) => {
+                panic!("expected ResolveStep::Pending for async fallback test")
             }
         }
     }

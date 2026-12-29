@@ -268,8 +268,8 @@ impl ServerBuilder {
     /// [`DetachedCoreFieldResolver::resolve_detached`] receives
     /// [`ResolveContext`] directly and returns [`ResolveFuture`] without going
     /// through [`Ctx`] or the server's error-mapping layer. It may return
-    /// [`ResolveFuture::Ready`] on synchronous hits (avoiding future boxing) or
-    /// [`ResolveFuture::Pending`] for async I/O. The resolver is wrapped in
+    /// [`ResolveFuture::ready`] on synchronous hits (avoiding future boxing) or
+    /// [`ResolveFuture::pending`] for async I/O. The resolver is wrapped in
     /// [`DetachedCoreFieldResolverAdapter`] so it always participates in the
     /// executor's `resolve_detached_borrowed` fast path, avoiding parent
     /// [`Value`] clones and extra wrapper futures across sibling fields and

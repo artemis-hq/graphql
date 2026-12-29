@@ -19,7 +19,7 @@ use crate::error::{PathSegment, SourceLocation};
 use crate::executor::{ExecutionRequest, ExecutionResponse};
 use crate::local_context::{LocalContext, ResolvedValue};
 use crate::map::OrderedMap;
-use crate::resolver::{BoxFuture, RequestData, ResolveFuture};
+use crate::resolver::{BoxFuture, RequestData, ResolveFuture, ResolveStep};
 use crate::subscription::EventStream;
 use crate::types::{FieldDef, ObjectType, Schema};
 use crate::value::Value;
@@ -1130,7 +1130,7 @@ pub(crate) enum NextFieldDispatch {
     /// Remaining `FIELD` instrumentations have callbacks, no inner matching
     /// `FieldWrapper`, and `base.is_always_sync()`: run the layer eagerly so
     /// `on_field_start` and `on_field_end` both complete synchronously before
-    /// returning `ResolveFuture::Ready` (zero allocation, never leaks).
+    /// returning a ready `ResolveFuture` (zero allocation, never leaks).
     EagerSyncLayer,
     /// Remaining `FIELD` instrumentations have callbacks and may suspend
     /// (custom resolver or inner matching `FieldWrapper`): defer
@@ -1217,7 +1217,7 @@ pub(crate) enum FieldLayerStep<'a> {
 
 /// Deferred `on_field_end` state returned inside [`FieldLayerStep::Pending`]
 /// when the outermost field wrapper (or underlying resolver) yields a
-/// [`ResolveFuture::Pending`], allowing the executor to run `on_field_end`
+/// [`ResolveStep::Pending`], allowing the executor to run `on_field_end`
 /// after awaiting without wrapping the future in an extra `Box::pin`.
 pub(crate) struct DeferredFieldEnds {
     start_index: usize,
@@ -1316,9 +1316,9 @@ fn run_field_layer_split<'a>(
     );
     let total = instrumentations.len();
     if idx >= total {
-        return match base.resolve(ctx) {
-            ResolveFuture::Ready(res) => FieldLayerStep::Ready(res),
-            ResolveFuture::Pending(fut) => FieldLayerStep::Pending {
+        return match base.resolve(ctx).into_step() {
+            ResolveStep::Ready(res) => FieldLayerStep::Ready(res),
+            ResolveStep::Pending(fut) => FieldLayerStep::Pending {
                 fut,
                 deferred: None,
             },
@@ -1361,9 +1361,9 @@ fn run_field_layer_split<'a>(
             }
             idx = next_idx;
         };
-        return match fut {
-            ResolveFuture::Ready(res) => FieldLayerStep::Ready(res),
-            ResolveFuture::Pending(fut) => FieldLayerStep::Pending {
+        return match fut.into_step() {
+            ResolveStep::Ready(res) => FieldLayerStep::Ready(res),
+            ResolveStep::Pending(fut) => FieldLayerStep::Pending {
                 fut,
                 deferred: None,
             },
@@ -1443,9 +1443,9 @@ fn run_field_layer_split<'a>(
     };
 
     if matches!(field_states, crate::executor::InstStates::None) {
-        return match fut {
-            ResolveFuture::Ready(res) => FieldLayerStep::Ready(res),
-            ResolveFuture::Pending(fut) => FieldLayerStep::Pending {
+        return match fut.into_step() {
+            ResolveStep::Ready(res) => FieldLayerStep::Ready(res),
+            ResolveStep::Pending(fut) => FieldLayerStep::Pending {
                 fut,
                 deferred: None,
             },
@@ -1457,8 +1457,8 @@ fn run_field_layer_split<'a>(
         entered_end,
         field_states,
     };
-    match fut {
-        ResolveFuture::Ready(res) => {
+    match fut.into_step() {
+        ResolveStep::Ready(res) => {
             deferred.finish(
                 instrumentations,
                 states,
@@ -1477,7 +1477,7 @@ fn run_field_layer_split<'a>(
             );
             FieldLayerStep::Ready(res)
         }
-        ResolveFuture::Pending(fut) => FieldLayerStep::Pending {
+        ResolveStep::Pending(fut) => FieldLayerStep::Pending {
             fut,
             deferred: Some(deferred),
         },
@@ -1511,20 +1511,20 @@ pub(crate) fn run_field_layer_root<'a>(
 }
 
 /// Run an inner field layer eagerly when no inner `on_field_start` can be
-/// leaked across an unpolled `ResolveFuture::Pending` (either no inner field
+/// leaked across an unpolled pending `ResolveFuture` (either no inner field
 /// callbacks exist, or the inner chain is statically synchronous).
 pub(super) fn run_field_layer_eager<'a>(
     layer: FieldLayer<'a>,
     ctx: FieldWrapContext<'a>,
 ) -> ResolveFuture<'a> {
     match run_field_layer_split(layer, ctx) {
-        FieldLayerStep::Ready(res) => ResolveFuture::Ready(res),
+        FieldLayerStep::Ready(res) => ResolveFuture::ready(res),
         FieldLayerStep::Pending { fut, deferred } => {
             debug_assert!(
                 deferred.is_none(),
                 "eager inner field layer must never leave deferred on_field_end hooks"
             );
-            ResolveFuture::Pending(fut)
+            ResolveFuture::pending_boxed(fut)
         }
     }
 }

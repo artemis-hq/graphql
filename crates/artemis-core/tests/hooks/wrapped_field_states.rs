@@ -87,11 +87,11 @@ impl FieldWrapper for DropUnpolledWrapper {
             }
             DropUnpolledMode::AsyncDropResolve => {
                 let fut = next.resolve(ctx);
-                ResolveFuture::Pending(Box::pin(async move {
+                ResolveFuture::pending(async move {
                     tokio::task::yield_now().await;
                     drop(fut);
                     Ok(ResolvedValue::new(Value::from("fallback")))
-                }))
+                })
             }
             DropUnpolledMode::SyncDropResolveWithParent => {
                 let fut = next.resolve_with_parent(ctx, Value::Null);
@@ -610,7 +610,7 @@ async fn next_field_dispatch_preserves_sync_ready_fast_path_and_lazy_onion_order
             next: NextField<'a>,
         ) -> ResolveFuture<'a> {
             let fut = next.resolve(ctx);
-            if matches!(fut, ResolveFuture::Ready(_)) {
+            if fut.is_ready() {
                 self.saw_ready.fetch_add(1, Ordering::SeqCst);
             }
             fut

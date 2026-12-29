@@ -1427,7 +1427,7 @@ async fn include_trivial_fields_false_records_errors_on_wrapped_and_entity_field
             _ctx: artemis_core::FieldWrapContext<'a>,
             _next: artemis_core::NextField<'a>,
         ) -> artemis_core::ResolveFuture<'a> {
-            artemis_core::ResolveFuture::Ready(Err(FieldError::new("wrapped trivial failed")))
+            artemis_core::ResolveFuture::err(FieldError::new("wrapped trivial failed"))
         }
     }
 

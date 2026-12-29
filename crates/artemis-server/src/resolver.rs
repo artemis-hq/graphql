@@ -28,12 +28,12 @@ where
 {
     #[inline]
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
-        ResolveFuture::Ready(self.call(&ctx))
+        ResolveFuture::ready(self.call(&ctx))
     }
 
     #[inline]
     fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
-        Some(ResolveFuture::Ready(self.call(&ctx)))
+        Some(ResolveFuture::ready(self.call(&ctx)))
     }
 
     #[inline]
@@ -41,7 +41,7 @@ where
         &'a self,
         ctx: ResolveContext<'_>,
     ) -> Option<ResolveFuture<'a>> {
-        Some(ResolveFuture::Ready(self.call(&ctx)))
+        Some(ResolveFuture::ready(self.call(&ctx)))
     }
 }
 
@@ -109,7 +109,7 @@ where
 /// A fallible-setup async resolver closure: `Fn(Ctx) -> Result<Fut, Error>`
 /// where `Fut: Future<Output = Result<T, Error>> + Send + 'static`.
 ///
-/// Setup errors short-circuit synchronously as [`ResolveFuture::Ready`]
+/// Setup errors short-circuit synchronously as [`ResolveFuture::err`]
 /// without boxing a future, and `Fut` does not need an outer `async move`
 /// wrapper to hold `Result<_, Error>` locals.
 pub(crate) struct TryAsyncFn<F> {
@@ -126,7 +126,7 @@ where
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
         let fut = match (self.f)(Ctx::new(&ctx, &self.shared)) {
             Ok(fut) => fut,
-            Err(e) => return ResolveFuture::Ready(Err(self.shared.policy.map(e))),
+            Err(e) => return ResolveFuture::err(self.shared.policy.map(e)),
         };
         let policy = &self.shared.policy;
         ResolveFuture::pending(fut.map(move |res| match res {
@@ -138,7 +138,7 @@ where
     fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
         let fut = match (self.f)(Ctx::new(&ctx, &self.shared)) {
             Ok(fut) => fut,
-            Err(e) => return Some(ResolveFuture::Ready(Err(self.shared.policy.map(e)))),
+            Err(e) => return Some(ResolveFuture::err(self.shared.policy.map(e))),
         };
         let shared = Arc::clone(&self.shared);
         Some(ResolveFuture::pending(fut.map(move |res| match res {
@@ -153,7 +153,7 @@ where
     ) -> Option<ResolveFuture<'a>> {
         let fut = match (self.f)(Ctx::new(&ctx, &self.shared)) {
             Ok(fut) => fut,
-            Err(e) => return Some(ResolveFuture::Ready(Err(self.shared.policy.map(e)))),
+            Err(e) => return Some(ResolveFuture::err(self.shared.policy.map(e))),
         };
         let policy = &self.shared.policy;
         Some(ResolveFuture::pending(fut.map(move |res| match res {
@@ -271,7 +271,7 @@ impl<R: AsyncFieldResolver> FieldResolver for BorrowingAsyncFn<R> {
 /// Register with [`crate::ServerBuilder::resolver_impl`],
 /// [`crate::ServerBuilder::query_impl`], or
 /// [`crate::ServerBuilder::mutation_impl`]. Setup
-/// errors short-circuit synchronously as [`ResolveFuture::Ready`] without
+/// errors short-circuit synchronously as [`ResolveFuture::err`] without
 /// boxing, and the future stays on the executor's zero-clone detached fast
 /// path (`FieldResolver::resolve_detached_borrowed`) while still avoiding a
 /// second heap box for the future.
@@ -296,7 +296,7 @@ impl<R: DetachedFieldResolver> FieldResolver for DetachedAsyncFn<R> {
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
         let fut = match self.resolver.resolve(&Ctx::new(&ctx, &self.shared)) {
             Ok(fut) => fut,
-            Err(e) => return ResolveFuture::Ready(Err(self.shared.policy.map(e))),
+            Err(e) => return ResolveFuture::err(self.shared.policy.map(e)),
         };
         let policy = &self.shared.policy;
         ResolveFuture::pending(fut.map(move |res| match res {
@@ -311,7 +311,7 @@ impl<R: DetachedFieldResolver> FieldResolver for DetachedAsyncFn<R> {
     ) -> Option<ResolveFuture<'a>> {
         let fut = match self.resolver.resolve(&Ctx::new(&ctx, &self.shared)) {
             Ok(fut) => fut,
-            Err(e) => return Some(ResolveFuture::Ready(Err(self.shared.policy.map(e)))),
+            Err(e) => return Some(ResolveFuture::err(self.shared.policy.map(e))),
         };
         let policy = &self.shared.policy;
         Some(ResolveFuture::pending(fut.map(move |res| match res {

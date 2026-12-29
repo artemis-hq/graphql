@@ -441,7 +441,7 @@ impl FieldWrapper for HintFieldWrapper {
         let operation = ctx.resolve.operation;
         let fragments = ctx.resolve.fragments;
         let errors = ctx.resolve.errors;
-        ResolveFuture::Pending(Box::pin(async move {
+        ResolveFuture::pending(async move {
             let res = next.resolve(ctx).await;
             let post_ctx = artemis_core::ResolveContext {
                 schema,
@@ -463,7 +463,7 @@ impl FieldWrapper for HintFieldWrapper {
             };
             post_ctx.set_cache_hint(hint);
             res
-        }))
+        })
     }
 }
 
@@ -509,11 +509,11 @@ impl FieldWrapper for PostResolveEntityHintWrapper {
         let response_name = self.response_name;
         let type_name = self.type_name;
         let hint = self.hint;
-        ResolveFuture::Pending(Box::pin(async move {
+        ResolveFuture::pending(async move {
             let res = next.resolve(ctx).await;
             record_entity_cache_hint_for(data, headers, response_name, type_name, hint);
             res
-        }))
+        })
     }
 }
 

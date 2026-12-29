@@ -63,7 +63,7 @@ impl DynFieldBase for WrappedFieldBase<'_> {
             RootFieldLocal::for_default_field(self.root_field_local, self.field_name, || {
                 wctx.resolve.path.len()
             });
-        ResolveFuture::Ready(
+        ResolveFuture::ready(
             crate::resolver::default_field_resolver(wctx.resolve.parent, self.field_name)
                 .map(|v| ResolvedValue::with_local_updates(v, local_tree)),
         )
@@ -90,17 +90,17 @@ impl DynFieldBase for WrappedFieldBase<'_> {
             if let Some(fut) = resolver.resolve_detached_borrowed(rctx) {
                 return fut;
             }
-            return ResolveFuture::Pending(Box::pin(async move {
+            return ResolveFuture::pending(async move {
                 let parent = parent;
                 let rctx = wctx.resolve.reborrow_with_parent(&parent);
                 resolver.resolve(rctx).await
-            }));
+            });
         }
         let local_tree =
             RootFieldLocal::for_default_field(self.root_field_local, self.field_name, || {
                 wctx.resolve.path.len()
             });
-        ResolveFuture::Ready(
+        ResolveFuture::ready(
             crate::resolver::default_field_resolver_owned(parent, self.field_name)
                 .map(|v| ResolvedValue::with_local_updates(v, local_tree)),
         )

@@ -1564,7 +1564,8 @@ fn parse_cache_control_header(value: &str) -> Option<CachePolicy> {
 /// [`ResolveContext::set_cache_hint`](crate::ResolveContext::set_cache_hint)
 /// while `next.resolve(ctx)` runs, so `policy` is always combined with any
 /// dynamic hint once `next.resolve(ctx)` completes (synchronously, without
-/// allocating, for a [`ResolveFuture::Ready`] result). Wrapped fields with an
+/// allocating, for a [`ResolveFuture::ready`](crate::ResolveFuture::ready)
+/// result). Wrapped fields with an
 /// empty static policy skip this wrapper; any dynamic hint they record is
 /// folded in [`CacheControlTracker::finish`].
 #[inline]
@@ -1845,10 +1846,10 @@ mod tests {
     impl DynFieldBase for PendingOnceBase {
         fn resolve<'b>(&'b mut self, _ctx: FieldWrapContext<'b>) -> ResolveFuture<'b> {
             let val = self.0.take().expect("resolved once");
-            ResolveFuture::Pending(Box::pin(async move {
+            ResolveFuture::pending(async move {
                 tokio::task::yield_now().await;
                 val
-            }))
+            })
         }
 
         fn resolve_with_parent<'b>(

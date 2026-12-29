@@ -298,7 +298,7 @@ impl FieldWrapper for CacheAndGuard {
         next: NextField<'a>,
     ) -> ResolveFuture<'a> {
         if ctx.resolve.field_def.name == "secret" {
-            return ResolveFuture::Ready(Err(FieldError::new("forbidden")));
+            return ResolveFuture::err(FieldError::new("forbidden"));
         }
         next.resolve(ctx)
     }

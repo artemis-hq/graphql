@@ -1364,9 +1364,9 @@ impl<'c, 'a> IndexedSlots<'c, 'a> {
 impl FieldResolver for EntitiesResolver {
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
         let Some(Value::List(reps)) = ctx.arg_value("representations") else {
-            return ResolveFuture::Ready(Err(FieldError::new(
+            return ResolveFuture::err(FieldError::new(
                 "_entities requires a list of representations",
-            )));
+            ));
         };
         self.resolve_reps(ctx, reps.clone())
     }
@@ -1377,9 +1377,9 @@ impl FieldResolver for EntitiesResolver {
         mut arguments: OrderedMap<String, Value>,
     ) -> Result<ResolveFuture<'a>, OrderedMap<String, Value>> {
         let Some(Value::List(reps)) = arguments.shift_remove("representations") else {
-            return Ok(ResolveFuture::Ready(Err(FieldError::new(
+            return Ok(ResolveFuture::err(FieldError::new(
                 "_entities requires a list of representations",
-            ))));
+            )));
         };
         Ok(self.resolve_reps(ctx, reps))
     }
@@ -1548,7 +1548,7 @@ impl EntitiesResolver {
             Some(DispatchState::Ready)
         );
         flush_errors(&ctx, routing_errors);
-        ResolveFuture::Ready(Ok(slots.finish(&ctx)))
+        ResolveFuture::ok(slots.finish(&ctx))
     }
 
     fn resolve_one_sync_per_item<'a>(
@@ -1610,7 +1610,7 @@ impl EntitiesResolver {
                 );
                 flush_errors(&ctx, routing_errors);
                 flush_errors(&ctx, sync_errors);
-                ResolveFuture::Ready(Ok(slots.into_list().into_resolved()))
+                ResolveFuture::ok(slots.into_list().into_resolved())
             }
             BatchIndices::Sparse(idxs) => {
                 let mut slots = DispatchSlots::new(n, ctx.schema);
@@ -1651,7 +1651,7 @@ impl EntitiesResolver {
                 );
                 flush_errors(&ctx, routing_errors);
                 flush_errors(&ctx, sync_errors);
-                ResolveFuture::Ready(Ok(slots.into_list().into_resolved()))
+                ResolveFuture::ok(slots.into_list().into_resolved())
             }
         }
     }
@@ -1708,7 +1708,7 @@ impl EntitiesResolver {
                 slots.report_deferred_errors(routing_errors);
                 slots.report_deferred_errors(sync_errors);
                 slots.settle_batch(entity, indices, result);
-                ResolveFuture::Ready(Ok(slots.into_resolved()))
+                ResolveFuture::ok(slots.into_resolved())
             }
             Err(representations) => {
                 debug_assert_eq!(
@@ -1854,7 +1854,7 @@ impl EntitiesResolver {
         }
         flush_errors(&ctx, routing_errors);
         flush_errors(&ctx, sync_errors);
-        ResolveFuture::Ready(Ok(slots.into_list().into_resolved()))
+        ResolveFuture::ok(slots.into_list().into_resolved())
     }
 
     #[cold]
@@ -1908,7 +1908,7 @@ impl EntitiesResolver {
                 for batch in ready {
                     settle_finished_batch(&mut slots, batch);
                 }
-                ResolveFuture::Ready(Ok(slots.into_resolved()))
+                ResolveFuture::ok(slots.into_resolved())
             }
             Dispatched::Pending(entries) => {
                 let join = JoinBatches::new(entries);

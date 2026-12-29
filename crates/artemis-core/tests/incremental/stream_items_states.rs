@@ -61,13 +61,11 @@ impl FieldResolver for SyncOnIdAsyncOtherwise {
             .and_then(|m| m.get("id"))
             .and_then(Value::as_str);
         if id == Some(self.sync_id) {
-            Some(ResolveFuture::Ready(Ok(ResolvedValue::from(Value::from(
-                "sync-extra",
-            )))))
+            Some(ResolveFuture::ok(Value::from("sync-extra")))
         } else {
-            Some(ResolveFuture::Pending(Box::pin(async {
+            Some(ResolveFuture::pending(async {
                 Ok(ResolvedValue::from(Value::from("async-extra")))
-            })))
+            }))
         }
     }
 }

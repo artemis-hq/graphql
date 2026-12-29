@@ -37,7 +37,8 @@ use crate::introspection::{
 use crate::local_context::{LocalContext, ResolvedValue};
 use crate::map::{OrderedMap, fast_str_eq};
 use crate::resolver::{
-    BoxFuture, FieldResolver, OwnedResolveContext, ResolveContext, ResolveFuture, SavedPath,
+    BoxFuture, FieldResolver, OwnedResolveContext, ResolveContext, ResolveFuture, ResolveStep,
+    SavedPath,
 };
 use crate::types::{EnumType, FieldDef, ObjectType, TypeDef, is_introspection_type};
 use crate::value::{ObjectField, TypedObject, Value};
@@ -3993,8 +3994,11 @@ pub(super) fn resolve_hybrid_custom_field<'a>(
             response_headers: &ctx.response_headers,
         };
 
-        match resolver.resolve_detached_borrowed(rctx) {
-            Some(ResolveFuture::Ready(res)) => match finish_resolved_value_step(
+        match resolver
+            .resolve_detached_borrowed(rctx)
+            .map(ResolveFuture::into_step)
+        {
+            Some(ResolveStep::Ready(res)) => match finish_resolved_value_step(
                 ctx,
                 object_type,
                 field_def,
@@ -4007,7 +4011,7 @@ pub(super) fn resolve_hybrid_custom_field<'a>(
                 StepResult::Ready(o) => FieldStep::Ready(o),
                 StepResult::Pending(f) => FieldStep::PendingFuture(f),
             },
-            Some(ResolveFuture::Pending(fut)) => FieldStep::PendingDetached(PendingDetachedField {
+            Some(ResolveStep::Pending(fut)) => FieldStep::PendingDetached(PendingDetachedField {
                 fut,
                 parent_type: object_type,
                 field_def,
@@ -5246,8 +5250,11 @@ pub(super) fn execute_field_step<'a>(
             response_headers: &ctx.response_headers,
         };
 
-        match resolver.resolve_detached_borrowed(rctx) {
-            Some(ResolveFuture::Ready(res)) => {
+        match resolver
+            .resolve_detached_borrowed(rctx)
+            .map(ResolveFuture::into_step)
+        {
+            Some(ResolveStep::Ready(res)) => {
                 return match finish_resolved_value_step(
                     ctx,
                     parent_type,
@@ -5262,7 +5269,7 @@ pub(super) fn execute_field_step<'a>(
                     StepResult::Pending(f) => FieldStep::PendingFuture(f),
                 };
             }
-            Some(ResolveFuture::Pending(fut)) => {
+            Some(ResolveStep::Pending(fut)) => {
                 return FieldStep::PendingDetached(PendingDetachedField {
                     fut,
                     parent_type,
@@ -5368,8 +5375,10 @@ pub(super) fn box_borrowed_async_fallback<'a>(
             response_headers: &ctx.response_headers,
         };
         let outcome = match resolver.resolve_taking_args(rctx, arguments) {
-            Ok(ResolveFuture::Ready(res)) => res,
-            Ok(ResolveFuture::Pending(fut)) => fut.await,
+            Ok(fut) => match fut.into_step() {
+                ResolveStep::Ready(res) => res,
+                ResolveStep::Pending(fut) => fut.await,
+            },
             Err(arguments) => {
                 let rctx = ResolveContext {
                     schema: ctx.schema,
@@ -5389,9 +5398,9 @@ pub(super) fn box_borrowed_async_fallback<'a>(
                     errors: &ctx.errors,
                     response_headers: &ctx.response_headers,
                 };
-                match resolver.resolve(rctx) {
-                    ResolveFuture::Ready(res) => res,
-                    ResolveFuture::Pending(fut) => fut.await,
+                match resolver.resolve(rctx).into_step() {
+                    ResolveStep::Ready(res) => res,
+                    ResolveStep::Pending(fut) => fut.await,
                 }
             }
         };
@@ -5437,8 +5446,11 @@ pub(super) fn resolve_hybrid_owned_or_borrowed_async<'a>(
         path_cache: OnceLock::new(),
         local_context: local.clone(),
     });
-    match resolver.resolve_owned(&mut owned_slot) {
-        Some(ResolveFuture::Ready(res)) => match finish_resolved_value_step(
+    match resolver
+        .resolve_owned(&mut owned_slot)
+        .map(ResolveFuture::into_step)
+    {
+        Some(ResolveStep::Ready(res)) => match finish_resolved_value_step(
             ctx,
             object_type,
             field_def,
@@ -5451,7 +5463,7 @@ pub(super) fn resolve_hybrid_owned_or_borrowed_async<'a>(
             StepResult::Ready(o) => FieldStep::Ready(o),
             StepResult::Pending(f) => FieldStep::PendingFuture(f),
         },
-        Some(ResolveFuture::Pending(fut)) => FieldStep::PendingDetached(PendingDetachedField {
+        Some(ResolveStep::Pending(fut)) => FieldStep::PendingDetached(PendingDetachedField {
             fut,
             parent_type: object_type,
             field_def,
@@ -5500,8 +5512,11 @@ pub(super) fn execute_field_step_owned_or_borrowed_async<'a>(
         path_cache: OnceLock::new(),
         local_context: local.clone(),
     });
-    match resolver.resolve_owned(&mut owned_slot) {
-        Some(ResolveFuture::Ready(res)) => match finish_resolved_value_step(
+    match resolver
+        .resolve_owned(&mut owned_slot)
+        .map(ResolveFuture::into_step)
+    {
+        Some(ResolveStep::Ready(res)) => match finish_resolved_value_step(
             ctx,
             parent_type,
             field_def,
@@ -5514,7 +5529,7 @@ pub(super) fn execute_field_step_owned_or_borrowed_async<'a>(
             StepResult::Ready(o) => FieldStep::Ready(o),
             StepResult::Pending(f) => FieldStep::PendingFuture(f),
         },
-        Some(ResolveFuture::Pending(fut)) => FieldStep::PendingDetached(PendingDetachedField {
+        Some(ResolveStep::Pending(fut)) => FieldStep::PendingDetached(PendingDetachedField {
             fut,
             parent_type,
             field_def,
