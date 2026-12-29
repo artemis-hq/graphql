@@ -455,6 +455,7 @@ impl<'a> NextField<'a> {
                     ctx.resolve.field_def,
                     ctx.has_custom_resolver,
                     field_depth_of_path(ctx.resolve.path),
+                    ctx.resolve.parent,
                 ));
         let layer = FieldLayer {
             instrumentations: self.instrumentations,

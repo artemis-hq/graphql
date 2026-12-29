@@ -10,13 +10,14 @@ use super::complete::{complete_value_step, finish_resolved_saved_async, push_non
 use super::fields::{FieldStep, is_valid_leaf_fast};
 use super::path::{
     ExecCtx, ExecPath, FieldNodes, FieldOutcome, InstStates, NullBubble, PathNode, RootFieldLocal,
-    StepResult, ValueInput, any_wrapper_wraps_field,
+    StepResult, ValueInput,
 };
 use crate::coerce::{coerce_argument_values, serialize_leaf_value_owned};
 use crate::dispatch::{JoinAll, JoinAllOutputs};
 use crate::error::{GraphQLError, PathSegment, SourceLocation};
 use crate::instrumentation::{
-    DeferredFieldEnds, DynFieldBase, FieldLayerStep, FieldWrapContext, run_field_layer_root,
+    DeferredFieldEnds, DynFieldBase, FieldLayerStep, FieldWrapContext, InstrumentationPhases,
+    run_field_layer_root,
 };
 use crate::introspection::resolve_introspection_field;
 use crate::local_context::{LocalContext, LocalContextTree, ResolvedValue};
@@ -1074,6 +1075,34 @@ pub(super) fn execute_compiled_fields_wrapped<'a>(
     }))
 }
 
+/// Schema-level matching [`crate::FieldWrapper`] set for one collected field
+/// in a wrapped object list.
+#[derive(Clone, Copy)]
+enum TemplateWrappers {
+    /// No active wrapper's `wraps_field` matched this field.
+    None,
+    /// Bitmask of active `FIELD` wrapper indices (`<= 64` instrumentations)
+    /// whose `wraps_field` returned `true` for this field.
+    Mask(u64),
+    /// Fallback when `> 64` instrumentations are active and at least one
+    /// wrapper's `wraps_field` matched this field.
+    Dynamic,
+}
+
+/// Runtime parent-matching [`crate::FieldWrapper`] set for one list item,
+/// computed once per non-null item against the list's schema-matching wrappers.
+#[derive(Clone, Copy)]
+enum ItemWrappers {
+    /// Bitmask of active `FIELD` wrapper indices (`<= 64` instrumentations)
+    /// that matched both at least one field's `wraps_field` and this item's
+    /// `wraps_parent`.
+    Mask(u64),
+    /// Fallback when `> 64` instrumentations are active: conservatively run
+    /// schema-matching fields through `run_field_layer_root`, where each
+    /// wrapper still filters on `wraps_parent`.
+    Dynamic,
+}
+
 /// Field metadata shared across all elements of a list in
 /// [`execute_list_objects_wrapped`], avoiding per-item copies of `CollectedField`.
 struct WrappedFieldTemplate<'a> {
@@ -1087,19 +1116,80 @@ struct WrappedFieldTemplate<'a> {
     location: Option<SourceLocation>,
     is_introspection: bool,
     resolver: Option<&'a Arc<dyn FieldResolver>>,
-    /// `true` when this field needs no wrapper and no field callbacks, is a
-    /// plain default property lookup with no arguments, and can be read
-    /// directly from the parent object without entering `run_field_layer_root`.
+    /// `true` when this field has no field callbacks, no custom resolver, is
+    /// not introspection, and takes no arguments — so it can bypass
+    /// `run_field_layer_root` on any item for which no matching wrapper opts in.
+    plain_default: bool,
+    /// Schema-level matching wrappers for this field.
+    wrappers: TemplateWrappers,
+    /// `true` when this field needs no wrapper for any item and no field
+    /// callbacks, is a plain default property lookup with no arguments, and
+    /// never needs a reusable `sync_paths` buffer.
     bypass_default: bool,
 }
 
 impl WrappedFieldTemplate<'_> {
-    /// `true` when this field enters `run_field_layer_root` and therefore needs
-    /// a path buffer and [`WrappedFieldBase`] entry.
+    /// `true` when at least one item in the list may enter
+    /// `run_field_layer_root` for this field and therefore needs a reusable
+    /// `sync_paths` buffer.
     #[inline]
     const fn needs_wrapped_entry(&self) -> bool {
         self.field_def.is_some() && !self.bypass_default
     }
+
+    /// `true` when this field can read directly from the parent value for an
+    /// item with `item_wrappers`, bypassing `run_field_layer_root`.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    #[inline]
+    const fn bypass_for_item(&self, item_wrappers: ItemWrappers) -> bool {
+        if !self.plain_default {
+            return false;
+        }
+        match self.wrappers {
+            TemplateWrappers::None => match item_wrappers {
+                ItemWrappers::Mask(_) | ItemWrappers::Dynamic => true,
+            },
+            TemplateWrappers::Mask(field_mask) => match item_wrappers {
+                ItemWrappers::Mask(item_mask) => (field_mask & item_mask) == 0,
+                ItemWrappers::Dynamic => false,
+            },
+            TemplateWrappers::Dynamic => match item_wrappers {
+                ItemWrappers::Mask(_) | ItemWrappers::Dynamic => false,
+            },
+        }
+    }
+
+    /// `true` when this field enters `run_field_layer_root` for an item with
+    /// `item_wrappers` and therefore needs a tail path slice and
+    /// [`WrappedFieldBase`] entry.
+    #[inline]
+    const fn needs_wrapped_entry_for_item(&self, item_wrappers: ItemWrappers) -> bool {
+        self.field_def.is_some() && !self.bypass_for_item(item_wrappers)
+    }
+}
+
+#[inline]
+fn compute_item_wrappers(
+    ctx: &ExecCtx<'_>,
+    list_wrapper_mask: Option<u64>,
+    parent_val: &Value,
+) -> ItemWrappers {
+    let Some(mask) = list_wrapper_mask else {
+        return ItemWrappers::Dynamic;
+    };
+    let mut active = 0u64;
+    let mut bits = mask;
+    while bits != 0 {
+        let i = bits.trailing_zeros() as usize;
+        bits &= bits - 1;
+        if ctx.instrumentations[i]
+            .field_wrapper()
+            .is_some_and(|w| w.wraps_parent(parent_val))
+        {
+            active |= 1u64 << i;
+        }
+    }
+    ItemWrappers::Mask(active)
 }
 
 #[inline]
@@ -1234,35 +1324,72 @@ fn apply_list_comp_outcomes(
     }
 }
 
+fn field_template_wrappers(
+    ctx: &ExecCtx<'_>,
+    item_obj: &ObjectType,
+    field_def: &FieldDef,
+    has_custom_resolver: bool,
+    field_depth: usize,
+) -> TemplateWrappers {
+    if !ctx.has_field_wrappers {
+        return TemplateWrappers::None;
+    }
+    if ctx.instrumentations.len() <= 64 {
+        let mut mask = 0u64;
+        let mut bits = ctx.field_mask;
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if ctx.instrumentations[i].field_wrapper().is_some_and(|w| {
+                w.wraps_field(item_obj, field_def, has_custom_resolver, field_depth)
+            }) {
+                mask |= 1u64 << i;
+            }
+        }
+        return if mask == 0 {
+            TemplateWrappers::None
+        } else {
+            TemplateWrappers::Mask(mask)
+        };
+    }
+    let any = ctx.instrumentations.iter().enumerate().any(|(i, inst)| {
+        ctx.request_states.is_active(i)
+            && inst.phases().contains(InstrumentationPhases::FIELD)
+            && inst.field_wrapper().is_some_and(|w| {
+                w.wraps_field(item_obj, field_def, has_custom_resolver, field_depth)
+            })
+    });
+    if any {
+        TemplateWrappers::Dynamic
+    } else {
+        TemplateWrappers::None
+    }
+}
+
 fn build_wrapped_field_templates<'a>(
     ctx: &'a ExecCtx<'a>,
     item_obj: &'a ObjectType,
     collected: &[CollectedField<'a>],
     field_depth: usize,
-) -> (Vec<WrappedFieldTemplate<'a>>, bool) {
+) -> (Vec<WrappedFieldTemplate<'a>>, Option<u64>, bool) {
     let mut templates = Vec::with_capacity(collected.len());
     let mut any_args = false;
+    let use_mask = ctx.instrumentations.len() <= 64;
+    let mut list_mask = 0u64;
     for cf in collected {
         let has_args = cf.field_def.is_some_and(|fd| !fd.arguments.is_empty());
         if has_args {
             any_args = true;
         }
-        let is_wrapped = cf.field_def.is_some_and(|fd| {
-            any_wrapper_wraps_field(
-                ctx.instrumentations,
-                ctx.request_states,
-                ctx.field_mask,
-                item_obj,
-                fd,
-                cf.resolver.is_some(),
-                field_depth,
-            )
+        let wrappers = cf.field_def.map_or(TemplateWrappers::None, |fd| {
+            field_template_wrappers(ctx, item_obj, fd, cf.resolver.is_some(), field_depth)
         });
-        let bypass_default = !is_wrapped
-            && !ctx.has_field_callbacks
-            && cf.resolver.is_none()
-            && !cf.is_introspection
-            && !has_args;
+        if let TemplateWrappers::Mask(m) = wrappers {
+            list_mask |= m;
+        }
+        let plain_default =
+            !ctx.has_field_callbacks && cf.resolver.is_none() && !cf.is_introspection && !has_args;
+        let bypass_default = plain_default && matches!(wrappers, TemplateWrappers::None);
         templates.push(WrappedFieldTemplate {
             response_name: cf.response_name,
             field_name: cf.field_name,
@@ -1274,39 +1401,55 @@ fn build_wrapped_field_templates<'a>(
             location: ctx.location(cf.nodes.first().span),
             is_introspection: cf.is_introspection,
             resolver: cf.resolver,
+            plain_default,
+            wrappers,
             bypass_default,
         });
     }
-    (templates, any_args)
+    let list_wrapper_mask = use_mask.then_some(list_mask);
+    (templates, list_wrapper_mask, any_args)
 }
 
 fn build_remaining_list_buffers<'a>(
-    ctx: &'a ExecCtx<'a>,
-    templates: &[WrappedFieldTemplate<'a>],
-    parent_items: &[Value],
-    list_borrowed: &[BorrowedPathSeg<'a>],
-    stride: usize,
-    item_idx: usize,
-    first_f_idx: usize,
-) -> (Vec<PathSegment>, Vec<WrappedFieldBase<'a>>, usize) {
-    let active_per_item = templates.iter().filter(|t| t.needs_wrapped_entry()).count();
-    let rem_non_null = parent_items[item_idx + 1..]
+    env: &WrappedListTailEnv<'a, '_>,
+    first: &FirstPendingListField<'_, 'a>,
+) -> (
+    Vec<PathSegment>,
+    Vec<WrappedFieldBase<'a>>,
+    Vec<ItemWrappers>,
+    usize,
+) {
+    let ctx = env.ctx;
+    let templates = env.templates;
+    let rem_this_item = templates[first.f_idx + 1..]
         .iter()
-        .filter(|v| !v.is_null())
+        .filter(|t| t.needs_wrapped_entry_for_item(first.item_wrappers))
         .count();
-    let rem_this_item = templates[first_f_idx + 1..]
-        .iter()
-        .filter(|t| t.needs_wrapped_entry())
-        .count();
-    let rem_total = rem_this_item + rem_non_null * active_per_item;
 
-    let mut flat_paths = Vec::with_capacity(rem_total * stride);
+    let rem_slice = &env.parent_items[first.item_idx + 1..];
+    let mut rem_item_wrappers = Vec::with_capacity(rem_slice.len());
+    let mut rem_other_items = 0usize;
+    for item in rem_slice {
+        if item.is_null() {
+            rem_item_wrappers.push(ItemWrappers::Mask(0));
+            continue;
+        }
+        let iw = compute_item_wrappers(ctx, env.list_wrapper_mask, item);
+        rem_item_wrappers.push(iw);
+        rem_other_items += templates
+            .iter()
+            .filter(|t| t.needs_wrapped_entry_for_item(iw))
+            .count();
+    }
+    let rem_total = rem_this_item + rem_other_items;
+
+    let mut flat_paths = Vec::with_capacity(rem_total * env.stride);
     let mut bases = Vec::with_capacity(rem_total);
     let push_entry = |flat_paths: &mut Vec<PathSegment>,
                       bases: &mut Vec<WrappedFieldBase<'a>>,
                       idx: usize,
                       t: &WrappedFieldTemplate<'a>| {
-        push_borrowed_path(flat_paths, list_borrowed);
+        push_borrowed_path(flat_paths, env.list_borrowed);
         flat_paths.push(PathSegment::Index(idx));
         flat_paths.push(PathSegment::Field(t.response_name.to_owned()));
         bases.push(WrappedFieldBase {
@@ -1316,22 +1459,24 @@ fn build_remaining_list_buffers<'a>(
             root_field_local: ctx.root_field_local,
         });
     };
-    for t in &templates[first_f_idx + 1..] {
-        if t.needs_wrapped_entry() {
-            push_entry(&mut flat_paths, &mut bases, item_idx, t);
+    for t in &templates[first.f_idx + 1..] {
+        if t.needs_wrapped_entry_for_item(first.item_wrappers) {
+            push_entry(&mut flat_paths, &mut bases, first.item_idx, t);
         }
     }
-    for (rem_item_idx, item) in parent_items.iter().enumerate().skip(item_idx + 1) {
+    for (offset, item) in rem_slice.iter().enumerate() {
         if item.is_null() {
             continue;
         }
+        let iw = rem_item_wrappers[offset];
+        let rem_item_idx = first.item_idx + 1 + offset;
         for t in templates {
-            if t.needs_wrapped_entry() {
+            if t.needs_wrapped_entry_for_item(iw) {
                 push_entry(&mut flat_paths, &mut bases, rem_item_idx, t);
             }
         }
     }
-    (flat_paths, bases, rem_total)
+    (flat_paths, bases, rem_item_wrappers, rem_total)
 }
 
 struct WrappedListOut<'a, 'b> {
@@ -1423,6 +1568,7 @@ fn complete_wrapped_list_pending<'a>(
 struct FirstPendingListField<'r, 'a> {
     item_idx: usize,
     f_idx: usize,
+    item_wrappers: ItemWrappers,
     slot: ResultSlot,
     fut: BoxFuture<'r, Result<ResolvedValue, crate::error::FieldError>>,
     end: Option<PendingFieldEnd<'a>>,
@@ -1437,6 +1583,7 @@ struct WrappedListTailEnv<'a, 'b> {
     list_borrowed: &'b [BorrowedPathSeg<'a>],
     stride: usize,
     templates: &'b [WrappedFieldTemplate<'a>],
+    list_wrapper_mask: Option<u64>,
     coerced_args: Option<&'b [CoercedFieldArgs]>,
     parent_items: &'b [Value],
     resolved_item_locals: Option<&'b [Option<LocalContext>]>,
@@ -1467,15 +1614,8 @@ async fn finish_wrapped_list_async_tail<'a>(
         return Err(NullBubble);
     }
 
-    let (flat_paths, mut bases, rem_total) = build_remaining_list_buffers(
-        ctx,
-        env.templates,
-        env.parent_items,
-        env.list_borrowed,
-        env.stride,
-        first.item_idx,
-        first.f_idx,
-    );
+    let (flat_paths, mut bases, rem_item_wrappers, rem_total) =
+        build_remaining_list_buffers(&env, &first);
 
     let cap_hint = rem_total + 1;
     let mut pending_resolve_meta: Vec<PendingListResolveMeta> = Vec::with_capacity(cap_hint);
@@ -1532,6 +1672,11 @@ async fn finish_wrapped_list_async_tail<'a>(
                 .and_then(|v| v.get(cur_item_idx))
                 .and_then(Option::as_ref)
                 .unwrap_or(env.owned_local);
+            let cur_item_wrappers = if cur_item_idx == first.item_idx {
+                first.item_wrappers
+            } else {
+                rem_item_wrappers[cur_item_idx - (first.item_idx + 1)]
+            };
             let mut item_result = cur_item_result
                 .take()
                 .unwrap_or_else(|| ObjectResult::with_capacity(n));
@@ -1547,7 +1692,7 @@ async fn finish_wrapped_list_async_tail<'a>(
                 let Some(cfield_def) = ctpl.field_def else {
                     continue;
                 };
-                if ctpl.bypass_default {
+                if ctpl.bypass_for_item(cur_item_wrappers) {
                     let mut acc = WrappedListItemAcc {
                         item_idx: cur_item_idx,
                         item_local: cur_item_local,
@@ -1836,7 +1981,7 @@ pub(super) fn execute_list_objects_wrapped<'a>(
     let saved_list_path = path.to_saved();
     let list_len = saved_list_path.as_slice().len();
     let stride = list_len + 2; // [list_path..., Index(i), Field(resp)]
-    let (templates, any_args) =
+    let (templates, list_wrapper_mask, any_args) =
         build_wrapped_field_templates(ctx, meta.item_obj, collected, path.field_depth() + 1);
 
     StepResult::Pending(Box::pin(async move {
@@ -1916,6 +2061,7 @@ pub(super) fn execute_list_objects_wrapped<'a>(
                 .and_then(|v| v.get(item_idx))
                 .and_then(Option::as_ref)
                 .unwrap_or(&owned_local);
+            let item_wrappers = compute_item_wrappers(ctx, list_wrapper_mask, parent_val);
             let mut item_result = ObjectResult::with_capacity(n);
 
             for (f_idx, tpl) in templates.iter().enumerate() {
@@ -1930,7 +2076,7 @@ pub(super) fn execute_list_objects_wrapped<'a>(
                     continue;
                 };
 
-                if tpl.bypass_default {
+                if tpl.bypass_for_item(item_wrappers) {
                     let mut acc = WrappedListItemAcc {
                         item_idx,
                         item_local,
@@ -2058,6 +2204,7 @@ pub(super) fn execute_list_objects_wrapped<'a>(
                                 list_borrowed,
                                 stride,
                                 templates: &templates,
+                                list_wrapper_mask,
                                 coerced_args: coerced_args.as_deref(),
                                 parent_items: &parent_items,
                                 resolved_item_locals: resolved_item_locals.as_deref(),
@@ -2067,6 +2214,7 @@ pub(super) fn execute_list_objects_wrapped<'a>(
                             FirstPendingListField {
                                 item_idx,
                                 f_idx,
+                                item_wrappers,
                                 slot: first_slot,
                                 fut: first_fut,
                                 end: first_end,

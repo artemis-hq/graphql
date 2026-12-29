@@ -53,6 +53,20 @@ pub trait FieldWrapper: Send + Sync {
         true
     }
 
+    /// Optional runtime filter evaluated against the concrete `parent` value
+    /// before entering the wrapped field execution path.
+    ///
+    /// Called only when [`Self::wraps_field`] returned `true`. Returning `false`
+    /// keeps the executor on its fast unwrapped path for this field evaluation
+    /// (for example, skipping a lazy-hydration wrapper when `parent` is already
+    /// hydrated rather than a lazy reference `Value::Typed`).
+    ///
+    /// Defaults to `true`.
+    #[inline]
+    fn wraps_parent(&self, _parent: &Value) -> bool {
+        true
+    }
+
     /// Wrap or replace field resolution for one field.
     fn wrap_field<'a>(
         &'a self,

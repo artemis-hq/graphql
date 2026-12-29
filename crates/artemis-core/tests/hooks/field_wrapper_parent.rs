@@ -8,8 +8,8 @@ use std::sync::{Arc, Mutex};
 use artemis_core::{
     ExecutionRequest, ExecutionResponse, FieldDef, FieldError, FieldInstrumentationContext,
     FieldResolver, FieldWrapContext, FieldWrapper, GraphQLError, Instrumentation,
-    InstrumentationPhases, NextField, ObjectType, ResolveContext, ResolveFuture, Schema,
-    SchemaBuilder, Value, execute, execute_incremental,
+    InstrumentationPhases, NextField, ObjectField, ObjectType, OrderedMap, ResolveContext,
+    ResolveFuture, Schema, SchemaBuilder, TypedObject, Value, execute, execute_incremental,
 };
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderRegistry};
 
@@ -828,4 +828,842 @@ async fn resolve_with_parent_moves_nested_object_out_of_owned_parent() {
     assert_eq!(wrap_calls.load(Ordering::SeqCst), 2);
     assert_eq!(batch_calls.load(Ordering::SeqCst), 1);
     assert_eq!(total_keys.load(Ordering::SeqCst), 1);
+}
+
+// ---------------------------------------------------------------------------
+// `FieldWrapper::wraps_parent` tests
+// ---------------------------------------------------------------------------
+
+struct LazyRef {
+    id: i64,
+    id_val: Value,
+}
+
+impl LazyRef {
+    fn new(id: i64) -> Self {
+        Self {
+            id,
+            id_val: Value::Int(id),
+        }
+    }
+}
+
+impl TypedObject for LazyRef {
+    fn type_name(&self) -> &'static str {
+        "Article"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "id" => Some(ObjectField::Value(&self.id_val)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(1);
+        map.insert("id".to_owned(), self.id_val.clone());
+        map
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
+struct HydratedArticle {
+    id: Value,
+    title: Value,
+    body: Value,
+    tag: Value,
+}
+
+impl HydratedArticle {
+    fn new(id: i64) -> Self {
+        Self {
+            id: Value::Int(id),
+            title: Value::String(format!("Title #{id}")),
+            body: Value::String(format!("Body #{id}")),
+            tag: Value::String(format!("tag-{id}")),
+        }
+    }
+
+    fn expected_value(id: i64, include_tag: bool) -> Value {
+        if include_tag {
+            Value::object([
+                ("id", Value::Int(id)),
+                ("title", Value::from(format!("Title #{id}"))),
+                ("body", Value::from(format!("Body #{id}"))),
+                ("tag", Value::from(format!("tag-{id}"))),
+            ])
+        } else {
+            Value::object([
+                ("id", Value::Int(id)),
+                ("title", Value::from(format!("Title #{id}"))),
+                ("body", Value::from(format!("Body #{id}"))),
+            ])
+        }
+    }
+}
+
+impl TypedObject for HydratedArticle {
+    fn type_name(&self) -> &'static str {
+        "Article"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "id" => Some(ObjectField::Value(&self.id)),
+            "title" => Some(ObjectField::Value(&self.title)),
+            "body" => Some(ObjectField::Value(&self.body)),
+            "tag" => Some(ObjectField::Value(&self.tag)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(4);
+        map.insert("id".to_owned(), self.id.clone());
+        map.insert("title".to_owned(), self.title.clone());
+        map.insert("body".to_owned(), self.body.clone());
+        map.insert("tag".to_owned(), self.tag.clone());
+        map
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
+fn typed_val<T: TypedObject + 'static>(obj: T) -> Value {
+    Value::Typed(Arc::new(obj))
+}
+
+fn article_schema() -> Schema {
+    SchemaBuilder::new()
+        .add_sdl(
+            r"
+            type Query {
+                hydratedSingle: Article!
+                lazySingle: Article!
+                hydratedList100: [Article!]!
+                lazyList: [Article!]!
+                mixedList: [Article!]!
+                mixedListLeadingLazy: [Article]!
+            }
+
+            type Article {
+                id: Int!
+                title: String!
+                body: String!
+                tag: String!
+            }
+            ",
+        )
+        .incremental_delivery(true)
+        .sync_resolver("Query", "hydratedSingle", |_ctx| {
+            Ok(typed_val(HydratedArticle::new(1)))
+        })
+        .sync_resolver("Query", "lazySingle", |_ctx| Ok(typed_val(LazyRef::new(1))))
+        .sync_resolver("Query", "hydratedList100", |_ctx| {
+            let items: Vec<Value> = (0..100)
+                .map(|i| typed_val(HydratedArticle::new(i)))
+                .collect();
+            Ok(Value::List(items))
+        })
+        .sync_resolver("Query", "lazyList", |_ctx| {
+            let items: Vec<Value> = (0..4).map(|i| typed_val(LazyRef::new(i))).collect();
+            Ok(Value::List(items))
+        })
+        .sync_resolver("Query", "mixedList", |_ctx| {
+            Ok(Value::List(vec![
+                typed_val(HydratedArticle::new(0)),
+                typed_val(LazyRef::new(1)),
+                typed_val(HydratedArticle::new(2)),
+                typed_val(LazyRef::new(3)),
+            ]))
+        })
+        .sync_resolver("Query", "mixedListLeadingLazy", |_ctx| {
+            Ok(Value::List(vec![
+                typed_val(LazyRef::new(0)),
+                typed_val(HydratedArticle::new(1)),
+                Value::Null,
+                typed_val(HydratedArticle::new(3)),
+                typed_val(LazyRef::new(4)),
+            ]))
+        })
+        .build()
+        .expect("valid article schema")
+}
+
+struct LazyRefHydrationWrapper {
+    filter_parent: bool,
+    async_hydrate: bool,
+    wraps_parent_calls: Arc<AtomicUsize>,
+    wrap_calls: Arc<AtomicUsize>,
+}
+
+impl LazyRefHydrationWrapper {
+    fn new(
+        filter_parent: bool,
+        async_hydrate: bool,
+        wraps_parent_calls: Arc<AtomicUsize>,
+        wrap_calls: Arc<AtomicUsize>,
+    ) -> Self {
+        Self {
+            filter_parent,
+            async_hydrate,
+            wraps_parent_calls,
+            wrap_calls,
+        }
+    }
+}
+
+impl FieldWrapper for LazyRefHydrationWrapper {
+    fn wraps_field(
+        &self,
+        parent_type: &ObjectType,
+        field_def: &FieldDef,
+        _has_custom_resolver: bool,
+        _depth: usize,
+    ) -> bool {
+        parent_type.name == "Article" && field_def.name != "id" && field_def.name != "__typename"
+    }
+
+    fn wraps_parent(&self, parent: &Value) -> bool {
+        self.wraps_parent_calls.fetch_add(1, Ordering::SeqCst);
+        if !self.filter_parent {
+            return true;
+        }
+        matches!(parent, Value::Typed(obj) if obj.as_any().is::<LazyRef>())
+    }
+
+    fn wrap_field<'a>(
+        &'a self,
+        ctx: FieldWrapContext<'a>,
+        next: NextField<'a>,
+    ) -> ResolveFuture<'a> {
+        self.wrap_calls.fetch_add(1, Ordering::SeqCst);
+        let lazy_id = match ctx.resolve.parent {
+            Value::Typed(obj) => obj.as_any().downcast_ref::<LazyRef>().map(|r| r.id),
+            _ => None,
+        };
+        let Some(id) = lazy_id else {
+            return next.resolve(ctx);
+        };
+        if self.async_hydrate {
+            ResolveFuture::Pending(Box::pin(async move {
+                tokio::task::yield_now().await;
+                let hydrated = typed_val(HydratedArticle::new(id));
+                next.resolve_with_parent(ctx, hydrated).await
+            }))
+        } else {
+            let hydrated = typed_val(HydratedArticle::new(id));
+            next.resolve_with_parent(ctx, hydrated)
+        }
+    }
+}
+
+impl Instrumentation for LazyRefHydrationWrapper {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::FIELD
+    }
+
+    fn has_field_callbacks(&self) -> bool {
+        false
+    }
+
+    fn field_wrapper(&self) -> Option<&dyn FieldWrapper> {
+        Some(self)
+    }
+}
+
+struct TypedParentTagWrapper {
+    match_hydrated: bool,
+    tag: &'static str,
+    wrap_calls: Arc<AtomicUsize>,
+}
+
+impl FieldWrapper for TypedParentTagWrapper {
+    fn wraps_field(
+        &self,
+        parent_type: &ObjectType,
+        field_def: &FieldDef,
+        _has_custom_resolver: bool,
+        _depth: usize,
+    ) -> bool {
+        parent_type.name == "Article" && field_def.name != "id" && field_def.name != "__typename"
+    }
+
+    fn wraps_parent(&self, parent: &Value) -> bool {
+        match parent {
+            Value::Typed(obj) if self.match_hydrated => obj.as_any().is::<HydratedArticle>(),
+            Value::Typed(obj) => obj.as_any().is::<LazyRef>(),
+            _ => false,
+        }
+    }
+
+    fn wrap_field<'a>(
+        &'a self,
+        ctx: FieldWrapContext<'a>,
+        next: NextField<'a>,
+    ) -> ResolveFuture<'a> {
+        self.wrap_calls.fetch_add(1, Ordering::SeqCst);
+        let tag = self.tag;
+        next.resolve(ctx).map_value(move |res| {
+            res.map(|val| match val {
+                Value::String(s) => Value::String(format!("{s}[{tag}]")),
+                other => other,
+            })
+        })
+    }
+}
+
+impl Instrumentation for TypedParentTagWrapper {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::FIELD
+    }
+
+    fn has_field_callbacks(&self) -> bool {
+        false
+    }
+
+    fn field_wrapper(&self) -> Option<&dyn FieldWrapper> {
+        Some(self)
+    }
+}
+
+struct ArticleLifecycleObserver {
+    label: &'static str,
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+impl Instrumentation for ArticleLifecycleObserver {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::FIELD
+    }
+
+    fn on_field_start(&self, ctx: &FieldInstrumentationContext<'_>) -> Option<Box<dyn Any + Send>> {
+        if ctx.parent_type.name == "Article" {
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("{}:start:{}", self.label, ctx.response_name));
+        }
+        Some(Box::new(self.label))
+    }
+
+    fn on_field_end(
+        &self,
+        ctx: &FieldInstrumentationContext<'_>,
+        state: Option<Box<dyn Any + Send>>,
+        result: Result<&Value, &GraphQLError>,
+    ) {
+        let tag = *state
+            .and_then(|s| s.downcast::<&'static str>().ok())
+            .expect("start state preserved");
+        assert_eq!(tag, self.label);
+        if ctx.parent_type.name == "Article" {
+            let status = match result {
+                Ok(_) => "Ok",
+                Err(_) => "Err",
+            };
+            self.events
+                .lock()
+                .unwrap()
+                .push(format!("{}:end:{}:{status}", self.label, ctx.response_name));
+        }
+    }
+}
+
+#[tokio::test]
+async fn wraps_parent_skips_hydrated_typed_single_and_100_item_list() {
+    let schema = article_schema();
+
+    // 1. Single already-hydrated TypedObject (multi-field and single-field):
+    //    `wrap_field` must never be invoked.
+    for (query, expected) in [
+        (
+            "{ hydratedSingle { id title body } }",
+            Value::object([("hydratedSingle", HydratedArticle::expected_value(1, false))]),
+        ),
+        (
+            "{ hydratedSingle { title } }",
+            Value::object([(
+                "hydratedSingle",
+                Value::object([("title", Value::from("Title #1"))]),
+            )]),
+        ),
+    ] {
+        let parent_checks = Arc::new(AtomicUsize::new(0));
+        let wrap_calls = Arc::new(AtomicUsize::new(0));
+        let resp = execute(
+            &schema,
+            ExecutionRequest::new(query).instrumentation(Arc::new(LazyRefHydrationWrapper::new(
+                true,
+                true,
+                Arc::clone(&parent_checks),
+                Arc::clone(&wrap_calls),
+            ))),
+        )
+        .await;
+        assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+        assert_eq!(resp.data, Some(expected));
+        assert_eq!(wrap_calls.load(Ordering::SeqCst), 0);
+    }
+
+    // 2. 100-item list of already-hydrated TypedObjects: `wrap_field` count is 0.
+    let parent_checks = Arc::new(AtomicUsize::new(0));
+    let wrap_calls = Arc::new(AtomicUsize::new(0));
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new("{ hydratedList100 { id title body tag } }").instrumentation(
+            Arc::new(LazyRefHydrationWrapper::new(
+                true,
+                true,
+                Arc::clone(&parent_checks),
+                Arc::clone(&wrap_calls),
+            )),
+        ),
+    )
+    .await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    let expected_list = Value::List(
+        (0..100)
+            .map(|i| HydratedArticle::expected_value(i, true))
+            .collect(),
+    );
+    assert_eq!(
+        resp.data,
+        Some(Value::object([("hydratedList100", expected_list)]))
+    );
+    assert_eq!(wrap_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn wraps_parent_wraps_lazy_refs_and_skips_check_when_wraps_field_is_false() {
+    let schema = article_schema();
+
+    // 1. Single LazyRef: `wrap_field` count matches exact non-identity field count.
+    for (query, expected_calls) in [
+        ("{ lazySingle { id title body } }", 2),
+        ("{ lazySingle { title } }", 1),
+    ] {
+        let parent_checks = Arc::new(AtomicUsize::new(0));
+        let wrap_calls = Arc::new(AtomicUsize::new(0));
+        let resp = execute(
+            &schema,
+            ExecutionRequest::new(query).instrumentation(Arc::new(LazyRefHydrationWrapper::new(
+                true,
+                true,
+                Arc::clone(&parent_checks),
+                Arc::clone(&wrap_calls),
+            ))),
+        )
+        .await;
+        assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+        assert_eq!(wrap_calls.load(Ordering::SeqCst), expected_calls);
+    }
+
+    // 2. List of 4 LazyRefs with 2 non-identity fields -> exactly 8 wrap calls.
+    let parent_checks = Arc::new(AtomicUsize::new(0));
+    let wrap_calls = Arc::new(AtomicUsize::new(0));
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new("{ lazyList { id title body } }").instrumentation(Arc::new(
+            LazyRefHydrationWrapper::new(
+                true,
+                true,
+                Arc::clone(&parent_checks),
+                Arc::clone(&wrap_calls),
+            ),
+        )),
+    )
+    .await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data,
+        Some(Value::object([(
+            "lazyList",
+            Value::List(
+                (0..4)
+                    .map(|i| HydratedArticle::expected_value(i, false))
+                    .collect()
+            ),
+        )]))
+    );
+    assert_eq!(wrap_calls.load(Ordering::SeqCst), 8);
+
+    // 3. `wraps_parent` is never called when `wraps_field` returns `false`
+    //    (identity-only selection on a LazyRef).
+    let parent_checks = Arc::new(AtomicUsize::new(0));
+    let wrap_calls = Arc::new(AtomicUsize::new(0));
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new("{ lazySingle { id } lazyList { id } }").instrumentation(Arc::new(
+            LazyRefHydrationWrapper::new(
+                true,
+                true,
+                Arc::clone(&parent_checks),
+                Arc::clone(&wrap_calls),
+            ),
+        )),
+    )
+    .await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(parent_checks.load(Ordering::SeqCst), 0);
+    assert_eq!(wrap_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn wraps_parent_mixed_list_wraps_only_lazy_items_and_matches_unfiltered() {
+    let schema = article_schema();
+
+    // [Hydrated(0), LazyRef(1), Hydrated(2), LazyRef(3)] in both sync and async modes.
+    for async_hydrate in [false, true] {
+        let filtered_wrap_calls = Arc::new(AtomicUsize::new(0));
+        let filtered_resp = execute(
+            &schema,
+            ExecutionRequest::new("{ mixedList { id title body } }").instrumentation(Arc::new(
+                LazyRefHydrationWrapper::new(
+                    true,
+                    async_hydrate,
+                    Arc::new(AtomicUsize::new(0)),
+                    Arc::clone(&filtered_wrap_calls),
+                ),
+            )),
+        )
+        .await;
+
+        let unfiltered_wrap_calls = Arc::new(AtomicUsize::new(0));
+        let unfiltered_resp = execute(
+            &schema,
+            ExecutionRequest::new("{ mixedList { id title body } }").instrumentation(Arc::new(
+                LazyRefHydrationWrapper::new(
+                    false,
+                    async_hydrate,
+                    Arc::new(AtomicUsize::new(0)),
+                    Arc::clone(&unfiltered_wrap_calls),
+                ),
+            )),
+        )
+        .await;
+
+        assert!(
+            filtered_resp.errors.is_empty(),
+            "{:?}",
+            filtered_resp.errors
+        );
+        assert!(
+            unfiltered_resp.errors.is_empty(),
+            "{:?}",
+            unfiltered_resp.errors
+        );
+        assert_eq!(filtered_resp.data, unfiltered_resp.data);
+        // Only the 2 LazyRef items x 2 non-identity fields are wrapped.
+        assert_eq!(filtered_wrap_calls.load(Ordering::SeqCst), 4);
+        assert_eq!(unfiltered_wrap_calls.load(Ordering::SeqCst), 8);
+    }
+
+    // [LazyRef(0), Hydrated(1), Null, Hydrated(3), LazyRef(4)] with async hydration:
+    // Item 0 suspends and enters `finish_wrapped_list_async_tail`, exercising
+    // per-item bypass and null handling inside the async tail.
+    let tail_filtered_calls = Arc::new(AtomicUsize::new(0));
+    let tail_filtered = execute(
+        &schema,
+        ExecutionRequest::new("{ mixedListLeadingLazy { id title body } }").instrumentation(
+            Arc::new(LazyRefHydrationWrapper::new(
+                true,
+                true,
+                Arc::new(AtomicUsize::new(0)),
+                Arc::clone(&tail_filtered_calls),
+            )),
+        ),
+    )
+    .await;
+
+    let tail_unfiltered_calls = Arc::new(AtomicUsize::new(0));
+    let tail_unfiltered = execute(
+        &schema,
+        ExecutionRequest::new("{ mixedListLeadingLazy { id title body } }").instrumentation(
+            Arc::new(LazyRefHydrationWrapper::new(
+                false,
+                true,
+                Arc::new(AtomicUsize::new(0)),
+                Arc::clone(&tail_unfiltered_calls),
+            )),
+        ),
+    )
+    .await;
+
+    assert!(
+        tail_filtered.errors.is_empty(),
+        "{:?}",
+        tail_filtered.errors
+    );
+    assert!(
+        tail_unfiltered.errors.is_empty(),
+        "{:?}",
+        tail_unfiltered.errors
+    );
+    assert_eq!(tail_filtered.data, tail_unfiltered.data);
+    // 2 LazyRef items x 2 non-identity fields = 4; 2 Hydrated items + 1 Null = 0.
+    assert_eq!(tail_filtered_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(tail_unfiltered_calls.load(Ordering::SeqCst), 8);
+}
+
+#[tokio::test]
+async fn wraps_parent_onion_rechecks_inner_wrappers_against_replaced_parent() {
+    let schema = article_schema();
+
+    let run_onion = |query: &'static str| {
+        let schema = &schema;
+        async move {
+            let outer_calls = Arc::new(AtomicUsize::new(0));
+            let inner_lazy_calls = Arc::new(AtomicUsize::new(0));
+            let inner_hydrated_calls = Arc::new(AtomicUsize::new(0));
+
+            let resp = execute(
+                schema,
+                ExecutionRequest::new(query)
+                    // Outer: intercepts LazyRef and calls `next.resolve_with_parent(ctx, HydratedArticle)`.
+                    .instrumentation(Arc::new(LazyRefHydrationWrapper::new(
+                        true,
+                        true,
+                        Arc::new(AtomicUsize::new(0)),
+                        Arc::clone(&outer_calls),
+                    )))
+                    // Inner 1: matches ONLY LazyRef -> must be SKIPPED after outer replaces parent.
+                    .instrumentation(Arc::new(TypedParentTagWrapper {
+                        match_hydrated: false,
+                        tag: "lazy-inner",
+                        wrap_calls: Arc::clone(&inner_lazy_calls),
+                    }))
+                    // Inner 2: matches HydratedArticle -> must be INVOKED on the replaced parent.
+                    .instrumentation(Arc::new(TypedParentTagWrapper {
+                        match_hydrated: true,
+                        tag: "hydrated-inner",
+                        wrap_calls: Arc::clone(&inner_hydrated_calls),
+                    })),
+            )
+            .await;
+
+            (
+                resp,
+                outer_calls.load(Ordering::SeqCst),
+                inner_lazy_calls.load(Ordering::SeqCst),
+                inner_hydrated_calls.load(Ordering::SeqCst),
+            )
+        }
+    };
+
+    // 1. Lazy single object: outer wraps (2), inner-lazy skipped (0), inner-hydrated invoked (2).
+    let (resp, outer, inner_lazy, inner_hydrated) =
+        run_onion("{ lazySingle { id title body } }").await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data,
+        Some(Value::object([(
+            "lazySingle",
+            Value::object([
+                ("id", Value::Int(1)),
+                ("title", Value::from("Title #1[hydrated-inner]")),
+                ("body", Value::from("Body #1[hydrated-inner]")),
+            ]),
+        )]))
+    );
+    assert_eq!(outer, 2);
+    assert_eq!(inner_lazy, 0);
+    assert_eq!(inner_hydrated, 2);
+
+    // 2. Hydrated single object: outer skipped (0), inner-lazy skipped (0), inner-hydrated invoked (2).
+    let (resp, outer, inner_lazy, inner_hydrated) =
+        run_onion("{ hydratedSingle { id title body } }").await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data,
+        Some(Value::object([(
+            "hydratedSingle",
+            Value::object([
+                ("id", Value::Int(1)),
+                ("title", Value::from("Title #1[hydrated-inner]")),
+                ("body", Value::from("Body #1[hydrated-inner]")),
+            ]),
+        )]))
+    );
+    assert_eq!(outer, 0);
+    assert_eq!(inner_lazy, 0);
+    assert_eq!(inner_hydrated, 2);
+
+    // 3. Mixed list: outer runs only on the 2 LazyRef items (4), inner-lazy never runs (0),
+    //    inner-hydrated runs on all 4 items (8).
+    let (resp, outer, inner_lazy, inner_hydrated) =
+        run_onion("{ mixedList { id title body } }").await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    let expected_mixed = Value::List(
+        (0..4)
+            .map(|i| {
+                Value::object([
+                    ("id", Value::Int(i)),
+                    ("title", Value::from(format!("Title #{i}[hydrated-inner]"))),
+                    ("body", Value::from(format!("Body #{i}[hydrated-inner]"))),
+                ])
+            })
+            .collect(),
+    );
+    assert_eq!(
+        resp.data,
+        Some(Value::object([("mixedList", expected_mixed)]))
+    );
+    assert_eq!(outer, 4);
+    assert_eq!(inner_lazy, 0);
+    assert_eq!(inner_hydrated, 8);
+}
+
+#[tokio::test]
+async fn wraps_parent_preserves_field_callbacks_when_wrapper_skips_parent() {
+    let schema = article_schema();
+
+    // 1. Hydrated single + observer (`has_field_callbacks() == true`):
+    //    wrapper is skipped via `wraps_parent`, but `on_field_start`/`on_field_end` still run.
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let wrap_calls = Arc::new(AtomicUsize::new(0));
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new("{ hydratedSingle { id title } }")
+            .instrumentation(Arc::new(ArticleLifecycleObserver {
+                label: "obs",
+                events: Arc::clone(&events),
+            }))
+            .instrumentation(Arc::new(LazyRefHydrationWrapper::new(
+                true,
+                true,
+                Arc::new(AtomicUsize::new(0)),
+                Arc::clone(&wrap_calls),
+            ))),
+    )
+    .await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(wrap_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "obs:start:id",
+            "obs:end:id:Ok",
+            "obs:start:title",
+            "obs:end:title:Ok",
+        ]
+    );
+
+    // 2. Mixed list + observer: callbacks run for every item (hydrated AND lazy),
+    //    while `wrap_field` only runs for lazy items.
+    let list_events = Arc::new(Mutex::new(Vec::new()));
+    let list_wrap_calls = Arc::new(AtomicUsize::new(0));
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new("{ mixedList { id title } }")
+            .instrumentation(Arc::new(ArticleLifecycleObserver {
+                label: "obs",
+                events: Arc::clone(&list_events),
+            }))
+            .instrumentation(Arc::new(LazyRefHydrationWrapper::new(
+                true,
+                true,
+                Arc::new(AtomicUsize::new(0)),
+                Arc::clone(&list_wrap_calls),
+            ))),
+    )
+    .await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(list_wrap_calls.load(Ordering::SeqCst), 2);
+    let recorded = list_events.lock().unwrap().clone();
+    // 4 items x 2 fields x (start + end) = 16 events.
+    assert_eq!(recorded.len(), 16);
+    assert_eq!(recorded.iter().filter(|e| e.contains(":start:")).count(), 8);
+    assert_eq!(recorded.iter().filter(|e| e.contains(":end:")).count(), 8);
+
+    // 3. `NextField::resolve` (no parent replacement) with outer matching wrapper ->
+    //    inner observer -> inner wrapper skipped by `wraps_parent` on a sync default field.
+    let inner_events = Arc::new(Mutex::new(Vec::new()));
+    let outer_calls = Arc::new(AtomicUsize::new(0));
+    let skipped_inner_calls = Arc::new(AtomicUsize::new(0));
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new("{ hydratedSingle { title } }")
+            .instrumentation(Arc::new(TypedParentTagWrapper {
+                match_hydrated: true,
+                tag: "outer",
+                wrap_calls: Arc::clone(&outer_calls),
+            }))
+            .instrumentation(Arc::new(ArticleLifecycleObserver {
+                label: "inner-obs",
+                events: Arc::clone(&inner_events),
+            }))
+            .instrumentation(Arc::new(TypedParentTagWrapper {
+                match_hydrated: false,
+                tag: "skipped",
+                wrap_calls: Arc::clone(&skipped_inner_calls),
+            })),
+    )
+    .await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data,
+        Some(Value::object([(
+            "hydratedSingle",
+            Value::object([("title", Value::from("Title #1[outer]"))]),
+        )]))
+    );
+    assert_eq!(outer_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(skipped_inner_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        *inner_events.lock().unwrap(),
+        vec!["inner-obs:start:title", "inner-obs:end:title:Ok"]
+    );
+}
+
+#[tokio::test]
+async fn wraps_parent_filters_incremental_defer_fields() {
+    let schema = article_schema();
+    let wrap_calls = Arc::new(AtomicUsize::new(0));
+    let mut stream = execute_incremental(
+        &schema,
+        ExecutionRequest::new(
+            "{ hydratedSingle { id ... @defer { title } } lazySingle { id ... @defer { title } } }",
+        )
+        .instrumentation(Arc::new(LazyRefHydrationWrapper::new(
+            true,
+            true,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::clone(&wrap_calls),
+        ))),
+    )
+    .await
+    .expect("incremental stream");
+
+    let mut json_payloads = Vec::new();
+    while let Some(payload) = stream.next().await {
+        assert!(payload.errors.is_empty(), "unexpected error: {payload:?}");
+        json_payloads.push(payload.to_json_string());
+    }
+
+    // Only `lazySingle.title` is wrapped; `hydratedSingle.title` stays unwrapped.
+    assert_eq!(wrap_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        json_payloads.len() >= 2,
+        "expected initial + deferred payloads, got {json_payloads:?}"
+    );
+    let title_hits: usize = json_payloads
+        .iter()
+        .map(|s| s.matches(r#""title":"Title #1""#).count())
+        .sum();
+    assert_eq!(title_hits, 2, "payloads={json_payloads:?}");
 }

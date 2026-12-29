@@ -22,7 +22,7 @@ use super::fields::{
 };
 use super::path::{
     ActivePathBuf, ExecCtx, ExecPath, FieldNodes, FieldOutcome, InstStates, NullBubble, PathNode,
-    StepResult, ValueInput, any_collected_field_wrapped,
+    StepResult, ValueInput, any_collected_field_wrapped_for_list,
 };
 use super::wrapped::{WrappedListMeta, execute_list_objects_wrapped};
 use crate::coerce::{serialize_leaf_value, serialize_leaf_value_owned};
@@ -934,7 +934,17 @@ fn complete_object_list_step<'a>(
         (&owned_collected, mode, all_leaves, has_custom)
     };
 
-    let any_wrapped = any_collected_field_wrapped(ctx, item_obj, collected, path.field_depth() + 1);
+    let items_slice = match result.as_ref() {
+        Value::List(items) => items.as_slice(),
+        _ => unreachable!(),
+    };
+    let any_wrapped = any_collected_field_wrapped_for_list(
+        ctx,
+        item_obj,
+        collected,
+        path.field_depth() + 1,
+        items_slice,
+    );
     if any_wrapped && len > 1 && collected.len() > 1 {
         return execute_list_objects_wrapped(
             ctx,

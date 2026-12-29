@@ -12,7 +12,8 @@ use crate::error::{ErrorSink, GraphQLError, PathSegment, SourceLocation};
 use crate::headers::ResponseHeaderSink;
 use crate::incremental::ListStreamResolver;
 use crate::instrumentation::{
-    ExecutionId, FieldInstrumentationContext, Instrumentation, InstrumentationPhases, RequestStates,
+    ExecutionId, FieldInstrumentationContext, FieldWrapper, Instrumentation, InstrumentationPhases,
+    RequestStates,
 };
 use crate::local_context::LocalContextTree;
 use crate::map::OrderedMap;
@@ -1005,32 +1006,137 @@ pub(crate) fn has_any_field_wrapper(
 }
 
 /// Return `true` if any active [`crate::FieldWrapper`] opts into wrapping at
-/// least one field in `collected` at `child_depth`.
+/// least one field in `collected` at `child_depth` for `parent_value`.
+///
+/// Each wrapper's [`FieldWrapper::wraps_parent`] is evaluated only when its
+/// [`FieldWrapper::wraps_field`] returned `true` for at least one field in
+/// `collected`, and at most once per wrapper.
 #[inline]
 pub(super) fn any_collected_field_wrapped(
     ctx: &ExecCtx<'_>,
     parent_type: &ObjectType,
     collected: &[CollectedField<'_>],
     child_depth: usize,
+    parent_value: &Value,
 ) -> bool {
-    ctx.has_field_wrappers
-        && collected.iter().any(|cf| {
+    if !ctx.has_field_wrappers {
+        return false;
+    }
+    let matches_wrapper = |w: &dyn FieldWrapper| {
+        collected.iter().any(|cf| {
             cf.field_def.is_some_and(|fd| {
-                any_wrapper_wraps_field(
-                    ctx.instrumentations,
-                    ctx.request_states,
-                    ctx.field_mask,
-                    parent_type,
-                    fd,
-                    cf.resolver.is_some(),
-                    child_depth,
-                )
+                w.wraps_field(parent_type, fd, cf.resolver.is_some(), child_depth)
+            })
+        }) && w.wraps_parent(parent_value)
+    };
+    if ctx.instrumentations.len() <= 64 {
+        let mut bits = ctx.field_mask;
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if ctx.instrumentations[i]
+                .field_wrapper()
+                .is_some_and(matches_wrapper)
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+    ctx.instrumentations.iter().enumerate().any(|(i, inst)| {
+        ctx.request_states.is_active(i)
+            && inst.phases().contains(InstrumentationPhases::FIELD)
+            && inst.field_wrapper().is_some_and(matches_wrapper)
+    })
+}
+
+/// Return `true` if any active [`crate::FieldWrapper`] opts into wrapping at
+/// least one field in `collected` at `child_depth` for at least one non-null
+/// element in `items`.
+///
+/// Schema-level `wraps_field` predicates are evaluated once across `collected`;
+/// if no wrapper matches any field, `items` is never scanned. Otherwise
+/// [`FieldWrapper::wraps_parent`] is evaluated per non-null item only for the
+/// wrappers that matched at least one field, short-circuiting on the first hit.
+#[inline]
+pub(super) fn any_collected_field_wrapped_for_list(
+    ctx: &ExecCtx<'_>,
+    parent_type: &ObjectType,
+    collected: &[CollectedField<'_>],
+    child_depth: usize,
+    items: &[Value],
+) -> bool {
+    if !ctx.has_field_wrappers || items.is_empty() {
+        return false;
+    }
+    let wrapper_matches_any_field = |w: &dyn FieldWrapper| {
+        collected.iter().any(|cf| {
+            cf.field_def.is_some_and(|fd| {
+                w.wraps_field(parent_type, fd, cf.resolver.is_some(), child_depth)
             })
         })
+    };
+    if ctx.instrumentations.len() <= 64 {
+        let mut matching_mask = 0u64;
+        let mut bits = ctx.field_mask;
+        while bits != 0 {
+            let i = bits.trailing_zeros() as usize;
+            bits &= bits - 1;
+            if ctx.instrumentations[i]
+                .field_wrapper()
+                .is_some_and(wrapper_matches_any_field)
+            {
+                matching_mask |= 1u64 << i;
+            }
+        }
+        if matching_mask == 0 {
+            return false;
+        }
+        return items.iter().any(|item| {
+            if item.is_null() {
+                return false;
+            }
+            let mut b = matching_mask;
+            while b != 0 {
+                let i = b.trailing_zeros() as usize;
+                b &= b - 1;
+                if ctx.instrumentations[i]
+                    .field_wrapper()
+                    .is_some_and(|w| w.wraps_parent(item))
+                {
+                    return true;
+                }
+            }
+            false
+        });
+    }
+    let matching_indices: Vec<usize> = ctx
+        .instrumentations
+        .iter()
+        .enumerate()
+        .filter_map(|(i, inst)| {
+            (ctx.request_states.is_active(i)
+                && inst.phases().contains(InstrumentationPhases::FIELD)
+                && inst.field_wrapper().is_some_and(wrapper_matches_any_field))
+            .then_some(i)
+        })
+        .collect();
+    if matching_indices.is_empty() {
+        return false;
+    }
+    items.iter().any(|item| {
+        !item.is_null()
+            && matching_indices.iter().any(|&i| {
+                ctx.instrumentations[i]
+                    .field_wrapper()
+                    .is_some_and(|w| w.wraps_parent(item))
+            })
+    })
 }
 
 /// Return `true` if any active instrumentation's [`crate::FieldWrapper`] opts
-/// into wrapping this specific field.
+/// into wrapping this specific field for `parent_value`.
+#[expect(clippy::too_many_arguments)]
 #[inline]
 pub(crate) fn any_wrapper_wraps_field(
     instrumentations: &[Arc<dyn Instrumentation>],
@@ -1040,16 +1146,17 @@ pub(crate) fn any_wrapper_wraps_field(
     field_def: &FieldDef,
     has_custom_resolver: bool,
     depth: usize,
+    parent_value: &Value,
 ) -> bool {
     if instrumentations.len() <= 64 {
         let mut bits = field_mask;
         while bits != 0 {
             let i = bits.trailing_zeros() as usize;
             bits &= bits - 1;
-            if instrumentations[i]
-                .field_wrapper()
-                .is_some_and(|w| w.wraps_field(parent_type, field_def, has_custom_resolver, depth))
-            {
+            if instrumentations[i].field_wrapper().is_some_and(|w| {
+                w.wraps_field(parent_type, field_def, has_custom_resolver, depth)
+                    && w.wraps_parent(parent_value)
+            }) {
                 return true;
             }
         }
@@ -1058,9 +1165,10 @@ pub(crate) fn any_wrapper_wraps_field(
     instrumentations.iter().enumerate().any(|(i, inst)| {
         states.is_active(i)
             && inst.phases().contains(InstrumentationPhases::FIELD)
-            && inst
-                .field_wrapper()
-                .is_some_and(|w| w.wraps_field(parent_type, field_def, has_custom_resolver, depth))
+            && inst.field_wrapper().is_some_and(|w| {
+                w.wraps_field(parent_type, field_def, has_custom_resolver, depth)
+                    && w.wraps_parent(parent_value)
+            })
     })
 }
 
