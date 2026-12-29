@@ -1,9 +1,9 @@
 -------------------------- MODULE ParseValidation --------------------------
-\* Explicit model of parse-chain validation attribution (`ParseValidationState`,
-\* `ParseValidationPhase`, `ParseValidationEvent`, `ParseValidationAction`,
-\* `parse_validation_transition`, `NextParse::run`, and `run_parse_chain` in
-\* `src/instrumentation/`; `parse_request` and `prepare_operation_parts` in
-\* `src/executor/mod.rs`).
+\* Explicit model of parse-chain validation attribution (`ParseResult`,
+\* `ParseValidationState`, `ParseValidationPhase`, `ParseValidationEvent`,
+\* `ParseValidationAction`, `parse_validation_transition`, `NextParse::run`,
+\* and `run_parse_chain` in `src/instrumentation/`; `parse_request` and
+\* `prepare_operation_parts` in `src/executor/mod.rs`).
 \*
 \* `ValidationTransition(p, ev)` is the exact 12-row transition table of
 \* `parse_validation_transition` in `src/instrumentation/`, over every

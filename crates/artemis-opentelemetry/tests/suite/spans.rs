@@ -1918,7 +1918,7 @@ async fn unvalidated_execution_applies_resolved_operation_name_in_wrap_execute()
     );
 
     // `validate(false)` with no document cache means `wrap_parse` sees
-    // `validated = false` and `wrap_validate` does not run, so `wrap_execute`
+    // `ParseResult::Parsed` and `wrap_validate` does not run, so `wrap_execute`
     // is the first hook to initialize operation metadata via
     // `OperationResolution::Resolved`.
     let resp = artemis_core::execute(

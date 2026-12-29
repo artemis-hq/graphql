@@ -1280,8 +1280,9 @@ where
         match &res {
             ParseResult::Parsed(_) => guard.complete(),
             ParseResult::Validated(doc) => {
-                // Validation will be skipped for a cached validated doc, so
-                // apply the operation metadata now.
+                // `wrap_validate` may not run for an already-validated doc
+                // (e.g. under `validate: false`), so apply the operation
+                // metadata now.
                 let _ = self.operation_name(
                     state,
                     doc,

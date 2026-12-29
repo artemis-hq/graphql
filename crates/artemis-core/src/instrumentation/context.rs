@@ -1044,6 +1044,8 @@ pub enum ParseResult {
     Errors(Vec<GraphQLError>),
 }
 
+// All three variants share the niche in `Vec`'s capacity, so telling `Parsed`
+// from `Validated` costs no extra word over a plain `Result`.
 const _: () = assert!(
     std::mem::size_of::<ParseResult>()
         <= std::mem::size_of::<Result<Arc<ast::Document>, Vec<GraphQLError>>>()
@@ -1118,6 +1120,11 @@ impl ParseResult {
 
     /// Mutably borrow the parsed or validated document, or `None` for
     /// [`Self::Errors`].
+    ///
+    /// The variant is left unchanged: editing the document of a
+    /// [`Self::Validated`] result still skips built-in validation, so the
+    /// caller vouches for the edited document. Return
+    /// [`ParseResult::parsed`] instead to have it validated.
     #[inline]
     #[deny(clippy::wildcard_enum_match_arm)]
     pub const fn document_mut(&mut self) -> Option<&mut Arc<ast::Document>> {
@@ -1131,7 +1138,7 @@ impl ParseResult {
     /// [`Self::Validated`]).
     #[inline]
     #[deny(clippy::wildcard_enum_match_arm)]
-    pub fn errors_slice(&self) -> &[GraphQLError] {
+    pub const fn errors_slice(&self) -> &[GraphQLError] {
         match self {
             Self::Errors(errs) => errs.as_slice(),
             Self::Parsed(_) | Self::Validated(_) => &[],
@@ -1140,6 +1147,9 @@ impl ParseResult {
 
     /// Consume this parse result into `Ok(doc)` for [`Self::Parsed`] /
     /// [`Self::Validated`] or `Err(errors)` for [`Self::Errors`].
+    ///
+    /// This drops the [`Self::Parsed`] / [`Self::Validated`] distinction;
+    /// match on the enum to keep it.
     #[inline]
     #[deny(clippy::wildcard_enum_match_arm)]
     pub fn into_result(self) -> Result<Arc<ast::Document>, Vec<GraphQLError>> {
@@ -1332,14 +1342,17 @@ impl ParseValidationState {
                 *self = Self::Error;
             }
             ParseValidationAction::PreserveAttribution => {}
-            ParseValidationAction::AttributeToHook => {
-                if let ParseResult::Validated(doc) = result {
+            ParseValidationAction::AttributeToHook => match result {
+                ParseResult::Validated(doc) => {
                     *self = Self::Validated {
                         by: idx,
                         doc: Arc::downgrade(doc),
                     };
                 }
-            }
+                ParseResult::Parsed(_) | ParseResult::Errors(_) => {
+                    unreachable!("only a validated result attributes a hook")
+                }
+            },
         }
         debug_assert_eq!(self.phase(), next_phase);
     }
@@ -1640,80 +1653,50 @@ mod tests {
         assert_eq!(errors.into_result().unwrap_err().len(), 1);
     }
 
+    /// Pins all 12 `(ParseValidationPhase, ParseValidationEvent)` pairs of
+    /// `parse_validation_transition` against `ValidationTransition` in
+    /// `crates/artemis-core/spec/ParseValidation.tla`.
     #[test]
+    #[expect(clippy::match_same_arms)] // one row per row of the spec's table
     fn parse_validation_transition_agrees_with_spec_on_every_pair() {
         use ParseValidationAction as A;
         use ParseValidationEvent as E;
         use ParseValidationPhase as P;
 
-        let spec: &[(P, E, P, A)] = &[
-            (
-                P::Unvalidated,
-                E::Unvalidated,
-                P::Unvalidated,
-                A::ClearToUnvalidated,
-            ),
-            (
-                P::Unvalidated,
-                E::ValidatedSameDoc,
-                P::Validated,
-                A::AttributeToHook,
-            ),
-            (
-                P::Unvalidated,
-                E::ValidatedNewDoc,
-                P::Validated,
-                A::AttributeToHook,
-            ),
-            (P::Unvalidated, E::Error, P::Error, A::ClearToError),
-            (
-                P::Validated,
-                E::Unvalidated,
-                P::Unvalidated,
-                A::ClearToUnvalidated,
-            ),
-            (
-                P::Validated,
-                E::ValidatedSameDoc,
-                P::Validated,
-                A::PreserveAttribution,
-            ),
-            (
-                P::Validated,
-                E::ValidatedNewDoc,
-                P::Validated,
-                A::AttributeToHook,
-            ),
-            (P::Validated, E::Error, P::Error, A::ClearToError),
-            (
-                P::Error,
-                E::Unvalidated,
-                P::Unvalidated,
-                A::ClearToUnvalidated,
-            ),
-            (
-                P::Error,
-                E::ValidatedSameDoc,
-                P::Validated,
-                A::AttributeToHook,
-            ),
-            (
-                P::Error,
-                E::ValidatedNewDoc,
-                P::Validated,
-                A::AttributeToHook,
-            ),
-            (P::Error, E::Error, P::Error, A::ClearToError),
+        let all_phases = [P::Unvalidated, P::Validated, P::Error];
+        let all_events = [
+            E::Unvalidated,
+            E::ValidatedSameDoc,
+            E::ValidatedNewDoc,
+            E::Error,
         ];
 
-        assert_eq!(spec.len(), 3 * 4);
-        for &(phase, event, expected_phase, expected_action) in spec {
-            assert_eq!(
-                parse_validation_transition(phase, event),
-                (expected_phase, expected_action),
-                "mismatch for ({phase:?}, {event:?})"
-            );
+        let mut checked = 0usize;
+        for &phase in &all_phases {
+            for &event in &all_events {
+                let expected = match (phase, event) {
+                    (P::Unvalidated, E::Unvalidated) => (P::Unvalidated, A::ClearToUnvalidated),
+                    (P::Unvalidated, E::ValidatedSameDoc) => (P::Validated, A::AttributeToHook),
+                    (P::Unvalidated, E::ValidatedNewDoc) => (P::Validated, A::AttributeToHook),
+                    (P::Unvalidated, E::Error) => (P::Error, A::ClearToError),
+                    (P::Validated, E::Unvalidated) => (P::Unvalidated, A::ClearToUnvalidated),
+                    (P::Validated, E::ValidatedSameDoc) => (P::Validated, A::PreserveAttribution),
+                    (P::Validated, E::ValidatedNewDoc) => (P::Validated, A::AttributeToHook),
+                    (P::Validated, E::Error) => (P::Error, A::ClearToError),
+                    (P::Error, E::Unvalidated) => (P::Unvalidated, A::ClearToUnvalidated),
+                    (P::Error, E::ValidatedSameDoc) => (P::Validated, A::AttributeToHook),
+                    (P::Error, E::ValidatedNewDoc) => (P::Validated, A::AttributeToHook),
+                    (P::Error, E::Error) => (P::Error, A::ClearToError),
+                };
+                assert_eq!(
+                    parse_validation_transition(phase, event),
+                    expected,
+                    "mismatch for ({phase:?}, {event:?})"
+                );
+                checked += 1;
+            }
         }
+        assert_eq!(checked, 12);
     }
 
     #[test]
