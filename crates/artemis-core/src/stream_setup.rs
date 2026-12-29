@@ -14,7 +14,8 @@ use crate::executor::{
 use crate::incremental::{Analysis, StreamTimeout, response_stream};
 use crate::instrumentation::{
     ExecutionId, InstrumentationPhases, OwnedRequestHooks, PhaseMasks, RequestHookHandoff,
-    RequestHooks, RequestOutcome, RequestStates, resolved_operation_name, start_request_mut,
+    RequestHooks, RequestOutcome, RequestStates, narrow_started_masks, resolved_operation_name,
+    start_request_mut,
 };
 use crate::local_context::LocalContext;
 use crate::map::OrderedMap;
@@ -94,7 +95,6 @@ pub(crate) struct StartedRequest {
     pub(crate) states: RequestStates,
     pub(crate) masks: PhaseMasks,
     pub(crate) started: usize,
-    pub(crate) has_active_request: bool,
 }
 
 impl StartedRequest {
@@ -103,7 +103,10 @@ impl StartedRequest {
         schema: &'a Schema,
         request: &'a ExecutionRequest,
     ) -> Option<RequestHooks<'a>> {
-        self.has_active_request.then(|| {
+        // `masks` only keeps `REQUEST` while a started request hook is active
+        // (every one may have returned `RequestAction::Skip`).
+        let has_open_hooks = self.masks.active.contains(InstrumentationPhases::REQUEST);
+        has_open_hooks.then(|| {
             RequestHooks::new(
                 schema,
                 &request.data,
@@ -190,32 +193,22 @@ pub(crate) fn start_stream_request<'s>(
         0
     };
     let effective_masks = if has_request {
-        // Guard `filter_by_states` with `RequestHooks` because >64
-        // instrumentations re-query `Instrumentation::phases()`.
-        let guard = RequestHooks::new(
+        narrow_started_masks(
             schema,
             &request.data,
             &request.extensions,
             request.effective_instrumentations(),
             &states,
-            masks.request,
+            masks,
             started,
-        );
-        let filtered = masks.filter_by_states(request.effective_instrumentations(), &states);
-        let _handoff = guard.into_handoff();
-        filtered
+        )
     } else {
         masks
     };
-    let has_active_request = has_request
-        && effective_masks
-            .active
-            .contains(InstrumentationPhases::REQUEST);
     RequestStartOutcome::Started(StartedRequest {
         states,
         masks: effective_masks,
         started,
-        has_active_request,
     })
 }
 

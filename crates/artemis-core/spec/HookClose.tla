@@ -149,7 +149,8 @@ CheckFieldWrapper(panicked) == HandoffUserStep("CheckFieldWrapper", "Ready",    
 
 \* Atomic OwnedGuard -> StreamGuard transfer (`OwnedRequestHooks::into_parts`
 \* into `Subscription` / `SourceEventMapper`, or moving `OwnedRequestHooks` into
-\* `IncrementalStream` publisher).
+\* the `IncrementalStream` publisher, where the Rust guard is the same value and
+\* still closes through its `OwnedGuard` row).
 TransferToStream ==
     /\ status = "running" /\ phase = "Open" /\ owner = "OwnedGuard" /\ handoffStep = "Ready"
     /\ LET res == OwnerTransition(owner, "TransferToStream")

@@ -191,7 +191,9 @@ This directory holds TLA+ specifications for the explicit state machines in
   `close_transition` and `close_hooks` (`src/instrumentation/runners.rs`), and
   streaming handoffs go through `hook_owner_transition`, `RequestHookHandoff`,
   and `handoff_to_owned_hooks` (`src/stream_setup.rs`, `src/subscription.rs`,
-  `src/incremental/mod.rs`). `Transition(p, ev)` is `close_transition` (16
+  `src/incremental/mod.rs`). For `IncrementalStream`, `TransferToStream` moves
+  the same `OwnedRequestHooks` into the publisher, so the Rust guard keeps
+  closing as `OwnedGuard`. `Transition(p, ev)` is `close_transition` (16
   `(ClosePhase, CloseEvent)` pairs) and `OwnerTransition(o, ev)` is
   `hook_owner_transition` (12 `(HookOwnerPhase, HookOwnerEvent)` pairs, pinned
   by `instrumentation::runners::tests::hook_owner_transition_agrees_with_spec_on_every_pair`).

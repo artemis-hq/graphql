@@ -10,9 +10,9 @@ use super::{
     DynExecuteBase, DynFieldBase, ExecuteAction, ExecuteContext, ExecutionId, ExecutionInfo,
     FieldInstrumentationContext, FieldWrapContext, FnExecuteBase, FnSubscribeBase, Instrumentation,
     InstrumentationPhases, NextExecute, NextField, NextParse, NextSubscribe, NextValidate,
-    OwnedInstrumentations, ParseContext, ParseResult, ParseValidationState, RequestAction,
-    RequestContext, RequestEndContext, RequestOutcome, RequestRefOverrides, RequestStates,
-    SubscribeContext, ValidateContext, ValidateResult, next_slot_with_phase,
+    OwnedInstrumentations, ParseContext, ParseResult, ParseValidationState, PhaseMasks,
+    RequestAction, RequestContext, RequestEndContext, RequestOutcome, RequestRefOverrides,
+    RequestStates, SubscribeContext, ValidateContext, ValidateResult, next_slot_with_phase,
     slot_has_field_callbacks, slot_has_phase,
 };
 use crate::error::{PathSegment, SourceLocation};
@@ -115,12 +115,13 @@ pub(crate) enum HookClose {
     Cancelled,
 }
 
-/// Close each slot of `slots` (already filtered and in close order) once,
-/// driven by [`close_transition`] from `Open` with `event` (`Finish` or
-/// `Cancel`).
+/// Close each slot of `slots` (in close order) once, driven by
+/// [`close_transition`] from `Open` with `event` (`Finish` or `Cancel`).
 ///
-/// Each hook is called under `catch_unwind`: a panicking close hook does not
-/// leave the outer hooks unclosed or close a hook twice. The first panic is
+/// `close` runs under `catch_unwind`: a panicking close hook does not leave
+/// the outer hooks unclosed or close a hook twice. `slots` runs outside it, so
+/// `close` itself skips slots that are not open: past 64 instrumentations that
+/// check calls the user's `Instrumentation::phases()`. The first panic is
 /// resumed once every hook is closed. The caller disarms its own guard before
 /// calling this, so the guard's `Drop` never closes these slots again.
 pub(crate) fn close_hooks(
@@ -170,7 +171,8 @@ pub(crate) enum RequestClose<'a> {
 }
 
 /// Close the request hooks of slots `0..started` that `is_open` accepts, in
-/// reverse (onion) order, through [`close_hooks`].
+/// reverse (onion) order, through [`close_hooks`]. A panic in `is_open` counts
+/// as a panic of that slot's close hook.
 #[expect(clippy::too_many_arguments)]
 #[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) fn close_request_hooks(
@@ -193,27 +195,26 @@ pub(crate) fn close_request_hooks(
         }
         RequestClose::Cancel => (CloseEvent::Cancel, RequestOutcome::Cancelled, None),
     };
-    close_hooks(
-        event,
-        (0..started).rev().filter(|&i| is_open(i)),
-        |i, how| {
-            let outcome = match how {
-                HookClose::End => finish_outcome,
-                HookClose::Cancelled => RequestOutcome::Cancelled,
-            };
-            let ctx = RequestEndContext {
-                schema,
-                data,
-                extensions,
-                state: states.get(i),
-                outcome,
-            };
-            match how {
-                HookClose::End => instrumentations[i].on_request_end(&ctx, response.as_deref_mut()),
-                HookClose::Cancelled => instrumentations[i].on_request_cancelled(&ctx),
-            }
-        },
-    );
+    close_hooks(event, (0..started).rev(), |i, how| {
+        if !is_open(i) {
+            return;
+        }
+        let outcome = match how {
+            HookClose::End => finish_outcome,
+            HookClose::Cancelled => RequestOutcome::Cancelled,
+        };
+        let ctx = RequestEndContext {
+            schema,
+            data,
+            extensions,
+            state: states.get(i),
+            outcome,
+        };
+        match how {
+            HookClose::End => instrumentations[i].on_request_end(&ctx, response.as_deref_mut()),
+            HookClose::Cancelled => instrumentations[i].on_request_cancelled(&ctx),
+        }
+    });
 }
 
 /// Ownership phase of an open request-hook guard across the streaming handoff
@@ -231,8 +232,11 @@ pub(crate) enum HookOwnerPhase {
     /// `ExecutionRequest` fields, `BatchDispatcher::is_active` + drop,
     /// `Instrumentation::field_wrapper`, `StreamTimeoutHandoff` conversion).
     OwnedGuard,
-    /// The returned stream (`SourceEventMapper` / `Subscription` or
-    /// `IncrementalStream` publisher) owns the guard for the life of the stream.
+    /// The returned stream owns the guard for the life of the stream. For a
+    /// subscription that is `Subscription` (closed by `SourceEventMapper`, or
+    /// by its own `Drop`). An `IncrementalStream` publisher keeps the same
+    /// [`OwnedRequestHooks`] value, moved into its future, so that guard still
+    /// closes as [`Self::OwnedGuard`].
     StreamGuard,
     /// The open request hooks were closed (or none were open).
     Closed,
@@ -401,6 +405,36 @@ impl Drop for RequestHooks<'_> {
     fn drop(&mut self) {
         self.close(RequestClose::Cancel);
     }
+}
+
+/// Narrow `masks` to the slots left active by `on_request_start`, before the
+/// entry point arms the [`RequestHooks`] of its setup.
+///
+/// Past 64 instrumentations this calls `Instrumentation::phases()` again, so
+/// it runs under its own `RequestHooks`: a panic there cancels every started
+/// hook. The caller must run no user code between this call and arming its own
+/// guard over the same slots.
+pub(crate) fn narrow_started_masks(
+    schema: &Schema,
+    data: &RequestData,
+    extensions: &OrderedMap<String, Value>,
+    instrumentations: &[Arc<dyn Instrumentation>],
+    states: &RequestStates,
+    masks: PhaseMasks,
+    started: usize,
+) -> PhaseMasks {
+    let guard = RequestHooks::new(
+        schema,
+        data,
+        extensions,
+        instrumentations,
+        states,
+        masks.request,
+        started,
+    );
+    let narrowed = masks.filter_by_states(instrumentations, states);
+    std::mem::forget(guard);
+    narrowed
 }
 
 /// Owned request resources carried inside [`OwnedRequestHooks`].
@@ -945,23 +979,20 @@ impl<'a> ExecuteHooksRange<'a> {
         self.end_index = start;
         let (insts, states, mask) = (self.instrumentations, self.states, self.execute_mask);
         let info = &mut self.info;
-        close_hooks(
-            event,
-            (start..end).rev().filter(|&i| {
-                slot_has_phase(insts, states, mask, i, InstrumentationPhases::EXECUTE)
-            }),
-            |i, how| {
-                info.request_state = states.get(i);
-                match how {
-                    HookClose::End => {
-                        if let Some(resp) = response.as_deref_mut() {
-                            insts[i].on_execute_end(info, resp);
-                        }
+        close_hooks(event, (start..end).rev(), |i, how| {
+            if !slot_has_phase(insts, states, mask, i, InstrumentationPhases::EXECUTE) {
+                return;
+            }
+            info.request_state = states.get(i);
+            match how {
+                HookClose::End => {
+                    if let Some(resp) = response.as_deref_mut() {
+                        insts[i].on_execute_end(info, resp);
                     }
-                    HookClose::Cancelled => insts[i].on_execute_cancelled(info),
                 }
-            },
-        );
+                HookClose::Cancelled => insts[i].on_execute_cancelled(info),
+            }
+        });
     }
 }
 

@@ -91,9 +91,10 @@ use crate::executor::{
     execute_operation_with_phases, has_any_field_callbacks, has_any_field_wrapper, index_fragments,
 };
 use crate::instrumentation::{
-    ExecutionId, InstrumentationPhases, OwnedInstrumentations, OwnedRequestHooksParts, PhaseMasks,
-    RequestClose, RequestHookHandoff, RequestOutcome, RequestStates, SubscribeContext,
-    close_request_hooks, resolved_operation_name, run_subscribe_chain, slot_has_phase,
+    ExecutionId, HookOwnerAction, HookOwnerEvent, HookOwnerPhase, InstrumentationPhases,
+    OwnedInstrumentations, OwnedRequestHooksParts, PhaseMasks, RequestClose, RequestHookHandoff,
+    RequestOutcome, RequestStates, SubscribeContext, close_request_hooks, hook_owner_transition,
+    resolved_operation_name, run_subscribe_chain, slot_has_phase,
 };
 use crate::local_context::{LocalContext, LocalContextTree, ResolvedValue};
 use crate::map::OrderedMap;
@@ -913,13 +914,26 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
         self.close_request(RequestClose::Cancel);
     }
 
+    /// Close the open request hooks once, whichever of `finish_request`,
+    /// `cancel_request` and `Drop` comes first: the swap disarms the guard
+    /// before any hook runs (`spec/HookClose.tla`, `StreamGuard`).
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn close_request(&self, close: RequestClose<'_>) {
         let Some(sub_inst) = self.instrumentation.as_deref() else {
             return;
         };
         let started = sub_inst.request_open_started.swap(0, Ordering::AcqRel);
-        if started == 0 {
-            return;
+        let owner = if started == 0 {
+            HookOwnerPhase::Closed
+        } else {
+            HookOwnerPhase::StreamGuard
+        };
+        match hook_owner_transition(owner, HookOwnerEvent::Close).1 {
+            HookOwnerAction::CloseActiveGuard => {}
+            HookOwnerAction::Noop
+            | HookOwnerAction::ArmOwnedGuard
+            | HookOwnerAction::ArmStreamGuard
+            | HookOwnerAction::Invalid => return,
         }
         let insts = sub_inst.instrumentations.as_slice();
         close_request_hooks(
@@ -1175,10 +1189,11 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
 
 impl<S: Deref<Target = Schema>> Drop for Subscription<S> {
     fn drop(&mut self) {
-        // Defense-in-depth: `SourceEventMapper::drop` / `finish_request`
-        // normally closes request hooks first (`request_open_started` becomes
-        // 0), so this is a fast no-op unless `Subscription` is dropped before
-        // `SourceEventMapper` takes over.
+        // A no-op when `SourceEventMapper` already closed the request hooks
+        // (`request_open_started` is 0). It closes them when the mapper could
+        // not: the source's or in-flight execution's `Drop` panicked before
+        // `SourceEventMapper::drop` reached `cancel_request`, or the mapper
+        // was never built.
         self.cancel_request();
     }
 }
@@ -1418,7 +1433,10 @@ impl<S: Deref<Target = Schema>> Drop for SourceEventMapper<'_, S> {
         self.advance(SubscriptionEvent::Cancel, |s| match s {
             SubscriptionState::Completed => SubscriptionState::Completed,
             SubscriptionState::Errored => SubscriptionState::Errored,
-            _ => SubscriptionState::Cancelled,
+            SubscriptionState::Created { .. }
+            | SubscriptionState::Streaming { .. }
+            | SubscriptionState::Executing { .. }
+            | SubscriptionState::Cancelled => SubscriptionState::Cancelled,
         });
         self.runner.cancel_request();
     }
@@ -1941,6 +1959,10 @@ where
                 started.masks.request,
                 handoff,
             );
+            // Rebind `source` after `owned_hooks`: locals drop in reverse, so a
+            // panic below releases the source before `on_request_cancelled`
+            // runs, as `SourceEventMapper::drop` does.
+            let source = source;
             let RequestHandoffParts {
                 query,
                 operation_name,
@@ -2027,7 +2049,10 @@ where
                     },
                     active_started,
                 ) = owned_hooks.into_parts();
-                debug_assert!(!started.has_active_request || active_started > 0);
+                debug_assert_eq!(
+                    active_started > 0,
+                    effective.contains(InstrumentationPhases::REQUEST)
+                );
                 let instrumentation = needs_sub_inst.then(|| {
                     Box::new(SubInstrumentation {
                         instrumentations: owned_instrumentations,
