@@ -4,14 +4,16 @@
 \* (`src/derive/{simple_object,input_object,enumeration,scalar,union,interface,attrs}.rs`),
 \* and code-first `#[object]` (`src/code_first/object.rs`).
 \*
-\* Three disjoint tables (`table` selector):
+\* Four disjoint tables (`table` selector):
 \*   1. "outcome": one row per kind of item (`fn`, `method`, `derive`,
 \*      `object_method`) and set of independent problems (`argsSyntax`,
 \*      `argsKey`, `targetErr`, `needsType`, `paramErr`, `schemaErr`, `sdlErr`,
 \*      `planErr`) for each marker (`field`, `subscription`, `stream`).
 \*      All six derives (`SimpleObject`, `InputObject`, `Enum`, `Scalar`,
-\*      `Union`, `Interface`) are now unified in `src/derive/` and load/check
-\*      SDL consistently, emitting full fallback impls (including `Box<Self>`).
+\*      `Union`, `Interface`) are unified in `src/derive/` and load/check SDL
+\*      consistently, emitting full fallback impls (including `Box<Self>`).
+\*      `#[object]` likewise emits placeholder fallback trait impls on error
+\*      for every unambiguous container mode (`emit_object_fallback`).
 \*   2. "hint": `StreamHint`, a field resolver (no `stream`) returning
 \*      `impl Stream` (`decide_stream_hint`, `misplaced_stream`).
 \*   3. "derive_recovery": the unified-derive sub-lifecycles across all six
@@ -21,6 +23,14 @@
 \*      `field(...)`/`arg(...)` recovery & duplicate detection, `fallback()`
 \*      `Box<Self>` parity, and `#[graphql(unchecked)]` consistency across
 \*      `SimpleObject`/`InputObject`/`Union`/`Interface`.
+\*   4. "attr_slot": 3-state `AttrSlot<T>` (`Unset | Valid(T) | Invalid`,
+\*      `src/meta.rs`) used by derive `schema = ...` (`SchemaAttrState`),
+\*      `rename_all = ...` (derives + `#[object]`), and `Interface`
+\*      `field(...)`/`arg(...)` `ty` / `name` / `desc` (plus `#[object]` method
+\*      `ty`). Distinguishing `Invalid` from `Unset` prevents crate-schema
+\*      fallback on invalid explicit `schema`, detects duplicates after an
+\*      invalid first value without overwriting, and suppresses spurious
+\*      "requires `ty = ...`" diagnostics.
 EXTENDS FiniteSets
 
 Kinds == {"fn", "method", "derive", "object_method"}
@@ -28,24 +38,32 @@ Markers == {"field", "subscription", "stream"}
 Fields == {"unknown", "list", "subscriptionRoot", "single"}
 DeriveKinds == {"simple_object", "input_object", "union", "interface", "enum", "scalar"}
 BoxDerives == {"simple_object", "input_object", "union", "interface"}
+AttrDomains == {"schema", "rename_all", "interface_ty"}
+AttrEvents == {"none", "valid", "invalid"}
+AttrSlotStates == {"unset", "valid", "invalid"}
 
 VARIABLES
     table, kind, marker, argsSyntax, argsKey, targetErr, needsType, paramErr,
-    schemaErr, sdlErr, planErr, reported, stripped, implEmitted, streamed, hint,
+    schemaErr, sdlErr, planErr, containerErr, reported, stripped, implEmitted, streamed, hint,
     \* Table 3: unified derive recovery (`src/derive/*.rs`)
     dKind, dBadShape, dHasSer, dHasParse, dIsBuiltin, dNestedErr, dLaterAttrErr,
     dDupField, dDupArg, dHasSchema, dSchemaErr, dContainerSdlErr, dHasUnchecked,
-    dReported, dEmitsScalar, dSuccessHasBox, dFallbackHasBox, dUncheckedRequiresGraphQLType
+    dReported, dEmitsScalar, dSuccessHasBox, dFallbackHasBox, dUncheckedRequiresGraphQLType,
+    \* Table 4: 3-state `AttrSlot<T>` (`src/meta.rs`, `src/derive/*.rs`, `src/code_first/object.rs`)
+    aDomain, aFirst, aSecond, aCrateHasSchema,
+    aSlot, aDupReported, aFellBackToCrate, aLoadedExplicit, aMissingRequiredReported
 
 inputs == <<
     table, kind, marker, argsSyntax, argsKey, targetErr, needsType, paramErr,
-    schemaErr, sdlErr, planErr, streamed,
+    schemaErr, sdlErr, planErr, containerErr, streamed,
     dKind, dBadShape, dHasSer, dHasParse, dIsBuiltin, dNestedErr, dLaterAttrErr,
-    dDupField, dDupArg, dHasSchema, dSchemaErr, dContainerSdlErr, dHasUnchecked
+    dDupField, dDupArg, dHasSchema, dSchemaErr, dContainerSdlErr, dHasUnchecked,
+    aDomain, aFirst, aSecond, aCrateHasSchema
 >>
 vars == <<
     inputs, reported, stripped, implEmitted, hint,
-    dReported, dEmitsScalar, dSuccessHasBox, dFallbackHasBox, dUncheckedRequiresGraphQLType
+    dReported, dEmitsScalar, dSuccessHasBox, dFallbackHasBox, dUncheckedRequiresGraphQLType,
+    aSlot, aDupReported, aFellBackToCrate, aLoadedExplicit, aMissingRequiredReported
 >>
 
 If(c, x) == IF c THEN {x} ELSE {}
@@ -72,13 +90,18 @@ DeriveOutcome ==
     IN [reported |-> r, stripped |-> TRUE, implEmitted |-> TRUE]
 
 \* `object_method` (`src/code_first/object.rs`): drains all method-level
-\* macro attributes up front and strips parameter helpers on every path.
+\* macro attributes up front, strips parameter helpers on every path, and
+\* emits placeholder fallback trait impls (`emit_object_fallback`) on error.
+\* `containerErr` (`#[object(...)]` does not parse, its mode flags conflict, or
+\* the self type has no name) leaves the promised traits unknown, so methods are
+\* still checked but no fallback is guessed (`fallback_mode = None`).
 ObjectMethodOutcome ==
     [reported |-> If(argsSyntax \/ argsKey, "args")
                   \cup If(targetErr /\ ~argsSyntax /\ ~argsKey, "target")
                   \cup If(paramErr, "param")
-                  \cup If(TargetKnown /\ planErr, "plan"),
-     stripped |-> TRUE, implEmitted |-> TRUE]
+                  \cup If(TargetKnown /\ planErr, "plan")
+                  \cup If(containerErr, "container"),
+     stripped |-> TRUE, implEmitted |-> ~containerErr]
 
 Outcome == CASE kind = "fn" -> FnOutcome
              [] kind = "method" -> MethodOutcome
@@ -96,18 +119,6 @@ Hint == CASE streamed = "unknown" -> "either"
 \* ---------------------------------------------------------------------------
 \* Table 3: Unified derive recovery (`src/derive/*.rs`)
 \* ---------------------------------------------------------------------------
-\* - `scalar.rs`: no early return on `dBadShape`; `decide_scalar_coercer`
-\*   always checks pairing; `is_builtin_scalar` always rejects built-ins
-\*   regardless of `dHasSchema` or `dHasSer`; `load_schema_source` & `sdl_type`
-\*   always run.
-\* - `simple_object.rs` / `input_object.rs`: no early return on non-named
-\*   fields; `load_schema_source` & container `sdl_type` always run.
-\* - `interface.rs`: nested `field(...)`/`arg(...)` errors push to `Errors`
-\*   without aborting outer `#[graphql(...)]`; duplicate field/arg names are
-\*   rejected.
-\* - `attrs.rs`: `fallback()` emits `BoxFromValue`/`BoxIntoValue` matching
-\*   success impls; `#[graphql(unchecked)]` skips `GraphQLType`/`OutputType`
-\*   requirements across `SimpleObject`, `InputObject`, `Union`, and `Interface`.
 DeriveRecoveryReported ==
     If(dBadShape, "shape")
     \cup If(dKind = "scalar" /\ (dHasSer # dHasParse), "coercer")
@@ -119,15 +130,35 @@ DeriveRecoveryReported ==
     \cup If(dHasSchema /\ dSchemaErr, "schema")
     \cup If(dHasSchema /\ ~dSchemaErr /\ ~dIsBuiltin /\ dContainerSdlErr, "sdl")
 
+\* ---------------------------------------------------------------------------
+\* Table 4: 3-state `AttrSlot<T>` (`AttrSlot::transition`, `load_schema_source`)
+\* ---------------------------------------------------------------------------
+AttrSlotStep(st, ev) ==
+    IF ev = "none" THEN [slot |-> st, dup |-> FALSE]
+    ELSE IF st = "unset" THEN
+        IF ev = "valid" THEN [slot |-> "valid", dup |-> FALSE]
+        ELSE [slot |-> "invalid", dup |-> FALSE]
+    ELSE [slot |-> st, dup |-> TRUE]
+
+AttrSlotOut ==
+    LET s1 == AttrSlotStep("unset", aFirst)
+        s2 == AttrSlotStep(s1.slot, aSecond)
+    IN [slot |-> s2.slot,
+        dup |-> s1.dup \/ s2.dup,
+        fellBack |-> (table = "attr_slot" /\ aDomain = "schema" /\ s2.slot = "unset" /\ aCrateHasSchema),
+        loadedExplicit |-> (table = "attr_slot" /\ aDomain = "schema" /\ s2.slot = "valid"),
+        missingReq |-> (table = "attr_slot" /\ aDomain = "interface_ty" /\ s2.slot = "unset")]
+
 Init ==
-    /\ table \in {"outcome", "hint", "derive_recovery"}
+    /\ table \in {"outcome", "hint", "derive_recovery", "attr_slot"}
     /\ IF table = "outcome"
        THEN /\ kind \in Kinds /\ marker \in Markers
             /\ argsSyntax \in BOOLEAN /\ argsKey \in BOOLEAN /\ targetErr \in BOOLEAN
             /\ needsType \in BOOLEAN /\ paramErr \in BOOLEAN /\ schemaErr \in BOOLEAN
-            /\ sdlErr \in BOOLEAN /\ planErr \in BOOLEAN
+            /\ sdlErr \in BOOLEAN /\ planErr \in BOOLEAN /\ containerErr \in BOOLEAN
             /\ kind = "derive" => (~targetErr /\ ~needsType /\ marker = "field")
             /\ kind = "object_method" => (~schemaErr /\ ~sdlErr)
+            /\ containerErr => kind = "object_method"
             /\ argsSyntax => ~argsKey
             /\ planErr => (kind # "derive" /\ marker \in {"subscription", "stream"})
             /\ streamed = "unknown"
@@ -135,9 +166,11 @@ Init ==
        THEN /\ kind = "fn" /\ marker = "field" /\ streamed \in Fields
             /\ argsSyntax = FALSE /\ argsKey = FALSE /\ targetErr = FALSE /\ needsType = FALSE
             /\ paramErr = FALSE /\ schemaErr = FALSE /\ sdlErr = FALSE /\ planErr = FALSE
+            /\ containerErr = FALSE
        ELSE /\ kind = "derive" /\ marker = "field" /\ streamed = "unknown"
             /\ argsSyntax = FALSE /\ argsKey = FALSE /\ targetErr = FALSE /\ needsType = FALSE
             /\ paramErr = FALSE /\ schemaErr = FALSE /\ sdlErr = FALSE /\ planErr = FALSE
+            /\ containerErr = FALSE
     /\ reported = Outcome.reported /\ stripped = Outcome.stripped /\ implEmitted = Outcome.implEmitted
     /\ hint = IF table = "hint" THEN Hint ELSE "none"
 
@@ -155,7 +188,6 @@ Init ==
             /\ dSchemaErr \in BOOLEAN
             /\ dContainerSdlErr \in BOOLEAN
             /\ dHasUnchecked \in BOOLEAN
-            \* Scope derive-specific inputs to their derive kinds to keep table compact:
             /\ (dKind # "scalar") => (~dHasSer /\ ~dHasParse /\ ~dIsBuiltin)
             /\ (dKind # "interface") => (~dNestedErr /\ ~dLaterAttrErr /\ ~dDupField /\ ~dDupArg)
             /\ (dKind \in {"enum", "scalar"}) => ~dHasUnchecked
@@ -172,6 +204,20 @@ Init ==
     /\ dFallbackHasBox = (dKind \in BoxDerives)
     /\ dUncheckedRequiresGraphQLType = FALSE
 
+    /\ IF table = "attr_slot"
+       THEN /\ aDomain \in AttrDomains
+            /\ aFirst \in AttrEvents
+            /\ aSecond \in AttrEvents
+            /\ (aFirst = "none") => (aSecond = "none")
+            /\ aCrateHasSchema \in BOOLEAN
+            /\ (aDomain # "schema") => ~aCrateHasSchema
+       ELSE /\ aDomain = "schema" /\ aFirst = "none" /\ aSecond = "none" /\ aCrateHasSchema = FALSE
+    /\ aSlot = AttrSlotOut.slot
+    /\ aDupReported = AttrSlotOut.dup
+    /\ aFellBackToCrate = AttrSlotOut.fellBack
+    /\ aLoadedExplicit = AttrSlotOut.loadedExplicit
+    /\ aMissingRequiredReported = AttrSlotOut.missingReq
+
 Next == UNCHANGED vars
 Spec == Init /\ [][Next]_vars
 
@@ -179,8 +225,11 @@ Spec == Init /\ [][Next]_vars
 TypeOK ==
     /\ kind \in Kinds
     /\ dKind \in DeriveKinds
+    /\ aDomain \in AttrDomains
+    /\ aSlot \in AttrSlotStates
 
 Clean == ~argsSyntax /\ ~argsKey /\ ~targetErr /\ ~paramErr /\ ~schemaErr /\ ~sdlErr /\ ~planErr
+         /\ ~containerErr
 
 \* Table 1 rules
 ArgsReported == (argsSyntax \/ argsKey) => "args" \in reported
@@ -189,7 +238,9 @@ SchemaErrorsReported == schemaErr => "schema" \in reported
 PlanErrorsReported == (planErr /\ TargetKnown) => "plan" \in reported
 NoSpuriousTargetError == "target" \in reported => (targetErr /\ ~argsSyntax /\ ~argsKey)
 HelpersStripped == stripped
-ImplEmitted == implEmitted
+ContainerErrorsReported == containerErr => "container" \in reported
+ImplEmitted == ~containerErr => implEmitted
+ObjectFallbackIffContainerKnown == kind = "object_method" => (implEmitted = ~containerErr)
 CleanIsSilent == Clean => reported = {}
 
 \* Table 2 rules (StreamHint)
@@ -218,6 +269,16 @@ DeriveFallbackMatchesBoxImpls ==
 DeriveUncheckedDoesNotRequireGraphQLType ==
     (table = "derive_recovery" /\ dReported = {} /\ dHasUnchecked) => ~dUncheckedRequiresGraphQLType
 
+\* Table 4 rules (3-state AttrSlot)
+AttrSlotInvalidNeverFallsBackToCrate ==
+    (table = "attr_slot" /\ aDomain = "schema" /\ (aFirst = "invalid" \/ aSecond = "invalid")) => ~aFellBackToCrate
+AttrSlotDuplicateAlwaysReported ==
+    (table = "attr_slot" /\ aFirst # "none" /\ aSecond # "none") => aDupReported
+AttrSlotInvalidNotOverwritten ==
+    (table = "attr_slot" /\ aFirst = "invalid") => (aSlot = "invalid" /\ ~aLoadedExplicit)
+AttrSlotInterfaceInvalidTyNoSpuriousMissing ==
+    (table = "attr_slot" /\ aDomain = "interface_ty" /\ aFirst # "none") => ~aMissingRequiredReported
+
 \* Reachability probes (every probe must be REACHABLE)
 ProbeClean == ~(table = "outcome" /\ Clean /\ kind = "method")
 ProbeStreamClean == ~(table = "outcome" /\ Clean /\ marker = "stream" /\ kind = "method")
@@ -227,6 +288,7 @@ ProbeHintEither == hint # "either"
 ProbeSdlReported == ~(table = "outcome" /\ "sdl" \in reported /\ kind = "method")
 ProbeDeriveError == ~(table = "outcome" /\ kind = "derive" /\ "param" \in reported)
 ProbeObjectMethodError == ~(table = "outcome" /\ kind = "object_method" /\ "args" \in reported /\ "param" \in reported /\ stripped)
+ProbeObjectContainerError == ~(table = "outcome" /\ kind = "object_method" /\ {"container", "param"} \subseteq reported /\ ~implEmitted)
 ProbeTargetReported == ~(table = "outcome" /\ "target" \in reported /\ kind = "fn")
 ProbeDeriveScalarClean == ~(table = "derive_recovery" /\ dKind = "scalar" /\ dEmitsScalar)
 ProbeDeriveScalarBuiltinRejected == ~(table = "derive_recovery" /\ dKind = "scalar" /\ dIsBuiltin /\ "builtin" \in dReported)
@@ -235,4 +297,9 @@ ProbeDeriveInterfaceNestedAndLaterErr == ~(table = "derive_recovery" /\ dKind = 
 ProbeDeriveUnionUncheckedOk == ~(table = "derive_recovery" /\ dKind = "union" /\ dReported = {} /\ dHasUnchecked)
 ProbeDeriveInterfaceUncheckedOk == ~(table = "derive_recovery" /\ dKind = "interface" /\ dReported = {} /\ dHasUnchecked)
 ProbeDeriveFallbackBoxEmitted == ~(table = "derive_recovery" /\ dKind = "input_object" /\ dReported # {} /\ dFallbackHasBox)
+ProbeAttrSlotSchemaCrateDefault == ~(table = "attr_slot" /\ aDomain = "schema" /\ aFirst = "none" /\ aFellBackToCrate)
+ProbeAttrSlotSchemaInvalidNoFallback == ~(table = "attr_slot" /\ aDomain = "schema" /\ aFirst = "invalid" /\ aCrateHasSchema /\ ~aFellBackToCrate)
+ProbeAttrSlotSchemaInvalidThenValidDup == ~(table = "attr_slot" /\ aDomain = "schema" /\ aFirst = "invalid" /\ aSecond = "valid" /\ aDupReported /\ aSlot = "invalid")
+ProbeAttrSlotRenameInvalidThenValidDup == ~(table = "attr_slot" /\ aDomain = "rename_all" /\ aFirst = "invalid" /\ aSecond = "valid" /\ aDupReported /\ aSlot = "invalid")
+ProbeAttrSlotInterfaceTyInvalidNoMissing == ~(table = "attr_slot" /\ aDomain = "interface_ty" /\ aFirst = "invalid" /\ ~aMissingRequiredReported)
 =============================================================================

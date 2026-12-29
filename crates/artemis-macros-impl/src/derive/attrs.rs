@@ -1,8 +1,10 @@
 //! Shared `#[graphql(...)]` attribute parsing, fallback emission, and
 //! abstract-member helpers for the unified derives.
 
+use std::path::{Path, PathBuf};
+
 use proc_macro2::{Delimiter, Spacing, Span, TokenStream};
-use quote::{ToTokens, TokenStreamExt, quote};
+use quote::{ToTokens, quote};
 use syn::ext::IdentExt;
 use syn::meta::ParseNestedMeta;
 use syn::parse::ParseStream;
@@ -11,35 +13,17 @@ use syn::{Fields, Item, ItemEnum, LitStr, Token, Type, bracketed};
 
 use crate::diag::Errors;
 use crate::emit::{self, CratePath, lazy};
-use crate::meta::{MetaPath, push_syn_err};
+use crate::meta::{AttrEvent, AttrSlot, MetaPath, push_syn_err};
+pub(super) use crate::meta::{parse_until_comma, skip_meta_rest};
 use crate::names::did_you_mean;
 use crate::sdl::{Kind, Loaded, Schema, SchemaSource, TypeInfo};
+
+/// Explicit 3-state accumulator for `#[graphql(schema = ...)]`.
+pub(super) type SchemaAttrState = AttrSlot<SchemaSource>;
 
 // ---------------------------------------------------------------------------
 // Shared `#[graphql(...)]` parsing helpers for the unified derives
 // ---------------------------------------------------------------------------
-
-/// Consume any remaining value (`= ...`) or parenthesized list (`(...)`) on an
-/// unrecognized meta item so `parse_nested_meta` can keep scanning subsequent
-/// items without emitting a cascading syntax error.
-pub(super) fn skip_meta_rest(meta: &ParseNestedMeta<'_>) {
-    if meta.input.peek(Token![=]) {
-        if let Ok(val) = meta.value() {
-            let _: Result<TokenStream, _> = parse_until_comma(val);
-        }
-    } else if meta.input.peek(syn::token::Paren) {
-        let _ = meta.parse_nested_meta(|_| Ok(()));
-    }
-}
-
-pub(super) fn parse_until_comma(input: ParseStream<'_>) -> syn::Result<TokenStream> {
-    let mut out = TokenStream::new();
-    while !input.is_empty() && !input.peek(Token![,]) {
-        let tt: proc_macro2::TokenTree = input.parse()?;
-        out.append(tt);
-    }
-    Ok(out)
-}
 
 pub(super) fn parse_str_or_str_list(
     input: ParseStream<'_>,
@@ -61,12 +45,13 @@ pub(super) fn parse_str_or_str_list(
 pub(super) fn parse_schema_attr(
     meta: &ParseNestedMeta<'_>,
     errors: &mut Errors,
-) -> Option<SchemaSource> {
+) -> AttrEvent<SchemaSource> {
     let val = match meta.value() {
         Ok(v) => v,
         Err(e) => {
+            skip_meta_rest(meta);
             push_syn_err(errors, e);
-            return None;
+            return AttrEvent::Invalid;
         }
     };
     if let Ok((items, span, is_list)) = parse_str_or_str_list(val) {
@@ -76,11 +61,11 @@ pub(super) fn parse_schema_attr(
                 "`schema` takes a path or a list of paths (files or directories, \
                  relative to the crate's Cargo.toml), e.g. schema = \"schema/app.graphql\"",
             );
-            None
+            AttrEvent::Invalid
         } else if !is_list && items.len() == 1 {
-            Some(SchemaSource::ExplicitOne(items[0].value(), span))
+            AttrEvent::Valid(SchemaSource::ExplicitOne(items[0].value(), span))
         } else {
-            Some(SchemaSource::Explicit(
+            AttrEvent::Valid(SchemaSource::Explicit(
                 items.into_iter().map(|s| s.value()).collect(),
                 span,
             ))
@@ -93,8 +78,30 @@ pub(super) fn parse_schema_attr(
             "`schema` takes a path or a list of paths (files or directories, \
              relative to the crate's Cargo.toml), e.g. schema = \"schema/app.graphql\"",
         );
-        None
+        AttrEvent::Invalid
     }
+}
+
+/// Parse one `schema = ...` meta item into `slot`, reporting duplicates even
+/// when the first occurrence was invalid (without overwriting `Invalid` with a
+/// later valid value).
+pub(super) fn parse_schema_attr_into(
+    slot: &mut SchemaAttrState,
+    meta: &ParseNestedMeta<'_>,
+    errors: &mut Errors,
+) {
+    if !slot.is_unset() {
+        skip_meta_rest(meta);
+        slot.apply(
+            AttrEvent::Invalid,
+            meta.path.span(),
+            "`schema` is given twice",
+            errors,
+        );
+        return;
+    }
+    let event = parse_schema_attr(meta, errors);
+    slot.apply(event, meta.path.span(), "`schema` is given twice", errors);
 }
 
 pub(super) fn parse_resolvers_attr(
@@ -105,6 +112,7 @@ pub(super) fn parse_resolvers_attr(
     let val = match meta.value() {
         Ok(v) => v,
         Err(e) => {
+            skip_meta_rest(meta);
             push_syn_err(errors, e);
             return;
         }
@@ -229,12 +237,30 @@ pub(super) fn extract_crate_override(attrs: &[syn::Attribute]) -> Option<Type> {
 }
 
 pub(super) fn load_schema_source(
-    schema_source: Option<SchemaSource>,
+    schema_source: SchemaAttrState,
     default_span: Span,
     errors: &mut Errors,
 ) -> Loaded {
-    let source = schema_source.unwrap_or(SchemaSource::Crate(default_span));
-    errors.take(source.load()).unwrap_or_default()
+    let manifest_dir = std::env::var_os("CARGO_MANIFEST_DIR").map(PathBuf::from);
+    load_schema_source_from(schema_source, default_span, manifest_dir.as_deref(), errors)
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+pub(super) fn load_schema_source_from(
+    schema_source: SchemaAttrState,
+    default_span: Span,
+    manifest_dir: Option<&Path>,
+    errors: &mut Errors,
+) -> Loaded {
+    match schema_source {
+        AttrSlot::Unset => errors
+            .take(SchemaSource::Crate(default_span).load_from(manifest_dir))
+            .unwrap_or_default(),
+        AttrSlot::Valid(source) => errors
+            .take(source.load_from(manifest_dir))
+            .unwrap_or_default(),
+        AttrSlot::Invalid => Loaded::default(),
+    }
 }
 
 /// The SDL type a derive targets, if the schema is known and it exists

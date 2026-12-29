@@ -17,8 +17,8 @@ use crate::check;
 use crate::diag::Errors;
 use crate::emit::{self, CratePath, lazy};
 use crate::meta::{
-    ArgDefault, DirectiveMask, Directives, MetaPath, emit_implements_calls, emit_opt_desc,
-    emit_type_fn, extract_doc_comment, push_syn_err,
+    ArgDefault, AttrSlot, DirectiveMask, Directives, MetaPath, emit_implements_calls,
+    emit_opt_desc, emit_type_fn, extract_doc_comment, parse_lit_type, push_syn_err,
 };
 use crate::names::did_you_mean;
 use crate::sdl::{Kind, Schema, TypeInfo};
@@ -43,63 +43,65 @@ struct InterfaceField {
     ty: Type,
     desc: Option<String>,
     args: Vec<InterfaceArg>,
+    /// An `arg(...)` was rejected and is absent from `args`, so a required SDL
+    /// argument not found there may be the rejected one.
+    has_rejected_arg: bool,
     directives: Directives,
 }
 
 /// Parse common `name`, `ty`, and `desc` entries inside `field(...)` or
-/// `arg(...)` nested meta. Returns `Ok(true)` if handled.
+/// `arg(...)` nested meta. Returns `true` if handled.
 fn parse_name_ty_desc(
     nested: &ParseNestedMeta<'_>,
-    name: &mut Option<LitStr>,
-    ty: &mut Option<Type>,
-    desc: &mut Option<String>,
+    name: &mut AttrSlot<LitStr>,
+    ty: &mut AttrSlot<Type>,
+    desc: &mut AttrSlot<String>,
     errors: &mut Errors,
-) -> syn::Result<bool> {
+) -> bool {
     if nested.path.is_ident("name") {
-        let s: LitStr = nested.value()?.parse()?;
-        if name.is_some() {
-            errors.spanned(&nested.path, "`name` cannot be specified more than once");
-        } else {
-            *name = Some(s);
-        }
-        Ok(true)
+        name.parse_lit(
+            nested,
+            "`name` cannot be specified more than once",
+            errors,
+            |s, _| Some(s),
+        );
+        true
     } else if nested.path.is_ident("ty") {
-        let s: LitStr = nested.value()?.parse()?;
-        if ty.is_some() {
-            errors.spanned(&nested.path, "`ty` cannot be specified more than once");
-        } else {
-            match s.parse() {
-                Ok(parsed) => *ty = Some(parsed),
-                Err(e) => push_syn_err(errors, e),
-            }
-        }
-        Ok(true)
+        ty.parse_lit(
+            nested,
+            "`ty` cannot be specified more than once",
+            errors,
+            |s, errors| parse_lit_type(&s, errors),
+        );
+        true
     } else if nested.path.is_ident("desc") {
-        let s: LitStr = nested.value()?.parse()?;
-        if desc.is_some() {
-            errors.spanned(&nested.path, "`desc` cannot be specified more than once");
-        } else {
-            *desc = Some(s.value());
-        }
-        Ok(true)
+        desc.parse_lit(
+            nested,
+            "`desc` cannot be specified more than once",
+            errors,
+            |s, _| Some(s.value()),
+        );
+        true
     } else {
-        Ok(false)
+        false
     }
 }
 
+/// Parse one `arg(...)` into `f_args`. Returns `false` if its name or type is
+/// missing or invalid (already reported), so it could not be added.
 fn parse_interface_arg(
     nested: &ParseNestedMeta<'_>,
     f_args: &mut Vec<InterfaceArg>,
     errors: &mut Errors,
-) {
-    let mut a_name: Option<LitStr> = None;
-    let mut a_ty: Option<Type> = None;
-    let mut a_desc: Option<String> = None;
+) -> bool {
+    let mut a_name: AttrSlot<LitStr> = AttrSlot::Unset;
+    let mut a_ty: AttrSlot<Type> = AttrSlot::Unset;
+    let mut a_desc: AttrSlot<String> = AttrSlot::Unset;
     let mut a_default: Option<ArgDefault> = None;
     let mut a_dirs = Directives::default();
 
     if let Err(e) = nested.parse_nested_meta(|am| {
-        if parse_name_ty_desc(&am, &mut a_name, &mut a_ty, &mut a_desc, errors)? {
+        if parse_name_ty_desc(&am, &mut a_name, &mut a_ty, &mut a_desc, errors) {
             Ok(())
         } else if am.path.is_ident("default") {
             let expr: Expr = am.value()?.parse()?;
@@ -124,13 +126,13 @@ fn parse_interface_arg(
         push_syn_err(errors, e);
     }
 
-    if a_name.is_none() {
+    if a_name.is_unset() {
         errors.spanned(&nested.path, "`arg(...)` requires `name = \"...\"`");
     }
-    if a_ty.is_none() {
+    if a_ty.is_unset() {
         errors.spanned(&nested.path, "`arg(...)` requires `ty = \"...\"`");
     }
-    if let (Some(a_name), Some(a_ty)) = (a_name, a_ty) {
+    if let (AttrSlot::Valid(a_name), AttrSlot::Valid(a_ty)) = (a_name, a_ty) {
         let name = a_name.value();
         if f_args.iter().any(|prev| prev.name == name) {
             errors.at(
@@ -142,11 +144,14 @@ fn parse_interface_arg(
                 name_span: a_name.span(),
                 name,
                 ty: a_ty,
-                desc: a_desc,
+                desc: a_desc.take_valid(),
                 default: a_default,
                 directives: a_dirs,
             });
         }
+        true
+    } else {
+        false
     }
 }
 
@@ -155,17 +160,18 @@ fn parse_interface_field(
     iface_fields: &mut Vec<InterfaceField>,
     errors: &mut Errors,
 ) {
-    let mut f_name: Option<LitStr> = None;
-    let mut f_ty: Option<Type> = None;
-    let mut f_desc: Option<String> = None;
+    let mut f_name: AttrSlot<LitStr> = AttrSlot::Unset;
+    let mut f_ty: AttrSlot<Type> = AttrSlot::Unset;
+    let mut f_desc: AttrSlot<String> = AttrSlot::Unset;
     let mut f_args: Vec<InterfaceArg> = Vec::new();
+    let mut has_rejected_arg = false;
     let mut f_dirs = Directives::default();
 
     if let Err(e) = meta.parse_nested_meta(|nested| {
-        if parse_name_ty_desc(&nested, &mut f_name, &mut f_ty, &mut f_desc, errors)? {
+        if parse_name_ty_desc(&nested, &mut f_name, &mut f_ty, &mut f_desc, errors) {
             Ok(())
         } else if nested.path.is_ident("arg") {
-            parse_interface_arg(&nested, &mut f_args, errors);
+            has_rejected_arg |= !parse_interface_arg(&nested, &mut f_args, errors);
             Ok(())
         } else if f_dirs.try_parse_meta_masked(&nested, DirectiveMask::FIELD)? {
             Ok(())
@@ -178,13 +184,13 @@ fn parse_interface_field(
         push_syn_err(errors, e);
     }
 
-    if f_name.is_none() {
+    if f_name.is_unset() {
         errors.spanned(&meta.path, "`field(...)` requires `name = \"...\"`");
     }
-    if f_ty.is_none() {
+    if f_ty.is_unset() {
         errors.spanned(&meta.path, "`field(...)` requires `ty = \"...\"`");
     }
-    if let (Some(f_name), Some(f_ty)) = (f_name, f_ty) {
+    if let (AttrSlot::Valid(f_name), AttrSlot::Valid(f_ty)) = (f_name, f_ty) {
         let name = f_name.value();
         if iface_fields.iter().any(|prev| prev.name == name) {
             errors.at(
@@ -196,8 +202,9 @@ fn parse_interface_field(
                 name_span: f_name.span(),
                 name,
                 ty: f_ty,
-                desc: f_desc,
+                desc: f_desc.take_valid(),
                 args: f_args,
+                has_rejected_arg,
                 directives: f_dirs,
             });
         }
@@ -283,6 +290,9 @@ fn check_interface_fields_sdl(
                 }
             }
         }
+        if f.has_rejected_arg {
+            continue;
+        }
         for sdl_arg in sdl_field.args.iter().filter(|a| a.is_required()) {
             if !f.args.iter().any(|a| a.name == sdl_arg.name) {
                 errors.at(
@@ -329,7 +339,7 @@ pub(crate) fn interface(item: TokenStream) -> TokenStream {
     );
 
     let (type_name, name_span) = container.resolve_name(&e.ident);
-    let schema_source = container.schema_source.take();
+    let schema_source = std::mem::take(&mut container.schema_source);
     let krate = container.krate();
     let container_desc = extract_doc_comment(&e.attrs);
     let members = parse_member_variants(&e, "Interface", &mut errors);

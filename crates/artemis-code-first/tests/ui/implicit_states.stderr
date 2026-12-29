@@ -141,3 +141,39 @@ error: `default` and `default_sdl` cannot be combined; keep one
     |
 143 |     arg(name = "x", ty = "i64", default = 1, default_sdl = "2")
     |                                              ^^^^^^^^^^^
+
+error: arguments are converted into owned values; take `String`
+   --> tests/ui/implicit_states.rs:175:28
+    |
+175 |     fn shifted(&self, bad: &String, #[data] #[graphql(default = 1)] db: &Db) -> i64 {
+    |                            ^^^^^^^
+
+error: `#[graphql(...)]` on a parameter only applies to GraphQL arguments
+   --> tests/ui/implicit_states.rs:175:45
+    |
+175 |     fn shifted(&self, bad: &String, #[data] #[graphql(default = 1)] db: &Db) -> i64 {
+    |                                             ^
+
+error: arguments are converted into owned values; take `String`
+   --> tests/ui/implicit_states.rs:185:20
+    |
+185 |     fn broken(bad: &String) -> i64 {
+    |                    ^^^^^^^
+
+error: arguments are converted into owned values; take `String`
+   --> tests/ui/implicit_states.rs:195:20
+    |
+195 |     fn broken(bad: &String) -> i64 {
+    |                    ^^^^^^^
+
+error: arguments are converted into owned values; take `String`
+   --> tests/ui/implicit_states.rs:205:20
+    |
+205 |     fn broken(bad: &String) -> impl Stream<Item = i64> + Send + 'static {
+    |                    ^^^^^^^
+
+error: expected one of: `for`, parentheses, `fn`, `unsafe`, `extern`, identifier, `::`, `<`, `dyn`, square brackets, `*`, `&`, `!`, `impl`, `_`, lifetime
+   --> tests/ui/implicit_states.rs:214:35
+    |
+214 | #[graphql(field(name = "id", ty = "123 not a type"))]
+    |                                   ^^^^^^^^^^^^^^^^

@@ -119,7 +119,7 @@ pub(crate) fn simple_object(item: TokenStream) -> TokenStream {
     });
 
     let (type_name, name_span) = container.resolve_name(&s.ident);
-    let schema_source = container.schema_source.take();
+    let schema_source = std::mem::take(&mut container.schema_source);
     let krate = container.krate();
     let container_desc = extract_doc_comment(&s.attrs);
 

@@ -65,8 +65,9 @@ lookups.
   real `parse`), and `func::tests::receiver_decision_table_agrees_with_the_model`
   (all 72 receiver rows through both `decide_receiver` and `func::parse`).
 - [`ObjectAttrs.tla`](ObjectAttrs.tla): `#[object]` container & method
-  attribute classification (`decide_container`, `decide_method`,
-  `prepare_method` in `src/code_first/object.rs`), 3-way `Receiver`
+  attribute classification (`ContainerMode`, `ModeFlag`, `decide_container`,
+  `decide_method`, `prepare_method`, and `ParamMetaTable` indexed by
+  `Param::input_idx` in `src/code_first/object.rs`), 3-way `Receiver`
   consistency (`needs_arc_this` vs `emit_closure_arg`), mutually exclusive
   `ArgDefault` (`default` vs `default_sdl` in `src/meta.rs`,
   `src/code_first/object.rs`, `src/derive/interface.rs`), `InputObject`
@@ -74,26 +75,33 @@ lookups.
   key-span tracking in `src/derive/input_object.rs`), and internal
   deprecation tracking in `Directives::add_rust_deprecated` + site-specific
   `DirectiveMask` (`OBJECT`, `SUBSCRIPTION`, `FIELD`, `INPUT_VALUE`, `UNION`,
-  `INTERFACE`). Rules: `desc` is never silently dropped on `complex`/`extends`
-  (`DescNotSilentlyDropped`), `#[object(subscription)]` rejects `implements`,
-  `#[entity]`, and federation entity directives (`SubscriptionRejectsEntity`,
-  `SubscriptionRejectsImplements`, `SubscriptionRejectsDisallowedDir`),
-  duplicate keys and invalid directives are rejected
-  (`NoDuplicateContainerKey`, `NoInvalidContainerDirective`), every helper
-  attribute is stripped on all paths (`AllHelpersStripped`), `local_errors`
-  are never dropped on `skip` (`LocalErrorsNotDropped`), `stream` on a
-  subscription is rejected rather than silently dropped
-  (`StreamNotSilentlyDropped`), `Arc::clone(&__artemis_this)` is never emitted
-  without a binding (`ArcCloneHasBinding`, `ComplexNeverSelfArc`,
-  `ComplexEntityNoSelf`, `ParentOnlyOnComplexField`), `default` and
-  `default_sdl` are mutually exclusive (`DefaultAndDefaultSdlMutuallyExclusive`,
+  `INTERFACE`). Rules: conflicting `#[object]` mode flags transition to
+  order-independent `ContainerMode::Conflict` without mode-specific secondary
+  errors (`ContainerModeOrderIndependent`), `desc` is never silently dropped
+  on `complex`/`extends` (`DescNotSilentlyDropped`), `#[object(subscription)]`
+  rejects `implements`, `#[entity]`, and federation entity directives
+  (`SubscriptionRejectsEntity`, `SubscriptionRejectsImplements`,
+  `SubscriptionRejectsDisallowedDir`), duplicate keys and invalid directives
+  are rejected (`NoDuplicateContainerKey`, `NoInvalidContainerDirective`),
+  every helper attribute is stripped on all paths (`AllHelpersStripped`),
+  `local_errors` are never dropped on `skip` (`LocalErrorsNotDropped`),
+  `stream` on a subscription is rejected rather than silently dropped
+  (`StreamNotSilentlyDropped`), `ParamMetaTable` indexes by `Param::input_idx`
+  so leading `&self` or dropped invalid parameters never shift or drop
+  parameter `#[graphql(...)]` diagnostics (`ParamMetaExactAttribution`),
+  `Arc::clone(&__artemis_this)` is never emitted without a binding
+  (`ArcCloneHasBinding`, `ComplexNeverSelfArc`, `ComplexEntityNoSelf`,
+  `ParentOnlyOnComplexField`), `default` and `default_sdl` are mutually
+  exclusive (`DefaultAndDefaultSdlMutuallyExclusive`,
   `InputDefaultMutuallyExclusive`), `InputObject` runtime and SDL defaults
   never diverge (`InputRuntimeAndSdlDefaultsAgree`), `skip` + `default`
   reports on the `default` key span (`InputSkipRejectsDefaultOnKeySpan`),
   and at most one `@deprecated` directive is added (`AtMostOneDeprecation`).
   Pinned by `derive::tests::input_object_field_default_table_agrees_with_model`
-  (32 rows) and `func::tests::receiver_decision_table_agrees_with_the_model`
-  (72 rows), alongside `code_first::object::tests`, `meta::tests`, and
+  (32 rows), `code_first::object::tests::container_mode_table_agrees_with_model`
+  (80 rows + flag commutativity), and
+  `func::tests::receiver_decision_table_agrees_with_the_model` (72 rows),
+  alongside `code_first::object::tests`, `meta::tests`, and
   `crates/artemis-code-first/tests/ui/implicit_states.rs`.
 - [`SchemaIndex.tla`](SchemaIndex.tla): root-operation resolution during
   `SchemaIndex` construction (`RootState`, `RootEvent`, `RootSlot`,
@@ -173,7 +181,11 @@ lookups.
   not parse, the emitted item has no parameter attributes left, and the
   `register_*` function / `Registration` impl / (placeholder) `FromValue`
   and `IntoValue` (including `Box<Self>`) impls are always emitted, so the
-  macro's errors are the only ones. A second table, `StreamHint`, is the
+  macro's errors are the only ones. The one exception is an `#[object]` whose
+  container is itself wrong (`containerErr`: arguments that do not parse,
+  conflicting mode flags, or an unnamed self type): the promised traits are
+  unknown, so no placeholder is guessed (`ContainerErrorsReported`,
+  `ObjectFallbackIffContainerKnown`). A second table, `StreamHint`, is the
   diagnostic of a field resolver (no `stream`) returning `impl Stream`
   (PR #37's M-1, `decide_stream_hint` in `src/item/`), by what its field
   is: a list field is told to add `stream`, a field of the subscription
@@ -195,10 +207,21 @@ lookups.
   `DeriveInterfaceDuplicatesRejected`), `fallback()` `Box<Self>` parity
   (`DeriveFallbackMatchesBoxImpls`), and `#[graphql(unchecked)]` consistency
   across `SimpleObject`, `InputObject`, `Union`, and `Interface`
-  (`DeriveUncheckedDoesNotRequireGraphQLType`). Pinned by
+  (`DeriveUncheckedDoesNotRequireGraphQLType`). A fourth table, `attr_slot`,
+  models the 3-state `AttrSlot<T>` (`Unset | Valid(T) | Invalid`,
+  `src/meta.rs`) used by derive `schema = ...` (`SchemaAttrState`),
+  `rename_all = ...` (derives and `#[object]`), and `Interface` `field(...)` /
+  `arg(...)` `ty` / `name` / `desc` (plus `#[object]` method `ty`): invalid
+  explicit `schema` never falls back to `[package.metadata.artemis]`
+  (`AttrSlotInvalidNeverFallsBackToCrate`), duplicate keys after an invalid
+  first occurrence are always reported without overwriting
+  (`AttrSlotDuplicateAlwaysReported`, `AttrSlotInvalidNotOverwritten`), and
+  syntactically invalid `ty = "..."` never emits a spurious `requires ty`
+  error (`AttrSlotInterfaceInvalidTyNoSpuriousMissing`). Pinned by
+  `meta::tests::attr_slot_transition_table_agrees_with_model` (6 rows),
   `derive::tests::scalar_expansion_table_agrees_with_model` (32 rows),
   `derive::tests::interface_meta_recovery_table_agrees_with_model` (16 rows),
-  and the unit tests in `derive::tests`.
+  and the unit tests in `derive::tests` and `code_first::object::tests`.
 - [`InputFields.tla`](InputFields.tla): `check::input`, whether a Rust
   type can receive an argument or input field, against what reaches it at
   run time (after artemis-core's coercion fills SDL defaults). Unchanged;
@@ -237,9 +260,9 @@ be listed: each proves the model reaches that situation (all probes in
 each `.cfg` must appear). Any other name is a bug in the code or in the
 model; drop the `grep` to see its shortest counterexample. A temporal
 violation prints `Temporal property ... was violated`. Sizes: AttrArgs
-3,224 rows, Params 248,904, ObjectAttrs 3,129, SchemaIndex 14,454 states,
+3,224 rows, Params 248,904, ObjectAttrs 3,641, SchemaIndex 14,454 states,
 SchemaSource 6,611 states (3 edits), MacroSdlCache 42,635 states (2 workers,
-2 edits, 3 calls), Expansion 1,562, InputFields 16, EntityJoin 416; each runs
+2 edits, 3 calls), Expansion 1,710, InputFields 16, EntityJoin 416; each runs
 in seconds.
 
 ## Rerun when
@@ -255,9 +278,10 @@ in seconds.
   generated closure (`body`, `entity_loader_closure`) changes which roles it
   passes or how it passes the context or representation; `Ctx` or
   `Representation` become `Copy` (or `EntityCtx` stops being).
-- `ObjectAttrs.tla`: `decide_container`, `decide_method`, `prepare_method`
-  (`src/code_first/object.rs`), `ArgDefault`, `DirectiveMask`, or
-  `Directives::add_rust_deprecated` (`src/meta.rs`), `FieldDefault`
+- `ObjectAttrs.tla`: `ContainerMode`, `decide_container`, `decide_method`,
+  `prepare_method`, `ParamMetaTable` (`src/code_first/object.rs`),
+  `ArgDefault`, `DirectiveMask`, or `Directives::add_rust_deprecated`
+  (`src/meta.rs`), `FieldDefault`
   (`src/derive/input_object.rs`), or `Union` / `Interface`
   (`src/derive/{union,interface}.rs`) change.
 - `SchemaIndex.tla`: `RootState`, `RootEvent`, `RootSlot`, `ResolvedRoot`,
@@ -273,8 +297,10 @@ in seconds.
   `lock_cache`, `crate_schema_with`, or `load_cached_with` (`src/sdl.rs`)
   change.
 - `Expansion.tla`: `function` / `resolvers` / `plan_registration`
-  (`src/item/`), `decide_stream_hint` / `misplaced_stream`, or any unified
-  derive (`src/derive/{simple_object,input_object,enumeration,scalar,union,interface,attrs}.rs`)
+  (`src/item/`), `decide_stream_hint` / `misplaced_stream`, `AttrSlot`
+  (`src/meta.rs`), `emit_object_fallback` (`src/code_first/object.rs`), or
+  any unified derive
+  (`src/derive/{simple_object,input_object,enumeration,scalar,union,interface,attrs}.rs`)
   changes how errors short-circuit, emit fallbacks, or handle `unchecked`.
 - `InputFields.tla`: `check::input` or `input_field` /
   `input_field_or_else` / `FromValue::absent` change, or artemis-core's
