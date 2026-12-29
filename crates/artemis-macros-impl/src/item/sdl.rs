@@ -9,7 +9,7 @@ use crate::diag::Errors;
 use crate::emit::CratePath;
 use crate::func::{self, Func, Role, Site};
 use crate::names::did_you_mean;
-use crate::sdl::{FieldInfo, Kind, Root, Schema, TypeInfo};
+use crate::sdl::{FieldInfo, Kind, ResolvedRoot, Root, Schema, TypeInfo};
 use crate::types::{Shape, unwrap_named};
 
 use super::{EntityMode, Marker, Target, UncheckedInfo, root_type};
@@ -23,8 +23,66 @@ pub(super) struct SdlCheck<'a> {
     pub(super) asserts: &'a mut TokenStream,
 }
 
+/// Resolve a root-operation field (`#[query]`, `#[mutation]`, `#[subscription]`)
+/// against `index`, emitting spanned diagnostics for unset, undefined, or
+/// non-object root types without panicking.
+#[deny(clippy::wildcard_enum_match_arm)]
+fn resolve_root_field<'a>(
+    root: Root,
+    field: &str,
+    span: Span,
+    index: &'a crate::sdl::SchemaIndex,
+    errors: &mut Errors,
+) -> Option<&'a FieldInfo> {
+    match index.resolve_root(root) {
+        ResolvedRoot::Unset => {
+            errors.at(span, format!("the schema has no {} type", root.keyword()));
+            None
+        }
+        ResolvedRoot::Missing(root_name) => {
+            errors.at(
+                span,
+                format!(
+                    "the schema's {} root type `{root_name}` is not defined in the schema{}",
+                    root.keyword(),
+                    did_you_mean(root_name, index.type_names())
+                ),
+            );
+            None
+        }
+        ResolvedRoot::NotObject {
+            name: root_name,
+            kind,
+        } => {
+            errors.at(
+                span,
+                format!(
+                    "the schema's {} root type `{root_name}` is {}, not an object type",
+                    root.keyword(),
+                    kind.describe()
+                ),
+            );
+            None
+        }
+        ResolvedRoot::Valid(root_name, info) => {
+            let found = info.field(field);
+            if found.is_none() {
+                errors.at(
+                    span,
+                    format!(
+                        "`{root_name}` has no field `{field}`{}",
+                        did_you_mean(field, info.fields.iter().map(|f| f.name.as_str()))
+                    ),
+                );
+            }
+            found
+        }
+    }
+}
+
 /// Resolve `target` to its [`FieldInfo`] in `schema`, reporting missing root,
 /// missing type, non-object type, subscription-root misuse, or missing field.
+#[deny(clippy::wildcard_enum_match_arm)]
 fn resolve_sdl_field<'a>(
     target: &Target,
     schema: &'a Schema,
@@ -34,24 +92,7 @@ fn resolve_sdl_field<'a>(
     match target {
         Target::Root {
             root, field, span, ..
-        } => {
-            let Some(root_name) = index.root(*root) else {
-                errors.at(*span, format!("the schema has no {} type", root.keyword()));
-                return None;
-            };
-            let info = index.get(root_name).expect("root type is indexed");
-            let found = info.field(field);
-            if found.is_none() {
-                errors.at(
-                    *span,
-                    format!(
-                        "`{root_name}` has no field `{field}`{}",
-                        did_you_mean(field, info.fields.iter().map(|f| f.name.as_str()))
-                    ),
-                );
-            }
-            found
-        }
+        } => resolve_root_field(*root, field, *span, index, errors),
         Target::Field {
             ty,
             ty_span,
@@ -678,5 +719,162 @@ impl<'a> CoordIndex<'a> {
             }
             slot = (slot + 1) & mask;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sdl::SchemaIndex;
+    use std::sync::Arc;
+
+    fn schema_from(sdl: &str) -> Schema {
+        Schema {
+            index: Arc::new(SchemaIndex::parse(&[("test.graphql", sdl)]).unwrap()),
+            files: Arc::new(Vec::new()),
+        }
+    }
+
+    fn errors_text(errors: &Errors) -> String {
+        let mut out = TokenStream::new();
+        errors.emit(&mut out);
+        out.to_string()
+    }
+
+    /// Bug 1: `schema { query: MissingQuery }` previously panicked in
+    /// `resolve_sdl_field` on `.expect("root type is indexed")`.
+    #[test]
+    fn resolve_sdl_field_missing_explicit_root_reports_error_without_panic() {
+        let schema = schema_from("schema { query: MissingQuery }");
+        let target = Target::Root {
+            root: Root::Query,
+            field: "hello".to_owned(),
+            span: Span::call_site(),
+            stream: None,
+        };
+        let mut errors = Errors::default();
+        assert!(resolve_sdl_field(&target, &schema, &mut errors).is_none());
+        let msg = errors_text(&errors);
+        assert!(
+            msg.contains("MissingQuery") && msg.contains("not defined"),
+            "unexpected diagnostic: {msg}"
+        );
+    }
+
+    /// Bug 2: With `schema { query: CustomQuery }`, `type Subscription` is NOT
+    /// the subscription root, so `#[resolver(Subscription.x)]` must succeed and
+    /// `#[mutation]` against `type Mutation` must fail.
+    #[test]
+    fn resolve_sdl_field_explicit_schema_allows_non_root_subscription_resolver() {
+        let schema = schema_from(
+            "schema { query: CustomQuery }
+             type CustomQuery { ok: Int }
+             type Mutation { m: Int }
+             type Subscription { x: Int }",
+        );
+
+        let sub_field = Target::Field {
+            ty: "Subscription".to_owned(),
+            ty_span: Span::call_site(),
+            field: "x".to_owned(),
+            field_span: Span::call_site(),
+            stream: None,
+        };
+        let mut errors = Errors::default();
+        assert!(resolve_sdl_field(&sub_field, &schema, &mut errors).is_some());
+        assert!(
+            errors.is_empty(),
+            "unexpected error: {}",
+            errors_text(&errors)
+        );
+
+        let mut_root = Target::Root {
+            root: Root::Mutation,
+            field: "m".to_owned(),
+            span: Span::call_site(),
+            stream: None,
+        };
+        let mut errors = Errors::default();
+        assert!(resolve_sdl_field(&mut_root, &schema, &mut errors).is_none());
+        let msg = errors_text(&errors);
+        assert!(
+            msg.contains("the schema has no mutation type"),
+            "unexpected diagnostic: {msg}"
+        );
+    }
+
+    /// Bug 3: Explicit non-Object roots (`interface`, `input`, `scalar`) must
+    /// report a clear "not an object type" error instead of silently accepting
+    /// interface fields or reporting "has no field".
+    #[test]
+    fn resolve_sdl_field_non_object_explicit_root_reports_kind_error() {
+        let schema = schema_from(
+            "schema { query: MyInterface, mutation: MyInput }
+             interface MyInterface { hello: String }
+             input MyInput { x: Int }",
+        );
+
+        let query_target = Target::Root {
+            root: Root::Query,
+            field: "hello".to_owned(),
+            span: Span::call_site(),
+            stream: None,
+        };
+        let mut errors = Errors::default();
+        assert!(resolve_sdl_field(&query_target, &schema, &mut errors).is_none());
+        let msg = errors_text(&errors);
+        assert!(
+            msg.contains("MyInterface") && msg.contains("an interface"),
+            "unexpected diagnostic: {msg}"
+        );
+
+        let mut_target = Target::Root {
+            root: Root::Mutation,
+            field: "x".to_owned(),
+            span: Span::call_site(),
+            stream: None,
+        };
+        let mut errors = Errors::default();
+        assert!(resolve_sdl_field(&mut_target, &schema, &mut errors).is_none());
+        let msg = errors_text(&errors);
+        assert!(
+            msg.contains("MyInput") && msg.contains("an input object type"),
+            "unexpected diagnostic: {msg}"
+        );
+    }
+
+    #[test]
+    fn misplaced_stream_respects_resolved_roots() {
+        let schema = schema_from(
+            "schema { query: CustomQuery }
+             type CustomQuery { ok: Int }
+             type Subscription { events: [Int!]! }",
+        );
+        let sig: syn::Signature =
+            syn::parse_str("fn events() -> impl futures::Stream<Item = i32>").unwrap();
+        let mut parse_errors = Errors::default();
+        let f = func::parse(
+            &sig,
+            &[],
+            Site::Resolver,
+            crate::func::ReceiverMode::FreeFn,
+            &mut parse_errors,
+        );
+        assert!(parse_errors.is_empty());
+
+        let target = Target::Field {
+            ty: "Subscription".to_owned(),
+            ty_span: Span::call_site(),
+            field: "events".to_owned(),
+            field_span: Span::call_site(),
+            stream: None,
+        };
+        let mut errors = Errors::default();
+        misplaced_stream(Marker::Resolver, &target, &f, Some(&schema), &mut errors);
+        let msg = errors_text(&errors);
+        assert!(
+            msg.contains("add `stream`"),
+            "expected list-stream hint on non-root Subscription type, got: {msg}"
+        );
     }
 }
