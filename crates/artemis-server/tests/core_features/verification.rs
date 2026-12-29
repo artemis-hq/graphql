@@ -2202,3 +2202,53 @@ fn invalid_sdl_reports_schema_errors_without_held_schema_predicate_diagnostics()
         );
     }
 }
+
+#[test]
+fn ignore_field_with_schema_handles_subscription_fields_without_hiding_orphaned_events() {
+    let sdl = r"
+        type Query { ok: Boolean! }
+        type Subscription {
+            localTicks: Int!
+            foreignTicks: ForeignEvent!
+        }
+        type ForeignEvent { id: ID! }
+    ";
+
+    let req = Requirements::default().ignore_field_with_schema(|ctx, _obj, field| {
+        ctx.schema()
+            .object_type(field.ty.named_type())
+            .is_some_and(|ret| ret.name == "ForeignEvent")
+    });
+
+    // `Subscription.foreignTicks` is ignored while `Subscription.localTicks` is still required.
+    let err = build_err(
+        Server::builder()
+            .sdl(sdl)
+            .requirements(req.clone())
+            .query("ok", |_| Ok(true)),
+    );
+    assert_eq!(
+        problems(&err),
+        [(
+            C::MissingSubscribeResolver,
+            Some("Subscription.localTicks".to_owned()),
+        )]
+    );
+
+    // An orphaned `subscription_event` on an ignored subscription field must still fail build.
+    let orphan_err = build_err(
+        Server::builder()
+            .sdl(sdl)
+            .requirements(req)
+            .query("ok", |_| Ok(true))
+            .subscription("localTicks", |_| Ok(artemis_server::stream::iter([1_i32])))
+            .subscription_event("foreignTicks", |ctx| Ok(ctx.parent_value().clone())),
+    );
+    assert_eq!(
+        problems(&orphan_err),
+        [(
+            C::MissingSubscribeResolver,
+            Some("Subscription.foreignTicks".to_owned()),
+        )]
+    );
+}
