@@ -228,7 +228,7 @@ OutputTargetMatchesHistory ==
 OutputTargetLaterReplacesEarlier ==
     (option = "output_target" /\ outTarget \in {"OutFile", "WriteTo"}) => outVal = lastVal
 
-\* `Both` is rejected with a configuration error; all non-conflicting states succeed.
+\* `OutputTarget::resolve`: `Both` is rejected with a configuration error; all non-conflicting states succeed.
 OutputTargetOutcomeConsistent ==
     option = "output_target" => ((outTarget = "Both") <=> (outcome = "error"))
 

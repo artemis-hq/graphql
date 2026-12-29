@@ -137,18 +137,27 @@ impl OutputTarget {
             },
         }
     }
+
+    /// The one place the output goes, or the diagnostic for `Both`.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn resolve(&self) -> Result<ResolvedTarget<'_>, Diagnostic> {
+        match self {
+            Self::Default => Ok(ResolvedTarget::OutDir(DEFAULT_OUT_FILE)),
+            Self::OutFile(file_name) => Ok(ResolvedTarget::OutDir(file_name)),
+            Self::WriteTo(path) => Ok(ResolvedTarget::WriteTo(path)),
+            Self::Both => Err(Diagnostic::config(
+                "`Generator::out_file` and `Generator::write_to` cannot both be set",
+            )
+            .help("use `out_file` to name a file in `OUT_DIR`, or `write_to` to write to a path")),
+        }
+    }
 }
 
-/// A validated output target (after `OutputTarget::Both` has been rejected).
+/// A validated output target ([`OutputTarget::resolve`] rejected `Both`).
 #[derive(Debug, Clone, Copy)]
 enum ResolvedTarget<'a> {
     OutDir(&'a str),
     WriteTo(&'a Path),
-}
-
-fn both_targets_diagnostic() -> Diagnostic {
-    Diagnostic::config("`Generator::out_file` and `Generator::write_to` cannot both be set")
-        .help("use `out_file` to name a file in `OUT_DIR`, or `write_to` to write to a path")
 }
 
 /// Whether the output is wrapped in a module.
@@ -415,16 +424,7 @@ impl Generator {
                 "add SDL with `Generator::schema(path)` or `Generator::schema_str(name, sdl)`",
             ));
         }
-        #[deny(clippy::wildcard_enum_match_arm)]
-        let resolved_target = match &self.target {
-            OutputTarget::Default => Ok(ResolvedTarget::OutDir(DEFAULT_OUT_FILE)),
-            OutputTarget::OutFile(file_name) => Ok(ResolvedTarget::OutDir(file_name.as_str())),
-            OutputTarget::WriteTo(path) => Ok(ResolvedTarget::WriteTo(path.as_path())),
-            OutputTarget::Both => {
-                diags.push(both_targets_diagnostic());
-                Err(())
-            }
-        };
+        let resolved = self.target.resolve().map_err(|d| diags.push(d));
         if let ModuleChoice::Named(name) = &self.module {
             if !is_rust_ident(name) {
                 diags.push(Diagnostic::config(format!(
@@ -437,18 +437,17 @@ impl Generator {
                 );
             }
         }
-        if !diags.is_empty() {
-            let err = match io_source {
-                Some(src) => CodegenError::with_source(diags, src),
-                None => CodegenError::new(diags),
-            };
-            return (tracked, Err(err));
-        }
-        let Ok(resolved_target) = resolved_target else {
-            return (
-                tracked,
-                Err(CodegenError::new(vec![both_targets_diagnostic()])),
-            );
+        // Every problem is reported together, so a conflicting target is
+        // rejected here with the others rather than where it is resolved.
+        let target = match resolved {
+            Ok(target) if diags.is_empty() => target,
+            Ok(_) | Err(()) => {
+                let err = match io_source {
+                    Some(src) => CodegenError::with_source(diags, src),
+                    None => CodegenError::new(diags),
+                };
+                return (tracked, Err(err));
+            }
         };
         let (model, mut diags) = Model::build(&sources);
         if !diags.is_empty() {
@@ -456,10 +455,7 @@ impl Generator {
             return (tracked, Err(CodegenError::new(diags)));
         }
         let sdl = if self.config.embed_sdl {
-            sources
-                .iter()
-                .map(|s| Self::embed(s, resolved_target))
-                .collect()
+            sources.iter().map(|s| Self::embed(s, target)).collect()
         } else {
             Vec::new()
         };
@@ -471,10 +467,10 @@ impl Generator {
             }
         };
         let frame = Frame {
-            module: self.module_name(resolved_target),
+            module: self.module_name(target),
             sources: sources.iter().map(|s| s.name.as_ref()).collect(),
         };
-        (tracked, Ok((emit(&plan, &frame), resolved_target)))
+        (tracked, Ok((emit(&plan, &frame), target)))
     }
 
     /// How the registration embeds `source`: a file with `include_str!` (by

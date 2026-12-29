@@ -808,6 +808,26 @@ fn output_target_conflict_is_order_independent_and_absorbing() {
     assert!(!generated.code.contains("pub mod schema"));
 }
 
+/// The output-target conflict is one problem among the others: it is reported
+/// once, between the missing schema and the invalid module name.
+#[test]
+fn output_target_conflict_is_reported_with_other_problems() {
+    let err = Generator::new()
+        .out_file("a.rs")
+        .write_to("b.rs")
+        .module("1bad")
+        .render()
+        .unwrap_err();
+    assert_eq!(
+        messages(&err),
+        [
+            "no schema was added",
+            "`Generator::out_file` and `Generator::write_to` cannot both be set",
+            "module(\"1bad\"): `1bad` is not a Rust identifier",
+        ]
+    );
+}
+
 /// Repeated `out_file`: later replaces earlier and writes only the later file
 /// inside `OUT_DIR` wrapped in `pub mod schema`.
 #[test]

@@ -485,26 +485,10 @@ pub(crate) fn plan<'a>(
     }
 
     let arena_cap = (n * 48 + total_fields * 24 + total_values * 16).max(1024);
-    let mut p = Planner::new(model, sources, config, sorted, implementers, arena_cap);
-    p.validate_config();
-    p.check_scalars();
-    if !p.diags.is_empty() {
-        return Err(p.diags);
-    }
-    p.name_types();
-    if !p.diags.is_empty() {
-        return Err(p.diags);
-    }
-    p.find_boxes();
-    // Aux names: argument structs, keys and traits, claimed after every
-    // schema type so schema names never get suffixes because of them.
-    // `into_typed` claims them, snapshots `Paths`, and transitions to `TypedPhase`.
-    let (mut typed, aux) = p.into_typed();
-    let mut items = PlanItems::with_capacities(total_fields, total_values, n, total_members);
-    typed.build(&mut items, &aux);
-    typed.check_attribute_targets(&items);
-    typed.check_field_type_targets();
-    typed.finish(items, sdl)
+    let naming = Planner::new(model, sources, config, sorted, implementers, arena_cap);
+    let (typed, aux) = naming.into_typed()?;
+    let items = PlanItems::with_capacities(total_fields, total_values, n, total_members);
+    typed.finish(items, &aux, sdl)
 }
 
 /// Aux names claimed for one type (indexed parallel to `Planner::sorted`).
@@ -1303,9 +1287,25 @@ impl<'a> Planner<'a, NamingPhase> {
         }
     }
 
-    /// Finish naming by claiming auxiliary names, snapshotting [`Paths`] over
-    /// all claimed type and function names, and transitioning into [`TypedPhase`].
-    fn into_typed(mut self) -> (Planner<'a, TypedPhase>, AuxNames<'a>) {
+    /// Run the whole naming phase in its only valid order and move into
+    /// [`TypedPhase`], or return the problems found: validate the
+    /// configuration, name every schema type, find the boxed edges, claim the
+    /// auxiliary names, and snapshot [`Paths`] over every claimed name.
+    fn into_typed(mut self) -> Result<(Planner<'a, TypedPhase>, AuxNames<'a>), Vec<Diagnostic>> {
+        self.validate_config();
+        self.check_scalars();
+        if !self.diags.is_empty() {
+            return Err(self.diags);
+        }
+        self.name_types();
+        if !self.diags.is_empty() {
+            return Err(self.diags);
+        }
+        self.find_boxes();
+        // Aux names: argument structs, keys and traits, claimed after every
+        // schema type so schema names never get suffixes because of them.
+        // Problems found here (an invalid `@key`) are reported by `finish`
+        // together with those of the typed phase.
         let aux = self.claim_aux_names();
         let paths = Paths::new(|n| self.phase.types.is_taken(n) || self.phase.fns.is_taken(n));
         let typed = Planner {
@@ -1326,7 +1326,7 @@ impl<'a> Planner<'a, NamingPhase> {
                 used_field_types: FxHashSet::default(),
             },
         };
-        (typed, aux)
+        Ok((typed, aux))
     }
 }
 
@@ -2362,11 +2362,18 @@ impl<'a> Planner<'a, TypedPhase> {
         }
     }
 
+    /// Run the whole typed phase in its only valid order and move into
+    /// [`Plan`], or return the problems found: fill `items`, then check that
+    /// every option that needs a generated item found one.
     fn finish(
-        self,
-        items: PlanItems<'a>,
+        mut self,
+        mut items: PlanItems<'a>,
+        aux: &AuxNames<'a>,
         sdl: Vec<SdlEmbed<'a>>,
     ) -> Result<Plan<'a>, Vec<Diagnostic>> {
+        self.build(&mut items, aux);
+        self.check_attribute_targets(&items);
+        self.check_field_type_targets();
         if !self.diags.is_empty() {
             return Err(self.diags);
         }
@@ -2513,10 +2520,10 @@ mod tests {
     use super::*;
 
     /// Verifies the compile-time phase pipeline (`NamingPhase` -> `into_typed`
-    /// -> `TypedPhase` -> `finish`): `Paths` is snapshotted once after both
-    /// schema type names and auxiliary names are claimed, qualifies runtime
-    /// items that collide with either, and is moved directly into `Plan` with
-    /// its recorded `used` bits intact (no dummy `Paths` or `Option<Paths>`).
+    /// -> `TypedPhase` -> `finish`): `Paths` is snapshotted once after every
+    /// schema type name and auxiliary name is claimed, qualifies runtime
+    /// items that collide with a schema type, and is moved directly into `Plan`
+    /// with its recorded `used` bits intact (no dummy `Paths` or `Option<Paths>`).
     #[test]
     fn phase_typed_planner_snapshots_paths_and_transfers_into_plan() {
         let sdl = "
@@ -2540,7 +2547,7 @@ mod tests {
         let mut sorted: Vec<&TypeDef> = model.types.iter().filter(|t| !t.builtin).collect();
         sorted.sort_unstable_by(|a, b| model.str(a.name).cmp(model.str(b.name)));
         let n = sorted.len();
-        let mut p: Planner<'_, NamingPhase> = Planner::new(
+        let naming: Planner<'_, NamingPhase> = Planner::new(
             &model,
             &sources,
             &config,
@@ -2548,24 +2555,16 @@ mod tests {
             FxHashMap::default(),
             1024,
         );
-        p.validate_config();
-        p.check_scalars();
-        assert!(p.diags.is_empty(), "{:?}", p.diags);
-        p.name_types();
-        assert!(p.diags.is_empty(), "{:?}", p.diags);
-        p.find_boxes();
+        let (typed, aux): (Planner<'_, TypedPhase>, AuxNames<'_>) = naming.into_typed().unwrap();
+        // Nothing is written before the typed phase builds the items.
+        assert_eq!(typed.paths().uses(), [] as [String; 0]);
+        // `Arc` stands for a use recorded during the typed phase: no item of
+        // this schema writes it, so only the moved `Paths` can still know it.
+        typed.paths().mark(Rt::Arc);
 
-        let (mut typed, aux): (Planner<'_, TypedPhase>, AuxNames<'_>) = p.into_typed();
-        assert_eq!(typed.paths().get(Rt::Option), "::core::option::Option");
-        assert_eq!(typed.paths().get(Rt::Value), "::artemis_server::Value");
-        assert_eq!(typed.paths().get(Rt::String), "String");
-
-        let mut items = PlanItems::with_capacities(8, 0, n, 0);
-        typed.build(&mut items, &aux);
-        typed.check_attribute_targets(&items);
-        typed.check_field_type_targets();
-
-        let plan = typed.finish(items, Vec::new()).unwrap();
+        let items = PlanItems::with_capacities(8, 0, n, 0);
+        let plan = typed.finish(items, &aux, Vec::new()).unwrap();
+        assert_eq!(plan.paths.uses(), ["use std::sync::Arc;"]);
         // Transferred `Paths` preserves qualification for colliding schema types.
         assert_eq!(plan.paths.get(Rt::Option), "::core::option::Option");
         assert_eq!(plan.paths.get(Rt::Value), "::artemis_server::Value");
@@ -2578,16 +2577,18 @@ mod tests {
         );
     }
 
-    /// Auxiliary names (e.g., `QueryResolvers`, `FooArgs`, `FooKey`) are claimed
-    /// inside `into_typed` before `Paths` snapshots `types` and `fns`, so a
-    /// colliding auxiliary name still qualifies the runtime item.
+    /// Auxiliary names are claimed after every schema type, so a collision
+    /// suffixes the auxiliary name and never the schema's.
     #[test]
-    fn phase_typed_planner_includes_aux_names_in_paths_snapshot() {
+    fn phase_typed_planner_claims_aux_names_after_schema_types() {
         let sdl = "
             type Query {
                 stream(x: Int): String
             }
-            type Error {
+            type QueryResolvers {
+                code: Int!
+            }
+            type QueryStreamArgs {
                 code: Int!
             }
         ";
@@ -2600,7 +2601,11 @@ mod tests {
         assert!(diags.is_empty(), "{diags:?}");
         let config = Config::new();
         let plan = plan(&model, &sources, &config, Vec::new()).unwrap();
-        assert_eq!(plan.paths.get(Rt::Error), "::artemis_server::Error");
-        assert_eq!(plan.paths.get(Rt::Result), "Result");
+        let objects: Vec<_> = plan.objects.iter().map(|o| plan.str(o.rust)).collect();
+        assert_eq!(objects, ["QueryResolvers", "QueryStreamArgs"]);
+        let traits: Vec<_> = plan.traits.iter().map(|t| plan.str(t.rust)).collect();
+        assert_eq!(traits, ["QueryResolvers2"]);
+        let args: Vec<_> = plan.args.iter().map(|a| plan.str(a.rust)).collect();
+        assert_eq!(args, ["QueryStreamArgs2"]);
     }
 }

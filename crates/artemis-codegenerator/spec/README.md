@@ -81,7 +81,8 @@ other builds read it.
      non-mapped objects, roots, and mapped-object resolver/entity-key fields,
      and `arg_type` on object resolver methods).
   2. The `Generator` output-target state machine (`src/generator.rs`:
-     `OutputTarget`, `OutputTargetEvent`, `OutputTarget::transition`) over up to
+     `OutputTarget`, `OutputTargetEvent`, `OutputTarget::transition`,
+     `OutputTarget::resolve`) over up to
      `MaxSteps = 3` `out_file` / `write_to` builder calls (25 states). Rules:
      the state always matches the call history in every order
      (`OutputTargetMatchesHistory`), repeating `out_file` or `write_to` replaces
@@ -157,7 +158,7 @@ runs; each runs in seconds.
   `name_types`, or the keyword list change.
 - `Options.tla`: a `Config` option is added, `validate_config` /
   `check_attribute_targets` / `check_field_type_targets` changes what it
-  accepts, or `OutputTarget::transition` / `Generator::{out_file, write_to, run}`
-  (`src/generator.rs`) changes.
+  accepts, or `OutputTarget::{transition, resolve}` /
+  `Generator::{out_file, write_to, run}` (`src/generator.rs`) changes.
 - `Output.tla`: `write_if_changed` / `advance` (`src/output.rs`) or the
   order of printing and writing in `Generator::generate` change.
