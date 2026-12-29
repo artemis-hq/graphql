@@ -181,7 +181,11 @@ lookups.
   not parse, the emitted item has no parameter attributes left, and the
   `register_*` function / `Registration` impl / (placeholder) `FromValue`
   and `IntoValue` (including `Box<Self>`) impls are always emitted, so the
-  macro's errors are the only ones. A second table, `StreamHint`, is the
+  macro's errors are the only ones. The one exception is an `#[object]` whose
+  container is itself wrong (`containerErr`: arguments that do not parse,
+  conflicting mode flags, or an unnamed self type): the promised traits are
+  unknown, so no placeholder is guessed (`ContainerErrorsReported`,
+  `ObjectFallbackIffContainerKnown`). A second table, `StreamHint`, is the
   diagnostic of a field resolver (no `stream`) returning `impl Stream`
   (PR #37's M-1, `decide_stream_hint` in `src/item/`), by what its field
   is: a list field is told to add `stream`, a field of the subscription
@@ -258,7 +262,7 @@ model; drop the `grep` to see its shortest counterexample. A temporal
 violation prints `Temporal property ... was violated`. Sizes: AttrArgs
 3,224 rows, Params 248,904, ObjectAttrs 3,641, SchemaIndex 14,454 states,
 SchemaSource 6,611 states (3 edits), MacroSdlCache 42,635 states (2 workers,
-2 edits, 3 calls), Expansion 1,590, InputFields 16, EntityJoin 416; each runs
+2 edits, 3 calls), Expansion 1,710, InputFields 16, EntityJoin 416; each runs
 in seconds.
 
 ## Rerun when
@@ -274,9 +278,10 @@ in seconds.
   generated closure (`body`, `entity_loader_closure`) changes which roles it
   passes or how it passes the context or representation; `Ctx` or
   `Representation` become `Copy` (or `EntityCtx` stops being).
-- `ObjectAttrs.tla`: `decide_container`, `decide_method`, `prepare_method`
-  (`src/code_first/object.rs`), `ArgDefault`, `DirectiveMask`, or
-  `Directives::add_rust_deprecated` (`src/meta.rs`), `FieldDefault`
+- `ObjectAttrs.tla`: `ContainerMode`, `decide_container`, `decide_method`,
+  `prepare_method`, `ParamMetaTable` (`src/code_first/object.rs`),
+  `ArgDefault`, `DirectiveMask`, or `Directives::add_rust_deprecated`
+  (`src/meta.rs`), `FieldDefault`
   (`src/derive/input_object.rs`), or `Union` / `Interface`
   (`src/derive/{union,interface}.rs`) change.
 - `SchemaIndex.tla`: `RootState`, `RootEvent`, `RootSlot`, `ResolvedRoot`,
@@ -292,8 +297,10 @@ in seconds.
   `lock_cache`, `crate_schema_with`, or `load_cached_with` (`src/sdl.rs`)
   change.
 - `Expansion.tla`: `function` / `resolvers` / `plan_registration`
-  (`src/item/`), `decide_stream_hint` / `misplaced_stream`, or any unified
-  derive (`src/derive/{simple_object,input_object,enumeration,scalar,union,interface,attrs}.rs`)
+  (`src/item/`), `decide_stream_hint` / `misplaced_stream`, `AttrSlot`
+  (`src/meta.rs`), `emit_object_fallback` (`src/code_first/object.rs`), or
+  any unified derive
+  (`src/derive/{simple_object,input_object,enumeration,scalar,union,interface,attrs}.rs`)
   changes how errors short-circuit, emit fallbacks, or handle `unchecked`.
 - `InputFields.tla`: `check::input` or `input_field` /
   `input_field_or_else` / `FromValue::absent` change, or artemis-core's

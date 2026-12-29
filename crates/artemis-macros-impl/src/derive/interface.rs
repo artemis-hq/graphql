@@ -7,8 +7,7 @@ use syn::spanned::Spanned;
 use syn::{Expr, LitStr, Type};
 
 use super::attrs::{
-    fallback, finish_errors, load_schema_source, parse_member_variants, parse_until_comma,
-    sdl_type, skip_meta_rest,
+    fallback, finish_errors, load_schema_source, parse_member_variants, sdl_type, skip_meta_rest,
 };
 use super::shared::{
     ABSTRACT_FALLBACK_TRAITS, emit_abstract_derive_impls, emit_graphql_type_name_call,
@@ -18,8 +17,8 @@ use crate::check;
 use crate::diag::Errors;
 use crate::emit::{self, CratePath, lazy};
 use crate::meta::{
-    ArgDefault, AttrEvent, AttrSlot, DirectiveMask, Directives, MetaPath, emit_implements_calls,
-    emit_opt_desc, emit_type_fn, extract_doc_comment, push_syn_err,
+    ArgDefault, AttrSlot, DirectiveMask, Directives, MetaPath, emit_implements_calls,
+    emit_opt_desc, emit_type_fn, extract_doc_comment, parse_lit_type, push_syn_err,
 };
 use crate::names::did_you_mean;
 use crate::sdl::{Kind, Schema, TypeInfo};
@@ -44,25 +43,10 @@ struct InterfaceField {
     ty: Type,
     desc: Option<String>,
     args: Vec<InterfaceArg>,
+    /// An `arg(...)` was rejected and is absent from `args`, so a required SDL
+    /// argument not found there may be the rejected one.
+    has_rejected_arg: bool,
     directives: Directives,
-}
-
-fn parse_lit_str_or_recover(meta: &ParseNestedMeta<'_>, errors: &mut Errors) -> Option<LitStr> {
-    match meta.value() {
-        Ok(val) => match val.parse::<LitStr>() {
-            Ok(s) => Some(s),
-            Err(e) => {
-                let _ = parse_until_comma(val);
-                push_syn_err(errors, e);
-                None
-            }
-        },
-        Err(e) => {
-            skip_meta_rest(meta);
-            push_syn_err(errors, e);
-            None
-        }
-    }
 }
 
 /// Parse common `name`, `ty`, and `desc` entries inside `field(...)` or
@@ -75,87 +59,41 @@ fn parse_name_ty_desc(
     errors: &mut Errors,
 ) -> bool {
     if nested.path.is_ident("name") {
-        if name.is_unset() {
-            let event = match parse_lit_str_or_recover(nested, errors) {
-                Some(s) => AttrEvent::Valid(s),
-                None => AttrEvent::Invalid,
-            };
-            name.apply(
-                event,
-                nested.path.span(),
-                "`name` cannot be specified more than once",
-                errors,
-            );
-        } else {
-            skip_meta_rest(nested);
-            name.apply(
-                AttrEvent::Invalid,
-                nested.path.span(),
-                "`name` cannot be specified more than once",
-                errors,
-            );
-        }
+        name.parse_lit(
+            nested,
+            "`name` cannot be specified more than once",
+            errors,
+            |s, _| Some(s),
+        );
         true
     } else if nested.path.is_ident("ty") {
-        if ty.is_unset() {
-            let event = match parse_lit_str_or_recover(nested, errors) {
-                Some(s) => match s.parse() {
-                    Ok(parsed) => AttrEvent::Valid(parsed),
-                    Err(e) => {
-                        push_syn_err(errors, e);
-                        AttrEvent::Invalid
-                    }
-                },
-                None => AttrEvent::Invalid,
-            };
-            ty.apply(
-                event,
-                nested.path.span(),
-                "`ty` cannot be specified more than once",
-                errors,
-            );
-        } else {
-            skip_meta_rest(nested);
-            ty.apply(
-                AttrEvent::Invalid,
-                nested.path.span(),
-                "`ty` cannot be specified more than once",
-                errors,
-            );
-        }
+        ty.parse_lit(
+            nested,
+            "`ty` cannot be specified more than once",
+            errors,
+            |s, errors| parse_lit_type(&s, errors),
+        );
         true
     } else if nested.path.is_ident("desc") {
-        if desc.is_unset() {
-            let event = match parse_lit_str_or_recover(nested, errors) {
-                Some(s) => AttrEvent::Valid(s.value()),
-                None => AttrEvent::Invalid,
-            };
-            desc.apply(
-                event,
-                nested.path.span(),
-                "`desc` cannot be specified more than once",
-                errors,
-            );
-        } else {
-            skip_meta_rest(nested);
-            desc.apply(
-                AttrEvent::Invalid,
-                nested.path.span(),
-                "`desc` cannot be specified more than once",
-                errors,
-            );
-        }
+        desc.parse_lit(
+            nested,
+            "`desc` cannot be specified more than once",
+            errors,
+            |s, _| Some(s.value()),
+        );
         true
     } else {
         false
     }
 }
 
+/// Parse one `arg(...)` into `f_args`. Returns `false` if its name or type is
+/// missing or invalid (already reported), so it could not be added.
 fn parse_interface_arg(
     nested: &ParseNestedMeta<'_>,
     f_args: &mut Vec<InterfaceArg>,
     errors: &mut Errors,
-) {
+) -> bool {
     let mut a_name: AttrSlot<LitStr> = AttrSlot::Unset;
     let mut a_ty: AttrSlot<Type> = AttrSlot::Unset;
     let mut a_desc: AttrSlot<String> = AttrSlot::Unset;
@@ -211,6 +149,9 @@ fn parse_interface_arg(
                 directives: a_dirs,
             });
         }
+        true
+    } else {
+        false
     }
 }
 
@@ -223,13 +164,14 @@ fn parse_interface_field(
     let mut f_ty: AttrSlot<Type> = AttrSlot::Unset;
     let mut f_desc: AttrSlot<String> = AttrSlot::Unset;
     let mut f_args: Vec<InterfaceArg> = Vec::new();
+    let mut has_rejected_arg = false;
     let mut f_dirs = Directives::default();
 
     if let Err(e) = meta.parse_nested_meta(|nested| {
         if parse_name_ty_desc(&nested, &mut f_name, &mut f_ty, &mut f_desc, errors) {
             Ok(())
         } else if nested.path.is_ident("arg") {
-            parse_interface_arg(&nested, &mut f_args, errors);
+            has_rejected_arg |= !parse_interface_arg(&nested, &mut f_args, errors);
             Ok(())
         } else if f_dirs.try_parse_meta_masked(&nested, DirectiveMask::FIELD)? {
             Ok(())
@@ -262,6 +204,7 @@ fn parse_interface_field(
                 ty: f_ty,
                 desc: f_desc.take_valid(),
                 args: f_args,
+                has_rejected_arg,
                 directives: f_dirs,
             });
         }
@@ -346,6 +289,9 @@ fn check_interface_fields_sdl(
                     }
                 }
             }
+        }
+        if f.has_rejected_arg {
+            continue;
         }
         for sdl_arg in sdl_field.args.iter().filter(|a| a.is_required()) {
             if !f.args.iter().any(|a| a.name == sdl_arg.name) {

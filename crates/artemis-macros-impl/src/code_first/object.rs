@@ -26,8 +26,8 @@ use crate::forms::{
 use crate::func::{self, Func, Gen, Output, ReceiverMode, Role, Site, StrippedHelper};
 use crate::item::{EntityMode, RawImplFn, RawImplItem, RawItemImpl, emit_declared_entity_chain};
 use crate::meta::{
-    ArgDefault, AttrEvent, AttrSlot, DirectiveMask, Directives, emit_opt_desc, extract_doc_comment,
-    parse_rename_rule, push_syn_err,
+    ArgDefault, AttrSlot, DirectiveMask, Directives, emit_opt_desc, extract_doc_comment,
+    parse_lit_type, parse_rename_rule, push_syn_err,
 };
 use crate::names::{RenameRule, strip_raw_owned};
 use crate::types::{last_path_segment, unwrap_first_arg, unwrap_named};
@@ -359,26 +359,12 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                 }
                 Ok(())
             } else if meta.path.is_ident("rename_all") {
-                let s: LitStr = meta.value()?.parse()?;
-                if rename_fields.is_unset() {
-                    let event = match parse_rename_rule(&s, &mut errors) {
-                        Some(r) => AttrEvent::Valid(r),
-                        None => AttrEvent::Invalid,
-                    };
-                    rename_fields.apply(
-                        event,
-                        meta.path.span(),
-                        "`rename_all` cannot be specified more than once",
-                        &mut errors,
-                    );
-                } else {
-                    rename_fields.apply(
-                        AttrEvent::Invalid,
-                        meta.path.span(),
-                        "`rename_all` cannot be specified more than once",
-                        &mut errors,
-                    );
-                }
+                rename_fields.parse_lit(
+                    &meta,
+                    "`rename_all` cannot be specified more than once",
+                    &mut errors,
+                    |s, errors| parse_rename_rule(&s, errors),
+                );
                 Ok(())
             } else if meta.path.is_ident("rename_fields") || meta.path.is_ident("rename_items") {
                 let bad = meta
@@ -714,7 +700,11 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                                 _ => {}
                             }
                         }
-                        if let Some(stream_ty) = parsed.misplaced_stream() {
+                        // With conflicting modes the block may be meant as a
+                        // subscription root, where a stream is right.
+                        if container_mode != ContainerMode::Conflict
+                            && let Some(stream_ty) = parsed.misplaced_stream()
+                        {
                             errors.spanned(
                                 stream_ty,
                                 "a field resolver returns one value, not a stream: add \
@@ -748,7 +738,8 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
         }
     }
 
-    if !errors.is_empty() {
+    // `Conflict` resolves to `None` and always reported an error above.
+    let Some(mode) = container_mode.resolve().filter(|_| errors.is_empty()) else {
         let errs = lazy(|out| errors.emit(out));
         let fallback = fallback_mode
             .map(|resolved_mode| emit_object_fallback(resolved_mode, &cf, &item))
@@ -758,11 +749,7 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
             #fallback
             #errs
         };
-    }
-
-    let mode = container_mode
-        .resolve()
-        .expect("conflicting modes already reported an error");
+    };
 
     let self_ty = &item.self_ty;
     let (impl_generics, _, where_clause) = item.generics.split_for_impl();
@@ -1337,30 +1324,13 @@ fn prepare_method(
                 }
                 Ok(())
             } else if meta.path.is_ident("ty") {
-                let s: LitStr = meta.value()?.parse()?;
                 other_opt_span.get_or_insert_with(|| meta.path.span());
-                if ty_override.is_unset() {
-                    let event = match s.parse::<Type>() {
-                        Ok(ty) => AttrEvent::Valid(Box::new(ty)),
-                        Err(e) => {
-                            push_syn_err(errors, e);
-                            AttrEvent::Invalid
-                        }
-                    };
-                    ty_override.apply(
-                        event,
-                        meta.path.span(),
-                        "`ty` cannot be specified more than once",
-                        errors,
-                    );
-                } else {
-                    ty_override.apply(
-                        AttrEvent::Invalid,
-                        meta.path.span(),
-                        "`ty` cannot be specified more than once",
-                        errors,
-                    );
-                }
+                ty_override.parse_lit(
+                    &meta,
+                    "`ty` cannot be specified more than once",
+                    errors,
+                    |s, errors| parse_lit_type(&s, errors).map(Box::new),
+                );
                 Ok(())
             } else if directives.try_parse_meta_masked(&meta, DirectiveMask::FIELD)? {
                 other_opt_span.get_or_insert_with(|| meta.path.span());
@@ -2260,5 +2230,100 @@ mod tests {
                 .any(|m| m.contains("`ty` cannot be specified more than once")),
             "expected duplicate `ty` after invalid first `ty`, got: {dup_errs:?}"
         );
+    }
+
+    #[test]
+    fn conflicting_object_modes_do_not_suggest_subscription_for_streams() {
+        for attr in [
+            quote!(complex, subscription),
+            quote!(subscription, complex),
+            quote!(subscription, extends),
+        ] {
+            let errs = collect_compile_errors(expand(
+                attr,
+                quote! {
+                    impl Events {
+                        fn ticks() -> impl Stream<Item = i64> {
+                            iter(0..1)
+                        }
+                    }
+                },
+            ));
+            assert_eq!(
+                errs,
+                ["`#[object]` accepts at most one of `complex`, `extends`, or `subscription`"],
+                "conflicting modes must not add a mode-specific stream error"
+            );
+        }
+    }
+
+    #[test]
+    fn object_non_string_ty_and_rename_all_are_invalid_not_unset() {
+        let errs = collect_compile_errors(expand(
+            quote!(),
+            quote! {
+                impl Query {
+                    #[graphql(ty = 123, ty = "i64")]
+                    fn f() {}
+                }
+            },
+        ));
+        assert!(
+            errs.iter().any(|m| m.contains("expected string literal"))
+                && errs
+                    .iter()
+                    .any(|m| m.contains("`ty` cannot be specified more than once")),
+            "expected value and duplicate errors, got: {errs:?}"
+        );
+        assert!(
+            !errs
+                .iter()
+                .any(|m| m.contains("must declare a return type")),
+            "a non-string `ty` must not emit a spurious unit-return error, got: {errs:?}"
+        );
+
+        let errs = collect_compile_errors(expand(
+            quote!(rename_all = 123, rename_all = "snake_case"),
+            quote! {
+                impl Query {
+                    fn f() -> i64 {
+                        1
+                    }
+                }
+            },
+        ));
+        assert!(
+            errs.iter()
+                .any(|m| m.contains("`rename_all` cannot be specified more than once")),
+            "expected duplicate rename_all error, got: {errs:?}"
+        );
+    }
+
+    /// `spec/Expansion.tla` `ObjectFallbackIffContainerKnown`: placeholder impls
+    /// are never guessed when the container does not say which traits it promises.
+    #[test]
+    fn unknown_container_emits_no_fallback_trait_impls() {
+        let method = quote!(
+            fn bad(x: &String) -> i64 {
+                1
+            }
+        );
+        for (attr, self_ty) in [
+            (quote!(complex, subscription), quote!(Query)),
+            (quote!(subscription, bogus), quote!(Query)),
+            (quote!(name = 123), quote!(Query)),
+            (quote!(name = "Query"), quote!((Query, i64))),
+        ] {
+            let out = expand(attr.clone(), quote!(impl #self_ty { #method }));
+            assert!(
+                !out.to_string().contains("automatically_derived"),
+                "`{attr}` on `{self_ty}` must not emit fallback impls, got:\n{out}"
+            );
+            let errs = collect_compile_errors(out);
+            assert!(
+                errs.iter().any(|m| m.contains("take `String`")),
+                "`{attr}` on `{self_ty}`: methods are still checked, got: {errs:?}"
+            );
+        }
     }
 }

@@ -1075,3 +1075,123 @@ fn interface_invalid_ty_does_not_emit_spurious_requires_or_miss_duplicate() {
         "expected duplicate `ty` error on arg after invalid first `ty`, got: {dup_arg_ty:?}"
     );
 }
+
+#[test]
+fn malformed_attr_values_are_skipped_without_cascading() {
+    // The rejected item is skipped whole, whatever its shape: later items on the
+    // same `#[graphql(...)]` still parse (`rename_all = "bogus"` is reported) and
+    // `syn` adds no "expected `,`" / "unexpected token" error of its own.
+    let equals = "expected `=`";
+    let unknown = "unknown argument `foo`";
+    for (attr, want) in [
+        (quote!(schema("app.graphql")), equals),
+        (quote!(schema["app.graphql"]), equals),
+        (quote!(schema "app.graphql"), equals),
+        (quote!(resolvers("x")), equals),
+        (quote!(foo("a")), unknown),
+        (quote!(foo(a = 1, b)), unknown),
+        (quote!(foo = bar(1, 2) + 1), unknown),
+    ] {
+        let errs = collect_compile_errors(simple_object(quote! {
+            #[graphql(#attr, rename_all = "bogus")]
+            struct S { id: i32 }
+        }));
+        assert_eq!(errs.len(), 2, "`{attr}`: {errs:?}");
+        assert!(errs[0].0.starts_with(want), "`{attr}`: {errs:?}");
+        assert!(
+            errs[1].0.starts_with("unknown rename rule"),
+            "`{attr}`: {errs:?}"
+        );
+    }
+
+    // `Interface` `field(...)` entries recover through the same helper.
+    let errs = collect_compile_errors(interface(quote! {
+        #[graphql(field(name = "a", ty("i64"), desc = 1))]
+        enum Node { Book(Book) }
+    }));
+    let msgs: Vec<&str> = errs.iter().map(|(m, _)| m.as_str()).collect();
+    assert_eq!(msgs, [equals, "expected string literal"]);
+}
+
+#[test]
+fn rename_all_non_string_followed_by_valid_reports_duplicate() {
+    let cases: [(&str, TokenStream); 3] = [
+        (
+            "SimpleObject",
+            simple_object(quote! {
+                #[graphql(rename_all = 123, rename_all = "snake_case")]
+                struct S { my_field: i32 }
+            }),
+        ),
+        (
+            "InputObject",
+            input_object(quote! {
+                #[graphql(rename_all = 123)]
+                #[graphql(rename_all = "snake_case")]
+                struct I { my_field: i32 }
+            }),
+        ),
+        (
+            "Enum",
+            enumeration(quote! {
+                #[graphql(rename_all = 123, rename_all = "snake_case")]
+                enum E { MyVariant }
+            }),
+        ),
+    ];
+
+    for (name, out) in cases {
+        let errs = collect_compile_errors(out);
+        assert!(
+            errs.iter()
+                .any(|(m, _)| m.contains("expected string literal")),
+            "{name}: expected the value error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|(m, _)| m.contains("`rename_all` is given twice")),
+            "{name}: expected duplicate rename_all error, got: {errs:?}"
+        );
+    }
+}
+
+#[test]
+fn interface_invalid_arg_is_not_also_reported_as_missing() {
+    let path = std::env::temp_dir().join(format!(
+        "artemis_interface_invalid_arg_{}.graphql",
+        std::process::id()
+    ));
+    std::fs::write(
+        &path,
+        "type Query { node: Node }\ninterface Node { name(lang: String!): String! }\n",
+    )
+    .expect("write schema");
+    let schema = path.to_str().expect("utf-8 temp path").to_owned();
+    let expand = |field: TokenStream| {
+        collect_compile_errors(interface(quote! {
+            #[graphql(schema = #schema, #field)]
+            enum Node { Book(Book) }
+        }))
+    };
+    let invalid = expand(quote!(field(
+        name = "name",
+        ty = "String",
+        arg(name = "lang", ty = "123 not a type")
+    )));
+    let missing = expand(quote!(field(name = "name", ty = "String")));
+    let _ = std::fs::remove_file(&path);
+
+    assert!(!invalid.is_empty(), "expected arg type parse error");
+    assert!(
+        !invalid
+            .iter()
+            .any(|(m, _)| m.contains("missing from `field(...)`")),
+        "an invalid `arg(...)` must not be reported as missing too, got: {invalid:?}"
+    );
+    assert!(
+        missing
+            .iter()
+            .any(|(m, _)| m.contains("missing from `field(...)`")),
+        "an absent required argument must still be reported, got: {missing:?}"
+    );
+}

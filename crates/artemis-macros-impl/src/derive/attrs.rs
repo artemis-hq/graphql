@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 use proc_macro2::{Delimiter, Spacing, Span, TokenStream};
-use quote::{ToTokens, TokenStreamExt, quote};
+use quote::{ToTokens, quote};
 use syn::ext::IdentExt;
 use syn::meta::ParseNestedMeta;
 use syn::parse::ParseStream;
@@ -14,6 +14,7 @@ use syn::{Fields, Item, ItemEnum, LitStr, Token, Type, bracketed};
 use crate::diag::Errors;
 use crate::emit::{self, CratePath, lazy};
 use crate::meta::{AttrEvent, AttrSlot, MetaPath, push_syn_err};
+pub(super) use crate::meta::{parse_until_comma, skip_meta_rest};
 use crate::names::did_you_mean;
 use crate::sdl::{Kind, Loaded, Schema, SchemaSource, TypeInfo};
 
@@ -23,28 +24,6 @@ pub(super) type SchemaAttrState = AttrSlot<SchemaSource>;
 // ---------------------------------------------------------------------------
 // Shared `#[graphql(...)]` parsing helpers for the unified derives
 // ---------------------------------------------------------------------------
-
-/// Consume any remaining value (`= ...`) or parenthesized list (`(...)`) on an
-/// unrecognized meta item so `parse_nested_meta` can keep scanning subsequent
-/// items without emitting a cascading syntax error.
-pub(super) fn skip_meta_rest(meta: &ParseNestedMeta<'_>) {
-    if meta.input.peek(Token![=]) {
-        if let Ok(val) = meta.value() {
-            let _: Result<TokenStream, _> = parse_until_comma(val);
-        }
-    } else if meta.input.peek(syn::token::Paren) {
-        let _ = meta.parse_nested_meta(|_| Ok(()));
-    }
-}
-
-pub(super) fn parse_until_comma(input: ParseStream<'_>) -> syn::Result<TokenStream> {
-    let mut out = TokenStream::new();
-    while !input.is_empty() && !input.peek(Token![,]) {
-        let tt: proc_macro2::TokenTree = input.parse()?;
-        out.append(tt);
-    }
-    Ok(out)
-}
 
 pub(super) fn parse_str_or_str_list(
     input: ParseStream<'_>,
@@ -70,6 +49,7 @@ pub(super) fn parse_schema_attr(
     let val = match meta.value() {
         Ok(v) => v,
         Err(e) => {
+            skip_meta_rest(meta);
             push_syn_err(errors, e);
             return AttrEvent::Invalid;
         }
@@ -132,6 +112,7 @@ pub(super) fn parse_resolvers_attr(
     let val = match meta.value() {
         Ok(v) => v,
         Err(e) => {
+            skip_meta_rest(meta);
             push_syn_err(errors, e);
             return;
         }

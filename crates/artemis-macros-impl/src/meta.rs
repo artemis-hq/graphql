@@ -5,6 +5,7 @@
 use proc_macro2::{Delimiter, Spacing, Span, TokenStream};
 use quote::ToTokens;
 use syn::meta::ParseNestedMeta;
+use syn::spanned::Spanned;
 use syn::{Attribute, Expr, Lit, LitBool, LitStr, Meta, Type};
 
 use crate::diag::Errors;
@@ -82,6 +83,28 @@ impl<T> AttrSlot<T> {
             errors.at(span, dup_msg);
         }
         outcome
+    }
+
+    /// Parse one `key = "..."` occurrence into the slot, converting its string
+    /// with `convert` (which reports its own errors). A value that is missing,
+    /// is not a string, or fails `convert` leaves the slot `Invalid`; a repeated
+    /// key is reported as `dup_msg` and its value skipped.
+    pub(crate) fn parse_lit(
+        &mut self,
+        meta: &ParseNestedMeta<'_>,
+        dup_msg: &str,
+        errors: &mut Errors,
+        convert: impl FnOnce(LitStr, &mut Errors) -> Option<T>,
+    ) {
+        let event = if self.is_unset() {
+            parse_lit_str_or_recover(meta, errors)
+                .and_then(|lit| convert(lit, errors))
+                .map_or(AttrEvent::Invalid, AttrEvent::Valid)
+        } else {
+            skip_meta_rest(meta);
+            AttrEvent::Invalid
+        };
+        self.apply(event, meta.path.span(), dup_msg, errors);
     }
 
     #[inline]
@@ -884,6 +907,57 @@ pub(crate) fn push_syn_err(errors: &mut Errors, err: syn::Error) {
     }
 }
 
+/// Consume the rest of an already rejected meta item (`= ...`, `(...)`, or any
+/// other tokens up to the next comma) so `parse_nested_meta` can keep scanning
+/// subsequent items without emitting a cascading syntax error.
+///
+/// Groups are skipped as single token trees: entering one with
+/// `ParseNestedMeta::parse_nested_meta` and leaving tokens unread makes `syn`
+/// report an extra "unexpected token" error for the whole attribute.
+pub(crate) fn skip_meta_rest(meta: &ParseNestedMeta<'_>) {
+    let _: Result<TokenStream, _> = parse_until_comma(meta.input);
+}
+
+pub(crate) fn parse_until_comma(input: syn::parse::ParseStream<'_>) -> syn::Result<TokenStream> {
+    let mut out = TokenStream::new();
+    while !input.is_empty() && !input.peek(syn::Token![,]) {
+        let tt: proc_macro2::TokenTree = input.parse()?;
+        out.extend(std::iter::once(tt));
+    }
+    Ok(out)
+}
+
+/// Parse the string literal of `key = "..."`. A missing or non-string value is
+/// reported and skipped, so later items on the same attribute still parse.
+fn parse_lit_str_or_recover(meta: &ParseNestedMeta<'_>, errors: &mut Errors) -> Option<LitStr> {
+    match meta.value() {
+        Ok(val) => match val.parse::<LitStr>() {
+            Ok(s) => Some(s),
+            Err(e) => {
+                let _ = parse_until_comma(val);
+                push_syn_err(errors, e);
+                None
+            }
+        },
+        Err(e) => {
+            skip_meta_rest(meta);
+            push_syn_err(errors, e);
+            None
+        }
+    }
+}
+
+/// Parse a string literal's contents as a type, reporting a syntax error.
+pub(crate) fn parse_lit_type(lit: &LitStr, errors: &mut Errors) -> Option<Type> {
+    match lit.parse() {
+        Ok(ty) => Some(ty),
+        Err(e) => {
+            push_syn_err(errors, e);
+            None
+        }
+    }
+}
+
 /// Validate a `rename_all` rule name.
 pub(crate) fn parse_rename_rule(lit: &LitStr, errors: &mut Errors) -> Option<RenameRule> {
     let val = lit.value();
@@ -966,8 +1040,7 @@ mod tests {
     }
 
     /// Exhaustively pins `AttrSlot::transition` against `spec/Expansion.tla`
-    /// Table 4 (`AttrSlotStep`, 3 states x 2 events = 6 rows, plus all 9
-    /// two-event sequences).
+    /// Table 4 (`AttrSlotStep`, 3 states x 2 events = 6 rows).
     #[test]
     fn attr_slot_transition_table_agrees_with_model() {
         #[derive(Clone, Copy, PartialEq, Eq, Debug)]

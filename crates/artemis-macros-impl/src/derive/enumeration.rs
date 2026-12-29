@@ -8,13 +8,13 @@ use syn::{Fields, Item, ItemEnum, LitStr, Type};
 use super::attrs::{
     SchemaAttrState, Trait, check_dup, fallback, finish_errors, for_each_graphql_attr,
     load_schema_source, parse_schema_attr_into, reject_generics, report_unknown_attr, sdl_type,
-    skip_meta_rest, wrong_item,
+    wrong_item,
 };
 use crate::diag::Errors;
 use crate::emit::{self, CratePath, lazy};
 use crate::meta::{
-    AttrEvent, AttrSlot, DirectiveMask, Directives, MetaPath, emit_opt_desc, extract_doc_comment,
-    ident_name, parse_rename_rule,
+    AttrSlot, DirectiveMask, Directives, MetaPath, emit_opt_desc, extract_doc_comment, ident_name,
+    parse_rename_rule,
 };
 use crate::names::{RenameRule, did_you_mean, strip_raw_owned};
 use crate::sdl::Kind;
@@ -72,27 +72,9 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
                 name_override = Some((s.value(), s.span()));
             }
         } else if meta.path.is_ident("rename_all") {
-            if rename_all.is_unset() {
-                let s: LitStr = meta.value()?.parse()?;
-                let event = match parse_rename_rule(&s, errors) {
-                    Some(rule) => AttrEvent::Valid(rule),
-                    None => AttrEvent::Invalid,
-                };
-                rename_all.apply(
-                    event,
-                    meta.path.span(),
-                    "`rename_all` is given twice",
-                    errors,
-                );
-            } else {
-                skip_meta_rest(meta);
-                rename_all.apply(
-                    AttrEvent::Invalid,
-                    meta.path.span(),
-                    "`rename_all` is given twice",
-                    errors,
-                );
-            }
+            rename_all.parse_lit(meta, "`rename_all` is given twice", errors, |s, errors| {
+                parse_rename_rule(&s, errors)
+            });
         } else if meta.path.is_ident("schema") {
             parse_schema_attr_into(&mut schema_source, meta, errors);
         } else if meta.path.is_ident("crate") {

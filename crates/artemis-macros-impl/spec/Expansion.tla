@@ -44,7 +44,7 @@ AttrSlotStates == {"unset", "valid", "invalid"}
 
 VARIABLES
     table, kind, marker, argsSyntax, argsKey, targetErr, needsType, paramErr,
-    schemaErr, sdlErr, planErr, reported, stripped, implEmitted, streamed, hint,
+    schemaErr, sdlErr, planErr, containerErr, reported, stripped, implEmitted, streamed, hint,
     \* Table 3: unified derive recovery (`src/derive/*.rs`)
     dKind, dBadShape, dHasSer, dHasParse, dIsBuiltin, dNestedErr, dLaterAttrErr,
     dDupField, dDupArg, dHasSchema, dSchemaErr, dContainerSdlErr, dHasUnchecked,
@@ -55,7 +55,7 @@ VARIABLES
 
 inputs == <<
     table, kind, marker, argsSyntax, argsKey, targetErr, needsType, paramErr,
-    schemaErr, sdlErr, planErr, streamed,
+    schemaErr, sdlErr, planErr, containerErr, streamed,
     dKind, dBadShape, dHasSer, dHasParse, dIsBuiltin, dNestedErr, dLaterAttrErr,
     dDupField, dDupArg, dHasSchema, dSchemaErr, dContainerSdlErr, dHasUnchecked,
     aDomain, aFirst, aSecond, aCrateHasSchema
@@ -92,12 +92,16 @@ DeriveOutcome ==
 \* `object_method` (`src/code_first/object.rs`): drains all method-level
 \* macro attributes up front, strips parameter helpers on every path, and
 \* emits placeholder fallback trait impls (`emit_object_fallback`) on error.
+\* `containerErr` (`#[object(...)]` does not parse, its mode flags conflict, or
+\* the self type has no name) leaves the promised traits unknown, so methods are
+\* still checked but no fallback is guessed (`fallback_mode = None`).
 ObjectMethodOutcome ==
     [reported |-> If(argsSyntax \/ argsKey, "args")
                   \cup If(targetErr /\ ~argsSyntax /\ ~argsKey, "target")
                   \cup If(paramErr, "param")
-                  \cup If(TargetKnown /\ planErr, "plan"),
-     stripped |-> TRUE, implEmitted |-> TRUE]
+                  \cup If(TargetKnown /\ planErr, "plan")
+                  \cup If(containerErr, "container"),
+     stripped |-> TRUE, implEmitted |-> ~containerErr]
 
 Outcome == CASE kind = "fn" -> FnOutcome
              [] kind = "method" -> MethodOutcome
@@ -151,9 +155,10 @@ Init ==
        THEN /\ kind \in Kinds /\ marker \in Markers
             /\ argsSyntax \in BOOLEAN /\ argsKey \in BOOLEAN /\ targetErr \in BOOLEAN
             /\ needsType \in BOOLEAN /\ paramErr \in BOOLEAN /\ schemaErr \in BOOLEAN
-            /\ sdlErr \in BOOLEAN /\ planErr \in BOOLEAN
+            /\ sdlErr \in BOOLEAN /\ planErr \in BOOLEAN /\ containerErr \in BOOLEAN
             /\ kind = "derive" => (~targetErr /\ ~needsType /\ marker = "field")
             /\ kind = "object_method" => (~schemaErr /\ ~sdlErr)
+            /\ containerErr => kind = "object_method"
             /\ argsSyntax => ~argsKey
             /\ planErr => (kind # "derive" /\ marker \in {"subscription", "stream"})
             /\ streamed = "unknown"
@@ -161,9 +166,11 @@ Init ==
        THEN /\ kind = "fn" /\ marker = "field" /\ streamed \in Fields
             /\ argsSyntax = FALSE /\ argsKey = FALSE /\ targetErr = FALSE /\ needsType = FALSE
             /\ paramErr = FALSE /\ schemaErr = FALSE /\ sdlErr = FALSE /\ planErr = FALSE
+            /\ containerErr = FALSE
        ELSE /\ kind = "derive" /\ marker = "field" /\ streamed = "unknown"
             /\ argsSyntax = FALSE /\ argsKey = FALSE /\ targetErr = FALSE /\ needsType = FALSE
             /\ paramErr = FALSE /\ schemaErr = FALSE /\ sdlErr = FALSE /\ planErr = FALSE
+            /\ containerErr = FALSE
     /\ reported = Outcome.reported /\ stripped = Outcome.stripped /\ implEmitted = Outcome.implEmitted
     /\ hint = IF table = "hint" THEN Hint ELSE "none"
 
@@ -222,6 +229,7 @@ TypeOK ==
     /\ aSlot \in AttrSlotStates
 
 Clean == ~argsSyntax /\ ~argsKey /\ ~targetErr /\ ~paramErr /\ ~schemaErr /\ ~sdlErr /\ ~planErr
+         /\ ~containerErr
 
 \* Table 1 rules
 ArgsReported == (argsSyntax \/ argsKey) => "args" \in reported
@@ -230,7 +238,9 @@ SchemaErrorsReported == schemaErr => "schema" \in reported
 PlanErrorsReported == (planErr /\ TargetKnown) => "plan" \in reported
 NoSpuriousTargetError == "target" \in reported => (targetErr /\ ~argsSyntax /\ ~argsKey)
 HelpersStripped == stripped
-ImplEmitted == implEmitted
+ContainerErrorsReported == containerErr => "container" \in reported
+ImplEmitted == ~containerErr => implEmitted
+ObjectFallbackIffContainerKnown == kind = "object_method" => (implEmitted = ~containerErr)
 CleanIsSilent == Clean => reported = {}
 
 \* Table 2 rules (StreamHint)
@@ -278,6 +288,7 @@ ProbeHintEither == hint # "either"
 ProbeSdlReported == ~(table = "outcome" /\ "sdl" \in reported /\ kind = "method")
 ProbeDeriveError == ~(table = "outcome" /\ kind = "derive" /\ "param" \in reported)
 ProbeObjectMethodError == ~(table = "outcome" /\ kind = "object_method" /\ "args" \in reported /\ "param" \in reported /\ stripped)
+ProbeObjectContainerError == ~(table = "outcome" /\ kind = "object_method" /\ {"container", "param"} \subseteq reported /\ ~implEmitted)
 ProbeTargetReported == ~(table = "outcome" /\ "target" \in reported /\ kind = "fn")
 ProbeDeriveScalarClean == ~(table = "derive_recovery" /\ dKind = "scalar" /\ dEmitsScalar)
 ProbeDeriveScalarBuiltinRejected == ~(table = "derive_recovery" /\ dKind = "scalar" /\ dIsBuiltin /\ "builtin" \in dReported)

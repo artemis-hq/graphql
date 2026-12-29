@@ -14,7 +14,7 @@ use super::attrs::{
 use crate::diag::Errors;
 use crate::emit::{self, CratePath, lazy};
 use crate::meta::{
-    AttrEvent, AttrSlot, DirectiveMask, Directives, MetaPath, extract_doc_comment, ident_name,
+    AttrSlot, DirectiveMask, Directives, MetaPath, extract_doc_comment, ident_name,
     parse_rename_rule,
 };
 use crate::names::{RenameRule, strip_raw_owned};
@@ -259,27 +259,10 @@ impl StructContainerAttrs {
             }
             Ok(true)
         } else if meta.path.is_ident("rename_all") {
-            if self.rename_all.is_unset() {
-                let s: LitStr = meta.value()?.parse()?;
-                let event = match parse_rename_rule(&s, errors) {
-                    Some(rule) => AttrEvent::Valid(rule),
-                    None => AttrEvent::Invalid,
-                };
-                self.rename_all.apply(
-                    event,
-                    meta.path.span(),
-                    "`rename_all` is given twice",
-                    errors,
-                );
-            } else {
-                skip_meta_rest(meta);
-                self.rename_all.apply(
-                    AttrEvent::Invalid,
-                    meta.path.span(),
-                    "`rename_all` is given twice",
-                    errors,
-                );
-            }
+            self.rename_all
+                .parse_lit(meta, "`rename_all` is given twice", errors, |s, errors| {
+                    parse_rename_rule(&s, errors)
+                });
             Ok(true)
         } else if meta.path.is_ident("schema") {
             parse_schema_attr_into(&mut self.schema_source, meta, errors);
