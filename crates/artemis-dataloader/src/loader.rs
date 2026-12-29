@@ -10,7 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 
 use crate::hash::{FastBuildHasher, FastHashMap};
-use crate::join::WavePass;
+use crate::join::{ActiveDispatches, WavePass, WaveSource, run_with_dispatch};
 use crate::lifecycle::{
     BatchEffect, BatchEvent, BatchPhase, ChunkDispatchEffect, ChunkDispatchEvent,
     ChunkDispatchPhase, Eviction, KeyPhase, PendingQueueEffect, PendingQueueEvent,
@@ -21,6 +21,18 @@ use crate::slot::{
     Batch, ChunkLayout, LoadFuture, LoadManyFuture, LoadManyOrderedFuture, LoadManyOrderedState,
     LoadManyState, OrderedEntry, OrderedSlot, SlotWaiter,
 };
+
+/// Internal batch output representation used by [`DataLoader`] so
+/// [`PositionalBatchLoader`] can settle batch slots directly by index without
+/// allocating an intermediate `HashMap` or re-hashing keys.
+#[doc(hidden)]
+pub enum BatchOutput<K, V> {
+    /// Keyed map output returned by [`BatchLoader::load_batch`].
+    Map(HashMap<K, V>),
+    /// Positional output aligned 1:1 with `keys` returned by
+    /// [`PositionalBatchLoader::load_batch_positional`].
+    Positional(Vec<Option<V>>),
+}
 
 /// Trait implemented by backend data sources to load a batch of keys at once.
 ///
@@ -39,6 +51,108 @@ pub trait BatchLoader: Send + Sync {
         &self,
         keys: &[Self::Key],
     ) -> impl Future<Output = Result<HashMap<Self::Key, Self::Value>, Self::Error>> + Send;
+
+    /// Internal dispatch entry point used by [`DataLoader`].
+    ///
+    /// Regular [`BatchLoader`] implementations inherit this default method,
+    /// which forwards to [`Self::load_batch`]. [`Positional`] overrides it to
+    /// call [`PositionalBatchLoader::load_batch_positional`] directly without
+    /// constructing an intermediate `HashMap`.
+    #[doc(hidden)]
+    fn load_batch_output(
+        &self,
+        keys: &[Self::Key],
+    ) -> impl Future<Output = Result<BatchOutput<Self::Key, Self::Value>, Self::Error>> + Send {
+        async move { self.load_batch(keys).await.map(BatchOutput::Map) }
+    }
+}
+
+/// Variant of [`BatchLoader`] for backends that return values aligned 1:1 with
+/// the input `keys` slice (`results.len() == keys.len()`), avoiding
+/// intermediate `HashMap` allocation and key re-hashing.
+///
+/// Use [`DataLoader::from_positional`] or
+/// [`DataLoader::from_positional_with_config`] to construct a [`DataLoader`]
+/// backed by a `PositionalBatchLoader`.
+pub trait PositionalBatchLoader: Send + Sync {
+    /// Key type used to identify items in a batch.
+    type Key: Eq + Hash + Clone + Send + Sync + 'static;
+    /// Value type returned for each key.
+    type Value: Clone + Send + Sync + 'static;
+    /// Error type returned if the batch load fails.
+    type Error: Clone + Send + Sync + 'static;
+
+    /// Load values positionally for `keys`.
+    ///
+    /// Element `i` corresponds to `keys[i]` (`None` means not found).
+    /// If the returned `Vec` is shorter than `keys`, trailing keys resolve to
+    /// `Ok(None)`; if longer, extra elements are ignored.
+    fn load_batch_positional(
+        &self,
+        keys: &[Self::Key],
+    ) -> impl Future<Output = Result<Vec<Option<Self::Value>>, Self::Error>> + Send;
+}
+
+/// Adapter wrapping a [`PositionalBatchLoader`] so it can be stored in a
+/// [`DataLoader`] and registered in a [`LoaderRegistry`](crate::LoaderRegistry).
+///
+/// Prefer constructing a positional loader via [`DataLoader::from_positional`]
+/// or [`DataLoader::from_positional_with_config`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Positional<L>(pub L);
+
+impl<L> Positional<L> {
+    /// Wrap a [`PositionalBatchLoader`].
+    #[inline]
+    pub const fn new(loader: L) -> Self {
+        Self(loader)
+    }
+
+    /// Borrow the underlying [`PositionalBatchLoader`].
+    #[inline]
+    pub const fn inner(&self) -> &L {
+        &self.0
+    }
+
+    /// Unwrap and return the underlying [`PositionalBatchLoader`].
+    #[inline]
+    pub fn into_inner(self) -> L {
+        self.0
+    }
+}
+
+impl<L> BatchLoader for Positional<L>
+where
+    L: PositionalBatchLoader,
+{
+    type Key = L::Key;
+    type Value = L::Value;
+    type Error = L::Error;
+
+    async fn load_batch(
+        &self,
+        keys: &[Self::Key],
+    ) -> Result<HashMap<Self::Key, Self::Value>, Self::Error> {
+        let values = self.0.load_batch_positional(keys).await?;
+        let mut map = HashMap::with_capacity(values.len().min(keys.len()));
+        for (key, value) in keys.iter().zip(values) {
+            if let Some(v) = value {
+                map.entry(key.clone()).or_insert(v);
+            }
+        }
+        Ok(map)
+    }
+
+    #[doc(hidden)]
+    async fn load_batch_output(
+        &self,
+        keys: &[Self::Key],
+    ) -> Result<BatchOutput<Self::Key, Self::Value>, Self::Error> {
+        self.0
+            .load_batch_positional(keys)
+            .await
+            .map(BatchOutput::Positional)
+    }
 }
 
 /// Configuration options for a [`DataLoader`].
@@ -802,6 +916,20 @@ where
         }
     }
 
+    /// Poll `fut` to completion, automatically dispatching queued batches on
+    /// this loader whenever `fut` yields `Pending` with pending keys.
+    ///
+    /// `fut` is always polled first so synchronous sibling loads (for example
+    /// inside `join!` or `load_many`) coalesce into a single batch wave before
+    /// dispatch begins. While a wave is in flight, `fut` and active waves are
+    /// driven concurrently so multi-wave and re-entrant chains complete cleanly.
+    ///
+    /// Dropping the returned future mid-flight cancels any in-flight dispatch
+    /// wave and cleans up uncached pending cache entries safely.
+    pub async fn run_with_dispatch<F: Future>(&self, fut: F) -> F::Output {
+        run_with_dispatch(self, fut).await
+    }
+
     /// Inspect this loader's configuration.
     pub fn config(&self) -> &LoaderConfig {
         &self.inner.config
@@ -1377,7 +1505,7 @@ where
                 .await;
             }
             _ => {
-                let result = self.inner.batch_loader.load_batch(&keys).await;
+                let result = self.inner.batch_loader.load_batch_output(&keys).await;
                 resolve_single_batch(
                     &self.inner,
                     &keys,
@@ -1393,6 +1521,51 @@ where
 
         guard.phase = batch_transition(guard.phase, BatchEvent::Settle).0;
         dispatched
+    }
+}
+
+impl<L> DataLoader<Positional<L>>
+where
+    L: PositionalBatchLoader,
+{
+    /// Create a new `DataLoader` from a [`PositionalBatchLoader`] with the
+    /// default [`LoaderConfig`].
+    ///
+    /// Unlike [`DataLoader::new`], batches are settled directly from the
+    /// positional `Vec<Option<Value>>` returned by
+    /// [`PositionalBatchLoader::load_batch_positional`] without allocating an
+    /// intermediate `HashMap` or re-hashing keys.
+    pub fn from_positional(batch_loader: L) -> Self {
+        Self::from_positional_with_config(batch_loader, LoaderConfig::new())
+    }
+
+    /// Create a new `DataLoader` from a [`PositionalBatchLoader`] with an
+    /// explicit [`LoaderConfig`].
+    pub fn from_positional_with_config(batch_loader: L, config: LoaderConfig) -> Self {
+        Self::with_config(Positional(batch_loader), config)
+    }
+}
+
+impl<L> WaveSource for DataLoader<L>
+where
+    L: BatchLoader,
+{
+    fn has_pending(&self) -> bool {
+        DataLoader::has_pending(self)
+    }
+
+    fn collect_pending(&self) -> Option<ActiveDispatches<'_>> {
+        self.has_pending()
+            .then(|| ActiveDispatches::single(self.dispatch_once_boxed()))
+    }
+
+    fn spawn_pending_into<'a>(&'a self, active: &mut ActiveDispatches<'a>) -> bool {
+        if self.has_pending() {
+            active.push(self.dispatch_once_boxed(), 1);
+            true
+        } else {
+            false
+        }
     }
 }
 
@@ -2806,6 +2979,24 @@ where
     extract_values(keys, &mut map, may_have_dups)
 }
 
+#[inline]
+fn normalize_positional_values<V>(
+    mut values: Vec<Option<V>>,
+    expected_len: usize,
+) -> Vec<Option<V>> {
+    match values.len().cmp(&expected_len) {
+        std::cmp::Ordering::Equal => values,
+        std::cmp::Ordering::Less => {
+            values.resize_with(expected_len, || None);
+            values
+        }
+        std::cmp::Ordering::Greater => {
+            values.truncate(expected_len);
+            values
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn resolve_single_batch<L>(
     inner: &LoaderInner<L>,
@@ -2814,13 +3005,13 @@ fn resolve_single_batch<L>(
     batch_epoch: u64,
     batch: &Arc<Batch<L::Value, L::Error>>,
     pending_index: Option<&FastHashMap<L::Key, u32>>,
-    result: Result<HashMap<L::Key, L::Value>, L::Error>,
+    result: Result<BatchOutput<L::Key, L::Value>, L::Error>,
     may_have_dups: bool,
 ) where
     L: BatchLoader,
 {
     match result {
-        Ok(map) => {
+        Ok(BatchOutput::Map(map)) => {
             let resolved_values = extract_batch_values(
                 inner,
                 keys,
@@ -2831,6 +3022,10 @@ fn resolve_single_batch<L>(
                 map,
                 may_have_dups,
             );
+            batch.resolve_all_ok(resolved_values);
+        }
+        Ok(BatchOutput::Positional(values)) => {
+            let resolved_values = normalize_positional_values(values, keys.len());
             batch.resolve_all_ok(resolved_values);
         }
         Err(err) => {
@@ -2893,7 +3088,7 @@ fn transition_to_chunked<L>(
     chunk_size: usize,
     num_chunks: usize,
     may_have_dups: bool,
-    maps: &mut [Option<HashMap<L::Key, L::Value>>],
+    outputs: &mut [Option<BatchOutput<L::Key, L::Value>>],
 ) where
     L: BatchLoader,
 {
@@ -2906,7 +3101,7 @@ fn transition_to_chunked<L>(
     {
         flush_unified_prefix(batch, resolved, chunk_size, group_start_chunk);
     }
-    flush_group_maps(
+    flush_group_outputs(
         inner,
         keys,
         batch_id,
@@ -2916,7 +3111,7 @@ fn transition_to_chunked<L>(
         group_start_chunk,
         chunk_size,
         may_have_dups,
-        maps,
+        outputs,
     );
 }
 
@@ -2938,10 +3133,10 @@ fn poll_group_slots<L, F>(
 ) -> Poll<GroupOutcome<L::Value>>
 where
     L: BatchLoader,
-    F: Future<Output = Result<HashMap<L::Key, L::Value>, L::Error>>,
+    F: Future<Output = Result<BatchOutput<L::Key, L::Value>, L::Error>>,
 {
     let count = slots.len();
-    let mut maps: [Option<HashMap<L::Key, L::Value>>; CHUNK_GROUP_SIZE] =
+    let mut outputs: [Option<BatchOutput<L::Key, L::Value>>; CHUNK_GROUP_SIZE] =
         [const { None }; CHUNK_GROUP_SIZE];
     let mut remaining = 0usize;
 
@@ -2963,7 +3158,7 @@ where
                 let (_, effect) = chunk_dispatch_transition(storage.phase(), event);
                 match effect {
                     ChunkDispatchEffect::BufferUnified => {
-                        maps[offset] = result.ok();
+                        outputs[offset] = result.ok();
                     }
                     ChunkDispatchEffect::InitFlushAndPublishChunk
                     | ChunkDispatchEffect::PublishChunk => {
@@ -2980,7 +3175,7 @@ where
                                 chunk_size,
                                 num_chunks,
                                 may_have_dups,
-                                &mut maps[..offset],
+                                &mut outputs[..offset],
                             );
                         }
                         resolve_chunk(
@@ -3015,7 +3210,7 @@ where
                         chunk_size,
                         num_chunks,
                         may_have_dups,
-                        &mut maps[..offset],
+                        &mut outputs[..offset],
                     );
                 }
                 remaining += 1;
@@ -3037,7 +3232,7 @@ where
                     group_start_chunk,
                     chunk_size,
                     pending_index,
-                    &mut maps[..count],
+                    &mut outputs[..count],
                     may_have_dups,
                     &mut resolved,
                 );
@@ -3051,7 +3246,7 @@ where
 #[cold]
 #[inline(never)]
 #[allow(clippy::too_many_arguments)]
-fn flush_group_maps<L>(
+fn flush_group_outputs<L>(
     inner: &LoaderInner<L>,
     keys: &[L::Key],
     batch_id: u32,
@@ -3061,12 +3256,12 @@ fn flush_group_maps<L>(
     group_start_chunk: usize,
     chunk_size: usize,
     may_have_dups: bool,
-    maps: &mut [Option<HashMap<L::Key, L::Value>>],
+    outputs: &mut [Option<BatchOutput<L::Key, L::Value>>],
 ) where
     L: BatchLoader,
 {
-    for (offset, map_slot) in maps.iter_mut().enumerate() {
-        if let Some(map) = map_slot.take() {
+    for (offset, output_slot) in outputs.iter_mut().enumerate() {
+        if let Some(output) = output_slot.take() {
             let chunk_idx = group_start_chunk + offset;
             let start = chunk_idx * chunk_size;
             let end = (start + chunk_size).min(keys.len());
@@ -3079,7 +3274,7 @@ fn flush_group_maps<L>(
                 pending_index,
                 chunk_idx,
                 start,
-                Ok(map),
+                Ok(output),
                 may_have_dups,
             );
         }
@@ -3112,7 +3307,7 @@ where
 
     macro_rules! run_n {
         ($($var:ident : $idx:expr),+ $(,)?) => {{
-            $(let $var = std::pin::pin!(inner.batch_loader.load_batch(chunk_slice($idx)));)+
+            $(let $var = std::pin::pin!(inner.batch_loader.load_batch_output(chunk_slice($idx)));)+
             let mut slots = [$(Some($var),)+];
             std::future::poll_fn(|cx| {
                 poll_group_slots(
@@ -3314,14 +3509,14 @@ fn scatter_cache_chunk_group<K, V>(
     group_start_chunk: usize,
     chunk_size: usize,
     keys_len: usize,
-    maps: &mut [Option<HashMap<K, V>>],
+    outputs: &mut [Option<BatchOutput<K, V>>],
     resolved: &mut [Option<V>],
     consumed: &mut [Option<std::collections::hash_map::IntoIter<K, V>>; CHUNK_GROUP_SIZE],
 ) where
     K: Eq + Hash,
 {
-    for (offset, map_slot) in maps.iter_mut().enumerate() {
-        let Some(map) = map_slot.take() else {
+    for (offset, output_slot) in outputs.iter_mut().enumerate() {
+        let Some(BatchOutput::Map(map)) = output_slot.take() else {
             continue;
         };
         if map.is_empty() {
@@ -3348,7 +3543,7 @@ fn scatter_cache_chunk_group<K, V>(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn scatter_chunk_group_into<L>(
     inner: &LoaderInner<L>,
     keys: &[L::Key],
@@ -3357,12 +3552,33 @@ fn scatter_chunk_group_into<L>(
     group_start_chunk: usize,
     chunk_size: usize,
     pending_index: Option<&FastHashMap<L::Key, u32>>,
-    maps: &mut [Option<HashMap<L::Key, L::Value>>],
+    outputs: &mut [Option<BatchOutput<L::Key, L::Value>>],
     may_have_dups: bool,
     resolved: &mut [Option<L::Value>],
 ) where
     L: BatchLoader,
 {
+    // Resolve positional chunk outputs directly by slice index without
+    // acquiring `inner.state` or hashing keys.
+    let mut has_map = false;
+    for (offset, output_slot) in outputs.iter_mut().enumerate() {
+        if matches!(output_slot, Some(BatchOutput::Positional(_))) {
+            let Some(BatchOutput::Positional(values)) = output_slot.take() else {
+                unreachable!("matched Positional above");
+            };
+            let start_idx = (group_start_chunk + offset) * chunk_size;
+            let end_idx = (start_idx + chunk_size).min(keys.len());
+            for (dst, val) in resolved[start_idx..end_idx].iter_mut().zip(values) {
+                *dst = val;
+            }
+        } else if output_slot.is_some() {
+            has_map = true;
+        }
+    }
+    if !has_map {
+        return;
+    }
+
     if !may_have_dups {
         if inner.config.caching {
             let mut consumed: [Option<std::collections::hash_map::IntoIter<L::Key, L::Value>>;
@@ -3381,7 +3597,7 @@ fn scatter_chunk_group_into<L>(
                         group_start_chunk,
                         chunk_size,
                         keys.len(),
-                        maps,
+                        outputs,
                         resolved,
                         &mut consumed,
                     );
@@ -3395,8 +3611,8 @@ fn scatter_chunk_group_into<L>(
                 return;
             }
         } else if let Some(pending_index) = pending_index {
-            for (offset, map_slot) in maps.iter_mut().enumerate() {
-                let Some(map) = map_slot.take() else {
+            for (offset, output_slot) in outputs.iter_mut().enumerate() {
+                let Some(BatchOutput::Map(map)) = output_slot.take() else {
                     continue;
                 };
                 if map.is_empty() {
@@ -3421,8 +3637,8 @@ fn scatter_chunk_group_into<L>(
         }
     }
 
-    for (offset, map_slot) in maps.iter_mut().enumerate() {
-        let Some(mut map) = map_slot.take() else {
+    for (offset, output_slot) in outputs.iter_mut().enumerate() {
+        let Some(BatchOutput::Map(mut map)) = output_slot.take() else {
             continue;
         };
         if map.is_empty() {
@@ -3453,13 +3669,13 @@ fn resolve_chunk<L>(
     pending_index: Option<&FastHashMap<L::Key, u32>>,
     chunk_idx: usize,
     start: usize,
-    result: Result<HashMap<L::Key, L::Value>, L::Error>,
+    result: Result<BatchOutput<L::Key, L::Value>, L::Error>,
     may_have_dups: bool,
 ) where
     L: BatchLoader,
 {
     match result {
-        Ok(map) => {
+        Ok(BatchOutput::Map(map)) => {
             let resolved_values = extract_batch_values(
                 inner,
                 chunk_keys,
@@ -3470,6 +3686,10 @@ fn resolve_chunk<L>(
                 map,
                 may_have_dups,
             );
+            batch.resolve_chunk_ok(chunk_idx, resolved_values);
+        }
+        Ok(BatchOutput::Positional(values)) => {
+            let resolved_values = normalize_positional_values(values, chunk_keys.len());
             batch.resolve_chunk_ok(chunk_idx, resolved_values);
         }
         Err(err) => {

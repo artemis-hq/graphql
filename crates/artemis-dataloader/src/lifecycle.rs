@@ -18,6 +18,9 @@
 //!   ([`PendingQueuePhase`]) coupling `pending_keys`, `pending_batch`,
 //!   `pending_may_have_dups`, and `has_pending` across enqueues, unwind /
 //!   cached-error rollbacks, evictions, dispatches, and loader drops.
+//! - [`run_driver_transition`]: the standalone `run_with_dispatch` future
+//!   driver ([`RunDriverPhase`]) coordinating an arbitrary inner future with
+//!   concurrent dispatch waves.
 //!
 //! The batch and waiter machines are model-checked together in
 //! `spec/BatchWaiters.tla`, chunked dispatch coordination is model-checked
@@ -507,5 +510,238 @@ pub(crate) const fn pending_queue_transition(
             E::Drain => Some((P::Empty, Fx::DrainAndClearHasPending)),
             E::LoaderDropped => Some((P::Empty, Fx::AbortAndClearHasPending)),
         },
+    }
+}
+
+/// Explicit lifecycle phase of the standalone `run_with_dispatch` future
+/// driver shared by [`DataLoader::run_with_dispatch`](crate::DataLoader::run_with_dispatch)
+/// and [`LoaderRegistry::run_with_dispatch`](crate::LoaderRegistry::run_with_dispatch).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunDriverPhase {
+    /// No dispatch waves are currently in flight; only the inner future is active.
+    Idle,
+    /// No dispatch waves are currently in flight, and an empty (`Ready(0)`)
+    /// wave finished during the current `poll()` call without progress. If the
+    /// inner future stays pending while pending keys remain, yield via
+    /// `wake_by_ref()` rather than spinning.
+    IdleAfterEmptyWave,
+    /// At least one dispatch wave is in flight concurrently alongside the inner
+    /// future, and the inner future has not yet been polled since poll entry or
+    /// since active waves last made progress.
+    DispatchingFresh,
+    /// At least one dispatch wave is in flight, and the inner future has
+    /// already been polled since the last wave progress.
+    DispatchingFutPolled,
+    /// At least one dispatch wave is in flight, the inner future has been
+    /// polled (or is about to be polled), and an empty (`Ready(0)`) wave
+    /// finished without any `n > 0` progress in this `poll()` call.
+    DispatchingAfterEmptyWave,
+    /// The inner future completed (or unwound via panic); owns no live futures.
+    Done,
+}
+
+/// Events observed by the standalone `run_with_dispatch` driver loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunDriverEvent {
+    /// A fresh `Future::poll` call began.
+    PollEntered,
+    /// The inner future returned `Poll::Ready(output)`.
+    FutReady,
+    /// The inner future returned `Poll::Pending` with `has_pending() == true`.
+    FutPendingWithKeys,
+    /// The inner future returned `Poll::Pending` with `has_pending() == false`.
+    FutPendingIdle,
+    /// All active dispatch waves finished with `total > 0`.
+    WavesAllDoneNonEmpty,
+    /// All active dispatch waves finished with `total == 0`.
+    WavesAllDoneEmpty,
+    /// At least one active wave finished with `n > 0` while >=1 remains pending.
+    WavesProgressed,
+    /// Every active wave returned `Poll::Pending`.
+    WavesPendingQuiet,
+    /// No wave finished with `n > 0`, >=1 finished with `0`, and >=1 remains pending.
+    WavesPendingEmptyOnly,
+    /// Pending keys exist (`has_pending() == true`).
+    PendingKeys,
+    /// No pending keys exist (`has_pending() == false`).
+    NoPendingKeys,
+}
+
+/// Side effect prescribed by [`run_driver_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunDriverAction {
+    /// Poll the inner future once.
+    PollFut,
+    /// Poll all active dispatch waves once.
+    PollWaves,
+    /// Start the initial active wave set from `Idle` and poll it.
+    StartWaves,
+    /// Append newly queued wave(s) into the active wave set and poll it.
+    SpawnWaves,
+    /// Inspect `has_pending()` to decide whether to spawn chained waves or park.
+    CheckPending,
+    /// Call `cx.waker().wake_by_ref()` and return `Poll::Pending`.
+    YieldAndWake,
+    /// Return `Poll::Pending` (relying on armed wakers).
+    ReturnPending,
+    /// Return `Poll::Ready(output)` (dropping any remaining active waves).
+    ReturnReady,
+}
+
+/// Pure transition table for the standalone `run_with_dispatch` driver
+/// (66 `(RunDriverPhase, RunDriverEvent)` pairs).
+#[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
+pub(crate) const fn run_driver_transition(
+    phase: RunDriverPhase,
+    event: RunDriverEvent,
+) -> Option<(RunDriverPhase, RunDriverAction)> {
+    use RunDriverAction as A;
+    use RunDriverEvent as E;
+    use RunDriverPhase as P;
+
+    match phase {
+        P::Idle => match event {
+            E::PollEntered => Some((P::Idle, A::PollFut)),
+            E::FutReady => Some((P::Done, A::ReturnReady)),
+            E::FutPendingWithKeys => Some((P::DispatchingFutPolled, A::StartWaves)),
+            E::FutPendingIdle => Some((P::Idle, A::ReturnPending)),
+            E::WavesAllDoneNonEmpty
+            | E::WavesAllDoneEmpty
+            | E::WavesProgressed
+            | E::WavesPendingQuiet
+            | E::WavesPendingEmptyOnly
+            | E::PendingKeys
+            | E::NoPendingKeys => None,
+        },
+        P::IdleAfterEmptyWave => match event {
+            E::PollEntered => Some((P::Idle, A::PollFut)),
+            E::FutReady => Some((P::Done, A::ReturnReady)),
+            E::FutPendingWithKeys => Some((P::Idle, A::YieldAndWake)),
+            E::FutPendingIdle => Some((P::Idle, A::ReturnPending)),
+            E::WavesAllDoneNonEmpty
+            | E::WavesAllDoneEmpty
+            | E::WavesProgressed
+            | E::WavesPendingQuiet
+            | E::WavesPendingEmptyOnly
+            | E::PendingKeys
+            | E::NoPendingKeys => None,
+        },
+        P::DispatchingFresh => match event {
+            E::PollEntered | E::WavesProgressed => Some((P::DispatchingFresh, A::PollWaves)),
+            E::FutReady => Some((P::Done, A::ReturnReady)),
+            E::FutPendingWithKeys => Some((P::DispatchingFutPolled, A::SpawnWaves)),
+            E::FutPendingIdle => Some((P::DispatchingFresh, A::ReturnPending)),
+            E::WavesAllDoneNonEmpty => Some((P::Idle, A::PollFut)),
+            E::WavesAllDoneEmpty => Some((P::IdleAfterEmptyWave, A::PollFut)),
+            E::WavesPendingQuiet => Some((P::DispatchingFresh, A::PollFut)),
+            E::WavesPendingEmptyOnly => Some((P::DispatchingAfterEmptyWave, A::PollFut)),
+            E::PendingKeys | E::NoPendingKeys => None,
+        },
+        P::DispatchingFutPolled => match event {
+            E::PollEntered | E::WavesProgressed => Some((P::DispatchingFresh, A::PollWaves)),
+            E::FutReady => Some((P::Done, A::ReturnReady)),
+            E::FutPendingWithKeys | E::PendingKeys => {
+                Some((P::DispatchingFutPolled, A::SpawnWaves))
+            }
+            E::FutPendingIdle | E::NoPendingKeys => Some((P::DispatchingFresh, A::ReturnPending)),
+            E::WavesAllDoneNonEmpty => Some((P::Idle, A::PollFut)),
+            E::WavesAllDoneEmpty => Some((P::IdleAfterEmptyWave, A::PollFut)),
+            E::WavesPendingQuiet => Some((P::DispatchingFutPolled, A::CheckPending)),
+            E::WavesPendingEmptyOnly => Some((P::DispatchingAfterEmptyWave, A::CheckPending)),
+        },
+        P::DispatchingAfterEmptyWave => match event {
+            E::PollEntered | E::WavesProgressed => Some((P::DispatchingFresh, A::PollWaves)),
+            E::FutReady => Some((P::Done, A::ReturnReady)),
+            E::FutPendingWithKeys | E::PendingKeys => Some((P::DispatchingFresh, A::YieldAndWake)),
+            E::FutPendingIdle | E::NoPendingKeys => Some((P::DispatchingFresh, A::ReturnPending)),
+            E::WavesAllDoneNonEmpty => Some((P::Idle, A::PollFut)),
+            E::WavesAllDoneEmpty => Some((P::IdleAfterEmptyWave, A::PollFut)),
+            E::WavesPendingQuiet | E::WavesPendingEmptyOnly => {
+                Some((P::DispatchingAfterEmptyWave, A::CheckPending))
+            }
+        },
+        P::Done => match event {
+            E::PollEntered
+            | E::FutReady
+            | E::FutPendingWithKeys
+            | E::FutPendingIdle
+            | E::WavesAllDoneNonEmpty
+            | E::WavesAllDoneEmpty
+            | E::WavesProgressed
+            | E::WavesPendingQuiet
+            | E::WavesPendingEmptyOnly
+            | E::PendingKeys
+            | E::NoPendingKeys => None,
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Every `Done` transition must be rejected, and every `ReturnPending` /
+    /// `YieldAndWake` transition must normalize the phase to a storable
+    /// between-poll phase (`Idle` or `DispatchingFresh`).
+    #[test]
+    fn run_driver_transition_invariants() {
+        let phases = [
+            RunDriverPhase::Idle,
+            RunDriverPhase::IdleAfterEmptyWave,
+            RunDriverPhase::DispatchingFresh,
+            RunDriverPhase::DispatchingFutPolled,
+            RunDriverPhase::DispatchingAfterEmptyWave,
+            RunDriverPhase::Done,
+        ];
+        let events = [
+            RunDriverEvent::PollEntered,
+            RunDriverEvent::FutReady,
+            RunDriverEvent::FutPendingWithKeys,
+            RunDriverEvent::FutPendingIdle,
+            RunDriverEvent::WavesAllDoneNonEmpty,
+            RunDriverEvent::WavesAllDoneEmpty,
+            RunDriverEvent::WavesProgressed,
+            RunDriverEvent::WavesPendingQuiet,
+            RunDriverEvent::WavesPendingEmptyOnly,
+            RunDriverEvent::PendingKeys,
+            RunDriverEvent::NoPendingKeys,
+        ];
+
+        for event in events {
+            assert_eq!(
+                run_driver_transition(RunDriverPhase::Done, event),
+                None,
+                "Done must reject event {event:?}"
+            );
+        }
+
+        for phase in phases {
+            for event in events {
+                if let Some((next, action)) = run_driver_transition(phase, event) {
+                    match action {
+                        RunDriverAction::ReturnPending | RunDriverAction::YieldAndWake => {
+                            assert!(
+                                matches!(
+                                    next,
+                                    RunDriverPhase::Idle | RunDriverPhase::DispatchingFresh
+                                ),
+                                "park action {action:?} from ({phase:?}, {event:?}) must normalize to Idle or DispatchingFresh, got {next:?}"
+                            );
+                        }
+                        RunDriverAction::ReturnReady => {
+                            assert_eq!(next, RunDriverPhase::Done);
+                        }
+                        RunDriverAction::PollFut
+                        | RunDriverAction::PollWaves
+                        | RunDriverAction::StartWaves
+                        | RunDriverAction::SpawnWaves
+                        | RunDriverAction::CheckPending => {
+                            assert_ne!(next, RunDriverPhase::Done);
+                        }
+                    }
+                }
+            }
+        }
     }
 }

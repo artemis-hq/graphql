@@ -7,7 +7,7 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 
 use crate::hash::FastHashMap;
-use crate::join::{ActiveDispatches, WavePass};
+use crate::join::{ActiveDispatches, WavePass, WaveSource, run_with_dispatch};
 use crate::lifecycle::{WaveAction, WaveEvent, WavePhase, wave_transition};
 use crate::loader::{BatchLoader, DataLoader, DispatchFuture, Dispatchable};
 
@@ -422,6 +422,35 @@ impl LoaderRegistry {
             total += dispatched;
         }
         total
+    }
+
+    /// Poll `fut` to completion, automatically driving [`Self::dispatch_all`]
+    /// waves whenever `fut` yields `Pending` while any registered loader has
+    /// queued keys.
+    ///
+    /// `fut` is always polled first so synchronous sibling loads across one or
+    /// more registered loaders coalesce into the same wave before dispatching.
+    /// Active waves and `fut` are driven concurrently so multi-wave chains,
+    /// cross-loader chains, and heterogeneous loaders complete cleanly.
+    ///
+    /// Useful for standalone tests, CLI tools, and non-GraphQL callers that
+    /// want executor-style wave coalescing without `artemis-core`.
+    pub async fn run_with_dispatch<F: Future>(&self, fut: F) -> F::Output {
+        run_with_dispatch(self, fut).await
+    }
+}
+
+impl WaveSource for LoaderRegistry {
+    fn has_pending(&self) -> bool {
+        LoaderRegistry::has_pending(self)
+    }
+
+    fn collect_pending(&self) -> Option<ActiveDispatches<'_>> {
+        LoaderRegistry::collect_pending(self)
+    }
+
+    fn spawn_pending_into<'a>(&'a self, active: &mut ActiveDispatches<'a>) -> bool {
+        LoaderRegistry::spawn_pending_into(self, active)
     }
 }
 
