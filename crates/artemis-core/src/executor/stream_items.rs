@@ -13,9 +13,8 @@ use super::complete::{
     push_non_null_error, run_pure_detached_items, run_single_detached_item,
 };
 use super::fields::{
-    FieldStep, HybridStep, PendingDetachedField, PendingListDetached,
-    execute_compiled_fields_hybrid_owned_raw, execute_compiled_fields_hybrid_typed_raw,
-    execute_compiled_fields_step, execute_field_step,
+    FieldStep, HybridStep, PendingListDetached, execute_compiled_fields_hybrid_owned_raw,
+    execute_compiled_fields_hybrid_typed_raw, execute_compiled_fields_step, execute_field_step,
 };
 use super::path::{
     ActivePathBuf, ExecCtx, ExecPath, FieldOutcome, NullBubble, PathNode, StepResult, ValueInput,
@@ -591,18 +590,12 @@ pub(super) fn complete_stream_items_inner<'a>(
                             }
                         }
                         HybridStep::OneDetached {
-                            result_map,
-                            bubbled: item_bubbled,
-                            slot_idx,
+                            object,
+                            slot,
                             pending: pd,
                         } => {
-                            let (dfut, dmeta) = PendingListDetached::from_parts(
-                                i,
-                                result_map,
-                                item_bubbled,
-                                slot_idx,
-                                pd,
-                            );
+                            let (dfut, dmeta) =
+                                PendingListDetached::from_parts(i, object, slot, pd);
                             pending.push_detached(dfut, dmeta, raw_len - i);
                         }
                         HybridStep::Pending(fut) => pending.push(i, fut),
@@ -954,41 +947,19 @@ pub(crate) fn delegate_field_step<'a>(
         cf.nodes.push(node);
     }
     let saved = saved_segments(parent_path);
-    let mut detached: Option<PendingDetachedField<'a>> = None;
     let step = if ctx.has_field_hooks {
         let mut active = ActivePathBuf::from_saved(&saved);
         active.push_field(response_name);
         let mut exec_path = ExecPath::Active(&mut active);
-        execute_field_step(
-            ctx,
-            parent_type,
-            parent_value,
-            &cf,
-            &mut exec_path,
-            local,
-            &mut detached,
-        )
+        execute_field_step(ctx, parent_type, parent_value, &cf, &mut exec_path, local)
     } else {
         let parent_node = PathNode::Saved(saved.as_slice());
         let mut exec_path = ExecPath::Lazy(PathNode::Field(&parent_node, response_name));
-        execute_field_step(
-            ctx,
-            parent_type,
-            parent_value,
-            &cf,
-            &mut exec_path,
-            local,
-            &mut detached,
-        )
+        execute_field_step(ctx, parent_type, parent_value, &cf, &mut exec_path, local)
     };
     match step {
         FieldStep::Ready(outcome) => StepResult::Ready(outcome),
-        FieldStep::PendingDetached => StepResult::Pending(
-            detached
-                .take()
-                .expect("PendingDetached always populates the slot")
-                .into_boxed(ctx),
-        ),
+        FieldStep::PendingDetached(pd) => StepResult::Pending(pd.into_boxed(ctx)),
         FieldStep::PendingFuture(fut) => StepResult::Pending(fut),
     }
 }

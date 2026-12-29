@@ -9,8 +9,8 @@
 \*     `finalize_list_mixed_detached`, `finalize_list_detached`
 \*   - `src/executor/stream_items.rs`: `PendingStreamItems::shape`,
 \*     `complete_stream_items_inner`, `await_stream_items_pending`
-\*   - `src/executor/fields.rs`: `PendingObjectFields::record_detached_from_slots`,
-\*     `DISCARDED_SLOT`
+\*   - `src/executor/fields.rs`: `PendingObjectFields::push_detached`
+\*   - `src/executor/wrapped.rs`: `ObjectResult`, `ResultSlot`
 \*
 \* `DispatchStrategy(sh)` mirrors `detached_dispatch_strategy` (5/5 rows), pinned
 \* by `executor::complete::tests::detached_dispatch_strategy_agrees_with_spec_on_every_shape`.
@@ -167,7 +167,7 @@ Init ==
     /\ itemNonNull \in BOOLEAN
     /\ k0 \in Item0Kinds
     /\ k1 \in Item1Kinds
-    \* `PreBubbled` is only meaningful on a detached object item (`meta.bubbled = TRUE`, `DISCARDED_SLOT`)
+    \* `PreBubbled` is only meaningful on a detached object item (`ObjectResult::Bubbled`, `ResultSlot::Discarded`)
     /\ (k0 = "PreBubbled") => IsDetached(scenario, 0)
     \* `SyncOnly` completes without Stage-2 child waves
     /\ (scenario = "SyncOnly") => (k0 # "OkChildWave" /\ k1 # "OkChildWave")
@@ -441,7 +441,7 @@ MixedWavesCoalesced ==
 NoStage2WorkWhenCancelled ==
     ~stage2AfterCancel
 
-\* Rule 3: `DISCARDED_SLOT` (`PreBubbled` / `meta.bubbled`) is never indexed.
+\* Rule 3: `ResultSlot::Discarded` (`PreBubbled` / `ObjectResult::Bubbled`) is never indexed.
 DiscardedSlotNeverWritten ==
     ~wroteDiscardedSlot
 
