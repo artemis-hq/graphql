@@ -261,7 +261,12 @@ pub struct DocumentCacheStats {
 /// [`DocumentCache::remove`], [`DocumentCache::clear`]) without deadlocking.
 ///
 /// - When an insertion evicts residents, [`Self::on_evict`] fires immediately
-///   before the [`Self::on_insert`] for that same insertion.
+///   before the [`Self::on_insert`] for that same insertion. If
+///   [`Self::on_evict`] panics, [`Self::on_insert`] is still invoked during
+///   unwinding (with any secondary panic caught so it cannot trigger a
+///   double-panic abort) so observer insertion metrics stay aligned with the
+///   already committed cache entry, and the original [`Self::on_evict`] panic
+///   propagates to the caller.
 /// - Explicit removals ([`DocumentCache::remove`],
 ///   [`DocumentCache::remove_by_sha256`]) and [`DocumentCache::clear`] do not
 ///   invoke any callback (and are not counted as evictions); read
@@ -651,15 +656,13 @@ impl DocumentCache {
 
         let key_hash = self.hasher.hash_source(source);
         let shard = shard_for(shards, shard_mask, key_hash);
-        let outcome = shard.write_with(|state| {
-            state.insert_inner(
-                InsertKey::BorrowedSource(source),
-                key_hash,
-                weight,
-                document,
-            )
-        });
-        self.finish_insert(shard, weight, outcome)
+        let outcome = shard.insert_and_publish(
+            InsertKey::BorrowedSource(source),
+            key_hash,
+            weight,
+            document,
+        );
+        self.notify_insert(weight, outcome)
     }
 
     /// Insert a validated document keyed by a caller-supplied 32-byte SHA-256
@@ -695,9 +698,8 @@ impl DocumentCache {
             DocumentKey::Sha256(h) => (self.hasher.hash_sha256(&h), InsertKey::Sha256(h)),
         };
         let shard = shard_for(shards, shard_mask, key_hash);
-        let outcome = shard
-            .write_with(|state| state.insert_inner(insert_key, key_hash, weight_bytes, document));
-        self.finish_insert(shard, weight_bytes, outcome)
+        let outcome = shard.insert_and_publish(insert_key, key_hash, weight_bytes, document);
+        self.notify_insert(weight_bytes, outcome)
     }
 
     /// Remove the entry keyed by `source`, returning its document if present.
@@ -764,10 +766,14 @@ impl DocumentCache {
 
     /// Snapshot of current occupancy and cumulative counters across all shards.
     ///
-    /// Lock-free: reads only relaxed per-stripe and per-shard atomics with zero
-    /// shard [`RwLock`] acquisitions. Concurrent writes across shards may be
-    /// observed out of lockstep while active, converging to exact values once
-    /// quiescent.
+    /// Lock-free: reads only per-stripe and per-shard atomics with zero shard
+    /// [`RwLock`] acquisitions. Each shard publishes insert/eviction counters
+    /// before occupancy mirrors inside its write lock with release/acquire
+    /// ordering, so observing post-insert or post-eviction occupancy on a shard
+    /// always observes the corresponding counter increments. Counters may
+    /// therefore run ahead of occupancy while writers are active, so
+    /// `entries + evictions <= insertions` is only guaranteed once quiescent
+    /// (as is exact agreement across shards).
     pub fn stats(&self) -> DocumentCacheStats {
         let mut out = DocumentCacheStats::default();
         for stripe in &self.counters {
@@ -784,10 +790,13 @@ impl DocumentCache {
             }
             CacheStorage::Enabled { shards, .. } => {
                 for shard in shards {
-                    out.entries += shard.len.load(Ordering::Relaxed);
-                    out.bytes += shard.bytes.load(Ordering::Relaxed);
+                    // Load in reverse publication order (`len` -> `bytes` ->
+                    // `evictions` with `Acquire`, then `insertions`) to pair
+                    // with `ShardWriteGuard::commit_insert` + `sync_occupancy`.
+                    out.entries += shard.len.load(Ordering::Acquire);
+                    out.bytes += shard.bytes.load(Ordering::Acquire);
+                    out.evictions += shard.evictions.load(Ordering::Acquire);
                     out.insertions += shard.insertions.load(Ordering::Relaxed);
-                    out.evictions += shard.evictions.load(Ordering::Relaxed);
                     out.rejected_too_large += shard.rejected_too_large.load(Ordering::Relaxed);
                     out.rejected_by_admission +=
                         shard.rejected_by_admission.load(Ordering::Relaxed);
@@ -855,39 +864,37 @@ impl DocumentCache {
         }
     }
 
-    /// Record shard insert/eviction/rejection counters and notify the optional
-    /// observer strictly outside the shard write lock.
+    /// Notify the optional observer for a committed shard insert outcome
+    /// strictly outside all shard locks.
+    ///
+    /// Shard counters and occupancy mirrors were already published inside
+    /// [`ShardWriteGuard::commit_insert`] before the write lock was released.
     #[inline]
     #[deny(clippy::wildcard_enum_match_arm)]
-    fn finish_insert(&self, shard: &CacheShard, doc_bytes: usize, outcome: InsertOutcome) -> bool {
+    fn notify_insert(&self, doc_bytes: usize, outcome: InsertOutcome) -> bool {
         match outcome {
             InsertOutcome::Admitted {
                 evicted_count,
                 evicted_bytes,
             } => {
-                shard.insertions.fetch_add(1, Ordering::Relaxed);
-                if evicted_count > 0 {
-                    shard
-                        .evictions
-                        .fetch_add(evicted_count as u64, Ordering::Relaxed);
-                }
                 if let Some(obs) = &self.observer {
                     if evicted_count > 0 {
+                        let guard = InsertNotifyGuard::new(&**obs, doc_bytes);
                         obs.on_evict(evicted_count, evicted_bytes);
+                        guard.complete_evict();
+                    } else {
+                        obs.on_insert(doc_bytes);
                     }
-                    obs.on_insert(doc_bytes);
                 }
                 true
             }
             InsertOutcome::RejectedTooLarge => {
-                shard.rejected_too_large.fetch_add(1, Ordering::Relaxed);
                 if let Some(obs) = &self.observer {
                     obs.on_reject_too_large(doc_bytes);
                 }
                 false
             }
             InsertOutcome::RejectedByAdmission => {
-                shard.rejected_by_admission.fetch_add(1, Ordering::Relaxed);
                 if let Some(obs) = &self.observer {
                     obs.on_reject_admission(doc_bytes);
                 }
@@ -913,6 +920,145 @@ impl DocumentCache {
             .fetch_add(1, Ordering::Relaxed);
         if let Some(obs) = &self.observer {
             obs.on_miss();
+        }
+    }
+}
+
+/// Explicit phase of the two-step observer notification sequence
+/// (`on_evict` -> `on_insert`) for an evicting admission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotifyPhase {
+    PendingEvict,
+    PendingInsert,
+    UnwindingInsert,
+    Done,
+}
+
+/// Events driving [`notify_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotifyEvent {
+    EvictCompleted,
+    EvictPanicked,
+    InsertCompleted,
+    InsertPanicked,
+}
+
+/// Action returned by [`notify_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NotifyAction {
+    CallInsert,
+    CallInsertCatchingPanic,
+    FinishOk,
+    PropagatePanic,
+    ResumeEvictPanic,
+    Invalid,
+}
+
+/// Pure transition table for [`InsertNotifyGuard`].
+///
+/// Matches `NotifyTransition(p, ev)` in `spec/DocumentCacheTable.tla` row for
+/// row across all 16 `(NotifyPhase, NotifyEvent)` pairs.
+#[deny(clippy::wildcard_enum_match_arm)]
+const fn notify_transition(phase: NotifyPhase, event: NotifyEvent) -> (NotifyPhase, NotifyAction) {
+    use NotifyAction as A;
+    use NotifyEvent as E;
+    use NotifyPhase as P;
+    match phase {
+        P::PendingEvict => match event {
+            E::EvictCompleted => (P::PendingInsert, A::CallInsert),
+            E::EvictPanicked => (P::UnwindingInsert, A::CallInsertCatchingPanic),
+            E::InsertCompleted | E::InsertPanicked => (P::Done, A::Invalid),
+        },
+        P::PendingInsert => match event {
+            E::InsertCompleted => (P::Done, A::FinishOk),
+            E::InsertPanicked => (P::Done, A::PropagatePanic),
+            E::EvictCompleted | E::EvictPanicked => (P::Done, A::Invalid),
+        },
+        P::UnwindingInsert => match event {
+            E::InsertCompleted | E::InsertPanicked => (P::Done, A::ResumeEvictPanic),
+            E::EvictCompleted | E::EvictPanicked => (P::Done, A::Invalid),
+        },
+        P::Done => match event {
+            E::EvictCompleted | E::EvictPanicked | E::InsertCompleted | E::InsertPanicked => {
+                (P::Done, A::Invalid)
+            }
+        },
+    }
+}
+
+/// RAII guard pairing `obs.on_evict(...)` with `obs.on_insert(doc_bytes)`
+/// strictly outside all shard locks.
+///
+/// A live guard always means `on_evict` is still pending: it is consumed either
+/// by [`Self::complete_evict`] (which skips [`Drop`]) or by [`Drop`] itself, so
+/// double-notification is structurally impossible.
+///
+/// - Normal path: `on_evict` returns -> [`Self::complete_evict`] calls
+///   `obs.on_insert(doc_bytes)` directly with zero `catch_unwind` overhead.
+/// - Unwind path: if `on_evict` panics, [`Drop`] calls
+///   `obs.on_insert(doc_bytes)` inside [`std::panic::catch_unwind`] so observer
+///   insertion metrics stay aligned with the committed cache entry without
+///   risking a double-panic process abort if `on_insert` also panics.
+///
+/// Both paths are statically known, so each is checked against
+/// [`notify_transition`] at compile time: changing a row the guard relies on
+/// fails the build.
+struct InsertNotifyGuard<'a> {
+    obs: &'a dyn DocumentCacheObserver,
+    doc_bytes: usize,
+}
+
+impl<'a> InsertNotifyGuard<'a> {
+    #[inline]
+    fn new(obs: &'a dyn DocumentCacheObserver, doc_bytes: usize) -> Self {
+        Self { obs, doc_bytes }
+    }
+
+    #[inline]
+    fn complete_evict(self) {
+        const {
+            use NotifyEvent as E;
+            use NotifyPhase as P;
+            let (phase, action) = notify_transition(P::PendingEvict, E::EvictCompleted);
+            assert!(matches!(action, NotifyAction::CallInsert));
+            let (done, action) = notify_transition(phase, E::InsertCompleted);
+            assert!(matches!((done, action), (P::Done, NotifyAction::FinishOk)));
+            let (done, action) = notify_transition(phase, E::InsertPanicked);
+            assert!(matches!(
+                (done, action),
+                (P::Done, NotifyAction::PropagatePanic)
+            ));
+        }
+        let Self { obs, doc_bytes } = *mem::ManuallyDrop::new(self);
+        obs.on_insert(doc_bytes);
+    }
+}
+
+impl Drop for InsertNotifyGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        const {
+            use NotifyEvent as E;
+            use NotifyPhase as P;
+            let (phase, action) = notify_transition(P::PendingEvict, E::EvictPanicked);
+            assert!(matches!(action, NotifyAction::CallInsertCatchingPanic));
+            let (done, action) = notify_transition(phase, E::InsertCompleted);
+            assert!(matches!(
+                (done, action),
+                (P::Done, NotifyAction::ResumeEvictPanic)
+            ));
+            let (done, action) = notify_transition(phase, E::InsertPanicked);
+            assert!(matches!(
+                (done, action),
+                (P::Done, NotifyAction::ResumeEvictPanic)
+            ));
+        }
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.obs.on_insert(self.doc_bytes);
+        })) {
+            // Leak the payload: its own `Drop` may panic, which would abort
+            // the process while `on_evict` is still unwinding.
+            mem::forget(payload);
         }
     }
 }
@@ -1158,15 +1304,38 @@ impl CacheShard {
         f(&mut guard)
     }
 
-    /// Mirror `state.len` / `state.bytes` into the lock-free atomics, skipping
-    /// stores when unchanged to avoid dirtying the shard cache line.
+    /// Execute `ShardState::insert_inner` under the shard write lock and
+    /// publish outcome counters (`insertions` / `evictions` / `rejected_*`)
+    /// BEFORE `ShardWriteGuard::drop` publishes occupancy (`bytes` / `len`)
+    /// and releases the write lock.
+    #[inline]
+    fn insert_and_publish(
+        &self,
+        key: InsertKey<'_>,
+        key_hash: u64,
+        weight: usize,
+        doc: Arc<ast::Document>,
+    ) -> InsertOutcome {
+        let mut guard = self.write();
+        let outcome = guard.insert_inner(key, key_hash, weight, doc);
+        guard.commit_insert(outcome)
+    }
+
+    /// Mirror `state.bytes` / `state.len` into the lock-free atomics with
+    /// `Ordering::Release`, skipping stores when unchanged to avoid dirtying
+    /// the shard cache line.
+    ///
+    /// Called strictly inside [`ShardWriteGuard::drop`] AFTER any counter
+    /// updates in [`ShardWriteGuard::commit_insert`] and BEFORE the write lock
+    /// is released. Paired with `Acquire` loads (`len` -> `bytes` ->
+    /// `evictions`, then `insertions`) in [`DocumentCache::stats`].
     #[inline]
     fn sync_occupancy(&self, state: &ShardState) {
-        if self.len.load(Ordering::Relaxed) != state.len {
-            self.len.store(state.len, Ordering::Relaxed);
-        }
         if self.bytes.load(Ordering::Relaxed) != state.bytes {
-            self.bytes.store(state.bytes, Ordering::Relaxed);
+            self.bytes.store(state.bytes, Ordering::Release);
+        }
+        if self.len.load(Ordering::Relaxed) != state.len {
+            self.len.store(state.len, Ordering::Release);
         }
     }
 }
@@ -1183,6 +1352,59 @@ impl CacheShard {
 struct ShardWriteGuard<'a> {
     shard: &'a CacheShard,
     guard: RwLockWriteGuard<'a, ShardState>,
+}
+
+impl ShardWriteGuard<'_> {
+    /// Publish insert/eviction/rejection counters for `outcome` while still
+    /// holding the exclusive shard write lock, then drop `self` so
+    /// [`ShardWriteGuard::drop`] publishes `bytes` and `len` with `Release`
+    /// ordering before releasing the lock.
+    ///
+    /// Consuming `self` guarantees counters are committed at most once per
+    /// write guard and no further `ShardState` mutation can follow.
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn commit_insert(self, outcome: InsertOutcome) -> InsertOutcome {
+        match outcome {
+            InsertOutcome::Admitted { evicted_count, .. } => {
+                // `insertions` and `evictions` are written exclusively under
+                // this shard write lock, so plain load + Release store avoids
+                // an atomic RMW while preserving release ordering for `stats()`.
+                let next_ins = self
+                    .shard
+                    .insertions
+                    .load(Ordering::Relaxed)
+                    .wrapping_add(1);
+                self.shard.insertions.store(next_ins, Ordering::Release);
+                if evicted_count > 0 {
+                    let next_evict = self
+                        .shard
+                        .evictions
+                        .load(Ordering::Relaxed)
+                        .wrapping_add(evicted_count as u64);
+                    self.shard.evictions.store(next_evict, Ordering::Release);
+                }
+            }
+            InsertOutcome::RejectedTooLarge => {
+                // `shards[0].rejected_too_large` is also incremented outside
+                // shard locks by `check_insert_gate`, so keep an atomic RMW.
+                self.shard
+                    .rejected_too_large
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+            InsertOutcome::RejectedByAdmission => {
+                let next_rej = self
+                    .shard
+                    .rejected_by_admission
+                    .load(Ordering::Relaxed)
+                    .wrapping_add(1);
+                self.shard
+                    .rejected_by_admission
+                    .store(next_rej, Ordering::Relaxed);
+            }
+        }
+        outcome
+    }
 }
 
 impl Deref for ShardWriteGuard<'_> {
@@ -1753,6 +1975,36 @@ impl ShardState {
         self.bytes += weight;
     }
 
+    /// Lazily allocate and consult the `TinyLFU` doorkeeper + Count-Min Sketch,
+    /// aging resident frequencies when the sketch resets, and returning the
+    /// candidate's effective frequency (preserving any resident entry's live
+    /// frequency).
+    fn consult_admission_filter(&mut self, key_hash: u64, resident: Option<(usize, usize)>) -> u8 {
+        let max_entries = self.max_entries;
+        let filter = self
+            .admission
+            .get_or_insert_with(|| Box::new(TinyLfuFilter::new(max_entries)));
+        let (cand_freq, aged) = filter.record_candidate(key_hash);
+        if aged {
+            for slot in &self.slots {
+                if !slot.is_empty() {
+                    let meta = slot.meta();
+                    let m = meta.load(Ordering::Relaxed);
+                    let f = ((m & 0x0F) >> 1).max(1);
+                    meta.store((m & VISITED_BIT) | f, Ordering::Relaxed);
+                }
+            }
+        }
+        match resident {
+            Some((slot_idx, _)) => {
+                let res_freq = self.slots[slot_idx].meta().load(Ordering::Relaxed) & 0x0F;
+                cand_freq.max(res_freq)
+            }
+            None => cand_freq,
+        }
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn insert_inner(
         &mut self,
         key: InsertKey<'_>,
@@ -1798,42 +2050,19 @@ impl ShardState {
                 return InsertOutcome::ADMITTED_NO_EVICT;
             }
             InsertAction::ConsultFilter => {}
-            _ => unreachable!("unexpected action from Evaluating: {action:?}"),
+            InsertAction::SweepAll
+            | InsertAction::SweepExcludingResident
+            | InsertAction::StoreNewAfterEvict
+            | InsertAction::UpdateResidentAfterEvict
+            | InsertAction::Invalid => {
+                unreachable!("unexpected action from Evaluating: {action:?}")
+            }
         }
 
         // Full shard (or resident weight-increasing update needing room):
-        // lazily allocate and consult the TinyLFU doorkeeper + Count-Min Sketch
-        // while keeping any resident entry intact in `self.slots`.
-        let max_entries = self.max_entries;
-        let filter = self
-            .admission
-            .get_or_insert_with(|| Box::new(TinyLfuFilter::new(max_entries)));
-        let (cand_freq, aged) = filter.record_candidate(key_hash);
-        if aged {
-            for slot in &self.slots {
-                if !slot.is_empty() {
-                    let meta = slot.meta();
-                    let m = meta.load(Ordering::Relaxed);
-                    let f = ((m & 0x0F) >> 1).max(1);
-                    meta.store((m & VISITED_BIT) | f, Ordering::Relaxed);
-                }
-            }
-        }
-
-        // For an already-resident key, preserve its live resident frequency so
-        // a hot entry admitted on the cold path is not downgraded to a one-shot
-        // when the TinyLFU filter is lazily allocated later.
-        let eff_freq = match resident {
-            Some((slot_idx, _)) => {
-                let res_freq = self.slots[slot_idx].meta().load(Ordering::Relaxed) & 0x0F;
-                cand_freq.max(res_freq)
-            }
-            None => cand_freq,
-        };
-
-        // Every resident entry has `freq >= 1`, so an effective frequency `<= 1`
-        // can never strictly beat a resident entry. Reject immediately without
-        // sweeping, disturbing the CLOCK hand, or removing any resident entry.
+        // consult TinyLFU while keeping any resident entry intact in `self.slots`.
+        // Every resident has `freq >= 1`, so `eff_freq <= 1` can never win.
+        let eff_freq = self.consult_admission_filter(key_hash, resident);
         let admit_event = if eff_freq <= 1 {
             InsertEvent::CandidateOneShot
         } else {
@@ -1846,7 +2075,15 @@ impl ShardState {
             InsertAction::SweepExcludingResident => {
                 self.evict_for_admission(eff_freq, weight, resident)
             }
-            _ => unreachable!("unexpected action from admission gate: {action:?}"),
+            InsertAction::RejectTooLarge
+            | InsertAction::UpdateInPlace
+            | InsertAction::AdmitCold
+            | InsertAction::ConsultFilter
+            | InsertAction::StoreNewAfterEvict
+            | InsertAction::UpdateResidentAfterEvict
+            | InsertAction::Invalid => {
+                unreachable!("unexpected action from admission gate: {action:?}")
+            }
         };
 
         let sweep_event = if evicted.is_some() {
@@ -1865,8 +2102,6 @@ impl ShardState {
             InsertAction::UpdateResidentAfterEvict => {
                 let evicted = evicted.expect("sweep succeeded");
                 let (_, old_weight) = resident.expect("resident slot exists");
-                // Cluster repair after victim eviction may have relocated the
-                // resident entry, so re-locate it before updating in place.
                 let new_slot_idx = self
                     .find_insert_key_idx(&key, key_hash)
                     .expect("resident entry was excluded from eviction and must remain findable");
@@ -1874,7 +2109,15 @@ impl ShardState {
                 self.slots[new_slot_idx].update_in_place_with_freq(weight, doc, eff_freq);
                 InsertOutcome::admitted(evicted)
             }
-            _ => unreachable!("unexpected action from sweep outcome: {action:?}"),
+            InsertAction::RejectTooLarge
+            | InsertAction::UpdateInPlace
+            | InsertAction::AdmitCold
+            | InsertAction::ConsultFilter
+            | InsertAction::SweepAll
+            | InsertAction::SweepExcludingResident
+            | InsertAction::Invalid => {
+                unreachable!("unexpected action from sweep outcome: {action:?}")
+            }
         }
     }
 
@@ -3483,5 +3726,451 @@ mod tests {
         assert!(st.hits > 0 && st.misses > 0 && st.insertions > 0);
         assert!(st.rejected_too_large > 0);
         assert_atomic_occupancy_exact(&cache);
+    }
+
+    #[test]
+    fn panicking_on_evict_still_notifies_on_insert_without_poisoning_or_drift() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        #[derive(Default)]
+        struct PanicOnEvictObserver {
+            cache: std::sync::OnceLock<Arc<DocumentCache>>,
+            evict_calls: AtomicU64,
+            evicted_entries: AtomicU64,
+            insert_calls: AtomicU64,
+            insert_bytes: AtomicUsize,
+        }
+
+        impl DocumentCacheObserver for PanicOnEvictObserver {
+            fn on_evict(&self, evicted_count: usize, _evicted_bytes: usize) {
+                self.evict_calls.fetch_add(1, Ordering::Relaxed);
+                self.evicted_entries
+                    .fetch_add(evicted_count as u64, Ordering::Relaxed);
+                panic!("on_evict boom");
+            }
+
+            fn on_insert(&self, doc_bytes: usize) {
+                self.insert_calls.fetch_add(1, Ordering::Relaxed);
+                self.insert_bytes.fetch_add(doc_bytes, Ordering::Relaxed);
+                // Prove no shard lock is held even when called during unwind.
+                if let Some(cache) = self.cache.get() {
+                    let st = cache.stats();
+                    assert_eq!(st.insertions, self.insert_calls.load(Ordering::Relaxed));
+                    let _ = cache.peek("{ probe }");
+                }
+            }
+        }
+
+        let doc_a = Arc::new(ast::parse("{ a }").into_result().unwrap());
+        let doc_b = Arc::new(ast::parse("{ b }").into_result().unwrap());
+        let obs = Arc::new(PanicOnEvictObserver::default());
+        let cache = Arc::new(DocumentCache::with_config_and_observer(
+            DocumentCacheConfig::new()
+                .max_entries(1)
+                .max_bytes(30)
+                .max_document_bytes(30),
+            Arc::clone(&obs),
+        ));
+        obs.cache.set(Arc::clone(&cache)).ok().unwrap();
+
+        // Cold insert key 1 (weight 10).
+        assert!(cache.insert_by_sha256([1; 32], 10, Arc::clone(&doc_a)));
+        assert_eq!(obs.insert_calls.load(Ordering::Relaxed), 1);
+
+        // First attempt on key 2 is rejected at the doorkeeper (one-shot).
+        assert!(!cache.insert_by_sha256([2; 32], 20, Arc::clone(&doc_b)));
+        // Second attempt beats cold key 1, evicting it and triggering on_evict panic.
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            cache.insert_by_sha256([2; 32], 20, Arc::clone(&doc_b))
+        }));
+        let err = res.expect_err("on_evict panic must propagate to caller");
+        assert_eq!(err.downcast_ref::<&str>(), Some(&"on_evict boom"));
+
+        // Shard is unpoisoned, entry 2 is resident, stats are exact, AND
+        // observer received on_insert despite on_evict panicking!
+        assert!(cache.shards().iter().all(|s| !s.inner.is_poisoned()));
+        assert!(cache.peek_by_sha256(&[1; 32]).is_none());
+        assert!(cache.peek_by_sha256(&[2; 32]).is_some());
+        let st = cache.stats();
+        assert_eq!(st.entries, 1);
+        assert_eq!(st.bytes, 20);
+        assert_eq!(st.insertions, 2);
+        assert_eq!(st.evictions, 1);
+        assert_eq!(obs.evict_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(obs.evicted_entries.load(Ordering::Relaxed), 1);
+        assert_eq!(obs.insert_calls.load(Ordering::Relaxed), 2);
+        assert_eq!(obs.insert_bytes.load(Ordering::Relaxed), 30);
+        assert_atomic_occupancy_exact(&cache);
+    }
+
+    #[test]
+    fn panicking_on_evict_and_on_insert_never_double_panic_aborts() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        #[derive(Default)]
+        struct DoublePanicObserver {
+            evict_attempts: AtomicU64,
+            insert_attempts: AtomicU64,
+            panic_insert: std::sync::atomic::AtomicBool,
+        }
+
+        impl DocumentCacheObserver for DoublePanicObserver {
+            fn on_evict(&self, _evicted_count: usize, _evicted_bytes: usize) {
+                self.evict_attempts.fetch_add(1, Ordering::Relaxed);
+                panic!("primary on_evict panic");
+            }
+
+            fn on_insert(&self, _doc_bytes: usize) {
+                self.insert_attempts.fetch_add(1, Ordering::Relaxed);
+                assert!(
+                    !self.panic_insert.load(Ordering::Relaxed),
+                    "secondary on_insert panic"
+                );
+            }
+        }
+
+        let doc = Arc::new(ast::parse("{ a }").into_result().unwrap());
+        let obs = Arc::new(DoublePanicObserver::default());
+        let cache = DocumentCache::with_config_and_observer(
+            DocumentCacheConfig::new()
+                .max_entries(1)
+                .max_bytes(30)
+                .max_document_bytes(30),
+            Arc::clone(&obs),
+        );
+
+        assert!(cache.insert_by_sha256([1; 32], 10, Arc::clone(&doc)));
+        obs.panic_insert.store(true, Ordering::Relaxed);
+        assert!(!cache.insert_by_sha256([2; 32], 20, Arc::clone(&doc)));
+
+        // Both on_evict AND on_insert panic: must NOT abort the process, and
+        // the original on_evict panic propagates cleanly.
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            cache.insert_by_sha256([2; 32], 20, Arc::clone(&doc))
+        }));
+        let err = res.expect_err("original on_evict panic must propagate");
+        assert_eq!(err.downcast_ref::<&str>(), Some(&"primary on_evict panic"));
+        assert_eq!(obs.evict_attempts.load(Ordering::Relaxed), 1);
+        assert_eq!(obs.insert_attempts.load(Ordering::Relaxed), 2);
+        assert!(cache.shards().iter().all(|s| !s.inner.is_poisoned()));
+        assert_eq!(cache.stats().insertions, 2);
+        assert_eq!(cache.stats().evictions, 1);
+        assert_atomic_occupancy_exact(&cache);
+    }
+
+    #[test]
+    fn on_insert_panic_payload_with_panicking_drop_never_aborts() {
+        use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+
+        struct DropBomb;
+
+        impl Drop for DropBomb {
+            fn drop(&mut self) {
+                panic!("payload drop boom");
+            }
+        }
+
+        struct BombObserver;
+
+        impl DocumentCacheObserver for BombObserver {
+            fn on_evict(&self, _evicted_count: usize, _evicted_bytes: usize) {
+                panic!("primary on_evict panic");
+            }
+
+            fn on_insert(&self, doc_bytes: usize) {
+                if doc_bytes == 20 {
+                    panic_any(DropBomb);
+                }
+            }
+        }
+
+        let doc = Arc::new(ast::parse("{ a }").into_result().unwrap());
+        let cache = DocumentCache::with_config_and_observer(
+            DocumentCacheConfig::new()
+                .max_entries(1)
+                .max_bytes(30)
+                .max_document_bytes(30),
+            BombObserver,
+        );
+        assert!(cache.insert_by_sha256([1; 32], 10, Arc::clone(&doc)));
+        assert!(!cache.insert_by_sha256([2; 32], 20, Arc::clone(&doc)));
+
+        // Dropping the secondary payload while `on_evict` is unwinding would
+        // abort the process, so the guard must leak it instead.
+        let err = catch_unwind(AssertUnwindSafe(|| {
+            cache.insert_by_sha256([2; 32], 20, Arc::clone(&doc))
+        }))
+        .expect_err("original on_evict panic must propagate");
+        assert_eq!(err.downcast_ref::<&str>(), Some(&"primary on_evict panic"));
+        assert_eq!(cache.stats().insertions, 2);
+        assert_atomic_occupancy_exact(&cache);
+    }
+
+    #[test]
+    fn single_shard_stats_never_exposes_torn_occupancy_before_counters() {
+        use std::sync::Barrier;
+        use std::sync::atomic::AtomicBool;
+        use std::thread;
+
+        let doc = Arc::new(ast::parse("{ a }").into_result().unwrap());
+
+        // Stress across fresh single-shard caches so we repeatedly hit the
+        // exact 0 -> 1 cold-insert and 10B -> 20B evicting-insert transitions.
+        for _ in 0..400 {
+            let cache = Arc::new(DocumentCache::with_config(
+                DocumentCacheConfig::new()
+                    .max_entries(1)
+                    .max_bytes(20)
+                    .max_document_bytes(20),
+            ));
+            assert_eq!(cache.shards().len(), 1);
+            let done = Arc::new(AtomicBool::new(false));
+            let start = Arc::new(Barrier::new(2));
+
+            thread::scope(|s| {
+                let c_reader = Arc::clone(&cache);
+                let d_reader = Arc::clone(&done);
+                let b_reader = Arc::clone(&start);
+                let reader = s.spawn(move || {
+                    b_reader.wait();
+                    while !d_reader.load(Ordering::Acquire) {
+                        let st = c_reader.stats();
+                        assert!(
+                            (st.entries as u64) <= st.insertions,
+                            "torn cold-insert stats: entries={} > insertions={} ({st:?})",
+                            st.entries,
+                            st.insertions
+                        );
+                        assert!(
+                            st.evictions <= st.insertions,
+                            "torn eviction stats: evictions={} > insertions={} ({st:?})",
+                            st.evictions,
+                            st.insertions
+                        );
+                        if st.bytes == 20 {
+                            assert!(
+                                st.evictions >= 1,
+                                "torn post-eviction stats: bytes=20 with evictions=0 ({st:?})"
+                            );
+                        }
+                    }
+                });
+
+                start.wait();
+                let admitted = [
+                    cache.insert_by_sha256([1; 32], 10, Arc::clone(&doc)),
+                    cache.insert_by_sha256([2; 32], 20, Arc::clone(&doc)),
+                    cache.insert_by_sha256([2; 32], 20, Arc::clone(&doc)),
+                ];
+                // Stop the reader before asserting so a failure cannot leave
+                // `thread::scope` joining a reader that never exits.
+                done.store(true, Ordering::Release);
+                reader.join().unwrap();
+                assert_eq!(admitted, [true, false, true]);
+            });
+        }
+    }
+
+    #[test]
+    fn insert_and_publish_updates_counters_before_unlock_and_observer_notification() {
+        let doc = Arc::new(ast::parse("{ a }").into_result().unwrap());
+        let cache = DocumentCache::with_config(
+            DocumentCacheConfig::new()
+                .max_entries(1)
+                .max_bytes(20)
+                .max_document_bytes(20),
+        );
+        assert_eq!(cache.shards().len(), 1);
+        let shard = &cache.shards()[0];
+
+        // 1. Cold insert via `insert_and_publish` (WITHOUT calling `notify_insert` yet):
+        // counters and occupancy MUST already match immediately after unlock.
+        let k1 = [1u8; 32];
+        let h1 = cache.hasher.hash_sha256(&k1);
+        assert_eq!(
+            shard.insert_and_publish(InsertKey::Sha256(k1), h1, 10, Arc::clone(&doc)),
+            InsertOutcome::ADMITTED_NO_EVICT
+        );
+        let st = cache.stats();
+        assert_eq!(st.entries, 1);
+        assert_eq!(st.bytes, 10);
+        assert_eq!(st.insertions, 1);
+        assert_eq!(st.evictions, 0);
+        assert_eq!(st.rejected_by_admission, 0);
+        assert_eq!(st.rejected_too_large, 0);
+
+        // 2. Oversized shard-level rejection via `insert_and_publish`.
+        let k_big = [9u8; 32];
+        let h_big = cache.hasher.hash_sha256(&k_big);
+        assert_eq!(
+            shard.insert_and_publish(InsertKey::Sha256(k_big), h_big, 25, Arc::clone(&doc)),
+            InsertOutcome::RejectedTooLarge
+        );
+        let st = cache.stats();
+        assert_eq!(st.rejected_too_large, 1);
+        assert_eq!(st.entries, 1);
+
+        // 3. One-shot admission rejection via `insert_and_publish`.
+        let k2 = [2u8; 32];
+        let h2 = cache.hasher.hash_sha256(&k2);
+        assert_eq!(
+            shard.insert_and_publish(InsertKey::Sha256(k2), h2, 20, Arc::clone(&doc)),
+            InsertOutcome::RejectedByAdmission
+        );
+        let st = cache.stats();
+        assert_eq!(st.rejected_by_admission, 1);
+        assert_eq!(st.entries, 1);
+        assert_eq!(st.bytes, 10);
+
+        // 4. Evicting insert via `insert_and_publish`: `evictions` AND `insertions`
+        // AND `bytes` are all already published immediately after unlock.
+        assert_eq!(
+            shard.insert_and_publish(InsertKey::Sha256(k2), h2, 20, Arc::clone(&doc)),
+            InsertOutcome::Admitted {
+                evicted_count: 1,
+                evicted_bytes: 10,
+            }
+        );
+        let st = cache.stats();
+        assert_eq!(st.entries, 1);
+        assert_eq!(st.bytes, 20);
+        assert_eq!(st.insertions, 2);
+        assert_eq!(st.evictions, 1);
+        assert_atomic_occupancy_exact(&cache);
+    }
+
+    #[test]
+    fn notify_transition_agrees_with_spec_on_every_pair() {
+        use NotifyAction as A;
+        use NotifyEvent as E;
+        use NotifyPhase as P;
+
+        let phases = [
+            P::PendingEvict,
+            P::PendingInsert,
+            P::UnwindingInsert,
+            P::Done,
+        ];
+        let events = [
+            E::EvictCompleted,
+            E::EvictPanicked,
+            E::InsertCompleted,
+            E::InsertPanicked,
+        ];
+        let mut checked = 0usize;
+        for p in phases {
+            for ev in events {
+                let expected = match (p, ev) {
+                    (P::PendingEvict, E::EvictCompleted) => (P::PendingInsert, A::CallInsert),
+                    (P::PendingEvict, E::EvictPanicked) => {
+                        (P::UnwindingInsert, A::CallInsertCatchingPanic)
+                    }
+                    (P::PendingInsert, E::InsertCompleted) => (P::Done, A::FinishOk),
+                    (P::PendingInsert, E::InsertPanicked) => (P::Done, A::PropagatePanic),
+                    (P::UnwindingInsert, E::InsertCompleted | E::InsertPanicked) => {
+                        (P::Done, A::ResumeEvictPanic)
+                    }
+                    _ => (P::Done, A::Invalid),
+                };
+                assert_eq!(
+                    notify_transition(p, ev),
+                    expected,
+                    "mismatch on ({p:?}, {ev:?})"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 16);
+    }
+
+    #[test]
+    fn cache_insert_gate_and_insert_transition_agree_with_spec_on_every_pair() {
+        use CacheGateAction as GA;
+        use CacheMode as CM;
+        use InsertAction as IA;
+        use InsertEvent as IE;
+        use InsertPhase as IP;
+        use WeightFit as WF;
+
+        let mut gate_checked = 0usize;
+        for mode in [CM::Disabled, CM::Enabled] {
+            for fit in [WF::WithinLimit, WF::ExceedsLimit] {
+                let expected = match (mode, fit) {
+                    (_, WF::ExceedsLimit) => GA::RejectTooLarge,
+                    (CM::Disabled, WF::WithinLimit) => GA::RejectByAdmission,
+                    (CM::Enabled, WF::WithinLimit) => GA::ProceedToShard,
+                };
+                assert_eq!(
+                    cache_insert_gate(mode, fit),
+                    expected,
+                    "gate mismatch on ({mode:?}, {fit:?})"
+                );
+                gate_checked += 1;
+            }
+        }
+        assert_eq!(gate_checked, 4);
+
+        let phases = [
+            IP::Evaluating,
+            IP::CheckingAdmissionAbsent,
+            IP::CheckingAdmissionResident,
+            IP::SweepingAbsent,
+            IP::SweepingResident,
+            IP::Done,
+        ];
+        let events = [
+            IE::ExceedsMaxBytes,
+            IE::ZeroEntryCap,
+            IE::ResidentFitsInPlace,
+            IE::AbsentFitsCold,
+            IE::ResidentNeedsEviction,
+            IE::AbsentNeedsEviction,
+            IE::CandidateOneShot,
+            IE::CandidateEligible,
+            IE::SweepFailed,
+            IE::SweepSucceeded,
+        ];
+        let mut ins_checked = 0usize;
+        for p in phases {
+            for ev in events {
+                let expected = match (p, ev) {
+                    (IP::Evaluating, IE::ExceedsMaxBytes) => (IP::Done, IA::RejectTooLarge),
+                    (IP::Evaluating, IE::ZeroEntryCap)
+                    | (
+                        IP::CheckingAdmissionAbsent | IP::CheckingAdmissionResident,
+                        IE::CandidateOneShot,
+                    )
+                    | (IP::SweepingAbsent | IP::SweepingResident, IE::SweepFailed) => {
+                        (IP::Done, IA::RejectByAdmission)
+                    }
+                    (IP::Evaluating, IE::ResidentFitsInPlace) => (IP::Done, IA::UpdateInPlace),
+                    (IP::Evaluating, IE::AbsentFitsCold) => (IP::Done, IA::AdmitCold),
+                    (IP::Evaluating, IE::AbsentNeedsEviction) => {
+                        (IP::CheckingAdmissionAbsent, IA::ConsultFilter)
+                    }
+                    (IP::Evaluating, IE::ResidentNeedsEviction) => {
+                        (IP::CheckingAdmissionResident, IA::ConsultFilter)
+                    }
+                    (IP::CheckingAdmissionAbsent, IE::CandidateEligible) => {
+                        (IP::SweepingAbsent, IA::SweepAll)
+                    }
+                    (IP::CheckingAdmissionResident, IE::CandidateEligible) => {
+                        (IP::SweepingResident, IA::SweepExcludingResident)
+                    }
+                    (IP::SweepingAbsent, IE::SweepSucceeded) => (IP::Done, IA::StoreNewAfterEvict),
+                    (IP::SweepingResident, IE::SweepSucceeded) => {
+                        (IP::Done, IA::UpdateResidentAfterEvict)
+                    }
+                    _ => (IP::Done, IA::Invalid),
+                };
+                assert_eq!(
+                    insert_transition(p, ev),
+                    expected,
+                    "insert_transition mismatch on ({p:?}, {ev:?})"
+                );
+                ins_checked += 1;
+            }
+        }
+        assert_eq!(ins_checked, 60);
     }
 }

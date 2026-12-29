@@ -299,20 +299,29 @@ This directory holds TLA+ specifications for the explicit state machines in
   allow-list mode never executes a query body (`AllowListRejectsQueryBody`).
   53,145 distinct states (depth 8) with `MaxRequests = 2`, all 9 probes
   reached. Regression tests live in `tests/hooks/persisted_states.rs`.
-- [`DocumentCacheTable.tla`](DocumentCacheTable.tla) models one shard of
-  `DocumentCache` (`ShardState` + `CacheStorage`, `src/cache.rs`): the
-  cache-level pre-shard gate (`CacheGate(mode, fit)`, exact 4-row table of
-  `cache_insert_gate`), the explicit shard insert/update admission state
-  machine (`InsertTransition(p, ev)`, exact 60-pair table of
-  `insert_transition`),
+- [`DocumentCacheTable.tla`](DocumentCacheTable.tla) models `DocumentCache`
+  (`ShardState`, `CacheStorage`, `ShardWriteGuard::commit_insert`,
+  `sync_occupancy`, lock-free `DocumentCache::stats`, `notify_insert`, and
+  `InsertNotifyGuard` in `src/cache.rs`) across two modes (`Table` and
+  `StatsObserver`): the cache-level pre-shard gate (`CacheGate(m, fit)`, exact
+  4-row table of `cache_insert_gate`), the explicit shard insert/update
+  admission state machine (`InsertTransition(p, ev)`, exact 60-pair table of
+  `insert_transition`), the two-step `on_evict` -> `on_insert` observer
+  notification guard (`NotifyTransition(p, ev)`, exact 16-pair table of
+  `notify_transition`, all three pinned by
+  `cache::tests::notify_transition_agrees_with_spec_on_every_pair` and
+  `cache::tests::cache_insert_gate_and_insert_transition_agree_with_spec_on_every_pair`),
   the open-addressing table that is also the CLOCK ring, its growth, cluster
   repair after a removal, single- and multi-victim CLOCK eviction (excluding
   a resident key during a weight-increasing update so it never self-evicts or
-  gets lost on rejection), in-place update, and TinyLFU admission (the sketch
-  abstracted to any candidate frequency and ageing at any time), with any
-  insert, oversized insert, disabled-cache insert, lookup, removal, or clear
-  in any order, and zero hidden TLA+ rollback. It checks that every resident
-  entry is reachable from its home slot (`Findable`), no key is resident twice
+  gets lost on rejection), in-place update, TinyLFU admission (the sketch
+  abstracted to any candidate frequency and ageing at any time), in-lock
+  counters-before-occupancy release/acquire publication paired with lock-free
+  `stats()` reads (`len` -> `bytes` -> `evictions` `Acquire`, then
+  `insertions`), and strictly out-of-lock `DocumentCacheObserver` callbacks
+  where `InsertNotifyGuard::drop` still invokes `on_insert` under
+  `catch_unwind` if `on_evict` panics. It checks that every resident entry is
+  reachable from its home slot (`Findable`), no key is resident twice
   (`NoDuplicates`), a probe always ends (`ProbingTerminates`), the table never
   grows past `2 * max_entries` (`NoSlotsBeyondCap`), `len` and `bytes` match
   the table (`LenAccurate`, `BytesAccurate`) and stay within the limits
@@ -320,12 +329,24 @@ This directory holds TLA+ specifications for the explicit state machines in
   (`ResidentFreqPositive`, `HandInRing`), no transition hits `Invalid`
   (`NoInvalidTransition`), rejected updates preserve resident entries and
   occupancy (`RejectedUpdatePreservesResident`, `RejectedNeverSilentlyDrops`),
-  and disabled-cache rejection stats match the configured byte limit
-  (`DisabledRejectionStatAccurate`). 115,669 distinct states (depth 19) with
+  disabled-cache rejection stats match the configured byte limit
+  (`DisabledRejectionStatAccurate`), observer callbacks never run under a
+  shard lock (`NoCallbackUnderLock`), secondary `on_insert` panics during
+  `on_evict` unwind never double-panic abort (`NoDoublePanicAbort`), unlocked
+  shards never expose stale counters (`PublishedMatchesWhenUnlocked`),
+  lock-free `stats()` never observes `entries > insertions`,
+  `evictions > insertions`, or post-eviction occupancy with `evictions == 0`
+  (`NoTornEntriesGtInsertions`, `NoPostEvictionWithoutEvictCount`), and a
+  panicking `on_evict` never drops `on_insert` or double-notifies
+  (`NoSplitEvictInsertOnEvictPanic`, `NoDoubleInsertNotification`,
+  `NotifyGuardTerminalWhenSettled`). 116,073 distinct states (depth 19) with
   three colliding keys (`Weights = {1, 2}`, `MaxEntries = 3`, `MaxBytes = 3`,
-  `MaxFreq = 2`), all 13 probes reached; no violation. The bound cannot tell a
-  repair of only the first of several holes from the real one (or a
-  weight-increasing resident update evicting two victims), so
+  `MaxFreq = 2`, `MaxStatsOps = 2`), all 18 probes reached; no violation.
+  `StatsObserver` mode is one single-entry shard, one writer, one `stats()`
+  call, and sequentially consistent steps; `remove` / `clear` racing `stats()`
+  and the weak-memory `Release` / `Acquire` pairing itself are not modelled. The
+  bound cannot tell a repair of only the first of several holes from the real
+  one (or a weight-increasing resident update evicting two victims), so
   `cache::tests::multi_victim_eviction_keeps_every_resident_findable`,
   `cache::tests::resident_weight_increase_evicts_colder_victims_and_survives_cluster_relocation`,
   and `cache::tests::colliding_weight_varying_updates_never_lose_residents_on_rejection`
