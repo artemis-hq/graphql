@@ -7,6 +7,7 @@
 use std::future::Future;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::pin::pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
 
@@ -470,4 +471,150 @@ fn request_edits_before_skip_apply_on_execute_document_with_a_validate_hook() {
         .instrumentation(Arc::new(NoopValidate));
     let resp = block_on(execute_document(&schema, &doc, &request));
     assert_eq!(hello_of(&resp), Value::from("Hello, edited!"));
+}
+
+// ---------------------------------------------------------------------------
+// HookClose: slices longer than 64 hooks re-read `phases()`
+// ---------------------------------------------------------------------------
+
+/// `phases()` panics on the first read after `armed` is set (then recovers, so
+/// closing it while unwinding is not a second panic).
+struct PhasesFuse {
+    log: Log,
+    armed: Arc<AtomicBool>,
+    arm_on_start: bool,
+}
+
+impl Instrumentation for PhasesFuse {
+    fn phases(&self) -> InstrumentationPhases {
+        assert!(
+            !self.armed.swap(false, Ordering::SeqCst),
+            "phases() panicked"
+        );
+        InstrumentationPhases::REQUEST
+    }
+
+    fn on_request_start(&self, _ctx: &mut RequestContext<'_>) -> RequestAction {
+        self.log.lock().unwrap().push("F:req:start".to_owned());
+        self.armed.store(self.arm_on_start, Ordering::SeqCst);
+        RequestAction::Continue
+    }
+
+    fn on_request_end(&self, _ctx: &RequestEndContext<'_>, _r: Option<&mut ExecutionResponse>) {
+        self.log.lock().unwrap().push("F:req:end".to_owned());
+    }
+
+    fn on_request_cancelled(&self, _ctx: &RequestEndContext<'_>) {
+        self.log.lock().unwrap().push("F:req:cancelled".to_owned());
+    }
+}
+
+/// Arms a [`PhasesFuse`] from `on_request_end`.
+struct ArmOnEnd(Arc<AtomicBool>);
+
+impl Instrumentation for ArmOnEnd {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::REQUEST
+    }
+
+    fn on_request_end(&self, _ctx: &RequestEndContext<'_>, _r: Option<&mut ExecutionResponse>) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Pads a request past 64 instrumentations, where slot checks call `phases()`.
+struct Padding;
+
+impl Instrumentation for Padding {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::VALIDATE
+    }
+}
+
+fn padded(mut request: ExecutionRequest) -> ExecutionRequest {
+    for _ in 0..65 {
+        request = request.instrumentation(Arc::new(Padding));
+    }
+    request
+}
+
+/// Trace (`spec/HookClose.tla`, `OpenAlwaysGuarded`): every request hook
+/// started, then narrowing the phase masks re-reads `phases()`, which panics
+/// before the entry point armed its own guard. Every started hook must still
+/// be cancelled, on every entry point.
+#[test]
+fn a_panicking_phases_after_request_start_cancels_every_started_hook() {
+    let schema = schema();
+    for entry in [
+        "execute",
+        "execute_document",
+        "subscribe",
+        "execute_incremental",
+    ] {
+        let log = Log::default();
+        let query = if entry == "subscribe" {
+            "subscription { ticks }"
+        } else {
+            "{ hello }"
+        };
+        let request = padded(
+            ExecutionRequest::new(query)
+                .instrumentation(Hook::arc("A", &log, Fault::None))
+                .instrumentation(Arc::new(PhasesFuse {
+                    log: Arc::clone(&log),
+                    armed: Arc::default(),
+                    arm_on_start: true,
+                })),
+        );
+        let res = catch_unwind(AssertUnwindSafe(|| match entry {
+            "execute" => drop(block_on(execute(&schema, request))),
+            "execute_document" => {
+                let document = artemis_parser::parse(query).document;
+                drop(block_on(execute_document(&schema, &document, &request)));
+            }
+            "subscribe" => drop(block_on(subscribe(&schema, request))),
+            _ => drop(block_on(execute_incremental(&schema, request))),
+        }));
+        assert!(res.is_err(), "{entry}: the phases() panic must propagate");
+        assert_eq!(
+            events(&log),
+            [
+                "A:req:start",
+                "F:req:start",
+                "F:req:cancelled",
+                "A:req:cancelled",
+            ],
+            "{entry}"
+        );
+    }
+}
+
+/// Trace (`spec/HookClose.tla`, `ExactlyOneClose`): `phases()` of an inner
+/// hook panics while the close loop checks which slots are open; the outer
+/// hook must still be closed (cancelled, as after any close panic).
+#[test]
+fn a_panicking_phases_while_closing_still_closes_outer_hooks() {
+    let schema = schema();
+    for query in ["{ hello }", "subscription { ticks(count: 1) }"] {
+        let log = Log::default();
+        let armed = Arc::new(AtomicBool::new(false));
+        let request = padded(
+            ExecutionRequest::new(query)
+                .instrumentation(Hook::arc("A", &log, Fault::None))
+                .instrumentation(Arc::new(PhasesFuse {
+                    log: Arc::clone(&log),
+                    armed: Arc::clone(&armed),
+                    arm_on_start: false,
+                }))
+                .instrumentation(Arc::new(ArmOnEnd(armed))),
+        );
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            block_on(async {
+                let mut stream = subscribe(&schema, request).await.expect("a stream");
+                while stream.next().await.is_some() {}
+            });
+        }));
+        assert!(res.is_err(), "{query}: the phases() panic must propagate");
+        assert_eq!(closes(&log, "A", "req"), ["cancelled"], "{query}");
+    }
 }

@@ -91,16 +91,18 @@ use crate::executor::{
     execute_operation_with_phases, has_any_field_callbacks, has_any_field_wrapper, index_fragments,
 };
 use crate::instrumentation::{
-    ExecutionId, InstrumentationPhases, OwnedInstrumentations, PhaseMasks, RequestClose,
-    RequestOutcome, RequestStates, SubscribeContext, close_request_hooks, resolved_operation_name,
-    run_subscribe_chain, slot_has_phase,
+    ExecutionId, HookOwnerAction, HookOwnerEvent, HookOwnerPhase, InstrumentationPhases,
+    OwnedInstrumentations, OwnedRequestHooksParts, PhaseMasks, RequestClose, RequestHookHandoff,
+    RequestOutcome, RequestStates, SubscribeContext, close_request_hooks, hook_owner_transition,
+    resolved_operation_name, run_subscribe_chain, slot_has_phase,
 };
 use crate::local_context::{LocalContext, LocalContextTree, ResolvedValue};
 use crate::map::OrderedMap;
 use crate::resolver::{BoxFuture, RequestData, ResolveContext, ResolverRegistry};
 use crate::stream_setup::{
-    BoxedStreamResult, RequestStartOutcome, StreamTimeoutHandoff, compute_phase_masks,
-    execute_single_instrumented_outcome, execute_single_uninstrumented, finish_incremental_stream,
+    BoxedStreamResult, RequestHandoffParts, RequestStartOutcome, StreamTimeoutHandoff,
+    compute_phase_masks, execute_single_instrumented_outcome, execute_single_uninstrumented,
+    finish_incremental_stream, finish_incremental_stream_from_parts, handoff_to_owned_hooks,
     parse_stream_document, prepare_stream_operation, response_to_stream, run_timed_stream_setup,
     start_stream_request,
 };
@@ -855,7 +857,7 @@ impl RoutedEventLocal {
 /// the parsed document, the selected operation, coerced variables, and the
 /// request's context (per subscription). Subscribe-only request fields (raw
 /// uncoerced variables, root value) are dropped once the source stream exists.
-struct Subscription<S> {
+struct Subscription<S: Deref<Target = Schema>> {
     schema: S,
     document: ParsedDoc,
     query: String,
@@ -912,13 +914,26 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
         self.close_request(RequestClose::Cancel);
     }
 
+    /// Close the open request hooks once, whichever of `finish_request`,
+    /// `cancel_request` and `Drop` comes first: the swap disarms the guard
+    /// before any hook runs (`spec/HookClose.tla`, `StreamGuard`).
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn close_request(&self, close: RequestClose<'_>) {
         let Some(sub_inst) = self.instrumentation.as_deref() else {
             return;
         };
         let started = sub_inst.request_open_started.swap(0, Ordering::AcqRel);
-        if started == 0 {
-            return;
+        let owner = if started == 0 {
+            HookOwnerPhase::Closed
+        } else {
+            HookOwnerPhase::StreamGuard
+        };
+        match hook_owner_transition(owner, HookOwnerEvent::Close).1 {
+            HookOwnerAction::CloseActiveGuard => {}
+            HookOwnerAction::Noop
+            | HookOwnerAction::ArmOwnedGuard
+            | HookOwnerAction::ArmStreamGuard
+            | HookOwnerAction::Invalid => return,
         }
         let insts = sub_inst.instrumentations.as_slice();
         close_request_hooks(
@@ -1172,12 +1187,23 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
     }
 }
 
+impl<S: Deref<Target = Schema>> Drop for Subscription<S> {
+    fn drop(&mut self) {
+        // A no-op when `SourceEventMapper` already closed the request hooks
+        // (`request_open_started` is 0). It closes them when the mapper could
+        // not: the source's or in-flight execution's `Drop` panicked before
+        // `SourceEventMapper::drop` reached `cancel_request`, or the mapper
+        // was never built.
+        self.cancel_request();
+    }
+}
+
 /// How a subscription executes each source event: either through a precompiled
 /// synchronous [`CompiledSubPlan`] (inline, no `Arc`, no AST/query/variables
 /// retained, zero `BoxFuture` allocation per event) or through the general
 /// async executor ([`Subscription`]) when custom resolvers, abstract types, or
 /// instrumentations are present.
-enum SubscriptionRunner<S> {
+enum SubscriptionRunner<S: Deref<Target = Schema>> {
     Compiled {
         schema: S,
         plan: CompiledSubPlan,
@@ -1407,7 +1433,10 @@ impl<S: Deref<Target = Schema>> Drop for SourceEventMapper<'_, S> {
         self.advance(SubscriptionEvent::Cancel, |s| match s {
             SubscriptionState::Completed => SubscriptionState::Completed,
             SubscriptionState::Errored => SubscriptionState::Errored,
-            _ => SubscriptionState::Cancelled,
+            SubscriptionState::Created { .. }
+            | SubscriptionState::Streaming { .. }
+            | SubscriptionState::Executing { .. }
+            | SubscriptionState::Cancelled => SubscriptionState::Cancelled,
         });
         self.runner.cancel_request();
     }
@@ -1523,9 +1552,10 @@ where
         )?;
         if prepared.operation.operation_type != ast::OperationType::Subscription {
             if let Some(analysis) = crate::incremental::analyse(&schema, &prepared, &request.data) {
-                tracker.handoff_stream(&mut None);
+                let handoff = tracker.handoff_stream(&mut None);
                 let index = prepared.index;
                 let variables = prepared.variables;
+                drop(timer);
                 return Ok(finish_incremental_stream(
                     schema,
                     request,
@@ -1535,7 +1565,7 @@ where
                     analysis,
                     RequestStates::EMPTY,
                     PhaseMasks::EMPTY,
-                    0,
+                    handoff,
                     timeout_handoff,
                 ));
             }
@@ -1558,7 +1588,7 @@ where
                 if tracker.abort_if_cancelled(&mut None) {
                     return Err(Box::new(request_timeout_response()));
                 }
-                tracker.handoff_stream(&mut None);
+                let _handoff = tracker.handoff_stream(&mut None);
                 ok
             }
             Err(resp) => {
@@ -1680,6 +1710,7 @@ where
             index: usize,
             variables: OrderedMap<String, Value>,
             analysis: crate::incremental::Analysis,
+            handoff: RequestHookHandoff,
         },
         Single(Box<ExecutionResponse>),
         Error(Box<ExecutionResponse>),
@@ -1690,6 +1721,7 @@ where
             has_fragments: bool,
             source: EventStream,
             root_info: RootFieldInfo,
+            handoff: RequestHookHandoff,
         },
     }
 
@@ -1725,6 +1757,7 @@ where
                         usize,
                         OrderedMap<String, Value>,
                         crate::incremental::Analysis,
+                        RequestHookHandoff,
                     ),
                     Single(Box<ExecutionResponse>),
                     Sub(
@@ -1733,6 +1766,7 @@ where
                         bool,
                         EventStream,
                         RootFieldInfo,
+                        RequestHookHandoff,
                     ),
                 }
                 let step = match prepare_stream_operation(
@@ -1778,13 +1812,14 @@ where
                                     if tracker.abort_if_cancelled(&mut request_hooks) {
                                         PrepStep::Error(Box::new(request_timeout_response()))
                                     } else {
-                                        tracker.handoff_stream(&mut request_hooks);
+                                        let handoff = tracker.handoff_stream(&mut request_hooks);
                                         PrepStep::Sub(
                                             prepared.index,
                                             prepared.variables,
                                             has_fragments,
                                             source,
                                             root_info,
+                                            handoff,
                                         )
                                     }
                                 }
@@ -1805,8 +1840,13 @@ where
                         } else if let Some(analysis) =
                             crate::incremental::analyse(&schema, &prepared, &request.data)
                         {
-                            tracker.handoff_stream(&mut request_hooks);
-                            PrepStep::Incremental(prepared.index, prepared.variables, analysis)
+                            let handoff = tracker.handoff_stream(&mut request_hooks);
+                            PrepStep::Incremental(
+                                prepared.index,
+                                prepared.variables,
+                                analysis,
+                                handoff,
+                            )
                         } else {
                             let outcome = execute_single_instrumented_outcome(
                                 &schema,
@@ -1839,25 +1879,32 @@ where
                 };
                 match step {
                     PrepStep::Error(response) => SetupOutcome::Error(response),
-                    PrepStep::Incremental(index, variables, analysis) => {
+                    PrepStep::Incremental(index, variables, analysis, handoff) => {
                         SetupOutcome::Incremental {
                             document,
                             index,
                             variables,
                             analysis,
+                            handoff,
                         }
                     }
                     PrepStep::Single(response) => SetupOutcome::Single(response),
-                    PrepStep::Sub(op_index, variables, has_fragments, source, root_info) => {
-                        SetupOutcome::Sub {
-                            document,
-                            op_index,
-                            variables,
-                            has_fragments,
-                            source,
-                            root_info,
-                        }
-                    }
+                    PrepStep::Sub(
+                        op_index,
+                        variables,
+                        has_fragments,
+                        source,
+                        root_info,
+                        handoff,
+                    ) => SetupOutcome::Sub {
+                        document,
+                        op_index,
+                        variables,
+                        has_fragments,
+                        source,
+                        root_info,
+                        handoff,
+                    },
                 }
             }
         }
@@ -1870,18 +1917,24 @@ where
             index,
             variables,
             analysis,
+            handoff,
         } => {
-            let active_started = started.active_started();
-            Ok(finish_incremental_stream(
+            let (owned_hooks, parts) = handoff_to_owned_hooks(
                 schema,
                 request,
+                started.states,
+                started.masks.request,
+                handoff,
+            );
+            drop(timer);
+            Ok(finish_incremental_stream_from_parts(
+                owned_hooks,
+                parts,
                 document,
                 index,
                 variables,
                 analysis,
-                started.states,
                 started.masks,
-                active_started,
                 timeout_handoff,
             ))
         }
@@ -1893,20 +1946,42 @@ where
             has_fragments,
             source,
             root_info,
+            handoff,
         } => {
-            let owned_instrumentations = request.take_owned_instrumentations();
-            let ExecutionRequest {
+            // Atomically transfer open REQUEST hooks from `RequestHooks` into
+            // an armed `OwnedRequestHooks` (`SetupGuard -> OwnedGuard` in
+            // `spec/HookClose.tla`) before running any user `Drop` impls,
+            // `BatchDispatcher::is_active`, or `Instrumentation::field_wrapper`.
+            let (mut owned_hooks, parts) = handoff_to_owned_hooks(
+                schema,
+                request,
+                started.states,
+                started.masks.request,
+                handoff,
+            );
+            // Rebind `source` after `owned_hooks`: locals drop in reverse, so a
+            // panic below releases the source before `on_request_cancelled`
+            // runs, as `SourceEventMapper::drop` does.
+            let source = source;
+            let RequestHandoffParts {
                 query,
                 operation_name,
-                mut data,
+                root_value,
+                raw_variables,
                 local_context,
-                extensions,
                 resolvers,
                 dispatcher,
                 event_scope,
-                ..
-            } = request;
-            data.remove::<Cancellation>();
+                timer: request_timer,
+            } = parts;
+            // Drop unused request fields while `owned_hooks` is armed and
+            // before constructing the return value so any panicking user `Drop`
+            // cleanly cancels all started REQUEST hooks and drops `source`.
+            drop(root_value);
+            drop(raw_variables);
+            drop(request_timer);
+            drop(timeout_handoff);
+            owned_hooks.data_mut().remove::<Cancellation>();
             // Drop an inactive subscribe-time dispatcher (e.g. a lazy loader scope
             // from which the subscribe resolver took no loader) so source polls need
             // no DispatchDriver wrapper.
@@ -1915,9 +1990,32 @@ where
                 // The compiled plan carries all schema indices and error locations and
                 // invokes no resolvers or instrumentation: skip resolver-only event
                 // scopes and drop `data` when no custom event scope needs it.
-                let event_scope = event_scope
-                    .filter(|scope| !scope.resolver_only())
-                    .map(|scope| Box::new((scope, data)));
+                let event_scope = event_scope.filter(|scope| !scope.resolver_only());
+                let (
+                    OwnedRequestHooksParts {
+                        schema,
+                        data,
+                        extensions,
+                        instrumentations,
+                        states: _,
+                        request_mask: _,
+                    },
+                    active_started,
+                ) = owned_hooks.into_parts();
+                debug_assert_eq!(
+                    active_started, 0,
+                    "compiled subscription plan never runs with active REQUEST hooks"
+                );
+                let event_scope = event_scope.map(|scope| Box::new((scope, data)));
+                drop(extensions);
+                drop(instrumentations);
+                drop(document);
+                drop(query);
+                drop(operation_name);
+                drop(local_context);
+                drop(resolvers);
+                drop(variables);
+                drop(timer);
                 SubscriptionRunner::Compiled {
                     schema,
                     plan,
@@ -1930,24 +2028,40 @@ where
                         .union(InstrumentationPhases::EXECUTE)
                         .union(InstrumentationPhases::FIELD),
                 );
+                let has_field_wrappers = needs_sub_inst
+                    && effective.contains(InstrumentationPhases::FIELD)
+                    && has_any_field_wrapper(
+                        owned_hooks.instrumentations(),
+                        owned_hooks.states(),
+                        started.masks.field,
+                    );
+                // All user callbacks and drops are complete; transfer ownership
+                // atomically into `Subscription` / `SourceEventMapper`
+                // (`OwnedGuard -> StreamGuard` in `spec/HookClose.tla`).
+                let (
+                    OwnedRequestHooksParts {
+                        schema,
+                        data,
+                        extensions,
+                        instrumentations: owned_instrumentations,
+                        states: request_states,
+                        request_mask,
+                    },
+                    active_started,
+                ) = owned_hooks.into_parts();
+                debug_assert_eq!(
+                    active_started > 0,
+                    effective.contains(InstrumentationPhases::REQUEST)
+                );
                 let instrumentation = needs_sub_inst.then(|| {
-                    let has_field = effective.contains(InstrumentationPhases::FIELD);
-                    let has_field_wrappers = has_field
-                        && has_any_field_wrapper(
-                            owned_instrumentations.as_slice(),
-                            &started.states,
-                            started.masks.field,
-                        );
-                    let active_started = started.active_started();
-                    debug_assert!(!started.has_active_request || active_started > 0);
                     Box::new(SubInstrumentation {
                         instrumentations: owned_instrumentations,
                         active: effective,
-                        request_mask: started.masks.request,
+                        request_mask,
                         execute_mask: started.masks.execute,
                         field_mask: started.masks.field,
                         field_cb_mask: started.masks.field_callbacks,
-                        request_states: started.states,
+                        request_states,
                         request_open_started: AtomicUsize::new(active_started),
                         has_field_wrappers,
                     })
@@ -1983,9 +2097,24 @@ where
     }
 }
 
+/// Explicit handoff state for [`RootFieldInfo`] across
+/// `run_subscribe_chain(...).await`.
+///
+/// Single writer (the `FnOnce` base closure, invoked at most once by
+/// `NextSubscribe::run`) and single reader (after `run_subscribe_chain` returns
+/// `Ok(stream)`). `RequestHooks` stays armed across the entire `.await`.
+enum SubscribeRootInfoState {
+    /// `wrap_subscribe` returned a stream without completing the base resolver.
+    ShortCircuited,
+    /// The base `create_source_event_stream` succeeded and produced root
+    /// metadata (and optional `CompiledSubPlan`).
+    FromBase(RootFieldInfo),
+}
+
 /// Instrumented variant of [`create_source_event_stream`] that runs
 /// [`Instrumentation::wrap_subscribe`] around `CreateSourceEventStream`.
 #[allow(clippy::too_many_arguments)]
+#[deny(clippy::wildcard_enum_match_arm)]
 async fn create_source_event_stream_instrumented<'d>(
     schema: &Schema,
     document: &'d ast::Document,
@@ -2007,7 +2136,7 @@ async fn create_source_event_stream_instrumented<'d>(
         extensions: &request.extensions,
         request_state: None,
     };
-    let root_info_slot = std::sync::Mutex::new(None::<RootFieldInfo>);
+    let root_info_slot = std::sync::Mutex::new(SubscribeRootInfoState::ShortCircuited);
     let root_info_ref = &root_info_slot;
     let stream = run_subscribe_chain(
         request.effective_instrumentations(),
@@ -2027,7 +2156,8 @@ async fn create_source_event_stream_instrumented<'d>(
             .map_err(|resp| *resp)?;
             *root_info_ref
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(info);
+                .unwrap_or_else(std::sync::PoisonError::into_inner) =
+                SubscribeRootInfoState::FromBase(info);
             Ok(stream)
         },
     )
@@ -2038,8 +2168,10 @@ async fn create_source_event_stream_instrumented<'d>(
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
     {
-        Some(info) => info,
-        None => resolve_subscription_root_meta(schema, request, operation, fragments, variables)?,
+        SubscribeRootInfoState::FromBase(info) => info,
+        SubscribeRootInfoState::ShortCircuited => {
+            resolve_subscription_root_meta(schema, request, operation, fragments, variables)?
+        }
     };
     Ok((stream, root_info))
 }

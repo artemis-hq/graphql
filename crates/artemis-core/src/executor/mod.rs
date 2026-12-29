@@ -55,8 +55,9 @@ use crate::headers::ResponseHeaderSink;
 use crate::instrumentation::{
     DynExecuteBase, ExecuteAction, ExecuteContext, ExecuteHooksRange, ExecutionId, ExecutionInfo,
     Instrumentation, InstrumentationPhases, NextExecute, PhaseMasks, RequestHooks, RequestOutcome,
-    RequestStates, needs_cached_validate, next_slot_with_phase, resolved_operation_name,
-    run_parse_chain, run_validate_chain, start_request_mut, start_request_ref,
+    RequestStates, narrow_started_masks, needs_cached_validate, next_slot_with_phase,
+    resolved_operation_name, run_parse_chain, run_validate_chain, start_request_mut,
+    start_request_ref,
 };
 use crate::local_context::LocalContext;
 use crate::map::OrderedMap;
@@ -131,7 +132,15 @@ fn start_execute_instrumented(
         0
     };
     let effective_masks = if has_request {
-        masks.filter_by_states(request.effective_instrumentations(), &states)
+        narrow_started_masks(
+            schema,
+            &request.data,
+            &request.extensions,
+            request.effective_instrumentations(),
+            &states,
+            masks,
+            started,
+        )
     } else {
         masks
     };
@@ -670,7 +679,15 @@ fn start_execute_document_instrumented<'a>(
             Ok(ok) => ok,
             Err(response) => return StartExecuteDocument::ShortCircuit(response),
         };
-    let effective_masks = masks.filter_by_states(instrumentations, &states);
+    let effective_masks = narrow_started_masks(
+        schema,
+        overrides.data(request),
+        overrides.extensions(request),
+        instrumentations,
+        &states,
+        masks,
+        started,
+    );
     match entry_branch(effective_masks.active) {
         EntryBranch::Uninstrumented => return StartExecuteDocument::Uninstrumented(overrides),
         EntryBranch::ParseValidateOnly => {

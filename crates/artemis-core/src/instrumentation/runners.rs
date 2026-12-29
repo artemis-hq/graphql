@@ -10,9 +10,9 @@ use super::{
     DynExecuteBase, DynFieldBase, ExecuteAction, ExecuteContext, ExecutionId, ExecutionInfo,
     FieldInstrumentationContext, FieldWrapContext, FnExecuteBase, FnSubscribeBase, Instrumentation,
     InstrumentationPhases, NextExecute, NextField, NextParse, NextSubscribe, NextValidate,
-    OwnedInstrumentations, ParseContext, ParseResult, ParseValidationState, RequestAction,
-    RequestContext, RequestEndContext, RequestOutcome, RequestRefOverrides, RequestStates,
-    SubscribeContext, ValidateContext, ValidateResult, next_slot_with_phase,
+    OwnedInstrumentations, ParseContext, ParseResult, ParseValidationState, PhaseMasks,
+    RequestAction, RequestContext, RequestEndContext, RequestOutcome, RequestRefOverrides,
+    RequestStates, SubscribeContext, ValidateContext, ValidateResult, next_slot_with_phase,
     slot_has_field_callbacks, slot_has_phase,
 };
 use crate::error::{PathSegment, SourceLocation};
@@ -115,12 +115,13 @@ pub(crate) enum HookClose {
     Cancelled,
 }
 
-/// Close each slot of `slots` (already filtered and in close order) once,
-/// driven by [`close_transition`] from `Open` with `event` (`Finish` or
-/// `Cancel`).
+/// Close each slot of `slots` (in close order) once, driven by
+/// [`close_transition`] from `Open` with `event` (`Finish` or `Cancel`).
 ///
-/// Each hook is called under `catch_unwind`: a panicking close hook does not
-/// leave the outer hooks unclosed or close a hook twice. The first panic is
+/// `close` runs under `catch_unwind`: a panicking close hook does not leave
+/// the outer hooks unclosed or close a hook twice. `slots` runs outside it, so
+/// `close` itself skips slots that are not open: past 64 instrumentations that
+/// check calls the user's `Instrumentation::phases()`. The first panic is
 /// resumed once every hook is closed. The caller disarms its own guard before
 /// calling this, so the guard's `Drop` never closes these slots again.
 pub(crate) fn close_hooks(
@@ -170,7 +171,8 @@ pub(crate) enum RequestClose<'a> {
 }
 
 /// Close the request hooks of slots `0..started` that `is_open` accepts, in
-/// reverse (onion) order, through [`close_hooks`].
+/// reverse (onion) order, through [`close_hooks`]. A panic in `is_open` counts
+/// as a panic of that slot's close hook.
 #[expect(clippy::too_many_arguments)]
 #[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) fn close_request_hooks(
@@ -193,27 +195,127 @@ pub(crate) fn close_request_hooks(
         }
         RequestClose::Cancel => (CloseEvent::Cancel, RequestOutcome::Cancelled, None),
     };
-    close_hooks(
-        event,
-        (0..started).rev().filter(|&i| is_open(i)),
-        |i, how| {
-            let outcome = match how {
-                HookClose::End => finish_outcome,
-                HookClose::Cancelled => RequestOutcome::Cancelled,
-            };
-            let ctx = RequestEndContext {
-                schema,
-                data,
-                extensions,
-                state: states.get(i),
-                outcome,
-            };
-            match how {
-                HookClose::End => instrumentations[i].on_request_end(&ctx, response.as_deref_mut()),
-                HookClose::Cancelled => instrumentations[i].on_request_cancelled(&ctx),
-            }
+    close_hooks(event, (0..started).rev(), |i, how| {
+        if !is_open(i) {
+            return;
+        }
+        let outcome = match how {
+            HookClose::End => finish_outcome,
+            HookClose::Cancelled => RequestOutcome::Cancelled,
+        };
+        let ctx = RequestEndContext {
+            schema,
+            data,
+            extensions,
+            state: states.get(i),
+            outcome,
+        };
+        match how {
+            HookClose::End => instrumentations[i].on_request_end(&ctx, response.as_deref_mut()),
+            HookClose::Cancelled => instrumentations[i].on_request_cancelled(&ctx),
+        }
+    });
+}
+
+/// Ownership phase of an open request-hook guard across the streaming handoff
+/// lifecycle (`spec/HookClose.tla`).
+///
+/// There is intentionally no `Unguarded` variant: every user-supplied callback
+/// or `Drop` during setup, post-subscribe handoff, and streaming runs under an
+/// armed RAII guard (`SetupGuard`, `OwnedGuard`, or `StreamGuard`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HookOwnerPhase {
+    /// Borrowed [`RequestHooks`] guards request setup (`parse`, `prepare`,
+    /// `create_source_event_stream`, `analyse`, single-response execute).
+    SetupGuard,
+    /// Owned [`OwnedRequestHooks`] guards post-handoff setup (dropping unused
+    /// `ExecutionRequest` fields, `BatchDispatcher::is_active` + drop,
+    /// `Instrumentation::field_wrapper`, `StreamTimeoutHandoff` conversion).
+    OwnedGuard,
+    /// The returned stream owns the guard for the life of the stream. For a
+    /// subscription that is `Subscription` (closed by `SourceEventMapper`, or
+    /// by its own `Drop`). An `IncrementalStream` publisher keeps the same
+    /// [`OwnedRequestHooks`] value, moved into its future, so that guard still
+    /// closes as [`Self::OwnedGuard`].
+    StreamGuard,
+    /// The open request hooks were closed (or none were open).
+    Closed,
+}
+
+/// Event driving [`hook_owner_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HookOwnerEvent {
+    /// Atomically transfer from [`RequestHooks`] into [`OwnedRequestHooks`]
+    /// via [`RequestHookHandoff`] with zero intervening user code or drops.
+    HandoffToOwned,
+    /// Atomically transfer from [`OwnedRequestHooks`] into the live stream
+    /// guard (`SourceEventMapper` / `Subscription` or `IncrementalStream`).
+    TransferToStream,
+    /// Terminal close (`finish`, `cancel`, or unwind) through whichever guard
+    /// currently owns the open hooks.
+    Close,
+}
+
+/// Action prescribed by [`hook_owner_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HookOwnerAction {
+    /// Arm [`OwnedRequestHooks`] from [`RequestHookHandoff`].
+    ArmOwnedGuard,
+    /// Arm the live stream guard from [`OwnedRequestHooks`].
+    ArmStreamGuard,
+    /// Disarm the active guard and close all open hooks once via [`close_hooks`].
+    CloseActiveGuard,
+    /// Guard is already `Closed`; do nothing.
+    Noop,
+    /// Unreachable `(phase, event)` pair.
+    Invalid,
+}
+
+/// Pure transition table for request-hook ownership across streaming handoffs
+/// (12 `(HookOwnerPhase, HookOwnerEvent)` pairs; mirrors `OwnerTransition` in
+/// `spec/HookClose.tla`).
+#[deny(clippy::wildcard_enum_match_arm)]
+pub(crate) const fn hook_owner_transition(
+    phase: HookOwnerPhase,
+    event: HookOwnerEvent,
+) -> (HookOwnerPhase, HookOwnerAction) {
+    use HookOwnerAction as A;
+    use HookOwnerEvent as E;
+    use HookOwnerPhase as P;
+    match phase {
+        P::SetupGuard => match event {
+            E::HandoffToOwned => (P::OwnedGuard, A::ArmOwnedGuard),
+            E::Close => (P::Closed, A::CloseActiveGuard),
+            E::TransferToStream => (P::SetupGuard, A::Invalid),
         },
-    );
+        P::OwnedGuard => match event {
+            E::TransferToStream => (P::StreamGuard, A::ArmStreamGuard),
+            E::Close => (P::Closed, A::CloseActiveGuard),
+            E::HandoffToOwned => (P::OwnedGuard, A::Invalid),
+        },
+        P::StreamGuard => match event {
+            E::Close => (P::Closed, A::CloseActiveGuard),
+            E::HandoffToOwned | E::TransferToStream => (P::StreamGuard, A::Invalid),
+        },
+        P::Closed => match event {
+            E::Close => (P::Closed, A::Noop),
+            E::HandoffToOwned | E::TransferToStream => (P::Closed, A::Invalid),
+        },
+    }
+}
+
+/// Linear handoff token proving that a borrowed [`RequestHooks`] guard was
+/// disarmed solely to transfer ownership immediately into
+/// [`OwnedRequestHooks::from_handoff`] with zero intervening user code or user
+/// drops (`HookOwnerPhase::SetupGuard` -> `HookOwnerPhase::OwnedGuard`).
+#[must_use = "must be transferred immediately into OwnedRequestHooks::from_handoff"]
+pub(crate) struct RequestHookHandoff {
+    started: usize,
+}
+
+impl RequestHookHandoff {
+    /// Empty handoff (no active `REQUEST` hooks to guard).
+    pub(crate) const EMPTY: Self = Self { started: 0 };
 }
 
 /// Runs `on_request_start` for every instrumentation in registration order and
@@ -282,8 +384,20 @@ impl<'a> RequestHooks<'a> {
         );
     }
 
-    pub(crate) fn disarm(self) {
+    /// Disarm this borrowed guard and return a linear [`RequestHookHandoff`]
+    /// token to transfer immediately into [`OwnedRequestHooks::from_handoff`]
+    /// without running any user code or dropping user-controlled fields in
+    /// between.
+    pub(crate) fn into_handoff(self) -> RequestHookHandoff {
+        let (next, action) =
+            hook_owner_transition(HookOwnerPhase::SetupGuard, HookOwnerEvent::HandoffToOwned);
+        debug_assert_eq!(
+            (next, action),
+            (HookOwnerPhase::OwnedGuard, HookOwnerAction::ArmOwnedGuard)
+        );
+        let started = self.started;
         std::mem::forget(self);
+        RequestHookHandoff { started }
     }
 }
 
@@ -293,77 +407,182 @@ impl Drop for RequestHooks<'_> {
     }
 }
 
-/// Explicit state of [`OwnedRequestHooks`]: `started` exists only while `Open`.
-enum OwnedHookGuardState {
+/// Narrow `masks` to the slots left active by `on_request_start`, before the
+/// entry point arms the [`RequestHooks`] of its setup.
+///
+/// Past 64 instrumentations this calls `Instrumentation::phases()` again, so
+/// it runs under its own `RequestHooks`: a panic there cancels every started
+/// hook. The caller must run no user code between this call and arming its own
+/// guard over the same slots.
+pub(crate) fn narrow_started_masks(
+    schema: &Schema,
+    data: &RequestData,
+    extensions: &OrderedMap<String, Value>,
+    instrumentations: &[Arc<dyn Instrumentation>],
+    states: &RequestStates,
+    masks: PhaseMasks,
+    started: usize,
+) -> PhaseMasks {
+    let guard = RequestHooks::new(
+        schema,
+        data,
+        extensions,
+        instrumentations,
+        states,
+        masks.request,
+        started,
+    );
+    let narrowed = masks.filter_by_states(instrumentations, states);
+    std::mem::forget(guard);
+    narrowed
+}
+
+/// Owned request resources carried inside [`OwnedRequestHooks`].
+pub(crate) struct OwnedRequestHooksParts<S> {
+    pub(crate) schema: S,
+    pub(crate) data: RequestData,
+    pub(crate) extensions: OrderedMap<String, Value>,
+    pub(crate) instrumentations: OwnedInstrumentations,
+    pub(crate) states: RequestStates,
+    pub(crate) request_mask: u64,
+}
+
+/// Explicit state of [`OwnedRequestHooks`]: `started` exists only while `Open`,
+/// and `Transferred` makes post-transfer double-close structurally impossible.
+enum OwnedHookGuardState<S> {
     /// The first `started` request hooks entered `on_request_start` and have
-    /// not been closed yet.
-    Open { started: usize },
-    /// Request hooks were closed (via `finish` or `Drop`), or none were open.
-    Closed,
+    /// not been closed or transferred yet (`started > 0`).
+    Open {
+        parts: OwnedRequestHooksParts<S>,
+        started: usize,
+    },
+    /// Request hooks were closed (via `finish` or `Drop`), or none were open;
+    /// owned resources remain accessible for the lifetime of the stream.
+    Closed { parts: OwnedRequestHooksParts<S> },
+    /// Ownership was transferred atomically into the live stream guard
+    /// (`Subscription` / `SourceEventMapper`).
+    Transferred,
 }
 
 /// Owned counterpart of [`RequestHooks`] for streaming responses
 /// ([`crate::ResponseStream`] from `subscribe` and `execute_incremental`) that
-/// outlive the setup call.
+/// outlive the setup call and guard post-handoff setup steps (`OwnedGuard` in
+/// `spec/HookClose.tla`).
 pub(crate) struct OwnedRequestHooks<S: Deref<Target = Schema>> {
-    schema: S,
-    data: RequestData,
-    extensions: OrderedMap<String, Value>,
-    instrumentations: OwnedInstrumentations,
-    states: RequestStates,
-    request_mask: u64,
-    state: OwnedHookGuardState,
+    state: OwnedHookGuardState<S>,
 }
 
 impl<S: Deref<Target = Schema>> OwnedRequestHooks<S> {
-    pub(crate) fn new(
+    /// Construct an owned guard from a [`RequestHookHandoff`] token produced
+    /// by [`RequestHooks::into_handoff`] (or [`RequestHookHandoff::EMPTY`]).
+    #[expect(clippy::needless_pass_by_value)] // linear token: consumed by value so it cannot be reused
+    pub(crate) fn from_handoff(
         schema: S,
         data: RequestData,
         extensions: OrderedMap<String, Value>,
         instrumentations: OwnedInstrumentations,
         states: RequestStates,
         request_mask: u64,
-        started: usize,
+        handoff: RequestHookHandoff,
     ) -> Self {
-        let state = if started == 0 {
-            OwnedHookGuardState::Closed
-        } else {
-            OwnedHookGuardState::Open { started }
-        };
-        Self {
+        let parts = OwnedRequestHooksParts {
             schema,
             data,
             extensions,
             instrumentations,
             states,
             request_mask,
-            state,
+        };
+        let state = if handoff.started == 0 {
+            OwnedHookGuardState::Closed { parts }
+        } else {
+            OwnedHookGuardState::Open {
+                parts,
+                started: handoff.started,
+            }
+        };
+        Self { state }
+    }
+
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn parts(&self) -> &OwnedRequestHooksParts<S> {
+        match &self.state {
+            OwnedHookGuardState::Open { parts, .. } | OwnedHookGuardState::Closed { parts } => {
+                parts
+            }
+            OwnedHookGuardState::Transferred => {
+                unreachable!("OwnedRequestHooks accessed after transfer")
+            }
+        }
+    }
+
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn parts_mut(&mut self) -> &mut OwnedRequestHooksParts<S> {
+        match &mut self.state {
+            OwnedHookGuardState::Open { parts, .. } | OwnedHookGuardState::Closed { parts } => {
+                parts
+            }
+            OwnedHookGuardState::Transferred => {
+                unreachable!("OwnedRequestHooks accessed after transfer")
+            }
         }
     }
 
     #[inline]
     pub(crate) fn schema(&self) -> &Schema {
-        &self.schema
+        &self.parts().schema
     }
 
     #[inline]
     pub(crate) fn data(&self) -> &RequestData {
-        &self.data
+        &self.parts().data
+    }
+
+    #[inline]
+    pub(crate) fn data_mut(&mut self) -> &mut RequestData {
+        &mut self.parts_mut().data
     }
 
     #[inline]
     pub(crate) fn extensions(&self) -> &OrderedMap<String, Value> {
-        &self.extensions
+        &self.parts().extensions
     }
 
     #[inline]
     pub(crate) fn instrumentations(&self) -> &[Arc<dyn Instrumentation>] {
-        self.instrumentations.as_slice()
+        self.parts().instrumentations.as_slice()
     }
 
     #[inline]
     pub(crate) fn states(&self) -> &RequestStates {
-        &self.states
+        &self.parts().states
+    }
+
+    /// Atomically disarm this guard (`Open`/`Closed` -> `Transferred`) and
+    /// return its owned resources together with the open `started` count for
+    /// immediate transfer into the live subscription stream guard
+    /// (`Subscription` / `SourceEventMapper`).
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) fn into_parts(mut self) -> (OwnedRequestHooksParts<S>, usize) {
+        match std::mem::replace(&mut self.state, OwnedHookGuardState::Transferred) {
+            OwnedHookGuardState::Open { parts, started } => {
+                let (next, action) = hook_owner_transition(
+                    HookOwnerPhase::OwnedGuard,
+                    HookOwnerEvent::TransferToStream,
+                );
+                debug_assert_eq!(
+                    (next, action),
+                    (HookOwnerPhase::StreamGuard, HookOwnerAction::ArmStreamGuard)
+                );
+                (parts, started)
+            }
+            OwnedHookGuardState::Closed { parts } => (parts, 0),
+            OwnedHookGuardState::Transferred => {
+                unreachable!("OwnedRequestHooks::into_parts called after transfer")
+            }
+        }
     }
 
     pub(crate) fn finish(
@@ -383,30 +602,51 @@ impl<S: Deref<Target = Schema>> OwnedRequestHooks<S> {
     /// to `on_request_cancelled`).
     #[deny(clippy::wildcard_enum_match_arm)]
     fn apply_close(&mut self, close: RequestClose<'_>) {
-        match std::mem::replace(&mut self.state, OwnedHookGuardState::Closed) {
-            OwnedHookGuardState::Open { started } => {
-                let insts = self.instrumentations.as_slice();
-                close_request_hooks(
-                    &self.schema,
-                    &self.data,
-                    &self.extensions,
-                    insts,
-                    &self.states,
-                    started,
-                    |i| {
-                        slot_has_phase(
-                            insts,
-                            &self.states,
-                            self.request_mask,
-                            i,
-                            InstrumentationPhases::REQUEST,
-                        )
-                    },
-                    close,
+        let started = match std::mem::replace(&mut self.state, OwnedHookGuardState::Transferred) {
+            OwnedHookGuardState::Open { parts, started } => {
+                let (next, action) =
+                    hook_owner_transition(HookOwnerPhase::OwnedGuard, HookOwnerEvent::Close);
+                debug_assert_eq!(
+                    (next, action),
+                    (HookOwnerPhase::Closed, HookOwnerAction::CloseActiveGuard)
                 );
+                self.state = OwnedHookGuardState::Closed { parts };
+                started
             }
-            OwnedHookGuardState::Closed => {}
-        }
+            OwnedHookGuardState::Closed { parts } => {
+                let (next, action) =
+                    hook_owner_transition(HookOwnerPhase::Closed, HookOwnerEvent::Close);
+                debug_assert_eq!(
+                    (next, action),
+                    (HookOwnerPhase::Closed, HookOwnerAction::Noop)
+                );
+                self.state = OwnedHookGuardState::Closed { parts };
+                return;
+            }
+            OwnedHookGuardState::Transferred => return,
+        };
+        let OwnedHookGuardState::Closed { parts } = &self.state else {
+            unreachable!("transitioned to Closed above");
+        };
+        let insts = parts.instrumentations.as_slice();
+        close_request_hooks(
+            &parts.schema,
+            &parts.data,
+            &parts.extensions,
+            insts,
+            &parts.states,
+            started,
+            |i| {
+                slot_has_phase(
+                    insts,
+                    &parts.states,
+                    parts.request_mask,
+                    i,
+                    InstrumentationPhases::REQUEST,
+                )
+            },
+            close,
+        );
     }
 }
 
@@ -739,23 +979,20 @@ impl<'a> ExecuteHooksRange<'a> {
         self.end_index = start;
         let (insts, states, mask) = (self.instrumentations, self.states, self.execute_mask);
         let info = &mut self.info;
-        close_hooks(
-            event,
-            (start..end).rev().filter(|&i| {
-                slot_has_phase(insts, states, mask, i, InstrumentationPhases::EXECUTE)
-            }),
-            |i, how| {
-                info.request_state = states.get(i);
-                match how {
-                    HookClose::End => {
-                        if let Some(resp) = response.as_deref_mut() {
-                            insts[i].on_execute_end(info, resp);
-                        }
+        close_hooks(event, (start..end).rev(), |i, how| {
+            if !slot_has_phase(insts, states, mask, i, InstrumentationPhases::EXECUTE) {
+                return;
+            }
+            info.request_state = states.get(i);
+            match how {
+                HookClose::End => {
+                    if let Some(resp) = response.as_deref_mut() {
+                        insts[i].on_execute_end(info, resp);
                     }
-                    HookClose::Cancelled => insts[i].on_execute_cancelled(info),
                 }
-            },
-        );
+                HookClose::Cancelled => insts[i].on_execute_cancelled(info),
+            }
+        });
     }
 }
 
@@ -1342,7 +1579,59 @@ pub(super) async fn run_field_layer_async<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{NextFieldDispatch, next_field_dispatch};
+    use super::{
+        HookOwnerAction, HookOwnerEvent, HookOwnerPhase, NextFieldDispatch, hook_owner_transition,
+        next_field_dispatch,
+    };
+
+    /// Pins [`hook_owner_transition`] row-for-row against `OwnerTransition` in
+    /// `crates/artemis-core/spec/HookClose.tla` across all 12 `(phase, event)` pairs.
+    #[test]
+    fn hook_owner_transition_agrees_with_spec_on_every_pair() {
+        use HookOwnerAction as A;
+        use HookOwnerEvent as E;
+        use HookOwnerPhase as P;
+        let expected = [
+            (
+                (P::SetupGuard, E::HandoffToOwned),
+                (P::OwnedGuard, A::ArmOwnedGuard),
+            ),
+            (
+                (P::SetupGuard, E::TransferToStream),
+                (P::SetupGuard, A::Invalid),
+            ),
+            ((P::SetupGuard, E::Close), (P::Closed, A::CloseActiveGuard)),
+            (
+                (P::OwnedGuard, E::HandoffToOwned),
+                (P::OwnedGuard, A::Invalid),
+            ),
+            (
+                (P::OwnedGuard, E::TransferToStream),
+                (P::StreamGuard, A::ArmStreamGuard),
+            ),
+            ((P::OwnedGuard, E::Close), (P::Closed, A::CloseActiveGuard)),
+            (
+                (P::StreamGuard, E::HandoffToOwned),
+                (P::StreamGuard, A::Invalid),
+            ),
+            (
+                (P::StreamGuard, E::TransferToStream),
+                (P::StreamGuard, A::Invalid),
+            ),
+            ((P::StreamGuard, E::Close), (P::Closed, A::CloseActiveGuard)),
+            ((P::Closed, E::HandoffToOwned), (P::Closed, A::Invalid)),
+            ((P::Closed, E::TransferToStream), (P::Closed, A::Invalid)),
+            ((P::Closed, E::Close), (P::Closed, A::Noop)),
+        ];
+        assert_eq!(expected.len(), 12);
+        for ((phase, event), want) in expected {
+            assert_eq!(
+                hook_owner_transition(phase, event),
+                want,
+                "pair=({phase:?}, {event:?})"
+            );
+        }
+    }
 
     /// Pins [`next_field_dispatch`] row-for-row against `NextFieldDispatch` in
     /// `crates/artemis-core/spec/WrappedField.tla` across all 8 input triples.

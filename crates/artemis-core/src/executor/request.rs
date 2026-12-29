@@ -785,6 +785,59 @@ impl ExecutionRequest {
         out
     }
 
+    /// Exhaustively move every non-`Copy` field out of `self` without running
+    /// any user-controlled `Drop` impls, for atomic transfer into
+    /// [`OwnedRequestHooks`](crate::instrumentation::OwnedRequestHooks)
+    /// (`spec/HookClose.tla`).
+    pub(crate) fn into_handoff_parts(
+        mut self,
+    ) -> (
+        RequestData,
+        OrderedMap<String, Value>,
+        OwnedInstrumentations,
+        crate::stream_setup::RequestHandoffParts,
+        Option<String>,
+    ) {
+        let owned_instrumentations = self.take_owned_instrumentations();
+        let Self {
+            query,
+            document_id,
+            operation_name,
+            variables: raw_variables,
+            extensions,
+            root_value,
+            data,
+            local_context,
+            resolvers,
+            dispatcher,
+            instrumentations: empty_insts,
+            shared_instrumentations: empty_shared,
+            validate: _,
+            parse_options: _,
+            max_depth: _,
+            allowed_operations: _,
+            introspection: _,
+            event_scope,
+            timeout: _,
+            deadline: _,
+            timer,
+        } = self;
+        debug_assert!(empty_insts.is_empty());
+        debug_assert!(empty_shared.is_none());
+        let parts = crate::stream_setup::RequestHandoffParts {
+            query,
+            operation_name,
+            root_value,
+            raw_variables,
+            local_context,
+            resolvers,
+            dispatcher,
+            event_scope,
+            timer,
+        };
+        (data, extensions, owned_instrumentations, parts, document_id)
+    }
+
     /// Attach a per-event [`EventScope`] for subscriptions (see
     /// [`ExecutionRequest::event_scope`]).
     pub fn event_scope(mut self, scope: Arc<dyn EventScope>) -> Self {
