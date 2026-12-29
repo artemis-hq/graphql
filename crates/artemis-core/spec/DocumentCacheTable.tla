@@ -361,9 +361,9 @@ Insert(k, w, cf, aged) ==
        IN CASE t1.action = "reject_too_large" ->
                /\ last' = "rejected_too_large"
                /\ invalidTransition' = invalidTransition
-               /\ residentLostOnReject' = (residentLostOnReject \/ (isRes /\ (Find(slots, cap, k) < 0 \/ weight[k] # oldW)))
-               /\ silentDropOnReject' = silentDropOnReject
                /\ UNCHANGED <<mode, cap, slots, weight, visited, freq, len, bytes, hand, badDisabledStat, soVars>>
+               /\ residentLostOnReject' = (residentLostOnReject \/ (isRes /\ (Find(slots', cap', k) < 0 \/ weight'[k] # oldW)))
+               /\ silentDropOnReject' = (silentDropOnReject \/ len' # len \/ bytes' # bytes)
           [] t1.action = "reject_by_admission" ->
                /\ last' = "rejected_zero_cap"
                /\ UNCHANGED <<mode, cap, slots, weight, visited, freq, len, bytes, hand,
@@ -389,11 +389,11 @@ Insert(k, w, cf, aged) ==
                IN IF t2.action = "reject_by_admission"
                   THEN /\ freq' = fr
                        /\ last' = IF isRes THEN "rejected_res_one_shot" ELSE "rejected_abs_one_shot"
-                       /\ residentLostOnReject' =
-                              (residentLostOnReject \/ (isRes /\ (Find(slots, cap, k) < 0 \/ weight[k] # oldW)))
-                       /\ silentDropOnReject' = silentDropOnReject
                        /\ UNCHANGED <<mode, cap, slots, weight, visited, len, bytes, hand,
                                       invalidTransition, badDisabledStat, soVars>>
+                       /\ residentLostOnReject' =
+                              (residentLostOnReject \/ (isRes /\ (Find(slots', cap', k) < 0 \/ weight'[k] # oldW)))
+                       /\ silentDropOnReject' = (silentDropOnReject \/ len' # len \/ bytes' # bytes)
                   ELSE IF t2.action \in {"sweep_all", "sweep_excluding_resident"}
                   THEN LET exclIdx == IF t2.action = "sweep_excluding_resident" THEN resIdx ELSE -1
                            exclW == IF t2.action = "sweep_excluding_resident" THEN oldW ELSE 0
@@ -411,11 +411,11 @@ Insert(k, w, cf, aged) ==
                                /\ visited' = st.vis
                                /\ hand' = st.hand
                                /\ last' = IF isRes THEN "rejected_res_cold" ELSE "rejected_abs_cold"
-                               /\ residentLostOnReject' =
-                                      (residentLostOnReject \/ (isRes /\ (Find(slots, cap, k) < 0 \/ weight[k] # oldW)))
-                               /\ silentDropOnReject' = silentDropOnReject
                                /\ UNCHANGED <<mode, cap, slots, weight, len, bytes,
                                               invalidTransition, badDisabledStat, soVars>>
+                               /\ residentLostOnReject' =
+                                      (residentLostOnReject \/ (isRes /\ (Find(slots', cap', k) < 0 \/ weight'[k] # oldW)))
+                               /\ silentDropOnReject' = (silentDropOnReject \/ len' # len \/ bytes' # bytes)
                           [] t3.action = "store_new_after_evict" ->
                                LET cleared == [i \in Idx |->
                                        IF \E v \in 1..Len(st.victims) : st.victims[v] = i
@@ -473,9 +473,9 @@ InsertTooLarge(k) ==
            oldW == IF isRes THEN weight[k] ELSE 0
        IN /\ last' = IF isRes THEN "rejected_res_too_large" ELSE "rejected_abs_too_large"
           /\ invalidTransition' = (invalidTransition \/ gateAct # "reject_too_large" \/ t1.action # "reject_too_large")
-          /\ residentLostOnReject' = (residentLostOnReject \/ (isRes /\ (Find(slots, cap, k) < 0 \/ weight[k] # oldW)))
           /\ UNCHANGED <<mode, cap, slots, weight, visited, freq, len, bytes, hand,
                          silentDropOnReject, badDisabledStat, soVars>>
+          /\ residentLostOnReject' = (residentLostOnReject \/ (isRes /\ (Find(slots', cap', k) < 0 \/ weight'[k] # oldW)))
 
 Get(k) ==
     /\ mode = "Table"
@@ -734,13 +734,18 @@ SONotifyInsertUnwindOk ==
 
 \* `InsertNotifyGuard::drop`: `obs.on_insert(...)` also panics -> caught by
 \* `catch_unwind` (no double-panic abort), original `on_evict` panic resumes.
+\* Aborts if the action chosen on `evict_panicked` does not catch the panic.
 SONotifyInsertUnwindPanic ==
     /\ mode = "StatsObserver"
     /\ wStep = "notify_insert_unwind"
-    /\ LET t == NotifyTransition(notifyPhase, "insert_panicked") IN
+    /\ LET t == NotifyTransition(notifyPhase, "insert_panicked")
+           caught == NotifyTransition("pending_evict", "evict_panicked").action
+                         = "call_insert_catching_panic"
+       IN
        /\ callbackUnderLock' = (callbackUnderLock \/ lockHeld)
        /\ insertPanicked' = TRUE
-       /\ secondaryPanicCaught' = TRUE
+       /\ secondaryPanicCaught' = (secondaryPanicCaught \/ caught)
+       /\ aborted' = (aborted \/ ~caught)
        /\ notifyPhase' = t.phase
        /\ invalidTransition' = (invalidTransition \/ t.action # "resume_evict_panic")
        /\ wStep' = "unwound"
@@ -749,7 +754,7 @@ SONotifyInsertUnwindPanic ==
                       soOps, lockHeld, tableLen, tableBytes, trueIns, trueEvict, trueRejAdmit,
                       pubLen, pubBytes, pubIns, pubEvict, pubRejAdmit,
                       rStep, rLen, rBytes, rEvict, rIns,
-                      obsIns, obsEvict, obsRejAdmit, evictPanicked, aborted>>
+                      obsIns, obsEvict, obsRejAdmit, evictPanicked>>
 
 \* Out-of-lock `obs.on_reject_admission(...)` returns normally.
 SONotifyRejOk ==

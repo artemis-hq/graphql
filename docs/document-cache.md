@@ -88,10 +88,11 @@ Bind each `DocumentCache` instance to a single `Schema`: do not pass the same
 ## Metrics and observers
 
 `DocumentCache::stats()`, `len()`, and `bytes()` are lock-free: they read
-relaxed per-shard and per-thread-stripe atomics without acquiring any shard
-`RwLock`, so polling them never contends with cache hits. Under concurrent
-writes a snapshot may mix values from slightly different moments across
-shards; it is exact once the cache is quiescent.
+per-shard and per-thread-stripe atomics without acquiring any shard `RwLock`,
+so polling them never contends with cache hits. Within a `stats()` snapshot, a
+shard's occupancy never appears ahead of the insertion and eviction counters
+that produced it. Under concurrent writes a snapshot may otherwise mix values
+from slightly different moments; it is exact once the cache is quiescent.
 
 To export metrics as events happen instead of diffing `stats()` snapshots,
 attach a `DocumentCacheObserver` (re-exported from `artemis_core` and
@@ -140,7 +141,9 @@ calling thread, strictly outside every shard lock and after the cache's own
 counters and occupancy are updated, so an observer may call back into the
 cache (`stats()`, `peek`, even `insert` / `remove` / `clear`) without
 deadlocking. When an insertion evicts residents, `on_evict` fires just before
-that insertion's `on_insert`. Explicit `remove` / `remove_by_sha256` and
+that insertion's `on_insert`. If `on_evict` panics, `on_insert` still runs
+during unwinding (a second panic from it is swallowed) and the `on_evict` panic
+then reaches the caller. Explicit `remove` / `remove_by_sha256` and
 `clear()` do not invoke callbacks. Use `DocumentCache::with_shared_observer`
 to attach an existing `Arc<dyn DocumentCacheObserver>` without re-wrapping it.
 

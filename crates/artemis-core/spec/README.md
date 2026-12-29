@@ -341,7 +341,10 @@ This directory holds TLA+ specifications for the explicit state machines in
   (`NoSplitEvictInsertOnEvictPanic`, `NoDoubleInsertNotification`,
   `NotifyGuardTerminalWhenSettled`). 116,073 distinct states (depth 19) with
   three colliding keys (`Weights = {1, 2}`, `MaxEntries = 3`, `MaxBytes = 3`,
-  `MaxFreq = 2`, `MaxStatsOps = 2`), all 18 probes reached; no violation. The
+  `MaxFreq = 2`, `MaxStatsOps = 2`), all 18 probes reached; no violation.
+  `StatsObserver` mode is one single-entry shard, one writer, one `stats()`
+  call, and sequentially consistent steps; `remove` / `clear` racing `stats()`
+  and the weak-memory `Release` / `Acquire` pairing itself are not modelled. The
   bound cannot tell a repair of only the first of several holes from the real
   one (or a weight-increasing resident update evicting two victims), so
   `cache::tests::multi_victim_eviction_keeps_every_resident_findable`,

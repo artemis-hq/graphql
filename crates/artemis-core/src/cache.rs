@@ -770,9 +770,10 @@ impl DocumentCache {
     /// [`RwLock`] acquisitions. Each shard publishes insert/eviction counters
     /// before occupancy mirrors inside its write lock with release/acquire
     /// ordering, so observing post-insert or post-eviction occupancy on a shard
-    /// always observes the corresponding counter increments. Concurrent writes
-    /// across shards may be observed out of lockstep while active, converging
-    /// to exact values once quiescent.
+    /// always observes the corresponding counter increments. Counters may
+    /// therefore run ahead of occupancy while writers are active, so
+    /// `entries + evictions <= insertions` is only guaranteed once quiescent
+    /// (as is exact agreement across shards).
     pub fn stats(&self) -> DocumentCacheStats {
         let mut out = DocumentCacheStats::default();
         for stripe in &self.counters {
@@ -985,20 +986,12 @@ const fn notify_transition(phase: NotifyPhase, event: NotifyEvent) -> (NotifyPha
     }
 }
 
-/// Owned runtime state of [`InsertNotifyGuard`].
-///
-/// Carries `(obs, doc_bytes)` only while `on_insert` has not yet been invoked,
-/// making double-notification structurally impossible.
-enum InsertNotifyState<'a> {
-    PendingEvict {
-        obs: &'a dyn DocumentCacheObserver,
-        doc_bytes: usize,
-    },
-    Done,
-}
-
 /// RAII guard pairing `obs.on_evict(...)` with `obs.on_insert(doc_bytes)`
 /// strictly outside all shard locks.
+///
+/// A live guard always means `on_evict` is still pending: it is consumed either
+/// by [`Self::complete_evict`] (which skips [`Drop`]) or by [`Drop`] itself, so
+/// double-notification is structurally impossible.
 ///
 /// - Normal path: `on_evict` returns -> [`Self::complete_evict`] calls
 ///   `obs.on_insert(doc_bytes)` directly with zero `catch_unwind` overhead.
@@ -1006,86 +999,66 @@ enum InsertNotifyState<'a> {
 ///   `obs.on_insert(doc_bytes)` inside [`std::panic::catch_unwind`] so observer
 ///   insertion metrics stay aligned with the committed cache entry without
 ///   risking a double-panic process abort if `on_insert` also panics.
+///
+/// Both paths are statically known, so each is checked against
+/// [`notify_transition`] at compile time: changing a row the guard relies on
+/// fails the build.
 struct InsertNotifyGuard<'a> {
-    state: InsertNotifyState<'a>,
+    obs: &'a dyn DocumentCacheObserver,
+    doc_bytes: usize,
 }
 
 impl<'a> InsertNotifyGuard<'a> {
     #[inline]
     fn new(obs: &'a dyn DocumentCacheObserver, doc_bytes: usize) -> Self {
-        Self {
-            state: InsertNotifyState::PendingEvict { obs, doc_bytes },
-        }
+        Self { obs, doc_bytes }
     }
 
     #[inline]
-    #[deny(clippy::wildcard_enum_match_arm)]
-    fn complete_evict(mut self) {
-        let prev = mem::replace(&mut self.state, InsertNotifyState::Done);
-        match prev {
-            InsertNotifyState::PendingEvict { obs, doc_bytes } => {
-                let (phase, action) =
-                    notify_transition(NotifyPhase::PendingEvict, NotifyEvent::EvictCompleted);
-                match action {
-                    NotifyAction::CallInsert => {
-                        debug_assert_eq!(phase, NotifyPhase::PendingInsert);
-                        obs.on_insert(doc_bytes);
-                        debug_assert_eq!(
-                            notify_transition(phase, NotifyEvent::InsertCompleted),
-                            (NotifyPhase::Done, NotifyAction::FinishOk)
-                        );
-                    }
-                    NotifyAction::CallInsertCatchingPanic
-                    | NotifyAction::FinishOk
-                    | NotifyAction::PropagatePanic
-                    | NotifyAction::ResumeEvictPanic
-                    | NotifyAction::Invalid => {
-                        unreachable!("unexpected action from PendingEvict+EvictCompleted")
-                    }
-                }
-            }
-            InsertNotifyState::Done => {
-                unreachable!("complete_evict called after guard already transitioned to Done")
-            }
+    fn complete_evict(self) {
+        const {
+            use NotifyEvent as E;
+            use NotifyPhase as P;
+            let (phase, action) = notify_transition(P::PendingEvict, E::EvictCompleted);
+            assert!(matches!(action, NotifyAction::CallInsert));
+            let (done, action) = notify_transition(phase, E::InsertCompleted);
+            assert!(matches!((done, action), (P::Done, NotifyAction::FinishOk)));
+            let (done, action) = notify_transition(phase, E::InsertPanicked);
+            assert!(matches!(
+                (done, action),
+                (P::Done, NotifyAction::PropagatePanic)
+            ));
         }
+        let Self { obs, doc_bytes } = *mem::ManuallyDrop::new(self);
+        obs.on_insert(doc_bytes);
     }
 }
 
 impl Drop for InsertNotifyGuard<'_> {
     #[inline]
-    #[deny(clippy::wildcard_enum_match_arm)]
     fn drop(&mut self) {
-        let prev = mem::replace(&mut self.state, InsertNotifyState::Done);
-        match prev {
-            InsertNotifyState::PendingEvict { obs, doc_bytes } => {
-                let (phase, action) =
-                    notify_transition(NotifyPhase::PendingEvict, NotifyEvent::EvictPanicked);
-                match action {
-                    NotifyAction::CallInsertCatchingPanic => {
-                        debug_assert_eq!(phase, NotifyPhase::UnwindingInsert);
-                        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                            obs.on_insert(doc_bytes);
-                        }));
-                        let ev = if res.is_ok() {
-                            NotifyEvent::InsertCompleted
-                        } else {
-                            NotifyEvent::InsertPanicked
-                        };
-                        debug_assert_eq!(
-                            notify_transition(phase, ev),
-                            (NotifyPhase::Done, NotifyAction::ResumeEvictPanic)
-                        );
-                    }
-                    NotifyAction::CallInsert
-                    | NotifyAction::FinishOk
-                    | NotifyAction::PropagatePanic
-                    | NotifyAction::ResumeEvictPanic
-                    | NotifyAction::Invalid => {
-                        unreachable!("unexpected action from PendingEvict+EvictPanicked")
-                    }
-                }
-            }
-            InsertNotifyState::Done => {}
+        const {
+            use NotifyEvent as E;
+            use NotifyPhase as P;
+            let (phase, action) = notify_transition(P::PendingEvict, E::EvictPanicked);
+            assert!(matches!(action, NotifyAction::CallInsertCatchingPanic));
+            let (done, action) = notify_transition(phase, E::InsertCompleted);
+            assert!(matches!(
+                (done, action),
+                (P::Done, NotifyAction::ResumeEvictPanic)
+            ));
+            let (done, action) = notify_transition(phase, E::InsertPanicked);
+            assert!(matches!(
+                (done, action),
+                (P::Done, NotifyAction::ResumeEvictPanic)
+            ));
+        }
+        if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.obs.on_insert(self.doc_bytes);
+        })) {
+            // Leak the payload: its own `Drop` may panic, which would abort
+            // the process while `on_evict` is still unwinding.
+            mem::forget(payload);
         }
     }
 }
@@ -3886,6 +3859,54 @@ mod tests {
     }
 
     #[test]
+    fn on_insert_panic_payload_with_panicking_drop_never_aborts() {
+        use std::panic::{AssertUnwindSafe, catch_unwind, panic_any};
+
+        struct DropBomb;
+
+        impl Drop for DropBomb {
+            fn drop(&mut self) {
+                panic!("payload drop boom");
+            }
+        }
+
+        struct BombObserver;
+
+        impl DocumentCacheObserver for BombObserver {
+            fn on_evict(&self, _evicted_count: usize, _evicted_bytes: usize) {
+                panic!("primary on_evict panic");
+            }
+
+            fn on_insert(&self, doc_bytes: usize) {
+                if doc_bytes == 20 {
+                    panic_any(DropBomb);
+                }
+            }
+        }
+
+        let doc = Arc::new(ast::parse("{ a }").into_result().unwrap());
+        let cache = DocumentCache::with_config_and_observer(
+            DocumentCacheConfig::new()
+                .max_entries(1)
+                .max_bytes(30)
+                .max_document_bytes(30),
+            BombObserver,
+        );
+        assert!(cache.insert_by_sha256([1; 32], 10, Arc::clone(&doc)));
+        assert!(!cache.insert_by_sha256([2; 32], 20, Arc::clone(&doc)));
+
+        // Dropping the secondary payload while `on_evict` is unwinding would
+        // abort the process, so the guard must leak it instead.
+        let err = catch_unwind(AssertUnwindSafe(|| {
+            cache.insert_by_sha256([2; 32], 20, Arc::clone(&doc))
+        }))
+        .expect_err("original on_evict panic must propagate");
+        assert_eq!(err.downcast_ref::<&str>(), Some(&"primary on_evict panic"));
+        assert_eq!(cache.stats().insertions, 2);
+        assert_atomic_occupancy_exact(&cache);
+    }
+
+    #[test]
     fn single_shard_stats_never_exposes_torn_occupancy_before_counters() {
         use std::sync::Barrier;
         use std::sync::atomic::AtomicBool;
@@ -3936,11 +3957,16 @@ mod tests {
                 });
 
                 start.wait();
-                assert!(cache.insert_by_sha256([1; 32], 10, Arc::clone(&doc)));
-                assert!(!cache.insert_by_sha256([2; 32], 20, Arc::clone(&doc)));
-                assert!(cache.insert_by_sha256([2; 32], 20, Arc::clone(&doc)));
+                let admitted = [
+                    cache.insert_by_sha256([1; 32], 10, Arc::clone(&doc)),
+                    cache.insert_by_sha256([2; 32], 20, Arc::clone(&doc)),
+                    cache.insert_by_sha256([2; 32], 20, Arc::clone(&doc)),
+                ];
+                // Stop the reader before asserting so a failure cannot leave
+                // `thread::scope` joining a reader that never exits.
                 done.store(true, Ordering::Release);
                 reader.join().unwrap();
+                assert_eq!(admitted, [true, false, true]);
             });
         }
     }
