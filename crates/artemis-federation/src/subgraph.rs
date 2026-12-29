@@ -21,6 +21,155 @@ use crate::metadata::SubgraphMetadata;
 use crate::transform::{TransformedSubgraph, parse_sdl};
 use crate::validate::{check_unknown_directives_ast, validate_subgraph};
 
+const DUPLICATE_TRANSFORMED_MSG: &str = "SubgraphBuilder::add_transformed can only be called once";
+const MIXED_SOURCE_MSG: &str = "cannot combine add_sdl/add_ast with add_transformed on the same \
+                                SubgraphBuilder; add all SDL before calling transform";
+
+/// Explicit state machine for [`SubgraphBuilder`]'s schema inputs.
+///
+/// Replaces the coupled `(docs, diagnostics, transformed)` fields so illegal
+/// combinations (silently overwriting a first `TransformedSubgraph`, retaining
+/// unused AST documents alongside parse errors or conflicts, or carrying parse
+/// errors when no SDL was added) are unrepresentable.
+///
+/// Model-checked by `spec/SubgraphBuilder.tla` and pinned row-by-row by
+/// `subgraph::tests::schema_source_transition_table_matches_spec`.
+#[derive(Default)]
+enum SchemaSource {
+    /// No SDL, AST, or pre-transformed subgraph has been added yet.
+    #[default]
+    Empty,
+    /// One or more valid SDL/AST documents, with no parse errors and no
+    /// pre-transformed subgraph.
+    Raw(Vec<ast::Document>),
+    /// At least one `add_sdl` call failed to parse (possibly alongside valid
+    /// `add_sdl` / `add_ast` calls), with no `add_transformed` call.
+    ParseFailed(Vec<Diagnostic>),
+    /// Exactly one pre-transformed subgraph, with no `add_sdl` / `add_ast`.
+    Transformed(Box<TransformedSubgraph>),
+    /// `add_transformed` was called more than once, with no `add_sdl` / `add_ast`.
+    DuplicateTransformed,
+    /// One `add_transformed` call was combined with `add_sdl` / `add_ast`
+    /// (carrying any parse errors collected from `add_sdl`).
+    MixedWithSdl { parse_errors: Vec<Diagnostic> },
+    /// Multiple `add_transformed` calls were combined with `add_sdl` / `add_ast`
+    /// (carrying any parse errors collected from `add_sdl`).
+    DuplicateAndMixedWithSdl { parse_errors: Vec<Diagnostic> },
+}
+
+/// Input events that advance [`SchemaSource`].
+enum SchemaSourceEvent {
+    /// A valid SDL or AST document (`add_sdl` `Ok` or `add_ast`).
+    Document(ast::Document),
+    /// Parse diagnostics from an invalid `add_sdl` call.
+    ParseErrors(Vec<Diagnostic>),
+    /// A pre-transformed subgraph (`add_transformed`).
+    Transformed(Box<TransformedSubgraph>),
+}
+
+/// Pure transition function for [`SchemaSource`] (`Transition` in
+/// `spec/SubgraphBuilder.tla`).
+#[deny(clippy::wildcard_enum_match_arm)]
+fn transition_schema_source(state: SchemaSource, event: SchemaSourceEvent) -> SchemaSource {
+    use SchemaSource as S;
+    use SchemaSourceEvent as E;
+    match state {
+        S::Empty => match event {
+            E::Document(doc) => S::Raw(vec![doc]),
+            E::ParseErrors(errs) => S::ParseFailed(errs),
+            E::Transformed(transformed) => S::Transformed(transformed),
+        },
+        S::Raw(mut docs) => match event {
+            E::Document(doc) => {
+                docs.push(doc);
+                S::Raw(docs)
+            }
+            E::ParseErrors(errs) => S::ParseFailed(errs),
+            E::Transformed(_) => S::MixedWithSdl {
+                parse_errors: Vec::new(),
+            },
+        },
+        S::ParseFailed(mut parse_errors) => match event {
+            E::Document(_) => S::ParseFailed(parse_errors),
+            E::ParseErrors(errs) => {
+                parse_errors.extend(errs);
+                S::ParseFailed(parse_errors)
+            }
+            E::Transformed(_) => S::MixedWithSdl { parse_errors },
+        },
+        S::Transformed(_) => match event {
+            E::Document(_) => S::MixedWithSdl {
+                parse_errors: Vec::new(),
+            },
+            E::ParseErrors(parse_errors) => S::MixedWithSdl { parse_errors },
+            E::Transformed(_) => S::DuplicateTransformed,
+        },
+        S::DuplicateTransformed => match event {
+            E::Document(_) => S::DuplicateAndMixedWithSdl {
+                parse_errors: Vec::new(),
+            },
+            E::ParseErrors(parse_errors) => S::DuplicateAndMixedWithSdl { parse_errors },
+            E::Transformed(_) => S::DuplicateTransformed,
+        },
+        S::MixedWithSdl { mut parse_errors } => match event {
+            E::Document(_) => S::MixedWithSdl { parse_errors },
+            E::ParseErrors(errs) => {
+                parse_errors.extend(errs);
+                S::MixedWithSdl { parse_errors }
+            }
+            E::Transformed(_) => S::DuplicateAndMixedWithSdl { parse_errors },
+        },
+        S::DuplicateAndMixedWithSdl { mut parse_errors } => match event {
+            E::ParseErrors(errs) => {
+                parse_errors.extend(errs);
+                S::DuplicateAndMixedWithSdl { parse_errors }
+            }
+            E::Document(_) | E::Transformed(_) => S::DuplicateAndMixedWithSdl { parse_errors },
+        },
+    }
+}
+
+impl SchemaSource {
+    /// Resolve accumulated schema inputs into a [`TransformedSubgraph`] or
+    /// all collected source/parse diagnostics (`Build` in
+    /// `spec/SubgraphBuilder.tla`).
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn resolve(self) -> Result<TransformedSubgraph, FederationError> {
+        match self {
+            Self::Empty => TransformedSubgraph::from_documents(Vec::new()),
+            Self::Raw(docs) => TransformedSubgraph::from_documents(docs),
+            Self::ParseFailed(diagnostics) => Err(FederationError::new(diagnostics)),
+            Self::Transformed(transformed) => Ok(*transformed),
+            Self::DuplicateTransformed => Err(FederationError::single(
+                DiagnosticCode::ConflictingSchemaSource,
+                DUPLICATE_TRANSFORMED_MSG,
+            )),
+            Self::MixedWithSdl { parse_errors } => {
+                let mut diagnostics = Vec::with_capacity(parse_errors.len() + 1);
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticCode::ConflictingSchemaSource,
+                    MIXED_SOURCE_MSG,
+                ));
+                diagnostics.extend(parse_errors);
+                Err(FederationError::new(diagnostics))
+            }
+            Self::DuplicateAndMixedWithSdl { parse_errors } => {
+                let mut diagnostics = Vec::with_capacity(parse_errors.len() + 2);
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticCode::ConflictingSchemaSource,
+                    DUPLICATE_TRANSFORMED_MSG,
+                ));
+                diagnostics.push(Diagnostic::new(
+                    DiagnosticCode::ConflictingSchemaSource,
+                    MIXED_SOURCE_MSG,
+                ));
+                diagnostics.extend(parse_errors);
+                Err(FederationError::new(diagnostics))
+            }
+        }
+    }
+}
+
 /// Builds a [`Subgraph`].
 ///
 /// ```
@@ -54,13 +203,11 @@ use crate::validate::{check_unknown_directives_ast, validate_subgraph};
 /// ```
 #[derive(Default)]
 pub struct SubgraphBuilder {
-    docs: Vec<ast::Document>,
-    diagnostics: Vec<Diagnostic>,
+    source: SchemaSource,
     schema_builder: SchemaBuilder,
     entity_resolvers: EntityResolverRegistry,
     require_entity_resolvers: bool,
     federation_validation_options: FederationValidationOptions,
-    transformed: Option<TransformedSubgraph>,
 }
 
 impl SubgraphBuilder {
@@ -69,18 +216,24 @@ impl SubgraphBuilder {
         Self::default()
     }
 
+    fn apply_source_event(&mut self, event: SchemaSourceEvent) {
+        let state = std::mem::take(&mut self.source);
+        self.source = transition_schema_source(state, event);
+    }
+
     /// Add an SDL document (may be called several times for multi-file schemas).
     pub fn add_sdl(mut self, sdl: &str) -> Self {
-        match parse_sdl(sdl) {
-            Ok(doc) => self.docs.push(doc),
-            Err(e) => self.diagnostics.extend(e.diagnostics),
-        }
+        let event = match parse_sdl(sdl) {
+            Ok(doc) => SchemaSourceEvent::Document(doc),
+            Err(e) => SchemaSourceEvent::ParseErrors(e.diagnostics),
+        };
+        self.apply_source_event(event);
         self
     }
 
     /// Add an already-parsed SDL document.
     pub fn add_ast(mut self, doc: ast::Document) -> Self {
-        self.docs.push(doc);
+        self.apply_source_event(SchemaSourceEvent::Document(doc));
         self
     }
 
@@ -91,8 +244,9 @@ impl SubgraphBuilder {
     /// entities) and would otherwise run the transform twice.
     ///
     /// The builder then takes its SDL from `transformed` only: also adding
-    /// SDL with [`add_sdl`](Self::add_sdl) or [`add_ast`](Self::add_ast)
-    /// fails the build.
+    /// SDL with [`add_sdl`](Self::add_sdl) or [`add_ast`](Self::add_ast), or
+    /// calling `add_transformed` more than once, fails the build with
+    /// [`DiagnosticCode::ConflictingSchemaSource`].
     ///
     /// ```
     /// use artemis_federation::{SubgraphBuilder, TransformedSubgraph};
@@ -111,7 +265,7 @@ impl SubgraphBuilder {
     /// assert!(subgraph.sdl().contains("type User"));
     /// ```
     pub fn add_transformed(mut self, transformed: TransformedSubgraph) -> Self {
-        self.transformed = Some(transformed);
+        self.apply_source_event(SchemaSourceEvent::Transformed(Box::new(transformed)));
         self
     }
 
@@ -327,25 +481,7 @@ impl SubgraphBuilder {
 
     /// Transform the SDL, build the executable schema, and validate it.
     pub fn build(self) -> Result<Subgraph, FederationError> {
-        let transformed = match self.transformed {
-            None => {
-                if !self.diagnostics.is_empty() {
-                    return Err(FederationError::new(self.diagnostics));
-                }
-                TransformedSubgraph::from_documents(self.docs)?
-            }
-            Some(transformed) if self.docs.is_empty() && self.diagnostics.is_empty() => transformed,
-            Some(_) => {
-                let mut diagnostics = Vec::with_capacity(self.diagnostics.len() + 1);
-                diagnostics.push(Diagnostic::new(
-                    DiagnosticCode::ConflictingSchemaSource,
-                    "cannot combine add_sdl/add_ast with add_transformed on the same \
-                     SubgraphBuilder; add all SDL before calling transform",
-                ));
-                diagnostics.extend(self.diagnostics);
-                return Err(FederationError::new(diagnostics));
-            }
-        };
+        let transformed = self.source.resolve()?;
         let metadata = Arc::new(transformed.metadata);
         let sdl = Arc::new(transformed.sdl);
 
@@ -853,5 +989,230 @@ mod tests {
             resp.data.unwrap().to_json_string(),
             r#"{"ping":"wired","_entities":[{"id":"5","name":"Wired User"}]}"#
         );
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum StateTag {
+        Empty,
+        Raw,
+        ParseFailed,
+        Transformed,
+        DuplicateTransformed,
+        MixedWithSdl,
+        DuplicateAndMixedWithSdl,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    enum EventTag {
+        Document,
+        ParseErrors,
+        Transformed,
+    }
+
+    fn tag_of(s: &SchemaSource) -> StateTag {
+        match s {
+            SchemaSource::Empty => StateTag::Empty,
+            SchemaSource::Raw(_) => StateTag::Raw,
+            SchemaSource::ParseFailed(_) => StateTag::ParseFailed,
+            SchemaSource::Transformed(_) => StateTag::Transformed,
+            SchemaSource::DuplicateTransformed => StateTag::DuplicateTransformed,
+            SchemaSource::MixedWithSdl { .. } => StateTag::MixedWithSdl,
+            SchemaSource::DuplicateAndMixedWithSdl { .. } => StateTag::DuplicateAndMixedWithSdl,
+        }
+    }
+
+    fn parse_err_count(s: &SchemaSource) -> usize {
+        match s {
+            SchemaSource::Empty
+            | SchemaSource::Raw(_)
+            | SchemaSource::Transformed(_)
+            | SchemaSource::DuplicateTransformed => 0,
+            SchemaSource::ParseFailed(errs)
+            | SchemaSource::MixedWithSdl { parse_errors: errs }
+            | SchemaSource::DuplicateAndMixedWithSdl { parse_errors: errs } => errs.len(),
+        }
+    }
+
+    fn sample_doc() -> ast::Document {
+        parse_sdl("type Query { ok: Boolean }").expect("valid doc")
+    }
+
+    fn sample_err() -> Vec<Diagnostic> {
+        vec![Diagnostic::new(
+            DiagnosticCode::InvalidGraphQL,
+            "syntax error",
+        )]
+    }
+
+    fn sample_transformed() -> Box<TransformedSubgraph> {
+        Box::new(TransformedSubgraph::from_sdl("type Query { ok: Boolean }").expect("transforms"))
+    }
+
+    fn make_source_state(tag: StateTag) -> SchemaSource {
+        match tag {
+            StateTag::Empty => SchemaSource::Empty,
+            StateTag::Raw => SchemaSource::Raw(vec![sample_doc()]),
+            StateTag::ParseFailed => SchemaSource::ParseFailed(sample_err()),
+            StateTag::Transformed => SchemaSource::Transformed(sample_transformed()),
+            StateTag::DuplicateTransformed => SchemaSource::DuplicateTransformed,
+            StateTag::MixedWithSdl => SchemaSource::MixedWithSdl {
+                parse_errors: sample_err(),
+            },
+            StateTag::DuplicateAndMixedWithSdl => SchemaSource::DuplicateAndMixedWithSdl {
+                parse_errors: sample_err(),
+            },
+        }
+    }
+
+    fn make_source_event(tag: EventTag) -> SchemaSourceEvent {
+        match tag {
+            EventTag::Document => SchemaSourceEvent::Document(sample_doc()),
+            EventTag::ParseErrors => SchemaSourceEvent::ParseErrors(sample_err()),
+            EventTag::Transformed => SchemaSourceEvent::Transformed(sample_transformed()),
+        }
+    }
+
+    /// Pins every `(SchemaSource, SchemaSourceEvent)` pair against `Transition`
+    /// in `spec/SubgraphBuilder.tla`.
+    #[test]
+    fn schema_source_transition_table_matches_spec() {
+        use EventTag as E;
+        use StateTag as S;
+
+        // Full 7 x 3 transition table matching `Transition(s, e)` in spec/SubgraphBuilder.tla.
+        let expected: [(S, E, S, usize); 21] = [
+            (S::Empty, E::Document, S::Raw, 0),
+            (S::Empty, E::ParseErrors, S::ParseFailed, 1),
+            (S::Empty, E::Transformed, S::Transformed, 0),
+            (S::Raw, E::Document, S::Raw, 0),
+            (S::Raw, E::ParseErrors, S::ParseFailed, 1),
+            (S::Raw, E::Transformed, S::MixedWithSdl, 0),
+            (S::ParseFailed, E::Document, S::ParseFailed, 1),
+            (S::ParseFailed, E::ParseErrors, S::ParseFailed, 2),
+            (S::ParseFailed, E::Transformed, S::MixedWithSdl, 1),
+            (S::Transformed, E::Document, S::MixedWithSdl, 0),
+            (S::Transformed, E::ParseErrors, S::MixedWithSdl, 1),
+            (S::Transformed, E::Transformed, S::DuplicateTransformed, 0),
+            (
+                S::DuplicateTransformed,
+                E::Document,
+                S::DuplicateAndMixedWithSdl,
+                0,
+            ),
+            (
+                S::DuplicateTransformed,
+                E::ParseErrors,
+                S::DuplicateAndMixedWithSdl,
+                1,
+            ),
+            (
+                S::DuplicateTransformed,
+                E::Transformed,
+                S::DuplicateTransformed,
+                0,
+            ),
+            (S::MixedWithSdl, E::Document, S::MixedWithSdl, 1),
+            (S::MixedWithSdl, E::ParseErrors, S::MixedWithSdl, 2),
+            (
+                S::MixedWithSdl,
+                E::Transformed,
+                S::DuplicateAndMixedWithSdl,
+                1,
+            ),
+            (
+                S::DuplicateAndMixedWithSdl,
+                E::Document,
+                S::DuplicateAndMixedWithSdl,
+                1,
+            ),
+            (
+                S::DuplicateAndMixedWithSdl,
+                E::ParseErrors,
+                S::DuplicateAndMixedWithSdl,
+                2,
+            ),
+            (
+                S::DuplicateAndMixedWithSdl,
+                E::Transformed,
+                S::DuplicateAndMixedWithSdl,
+                1,
+            ),
+        ];
+
+        for (from, ev, want_state, want_parse_errs) in expected {
+            let next = transition_schema_source(make_source_state(from), make_source_event(ev));
+            assert_eq!(
+                tag_of(&next),
+                want_state,
+                "transition({from:?}, {ev:?}) state mismatch"
+            );
+            assert_eq!(
+                parse_err_count(&next),
+                want_parse_errs,
+                "transition({from:?}, {ev:?}) parse_err count mismatch"
+            );
+            if let SchemaSource::Raw(docs) = &next {
+                let want_docs = if from == S::Raw { 2 } else { 1 };
+                assert_eq!(docs.len(), want_docs);
+            }
+        }
+    }
+
+    /// Pins `SchemaSource::resolve` diagnostics and outcomes across all 7 states
+    /// against `Build` in `spec/SubgraphBuilder.tla`.
+    #[test]
+    fn schema_source_resolve_matches_spec() {
+        assert!(make_source_state(StateTag::Empty).resolve().is_ok());
+        assert!(make_source_state(StateTag::Raw).resolve().is_ok());
+        assert!(make_source_state(StateTag::Transformed).resolve().is_ok());
+
+        let parse_err = make_source_state(StateTag::ParseFailed)
+            .resolve()
+            .unwrap_err();
+        assert_eq!(parse_err.diagnostics.len(), 1);
+        assert_eq!(
+            parse_err.diagnostics[0].code,
+            DiagnosticCode::InvalidGraphQL
+        );
+
+        let dup_err = make_source_state(StateTag::DuplicateTransformed)
+            .resolve()
+            .unwrap_err();
+        assert_eq!(dup_err.diagnostics.len(), 1);
+        assert_eq!(
+            dup_err.diagnostics[0].code,
+            DiagnosticCode::ConflictingSchemaSource
+        );
+        assert_eq!(dup_err.diagnostics[0].message, DUPLICATE_TRANSFORMED_MSG);
+
+        let mixed_err = make_source_state(StateTag::MixedWithSdl)
+            .resolve()
+            .unwrap_err();
+        assert_eq!(mixed_err.diagnostics.len(), 2);
+        assert_eq!(
+            mixed_err.diagnostics[0].code,
+            DiagnosticCode::ConflictingSchemaSource
+        );
+        assert_eq!(mixed_err.diagnostics[0].message, MIXED_SOURCE_MSG);
+        assert_eq!(
+            mixed_err.diagnostics[1].code,
+            DiagnosticCode::InvalidGraphQL
+        );
+
+        let both_err = make_source_state(StateTag::DuplicateAndMixedWithSdl)
+            .resolve()
+            .unwrap_err();
+        assert_eq!(both_err.diagnostics.len(), 3);
+        assert_eq!(
+            both_err.diagnostics[0].code,
+            DiagnosticCode::ConflictingSchemaSource
+        );
+        assert_eq!(both_err.diagnostics[0].message, DUPLICATE_TRANSFORMED_MSG);
+        assert_eq!(
+            both_err.diagnostics[1].code,
+            DiagnosticCode::ConflictingSchemaSource
+        );
+        assert_eq!(both_err.diagnostics[1].message, MIXED_SOURCE_MSG);
+        assert_eq!(both_err.diagnostics[2].code, DiagnosticCode::InvalidGraphQL);
     }
 }

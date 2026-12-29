@@ -13,7 +13,7 @@ use artemis_core::{
 };
 use artemis_federation::{
     DiagnosticCode, EntityBatchResult, EntityContext, EntityResolver, FederationError,
-    Representation, RepresentationEntityResolver, Subgraph, SubgraphBuilder,
+    Representation, RepresentationEntityResolver, Subgraph, SubgraphBuilder, TransformedSubgraph,
 };
 use common::{reps, run};
 
@@ -1158,5 +1158,184 @@ fn partial_sync_fallback_completed_preserves_deterministic_error_order() {
     assert_eq!(
         resp.data.unwrap().to_json_string(),
         r#"{"_entities":[null,null,null,null]}"#
+    );
+}
+
+// ---------------------------------------------------------------------------
+// SB-1 / SB-2 (spec/SubgraphBuilder.tla, DuplicateTransformedFails &
+// DuplicateTransformedReported): calling `add_transformed` more than once
+// silently overwrote and dropped the first `TransformedSubgraph` instead of
+// failing with `DiagnosticCode::ConflictingSchemaSource`, and combining
+// duplicate `add_transformed` with `add_sdl` / `add_ast` omitted the
+// duplicate-transformed diagnostic.
+// ---------------------------------------------------------------------------
+
+const SUBGRAPH_SOURCE_SDL_A: &str = r#"
+extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+type Query { a: String }
+type A @key(fields: "id") { id: ID! }
+"#;
+
+const SUBGRAPH_SOURCE_SDL_B: &str = r#"
+extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+type Query { b: Int }
+type B @key(fields: "id") { id: ID! }
+"#;
+
+#[test]
+fn duplicate_add_transformed_fails_instead_of_silently_dropping_first() {
+    let t1 = TransformedSubgraph::from_sdl(SUBGRAPH_SOURCE_SDL_A).expect("t1 transforms");
+    let t2 = TransformedSubgraph::from_sdl(SUBGRAPH_SOURCE_SDL_B).expect("t2 transforms");
+
+    let err = SubgraphBuilder::new()
+        .add_transformed(t1)
+        .add_transformed(t2)
+        .build()
+        .expect_err("duplicate add_transformed must fail rather than drop t1");
+    assert_eq!(err.diagnostics.len(), 1, "{err}");
+    assert_eq!(
+        err.diagnostics[0].code,
+        DiagnosticCode::ConflictingSchemaSource
+    );
+    assert!(
+        err.diagnostics[0].message.contains("add_transformed"),
+        "{}",
+        err.diagnostics[0].message
+    );
+
+    // Calling add_transformed three times still reports a single duplicate conflict.
+    let err3 = SubgraphBuilder::new()
+        .add_transformed(TransformedSubgraph::from_sdl(SUBGRAPH_SOURCE_SDL_A).unwrap())
+        .add_transformed(TransformedSubgraph::from_sdl(SUBGRAPH_SOURCE_SDL_B).unwrap())
+        .add_transformed(TransformedSubgraph::from_sdl(SUBGRAPH_SOURCE_SDL_A).unwrap())
+        .build()
+        .expect_err("triple add_transformed must fail");
+    assert_eq!(err3.diagnostics.len(), 1, "{err3}");
+    assert_eq!(
+        err3.diagnostics[0].code,
+        DiagnosticCode::ConflictingSchemaSource
+    );
+}
+
+#[test]
+fn duplicate_add_transformed_combined_with_sdl_or_ast_reports_both_conflicts_and_parse_errors() {
+    let extra_ast = artemis_parser::parse_type_system("type Extra { id: ID }")
+        .into_result()
+        .expect("parses");
+
+    // 1. Valid SDL + two transformed subgraphs (every ordering).
+    for err in [
+        SubgraphBuilder::new()
+            .add_sdl("type Extra { id: ID }")
+            .add_transformed(TransformedSubgraph::from_sdl(SUBGRAPH_SOURCE_SDL_A).unwrap())
+            .add_transformed(TransformedSubgraph::from_sdl(SUBGRAPH_SOURCE_SDL_B).unwrap())
+            .build()
+            .expect_err("sdl + t1 + t2 must fail"),
+        SubgraphBuilder::new()
+            .add_transformed(TransformedSubgraph::from_sdl(SUBGRAPH_SOURCE_SDL_A).unwrap())
+            .add_sdl("type Extra { id: ID }")
+            .add_transformed(TransformedSubgraph::from_sdl(SUBGRAPH_SOURCE_SDL_B).unwrap())
+            .build()
+            .expect_err("t1 + sdl + t2 must fail"),
+        SubgraphBuilder::new()
+            .add_transformed(TransformedSubgraph::from_sdl(SUBGRAPH_SOURCE_SDL_A).unwrap())
+            .add_transformed(TransformedSubgraph::from_sdl(SUBGRAPH_SOURCE_SDL_B).unwrap())
+            .add_ast(extra_ast)
+            .build()
+            .expect_err("t1 + t2 + ast must fail"),
+    ] {
+        let conflicts: Vec<_> = err
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::ConflictingSchemaSource)
+            .collect();
+        assert_eq!(
+            conflicts.len(),
+            2,
+            "expected both duplicate and mixed ConflictingSchemaSource diagnostics, got: {err}"
+        );
+        assert!(
+            conflicts
+                .iter()
+                .any(|d| d.message.contains("only be called once")),
+            "missing duplicate diagnostic: {err}"
+        );
+        assert!(
+            conflicts
+                .iter()
+                .any(|d| d.message.contains("cannot combine")),
+            "missing mixed diagnostic: {err}"
+        );
+        assert!(!err.has(DiagnosticCode::InvalidGraphQL), "{err}");
+    }
+
+    // 2. Invalid SDL + two transformed subgraphs preserves parse errors alongside both conflicts.
+    for err in [
+        SubgraphBuilder::new()
+            .add_sdl("type Broken {")
+            .add_transformed(TransformedSubgraph::from_sdl(SUBGRAPH_SOURCE_SDL_A).unwrap())
+            .add_transformed(TransformedSubgraph::from_sdl(SUBGRAPH_SOURCE_SDL_B).unwrap())
+            .build()
+            .expect_err("bad_sdl + t1 + t2 must fail"),
+        SubgraphBuilder::new()
+            .add_transformed(TransformedSubgraph::from_sdl(SUBGRAPH_SOURCE_SDL_A).unwrap())
+            .add_sdl("type Broken {")
+            .add_transformed(TransformedSubgraph::from_sdl(SUBGRAPH_SOURCE_SDL_B).unwrap())
+            .add_sdl("type AlsoBroken {")
+            .build()
+            .expect_err("t1 + bad_sdl + t2 + bad_sdl2 must fail"),
+    ] {
+        let conflicts = err
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::ConflictingSchemaSource)
+            .count();
+        let parse_errs = err
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::InvalidGraphQL)
+            .count();
+        assert_eq!(conflicts, 2, "expected 2 conflict diagnostics: {err}");
+        assert!(parse_errs >= 1, "expected parse errors preserved: {err}");
+    }
+}
+
+#[test]
+fn mixed_transformed_and_invalid_sdl_preserves_all_parse_errors_regardless_of_order() {
+    let err_before = SubgraphBuilder::new()
+        .add_sdl("type Broken1 {")
+        .add_transformed(TransformedSubgraph::from_sdl(SUBGRAPH_SOURCE_SDL_A).unwrap())
+        .add_sdl("type Broken2 {")
+        .build()
+        .expect_err("mixed with invalid SDL must fail");
+    let conflicts = err_before
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == DiagnosticCode::ConflictingSchemaSource)
+        .count();
+    let parse_errs = err_before
+        .diagnostics
+        .iter()
+        .filter(|d| d.code == DiagnosticCode::InvalidGraphQL)
+        .count();
+    assert_eq!(conflicts, 1, "{err_before}");
+    assert_eq!(parse_errs, 2, "{err_before}");
+
+    // Pure SDL with parse errors mixed with valid SDL reports all parse errors and no conflict.
+    let err_parse_only = SubgraphBuilder::new()
+        .add_sdl("type Broken1 {")
+        .add_sdl(SUBGRAPH_SOURCE_SDL_A)
+        .add_sdl("type Broken2 {")
+        .build()
+        .expect_err("invalid SDL must fail");
+    assert!(!err_parse_only.has(DiagnosticCode::ConflictingSchemaSource));
+    assert_eq!(
+        err_parse_only
+            .diagnostics
+            .iter()
+            .filter(|d| d.code == DiagnosticCode::InvalidGraphQL)
+            .count(),
+        2,
+        "{err_parse_only}"
     );
 }

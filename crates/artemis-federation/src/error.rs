@@ -52,8 +52,10 @@ pub enum DiagnosticCode {
     UnknownEntityType,
     /// A resolvable entity type has no entity resolver (strict mode only).
     MissingEntityResolver,
-    /// Both raw SDL (`add_sdl` / `add_ast`) and an already-transformed subgraph
-    /// (`add_transformed`) were added to the same [`crate::SubgraphBuilder`].
+    /// Conflicting schema sources were added to the same
+    /// [`crate::SubgraphBuilder`] (either combining raw SDL via
+    /// `add_sdl` / `add_ast` with `add_transformed`, or calling
+    /// `add_transformed` more than once).
     ConflictingSchemaSource,
     /// `artemis-core` rejected the transformed schema.
     InvalidSchema,
