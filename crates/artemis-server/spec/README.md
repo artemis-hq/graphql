@@ -341,9 +341,9 @@ about a minute and `SdlIndex.tla` explores 14,454 in ~35 seconds.
 - `SdlIndex.tla`: `RootState`, `RootEvent`, `RootSlot`, `ResolvedRoot`,
   `RootLookup`, `SchemaIndexBuilder`, `entry_if_kind`, `add_type`,
   `add_extension`, `resolve_root`, `root`, or `is_root` in `src/sdl.rs`
-  change; or `Verifier::resolve_target`, `check_field`, `check_field_kind`,
-  `check_subscription_root`, or `check_required` in `src/builder/verify.rs`
-  change how they interpret root slots.
+  change; or `Verifier::resolve_target`, `check_root_target`, `check_field`,
+  `check_field_kind`, `check_subscription_root`, or `check_required` in
+  `src/builder/verify.rs` change how they interpret root slots.
 
 ## What they do not cover
 

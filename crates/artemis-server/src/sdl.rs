@@ -1229,7 +1229,7 @@ mod tests {
         assert!(errors[1].message.contains("broken entry"), "{}", errors[1]);
     }
 
-    /// Reproduces `ImplicitQueryPreserved` from `SdlIndex_asis.tla`.
+    /// Pins `ImplicitQueryPreserved` from `spec/SdlIndex.tla`.
     #[test]
     fn extend_schema_preserves_implicit_query_root() {
         let index = parse_index(&["type Query { hello: String }
@@ -1245,7 +1245,7 @@ mod tests {
         assert!(index.is_root("CustomMutation"));
     }
 
-    /// Reproduces `ImplicitQueryPreserved` + `SchemaExtensionRootPreserved`.
+    /// Pins `ImplicitQueryPreserved` + `SchemaExtensionRootPreserved`.
     #[test]
     fn extend_schema_preserves_implicit_query_and_overrides_default_mutation() {
         let index = parse_index(&["type Query { hello: String }
@@ -1260,7 +1260,7 @@ mod tests {
         assert!(!index.is_root("Mutation"));
     }
 
-    /// Reproduces `NoMissingRoot` from `SdlIndex_asis.tla`.
+    /// Pins `NoMissingRoot` from `spec/SdlIndex.tla`.
     #[test]
     fn missing_explicit_root_is_not_exposed_as_valid_root() {
         let index = parse_index(&["schema { query: MissingQ }"]);
@@ -1274,7 +1274,7 @@ mod tests {
         assert!(!index_ext.is_root("MissingM"));
     }
 
-    /// Reproduces `ResolvedRootIsObject` from `SdlIndex_asis.tla`.
+    /// Pins `ResolvedRootIsObject` from `spec/SdlIndex.tla`.
     #[test]
     fn non_object_explicit_root_is_not_exposed_as_valid_root() {
         let index = parse_index(&["schema { query: BadScalar }
@@ -1283,7 +1283,7 @@ mod tests {
         assert!(!index.is_root("BadScalar"));
     }
 
-    /// Reproduces `NoMismatchedExtensionLeak` from `SdlIndex_asis.tla` in both orders.
+    /// Pins `NoMismatchedExtensionLeak` from `spec/SdlIndex.tla` in both orders.
     #[test]
     fn mismatched_extension_does_not_leak_fields_or_implements() {
         for sources in [

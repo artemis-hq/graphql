@@ -1,6 +1,5 @@
 //! Regression tests for `SchemaIndex` root-operation resolution and type/extension
-//! kind handling (`spec/SdlIndex.tla`), reproduced from counterexamples in
-//! `SdlIndex_asis.tla`.
+//! kind handling (`spec/SdlIndex.tla`).
 
 use artemis_server::{DiagnosticCode as C, Request, Server};
 
@@ -262,4 +261,52 @@ fn root_resolver_diagnostics_explain_missing_and_non_object_roots() {
         "unexpected non-object root message: {}",
         diag.message
     );
+}
+
+/// A declared root whose type is missing or non-Object still names its fields,
+/// so registering one twice reports the root problem once plus the duplicate.
+#[test]
+fn duplicate_registrations_on_unusable_roots_are_still_reported() {
+    for (sdl, code, coordinate) in [
+        ("schema { query: Gone }", C::UnknownType, "Gone.a"),
+        (
+            "schema { query: Bad } scalar Bad",
+            C::NotAnObjectType,
+            "Bad.a",
+        ),
+        (
+            "schema { query: String } type String { a: Int }",
+            C::NotAnObjectType,
+            "String.a",
+        ),
+    ] {
+        let err = build_err(
+            Server::builder()
+                .sdl(sdl)
+                .query("a", |_| Ok(1))
+                .query("a", |_| Ok(2)),
+        );
+        let on_field: Vec<_> = err
+            .diagnostics
+            .iter()
+            .filter(|d| d.coordinate.as_deref() == Some(coordinate))
+            .map(|d| d.code)
+            .collect();
+        assert_eq!(on_field, [code, C::DuplicateResolver], "{sdl}: {err}");
+    }
+}
+
+/// When the source defining a declared root does not parse, the root is not
+/// reported as missing, but duplicates registered on it still are.
+#[test]
+fn duplicate_registrations_on_a_root_in_an_unparsed_source_are_still_reported() {
+    let err = build_err(
+        Server::builder()
+            .sdl("schema { query: Q }")
+            .sdl("type Q { a: Int")
+            .query("a", |_| Ok(1))
+            .query("a", |_| Ok(2)),
+    );
+    let codes: Vec<_> = problems(&err).into_iter().map(|(code, _)| code).collect();
+    assert_eq!(codes, [C::SdlSyntax, C::DuplicateResolver], "{err}");
 }

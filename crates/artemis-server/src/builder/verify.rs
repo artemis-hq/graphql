@@ -346,6 +346,7 @@ impl ServerBuilder {
             };
             keep.push(
                 first
+                    && v.check_root_target(&reg.target, &reg.field)
                     && v.check_field(type_name, &reg.field)
                     && v.check_field_kind(type_name, &reg.field, reg.kind)
                     && (reg.kind != FieldKind::ListStream || v.check_list(type_name, &reg.field)),
@@ -372,7 +373,8 @@ impl ServerBuilder {
                 );
                 continue;
             }
-            if v.check_field(type_name, field)
+            if v.check_root_target(target, field)
+                && v.check_field(type_name, field)
                 && v.check_field_kind(type_name, field, FieldKind::Resolver)
             {
                 defaulted.insert((type_name, field.as_str()));
@@ -448,6 +450,7 @@ impl ServerBuilder {
             };
             keep_subscribe_resolvers.push(
                 first
+                    && v.check_root_target(&reg.target, &reg.field)
                     && v.check_field(type_name, &reg.field)
                     && v.check_subscription_root(type_name, &reg.field),
             );
@@ -840,6 +843,10 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    /// The type name `target` registers on, reporting a root operation the
+    /// schema does not bind. A declared root that is missing or not an object
+    /// type still names its fields, so duplicate registrations on it are found;
+    /// [`check_root_target`](Self::check_root_target) rejects it.
     #[deny(clippy::wildcard_enum_match_arm)]
     fn resolve_target<'t>(&mut self, target: &'t Target, field: &str) -> Option<&'t str>
     where
@@ -848,7 +855,9 @@ impl<'a> Verifier<'a> {
         match target {
             Target::Type(t) => Some(t),
             Target::Root(op) => match self.index.resolve_root(*op) {
-                ResolvedRoot::Valid(t) => Some(t),
+                ResolvedRoot::Valid(name)
+                | ResolvedRoot::Missing(name)
+                | ResolvedRoot::NotObject { name, kind: _ } => Some(name),
                 ResolvedRoot::Unset => {
                     if self.known {
                         self.diags.push(
@@ -861,40 +870,46 @@ impl<'a> Verifier<'a> {
                     }
                     None
                 }
-                ResolvedRoot::Missing(name) => {
-                    if self.known {
-                        self.diags.push(
-                            Diagnostic::new(
-                                DiagnosticCode::UnknownType,
-                                format!(
-                                    "the schema's {} root type \"{name}\" is not defined.{}",
-                                    op.as_str(),
-                                    hint(name, self.index.object_type_names()),
-                                ),
-                            )
-                            .at(format!("{name}.{field}")),
-                        );
-                    }
-                    None
-                }
-                ResolvedRoot::NotObject { name, kind } => {
-                    if self.known {
-                        self.diags.push(
-                            Diagnostic::new(
-                                DiagnosticCode::NotAnObjectType,
-                                format!(
-                                    "\"{name}\" is {}; {} root type must be an object type",
-                                    kind.describe(),
-                                    op.as_str(),
-                                ),
-                            )
-                            .at(format!("{name}.{field}")),
-                        );
-                    }
-                    None
-                }
             },
         }
+    }
+
+    /// `true` unless `target` is a root operation without a valid root type.
+    /// Such a registration is never kept, even while the schema is incomplete:
+    /// there is no root type to install it on.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn check_root_target(&mut self, target: &Target, field: &str) -> bool {
+        let op = match target {
+            Target::Type(_) => return true,
+            Target::Root(op) => *op,
+        };
+        let diagnostic = match self.index.resolve_root(op) {
+            ResolvedRoot::Valid(_) => return true,
+            // Reported by `resolve_target`.
+            ResolvedRoot::Unset => return false,
+            ResolvedRoot::Missing(name) => Diagnostic::new(
+                DiagnosticCode::UnknownType,
+                format!(
+                    "the schema's {} root type \"{name}\" is not defined.{}",
+                    op.as_str(),
+                    hint(name, self.index.object_type_names()),
+                ),
+            )
+            .at(format!("{name}.{field}")),
+            ResolvedRoot::NotObject { name, kind } => Diagnostic::new(
+                DiagnosticCode::NotAnObjectType,
+                format!(
+                    "\"{name}\" is {}; {} root type must be an object type",
+                    kind.describe(),
+                    op.as_str(),
+                ),
+            )
+            .at(format!("{name}.{field}")),
+        };
+        if self.known {
+            self.diags.push(diagnostic);
+        }
+        false
     }
 
     /// `true` if `type_name.field` is an object field resolvers may target.
