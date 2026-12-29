@@ -30,7 +30,7 @@ use criterion::{BenchmarkId, Criterion, Throughput, criterion_group, criterion_m
 
 use support::core_fixtures::{
     ItemBatchLoader, OwnedDetailResolver, RegistryDispatcher, SMALL_FRAG_QUERY, build_dl_schema,
-    deep_frag_query, deep_plain_query, with_directive_decls,
+    build_shared_str_list_schema, deep_frag_query, deep_plain_query, with_directive_decls,
 };
 
 fn build_exec_schema(list_len: usize, async_resolvers: bool) -> Schema {
@@ -259,6 +259,48 @@ fn bench_execution(c: &mut Criterion) {
         b.iter(|| {
             rt.block_on(async {
                 black_box(execute_document(&sync_schema, &list_doc, &req_no_val).await)
+            })
+        });
+    });
+
+    let products_doc = parse("{ products { id title url summary } }")
+        .into_result()
+        .unwrap();
+    let products_string_schema = build_shared_str_list_schema(1_500, false);
+    let products_shared_schema = build_shared_str_list_schema(1_500, true);
+    group.bench_function("list_1500_sync_resolver_string", |b| {
+        b.iter(|| {
+            rt.block_on(async {
+                black_box(
+                    execute_document(&products_string_schema, &products_doc, &req_no_val).await,
+                )
+            })
+        });
+    });
+    group.bench_function("list_1500_sync_resolver_shared_str", |b| {
+        b.iter(|| {
+            rt.block_on(async {
+                black_box(
+                    execute_document(&products_shared_schema, &products_doc, &req_no_val).await,
+                )
+            })
+        });
+    });
+    group.bench_function("list_1500_sync_resolver_string_e2e_json", |b| {
+        b.iter(|| {
+            rt.block_on(async {
+                let resp =
+                    execute_document(&products_string_schema, &products_doc, &req_no_val).await;
+                black_box(resp.to_json_string())
+            })
+        });
+    });
+    group.bench_function("list_1500_sync_resolver_shared_str_e2e_json", |b| {
+        b.iter(|| {
+            rt.block_on(async {
+                let resp =
+                    execute_document(&products_shared_schema, &products_doc, &req_no_val).await;
+                black_box(resp.to_json_string())
             })
         });
     });

@@ -16,6 +16,7 @@ pub fn serialize(value: &Value) -> Result<Value, Error> {
     match value {
         Value::Int(secs) => Ok(Value::String(format(*secs))),
         Value::String(s) if parse(s).is_some() => Ok(value.clone()),
+        Value::SharedStr(s) if parse(s).is_some() => Ok(value.clone()),
         _ => Err(Error::internal_message(format!(
             "DateTime cannot serialize {value}"
         ))),

@@ -70,6 +70,7 @@ fn coerce_json_value(value: &Value) -> Result<Value, FieldError> {
             }
         }
         Value::String(s) => Ok(Value::String(s.clone())),
+        Value::SharedStr(s) => Ok(Value::SharedStr(Arc::clone(s))),
         Value::Enum(e) => Err(FieldError::new(format!(
             "JSON cannot represent enum value `{e}`"
         ))),
@@ -97,7 +98,11 @@ fn coerce_json_value(value: &Value) -> Result<Value, FieldError> {
 
 fn coerce_json_value_in_place(value: &mut Value) -> Result<(), FieldError> {
     match value {
-        Value::Null | Value::Boolean(_) | Value::Int(_) | Value::String(_) => Ok(()),
+        Value::Null
+        | Value::Boolean(_)
+        | Value::Int(_)
+        | Value::String(_)
+        | Value::SharedStr(_) => Ok(()),
         Value::Float(f) => {
             if f.is_finite() {
                 Ok(())

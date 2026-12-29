@@ -27,7 +27,7 @@ use artemis_parser::{Definition, parse};
 
 use support::core_fixtures::{
     ItemBatchLoader, OwnedDetailResolver, RegistryDispatcher, SMALL_FRAG_QUERY, build_dl_schema,
-    deep_frag_query, deep_plain_query, with_directive_decls,
+    build_shared_str_list_schema, deep_frag_query, deep_plain_query, with_directive_decls,
 };
 
 #[global_allocator]
@@ -194,6 +194,29 @@ fn main() {
         rt.block_on(async { black_box(execute_document(&list_schema, &list_doc, &req).await) })
     });
     rows.push(("execute list_100 sync (401 fields)", 401, r));
+
+    let products_doc = parse("{ products { id title url summary } }")
+        .into_result()
+        .unwrap();
+    let products_string_schema = build_shared_str_list_schema(1_500, false);
+    let products_shared_schema = build_shared_str_list_schema(1_500, true);
+    let (products_string_resp, r) = measure_allocs(|| {
+        rt.block_on(async {
+            black_box(execute_document(&products_string_schema, &products_doc, &req).await)
+        })
+    });
+    rows.push(("execute list_1500 sync_resolver String", 6001, r));
+    let (products_shared_resp, r) = measure_allocs(|| {
+        rt.block_on(async {
+            black_box(execute_document(&products_shared_schema, &products_doc, &req).await)
+        })
+    });
+    rows.push(("execute list_1500 sync_resolver SharedStr", 6001, r));
+    let (json_string, r) = measure_allocs(|| black_box(products_string_resp.to_json_string()));
+    rows.push(("serialize list_1500 String response", 1, r));
+    let (json_shared, r) = measure_allocs(|| black_box(products_shared_resp.to_json_string()));
+    rows.push(("serialize list_1500 SharedStr response", 1, r));
+    assert_eq!(json_string, json_shared);
 
     // 1 root field + 100 * (5 item + 1 detail) = 601 resolved fields
     let (_, r) = measure_allocs(|| {

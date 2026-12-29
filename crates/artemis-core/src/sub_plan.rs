@@ -129,7 +129,7 @@ impl LeafPlan {
     fn is_valid_in_place(self, value: &Value) -> bool {
         match (self, value) {
             (Self::Int(_), Value::Int(i)) => i32::try_from(*i).is_ok(),
-            (Self::String(_) | Self::Id(_), Value::String(_))
+            (Self::String(_) | Self::Id(_), Value::String(_) | Value::SharedStr(_))
             | (Self::Boolean(_), Value::Boolean(_)) => true,
             (Self::Float(_), Value::Float(f)) => f.is_finite(),
             _ => false,
@@ -148,7 +148,7 @@ impl LeafPlan {
                 idx
             }
             Self::String(idx) | Self::Id(idx) => {
-                if matches!(&value, Value::String(_)) {
+                if matches!(&value, Value::String(_) | Value::SharedStr(_)) {
                     return Ok(value);
                 }
                 idx
@@ -188,8 +188,10 @@ impl LeafPlan {
                 idx
             }
             Self::String(idx) | Self::Id(idx) => {
-                if let Value::String(s) = value {
-                    return Ok(Value::String(s.clone()));
+                match value {
+                    Value::String(s) => return Ok(Value::String(s.clone())),
+                    Value::SharedStr(s) => return Ok(Value::SharedStr(Arc::clone(s))),
+                    _ => {}
                 }
                 idx
             }
@@ -1333,7 +1335,8 @@ fn complete_object_owned_with_hints(
                         }
                     }
                     SubPlanKind::Typename => {
-                        let keep = matches!(slot, Value::String(s) if *s == obj.name);
+                        let keep = matches!(slot, Value::String(s) if *s == obj.name)
+                            || matches!(slot, Value::SharedStr(s) if s.as_ref() == obj.name);
                         if !keep {
                             *slot = Value::String(obj.name.clone());
                         }
@@ -1402,7 +1405,8 @@ fn complete_object_owned_with_hints(
                     }
                 }
                 SubPlanKind::Typename => {
-                    let keep = matches!(slot, Value::String(s) if *s == obj.name);
+                    let keep = matches!(slot, Value::String(s) if *s == obj.name)
+                        || matches!(slot, Value::SharedStr(s) if s.as_ref() == obj.name);
                     if !keep {
                         *slot = Value::String(obj.name.clone());
                     }
@@ -1447,6 +1451,14 @@ fn complete_object_owned_with_hints(
                         response_name.to_owned()
                     },
                     Value::String(s),
+                ),
+                Some((k, Value::SharedStr(s))) if s.as_ref() == obj.name => (
+                    if f.alias.is_none() {
+                        k
+                    } else {
+                        response_name.to_owned()
+                    },
+                    Value::SharedStr(s),
                 ),
                 Some((k, _)) if f.alias.is_none() => (k, Value::String(obj.name.clone())),
                 _ => (response_name.to_owned(), Value::String(obj.name.clone())),

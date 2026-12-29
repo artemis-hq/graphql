@@ -471,6 +471,7 @@ fn federation_names(docs: &[(usize, ast::Document)]) -> (FederationNames, bool) 
         {
             let (name, alias) = match import {
                 Value::String(s) => (s.as_str(), s.as_str()),
+                Value::SharedStr(s) => (s.as_ref(), s.as_ref()),
                 Value::Object(o) => {
                     let name = o.get("name").and_then(Value::as_str).unwrap_or_default();
                     (name, o.get("as").and_then(Value::as_str).unwrap_or(name))
@@ -1379,6 +1380,7 @@ impl DefaultCycleChecker<'_> {
             | Value::Int(_)
             | Value::Float(_)
             | Value::String(_)
+            | Value::SharedStr(_)
             | Value::Boolean(_)
             | Value::Enum(_)
             | Value::Typed(_) => {}

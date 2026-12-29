@@ -48,7 +48,7 @@ pub(crate) fn mismatch_field(expected: &str, field: &ObjectField<'_>) -> Error {
         ObjectField::Boolean(_) => "Boolean",
         ObjectField::Int(_) => "Int",
         ObjectField::Float(_) => "Float",
-        ObjectField::Str(_) => "String",
+        ObjectField::Str(_) | ObjectField::SharedStr(_) => "String",
         ObjectField::Enum(_) => "enum value",
         ObjectField::Value(v) => return mismatch(expected, v),
         ObjectField::Owned(v) => return mismatch(expected, v),
@@ -64,7 +64,7 @@ pub(crate) fn mismatch(expected: &str, value: &Value) -> Error {
         Value::Boolean(_) => "Boolean",
         Value::Int(_) => "Int",
         Value::Float(_) => "Float",
-        Value::String(_) => "String",
+        Value::String(_) | Value::SharedStr(_) => "String",
         Value::Enum(_) => "enum value",
         Value::List(_) => "list",
         Value::Object(_) | Value::Typed(_) => "object",
@@ -226,8 +226,32 @@ impl FromValue for f64 {
 impl FromValue for String {
     #[inline]
     fn from_value(value: &Value) -> Result<Self, Error> {
+        value
+            .as_str()
+            .map(str::to_owned)
+            .ok_or_else(|| mismatch("String", value))
+    }
+
+    #[inline]
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        match field {
+            ObjectField::Str(s) | ObjectField::Enum(s) => Ok(s.to_owned()),
+            ObjectField::SharedStr(s) => Ok(s.as_ref().to_owned()),
+            ObjectField::Owned(Value::String(s) | Value::Enum(s)) => Ok(s),
+            ObjectField::Owned(Value::SharedStr(s)) => Ok((*s).to_owned()),
+            ObjectField::Value(v) => Self::from_value(v),
+            ObjectField::Owned(ref v) => Err(mismatch("String", v)),
+            other => Err(mismatch_field("String", &other)),
+        }
+    }
+}
+
+impl FromValue for Arc<str> {
+    #[inline]
+    fn from_value(value: &Value) -> Result<Self, Error> {
         match value {
-            Value::String(s) | Value::Enum(s) => Ok(s.clone()),
+            Value::SharedStr(s) => Ok(Arc::clone(s)),
+            Value::String(s) | Value::Enum(s) => Ok(Self::from(s.as_str())),
             _ => Err(mismatch("String", value)),
         }
     }
@@ -235,8 +259,10 @@ impl FromValue for String {
     #[inline]
     fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
         match field {
-            ObjectField::Str(s) | ObjectField::Enum(s) => Ok(s.to_owned()),
-            ObjectField::Owned(Value::String(s) | Value::Enum(s)) => Ok(s),
+            ObjectField::SharedStr(s) => Ok(Arc::clone(s)),
+            ObjectField::Owned(Value::SharedStr(s)) => Ok(s),
+            ObjectField::Str(s) | ObjectField::Enum(s) => Ok(Self::from(s)),
+            ObjectField::Owned(Value::String(s) | Value::Enum(s)) => Ok(Self::from(s)),
             ObjectField::Value(v) => Self::from_value(v),
             ObjectField::Owned(ref v) => Err(mismatch("String", v)),
             other => Err(mismatch_field("String", &other)),
@@ -344,16 +370,14 @@ impl<'a> FromValueRef<'a> for &'a Value {
 impl<'a> FromValueRef<'a> for &'a str {
     #[inline]
     fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
-        match value {
-            Value::String(s) | Value::Enum(s) => Ok(s.as_str()),
-            _ => Err(mismatch("String", value)),
-        }
+        value.as_str().ok_or_else(|| mismatch("String", value))
     }
 
     #[inline]
     fn from_object_field(field: ObjectField<'a>) -> Result<Self, Error> {
         match field {
             ObjectField::Str(s) | ObjectField::Enum(s) => Ok(s),
+            ObjectField::SharedStr(s) => Ok(s.as_ref()),
             ObjectField::Value(v) => Self::from_value_ref(v),
             other => Err(mismatch("String", &other.into_value())),
         }
@@ -557,10 +581,9 @@ pub fn input_field_or_else<T: FromValue>(
 /// ```
 #[inline]
 pub fn enum_value<'a>(value: &'a Value, enum_type: &str) -> Result<&'a str, Error> {
-    match value {
-        Value::Enum(s) | Value::String(s) => Ok(s),
-        _ => Err(mismatch_named("enum", enum_type, value)),
-    }
+    value
+        .as_str()
+        .ok_or_else(|| mismatch_named("enum", enum_type, value))
 }
 
 /// The error for a name that is not a value of enum `enum_type`.
@@ -684,6 +707,13 @@ impl IntoValue for Cow<'_, str> {
     }
 }
 
+impl IntoValue for Arc<str> {
+    #[inline]
+    fn into_value(self) -> Value {
+        Value::SharedStr(self)
+    }
+}
+
 impl<T: TypedObject + 'static> IntoValue for Arc<T> {
     #[inline]
     fn into_value(self) -> Value {
@@ -782,6 +812,13 @@ impl AsFieldValue for Cow<'_, str> {
     #[inline]
     fn as_field_value(&self) -> ObjectField<'_> {
         ObjectField::Str(self.as_ref())
+    }
+}
+
+impl AsFieldValue for Arc<str> {
+    #[inline]
+    fn as_field_value(&self) -> ObjectField<'_> {
+        ObjectField::SharedStr(self)
     }
 }
 
@@ -919,6 +956,13 @@ impl TakeFieldValue for Cow<'_, str> {
     }
 }
 
+impl TakeFieldValue for Arc<str> {
+    #[inline]
+    fn take_field_value(&mut self) -> Value {
+        Value::SharedStr(Arc::clone(self))
+    }
+}
+
 impl<T: IntoValue> TakeFieldValue for Option<T> {
     #[inline]
     fn take_field_value(&mut self) -> Value {
@@ -1009,5 +1053,48 @@ impl TakeFieldValue for serde_json::Value {
     #[inline]
     fn take_field_value(&mut self) -> Value {
         Value::from(std::mem::take(self))
+    }
+}
+
+#[cfg(test)]
+mod shared_str_tests {
+    use super::*;
+    use crate::Id;
+
+    #[test]
+    fn arc_str_and_shared_str_conversions_round_trip() {
+        let arc: Arc<str> = Arc::from("shared-leaf");
+        let val = Arc::clone(&arc).into_value();
+        assert!(matches!(&val, Value::SharedStr(a) if Arc::ptr_eq(a, &arc)));
+
+        // FromValue for Arc<str> clones the Arc with zero heap copy.
+        let extracted = Arc::<str>::from_value(&val).unwrap();
+        assert!(Arc::ptr_eq(&arc, &extracted));
+        assert_eq!(String::from_value(&val).unwrap(), "shared-leaf");
+        assert_eq!(<&str>::from_value_ref(&val).unwrap(), "shared-leaf");
+        assert_eq!(enum_value(&val, "Color").unwrap(), "shared-leaf");
+        assert_eq!(Id::from_value(&val).unwrap(), Id::from("shared-leaf"));
+
+        // AsFieldValue borrows without bumping refcount; from_object_field handles both Arc and &str.
+        let field = arc.as_field_value();
+        assert!(matches!(field, ObjectField::SharedStr(_)));
+        assert_eq!(
+            <&str>::from_object_field(arc.as_field_value()).unwrap(),
+            "shared-leaf"
+        );
+        let from_field = Arc::<str>::from_object_field(arc.as_field_value()).unwrap();
+        assert!(Arc::ptr_eq(&arc, &from_field));
+        assert_eq!(
+            String::from_object_field(arc.as_field_value()).unwrap(),
+            "shared-leaf"
+        );
+        assert_eq!(
+            Id::from_object_field(arc.as_field_value()).unwrap(),
+            Id::from("shared-leaf")
+        );
+
+        let mut mutable_arc = Arc::clone(&arc);
+        let taken = mutable_arc.take_field_value();
+        assert!(matches!(&taken, Value::SharedStr(a) if Arc::ptr_eq(a, &arc)));
     }
 }

@@ -399,10 +399,15 @@ fn error_eq_value(error: &GraphQLError, expected: &Value) -> bool {
         return false;
     };
     let mut iter = map.iter();
-    let Some((k, Value::String(msg))) = iter.next() else {
+    let Some((k, msg_val)) = iter.next() else {
         return false;
     };
-    if k != "message" || *msg != error.message {
+    let msg = match msg_val {
+        Value::String(s) => s.as_str(),
+        Value::SharedStr(s) => s.as_ref(),
+        _ => return false,
+    };
+    if k != "message" || msg != error.message {
         return false;
     }
     if !error.locations.is_empty() {
@@ -437,6 +442,7 @@ fn error_eq_value(error: &GraphQLError, expected: &Value) -> bool {
         for (seg, v) in error.path.iter().zip(segs) {
             let ok = match (seg, v) {
                 (PathSegment::Field(name), Value::String(s)) => name == s,
+                (PathSegment::Field(name), Value::SharedStr(s)) => name == s.as_ref(),
                 (PathSegment::Index(idx), Value::Int(n)) => {
                     i64::try_from(*idx).unwrap_or(i64::MAX) == *n
                 }

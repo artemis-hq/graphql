@@ -25,6 +25,12 @@ pub enum ObjectField<'a> {
     Float(f64),
     /// Borrowed GraphQL `String` / `ID` / string scalar.
     Str(&'a str),
+    /// Borrowed reference-counted GraphQL `String` / `ID` / string scalar.
+    ///
+    /// Borrows without bumping the reference count when read as `&str`, and
+    /// clones the [`Arc`] in O(1) (with zero string allocation) when converted
+    /// to an owned [`Value::SharedStr`] via [`ObjectField::into_value`].
+    SharedStr(&'a Arc<str>),
     /// Borrowed GraphQL `Enum` value name.
     Enum(&'a str),
     /// Borrowed nested [`Value`].
@@ -43,6 +49,7 @@ impl ObjectField<'_> {
             Self::Int(i) => Value::Int(i),
             Self::Float(f) => Value::Float(f),
             Self::Str(s) => Value::String(s.to_owned()),
+            Self::SharedStr(s) => Value::SharedStr(Arc::clone(s)),
             Self::Enum(e) => Value::Enum(e.to_owned()),
             Self::Value(v) => v.clone(),
             Self::Owned(v) => v,
@@ -124,6 +131,14 @@ pub enum Value {
     Float(f64),
     /// GraphQL `String` (also used for coerced `ID` and custom scalar strings).
     String(String),
+    /// Reference-counted GraphQL `String` (also accepted for coerced `ID` and
+    /// custom scalar strings).
+    ///
+    /// Treated identically to [`Value::String`] for equality, JSON
+    /// serialization, display, coercion, and string accessors, while allowing
+    /// custom resolvers and cached objects to share immutable string leaves
+    /// via an O(1) [`Arc`] clone instead of allocating a fresh [`String`].
+    SharedStr(Arc<str>),
     /// GraphQL enum value name.
     Enum(String),
     /// GraphQL list value.
@@ -137,6 +152,10 @@ pub enum Value {
 const _: () = assert!(
     std::mem::size_of::<Arc<dyn TypedObject>>() <= std::mem::size_of::<OrderedMap<String, Value>>()
 );
+const _: () =
+    assert!(std::mem::size_of::<Arc<str>>() <= std::mem::size_of::<OrderedMap<String, Value>>());
+const _: () =
+    assert!(std::mem::size_of::<Value>() == std::mem::size_of::<OrderedMap<String, Value>>());
 
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
@@ -146,6 +165,9 @@ impl PartialEq for Value {
             (Self::Int(a), Self::Int(b)) => a == b,
             (Self::Float(a), Self::Float(b)) => a == b,
             (Self::String(a), Self::String(b)) | (Self::Enum(a), Self::Enum(b)) => a == b,
+            (Self::SharedStr(a), Self::SharedStr(b)) => Arc::ptr_eq(a, b) || a == b,
+            (Self::String(a), Self::SharedStr(b)) => a.as_str() == b.as_ref(),
+            (Self::SharedStr(a), Self::String(b)) => a.as_ref() == b.as_str(),
             (Self::List(a), Self::List(b)) => a == b,
             (Self::Object(a), Self::Object(b)) => a == b,
             (Self::Typed(a), Self::Typed(b)) => {
@@ -160,6 +182,13 @@ impl PartialEq for Value {
 }
 
 impl Value {
+    /// Construct a [`Value::SharedStr`] from an `Arc<str>` (or any value
+    /// convertible into `Arc<str>`, such as `&str` or `String`).
+    #[inline]
+    pub fn shared_str(s: impl Into<Arc<str>>) -> Self {
+        Self::SharedStr(s.into())
+    }
+
     /// Construct an empty [`Value::Object`].
     pub const fn empty_object() -> Self {
         Self::Object(OrderedMap::new())
@@ -276,11 +305,26 @@ impl Value {
         }
     }
 
-    /// Return the string slice if [`Value::String`] or [`Value::Enum`].
+    /// Return the string slice if [`Value::String`], [`Value::SharedStr`], or [`Value::Enum`].
     #[inline]
     pub fn as_str(&self) -> Option<&str> {
         match self {
             Self::String(s) | Self::Enum(s) => Some(s),
+            Self::SharedStr(s) => Some(s),
+            _ => None,
+        }
+    }
+
+    /// Consume this value and return its string if [`Value::String`],
+    /// [`Value::SharedStr`], or [`Value::Enum`].
+    ///
+    /// Moves the buffer without allocating for [`Value::String`] and
+    /// [`Value::Enum`]; allocates a `String` copy for [`Value::SharedStr`].
+    #[inline]
+    pub fn into_string(self) -> Option<String> {
+        match self {
+            Self::String(s) | Self::Enum(s) => Some(s),
+            Self::SharedStr(s) => Some((*s).to_owned()),
             _ => None,
         }
     }
@@ -397,6 +441,7 @@ impl Value {
             Self::Int(_) => 8,
             Self::Float(_) => 12,
             Self::String(s) | Self::Enum(s) => s.len() + 2,
+            Self::SharedStr(s) => s.len() + 2,
             Self::List(items) => {
                 if items.is_empty() {
                     2
@@ -486,6 +531,13 @@ impl From<String> for Value {
 impl From<&str> for Value {
     fn from(s: &str) -> Self {
         Self::String(s.to_owned())
+    }
+}
+
+impl From<Arc<str>> for Value {
+    #[inline]
+    fn from(s: Arc<str>) -> Self {
+        Self::SharedStr(s)
     }
 }
 
@@ -1401,6 +1453,7 @@ impl<O: JsonOut> JsonSink<'_, O> {
     fn write_field_value(&mut self, value: &Value) {
         match value {
             Value::String(s) | Value::Enum(s) => self.write_json_string(s),
+            Value::SharedStr(s) => self.write_json_string(s),
             Value::Int(i) => self.write_i64(*i),
             Value::Float(f) => self.write_f64(*f),
             Value::Boolean(true) => self.push_str("true"),
@@ -1448,6 +1501,7 @@ impl<O: JsonOut> JsonSink<'_, O> {
             Value::Int(i) => self.write_i64(*i),
             Value::Float(f) => self.write_f64(*f),
             Value::String(s) | Value::Enum(s) => self.write_json_string(s),
+            Value::SharedStr(s) => self.write_json_string(s),
             Value::List(items) => {
                 self.push_ascii(b'[');
                 for (i, item) in items.iter().enumerate() {
@@ -1499,6 +1553,7 @@ fn write_const_value(value: &Value, out: &mut String) {
             let _ = write!(out, "{f}");
         }
         Value::String(s) => write_json_string(s, out),
+        Value::SharedStr(s) => write_json_string(s, out),
         Value::Enum(e) => out.push_str(e),
         Value::List(items) => {
             out.push('[');
@@ -2145,5 +2200,366 @@ mod tests {
         drop(val);
         assert!(weak.upgrade().is_none());
         assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn shared_str_equality_accessors_and_size() {
+        assert_eq!(
+            std::mem::size_of::<Value>(),
+            std::mem::size_of::<OrderedMap<String, Value>>()
+        );
+
+        let arc: Arc<str> = Arc::from("hello");
+        let shared = Value::SharedStr(Arc::clone(&arc));
+        let shared_same_ptr = Value::from(Arc::clone(&arc));
+        let shared_distinct = Value::shared_str("hello");
+        let owned = Value::String("hello".to_owned());
+        let other = Value::String("world".to_owned());
+        let enum_val = Value::Enum("hello".to_owned());
+
+        // Symmetric equality between String and SharedStr, plus Arc::ptr_eq fast path.
+        assert_eq!(owned, shared);
+        assert_eq!(shared, owned);
+        assert_eq!(shared, shared_same_ptr);
+        assert_eq!(shared, shared_distinct);
+        assert_ne!(shared, other);
+        assert_ne!(other, shared);
+        assert_ne!(shared, enum_val);
+        assert_ne!(enum_val, shared);
+        assert_ne!(shared, Value::Null);
+
+        // Accessors.
+        assert_eq!(shared.as_str(), Some("hello"));
+        assert_eq!(shared.to_string(), "\"hello\"");
+        assert_eq!(shared.clone().into_string().as_deref(), Some("hello"));
+        assert_eq!(owned.clone().into_string().as_deref(), Some("hello"));
+        assert_eq!(enum_val.into_string().as_deref(), Some("hello"));
+        assert_eq!(Value::Int(1).into_string(), None);
+
+        // ObjectField::SharedStr preserves the underlying Arc without reallocating.
+        let field = ObjectField::SharedStr(&arc);
+        let converted = field.into_value();
+        let Value::SharedStr(converted_arc) = converted else {
+            panic!("expected Value::SharedStr");
+        };
+        assert!(Arc::ptr_eq(&arc, &converted_arc));
+    }
+
+    #[test]
+    fn shared_str_json_serialization_matches_owned_string() {
+        let long_plain = "x".repeat(JSON_STAGE_CAP + 123);
+        let long_escaped = format!("{}\"\\{}\n\t\x00\x1f🌍", "a".repeat(2040), "b".repeat(40));
+        let samples = [
+            "",
+            "plain",
+            "hello world 🌍",
+            "a\"b\\c\n\r\t\x08\x0c\x00\x1f",
+            long_plain.as_str(),
+            long_escaped.as_str(),
+        ];
+
+        for &sample in &samples {
+            let owned = Value::String(sample.to_owned());
+            let shared = Value::shared_str(sample);
+
+            assert_eq!(shared.to_json_string(), owned.to_json_string());
+            assert_eq!(shared.estimate_json_size(), owned.estimate_json_size());
+
+            let mut owned_bytes = Vec::new();
+            owned.write_json_bytes(|c| owned_bytes.extend_from_slice(c));
+            let mut shared_bytes = Vec::new();
+            shared.write_json_bytes(|c| shared_bytes.extend_from_slice(c));
+            assert_eq!(shared_bytes, owned_bytes);
+
+            // Inside objects and lists (exercises `write_field_value` inline fast path).
+            let obj_owned = Value::object([
+                ("s", owned.clone()),
+                ("list", Value::List(vec![owned.clone()])),
+            ]);
+            let obj_shared = Value::object([
+                ("s", shared.clone()),
+                ("list", Value::List(vec![shared.clone()])),
+            ]);
+            assert_eq!(obj_shared.to_json_string(), obj_owned.to_json_string());
+            assert_eq!(obj_shared, obj_owned);
+
+            // GraphQL const literal printing (used in introspection / SDL).
+            assert_eq!(print_const_value(&shared), print_const_value(&owned));
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn shared_str_coercion_for_string_id_enum_and_custom_scalar() {
+        use crate::SchemaBuilder;
+        use crate::coerce::{
+            coerce_input_value, coerce_variable_values, serialize_leaf_value,
+            serialize_leaf_value_owned,
+        };
+        use crate::error::FieldError;
+        use crate::types::{ScalarCoercer, TypeRef};
+        use artemis_parser::parse;
+
+        struct UpperScalar;
+        impl ScalarCoercer for UpperScalar {
+            fn parse_value(&self, value: &Value) -> Result<Value, FieldError> {
+                match value {
+                    Value::String(s) => Ok(Value::String(s.to_ascii_uppercase())),
+                    Value::SharedStr(s) if s.bytes().all(|b| !b.is_ascii_lowercase()) => {
+                        Ok(Value::SharedStr(Arc::clone(s)))
+                    }
+                    Value::SharedStr(s) => Ok(Value::String(s.to_ascii_uppercase())),
+                    _ => Err(FieldError::new("Upper expects a string")),
+                }
+            }
+
+            fn parse_literal(&self, node: &ast::Value) -> Result<Value, FieldError> {
+                match &node.kind {
+                    ast::ValueKind::String(s) => {
+                        Ok(Value::String(s.value.as_str().to_ascii_uppercase()))
+                    }
+                    _ => Err(FieldError::new("Upper expects a string literal")),
+                }
+            }
+
+            fn serialize(&self, value: &Value) -> Result<Value, FieldError> {
+                self.parse_value(value)
+            }
+        }
+
+        let schema = SchemaBuilder::new()
+            .add_sdl(
+                r"
+                scalar Upper
+                enum Status { ACTIVE ARCHIVED }
+                input Filter { name: String! id: ID! status: Status! code: Upper! }
+                type Query { ok(f: Filter!): String }
+                ",
+            )
+            .scalar_coercer("Upper", UpperScalar)
+            .build()
+            .expect("valid schema");
+
+        let name_arc: Arc<str> = Arc::from("Alice");
+        let id_arc: Arc<str> = Arc::from("user-42");
+        let status_arc: Arc<str> = Arc::from("ACTIVE");
+        let upper_arc: Arc<str> = Arc::from("SKU-99");
+        let lower_arc: Arc<str> = Arc::from("sku-99");
+
+        // Input coercion preserves SharedStr for String, ID, and pass-through custom scalar.
+        let coerced_str = coerce_input_value(
+            &schema,
+            &Value::SharedStr(Arc::clone(&name_arc)),
+            &TypeRef::Named("String".to_owned()),
+            "name",
+        )
+        .unwrap();
+        assert!(matches!(&coerced_str, Value::SharedStr(a) if Arc::ptr_eq(a, &name_arc)));
+
+        let coerced_id = coerce_input_value(
+            &schema,
+            &Value::SharedStr(Arc::clone(&id_arc)),
+            &TypeRef::Named("ID".to_owned()),
+            "id",
+        )
+        .unwrap();
+        assert!(matches!(&coerced_id, Value::SharedStr(a) if Arc::ptr_eq(a, &id_arc)));
+
+        let coerced_enum = coerce_input_value(
+            &schema,
+            &Value::SharedStr(Arc::clone(&status_arc)),
+            &TypeRef::Named("Status".to_owned()),
+            "status",
+        )
+        .unwrap();
+        assert_eq!(coerced_enum, Value::Enum("ACTIVE".to_owned()));
+
+        let bad_enum = coerce_input_value(
+            &schema,
+            &Value::shared_str("UNKNOWN"),
+            &TypeRef::Named("Status".to_owned()),
+            "status",
+        );
+        assert!(bad_enum.is_err());
+
+        let coerced_upper = coerce_input_value(
+            &schema,
+            &Value::SharedStr(Arc::clone(&upper_arc)),
+            &TypeRef::Named("Upper".to_owned()),
+            "code",
+        )
+        .unwrap();
+        assert!(matches!(&coerced_upper, Value::SharedStr(a) if Arc::ptr_eq(a, &upper_arc)));
+
+        let coerced_lower = coerce_input_value(
+            &schema,
+            &Value::SharedStr(lower_arc),
+            &TypeRef::Named("Upper".to_owned()),
+            "code",
+        )
+        .unwrap();
+        assert_eq!(coerced_lower, Value::String("SKU-99".to_owned()));
+
+        // Variable coercion through an operation with an InputObject holding SharedStr fields.
+        let doc = parse("query Q($f: Filter!) { ok(f: $f) }")
+            .into_result()
+            .unwrap();
+        let ast::Definition::Operation(ref op) = doc.definitions[0] else {
+            panic!("expected operation");
+        };
+        let mut raw_vars = OrderedMap::new();
+        raw_vars.insert(
+            "f".to_owned(),
+            Value::object([
+                ("name", Value::SharedStr(Arc::clone(&name_arc))),
+                ("id", Value::SharedStr(Arc::clone(&id_arc))),
+                ("status", Value::SharedStr(Arc::clone(&status_arc))),
+                ("code", Value::SharedStr(Arc::clone(&upper_arc))),
+            ]),
+        );
+        let coerced_vars = coerce_variable_values(&schema, op, &raw_vars, None).unwrap();
+        let f_obj = coerced_vars.get("f").unwrap().as_object().unwrap();
+        assert!(
+            matches!(f_obj.get("name"), Some(Value::SharedStr(a)) if Arc::ptr_eq(a, &name_arc))
+        );
+        assert!(matches!(f_obj.get("id"), Some(Value::SharedStr(a)) if Arc::ptr_eq(a, &id_arc)));
+        assert_eq!(f_obj.get("status"), Some(&Value::Enum("ACTIVE".to_owned())));
+        assert!(
+            matches!(f_obj.get("code"), Some(Value::SharedStr(a)) if Arc::ptr_eq(a, &upper_arc))
+        );
+
+        // Output leaf serialization (borrowed and owned) preserves SharedStr for String and ID.
+        let str_def = schema.type_def("String").unwrap();
+        let id_def = schema.type_def("ID").unwrap();
+        let enum_def = schema.type_def("Status").unwrap();
+        let upper_def = schema.type_def("Upper").unwrap();
+
+        let s_ref =
+            serialize_leaf_value(str_def, &Value::SharedStr(Arc::clone(&name_arc))).unwrap();
+        assert!(matches!(&s_ref, Value::SharedStr(a) if Arc::ptr_eq(a, &name_arc)));
+        let s_own =
+            serialize_leaf_value_owned(str_def, Value::SharedStr(Arc::clone(&name_arc))).unwrap();
+        assert!(matches!(&s_own, Value::SharedStr(a) if Arc::ptr_eq(a, &name_arc)));
+
+        let i_ref = serialize_leaf_value(id_def, &Value::SharedStr(Arc::clone(&id_arc))).unwrap();
+        assert!(matches!(&i_ref, Value::SharedStr(a) if Arc::ptr_eq(a, &id_arc)));
+        let i_own =
+            serialize_leaf_value_owned(id_def, Value::SharedStr(Arc::clone(&id_arc))).unwrap();
+        assert!(matches!(&i_own, Value::SharedStr(a) if Arc::ptr_eq(a, &id_arc)));
+
+        assert_eq!(
+            serialize_leaf_value(enum_def, &Value::SharedStr(Arc::clone(&status_arc))).unwrap(),
+            Value::Enum("ACTIVE".to_owned())
+        );
+        assert_eq!(
+            serialize_leaf_value_owned(enum_def, Value::SharedStr(Arc::clone(&status_arc)))
+                .unwrap(),
+            Value::Enum("ACTIVE".to_owned())
+        );
+        assert!(serialize_leaf_value_owned(enum_def, Value::shared_str("BOGUS")).is_err());
+
+        let u_own = serialize_leaf_value_owned(upper_def, Value::SharedStr(Arc::clone(&upper_arc)))
+            .unwrap();
+        assert!(matches!(&u_own, Value::SharedStr(a) if Arc::ptr_eq(a, &upper_arc)));
+    }
+
+    #[test]
+    fn sync_resolver_returning_shared_str_completes_without_copying() {
+        use crate::{ExecutionRequest, SchemaBuilder, execute};
+
+        struct CachedItem {
+            id: Arc<str>,
+            title: Arc<str>,
+            url: Arc<str>,
+        }
+
+        impl TypedObject for CachedItem {
+            fn type_name(&self) -> &'static str {
+                "Item"
+            }
+
+            fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+                match name {
+                    "id" => Some(ObjectField::SharedStr(&self.id)),
+                    "title" => Some(ObjectField::SharedStr(&self.title)),
+                    "url" => Some(ObjectField::SharedStr(&self.url)),
+                    _ => None,
+                }
+            }
+
+            fn to_value_object(&self) -> OrderedMap<String, Value> {
+                let mut m = OrderedMap::with_capacity(3);
+                m.insert("id".to_owned(), Value::SharedStr(Arc::clone(&self.id)));
+                m.insert(
+                    "title".to_owned(),
+                    Value::SharedStr(Arc::clone(&self.title)),
+                );
+                m.insert("url".to_owned(), Value::SharedStr(Arc::clone(&self.url)));
+                m
+            }
+
+            fn as_any(&self) -> &(dyn Any + Send + Sync) {
+                self
+            }
+
+            fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+                self
+            }
+        }
+
+        let item = Arc::new(CachedItem {
+            id: Arc::from("item-1"),
+            title: Arc::from("Cached \"Widget\" 🌍"),
+            url: Arc::from("https://example.com/items/1"),
+        });
+        let expected_id = Arc::clone(&item.id);
+        let expected_title = Arc::clone(&item.title);
+        let expected_url = Arc::clone(&item.url);
+
+        let root_item = Arc::clone(&item);
+        let schema = SchemaBuilder::new()
+            .add_sdl(
+                r"
+                type Query { item: Item! }
+                type Item { id: ID! title: String! url: String! }
+                ",
+            )
+            .sync_resolver("Query", "item", move |_| {
+                Ok(Value::Typed(Arc::clone(&root_item) as Arc<dyn TypedObject>))
+            })
+            .sync_resolver("Item", "url", |ctx| {
+                let cached = ctx.parent.downcast_ref::<CachedItem>().unwrap();
+                Ok(Value::SharedStr(Arc::clone(&cached.url)))
+            })
+            .build()
+            .expect("valid schema");
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let resp = rt.block_on(execute(
+            &schema,
+            ExecutionRequest::new("{ item { id title url } }"),
+        ));
+        assert!(resp.is_ok(), "{:?}", resp.errors);
+
+        // Verify the completed response object still holds the exact same Arc<str> allocations.
+        let data_obj = resp.data.as_ref().unwrap().as_object().unwrap();
+        let item_obj = data_obj.get("item").unwrap().as_object().unwrap();
+        assert!(
+            matches!(item_obj.get("id"), Some(Value::SharedStr(a)) if Arc::ptr_eq(a, &expected_id))
+        );
+        assert!(
+            matches!(item_obj.get("title"), Some(Value::SharedStr(a)) if Arc::ptr_eq(a, &expected_title))
+        );
+        assert!(
+            matches!(item_obj.get("url"), Some(Value::SharedStr(a)) if Arc::ptr_eq(a, &expected_url))
+        );
+
+        assert_eq!(
+            resp.to_json_string(),
+            r#"{"data":{"item":{"id":"item-1","title":"Cached \"Widget\" 🌍","url":"https://example.com/items/1"}}}"#
+        );
     }
 }

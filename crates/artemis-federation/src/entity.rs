@@ -691,7 +691,7 @@ pub fn coerce_any(value: &Value) -> Result<(), FieldError> {
         ));
     };
     match get_typename(map) {
-        Some(Value::String(_)) => Ok(()),
+        Some(Value::String(_) | Value::SharedStr(_)) => Ok(()),
         Some(_) => Err(FieldError::new("_Any \"__typename\" must be a string")),
         None => Err(FieldError::new(
             "_Any representation is missing \"__typename\"",
@@ -910,6 +910,7 @@ impl BatchEntity<'_> {
             Ok(Value::Object(map)) => match get_typename(map) {
                 None => SlotEvent::NoTypename,
                 Some(Value::String(t)) if self.admits(schema, t) => SlotEvent::PossibleType,
+                Some(Value::SharedStr(t)) if self.admits(schema, t) => SlotEvent::PossibleType,
                 Some(_) => SlotEvent::ImpossibleType,
             },
             Ok(Value::Typed(obj)) => {
@@ -1331,6 +1332,7 @@ impl EntitiesResolver {
             };
             let typename = match get_typename(fields) {
                 Some(Value::String(s)) => s.as_str(),
+                Some(Value::SharedStr(s)) => s.as_ref(),
                 Some(_) => {
                     ctx.report_error_at(
                         &[PathSegment::Index(i)],

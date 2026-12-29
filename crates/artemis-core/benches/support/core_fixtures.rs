@@ -1,13 +1,15 @@
 //! Shared dataloader, query, and schema fixtures for `core` and `allocs`
 //! benchmarks (also reused by `incremental_fixtures`).
 
+use std::any::Any;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
 
 use artemis_core::{
-    BatchDispatcher, BoxFuture, FieldError, FieldResolver, OwnedResolveContext, ResolveContext,
-    ResolveFuture, ResolvedValue, Schema, SchemaBuilder, Value,
+    BatchDispatcher, BoxFuture, FieldError, FieldResolver, ObjectField, OrderedMap,
+    OwnedResolveContext, ResolveContext, ResolveFuture, ResolvedValue, Schema, SchemaBuilder,
+    TypedObject, Value,
 };
 use artemis_dataloader::{BatchLoader, LoaderRegistry};
 
@@ -183,4 +185,117 @@ pub(crate) fn build_dl_schema(list_len: i64) -> Schema {
         })
         .build()
         .expect("valid dataloader schema")
+}
+
+struct CachedProduct {
+    id: i64,
+    title: Arc<str>,
+    url: Arc<str>,
+    summary: Arc<str>,
+}
+
+impl TypedObject for CachedProduct {
+    fn type_name(&self) -> &'static str {
+        "Product"
+    }
+
+    fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+        match name {
+            "id" => Some(ObjectField::Int(self.id)),
+            "title" => Some(ObjectField::SharedStr(&self.title)),
+            "url" => Some(ObjectField::SharedStr(&self.url)),
+            "summary" => Some(ObjectField::SharedStr(&self.summary)),
+            _ => None,
+        }
+    }
+
+    fn to_value_object(&self) -> OrderedMap<String, Value> {
+        let mut map = OrderedMap::with_capacity(4);
+        map.insert("id".to_owned(), Value::Int(self.id));
+        map.insert(
+            "title".to_owned(),
+            Value::SharedStr(Arc::clone(&self.title)),
+        );
+        map.insert("url".to_owned(), Value::SharedStr(Arc::clone(&self.url)));
+        map.insert(
+            "summary".to_owned(),
+            Value::SharedStr(Arc::clone(&self.summary)),
+        );
+        map
+    }
+
+    fn as_any(&self) -> &(dyn Any + Send + Sync) {
+        self
+    }
+
+    fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+        self
+    }
+}
+
+/// Build a 1,500-item `TypedObject` list schema whose custom `SyncFieldResolver`s
+/// inspect cached `Arc<str>` fields and return them unmodified either as cloned
+/// `Value::String` (baseline) or ref-counted `Value::SharedStr`.
+pub(crate) fn build_shared_str_list_schema(list_len: usize, use_shared_str: bool) -> Schema {
+    let products: Vec<Value> = (0..i64::try_from(list_len).unwrap())
+        .map(|i| {
+            let item: Arc<dyn TypedObject> = Arc::new(CachedProduct {
+                id: i,
+                title: Arc::from(format!("Localized Catalog Product Title #{i:04}")),
+                url: Arc::from(format!(
+                    "https://cdn.example.com/catalog/en-US/products/{i:04}"
+                )),
+                summary: Arc::from(format!(
+                    "Cached summary description for catalog product entry #{i:04}"
+                )),
+            });
+            Value::Typed(item)
+        })
+        .collect();
+    let products_arc = Arc::new(products);
+
+    let builder = SchemaBuilder::new()
+        .add_sdl(
+            r"
+            type Query { products: [Product!]! }
+            type Product { id: Int! title: String! url: String! summary: String! }
+            ",
+        )
+        .sync_resolver("Query", "products", move |_| {
+            Ok(Value::List((*products_arc).clone()))
+        });
+
+    if use_shared_str {
+        builder
+            .sync_resolver("Product", "title", |ctx| {
+                let p = ctx.parent.downcast_ref::<CachedProduct>().unwrap();
+                Ok(Value::SharedStr(Arc::clone(&p.title)))
+            })
+            .sync_resolver("Product", "url", |ctx| {
+                let p = ctx.parent.downcast_ref::<CachedProduct>().unwrap();
+                Ok(Value::SharedStr(Arc::clone(&p.url)))
+            })
+            .sync_resolver("Product", "summary", |ctx| {
+                let p = ctx.parent.downcast_ref::<CachedProduct>().unwrap();
+                Ok(Value::SharedStr(Arc::clone(&p.summary)))
+            })
+            .build()
+            .expect("valid shared_str list schema")
+    } else {
+        builder
+            .sync_resolver("Product", "title", |ctx| {
+                let p = ctx.parent.downcast_ref::<CachedProduct>().unwrap();
+                Ok(Value::String(p.title.as_ref().to_owned()))
+            })
+            .sync_resolver("Product", "url", |ctx| {
+                let p = ctx.parent.downcast_ref::<CachedProduct>().unwrap();
+                Ok(Value::String(p.url.as_ref().to_owned()))
+            })
+            .sync_resolver("Product", "summary", |ctx| {
+                let p = ctx.parent.downcast_ref::<CachedProduct>().unwrap();
+                Ok(Value::String(p.summary.as_ref().to_owned()))
+            })
+            .build()
+            .expect("valid string list schema")
+    }
 }

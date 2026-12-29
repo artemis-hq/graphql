@@ -211,6 +211,7 @@ const fn invalid_code(usage: FieldSetUsage) -> DiagnosticCode {
 fn field_set_argument(dir: &AppliedDirective) -> Result<&str, String> {
     match dir.arguments.get("fields") {
         Some(Value::String(s)) => Ok(s),
+        Some(Value::SharedStr(s)) => Ok(s),
         Some(_) => Err(format!("@{}(fields:) must be a string", dir.name)),
         None => Err(format!(
             "@{} is missing its required \"fields\" argument",
@@ -445,7 +446,7 @@ fn check_compose_directives(
         .filter(|d| d.name == compose)
     {
         let err = |msg: String| Diagnostic::new(DiagnosticCode::DirectiveCompositionError, msg);
-        let Some(Value::String(name)) = dir.arguments.get("name") else {
+        let Some(name) = dir.arg_str("name") else {
             out.push(err(format!(
                 "@{compose} requires a string \"name\" argument"
             )));

@@ -1147,7 +1147,7 @@ pub(super) fn is_valid_enum_fast(enum_ty: &EnumType, s: &str) -> bool {
 #[inline(always)]
 pub(super) fn is_valid_leaf_fast(kind: LeafKind<'_>, val: &Value) -> bool {
     match kind {
-        LeafKind::String | LeafKind::Id => matches!(val, Value::String(_)),
+        LeafKind::String | LeafKind::Id => matches!(val, Value::String(_) | Value::SharedStr(_)),
         LeafKind::Int => matches!(val, Value::Int(i) if i32::try_from(*i).is_ok()),
         LeafKind::Float => matches!(val, Value::Float(f) if f.is_finite()),
         LeafKind::Boolean => matches!(val, Value::Boolean(_)),
@@ -2837,7 +2837,8 @@ pub(super) fn execute_compiled_fields_owned<'a, const HAS_TYPENAME: bool>(
                     raw[idx].0.clear();
                     raw[idx].0.push_str(cf.response_name);
                 }
-                let keep = matches!(&raw[idx].1, Value::String(s) if *s == object_type.name);
+                let keep = matches!(&raw[idx].1, Value::String(s) if *s == object_type.name)
+                    || matches!(&raw[idx].1, Value::SharedStr(s) if s.as_ref() == object_type.name);
                 if !keep {
                     raw[idx].1 = Value::String(object_type.name.clone());
                 }
@@ -4009,7 +4010,8 @@ pub(super) fn execute_compiled_fields_hybrid_owned_raw<'a>(
                     } else if cf.is_introspection {
                         if !bubbled {
                             let keep = active[idx].0 == "__typename"
-                                && matches!(&active[idx].1, Value::String(s) if *s == object_type.name);
+                                && (matches!(&active[idx].1, Value::String(s) if *s == object_type.name)
+                                    || matches!(&active[idx].1, Value::SharedStr(s) if s.as_ref() == object_type.name));
                             reuse_spare_key_in_place(active, idx, cf.response_name);
                             if !keep {
                                 active[idx].1 = Value::String(object_type.name.clone());
@@ -4160,7 +4162,8 @@ pub(super) fn execute_compiled_fields_hybrid_owned_raw<'a>(
             if last_default_idx.is_none_or(|last| idx > last) && idx < raw.len() {
                 if !bubbled {
                     let keep = raw[idx].0 == "__typename"
-                        && matches!(&raw[idx].1, Value::String(s) if *s == object_type.name);
+                        && (matches!(&raw[idx].1, Value::String(s) if *s == object_type.name)
+                            || matches!(&raw[idx].1, Value::SharedStr(s) if s.as_ref() == object_type.name));
                     reuse_spare_key_in_place(&mut raw, idx, cf.response_name);
                     if !keep {
                         raw[idx].1 = Value::String(object_type.name.clone());

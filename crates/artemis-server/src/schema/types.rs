@@ -217,6 +217,7 @@ impl_builtin_scalar!(u64 => "Int");
 impl_builtin_scalar!(usize => "Int");
 impl_builtin_scalar!(f64 => "Float");
 impl_builtin_scalar!(String => "String");
+impl_builtin_scalar!(Arc<str> => "String");
 impl_builtin_scalar!(Id => "ID");
 
 impl GraphQLType for &str {

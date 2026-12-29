@@ -1321,6 +1321,12 @@ impl Emitter<'_> {
                 c.push_lit(s);
                 c.push(".to_owned())");
             }
+            Value::SharedStr(s) => {
+                c.push(v);
+                c.push("::String(");
+                c.push_lit(s);
+                c.push(".to_owned())");
+            }
             Value::Enum(s) => {
                 c.push(v);
                 c.push("::Enum(");

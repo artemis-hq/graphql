@@ -433,10 +433,7 @@ fn parse_cache_control(directives: &[AppliedDirective]) -> DirectiveHint {
             hint.max_age = Some(u64::try_from(n).unwrap_or(0));
         }
         if let Some(val) = d.arguments.get_str("scope") {
-            let parsed = match val {
-                Value::Enum(s) | Value::String(s) => CacheControlScope::parse(s),
-                _ => None,
-            };
+            let parsed = val.as_str().and_then(CacheControlScope::parse);
             if parsed.is_some() {
                 hint.scope = parsed;
             }

@@ -256,12 +256,12 @@ help: the trait `OutputType` is not implemented for `MissingGraphQLType`
     = help: the following other types implement trait `OutputType`:
               &str
               Arc<T>
+              Arc<str>
               Author
               BadBook
               Box<T>
               Cow<'_, str>
               Currency
-              DateTime
             and $N others
     = note: required for `Option<MissingGraphQLType>` to implement `OutputType`
     = note: required for `Option<MissingGraphQLType>` to implement `ResolverOutput`

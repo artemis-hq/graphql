@@ -172,6 +172,7 @@ impl FromValue for Id {
     fn from_value(value: &Value) -> Result<Self, Error> {
         match value {
             Value::String(s) => Ok(Self(s.clone())),
+            Value::SharedStr(s) => Ok(Self(s.as_ref().to_owned())),
             Value::Int(i) => Ok(Self(i.to_string())),
             _ => Err(mismatch("ID", value)),
         }
@@ -180,8 +181,10 @@ impl FromValue for Id {
     fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
         match field {
             ObjectField::Str(s) => Ok(Self(s.to_owned())),
+            ObjectField::SharedStr(s) => Ok(Self(s.as_ref().to_owned())),
             ObjectField::Int(i) => Ok(Self(i.to_string())),
             ObjectField::Owned(Value::String(s)) => Ok(Self(s)),
+            ObjectField::Owned(Value::SharedStr(s)) => Ok(Self((*s).to_owned())),
             ObjectField::Value(v) => Self::from_value(v),
             ObjectField::Owned(v) => Self::from_value(&v),
             other => Err(mismatch_field("ID", &other)),

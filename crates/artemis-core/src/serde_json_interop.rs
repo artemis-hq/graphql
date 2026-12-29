@@ -109,6 +109,7 @@ impl TryFrom<&Value> for serde_json::Value {
                 .map(Self::Number)
                 .ok_or(JsonConversionError::NonFiniteFloat),
             Value::String(s) => Ok(Self::String(s.clone())),
+            Value::SharedStr(s) => Ok(Self::String(s.as_ref().to_owned())),
             Value::Enum(e) => Err(JsonConversionError::EnumValue(e.clone())),
             Value::List(items) => {
                 let mut out = Vec::with_capacity(items.len());
@@ -148,6 +149,7 @@ impl TryFrom<Value> for serde_json::Value {
                 .map(Self::Number)
                 .ok_or(JsonConversionError::NonFiniteFloat),
             Value::String(s) => Ok(Self::String(s)),
+            Value::SharedStr(s) => Ok(Self::String(s.as_ref().to_owned())),
             Value::Enum(e) => Err(JsonConversionError::EnumValue(e)),
             Value::List(items) => {
                 let mut out = Vec::with_capacity(items.len());
@@ -418,6 +420,28 @@ mod tests {
             JsonConversionError::NonFiniteFloat
                 .to_string()
                 .contains("non-finite")
+        );
+    }
+
+    #[test]
+    fn converts_shared_str_to_serde_json_string() {
+        let shared = Value::shared_str("hello 🌍\n\"\\");
+        let expected = json!("hello 🌍\n\"\\");
+        assert_eq!(serde_json::Value::try_from(&shared).unwrap(), expected);
+        assert_eq!(serde_json::Value::try_from(shared).unwrap(), expected);
+
+        let nested = Value::object([
+            ("s", Value::shared_str("nested")),
+            ("arr", Value::List(vec![Value::shared_str("item")])),
+        ]);
+        let expected_nested = json!({"s": "nested", "arr": ["item"]});
+        assert_eq!(
+            serde_json::Value::try_from(&nested).unwrap(),
+            expected_nested
+        );
+        assert_eq!(
+            serde_json::Value::try_from(nested).unwrap(),
+            expected_nested
         );
     }
 }

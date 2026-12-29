@@ -171,11 +171,12 @@ impl AppliedDirective {
 
     /// Look up a string directive argument value by name.
     ///
-    /// Returns `Some` only for [`Value::String`] (not [`Value::Enum`]).
+    /// Returns `Some` only for [`Value::String`] or [`Value::SharedStr`] (not [`Value::Enum`]).
     #[inline]
     pub fn arg_str(&self, name: &str) -> Option<&str> {
         match self.arg(name)? {
             Value::String(s) => Some(s.as_str()),
+            Value::SharedStr(s) => Some(s.as_ref()),
             _ => None,
         }
     }
