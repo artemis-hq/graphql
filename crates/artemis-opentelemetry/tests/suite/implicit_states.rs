@@ -23,7 +23,10 @@ use opentelemetry::trace::{
     TraceId, TraceState, Tracer, TracerProvider,
 };
 use opentelemetry::{Context, KeyValue};
-use opentelemetry_sdk::trace::{InMemorySpanExporter, Sampler, SdkTracerProvider, SpanData};
+use opentelemetry_sdk::error::OTelSdkResult;
+use opentelemetry_sdk::trace::{
+    InMemorySpanExporter, Sampler, SdkTracerProvider, SpanData, SpanProcessor,
+};
 
 const TRACE_ID: &str = "0af7651916cd43dd8448eb211c80319c";
 const PARENT_ID: &str = "b7ad6b7169203331";
@@ -1498,6 +1501,9 @@ async fn cached_doc_sole_operation_metadata_is_consistent_across_requests() {
             attr_str(root, semconv::GRAPHQL_OPERATION_NAME).as_deref(),
             Some("GetA")
         );
+        let doc = attr_str(root, semconv::GRAPHQL_DOCUMENT).expect("sanitized doc");
+        assert!(doc.contains("GetA"), "wrong document: {doc}");
+        assert!(!doc.contains("secret"), "literal not redacted: {doc}");
     }
     // Multi-op document: each request records its selected operation name.
     assert_eq!(
@@ -1508,4 +1514,63 @@ async fn cached_doc_sole_operation_metadata_is_consistent_across_requests() {
         attr_str(roots[5], semconv::GRAPHQL_OPERATION_NAME).as_deref(),
         Some("Second")
     );
+    for root in &roots[4..6] {
+        assert_eq!(
+            attr_str(root, semconv::GRAPHQL_OPERATION_TYPE).as_deref(),
+            Some("query")
+        );
+        let doc = attr_str(root, semconv::GRAPHQL_DOCUMENT).expect("sanitized doc");
+        assert!(
+            doc.contains("First") && doc.contains("Second"),
+            "wrong document: {doc}"
+        );
+        assert!(!doc.contains("\"s\""), "literal not redacted: {doc}");
+    }
+}
+
+/// A span processor whose `on_start` attaches a context, as one that exports
+/// or logs under telemetry suppression does.
+#[derive(Debug)]
+struct AttachingProcessor;
+
+impl SpanProcessor for AttachingProcessor {
+    fn on_start(&self, _span: &mut opentelemetry_sdk::trace::Span, _cx: &Context) {
+        let _suppressed = Context::enter_telemetry_suppressed_scope();
+    }
+
+    fn on_end(&self, _span: SpanData) {}
+
+    fn force_flush(&self) -> OTelSdkResult {
+        Ok(())
+    }
+
+    fn shutdown_with_timeout(&self, _timeout: std::time::Duration) -> OTelSdkResult {
+        Ok(())
+    }
+}
+
+/// Field spans were started inside `Context::map_current`, whose borrow made
+/// any context attach in a sampler or `on_start` panic with "`RefCell` already
+/// borrowed". Covers a custom resolver (`plain`) and a default field (`value`).
+#[tokio::test]
+async fn field_spans_start_outside_the_current_context_borrow() {
+    let exporter = InMemorySpanExporter::default();
+    let provider = SdkTracerProvider::builder()
+        .with_span_processor(AttachingProcessor)
+        .with_simple_exporter(exporter.clone())
+        .build();
+    let resp = panicking_server(&provider, None)
+        .execute(Request::new("{ plain { value } }"))
+        .await;
+    assert!(resp.is_ok(), "{:?}", resp.errors);
+
+    let spans = exporter.get_finished_spans().unwrap();
+    let execute = find_span(&spans, semconv::SPAN_EXECUTE);
+    for name in ["Query.plain", "Plain.value"] {
+        assert_eq!(
+            find_span(&spans, name).parent_span_id,
+            execute.span_context.span_id(),
+            "{name}"
+        );
+    }
 }

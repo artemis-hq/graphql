@@ -1010,12 +1010,16 @@ impl TracedRequest {
     /// Parent of a field span: the span current while the field resolves
     /// (the execute / event span, attached by `wrap_execute`), or the request
     /// span if nothing valid is current.
-    fn field_parent<R>(&self, f: impl FnOnce(&Context) -> R) -> R {
+    ///
+    /// Returns an owned context: starting a span runs user code (samplers and
+    /// `SpanProcessor::on_start`), which may itself attach a context, and
+    /// `Context::map_current` holds a borrow that makes any attach panic.
+    fn field_parent(&self) -> Context {
         Context::map_current(|cx| {
             if cx.span().span_context().is_valid() {
-                f(cx)
+                cx.clone()
             } else {
-                f(self.request_cx())
+                self.request_cx().clone()
             }
         })
     }
@@ -1108,8 +1112,7 @@ where
         // while `next.resolve` runs and on every poll of its future.
         // Either way the guard exists before any code that can unwind runs.
         if !ctx.has_custom_resolver {
-            let span =
-                state.field_parent(|parent| builder.start_with_context(&self.tracer, parent));
+            let span = builder.start_with_context(&self.tracer, &state.field_parent());
             let mut guard = SpanGuard::open(SpanHandle::Detached(span));
             return match next.resolve(ctx) {
                 ResolveFuture::Ready(res) => {
@@ -1117,7 +1120,7 @@ where
                     ResolveFuture::Ready(res)
                 }
                 ResolveFuture::Pending(inner) => {
-                    let field_cx = state.field_parent(|parent| guard.slot_mut().attach_to(parent));
+                    let field_cx = guard.slot_mut().attach_to(&state.field_parent());
                     ResolveFuture::Pending(Box::pin(async move {
                         let res = inner.with_context(field_cx).await;
                         finish_field(guard, &res, path);
@@ -1127,10 +1130,9 @@ where
             };
         }
 
-        let field_cx = state.field_parent(|parent| {
-            let span = builder.start_with_context(&self.tracer, parent);
-            parent.with_span(span)
-        });
+        let parent = state.field_parent();
+        let span = builder.start_with_context(&self.tracer, &parent);
+        let field_cx = parent.with_span(span);
         let guard = SpanGuard::open(field_cx.clone());
         let fut = {
             let _attach = field_cx.attach();

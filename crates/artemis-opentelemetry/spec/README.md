@@ -32,8 +32,8 @@ model's table; the unit test that pins the two is named where there is one.
   `ExtractConsistentWithCarrier`, `EmptyCarrierReturnsNone`,
   `PrecedenceRespected`, `RequestSpanEndedOnce`, `NoDoubleEnd`,
   `DroppedWithoutHookIsCancelled`, `OutcomeNotCorrupted`, and
-  `SpanPhaseEndedIsFinal`. 8,544 distinct states (`MaxHookCalls = 2`;
-  11,376 states with `MaxHookCalls = 3`). Regression tests live in
+  `SpanPhaseEndedIsFinal`. 5,472 distinct states (`MaxHookCalls = 2`;
+  6,768 states with `MaxHookCalls = 3`). Regression tests live in
   `tests/suite/implicit_states.rs` and `tests/global_propagator.rs`.
 
 - [`SpanLifecycle.tla`](SpanLifecycle.tla) models every span the
@@ -96,7 +96,7 @@ model's table; the unit test that pins the two is named where there is one.
   (`KeepsSuppression`), that `request_context()` and `current_context()`
   agree on the trace (`RequestContextAgrees`), and that the no-op fast path
   is kept whenever there is nothing to carry (`SkipsWhenNothingToCarry`).
-  227 distinct states. Regression tests live in `tests/suite/implicit_states.rs`.
+  209 distinct states. Regression tests live in `tests/suite/implicit_states.rs`.
 
 - [`OperationMetadata.tla`](OperationMetadata.tla) models the request
   span's operation metadata, applied once per request by the first of
@@ -129,6 +129,9 @@ Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by
 `npx`. Invariants named `Probe*` are reachability probes and are *supposed*
 to be reported as violated; any other name is a bug in the code or in the
 model.
+The checker reports only the first violated invariant of each
+state, so a probe whose states are a subset of another's must be listed
+first in the `.cfg` (`ProbeCancelled` before `ProbeTraced`).
 
 ```bash
 for spec in ParentContext SpanLifecycle RequestTrace OperationMetadata Traceparent; do

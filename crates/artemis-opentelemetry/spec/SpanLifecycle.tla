@@ -254,13 +254,17 @@ SharedDropWhileOpen ==
 \* Hostile duplicate, out-of-order, or concurrent/re-entrant call to
 \* complete/complete_with/fail_with/cancel while outer `phase` is already Ended
 \* (including while `annotate` is running on another thread or re-entrantly).
+\* `annotate` would run again if the transition answered "End", so
+\* AnnotationRunsAtMostOnce depends on the table, not on this action's guard.
 SharedLateOrConcurrentHook(e) ==
     /\ Kind(site) = "shared" /\ step \in {"annotating", "done"}
     /\ ~dropped /\ hookCalls < MaxHookCalls
     /\ Apply(e, "none")
+    /\ annotateCalls' = IF Transition(phase, e)[2] = "End"
+                         THEN annotateCalls + 1 ELSE annotateCalls
     /\ hookCalls' = hookCalls + 1
     /\ UNCHANGED <<site, step, innerPhase, handleState, polled, outcome,
-                   annotateKind, annotateCalls, current, dropped>>
+                   annotateKind, current, dropped>>
 
 \* Outer guard is dropped after the span already transitioned to Ended
 \* (SpanGuard::drop after complete()/fail(), or SharedSpanGuard::drop after
