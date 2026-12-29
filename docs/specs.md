@@ -15,7 +15,7 @@ pre-fix models are preserved in git history.
 | `artemis-parser` | `TokenStream`, `Nesting`, `StringScan`, `Diagnostics` |
 | `artemis-dataloader` | `KeyCache`, `BatchWaiters`, `WakerDrop`, `ChunkedDispatch`, `LoadManyFuture`, `WaveDispatch`, `PendingQueue`, `RunDriver` |
 | `artemis-core` | `DispatchDriver`, `DefaultCoercion`, `FieldTiming`, `SubscriptionStream`, `IncrementalDispatch`, `Publisher`, `HookClose`, `RequestEntry`, `RequestInstrumentations`, `ParseValidation`, `PersistedApq`, `PersistedOperations`, `DocumentCacheTable`, `LocalContextTree`, `StreamLocal`, `StreamBatchHandoff`, `IncrementalExecuteHandoff`, `SubscriptionEventLocal`, `ResolverRegistry`, `CacheControl`, `ResponseHeaders`, `Timeout`, `TimerWorker`, `StreamTimeout`, `TimedExecute`, `DetachedListWork`, `WrappedField` |
-| `artemis-federation` | `Entities`, `LinkResolution`, `TraceLifecycle`, `TraceTree`, `TraceEncoder` |
+| `artemis-federation` | `Entities`, `LinkResolution`, `TraceLifecycle`, `TraceTree`, `TraceEncoder`, `SubgraphBuilder` |
 | `artemis-server` | `Build`, `RequestScope`, `SubscriptionScope`, `Pipeline`, `JoinAllFutures`, `CompositeDispatcher` |
 | `artemis-opentelemetry` | `ParentContext`, `SpanLifecycle`, `RequestTrace`, `OperationMetadata`, `Traceparent` |
 | `artemis-axum` | `HttpRequest`, `Negotiation`, `ExtractorResponse`, `RequestTimeout`, `ResponseBuf`, `SseResponse`, `MultipartBody`, `ShutdownWait`, `WsConnection`, `WsDriver`, `WsDriverPoll`, `WsFrameBuf`, `WsOpTable`, `ConnWake` |

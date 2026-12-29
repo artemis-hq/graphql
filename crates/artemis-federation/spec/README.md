@@ -134,6 +134,30 @@ TLA+ specifications for the state machines in `artemis-federation`.
   crosses the 64-slot boundary with real traces, and
   `tracing::proto::tests::encode_trace_is_reentrant_on_same_nodes` verifies
   re-entrant encoding.
+- [`SubgraphBuilder.tla`](SubgraphBuilder.tla) models `SubgraphBuilder`'s
+  schema-source state machine (`SchemaSource`, `transition_schema_source`, and
+  `SchemaSource::resolve` in `src/subgraph.rs`) across arbitrary sequences of
+  up to `MaxCalls = 4` calls to `add_sdl` (valid or syntax-error), `add_ast`,
+  and `add_transformed`, followed by `build()`. `SchemaSource` replaces the
+  coupled `(docs, diagnostics, transformed)` fields with 7 mutually exclusive
+  variants (`Empty`, `Raw`, `ParseFailed`, `Transformed`,
+  `DuplicateTransformed`, `MixedWithSdl`, `DuplicateAndMixedWithSdl`) so
+  unused ASTs and overwritten `TransformedSubgraph`s are never retained and
+  illegal combinations cannot be constructed. It checks that calling
+  `add_transformed` more than once never silently drops the first subgraph
+  (`DuplicateTransformedFails`, `DuplicateTransformedReported`), that combining
+  `add_transformed` with `add_sdl` / `add_ast` always reports
+  `ConflictingSchemaSource` (`MixedSourceReported`), that every `add_sdl` parse
+  error is preserved regardless of call order (`AllParseErrorsPreserved`), that
+  no document is lost while every call adds one (`AllDocsPreserved`), that
+  single `add_transformed` and clean raw SDL builds succeed without spurious
+  diagnostics (`SingleTransformedSucceeds`, `CleanRawSdlSucceeds`,
+  `NoSpuriousConflictDiagnostics`), that payloads only live on their owning
+  variants (`DocsOnlyInRaw`, `ParseErrorsOnlyInErrorStates`,
+  `TransformedOnlyInTransformed`), and that the build finishes. 70 distinct
+  states. Pinned row-by-row to Rust by
+  `subgraph::tests::schema_source_transition_table_matches_spec`, with
+  regression tests in `tests/federation/implicit_states.rs`.
 
 Historical pre-refactor models are preserved in git history. Regression tests
 covering the original violations live in `tests/federation/implicit_states.rs`,
@@ -145,27 +169,27 @@ Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by `npx`
 
 ```bash
 npx --yes tla@0.0.15 -continue crates/artemis-federation/spec/LinkResolution.tla \
-  | grep "is violated" | sort | uniq -c
+  | grep "violated" | sort | uniq -c
 
 npx --yes tla@0.0.15 -continue crates/artemis-federation/spec/Entities.tla \
-  | grep "is violated" | sort | uniq -c
+  | grep "violated" | sort | uniq -c
 
-for m in TraceLifecycle TraceTree TraceEncoder; do
+for m in TraceLifecycle TraceTree TraceEncoder SubgraphBuilder; do
   npx --yes tla@0.0.15 -continue crates/artemis-federation/spec/$m.tla \
-    | grep "is violated" | sort | uniq -c
+    | grep "violated" | sort | uniq -c
 done
 
 # Expected to report NoStaleRead and LengthsRight (see above).
 npx --yes tla@0.0.15 -continue \
   -config crates/artemis-federation/spec/TraceEncoderUnordered.cfg \
-  crates/artemis-federation/spec/TraceEncoder.tla | grep "is violated" | sort | uniq -c
+  crates/artemis-federation/spec/TraceEncoder.tla | grep "violated" | sort | uniq -c
 ```
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 6 probes in
 `LinkResolution.cfg`, all 18 in `Entities.cfg`, all 13 in
-`TraceLifecycle.cfg`, all 10 in `TraceTree.cfg` and all 4 in
-`TraceEncoder.cfg` must appear).
+`TraceLifecycle.cfg`, all 10 in `TraceTree.cfg`, all 4 in
+`TraceEncoder.cfg`, and all 10 in `SubgraphBuilder.cfg` must appear).
 Any other name in the list is a bug in the code or in the model; drop the
 `grep` to see its shortest counterexample trace.
 
@@ -193,7 +217,11 @@ Any other name in the list is a bug in the code or in the model; drop the
   `push_child`, `index_children`, `node_matches_path`, `resolve_field_meta`,
   or `TraceNode`'s `SpanState` change;
 - `encode_trace`'s passes change, or anything starts creating or reordering
-  arena nodes other than `push_child`.
+  arena nodes other than `push_child`;
+- `SchemaSource`, `SchemaSourceEvent`, `transition_schema_source`,
+  `SchemaSource::resolve`, or `SubgraphBuilder::{add_sdl, add_ast,
+  add_transformed, build}` in `src/subgraph.rs` change, or a new schema-input
+  method is added to `SubgraphBuilder`.
 
 ## What they do not cover
 
@@ -228,6 +256,11 @@ Any other name in the list is a bug in the code or in the model; drop the
 - `TraceEncoder.tla` checks trees of 8 nodes with a 1-slot inline stack and
   abstracts encoded lengths to subtree sizes; varint widths and the byte
   layout are covered by the decoder tests in `tests/federation/ftv1.rs`.
+- `SubgraphBuilder.tla` checks all call sequences up to `MaxCalls = 4`
+  (70 distinct states) across valid SDL/AST, invalid SDL, and pre-transformed
+  inputs. SDL parsing, federation transformation (`TransformedSubgraph`),
+  entity resolver validation, and downstream `SchemaBuilder` checks are
+  abstracted away and covered by `LinkResolution.tla` and the Rust test suite.
 - The core `ErrorSink` (`artemis-core/src/error.rs`) is not modeled: it has
   one state that accepts writes (shared by reference through
   `ResolveContext<'a>` and guarded by a `Mutex`), and `into_errors(self)`
