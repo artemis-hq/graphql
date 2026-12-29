@@ -205,9 +205,9 @@ impl ExecuteCommit {
         TimedExecutePhase::from_u8(self.phase.load(Ordering::Acquire))
     }
 
-    /// Check cooperative cancellation before opening a nested
-    /// `ExecuteHooksRange` (or calling the base executor) inside
-    /// `NextExecute::run`.
+    /// Check cooperative cancellation before starting more of the execute
+    /// chain: a nested `ExecuteHooksRange`, the next layer after
+    /// `ExecuteAction::Continue`, or the base executor.
     ///
     /// Returns `true` when execution is already aborted (either `Done`, or
     /// `Executing` observing `cancel.is_cancelled() == true` and transitioning
@@ -247,6 +247,7 @@ impl ExecuteCommit {
     }
 
     /// Settle a nested `NextExecute::run` guard layer against this commit state.
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) fn settle_nested_guard(
         &self,
         cancellation: Option<&Cancellation>,
@@ -288,14 +289,26 @@ impl ExecuteCommit {
                         drop(guard);
                         request_timeout_response()
                     }
-                    other => unreachable!("unexpected action in settle_nested_guard: {other:?}"),
+                    TimedExecuteAction::ContinueToPrepare
+                    | TimedExecuteAction::ContinueToExecute
+                    | TimedExecuteAction::CommitRequestError
+                    | TimedExecuteAction::FinishRequest
+                    | TimedExecuteAction::HandoffStream
+                    | TimedExecuteAction::IgnoreCancel
+                    | TimedExecuteAction::Invalid => {
+                        unreachable!("unexpected action in settle_nested_guard: {action:?}")
+                    }
                 }
             }
-            other => unreachable!("unexpected phase in ExecuteCommit: {other:?}"),
+            TimedExecutePhase::Parsing | TimedExecutePhase::Preparing => {
+                unreachable!("ExecuteCommit only operates in Executing/ExecuteCommitted/Done")
+            }
         }
     }
 
-    /// Settle the outermost `ExecuteHooksRange` in `execute_operation_with_phases`.
+    /// Settle the outermost `ExecuteHooksRange` of `run_execute_chain` or
+    /// `execute_operation_with_phases_outcome`.
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) fn settle_outer_guard(
         &self,
         cancellation: Option<&Cancellation>,
@@ -329,24 +342,37 @@ impl ExecuteCommit {
                 };
                 let (next, action) = timed_execute_transition(TimedExecutePhase::Executing, event);
                 self.phase.store(next as u8, Ordering::Release);
-                match (action, outcome) {
-                    (TimedExecuteAction::CommitExecute, ExecuteOutcome::Committed(mut resp)) => {
-                        guard.finish(&mut resp);
-                        ExecuteOutcome::Committed(resp)
-                    }
-                    (TimedExecuteAction::AbortTimeout, _) => {
+                match action {
+                    TimedExecuteAction::CommitExecute => match outcome {
+                        ExecuteOutcome::Committed(mut resp) => {
+                            guard.finish(&mut resp);
+                            ExecuteOutcome::Committed(resp)
+                        }
+                        ExecuteOutcome::TimedOut => {
+                            unreachable!("a timed out body never raises ExecuteReady")
+                        }
+                    },
+                    TimedExecuteAction::AbortTimeout => {
                         if let Some(cancel) = cancellation {
                             cancel.trigger();
                         }
                         drop(guard);
                         ExecuteOutcome::TimedOut
                     }
-                    (other, _) => {
-                        unreachable!("unexpected action in settle_outer_guard: {other:?}")
+                    TimedExecuteAction::ContinueToPrepare
+                    | TimedExecuteAction::ContinueToExecute
+                    | TimedExecuteAction::CommitRequestError
+                    | TimedExecuteAction::FinishRequest
+                    | TimedExecuteAction::HandoffStream
+                    | TimedExecuteAction::IgnoreCancel
+                    | TimedExecuteAction::Invalid => {
+                        unreachable!("unexpected action in settle_outer_guard: {action:?}")
                     }
                 }
             }
-            other => unreachable!("unexpected phase in ExecuteCommit: {other:?}"),
+            TimedExecutePhase::Parsing | TimedExecutePhase::Preparing => {
+                unreachable!("ExecuteCommit only operates in Executing/ExecuteCommitted/Done")
+            }
         }
     }
 }

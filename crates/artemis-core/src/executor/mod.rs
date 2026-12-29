@@ -1707,6 +1707,15 @@ pub(crate) async fn execute_operation_with_phases_outcome<'a>(
                             break;
                         }
                     }
+                    // `wrap_execute` may have crossed the deadline: start
+                    // neither the next layer nor the body.
+                    if commit.abort_if_cancelled(cancellation) {
+                        return commit.settle_outer_guard(
+                            cancellation,
+                            guard,
+                            ExecuteOutcome::TimedOut,
+                        );
+                    }
                     i = next_slot_with_phase(
                         env.instrumentations,
                         env.request_states,

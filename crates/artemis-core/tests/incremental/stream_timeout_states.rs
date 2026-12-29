@@ -17,6 +17,12 @@ use futures_core::Stream;
 
 use crate::common::{TokioTimer, sleep_past_deadline};
 
+/// Deadline for tests that cross it on purpose with [`sleep_past_deadline`].
+///
+/// It is long enough that building the schema and reaching the sleep cannot
+/// cross it first on a loaded machine; each test then waits out the rest.
+const REACHABLE_DEADLINE: Duration = Duration::from_millis(500);
+
 struct SlowEndHook {
     events: Arc<Mutex<Vec<&'static str>>>,
 }
@@ -61,7 +67,7 @@ async fn st1_deadline_expiring_during_on_request_end_preserves_initial_complete_
     });
     let req = ExecutionRequest::new("{ ok empty { ... @defer { x } } }")
         .instrumentation(hook)
-        .timeout(Some(Duration::from_millis(80)));
+        .timeout(Some(REACHABLE_DEADLINE));
     let mut stream = execute_incremental(&schema, req)
         .await
         .expect("stream starts");
@@ -106,7 +112,7 @@ async fn st1_deadline_expiring_during_on_request_end_preserves_last_deferred_pay
     });
     let req = ExecutionRequest::new("{ fast ... @defer { deferred } }")
         .instrumentation(hook)
-        .timeout(Some(Duration::from_millis(80)));
+        .timeout(Some(REACHABLE_DEADLINE));
     let mut stream = execute_incremental(&schema, req)
         .await
         .expect("stream starts");
@@ -318,7 +324,7 @@ impl Instrumentation for InnerExecHook {
 async fn timed_incremental_initial_complete_body_timeout_cancels_execute_hooks() {
     for wrap_future in [false, true] {
         let events = Arc::new(Mutex::new(Vec::new()));
-        let deadline = Instant::now() + Duration::from_millis(50);
+        let deadline = Instant::now() + REACHABLE_DEADLINE;
         let schema = SchemaBuilder::new()
             .add_sdl("type Obj { x: String! } type Query { ok: String! empty: Obj }")
             .incremental_delivery(true)
@@ -358,7 +364,7 @@ async fn timed_incremental_initial_complete_body_timeout_cancels_execute_hooks()
 #[tokio::test]
 async fn timed_incremental_initial_complete_respond_after_deadline_cancels_hooks() {
     let events = Arc::new(Mutex::new(Vec::new()));
-    let deadline = Instant::now() + Duration::from_millis(50);
+    let deadline = Instant::now() + REACHABLE_DEADLINE;
     let schema = SchemaBuilder::new()
         .add_sdl("type Obj { x: String! } type Query { ok: String! empty: Obj }")
         .incremental_delivery(true)
@@ -392,7 +398,7 @@ async fn timed_incremental_initial_complete_respond_after_deadline_cancels_hooks
 async fn timed_incremental_initial_complete_deadline_during_on_execute_end_preserves_response() {
     for nested in [false, true] {
         let events = Arc::new(Mutex::new(Vec::new()));
-        let deadline = Instant::now() + Duration::from_millis(60);
+        let deadline = Instant::now() + REACHABLE_DEADLINE;
         let schema = SchemaBuilder::new()
             .add_sdl("type Obj { x: String! } type Query { ok: String! empty: Obj }")
             .incremental_delivery(true)
@@ -457,7 +463,7 @@ async fn timed_incremental_initial_complete_deadline_during_on_execute_end_prese
 #[tokio::test]
 async fn timed_incremental_last_deferred_group_timeout_cancels_execute_hooks() {
     let events = Arc::new(Mutex::new(Vec::new()));
-    let deadline = Instant::now() + Duration::from_millis(60);
+    let deadline = Instant::now() + REACHABLE_DEADLINE;
     let schema = SchemaBuilder::new()
         .add_sdl("type Query { fast: String! deferred: String! }")
         .incremental_delivery(true)
@@ -520,7 +526,7 @@ where
 #[tokio::test]
 async fn timed_incremental_last_stream_batch_timeout_cancels_execute_hooks() {
     let events = Arc::new(Mutex::new(Vec::new()));
-    let deadline = Instant::now() + Duration::from_millis(60);
+    let deadline = Instant::now() + REACHABLE_DEADLINE;
     let schema = SchemaBuilder::new()
         .add_sdl("type Query { items: [String!]! }")
         .incremental_delivery(true)
@@ -576,7 +582,7 @@ async fn timed_incremental_last_stream_batch_timeout_cancels_execute_hooks() {
 async fn timed_incremental_last_deferred_group_deadline_during_on_execute_end_preserves_payload() {
     for async_deferred in [false, true] {
         let events = Arc::new(Mutex::new(Vec::new()));
-        let deadline = Instant::now() + Duration::from_millis(80);
+        let deadline = Instant::now() + REACHABLE_DEADLINE;
         let builder = SchemaBuilder::new()
             .add_sdl("type Query { fast: String! deferred: String! }")
             .incremental_delivery(true)
@@ -640,7 +646,7 @@ async fn timed_incremental_slow_initial_does_not_emit_post_deadline_has_next_pay
         let events = Arc::new(Mutex::new(Vec::new()));
         let deferred_ran = Arc::new(AtomicBool::new(false));
         let dr = Arc::clone(&deferred_ran);
-        let deadline = Instant::now() + Duration::from_millis(50);
+        let deadline = Instant::now() + REACHABLE_DEADLINE;
         let schema = SchemaBuilder::new()
             .add_sdl("type Query { slow: String! deferred: String! }")
             .incremental_delivery(true)
@@ -697,7 +703,7 @@ async fn timed_incremental_slow_initial_does_not_emit_post_deadline_has_next_pay
 /// `incremental_timeout_response()`.
 #[tokio::test]
 async fn timed_incremental_slow_followup_does_not_emit_post_deadline_has_next_payload() {
-    let deadline = Instant::now() + Duration::from_millis(60);
+    let deadline = Instant::now() + REACHABLE_DEADLINE;
     let schema = SchemaBuilder::new()
         .add_sdl("type Query { fast: String! slowA: String! pendingB: String! }")
         .incremental_delivery(true)
@@ -738,7 +744,7 @@ async fn timed_incremental_slow_followup_does_not_emit_post_deadline_has_next_pa
 async fn timed_incremental_serial_mutation_spine_stops_on_cancellation() {
     let m2_called = Arc::new(AtomicBool::new(false));
     let m2c = Arc::clone(&m2_called);
-    let deadline = Instant::now() + Duration::from_millis(50);
+    let deadline = Instant::now() + REACHABLE_DEADLINE;
 
     let schema = SchemaBuilder::new()
         .add_sdl(
@@ -775,7 +781,7 @@ async fn timed_incremental_serial_mutation_spine_stops_on_cancellation() {
 async fn timed_incremental_parallel_spine_fields_stop_on_cancellation() {
     let second_called = Arc::new(AtomicBool::new(false));
     let sc = Arc::clone(&second_called);
-    let deadline = Instant::now() + Duration::from_millis(50);
+    let deadline = Instant::now() + REACHABLE_DEADLINE;
 
     let schema = SchemaBuilder::new()
         .add_sdl("type Box { x: String! } type Query { a: Box! b: Box! }")
@@ -812,7 +818,7 @@ async fn timed_incremental_list_and_stream_initial_loops_stop_on_cancellation() 
     // 1. `complete_list` Resolved::Stream pull loop (initialCount: 3)
     let pulls = Arc::new(AtomicUsize::new(0));
     let pulls_cl = Arc::clone(&pulls);
-    let deadline = Instant::now() + Duration::from_millis(50);
+    let deadline = Instant::now() + REACHABLE_DEADLINE;
     let schema = SchemaBuilder::new()
         .add_sdl("type Query { items: [String!]! }")
         .incremental_delivery(true)
@@ -851,7 +857,7 @@ async fn timed_incremental_list_and_stream_initial_loops_stop_on_cancellation() 
     // 2. `complete_delegated_items` (force_general = true to exercise non-compiled path)
     let item_calls = Arc::new(AtomicUsize::new(0));
     let ic = Arc::clone(&item_calls);
-    let deadline2 = Instant::now() + Duration::from_millis(50);
+    let deadline2 = Instant::now() + REACHABLE_DEADLINE;
     let schema2 = SchemaBuilder::new()
         .add_sdl("type Item { v: String! } type Query { items: [Item!]! }")
         .incremental_delivery(true)
@@ -944,7 +950,7 @@ impl Instrumentation for SleepBeforeNextExecute {
 async fn timed_incremental_nested_execute_cancellation_pairs_all_layers() {
     // 1. Deadline expires inside body -> inner_exec_cancel, exec_cancel, req_cancel
     let events = Arc::new(Mutex::new(Vec::new()));
-    let deadline = Instant::now() + Duration::from_millis(60);
+    let deadline = Instant::now() + REACHABLE_DEADLINE;
     let schema = SchemaBuilder::new()
         .add_sdl("type Obj { x: String! } type Query { ok: String! empty: Obj }")
         .incremental_delivery(true)
@@ -989,7 +995,7 @@ async fn timed_incremental_nested_execute_cancellation_pairs_all_layers() {
     // 2. Outer `wrap_execute` expires deadline BEFORE calling `next.run`:
     // inner `on_execute_start` must NOT even fire.
     let events2 = Arc::new(Mutex::new(Vec::new()));
-    let deadline2 = Instant::now() + Duration::from_millis(60);
+    let deadline2 = Instant::now() + REACHABLE_DEADLINE;
     let schema2 = SchemaBuilder::new()
         .add_sdl("type Obj { x: String! } type Query { ok: String! empty: Obj }")
         .incremental_delivery(true)
@@ -1026,7 +1032,7 @@ async fn timed_incremental_nested_execute_cancellation_pairs_all_layers() {
 #[tokio::test]
 async fn timed_incremental_last_stream_batch_deadline_during_on_execute_end_preserves_payload() {
     let events = Arc::new(Mutex::new(Vec::new()));
-    let deadline = Instant::now() + Duration::from_millis(80);
+    let deadline = Instant::now() + REACHABLE_DEADLINE;
     let schema = SchemaBuilder::new()
         .add_sdl("type Query { items: [String!]! }")
         .incremental_delivery(true)
@@ -1075,7 +1081,7 @@ async fn timed_incremental_initial_with_pending_deadline_during_exec_end_aborts_
     let events = Arc::new(Mutex::new(Vec::new()));
     let deferred_ran = Arc::new(AtomicBool::new(false));
     let dr = Arc::clone(&deferred_ran);
-    let deadline = Instant::now() + Duration::from_millis(60);
+    let deadline = Instant::now() + REACHABLE_DEADLINE;
     let schema = SchemaBuilder::new()
         .add_sdl("type Query { fast: String! deferred: String! }")
         .incremental_delivery(true)
@@ -1114,7 +1120,7 @@ async fn timed_incremental_initial_with_pending_deadline_during_exec_end_aborts_
 async fn timed_incremental_start_group_step_single_leaf_and_sibling_stop_on_cancellation() {
     let sibling_ran = Arc::new(AtomicBool::new(false));
     let sr = Arc::clone(&sibling_ran);
-    let deadline = Instant::now() + Duration::from_millis(60);
+    let deadline = Instant::now() + REACHABLE_DEADLINE;
     let schema = SchemaBuilder::new()
         .add_sdl("type Query { fast: String! slowLeaf: String! siblingLeaf: String! }")
         .incremental_delivery(true)
@@ -1156,7 +1162,7 @@ async fn timed_incremental_start_group_step_single_leaf_and_sibling_stop_on_canc
 async fn timed_incremental_serial_async_mutation_spine_stops_on_cancellation() {
     let m2_called = Arc::new(AtomicBool::new(false));
     let m2c = Arc::clone(&m2_called);
-    let deadline = Instant::now() + Duration::from_millis(60);
+    let deadline = Instant::now() + REACHABLE_DEADLINE;
 
     let schema = SchemaBuilder::new()
         .add_sdl(
@@ -1187,4 +1193,253 @@ async fn timed_incremental_serial_async_mutation_spine_stops_on_cancellation() {
         !m2_called.load(Ordering::SeqCst),
         "second async serial mutation spine field must NOT run after deadline expired"
     );
+}
+
+/// `on_execute_end` sleeps past the deadline on call `slow_call`; every other
+/// lifecycle hook only records.
+fn slow_exec_end_hook(
+    events: &Arc<Mutex<Vec<&'static str>>>,
+    deadline: Instant,
+    slow_call: usize,
+) -> Arc<dyn Instrumentation> {
+    let mut hook = TrackExecAndRequestHooks::new(Arc::clone(events), deadline);
+    hook.sleep_on_exec_end_call = Some(slow_call);
+    Arc::new(hook)
+}
+
+/// Hostile sequence: the unit that ends the response fails its fragments (which
+/// kills a sibling unit) and its `on_execute_end` crosses the deadline before
+/// that sibling is polled or started in the same pass. The dead sibling's
+/// timeout must not discard the committed `LastPayload`.
+#[tokio::test]
+async fn timed_incremental_timed_out_dead_sibling_preserves_committed_last_payload() {
+    for async_fields in [false, true] {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let deadline = Instant::now() + REACHABLE_DEADLINE;
+        let mut builder = SchemaBuilder::new()
+            .add_sdl("type Query { fast: String! a: String! b: String! c: String! }")
+            .incremental_delivery(true)
+            .sync_resolver("Query", "fast", |_| Ok(Value::from("first")));
+        for name in ["a", "b", "c"] {
+            let result = move || {
+                if name == "b" {
+                    Err(FieldError::new("b failed"))
+                } else {
+                    Ok(Value::from(name))
+                }
+            };
+            builder = if async_fields {
+                builder.async_resolver("Query", name, move |_| async move {
+                    tokio::task::yield_now().await;
+                    result()
+                })
+            } else {
+                builder.sync_resolver("Query", name, move |_| result())
+            };
+        }
+        let schema = builder.build().expect("valid schema");
+
+        // Units: initial, `a` (fragment 1), `b` (both fragments), `c` (fragment 2).
+        // `b` fails both fragments, so nothing is left once it commits.
+        let req = ExecutionRequest::new(
+            "{ fast ... @defer(label: \"1\") { a b } ... @defer(label: \"2\") { b c } }",
+        )
+        .instrumentation(slow_exec_end_hook(&events, deadline, 3))
+        .deadline(Some(deadline));
+        let mut stream = execute_incremental(&schema, req)
+            .await
+            .expect("stream starts");
+
+        let first = stream.next().await.expect("initial payload");
+        assert!(!first.is_last());
+        let last = stream.next().await.expect("last payload");
+        assert!(stream.next().await.is_none());
+        assert!(
+            !is_timeout_response(&last),
+            "async_fields={async_fields}: a dead sibling's timeout discarded LastPayload: {last:?}"
+        );
+        assert!(last.is_last());
+        let parts = last.incremental.as_ref().expect("incremental parts");
+        assert_eq!(parts.completed.len(), 2);
+
+        let mut expected = vec!["req_start", "exec_start", "exec_end"];
+        if async_fields {
+            // All three start before any completes; `c` is cancelled by its
+            // own commit gate.
+            expected.extend(["exec_start", "exec_start", "exec_start"]);
+            expected.extend(["exec_end", "exec_end", "exec_cancel"]);
+        } else {
+            // `c` never starts.
+            expected.extend(["exec_start", "exec_end", "exec_start", "exec_end"]);
+        }
+        expected.push("req_end");
+        assert_eq!(
+            *events.lock().unwrap(),
+            expected,
+            "async_fields={async_fields}"
+        );
+    }
+}
+
+/// Hostile sequence: one pass releases a nested fragment's unit and then fails
+/// that fragment, so only a dead unit is queued when the deadline (crossed in
+/// the failing unit's `on_execute_end`) is checked. `LastPayload` must survive.
+#[tokio::test]
+async fn timed_incremental_dead_queued_unit_preserves_committed_last_payload() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let dead_ran = Arc::new(AtomicBool::new(false));
+    let dr = Arc::clone(&dead_ran);
+    let deadline = Instant::now() + REACHABLE_DEADLINE;
+    let schema = SchemaBuilder::new()
+        .add_sdl("type Query { fast: String! x: String! dead: String! y: String! }")
+        .incremental_delivery(true)
+        .sync_resolver("Query", "fast", |_| Ok(Value::from("first")))
+        .sync_resolver("Query", "x", |_| Ok(Value::from("x")))
+        .sync_resolver("Query", "dead", move |_| {
+            dr.store(true, Ordering::SeqCst);
+            Ok(Value::from("never"))
+        })
+        .sync_resolver("Query", "y", |_| Err(FieldError::new("y failed")))
+        .build()
+        .expect("valid schema");
+
+    // `x` completes "outer", which releases "inner" and queues `dead`; `y` then
+    // fails "inner" and "other" in the same pass.
+    let req = ExecutionRequest::new(
+        "{ fast \
+           ... @defer(label: \"outer\") { x ... @defer(label: \"inner\") { dead y } } \
+           ... @defer(label: \"other\") { y } }",
+    )
+    .instrumentation(slow_exec_end_hook(&events, deadline, 3))
+    .deadline(Some(deadline));
+    let mut stream = execute_incremental(&schema, req)
+        .await
+        .expect("stream starts");
+
+    let first = stream.next().await.expect("initial payload");
+    assert!(!first.is_last());
+    let last = stream.next().await.expect("last payload");
+    assert!(stream.next().await.is_none());
+    assert!(
+        !is_timeout_response(&last),
+        "a dead queued unit discarded LastPayload: {last:?}"
+    );
+    assert!(last.is_last());
+    assert!(!dead_ran.load(Ordering::SeqCst));
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "req_start",
+            "exec_start",
+            "exec_end",
+            "exec_start",
+            "exec_end",
+            "exec_start",
+            "exec_end",
+            "req_end",
+        ]
+    );
+}
+
+/// `wrap_execute` crosses the deadline, then lets execution continue.
+struct SlowContinue {
+    events: Arc<Mutex<Vec<&'static str>>>,
+    deadline: Instant,
+}
+
+impl Instrumentation for SlowContinue {
+    fn on_execute_start(&self, _info: &ExecutionInfo<'_>) {
+        self.events.lock().unwrap().push("slow_start");
+    }
+
+    fn wrap_execute<'a>(
+        &'a self,
+        ctx: ExecuteContext<'a>,
+        next: NextExecute<'a>,
+    ) -> ExecuteAction<'a> {
+        sleep_past_deadline(Some(self.deadline));
+        ExecuteAction::Continue(ctx, next)
+    }
+
+    fn on_execute_end(&self, _info: &ExecutionInfo<'_>, _response: &mut ExecutionResponse) {
+        self.events.lock().unwrap().push("slow_end");
+    }
+
+    fn on_execute_cancelled(&self, _info: &ExecutionInfo<'_>) {
+        self.events.lock().unwrap().push("slow_cancel");
+    }
+}
+
+/// Hostile sequence: a layer whose `wrap_execute` crosses the deadline and
+/// returns `Continue` must not let the next layer's `on_execute_start` run, in
+/// the outer chain (`nested == false`), inside `NextExecute::run`
+/// (`nested == true`), or in single-response execution (`incremental == false`).
+#[tokio::test]
+async fn timed_execute_slow_continue_does_not_start_later_layers() {
+    for incremental in [true, false] {
+        for nested in [false, true] {
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let ran = Arc::new(AtomicBool::new(false));
+            let r = Arc::clone(&ran);
+            let deadline = Instant::now() + REACHABLE_DEADLINE;
+            let schema = SchemaBuilder::new()
+                .add_sdl("type Obj { x: String! } type Query { ok: String! empty: Obj }")
+                .incremental_delivery(true)
+                .sync_resolver("Query", "ok", move |_| {
+                    r.store(true, Ordering::SeqCst);
+                    Ok(Value::from("late"))
+                })
+                .sync_resolver("Query", "empty", |_| Ok(Value::Null))
+                .build()
+                .expect("valid schema");
+
+            let mut req = ExecutionRequest::new(if incremental {
+                "{ ok empty { ... @defer { x } } }"
+            } else {
+                "{ ok }"
+            })
+            .deadline(Some(deadline));
+            if nested {
+                let mut outer = TrackExecAndRequestHooks::new(Arc::clone(&events), deadline);
+                outer.wrap_future = true;
+                req = req.instrumentation(Arc::new(outer));
+            }
+            req = req
+                .instrumentation(Arc::new(SlowContinue {
+                    events: Arc::clone(&events),
+                    deadline,
+                }))
+                .instrumentation(Arc::new(InnerExecHook {
+                    events: Arc::clone(&events),
+                    sleep_on_exec_end_call: None,
+                    deadline,
+                    exec_end_calls: AtomicUsize::new(0),
+                }));
+
+            let resp = match execute_incremental(&schema, req).await {
+                Ok(mut stream) => {
+                    let resp = stream.next().await.expect("timeout response");
+                    assert!(stream.next().await.is_none());
+                    resp
+                }
+                Err(resp) => resp,
+            };
+            let case = format!("incremental={incremental} nested={nested}");
+            assert!(is_timeout_response(&resp), "{case}: {resp:?}");
+            assert!(!ran.load(Ordering::SeqCst), "{case}");
+            let expected = if nested {
+                vec![
+                    "req_start",
+                    "exec_start",
+                    "slow_start",
+                    "slow_cancel",
+                    "exec_cancel",
+                    "req_cancel",
+                ]
+            } else {
+                vec!["slow_start", "slow_cancel"]
+            };
+            assert_eq!(*events.lock().unwrap(), expected, "{case}");
+        }
+    }
 }

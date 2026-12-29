@@ -356,12 +356,13 @@ pub(crate) enum PublishCommitEvent {
     /// `run_initial` committed with pending follow-up work; `cancelled` is
     /// `Cancellation::is_cancelled()` sampled right before `out.emit_with`.
     InitialWithPending { cancelled: bool },
-    /// Follow-up unit(s) committed with zero timeouts and `!graph.has_next()`.
+    /// Follow-up unit(s) committed and `!graph.has_next()`. A unit of a record
+    /// they cancelled may have timed out in the same pass; it is ignored.
     FollowupLastPayload,
     /// Follow-up unit(s) committed with entries to emit while `graph.has_next()`;
     /// `cancelled` is `Cancellation::is_cancelled()` sampled right before `out.emit_with`.
     FollowupMorePayload { cancelled: bool },
-    /// A unit returned `UnitOutcome::TimedOut`, or cancellation was observed
+    /// A unit returned `UnitOutcome::TimedOut` or cancellation was observed,
     /// while pending work remains.
     Cancelled,
 }

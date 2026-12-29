@@ -1223,6 +1223,17 @@ pub(crate) enum UnitOutcome<T> {
     TimedOut,
 }
 
+impl<T> UnitOutcome<T> {
+    /// Apply `f` to a committed unit's result.
+    #[inline]
+    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> UnitOutcome<U> {
+        match self {
+            Self::Committed(done) => UnitOutcome::Committed(f(done)),
+            Self::TimedOut => UnitOutcome::TimedOut,
+        }
+    }
+}
+
 /// The initial result: the operation's root selection set.
 pub(crate) struct InitialDone<'a> {
     pub(crate) response: ExecutionResponse,

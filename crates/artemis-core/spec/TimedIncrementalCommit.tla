@@ -84,7 +84,7 @@ VARIABLES
     reqHook,            \* "Open" | "Ended" | "Cancelled"
     curExecHook,        \* "None" | "Open" | "Ended" | "Cancelled"
     curNestedExecHook,  \* "None" | "Open" | "Ended" | "Cancelled"
-    streamOutcome,      \* "Running" | "GotLast" | "GotReqTimeout" | "GotIncTimeout" | "Panicked"
+    streamOutcome,      \* "Running" | "GotLast" | "GotReqTimeout" | "GotIncTimeout" | "Dropped" | "Panicked"
     meta                \* Record of observation & invariant flags
 
 vars == <<
@@ -103,6 +103,7 @@ InitMeta == [
     execEndAfterCancel |-> FALSE,
     hasNextAfterDeadline |-> FALSE,
     lastFollowupAsync |-> FALSE,
+    deadSiblingTimedOut |-> FALSE,
     nestedSkippedInner |-> FALSE,
     initialAbortedAfterExecEnd |-> FALSE
 ]
@@ -123,7 +124,7 @@ TypeOK ==
     /\ reqHook \in {"Open", "Ended", "Cancelled"}
     /\ curExecHook \in {"None", "Open", "Ended", "Cancelled"}
     /\ curNestedExecHook \in {"None", "Open", "Ended", "Cancelled"}
-    /\ streamOutcome \in {"Running", "GotLast", "GotReqTimeout", "GotIncTimeout", "Panicked"}
+    /\ streamOutcome \in {"Running", "GotLast", "GotReqTimeout", "GotIncTimeout", "Dropped", "Panicked"}
     /\ meta \in [
         terminalExecEnded: BOOLEAN,
         sawInvalid: BOOLEAN,
@@ -131,6 +132,7 @@ TypeOK ==
         execEndAfterCancel: BOOLEAN,
         hasNextAfterDeadline: BOOLEAN,
         lastFollowupAsync: BOOLEAN,
+        deadSiblingTimedOut: BOOLEAN,
         nestedSkippedInner: BOOLEAN,
         initialAbortedAfterExecEnd: BOOLEAN
        ]
@@ -255,7 +257,8 @@ SingleExecUnitFinish ==
 
 \* ---------------------------------------------------------------------------
 \* Stage 2C: Nested `NextExecute::run`:
-\*   1. `commit.abort_if_cancelled(cancellation)` BEFORE opening inner `ExecuteHooksRange`.
+\*   1. `commit.abort_if_cancelled(cancellation)` BEFORE opening inner `ExecuteHooksRange`
+\*      (and, within one chain, before each layer after an `ExecuteAction::Continue`).
 \*   2. Inner `commit.settle_nested_guard`.
 \*   3. Outer `commit.settle_outer_guard`.
 \* ---------------------------------------------------------------------------
@@ -352,6 +355,24 @@ ExecEndPanics ==
     /\ UNCHANGED <<shape, hasExecHook, nestedExec, expired, commitPhase,
                    unitCommit, followupsLeft, curNestedExecHook, meta>>
 
+\* The publisher future is dropped while suspended: the client dropped the
+\* stream, or `IncrementalStream` saw its budget expire (`abort_timed_out`,
+\* `StreamTimeout.tla`). Only an unfinished unit (its body, a wrapper before or
+\* after `next.run`) and `out.emit_with` suspend, or the stream was never polled.
+\* Open hooks are cancelled by `Drop`; `publish` takes no transition. An outer
+\* wrapper still awaiting after its inner layer committed is cancelled here, so
+\* this is the one non-panic way the two layers can disagree.
+PublisherDropped ==
+    /\ step \in {"UnitEntry", "InUnit", "NestedEntered", "NestedSettled"}
+    /\ step' = "Done"
+    /\ cancelPhase' = "Cancelled"
+    /\ reqHook' = "Cancelled"
+    /\ curExecHook' = IF curExecHook = "Open" THEN "Cancelled" ELSE curExecHook
+    /\ curNestedExecHook' = IF curNestedExecHook = "Open" THEN "Cancelled" ELSE curNestedExecHook
+    /\ streamOutcome' = "Dropped"
+    /\ UNCHANGED <<shape, hasExecHook, nestedExec, expired, commitPhase,
+                   unitCommit, followupsLeft, meta>>
+
 \* ---------------------------------------------------------------------------
 \* Stage 3: `publish` decides emit vs commit vs abort via `PublishCommitTransition`.
 \* ---------------------------------------------------------------------------
@@ -390,16 +411,20 @@ PublishAfterInitial ==
 
 PublishAfterFollowup ==
     /\ step = "AfterFollowupUnit"
-    /\ \E fromNextCompletions \in BOOLEAN :
+    \* `deadSibling`: a unit whose record this one cancelled hit the deadline in the
+    \* same pass (`PassEnd::TimedOut`) or was still queued.
+    /\ \E fromNextCompletions \in BOOLEAN,
+          deadSibling \in (IF IsCancelledNow THEN BOOLEAN ELSE {FALSE}) :
         IF followupsLeft = 0
-        THEN \* Both `to_start` and loop-top after `NextCompletions` check `!graph.has_next()`
-             \* BEFORE cancellation -> `FollowupLastPayload` commits terminal cleanly!
+        THEN \* The pass's committed units are handled first, then `end_cancelled` checks
+             \* `!graph.has_next()` -> `FollowupLastPayload` commits terminal cleanly!
              LET r == PublishCommitTransition(commitPhase, "FollowupLastPayload")
              IN /\ commitPhase' = r.ph
                 /\ step' = "ResponseStreamSettle"
                 /\ meta' = [meta EXCEPT
                      !.sawInvalid = @ \/ (r.act /= "CommitTerminal"),
-                     !.lastFollowupAsync = fromNextCompletions
+                     !.lastFollowupAsync = fromNextCompletions,
+                     !.deadSiblingTimedOut = deadSibling
                    ]
                 /\ UNCHANGED <<cancelPhase, reqHook, streamOutcome>>
         ELSE \* `graph.has_next() == TRUE`: check cancellation BEFORE `out.emit_with(Payload)`!
@@ -462,6 +487,7 @@ Next ==
     \/ ClockExpires
     \/ Progress
     \/ ExecEndPanics
+    \/ PublisherDropped
     \/ Terminated
 
 Spec == Init /\ [][Next]_vars /\ WF_vars(Progress)
@@ -480,7 +506,7 @@ NoTerminalSplitBrain ==
     streamOutcome /= "Panicked" => ~(meta.terminalExecEnded /\ reqHook = "Cancelled")
 
 NoNestedExecSplitBrain ==
-    streamOutcome /= "Panicked" => ~(curNestedExecHook = "Ended" /\ curExecHook = "Cancelled")
+    streamOutcome \notin {"Panicked", "Dropped"} => ~(curNestedExecHook = "Ended" /\ curExecHook = "Cancelled")
 
 NoTimeoutAfterTerminalExecEnd ==
     meta.terminalExecEnded => streamOutcome \notin {"GotReqTimeout", "GotIncTimeout"}
@@ -508,6 +534,14 @@ CompletedPairsWithEndHooks ==
         /\ cancelPhase = "Disarmed"
         /\ (hasExecHook => curExecHook = "Ended")
         /\ (nestedExec => curNestedExecHook = "Ended")
+
+DroppedPairsWithCancelHooks ==
+    streamOutcome = "Dropped" =>
+        /\ step = "Done"
+        /\ commitPhase \in {"BeforeInitial", "Streaming"}
+        /\ cancelPhase = "Cancelled"
+        /\ reqHook = "Cancelled"
+        /\ ~meta.terminalExecEnded
 
 PanicEndsCancelled ==
     streamOutcome = "Panicked" =>
@@ -577,6 +611,17 @@ ProbeIntermediateFollowupAbortedBeforeEmit ==
 
 ProbeMultiTwoCompleteOk ==
     ~(step = "Done" /\ shape = "MultiTwoFollowups" /\ streamOutcome = "GotLast" /\ reqHook = "Ended")
+
+ProbeLastFollowupCommitDespiteDeadSiblingTimeout ==
+    ~(step = "Done" /\ streamOutcome = "GotLast" /\ meta.deadSiblingTimedOut /\ reqHook = "Ended")
+
+ProbeDroppedWhileOuterWrapperPending ==
+    ~(step = "Done" /\ streamOutcome = "Dropped"
+      /\ curNestedExecHook = "Ended" /\ curExecHook = "Cancelled" /\ reqHook = "Cancelled")
+
+ProbeDroppedBetweenPayloads ==
+    ~(step = "Done" /\ streamOutcome = "Dropped" /\ commitPhase = "Streaming"
+      /\ curExecHook = "Ended" /\ reqHook = "Cancelled")
 
 ProbePanicInExecEnd ==
     ~(step = "Done" /\ streamOutcome = "Panicked" /\ reqHook = "Cancelled" /\ cancelPhase = "Cancelled")

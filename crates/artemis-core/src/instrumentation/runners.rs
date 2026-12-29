@@ -839,6 +839,15 @@ where
                     );
                 }
             }
+            // `wrap_execute` may have crossed the deadline: start neither the
+            // next layer nor the base.
+            if commit.abort_if_cancelled(cancellation) {
+                return commit.settle_outer_guard(
+                    cancellation,
+                    guard,
+                    crate::executor::ExecuteOutcome::TimedOut,
+                );
+            }
             i = next_slot_with_phase(
                 instrumentations,
                 states,

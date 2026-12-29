@@ -358,6 +358,12 @@ impl<'a> NextExecute<'a> {
                         return commit.settle_nested_guard(cancellation, guard, resp);
                     }
                 }
+                // `wrap_execute` may have crossed the deadline: start neither
+                // the next layer nor the base.
+                if commit.abort_if_cancelled(cancellation) {
+                    drop(guard);
+                    return crate::timeout::request_timeout_response();
+                }
                 i = next_slot_with_phase(
                     instrumentations,
                     states,
