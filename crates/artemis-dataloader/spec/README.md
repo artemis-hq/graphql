@@ -12,7 +12,7 @@ unit test that pins them, or the tests that cover the behaviour.
 | `BatchWaiters.tla` | a batch from queued to settled; each future's entry in the batch's waiter list | `batch_transition` (`BatchNext`, `BatchFx`), `waiter_transition` (`WaiterNext`, `WaiterFx`) | regression tests in `tests/suite/implicit_states.rs` |
 | `WakerDrop.tla` | a waker displaced from the waiter list: re-entrant locking when its drop frees another future on the batch | none (lock discipline of `Waiter::park` and `Batch::unregister`) | `dropping_a_displaced_waker_may_reenter_the_batch` in `tests/suite/implicit_states.rs` |
 | `ChunkedDispatch.tla` | chunked `dispatch_chunked()` storage mode (`Unified` vs `Chunked` vs `Settled`) and prefix flush across chunk groups | `chunk_dispatch_transition` (`ChunkDispatchNext`, `ChunkDispatchFx`) | regression tests in `tests/suite/implicit_states.rs` |
-| `LoadManyFuture.tla` | single-enum lifecycle of `LoadManyFuture` (`LoadManyState`) and `LoadManyOrderedFuture` (`LoadManyOrderedState`), including cached errors and `aborted()` unwinds | single-enum state (`Ready`, pending variants, `Completed`) in `src/slot.rs` | regression tests in `tests/suite/implicit_states.rs` |
+| `LoadManyFuture.tla` | single-enum lifecycle of `LoadFuture` (`LoadFutureInner`), `LoadManyFuture` (`LoadManyState`), and `LoadManyOrderedFuture` (`LoadManyOrderedState`), including cached errors, `aborted()` unwinds, and move-out-before-drain user-panic settlement unwinds | single-enum state (`Ready`, pending variants, `Completed`) + move-out settlement in `src/slot.rs` | regression tests in `tests/suite/implicit_states.rs` |
 | `WaveDispatch.tla` | chained / re-entrant wave-driver loop shared by `DataLoader::dispatch` (`LoaderWaves`) and `LoaderRegistry::dispatch_all` (`DispatchAllFuture` + `ActiveDispatches`) | `wave_transition` (`WaveTransition`) | regression tests in `tests/suite/implicit_states.rs` |
 | `PendingQueue.tla` | `LoaderState` pending queue (`PendingQueue::{Empty, Open}` + `PendingTx` rollback guard) across cached, uncached-dedup, and uncached-no-dedup modes and unwinds | `pending_queue_transition` (`PendingQueueTransition`) | regression tests in `tests/suite/implicit_states.rs` |
 | `RunDriver.tla` | standalone `run_with_dispatch` concurrent wave driver (`RunStorage` + `poll_run_with_dispatch`) shared by `DataLoader::run_with_dispatch` and `LoaderRegistry::run_with_dispatch` | `run_driver_transition` (`RunDriverTransition`) | `run_driver_transition_invariants_and_zero_dead_rows` in `src/lifecycle.rs` + hostile-sequence tests in `src/join.rs` and `tests/suite/implicit_states.rs` |
@@ -53,9 +53,18 @@ unlocking and must violate `NoSelfDeadlock`; run it with
 Group 1 = chunks 3..5) with every combination of `Ok`, `Err`, `Pending`,
 `Panic`, and cancellation.
 
-`LoadManyFuture.tla` covers constructing and polling `LoadManyFuture` and
-`LoadManyOrderedFuture` across cached hits, misses, cached errors, and
-`FastOutcome::Aborted` unwinds. Regression tests for the historical batch,
+`LoadManyFuture.tla` covers constructing and polling `LoadFuture`,
+`LoadManyFuture`, and `LoadManyOrderedFuture` across cached hits, misses,
+cached errors, waiter parking, `FastOutcome::Aborted` unwinds, caught user
+panics during settlement (`V::clone`, `E::clone`, `K::hash`, `K::eq`,
+`Waker::drop`), and re-polls after completion. `poll` is split at every point
+where user code can unwind, so the order move out → settle waiter → read is
+checked (`UserCodeRunsAfterMoveOut`), as is `Multi` draining some siblings and
+putting the rest back. `LoadManyFuturePlantDrainInPlace.cfg` drains before
+moving out and must violate `UserPanicMarksCompleted`, `PendingHasEntries` and
+`UserCodeRunsAfterMoveOut`; run it from `spec/` with
+`npx --yes tla@0.0.15 -continue -config LoadManyFuturePlantDrainInPlace.cfg LoadManyFuture.tla`.
+Regression tests for the historical batch,
 waiter, chunked-dispatch, and load-many violations are in
 `tests/suite/implicit_states.rs`.
 
@@ -124,7 +133,7 @@ done
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all nine in
 `KeyCache.cfg`, all fifteen in `BatchWaiters.cfg`, all four in
-`WakerDrop.cfg`, all seven in `ChunkedDispatch.cfg`, all four in `LoadManyFuture.cfg`, all seven in
+`WakerDrop.cfg`, all seven in `ChunkedDispatch.cfg`, all nine in `LoadManyFuture.cfg`, all seven in
 `WaveDispatch.cfg`, all eight in `PendingQueue.cfg`, and all sixteen in `RunDriver.cfg` must appear). Any
 other name in the list is a bug in the code or in the model; drop the `grep` to
 see its trace. Specs whose `.cfg` has a `PROPERTIES` section (for example
@@ -170,9 +179,10 @@ see its trace. Specs whose `.cfg` has a `PROPERTIES` section (for example
 
 `LoadManyFuture.tla`:
 
-- `LoadManyState`, `LoadManyOrderedState`, `LoadFuture::poll_outcome`,
-  `load_many_cached_warm`, `load_many_ordered_cached_cold`, or
-  `load_many_ordered_cached_warm` change.
+- `LoadFutureInner`, `LoadManyState`, `LoadManyOrderedState`,
+  `LoadFuture::poll_outcome`, `poll_single_batch_slow`, `settle_many_*`,
+  `settle_ordered_*`, `load_many_cached_warm`,
+  `load_many_ordered_cached_cold`, or `load_many_ordered_cached_warm` change.
 
 `WaveDispatch.tla`:
 
@@ -220,9 +230,12 @@ see its trace. Specs whose `.cfg` has a `PROPERTIES` section (for example
   1,211 distinct states, depth 13), abstracting `CHUNK_GROUP_SIZE = 4`. It does
   not model panics inside user `Hash`/`Eq`/`Clone` during `scatter_chunk_group_into`
   or `extract_batch_values`.
-- `LoadManyFuture.tla`: 2 keys (19 distinct states, depth 4), abstracting the
-  specific single-batch vs multi-batch storage variants into a single `Pending`
-  state; waiter registration details are covered by `BatchWaiters.tla`.
+- `LoadManyFuture.tla`: 2 keys (80 distinct states, depth 8), abstracting the
+  `Pending` variants into `single` and `multi` storage. One `hasWaiter` flag
+  stands for every waiter the future holds; waiter registration details
+  (including `Waker::clone` panics while a single-batch future parks in place)
+  are covered by `BatchWaiters.tla`. Batch readiness is a free choice, so
+  wakeups are not modeled.
 - `WaveDispatch.tla`: abstracts `INLINE_JOIN_CAP = 4` to spill at `MaxWaves`
   (`MaxWaves = 3`, `MaxEmptyStalls = 1`, `MaxChainedKeys = 2`,
   `MaxLoopSteps = 4`: 871 distinct states, depth 27; also checked at

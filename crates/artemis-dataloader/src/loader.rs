@@ -2326,7 +2326,6 @@ enum OrderedAcc<V, E> {
     },
     Multi {
         entries: Vec<OrderedEntry<V, E>>,
-        remaining: usize,
     },
 }
 
@@ -2429,10 +2428,7 @@ impl<V, E> OrderedAcc<V, E> {
                         Arc::clone(batch),
                         slot_idx,
                     )));
-                    *self = Self::Multi {
-                        entries,
-                        remaining: count + 1,
-                    };
+                    *self = Self::Multi { entries };
                 }
             }
             Self::SingleSlots {
@@ -2444,8 +2440,7 @@ impl<V, E> OrderedAcc<V, E> {
                 } else {
                     let old_batch = Arc::clone(existing_batch);
                     let old_slots = std::mem::take(slots);
-                    let remaining = old_slots.len() + 1;
-                    let mut multi = Vec::with_capacity(remaining);
+                    let mut multi = Vec::with_capacity(old_slots.len() + 1);
                     for idx in old_slots {
                         multi.push(OrderedEntry::Pending(LoadFuture::pending(
                             Arc::clone(&old_batch),
@@ -2456,10 +2451,7 @@ impl<V, E> OrderedAcc<V, E> {
                         Arc::clone(batch),
                         slot_idx,
                     )));
-                    *self = Self::Multi {
-                        entries: multi,
-                        remaining,
-                    };
+                    *self = Self::Multi { entries: multi };
                 }
             }
             Self::SingleIndexed {
@@ -2472,12 +2464,10 @@ impl<V, E> OrderedAcc<V, E> {
                     let old_batch = Arc::clone(existing_batch);
                     let old_entries = std::mem::take(entries);
                     let mut multi = Vec::with_capacity(old_entries.len() + 1);
-                    let mut remaining = 1usize;
                     for slot in old_entries {
                         match slot {
                             OrderedSlot::Ready(v) => multi.push(OrderedEntry::Ready(v)),
                             OrderedSlot::Slot(idx) => {
-                                remaining += 1;
                                 multi.push(OrderedEntry::Pending(LoadFuture::pending(
                                     Arc::clone(&old_batch),
                                     idx,
@@ -2489,14 +2479,10 @@ impl<V, E> OrderedAcc<V, E> {
                         Arc::clone(batch),
                         slot_idx,
                     )));
-                    *self = Self::Multi {
-                        entries: multi,
-                        remaining,
-                    };
+                    *self = Self::Multi { entries: multi };
                 }
             }
-            Self::Multi { entries, remaining } => {
-                *remaining += 1;
+            Self::Multi { entries } => {
                 entries.push(OrderedEntry::Pending(LoadFuture::pending(
                     Arc::clone(batch),
                     slot_idx,
@@ -2528,9 +2514,7 @@ impl<V, E> OrderedAcc<V, E> {
                 entries,
                 waiter: SlotWaiter::UNREGISTERED,
             },
-            Self::Multi { entries, remaining } => {
-                LoadManyOrderedState::Multi { entries, remaining }
-            }
+            Self::Multi { entries } => LoadManyOrderedState::Multi { entries },
         }
     }
 }
