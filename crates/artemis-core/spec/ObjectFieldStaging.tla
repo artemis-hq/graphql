@@ -11,7 +11,8 @@
 \*     `HybridQueuePhase`, `HybridQueueEvent`, `HybridQueueAction`,
 \*     `hybrid_queue_transition`, `HybridCustomQueue`,
 \*     `HybridExecPhase`, `HybridExecEvent`, `HybridExecAction`,
-\*     `hybrid_exec_transition`, `HybridPhase1`, `Phase1Errors` (with `Drop` flush),
+\*     `hybrid_exec_transition`, `phase2_checks_cancellation`, `HybridPhase1`, `HybridPhase2`,
+\*     `Phase1Errors` (with `Drop` flush),
 \*     `HybridStep`, `PendingListDetached`, `fill_pending_slots`,
 \*     `finalize_pending_futures`, `finalize_pending_object_results`,
 \*     `execute_compiled_fields_borrowed`, `execute_compiled_fields_borrowed_parallel_raw`,
@@ -25,7 +26,8 @@
 \*   - `src/executor/stream_items.rs`:
 \*     `complete_stream_items_inner`, `delegate_field_step`
 \*
-\* Transition tables pinned row-for-row by Rust unit tests in `executor::fields::tests`:
+\* Transition tables pinned row-for-row by Rust unit tests in
+\* `executor::fields::staging_state_tests`:
 \*   - `PendingFieldsTransition(p, ev)` <-> `pending_fields_transition` (8/8 pairs)
 \*   - `HybridQueueTransition(p, ev)`   <-> `hybrid_queue_transition`   (30/30 pairs)
 \*   - `HybridExecTransition(p, ev)`    <-> `hybrid_exec_transition`    (35/35 pairs)
@@ -115,11 +117,12 @@ VARIABLES
     queueCompactRem,    \* 0..MaxFields (remaining compact entries in HybridCustomQueue)
     queueDetIdx,        \* -1 | 0..(MaxFields-1) (field index owning unboxed detached payload in queue)
     hasDiscardedSlot,   \* BOOLEAN (at least one pending field reserved ResultSlot::Discarded)
-    pushedAfterBubble,  \* BOOLEAN (witness: pushed map entry while objState = "Bubbled")
+    mapLen,             \* 0..MaxFields (entries held by the object map; 0 once dropped)
     oobSlotWrite,       \* BOOLEAN (witness: wrote ResultSlot::Discarded or wrote while Bubbled)
     cancelled,          \* BOOLEAN (ctx.is_cancelled())
     cancelledFrom,      \* "None" | "Phase1" | "Phase2" | "Finalizing"
-    workWhileCancel,    \* BOOLEAN (witness: executed field while cancelled = TRUE)
+    fieldsRun,          \* 0..(2 * MaxFields) (fields that ran a resolver, coercer, or child selection)
+    runAtCancel,        \* 0..(2 * MaxFields) (`fieldsRun` when cancellation latched)
     invalidTrans,       \* BOOLEAN (witness: any pure transition table returned "Invalid")
     producedErrs,       \* 0..MaxFields
     bufferedErrs,       \* 0..MaxFields (inside Phase1Errors, flushed on Drop/abort)
@@ -128,9 +131,13 @@ VARIABLES
 vars == <<
     site, layout, execPhase, idx, objState, pendingPhase, pendingOwnedCount,
     queuePhase, queueCompactRem, queueDetIdx, hasDiscardedSlot,
-    pushedAfterBubble, oobSlotWrite, cancelled, cancelledFrom, workWhileCancel,
+    mapLen, oobSlotWrite, cancelled, cancelledFrom, fieldsRun, runAtCancel,
     invalidTrans, producedErrs, bufferedErrs, emittedErrs
 >>
+
+\* `ObjectResult` / `ObjectEntries` `push_value` and `reserve_slot`: both append
+\* one map entry while Building and are no-ops once Bubbled.
+MapPush(obj, len) == IF obj = "Building" THEN len + 1 ELSE len
 
 IsCustom(lay, i) ==
     \/ (lay = "CustomDefault" /\ i = 0)
@@ -151,11 +158,12 @@ Init ==
     /\ queueCompactRem = 0
     /\ queueDetIdx = -1
     /\ hasDiscardedSlot = FALSE
-    /\ pushedAfterBubble = FALSE
+    /\ mapLen = 0
     /\ oobSlotWrite = FALSE
     /\ cancelled = FALSE
     /\ cancelledFrom = "None"
-    /\ workWhileCancel = FALSE
+    /\ fieldsRun = 0
+    /\ runAtCancel = 0
     /\ invalidTrans = FALSE
     /\ producedErrs = 0
     /\ bufferedErrs = 0
@@ -166,10 +174,11 @@ TriggerCancel ==
     /\ execPhase \in {"Phase1", "Phase2", "Finalizing"}
     /\ ~cancelled
     /\ cancelled' = TRUE
+    /\ runAtCancel' = fieldsRun
     /\ UNCHANGED <<
         site, layout, execPhase, idx, objState, pendingPhase, pendingOwnedCount,
         queuePhase, queueCompactRem, queueDetIdx, hasDiscardedSlot,
-        pushedAfterBubble, oobSlotWrite, cancelledFrom, workWhileCancel,
+        mapLen, oobSlotWrite, cancelledFrom, fieldsRun,
         invalidTrans, producedErrs, bufferedErrs, emittedErrs
        >>
 
@@ -185,30 +194,33 @@ BorrowedStep(outcome) ==
          /\ execPhase' = "Cancelled"
          /\ cancelledFrom' = "Phase2"
          /\ UNCHANGED <<idx, objState, pendingPhase, pendingOwnedCount,
-                        hasDiscardedSlot, pushedAfterBubble, workWhileCancel>>
+                        hasDiscardedSlot, mapLen, fieldsRun, runAtCancel>>
        ELSE
          /\ idx' = idx + 1
-         /\ workWhileCancel' = (workWhileCancel \/ cancelled)
+         /\ fieldsRun' = fieldsRun + 1
          /\ IF outcome = "ReadyOk" THEN
-              \* ObjectResult::push_value is a no-op when Bubbled
+              /\ mapLen' = MapPush(objState, mapLen)
               /\ UNCHANGED <<objState, pendingPhase, pendingOwnedCount,
-                             hasDiscardedSlot, pushedAfterBubble>>
+                             hasDiscardedSlot>>
             ELSE IF outcome = "ReadyBubble" THEN
               /\ objState' = "Bubbled"
-              /\ UNCHANGED <<pendingPhase, pendingOwnedCount, hasDiscardedSlot, pushedAfterBubble>>
+              /\ mapLen' = 0
+              /\ UNCHANGED <<pendingPhase, pendingOwnedCount, hasDiscardedSlot>>
             ELSE IF outcome = "PendingDetached" THEN
               /\ LET tr == PendingFieldsTransition(pendingPhase, "PushDetached") IN
                  /\ pendingPhase' = tr[1]
                  /\ pendingOwnedCount' = pendingOwnedCount + 1
                  /\ hasDiscardedSlot' = (hasDiscardedSlot \/ objState = "Bubbled")
-              /\ UNCHANGED <<objState, pushedAfterBubble>>
+              /\ mapLen' = MapPush(objState, mapLen)
+              /\ UNCHANGED objState
             ELSE \* PendingFuture
               /\ LET tr == PendingFieldsTransition(pendingPhase, "PushFuture") IN
                  /\ pendingPhase' = tr[1]
                  /\ pendingOwnedCount' = pendingOwnedCount + 1
                  /\ hasDiscardedSlot' = (hasDiscardedSlot \/ objState = "Bubbled")
-              /\ UNCHANGED <<objState, pushedAfterBubble>>
-         /\ UNCHANGED <<execPhase, cancelledFrom>>
+              /\ mapLen' = MapPush(objState, mapLen)
+              /\ UNCHANGED objState
+         /\ UNCHANGED <<execPhase, cancelledFrom, runAtCancel>>
     /\ UNCHANGED <<site, layout, queuePhase, queueCompactRem, queueDetIdx,
                    oobSlotWrite, cancelled, invalidTrans,
                    producedErrs, bufferedErrs, emittedErrs>>
@@ -220,8 +232,8 @@ BorrowedFinishScan ==
     /\ execPhase' = IF pendingPhase = "None" THEN "Done" ELSE "Finalizing"
     /\ UNCHANGED <<site, layout, idx, objState, pendingPhase, pendingOwnedCount,
                    queuePhase, queueCompactRem, queueDetIdx, hasDiscardedSlot,
-                   pushedAfterBubble, oobSlotWrite, cancelled, cancelledFrom,
-                   workWhileCancel, invalidTrans, producedErrs, bufferedErrs, emittedErrs>>
+                   mapLen, oobSlotWrite, cancelled, cancelledFrom,
+                   fieldsRun, runAtCancel, invalidTrans, producedErrs, bufferedErrs, emittedErrs>>
 
 \* ===========================================================================
 \* Site 2: hybrid_owned (`execute_compiled_fields_hybrid_phase1` -> Phase 2 ->
@@ -235,7 +247,7 @@ HybridPhase1Step(outcome, hasErr) ==
     /\ IF ~IsCustom(layout, idx) THEN
          /\ idx' = idx + 1
          /\ UNCHANGED <<execPhase, objState, queuePhase, queueCompactRem, queueDetIdx,
-                        cancelledFrom, workWhileCancel, invalidTrans,
+                        cancelledFrom, fieldsRun, runAtCancel, invalidTrans,
                         producedErrs, bufferedErrs, emittedErrs>>
        ELSE IF cancelled THEN
          /\ LET etr == HybridExecTransition(execPhase, "Cancel") IN
@@ -248,12 +260,12 @@ HybridPhase1Step(outcome, hasErr) ==
          /\ queuePhase' = "Empty"
          /\ queueCompactRem' = 0
          /\ queueDetIdx' = -1
-         /\ UNCHANGED <<idx, objState, workWhileCancel, producedErrs>>
+         /\ UNCHANGED <<idx, objState, fieldsRun, runAtCancel, producedErrs>>
        ELSE
          /\ LET etr == HybridExecTransition(execPhase, "Phase1FieldDone") IN
             /\ execPhase' = etr[1]
             /\ idx' = idx + 1
-            /\ workWhileCancel' = (workWhileCancel \/ cancelled)
+            /\ fieldsRun' = fieldsRun + 1
             /\ IF hasErr THEN
                  /\ producedErrs' = producedErrs + 1
                  /\ bufferedErrs' = bufferedErrs + 1
@@ -283,9 +295,9 @@ HybridPhase1Step(outcome, hasErr) ==
                  /\ queueCompactRem' = queueCompactRem + 1
                  /\ UNCHANGED queueDetIdx
                  /\ objState' = IF outcome = "ReadyBubble" THEN "Bubbled" ELSE objState
-            /\ UNCHANGED <<cancelledFrom, emittedErrs>>
+            /\ UNCHANGED <<cancelledFrom, runAtCancel, emittedErrs>>
     /\ UNCHANGED <<site, layout, pendingPhase, pendingOwnedCount, hasDiscardedSlot,
-                   pushedAfterBubble, oobSlotWrite, cancelled>>
+                   mapLen, oobSlotWrite, cancelled>>
 
 HybridPhase1ToPhase2 ==
     /\ site = "hybrid_owned"
@@ -297,15 +309,20 @@ HybridPhase1ToPhase2 ==
        /\ idx' = 0
     /\ UNCHANGED <<site, layout, objState, pendingPhase, pendingOwnedCount,
                    queuePhase, queueCompactRem, queueDetIdx, hasDiscardedSlot,
-                   pushedAfterBubble, oobSlotWrite, cancelled, cancelledFrom,
-                   workWhileCancel, producedErrs, bufferedErrs, emittedErrs>>
+                   mapLen, oobSlotWrite, cancelled, cancelledFrom,
+                   fieldsRun, runAtCancel, producedErrs, bufferedErrs, emittedErrs>>
+
+\* `phase2_checks_cancellation`: observe cancellation once on entry, then before
+\* every field that can run user code (custom scalar coercer) or a child selection.
+\* Taking a staged outcome or moving a built-in leaf runs neither.
+Phase2Checks(runsCode) == idx = 0 \/ runsCode
 
 HybridPhase2CustomStep(isPendingFuture) ==
     /\ site = "hybrid_owned"
     /\ execPhase = "Phase2"
     /\ idx < MaxFields
     /\ IsCustom(layout, idx)
-    /\ IF cancelled THEN
+    /\ IF cancelled /\ Phase2Checks(FALSE) THEN
          /\ LET etr == HybridExecTransition(execPhase, "Cancel") IN
             /\ execPhase' = etr[1]
             /\ invalidTrans' = (invalidTrans \/ etr[2] = "Invalid")
@@ -317,7 +334,7 @@ HybridPhase2CustomStep(isPendingFuture) ==
          /\ queueCompactRem' = 0
          /\ queueDetIdx' = -1
          /\ UNCHANGED <<idx, pendingPhase, pendingOwnedCount, hasDiscardedSlot,
-                        workWhileCancel>>
+                        mapLen, fieldsRun, runAtCancel>>
        ELSE
          /\ LET etr == HybridExecTransition(execPhase, "Phase2FieldDone")
                 isDet == (queueDetIdx = idx)
@@ -333,7 +350,6 @@ HybridPhase2CustomStep(isPendingFuture) ==
             /\ queuePhase' = qtr[1]
             /\ invalidTrans' = (invalidTrans \/ etr[2] = "Invalid" \/ qtr[2] = "Invalid")
             /\ idx' = idx + 1
-            /\ workWhileCancel' = (workWhileCancel \/ cancelled)
             /\ IF bufferedErrs > 0 THEN
                  /\ emittedErrs' = emittedErrs + 1
                  /\ bufferedErrs' = bufferedErrs - 1
@@ -356,16 +372,17 @@ HybridPhase2CustomStep(isPendingFuture) ==
                       /\ hasDiscardedSlot' = (hasDiscardedSlot \/ objState = "Bubbled")
                     ELSE
                       /\ UNCHANGED <<pendingPhase, pendingOwnedCount, hasDiscardedSlot>>
-            /\ UNCHANGED cancelledFrom
-    /\ UNCHANGED <<site, layout, objState, pushedAfterBubble, oobSlotWrite,
+            /\ mapLen' = MapPush(objState, mapLen)
+            /\ UNCHANGED <<cancelledFrom, fieldsRun, runAtCancel>>
+    /\ UNCHANGED <<site, layout, objState, oobSlotWrite,
                    cancelled, producedErrs>>
 
-HybridPhase2DefaultStep(outcome) ==
+HybridPhase2DefaultStep(outcome, runsCode) ==
     /\ site = "hybrid_owned"
     /\ execPhase = "Phase2"
     /\ idx < MaxFields
     /\ ~IsCustom(layout, idx)
-    /\ IF cancelled THEN
+    /\ IF cancelled /\ Phase2Checks(runsCode) THEN
          /\ LET etr == HybridExecTransition(execPhase, "Cancel") IN
             /\ execPhase' = etr[1]
             /\ invalidTrans' = (invalidTrans \/ etr[2] = "Invalid")
@@ -377,27 +394,30 @@ HybridPhase2DefaultStep(outcome) ==
          /\ queueCompactRem' = 0
          /\ queueDetIdx' = -1
          /\ UNCHANGED <<idx, objState, pendingPhase, pendingOwnedCount,
-                        hasDiscardedSlot, workWhileCancel>>
+                        hasDiscardedSlot, mapLen, fieldsRun, runAtCancel>>
        ELSE
          /\ LET etr == HybridExecTransition(execPhase, "Phase2FieldDone") IN
             /\ execPhase' = etr[1]
             /\ invalidTrans' = (invalidTrans \/ etr[2] = "Invalid")
             /\ idx' = idx + 1
-            /\ workWhileCancel' = (workWhileCancel \/ cancelled)
+            /\ fieldsRun' = IF runsCode THEN fieldsRun + 1 ELSE fieldsRun
             /\ IF outcome = "ReadyBubble" THEN
                  /\ objState' = "Bubbled"
+                 /\ mapLen' = 0
                  /\ UNCHANGED <<pendingPhase, pendingOwnedCount, hasDiscardedSlot>>
                ELSE IF outcome = "PendingFuture" THEN
                  /\ LET ptr == PendingFieldsTransition(pendingPhase, "PushFuture") IN
                     /\ pendingPhase' = ptr[1]
                     /\ pendingOwnedCount' = pendingOwnedCount + 1
                     /\ hasDiscardedSlot' = (hasDiscardedSlot \/ objState = "Bubbled")
+                 /\ mapLen' = MapPush(objState, mapLen)
                  /\ UNCHANGED objState
                ELSE
+                 /\ mapLen' = MapPush(objState, mapLen)
                  /\ UNCHANGED <<objState, pendingPhase, pendingOwnedCount, hasDiscardedSlot>>
-            /\ UNCHANGED <<queuePhase, queueCompactRem, queueDetIdx, cancelledFrom,
+            /\ UNCHANGED <<queuePhase, queueCompactRem, queueDetIdx, cancelledFrom, runAtCancel,
                            bufferedErrs, emittedErrs>>
-    /\ UNCHANGED <<site, layout, pushedAfterBubble, oobSlotWrite, cancelled, producedErrs>>
+    /\ UNCHANGED <<site, layout, oobSlotWrite, cancelled, producedErrs>>
 
 \* Hostile unwind during Phase 2: Phase1Errors::Drop flushes all buffered errors!
 HybridPhase2Unwind ==
@@ -412,8 +432,8 @@ HybridPhase2Unwind ==
     /\ queueCompactRem' = 0
     /\ queueDetIdx' = -1
     /\ UNCHANGED <<site, layout, idx, objState, pendingPhase, pendingOwnedCount,
-                   hasDiscardedSlot, pushedAfterBubble, oobSlotWrite, cancelled,
-                   cancelledFrom, workWhileCancel, invalidTrans, producedErrs>>
+                   hasDiscardedSlot, mapLen, oobSlotWrite, cancelled,
+                   cancelledFrom, fieldsRun, runAtCancel, invalidTrans, producedErrs>>
 
 HybridPhase2Finish ==
     /\ site = "hybrid_owned"
@@ -426,8 +446,8 @@ HybridPhase2Finish ==
        /\ invalidTrans' = (invalidTrans \/ etr[2] = "Invalid")
     /\ UNCHANGED <<site, layout, idx, objState, pendingPhase, pendingOwnedCount,
                    queuePhase, queueCompactRem, queueDetIdx, hasDiscardedSlot,
-                   pushedAfterBubble, oobSlotWrite, cancelled, cancelledFrom,
-                   workWhileCancel, producedErrs, bufferedErrs, emittedErrs>>
+                   mapLen, oobSlotWrite, cancelled, cancelledFrom,
+                   fieldsRun, runAtCancel, producedErrs, bufferedErrs, emittedErrs>>
 
 \* ---- Finalization (`finalize_pending_object_results` / `fill_pending_slots`)
 \* ObjectResult::set_slot only writes when (Building, Active); Discarded or
@@ -443,7 +463,7 @@ FinalizeSettle(pendingBubbled) ==
               /\ execPhase' = "Cancelled"
               /\ UNCHANGED invalidTrans
          /\ cancelledFrom' = "Finalizing"
-         /\ UNCHANGED <<objState, oobSlotWrite>>
+         /\ UNCHANGED <<objState, mapLen, oobSlotWrite>>
        ELSE
          /\ IF site = "hybrid_owned" THEN
               LET etr == HybridExecTransition(execPhase, "PendingSettled") IN
@@ -454,10 +474,11 @@ FinalizeSettle(pendingBubbled) ==
               /\ UNCHANGED invalidTrans
          /\ cancelledFrom' = cancelledFrom
          /\ objState' = IF pendingBubbled THEN "Bubbled" ELSE objState
+         /\ mapLen' = IF pendingBubbled THEN 0 ELSE mapLen
          /\ oobSlotWrite' = (oobSlotWrite \/ (objState = "Building" /\ hasDiscardedSlot))
     /\ UNCHANGED <<site, layout, idx, pendingPhase, pendingOwnedCount,
                    queuePhase, queueCompactRem, queueDetIdx, hasDiscardedSlot,
-                   pushedAfterBubble, cancelled, workWhileCancel,
+                   cancelled, fieldsRun, runAtCancel,
                    producedErrs, bufferedErrs, emittedErrs>>
 
 Terminated ==
@@ -479,9 +500,11 @@ Next ==
     \/ HybridPhase1ToPhase2
     \/ HybridPhase2CustomStep(FALSE)
     \/ HybridPhase2CustomStep(TRUE)
-    \/ HybridPhase2DefaultStep("ReadyOk")
-    \/ HybridPhase2DefaultStep("ReadyBubble")
-    \/ HybridPhase2DefaultStep("PendingFuture")
+    \/ HybridPhase2DefaultStep("ReadyOk", FALSE)
+    \/ HybridPhase2DefaultStep("ReadyOk", TRUE)
+    \/ HybridPhase2DefaultStep("ReadyBubble", FALSE)
+    \/ HybridPhase2DefaultStep("ReadyBubble", TRUE)
+    \/ HybridPhase2DefaultStep("PendingFuture", TRUE)
     \/ HybridPhase2Unwind
     \/ HybridPhase2Finish
     \/ FinalizeSettle(FALSE)
@@ -505,11 +528,12 @@ TypeOK ==
     /\ queueCompactRem \in 0..MaxFields
     /\ queueDetIdx \in -1..(MaxFields - 1)
     /\ hasDiscardedSlot \in BOOLEAN
-    /\ pushedAfterBubble \in BOOLEAN
+    /\ mapLen \in 0..MaxFields
     /\ oobSlotWrite \in BOOLEAN
     /\ cancelled \in BOOLEAN
     /\ cancelledFrom \in {"None", "Phase1", "Phase2", "Finalizing"}
-    /\ workWhileCancel \in BOOLEAN
+    /\ fieldsRun \in 0..(2 * MaxFields)
+    /\ runAtCancel \in 0..(2 * MaxFields)
     /\ invalidTrans \in BOOLEAN
     /\ producedErrs \in 0..MaxFields
     /\ bufferedErrs \in 0..MaxFields
@@ -518,8 +542,9 @@ TypeOK ==
 \* Every pure transition table invocation is valid.
 NoInvalidTransition == ~invalidTrans
 
-\* OFS-1: No field executes once cooperative cancellation is observed.
-NoPhase2WorkWhenCancelled == ~workWhileCancel
+\* OFS-1: No resolver, coercer, or child selection runs once cooperative
+\* cancellation has latched: their count stays frozen at its value at that point.
+NoPhase2WorkWhenCancelled == cancelled => fieldsRun = runAtCancel
 
 \* OFS-2: On every terminal state (Done, Cancelled, Unwound), all Phase-1 errors
 \* have been flushed to ctx.errors (zero lost errors, zero remaining buffered).
@@ -534,8 +559,16 @@ DiscardedOnlyWhenBubbled ==
     /\ (hasDiscardedSlot => objState = "Bubbled")
     /\ ~oobSlotWrite
 
-\* OFS-4: Once ObjectResult transitions to Bubbled, no entries are pushed.
-NoMapPushAfterBubble == ~pushedAfterBubble
+\* OFS-4: Once ObjectResult transitions to Bubbled its map is dropped and no entry
+\* is pushed again.
+NoMapPushAfterBubble == (objState = "Bubbled") => (mapLen = 0)
+
+\* While Building, every scanned field owns exactly one map entry, so the slot
+\* reserved for field `i` is entry `i`.
+MapLenMatchesScan ==
+    objState = "Building" =>
+        /\ (execPhase = "Phase1" => mapLen = 0)
+        /\ (execPhase \in {"Phase2", "Finalizing", "Done"} => mapLen = idx)
 
 \* Structural alignment: PendingObjectFields phase matches owned pending count.
 PendingPhaseMatchesCount ==

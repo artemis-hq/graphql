@@ -569,8 +569,8 @@ async fn await_stream_items_pending_checks_cancellation_before_stage2() {
     );
 }
 
-/// Verifies non-null bubbling, `first_failed` truncation, and `DISCARDED_SLOT`
-/// safety (`meta.bubbled == true`) on mixed detached + pending streamed lists
+/// Verifies non-null bubbling, `first_failed` truncation, and
+/// `ResultSlot::Discarded` safety (`ObjectResult::Bubbled`) on mixed detached + pending streamed lists
 /// match non-streamed `execute` and `on_general`.
 #[tokio::test]
 async fn many_detached_mixed_stream_non_null_bubbling_and_discarded_slot() {
@@ -596,7 +596,7 @@ async fn many_detached_mixed_stream_non_null_bubbling_and_discarded_slot() {
         .build()
         .expect("valid schema");
 
-    // Item 0 has `nn: null` (pre-bubbled -> `meta.bubbled = true`, `slot_idx = DISCARDED_SLOT`),
+    // Item 0 has `nn: null` (pre-bubbled -> `ObjectResult::Bubbled`, `ResultSlot::Discarded`),
     // while `a` is detached and `b` is sync (`OneDetached`). Item 1 is multi-pending (`Pending`).
     let root = r#"{"items": [{"id": "0", "nn": null}, {"id": "1", "nn": "ok"}]}"#;
     let stream_query = "{ items @stream(initialCount: 9) { id nn a b } }";

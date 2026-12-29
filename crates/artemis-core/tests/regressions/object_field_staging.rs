@@ -10,8 +10,9 @@ use std::time::Duration;
 
 use artemis_core::resolver::{FieldResolver, OwnedResolveContext, ResolveContext, ResolveFuture};
 use artemis_core::{
-    ExecutionRequest, FieldError, ObjectField, OrderedMap, ScalarCoercer, SchemaBuilder,
-    TypedObject, Value, execute, is_timeout_response,
+    ExecutionRequest, FieldError, FieldInstrumentationContext, GraphQLError, Instrumentation,
+    InstrumentationPhases, ObjectField, OrderedMap, ScalarCoercer, SchemaBuilder, TypedObject,
+    Value, execute, is_timeout_response,
 };
 
 type ValueFn = Arc<dyn Fn(&Value) -> Result<Value, FieldError> + Send + Sync>;
@@ -571,5 +572,265 @@ async fn ofs1_hybrid_phase2_aborts_immediately_on_cooperative_cancellation() {
             0,
             "root={root}: Phase 2 must NOT run default field scalar coercer after cooperative cancellation"
         );
+    }
+}
+
+/// Scalar whose first `serialize` call outlives the request deadline.
+struct DeadlineCrossingScalar {
+    calls: Arc<AtomicUsize>,
+}
+
+impl ScalarCoercer for DeadlineCrossingScalar {
+    fn serialize(&self, value: &Value) -> Result<Value, FieldError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        std::thread::sleep(Duration::from_millis(40));
+        Ok(value.clone())
+    }
+
+    fn parse_value(&self, value: &Value) -> Result<Value, FieldError> {
+        Ok(value.clone())
+    }
+}
+
+/// OFS-1: a deadline that passes in the middle of Phase 2 stops the next field
+/// that would run user code, even though the built-in leaf and staged custom
+/// field in between skip the check.
+#[tokio::test]
+async fn ofs1_hybrid_phase2_stops_user_code_when_deadline_passes_mid_phase2() {
+    for root in ["ownedObj", "uniqueTyped"] {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let item = || TypedItem {
+            id: "1".to_owned(),
+            label: Some("ok".to_owned()),
+            tag: "t".to_owned(),
+        };
+        let schema = SchemaBuilder::new()
+            .add_sdl(
+                r"
+                scalar Slow
+                type Query { ownedObj: Item uniqueTyped: Item }
+                type Item { id: Slow! label: String! custom: String! tag: Slow! }
+                ",
+            )
+            .scalar_coercer(
+                "Slow",
+                DeadlineCrossingScalar {
+                    calls: Arc::clone(&calls),
+                },
+            )
+            .sync_resolver("Query", "ownedObj", move |_| {
+                Ok(Value::Object(item().to_value_object()))
+            })
+            .sync_resolver("Query", "uniqueTyped", move |_| {
+                Ok(Value::Typed(Arc::new(item())))
+            })
+            .sync_resolver("Item", "custom", |_| Ok(Value::from("c")))
+            .build()
+            .expect("valid schema");
+
+        let resp = execute(
+            &schema,
+            ExecutionRequest::new(format!("{{ {root} {{ id label custom tag }} }}"))
+                .timeout(Some(Duration::from_millis(20))),
+        )
+        .await;
+        assert!(is_timeout_response(&resp), "root={root}: {resp:?}");
+        assert!(
+            calls.load(Ordering::SeqCst) <= 1,
+            "root={root}: `tag` must not be coerced after the deadline passed during `id`"
+        );
+    }
+}
+
+/// Counts `on_field_start` / `on_field_end` calls for the field `late`.
+#[derive(Default)]
+struct LateFieldHooks {
+    starts: AtomicUsize,
+    ends: AtomicUsize,
+}
+
+impl Instrumentation for LateFieldHooks {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::FIELD
+    }
+
+    fn on_field_start(&self, ctx: &FieldInstrumentationContext<'_>) -> Option<Box<dyn Any + Send>> {
+        if ctx.response_name == "late" {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+        }
+        None
+    }
+
+    fn on_field_end(
+        &self,
+        ctx: &FieldInstrumentationContext<'_>,
+        _state: Option<Box<dyn Any + Send>>,
+        _result: Result<&Value, &GraphQLError>,
+    ) {
+        if ctx.response_name == "late" {
+            self.ends.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Detached resolver whose future settles only after cooperative cancellation
+/// latched, all within one poll, so the executor always observes its result with
+/// `is_cancelled() == true`.
+struct SettlesAfterCancelResolver;
+
+impl FieldResolver for SettlesAfterCancelResolver {
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        self.resolve_detached_borrowed(ctx)
+            .expect("always detaches")
+    }
+
+    fn resolve_detached_borrowed<'a>(
+        &'a self,
+        ctx: ResolveContext<'_>,
+    ) -> Option<ResolveFuture<'a>> {
+        let cancel = ctx.cancellation().expect("request has a timeout").clone();
+        Some(ResolveFuture::Pending(Box::pin(async move {
+            while !cancel.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(Value::from("late").into())
+        })))
+    }
+}
+
+/// A detached resolver that settles after cancellation latched still pairs its
+/// `on_field_start` with `on_field_end` on every detached continuation: one
+/// pending field, several pending fields, and first / last / only serial
+/// mutation fields.
+#[tokio::test]
+async fn detached_field_settling_after_cancellation_still_runs_on_field_end() {
+    let quick = || DetachedAsyncResolver {
+        delay_yields: 1,
+        value_fn: Arc::new(|_| Ok(Value::from("quick"))),
+        calls: None,
+    };
+    let schema = SchemaBuilder::new()
+        .add_sdl(
+            r"
+            type Query { late: String quick: String ok: String }
+            type Mutation { late: String quick: String }
+            ",
+        )
+        .resolver_impl("Query", "late", SettlesAfterCancelResolver)
+        .resolver_impl("Query", "quick", quick())
+        .sync_resolver("Query", "ok", |_| Ok(Value::from("ok")))
+        .resolver_impl("Mutation", "late", SettlesAfterCancelResolver)
+        .resolver_impl("Mutation", "quick", quick())
+        .build()
+        .expect("valid schema");
+
+    for query in [
+        "{ ok late }",
+        "{ late quick }",
+        "mutation { late }",
+        "mutation { late quick }",
+        "mutation { quick late }",
+    ] {
+        let hooks = Arc::new(LateFieldHooks::default());
+        let resp = execute(
+            &schema,
+            ExecutionRequest::new(query)
+                .instrumentation(Arc::clone(&hooks) as Arc<dyn Instrumentation>)
+                .timeout(Some(Duration::from_millis(200))),
+        )
+        .await;
+        assert!(is_timeout_response(&resp), "{query}: {resp:?}");
+        assert_eq!(hooks.starts.load(Ordering::SeqCst), 1, "{query}: started");
+        assert_eq!(
+            hooks.ends.load(Ordering::SeqCst),
+            1,
+            "{query}: on_field_end must run for the settled resolver"
+        );
+    }
+}
+
+/// Every ordered selection of up to four fields drives a distinct
+/// `HybridCustomQueue` / `PendingObjectFields` push and take sequence (compact,
+/// detached, and boxed entries in every order, with default fields in between).
+/// Each must produce every field once, in document order.
+#[tokio::test]
+async fn hybrid_every_selection_order_yields_document_order_values() {
+    fn extend(prefix: &mut Vec<&'static str>, out: &mut Vec<Vec<&'static str>>) {
+        for field in ["id", "tag", "s1", "s2", "d1", "d2", "bx"] {
+            if prefix.contains(&field) {
+                continue;
+            }
+            prefix.push(field);
+            out.push(prefix.clone());
+            if prefix.len() < 4 {
+                extend(prefix, out);
+            }
+            prefix.pop();
+        }
+    }
+
+    let detached = |out: &'static str, delay_yields| DetachedAsyncResolver {
+        delay_yields,
+        value_fn: Arc::new(move |_| Ok(Value::from(out))),
+        calls: None,
+    };
+    let item = || TypedItem {
+        id: "id".to_owned(),
+        label: None,
+        tag: "tag".to_owned(),
+    };
+    let shared = Arc::new(item());
+    let schema = SchemaBuilder::new()
+        .add_sdl(
+            r"
+            type Query { ownedObj: Item uniqueTyped: Item sharedTyped: Item }
+            type Item {
+                id: String! tag: String!
+                s1: String! s2: String! d1: String! d2: String! bx: String!
+            }
+            ",
+        )
+        .sync_resolver("Query", "ownedObj", move |_| {
+            Ok(Value::Object(item().to_value_object()))
+        })
+        .sync_resolver("Query", "uniqueTyped", move |_| {
+            Ok(Value::Typed(Arc::new(item())))
+        })
+        .sync_resolver("Query", "sharedTyped", move |_| {
+            Ok(Value::Typed(Arc::clone(&shared) as Arc<dyn TypedObject>))
+        })
+        .sync_resolver("Item", "s1", |_| Ok(Value::from("s1")))
+        .sync_resolver("Item", "s2", |_| Ok(Value::from("s2")))
+        .resolver_impl("Item", "d1", detached("d1", 2))
+        .resolver_impl("Item", "d2", detached("d2", 1))
+        .resolver_impl(
+            "Item",
+            "bx",
+            BoxedFallbackAsyncResolver {
+                delay_yields: 1,
+                value_fn: Arc::new(|_| Ok(Value::from("bx"))),
+            },
+        )
+        .build()
+        .expect("valid schema");
+
+    let mut selections = Vec::new();
+    extend(&mut Vec::new(), &mut selections);
+    assert_eq!(selections.len(), 7 + 42 + 210 + 840);
+    for root in ["ownedObj", "uniqueTyped", "sharedTyped"] {
+        for fields in &selections {
+            let query = format!("{{ {root} {{ {} }} }}", fields.join(" "));
+            let resp = execute(&schema, ExecutionRequest::new(query.clone())).await;
+            let body = fields
+                .iter()
+                .map(|f| format!(r#""{f}":"{f}""#))
+                .collect::<Vec<_>>()
+                .join(",");
+            assert_eq!(
+                resp.to_json_string(),
+                format!(r#"{{"data":{{"{root}":{{{body}}}}}}}"#),
+                "{query}"
+            );
+        }
     }
 }

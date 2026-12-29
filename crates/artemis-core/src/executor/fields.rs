@@ -80,9 +80,8 @@ impl<'a> PendingDetachedField<'a> {
     pub(super) fn into_boxed(self, ctx: &'a ExecCtx<'a>) -> BoxFuture<'a, FieldOutcome> {
         Box::pin(async move {
             let resolved = self.fut.await;
-            if ctx.is_cancelled() {
-                return FieldOutcome::NullBubble;
-            }
+            // `finish_resolved_saved_async` observes cancellation itself, after
+            // pairing `on_field_start` with `on_field_end`.
             finish_resolved_saved_async(
                 ctx,
                 self.parent_type,
@@ -143,8 +142,7 @@ impl BubbleState {
 /// [`OrderedMap::from_unique_entries`] until completion.
 ///
 /// Transitions monotonically `Building(Vec) -> Bubbled` (dropping the buffer
-/// immediately) and converts into [`ObjectResult`] without `DISCARDED_SLOT`
-/// sentinels.
+/// immediately) and converts into [`ObjectResult`].
 pub(super) enum ObjectEntries {
     Building(Vec<(String, Value)>),
     Bubbled,
@@ -642,8 +640,11 @@ impl<'a> HybridCustomQueue<'a> {
         }
     }
 
+    /// Kept out of line: inlining the promotion arms puts several
+    /// [`PendingDetachedField`]-sized temporaries on the recursive
+    /// [`execute_compiled_fields_hybrid_phase1`] frame.
     #[deny(clippy::wildcard_enum_match_arm)]
-    #[inline]
+    #[inline(never)]
     pub(super) fn push(&mut self, ctx: &'a ExecCtx<'a>, idx: usize, step: FieldStep<'a>) {
         let ev = match &step {
             FieldStep::Ready(_) | FieldStep::PendingFuture(_) => HybridQueueEvent::PushCompact,
@@ -1071,32 +1072,47 @@ impl Drop for Phase1Errors<'_> {
     }
 }
 
-/// Self-contained Phase-1 -> Phase-2 handoff for hybrid owned/typed object
-/// execution, driven through [`hybrid_exec_transition`].
-pub(super) struct HybridPhase1<'a> {
-    phase: HybridExecPhase,
+/// State carried across the hybrid Phase-1 -> Phase-2 handoff, owned by exactly
+/// one of [`HybridPhase1`] or [`HybridPhase2`].
+struct HybridStaged<'a> {
     queue: HybridCustomQueue<'a>,
     bubble: BubbleState,
     errors: Phase1Errors<'a>,
 }
 
+impl HybridStaged<'_> {
+    /// Cooperative cancellation from `phase`: drop the staged outcomes and flush
+    /// every buffered Phase-1 error.
+    #[inline]
+    fn abort(mut self, phase: HybridExecPhase) {
+        debug_assert_eq!(
+            hybrid_exec_transition(phase, HybridExecEvent::Cancel).1,
+            HybridExecAction::FlushAndAbortCancelled
+        );
+        self.errors.flush_remaining();
+    }
+}
+
+/// Phase 1 of hybrid owned/typed object execution: custom resolvers start while
+/// the parent value is intact and their outcomes are staged.
+///
+/// [`Self::enter_phase2`] consumes it, so staging after the handoff (or taking a
+/// staged field before it) does not compile.
+pub(super) struct HybridPhase1<'a>(HybridStaged<'a>);
+
+/// Phase 2 of hybrid owned/typed object execution: staged outcomes are taken in
+/// document order while default fields complete. Only
+/// [`HybridPhase1::enter_phase2`] creates it.
+pub(super) struct HybridPhase2<'a>(HybridStaged<'a>);
+
 impl<'a> HybridPhase1<'a> {
     #[inline]
     const fn new() -> Self {
-        Self {
-            phase: HybridExecPhase::Phase1,
+        Self(HybridStaged {
             queue: HybridCustomQueue::Empty,
             bubble: BubbleState::Building,
             errors: Phase1Errors::new(),
-        }
-    }
-
-    #[inline]
-    fn advance(&mut self, event: HybridExecEvent) -> HybridExecAction {
-        let (next, action) = hybrid_exec_transition(self.phase, event);
-        debug_assert_ne!(action, HybridExecAction::Invalid);
-        self.phase = next;
-        action
+        })
     }
 
     #[inline]
@@ -1107,49 +1123,78 @@ impl<'a> HybridPhase1<'a> {
         err_mark: usize,
         step: FieldStep<'a>,
     ) {
-        self.advance(HybridExecEvent::Phase1FieldDone);
-        self.errors.record_if_any(ctx, idx, err_mark);
+        debug_assert_eq!(
+            hybrid_exec_transition(HybridExecPhase::Phase1, HybridExecEvent::Phase1FieldDone).1,
+            HybridExecAction::ContinuePhase1
+        );
+        self.0.errors.record_if_any(ctx, idx, err_mark);
         if matches!(step, FieldStep::Ready(FieldOutcome::NullBubble)) {
-            self.bubble.bubble();
+            self.0.bubble.bubble();
         }
-        self.queue.push(ctx, idx, step);
+        self.0.queue.push(ctx, idx, step);
     }
 
     #[inline]
-    fn enter_phase2(&mut self) {
-        let action = self.advance(HybridExecEvent::Phase1Exhausted);
-        debug_assert_eq!(action, HybridExecAction::EnterPhase2);
+    fn enter_phase2(self) -> HybridPhase2<'a> {
+        debug_assert_eq!(
+            hybrid_exec_transition(HybridExecPhase::Phase1, HybridExecEvent::Phase1Exhausted).1,
+            HybridExecAction::EnterPhase2
+        );
+        HybridPhase2(self.0)
+    }
+
+    #[inline]
+    fn abort(self) {
+        self.0.abort(HybridExecPhase::Phase1);
+    }
+}
+
+impl<'a> HybridPhase2<'a> {
+    /// Whether any Phase-1 custom field already bubbled a non-null error.
+    #[inline]
+    const fn bubble(&self) -> BubbleState {
+        self.0.bubble
     }
 
     #[inline]
     fn take_custom_field(&mut self, idx: usize) -> Option<FieldStep<'a>> {
-        self.advance(HybridExecEvent::Phase2FieldDone);
-        self.errors.flush_field(idx);
-        self.queue.take_next(idx)
+        debug_assert_eq!(
+            hybrid_exec_transition(HybridExecPhase::Phase2, HybridExecEvent::Phase2FieldDone).1,
+            HybridExecAction::ContinuePhase2
+        );
+        self.0.errors.flush_field(idx);
+        self.0.queue.take_next(idx)
     }
 
     #[inline]
-    fn abort(mut self) {
-        let action = self.advance(HybridExecEvent::Cancel);
-        debug_assert_eq!(action, HybridExecAction::FlushAndAbortCancelled);
-        self.errors.flush_remaining();
+    fn abort(self) {
+        self.0.abort(HybridExecPhase::Phase2);
     }
 
     #[inline]
     fn finish(mut self, has_pending: bool) {
-        let ev = if has_pending {
-            HybridExecEvent::Phase2HasPending
+        let (event, expected) = if has_pending {
+            (
+                HybridExecEvent::Phase2HasPending,
+                HybridExecAction::AwaitPending,
+            )
         } else {
-            HybridExecEvent::Phase2AllSync
+            (
+                HybridExecEvent::Phase2AllSync,
+                HybridExecAction::FinalizeSync,
+            )
         };
-        let _ = self.advance(ev);
+        debug_assert_eq!(
+            hybrid_exec_transition(HybridExecPhase::Phase2, event).1,
+            expected
+        );
         debug_assert!(
-            self.queue.is_empty(),
+            self.0.queue.is_empty(),
             "unconsumed HybridCustomQueue entries"
         );
         #[cfg(debug_assertions)]
-        debug_assert!(self.errors.is_drained(), "undrained Phase1Errors entries");
-        self.errors.flush_remaining();
+        debug_assert!(self.0.errors.is_drained(), "undrained Phase1Errors entries");
+        self.0.errors.flush_remaining();
     }
 }
 
@@ -1623,9 +1668,8 @@ pub(super) fn execute_compiled_fields_borrowed<'a>(
                     if !has_remaining {
                         return StepResult::Pending(Box::pin(async move {
                             let resolved = pd.fut.await;
-                            if ctx.is_cancelled() {
-                                return Err(NullBubble);
-                            }
+                            // `finish_resolved_saved_async` observes cancellation itself, after
+                            // pairing `on_field_start` with `on_field_end`.
                             match finish_resolved_saved_async(
                                 ctx,
                                 pd.parent_type,
@@ -1820,9 +1864,8 @@ pub(super) fn continue_serial_pending<'a>(
                 FieldStep::Ready(o) => o,
                 FieldStep::PendingDetached(pd) => {
                     let resolved = pd.fut.await;
-                    if ctx.is_cancelled() {
-                        return Err(NullBubble);
-                    }
+                    // `finish_resolved_saved_async` observes cancellation itself, after
+                    // pairing `on_field_start` with `on_field_end`.
                     finish_resolved_saved_async(
                         ctx,
                         pd.parent_type,
@@ -4156,6 +4199,29 @@ pub(super) fn execute_compiled_fields_hybrid_borrowed_raw<'a>(
     pending.into_hybrid_step(ctx, entries.into_object_result())
 }
 
+/// Whether hybrid Phase 2 must observe cancellation before field `idx`: once on
+/// entry, then before every field that can run user code (a custom scalar
+/// coercer) or a child selection.
+///
+/// Staged outcomes, `__typename`, and built-in leaves only read or move values, and
+/// [`ExecCtx::is_cancelled`] reads the clock whenever the request has a
+/// deadline, so those fields skip the check.
+#[inline]
+const fn phase2_checks_cancellation(idx: usize, cf: &CollectedField<'_>) -> bool {
+    idx == 0
+        || (cf.resolver.is_none()
+            && match cf.leaf_kind {
+                LeafKind::NotLeaf => !cf.is_introspection,
+                LeafKind::CustomScalar(_) => true,
+                LeafKind::String
+                | LeafKind::Id
+                | LeafKind::Int
+                | LeafKind::Float
+                | LeafKind::Boolean
+                | LeafKind::Enum(_) => false,
+            })
+}
+
 #[inline(never)]
 #[expect(clippy::too_many_arguments, clippy::too_many_lines)]
 pub(super) fn execute_compiled_fields_hybrid_shared_phase2<'a>(
@@ -4166,23 +4232,22 @@ pub(super) fn execute_compiled_fields_hybrid_shared_phase2<'a>(
     hints: &mut [usize],
     path: &mut ExecPath<'_, '_, 'a>,
     local: &LocalContext,
-    mut phase1: HybridPhase1<'a>,
+    mut phase2: HybridPhase2<'a>,
 ) -> HybridStep<'a> {
     let active = parent_map
         .try_as_slice()
         .filter(|s| s.len() <= crate::map::INDEX_THRESHOLD);
-    let mut entries = ObjectEntries::from_bubble_state(phase1.bubble, collected.len());
+    let mut entries = ObjectEntries::from_bubble_state(phase2.bubble(), collected.len());
     let mut pending = PendingObjectFields::None;
 
     for (idx, cf) in collected.iter().enumerate() {
-        if ctx.is_cancelled() {
-            phase1.abort();
+        if phase2_checks_cancellation(idx, cf) && ctx.is_cancelled() {
+            phase2.abort();
             return HybridStep::Ready(Err(NullBubble));
         }
         if cf.resolver.is_some() {
-            let Some(step) = phase1.take_custom_field(idx) else {
-                debug_assert!(false, "Phase 1 must stage every custom field in order");
-                continue;
+            let Some(step) = phase2.take_custom_field(idx) else {
+                unreachable!("Phase 1 must stage every custom field in order");
             };
             match step {
                 FieldStep::Ready(FieldOutcome::Value(v)) => {
@@ -4308,7 +4373,7 @@ pub(super) fn execute_compiled_fields_hybrid_shared_phase2<'a>(
         }
     }
 
-    phase1.finish(!pending.is_none());
+    phase2.finish(!pending.is_none());
     pending.into_hybrid_step(ctx, entries.into_object_result())
 }
 
@@ -4319,7 +4384,7 @@ pub(super) fn execute_compiled_fields_hybrid_phase1<'a>(
     collected: &[CollectedField<'a>],
     path: &mut ExecPath<'_, '_, 'a>,
     local: &LocalContext,
-) -> Result<HybridPhase1<'a>, NullBubble> {
+) -> Result<HybridPhase2<'a>, NullBubble> {
     let mut phase1 = HybridPhase1::new();
 
     // Phase 1: start custom resolvers while `parent_val` is intact. Any errors
@@ -4340,8 +4405,7 @@ pub(super) fn execute_compiled_fields_hybrid_phase1<'a>(
         phase1.record_custom_step(ctx, idx, err_mark, step);
     }
 
-    phase1.enter_phase2();
-    Ok(phase1)
+    Ok(phase1.enter_phase2())
 }
 
 #[inline(never)]
@@ -4378,7 +4442,7 @@ pub(super) fn execute_compiled_fields_hybrid_owned_raw<'a>(
     }
 
     let parent_val = Value::Object(parent_map);
-    let Ok(mut phase1) = execute_compiled_fields_hybrid_phase1(
+    let Ok(mut phase2) = execute_compiled_fields_hybrid_phase1(
         ctx,
         object_type,
         &parent_val,
@@ -4412,7 +4476,7 @@ pub(super) fn execute_compiled_fields_hybrid_owned_raw<'a>(
             hints,
             path,
             local,
-            phase1,
+            phase2,
         );
     }
 
@@ -4427,7 +4491,7 @@ pub(super) fn execute_compiled_fields_hybrid_owned_raw<'a>(
                 }
             });
         if can_compact_in_place {
-            let mut bubble = phase1.bubble;
+            let mut bubble = phase2.bubble();
             let mut pending = PendingObjectFields::None;
             let mut all_defaults_present = true;
             // Verify default fields exist before mutating custom slots.
@@ -4442,14 +4506,13 @@ pub(super) fn execute_compiled_fields_hybrid_owned_raw<'a>(
             }
             if all_defaults_present {
                 for (idx, cf) in collected.iter().enumerate() {
-                    if ctx.is_cancelled() {
-                        phase1.abort();
+                    if phase2_checks_cancellation(idx, cf) && ctx.is_cancelled() {
+                        phase2.abort();
                         return HybridStep::Ready(Err(NullBubble));
                     }
                     if cf.resolver.is_some() {
-                        let Some(step) = phase1.take_custom_field(idx) else {
-                            debug_assert!(false, "Phase 1 must stage every custom field in order");
-                            continue;
+                        let Some(step) = phase2.take_custom_field(idx) else {
+                            unreachable!("Phase 1 must stage every custom field in order");
                         };
                         let val = match step {
                             FieldStep::Ready(FieldOutcome::Value(v)) => v,
@@ -4532,7 +4595,7 @@ pub(super) fn execute_compiled_fields_hybrid_owned_raw<'a>(
                         }
                     }
                 }
-                phase1.finish(!pending.is_none());
+                phase2.finish(!pending.is_none());
                 for entry in &mut active[n..] {
                     entry.0 = String::new();
                     entry.1 = Value::Null;
@@ -4550,18 +4613,17 @@ pub(super) fn execute_compiled_fields_hybrid_owned_raw<'a>(
     let peak_cap = hybrid_owned_peak_capacity(&parent_map, collected, last_default_idx);
     let mut raw = parent_map.into_entries_moving(peak_cap, || Value::Null);
 
-    let mut bubble = phase1.bubble;
+    let mut bubble = phase2.bubble();
     let mut pending = PendingObjectFields::None;
 
     for (idx, cf) in collected.iter().enumerate() {
-        if ctx.is_cancelled() {
-            phase1.abort();
+        if phase2_checks_cancellation(idx, cf) && ctx.is_cancelled() {
+            phase2.abort();
             return HybridStep::Ready(Err(NullBubble));
         }
         if cf.resolver.is_some() {
-            let Some(step) = phase1.take_custom_field(idx) else {
-                debug_assert!(false, "Phase 1 must stage every custom field in order");
-                continue;
+            let Some(step) = phase2.take_custom_field(idx) else {
+                unreachable!("Phase 1 must stage every custom field in order");
             };
             let val = match step {
                 FieldStep::Ready(FieldOutcome::Value(v)) => v,
@@ -4688,7 +4750,7 @@ pub(super) fn execute_compiled_fields_hybrid_owned_raw<'a>(
         }
     }
 
-    phase1.finish(!pending.is_none());
+    phase2.finish(!pending.is_none());
     let object = match bubble {
         BubbleState::Building => {
             raw.truncate(n);
@@ -4738,7 +4800,6 @@ pub(super) fn execute_compiled_fields_hybrid_typed<'a>(
 /// Phase 2 builds the response map, moving fields via `take_field` when no
 /// async resolver retained an `Arc` clone.
 #[inline(never)]
-#[expect(clippy::too_many_lines)]
 pub(super) fn execute_compiled_fields_hybrid_typed_raw<'a>(
     ctx: &'a ExecCtx<'a>,
     object_type: &'a ObjectType,
@@ -4748,7 +4809,7 @@ pub(super) fn execute_compiled_fields_hybrid_typed_raw<'a>(
     local: &LocalContext,
 ) -> HybridStep<'a> {
     let parent_val = Value::Typed(parent_arc);
-    let Ok(mut phase1) = execute_compiled_fields_hybrid_phase1(
+    let Ok(mut phase2) = execute_compiled_fields_hybrid_phase1(
         ctx,
         object_type,
         &parent_val,
@@ -4768,18 +4829,17 @@ pub(super) fn execute_compiled_fields_hybrid_typed_raw<'a>(
         Some(obj) => TypedAccess::Unique(obj),
         None => TypedAccess::Shared(parent_arc.as_ref()),
     };
-    let mut entries = ObjectEntries::from_bubble_state(phase1.bubble, collected.len());
+    let mut entries = ObjectEntries::from_bubble_state(phase2.bubble(), collected.len());
     let mut pending = PendingObjectFields::None;
 
     for (idx, cf) in collected.iter().enumerate() {
-        if ctx.is_cancelled() {
-            phase1.abort();
+        if phase2_checks_cancellation(idx, cf) && ctx.is_cancelled() {
+            phase2.abort();
             return HybridStep::Ready(Err(NullBubble));
         }
         if cf.resolver.is_some() {
-            let Some(step) = phase1.take_custom_field(idx) else {
-                debug_assert!(false, "Phase 1 must stage every custom field in order");
-                continue;
+            let Some(step) = phase2.take_custom_field(idx) else {
+                unreachable!("Phase 1 must stage every custom field in order");
             };
             match step {
                 FieldStep::Ready(FieldOutcome::Value(v)) => {
@@ -4851,7 +4911,7 @@ pub(super) fn execute_compiled_fields_hybrid_typed_raw<'a>(
         }
     }
 
-    phase1.finish(!pending.is_none());
+    phase2.finish(!pending.is_none());
     pending.into_hybrid_step(ctx, entries.into_object_result())
 }
 
@@ -4943,7 +5003,8 @@ pub(super) fn finalize_pending_object_results<'a>(
         PendingObjectFields::OneDetached { slot, pending: pd } => {
             StepResult::Pending(Box::pin(async move {
                 let resolved = pd.fut.await;
-                settle_finalizing(ctx)?;
+                // `finish_resolved_saved_async` observes cancellation itself, after
+                // pairing `on_field_start` with `on_field_end`.
                 match finish_resolved_saved_async(
                     ctx,
                     pd.parent_type,
