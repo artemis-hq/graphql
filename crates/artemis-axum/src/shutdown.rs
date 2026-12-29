@@ -438,7 +438,7 @@ pub(crate) struct RegisteredShutdown {
 
 /// Register `cx.waker()` on `notified`, re-arming on spurious readiness before
 /// trigger, and perform the post-registration `SeqCst` double-check
-/// (`spec/ShutdownWait.tla`, steps `P4`–`P6`).
+/// (`spec/ShutdownWait.tla`, steps `PRegPollN`–`PRegDouble`).
 ///
 /// Returns `Ok(notified)` if still not triggered (with `cx.waker()` now
 /// registered), or `Err(())` if shutdown was triggered.

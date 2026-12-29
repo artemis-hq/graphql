@@ -17,6 +17,11 @@
 \*   `SeqCst` double-check.
 \*
 \* The runtime may poll spuriously or with a new waker at any time.
+\*
+\* `PRegRearm` / `PReregRearm` mirror the code's re-arm loop but are never
+\* enabled here: only `trigger` notifies `trigger_notify`, so a ready
+\* `Notified` always finds `triggered`. The unit tests reach the loop with an
+\* injected `notify_one` permit.
 EXTENDS Naturals
 
 CONSTANTS MaxSwitch   \* times the runtime polls with a new waker
@@ -67,7 +72,7 @@ Init ==
     /\ cur = "A" /\ switches = 0
     /\ pc = "idle" /\ woken = FALSE /\ ready = FALSE /\ wakerDropTrig = FALSE
 
-\* StreamShutdown::from_shutdown(Some(&shutdown)) (`src/shutdown.rs:483`)
+\* StreamShutdown::from_shutdown(Some(&shutdown)) (`src/shutdown.rs`)
 OpenStream ==
     /\ ss = "uninit"
     /\ IF ~triggered THEN
@@ -109,7 +114,7 @@ PollN(readyPc, nextPc) ==
     \/ /\ nf = "done" /\ pc' = readyPc /\ UNCHANGED <<nf, nfWaker>>
 
 \* ---------------------------------------------------------------------------
-\* StreamShutdown::poll_triggered (`src/shutdown.rs:506-528`)
+\* StreamShutdown::poll_triggered (`src/shutdown.rs`)
 \* ---------------------------------------------------------------------------
 PStart ==
     /\ pc = "start"
@@ -129,7 +134,7 @@ PStart ==
             /\ UNCHANGED <<nf, snap, nfWaker, lastWaker>>
     /\ UNCHANGED <<triggered, calls, trig, ss, guardHeld, cur, switches, woken, wakerDropTrig>>
 
-\* register_waiter (`src/shutdown.rs:532-555`) + poll_and_rearm (`443-457`)
+\* register_waiter (`src/shutdown.rs`) + poll_and_rearm
 PRegCreate ==
     /\ pc = "regCreate"
     /\ nf' = "init" /\ snap' = calls /\ pc' = "regPollN"
@@ -179,7 +184,7 @@ PRegStore ==
     /\ UNCHANGED <<triggered, calls, trig, guardHeld, nf, snap, nfWaker,
                    cur, switches, woken, wakerDropTrig>>
 
-\* reregister_waiter (`src/shutdown.rs:560-576`)
+\* reregister_waiter (`src/shutdown.rs`)
 PReregPollN ==
     /\ pc = "reregPollN"
     /\ PollN("reregReadyN", "reregLast")
@@ -233,7 +238,7 @@ Poll ==
     \/ PReregPollN \/ PReregReadyN \/ PReregRearm
     \/ PReregLastNormal \/ PReregLastWakerDropTriggers \/ PReregDouble
 
-\* release_wait() after observing ready (`src/shutdown.rs:581-588`)
+\* release_wait() after observing ready (`src/shutdown.rs`)
 ReleaseWait ==
     /\ pc = "idle" /\ ready
     /\ ss \in {"armedUnreg", "armedReg", "already"}
@@ -242,7 +247,7 @@ ReleaseWait ==
     /\ UNCHANGED <<triggered, calls, trig, guardHeld, snap, cur, switches,
                    pc, woken, ready, wakerDropTrig>>
 
-\* release_all() / Drop after draining (`src/shutdown.rs:593-595`)
+\* release_all() / Drop after draining (`src/shutdown.rs`)
 ReleaseAll ==
     /\ pc = "idle" /\ ss = "draining"
     /\ ss' = "none" /\ guardHeld' = FALSE

@@ -742,7 +742,9 @@ run stops at its probe. The others take seconds.
   returning HTTP `101 Switching Protocols`) has finished and released its
   RAII `StreamGuard` (`ShutdownDrain.tla`). Post-trigger streams and
   connections receive `StreamShutdown::AlreadyTriggered` and close at once
-  without blocking drain.
+  without blocking drain. A handler doing its own upgrade registers only
+  when it calls `GraphQLWs::serve`, so a trigger between its `101` and that
+  call is not waited for (documented on `serve`).
 - **Disconnected SSE clients** are noticed by hyper's read side of the
   HTTP/1 connection while it writes the response (closed or half-closed
   connection: the body is dropped at once, `tests/sse.rs`

@@ -581,6 +581,12 @@ impl GraphQLWs {
     /// directions would leave a client's messages unread
     /// (`spec/WsOpTable.tla`, `WsOpTableSharedWaker.cfg`).
     ///
+    /// The connection registers with the [`Shutdown`] given to
+    /// [`shutdown`](Self::shutdown) when this is called, i.e. after the
+    /// upgrade: [`Shutdown::wait_drained`] does not wait for a socket whose
+    /// `101` was sent but which has not reached `serve` yet (it still closes
+    /// with `1001`). The mounted service registers before the `101`.
+    ///
     /// ```
     /// use artemis_axum::ws::{GraphQLWs, SUBPROTOCOL};
     /// use axum::extract::ws::WebSocketUpgrade;

@@ -76,8 +76,9 @@ tokio-tungstenite = "0.29"
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
-# Test and bench HTTP client for loopback end-to-end tests.
-hyper = { version = "1", default-features = false }
+# Test and bench HTTP client for loopback end-to-end tests; also the version
+# floor of artemis-axum's `ws` feature (see its manifest).
+hyper = { version = "1.13.1", default-features = false }
 hyper-util = { version = "0.1", default-features = false }
 tower = { version = "0.5", default-features = false }
 # Proc-macro toolchain (build-time only, used by artemis-macros-impl). syn is

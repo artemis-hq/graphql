@@ -18,15 +18,15 @@
 EXTENDS Naturals
 
 VARIABLES
-    \* DrainState in ShutdownInner.state (`src/shutdown.rs:21-29`)
+    \* DrainState in ShutdownInner.state (`src/shutdown.rs`)
     phase,            \* "Running" | "Draining" | "Drained"
     active,           \* 0..2
-    \* Deferred Notify calls after CAS in ShutdownInner::apply (`src/shutdown.rs:272-284`)
+    \* Deferred Notify calls after CAS in ShutdownInner::apply (`src/shutdown.rs`)
     pendTrigNotif,    \* BOOLEAN: trigger_notify.notify_waiters() pending
     pendDrainNotif,   \* BOOLEAN: drain_notify.notify_waiters() pending
     \* Trigger caller
     trigCalled,       \* BOOLEAN: Shutdown::trigger() has been invoked
-    \* Shutdown::wait_drained (`src/shutdown.rs:356-371`)
+    \* Shutdown::wait_drained (`src/shutdown.rs`)
     waiterPc,         \* "idle" | "fast" | "enable" | "seqcst" | "await" | "done" | "cancelled"
     drainWaitReg,     \* "none" | "registered" | "notified"
     \* Actor 1: WebSocket upgrade through GraphQLWs::handle -> on_upgrade
@@ -76,7 +76,7 @@ Init ==
     /\ stPreTrigger = FALSE
     /\ stShut = "uncreated"
 
-\* Pure transition(DrainState, DrainEvent::Release) (`src/shutdown.rs:116-144`)
+\* Pure transition(DrainState, DrainEvent::Release) (`src/shutdown.rs`)
 ReleaseGuard ==
     IF phase = "Running" THEN
         /\ active' = IF active > 0 THEN active - 1 ELSE 0
@@ -93,7 +93,7 @@ ReleaseGuard ==
         UNCHANGED <<phase, active, pendDrainNotif>>
 
 \* ---------------------------------------------------------------------------
-\* Shutdown::trigger (`src/shutdown.rs:326-328`, `apply`: 248-285)
+\* Shutdown::trigger (`src/shutdown.rs`, `ShutdownInner::apply`)
 \* ---------------------------------------------------------------------------
 Trigger ==
     /\ ~trigCalled
@@ -115,7 +115,7 @@ Trigger ==
                    wsStage, wsPreTrigger, wsShut,
                    stStage, stPreTrigger, stShut>>
 
-\* Deferred notify_waiters() calls after CAS (`src/shutdown.rs:272-284`)
+\* Deferred notify_waiters() calls after CAS (`src/shutdown.rs`)
 FlushTriggerNotify ==
     /\ pendTrigNotif
     /\ pendTrigNotif' = FALSE
@@ -134,7 +134,7 @@ FlushDrainNotify ==
                    stStage, stPreTrigger, stShut>>
 
 \* ---------------------------------------------------------------------------
-\* Shutdown::wait_drained (`src/shutdown.rs:356-371`)
+\* Shutdown::wait_drained (`src/shutdown.rs`)
 \* ---------------------------------------------------------------------------
 WaitStart ==
     /\ waiterPc = "idle"
@@ -332,6 +332,13 @@ Next ==
     \/ StDrop
     \/ Done
 
+\* A direct stream may end or be dropped at any time, but is only obliged to
+\* end once it notices shutdown, and to drop once its terminal frame is out:
+\* with plain fairness on `StDrop`, `DrainedEventuallyReached` would hold even
+\* for a stream that ignores shutdown.
+\* Fairness of `WsOnUpgradeStart \/ WsUpgradeAborted` assumes hyper resolves
+\* every pending upgrade, including one whose `101` was replaced by another
+\* response: true since hyper 1.13.1, which the `ws` feature requires.
 Spec == Init /\ [][Next]_vars
         /\ WF_vars(FlushTriggerNotify)
         /\ WF_vars(FlushDrainNotify)
@@ -342,8 +349,8 @@ Spec == Init /\ [][Next]_vars
         /\ WF_vars(WsOnUpgradeStart \/ WsUpgradeAborted)
         /\ WF_vars(WsNoticeShutdown)
         /\ WF_vars(WsFinishClosed)
-        /\ WF_vars(StEmitTerminal)
-        /\ WF_vars(StDrop)
+        /\ WF_vars(phase /= "Running" /\ StEmitTerminal)
+        /\ WF_vars(stStage = "draining" /\ StDrop)
 
 \* ---------------------------------------------------------------------------
 \* Invariants

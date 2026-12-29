@@ -507,6 +507,57 @@ async fn aborted_ws_upgrade_releases_shutdown_guard_and_drains() {
     server_task.abort();
 }
 
+/// Middleware that replaces the `101` with an ordinary response refuses the
+/// upgrade while the keep-alive connection stays open: the guard must be
+/// released with the response, not when the client disconnects (hyper drops
+/// the pending upgrade on a non-`101` response since 1.13.1; with 1.13.0
+/// this times out).
+#[tokio::test]
+async fn refused_ws_upgrade_on_an_open_connection_releases_shutdown_guard() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let (server, _probe) = server();
+    let shutdown = Shutdown::new();
+    let ws = GraphQLWs::new(server).shutdown(shutdown.clone());
+    let app = axum::Router::new().route(
+        "/graphql/ws",
+        axum::routing::any(move |req: axum::extract::Request| {
+            let ws = ws.clone();
+            async move {
+                let resp = ws.handle(req).await;
+                assert_eq!(resp.status(), axum::http::StatusCode::SWITCHING_PROTOCOLS);
+                axum::http::StatusCode::SERVICE_UNAVAILABLE
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let mut raw = TcpStream::connect(addr).await.unwrap();
+    raw.write_all(
+        b"GET /graphql/ws HTTP/1.1\r\n\
+          Host: localhost\r\n\
+          Connection: Upgrade\r\n\
+          Upgrade: websocket\r\n\
+          Sec-WebSocket-Version: 13\r\n\
+          Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\
+          Sec-WebSocket-Protocol: graphql-transport-ws\r\n\r\n",
+    )
+    .await
+    .unwrap();
+    let mut status = [0; 12];
+    raw.read_exact(&mut status).await.unwrap();
+    assert_eq!(&status, b"HTTP/1.1 503");
+
+    tokio::time::timeout(Duration::from_secs(5), shutdown.trigger_and_wait())
+        .await
+        .expect("a refused upgrade does not block drain while its client stays connected");
+    assert_eq!(shutdown.active_streams(), 0);
+    drop(raw);
+    server_task.abort();
+}
+
 /// Post-trigger WS upgrades accepted via `GraphQLWs::handle` never increment
 /// `active_streams`, never block `wait_drained`, and still close with `1001`.
 #[tokio::test]
@@ -632,7 +683,10 @@ async fn a_client_that_stops_reading_stops_the_source() {
         r#"{"id":"f","type":"subscribe","payload":{"query":"subscription { forever }"}}"#,
     )
     .await;
-    // Let the server fill the TCP buffers, then check it stops.
+    // Let the server fill the TCP buffers, then check it stops: 100ms without
+    // a pull. The kernel may still take a little more after a shorter pause
+    // (its buffers grow), so a late pull restarts the window; a source that
+    // ignores backpressure never leaves one.
     let mut last = 0;
     let mut stable_ticks = 0;
     let mut settled = false;
@@ -641,7 +695,7 @@ async fn a_client_that_stops_reading_stops_the_source() {
         let pulled = probe.pulled();
         if pulled > 0 && pulled == last {
             stable_ticks += 1;
-            if stable_ticks >= 2 {
+            if stable_ticks >= 4 {
                 settled = true;
                 break;
             }
@@ -652,13 +706,7 @@ async fn a_client_that_stops_reading_stops_the_source() {
     }
     assert!(
         settled && last > 0,
-        "backpressure did not stabilize (last={last})"
-    );
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(
-        probe.pulled(),
-        last,
-        "the source is not pulled while the client does not read"
+        "the source is still pulled while the client does not read (last={last})"
     );
     // Reading resumes it, in order.
     for n in 0..100 {
