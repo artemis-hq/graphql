@@ -71,7 +71,7 @@
 //! | `Boolean` | `bool` | |
 //! | `Int` | `i32`, `i64`, `u32`, `u64`, `usize` | 32-bit signed range; negative inputs for unsigned types fail with `BAD_USER_INPUT` (`expected non-negative Int, found Int`), and out-of-range outputs fail leaf serialization (`Int cannot represent non 32-bit signed integer value: <n>`) identically in every tier |
 //! | `Float` | `f64` | |
-//! | `String` | `String`, `&str`, `Cow<'_, str>` | `&str` via [`FromValueRef`] for zero-copy reads |
+//! | `String` | `String`, `Arc<str>`, `&str`, `Cow<'_, str>` | `Arc<str>` shares immutable leaves via [`Value::SharedStr`]; `&str` via [`FromValueRef`] for zero-copy reads |
 //! | `ID` | [`Id`], `String` | [`Id`] is zero-overhead over `String` (re-exported from `artemis-code-first`); accepts string and integer inputs |
 //!
 //! # Example

@@ -201,7 +201,7 @@ impl AppliedDirective {
 
     /// Look up an enum directive argument value by name.
     ///
-    /// Returns `Some` only for [`Value::Enum`] (not [`Value::String`]).
+    /// Returns `Some` only for [`Value::Enum`] (not [`Value::String`] or [`Value::SharedStr`]).
     #[inline]
     pub fn arg_enum(&self, name: &str) -> Option<&str> {
         match self.arg(name)? {

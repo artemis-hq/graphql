@@ -11,8 +11,8 @@ use crate::map::OrderedMap;
 
 /// A single field value read from a [`TypedObject`] by GraphQL field name.
 ///
-/// Scalar leaves borrow directly from the struct (`Str`, `Enum`, `Int`,
-/// `Float`, `Boolean`, `Null`) with zero intermediate allocations.
+/// Scalar leaves borrow directly from the struct (`Str`, `SharedStr`, `Enum`,
+/// `Int`, `Float`, `Boolean`, `Null`) with zero intermediate allocations.
 #[derive(Debug)]
 pub enum ObjectField<'a> {
     /// GraphQL `null`.

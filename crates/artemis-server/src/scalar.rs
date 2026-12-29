@@ -413,5 +413,25 @@ mod tests {
         );
         let bad_float_typed = Value::Typed(Arc::new(OuterTyped(Value::Float(f64::NAN))));
         assert!(coercer.serialize(&bad_float_typed).is_err());
+
+        // SharedStr is preserved without reallocation in both parse_value / serialize
+        // and inside TypedObject::to_value_object (`coerce_json_value_in_place`).
+        let shared_arc: Arc<str> = Arc::from("shared-json");
+        let parsed = coercer
+            .parse_value(&Value::SharedStr(Arc::clone(&shared_arc)))
+            .unwrap();
+        assert!(matches!(&parsed, Value::SharedStr(a) if Arc::ptr_eq(a, &shared_arc)));
+        let serialized = coercer
+            .serialize(&Value::SharedStr(Arc::clone(&shared_arc)))
+            .unwrap();
+        assert!(matches!(&serialized, Value::SharedStr(a) if Arc::ptr_eq(a, &shared_arc)));
+        let typed_shared = Value::Typed(Arc::new(OuterTyped(Value::SharedStr(Arc::clone(
+            &shared_arc,
+        )))));
+        let typed_out = coercer.serialize(&typed_shared).unwrap();
+        assert!(matches!(
+            typed_out.as_object().and_then(|m| m.get("inner")),
+            Some(Value::SharedStr(a)) if Arc::ptr_eq(a, &shared_arc)
+        ));
     }
 }

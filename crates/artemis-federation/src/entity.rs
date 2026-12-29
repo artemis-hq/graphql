@@ -2531,4 +2531,114 @@ mod tests {
                 .all(|b| matches!(b.slot, JoinSlot::Ready(_)))
         );
     }
+
+    #[tokio::test]
+    async fn shared_str_representations_key_extraction_and_entity_resolution() {
+        use crate::{FieldSet, SubgraphBuilder};
+
+        let product_ty: Arc<str> = Arc::from("Product");
+        let sku_arc: Arc<str> = Arc::from("sku-1");
+        let name_arc: Arc<str> = Arc::from("Widget");
+        let wrong_ty: Arc<str> = Arc::from("Other");
+
+        // coerce_any accepts Value::SharedStr __typename and rejects Enum.
+        let rep_val = Value::object([
+            ("__typename", Value::SharedStr(Arc::clone(&product_ty))),
+            ("sku", Value::SharedStr(Arc::clone(&sku_arc))),
+        ]);
+        assert!(coerce_any(&rep_val).is_ok());
+        assert!(
+            coerce_any(&Value::object([(
+                "__typename",
+                Value::Enum("Product".into()),
+            )]))
+            .is_err()
+        );
+
+        // Representation::new + FieldSet::select (including inline fragment) preserve SharedStr
+        // and match Value::String keys via symmetric PartialEq.
+        let rep = Representation::new(rep_val.clone()).expect("valid representation");
+        assert_eq!(rep.type_name(), "Product");
+        let key_fs = FieldSet::parse("... on Product { sku }").expect("valid fieldset");
+        let extracted = rep.key(&key_fs).expect("extracted key");
+        assert!(
+            matches!(extracted.as_object().and_then(|m| m.get("sku")), Some(Value::SharedStr(a)) if Arc::ptr_eq(a, &sku_arc))
+        );
+        assert_eq!(extracted, Value::object([("sku", Value::from("sku-1"))]));
+
+        // Full _entities execution with SharedStr representation fields and SharedStr __typename.
+        let (ok_ty, ok_name, bad_ty) = (
+            Arc::clone(&product_ty),
+            Arc::clone(&name_arc),
+            Arc::clone(&wrong_ty),
+        );
+        let subgraph = SubgraphBuilder::new()
+            .add_sdl(
+                r#"
+                extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+                type Product @key(fields: "sku") { sku: ID! name: String! }
+                type Other @key(fields: "id") { id: ID! }
+                "#,
+            )
+            .sync_entity_resolver("Product", move |_ctx, rep| {
+                let sku = rep.get("sku").cloned().unwrap_or(Value::Null);
+                if sku.as_str() == Some("bad") {
+                    return Ok(Value::object([
+                        ("__typename", Value::SharedStr(Arc::clone(&bad_ty))),
+                        ("sku", sku),
+                    ]));
+                }
+                Ok(Value::object([
+                    ("__typename", Value::SharedStr(Arc::clone(&ok_ty))),
+                    ("sku", sku),
+                    ("name", Value::SharedStr(Arc::clone(&ok_name))),
+                ]))
+            })
+            .sync_entity_resolver("Other", |_ctx, rep| Ok(rep.into_value()))
+            .build()
+            .expect("valid subgraph");
+
+        let mut vars = OrderedMap::from_iter([("reps".to_owned(), Value::List(vec![rep_val]))]);
+        let q = "query($reps: [_Any!]!) { _entities(representations: $reps) { __typename ... on Product { sku name } } }";
+        let ok_response =
+            execute(subgraph.schema(), ExecutionRequest::new(q).variables(vars)).await;
+        assert!(ok_response.errors.is_empty(), "{:?}", ok_response.errors);
+        let prod = ok_response
+            .data
+            .as_ref()
+            .unwrap()
+            .as_object()
+            .unwrap()
+            .get("_entities")
+            .unwrap()
+            .as_list()
+            .unwrap()[0]
+            .as_object()
+            .unwrap();
+        assert!(
+            matches!(prod.get("__typename"), Some(Value::SharedStr(a)) if Arc::ptr_eq(a, &product_ty))
+        );
+        assert!(matches!(prod.get("sku"), Some(Value::SharedStr(a)) if Arc::ptr_eq(a, &sku_arc)));
+        assert!(matches!(prod.get("name"), Some(Value::SharedStr(a)) if Arc::ptr_eq(a, &name_arc)));
+        assert_eq!(
+            ok_response.to_json_string(),
+            r#"{"data":{"_entities":[{"__typename":"Product","sku":"sku-1","name":"Widget"}]}}"#
+        );
+
+        // Impossible type returned with Value::SharedStr __typename is caught and reported.
+        vars = OrderedMap::from_iter([(
+            "reps".to_owned(),
+            Value::List(vec![Value::object([
+                ("__typename", Value::SharedStr(Arc::clone(&product_ty))),
+                ("sku", Value::shared_str("bad")),
+            ])]),
+        )]);
+        let bad_resp = execute(subgraph.schema(), ExecutionRequest::new(q).variables(vars)).await;
+        assert_eq!(bad_resp.errors.len(), 1);
+        assert!(
+            bad_resp.errors[0].message.contains("\"Other\""),
+            "{:?}",
+            bad_resp.errors
+        );
+    }
 }

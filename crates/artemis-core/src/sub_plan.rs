@@ -1918,4 +1918,96 @@ mod shared_slice_fast_path_tests {
         assert_eq!(r_err.data, Some(Value::Null));
         assert_eq!(r_err.errors.len(), 1);
     }
+
+    #[tokio::test]
+    async fn shared_str_sub_plan_narrow_project_and_typename_reuse() {
+        fn evt_obj(resp: &crate::ExecutionResponse) -> &OrderedMap<String, Value> {
+            resp.data
+                .as_ref()
+                .unwrap()
+                .as_object()
+                .unwrap()
+                .get("evt")
+                .unwrap()
+                .as_object()
+                .unwrap()
+        }
+
+        let b_arc: Arc<str> = Arc::from("shared-two");
+        let y_arc: Arc<str> = Arc::from("shared-hi");
+        let typename_arc: Arc<str> = Arc::from("Payload");
+
+        let nested_arc: Arc<[(String, Value)]> = Arc::from([
+            ("x".to_owned(), Value::Int(7)),
+            ("y".to_owned(), Value::SharedStr(Arc::clone(&y_arc))),
+        ]);
+        let payload_arc: Arc<[(String, Value)]> = Arc::from([
+            ("a".to_owned(), Value::Int(1)),
+            ("b".to_owned(), Value::SharedStr(Arc::clone(&b_arc))),
+            ("c".to_owned(), Value::Boolean(true)),
+            ("d".to_owned(), Value::Int(4)),
+            (
+                "nested".to_owned(),
+                Value::Object(OrderedMap::from_shared_slice(Arc::clone(&nested_arc), 0, 2)),
+            ),
+        ]);
+        let shared_event = Value::Object(OrderedMap::from_shared_slice(
+            Arc::clone(&payload_arc),
+            0,
+            5,
+        ));
+
+        // Contiguous narrow subset preserves the exact SharedStr Arc.
+        let r_narrow =
+            run_one_sub_event("subscription { evt { b c } }", shared_event.clone()).await;
+        assert!(r_narrow.errors.is_empty(), "{:?}", r_narrow.errors);
+        assert!(
+            matches!(evt_obj(&r_narrow).get("b"), Some(Value::SharedStr(a)) if Arc::ptr_eq(a, &b_arc))
+        );
+        assert_eq!(
+            r_narrow.to_json_string(),
+            r#"{"data":{"evt":{"b":"shared-two","c":true}}}"#
+        );
+
+        // Non-contiguous projection + nested object preserves SharedStr Arcs.
+        let r_nested = run_one_sub_event(
+            "subscription { evt { b nested { y x } } }",
+            shared_event.clone(),
+        )
+        .await;
+        assert!(r_nested.errors.is_empty(), "{:?}", r_nested.errors);
+        let inner = evt_obj(&r_nested)
+            .get("nested")
+            .unwrap()
+            .as_object()
+            .unwrap();
+        assert!(matches!(inner.get("y"), Some(Value::SharedStr(a)) if Arc::ptr_eq(a, &y_arc)));
+        assert_eq!(
+            r_nested.to_json_string(),
+            r#"{"data":{"evt":{"b":"shared-two","nested":{"y":"shared-hi","x":7}}}}"#
+        );
+
+        // Owned object with SharedStr __typename reuses the existing SharedStr in place.
+        let mut owned_map = OrderedMap::with_capacity(2);
+        owned_map.insert(
+            "__typename".to_owned(),
+            Value::SharedStr(Arc::clone(&typename_arc)),
+        );
+        owned_map.insert("b".to_owned(), Value::SharedStr(Arc::clone(&b_arc)));
+        let r_owned = run_one_sub_event(
+            "subscription { evt { __typename b } }",
+            Value::Object(owned_map),
+        )
+        .await;
+        assert!(r_owned.errors.is_empty(), "{:?}", r_owned.errors);
+        let owned_evt = evt_obj(&r_owned);
+        assert!(
+            matches!(owned_evt.get("__typename"), Some(Value::SharedStr(a)) if Arc::ptr_eq(a, &typename_arc))
+        );
+        assert!(matches!(owned_evt.get("b"), Some(Value::SharedStr(a)) if Arc::ptr_eq(a, &b_arc)));
+        assert_eq!(
+            r_owned.to_json_string(),
+            r#"{"data":{"evt":{"__typename":"Payload","b":"shared-two"}}}"#
+        );
+    }
 }

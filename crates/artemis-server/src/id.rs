@@ -20,7 +20,7 @@ use crate::value::{AsFieldValue, FromValue, IntoValue, TakeFieldValue, mismatch,
 /// - In schema-first tiers (`artemis-server`, `artemis-schema-first`,
 ///   `artemis-codegenerator`), both `Id` and `String` are accepted for SDL
 ///   `ID` fields, arguments, input-object fields, and federation keys.
-/// - [`FromValue`] accepts both `Value::String` and `Value::Int` (matching
+/// - [`FromValue`] accepts `Value::String`, `Value::SharedStr`, and `Value::Int` (matching
 ///   GraphQL `ID` input coercion). [`IntoValue`], [`AsFieldValue`], and
 ///   [`TakeFieldValue`] move or borrow the inner `String` with zero extra
 ///   allocations compared with `String`.

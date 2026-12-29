@@ -551,7 +551,7 @@ pub fn input_field_or_else<T: FromValue>(
 }
 
 /// The name of an enum value of type `enum_type` (input coercion produces
-/// [`Value::Enum`]; a [`Value::String`] is accepted too), or a
+/// [`Value::Enum`]; [`Value::String`] and [`Value::SharedStr`] are accepted too), or a
 /// `BAD_USER_INPUT` error.
 ///
 /// ```
@@ -1061,6 +1061,8 @@ mod shared_str_tests {
     use super::*;
     use crate::Id;
 
+    fn assert_io<T: crate::schema::InputType + crate::schema::OutputType>() {}
+
     #[test]
     fn arc_str_and_shared_str_conversions_round_trip() {
         let arc: Arc<str> = Arc::from("shared-leaf");
@@ -1076,12 +1078,18 @@ mod shared_str_tests {
         assert_eq!(Id::from_value(&val).unwrap(), Id::from("shared-leaf"));
 
         // AsFieldValue borrows without bumping refcount; from_object_field handles both Arc and &str.
+        let count_before = Arc::strong_count(&arc);
         let field = arc.as_field_value();
         assert!(matches!(field, ObjectField::SharedStr(_)));
+        assert_eq!(Arc::strong_count(&arc), count_before);
+        assert_eq!(<&str>::from_object_field(field).unwrap(), "shared-leaf");
+        assert_eq!(Arc::strong_count(&arc), count_before);
         assert_eq!(
-            <&str>::from_object_field(arc.as_field_value()).unwrap(),
-            "shared-leaf"
+            Option::<&str>::from_object_field(arc.as_field_value()).unwrap(),
+            Some("shared-leaf")
         );
+        assert_eq!(Arc::strong_count(&arc), count_before);
+
         let from_field = Arc::<str>::from_object_field(arc.as_field_value()).unwrap();
         assert!(Arc::ptr_eq(&arc, &from_field));
         assert_eq!(
@@ -1091,6 +1099,33 @@ mod shared_str_tests {
         assert_eq!(
             Id::from_object_field(arc.as_field_value()).unwrap(),
             Id::from("shared-leaf")
+        );
+
+        // Owned ObjectField::Owned(Value::SharedStr(..)) paths preserve Arc for Arc<str>
+        // and convert cleanly for String and Id.
+        let owned_from_arc =
+            Arc::<str>::from_object_field(ObjectField::Owned(Value::SharedStr(Arc::clone(&arc))))
+                .unwrap();
+        assert!(Arc::ptr_eq(&arc, &owned_from_arc));
+        assert_eq!(
+            String::from_object_field(ObjectField::Owned(Value::SharedStr(Arc::clone(&arc))))
+                .unwrap(),
+            "shared-leaf"
+        );
+        assert_eq!(
+            Id::from_object_field(ObjectField::Owned(Value::SharedStr(Arc::clone(&arc)))).unwrap(),
+            Id::from("shared-leaf")
+        );
+
+        // Schema type traits for Arc<str> map to GraphQL String (input + output).
+        assert_io::<Arc<str>>();
+        assert_eq!(
+            <Arc<str> as crate::schema::GraphQLType>::SDL_TYPE_NAME,
+            Some("String")
+        );
+        assert_eq!(
+            <Arc<str> as crate::schema::GraphQLType>::type_name(),
+            "String"
         );
 
         let mut mutable_arc = Arc::clone(&arc);
