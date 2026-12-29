@@ -581,6 +581,12 @@ impl GraphQLWs {
     /// directions would leave a client's messages unread
     /// (`spec/WsOpTable.tla`, `WsOpTableSharedWaker.cfg`).
     ///
+    /// The connection registers with the [`Shutdown`] given to
+    /// [`shutdown`](Self::shutdown) when this is called, i.e. after the
+    /// upgrade: [`Shutdown::wait_drained`] does not wait for a socket whose
+    /// `101` was sent but which has not reached `serve` yet (it still closes
+    /// with `1001`). The mounted service registers before the `101`.
+    ///
     /// ```
     /// use artemis_axum::ws::{GraphQLWs, SUBPROTOCOL};
     /// use axum::extract::ws::WebSocketUpgrade;
@@ -635,7 +641,16 @@ impl GraphQLWs {
         let config = Arc::clone(&self.config);
         let parts =
             (config.init.is_some() || config.on_operation.is_some()).then(|| Arc::new(parts));
-        upgrade.on_upgrade(move |socket| connection::run(config, parts, socket, offered))
+        // Register eagerly before returning `101 Switching Protocols` so a
+        // concurrent `Shutdown::trigger` + `wait_drained` in the gap between
+        // the `101` response and hyper spawning `on_upgrade` cannot observe
+        // `active == 0 -> Drained` prematurely (`spec/ShutdownDrain.tla`).
+        // If the upgrade is aborted and the closure is dropped without running,
+        // `StreamGuard::drop` releases the active count cleanly.
+        let shutdown = crate::shutdown::StreamShutdown::from_shutdown(config.shutdown.as_ref());
+        upgrade.on_upgrade(move |socket| {
+            connection::run_with_shutdown(config, parts, socket, offered, shutdown)
+        })
     }
 }
 

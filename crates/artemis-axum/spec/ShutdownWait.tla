@@ -1,61 +1,97 @@
 ---------------------------- MODULE ShutdownWait ----------------------------
-\* `StreamShutdown::poll_triggered` (src/shutdown.rs; until PR #208 the
-\* `ShutdownWait` future, whose name the module keeps): what a WebSocket
-\* connection, an SSE body and a multipart body poll, before parking, to
-\* notice `Shutdown::trigger`. It is an
-\* atomic fast path (until B11 an `AtomicBool`; since, the phase tag of
-\* the drain tracker's packed `DrainState` word, whose compare-and-swap out
-\* of `Running` is `trigger`'s store) plus a lazily created, boxed
-\* `tokio::sync::futures::OwnedNotified`, re-polled only when the task's
-\* waker changed (`last_waker.will_wake`). The race to check is the
-\* classic one: `trigger` (store, then `notify_waiters`) running between
-\* the poll's load of the flag and its registration with `Notify`.
+\* `StreamShutdown` (`src/shutdown.rs`: `None`, `ArmedUnregistered`,
+\* `ArmedRegistered`, `Draining`, `AlreadyTriggered`) and its
+\* `poll_triggered` / `register_waiter` / `reregister_waiter` / `release_wait`
+\* / `release_all` protocol against `Shutdown::trigger` (CAS out of `Running`,
+\* then `trigger_notify.notify_waiters()`) and tokio 1.x `Notify`.
 \*
-\* `Notify` is modelled after tokio 1.x `notify.rs`: `notify_waiters`
-\* increments a call counter and wakes every registered waiter under the
-\* waiter lock; a `Notified` captures the counter when it is created and
-\* completes on its first poll if the counter moved since, else registers
-\* its waker (a later poll replaces the waker). A woken waker wakes the
-\* task only if it is the task's current waker: the runtime (hyper for an
-\* SSE body) may poll with a new waker, and the old one is then stale.
+\* Models BOTH slow paths distinctly as written in `src/shutdown.rs`:
+\* - `register_waiter` (`ArmedUnregistered -> ArmedRegistered`): allocates
+\*   `OwnedNotified` (capturing `calls`), polls/re-arms, performs `SeqCst`
+\*   double-check (`poll_and_rearm`), THEN stores `last_waker` and transitions
+\*   to `ArmedRegistered`.
+\* - `reregister_waiter` (`ArmedRegistered` on waker change): polls/re-arms
+\*   existing `OwnedNotified` with the new waker, stores `last_waker` (whose
+\*   drop of the old waker may itself call `Shutdown::trigger`, tested by
+\*   `trigger_during_poll_waker_transition_returns_ready`), THEN performs the
+\*   `SeqCst` double-check.
 \*
-\* One poll is one step per line of `poll_triggered` (P3 is
-\* `register_waiter`'s; a waker change goes through `reregister_waiter`,
-\* which stores `last_waker`, a local of the task, before the double check
-\* rather than after), so `trigger`'s
-\* two steps interleave with every point of it. The task is polled when
-\* woken, and also spuriously or with a new waker at any time.
+\* The runtime may poll spuriously or with a new waker at any time.
+\*
+\* `PRegRearm` / `PReregRearm` mirror the code's re-arm loop but are never
+\* enabled here: only `trigger` notifies `trigger_notify`, so a ready
+\* `Notified` always finds `triggered`. The unit tests reach the loop with an
+\* injected `notify_one` permit.
 EXTENDS Naturals
 
 CONSTANTS MaxSwitch   \* times the runtime polls with a new waker
 
 VARIABLES
-    triggered,  \* ShutdownInner.state is out of `Running`
-    calls,      \* Notify's notify_waiters call counter
-    trig,       \* trigger(): "idle" | "stored" | "done"
-    nf,         \* our OwnedNotified: "none" | "init" | "waiting" | "done"
-    snap,       \* the counter it captured
-    nfWaker,    \* the waker it registered ("A" | "B" | "none")
-    lastWaker,  \* RegisteredShutdown.last_waker
-    cur,        \* the task's current waker
-    switches,
-    pc,         \* the poll: "idle" (not polling) or the next line
-    woken,      \* the task was woken (will be polled)
-    ready       \* poll returned Ready
+    triggered,     \* ShutdownInner.state is out of `Running`
+    calls,         \* Notify's notify_waiters call counter
+    trig,          \* trigger(): "idle" | "stored" | "done"
+    ss,            \* StreamShutdown: "uninit" | "armedUnreg" | "armedReg" | "draining" | "already" | "none"
+    guardHeld,     \* StreamGuard currently held by StreamShutdown
+    nf,            \* OwnedNotified: "none" | "init" | "waiting" | "done"
+    snap,          \* the counter it captured
+    nfWaker,       \* the waker registered in Notify ("A" | "B" | "none")
+    lastWaker,     \* RegisteredShutdown.last_waker ("A" | "B" | "none")
+    cur,           \* the task's current waker ("A" | "B")
+    switches,      \* waker switch count (0..MaxSwitch)
+    pc,            \* poll PC
+    woken,         \* the task was woken by Notify
+    ready,         \* poll_triggered returned TRUE
+    wakerDropTrig  \* helper flag: old waker Drop triggered shutdown inside reregister_waiter
 
-vars == <<triggered, calls, trig, nf, snap, nfWaker, lastWaker, cur, switches, pc, woken, ready>>
+vars == <<triggered, calls, trig, ss, guardHeld, nf, snap, nfWaker,
+          lastWaker, cur, switches, pc, woken, ready, wakerDropTrig>>
+
+TypeOK ==
+    /\ triggered \in BOOLEAN
+    /\ calls \in 0..1
+    /\ trig \in {"idle", "stored", "done"}
+    /\ ss \in {"uninit", "armedUnreg", "armedReg", "draining", "already", "none"}
+    /\ guardHeld \in BOOLEAN
+    /\ nf \in {"none", "init", "waiting", "done"}
+    /\ snap \in 0..1
+    /\ nfWaker \in {"A", "B", "none"}
+    /\ lastWaker \in {"A", "B", "none"}
+    /\ cur \in {"A", "B"}
+    /\ switches \in 0..MaxSwitch
+    /\ pc \in {"idle", "start", "regCreate", "regPollN", "regReadyN", "regRearm",
+               "regDouble", "regStore", "reregPollN", "reregReadyN", "reregRearm",
+               "reregLast", "reregDouble"}
+    /\ woken \in BOOLEAN
+    /\ ready \in BOOLEAN
+    /\ wakerDropTrig \in BOOLEAN
 
 Init ==
     /\ triggered = FALSE /\ calls = 0 /\ trig = "idle"
+    /\ ss = "uninit" /\ guardHeld = FALSE
     /\ nf = "none" /\ snap = 0 /\ nfWaker = "none" /\ lastWaker = "none"
     /\ cur = "A" /\ switches = 0
-    /\ pc = "start" /\ woken = FALSE /\ ready = FALSE
+    /\ pc = "idle" /\ woken = FALSE /\ ready = FALSE /\ wakerDropTrig = FALSE
 
-\* Shutdown::trigger: `triggered.store(true)`, then `notify_waiters()`.
+\* StreamShutdown::from_shutdown(Some(&shutdown)) (`src/shutdown.rs`)
+OpenStream ==
+    /\ ss = "uninit"
+    /\ IF ~triggered THEN
+           /\ ss' = "armedUnreg"
+           /\ guardHeld' = TRUE
+       ELSE
+           /\ ss' = "already"
+           /\ guardHeld' = FALSE
+    /\ pc' = "start"
+    /\ UNCHANGED <<triggered, calls, trig, nf, snap, nfWaker,
+                   lastWaker, cur, switches, woken, ready, wakerDropTrig>>
+
+\* Shutdown::trigger: atomic CAS out of `Running`, then `notify_waiters()`.
 Store ==
     /\ trig = "idle"
     /\ triggered' = TRUE /\ trig' = "stored"
-    /\ UNCHANGED <<calls, nf, snap, nfWaker, lastWaker, cur, switches, pc, woken, ready>>
+    /\ UNCHANGED <<calls, ss, guardHeld, nf, snap, nfWaker,
+                   lastWaker, cur, switches, pc, woken, ready, wakerDropTrig>>
+
 NotifyWaiters ==
     /\ trig = "stored"
     /\ calls' = calls + 1 /\ trig' = "done"
@@ -63,91 +99,239 @@ NotifyWaiters ==
        THEN /\ nf' = "done"
             /\ woken' = (woken \/ nfWaker = cur)
        ELSE UNCHANGED <<nf, woken>>
-    /\ UNCHANGED <<triggered, snap, nfWaker, lastWaker, cur, switches, pc, ready>>
+    /\ UNCHANGED <<triggered, ss, guardHeld, snap, nfWaker,
+                   lastWaker, cur, switches, pc, ready, wakerDropTrig>>
 
 Ret(r) == /\ pc' = "idle" /\ ready' = r
 Go(p) == /\ pc' = p /\ UNCHANGED ready
 
-\* StreamShutdown::poll_triggered, line by line.
-P1 == \* fast path: `triggered.load`
-    /\ pc = "start"
-    /\ IF triggered THEN Ret(TRUE) ELSE Go("fast")
-    /\ UNCHANGED <<triggered, calls, trig, nf, snap, nfWaker, lastWaker, cur, switches, woken>>
-P2 == \* registered on this waker already: Pending
-    /\ pc = "fast"
-    /\ IF nf /= "none" /\ lastWaker = cur THEN Ret(FALSE) ELSE Go("create")
-    /\ UNCHANGED <<triggered, calls, trig, nf, snap, nfWaker, lastWaker, cur, switches, woken>>
-P3 == \* `get_or_insert_with(notified_owned)`
-    /\ pc = "create"
-    /\ IF nf = "none" THEN nf' = "init" /\ snap' = calls ELSE UNCHANGED <<nf, snap>>
-    /\ pc' = "pollN"
-    /\ UNCHANGED <<triggered, calls, trig, nfWaker, lastWaker, cur, switches, woken, ready>>
-\* Notified::poll with the current waker.
-PollN(next) ==
+\* Notified::poll(cx) helper
+PollN(readyPc, nextPc) ==
     \/ /\ nf = "init" /\ calls /= snap
-       /\ nf' = "done" /\ pc' = "readyN" /\ UNCHANGED nfWaker
+       /\ nf' = "done" /\ pc' = readyPc /\ UNCHANGED nfWaker
     \/ /\ nf \in {"init", "waiting"} /\ ~(nf = "init" /\ calls /= snap)
-       /\ nf' = "waiting" /\ nfWaker' = cur /\ pc' = next
-    \/ /\ nf = "done" /\ pc' = "readyN" /\ UNCHANGED <<nf, nfWaker>>
-P4 ==
-    /\ pc = "pollN"
-    /\ PollN("double")
-    /\ UNCHANGED <<triggered, calls, trig, snap, lastWaker, cur, switches, woken, ready>>
-P5 == \* Notified was ready: trigger, or a spurious wake (re-arm and poll)
-    /\ pc = "readyN"
-    /\ IF triggered THEN /\ Ret(TRUE) /\ UNCHANGED <<nf, snap>>
-       ELSE /\ nf' = "init" /\ snap' = calls /\ pc' = "rearm" /\ UNCHANGED ready
-    /\ UNCHANGED <<triggered, calls, trig, nfWaker, lastWaker, cur, switches, woken>>
-P5b ==
-    /\ pc = "rearm"
-    /\ PollN("double")
-    /\ UNCHANGED <<triggered, calls, trig, snap, lastWaker, cur, switches, woken, ready>>
-P6 == \* double check after registering
-    /\ pc = "double"
-    /\ IF triggered THEN Ret(TRUE) ELSE Go("last")
-    /\ UNCHANGED <<triggered, calls, trig, nf, snap, nfWaker, lastWaker, cur, switches, woken>>
-P7 ==
-    /\ pc = "last"
-    /\ lastWaker' = cur /\ Ret(FALSE)
-    /\ UNCHANGED <<triggered, calls, trig, nf, snap, nfWaker, cur, switches, woken>>
+       /\ nf' = "waiting" /\ nfWaker' = cur /\ pc' = nextPc
+    \/ /\ nf = "done" /\ pc' = readyPc /\ UNCHANGED <<nf, nfWaker>>
 
-Poll == P1 \/ P2 \/ P3 \/ P4 \/ P5 \/ P5b \/ P6 \/ P7
+\* ---------------------------------------------------------------------------
+\* StreamShutdown::poll_triggered (`src/shutdown.rs`)
+\* ---------------------------------------------------------------------------
+PStart ==
+    /\ pc = "start"
+    /\ CASE ss = "already" ->
+            /\ Ret(TRUE)
+            /\ UNCHANGED <<nf, snap, nfWaker, lastWaker>>
+         [] ss \in {"none", "draining"} ->
+            /\ Ret(FALSE)
+            /\ UNCHANGED <<nf, snap, nfWaker, lastWaker>>
+         [] ss = "armedUnreg" ->
+            /\ IF triggered THEN Ret(TRUE) ELSE Go("regCreate")
+            /\ UNCHANGED <<nf, snap, nfWaker, lastWaker>>
+         [] ss = "armedReg" ->
+            /\ IF triggered THEN Ret(TRUE)
+               ELSE IF lastWaker = cur THEN Ret(FALSE)
+               ELSE Go("reregPollN")
+            /\ UNCHANGED <<nf, snap, nfWaker, lastWaker>>
+    /\ UNCHANGED <<triggered, calls, trig, ss, guardHeld, cur, switches, woken, wakerDropTrig>>
+
+\* register_waiter (`src/shutdown.rs`) + poll_and_rearm
+PRegCreate ==
+    /\ pc = "regCreate"
+    /\ nf' = "init" /\ snap' = calls /\ pc' = "regPollN"
+    /\ UNCHANGED <<triggered, calls, trig, ss, guardHeld, nfWaker,
+                   lastWaker, cur, switches, woken, ready, wakerDropTrig>>
+
+PRegPollN ==
+    /\ pc = "regPollN"
+    /\ PollN("regReadyN", "regDouble")
+    /\ UNCHANGED <<triggered, calls, trig, ss, guardHeld, snap,
+                   lastWaker, cur, switches, woken, ready, wakerDropTrig>>
+
+PRegReadyN ==
+    /\ pc = "regReadyN"
+    /\ IF triggered THEN
+           /\ Ret(TRUE)
+           \* poll_and_rearm returns Err(()), dropping the local Box<OwnedNotified>
+           /\ nf' = "none" /\ nfWaker' = "none" /\ UNCHANGED snap
+       ELSE
+           /\ nf' = "init" /\ snap' = calls /\ pc' = "regRearm"
+           /\ UNCHANGED <<nfWaker, ready>>
+    /\ UNCHANGED <<triggered, calls, trig, ss, guardHeld,
+                   lastWaker, cur, switches, woken, wakerDropTrig>>
+
+PRegRearm ==
+    /\ pc = "regRearm"
+    /\ PollN("regReadyN", "regDouble")
+    /\ UNCHANGED <<triggered, calls, trig, ss, guardHeld, snap,
+                   lastWaker, cur, switches, woken, ready, wakerDropTrig>>
+
+PRegDouble ==
+    /\ pc = "regDouble"
+    /\ IF triggered THEN
+           /\ Ret(TRUE)
+           /\ nf' = "none" /\ nfWaker' = "none"
+       ELSE
+           /\ Go("regStore")
+           /\ UNCHANGED <<nf, nfWaker>>
+    /\ UNCHANGED <<triggered, calls, trig, ss, guardHeld, snap,
+                   lastWaker, cur, switches, woken, wakerDropTrig>>
+
+PRegStore ==
+    /\ pc = "regStore"
+    /\ ss' = "armedReg"
+    /\ lastWaker' = cur
+    /\ Ret(FALSE)
+    /\ UNCHANGED <<triggered, calls, trig, guardHeld, nf, snap, nfWaker,
+                   cur, switches, woken, wakerDropTrig>>
+
+\* reregister_waiter (`src/shutdown.rs`)
+PReregPollN ==
+    /\ pc = "reregPollN"
+    /\ PollN("reregReadyN", "reregLast")
+    /\ UNCHANGED <<triggered, calls, trig, ss, guardHeld, snap,
+                   lastWaker, cur, switches, woken, ready, wakerDropTrig>>
+
+PReregReadyN ==
+    /\ pc = "reregReadyN"
+    /\ IF triggered THEN
+           /\ Ret(TRUE)
+           /\ UNCHANGED <<nf, snap>>
+       ELSE
+           /\ nf' = "init" /\ snap' = calls /\ pc' = "reregRearm"
+           /\ UNCHANGED ready
+    /\ UNCHANGED <<triggered, calls, trig, ss, guardHeld, nfWaker,
+                   lastWaker, cur, switches, woken, wakerDropTrig>>
+
+PReregRearm ==
+    /\ pc = "reregRearm"
+    /\ PollN("reregReadyN", "reregLast")
+    /\ UNCHANGED <<triggered, calls, trig, ss, guardHeld, snap,
+                   lastWaker, cur, switches, woken, ready, wakerDropTrig>>
+
+\* `reg.last_waker.clone_from(cx.waker())` — dropping old waker may itself call trigger()
+PReregLastNormal ==
+    /\ pc = "reregLast"
+    /\ lastWaker' = cur
+    /\ Go("reregDouble")
+    /\ UNCHANGED <<triggered, calls, trig, ss, guardHeld, nf, snap, nfWaker,
+                   cur, switches, woken, wakerDropTrig>>
+
+PReregLastWakerDropTriggers ==
+    /\ pc = "reregLast"
+    /\ trig = "idle"
+    /\ lastWaker' = cur
+    /\ triggered' = TRUE /\ trig' = "stored"
+    /\ wakerDropTrig' = TRUE
+    /\ Go("reregDouble")
+    /\ UNCHANGED <<calls, ss, guardHeld, nf, snap, nfWaker,
+                   cur, switches, woken>>
+
+PReregDouble ==
+    /\ pc = "reregDouble"
+    /\ Ret(triggered)
+    /\ UNCHANGED <<triggered, calls, trig, ss, guardHeld, nf, snap, nfWaker,
+                   lastWaker, cur, switches, woken, wakerDropTrig>>
+
+Poll ==
+    \/ PStart
+    \/ PRegCreate \/ PRegPollN \/ PRegReadyN \/ PRegRearm \/ PRegDouble \/ PRegStore
+    \/ PReregPollN \/ PReregReadyN \/ PReregRearm
+    \/ PReregLastNormal \/ PReregLastWakerDropTriggers \/ PReregDouble
+
+\* release_wait() after observing ready (`src/shutdown.rs`)
+ReleaseWait ==
+    /\ pc = "idle" /\ ready
+    /\ ss \in {"armedUnreg", "armedReg", "already"}
+    /\ ss' = IF ss \in {"armedUnreg", "armedReg"} THEN "draining" ELSE "none"
+    /\ nf' = "none" /\ nfWaker' = "none" /\ lastWaker' = "none"
+    /\ UNCHANGED <<triggered, calls, trig, guardHeld, snap, cur, switches,
+                   pc, woken, ready, wakerDropTrig>>
+
+\* release_all() / Drop after draining (`src/shutdown.rs`)
+ReleaseAll ==
+    /\ pc = "idle" /\ ss = "draining"
+    /\ ss' = "none" /\ guardHeld' = FALSE
+    /\ UNCHANGED <<triggered, calls, trig, nf, snap, nfWaker,
+                   lastWaker, cur, switches, pc, woken, ready, wakerDropTrig>>
 
 \* The runtime polls the woken task.
 Run ==
-    /\ pc = "idle" /\ ~ready /\ woken
+    /\ pc = "idle" /\ ss \in {"armedUnreg", "armedReg", "already"} /\ ~ready /\ woken
     /\ woken' = FALSE /\ pc' = "start"
-    /\ UNCHANGED <<triggered, calls, trig, nf, snap, nfWaker, lastWaker, cur, switches, ready>>
+    /\ UNCHANGED <<triggered, calls, trig, ss, guardHeld, nf, snap, nfWaker,
+                   lastWaker, cur, switches, ready, wakerDropTrig>>
+
 \* A spurious poll, or one with a new waker (the old one goes stale).
 Spurious ==
-    /\ pc = "idle" /\ ~ready
+    /\ pc = "idle" /\ ss \in {"armedUnreg", "armedReg"} /\ ~ready
     /\ pc' = "start"
-    /\ UNCHANGED <<triggered, calls, trig, nf, snap, nfWaker, lastWaker, cur, switches, woken, ready>>
+    /\ UNCHANGED <<triggered, calls, trig, ss, guardHeld, nf, snap, nfWaker,
+                   lastWaker, cur, switches, woken, ready, wakerDropTrig>>
+
 Switch ==
-    /\ pc = "idle" /\ ~ready /\ switches < MaxSwitch
+    /\ pc = "idle" /\ ss \in {"armedUnreg", "armedReg"} /\ ~ready /\ switches < MaxSwitch
     /\ cur' = (IF cur = "A" THEN "B" ELSE "A")
     /\ switches' = switches + 1
     /\ pc' = "start"
-    /\ UNCHANGED <<triggered, calls, trig, nf, snap, nfWaker, lastWaker, woken, ready>>
-Done == ready /\ UNCHANGED vars
+    /\ UNCHANGED <<triggered, calls, trig, ss, guardHeld, nf, snap, nfWaker,
+                   lastWaker, woken, ready, wakerDropTrig>>
 
-Next == Store \/ NotifyWaiters \/ Poll \/ Run \/ Spurious \/ Switch \/ Done
+Done == ss = "none" /\ trig = "done" /\ UNCHANGED vars
+
+Next ==
+    \/ OpenStream
+    \/ Store
+    \/ NotifyWaiters
+    \/ Poll
+    \/ ReleaseWait
+    \/ ReleaseAll
+    \/ Run
+    \/ Spurious
+    \/ Switch
+    \/ Done
 
 Spec == Init /\ [][Next]_vars
-        /\ WF_vars(NotifyWaiters) /\ WF_vars(Poll) /\ WF_vars(Run)
+        /\ WF_vars(NotifyWaiters)
+        /\ WF_vars(Poll)
+        /\ WF_vars(Run)
+        /\ WF_vars(ReleaseWait)
+        /\ WF_vars(ReleaseAll)
 
+\* ---------------------------------------------------------------------------
+\* Invariants
+\* ---------------------------------------------------------------------------
 \* Ready only after a trigger.
 ReadyOnlyAfterTrigger == ready => triggered
-\* No lost wake-up: once triggered, the waiting connection notices,
-\* without relying on spurious polls (Spurious and Switch are not fair).
-Noticed == triggered ~> ready
 
-ProbeFastPath == ~(ready /\ nf = "none")
-ProbeViaNotify == ~(ready /\ nf = "done")
+\* When parked in ArmedRegistered, `last_waker` never leads `notified`.
+RegisteredWakerConsistent ==
+    (pc = "idle" /\ ~ready /\ ss = "armedReg")
+        => (nf /= "none" /\ nfWaker = lastWaker)
+
+\* Once in Draining or None, no Notify waiter remains registered.
+DrainingReleasesWaiter ==
+    (ss \in {"draining", "none"}) => (nf = "none")
+
+\* StreamGuard is held iff StreamShutdown is in an armed or draining variant.
+GuardMatchesVariant ==
+    guardHeld <=> (ss \in {"armedUnreg", "armedReg", "draining"})
+
+\* ---------------------------------------------------------------------------
+\* Temporal property
+\* ---------------------------------------------------------------------------
+\* No lost wake-up: once triggered, an opened stream notices shutdown
+\* without relying on spurious polls or waker switches.
+Noticed == (triggered /\ ss /= "uninit") ~> ready
+
+\* ---------------------------------------------------------------------------
+\* Reachability probes (every probe must be REACHABLE)
+\* ---------------------------------------------------------------------------
+ProbeFastPath == ~(ready /\ ss = "armedUnreg" /\ nf = "none")
+ProbeViaNotify == ~(ready /\ ss = "armedReg" /\ nf = "done")
 ProbeRaceInWindow == ~(trig = "done" /\ nf = "init" /\ calls /= snap)
-ProbeParkedRegistered == ~(pc = "idle" /\ ~ready /\ nf = "waiting" /\ lastWaker = cur)
-\* After the runtime changed the waker, the parked future is registered with
-\* the new one. (Parked with a stale registration is unreachable: a new waker
-\* only ever arrives with a poll, and that poll re-registers.)
-ProbeReRegistered == ~(switches > 0 /\ pc = "idle" /\ ~ready /\ nf = "waiting" /\ nfWaker = cur)
+ProbeParkedRegistered == ~(pc = "idle" /\ ~ready /\ ss = "armedReg" /\ nf = "waiting" /\ lastWaker = cur)
+ProbeReRegistered == ~(switches > 0 /\ pc = "idle" /\ ~ready /\ ss = "armedReg" /\ nf = "waiting" /\ nfWaker = cur)
+ProbeWakerDropTriggersInRereg == ~(pc = "idle" /\ ready /\ wakerDropTrig)
+ProbeReleaseWaitToDraining == ~(ss = "draining" /\ guardHeld /\ nf = "none")
+ProbeAlreadyTriggered == ~(ss = "already" /\ ready /\ ~guardHeld)
 =============================================================================

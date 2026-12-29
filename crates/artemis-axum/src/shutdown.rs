@@ -56,7 +56,8 @@ impl DrainState {
         match word >> PHASE_SHIFT {
             PHASE_RUNNING => Self::Running { active },
             PHASE_DRAINING => Self::Draining { active },
-            _ => Self::Drained,
+            PHASE_DRAINED => Self::Drained,
+            _ => panic!("invalid DrainState phase tag"),
         }
     }
 
@@ -397,6 +398,7 @@ impl Shutdown {
     /// If shutdown has already been triggered, does not increment the active
     /// count and returns [`StreamShutdown::AlreadyTriggered`] so the stream
     /// closes immediately without preventing drain.
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn register(&self) -> StreamShutdown {
         match self.inner.apply(DrainEvent::Register) {
             DrainEffect::Registered => StreamShutdown::ArmedUnregistered(StreamGuard {
@@ -436,7 +438,7 @@ pub(crate) struct RegisteredShutdown {
 
 /// Register `cx.waker()` on `notified`, re-arming on spurious readiness before
 /// trigger, and perform the post-registration `SeqCst` double-check
-/// (`spec/ShutdownWait.tla`, steps `P4`–`P6`).
+/// (`spec/ShutdownWait.tla`, steps `PRegPollN`–`PRegDouble`).
 ///
 /// Returns `Ok(notified)` if still not triggered (with `cx.waker()` now
 /// registered), or `Err(())` if shutdown was triggered.
@@ -556,6 +558,11 @@ impl StreamShutdown {
 
     /// Slow path: re-register an already-boxed waiter in place when the task's
     /// waker changed.
+    ///
+    /// Updates `last_waker` after `reg.notified` has registered `cx.waker()`
+    /// (so `last_waker` never leads `reg.notified`) and before the final
+    /// `SeqCst` trigger check (so if dropping the previous waker triggers
+    /// shutdown, this poll observes it immediately).
     #[cold]
     fn reregister_waiter(reg: &mut RegisteredShutdown, cx: &mut Context<'_>) -> bool {
         while reg.notified.as_mut().poll(cx).is_ready() {
@@ -578,19 +585,6 @@ impl StreamShutdown {
             Self::ArmedRegistered(reg) => Self::Draining(reg.guard),
             Self::None | Self::AlreadyTriggered => Self::None,
         };
-    }
-
-    /// Whether shutdown was already triggered when this stream was opened.
-    #[cfg(feature = "ws")]
-    #[deny(clippy::wildcard_enum_match_arm)]
-    pub(crate) const fn is_already_triggered(&self) -> bool {
-        match self {
-            Self::AlreadyTriggered => true,
-            Self::None
-            | Self::ArmedUnregistered(_)
-            | Self::ArmedRegistered(_)
-            | Self::Draining(_) => false,
-        }
     }
 
     /// Release any held waiter and [`StreamGuard`] once the connection has
@@ -1164,6 +1158,139 @@ mod tests {
         assert!(!shutdown.is_drained());
 
         drop(s2);
+        assert_eq!(shutdown.active_streams(), 0);
+        assert!(shutdown.is_drained());
+    }
+
+    #[test]
+    fn wait_drained_waker_switch_while_draining_still_wakes_new_waker() {
+        let shutdown = Shutdown::new();
+        let stream = shutdown.register();
+        shutdown.trigger();
+        assert!(!shutdown.is_drained());
+
+        let mut waiter = std::pin::pin!(shutdown.wait_drained());
+        let (c1, w1) = count_waker();
+        let (c2, w2) = count_waker();
+
+        assert_eq!(
+            waiter.as_mut().poll(&mut Context::from_waker(&w1)),
+            Poll::Pending
+        );
+        // Runtime migrates the task to a new waker while parked in Draining.
+        assert_eq!(
+            waiter.as_mut().poll(&mut Context::from_waker(&w2)),
+            Poll::Pending
+        );
+
+        drop(stream);
+        assert!(shutdown.is_drained());
+        assert_eq!(c1.0.load(Ordering::SeqCst), 0);
+        assert_eq!(c2.0.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            waiter.as_mut().poll(&mut Context::from_waker(&w2)),
+            Poll::Ready(())
+        );
+    }
+
+    #[test]
+    fn dropping_unpolled_armed_unregistered_guard_while_draining_completes_drain() {
+        let shutdown = Shutdown::new();
+        let stream = StreamShutdown::from_shutdown(Some(&shutdown));
+        assert!(matches!(stream, StreamShutdown::ArmedUnregistered(_)));
+        assert_eq!(shutdown.active_streams(), 1);
+
+        let mut waiter = std::pin::pin!(shutdown.trigger_and_wait());
+        let (counter, waker) = count_waker();
+        assert_eq!(
+            waiter.as_mut().poll(&mut Context::from_waker(&waker)),
+            Poll::Pending
+        );
+        assert!(!shutdown.is_drained());
+
+        // Simulates an aborted WS upgrade dropping its eagerly-registered
+        // StreamShutdown without ever polling it.
+        drop(stream);
+        assert_eq!(shutdown.active_streams(), 0);
+        assert!(shutdown.is_drained());
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            waiter.as_mut().poll(&mut Context::from_waker(&waker)),
+            Poll::Ready(())
+        );
+    }
+
+    #[test]
+    fn reregister_waiter_rearms_after_spurious_notify_and_wakes_new_waker() {
+        let shutdown = Shutdown::new();
+        let mut wait = StreamShutdown::from_shutdown(Some(&shutdown));
+        let (c1, w1) = count_waker();
+        let (c2, w2) = count_waker();
+
+        assert!(!wait.poll_triggered(&mut Context::from_waker(&w1)));
+        assert!(matches!(wait, StreamShutdown::ArmedRegistered(_)));
+
+        // Inject a spurious notify before the waker switch so `reregister_waiter`
+        // enters its re-arm loop (`while reg.notified.as_mut().poll(cx).is_ready()`).
+        shutdown.inner.trigger_notify.notify_one();
+        assert_eq!(c1.0.load(Ordering::SeqCst), 1);
+
+        // Poll with a new waker: must re-arm and stay pending since not triggered.
+        assert!(!wait.poll_triggered(&mut Context::from_waker(&w2)));
+
+        // Real trigger afterwards must wake the new waker `w2`, not `w1`.
+        shutdown.trigger();
+        assert_eq!(c1.0.load(Ordering::SeqCst), 1);
+        assert_eq!(c2.0.load(Ordering::SeqCst), 1);
+        assert!(wait.poll_triggered(&mut Context::from_waker(&w2)));
+    }
+
+    #[test]
+    fn release_wait_transitions_every_stream_shutdown_variant_cleanly() {
+        let shutdown = Shutdown::new();
+        let (_, waker) = count_waker();
+        let mut cx = Context::from_waker(&waker);
+
+        // None -> None
+        let mut s_none = StreamShutdown::from_shutdown(None);
+        s_none.release_wait();
+        assert!(matches!(s_none, StreamShutdown::None));
+        assert!(!s_none.is_triggered());
+        assert!(!s_none.poll_triggered(&mut cx));
+
+        // ArmedUnregistered -> Draining (keeps guard) -> Draining (idempotent)
+        let mut s_unreg = StreamShutdown::from_shutdown(Some(&shutdown));
+        assert_eq!(shutdown.active_streams(), 1);
+        s_unreg.release_wait();
+        assert!(matches!(s_unreg, StreamShutdown::Draining(_)));
+        s_unreg.release_wait();
+        assert!(matches!(s_unreg, StreamShutdown::Draining(_)));
+        assert_eq!(shutdown.active_streams(), 1);
+
+        // ArmedRegistered -> Draining (drops waiter, keeps guard)
+        let mut s_reg = StreamShutdown::from_shutdown(Some(&shutdown));
+        assert!(!s_reg.poll_triggered(&mut cx));
+        assert!(matches!(s_reg, StreamShutdown::ArmedRegistered(_)));
+        assert_eq!(shutdown.active_streams(), 2);
+        s_reg.release_wait();
+        assert!(matches!(s_reg, StreamShutdown::Draining(_)));
+        assert_eq!(shutdown.active_streams(), 2);
+
+        shutdown.trigger();
+        assert!(!shutdown.is_drained());
+        // AlreadyTriggered -> None
+        let mut s_already = StreamShutdown::from_shutdown(Some(&shutdown));
+        assert!(matches!(s_already, StreamShutdown::AlreadyTriggered));
+        assert!(s_already.is_triggered());
+        s_already.release_wait();
+        assert!(matches!(s_already, StreamShutdown::None));
+        assert!(!s_already.is_triggered());
+        assert_eq!(shutdown.active_streams(), 2);
+
+        drop(s_unreg);
+        assert_eq!(shutdown.active_streams(), 1);
+        assert!(!shutdown.is_drained());
+        drop(s_reg);
         assert_eq!(shutdown.active_streams(), 0);
         assert!(shutdown.is_drained());
     }

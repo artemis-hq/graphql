@@ -483,17 +483,44 @@ streaming transports. "§" is the
   `NoDropUnderLock`. Pinned across all 9 `(TaskSlot, TaskSlotEvent)` pairs by
   `ws::connection::tests::task_slot_transition_table_matches_model` and
   re-entrancy tests in `ws::connection::tests`.
-- [`ShutdownWait.tla`](ShutdownWait.tla) models `StreamShutdown::poll_triggered`
-  (its `register_waiter` and `reregister_waiter`; until #208 `ShutdownWait::poll`) one
-  line per step against `Shutdown::trigger`'s two steps and tokio's
-  `Notify` (`notify_waiters` bumps a counter a new `Notified` snapshots,
-  and wakes the registered waiters); the runtime may poll spuriously or
-  with a new waker. `ReadyOnlyAfterTrigger` and the temporal `Noticed`
-  (triggered leads to ready, without relying on spurious polls) hold, and
-  five probes reach the fast path, the notified path, a trigger inside the
-  check-then-register window, parking registered and re-registering after
-  a waker change. With the double check and the counter snapshot removed,
-  `Noticed` fails.
+- [`ShutdownWait.tla`](ShutdownWait.tla) (`ShutdownWait.cfg`, 133 distinct
+  states, depth 21, all 8 probes reached) models `StreamShutdown`'s five
+  variants (`None`, `ArmedUnregistered`, `ArmedRegistered`, `Draining`,
+  `AlreadyTriggered`) and `poll_triggered` (`register_waiter`,
+  `reregister_waiter`, `release_wait`, `release_all` in `src/shutdown.rs`)
+  one line per step against `Shutdown::trigger`'s atomic CAS +
+  `trigger_notify.notify_waiters()` and tokio's `Notify`, including hostile
+  waker changes where dropping the previous waker inside `reregister_waiter`'s
+  `last_waker.clone_from(cx.waker())` itself calls `Shutdown::trigger`.
+  Checks `TypeOK`, `ReadyOnlyAfterTrigger`, `RegisteredWakerConsistent`,
+  `DrainingReleasesWaiter`, `GuardMatchesVariant`, and the temporal `Noticed`
+  (triggered leads to ready without relying on spurious polls or waker
+  switches). Eight probes reach the fast path, the notified path, a trigger
+  inside the check-then-register window, parking registered, re-registering
+  after a waker change, old-waker `Drop` triggering inside
+  `reregister_waiter`, `release_wait` transitioning to `Draining`, and
+  `AlreadyTriggered`.
+- [`ShutdownDrain.tla`](ShutdownDrain.tla) (`ShutdownDrain.cfg`, 2,046
+  distinct states, depth 14, all 11 probes reached) models the full
+  `Shutdown` drain tracker (`DrainState::{Running, Draining, Drained}`,
+  `DrainEvent`, `DrainEffect`, `transition`, `ShutdownInner::apply`,
+  `Shutdown::trigger`, `Shutdown::wait_drained` with `enable()` +
+  `is_drained_seqcst()`, and `StreamGuard::drop` in `src/shutdown.rs`)
+  composed with `GraphQLWs::handle` (`src/ws/mod.rs`) eagerly registering
+  `StreamShutdown` before returning HTTP `101 Switching Protocols` +
+  `upgrade.on_upgrade(move |socket| connection::run_with_shutdown(...))`
+  (`src/ws/connection.rs`), aborted upgrades dropping the closure without
+  running `connection::run_with_shutdown`, and a direct SSE/`multipart/mixed`
+  stream (`src/sse.rs`, `src/multipart.rs`). Checks `TypeOK`,
+  `ActiveCountMatchesGuards`, `DrainedMeansZeroActive`,
+  `DrainingMeansPositiveActive`, `DrainedOnlyAfterTrigger`,
+  `WaitDrainedOnlyAfterDrained`, `NoPrematureDrainDuringWsUpgrade`,
+  `PreTriggerAcceptedHoldsGuard`, `PostTriggerNeverHoldsGuard`, and the
+  temporal properties `DrainedIsFinal`, `DrainedEventuallyReached`,
+  `WaitDrainedCompletes`, and `WsUpgradeGapClosesAndDrains`. Pinned by
+  `shutdown::tests::drain_transition_table_exhaustive`, unit tests in
+  `src/shutdown.rs`, and the WebSocket upgrade drain tests in
+  `tests/ws/loopback.rs`.
 
 Historical pre-refactor models are preserved in git history.
 
@@ -528,6 +555,7 @@ npx --yes tla@0.0.11 -continue ConnWake.tla | grep "violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue -deadlock -config ConnWakePlantWakeLocked.cfg ConnWake.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue -deadlock -config ConnWakePlantDropLocked.cfg ConnWake.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue ShutdownWait.tla | grep "violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue ShutdownDrain.tla | grep "violated" | sort | uniq -c
 # WsOpTable: rules (no violation), liveness (none), shared-waker socket
 # (ReadNoticed), then each probe (each "is violated").
 NODE_OPTIONS=--max-old-space-size=32000 npx --yes tla@0.0.11 WsOpTable.tla | grep -E "violated|distinct states found"
@@ -545,7 +573,7 @@ listed: each proves the model reaches that outcome (all 35 in
 `HttpRequestProbes.cfg`, one run each, all 10 in `Negotiation.cfg`, all 4 in `SseResponse.cfg`,
 all 13 in `WsConnection.cfg`, all 7 in `WsDriver.cfg`, all 9 in
 `MultipartBody.cfg`, all 16 in `ExtractorResponse.cfg`, all 16 in
-`RequestTimeout.cfg`, all 6 in `ResponseBuf.cfg`, all 12 in `WsFrameBuf.cfg`, all 9 in `ConnWake.cfg`). `MultipartBodyNoRefCheck.cfg`
+`RequestTimeout.cfg`, all 6 in `ResponseBuf.cfg`, all 12 in `WsFrameBuf.cfg`, all 9 in `ConnWake.cfg`, all 8 in `ShutdownWait.cfg`, all 11 in `ShutdownDrain.cfg`). `MultipartBodyNoRefCheck.cfg`
 is expected to list `FramesIntact`, `ConnWakePlantWakeLocked.cfg` is expected to
 list both `NoWakeUnderLock` and `NoSelfDeadlock`, and `ConnWakePlantDropLocked.cfg` is
 expected to list both `NoDropUnderLock` and `NoSelfDeadlock`. The checker reports
@@ -561,7 +589,7 @@ would stop the run before the rules are checked), `Negotiation.tla` 262,144,
 (`MaxCalls = 2`; 133 at `MaxCalls = 3`), `WsFrameBuf.tla` 411 (`MaxFrames = 2`;
 863 at `MaxFrames = 3`), `ExtractorResponse.tla` 13,448, `WsConnection.tla`
 4,693, `WsDriver.tla` 150,236 (a few seconds, with 4 client messages and 3
-keep-alive ticks), `ConnWake.tla` 15,844 (depth 28, temporal properties included), `ShutdownWait.tla` 116, `WsOpTable.tla` 92,761,600 with
+keep-alive ticks), `ConnWake.tla` 15,844 (depth 28, temporal properties included), `ShutdownWait.tla` 133, `ShutdownDrain.tla` 2,046, `WsOpTable.tla` 92,761,600 with
 `WsOpTable.cfg` (about 10 minutes and a few GB of heap, hence
 `NODE_OPTIONS`), 173,155 with `WsOpTableLiveness.cfg` (20 s, temporal
 properties included) and 37,545 with `WsOpTableSharedWaker.cfg`; each probe
@@ -622,10 +650,15 @@ run stops at its probe. The others take seconds.
   `wake_task`, `close_task`, `push_ready`, `drain_ready`, `clear_ready`), or
   `Connection::{poll_conn, enter_closed, drop}` waker registration/teardown
   change.
-- `ShutdownWait.tla`: `Shutdown::trigger` or `StreamShutdown::poll_triggered`
-  (`register_waiter`, `reregister_waiter`, `poll_and_rearm`) change,
-  or tokio's `Notify` changes how `notify_waiters` treats a `Notified`
-  created before it (the counter snapshot).
+- `ShutdownWait.tla`: `Shutdown::trigger` or `StreamShutdown`
+  (`poll_triggered`, `register_waiter`, `reregister_waiter`, `poll_and_rearm`,
+  `release_wait`, `release_all`) change, or tokio's `Notify` changes how
+  `notify_waiters` treats a `Notified` created before it (the counter snapshot).
+- `ShutdownDrain.tla`: `DrainState`, `DrainEvent`, `DrainEffect`,
+  `transition`, `ShutdownInner::apply`, `Shutdown::{trigger, wait_drained,
+  register}`, `StreamGuard::drop`, `GraphQLWs::handle`'s eager registration
+  before `upgrade.on_upgrade`, `ws::connection::{run, run_with_shutdown}`,
+  or SSE/`multipart/mixed` stream registration/teardown change.
 - `WsDriver.tla` / `WsDriverPoll.tla`: anything in `connection.rs`'s
   `ConnState`, `CloseFrameState`, `poll_conn`, `poll_signals`, `poll_write`,
   `should_self_wake` or `on_message` that changes when it reads (the control
@@ -701,13 +734,17 @@ run stops at its probe. The others take seconds.
   without waiting for the client's reply (RFC 6455 §7.1.1 has the server
   close TCP first; a client that answers later gets a closed socket, which
   clients treat as the end of the handshake).
-- **Shutdown has no drain to await.** `Shutdown::trigger` starts closing
-  every connection (bounded by the 5 s close timeout each) and ending
-  every event stream, but nothing waits for the upgraded WebSocket tasks
-  (axum does not track them): a process that exits as soon as
-  `axum::serve` returns can lose close frames not yet written. Over
-  loopback the `1001` reached the client in each of 3 runs of that exit
-  sequence; not changed.
+- **Awaitable shutdown drain.** `Shutdown::trigger` starts closing every
+  connection (bounded by the 5 s close timeout each) and ending every SSE and
+  `multipart/mixed` stream, and `Shutdown::wait_drained` / `trigger_and_wait`
+  waits until every pre-trigger stream and upgraded WebSocket connection
+  (including upgrades eagerly registered in `GraphQLWs::handle` before
+  returning HTTP `101 Switching Protocols`) has finished and released its
+  RAII `StreamGuard` (`ShutdownDrain.tla`). Post-trigger streams and
+  connections receive `StreamShutdown::AlreadyTriggered` and close at once
+  without blocking drain. A handler doing its own upgrade registers only
+  when it calls `GraphQLWs::serve`, so a trigger between its `101` and that
+  call is not waited for (documented on `serve`).
 - **Disconnected SSE clients** are noticed by hyper's read side of the
   HTTP/1 connection while it writes the response (closed or half-closed
   connection: the body is dropped at once, `tests/sse.rs`

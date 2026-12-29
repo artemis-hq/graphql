@@ -31,7 +31,10 @@ sse = []
 # WebSocket subscriptions (`graphql-transport-ws`): `artemis_axum::ws`.
 # Off by default, like axum's own `ws` feature: it adds axum's WebSocket
 # stack (tokio-tungstenite, sha1, base64, hyper's upgrades).
-ws = ["axum/ws", "dep:futures-core", "dep:futures-sink"]
+# hyper is named only for its version floor: before 1.13.1 it kept an upgrade
+# whose `101` was replaced (e.g. by middleware) pending until the client left,
+# and with it the connection's `Shutdown` drain guard.
+ws = ["axum/ws", "dep:futures-core", "dep:futures-sink", "dep:hyper"]
 
 [dependencies]
 artemis-core = { workspace = true }
@@ -44,6 +47,7 @@ futures-sink = { workspace = true, optional = true }
 http = { workspace = true }
 http-body = { workspace = true }
 http-body-util = { workspace = true }
+hyper = { workspace = true, optional = true }
 tokio = { workspace = true, features = ["sync", "time"] }
 tower = { workspace = true }
 
