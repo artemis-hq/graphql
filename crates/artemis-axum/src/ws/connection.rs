@@ -731,7 +731,8 @@ impl ConnState {
     }
 }
 
-/// Run one connection until the socket closes. `negotiated`: whether the
+/// Run one connection until the socket closes, registering with any configured
+/// [`Shutdown`](crate::Shutdown) synchronously. `negotiated`: whether the
 /// client offered `graphql-transport-ws` (if not, the connection is closed
 /// with `4406` straight away).
 pub(super) fn run<S, E>(
@@ -743,10 +744,26 @@ pub(super) fn run<S, E>(
 where
     S: Stream<Item = Result<Message, E>> + Sink<Message> + Unpin + Send + 'static,
 {
-    let mut connection = Connection::new(config, parts, socket);
+    let shutdown = crate::shutdown::StreamShutdown::from_shutdown(config.shutdown.as_ref());
+    run_with_shutdown(config, parts, socket, negotiated, shutdown)
+}
+
+/// Run one connection using a [`StreamShutdown`](crate::shutdown::StreamShutdown)
+/// already registered before HTTP `101 Switching Protocols` was returned.
+pub(super) fn run_with_shutdown<S, E>(
+    config: Arc<Config>,
+    parts: Option<Arc<Parts>>,
+    socket: S,
+    negotiated: bool,
+    shutdown: crate::shutdown::StreamShutdown,
+) -> Connection<S, E>
+where
+    S: Stream<Item = Result<Message, E>> + Sink<Message> + Unpin + Send + 'static,
+{
+    let mut connection = Connection::new(config, parts, socket, shutdown);
     if !negotiated {
         connection.on(Event::SubprotocolNotAcceptable);
-    } else if connection.shutdown.is_already_triggered() {
+    } else if connection.shutdown.is_triggered() {
         connection.on(Event::Shutdown);
     }
     connection
@@ -793,9 +810,13 @@ impl<S, E> Connection<S, E>
 where
     S: Stream<Item = Result<Message, E>> + Sink<Message> + Unpin + Send + 'static,
 {
-    fn new(config: Arc<Config>, parts: Option<Arc<Parts>>, socket: S) -> Self {
+    fn new(
+        config: Arc<Config>,
+        parts: Option<Arc<Parts>>,
+        socket: S,
+        shutdown: crate::shutdown::StreamShutdown,
+    ) -> Self {
         let init_timer = Box::pin(tokio::time::sleep(config.init_timeout));
-        let shutdown = crate::shutdown::StreamShutdown::from_shutdown(config.shutdown.as_ref());
         let wake = ConnWake::new();
         let read_waker = Waker::from(Arc::clone(&wake));
         Self {
@@ -1726,7 +1747,12 @@ mod tests {
     async fn teardown_state_releases_frame_buf() {
         use crate::frame_buf::Stage as BufStage;
 
-        let mut conn = Connection::new(dummy_config(), None, DummySocket);
+        let mut conn = Connection::new(
+            dummy_config(),
+            None,
+            DummySocket,
+            crate::shutdown::StreamShutdown::None,
+        );
 
         // Encode a frame so `frame_buf` holds an active bounded slab.
         let frames = OperationFrames::new("1");
@@ -1967,7 +1993,12 @@ mod tests {
                 .expect("rt");
             let _guard = rt.enter();
 
-            let mut conn = Connection::new(dummy_config(), None, DummySocket);
+            let mut conn = Connection::new(
+                dummy_config(),
+                None,
+                DummySocket,
+                crate::shutdown::StreamShutdown::None,
+            );
             let wake_on_wake = Arc::clone(&conn.wake);
             let wake_on_drop = Arc::clone(&conn.wake);
             let waker1 = Waker::from(Arc::new(ReentrantWakeAndDrop {
@@ -2050,7 +2081,12 @@ mod tests {
         let _guard = rt.enter();
 
         let polled = || {
-            let mut conn = Connection::new(dummy_config(), None, DummySocket);
+            let mut conn = Connection::new(
+                dummy_config(),
+                None,
+                DummySocket,
+                crate::shutdown::StreamShutdown::None,
+            );
             let counter = Arc::new(CountingWake(std::sync::atomic::AtomicUsize::new(0)));
             let waker = Waker::from(Arc::clone(&counter));
             assert!(

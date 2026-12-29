@@ -635,7 +635,16 @@ impl GraphQLWs {
         let config = Arc::clone(&self.config);
         let parts =
             (config.init.is_some() || config.on_operation.is_some()).then(|| Arc::new(parts));
-        upgrade.on_upgrade(move |socket| connection::run(config, parts, socket, offered))
+        // Register eagerly before returning `101 Switching Protocols` so a
+        // concurrent `Shutdown::trigger` + `wait_drained` in the gap between
+        // the `101` response and hyper spawning `on_upgrade` cannot observe
+        // `active == 0 -> Drained` prematurely (`spec/ShutdownDrain.tla`).
+        // If the upgrade is aborted and the closure is dropped without running,
+        // `StreamGuard::drop` releases the active count cleanly.
+        let shutdown = crate::shutdown::StreamShutdown::from_shutdown(config.shutdown.as_ref());
+        upgrade.on_upgrade(move |socket| {
+            connection::run_with_shutdown(config, parts, socket, offered, shutdown)
+        })
     }
 }
 
