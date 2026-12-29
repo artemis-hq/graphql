@@ -23,7 +23,7 @@ use crate::forms::{
 };
 use crate::func::{self, Func, ReceiverMode, Role, Site, StrippedHelper};
 use crate::names::to_camel_case_owned;
-use crate::sdl::{Loaded, Root, Schema, SchemaSource};
+use crate::sdl::{Loaded, ResolvedRoot, Root, Schema, SchemaSource};
 
 use raw::RawItemFn;
 use register::{
@@ -179,16 +179,20 @@ impl Target {
     }
 }
 
-/// The name of a root type: the schema's when known, else the default
-/// (`Query`, `Mutation`, `Subscription`).
+/// The name of a root type: the one the schema binds or declares (even if that
+/// type is missing or not an object), else the default (`Query`, `Mutation`,
+/// `Subscription`).
+#[deny(clippy::wildcard_enum_match_arm)]
 fn root_type(root: Root, schema: Option<&Schema>) -> &str {
-    schema
-        .and_then(|s| s.index.root(root))
-        .unwrap_or(match root {
-            Root::Query => "Query",
-            Root::Mutation => "Mutation",
-            Root::Subscription => "Subscription",
-        })
+    let Some(schema) = schema else {
+        return root.default_name();
+    };
+    match schema.index.resolve_root(root) {
+        ResolvedRoot::Valid(name, _)
+        | ResolvedRoot::Missing(name)
+        | ResolvedRoot::NotObject { name, .. } => name,
+        ResolvedRoot::Unset => root.default_name(),
+    }
 }
 
 /// The positional arguments of a marker as `decide_naming` sees them: for

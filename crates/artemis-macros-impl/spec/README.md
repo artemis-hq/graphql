@@ -95,6 +95,38 @@ lookups.
   (32 rows) and `func::tests::receiver_decision_table_agrees_with_the_model`
   (72 rows), alongside `code_first::object::tests`, `meta::tests`, and
   `crates/artemis-code-first/tests/ui/implicit_states.rs`.
+- [`SchemaIndex.tla`](SchemaIndex.tla): root-operation resolution during
+  `SchemaIndex` construction (`RootState`, `RootEvent`, `RootSlot`,
+  `ResolvedRoot`, `SchemaIndexBuilder` in `src/sdl.rs`, and
+  `resolve_sdl_field` in `src/item/sdl.rs`). Models the explicit 2-state
+  machine (`Implicit` / `Explicit`; the model's `Resolved` is the slots
+  returned by `RootState::finish`, which consumes the state) across arbitrary
+  SDL definition orderings (`schema { ... }`, `extend schema { ... }`, default
+  `Query`/`Mutation`/`Subscription` types as absent, `Object`, or non-`Object`,
+  custom `Object` targets, missing targets, non-`Object` explicit targets, and
+  a matching or mismatched `extend ... Mutation`, buffered until `finish`)
+  and the 4-variant resolved slot (`Unset | Valid(idx) | Missing(name) |
+  NotObject { name, kind }`). Rules: every root returned by
+  `SchemaIndex::root` / `subscription_root` exists in `by_name`
+  (`NoMissingRootPanic`, eliminating the `resolve_sdl_field` `.expect(...)`
+  panic) and has `Kind::Object` (`ResolvedRootIsObject`); missing or
+  non-`Object` explicit bindings are classified as `Missing` / `NotObject`
+  (`MissingDeclaredRootClassified`, `NonObjectDeclaredRootClassified`);
+  non-`Object` default-named types stay `Unset` (`NonObjectDefaultIsUnset`);
+  explicit `schema { ... }` suppresses default root names
+  (`ExplicitSchemaIgnoresDefaults`); `extend schema` without `schema { ... }`
+  preserves implicit `Query` and does not let default `Mutation` overwrite it
+  (`ImplicitQueryPreserved`, `SchemaExtensionRootPreserved`); a shared
+  root type is recognized for both operations
+  (`SharedRootRecognizedForBothOps`); a definition decides its type's kind
+  even after an extension of another kind (`DefinitionDecidesKind`); and a
+  type that is only extended is still indexed
+  (`ExtensionOnlyTypeIsIndexed`). Pinned by
+  `sdl::tests::root_state_transition_table_agrees_with_model`,
+  `sdl::tests::schema_index_order_independence_agrees_with_model`,
+  `sdl::tests::schema_index_definition_wins_over_earlier_mismatched_extension`,
+  `item::sdl::tests::resolve_sdl_field_*`, and
+  `item::sdl::tests::unresolved_root_diagnostics_say_why`.
 - [`SchemaSource.tla`](SchemaSource.tla): where a macro gets its schema
   and how long it believes it. `decide_source` (`src/sdl.rs`) over the
   origin (`schema = ..` or `[package.metadata.artemis]`),
@@ -194,7 +226,7 @@ Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched
 by `npx`.
 
 ```bash
-for spec in AttrArgs Params ObjectAttrs SchemaSource MacroSdlCache Expansion InputFields EntityJoin; do
+for spec in AttrArgs Params ObjectAttrs SchemaIndex SchemaSource MacroSdlCache Expansion InputFields EntityJoin; do
   npx --yes tla@0.0.15 -continue crates/artemis-macros-impl/spec/$spec.tla \
     | grep -E "is violated|was violated" | sort | uniq -c
 done
@@ -205,9 +237,10 @@ be listed: each proves the model reaches that situation (all probes in
 each `.cfg` must appear). Any other name is a bug in the code or in the
 model; drop the `grep` to see its shortest counterexample. A temporal
 violation prints `Temporal property ... was violated`. Sizes: AttrArgs
-3,224 rows, Params 248,904, ObjectAttrs 3,129, SchemaSource 6,611 states
-(3 edits), MacroSdlCache 42,635 states (2 workers, 2 edits, 3 calls),
-Expansion 1,562, InputFields 16, EntityJoin 416; each runs in seconds.
+3,224 rows, Params 248,904, ObjectAttrs 3,129, SchemaIndex 14,454 states,
+SchemaSource 6,611 states (3 edits), MacroSdlCache 42,635 states (2 workers,
+2 edits, 3 calls), Expansion 1,562, InputFields 16, EntityJoin 416; each runs
+in seconds.
 
 ## Rerun when
 
@@ -227,6 +260,11 @@ Expansion 1,562, InputFields 16, EntityJoin 416; each runs in seconds.
   `Directives::add_rust_deprecated` (`src/meta.rs`), `FieldDefault`
   (`src/derive/input_object.rs`), or `Union` / `Interface`
   (`src/derive/{union,interface}.rs`) change.
+- `SchemaIndex.tla`: `RootState`, `RootEvent`, `RootSlot`, `ResolvedRoot`,
+  `resolve_declared_slot`, `resolve_default_slot`, `SchemaIndexBuilder`
+  (including `entry_if_kind` and when extensions are merged),
+  `SchemaIndex::resolve_root` / `root` / `subscription_root` (`src/sdl.rs`),
+  or `resolve_root_field` / `resolve_sdl_field` (`src/item/sdl.rs`) change.
 - `SchemaSource.tla`: `decide_source`, `crate_schema`, `load_cached` or
   `Loaded::tracking` (`src/sdl.rs`) change; a new schema origin is
   added; Cargo starts or stops fingerprinting `[package.metadata]`.
@@ -277,6 +315,5 @@ Expansion 1,562, InputFields 16, EntityJoin 416; each runs in seconds.
   everything twice, which `build` reports as `DUPLICATE_*`, pinned by
   `crates/artemis-server/tests/core_features/registration.rs`
   `a_registration_applied_twice_is_a_duplicate`);
-  the SDL index (a fold over definitions and extensions); type-shape
-  checks (`check::output` / `base`: recursive functions of the SDL and
-  Rust types); and code generation for a given set of roles.
+  the SDL type-shape checks (`check::output` / `base`: recursive functions of
+  the SDL and Rust types); and code generation for a given set of roles.

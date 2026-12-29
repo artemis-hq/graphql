@@ -215,6 +215,168 @@ impl Root {
             Self::Subscription => "subscription",
         }
     }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    const fn from_ast(op: ast::OperationType) -> Self {
+        match op {
+            ast::OperationType::Query => Self::Query,
+            ast::OperationType::Mutation => Self::Mutation,
+            ast::OperationType::Subscription => Self::Subscription,
+        }
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    const fn index(self) -> usize {
+        match self {
+            Self::Query => 0,
+            Self::Mutation => 1,
+            Self::Subscription => 2,
+        }
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) const fn default_name(self) -> &'static str {
+        match self {
+            Self::Query => "Query",
+            Self::Mutation => "Mutation",
+            Self::Subscription => "Subscription",
+        }
+    }
+}
+
+const ALL_ROOTS: [Root; 3] = [Root::Query, Root::Mutation, Root::Subscription];
+
+/// The resolved state of a single root operation slot (`query`, `mutation`, or
+/// `subscription`) after [`SchemaIndex`] finishes indexing
+/// (`spec/SchemaIndex.tla`).
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub(crate) enum RootSlot {
+    /// No root type was declared (and no implicit default `Object` type applies).
+    #[default]
+    Unset,
+    /// Bound to a defined `Kind::Object` type at `types[idx]`.
+    Valid(usize),
+    /// Explicitly declared in `schema { ... }` or `extend schema { ... }`, but
+    /// no type with that name exists in the schema.
+    Missing(CompactStr),
+    /// Explicitly declared in `schema { ... }` or `extend schema { ... }`, but
+    /// the named type is not an object type.
+    NotObject { name: CompactStr, kind: Kind },
+}
+
+/// Borrowed view of a resolved root operation slot on [`SchemaIndex`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum ResolvedRoot<'a> {
+    /// No root type exists for this operation.
+    Unset,
+    /// Valid root object type `(name, info)` (`info.kind == Kind::Object`).
+    Valid(&'a str, &'a TypeInfo),
+    /// Explicitly bound to `name`, which is not defined in the schema.
+    Missing(&'a str),
+    /// Explicitly bound to `name`, which exists with non-object `kind`.
+    NotObject { name: &'a str, kind: Kind },
+}
+
+/// Root-operation bindings collected during [`SchemaIndex`] construction
+/// (`spec/SchemaIndex.tla`). [`finish`](Self::finish) consumes the state and
+/// returns the resolved [`RootSlot`]s, so an event after it does not compile.
+///
+/// - [`Implicit`](Self::Implicit): no `schema { ... }` definition has been
+///   seen yet. `extend schema { op: T }` records explicit bindings while
+///   keeping default names (`Query`, `Mutation`, `Subscription`) eligible for
+///   any unbound operation.
+/// - [`Explicit`](Self::Explicit): a `schema { ... }` definition was seen;
+///   only explicitly declared root operations (from `schema` or
+///   `extend schema`) are resolved, never implicit default names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RootState {
+    Implicit { declared: [Option<CompactStr>; 3] },
+    Explicit { declared: [Option<CompactStr>; 3] },
+}
+
+/// Events that advance [`RootState`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RootEvent {
+    /// A `schema { ... }` definition was encountered.
+    SchemaDef,
+    /// A `schema { op: T }` or `extend schema { op: T }` root binding.
+    Bind(Root, CompactStr),
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+fn resolve_declared_slot(
+    name: CompactStr,
+    lookup: &impl Fn(&str) -> Option<(usize, Kind)>,
+) -> RootSlot {
+    match lookup(name.as_str()) {
+        Some((idx, Kind::Object)) => RootSlot::Valid(idx),
+        Some((
+            _,
+            kind @ (Kind::Interface | Kind::Union | Kind::Scalar | Kind::Enum | Kind::InputObject),
+        )) => RootSlot::NotObject { name, kind },
+        None => RootSlot::Missing(name),
+    }
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+fn resolve_default_slot(root: Root, lookup: &impl Fn(&str) -> Option<(usize, Kind)>) -> RootSlot {
+    match lookup(root.default_name()) {
+        Some((idx, Kind::Object)) => RootSlot::Valid(idx),
+        Some((
+            _,
+            Kind::Interface | Kind::Union | Kind::Scalar | Kind::Enum | Kind::InputObject,
+        ))
+        | None => RootSlot::Unset,
+    }
+}
+
+impl RootState {
+    pub(crate) const fn new() -> Self {
+        Self::Implicit {
+            declared: [None, None, None],
+        }
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) fn transition(self, event: RootEvent) -> Self {
+        match self {
+            Self::Implicit { mut declared } => match event {
+                RootEvent::SchemaDef => Self::Explicit { declared },
+                RootEvent::Bind(root, name) => {
+                    declared[root.index()] = Some(name);
+                    Self::Implicit { declared }
+                }
+            },
+            Self::Explicit { mut declared } => match event {
+                RootEvent::SchemaDef => Self::Explicit { declared },
+                RootEvent::Bind(root, name) => {
+                    declared[root.index()] = Some(name);
+                    Self::Explicit { declared }
+                }
+            },
+        }
+    }
+
+    /// End of all documents: resolve explicit bindings against the indexed
+    /// types (existence and `Kind::Object`) and, when `Implicit`, fill unbound
+    /// slots from default-named `Kind::Object` types.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) fn finish(self, lookup: impl Fn(&str) -> Option<(usize, Kind)>) -> [RootSlot; 3] {
+        match self {
+            Self::Implicit { mut declared } => {
+                ALL_ROOTS.map(|root| match declared[root.index()].take() {
+                    Some(name) => resolve_declared_slot(name, &lookup),
+                    None => resolve_default_slot(root, &lookup),
+                })
+            }
+            Self::Explicit { mut declared } => {
+                ALL_ROOTS.map(|root| match declared[root.index()].take() {
+                    Some(name) => resolve_declared_slot(name, &lookup),
+                    None => RootSlot::Unset,
+                })
+            }
+        }
+    }
 }
 
 /// Types, fields and roots of one or more SDL documents (definitions and
@@ -223,9 +385,215 @@ impl Root {
 pub struct SchemaIndex {
     types: Vec<(CompactStr, TypeInfo)>,
     by_name: HashMap<CompactStr, usize>,
-    query: Option<CompactStr>,
-    mutation: Option<CompactStr>,
-    subscription: Option<CompactStr>,
+    roots: [RootSlot; 3],
+}
+
+/// Phase-typed builder for [`SchemaIndex`]: holds the in-progress [`RootState`]
+/// and consumes itself in [`finish`](Self::finish) so an unresolved
+/// `SchemaIndex` cannot be constructed.
+struct SchemaIndexBuilder {
+    types: Vec<(CompactStr, TypeInfo)>,
+    by_name: HashMap<CompactStr, usize>,
+    /// Type extensions, merged by [`finish`](Self::finish) once every
+    /// definition is indexed: the definition decides a type's kind wherever it
+    /// appears, so an earlier extension of another kind cannot claim its name.
+    extensions: Vec<ast::TypeExtension>,
+    root_state: RootState,
+}
+
+impl SchemaIndexBuilder {
+    fn with_capacity(def_count: usize) -> Self {
+        let cap = BUILTIN_SCALARS.len() + def_count;
+        let mut builder = Self {
+            types: Vec::with_capacity(cap),
+            by_name: HashMap::with_capacity(cap),
+            extensions: Vec::new(),
+            root_state: RootState::new(),
+        };
+        for name in BUILTIN_SCALARS {
+            let _ = builder.entry_if_kind(CompactStr::new(name), Kind::Scalar);
+        }
+        builder
+    }
+
+    fn advance_roots(&mut self, event: RootEvent) {
+        let prev = std::mem::replace(&mut self.root_state, RootState::new());
+        self.root_state = prev.transition(event);
+    }
+
+    fn add_roots(&mut self, roots: Vec<ast::RootOperationTypeDefinition>) {
+        for r in roots {
+            self.advance_roots(RootEvent::Bind(
+                Root::from_ast(r.operation_type),
+                r.type_name.value,
+            ));
+        }
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn add_definitions(&mut self, definitions: Vec<ast::Definition>) {
+        for def in definitions {
+            match def {
+                ast::Definition::Schema(s) => {
+                    self.advance_roots(RootEvent::SchemaDef);
+                    self.add_roots(s.root_operation_types);
+                }
+                ast::Definition::SchemaExtension(s) => {
+                    self.add_roots(s.root_operation_types);
+                }
+                ast::Definition::Type(t) => self.add_type(t),
+                ast::Definition::TypeExtension(t) => self.extensions.push(t),
+                ast::Definition::Directive(_)
+                | ast::Definition::DirectiveExtension(_)
+                | ast::Definition::Operation(_)
+                | ast::Definition::Fragment(_) => {}
+            }
+        }
+    }
+
+    fn finish(mut self) -> SchemaIndex {
+        for ext in std::mem::take(&mut self.extensions) {
+            self.add_extension(ext);
+        }
+        let Self {
+            types,
+            by_name,
+            extensions: _,
+            root_state,
+        } = self;
+        let roots =
+            root_state.finish(|name| by_name.get(name).map(|&idx| (idx, types[idx].1.kind)));
+        SchemaIndex {
+            types,
+            by_name,
+            roots,
+        }
+    }
+
+    /// Return the entry for `name` if it does not yet exist or already has the
+    /// matching [`Kind`]; mismatched definitions/extensions are ignored rather
+    /// than corrupting an existing entry's kind or field lists.
+    fn entry_if_kind(&mut self, name: CompactStr, kind: Kind) -> Option<&mut TypeInfo> {
+        if let Some(&idx) = self.by_name.get(name.as_str()) {
+            let info = &mut self.types[idx].1;
+            return (info.kind == kind).then_some(info);
+        }
+        let idx = self.types.len();
+        self.types.push((name.clone(), TypeInfo::new(kind)));
+        self.by_name.insert(name, idx);
+        Some(&mut self.types[idx].1)
+    }
+
+    fn fields(info: &mut TypeInfo, fields: Vec<ast::FieldDefinition>) {
+        info.fields.extend(fields.into_iter().map(|f| FieldInfo {
+            name: f.name.value,
+            args: f.arguments.into_iter().map(InputInfo::from_ast).collect(),
+            ty: TypeRef::from_ast(f.ty),
+            is_external: f.directives.iter().any(|d| d.name.as_str() == "external"),
+        }));
+    }
+
+    fn keyed(info: &mut TypeInfo, directives: &[ast::Directive]) {
+        for d in directives {
+            if d.name.as_str() != "key" {
+                continue;
+            }
+            info.has_key = true;
+            if let Some(arg) = d.arguments.iter().find(|a| a.name.as_str() == "fields")
+                && let ast::ValueKind::String(s) = &arg.value.kind
+                && let Some(fields) = parse_key_top_fields(s.value.as_str())
+                && !fields.is_empty()
+            {
+                info.keys.push(fields);
+            }
+        }
+    }
+
+    fn add_type(&mut self, t: ast::TypeDefinition) {
+        use ast::TypeDefinition as T;
+        match t {
+            T::Scalar(s) => {
+                let _ = self.entry_if_kind(s.name.value, Kind::Scalar);
+            }
+            T::Object(o) => {
+                if let Some(info) = self.entry_if_kind(o.name.value, Kind::Object) {
+                    info.interfaces
+                        .extend(o.interfaces.into_iter().map(|n| n.value));
+                    Self::fields(info, o.fields);
+                    Self::keyed(info, &o.directives);
+                }
+            }
+            T::Interface(i) => {
+                if let Some(info) = self.entry_if_kind(i.name.value, Kind::Interface) {
+                    info.interfaces
+                        .extend(i.interfaces.into_iter().map(|n| n.value));
+                    Self::fields(info, i.fields);
+                    Self::keyed(info, &i.directives);
+                }
+            }
+            T::Union(u) => {
+                if let Some(info) = self.entry_if_kind(u.name.value, Kind::Union) {
+                    info.members
+                        .extend(u.member_types.into_iter().map(|n| n.value));
+                }
+            }
+            T::Enum(e) => {
+                if let Some(info) = self.entry_if_kind(e.name.value, Kind::Enum) {
+                    info.values
+                        .extend(e.values.into_iter().map(|v| v.name.value));
+                }
+            }
+            T::InputObject(i) => {
+                if let Some(info) = self.entry_if_kind(i.name.value, Kind::InputObject) {
+                    info.input_fields
+                        .extend(i.fields.into_iter().map(InputInfo::from_ast));
+                }
+            }
+        }
+    }
+
+    fn add_extension(&mut self, t: ast::TypeExtension) {
+        use ast::TypeExtension as T;
+        match t {
+            T::Scalar(s) => {
+                let _ = self.entry_if_kind(s.name.value, Kind::Scalar);
+            }
+            T::Object(o) => {
+                if let Some(info) = self.entry_if_kind(o.name.value, Kind::Object) {
+                    info.interfaces
+                        .extend(o.interfaces.into_iter().map(|n| n.value));
+                    Self::fields(info, o.fields);
+                    Self::keyed(info, &o.directives);
+                }
+            }
+            T::Interface(i) => {
+                if let Some(info) = self.entry_if_kind(i.name.value, Kind::Interface) {
+                    info.interfaces
+                        .extend(i.interfaces.into_iter().map(|n| n.value));
+                    Self::fields(info, i.fields);
+                    Self::keyed(info, &i.directives);
+                }
+            }
+            T::Union(u) => {
+                if let Some(info) = self.entry_if_kind(u.name.value, Kind::Union) {
+                    info.members
+                        .extend(u.member_types.into_iter().map(|n| n.value));
+                }
+            }
+            T::Enum(e) => {
+                if let Some(info) = self.entry_if_kind(e.name.value, Kind::Enum) {
+                    info.values
+                        .extend(e.values.into_iter().map(|v| v.name.value));
+                }
+            }
+            T::InputObject(i) => {
+                if let Some(info) = self.entry_if_kind(i.name.value, Kind::InputObject) {
+                    info.input_fields
+                        .extend(i.fields.into_iter().map(InputInfo::from_ast));
+                }
+            }
+        }
+    }
 }
 
 const BUILTIN_SCALARS: [&str; 5] = ["Int", "Float", "String", "Boolean", "ID"];
@@ -318,187 +686,19 @@ impl SchemaIndex {
         Ok(Self::index(docs))
     }
 
-    fn new_with_capacity(def_count: usize) -> Self {
-        let cap = BUILTIN_SCALARS.len() + def_count;
-        let mut index = Self {
-            types: Vec::with_capacity(cap),
-            by_name: HashMap::with_capacity(cap),
-            query: None,
-            mutation: None,
-            subscription: None,
-        };
-        for name in BUILTIN_SCALARS {
-            index.entry(CompactStr::new(name), Kind::Scalar);
-        }
-        index
-    }
-
-    fn finish_roots(&mut self) {
-        if self.query.is_none() && self.by_name.contains_key("Query") {
-            self.query = Some(CompactStr::new("Query"));
-        }
-        if self.mutation.is_none() && self.by_name.contains_key("Mutation") {
-            self.mutation = Some(CompactStr::new("Mutation"));
-        }
-        if self.subscription.is_none() && self.by_name.contains_key("Subscription") {
-            self.subscription = Some(CompactStr::new("Subscription"));
-        }
-    }
-
-    fn add_definitions(&mut self, definitions: Vec<ast::Definition>) {
-        for def in definitions {
-            match def {
-                ast::Definition::Schema(s) => self.roots(s.root_operation_types),
-                ast::Definition::SchemaExtension(s) => self.roots(s.root_operation_types),
-                ast::Definition::Type(t) => self.add_type(t),
-                ast::Definition::TypeExtension(t) => self.add_extension(t),
-                _ => {}
-            }
-        }
-    }
-
     fn index_one(doc: ast::Document) -> Self {
-        let mut index = Self::new_with_capacity(doc.definitions.len());
-        index.add_definitions(doc.definitions);
-        index.finish_roots();
-        index
+        let mut builder = SchemaIndexBuilder::with_capacity(doc.definitions.len());
+        builder.add_definitions(doc.definitions);
+        builder.finish()
     }
 
     fn index(docs: Vec<ast::Document>) -> Self {
         let def_count: usize = docs.iter().map(|d| d.definitions.len()).sum();
-        let mut index = Self::new_with_capacity(def_count);
+        let mut builder = SchemaIndexBuilder::with_capacity(def_count);
         for doc in docs {
-            index.add_definitions(doc.definitions);
+            builder.add_definitions(doc.definitions);
         }
-        index.finish_roots();
-        index
-    }
-
-    fn roots(&mut self, roots: Vec<ast::RootOperationTypeDefinition>) {
-        for r in roots {
-            let name = Some(r.type_name.value);
-            match r.operation_type {
-                ast::OperationType::Query => self.query = name,
-                ast::OperationType::Mutation => self.mutation = name,
-                ast::OperationType::Subscription => self.subscription = name,
-            }
-        }
-    }
-
-    fn entry(&mut self, name: CompactStr, kind: Kind) -> &mut TypeInfo {
-        if let Some(&idx) = self.by_name.get(name.as_str()) {
-            return &mut self.types[idx].1;
-        }
-        let idx = self.types.len();
-        self.types.push((name.clone(), TypeInfo::new(kind)));
-        self.by_name.insert(name, idx);
-        &mut self.types[idx].1
-    }
-
-    fn fields(info: &mut TypeInfo, fields: Vec<ast::FieldDefinition>) {
-        info.fields.extend(fields.into_iter().map(|f| FieldInfo {
-            name: f.name.value,
-            args: f.arguments.into_iter().map(InputInfo::from_ast).collect(),
-            ty: TypeRef::from_ast(f.ty),
-            is_external: f.directives.iter().any(|d| d.name.as_str() == "external"),
-        }));
-    }
-
-    fn keyed(info: &mut TypeInfo, directives: &[ast::Directive]) {
-        for d in directives {
-            if d.name.as_str() != "key" {
-                continue;
-            }
-            info.has_key = true;
-            if let Some(arg) = d.arguments.iter().find(|a| a.name.as_str() == "fields")
-                && let ast::ValueKind::String(s) = &arg.value.kind
-                && let Some(fields) = parse_key_top_fields(s.value.as_str())
-                && !fields.is_empty()
-            {
-                info.keys.push(fields);
-            }
-        }
-    }
-
-    fn add_type(&mut self, t: ast::TypeDefinition) {
-        use ast::TypeDefinition as T;
-        match t {
-            T::Scalar(s) => {
-                self.entry(s.name.value, Kind::Scalar);
-            }
-            T::Object(o) => {
-                let info = self.entry(o.name.value, Kind::Object);
-                info.kind = Kind::Object;
-                info.interfaces
-                    .extend(o.interfaces.into_iter().map(|n| n.value));
-                Self::fields(info, o.fields);
-                Self::keyed(info, &o.directives);
-            }
-            T::Interface(i) => {
-                let info = self.entry(i.name.value, Kind::Interface);
-                info.kind = Kind::Interface;
-                info.interfaces
-                    .extend(i.interfaces.into_iter().map(|n| n.value));
-                Self::fields(info, i.fields);
-                Self::keyed(info, &i.directives);
-            }
-            T::Union(u) => {
-                let info = self.entry(u.name.value, Kind::Union);
-                info.kind = Kind::Union;
-                info.members
-                    .extend(u.member_types.into_iter().map(|n| n.value));
-            }
-            T::Enum(e) => {
-                let info = self.entry(e.name.value, Kind::Enum);
-                info.kind = Kind::Enum;
-                info.values
-                    .extend(e.values.into_iter().map(|v| v.name.value));
-            }
-            T::InputObject(i) => {
-                let info = self.entry(i.name.value, Kind::InputObject);
-                info.kind = Kind::InputObject;
-                info.input_fields
-                    .extend(i.fields.into_iter().map(InputInfo::from_ast));
-            }
-        }
-    }
-
-    fn add_extension(&mut self, t: ast::TypeExtension) {
-        use ast::TypeExtension as T;
-        match t {
-            T::Scalar(s) => {
-                self.entry(s.name.value, Kind::Scalar);
-            }
-            T::Object(o) => {
-                let info = self.entry(o.name.value, Kind::Object);
-                info.interfaces
-                    .extend(o.interfaces.into_iter().map(|n| n.value));
-                Self::fields(info, o.fields);
-                Self::keyed(info, &o.directives);
-            }
-            T::Interface(i) => {
-                let info = self.entry(i.name.value, Kind::Interface);
-                info.interfaces
-                    .extend(i.interfaces.into_iter().map(|n| n.value));
-                Self::fields(info, i.fields);
-                Self::keyed(info, &i.directives);
-            }
-            T::Union(u) => {
-                self.entry(u.name.value, Kind::Union)
-                    .members
-                    .extend(u.member_types.into_iter().map(|n| n.value));
-            }
-            T::Enum(e) => {
-                self.entry(e.name.value, Kind::Enum)
-                    .values
-                    .extend(e.values.into_iter().map(|v| v.name.value));
-            }
-            T::InputObject(i) => {
-                self.entry(i.name.value, Kind::InputObject)
-                    .input_fields
-                    .extend(i.fields.into_iter().map(InputInfo::from_ast));
-            }
-        }
+        builder.finish()
     }
 
     /// Type `name`.
@@ -506,25 +706,44 @@ impl SchemaIndex {
         self.by_name.get(name).map(|&idx| &self.types[idx].1)
     }
 
-    /// Every type name, in definition order (built-in scalars first).
+    /// Every type name, in definition order (built-in scalars first, types that
+    /// are only extended last).
     pub fn type_names(&self) -> impl Iterator<Item = &str> {
         self.types.iter().map(|(n, _)| n.as_str())
     }
 
-    /// The name of a root operation type.
-    pub fn root(&self, root: Root) -> Option<&str> {
-        match root {
-            Root::Query => self.query.as_deref(),
-            Root::Mutation => self.mutation.as_deref(),
-            Root::Subscription => self.subscription.as_deref(),
+    /// Resolve a root operation slot to its validated status (`Valid`, `Unset`,
+    /// `Missing`, or `NotObject`).
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) fn resolve_root(&self, root: Root) -> ResolvedRoot<'_> {
+        match &self.roots[root.index()] {
+            RootSlot::Unset => ResolvedRoot::Unset,
+            RootSlot::Valid(idx) => {
+                let (name, info) = &self.types[*idx];
+                ResolvedRoot::Valid(name.as_str(), info)
+            }
+            RootSlot::Missing(name) => ResolvedRoot::Missing(name.as_str()),
+            RootSlot::NotObject { name, kind } => ResolvedRoot::NotObject {
+                name: name.as_str(),
+                kind: *kind,
+            },
         }
     }
 
-    /// The name of the subscription root type, if the schema has one. Its
-    /// fields need subscribe resolvers (`ServerBuilder::subscription`,
+    /// The name of a valid root operation type (defined and `Kind::Object`).
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub fn root(&self, root: Root) -> Option<&str> {
+        match self.resolve_root(root) {
+            ResolvedRoot::Valid(name, _) => Some(name),
+            ResolvedRoot::Unset | ResolvedRoot::Missing(_) | ResolvedRoot::NotObject { .. } => None,
+        }
+    }
+
+    /// The name of the subscription root type, if the schema has a valid one.
+    /// Its fields need subscribe resolvers (`ServerBuilder::subscription`,
     /// generated by `#[subscription]`), not field resolvers.
     pub fn subscription_root(&self) -> Option<&str> {
-        self.subscription.as_deref()
+        self.root(Root::Subscription)
     }
 
     /// Whether `name` is a built-in scalar.
@@ -3168,5 +3387,364 @@ schema = [
         )
         .unwrap();
         assert!(s2.index.get("AddedMidRead").is_some());
+    }
+
+    /// Bug 1 (`NoMissingRootPanic`): an explicit `schema { query: MissingQuery }`
+    /// must not leave `index.root(Root::Query)` pointing at an unindexed type.
+    #[test]
+    fn schema_index_missing_explicit_root_is_not_reported_as_valid_root() {
+        let index = SchemaIndex::parse(&[("s.graphql", "schema { query: MissingQuery }")]).unwrap();
+        assert_eq!(index.root(Root::Query), None);
+        assert!(index.get("MissingQuery").is_none());
+    }
+
+    /// Bug 2 (`ExplicitSchemaIgnoresDefaults`): once an explicit `schema { ... }`
+    /// block is present, default-named `type Mutation` and `type Subscription`
+    /// are ordinary object types, NOT root operation types.
+    #[test]
+    fn schema_index_explicit_schema_suppresses_implicit_defaults() {
+        let sdl = "\
+            schema { query: CustomQuery }
+            type CustomQuery { ok: Int }
+            type Query { other: Int }
+            type Mutation { go: Int }
+            type Subscription { tick: Int }
+        ";
+        let index = SchemaIndex::parse(&[("s.graphql", sdl)]).unwrap();
+        assert_eq!(index.root(Root::Query), Some("CustomQuery"));
+        assert_eq!(index.root(Root::Mutation), None);
+        assert_eq!(index.root(Root::Subscription), None);
+        assert_eq!(index.subscription_root(), None);
+    }
+
+    /// Bug 3 (`ResolvedRootIsObject`): non-Object types named `Query`, `Mutation`,
+    /// or `Subscription` must never be bound as implicit defaults, and non-Object
+    /// explicit roots (`schema { query: MyInput }`, `interface`, built-in scalar)
+    /// must never be returned by `root()`.
+    #[test]
+    fn schema_index_rejects_non_object_default_and_explicit_roots() {
+        let implicit_bad = "\
+            interface Query { hello: String }
+            input Mutation { x: Int }
+            enum Subscription { A }
+        ";
+        let index = SchemaIndex::parse(&[("s.graphql", implicit_bad)]).unwrap();
+        assert_eq!(index.root(Root::Query), None);
+        assert_eq!(index.root(Root::Mutation), None);
+        assert_eq!(index.root(Root::Subscription), None);
+        assert_eq!(index.subscription_root(), None);
+
+        let explicit_bad = "\
+            schema {
+                query: MyInterface
+                mutation: MyInput
+                subscription: String
+            }
+            interface MyInterface { hello: String }
+            input MyInput { x: Int }
+        ";
+        let index = SchemaIndex::parse(&[("s.graphql", explicit_bad)]).unwrap();
+        assert_eq!(index.root(Root::Query), None);
+        assert_eq!(index.root(Root::Mutation), None);
+        assert_eq!(index.root(Root::Subscription), None);
+        assert_eq!(index.subscription_root(), None);
+        assert!(matches!(
+            index.resolve_root(Root::Query),
+            ResolvedRoot::NotObject {
+                name: "MyInterface",
+                kind: Kind::Interface
+            }
+        ));
+        assert!(matches!(
+            index.resolve_root(Root::Mutation),
+            ResolvedRoot::NotObject {
+                name: "MyInput",
+                kind: Kind::InputObject
+            }
+        ));
+        assert!(matches!(
+            index.resolve_root(Root::Subscription),
+            ResolvedRoot::NotObject {
+                name: "String",
+                kind: Kind::Scalar
+            }
+        ));
+    }
+
+    /// Table-driven verification pinning every `(RootState, RootEvent)` transition
+    /// and `finish` from both states against `spec/SchemaIndex.tla`. Events after
+    /// `finish` do not compile (it consumes the state).
+    #[test]
+    fn root_state_transition_table_agrees_with_model() {
+        let bind = |root, name| RootEvent::Bind(root, CompactStr::new(name));
+        let custom_m = [None, Some(CompactStr::new("CustomM")), None];
+
+        // 1. Implicit + Bind preserves Implicit and records declared slot;
+        //    Implicit + SchemaDef transitions to Explicit preserving declared bindings.
+        let implicit = RootState::new().transition(bind(Root::Mutation, "CustomM"));
+        assert_eq!(
+            implicit,
+            RootState::Implicit {
+                declared: custom_m.clone(),
+            }
+        );
+        let explicit = implicit.clone().transition(RootEvent::SchemaDef);
+        assert_eq!(explicit, RootState::Explicit { declared: custom_m });
+
+        // Duplicate SchemaDef in Explicit is idempotent and keeps bindings.
+        assert_eq!(explicit.clone().transition(RootEvent::SchemaDef), explicit);
+
+        // Duplicate Bind replaces the binding and keeps the state (building the
+        // schema reports the duplicate).
+        let rebound = [None, Some(CompactStr::new("Other")), None];
+        assert_eq!(
+            implicit.clone().transition(bind(Root::Mutation, "Other")),
+            RootState::Implicit {
+                declared: rebound.clone(),
+            }
+        );
+        assert_eq!(
+            explicit.clone().transition(bind(Root::Mutation, "Other")),
+            RootState::Explicit { declared: rebound }
+        );
+
+        // 2. Implicit finish applies default Object for unbound slots, keeps
+        //    explicit Bind for bound slots, and leaves non-Object defaults Unset.
+        let lookup = |name: &str| match name {
+            "Query" => Some((0, Kind::Object)),
+            "Mutation" => Some((1, Kind::Object)),
+            "CustomM" => Some((2, Kind::Object)),
+            "Subscription" => Some((3, Kind::Enum)),
+            _ => None,
+        };
+        assert_eq!(
+            implicit.finish(lookup),
+            [RootSlot::Valid(0), RootSlot::Valid(2), RootSlot::Unset]
+        );
+
+        // 3. Explicit finish never binds default Query/Mutation/Subscription.
+        assert_eq!(
+            explicit.finish(lookup),
+            [RootSlot::Unset, RootSlot::Valid(2), RootSlot::Unset]
+        );
+
+        // 4. Missing explicit binding produces Missing.
+        assert_eq!(
+            RootState::new()
+                .transition(bind(Root::Subscription, "GhostSub"))
+                .finish(|_| None),
+            [
+                RootSlot::Unset,
+                RootSlot::Unset,
+                RootSlot::Missing(CompactStr::new("GhostSub")),
+            ]
+        );
+    }
+
+    #[test]
+    fn root_state_classifies_every_non_object_kind() {
+        for kind in [
+            Kind::Interface,
+            Kind::Union,
+            Kind::Scalar,
+            Kind::Enum,
+            Kind::InputObject,
+        ] {
+            assert_eq!(
+                RootState::new().finish(|name| (name == "Query").then_some((10, kind))),
+                [RootSlot::Unset, RootSlot::Unset, RootSlot::Unset],
+                "default Query with kind {kind:?} should stay Unset"
+            );
+            assert_eq!(
+                RootState::new()
+                    .transition(RootEvent::SchemaDef)
+                    .transition(RootEvent::Bind(Root::Query, CompactStr::new("BadQ")))
+                    .finish(|name| (name == "BadQ").then_some((10, kind))),
+                [
+                    RootSlot::NotObject {
+                        name: CompactStr::new("BadQ"),
+                        kind,
+                    },
+                    RootSlot::Unset,
+                    RootSlot::Unset,
+                ],
+                "explicit BadQ with kind {kind:?} should be NotObject"
+            );
+        }
+    }
+
+    /// Order-independence & `Schema` vs `SchemaExtension` semantics pinned
+    /// against `spec/SchemaIndex.tla`.
+    #[test]
+    fn schema_index_order_independence_agrees_with_model() {
+        // SchemaExtension without Schema keeps Implicit defaults for unbound ops.
+        let parts = [
+            "extend schema { mutation: CustomM }",
+            "type Query { q: Int }",
+            "type Mutation { m: Int }",
+            "type CustomM { cm: Int }",
+        ];
+        for order in [[0, 1, 2, 3], [3, 2, 1, 0], [1, 0, 3, 2], [2, 3, 0, 1]] {
+            let sdl = order.map(|i| parts[i]).join("\n");
+            let index = SchemaIndex::parse(&[("s.graphql", &sdl)]).unwrap();
+            assert_eq!(index.root(Root::Query), Some("Query"), "order {order:?}");
+            assert_eq!(
+                index.root(Root::Mutation),
+                Some("CustomM"),
+                "order {order:?}"
+            );
+            assert_eq!(index.root(Root::Subscription), None, "order {order:?}");
+        }
+
+        // Schema + SchemaExtension in either order suppresses default Subscription
+        // and recognizes a shared root for both Query and Mutation.
+        let shared_parts = [
+            "schema { query: CustomQ }",
+            "extend schema { mutation: CustomQ }",
+            "type CustomQ { ok: Int }",
+            "type Subscription { s: Int }",
+            "type Query { q: Int }",
+        ];
+        for order in [[0, 1, 2, 3, 4], [1, 0, 4, 3, 2], [3, 2, 1, 4, 0]] {
+            let sdl = order.map(|i| shared_parts[i]).join("\n");
+            let index = SchemaIndex::parse(&[("s.graphql", &sdl)]).unwrap();
+            assert_eq!(index.root(Root::Query), Some("CustomQ"), "order {order:?}");
+            assert_eq!(
+                index.root(Root::Mutation),
+                Some("CustomQ"),
+                "order {order:?}"
+            );
+            assert_eq!(index.root(Root::Subscription), None, "order {order:?}");
+            assert_eq!(index.subscription_root(), None, "order {order:?}");
+        }
+
+        // Directive-only `extend schema` (Apollo Federation v2) + `extend type Query`
+        // keeps Query bound as default Object root.
+        let fed_sdl = r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.0", import: ["@key"])
+            extend type Query { me: String }
+        "#;
+        let fed_index = SchemaIndex::parse(&[("fed.graphql", fed_sdl)]).unwrap();
+        assert_eq!(fed_index.root(Root::Query), Some("Query"));
+        assert_eq!(fed_index.root(Root::Mutation), None);
+
+        // `extend schema { mutation: MissingM }` without `schema { ... }` still
+        // preserves implicit `Query` while classifying `Mutation` as `Missing`.
+        let ext_missing = "\
+            extend schema { mutation: MissingM }
+            type Query { ok: Int }
+            type Mutation { fallbackShouldNotWin: Int }
+        ";
+        let ext_missing_idx = SchemaIndex::parse(&[("s.graphql", ext_missing)]).unwrap();
+        assert_eq!(ext_missing_idx.root(Root::Query), Some("Query"));
+        assert_eq!(ext_missing_idx.root(Root::Mutation), None);
+        assert!(matches!(
+            ext_missing_idx.resolve_root(Root::Mutation),
+            ResolvedRoot::Missing("MissingM")
+        ));
+
+        // Explicit `schema { query: Query }` suppresses implicit Mutation/Subscription.
+        let explicit_default_name = "\
+            schema { query: Query }
+            type Query { ok: Int }
+            type Mutation { m: Int }
+            type Subscription { s: Int }
+        ";
+        let idx = SchemaIndex::parse(&[("s.graphql", explicit_default_name)]).unwrap();
+        assert_eq!(idx.root(Root::Query), Some("Query"));
+        assert_eq!(idx.root(Root::Mutation), None);
+        assert_eq!(idx.root(Root::Subscription), None);
+    }
+
+    /// Mismatched-kind definitions/extensions do not corrupt an existing type's
+    /// kind or fields, and built-in scalars cannot be overwritten as Objects.
+    #[test]
+    fn schema_index_kind_mismatch_does_not_corrupt_type() {
+        let input_then_obj_ext = "\
+            input Mutation { a: Int }
+            extend type Mutation { b: Int }
+        ";
+        let idx = SchemaIndex::parse(&[("s.graphql", input_then_obj_ext)]).unwrap();
+        let mut_info = idx.get("Mutation").unwrap();
+        assert_eq!(mut_info.kind, Kind::InputObject);
+        assert!(mut_info.fields.is_empty());
+        assert_eq!(idx.root(Root::Mutation), None);
+
+        // Built-in scalar `String` cannot be redefined as an Object type.
+        let redefine_builtin = "\
+            schema { query: String }
+            type String { evil: Int }
+        ";
+        let idx = SchemaIndex::parse(&[("s.graphql", redefine_builtin)]).unwrap();
+        assert_eq!(idx.get("String").unwrap().kind, Kind::Scalar);
+        assert_eq!(idx.root(Root::Query), None);
+        assert!(matches!(
+            idx.resolve_root(Root::Query),
+            ResolvedRoot::NotObject {
+                name: "String",
+                kind: Kind::Scalar
+            }
+        ));
+
+        // Valid Object definition + Object extension merges in both orders.
+        for sdl in [
+            "type Query { a: Int }\nextend type Query { b: Int }",
+            "extend type Query { b: Int }\ntype Query { a: Int }",
+        ] {
+            let idx = SchemaIndex::parse(&[("s.graphql", sdl)]).unwrap();
+            assert_eq!(idx.root(Root::Query), Some("Query"));
+            let q = idx.get("Query").unwrap();
+            assert_eq!(q.kind, Kind::Object);
+            assert!(q.field("a").is_some());
+            assert!(q.field("b").is_some());
+        }
+    }
+
+    /// A definition decides its type's kind wherever it appears: an extension
+    /// of another kind listed first (e.g. in an earlier schema file) must not
+    /// claim the name and drop the definition.
+    #[test]
+    fn schema_index_definition_wins_over_earlier_mismatched_extension() {
+        let ext = "extend type Node { stray: Int }";
+        for (def, kind) in [
+            ("interface Node { id: ID! }", Kind::Interface),
+            ("union Node = A", Kind::Union),
+            ("scalar Node", Kind::Scalar),
+            ("enum Node { A }", Kind::Enum),
+            ("input Node { id: ID! }", Kind::InputObject),
+        ] {
+            for sources in [
+                [("a.graphql", ext), ("b.graphql", def)],
+                [("a.graphql", def), ("b.graphql", ext)],
+            ] {
+                let index = SchemaIndex::parse(&sources).unwrap();
+                let info = index.get("Node").unwrap();
+                assert_eq!(info.kind, kind, "{sources:?}");
+                assert!(info.field("stray").is_none(), "{sources:?}");
+            }
+        }
+
+        // Matching extensions survive a mismatched one, in every position.
+        let parts = [
+            "extend input Mutation { bad: Int }",
+            "extend type Mutation { b: Int }",
+            "type Mutation { a: Int }",
+        ];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let sdl = order.map(|i| parts[i]).join("\n");
+            let index = SchemaIndex::parse(&[("s.graphql", &sdl)]).unwrap();
+            assert_eq!(index.root(Root::Mutation), Some("Mutation"), "{order:?}");
+            let info = index.get("Mutation").unwrap();
+            assert!(info.field("a").is_some(), "{order:?}");
+            assert!(info.field("b").is_some(), "{order:?}");
+            assert!(info.input_fields.is_empty(), "{order:?}");
+        }
     }
 }
