@@ -1,5 +1,6 @@
-//! Explicit lifecycle state machine for timed single-response execution and
-//! request/execute hook settlement (`spec/TimedExecute.tla`).
+//! Explicit lifecycle state machine for single-response execution and
+//! request/execute hook settlement (`spec/TimedExecute.tla`), for owned timeouts,
+//! an inherited [`Cancellation`], and requests with neither.
 //!
 //! Coordinates cooperative cancellation checks across parse, prepare, and
 //! execute phases for all four single-response entry points (`execute`,
@@ -12,6 +13,8 @@
 //!   committed response into `request_timeout_response()`.
 //! - `ExecuteAction::Respond`, `ExecuteAction::Future`, and body completion
 //!   all pass through the same commit-or-cancel gate before `on_execute_end`.
+//! - `RequestAction::Respond` commits only while the request is not cancelled;
+//!   after that its started hooks close with `on_request_cancelled`.
 //! - Parse and prepare errors and pre-parse / pre-prepare / pre-execute phase
 //!   boundaries obey identical cancellation rules across all four entry points.
 
@@ -19,7 +22,8 @@ use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::executor::{ExecutionResponse, PrepareError};
 use crate::instrumentation::{ExecuteHooksRange, RequestHookHandoff, RequestHooks, RequestOutcome};
-use crate::timeout::{Cancellation, request_timeout_response};
+use crate::resolver::RequestData;
+use crate::timeout::{Cancellation, TimeoutBudget, request_timeout_response};
 
 /// Explicit lifecycle phase of a single-response timed execution pipeline.
 ///
@@ -375,6 +379,18 @@ impl ExecuteCommit {
             }
         }
     }
+}
+
+/// Entry gate of a request with its own timeout: returns `true` when it must
+/// return [`request_timeout_response`] without running anything.
+///
+/// The owned timeout puts a fresh [`Cancellation`] into `data`, replacing any
+/// inherited one, so an outer request that is already cancelled has to be
+/// observed here, before the replacement.
+pub(crate) fn timed_entry_aborts(budget: TimeoutBudget, data: &RequestData) -> bool {
+    budget.is_expired()
+        || TimedExecuteTracker::new_parsing(data.get::<Cancellation>())
+            .abort_if_cancelled(&mut None)
 }
 
 /// Drives the [`timed_execute_transition`] table for one single-response

@@ -822,6 +822,10 @@ pub enum RequestAction {
     Skip,
     /// Short-circuit the request and return this response immediately without
     /// parsing, validating, subscribing, or executing.
+    ///
+    /// If the request was cancelled or its deadline passed by then, the caller
+    /// gets the timeout response instead and the hooks that already started run
+    /// `on_request_cancelled`.
     Respond(ExecutionResponse),
 }
 

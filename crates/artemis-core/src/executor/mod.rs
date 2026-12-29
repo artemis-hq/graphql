@@ -37,7 +37,9 @@ pub(crate) use self::stream_items::{
     complete_stream_items_step, delegate_complete_value, delegate_complete_value_step,
     delegate_field_step,
 };
-pub(crate) use self::timed::{ExecuteCommit, ExecuteOutcome, TimedExecuteTracker};
+pub(crate) use self::timed::{
+    ExecuteCommit, ExecuteOutcome, TimedExecuteTracker, timed_entry_aborts,
+};
 pub(crate) use self::wrapped::WrappedFieldBase;
 
 use std::collections::HashMap;
@@ -121,10 +123,9 @@ fn start_execute_instrumented(
     mut request: ExecutionRequest,
     masks: PhaseMasks,
 ) -> StartExecute<'_> {
-    if let Some(cancel) = request.data.get::<Cancellation>()
-        && cancel.is_cancelled()
+    if TimedExecuteTracker::new_parsing(request.data.get::<Cancellation>())
+        .abort_if_cancelled(&mut None)
     {
-        cancel.trigger();
         return StartExecute::ShortCircuit(request_timeout_response());
     }
     let mut states = RequestStates::EMPTY;
@@ -350,7 +351,7 @@ fn execute_timed(
     budget: TimeoutBudget,
 ) -> BoxFuture<'_, ExecutionResponse> {
     Box::pin(async move {
-        if budget.is_expired() {
+        if timed_entry_aborts(budget, &request.data) {
             return request_timeout_response();
         }
         request.timeout = None;
@@ -492,10 +493,9 @@ fn start_execute_document_instrumented<'a>(
     instrumentations: &'a [Arc<dyn Instrumentation>],
     masks: PhaseMasks,
 ) -> StartExecuteDocument<'a> {
-    if let Some(cancel) = request.data.get::<Cancellation>()
-        && cancel.is_cancelled()
+    if TimedExecuteTracker::new_preparing(request.data.get::<Cancellation>())
+        .abort_if_cancelled(&mut None)
     {
-        cancel.trigger();
         return StartExecuteDocument::ShortCircuit(request_timeout_response());
     }
     if !masks.active.contains(InstrumentationPhases::REQUEST) {
@@ -590,7 +590,7 @@ fn execute_document_timed<'a>(
     budget: TimeoutBudget,
 ) -> BoxFuture<'a, ExecutionResponse> {
     Box::pin(async move {
-        if budget.is_expired() {
+        if timed_entry_aborts(budget, &request.data) {
             return request_timeout_response();
         }
         let (cancel_guard, cancellation) = CancelGuard::new(Some(budget.deadline));

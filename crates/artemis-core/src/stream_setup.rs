@@ -9,7 +9,7 @@ use crate::dispatch::BatchDispatcher;
 use crate::executor::{
     ExecuteOutcome, ExecutionRequest, ExecutionResponse, OperationEnv, ParsedDoc,
     PreparedOperation, TimedExecuteTracker, ValueInput, execute_operation_body_outcome,
-    execute_operation_with_phases_outcome, parse_request, prepare_operation,
+    execute_operation_with_phases_outcome, parse_request, prepare_operation, timed_entry_aborts,
 };
 use crate::incremental::{Analysis, StreamTimeout, response_stream};
 use crate::instrumentation::{
@@ -59,7 +59,7 @@ where
     F: FnOnce(ExecutionRequest, StreamTimeoutHandoff) -> Fut,
     Fut: Future<Output = BoxedStreamResult<'s>>,
 {
-    if budget.is_expired() {
+    if timed_entry_aborts(budget, &request.data) {
         return Err(Box::new(request_timeout_response()));
     }
     let timer = request.timer.clone();
@@ -181,10 +181,9 @@ pub(crate) fn start_stream_request<'s>(
     request: &mut ExecutionRequest,
     masks: PhaseMasks,
 ) -> RequestStartOutcome<'s> {
-    if let Some(cancel) = request.data.get::<Cancellation>()
-        && cancel.is_cancelled()
+    if TimedExecuteTracker::new_parsing(request.data.get::<Cancellation>())
+        .abort_if_cancelled(&mut None)
     {
-        cancel.trigger();
         return RequestStartOutcome::Finished(Err(Box::new(request_timeout_response())));
     }
     let has_request = masks.active.contains(InstrumentationPhases::REQUEST);

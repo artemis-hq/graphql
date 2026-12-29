@@ -16,11 +16,12 @@ use super::{
     slot_has_field_callbacks, slot_has_phase,
 };
 use crate::error::{PathSegment, SourceLocation};
-use crate::executor::{ExecutionRequest, ExecutionResponse};
+use crate::executor::{ExecutionRequest, ExecutionResponse, TimedExecuteTracker};
 use crate::local_context::{LocalContext, ResolvedValue};
 use crate::map::OrderedMap;
 use crate::resolver::{BoxFuture, RequestData, ResolveFuture};
 use crate::subscription::EventStream;
+use crate::timeout::{Cancellation, request_timeout_response};
 use crate::types::{FieldDef, ObjectType, Schema};
 use crate::value::Value;
 
@@ -774,6 +775,19 @@ fn run_request_start<'a>(
                 // Disarm before closing so a panic inside `on_request_end`
                 // doesn't double-close with `on_request_cancelled`.
                 let (ctx, entered) = guard.disarm();
+                // Commit-or-cancel gate, on the token the hooks left in `data`.
+                if TimedExecuteTracker::new_parsing(ctx.data.get().get::<Cancellation>())
+                    .abort_if_cancelled(&mut None)
+                {
+                    close_started(
+                        &ctx,
+                        instrumentations,
+                        request_mask,
+                        entered,
+                        RequestClose::Cancel,
+                    );
+                    return Err(request_timeout_response());
+                }
                 close_started(
                     &ctx,
                     instrumentations,
