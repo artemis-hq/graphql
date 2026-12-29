@@ -121,6 +121,12 @@ fn start_execute_instrumented(
     mut request: ExecutionRequest,
     masks: PhaseMasks,
 ) -> StartExecute<'_> {
+    if let Some(cancel) = request.data.get::<Cancellation>()
+        && cancel.is_cancelled()
+    {
+        cancel.trigger();
+        return StartExecute::ShortCircuit(request_timeout_response());
+    }
     let mut states = RequestStates::EMPTY;
     let has_request = masks.active.contains(InstrumentationPhases::REQUEST);
     let started = if has_request {
@@ -198,183 +204,8 @@ pub async fn execute(schema: &Schema, mut request: ExecutionRequest) -> Executio
         return fut.await;
     };
 
-    let states_ref = states.as_ref().unwrap_or(&EMPTY_REQUEST_STATES);
-    let (doc, validated_by) = match parse_request(schema, &request, states_ref, masks) {
-        Ok(ok) => ok,
-        Err(response) => return response,
-    };
-    if let Some(cancel) = request.data.get::<Cancellation>()
-        && cancel.is_cancelled()
-    {
-        cancel.trigger();
-        return request_timeout_response();
-    }
-    let has_validate = masks.active.contains(InstrumentationPhases::VALIDATE);
-    let insts = if has_validate {
-        request.effective_instrumentations()
-    } else {
-        &[]
-    };
-    let prepared = match prepare_operation_parts(PrepareOpArgs {
-        schema,
-        document: &doc,
-        document_arc: doc.as_arc(),
-        source: Some(&request.query),
-        operation_name: request.operation_name.as_deref(),
-        raw_variables: &request.variables,
-        extensions: &request.extensions,
-        data: &request.data,
-        instrumentations: insts,
-        validate: request.validate,
-        max_depth: request.max_depth,
-        allowed: request.allowed_operations,
-        introspection: request.introspection,
-        validated_by,
-        states: states_ref,
-        has_validate,
-        validate_mask: masks.validate,
-    }) {
-        Ok(prepared) => prepared,
-        Err(err) => return err.response,
-    };
-    drop(states);
-    if prepared.operation.operation_type == ast::OperationType::Subscription {
-        return ExecutionResponse::from_errors(vec![GraphQLError::new(
-            SUBSCRIPTION_NEEDS_STREAM_MESSAGE,
-        )]);
-    }
-    let root_type = schema
-        .root_type(prepared.operation.operation_type)
-        .expect("prepare_operation checked the root type");
-    let ctx = ExecCtx {
-        schema,
-        source: Some(&request.query),
-        operation: prepared.operation,
-        fragments: &prepared.fragments,
-        variables: &prepared.variables,
-        data: &request.data,
-        root_field_local: None,
-        extensions: &request.extensions,
-        request_resolvers: request.resolvers.as_deref(),
-        instrumentations: &[],
-        request_states: &EMPTY_REQUEST_STATES,
-        field_mask: 0,
-        field_cb_mask: 0,
-        has_field_hooks: false,
-        has_field_callbacks: false,
-        has_field_wrappers: false,
-        execution_id: ExecutionId::NONE,
-        errors: ErrorSink::new(Some(&request.query)),
-        response_headers: ResponseHeaderSink::new(),
-        cancellation: request.data.get::<Cancellation>(),
-    };
-    if let Some(cancel) = ctx.cancellation
-        && cancel.is_cancelled()
-    {
-        cancel.trigger();
-        return request_timeout_response();
-    }
-    let serial = prepared.operation.operation_type == ast::OperationType::Mutation;
-    let data_result = {
-        let mut path = ExecPath::Lazy(PathNode::Root);
-        let step = execute_selection_set_step(
-            &ctx,
-            root_type,
-            ValueInput::Borrowed(&request.root_value),
-            &[&prepared.operation.selection_set],
-            &mut path,
-            &request.local_context,
-            serial,
-        );
-        match step {
-            StepResult::Ready(res) => res,
-            StepResult::Pending(exec_fut) => {
-                if let Some(dispatcher) = request.dispatcher.as_ref() {
-                    DispatchDriver::new(exec_fut, Arc::clone(dispatcher))
-                        .with_cancellation(ctx.cancellation.cloned())
-                        .await
-                } else {
-                    exec_fut.await
-                }
-            }
-        }
-    };
-    if let Some(cancel) = ctx.cancellation
-        && cancel.is_cancelled()
-    {
-        cancel.trigger();
-        return request_timeout_response();
-    }
-    let data = match data_result {
-        Ok(val) => Some(val),
-        Err(NullBubble) => Some(Value::Null),
-    };
-    ExecutionResponse {
-        data,
-        errors: ctx.errors.into_errors(),
-        extensions: OrderedMap::new(),
-        incremental: None,
-        headers: ctx.response_headers.into_headers(),
-    }
-}
-
-#[cold]
-#[inline(never)]
-fn execute_timed(
-    schema: &Schema,
-    mut request: ExecutionRequest,
-    budget: TimeoutBudget,
-) -> BoxFuture<'_, ExecutionResponse> {
-    Box::pin(async move {
-        if budget.is_expired() {
-            return request_timeout_response();
-        }
-        let timer = request.timer.take();
-        let (cancel_guard, cancellation) = CancelGuard::new(Some(budget.deadline));
-        request.data.insert(cancellation);
-        TimeoutFuture::with_cancel_guard(
-            execute_inner(schema, request),
-            budget,
-            timer,
-            cancel_guard,
-        )
-        .await
-        .unwrap_or_else(|_| request_timeout_response())
-    })
-}
-
-#[cold]
-#[inline(never)]
-#[expect(clippy::too_many_lines)]
-async fn execute_inner(schema: &Schema, mut request: ExecutionRequest) -> ExecutionResponse {
-    let (request, states, masks) = 'prep: {
-        let fut = {
-            if !request.has_instrumentations() {
-                break 'prep (request, None, PhaseMasks::EMPTY);
-            }
-            let masks = PhaseMasks::from_slice(request.normalize_instrumentations());
-            if !masks.active.intersects(
-                InstrumentationPhases::REQUEST
-                    .union(InstrumentationPhases::EXECUTE)
-                    .union(InstrumentationPhases::FIELD),
-            ) {
-                break 'prep (request, None, masks);
-            }
-            // Extract `fut` out of this block so `StartExecute` (which holds
-            // an `ExecutionRequest` in sibling variants) drops before `.await`.
-            match start_execute_instrumented(schema, request, masks) {
-                StartExecute::Uninstrumented(req) => break 'prep (req, None, PhaseMasks::EMPTY),
-                StartExecute::ParseValidateOnly(req, states, masks) => {
-                    break 'prep (req, Some(states), masks);
-                }
-                StartExecute::ShortCircuit(response) => return response,
-                StartExecute::Instrumented(fut) => fut,
-            }
-        };
-        return fut.await;
-    };
-
-    let mut tracker = TimedExecuteTracker::new_parsing(request.data.get::<Cancellation>());
+    let cancellation = request.data.get::<Cancellation>();
+    let mut tracker = TimedExecuteTracker::new_parsing(cancellation);
     if tracker.abort_if_cancelled(&mut None) {
         return request_timeout_response();
     }
@@ -428,6 +259,9 @@ async fn execute_inner(schema: &Schema, mut request: ExecutionRequest) -> Execut
         );
     }
     tracker.enter_execute();
+    if tracker.abort_if_cancelled(&mut None) {
+        return request_timeout_response();
+    }
     let root_type = schema
         .root_type(prepared.operation.operation_type)
         .expect("prepare_operation checked the root type");
@@ -451,14 +285,8 @@ async fn execute_inner(schema: &Schema, mut request: ExecutionRequest) -> Execut
         execution_id: ExecutionId::NONE,
         errors: ErrorSink::new(Some(&request.query)),
         response_headers: ResponseHeaderSink::new(),
-        cancellation: request.data.get::<Cancellation>(),
+        cancellation,
     };
-    if let Some(cancel) = ctx.cancellation
-        && cancel.is_cancelled()
-    {
-        cancel.trigger();
-        return request_timeout_response();
-    }
     let serial = prepared.operation.operation_type == ast::OperationType::Mutation;
     let data_result = {
         let mut path = ExecPath::Lazy(PathNode::Root);
@@ -484,10 +312,7 @@ async fn execute_inner(schema: &Schema, mut request: ExecutionRequest) -> Execut
             }
         }
     };
-    let outcome = if let Some(cancel) = ctx.cancellation
-        && cancel.is_cancelled()
-    {
-        cancel.trigger();
+    let outcome = if ctx.is_cancelled() {
         ExecuteOutcome::TimedOut
     } else {
         let data = match data_result {
@@ -515,6 +340,28 @@ async fn execute_inner(schema: &Schema, mut request: ExecutionRequest) -> Execut
             None,
         )
         .unwrap_or_else(|e| e)
+}
+
+#[cold]
+#[inline(never)]
+fn execute_timed(
+    schema: &Schema,
+    mut request: ExecutionRequest,
+    budget: TimeoutBudget,
+) -> BoxFuture<'_, ExecutionResponse> {
+    Box::pin(async move {
+        if budget.is_expired() {
+            return request_timeout_response();
+        }
+        request.timeout = None;
+        request.deadline = None;
+        let timer = request.timer.take();
+        let (cancel_guard, cancellation) = CancelGuard::new(Some(budget.deadline));
+        request.data.insert(cancellation);
+        TimeoutFuture::with_cancel_guard(execute(schema, request), budget, timer, cancel_guard)
+            .await
+            .unwrap_or_else(|_| request_timeout_response())
+    })
 }
 
 #[cold]
@@ -645,6 +492,12 @@ fn start_execute_document_instrumented<'a>(
     instrumentations: &'a [Arc<dyn Instrumentation>],
     masks: PhaseMasks,
 ) -> StartExecuteDocument<'a> {
+    if let Some(cancel) = request.data.get::<Cancellation>()
+        && cancel.is_cancelled()
+    {
+        cancel.trigger();
+        return StartExecuteDocument::ShortCircuit(request_timeout_response());
+    }
     if !masks.active.contains(InstrumentationPhases::REQUEST) {
         let tracker = TimedExecuteTracker::new_preparing(request.data.get::<Cancellation>());
         return StartExecuteDocument::Instrumented(Box::pin(execute_document_parts(

@@ -646,35 +646,43 @@ This directory holds TLA+ specifications for the explicit state machines in
   outer one; only a drop or a panic can do that. 399 distinct states (depth
   17), all 16 probes reached. Regression tests live in
   `tests/incremental/stream_timeout_states.rs`.
-- [`TimedExecute.tla`](TimedExecute.tla) models the explicit timed
-  single-response execution and request/execute hook settlement lifecycle
+- [`TimedExecute.tla`](TimedExecute.tla) models the explicit single-response
+  execution and request/execute hook settlement lifecycle
   (`TimedExecutePhase`, `TimedExecuteEvent`, `TimedExecuteAction`,
   `timed_execute_transition`, `ExecuteCommit`, `ExecuteOutcome`, and
-  `TimedExecuteTracker` in `src/executor/timed.rs`) across all four timed
-  single-response entry points (`execute_timed` / `execute_inner` /
-  `execute_instrumented` and `execute_document_timed` / `execute_document_inner`
-  / `execute_document_instrumented` in `src/executor/mod.rs`,
-  `execute_incremental_timed` / `execute_incremental_inner` /
-  `execute_incremental_instrumented` in `src/incremental/mod.rs`, and
-  `subscribe_timed` / `subscribe_inner` / `subscribe_instrumented` in
-  `src/subscription.rs`), plus `execute_operation_with_phases_outcome`
-  (`src/executor/mod.rs`) and nested `NextExecute::run`
-  (`src/instrumentation/`). `TimedExecuteTransition(p, ev)` mirrors
-  `timed_execute_transition` across all 35 `(TimedExecutePhase,
+  `TimedExecuteTracker` in `src/executor/timed.rs`) across all four
+  single-response entry points for owned timeouts (`TimeoutFuture` +
+  `CancelGuard`), inherited `Cancellation` (nested calls carrying an outer
+  `Cancellation` in `request.data`, active or already cancelled), and untimed
+  requests without `Cancellation` (`execute` / `execute_timed` /
+  `start_execute_instrumented` / `execute_instrumented` and `execute_document`
+  / `execute_document_timed` / `execute_document_inner` /
+  `start_execute_document_instrumented` / `execute_document_instrumented` in
+  `src/executor/mod.rs`, `execute_incremental` / `execute_incremental_timed` /
+  `execute_incremental_inner` / `execute_incremental_instrumented` in
+  `src/incremental/mod.rs`, and `subscribe` / `subscribe_timed` /
+  `subscribe_inner` / `subscribe_instrumented` in `src/subscription.rs`), plus
+  `start_stream_request` (`src/stream_setup.rs`),
+  `execute_operation_with_phases_outcome` (`src/executor/mod.rs`), and nested
+  `NextExecute::run` (`src/instrumentation/`). `TimedExecuteTransition(p, ev)`
+  mirrors `timed_execute_transition` across all 35 `(TimedExecutePhase,
   TimedExecuteEvent)` pairs.
   It checks valid transitions (`NoInvalidTransition`), hook closing
   (`HooksClosedWhenDone`), absence of execute/request and nested-execute
   split-brain (`NoSplitBrainHooks`, `NoNestedExecSplitBrain`,
-  `NoTimeoutAfterExecEnded`, `NoTimeoutAfterNestedExecEnded`), no
-  `on_execute_end` started while already cancelled
-  (`NoExecEndStartedWhileCancelled`), pre-prepare and pre-execute cancellation
-  enforcement (`NoPrepareWhenAlreadyCancelled`, `NoExecStartWhenAlreadyCancelled`),
-  consistent parse/prepare error timeout handling (`NoRequestErrorWhenCancelled`),
-  exact timeout/non-timeout hook pairing (`TimeoutPairsWithCancelHooks`,
+  `NoTimeoutAfterExecEnded`, `NoTimeoutAfterNestedExecEnded`), pre-start,
+  pre-parse, pre-prepare, pre-execute, and pre-`on_execute_end` cancellation
+  enforcement (`NoReqStartWhenAlreadyCancelled`, `NoParseWhenAlreadyCancelled`,
+  `NoPrepareWhenAlreadyCancelled`, `NoExecStartWhenAlreadyCancelled`,
+  `NoExecEndStartedWhileCancelled`), consistent parse/prepare/subscription
+  error timeout handling (`NoRequestErrorWhenCancelled`), no spurious timeouts
+  when `Cancellation` is absent (`NoTimeoutWhenCancelAbsent`), exact
+  timeout/non-timeout hook pairing and preservation of active inherited tokens
+  on normal completion (`TimeoutPairsWithCancelHooks`,
   `NonTimeoutPairsWithEndHooks`), unwind cancellation on panic during
   `on_execute_end` (`PanicEndsCancelled`), and temporal liveness/monotonicity
   (`EventuallyDone`, `CommittedLeadsToOkOrPanic`, `CommittedNeverReverts`).
-  400 distinct states (depth 7), all 13 probes reached. Regression tests live
+  1,218 distinct states (depth 8), all 20 probes reached. Regression tests live
   in `tests/hooks/timed_execute_states.rs`.
 - [`DetachedListWork.tla`](DetachedListWork.tla) models two-stage detached and
   mixed detached + boxed concurrent list / stream-item completion
@@ -922,10 +930,12 @@ code or in the model.
   `tests/incremental/stream_timeout_states.rs`).
 - `TimedExecutePhase`, `TimedExecuteEvent`, `TimedExecuteAction`,
   `timed_execute_transition`, `ExecuteCommit`, `ExecuteOutcome`, or
-  `TimedExecuteTracker` in `src/executor/timed.rs`, `execute_inner` /
-  `execute_instrumented` / `execute_document_inner` /
+  `TimedExecuteTracker` in `src/executor/timed.rs`, `execute` /
+  `execute_timed` / `start_execute_instrumented` / `execute_instrumented` /
+  `execute_document_inner` / `start_execute_document_instrumented` /
   `execute_document_instrumented` / `execute_document_parts` /
   `execute_operation_with_phases_outcome` in `src/executor/mod.rs`,
+  `start_stream_request` in `src/stream_setup.rs`,
   `NextExecute::run` in `src/instrumentation/`,
   `execute_incremental_inner` / `execute_incremental_instrumented` in
   `src/incremental/mod.rs`, or `subscribe_inner` / `subscribe_instrumented` in
@@ -1137,8 +1147,9 @@ code or in the model.
   `StreamTimeout.tla`), and spine-loop cooperative cancellation inside
   `execute_fields_step` / `start_group_step` / `complete_delegated_items` /
   `complete_list` (covered by `tests/incremental/stream_timeout_states.rs`).
-- `TimedExecute.tla` models one single-response request across all four timed
-  entry points with one outer `RequestHooks` layer and up to two nested
+- `TimedExecute.tla` models one single-response request across all four
+  entry points (owned timeout, inherited `Cancellation`, and absent
+  `Cancellation`) with one outer `RequestHooks` layer and up to two nested
   `ExecuteHooksRange` layers (`execute_operation_with_phases_outcome` +
   `NextExecute::run`); multi-hook close unwinds are covered by `HookClose.tla`,
   `TimeoutFuture` / `CancelGuard` mechanics by `Timeout.tla`, and incremental

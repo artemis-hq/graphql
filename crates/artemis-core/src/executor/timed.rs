@@ -410,6 +410,7 @@ impl<'a> TimedExecuteTracker<'a> {
     /// `PrePrepare`, `PreExecute`). Returns `true` if the pipeline aborted
     /// (`cancel.trigger()` ran and `request_hooks` was dropped).
     #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) fn abort_if_cancelled(
         &mut self,
         request_hooks: &mut Option<RequestHooks<'_>>,
@@ -428,7 +429,15 @@ impl<'a> TimedExecuteTracker<'a> {
                 true
             }
             TimedExecuteAction::IgnoreCancel => false,
-            other => unreachable!("unexpected cancel action: {other:?}"),
+            TimedExecuteAction::ContinueToPrepare
+            | TimedExecuteAction::ContinueToExecute
+            | TimedExecuteAction::CommitRequestError
+            | TimedExecuteAction::CommitExecute
+            | TimedExecuteAction::FinishRequest
+            | TimedExecuteAction::HandoffStream
+            | TimedExecuteAction::Invalid => {
+                unreachable!("unexpected cancel action: {action:?}")
+            }
         }
     }
 

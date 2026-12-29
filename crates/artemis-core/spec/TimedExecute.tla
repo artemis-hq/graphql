@@ -1,25 +1,33 @@
 ---------------------------- MODULE TimedExecute ----------------------------
-\* Model of the explicit timed single-response execution and request/execute
-\* hook lifecycle (`TimedExecutePhase`, `TimedExecuteEvent`, `TimedExecuteAction`,
-\* `timed_execute_transition`, `ExecuteCommit`, `TimedExecuteTracker`) in
-\* `crates/artemis-core/src/executor/timed.rs`, wired across all four timed
-\* single-response entry points:
-\*   1. `execute_timed` / `execute_inner` / `execute_instrumented` (`src/executor/mod.rs`)
-\*   2. `execute_document_timed` / `execute_document_inner` / `execute_document_instrumented`
+\* Model of the explicit single-response execution and request/execute hook
+\* settlement lifecycle (`TimedExecutePhase`, `TimedExecuteEvent`,
+\* `TimedExecuteAction`, `timed_execute_transition`, `ExecuteCommit`,
+\* `TimedExecuteTracker`) in `crates/artemis-core/src/executor/timed.rs`,
+\* wired across all four single-response entry points for owned timeouts
+\* (`TimeoutFuture` + `CancelGuard`), inherited `Cancellation` (nested calls
+\* carrying an outer request's `Cancellation` in `request.data`), and untimed
+\* requests without `Cancellation`:
+\*   1. `execute` / `execute_timed` / `start_execute_instrumented` /
+\*      `execute_instrumented` (`src/executor/mod.rs`)
+\*   2. `execute_document` / `execute_document_timed` / `execute_document_inner` /
+\*      `start_execute_document_instrumented` / `execute_document_instrumented`
 \*      (`src/executor/mod.rs`)
-\*   3. `execute_incremental_timed` / `execute_incremental_inner` / `execute_incremental_instrumented`
+\*   3. `execute_incremental` / `execute_incremental_timed` /
+\*      `execute_incremental_inner` / `execute_incremental_instrumented`
 \*      (`src/incremental/mod.rs`)
-\*   4. `subscribe_timed` / `subscribe_inner` / `subscribe_instrumented`
-\*      (`src/subscription.rs`)
-\* and their interaction with `execute_operation_with_phases_outcome` (`src/executor/mod.rs`),
-\* `NextExecute::run` (`src/instrumentation/`), `RequestHooks`, `ExecuteHooksRange`,
-\* `CancelGuard`, and `TimeoutFuture` (`src/timeout.rs`).
+\*   4. `subscribe` / `subscribe_timed` / `subscribe_inner` /
+\*      `subscribe_instrumented` (`src/subscription.rs`)
+\* and their interaction with `execute_operation_with_phases_outcome`
+\* (`src/executor/mod.rs`), `NextExecute::run` (`src/instrumentation/`),
+\* `start_stream_request` (`src/stream_setup.rs`), `RequestHooks`,
+\* `ExecuteHooksRange`, `CancelGuard`, and `TimeoutFuture` (`src/timeout.rs`).
 \*
 \* `TimedExecuteTransition(p, ev)` mirrors `timed_execute_transition` (35 pairs)
 \* row for row.
 EXTENDS Naturals
 
 Entries == {"Execute", "ExecuteDoc", "IncrementalSingle", "SubscribeSingle"}
+CancelModes == {"Owned", "InheritedActive", "InheritedCancelled", "Absent"}
 
 \* ---------------------------------------------------------------------------
 \* Pure transition table (35 pairs).
@@ -67,60 +75,75 @@ TimedExecuteTransition(p, ev) ==
       [] OTHER -> [ph |-> "invalid", act |-> "Invalid"]
 
 VARIABLES
-    entry,                       \* Which timed single-response entry point
-    hasReqHook,                  \* RequestHooks active
+    entry,                       \* Which single-response entry point
+    cancelMode,                  \* "Owned" | "InheritedActive" | "InheritedCancelled" | "Absent"
+    hasReqHook,                  \* RequestHooks active (may narrow to FALSE on `RequestAction::Skip`)
     hasExecHook,                 \* ExecuteHooksRange active
     phase,                       \* TimedExecutePhase: "Parsing" | "Preparing" | "Executing" | "ExecuteCommitted" | "Done"
-    subStep,                     \* Within-phase progress: "Entry" | "InExec" | "NestedDone" | "Settling" | "Done"
-    cancelPhase,                 \* CancelInner.phase: "Active" | "Disarmed" | "Cancelled"
-    expired,                     \* Wall-clock Instant::now() >= budget.deadline
+    subStep,                     \* Within-phase progress: "PreStart" | "Entry" | "InExec" | "NestedDone" | "Settling" | "Done"
+    cancelPhase,                 \* CancelInner.phase: "None" | "Active" | "Disarmed" | "Cancelled"
+    expired,                     \* Wall-clock Instant::now() >= deadline
     reqHook,                     \* "None" | "Open" | "Ended" | "Cancelled" | "Disarmed"
     execHook,                    \* "None" | "Open" | "Ended" | "Cancelled"
     nestedExecHook,              \* "None" | "Ended" | "Cancelled" (inner `NextExecute::run` layer)
-    stepKind,                    \* "None" | "ParseErr" | "PrepareErr" | "ExecRespond" | "ExecNested" | "ExecBody" | "Stream"
+    stepKind,                    \* "None" | "ReqSkip" | "ParseErr" | "PrepareErr" | "ExecRespond" | "ExecNested" | "ExecBody" | "Stream"
     outcome,                     \* "Pending" | "OkData" | "ReqError" | "Timeout" | "Stream" | "Panicked"
     sawInvalid,                  \* TRUE if any `TimedExecuteTransition` returned "Invalid"
     violationFlags               \* Record of checked guard invariants (all must stay FALSE)
 
 vars == <<
-    entry, hasReqHook, hasExecHook, phase, subStep, cancelPhase, expired,
+    entry, cancelMode, hasReqHook, hasExecHook, phase, subStep, cancelPhase, expired,
     reqHook, execHook, nestedExecHook, stepKind, outcome, sawInvalid, violationFlags
 >>
 
+HasLiveDeadline ==
+    cancelMode \in {"Owned", "InheritedActive"}
+
 IsCancelledNow ==
-    cancelPhase = "Cancelled" \/ (cancelPhase = "Active" /\ expired)
+    cancelMode /= "Absent" /\ (cancelPhase = "Cancelled" \/ (cancelPhase = "Active" /\ expired))
 
-FinishTimeoutFuture(nextCancelPhase) ==
-    IF nextCancelPhase = "Active" THEN "Disarmed" ELSE nextCancelPhase
+FinishTimeoutFuture(mode, nextCancelPhase) ==
+    IF mode = "Owned" /\ nextCancelPhase = "Active" THEN "Disarmed" ELSE nextCancelPhase
 
-FlagNames == {"prepAfterCancel", "execStartAfterCancel", "execEndAfterCancel", "reqErrAfterCancel"}
+FlagNames == {
+    "reqStartAfterCancel",
+    "parseAfterCancel",
+    "prepAfterCancel",
+    "execStartAfterCancel",
+    "execEndAfterCancel",
+    "reqErrAfterCancel"
+}
 NoViolations == [k \in FlagNames |-> FALSE]
 
 TypeOK ==
     /\ entry \in Entries
+    /\ cancelMode \in CancelModes
     /\ hasReqHook \in BOOLEAN
     /\ hasExecHook \in BOOLEAN
     /\ phase \in {"Parsing", "Preparing", "Executing", "ExecuteCommitted", "Done"}
-    /\ subStep \in {"Entry", "InExec", "NestedDone", "Settling", "Done"}
-    /\ cancelPhase \in {"Active", "Disarmed", "Cancelled"}
+    /\ subStep \in {"PreStart", "Entry", "InExec", "NestedDone", "Settling", "Done"}
+    /\ cancelPhase \in {"None", "Active", "Disarmed", "Cancelled"}
     /\ expired \in BOOLEAN
     /\ reqHook \in {"None", "Open", "Ended", "Cancelled", "Disarmed"}
     /\ execHook \in {"None", "Open", "Ended", "Cancelled"}
     /\ nestedExecHook \in {"None", "Ended", "Cancelled"}
-    /\ stepKind \in {"None", "ParseErr", "PrepareErr", "ExecRespond", "ExecNested", "ExecBody", "Stream"}
+    /\ stepKind \in {"None", "ReqSkip", "ParseErr", "PrepareErr", "ExecRespond", "ExecNested", "ExecBody", "Stream"}
     /\ outcome \in {"Pending", "OkData", "ReqError", "Timeout", "Stream", "Panicked"}
     /\ sawInvalid \in BOOLEAN
     /\ violationFlags \in [FlagNames -> BOOLEAN]
 
 Init ==
     /\ entry \in Entries
+    /\ cancelMode \in CancelModes
     /\ hasReqHook \in BOOLEAN
     /\ hasExecHook \in BOOLEAN
     /\ phase = IF entry = "ExecuteDoc" THEN "Preparing" ELSE "Parsing"
-    /\ subStep = "Entry"
-    /\ cancelPhase = "Active"
-    /\ expired = FALSE
-    /\ reqHook = IF hasReqHook THEN "Open" ELSE "None"
+    /\ subStep = IF hasReqHook THEN "PreStart" ELSE "Entry"
+    /\ cancelPhase = IF cancelMode = "Absent" THEN "None"
+                     ELSE IF cancelMode = "InheritedCancelled" THEN "Cancelled"
+                     ELSE "Active"
+    /\ expired = (cancelMode = "InheritedCancelled")
+    /\ reqHook = "None"
     /\ execHook = "None"
     /\ nestedExecHook = "None"
     /\ stepKind = "None"
@@ -128,13 +151,44 @@ Init ==
     /\ sawInvalid = FALSE
     /\ violationFlags = NoViolations
 
-\* Wall clock may cross `budget.deadline` at any point before `Done`.
+\* Wall clock may cross deadline at any point before `Done` when a live deadline exists.
 ClockExpires ==
+    /\ HasLiveDeadline
     /\ phase /= "Done"
     /\ ~expired
     /\ expired' = TRUE
-    /\ UNCHANGED <<entry, hasReqHook, hasExecHook, phase, subStep, cancelPhase,
+    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, phase, subStep, cancelPhase,
                    reqHook, execHook, nestedExecHook, stepKind, outcome, sawInvalid, violationFlags>>
+
+\* ---------------------------------------------------------------------------
+\* Stage 0: Pre-`on_request_start` gate (`start_execute_instrumented`,
+\* `start_execute_document_instrumented`, `start_stream_request`).
+\* ---------------------------------------------------------------------------
+
+RequestStartStep ==
+    /\ subStep = "PreStart"
+    /\ hasReqHook
+    /\ IF IsCancelledNow
+       THEN \* Pre-start cancellation gate aborts before `on_request_start` runs.
+            LET r == TimedExecuteTransition(phase, "Cancelled")
+            IN /\ phase' = r.ph
+               /\ sawInvalid' = (sawInvalid \/ r.act = "Invalid")
+               /\ subStep' = "Done"
+               /\ cancelPhase' = "Cancelled"
+               /\ outcome' = "Timeout"
+               /\ UNCHANGED <<hasReqHook, expired, reqHook, stepKind, violationFlags>>
+       ELSE \E act \in {"Continue", "ContinueThenExpired", "Skip", "SkipThenExpired"} :
+            /\ (act \in {"ContinueThenExpired", "SkipThenExpired"} => HasLiveDeadline /\ ~expired)
+            /\ LET didExpire == act \in {"ContinueThenExpired", "SkipThenExpired"}
+                   didSkip == act \in {"Skip", "SkipThenExpired"}
+               IN /\ expired' = (expired \/ didExpire)
+                  /\ subStep' = "Entry"
+                  /\ hasReqHook' = ~didSkip
+                  /\ reqHook' = IF didSkip THEN "None" ELSE "Open"
+                  /\ stepKind' = IF didSkip THEN "ReqSkip" ELSE "None"
+                  /\ violationFlags' = [violationFlags EXCEPT !.reqStartAfterCancel = @ \/ IsCancelledNow]
+                  /\ UNCHANGED <<phase, cancelPhase, outcome, sawInvalid>>
+    /\ UNCHANGED <<entry, cancelMode, hasExecHook, execHook, nestedExecHook>>
 
 \* ---------------------------------------------------------------------------
 \* Stage 1: Parsing (`execute`, `execute_incremental`, `subscribe`).
@@ -152,37 +206,40 @@ ParseStep ==
                /\ cancelPhase' = "Cancelled"
                /\ reqHook' = IF hasReqHook THEN "Cancelled" ELSE "None"
                /\ outcome' = "Timeout"
-               /\ UNCHANGED <<stepKind, violationFlags>>
+               /\ UNCHANGED <<expired, stepKind, violationFlags>>
        ELSE \E res \in {"Ok", "Err", "OkThenExpired", "ErrThenExpired"} :
-            IF res \in {"OkThenExpired", "ErrThenExpired"}
-            THEN \* `parse_request` crossed deadline during parse -> `on_parse_result` aborts!
-                 LET r == TimedExecuteTransition(phase, "Cancelled")
-                 IN /\ expired' = TRUE
-                    /\ phase' = r.ph
-                    /\ sawInvalid' = (sawInvalid \/ r.act = "Invalid")
-                    /\ subStep' = "Done"
-                    /\ cancelPhase' = "Cancelled"
-                    /\ reqHook' = IF hasReqHook THEN "Cancelled" ELSE "None"
-                    /\ stepKind' = IF res = "ErrThenExpired" THEN "ParseErr" ELSE "None"
-                    /\ outcome' = "Timeout"
-                    /\ UNCHANGED violationFlags
-            ELSE IF res = "Ok"
-                 THEN LET r == TimedExecuteTransition(phase, "ParseOk")
-                      IN /\ phase' = r.ph
-                         /\ sawInvalid' = (sawInvalid \/ r.act = "Invalid")
-                         /\ UNCHANGED <<expired, subStep, cancelPhase, reqHook, stepKind, outcome, violationFlags>>
-                 ELSE LET r == TimedExecuteTransition(phase, "RequestError")
-                      IN /\ phase' = r.ph
-                         /\ sawInvalid' = (sawInvalid \/ r.act = "Invalid")
-                         /\ subStep' = "Done"
-                         /\ cancelPhase' = FinishTimeoutFuture(cancelPhase)
-                         /\ reqHook' = IF hasReqHook THEN "Ended" ELSE "None"
-                         /\ stepKind' = "ParseErr"
-                         /\ outcome' = "ReqError"
-                         /\ violationFlags' = [violationFlags EXCEPT !.reqErrAfterCancel = @ \/ IsCancelledNow]
-                         /\ UNCHANGED expired
-    /\ UNCHANGED <<entry, hasReqHook, hasExecHook, execHook, nestedExecHook>>
-    /\ (IsCancelledNow => UNCHANGED expired)
+            /\ (res \in {"OkThenExpired", "ErrThenExpired"} => HasLiveDeadline /\ ~expired)
+            /\ IF res \in {"OkThenExpired", "ErrThenExpired"}
+               THEN \* `parse_request` crossed deadline during parse -> `on_parse_result` aborts!
+                    LET r == TimedExecuteTransition(phase, "Cancelled")
+                    IN /\ expired' = TRUE
+                       /\ phase' = r.ph
+                       /\ sawInvalid' = (sawInvalid \/ r.act = "Invalid")
+                       /\ subStep' = "Done"
+                       /\ cancelPhase' = "Cancelled"
+                       /\ reqHook' = IF hasReqHook THEN "Cancelled" ELSE "None"
+                       /\ stepKind' = IF res = "ErrThenExpired" THEN "ParseErr" ELSE stepKind
+                       /\ outcome' = "Timeout"
+                       /\ violationFlags' = [violationFlags EXCEPT !.parseAfterCancel = @ \/ IsCancelledNow]
+               ELSE IF res = "Ok"
+                    THEN LET r == TimedExecuteTransition(phase, "ParseOk")
+                         IN /\ phase' = r.ph
+                            /\ sawInvalid' = (sawInvalid \/ r.act = "Invalid")
+                            /\ violationFlags' = [violationFlags EXCEPT !.parseAfterCancel = @ \/ IsCancelledNow]
+                            /\ UNCHANGED <<expired, subStep, cancelPhase, reqHook, stepKind, outcome>>
+                    ELSE LET r == TimedExecuteTransition(phase, "RequestError")
+                         IN /\ phase' = r.ph
+                            /\ sawInvalid' = (sawInvalid \/ r.act = "Invalid")
+                            /\ subStep' = "Done"
+                            /\ cancelPhase' = FinishTimeoutFuture(cancelMode, cancelPhase)
+                            /\ reqHook' = IF hasReqHook THEN "Ended" ELSE "None"
+                            /\ stepKind' = "ParseErr"
+                            /\ outcome' = "ReqError"
+                            /\ violationFlags' = [violationFlags EXCEPT
+                                   !.parseAfterCancel = @ \/ IsCancelledNow,
+                                   !.reqErrAfterCancel = @ \/ IsCancelledNow]
+                            /\ UNCHANGED expired
+    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, execHook, nestedExecHook>>
 
 \* ---------------------------------------------------------------------------
 \* Stage 2: Preparing (all 4 entries; `execute_document` starts here).
@@ -203,8 +260,9 @@ PrepareStep ==
                /\ UNCHANGED <<expired, stepKind, violationFlags>>
        ELSE \E res \in {"OkSingle", "OkStream", "Err", "OkThenExpired", "ErrThenExpired"} :
             /\ (res = "OkStream" => entry \in {"IncrementalSingle", "SubscribeSingle"})
+            /\ (res \in {"OkThenExpired", "ErrThenExpired"} => HasLiveDeadline /\ ~expired)
             /\ IF res \in {"OkThenExpired", "ErrThenExpired"}
-               THEN \* `prepare_operation` crossed deadline -> `on_prepare_result` aborts before execute!
+               THEN \* `prepare_operation` crossed deadline -> `on_prepare_result` / `finish_request_error` aborts!
                     LET r == TimedExecuteTransition(phase, "Cancelled")
                     IN /\ expired' = TRUE
                        /\ phase' = r.ph
@@ -212,7 +270,7 @@ PrepareStep ==
                        /\ subStep' = "Done"
                        /\ cancelPhase' = "Cancelled"
                        /\ reqHook' = IF hasReqHook THEN "Cancelled" ELSE "None"
-                       /\ stepKind' = IF res = "ErrThenExpired" THEN "PrepareErr" ELSE "None"
+                       /\ stepKind' = IF res = "ErrThenExpired" THEN "PrepareErr" ELSE stepKind
                        /\ outcome' = "Timeout"
                        /\ violationFlags' = [violationFlags EXCEPT !.prepAfterCancel = @ \/ IsCancelledNow]
                ELSE IF res = "OkSingle"
@@ -235,7 +293,7 @@ PrepareStep ==
                               IN /\ phase' = r.ph
                                  /\ sawInvalid' = (sawInvalid \/ r.act = "Invalid")
                                  /\ subStep' = "Done"
-                                 /\ cancelPhase' = FinishTimeoutFuture(cancelPhase)
+                                 /\ cancelPhase' = FinishTimeoutFuture(cancelMode, cancelPhase)
                                  /\ reqHook' = IF hasReqHook THEN "Ended" ELSE "None"
                                  /\ stepKind' = "PrepareErr"
                                  /\ outcome' = "ReqError"
@@ -243,7 +301,7 @@ PrepareStep ==
                                         !.prepAfterCancel = @ \/ IsCancelledNow,
                                         !.reqErrAfterCancel = @ \/ IsCancelledNow]
                                  /\ UNCHANGED expired
-    /\ UNCHANGED <<entry, hasReqHook, hasExecHook, execHook, nestedExecHook>>
+    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, execHook, nestedExecHook>>
 
 \* ---------------------------------------------------------------------------
 \* Stage 3: Executing (`execute_operation_with_phases_outcome` & `NextExecute::run`).
@@ -268,7 +326,7 @@ EnterExecuteWithHooks ==
             /\ subStep' = "InExec"
             /\ violationFlags' = [violationFlags EXCEPT !.execStartAfterCancel = @ \/ IsCancelledNow]
             /\ UNCHANGED <<phase, cancelPhase, reqHook, outcome, sawInvalid>>
-    /\ UNCHANGED <<entry, hasReqHook, hasExecHook, expired, nestedExecHook, stepKind>>
+    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, expired, nestedExecHook, stepKind>>
 
 \* Direct body execution (`!hasExecHook`): checks cancellation before & after selection set.
 RunExecuteBodyNoHooks ==
@@ -290,7 +348,7 @@ RunExecuteBodyNoHooks ==
                /\ subStep' = "Settling"
                /\ stepKind' = "ExecBody"
                /\ UNCHANGED <<cancelPhase, reqHook, outcome>>
-    /\ UNCHANGED <<entry, hasReqHook, hasExecHook, expired, execHook, nestedExecHook, violationFlags>>
+    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, expired, execHook, nestedExecHook, violationFlags>>
 
 \* Inner nested `NextExecute::run` layer settles via `ExecuteCommit::settle_nested_guard`.
 ExecNestedSettle ==
@@ -309,16 +367,17 @@ ExecNestedSettle ==
                /\ outcome' = "Timeout"
                /\ UNCHANGED <<expired, violationFlags>>
        ELSE \E expiredDuringInnerEnd \in BOOLEAN :
-            LET r == TimedExecuteTransition(phase, "ExecuteReady")
-            IN /\ phase' = r.ph
-               /\ sawInvalid' = (sawInvalid \/ r.act = "Invalid")
-               /\ expired' = expiredDuringInnerEnd
-               /\ nestedExecHook' = "Ended"
-               /\ stepKind' = "ExecNested"
-               /\ subStep' = "NestedDone"
-               /\ violationFlags' = [violationFlags EXCEPT !.execEndAfterCancel = @ \/ IsCancelledNow]
-               /\ UNCHANGED <<cancelPhase, reqHook, execHook, outcome>>
-    /\ UNCHANGED <<entry, hasReqHook, hasExecHook>>
+            /\ (expiredDuringInnerEnd => HasLiveDeadline)
+            /\ LET r == TimedExecuteTransition(phase, "ExecuteReady")
+               IN /\ phase' = r.ph
+                  /\ sawInvalid' = (sawInvalid \/ r.act = "Invalid")
+                  /\ expired' = (expired \/ expiredDuringInnerEnd)
+                  /\ nestedExecHook' = "Ended"
+                  /\ stepKind' = "ExecNested"
+                  /\ subStep' = "NestedDone"
+                  /\ violationFlags' = [violationFlags EXCEPT !.execEndAfterCancel = @ \/ IsCancelledNow]
+                  /\ UNCHANGED <<cancelPhase, reqHook, execHook, outcome>>
+    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook>>
 
 \* Outer `ExecuteHooksRange` settles after nested inner layer already committed:
 \* `ExecuteCommit` is `ExecuteCommitted`, so `TimedExecuteTransition("ExecuteCommitted", "Cancelled")`
@@ -333,7 +392,7 @@ ExecOuterAfterNestedCommit ==
           /\ sawInvalid' = (sawInvalid \/ rIgnore.act /= "IgnoreCancel")
           /\ execHook' = "Ended"
           /\ subStep' = "Settling"
-    /\ UNCHANGED <<entry, hasReqHook, hasExecHook, cancelPhase, expired, reqHook,
+    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, cancelPhase, expired, reqHook,
                    nestedExecHook, stepKind, outcome, violationFlags>>
 
 \* Single-layer `ExecuteAction::Respond`, `ExecuteAction::Future`, or body completes:
@@ -354,29 +413,31 @@ ExecOuterSettle ==
                 /\ outcome' = "Timeout"
                 /\ UNCHANGED <<expired, violationFlags>>
         ELSE \E expiredDuringEnd \in BOOLEAN :
-             LET r == TimedExecuteTransition(phase, "ExecuteReady")
-             IN /\ phase' = r.ph
-                /\ sawInvalid' = (sawInvalid \/ r.act = "Invalid")
-                /\ expired' = expiredDuringEnd
-                /\ execHook' = "Ended"
-                /\ stepKind' = kind
-                /\ subStep' = "Settling"
-                /\ violationFlags' = [violationFlags EXCEPT !.execEndAfterCancel = @ \/ IsCancelledNow]
-                /\ UNCHANGED <<cancelPhase, reqHook, outcome>>
-    /\ UNCHANGED <<entry, hasReqHook, hasExecHook, nestedExecHook>>
+             /\ (expiredDuringEnd => HasLiveDeadline)
+             /\ LET r == TimedExecuteTransition(phase, "ExecuteReady")
+                IN /\ phase' = r.ph
+                   /\ sawInvalid' = (sawInvalid \/ r.act = "Invalid")
+                   /\ expired' = (expired \/ expiredDuringEnd)
+                   /\ execHook' = "Ended"
+                   /\ stepKind' = kind
+                   /\ subStep' = "Settling"
+                   /\ violationFlags' = [violationFlags EXCEPT !.execEndAfterCancel = @ \/ IsCancelledNow]
+                   /\ UNCHANGED <<cancelPhase, reqHook, outcome>>
+    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, nestedExecHook>>
 
 \* Panic during `on_execute_end` (after `ExecuteCommitted`, before `TimeoutFuture` returns):
-\* unwinds through `RequestHooks::drop` (`on_request_cancelled`) and `TimeoutFuture` (`CancelInner -> Cancelled`).
+\* unwinds through `RequestHooks::drop` (`on_request_cancelled`), and for an owned
+\* `TimeoutFuture` transitions `CancelInner -> Cancelled`.
 ExecEndPanics ==
     /\ phase = "ExecuteCommitted"
     /\ subStep = "Settling"
     /\ hasExecHook
     /\ phase' = "Done"
     /\ subStep' = "Done"
-    /\ cancelPhase' = "Cancelled"
+    /\ cancelPhase' = IF cancelMode = "Owned" THEN "Cancelled" ELSE cancelPhase
     /\ reqHook' = IF hasReqHook THEN "Cancelled" ELSE "None"
     /\ outcome' = "Panicked"
-    /\ UNCHANGED <<entry, hasReqHook, hasExecHook, expired, execHook, nestedExecHook,
+    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, expired, execHook, nestedExecHook,
                    stepKind, sawInvalid, violationFlags>>
 
 \* ---------------------------------------------------------------------------
@@ -386,7 +447,8 @@ ExecEndPanics ==
 \* Outer caller receives `ExecuteOutcome::Committed(resp)` in `ExecuteCommitted`:
 \* does NOT re-check cancellation (even if `expired = TRUE`!), runs `on_request_end`
 \* via `TimedExecuteTransition("ExecuteCommitted", "RequestEnd") -> ("Done", "FinishRequest")`,
-\* and `TimeoutFuture` disarms `CancelGuard` (`Active -> Disarmed`).
+\* and for owned timeouts `TimeoutFuture` disarms `CancelGuard` (`Active -> Disarmed`);
+\* for inherited `Cancellation` it preserves `cancelPhase = "Active"`.
 OuterCallerFinishRequest ==
     /\ phase = "ExecuteCommitted"
     /\ subStep = "Settling"
@@ -397,10 +459,10 @@ OuterCallerFinishRequest ==
        IN /\ phase' = rEnd.ph
           /\ sawInvalid' = (sawInvalid \/ rIgnore.act /= "IgnoreCancel" \/ rEnd.act /= "FinishRequest")
           /\ subStep' = "Done"
-          /\ cancelPhase' = FinishTimeoutFuture(cancelPhase)
+          /\ cancelPhase' = FinishTimeoutFuture(cancelMode, cancelPhase)
           /\ reqHook' = IF hasReqHook THEN "Ended" ELSE "None"
           /\ outcome' = "OkData"
-    /\ UNCHANGED <<entry, hasReqHook, hasExecHook, expired, execHook, nestedExecHook,
+    /\ UNCHANGED <<entry, cancelMode, hasReqHook, hasExecHook, expired, execHook, nestedExecHook,
                    stepKind, violationFlags>>
 
 Terminated ==
@@ -408,6 +470,7 @@ Terminated ==
     /\ UNCHANGED vars
 
 Progress ==
+    \/ RequestStartStep
     \/ ParseStep
     \/ PrepareStep
     \/ EnterExecuteWithHooks
@@ -446,8 +509,11 @@ NoTimeoutAfterExecEnded ==
 NoTimeoutAfterNestedExecEnded ==
     nestedExecHook = "Ended" => outcome /= "Timeout"
 
-NoExecEndStartedWhileCancelled ==
-    ~violationFlags.execEndAfterCancel
+NoReqStartWhenAlreadyCancelled ==
+    ~violationFlags.reqStartAfterCancel
+
+NoParseWhenAlreadyCancelled ==
+    ~violationFlags.parseAfterCancel
 
 NoPrepareWhenAlreadyCancelled ==
     ~violationFlags.prepAfterCancel
@@ -455,12 +521,19 @@ NoPrepareWhenAlreadyCancelled ==
 NoExecStartWhenAlreadyCancelled ==
     ~violationFlags.execStartAfterCancel
 
+NoExecEndStartedWhileCancelled ==
+    ~violationFlags.execEndAfterCancel
+
 NoRequestErrorWhenCancelled ==
     ~violationFlags.reqErrAfterCancel
 
+NoTimeoutWhenCancelAbsent ==
+    cancelMode = "Absent" => outcome /= "Timeout"
+
 TimeoutPairsWithCancelHooks ==
     (phase = "Done" /\ outcome = "Timeout") =>
-        /\ (hasReqHook => reqHook = "Cancelled")
+        /\ (hasReqHook => reqHook \in {"None", "Cancelled"})
+        /\ (reqHook = "None" /\ hasReqHook => execHook = "None" /\ stepKind = "None")
         /\ (hasExecHook => execHook \in {"None", "Cancelled"})
         /\ (nestedExecHook \in {"None", "Cancelled"})
         /\ cancelPhase = "Cancelled"
@@ -470,12 +543,14 @@ NonTimeoutPairsWithEndHooks ==
         /\ (hasReqHook => reqHook = "Ended")
         /\ (hasExecHook /\ execHook /= "None" => execHook = "Ended")
         /\ (nestedExecHook /= "None" => nestedExecHook = "Ended")
-        /\ cancelPhase = "Disarmed"
+        /\ (cancelMode = "Owned" => cancelPhase = "Disarmed")
+        /\ (cancelMode = "InheritedActive" => cancelPhase = "Active")
+        /\ (cancelMode = "Absent" => cancelPhase = "None")
 
 PanicEndsCancelled ==
     outcome = "Panicked" =>
         /\ phase = "Done"
-        /\ cancelPhase = "Cancelled"
+        /\ (cancelMode = "Owned" => cancelPhase = "Cancelled")
         /\ (hasReqHook => reqHook = "Cancelled")
 
 \* ===========================================================================
@@ -532,4 +607,25 @@ ProbeStreamHandoff ==
 
 ProbePanicInExecEnd ==
     ~(phase = "Done" /\ outcome = "Panicked" /\ reqHook = "Cancelled" /\ cancelPhase = "Cancelled")
+
+ProbeInheritedPreStartTimeout ==
+    ~(phase = "Done" /\ cancelMode = "InheritedCancelled" /\ hasReqHook /\ reqHook = "None" /\ outcome = "Timeout")
+
+ProbeInheritedPreParseTimeout ==
+    ~(phase = "Done" /\ cancelMode = "InheritedCancelled" /\ entry = "Execute" /\ ~hasReqHook /\ outcome = "Timeout")
+
+ProbeInheritedParseErrTimeout ==
+    ~(phase = "Done" /\ cancelMode = "InheritedActive" /\ entry = "Execute" /\ ~hasReqHook /\ stepKind = "ParseErr" /\ outcome = "Timeout")
+
+ProbeInheritedPrepareErrTimeout ==
+    ~(phase = "Done" /\ cancelMode = "InheritedActive" /\ entry = "Execute" /\ ~hasReqHook /\ stepKind = "PrepareErr" /\ outcome = "Timeout")
+
+ProbeInheritedSkipAfterDeadlineTimeout ==
+    ~(phase = "Done" /\ cancelMode = "InheritedActive" /\ entry = "Execute" /\ stepKind = "ReqSkip" /\ outcome = "Timeout")
+
+ProbeInheritedOkPreservesActive ==
+    ~(phase = "Done" /\ cancelMode = "InheritedActive" /\ outcome = "OkData" /\ cancelPhase = "Active")
+
+ProbeAbsentOk ==
+    ~(phase = "Done" /\ cancelMode = "Absent" /\ entry = "Execute" /\ outcome = "OkData" /\ cancelPhase = "None")
 =============================================================================

@@ -22,7 +22,8 @@ use crate::map::OrderedMap;
 use crate::resolver::ResolverRegistry;
 use crate::subscription::{EventScope, ResponseStream};
 use crate::timeout::{
-    CancelGuard, CancelHandoff, TimeoutBudget, TimeoutFuture, Timer, request_timeout_response,
+    CancelGuard, CancelHandoff, Cancellation, TimeoutBudget, TimeoutFuture, Timer,
+    request_timeout_response,
 };
 use crate::types::Schema;
 use crate::value::Value;
@@ -180,6 +181,12 @@ pub(crate) fn start_stream_request<'s>(
     request: &mut ExecutionRequest,
     masks: PhaseMasks,
 ) -> RequestStartOutcome<'s> {
+    if let Some(cancel) = request.data.get::<Cancellation>()
+        && cancel.is_cancelled()
+    {
+        cancel.trigger();
+        return RequestStartOutcome::Finished(Err(Box::new(request_timeout_response())));
+    }
     let has_request = masks.active.contains(InstrumentationPhases::REQUEST);
     let mut states = RequestStates::EMPTY;
     let started = if has_request {
