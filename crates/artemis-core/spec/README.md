@@ -672,6 +672,32 @@ This directory holds TLA+ specifications for the explicit state machines in
   truncation (`OutcomeAndBubblingExact`), and liveness (`EventuallyTerminal`).
   940 distinct states (depth 5), all 13 probes reached. Regression tests live
   in `tests/incremental/stream_items_states.rs`.
+- [`CollectListStream.tla`](CollectListStream.tla) models `CollectListStream`,
+  `CollectStreamFuture`, `collect_with_cancellation`, and `drain_ready`
+  (`CollectPhase`, `CollectEvent`, `CollectAction`, `collect_transition`,
+  `CollectState`, `DrainOutcome` in `src/incremental/list_stream.rs`).
+  `CollectTransition(p, ev)` is the exact 40-pair transition table of
+  `collect_transition`, pinned by
+  `incremental::list_stream::tests::collect_transition_agrees_with_spec_on_every_pair`.
+  `CollectState::{AwaitingStream, Polling, Cancelled, Done}` replaces the
+  hand-rolled `std::future::poll_fn` closure (and the double-boxed `async move`
+  around `ListStreamFuture::Pending`), advancing via
+  `std::mem::replace(&mut self.state, CollectState::Done)` so `setup_fut`,
+  `ItemStream`, and `ResolvedListBuilder` drop immediately on `Ready(Ok)`,
+  `Ready(Err)`, cooperative `Cancellation`, panic unwind, and `Drop`, while
+  keeping zero future heap allocation on the sync fast path
+  (`ResolveFuture::Ready`). It checks transition validity
+  (`NoInvalidTransition`), phase/resource ownership alignment
+  (`PhaseMatchesResources`), immediate drop on `Ready(Ok/Err)`
+  (`StreamDroppedOnReady`, `BuilderClearedOnErr`), unwind and cancellation
+  cleanup (`ResourcesDroppedOnPanic`, `ResourcesDroppedOnCancel`,
+  `ResourcesDroppedOnDrop`), absence of dead-stream/dead-setup re-polls
+  (`NeverRepollDeadResource`), cooperative cancellation
+  (`NoPollAfterCancelled`), exact delivered item count (`ExactItemCountOnOk`),
+  and terminal monotonicity (`DoneIsTerminal`). 251 distinct states (depth 6)
+  with `MaxItems = 2`, `MaxRepolls = 1` (also checked at `MaxItems = 3`: 323
+  distinct states, depth 6), all 14 probes reached. Regression tests live in
+  `incremental::list_stream::tests`.
 
 Historical pre-refactor models are preserved in git history.
 
@@ -887,6 +913,11 @@ code or in the model.
   `src/instrumentation/runners.rs` change (rerun `PersistedOperations.tla`,
   `PersistedApq.tla`, `persisted::state_machine_tests`, and
   `tests/hooks/persisted_states.rs`).
+- `CollectPhase`, `CollectEvent`, `CollectAction`, `collect_transition`,
+  `CollectState`, `CollectStreamFuture`, `DrainOutcome`, `drain_ready`,
+  `collect_with_cancellation`, or `CollectListStream::resolve` in
+  `src/incremental/list_stream.rs` change (rerun `CollectListStream.tla` and
+  `incremental::list_stream::tests`).
 
 ## What they do not cover
 
@@ -1078,3 +1109,10 @@ code or in the model.
   `Timeout.tla` / `StreamTimeout.tla` for outer timeout wrapping; real
   `DataLoader` wave batching, error paths, and `TimeoutFuture` cancellation
   races are covered by `tests/incremental/stream_items_states.rs`.
+- `CollectListStream.tla` bounds the collected list to `MaxItems = 2` (also
+  checked at `MaxItems = 3`, 323 distinct states) and `MaxRepolls = 1`, and
+  relies on `Timeout.tla` / `StreamTimeout.tla` for the outer timeout
+  combinator abort when `CollectState::Cancelled` yields `Poll::Pending`;
+  `ResolvedListBuilder` canonicality and real waker propagation across async
+  setup and multi-pending polls are covered by
+  `incremental::list_stream::tests`.
