@@ -379,8 +379,8 @@ impl<'a> NextExecute<'a> {
 }
 
 pub(crate) trait DynFieldBase: Send {
-    /// `true` when [`Self::resolve`] is guaranteed to return
-    /// [`ResolveFuture::Ready`] without suspending (e.g., default property
+    /// `true` when [`Self::resolve`] is guaranteed to return a ready
+    /// [`ResolveFuture`] without suspending (e.g., default property
     /// lookup or built-in introspection).
     #[inline]
     fn is_always_sync(&self) -> bool {
@@ -395,11 +395,11 @@ pub(crate) trait DynFieldBase: Send {
         parent: Value,
     ) -> ResolveFuture<'b> {
         let this = self;
-        ResolveFuture::Pending(Box::pin(async move {
+        ResolveFuture::pending(async move {
             let parent = parent;
             let ctx = ctx.reborrow_with_parent(&parent);
             this.resolve(ctx).await
-        }))
+        })
     }
 }
 
@@ -474,7 +474,7 @@ impl<'a> NextField<'a> {
                 run_field_layer_eager(layer, ctx)
             }
             NextFieldDispatch::LazyAsyncLayer => {
-                ResolveFuture::Pending(Box::pin(run_field_layer_async(layer, ctx)))
+                ResolveFuture::pending(run_field_layer_async(layer, ctx))
             }
         }
     }
@@ -514,7 +514,7 @@ impl<'a> NextField<'a> {
             location,
             base,
         } = self;
-        ResolveFuture::Pending(Box::pin(async move {
+        ResolveFuture::pending(async move {
             let parent = parent;
             let ctx = ctx.reborrow_with_parent(&parent);
             run_field_layer_async(
@@ -530,6 +530,6 @@ impl<'a> NextField<'a> {
                 ctx,
             )
             .await
-        }))
+        })
     }
 }

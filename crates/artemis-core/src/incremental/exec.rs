@@ -45,7 +45,7 @@ use crate::instrumentation::{
 };
 use crate::local_context::{LocalContext, LocalContextTree, ResolvedListBuilder, ResolvedValue};
 use crate::map::OrderedMap;
-use crate::resolver::{BoxFuture, RequestData, ResolveContext, ResolveFuture, ResolverRegistry};
+use crate::resolver::{BoxFuture, RequestData, ResolveContext, ResolveStep, ResolverRegistry};
 use crate::timeout::Cancellation;
 use crate::types::{FieldDef, ObjectType, Schema, TypeDef, TypeRef};
 use crate::value::Value;
@@ -1810,7 +1810,7 @@ pub(crate) struct GroupDone<'a> {
 /// Start a deferred grouped field set, running synchronously without boxing
 /// when uninstrumented and its fields cannot suspend (no custom resolvers in
 /// the selected subtree, or a single leaf field whose resolver returns
-/// `ResolveFuture::Ready` via `resolve_detached_borrowed`).
+/// `ResolveStep::Ready` via `resolve_detached_borrowed`).
 #[allow(clippy::too_many_lines)]
 pub(crate) fn start_group_step<'a>(
     op: &'a OpCtx<'a>,
@@ -1993,8 +1993,8 @@ pub(crate) fn start_group_step<'a>(
                 let parent_type_name = record.parent_type.name.as_str();
                 let path = std::mem::take(&mut record.path);
                 let span = node.span;
-                return match resolved {
-                    ResolveFuture::Ready(res) => {
+                return match resolved.into_step() {
+                    ResolveStep::Ready(res) => {
                         if op.abort_if_cancelled() {
                             return StepResult::Ready(UnitOutcome::TimedOut);
                         }
@@ -2011,7 +2011,7 @@ pub(crate) fn start_group_step<'a>(
                             res,
                         )))
                     }
-                    ResolveFuture::Pending(fut) => StepResult::Pending(Box::pin(async move {
+                    ResolveStep::Pending(fut) => StepResult::Pending(Box::pin(async move {
                         let res = fut.await;
                         if op.abort_if_cancelled() {
                             return UnitOutcome::TimedOut;
@@ -3926,9 +3926,9 @@ async fn spine_field<'x, 'a: 'x>(
             };
             res.map(Resolved::Value)
         } else if let Some(resolver) = custom_resolver {
-            match resolver.resolve(rctx) {
-                ResolveFuture::Ready(r) => r.map(Resolved::Value),
-                ResolveFuture::Pending(fut) => fut.await.map(Resolved::Value),
+            match resolver.resolve(rctx).into_step() {
+                ResolveStep::Ready(r) => r.map(Resolved::Value),
+                ResolveStep::Pending(fut) => fut.await.map(Resolved::Value),
             }
         } else {
             Ok(Resolved::Value(ResolvedValue::new(match parent_value {

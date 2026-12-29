@@ -870,9 +870,9 @@ impl FieldWrapper for FieldGuardAndTransform {
         let field_name = ctx.resolve.field_def.name.as_str();
         // Short-circuit `secret` with an auth error before resolver runs.
         if field_name == "secret" {
-            return ResolveFuture::Ready(Err(
-                FieldError::new("forbidden").with_extension("code", Value::from("FORBIDDEN"))
-            ));
+            return ResolveFuture::err(
+                FieldError::new("forbidden").with_extension("code", Value::from("FORBIDDEN")),
+            );
         }
         // Transform string outputs (works for sync, async, default, and introspection!).
         if field_name == "asyncGreeting" {
@@ -2096,12 +2096,12 @@ async fn wrapped_fields_mixed_sync_async_concurrency_null_bubble_and_onion_order
             let resp = ctx.response_name;
             let log = Arc::clone(&self.log);
             let name = self.name;
-            ResolveFuture::Pending(Box::pin(async move {
+            ResolveFuture::pending(async move {
                 log.lock().unwrap().push(format!("{name}:{resp}:before"));
                 let res = next.resolve(ctx).await;
                 log.lock().unwrap().push(format!("{name}:{resp}:after"));
                 res
-            }))
+            })
         }
     }
 

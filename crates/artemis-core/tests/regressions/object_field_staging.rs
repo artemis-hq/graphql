@@ -30,7 +30,7 @@ impl FieldResolver for DetachedAsyncResolver {
         let out = (self.value_fn)(ctx.parent);
         let yields = self.delay_yields;
         let calls = self.calls.clone();
-        ResolveFuture::Pending(Box::pin(async move {
+        ResolveFuture::pending(async move {
             if let Some(c) = calls {
                 c.fetch_add(1, Ordering::SeqCst);
             }
@@ -38,7 +38,7 @@ impl FieldResolver for DetachedAsyncResolver {
                 tokio::task::yield_now().await;
             }
             out.map(Into::into)
-        }))
+        })
     }
 
     fn resolve_detached_borrowed<'a>(
@@ -48,7 +48,7 @@ impl FieldResolver for DetachedAsyncResolver {
         let out = (self.value_fn)(ctx.parent);
         let yields = self.delay_yields;
         let calls = self.calls.clone();
-        Some(ResolveFuture::Pending(Box::pin(async move {
+        Some(ResolveFuture::pending(async move {
             if let Some(c) = calls {
                 c.fetch_add(1, Ordering::SeqCst);
             }
@@ -56,7 +56,7 @@ impl FieldResolver for DetachedAsyncResolver {
                 tokio::task::yield_now().await;
             }
             out.map(Into::into)
-        })))
+        }))
     }
 }
 
@@ -72,12 +72,12 @@ impl FieldResolver for BoxedFallbackAsyncResolver {
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
         let out = (self.value_fn)(ctx.parent);
         let yields = self.delay_yields;
-        ResolveFuture::Pending(Box::pin(async move {
+        ResolveFuture::pending(async move {
             for _ in 0..yields {
                 tokio::task::yield_now().await;
             }
             out.map(Into::into)
-        }))
+        })
     }
 
     fn resolve_detached_borrowed<'a>(
@@ -689,12 +689,12 @@ impl FieldResolver for SettlesAfterCancelResolver {
         ctx: ResolveContext<'_>,
     ) -> Option<ResolveFuture<'a>> {
         let cancel = ctx.cancellation().expect("request has a timeout").clone();
-        Some(ResolveFuture::Pending(Box::pin(async move {
+        Some(ResolveFuture::pending(async move {
             while !cancel.is_cancelled() {
                 std::thread::sleep(Duration::from_millis(1));
             }
             Ok(Value::from("late").into())
-        })))
+        }))
     }
 }
 

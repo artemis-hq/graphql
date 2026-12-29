@@ -10,8 +10,8 @@ use artemis_core::{
     FieldDef, FieldError, FieldWrapContext, FieldWrapper, GraphQLError, Instrumentation,
     InstrumentationPhases, NextExecute, NextField, NextParse, NextSubscribe, NextValidate,
     ObjectType, ParseContext, ParseResult, PathSegment, RequestAction, RequestContext, RequestData,
-    RequestEndContext, ResolveFuture, ResolvedValue, SubscribeContext, TypeRef, ValidateContext,
-    ValidateResult, Value,
+    RequestEndContext, ResolveFuture, ResolveStep, ResolvedValue, SubscribeContext, TypeRef,
+    ValidateContext, ValidateResult, Value,
 };
 use artemis_parser as ast;
 use opentelemetry::global::{self, BoxedTracer};
@@ -1114,18 +1114,18 @@ where
         if !ctx.has_custom_resolver {
             let span = builder.start_with_context(&self.tracer, &state.field_parent());
             let mut guard = SpanGuard::open(SpanHandle::Detached(span));
-            return match next.resolve(ctx) {
-                ResolveFuture::Ready(res) => {
+            return match next.resolve(ctx).into_step() {
+                ResolveStep::Ready(res) => {
                     finish_field(guard, &res, path);
-                    ResolveFuture::Ready(res)
+                    ResolveFuture::ready(res)
                 }
-                ResolveFuture::Pending(inner) => {
+                ResolveStep::Pending(inner) => {
                     let field_cx = guard.slot_mut().attach_to(&state.field_parent());
-                    ResolveFuture::Pending(Box::pin(async move {
+                    ResolveFuture::pending(async move {
                         let res = inner.with_context(field_cx).await;
                         finish_field(guard, &res, path);
                         res
-                    }))
+                    })
                 }
             };
         }
@@ -1138,18 +1138,18 @@ where
             let _attach = field_cx.attach();
             next.resolve(ctx)
         };
-        match fut {
-            ResolveFuture::Ready(res) => {
+        match fut.into_step() {
+            ResolveStep::Ready(res) => {
                 finish_field(guard, &res, path);
-                ResolveFuture::Ready(res)
+                ResolveFuture::ready(res)
             }
-            ResolveFuture::Pending(inner) => {
+            ResolveStep::Pending(inner) => {
                 let field_cx = guard.slot().clone();
-                ResolveFuture::Pending(Box::pin(async move {
+                ResolveFuture::pending(async move {
                     let res = inner.with_context(field_cx).await;
                     finish_field(guard, &res, path);
                     res
-                }))
+                })
             }
         }
     }

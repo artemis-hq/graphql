@@ -160,7 +160,7 @@ pub use artemis_core::{
     FieldError, FnTypeResolver, HeaderOp, LocalContext, LocalContextTree, LocalContextUpdate,
     ManifestError, ManifestOperation, ObjectField, ObjectType, OperationManifest, OperationStore,
     OperationTypes, OrderedMap, ParseOptions, PathSegment, PersistedOperations, RequestData,
-    RequestOutcome, ResolveContext, ResolveFuture, ResolvedValue, ResponseHeader,
+    RequestOutcome, ResolveContext, ResolveFuture, ResolveStep, ResolvedValue, ResponseHeader,
     ResponseHeaderSink, ResponseHeaders, ResponseHeadersHandle, ScalarCoercer, Schema,
     SchemaValidationOptions, SelectedField, SelectionSetLookahead, Sha256, StoredOperation,
     SyncFieldResolver, SyncFieldResolverAdapter, Timer, TrustedOperationsConfig, TypeDef, TypeRef,

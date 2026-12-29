@@ -105,7 +105,7 @@ impl FieldWrapper for BlockHydrationInstrumentation {
                 "missing LoaderRegistry in RequestData",
             )));
         };
-        ResolveFuture::Pending(Box::pin(async move {
+        ResolveFuture::pending(async move {
             let loader = registry
                 .get::<BlockBatchLoader>()
                 .ok_or_else(|| FieldError::new("missing BlockBatchLoader"))?;
@@ -115,7 +115,7 @@ impl FieldWrapper for BlockHydrationInstrumentation {
                 .map_err(FieldError::new)?
                 .ok_or_else(|| FieldError::new(format!("block {ref_id} not found")))?;
             next.resolve_with_parent(ctx, hydrated).await
-        }))
+        })
     }
 }
 
@@ -207,7 +207,7 @@ impl FieldWrapper for SecondParentReplacerWrapper {
             .lock()
             .unwrap()
             .push(seen_parent.clone());
-        ResolveFuture::Pending(Box::pin(async move {
+        ResolveFuture::pending(async move {
             let mut map = seen_parent
                 .as_object()
                 .cloned()
@@ -215,7 +215,7 @@ impl FieldWrapper for SecondParentReplacerWrapper {
             map.insert("title".to_owned(), Value::from("DoubleReplaced"));
             map.insert("secretPayload".to_owned(), Value::from("inner-secret"));
             next.resolve_with_parent(ctx, Value::Object(map)).await
-        }))
+        })
     }
 }
 
@@ -1073,11 +1073,11 @@ impl FieldWrapper for LazyRefHydrationWrapper {
             return next.resolve(ctx);
         };
         if self.async_hydrate {
-            ResolveFuture::Pending(Box::pin(async move {
+            ResolveFuture::pending(async move {
                 tokio::task::yield_now().await;
                 let hydrated = typed_val(HydratedArticle::new(id));
                 next.resolve_with_parent(ctx, hydrated).await
-            }))
+            })
         } else {
             let hydrated = typed_val(HydratedArticle::new(id));
             next.resolve_with_parent(ctx, hydrated)

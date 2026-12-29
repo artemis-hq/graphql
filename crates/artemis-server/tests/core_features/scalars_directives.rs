@@ -208,8 +208,10 @@ impl FieldResolver for Authorized {
         if allowed {
             self.next.resolve(ctx)
         } else {
-            ResolveFuture::Ready(Err(FieldError::new(format!("requires role {}", self.role))
-                .with_extension("code", Value::from(codes::FORBIDDEN))))
+            ResolveFuture::err(
+                FieldError::new(format!("requires role {}", self.role))
+                    .with_extension("code", Value::from(codes::FORBIDDEN)),
+            )
         }
     }
 }
@@ -646,20 +648,20 @@ impl FieldResolver for TraceWrapper {
         }
         let label = self.label.clone();
         let log = ctx.data_opt::<EventLog>().cloned();
-        match self.inner.resolve(ctx) {
-            ResolveFuture::Ready(res) => {
+        match self.inner.resolve(ctx).into_step() {
+            artemis_core::ResolveStep::Ready(res) => {
                 if let Some(log) = log {
                     log.push(format!("exit:{label}"));
                 }
-                ResolveFuture::Ready(res)
+                ResolveFuture::ready(res)
             }
-            ResolveFuture::Pending(fut) => ResolveFuture::Pending(Box::pin(async move {
+            artemis_core::ResolveStep::Pending(fut) => ResolveFuture::pending(async move {
                 let res = fut.await;
                 if let Some(log) = log {
                     log.push(format!("exit:{label}"));
                 }
                 res
-            })),
+            }),
         }
     }
 }

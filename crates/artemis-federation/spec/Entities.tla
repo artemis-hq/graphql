@@ -29,7 +29,7 @@
 \*               async; otherwise Dispatched::AllReady holds typed FinishedBatch
 \*               entries and settles without a future). Pending batches
 \*               may complete in any order (`Complete(t)`). While awaiting a
-\*               ResolveFuture::Pending (join_one / join_batches), the caller may
+\*               pending ResolveFuture (join_one / join_batches), the caller may
 \*               drop/cancel the future mid-`.await`, discarding all buffered
 \*               errors without leaking any error into `ctx`.
 \*   settled     Once committed (Dispatched::AllReady or after `.await`),
@@ -311,7 +311,7 @@ Complete(t) ==
     /\ UNCHANGED <<reps, phase, pos, routed, indicesKind, contigLen, slotWriter,
                    usedFallback, joinMode, syncDone, deferredErrs, out, errs>>
 
-\* Hostile mid-`.await` drop/cancellation of `ResolveFuture::Pending`
+\* Hostile mid-`.await` drop/cancellation of a pending `ResolveFuture`
 \* (only possible when joinMode is "join_one" or "join_batches").
 \* Dropping the future discards all buffered `deferredErrs` without writing
 \* anything to `ctx` (`errs` remains 0).
@@ -376,7 +376,7 @@ Cancelled == phase = "cancelled"
 
 \* No error is ever emitted into ResolveContext before settlement commits.
 NoErrorsBeforeSettle == ~Settled => \A s \in Slots : errs[s] = 0
-\* Dropping ResolveFuture::Pending mid-`.await` leaks zero errors into `ctx`.
+\* Dropping a pending ResolveFuture mid-`.await` leaks zero errors into `ctx`.
 NoLeakedErrorsOnCancel == Cancelled => \A s \in Slots : errs[s] = 0
 \* No buffered errors remain in any terminal state.
 DeferredClearedOnTerminal ==

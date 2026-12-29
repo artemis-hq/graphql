@@ -691,36 +691,36 @@ fn collect_with_cancellation(
 ) -> ResolveFuture<'static> {
     if cancellation.is_some_and(Cancellation::is_cancelled) {
         drop(stream);
-        return ResolveFuture::Ready(Err(timeout_field_error()));
+        return ResolveFuture::err(timeout_field_error());
     }
     let mut builder = builder_for(&stream);
     let mut cx = Context::from_waker(Waker::noop());
     match drain_ready(&mut stream, &mut builder, &mut cx, cancellation) {
         DrainOutcome::Exhausted => {
             drop(stream);
-            ResolveFuture::Ready(Ok(builder.into_resolved()))
+            ResolveFuture::ok(builder.into_resolved())
         }
         DrainOutcome::Error(err) => {
             drop(stream);
             drop(builder);
-            ResolveFuture::Ready(Err(err))
+            ResolveFuture::err(err)
         }
         DrainOutcome::Cancelled => {
             drop(stream);
             drop(builder);
-            ResolveFuture::Ready(Err(timeout_field_error()))
+            ResolveFuture::err(timeout_field_error())
         }
         DrainOutcome::Pending => {
             if cancellation.is_some_and(Cancellation::is_cancelled) {
                 drop(stream);
                 drop(builder);
-                return ResolveFuture::Ready(Err(timeout_field_error()));
+                return ResolveFuture::err(timeout_field_error());
             }
-            ResolveFuture::Pending(Box::pin(CollectStreamFuture::polling(
+            ResolveFuture::pending(CollectStreamFuture::polling(
                 stream,
                 builder,
                 cancellation.cloned(),
-            )))
+            ))
         }
     }
 }
@@ -729,20 +729,17 @@ impl FieldResolver for CollectListStream {
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
         let cancellation = ctx.cancellation();
         if cancellation.is_some_and(Cancellation::is_cancelled) {
-            return ResolveFuture::Ready(Err(timeout_field_error()));
+            return ResolveFuture::err(timeout_field_error());
         }
         match self.0.resolve_stream(ctx) {
             ListStreamFuture::Ready(Ok(stream)) => collect_with_cancellation(stream, cancellation),
-            ListStreamFuture::Ready(Err(err)) => ResolveFuture::Ready(Err(err)),
+            ListStreamFuture::Ready(Err(err)) => ResolveFuture::err(err),
             ListStreamFuture::Pending(fut) => {
                 if cancellation.is_some_and(Cancellation::is_cancelled) {
                     drop(fut);
-                    return ResolveFuture::Ready(Err(timeout_field_error()));
+                    return ResolveFuture::err(timeout_field_error());
                 }
-                ResolveFuture::Pending(Box::pin(CollectStreamFuture::awaiting(
-                    fut,
-                    cancellation.cloned(),
-                )))
+                ResolveFuture::pending(CollectStreamFuture::awaiting(fut, cancellation.cloned()))
             }
         }
     }
@@ -854,7 +851,7 @@ mod tests {
         });
 
         let fut = collect(stream);
-        assert!(matches!(fut, ResolveFuture::Pending(_)));
+        assert!(fut.is_pending());
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -960,9 +957,9 @@ mod tests {
             dropped: Arc::clone(&stream_dropped),
         });
 
-        let mut fut = match collect(stream) {
-            ResolveFuture::Pending(fut) => fut,
-            ResolveFuture::Ready(_) => panic!("expected Pending future"),
+        let mut fut = match collect(stream).into_step() {
+            crate::ResolveStep::Pending(fut) => fut,
+            crate::ResolveStep::Ready(_) => panic!("expected Pending future"),
         };
         assert!(!stream_dropped.load(std::sync::atomic::Ordering::SeqCst));
 
@@ -1001,9 +998,9 @@ mod tests {
             dropped: Arc::clone(&stream_dropped),
         });
 
-        let mut fut = match collect(stream) {
-            ResolveFuture::Pending(fut) => fut,
-            ResolveFuture::Ready(_) => panic!("expected Pending future"),
+        let mut fut = match collect(stream).into_step() {
+            crate::ResolveStep::Pending(fut) => fut,
+            crate::ResolveStep::Ready(_) => panic!("expected Pending future"),
         };
         assert!(!stream_dropped.load(std::sync::atomic::Ordering::SeqCst));
         assert!(!item_local_dropped.load(std::sync::atomic::Ordering::SeqCst));
@@ -1041,9 +1038,9 @@ mod tests {
             dropped: Arc::clone(&stream_dropped),
         });
 
-        let mut fut = match collect(stream) {
-            ResolveFuture::Pending(fut) => fut,
-            ResolveFuture::Ready(_) => panic!("expected Pending future"),
+        let mut fut = match collect(stream).into_step() {
+            crate::ResolveStep::Pending(fut) => fut,
+            crate::ResolveStep::Ready(_) => panic!("expected Pending future"),
         };
 
         let panic_res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -1087,9 +1084,9 @@ mod tests {
             dropped: Arc::clone(&stream_dropped),
         });
 
-        let mut fut = match collect(stream) {
-            ResolveFuture::Pending(fut) => fut,
-            ResolveFuture::Ready(_) => panic!("expected Pending future"),
+        let mut fut = match collect(stream).into_step() {
+            crate::ResolveStep::Pending(fut) => fut,
+            crate::ResolveStep::Ready(_) => panic!("expected Pending future"),
         };
 
         let mut cx = Context::from_waker(Waker::noop());
@@ -1123,9 +1120,9 @@ mod tests {
             dropped: Arc::clone(&stream_dropped),
         });
 
-        let mut fut = match collect(stream) {
-            ResolveFuture::Pending(fut) => fut,
-            ResolveFuture::Ready(_) => panic!("expected Pending future"),
+        let mut fut = match collect(stream).into_step() {
+            crate::ResolveStep::Pending(fut) => fut,
+            crate::ResolveStep::Ready(_) => panic!("expected Pending future"),
         };
 
         let mut cx = Context::from_waker(Waker::noop());
@@ -1253,19 +1250,19 @@ mod tests {
         let fut = collect(stream);
         assert!(
             stream_dropped.load(std::sync::atomic::Ordering::SeqCst),
-            "sync fast path must drop ItemStream before returning ResolveFuture::Ready"
+            "sync fast path must drop ItemStream before returning a ready ResolveFuture"
         );
-        match fut {
-            ResolveFuture::Ready(Ok(ResolvedValue {
+        match fut.into_step() {
+            crate::ResolveStep::Ready(Ok(ResolvedValue {
                 value: Value::List(items),
                 ..
             })) => assert_eq!(items, vec![Value::Int(10), Value::Int(20)]),
             other => panic!(
-                "expected ResolveFuture::Ready(Ok), got {}",
+                "expected ResolveStep::Ready(Ok), got {}",
                 match other {
-                    ResolveFuture::Ready(Ok(_)) => "Ready(Ok(non-list))",
-                    ResolveFuture::Ready(Err(_)) => "Ready(Err)",
-                    ResolveFuture::Pending(_) => "Pending",
+                    crate::ResolveStep::Ready(Ok(_)) => "Ready(Ok(non-list))",
+                    crate::ResolveStep::Ready(Err(_)) => "Ready(Err)",
+                    crate::ResolveStep::Pending(_) => "Pending",
                 }
             ),
         }
@@ -1283,7 +1280,10 @@ mod tests {
             dropped: Arc::clone(&err_stream_dropped),
         });
         let err_fut = collect(err_stream);
-        assert!(matches!(err_fut, ResolveFuture::Ready(Err(_))));
+        assert!(matches!(
+            err_fut.into_step(),
+            crate::ResolveStep::Ready(Err(_))
+        ));
         assert!(err_stream_dropped.load(std::sync::atomic::Ordering::SeqCst));
         assert!(item_local_dropped.load(std::sync::atomic::Ordering::SeqCst));
     }
@@ -1598,7 +1598,7 @@ mod tests {
 
         let res = collect_with_cancellation(stream, Some(&cancel));
         assert!(
-            matches!(res, ResolveFuture::Ready(Err(ref err)) if err.message == REQUEST_TIMEOUT_MESSAGE),
+            matches!(res.into_step(), crate::ResolveStep::Ready(Err(ref err)) if err.message == REQUEST_TIMEOUT_MESSAGE),
             "cancelled sync collect must return Ready(Err(REQUEST_TIMEOUT)) without allocating a future"
         );
         assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 1);
@@ -1627,9 +1627,9 @@ mod tests {
             polls: Arc::clone(&polls2),
             dropped: Arc::clone(&stream_dropped2),
         });
-        let mut fut2 = match collect_with_cancellation(stream2, Some(&cancel2)) {
-            ResolveFuture::Pending(fut) => fut,
-            ResolveFuture::Ready(_) => panic!("expected Pending"),
+        let mut fut2 = match collect_with_cancellation(stream2, Some(&cancel2)).into_step() {
+            crate::ResolveStep::Pending(fut) => fut,
+            crate::ResolveStep::Ready(_) => panic!("expected Pending"),
         };
         let polls_before_cancel = polls2.load(std::sync::atomic::Ordering::SeqCst);
         guard2.cancel();
@@ -1794,9 +1794,9 @@ mod tests {
             ]),
             _dropped: DropFlag(Arc::clone(&stream_dropped)),
         });
-        let mut fut = match collect_with_cancellation(stream, Some(&cancel)) {
-            ResolveFuture::Pending(fut) => fut,
-            ResolveFuture::Ready(_) => panic!("expected Pending"),
+        let mut fut = match collect_with_cancellation(stream, Some(&cancel)).into_step() {
+            crate::ResolveStep::Pending(fut) => fut,
+            crate::ResolveStep::Ready(_) => panic!("expected Pending"),
         };
         assert!(!stream_dropped.load(std::sync::atomic::Ordering::SeqCst));
 
@@ -1893,8 +1893,8 @@ mod tests {
         }
 
         assert!(matches!(
-            collect(endless_until_error()),
-            ResolveFuture::Ready(Err(_))
+            collect(endless_until_error()).into_step(),
+            crate::ResolveStep::Ready(Err(_))
         ));
 
         let mut fut = CollectStreamFuture::awaiting(
@@ -1936,7 +1936,7 @@ mod tests {
             dropped: Arc::clone(&stream_dropped),
         });
         let fut2 = collect(stream);
-        assert!(matches!(fut2, ResolveFuture::Pending(_)));
+        assert!(fut2.is_pending());
         assert!(!stream_dropped.load(std::sync::atomic::Ordering::SeqCst));
         assert!(!item_local_dropped.load(std::sync::atomic::Ordering::SeqCst));
         drop(fut2);

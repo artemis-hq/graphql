@@ -755,7 +755,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   `REQUEST_TIMEOUT` field error in `Done`, avoiding hangs in nested executions
   without an enclosing `TimeoutFuture`), panic unwind, and `Drop`, while
   keeping zero future heap allocation on the sync fast path
-  (`ResolveFuture::Ready`). It checks transition validity
+  (a ready `ResolveFuture`). It checks transition validity
   (`NoInvalidTransition`), phase/resource ownership alignment
   (`PhaseMatchesResources`), immediate drop on `Ready(Ok/Err)` and cancellation
   (`StreamDroppedOnReady`, `BuilderClearedOnErr`), unwind and cancellation
@@ -810,6 +810,30 @@ This directory holds TLA+ specifications for the explicit state machines in
   `MaxFields = 3`: 1,569 distinct states, depth 11), all 12 probes reached.
   Regression tests live in `executor::fields::staging_state_tests` and
   `tests/regressions/object_field_staging.rs`.
+- [`ResolveFuture.tla`](ResolveFuture.tla) models `ResolveFuture` and
+  `ResolveStep` (`ResolveFutureState::{Ready, Pending, Done}`,
+  `ResolveFuturePhase`, `ResolveFutureEvent`, `ResolveFutureAction`,
+  `resolve_future_transition`, `Future::poll`, `into_step`, `map`, and `Drop`
+  in `src/resolver.rs`). `Transition(p, ev)` is the exact 21-pair transition
+  table of `resolve_future_transition`, pinned by
+  `resolver::resolve_future_state_tests::resolve_future_transition_agrees_with_spec_on_every_pair`.
+  Making `ResolveFuture` an opaque newtype over `ResolveFutureState` prevents
+  resolvers from ever constructing `Done`, keeps `size_of::<ResolveFuture>() ==
+  size_of::<ResolveStep>()` (zero discriminant bloat), provides zero-allocation
+  sync/async branching via `into_step()`, and advances `Future::poll` through
+  `std::mem::replace(..., Done)` so `Ready` never fabricates `Ok(Value::Null)`
+  on re-poll and `Pending` drops its inner `BoxFuture` immediately on
+  completion or caught unwind while trapping every subsequent `poll`, `map`,
+  or `into_step`. It checks transition validity (`NoInvalidTransition`),
+  phase/payload ownership alignment (`PhaseMatchesOwnership`), at-most-once
+  delivery (`AtMostOneDelivery`), immediate inner-future drop on completion
+  and panic (`InnerDroppedOnCompletion`, `InnerDroppedOnPanic`), absence of
+  dead inner-future polls (`NeverPollDeadInner`), terminal `Done` alignment
+  (`TerminalIsDone`), that a trapped by-value `map` or `into_step` consumes the
+  future (`TrappedConsumerIsGone`), and terminal monotonicity
+  (`DoneIsTerminal`). 165 distinct states (depth 8) with `MaxPendingPolls = 2`,
+  `MaxMaps = 1`, `MaxHostileDoneOps = 2`, all 15 probes reached. Regression tests live in
+  `resolver::resolve_future_state_tests`.
 
 Historical pre-refactor models are preserved in git history.
 
@@ -1049,6 +1073,10 @@ code or in the model.
   in `src/executor/complete.rs` change (rerun `ObjectFieldStaging.tla`,
   `executor::fields::staging_state_tests`, and
   `tests/regressions/object_field_staging.rs`).
+- `ResolveFuture`, `ResolveStep`, `ResolveFutureState`,
+  `resolve_future_transition`, `Future::poll`, `into_step`, or `map` in
+  `src/resolver.rs` change (rerun `ResolveFuture.tla` and
+  `resolver::resolve_future_state_tests`).
 
 ## What they do not cover
 
@@ -1266,3 +1294,11 @@ code or in the model.
   cancellation under real `TimeoutFuture` are covered by
   `executor::fields::staging_state_tests` and
   `tests/regressions/object_field_staging.rs`.
+- `ResolveFuture.tla` bounds repeated `Poll::Pending` yields to
+  `MaxPendingPolls = 2`, `.map(...)` transforms to `MaxMaps = 1`, and hostile
+  post-`Done` calls to `MaxHostileDoneOps = 2` (165 distinct states, depth 8).
+  `Future::poll` parking the slot in `Done` while it polls the inner future is
+  folded into one atomic step, since its exclusive borrow hides that window;
+  real `BoxFuture` drop timing, `catch_unwind` stack unwinding, `map_value`
+  local-context preservation, and `size_of::<ResolveFuture>() ==
+  size_of::<ResolveStep>()` are verified by `resolver::resolve_future_state_tests`.

@@ -29,7 +29,7 @@ TLA+ specifications for the state machines in `artemis-federation`.
   of results, return per item `null`, an error, a non-object, an object without
   `__typename`, an object of a possible type, or an object of another entity
   type (`X`), or fall back mid-batch from `resolve_entity_sync` after settling
-  a prefix of items; and the caller may drop `ResolveFuture::Pending`
+  a prefix of items; and the caller may drop a pending `ResolveFuture`
   mid-`.await`. Routing builds `Batches::Empty | One | Many` with
   `BatchIndices::Contiguous | Sparse` and buffers routing errors in
   `routing_errors` (`deferredErrs`). Each batch steps through one explicit
@@ -51,7 +51,7 @@ TLA+ specifications for the state machines in `artemis-federation`.
   flushes buffered errors and settles each slot exactly once through
   `entity::settle(EntityKind, SlotEvent) -> SlotOutcome` (`SlotTable`).
   It checks that no error hits `ResolveContext` before settlement
-  (`NoErrorsBeforeSettle`), that dropping `ResolveFuture::Pending` mid-`.await`
+  (`NoErrorsBeforeSettle`), that dropping a pending `ResolveFuture` mid-`.await`
   leaks zero errors (`NoLeakedErrorsOnCancel`), that no buffered errors remain
   in terminal states (`DeferredClearedOnTerminal`), that every slot ends as
   exactly one of entity / `null` / `null` with one error, that an entity always

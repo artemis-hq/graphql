@@ -114,7 +114,7 @@ pub use persisted::{
 pub use resolver::{
     AsyncFnResolver, AsyncScopedResolver, BoxFuture, DetachedCoreFieldResolver,
     DetachedCoreFieldResolverAdapter, FieldResolver, FnTypeResolver, OwnedResolveContext,
-    RequestData, ResolveContext, ResolveFuture, ResolverRegistry, SyncFieldResolver,
+    RequestData, ResolveContext, ResolveFuture, ResolveStep, ResolverRegistry, SyncFieldResolver,
     SyncFieldResolverAdapter, SyncResolver, SyncScopedResolver, TypeResolver,
     default_field_resolver, default_type_resolver,
 };

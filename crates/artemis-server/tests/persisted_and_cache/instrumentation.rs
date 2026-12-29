@@ -49,7 +49,7 @@ impl FieldWrapper for TagAndGuard {
         next: NextField<'a>,
     ) -> ResolveFuture<'a> {
         if ctx.resolve.field_def.name == "forbidden" {
-            return ResolveFuture::Ready(Err(FieldError::new("nope")));
+            return ResolveFuture::err(FieldError::new("nope"));
         }
         next.resolve(ctx)
     }

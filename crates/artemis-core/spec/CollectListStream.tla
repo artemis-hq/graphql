@@ -156,7 +156,7 @@ ResolveSyncErr ==
                    polledAfterCancel, repollTrapped, invalidTransition, repollCount>>
 
 \* `resolve_stream(ctx)` returns `ListStreamFuture::Ready(Ok(stream))` and
-\* initial sync `drain_ready` finishes `Exhausted` -> `ResolveFuture::Ready(Ok)` (zero box).
+\* initial sync `drain_ready` finishes `Exhausted` -> `ResolveFuture::ok` (zero box).
 ResolveSyncDrainOk ==
     /\ futKind = "Init"
     /\ ~cancelled
@@ -173,7 +173,7 @@ ResolveSyncDrainOk ==
     /\ UNCHANGED <<entry, phase, setupAlive, cancelled, polledDeadStream, polledDeadSetup,
                    repollTrapped, invalidTransition, repollCount>>
 
-\* Initial sync `drain_ready` hits `Error` -> `ResolveFuture::Ready(Err)` (zero box).
+\* Initial sync `drain_ready` hits `Error` -> `ResolveFuture::err` (zero box).
 ResolveSyncDrainErr ==
     /\ futKind = "Init"
     /\ ~cancelled
@@ -190,7 +190,7 @@ ResolveSyncDrainErr ==
                    polledDeadSetup, repollTrapped, invalidTransition, repollCount>>
 
 \* Cooperative cancellation latches mid-sync-drain (or right after `Pending`):
-\* `stream` and `builder` are dropped immediately and `ResolveFuture::Ready(Err)` is returned (zero box).
+\* `stream` and `builder` are dropped immediately and `ResolveFuture::err` is returned (zero box).
 ResolveSyncDrainCancelled ==
     /\ futKind = "Init"
     /\ ~cancelled

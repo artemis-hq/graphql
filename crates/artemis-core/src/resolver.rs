@@ -29,69 +29,358 @@ use crate::value::{ObjectField, TypedObject, Value};
 /// Heap-allocated, `Send` boxed future used for async resolvers and batch dispatch.
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
-/// Return value of [`FieldResolver::resolve`].
+/// Exhaustively matchable form of a [`ResolveFuture`], returned by
+/// [`ResolveFuture::into_step`].
 ///
-/// Synchronous resolvers return [`ResolveFuture::Ready`] with zero heap allocation,
-/// while async resolvers return [`ResolveFuture::Pending`].
-pub enum ResolveFuture<'a> {
+/// Lets executors, wrapping [`FieldResolver`]s, and [`crate::FieldWrapper`]
+/// implementations branch synchronously vs. asynchronously with zero heap
+/// allocation. Convert back with [`ResolveFuture::from_step`].
+#[must_use = "dropping a `ResolveStep` discards the resolved result or cancels the pending future"]
+pub enum ResolveStep<'a> {
     /// Immediately resolved value or error (no boxing or polling overhead).
     Ready(Result<ResolvedValue, FieldError>),
     /// Asynchronous future producing a value or error.
     Pending(BoxFuture<'a, Result<ResolvedValue, FieldError>>),
 }
 
+enum ResolveFutureState<'a> {
+    Ready(Result<ResolvedValue, FieldError>),
+    Pending(BoxFuture<'a, Result<ResolvedValue, FieldError>>),
+    Done,
+}
+
+impl ResolveFutureState<'_> {
+    /// Payload-free phase of this state, used to check the runtime state
+    /// against [`resolve_future_transition`].
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    const fn phase(&self) -> ResolveFuturePhase {
+        match self {
+            Self::Ready(_) => ResolveFuturePhase::Ready,
+            Self::Pending(_) => ResolveFuturePhase::Pending,
+            Self::Done => ResolveFuturePhase::Done,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolveFuturePhase {
+    Ready,
+    Pending,
+    Done,
+}
+
+// `InnerPanic` and `Drop` have no runtime call site: unwinding and drop glue
+// perform them implicitly, so only the transition tests construct them.
+#[cfg_attr(not(test), allow(dead_code))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolveFutureEvent {
+    PollEntered,
+    InnerPending,
+    InnerReady,
+    InnerPanic,
+    Map,
+    IntoStep,
+    Drop,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ResolveFutureAction {
+    ReturnReady,
+    PollInner,
+    RestorePending,
+    DropInnerReturnReady,
+    DisposeOnUnwind,
+    MapReady,
+    MapPending,
+    UnpackReady,
+    UnpackPending,
+    PanicDone,
+    DropPayload,
+    Noop,
+    Invalid,
+}
+
+/// Pure transition table mirrored row-for-row by `spec/ResolveFuture.tla`
+/// (3 phases × 7 events = 21 pairs).
+///
+/// `Pending` + `PollEntered` keeps the logical phase `Pending` while the inner
+/// future is being polled. [`Future::poll`] parks the slot in `Done` for that
+/// window, which nothing can observe through its exclusive borrow unless the
+/// inner poll unwinds, and then `InnerPanic` makes `Done` the real phase.
+#[deny(clippy::wildcard_enum_match_arm)]
+const fn resolve_future_transition(
+    phase: ResolveFuturePhase,
+    event: ResolveFutureEvent,
+) -> (ResolveFuturePhase, ResolveFutureAction) {
+    match phase {
+        ResolveFuturePhase::Ready => match event {
+            ResolveFutureEvent::PollEntered => {
+                (ResolveFuturePhase::Done, ResolveFutureAction::ReturnReady)
+            }
+            ResolveFutureEvent::InnerPending
+            | ResolveFutureEvent::InnerReady
+            | ResolveFutureEvent::InnerPanic => {
+                (ResolveFuturePhase::Ready, ResolveFutureAction::Invalid)
+            }
+            ResolveFutureEvent::Map => (ResolveFuturePhase::Ready, ResolveFutureAction::MapReady),
+            ResolveFutureEvent::IntoStep => {
+                (ResolveFuturePhase::Done, ResolveFutureAction::UnpackReady)
+            }
+            ResolveFutureEvent::Drop => {
+                (ResolveFuturePhase::Done, ResolveFutureAction::DropPayload)
+            }
+        },
+        ResolveFuturePhase::Pending => match event {
+            ResolveFutureEvent::PollEntered => {
+                (ResolveFuturePhase::Pending, ResolveFutureAction::PollInner)
+            }
+            ResolveFutureEvent::InnerPending => (
+                ResolveFuturePhase::Pending,
+                ResolveFutureAction::RestorePending,
+            ),
+            ResolveFutureEvent::InnerReady => (
+                ResolveFuturePhase::Done,
+                ResolveFutureAction::DropInnerReturnReady,
+            ),
+            ResolveFutureEvent::InnerPanic => (
+                ResolveFuturePhase::Done,
+                ResolveFutureAction::DisposeOnUnwind,
+            ),
+            ResolveFutureEvent::Map => {
+                (ResolveFuturePhase::Pending, ResolveFutureAction::MapPending)
+            }
+            ResolveFutureEvent::IntoStep => {
+                (ResolveFuturePhase::Done, ResolveFutureAction::UnpackPending)
+            }
+            ResolveFutureEvent::Drop => {
+                (ResolveFuturePhase::Done, ResolveFutureAction::DropPayload)
+            }
+        },
+        ResolveFuturePhase::Done => match event {
+            ResolveFutureEvent::PollEntered
+            | ResolveFutureEvent::Map
+            | ResolveFutureEvent::IntoStep => {
+                (ResolveFuturePhase::Done, ResolveFutureAction::PanicDone)
+            }
+            ResolveFutureEvent::InnerPending
+            | ResolveFutureEvent::InnerReady
+            | ResolveFutureEvent::InnerPanic => {
+                (ResolveFuturePhase::Done, ResolveFutureAction::Invalid)
+            }
+            ResolveFutureEvent::Drop => (ResolveFuturePhase::Done, ResolveFutureAction::Noop),
+        },
+    }
+}
+
+/// Return value of [`FieldResolver::resolve`].
+///
+/// Synchronous resolvers construct a ready result via [`ResolveFuture::ready`],
+/// [`ResolveFuture::ready_value`], [`ResolveFuture::ok`], or
+/// [`ResolveFuture::err`] with zero heap allocation, while async resolvers
+/// construct a pending future via [`ResolveFuture::pending`],
+/// [`ResolveFuture::pending_value`], or [`ResolveFuture::pending_boxed`].
+///
+/// Callers that want to branch synchronously vs. asynchronously without
+/// allocating (such as [`crate::FieldWrapper`] implementations) can unpack a
+/// freshly created `ResolveFuture` with [`ResolveFuture::into_step`].
+///
+/// # Panics
+///
+/// Like most futures, polling again after completion (or after an inner poll
+/// panicked) panics.
+#[must_use = "a `ResolveFuture` does nothing unless returned, awaited, or unpacked with `into_step`"]
+pub struct ResolveFuture<'a>(ResolveFutureState<'a>);
+
 impl<'a> ResolveFuture<'a> {
     /// Wrap a synchronous result without heap allocation. Accepts either a
     /// plain [`Value`] or a [`ResolvedValue`] carrying local context.
     #[inline]
     pub fn ready<V: Into<ResolvedValue>>(result: Result<V, FieldError>) -> Self {
-        Self::Ready(result.map(Into::into))
+        Self(ResolveFutureState::Ready(result.map(Into::into)))
     }
 
     /// Wrap a synchronous [`Value`] result without heap allocation.
     #[inline]
     pub fn ready_value(result: Result<Value, FieldError>) -> Self {
         match result {
-            Ok(v) => Self::Ready(Ok(ResolvedValue::new(v))),
-            Err(e) => Self::Ready(Err(e)),
+            Ok(v) => Self(ResolveFutureState::Ready(Ok(ResolvedValue::new(v)))),
+            Err(e) => Self(ResolveFutureState::Ready(Err(e))),
         }
     }
 
-    /// Wrap an async future producing a [`ResolvedValue`].
+    /// Wrap an immediately ready `Ok` value without heap allocation.
+    #[inline]
+    pub fn ok<V: Into<ResolvedValue>>(value: V) -> Self {
+        Self(ResolveFutureState::Ready(Ok(value.into())))
+    }
+
+    /// Wrap an immediately ready `Err` without heap allocation or turbofish
+    /// type annotations.
+    #[inline]
+    pub fn err(error: FieldError) -> Self {
+        Self(ResolveFutureState::Ready(Err(error)))
+    }
+
+    /// Wrap an async future producing a [`ResolvedValue`], boxing it once.
+    ///
+    /// If the future is already a [`BoxFuture`], use
+    /// [`ResolveFuture::pending_boxed`] to avoid a second allocation.
     #[inline]
     pub fn pending<F>(fut: F) -> Self
     where
         F: Future<Output = Result<ResolvedValue, FieldError>> + Send + 'a,
     {
-        Self::Pending(Box::pin(fut))
+        Self(ResolveFutureState::Pending(Box::pin(fut)))
     }
 
-    /// Wrap an async future producing a plain [`Value`].
+    /// Wrap an async future producing a plain [`Value`], boxing it once.
     #[inline]
     pub fn pending_value<F>(fut: F) -> Self
     where
         F: Future<Output = Result<Value, FieldError>> + Send + 'a,
     {
-        Self::Pending(Box::pin(async move { fut.await.map(ResolvedValue::new) }))
+        Self(ResolveFutureState::Pending(Box::pin(async move {
+            fut.await.map(ResolvedValue::new)
+        })))
+    }
+
+    /// Wrap an already-boxed [`BoxFuture`] without allocating a second box.
+    #[inline]
+    pub fn pending_boxed(fut: BoxFuture<'a, Result<ResolvedValue, FieldError>>) -> Self {
+        Self(ResolveFutureState::Pending(fut))
+    }
+
+    /// Construct a [`ResolveFuture`] from an unpacked [`ResolveStep`] with zero
+    /// allocation.
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub fn from_step(step: ResolveStep<'a>) -> Self {
+        match step {
+            ResolveStep::Ready(res) => Self(ResolveFutureState::Ready(res)),
+            ResolveStep::Pending(fut) => Self(ResolveFutureState::Pending(fut)),
+        }
+    }
+
+    /// Unpack a [`ResolveFuture`] into [`ResolveStep::Ready`] or
+    /// [`ResolveStep::Pending`] with zero allocation.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called after this `ResolveFuture` has already been polled to
+    /// completion (or after an inner poll panicked).
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub fn into_step(self) -> ResolveStep<'a> {
+        match self.0 {
+            ResolveFutureState::Ready(res) => {
+                debug_assert_eq!(
+                    resolve_future_transition(
+                        ResolveFuturePhase::Ready,
+                        ResolveFutureEvent::IntoStep
+                    ),
+                    (ResolveFuturePhase::Done, ResolveFutureAction::UnpackReady)
+                );
+                ResolveStep::Ready(res)
+            }
+            ResolveFutureState::Pending(fut) => {
+                debug_assert_eq!(
+                    resolve_future_transition(
+                        ResolveFuturePhase::Pending,
+                        ResolveFutureEvent::IntoStep
+                    ),
+                    (ResolveFuturePhase::Done, ResolveFutureAction::UnpackPending)
+                );
+                ResolveStep::Pending(fut)
+            }
+            ResolveFutureState::Done => {
+                debug_assert_eq!(
+                    resolve_future_transition(
+                        ResolveFuturePhase::Done,
+                        ResolveFutureEvent::IntoStep
+                    ),
+                    (ResolveFuturePhase::Done, ResolveFutureAction::PanicDone)
+                );
+                panic!("ResolveFuture::into_step called after completion")
+            }
+        }
+    }
+
+    /// Return `true` if this future holds an immediately available synchronous
+    /// result.
+    #[inline]
+    #[must_use]
+    pub const fn is_ready(&self) -> bool {
+        matches!(self.0, ResolveFutureState::Ready(_))
+    }
+
+    /// Return `true` if this future holds an active asynchronous future.
+    #[inline]
+    #[must_use]
+    pub const fn is_pending(&self) -> bool {
+        matches!(self.0, ResolveFutureState::Pending(_))
+    }
+
+    /// Return `true` if this future has already completed (or unwound on a
+    /// poll) and cannot be polled again.
+    #[inline]
+    #[must_use]
+    pub const fn is_done(&self) -> bool {
+        matches!(self.0, ResolveFutureState::Done)
     }
 
     /// Transform the resolved output synchronously when already ready, or after
     /// the inner future completes when pending.
+    ///
+    /// Never allocates when ready. When pending, the inner boxed future and `f`
+    /// are moved into one new boxed future.
+    ///
+    /// # Panics
+    ///
+    /// Panics if called after this `ResolveFuture` has already been polled to
+    /// completion (or after an inner poll panicked).
     #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub fn map<F>(self, f: F) -> Self
     where
         F: FnOnce(Result<ResolvedValue, FieldError>) -> Result<ResolvedValue, FieldError>
             + Send
             + 'a,
     {
-        match self {
-            Self::Ready(res) => Self::Ready(f(res)),
-            Self::Pending(fut) => Self::Pending(Box::pin(async move { f(fut.await) })),
+        match self.0 {
+            ResolveFutureState::Ready(res) => {
+                let mapped = ResolveFutureState::Ready(f(res));
+                debug_assert_eq!(
+                    resolve_future_transition(ResolveFuturePhase::Ready, ResolveFutureEvent::Map),
+                    (mapped.phase(), ResolveFutureAction::MapReady)
+                );
+                Self(mapped)
+            }
+            ResolveFutureState::Pending(fut) => {
+                let mapped = ResolveFutureState::Pending(Box::pin(async move { f(fut.await) }));
+                debug_assert_eq!(
+                    resolve_future_transition(ResolveFuturePhase::Pending, ResolveFutureEvent::Map),
+                    (mapped.phase(), ResolveFutureAction::MapPending)
+                );
+                Self(mapped)
+            }
+            ResolveFutureState::Done => {
+                debug_assert_eq!(
+                    resolve_future_transition(ResolveFuturePhase::Done, ResolveFutureEvent::Map),
+                    (ResolveFuturePhase::Done, ResolveFutureAction::PanicDone)
+                );
+                panic!("ResolveFuture::map called after completion")
+            }
         }
     }
 
     /// Transform only the [`Value`] of the resolved output while preserving any
     /// attached [`crate::LocalContextTree`].
+    ///
+    /// # Panics
+    ///
+    /// Panics if called after this `ResolveFuture` has already been polled to
+    /// completion (or after an inner poll panicked).
     #[inline]
     pub fn map_value<F>(self, f: F) -> Self
     where
@@ -107,22 +396,74 @@ impl<'a> ResolveFuture<'a> {
     }
 }
 
+impl<'a> From<ResolveStep<'a>> for ResolveFuture<'a> {
+    #[inline]
+    fn from(step: ResolveStep<'a>) -> Self {
+        Self::from_step(step)
+    }
+}
+
 impl Future for ResolveFuture<'_> {
     type Output = Result<ResolvedValue, FieldError>;
 
     #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let this = self.get_mut();
-        match this {
-            Self::Ready(_) => {
-                let Self::Ready(res) =
-                    std::mem::replace(this, Self::Ready(Ok(ResolvedValue::new(Value::Null))))
-                else {
-                    unreachable!()
-                };
+        let this = &mut self.get_mut().0;
+        match std::mem::replace(this, ResolveFutureState::Done) {
+            ResolveFutureState::Ready(res) => {
+                debug_assert_eq!(
+                    resolve_future_transition(
+                        ResolveFuturePhase::Ready,
+                        ResolveFutureEvent::PollEntered
+                    ),
+                    (this.phase(), ResolveFutureAction::ReturnReady)
+                );
                 Poll::Ready(res)
             }
-            Self::Pending(fut) => fut.as_mut().poll(cx),
+            ResolveFutureState::Pending(mut fut) => {
+                debug_assert_eq!(
+                    resolve_future_transition(
+                        ResolveFuturePhase::Pending,
+                        ResolveFutureEvent::PollEntered
+                    ),
+                    (ResolveFuturePhase::Pending, ResolveFutureAction::PollInner)
+                );
+                match fut.as_mut().poll(cx) {
+                    Poll::Pending => {
+                        *this = ResolveFutureState::Pending(fut);
+                        debug_assert_eq!(
+                            resolve_future_transition(
+                                ResolveFuturePhase::Pending,
+                                ResolveFutureEvent::InnerPending
+                            ),
+                            (this.phase(), ResolveFutureAction::RestorePending)
+                        );
+                        Poll::Pending
+                    }
+                    Poll::Ready(res) => {
+                        debug_assert_eq!(
+                            resolve_future_transition(
+                                ResolveFuturePhase::Pending,
+                                ResolveFutureEvent::InnerReady
+                            ),
+                            (this.phase(), ResolveFutureAction::DropInnerReturnReady)
+                        );
+                        drop(fut);
+                        Poll::Ready(res)
+                    }
+                }
+            }
+            ResolveFutureState::Done => {
+                debug_assert_eq!(
+                    resolve_future_transition(
+                        ResolveFuturePhase::Done,
+                        ResolveFutureEvent::PollEntered
+                    ),
+                    (this.phase(), ResolveFutureAction::PanicDone)
+                );
+                panic!("ResolveFuture polled after completion")
+            }
         }
     }
 }
@@ -1116,8 +1457,8 @@ impl<R: SyncFieldResolver> FieldResolver for SyncFieldResolverAdapter<R> {
 
 /// Core field resolver whose returned [`ResolveFuture`] does not borrow from
 /// [`ResolveContext`] (it may still borrow from `&self`, and may return either
-/// [`ResolveFuture::Ready`] for synchronous fast paths without boxing a future
-/// or [`ResolveFuture::Pending`] for async I/O).
+/// [`ResolveFuture::ready`] for synchronous fast paths without boxing a future
+/// or [`ResolveFuture::pending`] for async I/O).
 ///
 /// Implement this single-method trait instead of [`FieldResolver`] directly
 /// for struct-based `artemis-core` resolvers (such as DataLoader-backed,
@@ -1134,7 +1475,7 @@ impl<R: SyncFieldResolver> FieldResolver for SyncFieldResolverAdapter<R> {
 /// Note: `artemis-server` also defines a higher-level `DetachedFieldResolver`
 /// taking `Ctx<'_>` and returning `Result<impl Future<...>, Error>`. Use
 /// `DetachedCoreFieldResolver` when working directly with [`ResolveContext`]
-/// or when returning [`ResolveFuture::Ready`] on synchronous hits without
+/// or when returning [`ResolveFuture::ready`] on synchronous hits without
 /// boxing a future.
 pub trait DetachedCoreFieldResolver: Send + Sync {
     /// Resolve a field without borrowing from `ctx`.
@@ -1198,12 +1539,12 @@ where
 {
     #[inline]
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
-        ResolveFuture::Ready((self.0)(ctx))
+        ResolveFuture::ready((self.0)(ctx))
     }
 
     #[inline]
     fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
-        Some(ResolveFuture::Ready((self.0)(ctx)))
+        Some(ResolveFuture::ready((self.0)(ctx)))
     }
 }
 
@@ -1218,15 +1559,13 @@ where
     #[inline]
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
         let fut = (self.0)(ctx);
-        ResolveFuture::Pending(Box::pin(async move { fut.await.map(ResolvedValue::new) }))
+        ResolveFuture::pending_value(fut)
     }
 
     #[inline]
     fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
         let fut = (self.0)(ctx);
-        Some(ResolveFuture::Pending(Box::pin(async move {
-            fut.await.map(ResolvedValue::new)
-        })))
+        Some(ResolveFuture::pending_value(fut))
     }
 }
 
@@ -1241,12 +1580,12 @@ where
 {
     #[inline]
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
-        ResolveFuture::Pending(Box::pin((self.0)(ctx)))
+        ResolveFuture::pending((self.0)(ctx))
     }
 
     #[inline]
     fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
-        Some(ResolveFuture::Pending(Box::pin((self.0)(ctx))))
+        Some(ResolveFuture::pending((self.0)(ctx)))
     }
 }
 
@@ -2393,7 +2732,7 @@ mod owned_resolve_context_tests {
 
     impl FieldResolver for InspectOwnedResolver {
         fn resolve<'a>(&'a self, _ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
-            ResolveFuture::ready::<Value>(Err(FieldError::new("expected resolve_owned")))
+            ResolveFuture::err(FieldError::new("expected resolve_owned"))
         }
 
         fn resolve_owned<'a>(
@@ -2522,7 +2861,7 @@ mod owned_resolve_context_tests {
 
         impl FieldResolver for CheckOwnedAccessors {
             fn resolve<'a>(&'a self, _ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
-                ResolveFuture::ready::<Value>(Err(FieldError::new("expected resolve_owned")))
+                ResolveFuture::err(FieldError::new("expected resolve_owned"))
             }
 
             fn resolve_owned<'a>(
@@ -2857,7 +3196,7 @@ mod parent_downcast_tests {
 
     impl FieldResolver for OwnedParentCheckResolver {
         fn resolve<'a>(&'a self, _ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
-            ResolveFuture::ready::<Value>(Err(FieldError::new("expected resolve_owned")))
+            ResolveFuture::err(FieldError::new("expected resolve_owned"))
         }
 
         fn resolve_owned<'a>(
@@ -3069,30 +3408,27 @@ mod sync_field_resolver_tests {
 
         impl FieldResolver for VerifyAdapter {
             fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
-                // Verify `resolve_detached` returns `Some(ResolveFuture::Ready(...))`.
+                // Verify `resolve_detached` returns a ready `ResolveFuture`.
                 let detached = self
                     .adapter
                     .resolve_detached(ctx.with_arguments(ctx.arguments));
                 assert!(
-                    matches!(detached, Some(ResolveFuture::Ready(_))),
-                    "resolve_detached must return Some(ResolveFuture::Ready(...))"
+                    detached.as_ref().is_some_and(ResolveFuture::is_ready),
+                    "resolve_detached must return Some(ready ResolveFuture)"
                 );
 
-                // Verify `resolve_detached_borrowed` also returns `Some(ResolveFuture::Ready(...))`.
+                // Verify `resolve_detached_borrowed` also returns a ready `ResolveFuture`.
                 let borrowed = self
                     .adapter
                     .resolve_detached_borrowed(ctx.with_arguments(ctx.arguments));
                 assert!(
-                    matches!(borrowed, Some(ResolveFuture::Ready(_))),
-                    "resolve_detached_borrowed must return Some(ResolveFuture::Ready(...))"
+                    borrowed.as_ref().is_some_and(ResolveFuture::is_ready),
+                    "resolve_detached_borrowed must return Some(ready ResolveFuture)"
                 );
 
-                // Verify `resolve` returns `ResolveFuture::Ready(...)`.
+                // Verify `resolve` returns a ready `ResolveFuture`.
                 let fut = self.adapter.resolve(ctx);
-                assert!(
-                    matches!(fut, ResolveFuture::Ready(_)),
-                    "resolve must return ResolveFuture::Ready(...)"
-                );
+                assert!(fut.is_ready(), "resolve must return a ready ResolveFuture");
 
                 self.verified.fetch_add(1, Ordering::SeqCst);
                 fut
@@ -3288,14 +3624,14 @@ mod detached_core_field_resolver_tests {
                     .resolve_detached_borrowed(ctx.with_arguments(ctx.arguments));
                 if expect_ready {
                     assert!(
-                        matches!(borrowed, Some(ResolveFuture::Ready(_))),
-                        "expected Some(ResolveFuture::Ready(_)) on sync path"
+                        borrowed.as_ref().is_some_and(ResolveFuture::is_ready),
+                        "expected Some(ready ResolveFuture) on sync path"
                     );
                     self.ready_count.fetch_add(1, Ordering::SeqCst);
                 } else {
                     assert!(
-                        matches!(borrowed, Some(ResolveFuture::Pending(_))),
-                        "expected Some(ResolveFuture::Pending(_)) on async path"
+                        borrowed.as_ref().is_some_and(ResolveFuture::is_pending),
+                        "expected Some(pending ResolveFuture) on async path"
                     );
                     self.pending_count.fetch_add(1, Ordering::SeqCst);
                 }
@@ -3303,9 +3639,9 @@ mod detached_core_field_resolver_tests {
                 // Also verify `resolve` delegates identically.
                 let fut = self.adapter.resolve(ctx);
                 if expect_ready {
-                    assert!(matches!(fut, ResolveFuture::Ready(_)));
+                    assert!(fut.is_ready());
                 } else {
-                    assert!(matches!(fut, ResolveFuture::Pending(_)));
+                    assert!(fut.is_pending());
                 }
                 fut
             }
@@ -3429,13 +3765,10 @@ mod detached_core_field_resolver_tests {
                 ctx: ResolveContext<'_>,
             ) -> Option<ResolveFuture<'a>> {
                 let fut = self.adapter.resolve_detached_borrowed(ctx)?;
-                match &fut {
-                    ResolveFuture::Ready(_) => {
-                        self.detached_ready.fetch_add(1, Ordering::SeqCst);
-                    }
-                    ResolveFuture::Pending(_) => {
-                        self.detached_pending.fetch_add(1, Ordering::SeqCst);
-                    }
+                if fut.is_ready() {
+                    self.detached_ready.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    self.detached_pending.fetch_add(1, Ordering::SeqCst);
                 }
                 Some(fut)
             }
@@ -4047,5 +4380,444 @@ mod default_type_resolver_tests {
             resp.data.as_ref().unwrap().to_json_string(),
             r#"{"items":[{"__typename":"Article","id":"1","title":null},{"__typename":"Video","id":"2"},{"__typename":"Article","id":"3","title":null},{"__typename":"Video","id":"4"},{"__typename":"Article","id":"5","title":null},{"__typename":"Article","id":"6","title":"Typed"}],"unionItems":[{"__typename":"Article"},{"__typename":"Video"},{"__typename":"Article"}]}"#
         );
+    }
+}
+
+#[cfg(test)]
+mod resolve_future_state_tests {
+    use super::*;
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+    use std::task::{Context, Poll, Waker};
+
+    struct DropFlag(Arc<AtomicBool>);
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct CountingFuture {
+        polls: Arc<AtomicUsize>,
+        dropped: Arc<AtomicBool>,
+        mode: CountingMode,
+    }
+
+    enum CountingMode {
+        ReadyOnPoll(usize),
+        PanicOnFirstPoll,
+    }
+
+    impl Drop for CountingFuture {
+        fn drop(&mut self) {
+            self.dropped.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Future for CountingFuture {
+        type Output = Result<ResolvedValue, FieldError>;
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            let n = self.polls.fetch_add(1, Ordering::SeqCst) + 1;
+            match self.mode {
+                CountingMode::ReadyOnPoll(target) => {
+                    if n >= target {
+                        Poll::Ready(Ok(ResolvedValue::new(Value::Int(42))))
+                    } else {
+                        Poll::Pending
+                    }
+                }
+                CountingMode::PanicOnFirstPoll => panic!("boom inside inner future"),
+            }
+        }
+    }
+
+    #[test]
+    fn resolve_future_size_matches_two_variant_resolve_step() {
+        assert_eq!(
+            std::mem::size_of::<ResolveFuture<'_>>(),
+            std::mem::size_of::<ResolveStep<'_>>(),
+            "adding private Done variant must not bloat ResolveFuture beyond 2-variant ResolveStep"
+        );
+    }
+
+    #[test]
+    fn resolve_future_transition_agrees_with_spec_on_every_pair() {
+        use ResolveFutureAction as A;
+        use ResolveFutureEvent as E;
+        use ResolveFuturePhase as P;
+
+        let expected: &[(P, E, P, A)] = &[
+            // Ready (7)
+            (P::Ready, E::PollEntered, P::Done, A::ReturnReady),
+            (P::Ready, E::InnerPending, P::Ready, A::Invalid),
+            (P::Ready, E::InnerReady, P::Ready, A::Invalid),
+            (P::Ready, E::InnerPanic, P::Ready, A::Invalid),
+            (P::Ready, E::Map, P::Ready, A::MapReady),
+            (P::Ready, E::IntoStep, P::Done, A::UnpackReady),
+            (P::Ready, E::Drop, P::Done, A::DropPayload),
+            // Pending (7)
+            (P::Pending, E::PollEntered, P::Pending, A::PollInner),
+            (P::Pending, E::InnerPending, P::Pending, A::RestorePending),
+            (P::Pending, E::InnerReady, P::Done, A::DropInnerReturnReady),
+            (P::Pending, E::InnerPanic, P::Done, A::DisposeOnUnwind),
+            (P::Pending, E::Map, P::Pending, A::MapPending),
+            (P::Pending, E::IntoStep, P::Done, A::UnpackPending),
+            (P::Pending, E::Drop, P::Done, A::DropPayload),
+            // Done (7)
+            (P::Done, E::PollEntered, P::Done, A::PanicDone),
+            (P::Done, E::InnerPending, P::Done, A::Invalid),
+            (P::Done, E::InnerReady, P::Done, A::Invalid),
+            (P::Done, E::InnerPanic, P::Done, A::Invalid),
+            (P::Done, E::Map, P::Done, A::PanicDone),
+            (P::Done, E::IntoStep, P::Done, A::PanicDone),
+            (P::Done, E::Drop, P::Done, A::Noop),
+        ];
+
+        assert_eq!(expected.len(), 3 * 7);
+        for &(phase, event, next_phase, action) in expected {
+            assert_eq!(
+                resolve_future_transition(phase, event),
+                (next_phase, action),
+                "mismatch for ({phase:?}, {event:?})"
+            );
+        }
+    }
+
+    #[test]
+    fn repolling_ready_resolve_future_panics_instead_of_fabricating_null() {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut fut = ResolveFuture::ready_value(Ok(Value::Int(7)));
+        assert!(fut.is_ready());
+        assert!(!fut.is_pending());
+        assert!(!fut.is_done());
+
+        let first = Pin::new(&mut fut).poll(&mut cx);
+        assert!(matches!(
+            first,
+            Poll::Ready(Ok(ResolvedValue {
+                value: Value::Int(7),
+                ..
+            }))
+        ));
+        assert!(fut.is_done());
+        assert!(!fut.is_ready());
+        assert!(!fut.is_pending());
+
+        let second = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut fut).poll(&mut cx)));
+        assert!(
+            second.is_err(),
+            "re-polling completed Ready ResolveFuture must panic, got: {second:?}"
+        );
+        assert!(fut.is_done());
+    }
+
+    #[test]
+    fn pending_inner_future_drops_immediately_on_ready_while_resolve_future_alive() {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+
+        let mut fut = ResolveFuture::pending(CountingFuture {
+            polls: Arc::clone(&polls),
+            dropped: Arc::clone(&dropped),
+            mode: CountingMode::ReadyOnPoll(1),
+        });
+        assert!(fut.is_pending());
+        assert!(!dropped.load(Ordering::SeqCst));
+
+        let poll = Pin::new(&mut fut).poll(&mut cx);
+        assert!(matches!(
+            poll,
+            Poll::Ready(Ok(ResolvedValue {
+                value: Value::Int(42),
+                ..
+            }))
+        ));
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        assert!(fut.is_done());
+        // `fut` is still alive here, yet its inner boxed future must already be dropped.
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "inner boxed future must be dropped immediately upon Poll::Ready"
+        );
+        drop(fut);
+    }
+
+    #[test]
+    fn repolling_pending_resolve_future_after_completion_panics_without_polling_inner() {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+
+        let mut fut = ResolveFuture::pending(CountingFuture {
+            polls: Arc::clone(&polls),
+            dropped: Arc::clone(&dropped),
+            mode: CountingMode::ReadyOnPoll(2),
+        });
+
+        assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending));
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        assert!(!dropped.load(Ordering::SeqCst));
+        assert!(fut.is_pending());
+
+        assert!(matches!(
+            Pin::new(&mut fut).poll(&mut cx),
+            Poll::Ready(Ok(ResolvedValue {
+                value: Value::Int(42),
+                ..
+            }))
+        ));
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+        assert!(dropped.load(Ordering::SeqCst));
+        assert!(fut.is_done());
+
+        let repoll = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut fut).poll(&mut cx)));
+        assert!(
+            repoll.is_err(),
+            "re-polling completed Pending ResolveFuture must panic"
+        );
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            2,
+            "inner future must never be polled again after completion"
+        );
+    }
+
+    #[test]
+    fn panic_inside_pending_drops_inner_immediately_and_traps_repoll() {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let polls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+
+        let mut fut = ResolveFuture::pending(CountingFuture {
+            polls: Arc::clone(&polls),
+            dropped: Arc::clone(&dropped),
+            mode: CountingMode::PanicOnFirstPoll,
+        });
+
+        let first = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut fut).poll(&mut cx)));
+        assert!(first.is_err(), "first poll must propagate inner panic");
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+        assert!(fut.is_done());
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "inner boxed future must be dropped immediately when poll unwinds"
+        );
+
+        let second = catch_unwind(AssertUnwindSafe(|| Pin::new(&mut fut).poll(&mut cx)));
+        assert!(
+            second.is_err(),
+            "re-polling panicked ResolveFuture must panic in Done"
+        );
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            1,
+            "panicked inner future must never be polled again"
+        );
+    }
+
+    #[test]
+    fn dropping_pending_resolve_future_mid_flight_drops_inner() {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let guard = DropFlag(Arc::clone(&dropped));
+
+        let mut fut = ResolveFuture::pending(async move {
+            let _guard = guard;
+            std::future::pending::<Result<ResolvedValue, FieldError>>().await
+        });
+
+        assert!(matches!(Pin::new(&mut fut).poll(&mut cx), Poll::Pending));
+        assert!(!dropped.load(Ordering::SeqCst));
+        drop(fut);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn constructors_into_step_map_and_done_panics() {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // `ok` and `err` constructors produce Ready without boxing.
+        assert!(matches!(
+            ResolveFuture::ok(Value::Int(1)).into_step(),
+            ResolveStep::Ready(Ok(ResolvedValue {
+                value: Value::Int(1),
+                ..
+            }))
+        ));
+        assert!(matches!(
+            ResolveFuture::err(FieldError::new("nope")).into_step(),
+            ResolveStep::Ready(Err(ref e)) if e.message == "nope"
+        ));
+
+        // `from_step` / `From<ResolveStep>` and `pending_boxed` round-trip.
+        let step = ResolveFuture::ok(Value::Int(2)).into_step();
+        let back = ResolveFuture::from(step);
+        assert!(back.is_ready());
+        assert!(matches!(
+            back.map_value(|res| res.map(|_| Value::Int(3))).into_step(),
+            ResolveStep::Ready(Ok(ResolvedValue {
+                value: Value::Int(3),
+                ..
+            }))
+        ));
+
+        let boxed: BoxFuture<'_, Result<ResolvedValue, FieldError>> =
+            Box::pin(async { Ok(ResolvedValue::new(Value::Int(5))) });
+        let mut pending = ResolveFuture::pending_boxed(boxed).map(|res| {
+            res.map(|rv| match rv.value {
+                Value::Int(n) => ResolvedValue::new(Value::Int(n + 1)),
+                other => ResolvedValue::new(other),
+            })
+        });
+        assert!(pending.is_pending());
+        assert!(matches!(
+            Pin::new(&mut pending).poll(&mut cx),
+            Poll::Ready(Ok(ResolvedValue {
+                value: Value::Int(6),
+                ..
+            }))
+        ));
+        assert!(pending.is_done());
+
+        // `into_step` and `map` on a Done `ResolveFuture` must panic.
+        assert!(
+            catch_unwind(AssertUnwindSafe(move || {
+                let _ = pending.into_step();
+            }))
+            .is_err(),
+            "into_step on Done must panic"
+        );
+
+        let mut ready_done = ResolveFuture::ok(Value::Int(9));
+        let _ = Pin::new(&mut ready_done).poll(&mut cx);
+        assert!(ready_done.is_done());
+        assert!(
+            catch_unwind(AssertUnwindSafe(move || {
+                drop(ready_done.map(|r| r));
+            }))
+            .is_err(),
+            "map on Done must panic"
+        );
+    }
+
+    fn panicking_pending() -> ResolveFuture<'static> {
+        ResolveFuture::pending(CountingFuture {
+            polls: Arc::new(AtomicUsize::new(0)),
+            dropped: Arc::new(AtomicBool::new(false)),
+            mode: CountingMode::PanicOnFirstPoll,
+        })
+    }
+
+    #[test]
+    fn into_step_and_map_are_trapped_after_inner_panic_and_repeated_repolls() {
+        let mut cx = Context::from_waker(Waker::noop());
+
+        for consume in [
+            (|fut| drop(fut.into_step())) as fn(ResolveFuture<'static>),
+            |fut| drop(fut.map(|res| res)),
+        ] {
+            let mut fut = panicking_pending();
+            // The inner panic, then two trapped re-polls.
+            for _ in 0..3 {
+                assert!(
+                    catch_unwind(AssertUnwindSafe(|| Pin::new(&mut fut).poll(&mut cx))).is_err()
+                );
+                assert!(fut.is_done());
+            }
+            assert!(
+                catch_unwind(AssertUnwindSafe(move || consume(fut))).is_err(),
+                "consuming a panicked ResolveFuture must panic"
+            );
+        }
+    }
+
+    #[test]
+    fn map_closure_panic_drops_payload_and_leaves_done() {
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // Ready: `f` runs inside `map`, so the panic consumes the future.
+        let ready_captures = Arc::new(AtomicBool::new(false));
+        let guard = DropFlag(Arc::clone(&ready_captures));
+        let ready = ResolveFuture::ok(Value::Int(1));
+        assert!(
+            catch_unwind(AssertUnwindSafe(move || {
+                drop(ready.map(move |_| {
+                    let _guard = guard;
+                    panic!("boom inside ready map closure")
+                }));
+            }))
+            .is_err()
+        );
+        assert!(ready_captures.load(Ordering::SeqCst));
+
+        // Pending: `f` runs inside the boxed future, so the panic is an
+        // `InnerPanic` and the mapped future must trap in `Done`.
+        let polls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut pending = ResolveFuture::pending(CountingFuture {
+            polls: Arc::clone(&polls),
+            dropped: Arc::clone(&dropped),
+            mode: CountingMode::ReadyOnPoll(1),
+        })
+        .map(|_| panic!("boom inside pending map closure"));
+        assert!(pending.is_pending());
+        assert_eq!(polls.load(Ordering::SeqCst), 0, "`map` must stay lazy");
+        for _ in 0..2 {
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| Pin::new(&mut pending).poll(&mut cx))).is_err()
+            );
+            assert!(pending.is_done());
+            assert!(dropped.load(Ordering::SeqCst));
+            assert_eq!(polls.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn into_step_after_partial_poll_transfers_live_inner() {
+        let mut cx = Context::from_waker(Waker::noop());
+        let polls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut fut = ResolveFuture::pending(CountingFuture {
+            polls: Arc::clone(&polls),
+            dropped: Arc::clone(&dropped),
+            mode: CountingMode::ReadyOnPoll(2),
+        });
+        assert!(Pin::new(&mut fut).poll(&mut cx).is_pending());
+
+        let ResolveStep::Pending(mut inner) = fut.into_step() else {
+            panic!("a suspended ResolveFuture must unpack as Pending");
+        };
+        assert!(!dropped.load(Ordering::SeqCst));
+        assert!(inner.as_mut().poll(&mut cx).is_ready());
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+        drop(inner);
+        assert!(dropped.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn boxed_constructors_and_steps_reuse_the_same_allocation() {
+        fn addr(fut: &BoxFuture<'_, Result<ResolvedValue, FieldError>>) -> *const () {
+            std::ptr::from_ref(&**fut).cast()
+        }
+
+        let boxed: BoxFuture<'_, Result<ResolvedValue, FieldError>> = Box::pin(CountingFuture {
+            polls: Arc::new(AtomicUsize::new(0)),
+            dropped: Arc::new(AtomicBool::new(false)),
+            mode: CountingMode::ReadyOnPoll(1),
+        });
+        let original = addr(&boxed);
+        let step = ResolveFuture::pending_boxed(boxed).into_step();
+        let ResolveStep::Pending(unpacked) = ResolveFuture::from_step(step).into_step() else {
+            panic!("pending_boxed must unpack as Pending");
+        };
+        assert_eq!(addr(&unpacked), original);
     }
 }
