@@ -87,9 +87,77 @@ enum Input {
 pub struct Generator {
     inputs: Vec<Input>,
     config: Config,
-    out_file: Option<String>,
-    write_to: Option<PathBuf>,
+    target: OutputTarget,
     module: ModuleChoice,
+}
+
+/// Where generated code is written.
+///
+/// Models `Generator::out_file` and `Generator::write_to` as an explicit
+/// state machine (see `spec/Options.tla`): repeating either option replaces
+/// its previous value, while calling both in any order enters the absorbing
+/// `Both` state, which `Generator::run` rejects with a configuration error.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+enum OutputTarget {
+    /// `$OUT_DIR/artemis_schema.rs`, wrapped in `pub mod schema`.
+    #[default]
+    Default,
+    /// `$OUT_DIR/<file_name>`, wrapped in `pub mod schema`.
+    OutFile(String),
+    /// `<path>`, emitted as a module file (no wrapping module).
+    WriteTo(PathBuf),
+    /// Both `out_file` and `write_to` were configured.
+    Both,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OutputTargetEvent {
+    SetOutFile(String),
+    SetWriteTo(PathBuf),
+}
+
+impl OutputTarget {
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn transition(self, event: OutputTargetEvent) -> Self {
+        match self {
+            Self::Default => match event {
+                OutputTargetEvent::SetOutFile(file_name) => Self::OutFile(file_name),
+                OutputTargetEvent::SetWriteTo(path) => Self::WriteTo(path),
+            },
+            Self::OutFile(_) => match event {
+                OutputTargetEvent::SetOutFile(file_name) => Self::OutFile(file_name),
+                OutputTargetEvent::SetWriteTo(_) => Self::Both,
+            },
+            Self::WriteTo(_) => match event {
+                OutputTargetEvent::SetOutFile(_) => Self::Both,
+                OutputTargetEvent::SetWriteTo(path) => Self::WriteTo(path),
+            },
+            Self::Both => match event {
+                OutputTargetEvent::SetOutFile(_) | OutputTargetEvent::SetWriteTo(_) => Self::Both,
+            },
+        }
+    }
+
+    /// The one place the output goes, or the diagnostic for `Both`.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn resolve(&self) -> Result<ResolvedTarget<'_>, Diagnostic> {
+        match self {
+            Self::Default => Ok(ResolvedTarget::OutDir(DEFAULT_OUT_FILE)),
+            Self::OutFile(file_name) => Ok(ResolvedTarget::OutDir(file_name)),
+            Self::WriteTo(path) => Ok(ResolvedTarget::WriteTo(path)),
+            Self::Both => Err(Diagnostic::config(
+                "`Generator::out_file` and `Generator::write_to` cannot both be set",
+            )
+            .help("use `out_file` to name a file in `OUT_DIR`, or `write_to` to write to a path")),
+        }
+    }
+}
+
+/// A validated output target ([`OutputTarget::resolve`] rejected `Both`).
+#[derive(Debug, Clone, Copy)]
+enum ResolvedTarget<'a> {
+    OutDir(&'a str),
+    WriteTo(&'a Path),
 }
 
 /// Whether the output is wrapped in a module.
@@ -205,7 +273,8 @@ impl Generator {
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
     pub fn out_file(mut self, file_name: impl Into<String>) -> Self {
-        self.out_file = Some(file_name.into());
+        let target = std::mem::take(&mut self.target);
+        self.target = target.transition(OutputTargetEvent::SetOutFile(file_name.into()));
         self
     }
 
@@ -221,7 +290,8 @@ impl Generator {
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
     pub fn write_to(mut self, path: impl AsRef<Path>) -> Self {
-        self.write_to = Some(path.as_ref().to_path_buf());
+        let target = std::mem::take(&mut self.target);
+        self.target = target.transition(OutputTargetEvent::SetWriteTo(path.as_ref().to_path_buf()));
         self
     }
 
@@ -262,12 +332,15 @@ impl Generator {
         self
     }
 
-    fn module_name(&self) -> Option<&str> {
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn module_name(&self, target: ResolvedTarget<'_>) -> Option<&str> {
         match &self.module {
             ModuleChoice::Named(name) => Some(name.as_str()),
             ModuleChoice::File => None,
-            ModuleChoice::Default if self.write_to.is_some() => None,
-            ModuleChoice::Default => Some(DEFAULT_MODULE),
+            ModuleChoice::Default => match target {
+                ResolvedTarget::WriteTo(_) => None,
+                ResolvedTarget::OutDir(_) => Some(DEFAULT_MODULE),
+            },
         }
     }
 
@@ -281,7 +354,7 @@ impl Generator {
     /// # Ok::<(), artemis_codegenerator::CodegenError>(())
     /// ```
     pub fn render(&self) -> Result<String, CodegenError> {
-        self.run().1
+        self.run().1.map(|(code, _)| code)
     }
 
     /// Generate the code and write it (to `$OUT_DIR`, or the
@@ -299,24 +372,26 @@ impl Generator {
     /// ```
     pub fn generate(&self) -> Result<Generated, CodegenError> {
         let in_build_script = std::env::var_os("OUT_DIR").is_some();
-        let (tracked, code) = self.run();
+        let (tracked, rendered) = self.run();
         if in_build_script {
             for path in &tracked.paths {
                 println!("cargo:rerun-if-changed={}", path.display());
             }
         }
-        let code = code?;
-        let path = if let Some(path) = &self.write_to {
-            path.clone()
-        } else {
-            let Some(dir) = std::env::var_os("OUT_DIR") else {
-                return Err(CodegenError::new(vec![
-                    Diagnostic::config("OUT_DIR is not set").help(
-                        "call `generate` from a build script, or write to a path with `Generator::write_to`",
-                    ),
-                ]));
-            };
-            PathBuf::from(dir).join(self.out_file.as_deref().unwrap_or(DEFAULT_OUT_FILE))
+        let (code, target) = rendered?;
+        #[deny(clippy::wildcard_enum_match_arm)]
+        let path = match target {
+            ResolvedTarget::WriteTo(path) => path.to_path_buf(),
+            ResolvedTarget::OutDir(file_name) => {
+                let Some(dir) = std::env::var_os("OUT_DIR") else {
+                    return Err(CodegenError::new(vec![
+                        Diagnostic::config("OUT_DIR is not set").help(
+                            "call `generate` from a build script, or write to a path with `Generator::write_to`",
+                        ),
+                    ]));
+                };
+                PathBuf::from(dir).join(file_name)
+            }
         };
         let written = write_if_changed(&path, &code).map_err(|e| write_error(&path, e))?;
         Ok(Generated {
@@ -327,7 +402,7 @@ impl Generator {
         })
     }
 
-    fn run(&self) -> (Tracked, Result<String, CodegenError>) {
+    fn run(&self) -> (Tracked, Result<(String, ResolvedTarget<'_>), CodegenError>) {
         let mut sources = Vec::with_capacity(self.inputs.len());
         let mut tracked = Tracked::default();
         let mut diags = Vec::new();
@@ -349,16 +424,7 @@ impl Generator {
                 "add SDL with `Generator::schema(path)` or `Generator::schema_str(name, sdl)`",
             ));
         }
-        if self.out_file.is_some() && self.write_to.is_some() {
-            diags.push(
-                Diagnostic::config(
-                    "`Generator::out_file` and `Generator::write_to` cannot both be set",
-                )
-                .help(
-                    "use `out_file` to name a file in `OUT_DIR`, or `write_to` to write to a path",
-                ),
-            );
-        }
+        let resolved = self.target.resolve().map_err(|d| diags.push(d));
         if let ModuleChoice::Named(name) = &self.module {
             if !is_rust_ident(name) {
                 diags.push(Diagnostic::config(format!(
@@ -371,20 +437,25 @@ impl Generator {
                 );
             }
         }
-        if !diags.is_empty() {
-            let err = match io_source {
-                Some(src) => CodegenError::with_source(diags, src),
-                None => CodegenError::new(diags),
-            };
-            return (tracked, Err(err));
-        }
+        // Every problem is reported together, so a conflicting target is
+        // rejected here with the others rather than where it is resolved.
+        let target = match resolved {
+            Ok(target) if diags.is_empty() => target,
+            Ok(_) | Err(()) => {
+                let err = match io_source {
+                    Some(src) => CodegenError::with_source(diags, src),
+                    None => CodegenError::new(diags),
+                };
+                return (tracked, Err(err));
+            }
+        };
         let (model, mut diags) = Model::build(&sources);
         if !diags.is_empty() {
             sort_by_source(&mut diags, &sources);
             return (tracked, Err(CodegenError::new(diags)));
         }
         let sdl = if self.config.embed_sdl {
-            sources.iter().map(|s| self.embed(s)).collect()
+            sources.iter().map(|s| Self::embed(s, target)).collect()
         } else {
             Vec::new()
         };
@@ -396,16 +467,17 @@ impl Generator {
             }
         };
         let frame = Frame {
-            module: self.module_name(),
+            module: self.module_name(target),
             sources: sources.iter().map(|s| s.name.as_ref()).collect(),
         };
-        (tracked, Ok(emit(&plan, &frame)))
+        (tracked, Ok((emit(&plan, &frame), target)))
     }
 
     /// How the registration embeds `source`: a file with `include_str!` (by
     /// absolute path for `OUT_DIR`, by path relative to the output file for
     /// committed code), a string as a literal.
-    fn embed<'a>(&self, source: &'a Source<'a>) -> SdlEmbed<'a> {
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn embed<'a>(source: &'a Source<'a>, target: ResolvedTarget<'_>) -> SdlEmbed<'a> {
         let Some(path) = &source.path else {
             return SdlEmbed::Text {
                 name: source.name.as_ref(),
@@ -413,12 +485,12 @@ impl Generator {
             };
         };
         let absolute = absolute(path);
-        let include = match &self.write_to {
-            Some(out) => {
+        let include = match target {
+            ResolvedTarget::WriteTo(out) => {
                 let dir = absolute_dir(out);
                 relative(&dir, &absolute).unwrap_or(absolute)
             }
-            None => absolute,
+            ResolvedTarget::OutDir(_) => absolute,
         };
         SdlEmbed::File {
             name: source.name.as_ref(),
@@ -513,4 +585,125 @@ fn relative(base: &Path, target: &Path) -> Option<PathBuf> {
         out.push(c);
     }
     Some(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Table-driven conformance test pinning `OutputTarget::transition` to
+    /// `spec/Options.tla` (`SetOutFile`, `SetWriteTo`) for every `(state, event)`
+    /// pair and every sequence up to length `MaxSteps = 3`.
+    #[test]
+    fn output_target_transition_agrees_with_the_model() {
+        fn walk(
+            all_events: &[OutputTargetEvent],
+            depth: usize,
+            state: &OutputTarget,
+            seen_out: bool,
+            seen_write: bool,
+            last_out: Option<&str>,
+            last_write: Option<&Path>,
+        ) {
+            // `OutputTargetMatchesHistory` + `OutputTargetLaterReplacesEarlier`
+            match (seen_out, seen_write) {
+                (false, false) => assert_eq!(*state, OutputTarget::Default),
+                (true, false) => {
+                    assert_eq!(*state, OutputTarget::OutFile(last_out.unwrap().to_owned()));
+                }
+                (false, true) => {
+                    assert_eq!(
+                        *state,
+                        OutputTarget::WriteTo(last_write.unwrap().to_path_buf())
+                    );
+                }
+                (true, true) => assert_eq!(*state, OutputTarget::Both),
+            }
+            if depth == 3 {
+                return;
+            }
+            for ev in all_events {
+                let next = state.clone().transition(ev.clone());
+                // `OutputTargetBothIsAbsorbing`
+                if *state == OutputTarget::Both {
+                    assert_eq!(next, OutputTarget::Both);
+                }
+                match ev {
+                    OutputTargetEvent::SetOutFile(f) => {
+                        walk(
+                            all_events,
+                            depth + 1,
+                            &next,
+                            true,
+                            seen_write,
+                            Some(f),
+                            last_write,
+                        );
+                    }
+                    OutputTargetEvent::SetWriteTo(p) => {
+                        walk(
+                            all_events,
+                            depth + 1,
+                            &next,
+                            seen_out,
+                            true,
+                            last_out,
+                            Some(p),
+                        );
+                    }
+                }
+            }
+        }
+
+        let states = [
+            OutputTarget::Default,
+            OutputTarget::OutFile("f1".into()),
+            OutputTarget::WriteTo(PathBuf::from("p1")),
+            OutputTarget::Both,
+        ];
+        let events = [
+            OutputTargetEvent::SetOutFile("f2".into()),
+            OutputTargetEvent::SetWriteTo(PathBuf::from("p2")),
+        ];
+
+        // Every (state, event) pair matches the TLA+ transition table.
+        for state in &states {
+            for event in &events {
+                let next = state.clone().transition(event.clone());
+                let expected = match (state, event) {
+                    (
+                        OutputTarget::Default | OutputTarget::OutFile(_),
+                        OutputTargetEvent::SetOutFile(f),
+                    ) => OutputTarget::OutFile(f.clone()),
+                    (
+                        OutputTarget::Default | OutputTarget::WriteTo(_),
+                        OutputTargetEvent::SetWriteTo(p),
+                    ) => OutputTarget::WriteTo(p.clone()),
+                    (OutputTarget::OutFile(_), OutputTargetEvent::SetWriteTo(_))
+                    | (OutputTarget::WriteTo(_), OutputTargetEvent::SetOutFile(_))
+                    | (OutputTarget::Both, _) => OutputTarget::Both,
+                };
+                assert_eq!(next, expected, "state={state:?}, event={event:?}");
+            }
+        }
+
+        // Exhaustive exploration of all sequences up to 3 builder calls
+        // (matching `MaxSteps = 3`, `OutFiles = {"f1", "f2"}`, `WritePaths = {"p1", "p2"}`).
+        let all_events = [
+            OutputTargetEvent::SetOutFile("f1".into()),
+            OutputTargetEvent::SetOutFile("f2".into()),
+            OutputTargetEvent::SetWriteTo(PathBuf::from("p1")),
+            OutputTargetEvent::SetWriteTo(PathBuf::from("p2")),
+        ];
+
+        walk(
+            &all_events,
+            0,
+            &OutputTarget::Default,
+            false,
+            false,
+            None,
+            None,
+        );
+    }
 }

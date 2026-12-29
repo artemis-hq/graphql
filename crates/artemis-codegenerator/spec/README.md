@@ -63,22 +63,35 @@ other builds read it.
   rename is the type's name, a type that is not renamed gets a suffix only
   for colliding with another generated name (`NoSilentSuffixFromRename`),
   names are distinct and never keywords or reserved. 2,744 rows.
-- [`Options.tla`](Options.tla): each `Config` option (`scalar`,
-  `map_type`, `rename_type`, a field mode, `extra_field`, `type_attribute`,
-  `subscription_event`, `list_stream`, `field_type`, `arg_type`, with
-  duplicate settings for `extra_field` / `field_type` / `arg_type` and
-  `propertyArg` for `arg_type` on a `Config::property` field) on each kind of
-  type (missing, built-in scalar, custom scalar, enum, input, mapped input,
-  interface, union, object, mapped object property field, mapped object
-  resolved field, root with and without a struct, subscription root). Rules:
-  no option is accepted and dropped (`NoOptionIgnored`), and an option given
-  twice replaces the earlier setting (`LaterReplacesEarlier`). Pinned by
-  `tests/suite/implicit_states.rs` `options_agree_with_the_model`, which renders
-  all 188 rows with and without the option and compares (`subscription_event`
-  has an effect only on a subscription root field, `list_stream` only on a
-  list field of an object that is not the subscription root, `field_type` on
-  unmapped input objects, non-mapped objects, roots, and mapped-object
-  resolver/entity-key fields, and `arg_type` on object resolver methods).
+- [`Options.tla`](Options.tla): two sections:
+  1. Each `Config` option (`scalar`, `map_type`, `rename_type`, a field mode,
+     `extra_field`, `type_attribute`, `subscription_event`, `list_stream`,
+     `field_type`, `arg_type`, with duplicate settings for `extra_field` /
+     `field_type` / `arg_type` and `propertyArg` for `arg_type` on a
+     `Config::property` field) on each kind of type (missing, built-in scalar,
+     custom scalar, enum, input, mapped input, interface, union, object, mapped
+     object property field, mapped object resolved field, root with and without
+     a struct, subscription root). Rules: no option is accepted and dropped
+     (`NoOptionIgnored`), and an option given twice replaces the earlier setting
+     (`LaterReplacesEarlier`). Pinned by `tests/suite/implicit_states.rs`
+     `options_agree_with_the_model`, which renders all 188 rows with and without
+     the option and compares (`subscription_event` has an effect only on a
+     subscription root field, `list_stream` only on a list field of an object
+     that is not the subscription root, `field_type` on unmapped input objects,
+     non-mapped objects, roots, and mapped-object resolver/entity-key fields,
+     and `arg_type` on object resolver methods).
+  2. The `Generator` output-target state machine (`src/generator.rs`:
+     `OutputTarget`, `OutputTargetEvent`, `OutputTarget::transition`,
+     `OutputTarget::resolve`) over up to
+     `MaxSteps = 3` `out_file` / `write_to` builder calls (25 states). Rules:
+     the state always matches the call history in every order
+     (`OutputTargetMatchesHistory`), repeating `out_file` or `write_to` replaces
+     the earlier target (`OutputTargetLaterReplacesEarlier`), `Both` always
+     yields a configuration error (`OutputTargetOutcomeConsistent`), and `Both`
+     is absorbing so a later call cannot clear the conflict
+     (`OutputTargetBothIsAbsorbing`). Pinned by
+     `generator::tests::output_target_transition_agrees_with_the_model` and
+     `tests/suite/implicit_states.rs`.
 - [`Output.tla`](Output.tla): one build-script run (`generate`,
   `src/output.rs`): generate, print `cargo:rerun-if-changed`, compare with
   the file, write a temporary file of this process, rename it over the
@@ -112,8 +125,9 @@ Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (every probe in each
 model's `.cfg` must appear). Any other name is a bug in the code or
 in the model; drop the `grep` to see its shortest counterexample. Sizes:
-ModelBuild 1,716 states, Classification 1,536 rows, Naming 2,744, Options 188,
-Output 1,044 states with two runs; each runs in seconds.
+ModelBuild 1,716 states, Classification 1,536 rows, Naming 2,744, Options 213
+(188 `Config` rows + 25 `OutputTarget` states), Output 1,044 states with two
+runs; each runs in seconds.
 
 ## Limits
 
@@ -142,7 +156,9 @@ Output 1,044 states with two runs; each runs in seconds.
   list-stream verification (`NotAListField`) change.
 - `Naming.tla`: `decide_type_names`, `Namer::claim`, the reserved names in
   `name_types`, or the keyword list change.
-- `Options.tla`: a `Config` option is added, or `validate_config` /
-  `check_attribute_targets` changes what it accepts.
+- `Options.tla`: a `Config` option is added, `validate_config` /
+  `check_attribute_targets` / `check_field_type_targets` changes what it
+  accepts, or `OutputTarget::{transition, resolve}` /
+  `Generator::{out_file, write_to, run}` (`src/generator.rs`) changes.
 - `Output.tla`: `write_if_changed` / `advance` (`src/output.rs`) or the
   order of printing and writing in `Generator::generate` change.
