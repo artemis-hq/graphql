@@ -130,9 +130,10 @@ pub use timeout::{
     is_timeout_response, request_timeout_error, request_timeout_response, resolve_timeout,
 };
 pub use types::{
-    AppliedDirective, BUILTIN_SCALARS, Deprecation, DirectiveDef, EnumType, EnumValueDef, FieldDef,
-    InputObjectType, InputValueDef, InterfaceType, ObjectType, ScalarCoercer, ScalarType, Schema,
-    TypeDef, TypeRef, UnionType, is_builtin_scalar, is_introspection_type,
+    AppliedDirective, BUILTIN_SCALARS, Deprecation, DirectiveDef, DirectiveScope, EnumType,
+    EnumValueDef, FieldDef, InputObjectType, InputValueDef, InterfaceType, ObjectType,
+    ScalarCoercer, ScalarType, Schema, TypeDef, TypeRef, UnionType, is_builtin_scalar,
+    is_introspection_type,
 };
 pub use validation::{validate, validate_with_source};
 pub use value::{ObjectField, TypedObject, Value};

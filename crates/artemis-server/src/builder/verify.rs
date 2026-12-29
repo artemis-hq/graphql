@@ -5,7 +5,7 @@ use std::any::TypeId;
 use std::collections::hash_map::Entry;
 use std::fmt::Write as _;
 
-use artemis_core::{AppliedDirective, Schema, is_builtin_scalar};
+use artemis_core::{AppliedDirective, DirectiveScope, Schema, is_builtin_scalar};
 use artemis_federation::{
     FederationDirective, FederationType, FieldSetSelection, SubgraphMetadata, TransformedSubgraph,
 };
@@ -1264,6 +1264,21 @@ impl<'a> Verifier<'a> {
     }
 }
 
+fn is_tag_match(
+    dir: &AppliedDirective,
+    tags: &[String],
+    metadata: Option<&SubgraphMetadata>,
+) -> bool {
+    let is_tag = dir.name == "tag"
+        || metadata.is_some_and(|m| {
+            m.spec.directive_for_local_name(&dir.name) == Some(FederationDirective::Tag)
+        });
+    is_tag
+        && dir
+            .arg_str("name")
+            .is_some_and(|name| tags.iter().any(|t| t == name))
+}
+
 fn has_any_tag(
     directives: &[AppliedDirective],
     tags: &[String],
@@ -1272,16 +1287,65 @@ fn has_any_tag(
     if tags.is_empty() {
         return false;
     }
-    directives.iter().any(|dir| {
-        let is_tag = dir.name == "tag"
-            || metadata.is_some_and(|m| {
-                m.spec.directive_for_local_name(&dir.name) == Some(FederationDirective::Tag)
-            });
-        is_tag
-            && dir
-                .arg_str("name")
-                .is_some_and(|name| tags.iter().any(|t| t == name))
-    })
+    directives
+        .iter()
+        .any(|dir| is_tag_match(dir, tags, metadata))
+}
+
+fn has_type_wide_tag(
+    schema: &Schema,
+    type_name: &str,
+    tags: &[String],
+    metadata: Option<&SubgraphMetadata>,
+) -> bool {
+    if tags.is_empty() {
+        return false;
+    }
+    schema
+        .type_wide_directives(type_name)
+        .any(|dir| is_tag_match(dir, tags, metadata))
+}
+
+/// Return `true` if entity `type_name` is ignored by `tags`: either its
+/// type-wide directives (base definition or fieldless extension) carry a
+/// matching `@tag`, or every resolvable `@key` on `type_name` was declared in a
+/// definition/extension block carrying a matching `@tag`.
+#[deny(clippy::wildcard_enum_match_arm)]
+fn is_entity_tagged(
+    schema: &Schema,
+    type_name: &str,
+    tags: &[String],
+    metadata: Option<&SubgraphMetadata>,
+) -> bool {
+    if tags.is_empty() {
+        return false;
+    }
+    let key_name = metadata
+        .and_then(|m| m.spec.directive_name(FederationDirective::Key))
+        .unwrap_or("key");
+    let mut has_resolvable_key = false;
+    let mut all_resolvable_keys_tagged = true;
+    for (scope, dirs) in schema.type_directive_blocks(type_name) {
+        let block_tagged = has_any_tag(dirs, tags, metadata);
+        match scope {
+            DirectiveScope::Base | DirectiveScope::TypeExtension => {
+                if block_tagged {
+                    return true;
+                }
+            }
+            DirectiveScope::FieldExtension => {}
+        }
+        let block_has_resolvable_key = dirs
+            .iter()
+            .any(|d| d.name == key_name && d.arg_bool("resolvable") != Some(false));
+        if block_has_resolvable_key {
+            has_resolvable_key = true;
+            if !block_tagged {
+                all_resolvable_keys_tagged = false;
+            }
+        }
+    }
+    has_resolvable_key && all_resolvable_keys_tagged
 }
 
 /// Report the diagnostics Stage 3 held, except those satisfied by
@@ -1318,11 +1382,12 @@ fn is_filtered_out(
     match element {
         Required::Field { type_name, field } | Required::SubscribeField { type_name, field } => {
             schema.object_type(type_name).is_some_and(|obj| {
-                tagged(&obj.directives)
-                    || obj
-                        .fields
-                        .get(field)
-                        .is_some_and(|f| tagged(&f.directives) || req.ignores_field(obj, f))
+                has_type_wide_tag(schema, type_name, &req.ignored_tags, metadata)
+                    || obj.fields.get(field).is_some_and(|f| {
+                        tagged(&f.directives)
+                            || tagged(schema.field_extension_directives(type_name, field))
+                            || req.ignores_field(obj, f)
+                    })
             })
         }
         Required::SubscribeEvent { .. } => false,
@@ -1330,7 +1395,8 @@ fn is_filtered_out(
             .type_def(name)
             .is_some_and(|t| tagged(t.directives())),
         Required::Entity(name) => schema.type_def(name).is_some_and(|t| {
-            tagged(t.directives()) || t.as_object().is_some_and(|obj| req.ignores_entity(obj))
+            is_entity_tagged(schema, name, &req.ignored_tags, metadata)
+                || t.as_object().is_some_and(|obj| req.ignores_entity(obj))
         }),
     }
 }
