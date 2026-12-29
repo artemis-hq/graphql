@@ -368,9 +368,66 @@ pub(crate) const fn stream_batch_transition(
 }
 
 // ---------------------------------------------------------------------------
-// Explicit stream batch handoff across `wrap_execute` `.await`
+// Explicit stream batch handoff & hook reconciliation across `wrap_execute`
 // (model-checked in crates/artemis-core/spec/StreamBatchHandoff.tla)
 // ---------------------------------------------------------------------------
+
+/// Abstract ending produced by `run_stream_batch_body` before hook
+/// reconciliation, used by [`stream_batch_handoff_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamBodyEndKind {
+    /// Live async continuation (`StreamRecord` still held, `next_index`
+    /// unincremented until post-hook collection).
+    More,
+    /// Source finished cleanly without terminal failure.
+    Exhausted,
+    /// Source error or non-null item failure ended the stream; terminal errors
+    /// travel in `ExecutionResponse::errors` so hooks observe and can transform
+    /// them.
+    Failed,
+}
+
+/// Abstract shape of the final `ExecutionResponse::data` returned by
+/// `run_execute_chain` for a stream batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamResponseDataKind {
+    /// `Some(Value::List(items))` with `!items.is_empty()`.
+    ListNonEmpty,
+    /// `Some(Value::List(items))` with `items.is_empty()`.
+    ListEmpty,
+    /// `None`, `Some(Value::Null)`, or any non-list `Some(Value::_)`.
+    NonList,
+}
+
+impl StreamResponseDataKind {
+    #[inline]
+    const fn of(data: Option<&Value>) -> Self {
+        match data {
+            Some(Value::List(items)) if !items.is_empty() => Self::ListNonEmpty,
+            Some(Value::List(_)) => Self::ListEmpty,
+            _ => Self::NonList,
+        }
+    }
+}
+
+/// Whether the final `ExecutionResponse::errors` returned by
+/// `run_execute_chain` for a stream batch is empty or non-empty.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StreamResponseErrorsKind {
+    Empty,
+    NonEmpty,
+}
+
+impl StreamResponseErrorsKind {
+    #[inline]
+    const fn of(errors: &[GraphQLError]) -> Self {
+        if errors.is_empty() {
+            Self::Empty
+        } else {
+            Self::NonEmpty
+        }
+    }
+}
 
 /// Abstract lifecycle phase of [`StreamBatchHandoff`], used by
 /// [`stream_batch_handoff_transition`].
@@ -382,8 +439,15 @@ pub(crate) enum StreamBatchHandoffPhase {
     /// The base batch future took ownership of `Box<StreamRecord>` and is
     /// executing (or was cancelled/unwound before writing its completion).
     Running,
-    /// The base batch future completed and deposited `(BatchEnd, Vec<NewRecord>)`.
-    Completed,
+    /// The base batch future completed with a live async continuation
+    /// (`record.next_index` still at the batch's start) and discovered records.
+    CompletedMore,
+    /// The base batch future completed cleanly (`Exhausted`) with discovered
+    /// records.
+    CompletedExhausted,
+    /// The base batch future completed with a terminal failure (`Failed`) and
+    /// discovered records; terminal errors travel in `ExecutionResponse::errors`.
+    CompletedFailed,
     /// Post-`run_execute_chain` collection (or outer future drop) has consumed
     /// the handoff state.
     Collected,
@@ -394,11 +458,14 @@ pub(crate) enum StreamBatchHandoffPhase {
 pub(crate) enum StreamBatchHandoffEvent {
     /// Base batch future entered its first poll and takes `Box<StreamRecord>`.
     BodyStart,
-    /// `run_stream_batch_body` completed and deposits `(BatchEnd, Vec<NewRecord>)`.
-    BodyFinish,
-    /// `run_execute_chain` returned and `run_stream_batch_instrumented` collects
-    /// the batch outcome.
-    Collect,
+    /// `run_stream_batch_body` completed with the given ending kind.
+    BodyFinish(StreamBodyEndKind),
+    /// `run_execute_chain` returned and `run_stream_batch_instrumented`
+    /// reconciles the batch outcome against the final `ExecutionResponse`.
+    Collect {
+        data: StreamResponseDataKind,
+        errors: StreamResponseErrorsKind,
+    },
     /// The outer `run_stream_batch_instrumented` future was dropped before
     /// `Collect` ran.
     OuterDrop,
@@ -410,25 +477,61 @@ pub(crate) enum StreamBatchHandoffAction {
     /// Move `Box<StreamRecord>` out of `Pending` into `run_stream_batch_body`
     /// and record its [`StreamSourceKind`] in `Running`.
     TakeRecord,
-    /// Store `(BatchEnd, Vec<NewRecord>)` into `Completed`.
+    /// Store completion metadata, body ending, and discovered records into
+    /// `CompletedMore`, `CompletedExhausted`, or `CompletedFailed`.
     StoreCompletion,
-    /// `wrap_execute` short-circuited without polling the body: transition
-    /// through [`StreamBatchEvent::WrapShortCircuit`], drop the held
-    /// `StreamRecord`, and return `(BatchEnd::Exhausted, Vec::new())`.
-    CollectShortCircuited,
-    /// `wrap_execute` started polling the body and cancelled/dropped it (or
-    /// caught an unwind) before completion: the `StreamRecord` was already
-    /// dropped with the inner future; transition through
-    /// [`StreamBatchEvent::WrapCancelled`] and return
-    /// `(BatchEnd::Exhausted, Vec::new())`.
-    CollectCancelled,
-    /// Return the completed `(BatchEnd, Vec<NewRecord>)` deposited by the body.
-    CollectCompleted,
+    /// `wrap_execute` short-circuited without polling the body, returning a
+    /// non-empty list: drop `StreamRecord` via `WrapShortCircuit`, deliver
+    /// `(items, response.errors, [])`, and end `Exhausted`.
+    CollectShortCircuitedDeliver,
+    /// `wrap_execute` short-circuited with empty/non-list data and no errors:
+    /// drop `StreamRecord`, deliver no items, and end `Exhausted`.
+    CollectShortCircuitedExhausted,
+    /// `wrap_execute` short-circuited with empty/non-list data and errors:
+    /// drop `StreamRecord`, deliver no items, and end `Failed(response.errors)`.
+    CollectShortCircuitedFailed,
+    /// `wrap_execute` started polling the body and cancelled/unwound it,
+    /// returning a non-empty list: run `WrapCancelled`, deliver
+    /// `(items, response.errors, [])`, and end `Exhausted`.
+    CollectCancelledDeliver,
+    /// `wrap_execute` cancelled/unwound the running body with empty/non-list
+    /// data and no errors: deliver no items and end `Exhausted`.
+    CollectCancelledExhausted,
+    /// `wrap_execute` cancelled/unwound the running body with empty/non-list
+    /// data and errors: deliver no items and end `Failed(response.errors)`.
+    CollectCancelledFailed,
+    /// Body completed `More(record)` and final data is a non-empty list:
+    /// re-filter `records` against final `items` at `(record.path, record.next_index)`,
+    /// advance `record.next_index` by `items.len()`, deliver
+    /// `(items, response.errors, records)`, and end `More(record)`.
+    CollectMoreFilterAndAdvance,
+    /// Body completed `More(record)` and final data is `Some(Value::List([]))`
+    /// with no errors: drop unreachable `records`, keep
+    /// `record.next_index` unchanged, deliver no items, and end `More(record)`.
+    CollectMoreEmptyContinue,
+    /// Body completed `Exhausted` (or `Failed` with all errors cleared by hooks)
+    /// and final data is a non-empty list: re-filter `records` against final
+    /// `items` at `(stream_path, start_index)`, deliver
+    /// `(items, response.errors, records)`, and end `Exhausted`.
+    CollectExhaustedFilterRecords,
+    /// Body completed `Failed { failed_at }` and final data is a non-empty list
+    /// with non-empty errors: re-filter `records` against final `items`, split
+    /// `response.errors` around `failed_at`, deliver `(items, item_errors, records)`,
+    /// and end `Failed(terminal)` (or `Exhausted` if `terminal` is empty).
+    CollectFailedFilterAndSplit,
+    /// Body completed (`More` / `Exhausted` / `Failed`), final data is
+    /// empty/non-list (for `More`, `NonList`) with no errors: drop `records`
+    /// and any continuation `StreamRecord`, deliver no items, and end `Exhausted`.
+    CollectDropAndExhaust,
+    /// Body completed (`More` / `Exhausted` / `Failed`), final data is
+    /// empty/non-list with errors: drop `records` and any continuation
+    /// `StreamRecord`, deliver no items, and end `Failed(response.errors)`.
+    CollectDropAndFail,
     /// Outer future dropped: drop whatever the current state owns.
     DropOwned,
 }
 
-/// Pure 16-pair transition table for the [`StreamBatchHandoff`] state machine,
+/// Pure 66-pair transition table for the [`StreamBatchHandoff`] state machine,
 /// matching `HandoffTransition(phase, ev)` in
 /// `crates/artemis-core/spec/StreamBatchHandoff.tla`.
 /// Returns `None` for impossible `(StreamBatchHandoffPhase, StreamBatchHandoffEvent)` pairs.
@@ -440,29 +543,121 @@ pub(crate) const fn stream_batch_handoff_transition(
     use StreamBatchHandoffAction as A;
     use StreamBatchHandoffEvent as E;
     use StreamBatchHandoffPhase as P;
+    use StreamBodyEndKind as B;
+    use StreamResponseDataKind as D;
+    use StreamResponseErrorsKind as R;
 
     Some(match phase {
         P::Pending => match event {
             E::BodyStart => (P::Running, A::TakeRecord),
-            E::Collect => (P::Collected, A::CollectShortCircuited),
+            E::Collect { data, errors } => match data {
+                D::ListNonEmpty => match errors {
+                    R::Empty | R::NonEmpty => (P::Collected, A::CollectShortCircuitedDeliver),
+                },
+                D::ListEmpty | D::NonList => match errors {
+                    R::Empty => (P::Collected, A::CollectShortCircuitedExhausted),
+                    R::NonEmpty => (P::Collected, A::CollectShortCircuitedFailed),
+                },
+            },
             E::OuterDrop => (P::Collected, A::DropOwned),
-            E::BodyFinish => return None,
+            E::BodyFinish(_) => return None,
         },
         P::Running => match event {
-            E::BodyFinish => (P::Completed, A::StoreCompletion),
-            E::Collect => (P::Collected, A::CollectCancelled),
+            E::BodyFinish(kind) => match kind {
+                B::More => (P::CompletedMore, A::StoreCompletion),
+                B::Exhausted => (P::CompletedExhausted, A::StoreCompletion),
+                B::Failed => (P::CompletedFailed, A::StoreCompletion),
+            },
+            E::Collect { data, errors } => match data {
+                D::ListNonEmpty => match errors {
+                    R::Empty | R::NonEmpty => (P::Collected, A::CollectCancelledDeliver),
+                },
+                D::ListEmpty | D::NonList => match errors {
+                    R::Empty => (P::Collected, A::CollectCancelledExhausted),
+                    R::NonEmpty => (P::Collected, A::CollectCancelledFailed),
+                },
+            },
             E::OuterDrop => (P::Collected, A::DropOwned),
             E::BodyStart => return None,
         },
-        P::Completed => match event {
-            E::Collect => (P::Collected, A::CollectCompleted),
+        P::CompletedMore => match event {
+            E::Collect { data, errors } => match data {
+                D::ListNonEmpty => match errors {
+                    R::Empty | R::NonEmpty => (P::Collected, A::CollectMoreFilterAndAdvance),
+                },
+                D::ListEmpty => match errors {
+                    R::Empty => (P::Collected, A::CollectMoreEmptyContinue),
+                    R::NonEmpty => (P::Collected, A::CollectDropAndFail),
+                },
+                D::NonList => match errors {
+                    R::Empty => (P::Collected, A::CollectDropAndExhaust),
+                    R::NonEmpty => (P::Collected, A::CollectDropAndFail),
+                },
+            },
             E::OuterDrop => (P::Collected, A::DropOwned),
-            E::BodyStart | E::BodyFinish => return None,
+            E::BodyStart | E::BodyFinish(_) => return None,
+        },
+        P::CompletedExhausted => match event {
+            E::Collect { data, errors } => match data {
+                D::ListNonEmpty => match errors {
+                    R::Empty | R::NonEmpty => (P::Collected, A::CollectExhaustedFilterRecords),
+                },
+                D::ListEmpty | D::NonList => match errors {
+                    R::Empty => (P::Collected, A::CollectDropAndExhaust),
+                    R::NonEmpty => (P::Collected, A::CollectDropAndFail),
+                },
+            },
+            E::OuterDrop => (P::Collected, A::DropOwned),
+            E::BodyStart | E::BodyFinish(_) => return None,
+        },
+        P::CompletedFailed => match event {
+            E::Collect { data, errors } => match data {
+                D::ListNonEmpty => match errors {
+                    R::Empty => (P::Collected, A::CollectExhaustedFilterRecords),
+                    R::NonEmpty => (P::Collected, A::CollectFailedFilterAndSplit),
+                },
+                D::ListEmpty | D::NonList => match errors {
+                    R::Empty => (P::Collected, A::CollectDropAndExhaust),
+                    R::NonEmpty => (P::Collected, A::CollectDropAndFail),
+                },
+            },
+            E::OuterDrop => (P::Collected, A::DropOwned),
+            E::BodyStart | E::BodyFinish(_) => return None,
         },
         P::Collected => match event {
-            E::BodyStart | E::BodyFinish | E::Collect | E::OuterDrop => return None,
+            E::BodyStart | E::BodyFinish(_) | E::Collect { .. } | E::OuterDrop => return None,
         },
     })
+}
+
+/// How `run_stream_batch_body` ended before post-hook reconciliation.
+enum StreamBodyEnd<'a> {
+    /// Async stream has a live continuation; `record.next_index` stays at the
+    /// batch's start index until final delivered items are known.
+    More(Box<StreamRecord<'a>>),
+    /// Source finished cleanly without terminal failure.
+    Exhausted {
+        stream_path: Vec<PathSegment>,
+        start_index: usize,
+    },
+    /// Non-null item failure (`failed_at: Some(idx)`) or async source error
+    /// (`failed_at: None`). Terminal errors travel in `ExecutionResponse::errors`.
+    Failed {
+        stream_path: Vec<PathSegment>,
+        start_index: usize,
+        failed_at: Option<usize>,
+    },
+}
+
+impl StreamBodyEnd<'_> {
+    #[inline]
+    const fn kind(&self) -> StreamBodyEndKind {
+        match self {
+            Self::More(_) => StreamBodyEndKind::More,
+            Self::Exhausted { .. } => StreamBodyEndKind::Exhausted,
+            Self::Failed { .. } => StreamBodyEndKind::Failed,
+        }
+    }
 }
 
 /// Inner payload of [`StreamBatchHandoff`], separated so [`StreamBatchHandoff`]
@@ -470,8 +665,20 @@ pub(crate) const fn stream_batch_handoff_transition(
 enum StreamBatchHandoffState<'a> {
     Pending(Box<StreamRecord<'a>>),
     Running(StreamSourceKind),
-    Completed {
-        end: BatchEnd<'a>,
+    /// `record.path` and `record.next_index` still locate the batch's items.
+    CompletedMore {
+        record: Box<StreamRecord<'a>>,
+        records: Vec<NewRecord<'a>>,
+    },
+    CompletedExhausted {
+        stream_path: Vec<PathSegment>,
+        start_index: usize,
+        records: Vec<NewRecord<'a>>,
+    },
+    CompletedFailed {
+        stream_path: Vec<PathSegment>,
+        start_index: usize,
+        failed_at: Option<usize>,
         records: Vec<NewRecord<'a>>,
     },
     Collected,
@@ -490,7 +697,13 @@ impl<'a> StreamBatchHandoff<'a> {
         match &self.0 {
             StreamBatchHandoffState::Pending(_) => StreamBatchHandoffPhase::Pending,
             StreamBatchHandoffState::Running(_) => StreamBatchHandoffPhase::Running,
-            StreamBatchHandoffState::Completed { .. } => StreamBatchHandoffPhase::Completed,
+            StreamBatchHandoffState::CompletedMore { .. } => StreamBatchHandoffPhase::CompletedMore,
+            StreamBatchHandoffState::CompletedExhausted { .. } => {
+                StreamBatchHandoffPhase::CompletedExhausted
+            }
+            StreamBatchHandoffState::CompletedFailed { .. } => {
+                StreamBatchHandoffPhase::CompletedFailed
+            }
             StreamBatchHandoffState::Collected => StreamBatchHandoffPhase::Collected,
         }
     }
@@ -502,63 +715,302 @@ impl<'a> StreamBatchHandoff<'a> {
                 .unwrap_or_else(|| panic!("invalid stream batch handoff: {phase:?} on BodyStart"));
         debug_assert_eq!(next_phase, StreamBatchHandoffPhase::Running);
         debug_assert_eq!(action, StreamBatchHandoffAction::TakeRecord);
-        let source_kind = match &self.0 {
-            StreamBatchHandoffState::Pending(rec) => rec.source.kind(),
-            _ => unreachable!("verified Pending by stream_batch_handoff_transition"),
+        let StreamBatchHandoffState::Pending(rec) =
+            std::mem::replace(&mut self.0, StreamBatchHandoffState::Collected)
+        else {
+            unreachable!("verified Pending by stream_batch_handoff_transition");
         };
-        match std::mem::replace(&mut self.0, StreamBatchHandoffState::Running(source_kind)) {
-            StreamBatchHandoffState::Pending(rec) => rec,
-            _ => unreachable!("verified Pending by stream_batch_handoff_transition"),
-        }
+        self.0 = StreamBatchHandoffState::Running(rec.source.kind());
+        rec
     }
 
-    fn store_completion(&mut self, end: BatchEnd<'a>, records: Vec<NewRecord<'a>>) {
+    fn store_completion(&mut self, body_end: StreamBodyEnd<'a>, records: Vec<NewRecord<'a>>) {
         let phase = self.phase();
+        let kind = body_end.kind();
         let (next_phase, action) =
-            stream_batch_handoff_transition(phase, StreamBatchHandoffEvent::BodyFinish)
-                .unwrap_or_else(|| panic!("invalid stream batch handoff: {phase:?} on BodyFinish"));
-        debug_assert_eq!(next_phase, StreamBatchHandoffPhase::Completed);
+            stream_batch_handoff_transition(phase, StreamBatchHandoffEvent::BodyFinish(kind))
+                .unwrap_or_else(|| {
+                    panic!("invalid stream batch handoff: {phase:?} on BodyFinish({kind:?})")
+                });
         debug_assert_eq!(action, StreamBatchHandoffAction::StoreCompletion);
-        self.0 = StreamBatchHandoffState::Completed { end, records };
+        self.0 = match body_end {
+            StreamBodyEnd::More(record) => {
+                debug_assert_eq!(next_phase, StreamBatchHandoffPhase::CompletedMore);
+                StreamBatchHandoffState::CompletedMore { record, records }
+            }
+            StreamBodyEnd::Exhausted {
+                stream_path,
+                start_index,
+            } => {
+                debug_assert_eq!(next_phase, StreamBatchHandoffPhase::CompletedExhausted);
+                StreamBatchHandoffState::CompletedExhausted {
+                    stream_path,
+                    start_index,
+                    records,
+                }
+            }
+            StreamBodyEnd::Failed {
+                stream_path,
+                start_index,
+                failed_at,
+            } => {
+                debug_assert_eq!(next_phase, StreamBatchHandoffPhase::CompletedFailed);
+                StreamBatchHandoffState::CompletedFailed {
+                    stream_path,
+                    start_index,
+                    failed_at,
+                    records,
+                }
+            }
+        };
     }
 
-    fn collect(mut self) -> (BatchEnd<'a>, Vec<NewRecord<'a>>) {
+    #[deny(clippy::wildcard_enum_match_arm)]
+    #[allow(clippy::too_many_lines)]
+    fn collect(mut self, response: ExecutionResponse) -> StreamDone<'a> {
+        use StreamBatchHandoffAction as A;
+        use StreamBatchHandoffState as S;
+
         let phase = self.phase();
-        let (next_phase, action) =
-            stream_batch_handoff_transition(phase, StreamBatchHandoffEvent::Collect)
-                .unwrap_or_else(|| panic!("invalid stream batch handoff: {phase:?} on Collect"));
+        let data_kind = StreamResponseDataKind::of(response.data.as_ref());
+        let errors_kind = StreamResponseErrorsKind::of(&response.errors);
+        let (next_phase, action) = stream_batch_handoff_transition(
+            phase,
+            StreamBatchHandoffEvent::Collect {
+                data: data_kind,
+                errors: errors_kind,
+            },
+        )
+        .unwrap_or_else(|| {
+            panic!(
+                "invalid stream batch handoff: {phase:?} on Collect({data_kind:?}, {errors_kind:?})"
+            )
+        });
         debug_assert_eq!(next_phase, StreamBatchHandoffPhase::Collected);
-        match (
-            std::mem::replace(&mut self.0, StreamBatchHandoffState::Collected),
-            action,
-        ) {
-            (
-                StreamBatchHandoffState::Completed { end, records },
-                StreamBatchHandoffAction::CollectCompleted,
-            ) => (end, records),
-            (
-                StreamBatchHandoffState::Pending(rec),
-                StreamBatchHandoffAction::CollectShortCircuited,
-            ) => {
-                let outcome =
-                    stream_batch_transition(rec.source.kind(), StreamBatchEvent::WrapShortCircuit)
-                        .expect("WrapShortCircuit is valid for every source kind");
-                debug_assert_eq!(outcome, StreamBatchOutcome::FinishExhausted);
+
+        let ExecutionResponse {
+            data,
+            errors,
+            extensions,
+            ..
+        } = response;
+
+        let (delivered, end) = match std::mem::replace(&mut self.0, S::Collected) {
+            S::Pending(rec) => {
+                check_wrap_abort(rec.source.kind(), StreamBatchEvent::WrapShortCircuit);
                 drop(rec);
-                (BatchEnd::Exhausted, Vec::new())
+                match action {
+                    A::CollectShortCircuitedDeliver => (
+                        Some(StreamDeliveredItems {
+                            items: non_empty_items(data),
+                            errors,
+                            records: Vec::new(),
+                        }),
+                        BatchEnd::Exhausted,
+                    ),
+                    A::CollectShortCircuitedExhausted => (None, BatchEnd::Exhausted),
+                    A::CollectShortCircuitedFailed => (None, BatchEnd::Failed(errors)),
+                    A::TakeRecord
+                    | A::StoreCompletion
+                    | A::CollectCancelledDeliver
+                    | A::CollectCancelledExhausted
+                    | A::CollectCancelledFailed
+                    | A::CollectMoreFilterAndAdvance
+                    | A::CollectMoreEmptyContinue
+                    | A::CollectExhaustedFilterRecords
+                    | A::CollectFailedFilterAndSplit
+                    | A::CollectDropAndExhaust
+                    | A::CollectDropAndFail
+                    | A::DropOwned => invalid_collect(phase, action),
+                }
             }
-            (
-                StreamBatchHandoffState::Running(source_kind),
-                StreamBatchHandoffAction::CollectCancelled,
-            ) => {
-                let outcome = stream_batch_transition(source_kind, StreamBatchEvent::WrapCancelled)
-                    .expect("WrapCancelled is valid for every source kind");
-                debug_assert_eq!(outcome, StreamBatchOutcome::FinishExhausted);
-                (BatchEnd::Exhausted, Vec::new())
+            S::Running(source_kind) => {
+                check_wrap_abort(source_kind, StreamBatchEvent::WrapCancelled);
+                match action {
+                    A::CollectCancelledDeliver => (
+                        Some(StreamDeliveredItems {
+                            items: non_empty_items(data),
+                            errors,
+                            records: Vec::new(),
+                        }),
+                        BatchEnd::Exhausted,
+                    ),
+                    A::CollectCancelledExhausted => (None, BatchEnd::Exhausted),
+                    A::CollectCancelledFailed => (None, BatchEnd::Failed(errors)),
+                    A::TakeRecord
+                    | A::StoreCompletion
+                    | A::CollectShortCircuitedDeliver
+                    | A::CollectShortCircuitedExhausted
+                    | A::CollectShortCircuitedFailed
+                    | A::CollectMoreFilterAndAdvance
+                    | A::CollectMoreEmptyContinue
+                    | A::CollectExhaustedFilterRecords
+                    | A::CollectFailedFilterAndSplit
+                    | A::CollectDropAndExhaust
+                    | A::CollectDropAndFail
+                    | A::DropOwned => invalid_collect(phase, action),
+                }
             }
-            _ => unreachable!("phase and action verified by stream_batch_handoff_transition"),
+            S::CompletedMore {
+                mut record,
+                mut records,
+            } => match action {
+                A::CollectMoreFilterAndAdvance => {
+                    filter_reachable_records(
+                        &mut records,
+                        &record.path,
+                        data.as_ref(),
+                        Some(record.next_index),
+                    );
+                    let items = non_empty_items(data);
+                    record.next_index = record.next_index.saturating_add(items.len());
+                    (
+                        Some(StreamDeliveredItems {
+                            items,
+                            errors,
+                            records,
+                        }),
+                        BatchEnd::More(record),
+                    )
+                }
+                A::CollectMoreEmptyContinue => (None, BatchEnd::More(record)),
+                A::CollectDropAndExhaust => (None, BatchEnd::Exhausted),
+                A::CollectDropAndFail => (None, BatchEnd::Failed(errors)),
+                A::TakeRecord
+                | A::StoreCompletion
+                | A::CollectShortCircuitedDeliver
+                | A::CollectShortCircuitedExhausted
+                | A::CollectShortCircuitedFailed
+                | A::CollectCancelledDeliver
+                | A::CollectCancelledExhausted
+                | A::CollectCancelledFailed
+                | A::CollectExhaustedFilterRecords
+                | A::CollectFailedFilterAndSplit
+                | A::DropOwned => invalid_collect(phase, action),
+            },
+            S::CompletedExhausted {
+                stream_path,
+                start_index,
+                mut records,
+            } => match action {
+                A::CollectExhaustedFilterRecords => {
+                    filter_reachable_records(
+                        &mut records,
+                        &stream_path,
+                        data.as_ref(),
+                        Some(start_index),
+                    );
+                    (
+                        Some(StreamDeliveredItems {
+                            items: non_empty_items(data),
+                            errors,
+                            records,
+                        }),
+                        BatchEnd::Exhausted,
+                    )
+                }
+                A::CollectDropAndExhaust => (None, BatchEnd::Exhausted),
+                A::CollectDropAndFail => (None, BatchEnd::Failed(errors)),
+                A::TakeRecord
+                | A::StoreCompletion
+                | A::CollectShortCircuitedDeliver
+                | A::CollectShortCircuitedExhausted
+                | A::CollectShortCircuitedFailed
+                | A::CollectCancelledDeliver
+                | A::CollectCancelledExhausted
+                | A::CollectCancelledFailed
+                | A::CollectMoreFilterAndAdvance
+                | A::CollectMoreEmptyContinue
+                | A::CollectFailedFilterAndSplit
+                | A::DropOwned => invalid_collect(phase, action),
+            },
+            S::CompletedFailed {
+                stream_path,
+                start_index,
+                failed_at,
+                mut records,
+            } => match action {
+                A::CollectExhaustedFilterRecords => {
+                    filter_reachable_records(
+                        &mut records,
+                        &stream_path,
+                        data.as_ref(),
+                        Some(start_index),
+                    );
+                    (
+                        Some(StreamDeliveredItems {
+                            items: non_empty_items(data),
+                            errors,
+                            records,
+                        }),
+                        BatchEnd::Exhausted,
+                    )
+                }
+                A::CollectFailedFilterAndSplit => {
+                    filter_reachable_records(
+                        &mut records,
+                        &stream_path,
+                        data.as_ref(),
+                        Some(start_index),
+                    );
+                    let (item_errors, terminal) =
+                        split_terminal_errors(stream_path.len(), failed_at, errors);
+                    let end = if terminal.is_empty() {
+                        BatchEnd::Exhausted
+                    } else {
+                        BatchEnd::Failed(terminal)
+                    };
+                    (
+                        Some(StreamDeliveredItems {
+                            items: non_empty_items(data),
+                            errors: item_errors,
+                            records,
+                        }),
+                        end,
+                    )
+                }
+                A::CollectDropAndExhaust => (None, BatchEnd::Exhausted),
+                A::CollectDropAndFail => (None, BatchEnd::Failed(errors)),
+                A::TakeRecord
+                | A::StoreCompletion
+                | A::CollectShortCircuitedDeliver
+                | A::CollectShortCircuitedExhausted
+                | A::CollectShortCircuitedFailed
+                | A::CollectCancelledDeliver
+                | A::CollectCancelledExhausted
+                | A::CollectCancelledFailed
+                | A::CollectMoreFilterAndAdvance
+                | A::CollectMoreEmptyContinue
+                | A::DropOwned => invalid_collect(phase, action),
+            },
+            S::Collected => invalid_collect(phase, action),
+        };
+        StreamDone {
+            delivered,
+            extensions,
+            end,
         }
     }
+}
+
+/// Assert that aborting a `source` batch from `wrap_execute` ends the stream.
+fn check_wrap_abort(source: StreamSourceKind, event: StreamBatchEvent) {
+    let outcome = stream_batch_transition(source, event)
+        .unwrap_or_else(|| panic!("invalid stream batch transition {source:?} on {event:?}"));
+    debug_assert_eq!(outcome, StreamBatchOutcome::FinishExhausted);
+}
+
+/// Items of a response classified [`StreamResponseDataKind::ListNonEmpty`].
+fn non_empty_items(data: Option<Value>) -> NonEmptyItems {
+    let Some(Value::List(items)) = data else {
+        unreachable!("ListNonEmpty requires Value::List");
+    };
+    NonEmptyItems::new(items).expect("ListNonEmpty requires a non-empty list")
+}
+
+#[cold]
+fn invalid_collect(phase: StreamBatchHandoffPhase, action: StreamBatchHandoffAction) -> ! {
+    unreachable!("stream_batch_handoff_transition never pairs {phase:?} with {action:?}")
 }
 
 impl Drop for StreamBatchHandoff<'_> {
@@ -1915,13 +2367,156 @@ pub(crate) enum BatchEnd<'a> {
     Failed(Vec<GraphQLError>),
 }
 
+mod non_empty {
+    use crate::value::Value;
+
+    /// Stream items known to be non-empty (the field is private to this module,
+    /// so [`NonEmptyItems::new`] is the only way to build one).
+    pub(crate) struct NonEmptyItems(Vec<Value>);
+
+    impl NonEmptyItems {
+        /// `None` when `items` is empty.
+        pub(crate) fn new(items: Vec<Value>) -> Option<Self> {
+            (!items.is_empty()).then_some(Self(items))
+        }
+
+        #[allow(clippy::len_without_is_empty)]
+        pub(crate) fn len(&self) -> usize {
+            self.0.len()
+        }
+
+        pub(crate) fn into_vec(self) -> Vec<Value> {
+            self.0
+        }
+    }
+}
+use non_empty::NonEmptyItems;
+
+/// Non-empty items delivered by one stream batch, paired with their item-level
+/// errors and reachable nested incremental records.
+///
+/// Bundling these under `Option<StreamDeliveredItems>` on [`StreamDone`] makes
+/// empty-items delivery with dangling item errors or orphaned nested records
+/// unrepresentable.
+pub(crate) struct StreamDeliveredItems<'a> {
+    pub(crate) items: NonEmptyItems,
+    pub(crate) errors: Vec<GraphQLError>,
+    pub(crate) records: Vec<NewRecord<'a>>,
+}
+
 /// A finished stream item batch.
 pub(crate) struct StreamDone<'a> {
-    pub(crate) items: Vec<Value>,
-    pub(crate) errors: Vec<GraphQLError>,
+    /// Delivered items, item-level errors, and reachable nested records
+    /// (`None` when the batch delivers no items).
+    pub(crate) delivered: Option<StreamDeliveredItems<'a>>,
     pub(crate) extensions: OrderedMap<String, Value>,
     pub(crate) end: BatchEnd<'a>,
-    pub(crate) records: Vec<NewRecord<'a>>,
+}
+
+/// Split `errors` into `(item_errors, terminal_errors)` for a failed stream
+/// batch (`failed_at == None` for an async source error; `failed_at == Some(idx)`
+/// for a non-null item failure at list index `idx`).
+///
+/// When no error is located at `idx` (a hook rebuilt the errors without their
+/// paths, e.g. to mask them), errors not located at any list item are terminal
+/// instead, so the failed stream is not reported as completed successfully.
+fn split_terminal_errors(
+    depth: usize,
+    failed_at: Option<usize>,
+    errors: Vec<GraphQLError>,
+) -> (Vec<GraphQLError>, Vec<GraphQLError>) {
+    let Some(failed) = failed_at else {
+        return (Vec::new(), errors);
+    };
+    let mut item_errors = Vec::new();
+    let mut terminal = Vec::new();
+    for err in errors {
+        match err.path.get(depth) {
+            Some(PathSegment::Index(idx)) if *idx == failed => terminal.push(err),
+            _ => item_errors.push(err),
+        }
+    }
+    if terminal.is_empty() {
+        (item_errors, terminal) = item_errors
+            .into_iter()
+            .partition(|err| matches!(err.path.get(depth), Some(PathSegment::Index(_))));
+    }
+    (item_errors, terminal)
+}
+
+/// Discard errors belonging to items past `failed_at` (those items were
+/// dropped when the non-null error bubbled).
+fn filter_errors_up_to_failed(
+    depth: usize,
+    failed: usize,
+    all_errors: Vec<GraphQLError>,
+) -> Vec<GraphQLError> {
+    all_errors
+        .into_iter()
+        .filter(
+            |err| !matches!(err.path.get(depth), Some(PathSegment::Index(idx)) if *idx > failed),
+        )
+        .collect()
+}
+
+/// Raw outcome of `run_stream_batch_body` before hook reconciliation.
+struct StreamBatchBodyResult<'a> {
+    items: Vec<Value>,
+    errors: Vec<GraphQLError>,
+    body_end: StreamBodyEnd<'a>,
+    records: Vec<NewRecord<'a>>,
+}
+
+impl<'a> StreamBatchBodyResult<'a> {
+    /// Finalize an uninstrumented batch directly into [`StreamDone`].
+    fn into_stream_done(self) -> StreamDone<'a> {
+        let Self {
+            items,
+            errors,
+            body_end,
+            records,
+        } = self;
+        let (delivered, end) = if let Some(items) = NonEmptyItems::new(items) {
+            let (errors, end) = match body_end {
+                StreamBodyEnd::More(mut record) => {
+                    record.next_index = record.next_index.saturating_add(items.len());
+                    (errors, BatchEnd::More(record))
+                }
+                StreamBodyEnd::Exhausted { .. } => (errors, BatchEnd::Exhausted),
+                StreamBodyEnd::Failed {
+                    stream_path,
+                    failed_at,
+                    ..
+                } => {
+                    let (item_errors, terminal) =
+                        split_terminal_errors(stream_path.len(), failed_at, errors);
+                    (item_errors, BatchEnd::Failed(terminal))
+                }
+            };
+            (
+                Some(StreamDeliveredItems {
+                    items,
+                    errors,
+                    records,
+                }),
+                end,
+            )
+        } else {
+            let end = match body_end {
+                StreamBodyEnd::More(record) if errors.is_empty() => BatchEnd::More(record),
+                StreamBodyEnd::Exhausted { .. } if errors.is_empty() => BatchEnd::Exhausted,
+                StreamBodyEnd::More(_)
+                | StreamBodyEnd::Exhausted { .. }
+                | StreamBodyEnd::Failed { .. } => BatchEnd::Failed(errors),
+            };
+            (None, end)
+        };
+        StreamDone {
+            delivered,
+            extensions: OrderedMap::new(),
+            end,
+        }
+    }
 }
 
 /// Result of extracting one batch from a [`StreamSource`], shared between
@@ -2017,41 +2612,58 @@ fn finish_stream_batch<'a>(
     let (errors, terminal) = if let Some(failed) = failed_at {
         // Errors of the failed item end the stream; errors of earlier items
         // go with them; later items were dropped.
-        let depth = record.path.len();
-        let mut errors = Vec::new();
-        let mut terminal = Vec::new();
-        for err in all_errors {
-            match err.path.get(depth) {
-                Some(PathSegment::Index(idx)) if *idx == failed => terminal.push(err),
-                Some(PathSegment::Index(idx)) if *idx > failed => {}
-                _ => errors.push(err),
-            }
-        }
-        (errors, terminal)
+        let filtered = filter_errors_up_to_failed(record.path.len(), failed, all_errors);
+        split_terminal_errors(record.path.len(), Some(failed), filtered)
     } else {
         (all_errors, Vec::new())
     };
 
-    let end = match outcome {
-        StreamBatchOutcome::ContinueAsync => {
-            let stream = next_stream.expect("ContinueAsync requires live async ItemStream");
-            record.next_index += items.len();
-            record.source = StreamSource::Async(stream);
-            BatchEnd::More(record)
-        }
-        StreamBatchOutcome::FinishExhausted => BatchEnd::Exhausted,
-        StreamBatchOutcome::FinishFailed => BatchEnd::Failed(terminal),
-        StreamBatchOutcome::HandoffToAsync => {
-            unreachable!("HandoffToAsync is handled before item completion")
-        }
+    let (delivered, end) = if let Some(items) = NonEmptyItems::new(items) {
+        let end = match outcome {
+            StreamBatchOutcome::ContinueAsync => {
+                let stream = next_stream.expect("ContinueAsync requires live async ItemStream");
+                record.next_index = record.next_index.saturating_add(items.len());
+                record.source = StreamSource::Async(stream);
+                BatchEnd::More(record)
+            }
+            StreamBatchOutcome::FinishExhausted => BatchEnd::Exhausted,
+            StreamBatchOutcome::FinishFailed => BatchEnd::Failed(terminal),
+            StreamBatchOutcome::HandoffToAsync => {
+                unreachable!("HandoffToAsync is handled before item completion")
+            }
+        };
+        (
+            Some(StreamDeliveredItems {
+                items,
+                errors,
+                records,
+            }),
+            end,
+        )
+    } else {
+        let mut errors = errors;
+        errors.extend(terminal);
+        let end = match outcome {
+            StreamBatchOutcome::ContinueAsync if errors.is_empty() => {
+                let stream = next_stream.expect("ContinueAsync requires live async ItemStream");
+                record.source = StreamSource::Async(stream);
+                BatchEnd::More(record)
+            }
+            StreamBatchOutcome::FinishExhausted if errors.is_empty() => BatchEnd::Exhausted,
+            StreamBatchOutcome::ContinueAsync
+            | StreamBatchOutcome::FinishExhausted
+            | StreamBatchOutcome::FinishFailed => BatchEnd::Failed(errors),
+            StreamBatchOutcome::HandoffToAsync => {
+                unreachable!("HandoffToAsync is handled before item completion")
+            }
+        };
+        (None, end)
     };
 
     StreamDone {
-        items,
-        errors,
+        delivered,
         extensions: OrderedMap::new(),
         end,
-        records,
     }
 }
 
@@ -2122,11 +2734,9 @@ pub(crate) fn start_stream_batch<'a>(
                     .expect("Async + AsyncExhausted is valid");
             debug_assert_eq!(outcome, StreamBatchOutcome::FinishExhausted);
             return StepResult::Ready(UnitOutcome::Committed(StreamDone {
-                items: Vec::new(),
-                errors: Vec::new(),
+                delivered: None,
                 extensions: OrderedMap::new(),
                 end: BatchEnd::Exhausted,
-                records: Vec::new(),
             }));
         }
         BatchPull::SourceError(err) => {
@@ -2141,11 +2751,9 @@ pub(crate) fn start_stream_batch<'a>(
                 .map(|src| SourceLocation::from_span(src, record.nodes[0].span));
             let err = err.into_graphql_error(loc, std::mem::take(&mut record.path));
             return StepResult::Ready(UnitOutcome::Committed(StreamDone {
-                items: Vec::new(),
-                errors: Vec::new(),
+                delivered: None,
                 extensions: OrderedMap::new(),
                 end: BatchEnd::Failed(vec![err]),
-                records: Vec::new(),
             }));
         }
         BatchPull::Items {
@@ -2270,11 +2878,9 @@ async fn run_stream_batch_compiled_uninstrumented<'a>(
                     .expect("Async + AsyncExhausted is valid");
             debug_assert_eq!(outcome, StreamBatchOutcome::FinishExhausted);
             return UnitOutcome::Committed(StreamDone {
-                items: Vec::new(),
-                errors: Vec::new(),
+                delivered: None,
                 extensions: OrderedMap::new(),
                 end: BatchEnd::Exhausted,
-                records: Vec::new(),
             });
         }
         BatchPull::SourceError(err) => {
@@ -2289,11 +2895,9 @@ async fn run_stream_batch_compiled_uninstrumented<'a>(
                 .map(|src| SourceLocation::from_span(src, record.nodes[0].span));
             let err = err.into_graphql_error(loc, std::mem::take(&mut record.path));
             return UnitOutcome::Committed(StreamDone {
-                items: Vec::new(),
-                errors: Vec::new(),
+                delivered: None,
                 extensions: OrderedMap::new(),
                 end: BatchEnd::Failed(vec![err]),
-                records: Vec::new(),
             });
         }
         BatchPull::Items {
@@ -2382,11 +2986,11 @@ async fn run_stream_batch_uninstrumented<'a>(
         return UnitOutcome::TimedOut;
     }
     let unit = Unit::new(op);
-    let done = run_stream_batch_body(unit, record).await;
+    let body = run_stream_batch_body(unit, record).await;
     if op.abort_if_cancelled() {
         return UnitOutcome::TimedOut;
     }
-    UnitOutcome::Committed(done)
+    UnitOutcome::Committed(body.into_stream_done())
 }
 
 /// Execute the next batch of a stream with `EXECUTE` instrumentation hooks.
@@ -2413,12 +3017,18 @@ async fn run_stream_batch_instrumented<'a>(
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .take_record();
-            let done = run_stream_batch_body(unit, rec).await;
+            let body = run_stream_batch_body(unit, rec).await;
+            let data =
+                if body.items.is_empty() && matches!(body.body_end, StreamBodyEnd::Failed { .. }) {
+                    None
+                } else {
+                    Some(Value::List(body.items))
+                };
             handoff_ref
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .store_completion(done.end, done.records);
-            ExecutionResponse::new(Some(Value::List(done.items)), done.errors)
+                .store_completion(body.body_end, body.records);
+            ExecutionResponse::new(data, body.errors)
         },
     )
     .await;
@@ -2426,34 +3036,26 @@ async fn run_stream_batch_instrumented<'a>(
         ExecuteOutcome::Committed(resp) => resp,
         ExecuteOutcome::TimedOut => return UnitOutcome::TimedOut,
     };
-    let items = match response.data {
-        Some(Value::List(items)) => items,
-        _ => Vec::new(),
-    };
-    let (end, records) = handoff
+    let done = handoff
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .collect();
-    UnitOutcome::Committed(StreamDone {
-        items,
-        errors: response.errors,
-        extensions: response.extensions,
-        end,
-        records,
-    })
+        .collect(response);
+    UnitOutcome::Committed(done)
 }
 
 #[allow(clippy::too_many_lines)]
 async fn run_stream_batch_body<'a>(
     unit: Unit<'a>,
     mut record: Box<StreamRecord<'a>>,
-) -> StreamDone<'a> {
+) -> StreamBatchBodyResult<'a> {
     if unit.ctx.is_cancelled() {
-        return StreamDone {
+        return StreamBatchBodyResult {
             items: Vec::new(),
             errors: Vec::new(),
-            extensions: OrderedMap::new(),
-            end: BatchEnd::Exhausted,
+            body_end: StreamBodyEnd::Exhausted {
+                start_index: record.next_index,
+                stream_path: record.path,
+            },
             records: Vec::new(),
         };
     }
@@ -2473,11 +3075,13 @@ async fn run_stream_batch_body<'a>(
                 stream_batch_transition(StreamSourceKind::Async, StreamBatchEvent::AsyncExhausted)
                     .expect("Async + AsyncExhausted is valid");
             debug_assert_eq!(outcome, StreamBatchOutcome::FinishExhausted);
-            return StreamDone {
+            return StreamBatchBodyResult {
                 items: Vec::new(),
                 errors: Vec::new(),
-                extensions: OrderedMap::new(),
-                end: BatchEnd::Exhausted,
+                body_end: StreamBodyEnd::Exhausted {
+                    start_index: record.next_index,
+                    stream_path: record.path,
+                },
                 records: Vec::new(),
             };
         }
@@ -2488,12 +3092,17 @@ async fn run_stream_batch_body<'a>(
             )
             .expect("Async + AsyncSourceError is valid");
             debug_assert_eq!(outcome, StreamBatchOutcome::FinishFailed);
-            let err = unit.located(err, record.nodes[0], std::mem::take(&mut record.path));
-            return StreamDone {
+            let start_index = record.next_index;
+            let stream_path = record.path.clone();
+            let err = unit.located(err, record.nodes[0], record.path);
+            return StreamBatchBodyResult {
                 items: Vec::new(),
-                errors: Vec::new(),
-                extensions: OrderedMap::new(),
-                end: BatchEnd::Failed(vec![err]),
+                errors: vec![err],
+                body_end: StreamBodyEnd::Failed {
+                    stream_path,
+                    start_index,
+                    failed_at: None,
+                },
                 records: Vec::new(),
             };
         }
@@ -2505,11 +3114,13 @@ async fn run_stream_batch_body<'a>(
         } => (source_kind, raw, item_locals, next_stream),
     };
     if unit.ctx.is_cancelled() {
-        return StreamDone {
+        return StreamBatchBodyResult {
             items: Vec::new(),
             errors: Vec::new(),
-            extensions: OrderedMap::new(),
-            end: BatchEnd::Exhausted,
+            body_end: StreamBodyEnd::Exhausted {
+                start_index: record.next_index,
+                stream_path: record.path,
+            },
             records: Vec::new(),
         };
     }
@@ -2614,15 +3225,53 @@ async fn run_stream_batch_body<'a>(
         unreachable!("built as a list")
     };
 
-    finish_stream_batch(
-        record,
-        source_kind,
-        next_stream,
+    let event = match source_kind {
+        StreamSourceKind::Async => StreamBatchEvent::AsyncItem {
+            item_failed: failed_at.is_some(),
+        },
+        StreamSourceKind::Empty | StreamSourceKind::Sync | StreamSourceKind::SyncScoped => {
+            StreamBatchEvent::SyncItems {
+                item_failed: failed_at.is_some(),
+            }
+        }
+    };
+    let outcome = stream_batch_transition(source_kind, event)
+        .unwrap_or_else(|| panic!("invalid stream batch transition {source_kind:?} on {event:?}"));
+
+    let errors = if let Some(failed) = failed_at {
+        filter_errors_up_to_failed(record.path.len(), failed, all_errors)
+    } else {
+        all_errors
+    };
+
+    let body_end = match outcome {
+        StreamBatchOutcome::ContinueAsync => {
+            let stream = next_stream.expect("ContinueAsync requires live async ItemStream");
+            // Keep `record.next_index == start` until post-hook collection knows
+            // the final delivered item count.
+            record.source = StreamSource::Async(stream);
+            StreamBodyEnd::More(record)
+        }
+        StreamBatchOutcome::FinishExhausted => StreamBodyEnd::Exhausted {
+            stream_path: record.path,
+            start_index: start,
+        },
+        StreamBatchOutcome::FinishFailed => StreamBodyEnd::Failed {
+            stream_path: record.path,
+            start_index: start,
+            failed_at,
+        },
+        StreamBatchOutcome::HandoffToAsync => {
+            unreachable!("HandoffToAsync is handled before item completion")
+        }
+    };
+
+    StreamBatchBodyResult {
         items,
-        failed_at,
-        all_errors,
+        errors,
+        body_end,
         records,
-    )
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -4130,5 +4779,187 @@ mod tests {
         let real = LocalContextTree::scoped(LocalContextUpdate::extend(7u32));
         let locals_real = canonicalize_single_item_local(Some(Box::new(real)));
         assert!(matches!(locals_real.as_deref(), Some([Some(_)])));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn stream_batch_handoff_transition_agrees_with_spec_on_every_pair() {
+        use StreamBatchHandoffAction as A;
+        use StreamBatchHandoffEvent as E;
+        use StreamBatchHandoffPhase as P;
+        use StreamBodyEndKind as B;
+        use StreamResponseDataKind as D;
+        use StreamResponseErrorsKind as R;
+
+        let phases = [
+            P::Pending,
+            P::Running,
+            P::CompletedMore,
+            P::CompletedExhausted,
+            P::CompletedFailed,
+            P::Collected,
+        ];
+        let events = [
+            E::BodyStart,
+            E::BodyFinish(B::More),
+            E::BodyFinish(B::Exhausted),
+            E::BodyFinish(B::Failed),
+            E::Collect {
+                data: D::ListNonEmpty,
+                errors: R::Empty,
+            },
+            E::Collect {
+                data: D::ListNonEmpty,
+                errors: R::NonEmpty,
+            },
+            E::Collect {
+                data: D::ListEmpty,
+                errors: R::Empty,
+            },
+            E::Collect {
+                data: D::ListEmpty,
+                errors: R::NonEmpty,
+            },
+            E::Collect {
+                data: D::NonList,
+                errors: R::Empty,
+            },
+            E::Collect {
+                data: D::NonList,
+                errors: R::NonEmpty,
+            },
+            E::OuterDrop,
+        ];
+
+        assert_eq!(phases.len() * events.len(), 66);
+
+        for phase in phases {
+            for event in events {
+                let expected = match (phase, event) {
+                    (P::Pending, E::BodyStart) => Some((P::Running, A::TakeRecord)),
+                    (
+                        P::Pending,
+                        E::Collect {
+                            data: D::ListNonEmpty,
+                            ..
+                        },
+                    ) => Some((P::Collected, A::CollectShortCircuitedDeliver)),
+                    (
+                        P::Pending,
+                        E::Collect {
+                            data: D::ListEmpty | D::NonList,
+                            errors: R::Empty,
+                        },
+                    ) => Some((P::Collected, A::CollectShortCircuitedExhausted)),
+                    (
+                        P::Pending,
+                        E::Collect {
+                            data: D::ListEmpty | D::NonList,
+                            errors: R::NonEmpty,
+                        },
+                    ) => Some((P::Collected, A::CollectShortCircuitedFailed)),
+                    (P::Running, E::BodyFinish(B::More)) => {
+                        Some((P::CompletedMore, A::StoreCompletion))
+                    }
+                    (P::Running, E::BodyFinish(B::Exhausted)) => {
+                        Some((P::CompletedExhausted, A::StoreCompletion))
+                    }
+                    (P::Running, E::BodyFinish(B::Failed)) => {
+                        Some((P::CompletedFailed, A::StoreCompletion))
+                    }
+                    (
+                        P::Running,
+                        E::Collect {
+                            data: D::ListNonEmpty,
+                            ..
+                        },
+                    ) => Some((P::Collected, A::CollectCancelledDeliver)),
+                    (
+                        P::Running,
+                        E::Collect {
+                            data: D::ListEmpty | D::NonList,
+                            errors: R::Empty,
+                        },
+                    ) => Some((P::Collected, A::CollectCancelledExhausted)),
+                    (
+                        P::Running,
+                        E::Collect {
+                            data: D::ListEmpty | D::NonList,
+                            errors: R::NonEmpty,
+                        },
+                    ) => Some((P::Collected, A::CollectCancelledFailed)),
+                    (
+                        P::CompletedMore,
+                        E::Collect {
+                            data: D::ListNonEmpty,
+                            ..
+                        },
+                    ) => Some((P::Collected, A::CollectMoreFilterAndAdvance)),
+                    (
+                        P::CompletedMore,
+                        E::Collect {
+                            data: D::ListEmpty,
+                            errors: R::Empty,
+                        },
+                    ) => Some((P::Collected, A::CollectMoreEmptyContinue)),
+                    (
+                        P::CompletedExhausted,
+                        E::Collect {
+                            data: D::ListNonEmpty,
+                            ..
+                        },
+                    )
+                    | (
+                        P::CompletedFailed,
+                        E::Collect {
+                            data: D::ListNonEmpty,
+                            errors: R::Empty,
+                        },
+                    ) => Some((P::Collected, A::CollectExhaustedFilterRecords)),
+                    (
+                        P::CompletedFailed,
+                        E::Collect {
+                            data: D::ListNonEmpty,
+                            errors: R::NonEmpty,
+                        },
+                    ) => Some((P::Collected, A::CollectFailedFilterAndSplit)),
+                    (
+                        P::CompletedMore,
+                        E::Collect {
+                            data: D::NonList,
+                            errors: R::Empty,
+                        },
+                    )
+                    | (
+                        P::CompletedExhausted | P::CompletedFailed,
+                        E::Collect {
+                            data: D::ListEmpty | D::NonList,
+                            errors: R::Empty,
+                        },
+                    ) => Some((P::Collected, A::CollectDropAndExhaust)),
+                    (
+                        P::CompletedMore | P::CompletedExhausted | P::CompletedFailed,
+                        E::Collect {
+                            data: D::ListEmpty | D::NonList,
+                            errors: R::NonEmpty,
+                        },
+                    ) => Some((P::Collected, A::CollectDropAndFail)),
+                    (
+                        P::Pending
+                        | P::Running
+                        | P::CompletedMore
+                        | P::CompletedExhausted
+                        | P::CompletedFailed,
+                        E::OuterDrop,
+                    ) => Some((P::Collected, A::DropOwned)),
+                    _ => None,
+                };
+                assert_eq!(
+                    stream_batch_handoff_transition(phase, event),
+                    expected,
+                    "mismatch on ({phase:?}, {event:?})"
+                );
+            }
+        }
     }
 }

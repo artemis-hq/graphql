@@ -41,8 +41,8 @@ use crate::dispatch::{BatchDispatcher, ChainedDispatch, DispatchDriver};
 use crate::error::{GraphQLError, PathSegment};
 use crate::executor::{ExecutionResponse, StepResult};
 use crate::incremental::exec::{
-    BatchEnd, GroupDone, GroupRecord, NewRecord, OpCtx, StreamDone, StreamRecord, UnitOutcome,
-    run_initial, start_group_step, start_stream_batch,
+    BatchEnd, GroupDone, GroupRecord, NewRecord, OpCtx, StreamDeliveredItems, StreamDone,
+    StreamRecord, UnitOutcome, run_initial, start_group_step, start_stream_batch,
 };
 use crate::incremental::lifecycle::{
     PublishCommitAction, PublishCommitEvent, PublishCommitPhase, PublisherEvent, PublisherPhase,
@@ -870,18 +870,22 @@ impl<'a> Graph<'a> {
             return;
         };
         let StreamDone {
-            items,
-            errors,
+            delivered,
             extensions,
             end,
-            records,
         } = done;
         self.payload.extend_extensions(extensions);
-        if !items.is_empty() {
-            self.payload.deliver_items(id.clone(), items, errors);
-        }
-        if !records.is_empty() {
-            self.add_records(records, Owner::Delivered);
+        if let Some(StreamDeliveredItems {
+            items,
+            errors,
+            records,
+        }) = delivered
+        {
+            self.payload
+                .deliver_items(id.clone(), items.into_vec(), errors);
+            if !records.is_empty() {
+                self.add_records(records, Owner::Delivered);
+            }
         }
         match end {
             BatchEnd::More(record) => {

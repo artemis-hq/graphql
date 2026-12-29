@@ -366,23 +366,40 @@ This directory holds TLA+ specifications for the explicit state machines in
   probes reached. Regression tests live in `incremental::exec::tests` and
   `tests/local_context/stream.rs`.
 - [`StreamBatchHandoff.tla`](StreamBatchHandoff.tla) models the single-owner
-  handoff of `Box<StreamRecord>` and `(BatchEnd, Vec<NewRecord>)` across
+  handoff of `Box<StreamRecord>` and hook/response reconciliation across
   `run_execute_chain(...).await` in `run_stream_batch_instrumented`
-  (`src/incremental/exec.rs`). `HandoffTransition(p, ev)` is the exact 16-pair
-  transition table of `stream_batch_handoff_transition`.
+  (`src/incremental/exec.rs`) and `Graph::stream_done`
+  (`src/incremental/publisher.rs`). `HandoffTransition(p, ev)` is the exact
+  66-pair transition table of `stream_batch_handoff_transition`, pinned by
+  `incremental::exec::tests::stream_batch_handoff_transition_agrees_with_spec_on_every_pair`.
   A single `Mutex<StreamBatchHandoff>` (`Pending(Box<StreamRecord>) |
-  Running(StreamSourceKind) | Completed { end, records } | Collected`, with
-  `Drop` driving `OuterDrop`) replaces the two separate `record_in` / `out_slot`
-  mutexes, making `(Some(record), Some(output))` unrepresentable and handling
-  mid-flight cancellation / caught unwinds explicitly via
-  `StreamBatchEvent::WrapCancelled`. It checks transition validity
-  (`NoInvalidHandoffTransition`, `NoInvalidBatchTransition`), variant/payload
-  alignment (`VariantPayloadMatchesPhase`), single-owner `StreamRecord` /
-  `ItemStream` discipline across every `.await` and drop point
-  (`RecordOwnershipExact`), preservation of completed `(end, records)`
-  (`CompletedPreservesEndAndRecords`), and clean exhaustion on abort
-  (`AbortedEndsExhausted`). 106 distinct states, depth 5, all 12 probes reached.
-  Regression tests live in `tests/incremental/states.rs`.
+  Running(StreamSourceKind) | CompletedMore { record, records } |
+  CompletedExhausted { stream_path, start_index, records } |
+  CompletedFailed { stream_path, start_index, failed_at, records } | Collected`,
+  with `Drop` driving `OuterDrop`) passes all non-dropped batch errors
+  (including terminal `AsyncSourceError` and non-null item failures) through
+  `ExecutionResponse::errors`, defers `record.next_index` advancement and
+  `filter_reachable_records` re-filtering until post-hook `collect(response)`,
+  and bundles delivered items, item errors, and reachable nested records into
+  `StreamDone::delivered: Option<StreamDeliveredItems>` (whose `items` are
+  `NonEmptyItems`) so empty-items delivery
+  with dangling item errors or orphaned nested records is unrepresentable. It
+  checks transition validity (`NoInvalidHandoffTransition`,
+  `NoInvalidBatchTransition`), variant/payload alignment
+  (`VariantPayloadMatchesPhase`), single-owner outer `StreamRecord` and nested
+  `ItemStream` discipline (`RecordOwnershipExact`,
+  `StreamDroppedWhenUnreachableOrAborted`), container-typed nested record
+  reachability (`AllDeliveredRecordsReachable`, `DeliveredBundleConsistent`),
+  zero dropped errors when `items` is empty (`NoDroppedErrors`), hook
+  visibility of terminal batch errors (`HooksSeeTerminalErrors`), no failed body
+  reported as a clean completion when hooks mask errors without paths
+  (`MaskedFailureStillFails`), exact
+  continuation `next_index` alignment (`NextIndexMatchesDelivered`), stream
+  termination on non-list data (`NonListDataNeverContinues`), preservation of
+  unmodified body outcomes (`UnmodifiedBodyPreservesOutcome`), and clean abort
+  handling (`AbortedDeliversNoRecordsAndDropsSource`). 13,926 distinct states,
+  depth 6, all 20 probes reached. Regression tests live in
+  `tests/incremental/states.rs`.
 
 - [`IncrementalExecuteHandoff.tla`](IncrementalExecuteHandoff.tla) models the
   single-owner handoff of `Vec<NewRecord>` and response/data reconciliation
@@ -776,13 +793,16 @@ code or in the model.
   `src/incremental/exec.rs` (or `Graph::stream_done` in
   `src/incremental/publisher.rs`) change (rerun `StreamLocal.tla`,
   and `tests/local_context/stream.rs`).
-- `StreamBatchHandoffPhase`, `StreamBatchHandoffEvent`,
+- `StreamBodyEndKind`, `StreamResponseDataKind`, `StreamResponseErrorsKind`,
+  `StreamBatchHandoffPhase`, `StreamBatchHandoffEvent`,
   `StreamBatchHandoffAction`, `stream_batch_handoff_transition`,
-  `StreamBatchHandoff`, or `run_stream_batch_instrumented` in
-  `src/incremental/exec.rs` (or `run_execute_chain` / `NextExecute::run` in
-  `src/instrumentation/`) change (rerun `StreamBatchHandoff.tla`,
-  `StreamLocal.tla`,
-  and `tests/incremental/states.rs`).
+  `StreamBatchHandoff`, `StreamDeliveredItems`, `StreamDone`,
+  `split_terminal_errors`, `run_stream_batch_body`, or
+  `run_stream_batch_instrumented` in `src/incremental/exec.rs`,
+  `Graph::stream_done` in `src/incremental/publisher.rs`, or
+  `run_execute_chain` / `NextExecute::run` in `src/instrumentation/` change
+  (rerun `StreamBatchHandoff.tla`, `StreamLocal.tla`, and
+  `tests/incremental/states.rs`).
 - `ExecuteUnitKind`, `ExecuteHandoffPhase`, `ExecuteResponseDataKind`,
   `ExecuteHandoffEvent`, `ExecuteHandoffAction`, `execute_handoff_transition`,
   `IncrementalExecuteHandoff`, `filter_reachable_records`, `record_reachable`,
@@ -983,14 +1003,17 @@ code or in the model.
   `force_general` are covered by `tests/local_context/stream.rs`.
 - `StreamBatchHandoff.tla` models one instrumented stream batch execution
   across `run_execute_chain` for all four `StreamSourceKind`s (`Empty`, `Sync`,
-  `SyncScoped`, `Async`) and abstracts `run_stream_batch_body`'s internal
-  suspension points (async `ItemStream` and async child resolvers) into a
-  single suspendable `BodyPending` step and `done.records` into a boolean
-  presence flag; it assumes `NextExecute::run` invokes the base closure at most
-  once (enforced by Rust ownership via `NextExecute::run(self, ...)` and
-  `FnExecuteBase(Option<F>)`), while multi-batch publisher handling and
-  execute-hook close pairing are covered by `Publisher.tla`, `HookClose.tla`,
-  and `tests/incremental/states.rs`.
+  `SyncScoped`, `Async`), nine representative `ExecutionResponse.data` shapes
+  (non-list, empty list, pruned/wrong-typed nested fields, and extended item
+  count), two nested record kinds (`SubObj`, `SubStream`), and three error kinds
+  (`Item`, `Term`, `Unloc`), abstracting `run_stream_batch_body`'s internal suspension
+  points into a single suspendable `BodyPending` step; it assumes
+  `NextExecute::run` invokes the base closure at most once (enforced by Rust
+  ownership via `NextExecute::run(self, ...)` and `FnExecuteBase(Option<F>)`),
+  while multi-batch publisher handling, timed commit/cancellation, and
+  execute-hook close pairing are covered by `Publisher.tla`,
+  `TimedIncrementalCommit.tla`, `HookClose.tla`, and
+  `tests/incremental/states.rs`.
 - `IncrementalExecuteHandoff.tla` models one instrumented `run_initial` or
   `run_group_instrumented` unit across `run_execute_chain` with three
   representative record kinds (`RootObj`, `SubObj`, `SubStream`) and eight
