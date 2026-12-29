@@ -5,6 +5,7 @@ use std::future::Future;
 use std::ops::Deref;
 use std::sync::Arc;
 
+use crate::dispatch::BatchDispatcher;
 use crate::executor::{
     ExecuteOutcome, ExecutionRequest, ExecutionResponse, OperationEnv, ParsedDoc,
     PreparedOperation, TimedExecuteTracker, ValueInput, execute_operation_body_outcome,
@@ -12,11 +13,13 @@ use crate::executor::{
 };
 use crate::incremental::{Analysis, StreamTimeout, response_stream};
 use crate::instrumentation::{
-    ExecutionId, InstrumentationPhases, PhaseMasks, RequestHooks, RequestOutcome, RequestStates,
-    resolved_operation_name, start_request_mut,
+    ExecutionId, InstrumentationPhases, OwnedRequestHooks, PhaseMasks, RequestHookHandoff,
+    RequestHooks, RequestOutcome, RequestStates, resolved_operation_name, start_request_mut,
 };
+use crate::local_context::LocalContext;
 use crate::map::OrderedMap;
-use crate::subscription::ResponseStream;
+use crate::resolver::ResolverRegistry;
+use crate::subscription::{EventScope, ResponseStream};
 use crate::timeout::{
     CancelGuard, CancelHandoff, TimeoutBudget, TimeoutFuture, Timer, request_timeout_response,
 };
@@ -95,14 +98,6 @@ pub(crate) struct StartedRequest {
 }
 
 impl StartedRequest {
-    pub(crate) const fn active_started(&self) -> usize {
-        if self.has_active_request {
-            self.started
-        } else {
-            0
-        }
-    }
-
     pub(crate) fn hooks<'a>(
         &'a self,
         schema: &'a Schema,
@@ -120,6 +115,52 @@ impl StartedRequest {
             )
         })
     }
+}
+
+/// Non-hook fields of [`ExecutionRequest`] separated during atomic handoff to
+/// [`OwnedRequestHooks`] so that none of their user-controlled `Drop` impls
+/// (such as `Value::Typed`, `Arc<dyn Timer>`, `Arc<dyn EventScope>`, or
+/// `Arc<dyn BatchDispatcher>`) execute before [`OwnedRequestHooks`] is armed.
+pub(crate) struct RequestHandoffParts {
+    pub(crate) query: String,
+    pub(crate) operation_name: Option<String>,
+    pub(crate) root_value: Value,
+    pub(crate) raw_variables: OrderedMap<String, Value>,
+    pub(crate) local_context: LocalContext,
+    pub(crate) resolvers: Option<Arc<ResolverRegistry>>,
+    pub(crate) dispatcher: Option<Arc<dyn BatchDispatcher>>,
+    pub(crate) event_scope: Option<Arc<dyn EventScope>>,
+    pub(crate) timer: Option<Arc<dyn Timer>>,
+}
+
+/// Atomically transfer ownership from a disarmed [`RequestHookHandoff`] into
+/// an armed [`OwnedRequestHooks`] (`HookOwnerPhase::SetupGuard` ->
+/// `HookOwnerPhase::OwnedGuard` in `spec/HookClose.tla`).
+///
+/// Destructures every field of [`ExecutionRequest`] exhaustively (no `..`) so
+/// zero user-controlled `Drop` impls run before `OwnedRequestHooks` is live on
+/// the stack and `request` has no remaining drop glue at the caller's scope
+/// exit.
+pub(crate) fn handoff_to_owned_hooks<S: Deref<Target = Schema>>(
+    schema: S,
+    request: ExecutionRequest,
+    states: RequestStates,
+    request_mask: u64,
+    handoff: RequestHookHandoff,
+) -> (OwnedRequestHooks<S>, RequestHandoffParts) {
+    let (data, extensions, owned_instrumentations, parts, document_id) =
+        request.into_handoff_parts();
+    let owned_hooks = OwnedRequestHooks::from_handoff(
+        schema,
+        data,
+        extensions,
+        owned_instrumentations,
+        states,
+        request_mask,
+        handoff,
+    );
+    drop(document_id);
+    (owned_hooks, parts)
 }
 
 /// Outcome of running `on_request_start` for a streaming request.
@@ -149,7 +190,20 @@ pub(crate) fn start_stream_request<'s>(
         0
     };
     let effective_masks = if has_request {
-        masks.filter_by_states(request.effective_instrumentations(), &states)
+        // Guard `filter_by_states` with `RequestHooks` because >64
+        // instrumentations re-query `Instrumentation::phases()`.
+        let guard = RequestHooks::new(
+            schema,
+            &request.data,
+            &request.extensions,
+            request.effective_instrumentations(),
+            &states,
+            masks.request,
+            started,
+        );
+        let filtered = masks.filter_by_states(request.effective_instrumentations(), &states);
+        let _handoff = guard.into_handoff();
+        filtered
     } else {
         masks
     };
@@ -308,7 +362,8 @@ pub(crate) async fn execute_single_instrumented_outcome(
 }
 
 /// Build an incremental [`ResponseStream`] from a prepared incremental branch
-/// and optional [`StreamTimeoutHandoff`].
+/// and optional [`StreamTimeoutHandoff`], keeping [`OwnedRequestHooks`] armed
+/// across every unused-field drop and timeout handoff.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn finish_incremental_stream<'s, S>(
     schema: S,
@@ -319,14 +374,73 @@ pub(crate) fn finish_incremental_stream<'s, S>(
     analysis: Analysis,
     states: RequestStates,
     masks: PhaseMasks,
-    started: usize,
+    handoff: RequestHookHandoff,
     timeout_handoff: Option<StreamTimeoutHandoff>,
 ) -> ResponseStream<'s>
 where
     S: Deref<Target = Schema> + Send + Sync + 's,
 {
+    let (owned_hooks, parts) =
+        handoff_to_owned_hooks(schema, request, states, masks.request, handoff);
+    finish_incremental_stream_from_parts(
+        owned_hooks,
+        parts,
+        document,
+        index,
+        variables,
+        analysis,
+        masks,
+        timeout_handoff,
+    )
+}
+
+/// Build an incremental [`ResponseStream`] after [`handoff_to_owned_hooks`]
+/// has already armed [`OwnedRequestHooks`].
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn finish_incremental_stream_from_parts<'s, S>(
+    owned_hooks: OwnedRequestHooks<S>,
+    parts: RequestHandoffParts,
+    document: ParsedDoc,
+    index: usize,
+    variables: OrderedMap<String, Value>,
+    analysis: Analysis,
+    masks: PhaseMasks,
+    timeout_handoff: Option<StreamTimeoutHandoff>,
+) -> ResponseStream<'s>
+where
+    S: Deref<Target = Schema> + Send + Sync + 's,
+{
+    let RequestHandoffParts {
+        query,
+        operation_name,
+        root_value,
+        raw_variables,
+        local_context,
+        resolvers,
+        dispatcher,
+        event_scope,
+        timer,
+    } = parts;
+    // Drop unused request fields and resolve `timeout_handoff` while
+    // `owned_hooks` is live on the stack so any panicking `Drop` cancels all
+    // started `REQUEST` hooks.
+    drop(raw_variables);
+    drop(event_scope);
+    drop(timer);
     let timeout = timeout_handoff.and_then(StreamTimeoutHandoff::into_stream_timeout);
     response_stream(
-        schema, request, document, index, variables, analysis, states, masks, started, timeout,
+        owned_hooks,
+        query,
+        operation_name,
+        root_value,
+        local_context,
+        resolvers,
+        dispatcher,
+        document,
+        index,
+        variables,
+        analysis,
+        masks,
+        timeout,
     )
 }

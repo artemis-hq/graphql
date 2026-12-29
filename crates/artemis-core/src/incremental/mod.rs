@@ -86,6 +86,7 @@ mod publisher;
 pub mod wire;
 
 use std::ops::Deref;
+use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 
 use artemis_parser as ast;
@@ -98,17 +99,19 @@ pub use wire::{CompletedResult, IncrementalParts, IncrementalResult, PendingResu
 
 pub(crate) use plan::Analysis;
 
+use crate::dispatch::BatchDispatcher;
 use crate::error::GraphQLError;
 use crate::executor::{
     EMPTY_REQUEST_STATES, ExecutionRequest, ExecutionResponse, ParsedDoc, TimedExecuteTracker,
     has_any_field_callbacks, has_any_field_wrapper, index_fragments,
 };
 use crate::instrumentation::{
-    InstrumentationPhases, OwnedRequestHooks, PhaseMasks, RequestOutcome, RequestStates,
-    resolved_operation_name,
+    InstrumentationPhases, OwnedRequestHooks, PhaseMasks, RequestHookHandoff, RequestOutcome,
+    RequestStates, resolved_operation_name,
 };
+use crate::local_context::LocalContext;
 use crate::map::OrderedMap;
-use crate::resolver::BoxFuture;
+use crate::resolver::{BoxFuture, ResolverRegistry};
 use crate::stream_setup::{
     BoxedStreamResult, RequestStartOutcome, StreamTimeoutHandoff, compute_phase_masks,
     execute_single_instrumented_outcome, execute_single_uninstrumented, finish_incremental_stream,
@@ -224,7 +227,7 @@ where
         )));
     }
     if let Some(analysis) = analyse(&schema, &prepared, &request.data) {
-        tracker.handoff_stream(&mut None);
+        let handoff = tracker.handoff_stream(&mut None);
         let index = prepared.index;
         let variables = prepared.variables;
         return Ok(finish_incremental_stream(
@@ -236,7 +239,7 @@ where
             analysis,
             RequestStates::EMPTY,
             PhaseMasks::EMPTY,
-            0,
+            handoff,
             timeout_handoff,
         ));
     }
@@ -269,6 +272,7 @@ enum IncrementalBranch {
         index: usize,
         variables: OrderedMap<String, Value>,
         analysis: Analysis,
+        handoff: RequestHookHandoff,
     },
     Single(Box<ExecutionResponse>),
     Error(Box<ExecutionResponse>),
@@ -281,7 +285,12 @@ async fn run_incremental_instrumented_setup(
 ) -> IncrementalBranch {
     enum PrepStep {
         Error(Box<ExecutionResponse>),
-        Incremental(usize, OrderedMap<String, Value>, Analysis),
+        Incremental(
+            usize,
+            OrderedMap<String, Value>,
+            Analysis,
+            RequestHookHandoff,
+        ),
         Single(Box<ExecutionResponse>),
     }
 
@@ -321,8 +330,8 @@ async fn run_incremental_instrumented_setup(
                     &mut request_hooks,
                 )))
             } else if let Some(analysis) = analyse(schema, &prepared, &request.data) {
-                tracker.handoff_stream(&mut request_hooks);
-                PrepStep::Incremental(prepared.index, prepared.variables, analysis)
+                let handoff = tracker.handoff_stream(&mut request_hooks);
+                PrepStep::Incremental(prepared.index, prepared.variables, analysis, handoff)
             } else {
                 let outcome = execute_single_instrumented_outcome(
                     schema,
@@ -350,12 +359,15 @@ async fn run_incremental_instrumented_setup(
 
     match step {
         PrepStep::Error(response) => IncrementalBranch::Error(response),
-        PrepStep::Incremental(index, variables, analysis) => IncrementalBranch::Incremental {
-            document,
-            index,
-            variables,
-            analysis,
-        },
+        PrepStep::Incremental(index, variables, analysis, handoff) => {
+            IncrementalBranch::Incremental {
+                document,
+                index,
+                variables,
+                analysis,
+                handoff,
+            }
+        }
         PrepStep::Single(response) => IncrementalBranch::Single(response),
     }
 }
@@ -382,21 +394,19 @@ where
             index,
             variables,
             analysis,
-        } => {
-            let active_started = started.active_started();
-            Ok(finish_incremental_stream(
-                schema,
-                request,
-                document,
-                index,
-                variables,
-                analysis,
-                started.states,
-                started.masks,
-                active_started,
-                timeout_handoff,
-            ))
-        }
+            handoff,
+        } => Ok(finish_incremental_stream(
+            schema,
+            request,
+            document,
+            index,
+            variables,
+            analysis,
+            started.states,
+            started.masks,
+            handoff,
+            timeout_handoff,
+        )),
         IncrementalBranch::Single(response) => response_to_stream(*response),
         IncrementalBranch::Error(response) => Err(response),
     }
@@ -427,15 +437,18 @@ pub(crate) fn analyse(
 /// not move with the document: they live in its heap-allocated vectors).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn response_stream<'s, S>(
-    schema: S,
-    mut request: ExecutionRequest,
+    owned_hooks: OwnedRequestHooks<S>,
+    query: String,
+    operation_name: Option<String>,
+    root_value: Value,
+    local_context: LocalContext,
+    resolvers: Option<Arc<ResolverRegistry>>,
+    dispatcher: Option<Arc<dyn BatchDispatcher>>,
     document: ParsedDoc,
     index: usize,
     variables: OrderedMap<String, Value>,
     analysis: Analysis,
-    states: RequestStates,
     masks: PhaseMasks,
-    started: usize,
     timeout: Option<StreamTimeout>,
 ) -> ResponseStream<'s>
 where
@@ -443,30 +456,8 @@ where
 {
     let emitter = Emitter::new();
     let out = emitter.clone();
-    let owned_instrumentations = request.take_owned_instrumentations();
-    let ExecutionRequest {
-        query,
-        operation_name,
-        root_value,
-        data,
-        local_context,
-        extensions,
-        resolvers,
-        dispatcher,
-        ..
-    } = request;
-    // Construct the owned request-lifecycle guard *before* `async move` so
-    // even dropping the `ResponseStream` before its first poll runs
-    // `on_request_cancelled`.
-    let owned_hooks = OwnedRequestHooks::new(
-        schema,
-        data,
-        extensions,
-        owned_instrumentations,
-        states,
-        masks.request,
-        started,
-    );
+    // `owned_hooks` is already armed before `async move`, so even dropping the
+    // `ResponseStream` before its first poll runs `on_request_cancelled`.
     let publisher = Box::pin(async move {
         let ast::Definition::Operation(operation) = &document.definitions[index] else {
             unreachable!("prepare_operation selected an operation definition");

@@ -1,36 +1,46 @@
 ------------------------------ MODULE HookClose ------------------------------
-\* The close half of the wrapping hooks' pairing guarantee: every
-\* instrumentation whose `on_request_start` returned `Continue` (and every one
-\* whose `on_execute_start` ran) receives exactly one of `on_*_end` and
-\* `on_*_cancelled`.
+\* The close half and ownership-handoff half of the wrapping hooks' pairing
+\* guarantee: every instrumentation whose `on_request_start` returned
+\* `Continue` (and every one whose `on_execute_start` ran) receives exactly
+\* one of `on_*_end` and `on_*_cancelled`, including across the streaming
+\* handoff from `RequestHooks` -> `OwnedRequestHooks` -> `SourceEventMapper` /
+\* `IncrementalStream`.
 \*
 \* One guard closes `N` open hooks in reverse (onion) order. The guards are
 \* `RequestHooks`, `OwnedRequestHooks`, `ExecuteHooksRange`, the
-\* subscription's `finish_request` / `cancel_request`, the
-\* `RequestAction::Respond` loop of `start_request_mut` / `start_request_ref`,
-\* and `RequestStartGuard` (src/instrumentation/runners.rs, src/subscription.rs). They
-\* all share `close_transition` and `close_hooks`.
+\* subscription's `finish_request` / `cancel_request` (`Subscription::drop` /
+\* `SourceEventMapper::drop`), the `RequestAction::Respond` loop of
+\* `start_request_mut` / `start_request_ref`, and `RequestStartGuard`
+\* (src/instrumentation/runners.rs, src/stream_setup.rs, src/subscription.rs,
+\* src/incremental/mod.rs). They all share `close_transition` and `close_hooks`,
+\* and streaming handoffs share `hook_owner_transition` and
+\* `handoff_to_owned_hooks`.
 \*
-\* The environment is hostile: the request either completes (Finish) or its
-\* future / stream is dropped (Cancel) at any point, and any hook call may
-\* panic. A panic inside a close hook while the thread is already unwinding
-\* aborts the process ("aborted"), so the properties are checked only for runs
-\* that did not abort.
+\* The environment is hostile: the request either completes (Finish), is
+\* handed off to a stream (`HandoffToOwned` -> user `Drop` of unused
+\* `ExecutionRequest` fields -> `BatchDispatcher::is_active` / inactive drop
+\* -> `Instrumentation::field_wrapper` -> `TransferToStream`), or its future /
+\* stream is dropped (Cancel) at any point, and any user step or close hook
+\* may panic. A panic inside a close hook while the thread is already
+\* unwinding aborts the process ("aborted"), so the properties are checked
+\* only for runs that did not abort.
 \*
-\* `close_transition` / `close_hooks`: each hook is called inside
-\* `catch_unwind`; a panic in an end hook turns the remaining hooks' closes
-\* into cancels; the first payload is resumed once every hook is closed.
-\*
-\* Transition(p, ev) is the exact table of `close_transition` (16
-\* (ClosePhase, CloseEvent) pairs).
+\* `Transition(p, ev)` is the exact 16-pair table of `close_transition`.
+\* `OwnerTransition(o, ev)` is the exact 12-pair table of
+\* `hook_owner_transition` (no `Unguarded` phase exists).
 EXTENDS Naturals, Sequences
 
 CONSTANTS N,          \* hooks open when the guard closes
-          MaxPanics   \* hook calls that may panic in one run
+          MaxPanics   \* hook calls or user steps that may panic in one run
 
 Phases  == {"Open", "Ending", "Cancelling", "Closed"}
 Events  == {"Finish", "Cancel", "HookPanicked", "Drained"}
 Actions == {"EndRest", "CancelRest", "Nothing"}
+
+OwnerPhases  == {"SetupGuard", "OwnedGuard", "StreamGuard", "Closed"}
+OwnerEvents  == {"HandoffToOwned", "TransferToStream", "Close"}
+OwnerActions == {"ArmOwnedGuard", "ArmStreamGuard", "CloseActiveGuard", "Noop", "Invalid"}
+HandoffSteps == {"None", "DropUnused", "CheckDispatcher", "CheckFieldWrapper", "Ready"}
 
 \* close_transition(phase, event) -> (phase', action). In Ending each hook
 \* still open is ended, in Cancelling each is cancelled.
@@ -46,20 +56,43 @@ Transition(p, ev) ==
       [] p = "Cancelling" /\ ev \in {"Finish", "Cancel"} -> <<"Cancelling", "Nothing">>
       [] p = "Closed"                                   -> <<"Closed", "Nothing">>
 
-VARIABLES
-    phase,     \* the guard's ClosePhase
-    next,      \* hooks N-1 .. 0 still to be closed are 0..next-1 (pop before call)
-    closes,    \* per hook: the close calls it received, in order
-    panics,    \* hook calls that panicked so far
-    unwinding, \* a panic is propagating through the guard
-    payload,   \* a caught panic waits to be resumed
-    status     \* "running" | "returned" | "unwound" | "aborted"
+\* hook_owner_transition(owner, event) -> (owner', action).
+OwnerTransition(o, ev) ==
+    CASE o = "SetupGuard"  /\ ev = "HandoffToOwned"   -> <<"OwnedGuard", "ArmOwnedGuard">>
+      [] o = "SetupGuard"  /\ ev = "Close"            -> <<"Closed", "CloseActiveGuard">>
+      [] o = "SetupGuard"  /\ ev = "TransferToStream" -> <<"SetupGuard", "Invalid">>
+      [] o = "OwnedGuard"  /\ ev = "TransferToStream" -> <<"StreamGuard", "ArmStreamGuard">>
+      [] o = "OwnedGuard"  /\ ev = "Close"            -> <<"Closed", "CloseActiveGuard">>
+      [] o = "OwnedGuard"  /\ ev = "HandoffToOwned"   -> <<"OwnedGuard", "Invalid">>
+      [] o = "StreamGuard" /\ ev = "Close"            -> <<"Closed", "CloseActiveGuard">>
+      [] o = "StreamGuard" /\ ev \in {"HandoffToOwned", "TransferToStream"}
+                                                     -> <<"StreamGuard", "Invalid">>
+      [] o = "Closed"      /\ ev = "Close"            -> <<"Closed", "Noop">>
+      [] o = "Closed"      /\ ev \in {"HandoffToOwned", "TransferToStream"}
+                                                     -> <<"Closed", "Invalid">>
 
-vars == <<phase, next, closes, panics, unwinding, payload, status>>
+VARIABLES
+    owner,       \* HookOwnerPhase of the active RAII guard
+    ownerAction, \* last HookOwnerAction executed
+    handoffStep, \* progress through post-handoff setup steps while OwnedGuard is armed
+    panicSite,   \* user handoff step that panicked ("none" | "drop_unused" | "dispatcher" | "field_wrapper")
+    phase,       \* the guard's ClosePhase
+    next,        \* hooks N-1 .. 0 still to be closed are 0..next-1 (pop before call)
+    closes,      \* per hook: the close calls it received, in order
+    panics,      \* hook calls / user steps that panicked so far
+    unwinding,   \* a panic is propagating through the guard
+    payload,     \* a caught close-hook panic waits to be resumed
+    status       \* "running" | "returned" | "unwound" | "aborted"
+
+vars == <<owner, ownerAction, handoffStep, panicSite, phase, next, closes, panics, unwinding, payload, status>>
 
 Hooks == 0..(N - 1)
 
 TypeOK ==
+    /\ owner \in OwnerPhases
+    /\ ownerAction \in OwnerActions
+    /\ handoffStep \in HandoffSteps
+    /\ panicSite \in {"none", "drop_unused", "dispatcher", "field_wrapper"}
     /\ phase \in Phases
     /\ next \in 0..N
     /\ closes \in [Hooks -> Seq({"end", "cancel"})]
@@ -69,6 +102,10 @@ TypeOK ==
     /\ status \in {"running", "returned", "unwound", "aborted"}
 
 Init ==
+    /\ owner = "SetupGuard"
+    /\ ownerAction = "Noop"
+    /\ handoffStep = "None"
+    /\ panicSite = "none"
     /\ phase = "Open"
     /\ next = N
     /\ closes = [h \in Hooks |-> <<>>]
@@ -77,13 +114,61 @@ Init ==
     /\ payload = FALSE
     /\ status = "running"
 
-\* ------------------------------------------------------------- Actions ----
-\* close_hooks: pop the next open hook, call it under catch_unwind.
+\* ------------------------------------------------------- Handoff actions ----
+\* Atomic SetupGuard -> OwnedGuard transfer (`handoff_to_owned_hooks`,
+\* zero user code or user drops between `RequestHooks::into_handoff` and
+\* `OwnedRequestHooks::from_handoff`).
+HandoffToOwned ==
+    /\ status = "running" /\ phase = "Open" /\ owner = "SetupGuard" /\ handoffStep = "None"
+    /\ LET res == OwnerTransition(owner, "HandoffToOwned")
+       IN /\ owner' = res[1]
+          /\ ownerAction' = res[2]
+    /\ handoffStep' = "DropUnused"
+    /\ UNCHANGED <<panicSite, phase, next, closes, panics, unwinding, payload, status>>
+
+\* Post-handoff user steps execute while `OwnedRequestHooks` (`OwnedGuard`) is
+\* live on the stack; a panic in any step unwinds through `OwnedRequestHooks::drop`.
+HandoffUserStep(step, nextStep, site, panicked) ==
+    /\ status = "running" /\ phase = "Open" /\ owner = "OwnedGuard" /\ handoffStep = step
+    /\ panicked => (panics < MaxPanics /\ ~unwinding)
+    /\ IF panicked
+         THEN LET res == OwnerTransition(owner, "Close")
+              IN /\ owner' = res[1]
+                 /\ ownerAction' = res[2]
+                 /\ panics' = panics + 1
+                 /\ unwinding' = TRUE
+                 /\ panicSite' = site
+                 /\ phase' = Transition(phase, "Cancel")[1]
+                 /\ UNCHANGED <<handoffStep, next, closes, payload, status>>
+         ELSE /\ handoffStep' = nextStep
+              /\ UNCHANGED <<owner, ownerAction, panicSite, phase, next, closes, panics, unwinding, payload, status>>
+
+DropUnused(panicked)        == HandoffUserStep("DropUnused",        "CheckDispatcher",   "drop_unused",   panicked)
+CheckDispatcher(panicked)   == HandoffUserStep("CheckDispatcher",   "CheckFieldWrapper", "dispatcher",    panicked)
+CheckFieldWrapper(panicked) == HandoffUserStep("CheckFieldWrapper", "Ready",             "field_wrapper", panicked)
+
+\* Atomic OwnedGuard -> StreamGuard transfer (`OwnedRequestHooks::into_parts`
+\* into `Subscription` / `SourceEventMapper`, or moving `OwnedRequestHooks` into
+\* `IncrementalStream` publisher).
+TransferToStream ==
+    /\ status = "running" /\ phase = "Open" /\ owner = "OwnedGuard" /\ handoffStep = "Ready"
+    /\ LET res == OwnerTransition(owner, "TransferToStream")
+       IN /\ owner' = res[1]
+          /\ ownerAction' = res[2]
+    /\ UNCHANGED <<handoffStep, panicSite, phase, next, closes, panics, unwinding, payload, status>>
+
+\* ------------------------------------------------------------- Close ----
+\* close_hooks: disarm active guard (`owner -> Closed`), then pop each open
+\* hook and call it under `catch_unwind`.
 
 Begin(ev) ==
     /\ status = "running" /\ phase = "Open"
+    /\ owner \in {"SetupGuard", "StreamGuard"}
+    /\ LET res == OwnerTransition(owner, "Close")
+       IN /\ owner' = res[1]
+          /\ ownerAction' = res[2]
     /\ phase' = Transition(phase, ev)[1]
-    /\ UNCHANGED <<next, closes, panics, unwinding, payload, status>>
+    /\ UNCHANGED <<handoffStep, panicSite, next, closes, panics, unwinding, payload, status>>
 
 Call(panicked) ==
     /\ status = "running"
@@ -103,7 +188,7 @@ Call(panicked) ==
                      /\ panics' = panics + 1
                      /\ UNCHANGED status
          ELSE UNCHANGED <<phase, payload, panics, status>>
-    /\ UNCHANGED unwinding
+    /\ UNCHANGED <<owner, ownerAction, handoffStep, panicSite, unwinding>>
 
 Drain ==
     /\ status = "running"
@@ -111,21 +196,30 @@ Drain ==
     /\ next = 0
     /\ phase' = Transition(phase, "Drained")[1]
     /\ status' = IF payload \/ unwinding THEN "unwound" ELSE "returned"
-    /\ UNCHANGED <<next, closes, panics, unwinding, payload>>
+    /\ UNCHANGED <<owner, ownerAction, handoffStep, panicSite, next, closes, panics, unwinding, payload>>
 
 \* The guard is dropped while the thread unwinds from a panic elsewhere (a
 \* resolver): the guard is still Open and cancels everything.
 UnwindThrough ==
     /\ status = "running" /\ phase = "Open" /\ ~unwinding
+    /\ owner \in {"SetupGuard", "StreamGuard"}
     /\ panics < MaxPanics
+    /\ LET res == OwnerTransition(owner, "Close")
+       IN /\ owner' = res[1]
+          /\ ownerAction' = res[2]
     /\ panics' = panics + 1
     /\ unwinding' = TRUE
     /\ phase' = Transition(phase, "Cancel")[1]
-    /\ UNCHANGED <<next, closes, payload, status>>
+    /\ UNCHANGED <<handoffStep, panicSite, next, closes, payload, status>>
 
 Done == status # "running" /\ UNCHANGED vars
 
 Next ==
+    \/ HandoffToOwned
+    \/ DropUnused(FALSE) \/ DropUnused(TRUE)
+    \/ CheckDispatcher(FALSE) \/ CheckDispatcher(TRUE)
+    \/ CheckFieldWrapper(FALSE) \/ CheckFieldWrapper(TRUE)
+    \/ TransferToStream
     \/ Begin("Finish") \/ Begin("Cancel")
     \/ Call(FALSE) \/ Call(TRUE) \/ Drain \/ UnwindThrough
     \/ Done
@@ -133,6 +227,13 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
+\* No invalid owner-handoff transition is ever taken.
+NoInvalidOwnerTransition == ownerAction # "Invalid"
+
+\* While hooks are Open, an armed RAII guard always owns them (never unguarded).
+OpenAlwaysGuarded ==
+    phase = "Open" => owner \in {"SetupGuard", "OwnedGuard", "StreamGuard"}
+
 \* No hook is closed twice (no `on_request_end` followed by
 \* `on_request_cancelled`, no double end).
 AtMostOneClose == \A h \in Hooks : Len(closes[h]) <= 1
@@ -154,12 +255,17 @@ EndsThenCancels ==
     \A h, g \in Hooks :
         (h > g /\ closes[h] = <<"cancel">>) => closes[g] # <<"end">>
 
-\* The guard's phase is Closed exactly when it is done.
-ClosedWhenDone == status \in {"returned", "unwound"} => phase = "Closed"
+\* The guard's phase and owner are Closed when done.
+ClosedWhenDone ==
+    status \in {"returned", "unwound"} => (phase = "Closed" /\ owner = "Closed")
 
-ProbeReturned       == status # "returned"
-ProbeUnwoundEnding  == ~(status = "unwound" /\ \E h \in Hooks : closes[h] = <<"end">>
-                                           /\ \E g \in Hooks : closes[g] = <<"cancel">>)
-ProbeCancelled      == ~(status = "returned" /\ \A h \in Hooks : closes[h] = <<"cancel">>)
-ProbeAborted        == status # "aborted"
+ProbeHandoffCompleted     == ~(handoffStep = "Ready" /\ status = "returned")
+ProbePanicDropUnused      == ~(panicSite = "drop_unused" /\ status = "unwound")
+ProbePanicDispatcher      == ~(panicSite = "dispatcher" /\ status = "unwound")
+ProbePanicFieldWrapper    == ~(panicSite = "field_wrapper" /\ status = "unwound")
+ProbeUnwoundEnding        == ~(status = "unwound" /\ \E h \in Hooks : closes[h] = <<"end">>
+                                                  /\ \E g \in Hooks : closes[g] = <<"cancel">>)
+ProbeCancelled            == ~(status = "returned" /\ \A h \in Hooks : closes[h] = <<"cancel">>)
+ProbeReturned             == status # "returned"
+ProbeAborted              == status # "aborted"
 =============================================================================

@@ -177,22 +177,34 @@ This directory holds TLA+ specifications for the explicit state machines in
   its execute hooks closed with `on_execute_cancelled`, exactly once per
   unit).
 
-- [`HookClose.tla`](HookClose.tla) models the close half of the wrapping
-  hooks' pairing guarantee: one guard closing `N` open hooks in reverse
-  order when the request finishes or is dropped, with any hook call able to
-  panic. Every guard (`RequestHooks`, `OwnedRequestHooks`,
+- [`HookClose.tla`](HookClose.tla) models the close half and ownership-handoff
+  half of the wrapping hooks' pairing guarantee: one guard closing `N` open
+  hooks in reverse order when the request finishes or is dropped, plus the
+  streaming ownership handoff from `RequestHooks` -> `OwnedRequestHooks` ->
+  `SourceEventMapper` / `IncrementalStream` across post-handoff user drops
+  (unused `ExecutionRequest` fields), `BatchDispatcher::is_active` / inactive
+  drop, and `Instrumentation::field_wrapper`, with any user step or close hook
+  able to panic. Every guard (`RequestHooks`, `OwnedRequestHooks`,
   `ExecuteHooksRange`, `RequestStartGuard`, the `Respond` loops of
   `start_request_mut` / `start_request_ref`, the subscription's
-  `finish_request` / `cancel_request`) now goes through `close_transition`
-  and `close_hooks` (`src/instrumentation/runners.rs`). `Transition(p, ev)` is
-  `close_transition` (16 `(ClosePhase, CloseEvent)` pairs).
-  It checks that each hook is closed at most once (`AtMostOneClose`) and,
-  unless the process aborted on a double panic, exactly once
-  (`ExactlyOneClose`), that a clean finish cancels nobody
-  (`NoCancelOnCleanFinish`), that once a close panicked the rest are
-  cancelled (`EndsThenCancels`) and that a guard ends `Closed`
-  (`ClosedWhenDone`). 40 distinct states with `N = 3`, `MaxPanics = 2`,
-  all 4 probes reached. Regression tests live in `tests/hooks/hook_states.rs`.
+  `finish_request` / `cancel_request` / `Subscription::drop`) goes through
+  `close_transition` and `close_hooks` (`src/instrumentation/runners.rs`), and
+  streaming handoffs go through `hook_owner_transition`, `RequestHookHandoff`,
+  and `handoff_to_owned_hooks` (`src/stream_setup.rs`, `src/subscription.rs`,
+  `src/incremental/mod.rs`). `Transition(p, ev)` is `close_transition` (16
+  `(ClosePhase, CloseEvent)` pairs) and `OwnerTransition(o, ev)` is
+  `hook_owner_transition` (12 `(HookOwnerPhase, HookOwnerEvent)` pairs, pinned
+  by `instrumentation::runners::tests::hook_owner_transition_agrees_with_spec_on_every_pair`).
+  It checks no invalid owner transitions (`NoInvalidOwnerTransition`), that
+  open hooks are always owned by an armed RAII guard (`OpenAlwaysGuarded`),
+  that each hook is closed at most once (`AtMostOneClose`) and, unless the
+  process aborted on a double panic, exactly once (`ExactlyOneClose`), that a
+  clean finish cancels nobody (`NoCancelOnCleanFinish`), that once a close
+  panicked the rest are cancelled (`EndsThenCancels`) and that a guard's phase
+  and owner end `Closed` (`ClosedWhenDone`). 108 distinct states (depth 11)
+  with `N = 3`, `MaxPanics = 2`, all 8 probes reached. Regression tests live
+  in `tests/hooks/hook_states.rs` and
+  `tests/subscriptions/subscription_states.rs`.
 - [`RequestEntry.tla`](RequestEntry.tla) models the start of a request on
   each entry path (`execute`, `execute_document`, `subscribe`,
   `execute_incremental`): two hooks, each with any phases, any outcome of

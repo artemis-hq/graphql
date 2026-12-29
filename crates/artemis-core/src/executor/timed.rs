@@ -18,7 +18,7 @@
 use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::executor::{ExecutionResponse, PrepareError};
-use crate::instrumentation::{ExecuteHooksRange, RequestHooks, RequestOutcome};
+use crate::instrumentation::{ExecuteHooksRange, RequestHookHandoff, RequestHooks, RequestOutcome};
 use crate::timeout::{Cancellation, request_timeout_response};
 
 /// Explicit lifecycle phase of a single-response timed execution pipeline.
@@ -520,19 +520,22 @@ impl<'a> TimedExecuteTracker<'a> {
         }
     }
 
-    /// Disarm `RequestHooks` and transition `Preparing -> Done` for handoff to
-    /// an incremental or subscription `ResponseStream`.
+    /// Disarm `RequestHooks` and transition `Preparing -> Done` for immediate
+    /// atomic handoff into [`OwnedRequestHooks`](crate::instrumentation::OwnedRequestHooks).
     #[inline]
-    pub(crate) fn handoff_stream(&mut self, request_hooks: &mut Option<RequestHooks<'_>>) {
+    pub(crate) fn handoff_stream(
+        &mut self,
+        request_hooks: &mut Option<RequestHooks<'_>>,
+    ) -> RequestHookHandoff {
         let (next, action) = timed_execute_transition(self.phase, TimedExecuteEvent::StreamHandoff);
         debug_assert_eq!(
             (next, action),
             (TimedExecutePhase::Done, TimedExecuteAction::HandoffStream)
         );
         self.phase = next;
-        if let Some(h) = request_hooks.take() {
-            h.disarm();
-        }
+        request_hooks
+            .take()
+            .map_or(RequestHookHandoff::EMPTY, RequestHooks::into_handoff)
     }
 
     /// Advance from `Preparing` to `Executing` right before entering
