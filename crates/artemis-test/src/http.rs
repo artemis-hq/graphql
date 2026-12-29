@@ -260,6 +260,7 @@ where
                 }
                 let v = match v {
                     Value::String(s) => s.clone(),
+                    Value::SharedStr(s) => s.as_ref().to_owned(),
                     other => other.to_json_string(),
                 };
                 uri.push_str(k);

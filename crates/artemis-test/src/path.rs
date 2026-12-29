@@ -115,7 +115,7 @@ pub(crate) fn describe(value: &Value) -> String {
         Value::Boolean(_) => "a boolean",
         Value::Int(_) => "an integer",
         Value::Float(_) => "a float",
-        Value::String(_) => "a string",
+        Value::String(_) | Value::SharedStr(_) => "a string",
         Value::Enum(_) => "an enum value",
         Value::List(_) => "a list",
         Value::Object(_) | Value::Typed(_) => "an object",

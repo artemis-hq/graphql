@@ -416,6 +416,9 @@ fn value_to_ast(value: &Value) -> ast::Value {
             }
         }
         Value::String(s) => ast::ValueKind::String(ast::StringValue::new(s.as_str(), false, SPAN)),
+        Value::SharedStr(s) => {
+            ast::ValueKind::String(ast::StringValue::new(s.as_ref(), false, SPAN))
+        }
         Value::Enum(e) => ast::ValueKind::Enum(ast::Name::new(e.as_str(), SPAN)),
         Value::List(items) => ast::ValueKind::List(items.iter().map(value_to_ast).collect()),
         Value::Object(fields) => ast::ValueKind::Object(

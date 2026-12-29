@@ -165,8 +165,10 @@ pub fn error_from_value(value: Value) -> Result<GraphQLError, String> {
     let Value::Object(mut obj) = value else {
         return Err("an error must be an object".to_owned());
     };
-    let Some(Value::String(message)) = obj.shift_remove("message") else {
-        return Err("an error needs a string `message`".to_owned());
+    let message = match obj.shift_remove("message") {
+        Some(Value::String(message)) => message,
+        Some(Value::SharedStr(message)) => (*message).to_owned(),
+        _ => return Err("an error needs a string `message`".to_owned()),
     };
     let mut error = GraphQLError::new(message);
     if let Some(locations) = obj.shift_remove("locations") {
@@ -220,6 +222,7 @@ fn path(v: Value) -> Result<Vec<PathSegment>, String> {
         .into_iter()
         .map(|s| match s {
             Value::String(f) => Ok(PathSegment::Field(f)),
+            Value::SharedStr(f) => Ok(PathSegment::Field((*f).to_owned())),
             Value::Int(n) => usize::try_from(n)
                 .map(PathSegment::Index)
                 .map_err(|_| format!("invalid path index {n}")),
@@ -238,6 +241,7 @@ fn take_obj(v: Value, what: &str) -> Result<OrderedMap<String, Value>, String> {
 fn take_id(obj: &mut OrderedMap<String, Value>, what: &str) -> Result<String, String> {
     match obj.shift_remove("id") {
         Some(Value::String(id)) => Ok(id),
+        Some(Value::SharedStr(id)) => Ok((*id).to_owned()),
         _ => Err(format!("a `{what}` entry needs a string `id`")),
     }
 }
@@ -249,6 +253,7 @@ fn pending_result(v: Value) -> Result<PendingResult, String> {
     let label = match obj.shift_remove("label") {
         None => None,
         Some(Value::String(l)) => Some(l),
+        Some(Value::SharedStr(l)) => Some((*l).to_owned()),
         Some(_) => return Err("a `pending` label must be a string".to_owned()),
     };
     Ok(PendingResult { id, path, label })

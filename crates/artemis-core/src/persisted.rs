@@ -412,6 +412,7 @@ impl OperationManifest {
             let name = match obj.get("name") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(s)) => Some(s.clone()),
+                Some(Value::SharedStr(s)) => Some(s.as_ref().to_owned()),
                 Some(_) => {
                     return Err(ManifestError::new(format!(
                         "manifest operations[{i}] field \"name\" must be a string or null"
@@ -421,6 +422,7 @@ impl OperationManifest {
             let operation_type = match obj.get("type") {
                 None | Some(Value::Null) => None,
                 Some(Value::String(s)) => Some(s.clone()),
+                Some(Value::SharedStr(s)) => Some(s.as_ref().to_owned()),
                 Some(_) => {
                     return Err(ManifestError::new(format!(
                         "manifest operations[{i}] field \"type\" must be a string or null"
@@ -1029,6 +1031,7 @@ fn parse_persisted_query_ext(extensions: &OrderedMap<String, Value>) -> Persiste
     }
     match obj.get("sha256Hash") {
         Some(Value::String(id)) if !id.is_empty() => PersistedExt::V1 { id: id.as_str() },
+        Some(Value::SharedStr(id)) if !id.is_empty() => PersistedExt::V1 { id: id.as_ref() },
         _ => PersistedExt::Malformed,
     }
 }

@@ -332,6 +332,7 @@ pub fn value_to_ast(value: &Value) -> AstValue {
         Value::Int(i) => ValueKind::Int(i.to_string().into()),
         Value::Float(f) => ValueKind::Float(f.to_string().into()),
         Value::String(s) => ValueKind::String(StringValue::new(s.as_str(), false, span)),
+        Value::SharedStr(s) => ValueKind::String(StringValue::new(s.as_ref(), false, span)),
         Value::Enum(e) => ValueKind::Enum(Name::new(e.as_str(), span)),
         Value::List(items) => ValueKind::List(items.iter().map(value_to_ast).collect()),
         Value::Object(fields) => ValueKind::Object(

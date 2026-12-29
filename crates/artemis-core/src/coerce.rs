@@ -354,10 +354,10 @@ where
             match type_def {
                 TypeDef::Scalar(scalar) => coerce_scalar_input(scalar, value)
                     .map_err(|e| vec![format!("{} at {path}.", e.message)]),
-                TypeDef::Enum(enum_ty) => match value {
-                    Value::String(s) | Value::Enum(s) => {
+                TypeDef::Enum(enum_ty) => match value.as_str() {
+                    Some(s) => {
                         if enum_ty.values.contains_str(s) {
-                            Ok(Value::Enum(s.clone()))
+                            Ok(Value::Enum(s.to_owned()))
                         } else {
                             Err(vec![format!(
                                 "Value \"{s}\" does not exist in \"{}\" enum at {path}.",
@@ -365,7 +365,7 @@ where
                             )])
                         }
                     }
-                    _ => Err(vec![format!(
+                    None => Err(vec![format!(
                         "Enum \"{}\" cannot represent non-string value at {path}.",
                         enum_ty.name
                     )]),
@@ -851,6 +851,7 @@ pub fn coerce_scalar_input(scalar: &ScalarType, value: &Value) -> Result<Value, 
         },
         "String" => match value {
             Value::String(s) => Ok(Value::String(s.clone())),
+            Value::SharedStr(s) => Ok(Value::SharedStr(Arc::clone(s))),
             _ => Err(FieldError::new(
                 "String cannot represent a non-string value",
             )),
@@ -863,6 +864,7 @@ pub fn coerce_scalar_input(scalar: &ScalarType, value: &Value) -> Result<Value, 
         },
         "ID" => match value {
             Value::String(s) => Ok(Value::String(s.clone())),
+            Value::SharedStr(s) => Ok(Value::SharedStr(Arc::clone(s))),
             Value::Int(i) => Ok(Value::String(i.to_string())),
             // GraphQL §3.5: external numeric values with an empty fractional
             // part (e.g. JSON `1.0`, `1e21`) are integer input values, which
@@ -925,6 +927,7 @@ pub fn serialize_leaf_value(type_def: &TypeDef, value: &Value) -> Result<Value, 
                 },
                 "String" => match value {
                     Value::String(s) | Value::Enum(s) => Ok(Value::String(s.clone())),
+                    Value::SharedStr(s) => Ok(Value::SharedStr(Arc::clone(s))),
                     Value::Boolean(b) => Ok(Value::String(b.to_string())),
                     Value::Int(i) => Ok(Value::String(i.to_string())),
                     Value::Float(f) if f.is_finite() => Ok(Value::String(f.to_string())),
@@ -941,6 +944,7 @@ pub fn serialize_leaf_value(type_def: &TypeDef, value: &Value) -> Result<Value, 
                 },
                 "ID" => match value {
                     Value::String(s) | Value::Enum(s) => Ok(Value::String(s.clone())),
+                    Value::SharedStr(s) => Ok(Value::SharedStr(Arc::clone(s))),
                     Value::Int(i) => Ok(Value::String(i.to_string())),
                     _ => Err(FieldError::new(format!(
                         "ID cannot represent value: {value}"
@@ -949,10 +953,10 @@ pub fn serialize_leaf_value(type_def: &TypeDef, value: &Value) -> Result<Value, 
                 _ => Ok(value.clone()),
             }
         }
-        TypeDef::Enum(enum_ty) => match value {
-            Value::Enum(s) | Value::String(s) => {
+        TypeDef::Enum(enum_ty) => match value.as_str() {
+            Some(s) => {
                 if enum_ty.values.contains_key(s) {
-                    Ok(Value::Enum(s.clone()))
+                    Ok(Value::Enum(s.to_owned()))
                 } else {
                     Err(FieldError::new(format!(
                         "Enum \"{}\" cannot represent value: \"{s}\"",
@@ -960,7 +964,7 @@ pub fn serialize_leaf_value(type_def: &TypeDef, value: &Value) -> Result<Value, 
                     )))
                 }
             }
-            _ => Err(FieldError::new(format!(
+            None => Err(FieldError::new(format!(
                 "Enum \"{}\" cannot represent non-string value: {value}",
                 enum_ty.name
             ))),
@@ -1019,6 +1023,7 @@ pub(crate) fn serialize_leaf_value_owned(
                 },
                 "String" => match value {
                     Value::String(s) | Value::Enum(s) => Ok(Value::String(s)),
+                    Value::SharedStr(s) => Ok(Value::SharedStr(s)),
                     Value::Boolean(b) => Ok(Value::String(b.to_string())),
                     Value::Int(i) => Ok(Value::String(i.to_string())),
                     Value::Float(f) if f.is_finite() => Ok(Value::String(f.to_string())),
@@ -1035,6 +1040,7 @@ pub(crate) fn serialize_leaf_value_owned(
                 },
                 "ID" => match value {
                     Value::String(s) | Value::Enum(s) => Ok(Value::String(s)),
+                    Value::SharedStr(s) => Ok(Value::SharedStr(s)),
                     Value::Int(i) => Ok(Value::String(i.to_string())),
                     other => Err(FieldError::new(format!(
                         "ID cannot represent value: {other}"
@@ -1047,6 +1053,16 @@ pub(crate) fn serialize_leaf_value_owned(
             Value::Enum(s) | Value::String(s) => {
                 if enum_ty.values.contains_key(&s) {
                     Ok(Value::Enum(s))
+                } else {
+                    Err(FieldError::new(format!(
+                        "Enum \"{}\" cannot represent value: \"{s}\"",
+                        enum_ty.name
+                    )))
+                }
+            }
+            Value::SharedStr(s) => {
+                if enum_ty.values.contains_key(s.as_ref()) {
+                    Ok(Value::Enum((*s).to_owned()))
                 } else {
                     Err(FieldError::new(format!(
                         "Enum \"{}\" cannot represent value: \"{s}\"",

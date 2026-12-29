@@ -11,6 +11,7 @@ help: the trait `InputType` is not implemented for `RichText`
    | ^^^^^^^^^^^^^^^
    = note: derive `InputObject`, `Enum`, or `Scalar`, implement `GraphQLType + InputType`, or opt out with `#[graphql(unchecked)]`
    = help: the following other types implement trait `InputType`:
+             Arc<str>
              BookFilter
              Box<T>
              Id
@@ -18,7 +19,6 @@ help: the trait `InputType` is not implemented for `RichText`
              RichTextInput
              Vec<T>
              bool
-             f64
            and $N others
 note: required by a bound in `register_input`
   --> $WORKSPACE/crates/artemis-server/src/schema/types.rs
@@ -39,6 +39,7 @@ help: the trait `InputType` is not implemented for `RichText`
    | ^^^^^^^^^^^^^^^
    = note: derive `InputObject`, `Enum`, or `Scalar`, implement `GraphQLType + InputType`, or opt out with `#[graphql(unchecked)]`
    = help: the following other types implement trait `InputType`:
+             Arc<str>
              BookFilter
              Box<T>
              Id
@@ -46,7 +47,6 @@ help: the trait `InputType` is not implemented for `RichText`
              RichTextInput
              Vec<T>
              bool
-             f64
            and $N others
    = note: required for `RichText` to implement `SdlInput`
 note: required by a bound in `assert_sdl_input`
@@ -103,6 +103,7 @@ help: the trait `FromValue` is not implemented for `Author`
 44 | struct Author {
    | ^^^^^^^^^^^^^
    = help: the following other types implement trait `FromValue`:
+             Arc<str>
              BookFilter
              Box<BookFilter>
              Box<RichTextInput>
@@ -110,7 +111,6 @@ help: the trait `FromValue` is not implemented for `Author`
              Option<T>
              OrderedMap<std::string::String, artemis_server::Value>
              RichText
-             RichTextInput
            and $N others
    = note: required for `Option<Author>` to implement `FromValue`
 note: required by a bound in `Ctx::<'a>::arg`
@@ -134,6 +134,7 @@ help: the trait `InputType` is not implemented for `RichText`
    | ^^^^^^^^^^^^^^^
    = note: derive `InputObject`, `Enum`, or `Scalar`, implement `GraphQLType + InputType`, or opt out with `#[graphql(unchecked)]`
    = help: the following other types implement trait `InputType`:
+             Arc<str>
              BookFilter
              Box<T>
              Id
@@ -141,7 +142,6 @@ help: the trait `InputType` is not implemented for `RichText`
              RichTextInput
              Vec<T>
              bool
-             f64
            and $N others
    = note: required for `RichText` to implement `SdlInput`
 note: required by a bound in `assert_sdl_input`
@@ -165,12 +165,12 @@ help: the trait `OutputType` is not implemented for `BookFilter`
    = help: the following other types implement trait `OutputType`:
              &str
              Arc<T>
+             Arc<str>
              Author
              Box<T>
              Cow<'_, str>
              Id
              Option<T>
-             RichText
            and $N others
    = note: required for `Option<BookFilter>` to implement `OutputType`
    = note: required for `Option<BookFilter>` to implement `ResolverOutput`
@@ -194,6 +194,7 @@ help: the trait `InputType` is not implemented for `Author`
    | ^^^^^^^^^^^^^
    = note: derive `InputObject`, `Enum`, or `Scalar`, implement `GraphQLType + InputType`, or opt out with `#[graphql(unchecked)]`
    = help: the following other types implement trait `InputType`:
+             Arc<str>
              BookFilter
              Box<T>
              Id
@@ -201,7 +202,6 @@ help: the trait `InputType` is not implemented for `Author`
              RichTextInput
              Vec<T>
              bool
-             f64
            and $N others
    = note: required for `Option<Author>` to implement `InputType`
    = note: required for `Option<Author>` to implement `SdlInput`

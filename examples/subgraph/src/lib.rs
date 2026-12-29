@@ -153,6 +153,7 @@ pub fn viewer_from_init(init: ConnectionInit) -> Result<ConnectionData, Connecti
     let id = match (header, init.payload_field(USER_HEADER)) {
         (Some(header), _) => header,
         (None, Some(Value::String(id))) => Some(id.as_str()),
+        (None, Some(Value::SharedStr(id))) => Some(id.as_ref()),
         (None, Some(_)) => None,
         (None, None) => return Ok(ConnectionData::new()),
     };

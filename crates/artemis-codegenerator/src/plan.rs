@@ -1573,8 +1573,10 @@ impl<'a> Planner<'a> {
                         value.as_bool()?.to_string()
                     }
                     "String" | "ID" if !self.config.scalars.contains_key(name) => {
-                        let Value::String(s) = value else {
-                            return None;
+                        let s: &str = match value {
+                            Value::String(s) => s.as_str(),
+                            Value::SharedStr(s) => s.as_ref(),
+                            _ => return None,
                         };
                         format!("{s:?}.to_owned()")
                     }
