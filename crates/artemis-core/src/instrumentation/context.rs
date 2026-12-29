@@ -1026,63 +1026,137 @@ impl<'a> ParseContext<'a> {
 
 /// Output of the parse phase returned by [`Instrumentation::wrap_parse`] and
 /// [`NextParse::run`].
-pub struct ParseResult {
-    /// Shared parsed AST document, or syntax/parse errors.
-    pub result: Result<Arc<ast::Document>, Vec<GraphQLError>>,
-    /// When `true`, the document is already known to be valid for this schema
-    /// (including any validation-time guards such as depth/complexity limits),
-    /// so the validation phase is skipped.
-    pub validated: bool,
+///
+/// The three variants make illegal combinations (such as parse errors paired
+/// with a `validated` flag) unrepresentable at compile time.
+#[must_use]
+#[derive(Debug, Clone)]
+pub enum ParseResult {
+    /// Freshly parsed (not yet validated) document.
+    Parsed(Arc<ast::Document>),
+    /// Document already known to be valid for this schema (including any
+    /// validation-time guards such as depth/complexity limits), so the
+    /// built-in GraphQL validator and inner
+    /// [`ValidationCacheability::DocumentOnly`] hooks are skipped.
+    Validated(Arc<ast::Document>),
+    /// Syntax/parse errors, aborting the request before validation or
+    /// execution.
+    Errors(Vec<GraphQLError>),
 }
+
+// All three variants share the niche in `Vec`'s capacity, so telling `Parsed`
+// from `Validated` costs no extra word over a plain `Result`.
+const _: () = assert!(
+    std::mem::size_of::<ParseResult>()
+        <= std::mem::size_of::<Result<Arc<ast::Document>, Vec<GraphQLError>>>()
+);
 
 impl ParseResult {
     /// Return a freshly parsed (not yet validated) document.
     #[inline]
     pub const fn parsed(document: Arc<ast::Document>) -> Self {
-        Self {
-            result: Ok(document),
-            validated: false,
-        }
+        Self::Parsed(document)
     }
 
     /// Return a cached document that has already passed validation and
     /// validation-time guards; the executor will skip both parsing and
-    /// validation.
+    /// built-in validation.
     #[inline]
     pub const fn validated(document: Arc<ast::Document>) -> Self {
-        Self {
-            result: Ok(document),
-            validated: true,
-        }
+        Self::Validated(document)
     }
 
     /// Return parse errors, aborting the request before validation or execution.
     #[inline]
     pub const fn errors(errors: Vec<GraphQLError>) -> Self {
-        Self {
-            result: Err(errors),
-            validated: false,
+        Self::Errors(errors)
+    }
+
+    /// `true` if parsing produced a document with no errors
+    /// ([`Self::Parsed`] or [`Self::Validated`]).
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub const fn is_ok(&self) -> bool {
+        match self {
+            Self::Parsed(_) | Self::Validated(_) => true,
+            Self::Errors(_) => false,
         }
     }
 
-    /// `true` if parsing produced a document with no errors.
+    /// `true` if parsing failed ([`Self::Errors`]).
     #[inline]
-    pub const fn is_ok(&self) -> bool {
-        self.result.is_ok()
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub const fn is_err(&self) -> bool {
+        match self {
+            Self::Errors(_) => true,
+            Self::Parsed(_) | Self::Validated(_) => false,
+        }
     }
 
     /// `true` when this parse result carries an already-validated document
-    /// (for example, returned via [`ParseResult::validated`] from a parse &
-    /// validation cache hit such as [`crate::DocumentCache`] or
-    /// [`crate::PersistedOperations`]), indicating the built-in GraphQL
-    /// validator and inner [`ValidationCacheability::DocumentOnly`] validation
-    /// hooks will be skipped.
-    ///
-    /// Always returns `false` when `self.result` is `Err(_)`, even if
-    /// `self.validated` was manually set to `true`.
+    /// ([`Self::Validated`], for example from a parse & validation cache hit
+    /// such as [`crate::DocumentCache`] or [`crate::PersistedOperations`]),
+    /// indicating the built-in GraphQL validator and inner
+    /// [`ValidationCacheability::DocumentOnly`] validation hooks will be
+    /// skipped.
     #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub const fn is_validated(&self) -> bool {
-        self.result.is_ok() && self.validated
+        match self {
+            Self::Validated(_) => true,
+            Self::Parsed(_) | Self::Errors(_) => false,
+        }
+    }
+
+    /// Borrow the parsed or validated document, or `None` for [`Self::Errors`].
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub const fn document(&self) -> Option<&Arc<ast::Document>> {
+        match self {
+            Self::Parsed(doc) | Self::Validated(doc) => Some(doc),
+            Self::Errors(_) => None,
+        }
+    }
+
+    /// Mutably borrow the parsed or validated document, or `None` for
+    /// [`Self::Errors`].
+    ///
+    /// The variant is left unchanged: editing the document of a
+    /// [`Self::Validated`] result still skips built-in validation, so the
+    /// caller vouches for the edited document. Return
+    /// [`ParseResult::parsed`] instead to have it validated.
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub const fn document_mut(&mut self) -> Option<&mut Arc<ast::Document>> {
+        match self {
+            Self::Parsed(doc) | Self::Validated(doc) => Some(doc),
+            Self::Errors(_) => None,
+        }
+    }
+
+    /// Borrow parse errors as a slice (empty for [`Self::Parsed`] and
+    /// [`Self::Validated`]).
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub const fn errors_slice(&self) -> &[GraphQLError] {
+        match self {
+            Self::Errors(errs) => errs.as_slice(),
+            Self::Parsed(_) | Self::Validated(_) => &[],
+        }
+    }
+
+    /// Consume this parse result into `Ok(doc)` for [`Self::Parsed`] /
+    /// [`Self::Validated`] or `Err(errors)` for [`Self::Errors`].
+    ///
+    /// This drops the [`Self::Parsed`] / [`Self::Validated`] distinction;
+    /// match on the enum to keep it.
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub fn into_result(self) -> Result<Arc<ast::Document>, Vec<GraphQLError>> {
+        match self {
+            Self::Parsed(doc) | Self::Validated(doc) => Ok(doc),
+            Self::Errors(errs) => Err(errs),
+        }
     }
 }
 
@@ -1093,14 +1167,14 @@ impl ParseResult {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ParseValidationPhase {
     /// No validated document is currently attributed (initial state, or the
-    /// latest returning layer produced an unvalidated `Ok` document).
+    /// latest returning layer produced [`ParseResult::Parsed`]).
     Unvalidated,
-    /// A parse hook returned `Ok(doc)` with `validated: true`, and no enclosing
+    /// A parse hook returned [`ParseResult::Validated`], and no enclosing
     /// hook has downgraded, errored, or replaced that `Arc<ast::Document>`.
     Validated,
-    /// The latest returning layer produced `Err(...)` (regardless of
-    /// `ParseResult::validated`), clearing any inner attribution so an
-    /// enclosing recovery hook cannot inherit a stale `validated_by`.
+    /// The latest returning layer produced [`ParseResult::Errors`], clearing
+    /// any inner attribution so an enclosing recovery hook cannot inherit a
+    /// stale `validated_by`.
     Error,
 }
 
@@ -1109,17 +1183,17 @@ pub(crate) enum ParseValidationPhase {
 /// Mirrors `ValidationEvents` in `spec/ParseValidation.tla`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ParseValidationEvent {
-    /// Returned `Ok(doc)` with `validated: false`.
+    /// Returned [`ParseResult::Parsed`].
     Unvalidated,
-    /// Returned `Ok(doc)` with `validated: true` and the exact same
+    /// Returned [`ParseResult::Validated`] with the exact same
     /// `Arc<ast::Document>` allocation as the currently attributed document
     /// (pass-through).
     ValidatedSameDoc,
-    /// Returned `Ok(doc)` with `validated: true` for a document that is not
-    /// the currently attributed `Arc<ast::Document>` (initial cache hit,
-    /// upgrade from unvalidated/error, or document replacement).
+    /// Returned [`ParseResult::Validated`] for a document that is not the
+    /// currently attributed `Arc<ast::Document>` (initial cache hit, upgrade
+    /// from unvalidated/error, or document replacement).
     ValidatedNewDoc,
-    /// Returned `Err(...)` (whether `validated` is `false` or `true`).
+    /// Returned [`ParseResult::Errors`].
     Error,
 }
 
@@ -1142,6 +1216,7 @@ pub(crate) enum ParseValidationAction {
 
 /// Pure transition function of parse-chain validation attribution
 /// (`spec/ParseValidation.tla`).
+#[deny(clippy::wildcard_enum_match_arm)]
 #[expect(clippy::match_same_arms)] // one row per row of the spec's table
 pub(crate) const fn parse_validation_transition(
     phase: ParseValidationPhase,
@@ -1150,19 +1225,25 @@ pub(crate) const fn parse_validation_transition(
     use ParseValidationAction as A;
     use ParseValidationEvent as E;
     use ParseValidationPhase as P;
-    match (phase, event) {
-        (P::Unvalidated, E::Unvalidated) => (P::Unvalidated, A::ClearToUnvalidated),
-        (P::Unvalidated, E::ValidatedSameDoc) => (P::Validated, A::AttributeToHook),
-        (P::Unvalidated, E::ValidatedNewDoc) => (P::Validated, A::AttributeToHook),
-        (P::Unvalidated, E::Error) => (P::Error, A::ClearToError),
-        (P::Validated, E::Unvalidated) => (P::Unvalidated, A::ClearToUnvalidated),
-        (P::Validated, E::ValidatedSameDoc) => (P::Validated, A::PreserveAttribution),
-        (P::Validated, E::ValidatedNewDoc) => (P::Validated, A::AttributeToHook),
-        (P::Validated, E::Error) => (P::Error, A::ClearToError),
-        (P::Error, E::Unvalidated) => (P::Unvalidated, A::ClearToUnvalidated),
-        (P::Error, E::ValidatedSameDoc) => (P::Validated, A::AttributeToHook),
-        (P::Error, E::ValidatedNewDoc) => (P::Validated, A::AttributeToHook),
-        (P::Error, E::Error) => (P::Error, A::ClearToError),
+    match phase {
+        P::Unvalidated => match event {
+            E::Unvalidated => (P::Unvalidated, A::ClearToUnvalidated),
+            E::ValidatedSameDoc => (P::Validated, A::AttributeToHook),
+            E::ValidatedNewDoc => (P::Validated, A::AttributeToHook),
+            E::Error => (P::Error, A::ClearToError),
+        },
+        P::Validated => match event {
+            E::Unvalidated => (P::Unvalidated, A::ClearToUnvalidated),
+            E::ValidatedSameDoc => (P::Validated, A::PreserveAttribution),
+            E::ValidatedNewDoc => (P::Validated, A::AttributeToHook),
+            E::Error => (P::Error, A::ClearToError),
+        },
+        P::Error => match event {
+            E::Unvalidated => (P::Unvalidated, A::ClearToUnvalidated),
+            E::ValidatedSameDoc => (P::Validated, A::AttributeToHook),
+            E::ValidatedNewDoc => (P::Validated, A::AttributeToHook),
+            E::Error => (P::Error, A::ClearToError),
+        },
     }
 }
 
@@ -1188,6 +1269,7 @@ pub(crate) enum ParseValidationState {
 
 impl ParseValidationState {
     #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) const fn phase(&self) -> ParseValidationPhase {
         match self {
             Self::Unvalidated => ParseValidationPhase::Unvalidated,
@@ -1198,6 +1280,7 @@ impl ParseValidationState {
 
     /// The attributed validator hook index, present iff in [`Self::Validated`].
     #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) const fn validated_by(&self) -> Option<usize> {
         match self {
             Self::Validated { by, .. } => Some(*by),
@@ -1207,6 +1290,7 @@ impl ParseValidationState {
 
     /// Record the default parser's outcome at the bottom of the parse chain.
     #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) fn on_default_parse(&mut self, is_ok: bool) {
         let event = if is_ok {
             ParseValidationEvent::Unvalidated
@@ -1227,6 +1311,7 @@ impl ParseValidationState {
     /// Classify a returning parse hook's [`ParseResult`] against the current
     /// state and apply [`parse_validation_transition`].
     #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) fn on_hook_return(&mut self, idx: usize, result: &ParseResult) {
         const {
             assert!(
@@ -1234,16 +1319,18 @@ impl ParseValidationState {
                 "Weak::as_ptr identity check requires non-ZST ast::Document"
             );
         }
-        let event = match (&result.result, result.validated) {
-            (Err(_), _) => ParseValidationEvent::Error,
-            (Ok(_), false) => ParseValidationEvent::Unvalidated,
-            (Ok(doc), true) => match self {
+        let event = match result {
+            ParseResult::Errors(_) => ParseValidationEvent::Error,
+            ParseResult::Parsed(_) => ParseValidationEvent::Unvalidated,
+            ParseResult::Validated(doc) => match self {
                 Self::Validated { doc: prev, .. }
                     if std::ptr::eq(prev.as_ptr(), Arc::as_ptr(doc)) =>
                 {
                     ParseValidationEvent::ValidatedSameDoc
                 }
-                _ => ParseValidationEvent::ValidatedNewDoc,
+                Self::Unvalidated | Self::Validated { .. } | Self::Error => {
+                    ParseValidationEvent::ValidatedNewDoc
+                }
             },
         };
         let (next_phase, action) = parse_validation_transition(self.phase(), event);
@@ -1255,14 +1342,17 @@ impl ParseValidationState {
                 *self = Self::Error;
             }
             ParseValidationAction::PreserveAttribution => {}
-            ParseValidationAction::AttributeToHook => {
-                if let Ok(doc) = &result.result {
+            ParseValidationAction::AttributeToHook => match result {
+                ParseResult::Validated(doc) => {
                     *self = Self::Validated {
                         by: idx,
                         doc: Arc::downgrade(doc),
                     };
                 }
-            }
+                ParseResult::Parsed(_) | ParseResult::Errors(_) => {
+                    unreachable!("only a validated result attributes a hook")
+                }
+            },
         }
         debug_assert_eq!(self.phase(), next_phase);
     }
@@ -1531,30 +1621,82 @@ mod tests {
     use super::*;
 
     #[test]
-    fn parse_result_is_validated_reflects_constructor_and_ok_status() {
+    fn parse_result_accessors_reflect_enum_variant() {
         let doc = Arc::new(ast::parse("{ a }").into_result().expect("valid"));
 
-        let parsed = ParseResult::parsed(Arc::clone(&doc));
+        let mut parsed = ParseResult::parsed(Arc::clone(&doc));
         assert!(parsed.is_ok());
+        assert!(!parsed.is_err());
         assert!(!parsed.is_validated());
+        assert!(Arc::ptr_eq(parsed.document().unwrap(), &doc));
+        assert!(parsed.document_mut().is_some());
+        assert_eq!(parsed.errors_slice(), []);
+        assert!(Arc::ptr_eq(&parsed.into_result().unwrap(), &doc));
 
-        let validated = ParseResult::validated(doc);
+        let mut validated = ParseResult::validated(Arc::clone(&doc));
         assert!(validated.is_ok());
+        assert!(!validated.is_err());
         assert!(validated.is_validated());
+        assert!(Arc::ptr_eq(validated.document().unwrap(), &doc));
+        assert!(validated.document_mut().is_some());
+        assert_eq!(validated.errors_slice(), []);
+        assert!(Arc::ptr_eq(&validated.into_result().unwrap(), &doc));
 
-        let errors = ParseResult::errors(vec![GraphQLError::new("syntax error")]);
+        let mut errors = ParseResult::errors(vec![GraphQLError::new("syntax error")]);
         assert!(!errors.is_ok());
+        assert!(errors.is_err());
         assert!(!errors.is_validated());
+        assert!(errors.document().is_none());
+        assert!(errors.document_mut().is_none());
+        assert_eq!(errors.errors_slice().len(), 1);
+        assert_eq!(errors.errors_slice()[0].message, "syntax error");
+        assert_eq!(errors.into_result().unwrap_err().len(), 1);
+    }
 
-        // Manually setting `validated: true` on an `Err` result must still
-        // report `is_validated() == false`, matching the parse-chain state
-        // machine (`ParseValidationState::on_hook_return`).
-        let invalid_flag = ParseResult {
-            result: Err(vec![GraphQLError::new("syntax error")]),
-            validated: true,
-        };
-        assert!(!invalid_flag.is_ok());
-        assert!(!invalid_flag.is_validated());
+    /// Pins all 12 `(ParseValidationPhase, ParseValidationEvent)` pairs of
+    /// `parse_validation_transition` against `ValidationTransition` in
+    /// `crates/artemis-core/spec/ParseValidation.tla`.
+    #[test]
+    #[expect(clippy::match_same_arms)] // one row per row of the spec's table
+    fn parse_validation_transition_agrees_with_spec_on_every_pair() {
+        use ParseValidationAction as A;
+        use ParseValidationEvent as E;
+        use ParseValidationPhase as P;
+
+        let all_phases = [P::Unvalidated, P::Validated, P::Error];
+        let all_events = [
+            E::Unvalidated,
+            E::ValidatedSameDoc,
+            E::ValidatedNewDoc,
+            E::Error,
+        ];
+
+        let mut checked = 0usize;
+        for &phase in &all_phases {
+            for &event in &all_events {
+                let expected = match (phase, event) {
+                    (P::Unvalidated, E::Unvalidated) => (P::Unvalidated, A::ClearToUnvalidated),
+                    (P::Unvalidated, E::ValidatedSameDoc) => (P::Validated, A::AttributeToHook),
+                    (P::Unvalidated, E::ValidatedNewDoc) => (P::Validated, A::AttributeToHook),
+                    (P::Unvalidated, E::Error) => (P::Error, A::ClearToError),
+                    (P::Validated, E::Unvalidated) => (P::Unvalidated, A::ClearToUnvalidated),
+                    (P::Validated, E::ValidatedSameDoc) => (P::Validated, A::PreserveAttribution),
+                    (P::Validated, E::ValidatedNewDoc) => (P::Validated, A::AttributeToHook),
+                    (P::Validated, E::Error) => (P::Error, A::ClearToError),
+                    (P::Error, E::Unvalidated) => (P::Unvalidated, A::ClearToUnvalidated),
+                    (P::Error, E::ValidatedSameDoc) => (P::Validated, A::AttributeToHook),
+                    (P::Error, E::ValidatedNewDoc) => (P::Validated, A::AttributeToHook),
+                    (P::Error, E::Error) => (P::Error, A::ClearToError),
+                };
+                assert_eq!(
+                    parse_validation_transition(phase, event),
+                    expected,
+                    "mismatch for ({phase:?}, {event:?})"
+                );
+                checked += 1;
+            }
+        }
+        assert_eq!(checked, 12);
     }
 
     #[test]
@@ -1586,7 +1728,7 @@ mod tests {
         let mut state2 = ParseValidationState::Unvalidated;
         state2.on_hook_return(2, &res_outer);
         assert_eq!(state2.validated_by(), Some(2));
-        if let Ok(doc_arc) = &mut res_outer.result {
+        if let Some(doc_arc) = res_outer.document_mut() {
             let _mut_doc = Arc::make_mut(doc_arc);
         }
         state2.on_hook_return(0, &res_outer);

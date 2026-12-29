@@ -285,10 +285,7 @@ impl Instrumentation for SlowStartOrParseHook {
             sleep_past_deadline(Some(self.deadline));
         }
         if self.parse_err {
-            ParseResult {
-                result: Err(vec![GraphQLError::new("custom parse error")]),
-                validated: false,
-            }
+            ParseResult::errors(vec![GraphQLError::new("custom parse error")])
         } else {
             next.run(ctx)
         }

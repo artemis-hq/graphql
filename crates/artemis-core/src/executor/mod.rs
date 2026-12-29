@@ -449,6 +449,7 @@ pub(crate) fn parse_query_uninstrumented(
 /// with [`crate::ParseResult::validated`] (and no enclosing hook downgraded,
 /// errored, or replaced it).
 // A request error is the response itself, returned once per request.
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) fn parse_request(
     schema: &Schema,
     request: &ExecutionRequest,
@@ -461,13 +462,12 @@ pub(crate) fn parse_request(
     }
 
     let (parsed, validated_by) = run_parse_chain(schema, request, states, masks.parse);
-    debug_assert_eq!(
-        validated_by.is_some(),
-        parsed.result.is_ok() && parsed.validated
-    );
-    match parsed.result {
-        Ok(doc) => Ok((ParsedDoc::Shared(doc), validated_by)),
-        Err(errors) => Err(ExecutionResponse::from_errors(errors)),
+    debug_assert_eq!(validated_by.is_some(), parsed.is_validated());
+    match parsed {
+        crate::ParseResult::Parsed(doc) | crate::ParseResult::Validated(doc) => {
+            Ok((ParsedDoc::Shared(doc), validated_by))
+        }
+        crate::ParseResult::Errors(errors) => Err(ExecutionResponse::from_errors(errors)),
     }
 }
 

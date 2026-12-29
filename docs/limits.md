@@ -229,7 +229,7 @@ without a global map keyed by `ExecutionId`:
 | Phase | Hook | What it can do |
 |---|---|---|
 | Request | `on_request_start` / `on_request_end` / `on_request_cancelled` | Read/mutate `query`, `operation_name`, `variables`, `extensions`, `data`, `validate`; attach per-request state (`ctx.set_state`); short-circuit with `RequestAction::Respond`; attach response `extensions` at request end (including on errors). |
-| Parse | `wrap_parse(ctx, next) -> ParseResult` | Supply an `Arc<ast::Document>` via `ParseResult::parsed` (skip parsing) or `ParseResult::validated` (skip parsing and validation), or wrap `next.run(ctx)`. |
+| Parse | `wrap_parse(ctx, next) -> ParseResult` | Supply an `Arc<ast::Document>` via `ParseResult::parsed` (skip parsing) or `ParseResult::validated` (skip parsing and built-in validation), abort with `ParseResult::errors`, or wrap `next.run(ctx)` and match on the returned `Parsed` / `Validated` / `Errors` variant. |
 | Validate | `wrap_validate(ctx, next) -> ValidateResult` | Wrap, replace, or skip validation; read `ctx.document_arc()` on a cache miss to store a validated `Arc<ast::Document>` after all inner validators (including depth/complexity limits) succeed. |
 | Subscribe | `wrap_subscribe(ctx, next)` | Wrap, replace, or short-circuit `CreateSourceEventStream` for subscription operations. Each event then runs through the execute and field hooks. |
 | Execute | `wrap_execute(ctx, next) -> ExecuteAction` | Return `ExecuteAction::Continue` (zero future allocation), `ExecuteAction::Respond` (short-circuit immediately), or `ExecuteAction::future` to run async code around `next.run(ctx).await` and transform the response. |
