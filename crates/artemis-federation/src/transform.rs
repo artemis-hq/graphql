@@ -73,8 +73,10 @@ impl TransformedSubgraph {
     /// The transform:
     /// 1. resolves `@link`s and the federation version (no federation link means
     ///    a federation v1 subgraph);
-    /// 2. promotes `extend type T` without a base definition to a definition
-    ///    (subgraphs routinely extend types owned elsewhere, including `Query`);
+    /// 2. synthesizes an empty base definition before orphan `extend type` /
+    ///    `extend interface` blocks (and promotes other orphan type extensions)
+    ///    so subgraphs can extend types owned elsewhere, including `Query`,
+    ///    while keeping extension-scoped directives bound to their extension;
     /// 3. collects entities (`@key`, honouring `resolvable: false`);
     /// 4. appends definitions for the link spec, the federation directives and
     ///    scalars of the linked version (under their local names, skipping any
@@ -379,47 +381,22 @@ fn transform_documents(
     //   carrying `@oneOf` becomes a valid base definition).
     let mut empty_shells: Vec<(usize, ast::Definition)> = Vec::new();
     for idx in promote_indices {
-        match &definitions[idx] {
-            ast::Definition::TypeExtension(ast::TypeExtension::Object(e)) => {
-                empty_shells.push((
-                    idx,
-                    ast::Definition::Type(ast::TypeDefinition::Object(ast::ObjectTypeDefinition {
-                        description: None,
-                        name: e.name.clone(),
-                        interfaces: Vec::new(),
-                        directives: Vec::new(),
-                        fields: Vec::new(),
-                        span: e.span,
-                    })),
-                ));
-            }
-            ast::Definition::TypeExtension(ast::TypeExtension::Interface(e)) => {
-                empty_shells.push((
-                    idx,
-                    ast::Definition::Type(ast::TypeDefinition::Interface(
-                        ast::InterfaceTypeDefinition {
-                            description: None,
-                            name: e.name.clone(),
-                            interfaces: Vec::new(),
-                            directives: Vec::new(),
-                            fields: Vec::new(),
-                            span: e.span,
-                        },
-                    )),
-                ));
-            }
-            _ => {
-                let placeholder = ast::Definition::SchemaExtension(ast::SchemaExtension {
-                    directives: Vec::new(),
-                    root_operation_types: Vec::new(),
-                    span: ast::Span::new(0, 0),
-                });
-                let prev = std::mem::replace(&mut definitions[idx], placeholder);
-                let ast::Definition::TypeExtension(ext) = prev else {
-                    unreachable!("promote_indices only records TypeExtension indices");
-                };
-                definitions[idx] = ast::Definition::Type(promote_extension(ext));
-            }
+        let ast::Definition::TypeExtension(ext_ref) = &definitions[idx] else {
+            unreachable!("promote_indices only records TypeExtension indices");
+        };
+        if let Some(shell) = empty_shell_for_orphan_extension(ext_ref) {
+            empty_shells.push((idx, ast::Definition::Type(shell)));
+        } else {
+            let placeholder = ast::Definition::SchemaExtension(ast::SchemaExtension {
+                directives: Vec::new(),
+                root_operation_types: Vec::new(),
+                span: ast::Span::new(0, 0),
+            });
+            let prev = std::mem::replace(&mut definitions[idx], placeholder);
+            let ast::Definition::TypeExtension(ext) = prev else {
+                unreachable!("promote_indices only records TypeExtension indices");
+            };
+            definitions[idx] = ast::Definition::Type(promote_extension(ext));
         }
     }
 
@@ -618,6 +595,36 @@ fn type_extension_name(ext: &ast::TypeExtension) -> &str {
         ast::TypeExtension::Union(e) => e.name.as_str(),
         ast::TypeExtension::Enum(e) => e.name.as_str(),
         ast::TypeExtension::InputObject(e) => e.name.as_str(),
+    }
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+fn empty_shell_for_orphan_extension(ext: &ast::TypeExtension) -> Option<ast::TypeDefinition> {
+    match ext {
+        ast::TypeExtension::Object(e) => {
+            Some(ast::TypeDefinition::Object(ast::ObjectTypeDefinition {
+                description: None,
+                name: e.name.clone(),
+                interfaces: Vec::new(),
+                directives: Vec::new(),
+                fields: Vec::new(),
+                span: e.span,
+            }))
+        }
+        ast::TypeExtension::Interface(e) => Some(ast::TypeDefinition::Interface(
+            ast::InterfaceTypeDefinition {
+                description: None,
+                name: e.name.clone(),
+                interfaces: Vec::new(),
+                directives: Vec::new(),
+                fields: Vec::new(),
+                span: e.span,
+            },
+        )),
+        ast::TypeExtension::Scalar(_)
+        | ast::TypeExtension::Union(_)
+        | ast::TypeExtension::Enum(_)
+        | ast::TypeExtension::InputObject(_) => None,
     }
 }
 

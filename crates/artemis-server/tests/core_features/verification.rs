@@ -1825,3 +1825,103 @@ fn ignore_tag_entity_scoping_with_extensions_and_keys() {
         .build()
         .expect("wiring non-ignored entities and fields builds cleanly");
 }
+
+#[test]
+fn ignore_tag_handles_fieldless_extensions_namespaced_tags_and_distinct_tags() {
+    // Fieldless `extend type ... @tag(...)` applies to the whole type (both
+    // fields and base-keyed entities), while field-bearing extensions stay
+    // scoped to their own fields/keys even with `@federation__tag`, reversed
+    // definition order, `Mutation`, distinct tags, or `transformed_subgraph`.
+    let sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+
+        extend type Query @federation__tag(name: "internal") {
+            adminQuery: String
+        }
+        extend type Query @federation__tag(name: "beta") {
+            betaQuery: String
+        }
+        type Query {
+            publicQuery: String
+        }
+
+        type Mutation {
+            publicMut: Boolean
+        }
+        extend type Mutation @federation__tag(name: "internal") {
+            adminMut: Boolean
+        }
+
+        # Fieldless extension tags the whole type (base fields + base @key).
+        type WholeTagged @key(fields: "id") {
+            id: ID!
+            baseArg(x: Int): String
+        }
+        extend type WholeTagged @federation__tag(name: "internal")
+
+        # Dual-key orphan entity split across two differently tagged extensions.
+        extend type SplitTaggedEntity @key(fields: "id") @federation__tag(name: "internal") {
+            id: ID!
+        }
+        extend type SplitTaggedEntity @key(fields: "sku") @federation__tag(name: "beta") {
+            sku: ID!
+        }
+    "#;
+
+    // Ignoring only "internal": betaQuery, publicQuery, publicMut, and
+    // SplitTaggedEntity (still has untagged-by-internal @key "sku") are missing.
+    // WholeTagged (fieldless extension) and internal fields are ignored.
+    let only_internal = Requirements::default().ignore_tag("internal");
+    let err = build_err(
+        Server::builder()
+            .sdl(sdl)
+            .requirements(only_internal.clone()),
+    );
+    assert_eq!(
+        problems(&err),
+        [
+            (C::MissingResolver, Some("Query.betaQuery".to_owned())),
+            (C::MissingResolver, Some("Query.publicQuery".to_owned())),
+            (C::MissingResolver, Some("Mutation.publicMut".to_owned())),
+            (
+                C::MissingEntityResolver,
+                Some("SplitTaggedEntity".to_owned()),
+            ),
+        ]
+    );
+
+    // Ignoring both "internal" and "beta" ignores betaQuery and SplitTaggedEntity too.
+    let both_tags = only_internal.ignore_tag("beta");
+    let err_both = build_err(Server::builder().sdl(sdl).requirements(both_tags.clone()));
+    assert_eq!(
+        problems(&err_both),
+        [
+            (C::MissingResolver, Some("Query.publicQuery".to_owned())),
+            (C::MissingResolver, Some("Mutation.publicMut".to_owned())),
+        ]
+    );
+
+    // Pre-transformed subgraph path (`transformed_subgraph`) preserves the same
+    // scoping for orphan `extend type Query`.
+    let orphan_sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@tag"])
+
+        extend type Query @tag(name: "internal") {
+            adminOnly: String
+        }
+        extend type Query {
+            publicOnly: String
+        }
+    "#;
+    let transformed =
+        artemis_server::TransformedSubgraph::from_sdl(orphan_sdl).expect("transforms");
+    let err_pre = build_err(
+        Server::builder()
+            .transformed_subgraph(transformed)
+            .requirements(Requirements::default().ignore_tag("internal")),
+    );
+    assert_eq!(
+        problems(&err_pre),
+        [(C::MissingResolver, Some("Query.publicOnly".to_owned()))]
+    );
+}

@@ -1048,3 +1048,141 @@ fn tracks_extension_directive_provenance_on_programmatic_base_type() {
         ["internal"]
     );
 }
+
+#[test]
+fn directive_provenance_edge_cases() {
+    use artemis_core::DirectiveScope;
+
+    // Extension declared before base definition, base-only type, undirected
+    // type, and extended scalar.
+    let sdl = r#"
+        directive @tag(name: String!) repeatable on OBJECT | SCALAR | FIELD_DEFINITION
+        directive @baseMark on OBJECT | SCALAR
+
+        extend type Query @tag(name: "internal") { admin: String }
+        type Query @baseMark { public: String }
+
+        type BaseOnly @baseMark { x: String }
+        type Plain { x: String }
+
+        scalar CustomScalar @baseMark
+        extend scalar CustomScalar @tag(name: "internal")
+    "#;
+    let parsed = artemis_parser::parse_type_system(sdl)
+        .into_result()
+        .expect("valid SDL");
+
+    for schema in [
+        Schema::from_sdl(sdl).expect("from_sdl"),
+        Schema::from_ast(&parsed).expect("from_ast"),
+    ] {
+        // Extension appearing before base definition still keeps Base(0..1)
+        // separate from FieldExtension(1..2).
+        let query_blocks: Vec<(DirectiveScope, Vec<&str>)> = schema
+            .type_directive_blocks("Query")
+            .map(|(scope, dirs)| (scope, directive_names(dirs)))
+            .collect();
+        assert_eq!(
+            query_blocks,
+            vec![
+                (DirectiveScope::Base, vec!["baseMark"]),
+                (DirectiveScope::FieldExtension, vec!["tag"]),
+            ]
+        );
+        assert_eq!(
+            schema
+                .type_wide_directives("Query")
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>(),
+            ["baseMark"]
+        );
+        assert_eq!(schema.field_extension_directives("Query", "public"), []);
+        assert_eq!(
+            tag_arg_names(schema.field_extension_directives("Query", "admin")),
+            ["internal"]
+        );
+        assert_eq!(schema.field_extension_directives("Query", "missing"), []);
+
+        // Base-only type yields one Base block; Plain and unknown types yield none.
+        let base_only_blocks: Vec<(DirectiveScope, Vec<&str>)> = schema
+            .type_directive_blocks("BaseOnly")
+            .map(|(scope, dirs)| (scope, directive_names(dirs)))
+            .collect();
+        assert_eq!(
+            base_only_blocks,
+            vec![(DirectiveScope::Base, vec!["baseMark"])]
+        );
+        assert_eq!(schema.field_extension_directives("BaseOnly", "x"), []);
+        assert_eq!(schema.type_directive_blocks("Plain").count(), 0);
+        assert_eq!(schema.type_directive_blocks("NoSuchType").count(), 0);
+        assert_eq!(schema.type_wide_directives("NoSuchType").count(), 0);
+        assert_eq!(schema.field_extension_directives("NoSuchType", "x"), []);
+
+        // Non-object/non-interface types expose all directives in one Base block.
+        let scalar_blocks: Vec<(DirectiveScope, Vec<&str>)> = schema
+            .type_directive_blocks("CustomScalar")
+            .map(|(scope, dirs)| (scope, directive_names(dirs)))
+            .collect();
+        assert_eq!(
+            scalar_blocks,
+            vec![(DirectiveScope::Base, vec!["baseMark", "tag"])]
+        );
+        assert_eq!(
+            schema
+                .type_wide_directives("CustomScalar")
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>(),
+            ["baseMark", "tag"]
+        );
+        assert_eq!(schema.field_extension_directives("CustomScalar", "x"), []);
+    }
+}
+
+#[test]
+fn tracks_extension_directive_provenance_on_programmatic_base_with_directives() {
+    // Programmatic base type carrying its own base directives extended via SDL.
+    let mut fields = artemis_core::OrderedMap::new();
+    fields.insert(
+        "baseField".to_owned(),
+        FieldDef {
+            name: "baseField".to_owned(),
+            description: None,
+            arguments: artemis_core::OrderedMap::new(),
+            ty: TypeRef::named("String"),
+            deprecation: None,
+            directives: Vec::new(),
+        },
+    );
+    let schema = Schema::builder()
+        .add_sdl(
+            r#"
+            directive @baseMark on OBJECT
+            directive @tag(name: String!) repeatable on OBJECT | FIELD_DEFINITION
+            extend type Query @tag(name: "internal") { extField: String }
+            "#,
+        )
+        .add_type(TypeDef::Object(ObjectType {
+            name: "Query".to_owned(),
+            description: None,
+            interfaces: Vec::new(),
+            fields,
+            directives: vec![artemis_core::AppliedDirective {
+                name: "baseMark".to_owned(),
+                arguments: artemis_core::OrderedMap::new(),
+            }],
+        }))
+        .build()
+        .expect("programmatic base with directives + SDL extension builds");
+    assert_eq!(
+        schema
+            .type_wide_directives("Query")
+            .map(|d| d.name.as_str())
+            .collect::<Vec<_>>(),
+        ["baseMark"]
+    );
+    assert_eq!(schema.field_extension_directives("Query", "baseField"), []);
+    assert_eq!(
+        tag_arg_names(schema.field_extension_directives("Query", "extField")),
+        ["internal"]
+    );
+}

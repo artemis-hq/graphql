@@ -1174,13 +1174,14 @@ fn convert_directive_def<'a, M: AstMode<'a>>(
     }
 }
 
+#[deny(clippy::wildcard_enum_match_arm)]
 fn record_type_extension_directives(
     provenance: &mut OrderedMap<String, TypeDirectiveProvenance>,
     type_name: &str,
     base_len: usize,
     ext_range: std::ops::Range<usize>,
     scope: DirectiveScope,
-    added_fields: &[String],
+    added_fields: Vec<String>,
 ) {
     if ext_range.is_empty() {
         return;
@@ -1211,10 +1212,13 @@ fn record_type_extension_directives(
         range: ext_range,
         scope,
     });
-    if scope == DirectiveScope::FieldExtension {
-        for field_name in added_fields {
-            prov.field_blocks.push_unique(field_name.clone(), block_idx);
+    match scope {
+        DirectiveScope::FieldExtension => {
+            for field_name in added_fields {
+                prov.field_blocks.push_unique(field_name, block_idx);
+            }
         }
+        DirectiveScope::Base | DirectiveScope::TypeExtension => {}
     }
 }
 
@@ -1307,7 +1311,7 @@ pub(super) fn apply_type_extension<'a, M: AstMode<'a>>(
                     dir_start,
                     dir_start..dir_end,
                     scope,
-                    &added_fields,
+                    added_fields,
                 );
             }
         }
@@ -1374,7 +1378,7 @@ pub(super) fn apply_type_extension<'a, M: AstMode<'a>>(
                     dir_start,
                     dir_start..dir_end,
                     scope,
-                    &added_fields,
+                    added_fields,
                 );
             }
         }

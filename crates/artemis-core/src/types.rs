@@ -596,7 +596,7 @@ impl_directive_helpers!(TypeDef, |s| s.directives());
 
 /// How a group of directives was applied to an [`ObjectType`] or
 /// [`InterfaceType`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DirectiveScope {
     /// Applied on the base `type Name @...` or `interface Name @...`
     /// definition.
@@ -959,13 +959,15 @@ impl Schema {
     /// scoped to the fields in that extension (see
     /// [`Schema::field_extension_directives`]).
     #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub fn type_wide_directives<'a>(
         &'a self,
         type_name: &str,
     ) -> impl Iterator<Item = &'a AppliedDirective> + use<'a> {
         self.type_directive_blocks(type_name)
-            .filter(|(scope, _)| {
-                matches!(scope, DirectiveScope::Base | DirectiveScope::TypeExtension)
+            .filter(|(scope, _)| match scope {
+                DirectiveScope::Base | DirectiveScope::TypeExtension => true,
+                DirectiveScope::FieldExtension => false,
             })
             .flat_map(|(_, dirs)| dirs.iter())
     }
