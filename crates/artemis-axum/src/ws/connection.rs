@@ -65,6 +65,89 @@ type HookFuture = Pin<Box<dyn Future<Output = HookOutcome> + Send>>;
 type SubscribeFuture =
     Pin<Box<dyn Future<Output = Result<ResponseStream, GraphQLResponseBody>> + Send>>;
 
+/// Explicit lifecycle of the connection task's waker slot inside [`ConnWake`].
+///
+/// Transitions run under `ConnWake::task` via [`task_slot_transition`], which
+/// returns a [`TaskSlotEffect`] that the caller executes only after releasing
+/// the mutex so user `Waker::wake` and `Waker::drop` code never run under the
+/// lock (`spec/ConnWake.tla`).
+enum TaskSlot {
+    /// Before the first [`Connection::poll_conn`]: no task waker is stored.
+    Unregistered,
+    /// Active task waker to wake on socket readability or ready operations.
+    Registered(Waker),
+    /// Terminal state entered when the connection closes or is dropped.
+    Closed,
+}
+
+/// Inputs to [`task_slot_transition`].
+enum TaskSlotEvent {
+    /// Register or replace the connection task's waker.
+    Set(Waker),
+    /// Wake the connection task if registered.
+    Wake,
+    /// Release any stored waker and reject future registrations or wakes.
+    Close,
+}
+
+/// Side effect returned by [`task_slot_transition`] to execute strictly after
+/// releasing `ConnWake::task`.
+#[must_use = "execute the effect (wake or drop waker) after releasing the task lock"]
+enum TaskSlotEffect {
+    None,
+    DropWaker(Waker),
+    Wake(Waker),
+}
+
+impl TaskSlotEffect {
+    fn execute(self) {
+        match self {
+            Self::None => {}
+            Self::DropWaker(waker) => drop(waker),
+            Self::Wake(waker) => waker.wake(),
+        }
+    }
+}
+
+/// Pure transition function for [`ConnWake`]'s task waker slot
+/// (`spec/ConnWake.tla`). Never calls `Waker::wake` or drops a `Waker` while
+/// the caller holds the mutex; any displaced, released, or cloned waker is
+/// returned in [`TaskSlotEffect`] to run after unlocking.
+#[deny(clippy::wildcard_enum_match_arm)]
+fn task_slot_transition(slot: &mut TaskSlot, event: TaskSlotEvent) -> TaskSlotEffect {
+    match slot {
+        TaskSlot::Unregistered => match event {
+            TaskSlotEvent::Set(waker) => {
+                *slot = TaskSlot::Registered(waker);
+                TaskSlotEffect::None
+            }
+            TaskSlotEvent::Wake => TaskSlotEffect::None,
+            TaskSlotEvent::Close => {
+                *slot = TaskSlot::Closed;
+                TaskSlotEffect::None
+            }
+        },
+        TaskSlot::Registered(current) => match event {
+            TaskSlotEvent::Set(new_waker) => {
+                let displaced = std::mem::replace(current, new_waker);
+                TaskSlotEffect::DropWaker(displaced)
+            }
+            TaskSlotEvent::Wake => TaskSlotEffect::Wake(current.clone()),
+            TaskSlotEvent::Close => {
+                let TaskSlot::Registered(released) = std::mem::replace(slot, TaskSlot::Closed)
+                else {
+                    unreachable!("matched TaskSlot::Registered above");
+                };
+                TaskSlotEffect::DropWaker(released)
+            }
+        },
+        TaskSlot::Closed => match event {
+            TaskSlotEvent::Set(waker) => TaskSlotEffect::DropWaker(waker),
+            TaskSlotEvent::Wake | TaskSlotEvent::Close => TaskSlotEffect::None,
+        },
+    }
+}
+
 /// Shared wakeup state between the connection task, the socket's read waker,
 /// and per-operation wakers (when more than one operation is active).
 struct ConnWake {
@@ -73,10 +156,11 @@ struct ConnWake {
     /// `socket.poll_next` (tungstenite zeroes its read buffer before calling
     /// `read()` on every `poll_next`).
     readable: AtomicBool,
-    /// Whether `ready_ops` has slots waiting to be drained into `Connection`.
+    /// Fast-path mirror of `!ready_ops.is_empty()`; written only while holding
+    /// `ready_ops` so the two stay in sync whenever the lock is released.
     has_ready: AtomicBool,
     ready_ops: Mutex<Vec<usize>>,
-    task: Mutex<Option<Waker>>,
+    task: Mutex<TaskSlot>,
 }
 
 impl ConnWake {
@@ -85,7 +169,7 @@ impl ConnWake {
             readable: AtomicBool::new(true),
             has_ready: AtomicBool::new(false),
             ready_ops: Mutex::new(Vec::new()),
-            task: Mutex::new(None),
+            task: Mutex::new(TaskSlot::Unregistered),
         })
     }
 
@@ -94,50 +178,60 @@ impl ConnWake {
         self.readable.load(Ordering::Relaxed) && self.readable.swap(false, Ordering::AcqRel)
     }
 
+    fn apply_task_event(&self, event: TaskSlotEvent) {
+        let effect = {
+            let mut guard = self
+                .task
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            task_slot_transition(&mut guard, event)
+        };
+        effect.execute();
+    }
+
     fn set_task(&self, waker: Waker) {
-        *self
-            .task
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(waker);
+        self.apply_task_event(TaskSlotEvent::Set(waker));
     }
 
     fn wake_task(&self) {
-        if let Some(waker) = self
-            .task
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .as_ref()
-        {
-            waker.wake_by_ref();
-        }
+        self.apply_task_event(TaskSlotEvent::Wake);
+    }
+
+    fn close_task(&self) {
+        self.apply_task_event(TaskSlotEvent::Close);
     }
 
     fn push_ready(&self, slot: usize) {
-        self.ready_ops
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .push(slot);
-        self.has_ready.store(true, Ordering::Release);
+        {
+            let mut guard = self
+                .ready_ops
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard.push(slot);
+            self.has_ready.store(true, Ordering::Release);
+        }
         self.wake_task();
     }
 
     #[inline]
     fn drain_ready(&self, dst: &mut VecDeque<usize>) {
-        if self.has_ready.load(Ordering::Relaxed) && self.has_ready.swap(false, Ordering::AcqRel) {
+        if self.has_ready.load(Ordering::Acquire) {
             let mut guard = self
                 .ready_ops
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             dst.extend(guard.drain(..));
+            self.has_ready.store(false, Ordering::Release);
         }
     }
 
     fn clear_ready(&self) {
-        self.has_ready.store(false, Ordering::Release);
-        self.ready_ops
+        let mut guard = self
+            .ready_ops
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clear();
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard.clear();
+        self.has_ready.store(false, Ordering::Release);
     }
 }
 
@@ -675,6 +769,13 @@ pub(super) struct Connection<S, E> {
     _error: PhantomData<fn() -> E>,
 }
 
+impl<S, E> Drop for Connection<S, E> {
+    fn drop(&mut self) {
+        self.last_waker = None;
+        self.wake.close_task();
+    }
+}
+
 impl<S, E> Future for Connection<S, E>
 where
     S: Stream<Item = Result<Message, E>> + Sink<Message> + Unpin + Send + 'static,
@@ -787,6 +888,8 @@ where
         let old = std::mem::replace(&mut self.state, ConnState::Closed);
         self.teardown_state(old);
         self.shutdown.release_all();
+        self.last_waker = None;
+        self.wake.close_task();
     }
 
     /// Release every active operation, timer, hook, framing slab, and shutdown
@@ -808,6 +911,9 @@ where
     // Polling.
 
     fn poll_conn(&mut self, cx: &mut Context<'_>) -> Poll<()> {
+        if self.phase() == Phase::Closed {
+            return Poll::Ready(());
+        }
         if !self
             .last_waker
             .as_ref()
@@ -1635,5 +1741,448 @@ mod tests {
         conn.enter_closed();
         assert_eq!(conn.frame_buf.stage(), BufStage::Released);
         assert_eq!(conn.frame_buf.capacity(), 0);
+    }
+
+    fn run_bounded(name: &str, f: impl FnOnce() + Send + 'static) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            f();
+            let _ = tx.send(());
+        });
+        assert!(
+            rx.recv_timeout(Duration::from_secs(2)).is_ok(),
+            "{name} deadlocked (timed out after 2s)"
+        );
+    }
+
+    struct CountingWake(std::sync::atomic::AtomicUsize);
+
+    impl Wake for CountingWake {
+        fn wake(self: Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    /// Re-entrant waker whose `wake` / `wake_by_ref` executes a one-shot
+    /// callback back into `ConnWake`.
+    struct ReentrantOnWake {
+        triggered: AtomicBool,
+        on_wake: Box<dyn Fn() + Send + Sync>,
+    }
+
+    impl Wake for ReentrantOnWake {
+        fn wake(self: Arc<Self>) {
+            self.wake_by_ref();
+        }
+
+        fn wake_by_ref(self: &Arc<Self>) {
+            if !self.triggered.swap(true, Ordering::SeqCst) {
+                (self.on_wake)();
+            }
+        }
+    }
+
+    /// Re-entrant waker whose `Drop` executes a callback back into `ConnWake`.
+    struct ReentrantOnDrop {
+        woken: AtomicBool,
+        on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
+    }
+
+    impl ReentrantOnDrop {
+        fn waker(on_drop: impl FnOnce() + Send + Sync + 'static) -> Waker {
+            Waker::from(Arc::new(Self {
+                woken: AtomicBool::new(false),
+                on_drop: Some(Box::new(on_drop)),
+            }))
+        }
+    }
+
+    impl Wake for ReentrantOnDrop {
+        fn wake(self: Arc<Self>) {
+            self.woken.store(true, Ordering::SeqCst);
+        }
+        fn wake_by_ref(self: &Arc<Self>) {
+            self.woken.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl Drop for ReentrantOnDrop {
+        fn drop(&mut self) {
+            if let Some(cb) = self.on_drop.take() {
+                cb();
+            }
+        }
+    }
+
+    #[test]
+    fn wake_task_does_not_deadlock_on_reentrant_wake() {
+        // Case 1: wake_by_ref re-enters ConnWake::wake_by_ref (read wake)
+        run_bounded("wake_task -> read_wake", || {
+            let wake = ConnWake::new();
+            let wake_cb = Arc::clone(&wake);
+            let waker = Waker::from(Arc::new(ReentrantOnWake {
+                triggered: AtomicBool::new(false),
+                on_wake: Box::new(move || {
+                    wake_cb.wake_by_ref();
+                }),
+            }));
+            wake.set_task(waker);
+            wake.wake_by_ref();
+        });
+
+        // Case 2: wake_by_ref re-enters OpWaker::wake_by_ref -> push_ready -> wake_task
+        run_bounded("wake_task -> op_wake", || {
+            let wake = ConnWake::new();
+            let op_waker = OpWaker::new(0, Arc::clone(&wake));
+            let waker = Waker::from(Arc::new(ReentrantOnWake {
+                triggered: AtomicBool::new(false),
+                on_wake: Box::new(move || {
+                    op_waker.wake_by_ref();
+                }),
+            }));
+            wake.set_task(waker);
+            wake.wake_by_ref();
+            let mut drained = VecDeque::new();
+            wake.drain_ready(&mut drained);
+            assert_eq!(drained, VecDeque::from([0]));
+        });
+
+        // Case 3: wake_by_ref re-enters set_task
+        run_bounded("wake_task -> set_task", || {
+            let wake = ConnWake::new();
+            let wake_cb = Arc::clone(&wake);
+            let replacement = Arc::new(CountingWake(std::sync::atomic::AtomicUsize::new(0)));
+            let replacement_waker = Waker::from(Arc::clone(&replacement));
+            let waker = Waker::from(Arc::new(ReentrantOnWake {
+                triggered: AtomicBool::new(false),
+                on_wake: Box::new(move || {
+                    wake_cb.set_task(replacement_waker.clone());
+                }),
+            }));
+            wake.set_task(waker);
+            wake.wake_by_ref();
+            wake.wake_task();
+            assert_eq!(replacement.0.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn set_task_does_not_deadlock_when_displaced_waker_drops() {
+        // Case 1: displaced waker's Drop wakes ConnWake (read wake -> wake_task)
+        run_bounded("set_task drop -> read_wake", || {
+            let wake = ConnWake::new();
+            let wake_cb = Arc::clone(&wake);
+            let first = ReentrantOnDrop::waker(move || {
+                wake_cb.wake_by_ref();
+            });
+            wake.set_task(first);
+            let next_counter = Arc::new(CountingWake(std::sync::atomic::AtomicUsize::new(0)));
+            wake.set_task(Waker::from(Arc::clone(&next_counter)));
+            assert_eq!(next_counter.0.load(Ordering::SeqCst), 1);
+        });
+
+        // Case 2: displaced waker's Drop wakes an OpWaker -> push_ready -> wake_task
+        run_bounded("set_task drop -> op_wake", || {
+            let wake = ConnWake::new();
+            let op_waker = OpWaker::new(1, Arc::clone(&wake));
+            let first = ReentrantOnDrop::waker(move || {
+                op_waker.wake_by_ref();
+            });
+            wake.set_task(first);
+            let next_counter = Arc::new(CountingWake(std::sync::atomic::AtomicUsize::new(0)));
+            wake.set_task(Waker::from(Arc::clone(&next_counter)));
+            assert_eq!(next_counter.0.load(Ordering::SeqCst), 1);
+            let mut drained = VecDeque::new();
+            wake.drain_ready(&mut drained);
+            assert_eq!(drained, VecDeque::from([1]));
+        });
+
+        // Case 3: displaced waker's Drop calls set_task
+        run_bounded("set_task drop -> set_task", || {
+            let wake = ConnWake::new();
+            let wake_cb = Arc::clone(&wake);
+            let final_counter = Arc::new(CountingWake(std::sync::atomic::AtomicUsize::new(0)));
+            let final_waker = Waker::from(Arc::clone(&final_counter));
+            let first = ReentrantOnDrop::waker(move || {
+                wake_cb.set_task(final_waker);
+            });
+            wake.set_task(first);
+            let middle = Waker::from(Arc::new(CountingWake(std::sync::atomic::AtomicUsize::new(
+                0,
+            ))));
+            wake.set_task(middle);
+            wake.wake_task();
+            assert_eq!(final_counter.0.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn poll_conn_reentrant_wake_and_waker_replacement_do_not_deadlock() {
+        struct DummySocket;
+        impl Stream for DummySocket {
+            type Item = Result<Message, ()>;
+            fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                Poll::Pending
+            }
+        }
+        impl Sink<Message> for DummySocket {
+            type Error = ();
+            fn poll_ready(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Pending
+            }
+            fn start_send(self: Pin<&mut Self>, _item: Message) -> Result<(), Self::Error> {
+                Ok(())
+            }
+            fn poll_flush(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Pending
+            }
+            fn poll_close(
+                self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Result<(), Self::Error>> {
+                Poll::Pending
+            }
+        }
+
+        struct ReentrantWakeAndDrop {
+            triggered: AtomicBool,
+            on_wake: Box<dyn Fn() + Send + Sync>,
+            on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
+        }
+        impl Wake for ReentrantWakeAndDrop {
+            fn wake(self: Arc<Self>) {
+                self.wake_by_ref();
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                if !self.triggered.swap(true, Ordering::SeqCst) {
+                    (self.on_wake)();
+                }
+            }
+        }
+        impl Drop for ReentrantWakeAndDrop {
+            fn drop(&mut self) {
+                if let Some(cb) = self.on_drop.take() {
+                    cb();
+                }
+            }
+        }
+
+        run_bounded("poll_conn reentrant wake and replacement", || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+                .expect("rt");
+            let _guard = rt.enter();
+
+            let server = artemis_server::Server::builder()
+                .sdl("type Query { ok: Int }")
+                .query("ok", |_| Ok(1))
+                .build()
+                .expect("valid server");
+            let config = Arc::new(Config {
+                server,
+                init: None,
+                on_operation: None,
+                init_timeout: Duration::from_secs(5),
+                keep_alive: None,
+                max_operations: 8,
+                max_message_size: 64 * 1024,
+                shutdown: None,
+            });
+            let mut conn = Connection::new(config, None, DummySocket);
+            let wake_on_wake = Arc::clone(&conn.wake);
+            let wake_on_drop = Arc::clone(&conn.wake);
+            let waker1 = Waker::from(Arc::new(ReentrantWakeAndDrop {
+                triggered: AtomicBool::new(false),
+                on_wake: Box::new(move || {
+                    wake_on_wake.wake_by_ref();
+                }),
+                on_drop: Some(Box::new(move || {
+                    wake_on_drop.wake_by_ref();
+                })),
+            }));
+            {
+                let mut cx1 = Context::from_waker(&waker1);
+                assert!(Pin::new(&mut conn).poll(&mut cx1).is_pending());
+            }
+            drop(waker1);
+
+            // Socket read wake fires waker1 while ConnWake holds it.
+            conn.read_waker.wake_by_ref();
+
+            // Migrating to waker2 replaces waker1 in both `ConnWake` and
+            // `last_waker`; waker1's Drop re-enters `ConnWake` and wakes waker2.
+            let counter2 = Arc::new(CountingWake(std::sync::atomic::AtomicUsize::new(0)));
+            let waker2 = Waker::from(Arc::clone(&counter2));
+            let mut cx2 = Context::from_waker(&waker2);
+            assert!(Pin::new(&mut conn).poll(&mut cx2).is_pending());
+            assert_eq!(counter2.0.load(Ordering::SeqCst), 1);
+        });
+    }
+
+    #[test]
+    fn close_task_releases_waker_outside_lock_and_ignores_late_wakes() {
+        run_bounded("close_task drops waker outside lock", || {
+            let wake = ConnWake::new();
+            let wake_cb = Arc::clone(&wake);
+            let dropped = Arc::new(AtomicBool::new(false));
+            let dropped_cb = Arc::clone(&dropped);
+            let first = ReentrantOnDrop::waker(move || {
+                dropped_cb.store(true, Ordering::SeqCst);
+                // Re-entering ConnWake from Drop must neither deadlock nor panic.
+                wake_cb.wake_by_ref();
+                wake_cb.close_task();
+            });
+            wake.set_task(first);
+            wake.close_task();
+            assert!(dropped.load(Ordering::SeqCst));
+
+            // Late `set_task` after `Closed` drops the passed waker outside the
+            // lock without storing or waking it.
+            let late_dropped = Arc::new(AtomicBool::new(false));
+            let late_dropped_cb = Arc::clone(&late_dropped);
+            let wake_cb2 = Arc::clone(&wake);
+            let late = ReentrantOnDrop::waker(move || {
+                late_dropped_cb.store(true, Ordering::SeqCst);
+                wake_cb2.wake_by_ref();
+            });
+            wake.set_task(late);
+            assert!(late_dropped.load(Ordering::SeqCst));
+
+            // Late wake is a no-op in Closed.
+            wake.wake_task();
+            assert!(matches!(
+                *wake
+                    .task
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+                TaskSlot::Closed
+            ));
+        });
+    }
+
+    /// Exhaustive table-driven test pinning all 9 `(TaskSlot, TaskSlotEvent)`
+    /// pairs of `task_slot_transition` to `spec/ConnWake.tla`.
+    #[test]
+    fn task_slot_transition_table_matches_model() {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum SlotTag {
+            Unregistered,
+            Registered(u8),
+            Closed,
+        }
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum EventTag {
+            Set(u8),
+            Wake,
+            Close,
+        }
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum EffectTag {
+            None,
+            DropWaker(u8),
+            Wake(u8),
+        }
+
+        use EffectTag as Fx;
+        use EventTag as Ev;
+        use SlotTag as Sl;
+
+        let mk = || {
+            Waker::from(Arc::new(CountingWake(std::sync::atomic::AtomicUsize::new(
+                0,
+            ))))
+        };
+        let (w1, w2) = (mk(), mk());
+        let waker_for = |id: u8| if id == 1 { w1.clone() } else { w2.clone() };
+        let id_of = |w: &Waker| if w.will_wake(&w1) { 1 } else { 2 };
+
+        let cases = [
+            (Sl::Unregistered, Ev::Set(1), Sl::Registered(1), Fx::None),
+            (Sl::Unregistered, Ev::Wake, Sl::Unregistered, Fx::None),
+            (Sl::Unregistered, Ev::Close, Sl::Closed, Fx::None),
+            (
+                Sl::Registered(1),
+                Ev::Set(2),
+                Sl::Registered(2),
+                Fx::DropWaker(1),
+            ),
+            (Sl::Registered(1), Ev::Wake, Sl::Registered(1), Fx::Wake(1)),
+            (Sl::Registered(1), Ev::Close, Sl::Closed, Fx::DropWaker(1)),
+            (Sl::Closed, Ev::Set(2), Sl::Closed, Fx::DropWaker(2)),
+            (Sl::Closed, Ev::Wake, Sl::Closed, Fx::None),
+            (Sl::Closed, Ev::Close, Sl::Closed, Fx::None),
+        ];
+
+        for (init, ev, expected_next, expected_fx) in cases {
+            let mut slot = match init {
+                Sl::Unregistered => TaskSlot::Unregistered,
+                Sl::Registered(id) => TaskSlot::Registered(waker_for(id)),
+                Sl::Closed => TaskSlot::Closed,
+            };
+            let event = match ev {
+                Ev::Set(id) => TaskSlotEvent::Set(waker_for(id)),
+                Ev::Wake => TaskSlotEvent::Wake,
+                Ev::Close => TaskSlotEvent::Close,
+            };
+            let effect = task_slot_transition(&mut slot, event);
+            let actual_next = match &slot {
+                TaskSlot::Unregistered => Sl::Unregistered,
+                TaskSlot::Registered(w) => Sl::Registered(id_of(w)),
+                TaskSlot::Closed => Sl::Closed,
+            };
+            let actual_fx = match effect {
+                TaskSlotEffect::None => Fx::None,
+                TaskSlotEffect::DropWaker(w) => Fx::DropWaker(id_of(&w)),
+                TaskSlotEffect::Wake(w) => Fx::Wake(id_of(&w)),
+            };
+            assert_eq!(
+                actual_next, expected_next,
+                "next state for ({init:?}, {ev:?})"
+            );
+            assert_eq!(actual_fx, expected_fx, "effect for ({init:?}, {ev:?})");
+        }
+    }
+
+    #[test]
+    fn ready_queue_flag_matches_vec_across_push_drain_and_clear() {
+        let wake = ConnWake::new();
+        assert!(!wake.has_ready.load(Ordering::Acquire));
+
+        wake.push_ready(0);
+        wake.push_ready(2);
+        assert!(wake.has_ready.load(Ordering::Acquire));
+
+        let mut dst = VecDeque::new();
+        wake.drain_ready(&mut dst);
+        assert_eq!(dst, VecDeque::from([0, 2]));
+        assert!(!wake.has_ready.load(Ordering::Acquire));
+        assert!(
+            wake.ready_ops
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
+
+        wake.push_ready(1);
+        assert!(wake.has_ready.load(Ordering::Acquire));
+        wake.clear_ready();
+        assert!(!wake.has_ready.load(Ordering::Acquire));
+        assert!(
+            wake.ready_ops
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty()
+        );
     }
 }
