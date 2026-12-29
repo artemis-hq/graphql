@@ -11,7 +11,7 @@
 \*     `arm_on_pending`)
 \*   - `advance_sync_borrowed`, `normalize_mid_chain_request`,
 \*     `resolve_step_budget`, `finish_async_context_step`,
-\*     `finish_async_chain_step`, `run_borrowed_start`,
+\*     `finish_async_chain_step`, `finish_enforced_hook`, `run_borrowed_start`,
 \*     `apply_context_hooks_start`, `finish_context`, and `finish_executed`.
 \*
 \* Complements `HttpRequest.tla` and `RequestTimeout.tla` by zooming into:
@@ -24,6 +24,9 @@
 \*      propagation into subsequent async hooks (`resolve_step_budget` +
 \*      `ChainTimer`), short-circuiting before invoking an async hook when
 \*      already expired, and never resetting an active outer endpoint timer.
+\*      A deadline once enforced on an async hook bounds the rest of the chain
+\*      and the execution, even if a later hook replaces the `Request`
+\*      (`finish_enforced_hook`).
 \*   4. `ContextAsyncFuture` terminal `Done` state across completion, timeout,
 \*      drop, and inner-future panic/unwind, plus hostile re-poll rejection.
 \*   5. `ResponseHooks::run` running in registration order iff execution
@@ -239,17 +242,23 @@ ClampDeadline(epBudget, d) ==
 ClampAllowed(m, a) ==
     IF m = "safe" THEN "safeOnly" ELSE a
 
-\* Effective `ChainTimer::narrow(current, outerTimer, stepDeadline)`.
+\* Possible results of `ChainTimer::narrow(current, outerTimer, stepDeadline)`.
+\* "tighter" abstracts every deadline stricter than the endpoint's, so against
+\* an already tighter outer or chain timer both outcomes are possible: keep the
+\* current timer (not stricter), or restart it unarmed (stricter still).
 NarrowChainTimer(cur, outer, stepD) ==
-    IF stepD /= "tighter" THEN cur
-    ELSE IF outer = "tighter" THEN cur
-    ELSE IF cur = "none" THEN "unarmed"
-    ELSE cur
+    IF stepD /= "tighter" THEN {cur}
+    ELSE IF outer /= "tighter" /\ cur = "none" THEN {"unarmed"}
+    ELSE {cur, "unarmed"}
 
-\* `clamp_chain_deadline`: preserves inner tightened deadline on chain exit.
-ClampChainExit(d, ct) ==
-    IF ct \in {"unarmed", "armed"} /\ d \notin {"tighter", "expired"} THEN "tighter"
+\* Clamp to the deadline enforced on the async hook(s) run so far
+\* (`enforced` in `advance_after_borrowed_ok`, `finish_enforced_hook`).
+ClampEnforced(d) ==
+    IF EnforcedTimer = "tighter" /\ d \notin {"tighter", "expired"} THEN "tighter"
     ELSE d
+
+\* Whether the enforced deadline (if any) may pass during a poll of the chain.
+MayExpire == IF EnforcedTimer = "none" THEN {FALSE} ELSE BOOLEAN
 
 HookEffects == {"keep", "tighten", "expire", "replace", "reject"}
 
@@ -388,11 +397,12 @@ ArmChainTimerOnPending ==
                    hookRanCount, ownedRanBeforeBorrowed, execAllowed, execCap,
                    onResponseRan, httpOutcome>>
 
-\* Current in-flight async hook resolves `Poll::Ready(Ok | Err)`.
+\* Current in-flight async hook resolves `Poll::Ready(Ok | Err)`. `late`: the
+\* enforced deadline passed during that poll (the hook did not yield).
 AsyncHookResolve ==
     /\ phase = "asyncRunning"
     /\ ~innerConsumed
-    /\ \E eff \in HookEffects :
+    /\ \E eff \in HookEffects, late \in MayExpire :
          IF eff = "reject" THEN
              \* `ContextAsyncFuture` moves to `Done`, dropping inner future immediately.
              /\ innerConsumed' = TRUE
@@ -406,7 +416,7 @@ AsyncHookResolve ==
                             postShortRun, midChainLoosened,
                             ownedRanBeforeBorrowed, execAllowed, execCap>>
          ELSE
-             LET clampedD == ClampDeadline(endpointBudget, ApplyRawDeadline(reqDeadline, eff))
+             LET clampedD == ClampEnforced(ClampDeadline(endpointBudget, ApplyRawDeadline(reqDeadline, eff)))
                  clampedA == ClampAllowed(method, ApplyRawAllowed(reqAllowed, eff))
                  idx2     == nextIdx + 1
              IN
@@ -421,7 +431,7 @@ AsyncHookResolve ==
                     /\ chainTimer' = "none"
                     /\ phase' = "executing"
                     /\ execAllowed' = clampedA
-                    /\ execCap' = ClampChainExit(clampedD, chainTimer)
+                    /\ execCap' = clampedD
                     /\ UNCHANGED <<shortCircuited, hookRanCount, postShortRun,
                                    midChainLoosened, ownedRanBeforeBorrowed,
                                    httpOutcome>>
@@ -436,7 +446,7 @@ AsyncHookResolve ==
                     \* Next hook is async inside `ContextChainFuture::poll`:
                     \* checks `step_budget.is_expired()` BEFORE invoking hook,
                     \* and narrows `chainTimer` for tightened deadlines!
-                    IF clampedD = "expired" THEN
+                    IF clampedD = "expired" \/ late THEN
                         /\ innerConsumed' = TRUE
                         /\ asyncFutState' = "done"
                         /\ chainState' = "done"
@@ -457,7 +467,7 @@ AsyncHookResolve ==
                                (midChainLoosened
                                 \/ (method = "safe" /\ clampedA /= "safeOnly")
                                 \/ (endpointBudget /= "none" /\ clampedD = "none"))
-                        /\ chainTimer' = NarrowChainTimer(chainTimer, outerTimer, clampedD)
+                        /\ chainTimer' \in NarrowChainTimer(chainTimer, outerTimer, clampedD)
                         /\ chainState' = IF hasMore THEN "pollingBorrowed" ELSE "pollingLast"
                         /\ UNCHANGED <<phase, innerConsumed, asyncFutState,
                                        shortCircuited, execAllowed, execCap,
@@ -491,7 +501,7 @@ RunSyncHookInChain ==
                 /\ httpOutcome' = "hookRejected"
                 /\ UNCHANGED <<nextIdx, reqDeadline, reqAllowed, execAllowed, execCap>>
             ELSE
-                LET clampedD == ClampDeadline(endpointBudget, ApplyRawDeadline(reqDeadline, eff))
+                LET clampedD == ClampEnforced(ClampDeadline(endpointBudget, ApplyRawDeadline(reqDeadline, eff)))
                     clampedA == ClampAllowed(method, ApplyRawAllowed(reqAllowed, eff))
                     idx2     == nextIdx + 1
                 IN
@@ -505,7 +515,7 @@ RunSyncHookInChain ==
                        /\ chainTimer' = "none"
                        /\ phase' = "executing"
                        /\ execAllowed' = clampedA
-                       /\ execCap' = ClampChainExit(clampedD, chainTimer)
+                       /\ execCap' = clampedD
                        /\ UNCHANGED <<shortCircuited, httpOutcome>>
                    ELSE
                        /\ UNCHANGED <<innerConsumed, asyncFutState, chainState,
@@ -516,15 +526,17 @@ RunSyncHookInChain ==
                    repollHandledCleanly, repollViolation, onResponseRan>>
 
 \* Resume async hook after a mid-chain sync hook inside `ContextChainFuture::poll`.
+\* `late`: the enforced deadline passed while the sync hook(s) ran.
 ResumeChainAsyncAfterSync ==
     /\ phase = "syncStep"
     /\ asyncFutState \in {"untimed", "timed"}
     /\ nextIdx < TotalHooks
     /\ HookKindAt(nextIdx) = "async"
-    /\ LET stepD   == ClampDeadline(endpointBudget, reqDeadline)
+    /\ \E late \in MayExpire :
+       LET stepD   == ClampDeadline(endpointBudget, reqDeadline)
            hasMore == (nextIdx + 1) < TotalHooks
        IN
-       IF stepD = "expired" THEN
+       IF stepD = "expired" \/ late THEN
            /\ innerConsumed' = TRUE
            /\ asyncFutState' = "done"
            /\ chainState' = "done"
@@ -543,7 +555,7 @@ ResumeChainAsyncAfterSync ==
                   (midChainLoosened
                    \/ (method = "safe" /\ reqAllowed /= "safeOnly")
                    \/ (endpointBudget /= "none" /\ reqDeadline = "none"))
-           /\ chainTimer' = NarrowChainTimer(chainTimer, outerTimer, stepD)
+           /\ chainTimer' \in NarrowChainTimer(chainTimer, outerTimer, stepD)
            /\ chainState' = IF hasMore THEN "pollingBorrowed" ELSE "pollingLast"
            /\ phase' = "asyncRunning"
            /\ UNCHANGED <<innerConsumed, asyncFutState, shortCircuited, httpOutcome>>
@@ -591,9 +603,11 @@ AsyncHookDrop ==
 
 \* Hostile inner future panics/unwinds during `ContextAsyncFuture::poll`.
 \* `std::mem::replace(this, Self::Done)` ran BEFORE polling, so `asyncFutState`
-\* is already `"done"` and inner future + timer drop during unwind!
+\* is already `"done"` and inner future + timer drop during unwind! The same
+\* holds for a sync hook panicking mid-chain (`syncStep` inside the same poll).
 AsyncHookPanic ==
-    /\ phase = "asyncRunning"
+    /\ phase \in {"asyncRunning", "syncStep"}
+    /\ asyncFutState \in {"untimed", "timed"}
     /\ ~innerConsumed
     /\ innerConsumed' = TRUE
     /\ asyncFutState' = "done"
@@ -692,6 +706,15 @@ AsyncHookRespectsTightenedDeadline ==
         /\ (reqDeadline = "tighter" => EnforcedTimer = "tighter")
         /\ (reqDeadline = "endpoint" => EnforcedTimer \in {"endpoint", "tighter"})
 
+\* Once a tightened deadline is enforced on an async hook, no later hook can
+\* loosen or drop it (`enforced` in `advance_after_borrowed_ok`) ...
+EnforcedDeadlineNeverLoosened ==
+    EnforcedTimer = "tighter" => reqDeadline \in {"tighter", "expired"}
+
+\* ... and it also bounds the execution (`finish_enforced_hook`).
+EnforcedDeadlineReachesExecution ==
+    [][(EnforcedTimer = "tighter" /\ phase' = "executing") => execCap' \in {"tighter", "expired"}]_vars
+
 \* `ContextAsyncFuture` enters terminal `Done` immediately on completion,
 \* timeout, drop, or panic/unwind; `ChainTimer` is also cleared on exit.
 ContextAsyncFutureEntersDone ==
@@ -752,6 +775,12 @@ ProbeDroppedMidChain ==
     ~(phase = "done" /\ httpOutcome = "cancelled" /\ asyncFutState = "done")
 ProbePanicMidChainCleanRepoll ==
     ~(phase = "done" /\ httpOutcome = "panicked" /\ asyncFutState = "done" /\ repollHandledCleanly)
+\* The enforced deadline passed without the hook yielding: the next async hook
+\* is skipped although it is the clock, not the request, that expired.
+ProbeLateExpirySkipsNextAsync ==
+    ~(phase = "done" /\ httpOutcome = "contextTimeout" /\ hookRanCount >= 1 /\ hookRanCount = nextIdx /\ reqDeadline /= "expired")
+ProbeSyncPanicMidChain ==
+    ~(phase = "done" /\ httpOutcome = "panicked" /\ hookRanCount >= 1 /\ hookRanCount = nextIdx)
 ProbeStreamSkipsOnResponse ==
     ~(phase = "done" /\ httpOutcome = "executedStream" /\ respCount >= 1 /\ onResponseRan = 0)
 =============================================================================

@@ -314,18 +314,22 @@ streaming transports. "§" is the
   combinations of `endpoint × server × budget_deadline × req_deadline ×
   req_timeout`) and `tests/http/timeout.rs`.
 - [`ContextHookChain.tla`](ContextHookChain.tla) (`ContextHookChain.cfg`,
-  12,222 distinct states, depth 12, all 12 probes reached) models composable
+  12,302 distinct states, depth 12, all 14 probes reached) models composable
   `GraphQL` context and response hook registration (`ContextHooks::{None,
   Owned, Borrowed, BorrowedThenOwned}`, `ResponseHooks::{None, One, Many}`)
   and runtime execution (`ContextAsyncFuture::{Untimed, Timed, Done}`,
   `ContextChainFuture`, `ChainState::{PollingBorrowed, PollingLast, Done}`,
   `ChainTimer::{None, Unarmed, Armed}`, `advance_sync_borrowed`,
   `normalize_mid_chain_request`, `resolve_step_budget`,
-  `finish_async_context_step`, `finish_async_chain_step`, `finish_context`,
-  and `finish_executed` in `src/service.rs`). Checks `RegistrationShapeValid`,
+  `finish_async_context_step`, `finish_async_chain_step`,
+  `finish_enforced_hook`, `finish_context`, and `finish_executed` in `src/service.rs`). Checks `RegistrationShapeValid`,
   `AsyncHookRespectsTightenedDeadline` (mid-chain tightened or already-expired
   `request.deadline`/`request.timeout` propagates to subsequent async hooks and
-  short-circuits before invoking them when expired), `ContextAsyncFutureEntersDone`
+  short-circuits before invoking them when expired),
+  `EnforcedDeadlineNeverLoosened` and `EnforcedDeadlineReachesExecution` (a
+  tightened deadline once enforced on an async hook bounds the rest of the
+  chain and the execution, even if a later hook replaces the `Request`),
+  `ContextAsyncFutureEntersDone`
   and `NoRepollOfConsumedInnerFuture` (`std::mem::replace(..., Done)` before
   polling drops completed/unwound inner futures immediately and rejects
   re-polls), `MidChainClampsEndpointInvariants` (mid-chain `Request`
@@ -337,7 +341,10 @@ streaming transports. "§" is the
   chain_timer_narrow_table_matches_model,
   context_async_future_drops_inner_on_ready_and_rejects_repoll,
   context_async_future_drops_inner_on_panic_and_rejects_repoll,
-  context_chain_future_drops_inner_on_panic_and_rejects_repoll}` and
+  context_chain_future_drops_inner_on_panic_and_rejects_repoll,
+  tightened_deadline_enforced_on_async_hook_reaches_execution,
+  deadline_overrun_without_yielding_skips_next_async_hook,
+  completed_hook_future_is_dropped_before_next_hook_starts}` and
   `tests/http/composable_hooks.rs`.
 - [`ResponseBuf.tla`](ResponseBuf.tla) (`ResponseBuf.cfg`,
   89 distinct states at `MaxCalls = 2`, 133 at `MaxCalls = 3`, depth 11, all 6
@@ -600,7 +607,7 @@ listed: each proves the model reaches that outcome (all 35 in
 `HttpRequestProbes.cfg`, one run each, all 10 in `Negotiation.cfg`, all 4 in `SseResponse.cfg`,
 all 13 in `WsConnection.cfg`, all 7 in `WsDriver.cfg`, all 9 in
 `MultipartBody.cfg`, all 16 in `ExtractorResponse.cfg`, all 16 in
-`RequestTimeout.cfg`, all 12 in `ContextHookChain.cfg`, all 6 in `ResponseBuf.cfg`, all 12 in `WsFrameBuf.cfg`, all 9 in `ConnWake.cfg`, all 8 in `ShutdownWait.cfg`, all 11 in `ShutdownDrain.cfg`). `MultipartBodyNoRefCheck.cfg`
+`RequestTimeout.cfg`, all 14 in `ContextHookChain.cfg`, all 6 in `ResponseBuf.cfg`, all 12 in `WsFrameBuf.cfg`, all 9 in `ConnWake.cfg`, all 8 in `ShutdownWait.cfg`, all 11 in `ShutdownDrain.cfg`). `MultipartBodyNoRefCheck.cfg`
 is expected to list `FramesIntact`, `ConnWakePlantWakeLocked.cfg` is expected to
 list both `NoWakeUnderLock` and `NoSelfDeadlock`, and `ConnWakePlantDropLocked.cfg` is
 expected to list both `NoDropUnderLock` and `NoSelfDeadlock`. The checker reports
@@ -612,7 +619,7 @@ violated`. Distinct states: `HttpRequest.tla`
 2,211,874 (`HttpRequestOpenEnv.cfg` 2,508,970; the
 probes are in their own configuration because a probe found at depth 2
 would stop the run before the rules are checked), `Negotiation.tla` 262,144,
-`SseResponse.tla` 550, `RequestTimeout.tla` 3,633, `ContextHookChain.tla` 12,222, `ResponseBuf.tla` 89
+`SseResponse.tla` 550, `RequestTimeout.tla` 3,633, `ContextHookChain.tla` 12,302, `ResponseBuf.tla` 89
 (`MaxCalls = 2`; 133 at `MaxCalls = 3`), `WsFrameBuf.tla` 411 (`MaxFrames = 2`;
 863 at `MaxFrames = 3`), `ExtractorResponse.tla` 13,448, `WsConnection.tla`
 4,693, `WsDriver.tla` 150,236 (a few seconds, with 4 client messages and 3
@@ -659,7 +666,7 @@ run stops at its probe. The others take seconds.
 - `ContextHookChain.tla`: `ContextHooks`, `ResponseHooks`, `ContextAsyncFuture`,
   `ContextChainFuture`, `ChainState`, `ChainTimer`, `ChainStep`, `ContextStep`,
   `advance_sync_borrowed`, `normalize_mid_chain_request`, `resolve_step_budget`,
-  `finish_async_context_step`, `finish_async_chain_step`, `run_borrowed_start`,
+  `finish_async_context_step`, `finish_async_chain_step`, `finish_enforced_hook`, `run_borrowed_start`,
   `apply_context_hooks_start`, `finish_context`, or `finish_executed` in
   `src/service.rs` change.
 - `ResponseBuf.tla`: `encode_response_bytes`, `SlabGuard`, `RESPONSE_BUF`, or

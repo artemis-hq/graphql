@@ -549,7 +549,13 @@ impl GraphQL {
     /// - When a request timeout is active ([`GraphQL::timeout`] or
     ///   [`Server::timeout`]), one shared deadline spans the whole chain: on
     ///   expiry the in-flight hook's future is dropped, later hooks do not run,
-    ///   and the request gets `504 Gateway Timeout`. Dropping the request
+    ///   and the request gets `504 Gateway Timeout`. A stricter
+    ///   [`Request::timeout`] or [`Request::deadline`] set by one hook starts
+    ///   when the next asynchronous hook does, and from then on bounds the rest
+    ///   of the chain and the execution: a later hook replacing the request
+    ///   cannot reset it, and once it expired no asynchronous hook is started.
+    ///   (With no asynchronous hook left, it starts with the execution.)
+    ///   Dropping the request
     ///   future (a disconnected client) likewise drops the in-flight hook.
     ///
     /// ```
@@ -1502,6 +1508,27 @@ fn advance_sync_borrowed(
     }
 }
 
+/// Result of an async hook (or chain) that ran under the `enforced` budget.
+///
+/// Clamps the returned request to the enforced deadline, so execution keeps
+/// consuming that budget instead of restarting a tightened `request.timeout`
+/// (or losing it, if the hook replaced the request).
+#[inline]
+fn finish_enforced_hook(
+    result: Result<Request, Response>,
+    enforced: Option<TimeoutBudget>,
+) -> ContextResult {
+    match result {
+        Ok(mut request) => {
+            if let Some(TimeoutBudget { deadline, .. }) = enforced {
+                request.deadline = Some(request.deadline.map_or(deadline, |d| d.min(deadline)));
+            }
+            ContextResult::Ok(request)
+        }
+        Err(response) => ContextResult::Rejected(response),
+    }
+}
+
 /// Explicit inner timer state for mid-chain tightened deadlines inside
 /// [`ContextChainFuture`] (strictly tighter than any outer `TimeoutFuture`).
 enum ChainTimer {
@@ -1523,21 +1550,13 @@ enum ChainTimerCheck {
 }
 
 impl ChainTimer {
+    /// The mid-chain budget this timer enforces, if any.
     #[inline]
     #[deny(clippy::wildcard_enum_match_arm)]
-    fn is_expired(&self) -> bool {
-        match self {
-            Self::None => false,
-            Self::Unarmed { budget } | Self::Armed { budget, .. } => budget.is_expired(),
-        }
-    }
-
-    #[inline]
-    #[deny(clippy::wildcard_enum_match_arm)]
-    fn deadline(&self) -> Option<std::time::Instant> {
+    fn budget(&self) -> Option<TimeoutBudget> {
         match self {
             Self::None => None,
-            Self::Unarmed { budget } | Self::Armed { budget, .. } => Some(budget.deadline),
+            Self::Unarmed { budget } | Self::Armed { budget, .. } => Some(*budget),
         }
     }
 
@@ -1622,13 +1641,6 @@ impl ChainTimer {
     }
 }
 
-#[inline]
-fn clamp_chain_deadline(request: &mut Request, chain_timer: &ChainTimer) {
-    if let Some(d) = chain_timer.deadline() {
-        request.deadline = Some(request.deadline.map_or(d, |cur| cur.min(d)));
-    }
-}
-
 /// Explicit poll state machine for an in-flight asynchronous context hook chain.
 enum ChainState {
     /// Polling a borrowed async hook with more hooks (borrowed or owned)
@@ -1676,9 +1688,10 @@ fn start_borrowed_async_state(
 /// across hook boundaries.
 struct ContextChainFuture {
     method: MethodKind,
-    endpoint_budget: Option<TimeoutBudget>,
     policy: TimeoutPolicy,
-    outer_deadline: Option<std::time::Instant>,
+    /// Budget of the `TimeoutFuture` wrapping the whole chain: the endpoint or
+    /// server budget, or a stricter one set by the synchronous hook prefix.
+    outer_budget: Option<TimeoutBudget>,
     timer: Arc<dyn Timer>,
     chain_timer: ChainTimer,
     state: ChainState,
@@ -1698,10 +1711,13 @@ impl ContextChainFuture {
         mut request: Request,
         chain_timer: ChainTimer,
     ) -> Option<ContextResult> {
-        normalize_mid_chain_request(&mut request, self.method, self.endpoint_budget, self.policy);
+        // A `chain_timer` is always strictly tighter than `outer_budget`, which
+        // is itself at least as tight as any endpoint budget.
+        let enforced = chain_timer.budget().or(self.outer_budget);
+        normalize_mid_chain_request(&mut request, self.method, enforced, self.policy);
         match advance_sync_borrowed(
             self.method,
-            self.endpoint_budget,
+            enforced,
             self.policy,
             parts,
             borrowed,
@@ -1710,13 +1726,7 @@ impl ContextChainFuture {
             request,
         ) {
             ChainStep::DoneWithParts { result, parts: _ } | ChainStep::DoneConsumed(result) => {
-                Some(match result {
-                    Ok(mut req) => {
-                        clamp_chain_deadline(&mut req, &chain_timer);
-                        ContextResult::Ok(req)
-                    }
-                    Err(resp) => ContextResult::Rejected(resp),
-                })
+                Some(finish_enforced_hook(result, enforced))
             }
             ChainStep::ReadyBorrowedAsync {
                 parts,
@@ -1726,11 +1736,12 @@ impl ContextChainFuture {
                 tail,
                 request,
             } => {
-                let step_budget = resolve_step_budget(&request, self.endpoint_budget, self.policy);
-                if step_budget.is_some_and(TimeoutBudget::is_expired) || chain_timer.is_expired() {
+                let step_budget = resolve_step_budget(&request, enforced, self.policy);
+                if step_budget.is_some_and(TimeoutBudget::is_expired) {
                     return Some(ContextResult::TimedOut);
                 }
-                self.chain_timer = chain_timer.narrow(self.outer_deadline, step_budget);
+                self.chain_timer =
+                    chain_timer.narrow(self.outer_budget.map(|b| b.deadline), step_budget);
                 self.state =
                     start_borrowed_async_state(parts, borrowed, next_index, &*hook, tail, request);
                 None
@@ -1740,11 +1751,12 @@ impl ContextChainFuture {
                 hook,
                 request,
             } => {
-                let step_budget = resolve_step_budget(&request, self.endpoint_budget, self.policy);
-                if step_budget.is_some_and(TimeoutBudget::is_expired) || chain_timer.is_expired() {
+                let step_budget = resolve_step_budget(&request, enforced, self.policy);
+                if step_budget.is_some_and(TimeoutBudget::is_expired) {
                     return Some(ContextResult::TimedOut);
                 }
-                self.chain_timer = chain_timer.narrow(self.outer_deadline, step_budget);
+                self.chain_timer =
+                    chain_timer.narrow(self.outer_budget.map(|b| b.deadline), step_budget);
                 self.state = ChainState::PollingLast {
                     fut: hook(*parts, request),
                 };
@@ -1794,6 +1806,8 @@ impl Future for ContextChainFuture {
                             return Poll::Ready(ContextResult::Rejected(response));
                         }
                         Poll::Ready(Ok(request)) => {
+                            // Release the completed hook before starting the next.
+                            drop(fut);
                             if let Some(done) = this.advance_after_borrowed_ok(
                                 parts,
                                 &borrowed,
@@ -1822,13 +1836,8 @@ impl Future for ContextChainFuture {
                             Err(()) => return Poll::Ready(ContextResult::TimedOut),
                         },
                         Poll::Ready(result) => {
-                            return Poll::Ready(match result {
-                                Ok(mut req) => {
-                                    clamp_chain_deadline(&mut req, &chain_timer);
-                                    ContextResult::Ok(req)
-                                }
-                                Err(resp) => ContextResult::Rejected(resp),
-                            });
+                            let enforced = chain_timer.budget().or(this.outer_budget);
+                            return Poll::Ready(finish_enforced_hook(result, enforced));
                         }
                     }
                 }
@@ -1947,9 +1956,8 @@ fn finish_async_chain_step(
     let chain_state = start_borrowed_async_state(parts, borrowed, next_index, hook, tail, request);
     let chain = ContextChainFuture {
         method,
-        endpoint_budget: budget,
         policy,
-        outer_deadline: step_budget.map(|b| b.deadline),
+        outer_budget: step_budget,
         timer: Arc::clone(&timer),
         chain_timer: ChainTimer::None,
         state: chain_state,
@@ -2209,7 +2217,7 @@ fn timeout_context_hook_boxed(
 ) -> BoxFuture<ContextResult> {
     Box::pin(async move {
         match TimeoutFuture::new(inner, budget, timer).await {
-            Ok(res) => ContextResult::from(res),
+            Ok(res) => finish_enforced_hook(res, Some(budget)),
             Err(_) => ContextResult::TimedOut,
         }
     })
@@ -3268,12 +3276,11 @@ mod tests {
 
         let mut chain = ContextChainFuture {
             method: MethodKind::Post,
-            endpoint_budget: None,
             policy: TimeoutPolicy {
                 endpoint: None,
                 server: None,
             },
-            outer_deadline: None,
+            outer_budget: None,
             timer: crate::timer::transport_timer(),
             chain_timer: ChainTimer::Unarmed {
                 budget: TimeoutBudget {
@@ -3312,5 +3319,181 @@ mod tests {
         }));
         assert!(second.is_err());
         assert_eq!(polls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Runs the context hooks of `graphql` on a POST without an endpoint or
+    /// server timeout, up to (and excluding) `finish_context`.
+    async fn run_async_context(graphql: &GraphQL) -> ContextResult {
+        let (parts, ()) = http::Request::post("/graphql")
+            .body(())
+            .unwrap()
+            .into_parts();
+        let params = params::from_json_body(&Bytes::from_static(br#"{"query":"{ ok }"}"#)).unwrap();
+        match apply_context_start(
+            &graphql.config,
+            MethodKind::Post,
+            Stage::Decoded(Delivery::Single(
+                crate::format::ResponseFormat::GraphQLResponseJson,
+            )),
+            RequestParts::Full(Box::new(parts)),
+            params,
+            None,
+        ) {
+            ContextStep::Async { fut, .. } => fut.await,
+            ContextStep::Done(..) => panic!("expected an asynchronous hook to start"),
+        }
+    }
+
+    /// `EnforcedDeadlineReachesExecution` in `spec/ContextHookChain.tla`: the
+    /// deadline enforced on an async hook also bounds the execution, even if
+    /// a hook replaced the request.
+    #[tokio::test]
+    async fn tightened_deadline_enforced_on_async_hook_reaches_execution() {
+        const TIGHTENED: Duration = Duration::from_secs(50);
+
+        let tighten = |_: &Parts, request: Request| Ok(request.timeout(TIGHTENED));
+        let tighten_async =
+            |_: &Parts, request: Request| async move { Ok(request.timeout(TIGHTENED)) };
+        let replace = |_: &Parts, _: Request| async { Ok(Request::new("{ ok }")) };
+        let base = || GraphQL::new(test_server());
+
+        let cases = [
+            (
+                "sync, last async",
+                base().and_context(tighten).and_context(async_borrowed_fn),
+            ),
+            (
+                "sync, replacing last async",
+                base().and_context(tighten).and_context(replace),
+            ),
+            (
+                "sync, owned async",
+                base().context(async_fn).and_context(tighten),
+            ),
+            (
+                "sync, async, async",
+                base()
+                    .and_context(tighten)
+                    .and_context(async_borrowed_fn)
+                    .and_context(replace),
+            ),
+            (
+                "sync, async, sync",
+                base()
+                    .and_context(tighten)
+                    .and_context(replace)
+                    .and_context(sync_borrowed_fn),
+            ),
+            (
+                "async, async",
+                base().and_context(tighten_async).and_context(replace),
+            ),
+            (
+                "async, async, sync",
+                base()
+                    .and_context(tighten_async)
+                    .and_context(replace)
+                    .and_context(sync_borrowed_fn),
+            ),
+        ];
+        for (name, graphql) in cases {
+            let ContextResult::Ok(request) = run_async_context(&graphql).await else {
+                panic!("{name}: the hooks must succeed");
+            };
+            let deadline = request
+                .deadline
+                .unwrap_or_else(|| panic!("{name}: the enforced deadline was lost"));
+            assert!(
+                deadline <= std::time::Instant::now() + TIGHTENED,
+                "{name}: the enforced deadline was loosened"
+            );
+        }
+    }
+
+    /// `ProbeLateExpirySkipsNextAsync` in `spec/ContextHookChain.tla`: a hook
+    /// overrunning the enforced deadline without yielding resolves `Ok`, but
+    /// the next async hook must not be started with a fresh timeout.
+    #[tokio::test]
+    async fn deadline_overrun_without_yielding_skips_next_async_hook() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const TIGHTENED: Duration = Duration::from_millis(5);
+
+        for async_tightens in [false, true] {
+            let next_called = Arc::new(AtomicBool::new(false));
+            let called = Arc::clone(&next_called);
+
+            let graphql = GraphQL::new(test_server());
+            let graphql = if async_tightens {
+                graphql.and_context(|_, request| async move { Ok(request.timeout(TIGHTENED)) })
+            } else {
+                graphql.and_context(|_, request| Ok(request.timeout(TIGHTENED)))
+            }
+            .and_context(|_, request| async move {
+                std::thread::sleep(TIGHTENED * 4);
+                Ok(request)
+            })
+            .and_context(move |_, request| {
+                called.store(true, Ordering::SeqCst);
+                async move { Ok(request) }
+            });
+
+            assert!(
+                matches!(run_async_context(&graphql).await, ContextResult::TimedOut),
+                "async_tightens={async_tightens}"
+            );
+            assert!(
+                !next_called.load(Ordering::SeqCst),
+                "async_tightens={async_tightens}: hook started after the deadline"
+            );
+        }
+    }
+
+    /// A completed hook's future is released before the next hook starts, so
+    /// a guard it holds is never still held by the time the next hook runs.
+    #[tokio::test]
+    async fn completed_hook_future_is_dropped_before_next_hook_starts() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ReadyHook {
+            request: Option<Request>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Future for ReadyHook {
+            type Output = Result<Request, Response>;
+            fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                Poll::Ready(Ok(self.request.take().unwrap()))
+            }
+        }
+
+        impl Drop for ReadyHook {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(AtomicBool::new(false));
+        let (first, second, saw) = (
+            Arc::clone(&dropped),
+            Arc::clone(&dropped),
+            Arc::clone(&seen),
+        );
+        let graphql = GraphQL::new(test_server())
+            .and_context(move |_, request| ReadyHook {
+                request: Some(request),
+                dropped: Arc::clone(&first),
+            })
+            .and_context(move |_, request| {
+                saw.store(second.load(Ordering::SeqCst), Ordering::SeqCst);
+                Ok(request)
+            });
+
+        assert!(matches!(
+            run_async_context(&graphql).await,
+            ContextResult::Ok(_)
+        ));
+        assert!(seen.load(Ordering::SeqCst));
     }
 }

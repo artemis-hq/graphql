@@ -877,11 +877,15 @@ async fn event_streams_run_the_context_chain_but_not_response_hooks() {
     assert!(!on_resp_ran.load(Ordering::SeqCst));
 }
 
+// The tests below run on tokio's virtual clock, but deadlines are absolute
+// `std::time::Instant`s. Their budgets are therefore tens of seconds (free in
+// virtual time), so a stalled test runner can never use one up in real time.
+
 #[tokio::test(start_paused = true)]
 async fn sync_hook_tightening_timeout_bounds_subsequent_async_hook() {
     use tokio::time::Instant as TokioInstant;
 
-    for endpoint_timeout in [None, Some(Duration::from_secs(10))] {
+    for endpoint_timeout in [None, Some(Duration::from_secs(10_000))] {
         for use_owned_tail in [false, true] {
             let hook2_dropped = Arc::new(AtomicBool::new(false));
             let resolver_ran = Arc::new(AtomicBool::new(false));
@@ -892,7 +896,7 @@ async fn sync_hook_tightening_timeout_bounds_subsequent_async_hook() {
 
             let svc = GraphQL::new(multi_data_server(Some(Arc::clone(&resolver_ran))))
                 .timeout(endpoint_timeout)
-                .and_context(|_parts, req| Ok(req.timeout(Duration::from_millis(50))));
+                .and_context(|_parts, req| Ok(req.timeout(Duration::from_secs(50))));
             let svc = if use_owned_tail {
                 // Register owned hook first via `.context`, then prepend sync `.and_context`.
                 GraphQL::new(multi_data_server(Some(Arc::clone(&resolver_ran))))
@@ -901,17 +905,17 @@ async fn sync_hook_tightening_timeout_bounds_subsequent_async_hook() {
                         let flag = DropFlag(Arc::clone(&h2_drop));
                         async move {
                             let _flag = flag;
-                            tokio::time::sleep(Duration::from_secs(10)).await;
+                            tokio::time::sleep(Duration::from_secs(10_000)).await;
                             Ok(req)
                         }
                     })
-                    .and_context(|_parts, req| Ok(req.timeout(Duration::from_millis(50))))
+                    .and_context(|_parts, req| Ok(req.timeout(Duration::from_secs(50))))
             } else {
                 svc.and_context(move |_parts, req| {
                     let flag = DropFlag(Arc::clone(&h2_drop));
                     async move {
                         let _flag = flag;
-                        tokio::time::sleep(Duration::from_secs(10)).await;
+                        tokio::time::sleep(Duration::from_secs(10_000)).await;
                         Ok(req)
                     }
                 })
@@ -932,8 +936,8 @@ async fn sync_hook_tightening_timeout_bounds_subsequent_async_hook() {
             );
             assert!(reply.body.contains(codes::REQUEST_TIMEOUT));
             assert!(
-                elapsed < Duration::from_secs(1),
-                "async hook ignored 50ms tightened timeout (elapsed {elapsed:?}, endpoint={endpoint_timeout:?}, owned_tail={use_owned_tail})"
+                elapsed < Duration::from_secs(1_000),
+                "async hook ignored 50s tightened timeout (elapsed {elapsed:?}, endpoint={endpoint_timeout:?}, owned_tail={use_owned_tail})"
             );
             assert!(hook2_dropped.load(Ordering::SeqCst));
             assert!(!resolver_ran.load(Ordering::SeqCst));
@@ -944,7 +948,7 @@ async fn sync_hook_tightening_timeout_bounds_subsequent_async_hook() {
 
 #[tokio::test(start_paused = true)]
 async fn sync_hook_expired_deadline_skips_subsequent_async_hook() {
-    for endpoint_timeout in [None, Some(Duration::from_secs(10))] {
+    for endpoint_timeout in [None, Some(Duration::from_secs(10_000))] {
         for use_zero_timeout in [false, true] {
             let hook2_called = Arc::new(AtomicBool::new(false));
             let resolver_ran = Arc::new(AtomicBool::new(false));
@@ -996,7 +1000,7 @@ async fn sync_hook_expired_deadline_skips_subsequent_async_hook() {
 async fn async_hook_tightening_timeout_bounds_subsequent_async_hook() {
     use tokio::time::Instant as TokioInstant;
 
-    for endpoint_timeout in [None, Some(Duration::from_secs(10))] {
+    for endpoint_timeout in [None, Some(Duration::from_secs(10_000))] {
         for use_owned_tail in [false, true] {
             let hook2_dropped = Arc::new(AtomicBool::new(false));
             let resolver_ran = Arc::new(AtomicBool::new(false));
@@ -1012,26 +1016,26 @@ async fn async_hook_tightening_timeout_bounds_subsequent_async_hook() {
                         let flag = DropFlag(Arc::clone(&h2_drop));
                         async move {
                             let _flag = flag;
-                            tokio::time::sleep(Duration::from_secs(10)).await;
+                            tokio::time::sleep(Duration::from_secs(10_000)).await;
                             Ok(req)
                         }
                     })
                     .and_context(|_parts, req| async move {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                        Ok(req.timeout(Duration::from_millis(50)))
+                        tokio::time::sleep(Duration::from_secs(20)).await;
+                        Ok(req.timeout(Duration::from_secs(50)))
                     })
             } else {
                 GraphQL::new(multi_data_server(Some(Arc::clone(&resolver_ran))))
                     .timeout(endpoint_timeout)
                     .and_context(|_parts, req| async move {
-                        tokio::time::sleep(Duration::from_millis(20)).await;
-                        Ok(req.timeout(Duration::from_millis(50)))
+                        tokio::time::sleep(Duration::from_secs(20)).await;
+                        Ok(req.timeout(Duration::from_secs(50)))
                     })
                     .and_context(move |_parts, req| {
                         let flag = DropFlag(Arc::clone(&h2_drop));
                         async move {
                             let _flag = flag;
-                            tokio::time::sleep(Duration::from_secs(10)).await;
+                            tokio::time::sleep(Duration::from_secs(10_000)).await;
                             Ok(req)
                         }
                     })
@@ -1052,8 +1056,8 @@ async fn async_hook_tightening_timeout_bounds_subsequent_async_hook() {
             );
             assert!(reply.body.contains(codes::REQUEST_TIMEOUT));
             assert!(
-                elapsed < Duration::from_secs(1),
-                "second async hook ignored first async hook's 50ms tightened timeout (elapsed {elapsed:?}, endpoint={endpoint_timeout:?}, owned_tail={use_owned_tail})"
+                elapsed < Duration::from_secs(1_000),
+                "second async hook ignored first async hook's 50s tightened timeout (elapsed {elapsed:?}, endpoint={endpoint_timeout:?}, owned_tail={use_owned_tail})"
             );
             assert!(hook2_dropped.load(Ordering::SeqCst));
             assert!(!resolver_ran.load(Ordering::SeqCst));
@@ -1064,7 +1068,7 @@ async fn async_hook_tightening_timeout_bounds_subsequent_async_hook() {
 
 #[tokio::test(start_paused = true)]
 async fn async_hook_expired_deadline_skips_subsequent_async_hook() {
-    for endpoint_timeout in [None, Some(Duration::from_secs(10))] {
+    for endpoint_timeout in [None, Some(Duration::from_secs(10_000))] {
         let hook2_called = Arc::new(AtomicBool::new(false));
         let resolver_ran = Arc::new(AtomicBool::new(false));
         let h2 = Arc::clone(&hook2_called);
@@ -1112,7 +1116,7 @@ async fn mid_chain_request_replacement_keeps_endpoint_restrictions_for_next_hook
         let sd = Arc::clone(&seen_deadline);
         let st = Arc::clone(&seen_timeout);
 
-        let svc = GraphQL::new(multi_data_server(None)).timeout(Some(Duration::from_millis(50)));
+        let svc = GraphQL::new(multi_data_server(None)).timeout(Some(Duration::from_secs(50)));
         let svc = if async_first {
             svc.and_context(|_parts, req| async move {
                 tokio::task::yield_now().await;
@@ -1149,7 +1153,7 @@ async fn mid_chain_request_replacement_keeps_endpoint_restrictions_for_next_hook
         );
         assert_eq!(
             *seen_timeout.lock().unwrap(),
-            Some(Duration::from_millis(50)),
+            Some(Duration::from_secs(50)),
             "hook2 observed dropped endpoint timeout (async_first={async_first})"
         );
     }
@@ -1163,19 +1167,19 @@ async fn tightened_timeout_is_shared_across_multiple_subsequent_async_hooks() {
     let resolver_ran = Arc::new(AtomicBool::new(false));
     let h3_drop = Arc::clone(&hook3_dropped);
 
-    // No endpoint/server timeout: sync hook 1 sets 50ms, async hook 2 sleeps 30ms,
-    // async hook 3 sleeps 30ms -> 60ms > 50ms must time out at 50ms.
+    // No endpoint/server timeout: sync hook 1 sets 50s, async hook 2 sleeps 30s,
+    // async hook 3 sleeps 30s -> 60s > 50s must time out at 50s.
     let svc = GraphQL::new(multi_data_server(Some(Arc::clone(&resolver_ran))))
-        .and_context(|_parts, req| Ok(req.timeout(Duration::from_millis(50))))
+        .and_context(|_parts, req| Ok(req.timeout(Duration::from_secs(50))))
         .and_context(|_parts, req| async move {
-            tokio::time::sleep(Duration::from_millis(30)).await;
+            tokio::time::sleep(Duration::from_secs(30)).await;
             Ok(req)
         })
         .and_context(move |_parts, req| {
             let flag = DropFlag(Arc::clone(&h3_drop));
             async move {
                 let _flag = flag;
-                tokio::time::sleep(Duration::from_millis(30)).await;
+                tokio::time::sleep(Duration::from_secs(30)).await;
                 Ok(req)
             }
         });
@@ -1186,7 +1190,7 @@ async fn tightened_timeout_is_shared_across_multiple_subsequent_async_hooks() {
 
     assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT);
     assert!(reply.body.contains(codes::REQUEST_TIMEOUT));
-    assert!(elapsed < Duration::from_millis(55), "elapsed={elapsed:?}");
+    assert!(elapsed < Duration::from_secs(55), "elapsed={elapsed:?}");
     assert!(hook3_dropped.load(Ordering::SeqCst));
     assert!(!resolver_ran.load(Ordering::SeqCst));
 }
@@ -1195,21 +1199,21 @@ async fn tightened_timeout_is_shared_across_multiple_subsequent_async_hooks() {
 async fn async_then_sync_then_async_handoff_obeys_tightened_and_cascading_deadlines() {
     use tokio::time::Instant as TokioInstant;
 
-    // 1. Async hook 1 tightens to 50ms -> Sync hook 2 runs -> Async hook 3 hangs 10s.
+    // 1. Async hook 1 tightens to 50s -> Sync hook 2 runs -> Async hook 3 hangs 10000s.
     let hook3_dropped = Arc::new(AtomicBool::new(false));
     let h3_drop = Arc::clone(&hook3_dropped);
     let svc = GraphQL::new(multi_data_server(None))
-        .timeout(Some(Duration::from_secs(10)))
+        .timeout(Some(Duration::from_secs(10_000)))
         .and_context(|_parts, req| async move {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            Ok(req.timeout(Duration::from_millis(50)))
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok(req.timeout(Duration::from_secs(50)))
         })
         .and_context(|_parts, req| Ok(req.data(Tenant("mid-sync".into()))))
         .and_context(move |_parts, req| {
             let flag = DropFlag(Arc::clone(&h3_drop));
             async move {
                 let _flag = flag;
-                tokio::time::sleep(Duration::from_secs(10)).await;
+                tokio::time::sleep(Duration::from_secs(10_000)).await;
                 Ok(req)
             }
         });
@@ -1217,27 +1221,27 @@ async fn async_then_sync_then_async_handoff_obeys_tightened_and_cascading_deadli
     let start = TokioInstant::now();
     let reply = send(svc, post(r#"{"query":"{ summary }"}"#, Some(GQL))).await;
     assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT);
-    assert!(start.elapsed() < Duration::from_secs(1));
+    assert!(start.elapsed() < Duration::from_secs(1_000));
     assert!(hook3_dropped.load(Ordering::SeqCst));
 
-    // 2. Cascading tightening: Async hook 1 tightens to 200ms -> Async hook 2 sleeps 10ms
-    //    and tightens further to 30ms -> Async hook 3 hangs 10s (fires at ~40ms, not 200ms).
+    // 2. Cascading tightening: Async hook 1 tightens to 200s -> Async hook 2 sleeps 10s
+    //    and tightens further to 30s -> Async hook 3 hangs 10000s (fires at ~40s, not 200s).
     let hook3_dropped = Arc::new(AtomicBool::new(false));
     let h3_drop = Arc::clone(&hook3_dropped);
     let svc = GraphQL::new(multi_data_server(None))
         .and_context(|_parts, req| async move {
             tokio::task::yield_now().await;
-            Ok(req.timeout(Duration::from_millis(200)))
+            Ok(req.timeout(Duration::from_secs(200)))
         })
         .and_context(|_parts, req| async move {
-            tokio::time::sleep(Duration::from_millis(10)).await;
-            Ok(req.timeout(Duration::from_millis(30)))
+            tokio::time::sleep(Duration::from_secs(10)).await;
+            Ok(req.timeout(Duration::from_secs(30)))
         })
         .and_context(move |_parts, req| {
             let flag = DropFlag(Arc::clone(&h3_drop));
             async move {
                 let _flag = flag;
-                tokio::time::sleep(Duration::from_secs(10)).await;
+                tokio::time::sleep(Duration::from_secs(10_000)).await;
                 Ok(req)
             }
         });
@@ -1247,26 +1251,26 @@ async fn async_then_sync_then_async_handoff_obeys_tightened_and_cascading_deadli
     let elapsed = start.elapsed();
     assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT);
     assert!(
-        elapsed < Duration::from_millis(100),
+        elapsed < Duration::from_secs(100),
         "cascading tightening failed (elapsed={elapsed:?})"
     );
     assert!(hook3_dropped.load(Ordering::SeqCst));
 
-    // 3. Outer endpoint budget (50ms) is never loosened when async hook 1 sleeps 40ms
-    //    and sets req.timeout(30ms): outer timer still fires at 50ms total, not 70ms.
+    // 3. Outer endpoint budget (50s) is never loosened when async hook 1 sleeps 40s
+    //    and sets req.timeout(30s): outer timer still fires at 50s total, not 70s.
     let hook2_dropped = Arc::new(AtomicBool::new(false));
     let h2_drop = Arc::clone(&hook2_dropped);
     let svc = GraphQL::new(multi_data_server(None))
-        .timeout(Some(Duration::from_millis(50)))
+        .timeout(Some(Duration::from_secs(50)))
         .and_context(|_parts, req| async move {
-            tokio::time::sleep(Duration::from_millis(40)).await;
-            Ok(req.timeout(Duration::from_millis(30)))
+            tokio::time::sleep(Duration::from_secs(40)).await;
+            Ok(req.timeout(Duration::from_secs(30)))
         })
         .and_context(move |_parts, req| {
             let flag = DropFlag(Arc::clone(&h2_drop));
             async move {
                 let _flag = flag;
-                tokio::time::sleep(Duration::from_secs(10)).await;
+                tokio::time::sleep(Duration::from_secs(10_000)).await;
                 Ok(req)
             }
         });
@@ -1276,7 +1280,7 @@ async fn async_then_sync_then_async_handoff_obeys_tightened_and_cascading_deadli
     let elapsed = start.elapsed();
     assert_eq!(reply.status, StatusCode::GATEWAY_TIMEOUT);
     assert!(
-        elapsed < Duration::from_millis(55),
+        elapsed < Duration::from_secs(55),
         "outer endpoint budget was reset (elapsed={elapsed:?})"
     );
     assert!(hook2_dropped.load(Ordering::SeqCst));
@@ -1289,9 +1293,9 @@ async fn sse_mid_chain_tightened_timeout_returns_504_gql_not_stream() {
     let or = Arc::clone(&on_resp_ran);
 
     let svc = GraphQL::new(multi_data_server(None))
-        .and_context(|_parts, req| Ok(req.timeout(Duration::from_millis(25))))
+        .and_context(|_parts, req| Ok(req.timeout(Duration::from_secs(25))))
         .and_context(|_parts, req| async move {
-            tokio::time::sleep(Duration::from_secs(5)).await;
+            tokio::time::sleep(Duration::from_secs(5_000)).await;
             Ok(req)
         })
         .and_on_response(move |_gql, _http| {
