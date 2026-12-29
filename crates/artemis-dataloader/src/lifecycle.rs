@@ -27,8 +27,8 @@
 //! in `spec/ChunkedDispatch.tla`, wave-loop dispatch is model-checked in
 //! `spec/WaveDispatch.tla`, pending-queue coordination is model-checked in
 //! `spec/PendingQueue.tla`, and the standalone `run_with_dispatch` driver is
-//! model-checked in `spec/RunDriver.tla`. Change the Rust transition tables
-//! and their specs together.
+//! model-checked in `spec/RunDriver.tla`. No unit test compares the transition
+//! tables to their specs, so change both together.
 
 /// Where a key is in its lifecycle, as far as the cache can tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -799,6 +799,28 @@ mod tests {
         }
     }
 
+    /// Storage kind after `poll_run_with_dispatch` reports `event`, given the
+    /// kind it held before.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    const fn storage_after(before: StorageKind, event: RunDriverEvent) -> StorageKind {
+        match event {
+            RunDriverEvent::FutReady => StorageKind::Done,
+            RunDriverEvent::WavesAllDoneNonEmpty | RunDriverEvent::WavesAllDoneEmpty => {
+                StorageKind::Idle
+            }
+            RunDriverEvent::WavesCollected => StorageKind::Dispatching,
+            RunDriverEvent::PollEntered
+            | RunDriverEvent::FutPendingWithKeys
+            | RunDriverEvent::FutPendingIdle
+            | RunDriverEvent::WavesProgressed
+            | RunDriverEvent::WavesPendingQuiet
+            | RunDriverEvent::WavesPendingEmptyOnly
+            | RunDriverEvent::WavesDrained
+            | RunDriverEvent::PendingKeys
+            | RunDriverEvent::NoPendingKeys => before,
+        }
+    }
+
     /// Every `Done` transition must be rejected, every `ReturnPending` /
     /// `YieldAndWake` transition must normalize the phase to a storable
     /// between-poll phase (`Idle` or `DispatchingFresh`) matching the storage
@@ -923,20 +945,9 @@ mod tests {
                     );
                 };
                 // Check storage kind updates performed by `poll_run_with_dispatch` match `next_phase`.
-                let expected_storage = match (action, event) {
-                    (Some(RunDriverAction::PollFut), RunDriverEvent::FutReady) => StorageKind::Done,
-                    (
-                        Some(RunDriverAction::PollWaves),
-                        RunDriverEvent::WavesAllDoneNonEmpty | RunDriverEvent::WavesAllDoneEmpty,
-                    ) => StorageKind::Idle,
-                    (Some(RunDriverAction::StartWaves), RunDriverEvent::WavesCollected) => {
-                        StorageKind::Dispatching
-                    }
-                    _ => cur_storage,
-                };
                 assert_eq!(
                     storage_for_phase(next_phase),
-                    expected_storage,
+                    storage_after(cur_storage, event),
                     "storage desync on ({phase:?}, {event:?}) -> {next_phase:?}"
                 );
 

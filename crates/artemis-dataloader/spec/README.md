@@ -100,12 +100,15 @@ and `dispatch_once_boxed()` before `PollWaves` (empty `Ready(0)` waves),
 chunked partial-publish wakes inside `PollWaves`, multi-stage inner futures
 and re-entrant chained waves, mixed empty + progressing wave passes, anti-spin
 `YieldAndWake`, and caught panics/unwinds across `PollFut`, `PollWaves`,
-`StartWaves`, and `SpawnWaves`. `RunDriverTransition(p, ev)` mirrors
+`StartWaves`, `SpawnWaves`, and `CheckPending`. `RunDriverTransition(p, ev)` mirrors
 `run_driver_transition` across all 104 `(RunDriverPhase, RunDriverEvent)` pairs
-(32 reachable transitions, 72 rejected pairs). 16,895 distinct states (depth
-34) with `MaxWaves = 3`, `MaxEmptyStalls = 1`, `MaxFutStages = 2`,
-`MaxChainedKeys = 2`, `MaxLoopSteps = 4`; all 14 probes reached,
+(32 reachable transitions, 72 rejected pairs). 45,800 distinct states (depth
+30) with `MaxWaves = 3`, `MaxEmptyStalls = 1`, `MaxFutStages = 2`,
+`MaxChainedKeys = 2`, `MaxLoopSteps = 4`; all 16 probes reached,
 `StorageMatchesPhase`, `NeverParkedWithoutWakeup`, and `EventuallyDone` hold.
+`NeverParkedWithoutWakeup` requires that an unwoken, parked driver has polled
+`fut` and every live wave with the current waker, has left no real key queued,
+and is waiting on something that still exists.
 
 ## Run them
 
@@ -114,7 +117,7 @@ Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by `npx`
 ```bash
 for spec in KeyCache BatchWaiters WakerDrop ChunkedDispatch LoadManyFuture WaveDispatch PendingQueue RunDriver; do
   npx --yes tla@0.0.15 -continue crates/artemis-dataloader/spec/$spec.tla \
-    | grep "is violated" | sort | uniq -c
+    | grep -E "(is|was) violated" | sort | uniq -c
 done
 ```
 
@@ -122,10 +125,12 @@ Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all nine in
 `KeyCache.cfg`, all fifteen in `BatchWaiters.cfg`, all four in
 `WakerDrop.cfg`, all seven in `ChunkedDispatch.cfg`, all four in `LoadManyFuture.cfg`, all seven in
-`WaveDispatch.cfg`, all eight in `PendingQueue.cfg`, and all fourteen in `RunDriver.cfg` must appear). Any
+`WaveDispatch.cfg`, all eight in `PendingQueue.cfg`, and all sixteen in `RunDriver.cfg` must appear). Any
 other name in the list is a bug in the code or in the model; drop the `grep` to
-see its trace. `BatchWaiters.tla` also checks the temporal property
-`EveryFutureFinishes`; a violation prints `Temporal properties were violated`.
+see its trace. Specs whose `.cfg` has a `PROPERTIES` section (for example
+`EveryFutureFinishes` in `BatchWaiters.cfg` and `EventuallyDone` in
+`RunDriver.cfg`) also check temporal properties; a violation prints
+`Temporal property <name> was violated` and is a bug too.
 
 ## Rerun when
 
@@ -232,7 +237,7 @@ see its trace. `BatchWaiters.tla` also checks the temporal property
   `ChunkedDispatch.tla`) and assuming `K::hash()`/`K::eq()` do not double-panic
   while removing rolled-back keys during an active unwind.
 - `RunDriver.tla`: `MaxWaves = 3`, `MaxEmptyStalls = 1`, `MaxFutStages = 2`,
-  `MaxChainedKeys = 2`, `MaxLoopSteps = 4` (16,895 distinct states, depth 34).
+  `MaxChainedKeys = 2`, `MaxLoopSteps = 4` (45,800 distinct states, depth 30).
   Abstracts `ActiveDispatches` inline-vs-spilled storage (covered by
   `WaveDispatch.tla`), per-batch key caching and waiter registration (covered
   by `KeyCache.tla` and `BatchWaiters.tla`), and multi-group chunk flushing

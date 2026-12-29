@@ -13,7 +13,7 @@ pre-fix models are preserved in git history.
 | Crate | Models |
 |---|---|
 | `artemis-parser` | `TokenStream`, `Nesting`, `StringScan`, `Diagnostics` |
-| `artemis-dataloader` | `KeyCache`, `BatchWaiters`, `WakerDrop`, `ChunkedDispatch`, `LoadManyFuture`, `WaveDispatch`, `PendingQueue` |
+| `artemis-dataloader` | `KeyCache`, `BatchWaiters`, `WakerDrop`, `ChunkedDispatch`, `LoadManyFuture`, `WaveDispatch`, `PendingQueue`, `RunDriver` |
 | `artemis-core` | `DispatchDriver`, `DefaultCoercion`, `FieldTiming`, `SubscriptionStream`, `IncrementalDispatch`, `Publisher`, `HookClose`, `RequestEntry`, `RequestInstrumentations`, `ParseValidation`, `PersistedApq`, `PersistedOperations`, `DocumentCacheTable`, `LocalContextTree`, `StreamLocal`, `StreamBatchHandoff`, `IncrementalExecuteHandoff`, `SubscriptionEventLocal`, `ResolverRegistry`, `CacheControl`, `ResponseHeaders`, `Timeout`, `TimerWorker`, `StreamTimeout`, `TimedExecute`, `DetachedListWork`, `WrappedField` |
 | `artemis-federation` | `Entities`, `LinkResolution`, `TraceLifecycle`, `TraceTree`, `TraceEncoder` |
 | `artemis-server` | `Build`, `RequestScope`, `SubscriptionScope`, `Pipeline`, `JoinAllFutures`, `CompositeDispatcher` |

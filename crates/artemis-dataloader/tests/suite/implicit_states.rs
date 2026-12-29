@@ -2466,10 +2466,15 @@ fn rd_run_with_dispatch_chunked_partial_publish_wakes_and_chains_wave() {
     assert!(!loader.has_pending());
 }
 
-/// RD (`spec/RunDriver.tla`): concurrent external `dispatch()` racing
-/// `LoaderRegistry::run_with_dispatch` during both `StartWaves` and `SpawnWaves`
-/// (external drainer takes the pending batch, settles it asynchronously, and
-/// wakes the parked driver with no lost wakeup).
+/// RD (`spec/RunDriver.tla`): an external `dispatch()` takes a key queued by the
+/// inner future of `LoaderRegistry::run_with_dispatch` before the driver checks
+/// `has_pending()`, settles it asynchronously, and wakes the parked driver with
+/// no lost wakeup.
+///
+/// The driver therefore sees `FutPendingIdle` here. The narrower race between
+/// `has_pending()` and `collect_pending()` / `spawn_pending_into()`
+/// (`WavesDrained`) is covered by the `*_concurrent_drain_completes_after_wake`
+/// tests in `src/join.rs`.
 #[test]
 #[allow(clippy::too_many_lines)]
 fn rd_run_with_dispatch_concurrent_external_drain_race_no_lost_wakeup() {
@@ -2525,7 +2530,7 @@ fn rd_run_with_dispatch_concurrent_external_drain_race_no_lost_wakeup() {
 
     // Inner future queues key 1 on Loader A first; on poll 2 (while Wave A is still
     // active in flight), it queues key 2 on Loader B, and concurrently an external
-    // `loader_b.dispatch()` drains key 2 before the driver collects it!
+    // `loader_b.dispatch()` drains key 2 before the driver sees it as pending.
     let external_b_dispatch: Arc<Mutex<Option<BoxDispatchFut>>> = Arc::new(Mutex::new(None));
     let ext_slot = Arc::clone(&external_b_dispatch);
     let loader_b_drain = loader_b.clone();
@@ -2549,7 +2554,7 @@ fn rd_run_with_dispatch_concurrent_external_drain_race_no_lost_wakeup() {
             if polls == 2 {
                 // Queue key 2 on Loader B, park `fb` on it, then immediately have
                 // an external task call `loader_b.dispatch()` to drain it before
-                // `run_with_dispatch` can collect it in `SpawnWaves`!
+                // `run_with_dispatch` checks `has_pending()`.
                 let mut f = lb.load(2);
                 assert!(Pin::new(&mut f).poll(cx).is_pending());
                 fb = Some(f);
@@ -2630,9 +2635,9 @@ fn rd_run_with_dispatch_concurrent_external_drain_race_no_lost_wakeup() {
     assert!(!reg.has_pending());
 }
 
-/// RD (`spec/RunDriver.tla`): mixed empty (`Ready(0)`) + progressing (`Ready(n > 0)`)
-/// waves and re-entrant chained waves inside `LoaderRegistry::run_with_dispatch`,
-/// plus mid-`.await` drop cleanup of remaining active waves.
+/// RD (`spec/RunDriver.tla`): re-entrant chained waves inside
+/// `LoaderRegistry::run_with_dispatch`, plus mid-`.await` drop cleanup of
+/// remaining active waves.
 #[test]
 fn rd_run_with_dispatch_chained_waves_and_mid_flight_drop_aborts_waiters() {
     #[derive(Clone)]

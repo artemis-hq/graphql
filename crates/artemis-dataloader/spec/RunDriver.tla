@@ -23,7 +23,7 @@
 \*   - Anti-spin `YieldAndWake` from both `IdleAfterEmptyWave` and
 \*     `DispatchingAfterEmptyWave` (via both `PollFut` and `CheckPending`)
 \*   - Atomic move-out-before-poll unwind safety across `PollFut`, `PollWaves`,
-\*     `StartWaves`, and `SpawnWaves`
+\*     `StartWaves`, `SpawnWaves`, and `CheckPending`
 \*   - Liveness (`EventuallyDone`) under fair scheduling
 \*
 \* Rerun: see crates/artemis-dataloader/spec/README.md.
@@ -49,14 +49,16 @@ VARIABLES
     extDrained,     \* 0..2 (batches drained by another task; will settle & wake)
     stallsLeft,     \* 0..MaxEmptyStalls
     loopSteps,      \* 0..MaxLoopSteps
-    woken,          \* BOOLEAN: executor task waker armed
+    woken,          \* BOOLEAN: executor task has been woken (will be re-polled)
+    futArmed,       \* BOOLEAN: `fut` was polled with this poll()'s waker
+    wavesArmed,     \* BOOLEAN: every live wave was polled with this poll()'s waker
     panicked,       \* BOOLEAN: caught unwind inside poll_run_with_dispatch
     sawEvent,       \* witness for scenario probes (single compact enum/set)
     bad             \* SUBSET {"invalid_transition"}
 
 vars == <<storageKind, phase, action, liveWaves, waveTotalPos,
           futStagesLeft, futWaiting, pendingKeys, chainedBudget, extDrained,
-          stallsLeft, loopSteps, woken, panicked, sawEvent, bad>>
+          stallsLeft, loopSteps, woken, futArmed, wavesArmed, panicked, sawEvent, bad>>
 
 \* ---- `RunStorage::phase` (src/join.rs) ----
 StoragePhase(sk) ==
@@ -142,6 +144,8 @@ Init ==
     /\ stallsLeft \in 0..MaxEmptyStalls
     /\ loopSteps = 0
     /\ woken = TRUE
+    /\ futArmed = FALSE
+    /\ wavesArmed = FALSE
     /\ panicked = FALSE
     /\ sawEvent = "none"
     /\ bad = {}
@@ -157,6 +161,9 @@ EnterPoll ==
        /\ action' = tr.act
     /\ loopSteps' = 0
     /\ woken' = FALSE
+    \* The waker may differ from the previous poll(): nothing is armed yet.
+    /\ futArmed' = FALSE
+    /\ wavesArmed' = FALSE
     /\ UNCHANGED <<storageKind, liveWaves, waveTotalPos, futStagesLeft, futWaiting,
                    pendingKeys, chainedBudget, extDrained, stallsLeft, panicked, sawEvent>>
 
@@ -175,7 +182,7 @@ StepPollFut_Ready ==
        /\ liveWaves' = 0
        /\ waveTotalPos' = FALSE
     /\ UNCHANGED <<futStagesLeft, futWaiting, pendingKeys, chainedBudget, extDrained,
-                   stallsLeft, loopSteps, woken, panicked, sawEvent>>
+                   stallsLeft, loopSteps, woken, panicked, sawEvent, futArmed, wavesArmed>>
 
 StepPollFut_Pending ==
     /\ action = "PollFut"
@@ -214,8 +221,9 @@ StepPollFut_Pending ==
                   /\ phase' = tr.next
                   /\ action' = tr.act
                   /\ UNCHANGED woken
+    /\ futArmed' = TRUE
     /\ UNCHANGED <<storageKind, liveWaves, waveTotalPos, chainedBudget, extDrained,
-                   stallsLeft, loopSteps, panicked, sawEvent>>
+                   stallsLeft, loopSteps, panicked, sawEvent, wavesArmed>>
 
 \* ---- RunDriverAction::StartWaves (flows through run_driver_transition!) ----
 StepStartWaves_Collected ==
@@ -248,7 +256,8 @@ StepStartWaves_Collected ==
        /\ bad' = IF tr.ok THEN bad ELSE bad \union {"invalid_transition"}
        /\ phase' = tr.next
        /\ action' = tr.act
-    /\ UNCHANGED <<futStagesLeft, chainedBudget, loopSteps, woken, panicked, sawEvent>>
+    /\ wavesArmed' = FALSE
+    /\ UNCHANGED <<futStagesLeft, chainedBudget, loopSteps, woken, panicked, sawEvent, futArmed>>
 
 StepStartWaves_Drained ==
     /\ action = "StartWaves"
@@ -271,7 +280,7 @@ StepStartWaves_Drained ==
        /\ action' = tr.act
     /\ sawEvent' = "start_drained"
     /\ UNCHANGED <<storageKind, liveWaves, waveTotalPos, futStagesLeft, chainedBudget,
-                   loopSteps, woken, panicked>>
+                   loopSteps, woken, panicked, futArmed, wavesArmed>>
 
 \* ---- RunDriverAction::SpawnWaves (flows through run_driver_transition!) ----
 StepSpawnWaves_Collected ==
@@ -284,18 +293,27 @@ StepSpawnWaves_Collected ==
     /\ \/ /\ pendingKeys > 0
           /\ pendingKeys' = pendingKeys - 1
           /\ futWaiting' = IF futWaiting = "PendingKey" THEN "ActiveWave" ELSE futWaiting
+          /\ UNCHANGED <<extDrained, stallsLeft>>
+       \/ \* Race: spawn_pending_into created dispatch_once_boxed(), then another task
+          \* drained the key before PollWaves polls it -> wave returns Ready(0)
+          /\ pendingKeys > 0
+          /\ extDrained < 2
+          /\ pendingKeys' = pendingKeys - 1
+          /\ extDrained' = extDrained + 1
+          /\ futWaiting' = IF futWaiting = "PendingKey" THEN "ExternalDrain" ELSE futWaiting
           /\ UNCHANGED stallsLeft
        \/ /\ pendingKeys = 0
           /\ stallsLeft > 0
           /\ stallsLeft' = stallsLeft - 1
-          /\ UNCHANGED <<pendingKeys, futWaiting>>
+          /\ UNCHANGED <<pendingKeys, extDrained, futWaiting>>
     /\ liveWaves' = liveWaves + 1
     /\ LET tr == RunDriverTransition(phase, "WavesCollected") IN
        /\ bad' = IF tr.ok THEN bad ELSE bad \union {"invalid_transition"}
        /\ phase' = tr.next
        /\ action' = tr.act
-    /\ UNCHANGED <<storageKind, waveTotalPos, futStagesLeft, chainedBudget, extDrained,
-                   woken, panicked, sawEvent>>
+    /\ wavesArmed' = FALSE
+    /\ UNCHANGED <<storageKind, waveTotalPos, futStagesLeft, chainedBudget,
+                   woken, panicked, sawEvent, futArmed>>
 
 StepSpawnWaves_Drained ==
     /\ action = "SpawnWaves"
@@ -318,7 +336,7 @@ StepSpawnWaves_Drained ==
        /\ action' = tr.act
     /\ sawEvent' = "spawn_drained"
     /\ UNCHANGED <<storageKind, liveWaves, waveTotalPos, futStagesLeft, chainedBudget,
-                   loopSteps, woken, panicked>>
+                   loopSteps, woken, panicked, futArmed, wavesArmed>>
 
 \* ---- RunDriverAction::PollWaves ----
 StepPollWaves_AllDoneNonEmpty ==
@@ -333,8 +351,9 @@ StepPollWaves_AllDoneNonEmpty ==
        /\ phase' = tr.next
        /\ action' = tr.act
        /\ futWaiting' = IF futWaiting = "ActiveWave" THEN "None" ELSE futWaiting
+    /\ wavesArmed' = TRUE
     /\ UNCHANGED <<futStagesLeft, pendingKeys, chainedBudget, extDrained, stallsLeft,
-                   loopSteps, woken, panicked, sawEvent>>
+                   loopSteps, woken, panicked, sawEvent, futArmed>>
 
 StepPollWaves_AllDoneEmpty ==
     /\ action = "PollWaves"
@@ -349,8 +368,9 @@ StepPollWaves_AllDoneEmpty ==
        /\ waveTotalPos' = FALSE
        /\ phase' = tr.next
        /\ action' = tr.act
+    /\ wavesArmed' = TRUE
     /\ UNCHANGED <<futStagesLeft, futWaiting, pendingKeys, chainedBudget, extDrained,
-                   stallsLeft, loopSteps, woken, panicked, sawEvent>>
+                   stallsLeft, loopSteps, woken, panicked, sawEvent, futArmed>>
 
 StepPollWaves_Progressed ==
     /\ action = "PollWaves"
@@ -364,10 +384,16 @@ StepPollWaves_Progressed ==
        /\ phase' = tr.next
        /\ action' = tr.act
        /\ loopSteps' = loopSteps + 1
-       /\ futWaiting' = IF futWaiting = "ActiveWave" THEN "None" ELSE futWaiting
-       /\ sawEvent' = "waves_progressed"
+       /\ \/ \* The finished wave owned fut's key
+             /\ futWaiting' = IF futWaiting = "ActiveWave" THEN "None" ELSE futWaiting
+             /\ sawEvent' = "waves_progressed"
+          \/ \* A sibling finished first; fut's own wave is still pending
+             /\ futWaiting = "ActiveWave"
+             /\ UNCHANGED futWaiting
+             /\ sawEvent' = "sibling_progressed"
+    /\ wavesArmed' = TRUE
     /\ UNCHANGED <<storageKind, futStagesLeft, pendingKeys, chainedBudget, extDrained,
-                   stallsLeft, woken, panicked>>
+                   stallsLeft, woken, panicked, futArmed>>
 
 StepPollWaves_PendingEmptyOnly ==
     /\ action = "PollWaves"
@@ -378,8 +404,21 @@ StepPollWaves_PendingEmptyOnly ==
        /\ liveWaves' = liveWaves - 1
        /\ phase' = tr.next
        /\ action' = tr.act
-    /\ UNCHANGED <<storageKind, waveTotalPos, futStagesLeft, futWaiting, pendingKeys,
-                   chainedBudget, extDrained, stallsLeft, loopSteps, woken, panicked, sawEvent>>
+       \* The still-pending siblings have the same side effects as in a quiet pass
+       /\ \/ UNCHANGED <<futWaiting, pendingKeys, chainedBudget, woken, sawEvent>>
+          \/ /\ chainedBudget > 0
+             /\ pendingKeys = 0
+             /\ pendingKeys' = 1
+             /\ chainedBudget' = chainedBudget - 1
+             /\ UNCHANGED <<futWaiting, woken, sawEvent>>
+          \/ /\ futWaiting = "ActiveWave"
+             /\ futWaiting' = "None"
+             /\ woken' = TRUE
+             /\ sawEvent' = "chunk_partial_with_empty"
+             /\ UNCHANGED <<pendingKeys, chainedBudget>>
+    /\ wavesArmed' = TRUE
+    /\ UNCHANGED <<storageKind, waveTotalPos, futStagesLeft, extDrained, stallsLeft,
+                   loopSteps, panicked, futArmed>>
 
 StepPollWaves_PendingQuiet ==
     /\ action = "PollWaves"
@@ -404,8 +443,9 @@ StepPollWaves_PendingQuiet ==
              /\ woken' = TRUE
              /\ sawEvent' = "chunk_partial"
              /\ UNCHANGED <<pendingKeys, chainedBudget>>
+    /\ wavesArmed' = TRUE
     /\ UNCHANGED <<storageKind, liveWaves, waveTotalPos, futStagesLeft, extDrained,
-                   stallsLeft, loopSteps, panicked>>
+                   stallsLeft, loopSteps, panicked, futArmed>>
 
 \* ---- RunDriverAction::CheckPending ----
 StepCheckPending ==
@@ -425,7 +465,7 @@ StepCheckPending ==
             /\ UNCHANGED woken
     /\ UNCHANGED <<storageKind, liveWaves, waveTotalPos, futStagesLeft, futWaiting,
                    pendingKeys, chainedBudget, extDrained, stallsLeft, loopSteps,
-                   panicked, sawEvent>>
+                   panicked, sawEvent, futArmed, wavesArmed>>
 
 \* ---- RunDriverAction::YieldAndWake ----
 StepYieldAndWake ==
@@ -435,7 +475,7 @@ StepYieldAndWake ==
     /\ sawEvent' = "yield_and_wake"
     /\ UNCHANGED <<storageKind, phase, liveWaves, waveTotalPos, futStagesLeft,
                    futWaiting, pendingKeys, chainedBudget, extDrained, stallsLeft,
-                   loopSteps, panicked, bad>>
+                   loopSteps, panicked, bad, futArmed, wavesArmed>>
 
 \* ---- RunDriverAction::ReturnPending ----
 StepReturnPending ==
@@ -443,7 +483,7 @@ StepReturnPending ==
     /\ action' = "BetweenPolls"
     /\ UNCHANGED <<storageKind, phase, liveWaves, waveTotalPos, futStagesLeft,
                    futWaiting, pendingKeys, chainedBudget, extDrained, stallsLeft,
-                   loopSteps, woken, panicked, sawEvent, bad>>
+                   loopSteps, woken, panicked, sawEvent, bad, futArmed, wavesArmed>>
 
 \* ---- Hostile environment actions ----
 AsyncActiveWaveWakes ==
@@ -454,7 +494,7 @@ AsyncActiveWaveWakes ==
     /\ woken' = TRUE
     /\ UNCHANGED <<storageKind, phase, action, liveWaves, waveTotalPos, futStagesLeft,
                    futWaiting, pendingKeys, chainedBudget, extDrained, stallsLeft,
-                   loopSteps, panicked, sawEvent, bad>>
+                   loopSteps, panicked, sawEvent, bad, futArmed, wavesArmed>>
 
 ExternalDrainerSettles ==
     /\ extDrained > 0
@@ -464,12 +504,12 @@ ExternalDrainerSettles ==
     /\ woken' = TRUE
     /\ UNCHANGED <<storageKind, phase, action, liveWaves, waveTotalPos, futStagesLeft,
                    pendingKeys, chainedBudget, stallsLeft, loopSteps, panicked,
-                   sawEvent, bad>>
+                   sawEvent, bad, futArmed, wavesArmed>>
 
-\* Caught panic inside PollFut, PollWaves, StartWaves, or SpawnWaves:
+\* Caught panic inside PollFut, PollWaves, StartWaves, SpawnWaves, or CheckPending:
 \* move-out-before-poll leaves storage_slot = Done and drops all active waves.
 CaughtPanicUnwinds ==
-    /\ action \in {"PollFut", "PollWaves", "StartWaves", "SpawnWaves"}
+    /\ action \in {"PollFut", "PollWaves", "StartWaves", "SpawnWaves", "CheckPending"}
     /\ storageKind # "Done"
     /\ ~panicked
     /\ panicked' = TRUE
@@ -479,7 +519,7 @@ CaughtPanicUnwinds ==
     /\ liveWaves' = 0
     /\ waveTotalPos' = FALSE
     /\ UNCHANGED <<futStagesLeft, futWaiting, pendingKeys, chainedBudget, extDrained,
-                   stallsLeft, loopSteps, woken, sawEvent, bad>>
+                   stallsLeft, loopSteps, woken, sawEvent, bad, futArmed, wavesArmed>>
 
 Terminated ==
     /\ storageKind = "Done"
@@ -513,7 +553,8 @@ Fairness ==
     /\ WF_vars(StepPollFut_Pending)
     /\ WF_vars(StepStartWaves_Collected)
     /\ WF_vars(StepSpawnWaves_Collected)
-    /\ SF_vars(StepPollWaves_AllDoneNonEmpty)
+    \* Waves finish eventually, but nothing promises they finish non-empty.
+    /\ SF_vars(StepPollWaves_AllDoneNonEmpty \/ StepPollWaves_AllDoneEmpty)
     /\ WF_vars(StepPollWaves_PendingQuiet)
     /\ WF_vars(StepCheckPending)
     /\ WF_vars(StepYieldAndWake)
@@ -534,7 +575,7 @@ TypeOK ==
     /\ action \in {"BetweenPolls", "PollFut", "PollWaves", "StartWaves",
                    "SpawnWaves", "CheckPending", "YieldAndWake", "ReturnPending"}
     /\ liveWaves \in 0..MaxWaves
-    /\ panicked \in BOOLEAN
+    /\ {woken, futArmed, wavesArmed, panicked} \subseteq BOOLEAN
 
 NoInvalidTransition == "invalid_transition" \notin bad
 
@@ -552,11 +593,17 @@ StorageWavesConsistent ==
 PanicLeavesCompletedAndDisposed ==
     panicked => (storageKind = "Done" /\ phase = "Done" /\ liveWaves = 0 /\ action = "BetweenPolls")
 
-\* Whenever poll() returns Poll::Pending, either woken is already armed,
-\* >=1 active wave holds cx.waker(), or an external drainer owns fut's batch.
+\* Whenever poll() returned Poll::Pending and the task has not been woken since:
+\*   - `fut` and every live wave hold the waker of the latest poll();
+\*   - no real key is left queued (its owner would sleep with nobody dispatching it);
+\*   - whatever `fut` waits on still exists, and `fut` is not already runnable.
 NeverParkedWithoutWakeup ==
-    (action = "BetweenPolls" /\ storageKind # "Done") =>
-        (woken \/ liveWaves >= 1 \/ extDrained > 0)
+    (action = "BetweenPolls" /\ storageKind # "Done" /\ ~woken) =>
+        /\ futArmed
+        /\ (liveWaves >= 1) => wavesArmed
+        /\ pendingKeys = 0
+        /\ \/ futWaiting = "ActiveWave" /\ liveWaves >= 1
+           \/ futWaiting = "ExternalDrain" /\ extDrained >= 1
 
 \* Liveness: every run_with_dispatch call eventually finishes (normally or via unwind).
 EventuallyDone == <>(storageKind = "Done")
@@ -566,6 +613,8 @@ EventuallyDone == <>(storageKind = "Done")
 ProbeStartWavesDrained        == sawEvent # "start_drained"
 ProbeSpawnWavesDrained        == sawEvent # "spawn_drained"
 ProbeChunkPartialPublish      == sawEvent # "chunk_partial"
+ProbeChunkPartialWithEmpty    == sawEvent # "chunk_partial_with_empty"
+ProbeSiblingProgressed        == sawEvent # "sibling_progressed"
 ProbeWavesProgressed          == sawEvent # "waves_progressed"
 ProbeYieldAndWake             == sawEvent # "yield_and_wake"
 ProbeIdleAfterEmptyWave       == phase # "IdleAfterEmptyWave"

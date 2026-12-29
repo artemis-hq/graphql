@@ -851,9 +851,12 @@ mod tests {
 
     #[test]
     fn run_with_dispatch_spawn_waves_concurrent_drain_completes_after_wake() {
+        use std::sync::Mutex;
+
         struct SpawnDrainSource {
             pending: Arc<AtomicBool>,
             wave1_ready: Arc<AtomicBool>,
+            wave1_waker: Arc<Mutex<Option<Waker>>>,
         }
         impl WaveSource for SpawnDrainSource {
             fn has_pending(&self) -> bool {
@@ -862,11 +865,13 @@ mod tests {
             fn collect_pending(&self) -> Option<ActiveDispatches<'_>> {
                 self.pending.store(false, Ordering::SeqCst);
                 let gate = Arc::clone(&self.wave1_ready);
+                let waker_slot = Arc::clone(&self.wave1_waker);
                 Some(ActiveDispatches::single(Box::pin(std::future::poll_fn(
-                    move |_cx| {
+                    move |cx| {
                         if gate.load(Ordering::SeqCst) {
                             Poll::Ready(1)
                         } else {
+                            *waker_slot.lock().unwrap() = Some(cx.waker().clone());
                             Poll::Pending
                         }
                     },
@@ -881,15 +886,19 @@ mod tests {
         let pending = Arc::new(AtomicBool::new(true));
         let wave1_ready = Arc::new(AtomicBool::new(false));
         let wave2_drained_ready = Arc::new(AtomicBool::new(false));
+        let wave1_waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+        let drained_waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
         let source = SpawnDrainSource {
             pending: Arc::clone(&pending),
             wave1_ready: Arc::clone(&wave1_ready),
+            wave1_waker: Arc::clone(&wave1_waker),
         };
         let poll_num = AtomicUsize::new(0);
         let pending_fut = Arc::clone(&pending);
         let w1 = Arc::clone(&wave1_ready);
         let w2 = Arc::clone(&wave2_drained_ready);
-        let fut = std::pin::pin!(std::future::poll_fn(move |_cx| {
+        let drained_waker_fut = Arc::clone(&drained_waker);
+        let fut = std::pin::pin!(std::future::poll_fn(move |cx| {
             let n = poll_num.fetch_add(1, Ordering::SeqCst);
             if n == 1 {
                 // On poll 2 (from DispatchingFresh -> PollFut), queue a second key.
@@ -898,17 +907,26 @@ mod tests {
             if w1.load(Ordering::SeqCst) && w2.load(Ordering::SeqCst) {
                 Poll::Ready(99usize)
             } else {
+                *drained_waker_fut.lock().unwrap() = Some(cx.waker().clone());
                 Poll::Pending
             }
         }));
 
-        let waker = Waker::noop();
-        let mut cx = Context::from_waker(waker);
+        // Each poll uses its own waker so stale registrations cannot pass.
+        let first_wake = Arc::new(CountingWake::default());
+        let first_waker = Waker::from(Arc::clone(&first_wake));
+        let wake = Arc::new(CountingWake::default());
+        let waker = Waker::from(Arc::clone(&wake));
+        let mut cx = Context::from_waker(&waker);
         let mut storage = RunStorage::Idle { fut };
 
         // Poll 1: StartWaves collects Wave 1 (pending) -> parks in DispatchingFresh.
         assert_eq!(
-            poll_run_with_dispatch(&source, &mut storage, &mut cx),
+            poll_run_with_dispatch(
+                &source,
+                &mut storage,
+                &mut Context::from_waker(&first_waker)
+            ),
             Poll::Pending
         );
         assert_eq!(storage.phase(), RunDriverPhase::DispatchingFresh);
@@ -921,9 +939,16 @@ mod tests {
         );
         assert_eq!(storage.phase(), RunDriverPhase::DispatchingFresh);
 
-        // Both Wave 1 and the externally drained Wave 2 complete -> fut finishes!
-        wave1_ready.store(true, Ordering::SeqCst);
+        // `WavesDrained` parks without waking itself, so both the live wave and `fut`
+        // must hold Poll 2's waker.
+        assert_eq!(wake.wakes.load(Ordering::SeqCst), 0);
         wave2_drained_ready.store(true, Ordering::SeqCst);
+        drained_waker.lock().unwrap().take().unwrap().wake();
+        assert_eq!(wake.wakes.load(Ordering::SeqCst), 1);
+        wave1_ready.store(true, Ordering::SeqCst);
+        wave1_waker.lock().unwrap().take().unwrap().wake();
+        assert_eq!(wake.wakes.load(Ordering::SeqCst), 2);
+        assert_eq!(first_wake.wakes.load(Ordering::SeqCst), 0);
         assert_eq!(
             poll_run_with_dispatch(&source, &mut storage, &mut cx),
             Poll::Ready(99)
@@ -1096,6 +1121,63 @@ mod tests {
             poll_run_with_dispatch(&source, &mut storage, &mut cx),
             Poll::Ready(7)
         );
+        assert_eq!(storage.phase(), RunDriverPhase::Done);
+    }
+
+    #[test]
+    fn run_with_dispatch_mixed_empty_and_progressing_pass_polls_fut_without_yielding() {
+        // One pass finishes an empty wave and an `n > 0` wave while a third stays
+        // pending: progress wins over the empty wave, so `fut` is re-polled in the
+        // same `poll()` instead of taking the `YieldAndWake` path.
+        struct MixedSource {
+            pending: AtomicBool,
+            published: Arc<AtomicBool>,
+        }
+        impl WaveSource for MixedSource {
+            fn has_pending(&self) -> bool {
+                self.pending.load(Ordering::SeqCst)
+            }
+            fn collect_pending(&self) -> Option<ActiveDispatches<'_>> {
+                self.pending.store(false, Ordering::SeqCst);
+                let published = Arc::clone(&self.published);
+                let mut active = ActiveDispatches::single(Box::pin(std::future::ready(0)));
+                active.push(
+                    Box::pin(async move {
+                        published.store(true, Ordering::SeqCst);
+                        1
+                    }),
+                    3,
+                );
+                active.push(Box::pin(std::future::pending()), 3);
+                Some(active)
+            }
+            fn spawn_pending_into<'a>(&'a self, _active: &mut ActiveDispatches<'a>) -> bool {
+                false
+            }
+        }
+
+        let published = Arc::new(AtomicBool::new(false));
+        let source = MixedSource {
+            pending: AtomicBool::new(true),
+            published: Arc::clone(&published),
+        };
+        let wake = Arc::new(CountingWake::default());
+        let waker = Waker::from(Arc::clone(&wake));
+        let mut cx = Context::from_waker(&waker);
+        let fut = std::pin::pin!(std::future::poll_fn(move |_cx| {
+            if published.load(Ordering::SeqCst) {
+                Poll::Ready(5usize)
+            } else {
+                Poll::Pending
+            }
+        }));
+        let mut storage = RunStorage::Idle { fut };
+
+        assert_eq!(
+            poll_run_with_dispatch(&source, &mut storage, &mut cx),
+            Poll::Ready(5)
+        );
+        assert_eq!(wake.wakes.load(Ordering::SeqCst), 0);
         assert_eq!(storage.phase(), RunDriverPhase::Done);
     }
 }
