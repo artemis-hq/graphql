@@ -9,7 +9,7 @@
 \*   - `stream_batch_handoff_transition` (66-pair table over
 \*     `(StreamBatchHandoffPhase, StreamBatchHandoffEvent)`)
 \*   - `StreamBatchHandoff` (`Pending(Box<StreamRecord>) | Running(StreamSourceKind)
-\*     | CompletedMore { stream_path, start_index, record, records }
+\*     | CompletedMore { record, records }
 \*     | CompletedExhausted { stream_path, start_index, records }
 \*     | CompletedFailed { stream_path, start_index, failed_at, records }
 \*     | Collected`, with `Drop` driving `OuterDrop`)
@@ -64,22 +64,27 @@ FilterReachable(recs, d) ==
     { r \in recs : IsRecordReachable(d, r) }
 
 \* Abstract error sets carried in `ExecutionResponse.errors`:
-\*   - "Item": item-level or unpathed error (does not match `failed_at`)
+\*   - "Item": error located at a list item other than `failed_at`
 \*   - "Term": error at `failed_at` (or async source error when `failed_at = None`)
-ErrKinds == {"Item", "Term"}
+\*   - "Unloc": error not located at any list item (only hooks produce these,
+\*     e.g. by rebuilding errors without paths to mask them)
+ErrKinds == {"Item", "Term", "Unloc"}
 
 ErrKindOf(errs) ==
     IF errs = {} THEN "Empty" ELSE "NonEmpty"
 
 \* `split_terminal_errors` (`exec.rs`):
 \*   - `failedAt = "None"` (AsyncSourceError): all errors become terminal
-\*   - `failedAt = "Item"` (`Some(failed)`): `"Term"` errors become terminal;
-\*     `"Item"` errors stay on `incremental[].errors`
-SplitItemErrors(failedAt, errs) ==
-    IF failedAt = "None" THEN {} ELSE errs \ {"Term"}
-
+\*   - `failedAt = "Item"` (`Some(failed)`): `"Term"` errors become terminal; when
+\*     none is left, `"Unloc"` errors become terminal instead. The rest stay on
+\*     `incremental[].errors`
 SplitTerminalErrors(failedAt, errs) ==
-    IF failedAt = "None" THEN errs ELSE errs \cap {"Term"}
+    IF failedAt = "None" THEN errs
+    ELSE IF "Term" \in errs THEN {"Term"}
+    ELSE errs \cap {"Unloc"}
+
+SplitItemErrors(failedAt, errs) ==
+    errs \ SplitTerminalErrors(failedAt, errs)
 
 \* ---------------------------------------------------------------------------
 \* EXPLICIT TRANSITION TABLE 1: stream_batch_handoff_transition (exec.rs)
@@ -299,7 +304,7 @@ Init ==
 \* ---------------------------------------------------------------------------
 WrapRespondSync ==
     /\ pc = "Enter"
-    /\ \E d \in DataShapes, errs \in {{}, {"Item"}} :
+    /\ \E d \in DataShapes, errs \in {{}, {"Item"}, {"Unloc"}} :
         /\ respData' = d
         /\ respErrors' = errs
         /\ wrapOutcome' = "RespondSync"
@@ -334,7 +339,7 @@ WrapEnterAsync ==
 \* ---------------------------------------------------------------------------
 WrapAsyncShortCircuit ==
     /\ pc = "WrapAsync"
-    /\ \E called \in BOOLEAN, d \in DataShapes, errs \in {{}, {"Item"}} :
+    /\ \E called \in BOOLEAN, d \in DataShapes, errs \in {{}, {"Item"}, {"Unloc"}} :
         /\ innerCalled' = called
         /\ respData' = d
         /\ respErrors' = errs
@@ -488,7 +493,7 @@ WrapCancelOrCatchPendingBody ==
     /\ pc = "BodyPending"
     /\ \E reason \in {"Cancelled", "CaughtUnwind"},
           d \in DataShapes,
-          errs \in {{}, {"Item"}} :
+          errs \in {{}, {"Item"}, {"Unloc"}} :
         /\ wrapOutcome' = reason
         /\ respData' = d
         /\ respErrors' = errs
@@ -720,6 +725,12 @@ NoDroppedErrors ==
 HooksSeeTerminalErrors ==
     (pc = "Done" /\ bodyCompleted /\ bodyEnd = "Failed") => hookSawTermErr
 
+\* A failed body never ends `Exhausted` while an error that is not tied to a
+\* delivered item survives the hooks (masking errors must not hide the failure).
+MaskedFailureStillFails ==
+    (pc = "Done" /\ bodyCompleted /\ bodyEnd = "Failed" /\ respErrors \cap {"Term", "Unloc"} # {}) =>
+        (deliveredEnd = "Failed" /\ emittedCompletedErrs # {})
+
 \* Continuation `StreamRecord::next_index` always advances by final delivered items.
 NextIndexMatchesDelivered ==
     (pc = "Done" /\ deliveredEnd = "More") =>
@@ -764,6 +775,8 @@ ProbeWrongTypeDropsRecords ==
     ~(pc = "Done" /\ bodyCompleted /\ respData = "ListWrongType" /\ "SubObj" \in bodyRecords /\ deliveredRecords = {})
 ProbeFailedPartialSplitsErrors ==
     ~(pc = "Done" /\ bodyEnd = "Failed" /\ respData = "ListAll" /\ emittedItemErrs = {"Item"} /\ emittedCompletedErrs = {"Term"} /\ lastAction = "CollectFailedFilterAndSplit")
+ProbeFailedMaskedUnlocatedStillFails ==
+    ~(pc = "Done" /\ bodyEnd = "Failed" /\ respData = "ListAll" /\ emittedItemErrs = {"Item"} /\ emittedCompletedErrs = {"Unloc"} /\ lastAction = "CollectFailedFilterAndSplit")
 ProbeFailedSourceErrorSeenByHook ==
     ~(pc = "Done" /\ bodyEnd = "Failed" /\ sourceKind = "Async" /\ hookSawTermErr /\ deliveredEnd = "Failed" /\ lastAction = "CollectDropAndFail")
 ProbeFailedErrorsClearedEndsExhausted ==

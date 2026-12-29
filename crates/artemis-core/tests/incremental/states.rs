@@ -1905,6 +1905,54 @@ async fn stream_batch_hook_mutating_items_len_keeps_next_index_aligned() {
     }
 }
 
+/// SBH-3c (`HooksSeeTerminalErrors`):
+/// A hook that masks a failed partial batch by rebuilding `response.errors`
+/// without paths must not turn the failure into a successful completion: with
+/// no error left at the failed index, unlocated errors end the stream.
+#[tokio::test]
+async fn stream_batch_hook_masking_errors_without_path_still_fails_stream() {
+    use artemis_core::{ExecutionInfo, ExecutionResponse, GraphQLError, Instrumentation};
+    use std::sync::atomic::AtomicUsize;
+
+    struct MaskWithoutPath(AtomicUsize);
+
+    impl Instrumentation for MaskWithoutPath {
+        fn on_execute_end(&self, _info: &ExecutionInfo<'_>, response: &mut ExecutionResponse) {
+            if self.0.fetch_add(1, Ordering::SeqCst) == 0 {
+                return;
+            }
+            for err in &mut response.errors {
+                *err = GraphQLError::new("masked");
+            }
+        }
+    }
+
+    let schema = SchemaBuilder::new()
+        .add_sdl("type Item { id: Int! req: String! } type Query { items: [Item!] }")
+        .incremental_delivery(true)
+        .sync_resolver("Query", "items", |_| {
+            Ok(Value::List(vec![
+                Value::object([("id", Value::Int(0)), ("req", Value::from("ok"))]),
+                Value::object([("id", Value::Int(1)), ("req", Value::Null)]),
+            ]))
+        })
+        .build()
+        .unwrap();
+
+    let mut req = ExecutionRequest::new("{ items @stream(initialCount: 0) { id req } }");
+    req.instrumentations
+        .push(Arc::new(MaskWithoutPath(AtomicUsize::new(0))));
+
+    let stream = execute_incremental(&schema, req).await.unwrap();
+    let out = drain_stream_json(stream).await;
+
+    assert_well_formed(&out);
+    assert_eq!(
+        out[1],
+        r#"{"incremental":[{"id":"0","items":[{"id":0,"req":"ok"}]}],"completed":[{"id":"0","errors":[{"message":"masked"}]}],"hasNext":false}"#
+    );
+}
+
 // ---------------------------------------------------------------------------
 // Publisher terminal emission & `OwnedRequestHooks` lifecycle
 // (`spec/Publisher.tla`)

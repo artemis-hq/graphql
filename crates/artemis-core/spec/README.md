@@ -373,15 +373,16 @@ This directory holds TLA+ specifications for the explicit state machines in
   66-pair transition table of `stream_batch_handoff_transition`, pinned by
   `incremental::exec::tests::stream_batch_handoff_transition_agrees_with_spec_on_every_pair`.
   A single `Mutex<StreamBatchHandoff>` (`Pending(Box<StreamRecord>) |
-  Running(StreamSourceKind) | CompletedMore { stream_path, start_index, record,
-  records } | CompletedExhausted { stream_path, start_index, records } |
+  Running(StreamSourceKind) | CompletedMore { record, records } |
+  CompletedExhausted { stream_path, start_index, records } |
   CompletedFailed { stream_path, start_index, failed_at, records } | Collected`,
   with `Drop` driving `OuterDrop`) passes all non-dropped batch errors
   (including terminal `AsyncSourceError` and non-null item failures) through
   `ExecutionResponse::errors`, defers `record.next_index` advancement and
   `filter_reachable_records` re-filtering until post-hook `collect(response)`,
   and bundles delivered items, item errors, and reachable nested records into
-  `StreamDone::delivered: Option<StreamDeliveredItems>` so empty-items delivery
+  `StreamDone::delivered: Option<StreamDeliveredItems>` (whose `items` are
+  `NonEmptyItems`) so empty-items delivery
   with dangling item errors or orphaned nested records is unrepresentable. It
   checks transition validity (`NoInvalidHandoffTransition`,
   `NoInvalidBatchTransition`), variant/payload alignment
@@ -390,12 +391,14 @@ This directory holds TLA+ specifications for the explicit state machines in
   `StreamDroppedWhenUnreachableOrAborted`), container-typed nested record
   reachability (`AllDeliveredRecordsReachable`, `DeliveredBundleConsistent`),
   zero dropped errors when `items` is empty (`NoDroppedErrors`), hook
-  visibility of terminal batch errors (`HooksSeeTerminalErrors`), exact
+  visibility of terminal batch errors (`HooksSeeTerminalErrors`), no failed body
+  reported as a clean completion when hooks mask errors without paths
+  (`MaskedFailureStillFails`), exact
   continuation `next_index` alignment (`NextIndexMatchesDelivered`), stream
   termination on non-list data (`NonListDataNeverContinues`), preservation of
   unmodified body outcomes (`UnmodifiedBodyPreservesOutcome`), and clean abort
-  handling (`AbortedDeliversNoRecordsAndDropsSource`). 7,272 distinct states,
-  depth 6, all 19 probes reached. Regression tests live in
+  handling (`AbortedDeliversNoRecordsAndDropsSource`). 13,926 distinct states,
+  depth 6, all 20 probes reached. Regression tests live in
   `tests/incremental/states.rs`.
 
 - [`IncrementalExecuteHandoff.tla`](IncrementalExecuteHandoff.tla) models the
@@ -1002,8 +1005,8 @@ code or in the model.
   across `run_execute_chain` for all four `StreamSourceKind`s (`Empty`, `Sync`,
   `SyncScoped`, `Async`), nine representative `ExecutionResponse.data` shapes
   (non-list, empty list, pruned/wrong-typed nested fields, and extended item
-  count), two nested record kinds (`SubObj`, `SubStream`), and two error kinds
-  (`Item`, `Term`), abstracting `run_stream_batch_body`'s internal suspension
+  count), two nested record kinds (`SubObj`, `SubStream`), and three error kinds
+  (`Item`, `Term`, `Unloc`), abstracting `run_stream_batch_body`'s internal suspension
   points into a single suspendable `BodyPending` step; it assumes
   `NextExecute::run` invokes the base closure at most once (enforced by Rust
   ownership via `NextExecute::run(self, ...)` and `FnExecuteBase(Option<F>)`),

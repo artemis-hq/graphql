@@ -881,11 +881,8 @@ impl<'a> Graph<'a> {
             records,
         }) = delivered
         {
-            debug_assert!(
-                !items.is_empty(),
-                "StreamDeliveredItems requires non-empty items"
-            );
-            self.payload.deliver_items(id.clone(), items, errors);
+            self.payload
+                .deliver_items(id.clone(), items.into_vec(), errors);
             if !records.is_empty() {
                 self.add_records(records, Owner::Delivered);
             }
