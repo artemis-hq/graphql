@@ -41,12 +41,13 @@ use crate::dispatch::{BatchDispatcher, ChainedDispatch, DispatchDriver};
 use crate::error::{GraphQLError, PathSegment};
 use crate::executor::{ExecutionResponse, StepResult};
 use crate::incremental::exec::{
-    BatchEnd, GroupDone, GroupRecord, NewRecord, OpCtx, StreamDone, StreamRecord, run_initial,
-    start_group_step, start_stream_batch,
+    BatchEnd, GroupDone, GroupRecord, NewRecord, OpCtx, StreamDone, StreamRecord, UnitOutcome,
+    run_initial, start_group_step, start_stream_batch,
 };
 use crate::incremental::lifecycle::{
-    PublisherEvent, PublisherPhase, RecordEvent, RecordPhase, StreamAction, StreamEvent,
-    StreamPhase, publisher_transition, record_transition, stream_transition,
+    PublishCommitAction, PublishCommitEvent, PublishCommitPhase, PublisherEvent, PublisherPhase,
+    RecordEvent, RecordPhase, StreamAction, StreamEvent, StreamPhase, publish_commit_transition,
+    publisher_transition, record_transition, stream_transition,
 };
 use crate::incremental::wire::PayloadBuilder;
 use crate::map::OrderedMap;
@@ -210,21 +211,36 @@ enum Done<'a> {
     Stream(usize, StreamDone<'a>),
 }
 
+/// How one pass over the running (and newly started) units ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PassEnd {
+    /// Every unit that finished in this pass committed.
+    Committed,
+    /// A unit aborted on cancellation, or was not started because of it; the
+    /// pass stopped there. Units that committed before it still count: they may
+    /// have been the last live work.
+    TimedOut,
+}
+
 /// A running incremental unit future, stored directly without a second
 /// `Box::pin` wrapper to tag the completion with its task index.
 enum RunningFuture<'a> {
-    Group(BoxFuture<'a, GroupDone<'a>>),
-    Stream(BoxFuture<'a, StreamDone<'a>>),
+    Group(BoxFuture<'a, UnitOutcome<GroupDone<'a>>>),
+    Stream(BoxFuture<'a, UnitOutcome<StreamDone<'a>>>),
 }
 
 impl<'a> RunningFuture<'a> {
     #[inline]
-    fn poll_task(&mut self, task: Task, cx: &mut Context<'_>) -> Poll<Done<'a>> {
+    fn poll_task(&mut self, task: Task, cx: &mut Context<'_>) -> Poll<UnitOutcome<Done<'a>>> {
         match (self, task) {
-            (Self::Group(fut), Task::Group(g)) => fut.as_mut().poll(cx).map(|d| Done::Group(g, d)),
-            (Self::Stream(fut), Task::Stream(s)) => {
-                fut.as_mut().poll(cx).map(|d| Done::Stream(s, d))
-            }
+            (Self::Group(fut), Task::Group(g)) => fut
+                .as_mut()
+                .poll(cx)
+                .map(|out| out.map(|d| Done::Group(g, d))),
+            (Self::Stream(fut), Task::Stream(s)) => fut
+                .as_mut()
+                .poll(cx)
+                .map(|out| out.map(|d| Done::Stream(s, d))),
             _ => unreachable!("RunningFuture kind always matches its Task"),
         }
     }
@@ -917,7 +933,7 @@ impl<'a> Graph<'a> {
         op: &'a OpCtx<'a>,
         task: Task,
         cx: &mut Context<'_>,
-    ) -> Result<Done<'a>, RunningFuture<'a>> {
+    ) -> Result<UnitOutcome<Done<'a>>, RunningFuture<'a>> {
         match task {
             Task::Group(g) => {
                 let GroupState::Queued { record } =
@@ -926,9 +942,9 @@ impl<'a> Graph<'a> {
                     unreachable!("a started group is always Queued with its record");
                 };
                 match start_group_step(op, record) {
-                    StepResult::Ready(done) => Ok(Done::Group(g, done)),
+                    StepResult::Ready(out) => Ok(out.map(|d| Done::Group(g, d))),
                     StepResult::Pending(mut fut) => match fut.as_mut().poll(cx) {
-                        Poll::Ready(output) => Ok(Done::Group(g, output)),
+                        Poll::Ready(out) => Ok(out.map(|d| Done::Group(g, d))),
                         Poll::Pending => Err(RunningFuture::Group(fut)),
                     },
                 }
@@ -942,7 +958,7 @@ impl<'a> Graph<'a> {
                 self.streams[s].state = StreamRecordState::ExecutingRunning { id };
                 let was_sync = op.inline_stream_batch(&record);
                 match start_stream_batch(op, record, cx) {
-                    StepResult::Ready(done) => Ok(Done::Stream(s, done)),
+                    StepResult::Ready(out) => Ok(out.map(|d| Done::Stream(s, d))),
                     StepResult::Pending(mut fut) => {
                         if was_sync {
                             // `start_stream_batch` already polled the underlying
@@ -950,7 +966,7 @@ impl<'a> Graph<'a> {
                             Err(RunningFuture::Stream(fut))
                         } else {
                             match fut.as_mut().poll(cx) {
-                                Poll::Ready(output) => Ok(Done::Stream(s, output)),
+                                Poll::Ready(out) => Ok(out.map(|d| Done::Stream(s, d))),
                                 Poll::Pending => Err(RunningFuture::Stream(fut)),
                             }
                         }
@@ -963,8 +979,32 @@ impl<'a> Graph<'a> {
 
 type Running<'a> = Vec<(Task, RunningFuture<'a>)>;
 
-/// Polls every running unit; ready with all that finished in one poll (and
-/// hands the rest back).
+/// Poll every running unit once, moving the results of those that committed
+/// from `running` to `done`. Stops at the first unit that timed out.
+fn poll_running<'a>(
+    running: &mut Running<'a>,
+    done: &mut Vec<Done<'a>>,
+    cx: &mut Context<'_>,
+) -> PassEnd {
+    let mut i = 0;
+    while i < running.len() {
+        let (task, fut) = &mut running[i];
+        match fut.poll_task(*task, cx) {
+            Poll::Ready(outcome) => {
+                drop(running.remove(i));
+                match outcome {
+                    UnitOutcome::Committed(output) => done.push(output),
+                    UnitOutcome::TimedOut => return PassEnd::TimedOut,
+                }
+            }
+            Poll::Pending => i += 1,
+        }
+    }
+    PassEnd::Committed
+}
+
+/// Polls every running unit; ready once any finished, with all that committed
+/// in that poll, how the pass ended, and the units still running.
 enum NextCompletions<'a> {
     Polling {
         running: Running<'a>,
@@ -974,28 +1014,19 @@ enum NextCompletions<'a> {
 }
 
 impl<'a> Future for NextCompletions<'a> {
-    type Output = (Running<'a>, Vec<Done<'a>>);
+    type Output = (Running<'a>, Vec<Done<'a>>, PassEnd);
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         let Self::Polling { running, done } = this else {
             panic!("NextCompletions polled after completion");
         };
-        let mut i = 0;
-        while i < running.len() {
-            let task = running[i].0;
-            if let Poll::Ready(output) = running[i].1.poll_task(task, cx) {
-                drop(running.remove(i));
-                done.push(output);
-            } else {
-                i += 1;
-            }
-        }
-        if done.is_empty() {
+        let end = poll_running(running, done, cx);
+        if done.is_empty() && end == PassEnd::Committed {
             Poll::Pending
         } else {
             match std::mem::replace(this, Self::Done) {
-                Self::Polling { running, done } => Poll::Ready((running, done)),
+                Self::Polling { running, done } => Poll::Ready((running, done, end)),
                 Self::Done => unreachable!("checked Polling above"),
             }
         }
@@ -1028,31 +1059,138 @@ pub(crate) enum FinalPayload {
     LastPayload(ExecutionResponse),
 }
 
+/// Explicit settlement outcome returned by [`publish`] to `response_stream`.
+///
+/// Mirrors [`ExecuteOutcome`](crate::executor::ExecuteOutcome): once `publish`
+/// returns [`PublishOutcome::Committed`], the terminal execution unit has
+/// already passed its commit gate (and run `on_execute_end` if active), so
+/// `response_stream` MUST finish `OwnedRequestHooks` (`on_request_end`) and
+/// hand over the payload without re-checking `Cancellation::is_cancelled()`.
+pub(crate) enum PublishOutcome {
+    /// Terminal execution unit committed (`PublishCommitPhase::TerminalCommitted`).
+    Committed(FinalPayload),
+    /// Aborted cooperatively on cancellation (`PublishCommitPhase::Aborted`).
+    TimedOut,
+}
+
+#[inline]
+fn abort_publish(
+    commit_phase: PublishCommitPhase,
+    cancellation: Option<&Cancellation>,
+) -> PublishOutcome {
+    let (next, action) = publish_commit_transition(commit_phase, PublishCommitEvent::Cancelled);
+    debug_assert_eq!(
+        (next, action),
+        (
+            PublishCommitPhase::Aborted,
+            PublishCommitAction::AbortTimeout
+        )
+    );
+    if let Some(cancel) = cancellation {
+        cancel.trigger();
+    }
+    PublishOutcome::TimedOut
+}
+
+/// Commit the terminal follow-up payload once no work is left.
+///
+/// Never checks cancellation: the last live unit already passed its commit gate
+/// (and ran `on_execute_end` if active).
+fn commit_last_payload(
+    commit_phase: PublishCommitPhase,
+    payload: &mut PayloadBuilder,
+) -> PublishOutcome {
+    let (next, action) =
+        publish_commit_transition(commit_phase, PublishCommitEvent::FollowupLastPayload);
+    debug_assert_eq!(
+        (next, action),
+        (
+            PublishCommitPhase::TerminalCommitted,
+            PublishCommitAction::CommitTerminal
+        )
+    );
+    let payload = std::mem::take(payload).subsequent(false);
+    PublishOutcome::Committed(FinalPayload::LastPayload(payload))
+}
+
+/// End the response after cancellation was observed between units: commit the
+/// terminal payload if the units that already committed left nothing owed,
+/// abort otherwise.
+///
+/// Only cancelled records can still hold work in the first case. Their units
+/// may be queued, running or timed out, but no longer matter.
+fn end_cancelled(
+    commit_phase: PublishCommitPhase,
+    cancellation: Option<&Cancellation>,
+    graph: &mut Graph<'_>,
+) -> PublishOutcome {
+    if graph.has_next() {
+        abort_publish(commit_phase, cancellation)
+    } else {
+        commit_last_payload(commit_phase, &mut graph.payload)
+    }
+}
+
 /// Produce every non-terminal payload of an incremental response into `out`
-/// and return the terminal payload so the caller can close request hooks
-/// before handing it over synchronously via [`Emitter::finish_with`].
+/// and return the explicit [`PublishOutcome`] so the caller closes request
+/// hooks consistently with the terminal unit's commit decision.
 #[allow(clippy::too_many_lines)]
 pub(crate) async fn publish<'a>(
     op: &'a OpCtx<'a>,
     root_value: &'a Value,
     dispatcher: Option<Arc<dyn BatchDispatcher>>,
     out: &Emitter,
-) -> Option<FinalPayload> {
+) -> PublishOutcome {
     let cancellation = op.data.get::<Cancellation>();
-    let initial = drive(
+    let mut commit_phase = PublishCommitPhase::BeforeInitial;
+    let initial = match drive(
         std::pin::pin!(run_initial(op, root_value)),
         dispatcher.as_ref(),
         cancellation,
     )
-    .await;
+    .await
+    {
+        UnitOutcome::Committed(initial) => initial,
+        UnitOutcome::TimedOut => return abort_publish(commit_phase, cancellation),
+    };
     let mut graph = Graph::default();
     graph.add_records(initial.records, Owner::Delivered);
     if !graph.has_next() {
-        return Some(FinalPayload::InitialComplete(initial.response));
+        let (next, action) =
+            publish_commit_transition(commit_phase, PublishCommitEvent::InitialComplete);
+        debug_assert_eq!(
+            (next, action),
+            (
+                PublishCommitPhase::TerminalCommitted,
+                PublishCommitAction::CommitTerminal
+            )
+        );
+        return PublishOutcome::Committed(FinalPayload::InitialComplete(initial.response));
     }
-    let payload = std::mem::take(&mut graph.payload).initial(initial.response, true);
-    out.emit_with(PublisherEvent::InitialWithPending, payload)
-        .await;
+    let cancelled = cancellation.is_some_and(Cancellation::is_cancelled);
+    let (next, action) = publish_commit_transition(
+        commit_phase,
+        PublishCommitEvent::InitialWithPending { cancelled },
+    );
+    commit_phase = next;
+    match action {
+        PublishCommitAction::EmitHasNext => {
+            let payload = std::mem::take(&mut graph.payload).initial(initial.response, true);
+            out.emit_with(PublisherEvent::InitialWithPending, payload)
+                .await;
+        }
+        PublishCommitAction::AbortTimeout => {
+            if let Some(cancel) = cancellation {
+                cancel.trigger();
+            }
+            return PublishOutcome::TimedOut;
+        }
+        PublishCommitAction::CommitTerminal
+        | PublishCommitAction::IgnoreCancel
+        | PublishCommitAction::Invalid => {
+            unreachable!("unexpected action after InitialWithPending: {action:?}")
+        }
+    }
 
     let mut running: Running<'a> = Vec::new();
     let mut to_start_buf: Vec<Task> = Vec::new();
@@ -1060,11 +1198,11 @@ pub(crate) async fn publish<'a>(
     let mut done_buf: Vec<Done<'a>> = Vec::new();
     loop {
         // Cooperative cancellation check (CD-2): do not start a top-of-loop
-        // dataloader wave or resume new stream batches once cancelled; exit
-        // cleanly so `response_stream` / `IncrementalStream` aborts with a
-        // timeout response without running `on_request_end`.
+        // dataloader wave or resume new stream batches once cancelled. If the
+        // previous `NextCompletions` iteration finished the last live unit, it
+        // already passed its commit gate and the response still completes.
         if cancellation.is_some_and(Cancellation::is_cancelled) {
-            return None;
+            return end_cancelled(commit_phase, cancellation, &mut graph);
         }
         // A stream with a ready item resumes right away, so the units
         // waiting on loads are never all pending at once and the driver
@@ -1077,13 +1215,13 @@ pub(crate) async fn publish<'a>(
             && let Some(d) = dispatcher.as_ref()
             && d.has_pending()
         {
-            if cancellation.is_some_and(Cancellation::is_cancelled) {
-                return None;
-            }
             // Drive chained / re-entrant follow-up waves too: a `load_batch`
             // awaiting another loader would otherwise never see its keys
             // dispatched by a one-shot dispatcher and hang this loop.
             ChainedDispatch::run(d, cancellation).await;
+            if cancellation.is_some_and(Cancellation::is_cancelled) {
+                return abort_publish(commit_phase, cancellation);
+            }
         }
         if !graph.resume.is_empty() {
             std::mem::swap(&mut resume_buf, &mut graph.resume);
@@ -1096,17 +1234,13 @@ pub(crate) async fn publish<'a>(
         // Start released work and run it as far as it goes without waiting:
         // whatever completes right away goes in this payload.
         while !graph.to_start.is_empty() {
+            if cancellation.is_some_and(Cancellation::is_cancelled) {
+                return end_cancelled(commit_phase, cancellation, &mut graph);
+            }
             std::mem::swap(&mut to_start_buf, &mut graph.to_start);
-            std::future::poll_fn(|cx| {
-                let mut i = 0;
-                while i < running.len() {
-                    let task = running[i].0;
-                    if let Poll::Ready(output) = running[i].1.poll_task(task, cx) {
-                        drop(running.remove(i));
-                        done_buf.push(output);
-                    } else {
-                        i += 1;
-                    }
+            let end = std::future::poll_fn(|cx| {
+                if poll_running(&mut running, &mut done_buf, cx) == PassEnd::TimedOut {
+                    return Poll::Ready(PassEnd::TimedOut);
                 }
                 for task in to_start_buf.drain(..) {
                     // A record cancelled after it was queued (in the same
@@ -1114,36 +1248,67 @@ pub(crate) async fn publish<'a>(
                     if !graph.task_live(task) {
                         continue;
                     }
+                    if cancellation.is_some_and(Cancellation::is_cancelled) {
+                        return Poll::Ready(PassEnd::TimedOut);
+                    }
                     match graph.start_and_poll_task(op, task, cx) {
-                        Ok(output) => done_buf.push(output),
+                        Ok(UnitOutcome::Committed(output)) => done_buf.push(output),
+                        Ok(UnitOutcome::TimedOut) => return Poll::Ready(PassEnd::TimedOut),
                         Err(fut) => running.push((task, fut)),
                     }
                 }
-                Poll::Ready(())
+                Poll::Ready(PassEnd::Committed)
             })
             .await;
+            // Settle the units that committed before deciding on a timeout.
             graph.handle(&mut done_buf);
+            if end == PassEnd::TimedOut {
+                return end_cancelled(commit_phase, cancellation, &mut graph);
+            }
             if !running.is_empty() {
                 running.retain(|(task, _)| graph.task_live(*task));
             }
         }
-        let has_next = graph.has_next();
-        if graph.payload.has_entries() || !has_next {
-            let payload = std::mem::take(&mut graph.payload).subsequent(has_next);
-            if !has_next {
-                return Some(FinalPayload::LastPayload(payload));
+        if !graph.has_next() {
+            return commit_last_payload(commit_phase, &mut graph.payload);
+        }
+        if graph.payload.has_entries() {
+            let cancelled = cancellation.is_some_and(Cancellation::is_cancelled);
+            let (next, action) = publish_commit_transition(
+                commit_phase,
+                PublishCommitEvent::FollowupMorePayload { cancelled },
+            );
+            commit_phase = next;
+            match action {
+                PublishCommitAction::EmitHasNext => {
+                    let payload = std::mem::take(&mut graph.payload).subsequent(true);
+                    out.emit_with(PublisherEvent::Payload, payload).await;
+                    continue;
+                }
+                PublishCommitAction::AbortTimeout => {
+                    if let Some(cancel) = cancellation {
+                        cancel.trigger();
+                    }
+                    return PublishOutcome::TimedOut;
+                }
+                PublishCommitAction::CommitTerminal
+                | PublishCommitAction::IgnoreCancel
+                | PublishCommitAction::Invalid => {
+                    unreachable!("unexpected action after FollowupMorePayload: {action:?}")
+                }
             }
-            out.emit_with(PublisherEvent::Payload, payload).await;
-            continue;
         }
         if !graph.resume.is_empty() {
             continue;
+        }
+        if cancellation.is_some_and(Cancellation::is_cancelled) {
+            return abort_publish(commit_phase, cancellation);
         }
         assert!(
             !running.is_empty(),
             "incremental publisher: work is pending but nothing runs"
         );
-        let (rest, done) = drive(
+        let (rest, done, end) = drive(
             NextCompletions::Polling {
                 running,
                 done: std::mem::take(&mut done_buf),
@@ -1154,7 +1319,11 @@ pub(crate) async fn publish<'a>(
         .await;
         running = rest;
         done_buf = done;
+        // Settle the units that committed before deciding on a timeout.
         graph.handle(&mut done_buf);
+        if end == PassEnd::TimedOut {
+            return end_cancelled(commit_phase, cancellation, &mut graph);
+        }
         // Drop the work of everything cancelled meanwhile (and its async
         // item streams) right away.
         if !running.is_empty() {

@@ -28,9 +28,10 @@ use crate::coerce::{coerce_argument_values, serialize_leaf_value_owned};
 use crate::dispatch::JoinAll;
 use crate::error::{ErrorSink, FieldError, GraphQLError, PathSegment, SourceLocation};
 use crate::executor::{
-    CompiledItemPlan, ExecCtx, ExecutionResponse, FieldOutcome, InstStates, NullBubble, StepResult,
-    StreamItemsCompleted, complete_stream_items_step, delegate_complete_value,
-    delegate_complete_value_step, delegate_field_step, push_non_null_error,
+    CompiledItemPlan, ExecCtx, ExecuteOutcome, ExecutionResponse, FieldOutcome, InstStates,
+    NullBubble, StepResult, StreamItemsCompleted, complete_stream_items_step,
+    delegate_complete_value, delegate_complete_value_step, delegate_field_step,
+    push_non_null_error,
 };
 use crate::incremental::__private::{FastPath, IncrementalPathProbe};
 use crate::incremental::list_stream::{ItemStream, ListStreamFuture};
@@ -87,6 +88,26 @@ impl OpCtx<'_> {
         if let Some(probe) = self.probe {
             probe.hit(path);
         }
+    }
+
+    /// Cooperative cancellation handle for the enclosing timed request, if any.
+    #[inline]
+    pub(crate) fn cancellation(&self) -> Option<&Cancellation> {
+        self.data.get::<Cancellation>()
+    }
+
+    /// If cooperative cancellation has latched, trigger the handle and return
+    /// `true` so the caller aborts without committing a unit or running
+    /// `on_execute_end`.
+    #[inline]
+    pub(crate) fn abort_if_cancelled(&self) -> bool {
+        if let Some(cancel) = self.cancellation()
+            && cancel.is_cancelled()
+        {
+            cancel.trigger();
+            return true;
+        }
+        false
     }
 
     /// `true` if `start_stream_batch` completes a batch of `record` inline
@@ -1186,6 +1207,33 @@ fn canonicalize_single_item_local(
 // Units
 // ---------------------------------------------------------------------------
 
+/// Outcome of one incremental execution unit (`run_initial`, `start_group_step`,
+/// `start_stream_batch`, and their async runners).
+///
+/// Mirrors [`ExecuteOutcome`] across both instrumented and uninstrumented
+/// incremental units so [`publish`](super::publisher::publish) never treats an
+/// aborted unit as completed work and never discards a committed terminal unit
+/// into a timeout response.
+pub(crate) enum UnitOutcome<T> {
+    /// The unit committed before cancellation (and ran `on_execute_end` if
+    /// `EXECUTE` instrumentation was active).
+    Committed(T),
+    /// The unit aborted cooperatively on cancellation (and cancelled any open
+    /// `EXECUTE` hooks via `on_execute_cancelled`).
+    TimedOut,
+}
+
+impl<T> UnitOutcome<T> {
+    /// Apply `f` to a committed unit's result.
+    #[inline]
+    pub(crate) fn map<U>(self, f: impl FnOnce(T) -> U) -> UnitOutcome<U> {
+        match self {
+            Self::Committed(done) => UnitOutcome::Committed(f(done)),
+            Self::TimedOut => UnitOutcome::TimedOut,
+        }
+    }
+}
+
 /// The initial result: the operation's root selection set.
 pub(crate) struct InitialDone<'a> {
     pub(crate) response: ExecutionResponse,
@@ -1193,10 +1241,20 @@ pub(crate) struct InitialDone<'a> {
 }
 
 /// Execute the initial result.
-pub(crate) async fn run_initial<'a>(op: &'a OpCtx<'a>, root_value: &'a Value) -> InitialDone<'a> {
+pub(crate) async fn run_initial<'a>(
+    op: &'a OpCtx<'a>,
+    root_value: &'a Value,
+) -> UnitOutcome<InitialDone<'a>> {
     let unit = Unit::new(op);
     if op.execute_instrumentations.is_empty() {
-        return run_initial_body(unit, root_value).await;
+        if op.abort_if_cancelled() {
+            return UnitOutcome::TimedOut;
+        }
+        let done = run_initial_body(unit, root_value).await;
+        if op.abort_if_cancelled() {
+            return UnitOutcome::TimedOut;
+        }
+        return UnitOutcome::Committed(done);
     }
     let exec_ctx = ExecuteContext {
         info: unit.info(),
@@ -1204,7 +1262,7 @@ pub(crate) async fn run_initial<'a>(op: &'a OpCtx<'a>, root_value: &'a Value) ->
     };
     let handoff = Mutex::new(IncrementalExecuteHandoff::pending());
     let handoff_ref = &handoff;
-    let mut response = run_execute_chain(
+    let outcome = run_execute_chain(
         op.execute_instrumentations,
         op.request_states,
         op.execute_mask,
@@ -1223,11 +1281,15 @@ pub(crate) async fn run_initial<'a>(op: &'a OpCtx<'a>, root_value: &'a Value) ->
         },
     )
     .await;
+    let mut response = match outcome {
+        ExecuteOutcome::Committed(resp) => resp,
+        ExecuteOutcome::TimedOut => return UnitOutcome::TimedOut,
+    };
     let records = handoff
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .collect_initial(&mut response);
-    InitialDone { response, records }
+    UnitOutcome::Committed(InitialDone { response, records })
 }
 
 async fn run_initial_body<'a>(unit: Unit<'a>, root_value: &'a Value) -> InitialDone<'a> {
@@ -1301,7 +1363,10 @@ pub(crate) struct GroupDone<'a> {
 pub(crate) fn start_group_step<'a>(
     op: &'a OpCtx<'a>,
     mut record: GroupRecord<'a>,
-) -> StepResult<'a, GroupDone<'a>> {
+) -> StepResult<'a, UnitOutcome<GroupDone<'a>>> {
+    if op.abort_if_cancelled() {
+        return StepResult::Ready(UnitOutcome::TimedOut);
+    }
     if op.general
         || !op.execute_instrumentations.is_empty()
         || !op.field_instrumentations.is_empty()
@@ -1340,6 +1405,12 @@ pub(crate) fn start_group_step<'a>(
         let mut entries: Vec<(String, Value)> = Vec::with_capacity(record.fields.len());
         let mut bubbled = false;
         for (key, group) in record.fields {
+            if ctx.is_cancelled() {
+                if let Some(cancel) = ctx.cancellation {
+                    cancel.trigger();
+                }
+                return StepResult::Ready(UnitOutcome::TimedOut);
+            }
             let outcome = if let [only] = group.as_slice() {
                 delegate_field_step(
                     &ctx,
@@ -1371,14 +1442,17 @@ pub(crate) fn start_group_step<'a>(
                 }
             }
         }
+        if op.abort_if_cancelled() {
+            return StepResult::Ready(UnitOutcome::TimedOut);
+        }
         let data = (!bubbled).then(|| OrderedMap::from_unique_entries(entries));
-        return StepResult::Ready(GroupDone {
+        return StepResult::Ready(UnitOutcome::Committed(GroupDone {
             path: record.path,
             data,
             errors: ctx.errors.into_errors(),
             extensions: OrderedMap::new(),
             records: Vec::new(),
-        });
+        }));
     }
 
     // Single delegable leaf field with a custom resolver: call
@@ -1431,13 +1505,13 @@ pub(crate) fn start_group_step<'a>(
                             map.push_unique(key.to_owned(), Value::Null);
                             map
                         });
-                        return StepResult::Ready(GroupDone {
+                        return StepResult::Ready(UnitOutcome::Committed(GroupDone {
                             path: record.path,
                             data,
                             errors: vec![*err],
                             extensions: OrderedMap::new(),
                             records: Vec::new(),
-                        });
+                        }));
                     }
                 }
             };
@@ -1468,21 +1542,11 @@ pub(crate) fn start_group_step<'a>(
                 let path = std::mem::take(&mut record.path);
                 let span = node.span;
                 return match resolved {
-                    ResolveFuture::Ready(res) => StepResult::Ready(finish_single_leaf_group(
-                        op.source,
-                        errors,
-                        path,
-                        field_path,
-                        parent_type_name,
-                        field_def,
-                        type_def,
-                        key,
-                        span,
-                        res,
-                    )),
-                    ResolveFuture::Pending(fut) => StepResult::Pending(Box::pin(async move {
-                        let res = fut.await;
-                        finish_single_leaf_group(
+                    ResolveFuture::Ready(res) => {
+                        if op.abort_if_cancelled() {
+                            return StepResult::Ready(UnitOutcome::TimedOut);
+                        }
+                        StepResult::Ready(UnitOutcome::Committed(finish_single_leaf_group(
                             op.source,
                             errors,
                             path,
@@ -1493,7 +1557,25 @@ pub(crate) fn start_group_step<'a>(
                             key,
                             span,
                             res,
-                        )
+                        )))
+                    }
+                    ResolveFuture::Pending(fut) => StepResult::Pending(Box::pin(async move {
+                        let res = fut.await;
+                        if op.abort_if_cancelled() {
+                            return UnitOutcome::TimedOut;
+                        }
+                        UnitOutcome::Committed(finish_single_leaf_group(
+                            op.source,
+                            errors,
+                            path,
+                            field_path,
+                            parent_type_name,
+                            field_def,
+                            type_def,
+                            key,
+                            span,
+                            res,
+                        ))
                     })),
                 };
             }
@@ -1690,14 +1772,27 @@ fn selection_set_has_no_custom_resolvers(
 }
 
 /// Execute a deferred grouped field set without `EXECUTE` hooks (small future).
-async fn run_group_uninstrumented<'a>(op: &'a OpCtx<'a>, record: GroupRecord<'a>) -> GroupDone<'a> {
+async fn run_group_uninstrumented<'a>(
+    op: &'a OpCtx<'a>,
+    record: GroupRecord<'a>,
+) -> UnitOutcome<GroupDone<'a>> {
+    if op.abort_if_cancelled() {
+        return UnitOutcome::TimedOut;
+    }
     let unit = Unit::new(op);
-    run_group_body(unit, record).await
+    let done = run_group_body(unit, record).await;
+    if op.abort_if_cancelled() {
+        return UnitOutcome::TimedOut;
+    }
+    UnitOutcome::Committed(done)
 }
 
 /// Execute a deferred grouped field set with `EXECUTE` instrumentation hooks.
 #[cold]
-async fn run_group_instrumented<'a>(op: &'a OpCtx<'a>, record: GroupRecord<'a>) -> GroupDone<'a> {
+async fn run_group_instrumented<'a>(
+    op: &'a OpCtx<'a>,
+    record: GroupRecord<'a>,
+) -> UnitOutcome<GroupDone<'a>> {
     let unit = Unit::new_followup(op);
     let exec_ctx = ExecuteContext {
         info: unit.info(),
@@ -1716,7 +1811,7 @@ async fn run_group_instrumented<'a>(op: &'a OpCtx<'a>, record: GroupRecord<'a>) 
     let handoff = Mutex::new(IncrementalExecuteHandoff::pending());
     let handoff_ref = &handoff;
     let path_ref = &path;
-    let response = run_execute_chain(
+    let outcome = run_execute_chain(
         op.execute_instrumentations,
         op.request_states,
         op.execute_mask,
@@ -1750,17 +1845,21 @@ async fn run_group_instrumented<'a>(op: &'a OpCtx<'a>, record: GroupRecord<'a>) 
         },
     )
     .await;
+    let response = match outcome {
+        ExecuteOutcome::Committed(resp) => resp,
+        ExecuteOutcome::TimedOut => return UnitOutcome::TimedOut,
+    };
     let (data, records) = handoff
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .collect_group(&path, response.data);
-    GroupDone {
+    UnitOutcome::Committed(GroupDone {
         path,
         data,
         errors: response.errors,
         extensions: response.extensions,
         records,
-    }
+    })
 }
 
 async fn run_group_body<'a>(unit: Unit<'a>, record: GroupRecord<'a>) -> GroupDone<'a> {
@@ -1965,7 +2064,10 @@ pub(crate) fn start_stream_batch<'a>(
     op: &'a OpCtx<'a>,
     mut record: Box<StreamRecord<'a>>,
     cx: &mut Context<'_>,
-) -> StepResult<'a, StreamDone<'a>> {
+) -> StepResult<'a, UnitOutcome<StreamDone<'a>>> {
+    if op.abort_if_cancelled() {
+        return StepResult::Ready(UnitOutcome::TimedOut);
+    }
     if !op.inline_stream_batch(&record) {
         return StepResult::Pending(if op.execute_instrumentations.is_empty() {
             if record.item_plan.is_some() && !op.has_field_hooks {
@@ -1999,6 +2101,9 @@ pub(crate) fn start_stream_batch<'a>(
             Poll::Ready(next) => pull_async_ready(next, stream),
         },
     };
+    if op.abort_if_cancelled() {
+        return StepResult::Ready(UnitOutcome::TimedOut);
+    }
 
     let plan = record
         .item_plan
@@ -2016,13 +2121,13 @@ pub(crate) fn start_stream_batch<'a>(
                 stream_batch_transition(StreamSourceKind::Async, StreamBatchEvent::AsyncExhausted)
                     .expect("Async + AsyncExhausted is valid");
             debug_assert_eq!(outcome, StreamBatchOutcome::FinishExhausted);
-            return StepResult::Ready(StreamDone {
+            return StepResult::Ready(UnitOutcome::Committed(StreamDone {
                 items: Vec::new(),
                 errors: Vec::new(),
                 extensions: OrderedMap::new(),
                 end: BatchEnd::Exhausted,
                 records: Vec::new(),
-            });
+            }));
         }
         BatchPull::SourceError(err) => {
             let outcome = stream_batch_transition(
@@ -2035,13 +2140,13 @@ pub(crate) fn start_stream_batch<'a>(
                 .source
                 .map(|src| SourceLocation::from_span(src, record.nodes[0].span));
             let err = err.into_graphql_error(loc, std::mem::take(&mut record.path));
-            return StepResult::Ready(StreamDone {
+            return StepResult::Ready(UnitOutcome::Committed(StreamDone {
                 items: Vec::new(),
                 errors: Vec::new(),
                 extensions: OrderedMap::new(),
                 end: BatchEnd::Failed(vec![err]),
                 records: Vec::new(),
-            });
+            }));
         }
         BatchPull::Items {
             source_kind,
@@ -2052,7 +2157,7 @@ pub(crate) fn start_stream_batch<'a>(
     };
 
     if raw.is_empty() {
-        return StepResult::Ready(finish_stream_batch(
+        return StepResult::Ready(UnitOutcome::Committed(finish_stream_batch(
             record,
             source_kind,
             next_stream,
@@ -2060,7 +2165,7 @@ pub(crate) fn start_stream_batch<'a>(
             None,
             Vec::new(),
             Vec::new(),
-        ));
+        )));
     }
 
     let start = record.next_index;
@@ -2120,8 +2225,11 @@ pub(crate) fn start_stream_batch<'a>(
         all_errors = ctx.errors.into_errors();
         done
     };
+    if op.abort_if_cancelled() {
+        return StepResult::Ready(UnitOutcome::TimedOut);
+    }
 
-    StepResult::Ready(finish_stream_batch(
+    StepResult::Ready(UnitOutcome::Committed(finish_stream_batch(
         record,
         source_kind,
         next_stream,
@@ -2129,7 +2237,7 @@ pub(crate) fn start_stream_batch<'a>(
         failed_at,
         all_errors,
         Vec::new(),
-    ))
+    )))
 }
 
 /// Lean async stream batch runner for uninstrumented streams with a compiled
@@ -2139,7 +2247,10 @@ pub(crate) fn start_stream_batch<'a>(
 async fn run_stream_batch_compiled_uninstrumented<'a>(
     op: &'a OpCtx<'a>,
     mut record: Box<StreamRecord<'a>>,
-) -> StreamDone<'a> {
+) -> UnitOutcome<StreamDone<'a>> {
+    if op.abort_if_cancelled() {
+        return UnitOutcome::TimedOut;
+    }
     let source = record.take_source();
     let pulled = match pull_sync_source(source) {
         Ok(batch) => batch,
@@ -2148,6 +2259,9 @@ async fn run_stream_batch_compiled_uninstrumented<'a>(
             pull_async_ready(next, stream)
         }
     };
+    if op.abort_if_cancelled() {
+        return UnitOutcome::TimedOut;
+    }
 
     let (source_kind, raw, item_locals, next_stream) = match pulled {
         BatchPull::Exhausted => {
@@ -2155,13 +2269,13 @@ async fn run_stream_batch_compiled_uninstrumented<'a>(
                 stream_batch_transition(StreamSourceKind::Async, StreamBatchEvent::AsyncExhausted)
                     .expect("Async + AsyncExhausted is valid");
             debug_assert_eq!(outcome, StreamBatchOutcome::FinishExhausted);
-            return StreamDone {
+            return UnitOutcome::Committed(StreamDone {
                 items: Vec::new(),
                 errors: Vec::new(),
                 extensions: OrderedMap::new(),
                 end: BatchEnd::Exhausted,
                 records: Vec::new(),
-            };
+            });
         }
         BatchPull::SourceError(err) => {
             let outcome = stream_batch_transition(
@@ -2174,13 +2288,13 @@ async fn run_stream_batch_compiled_uninstrumented<'a>(
                 .source
                 .map(|src| SourceLocation::from_span(src, record.nodes[0].span));
             let err = err.into_graphql_error(loc, std::mem::take(&mut record.path));
-            return StreamDone {
+            return UnitOutcome::Committed(StreamDone {
                 items: Vec::new(),
                 errors: Vec::new(),
                 extensions: OrderedMap::new(),
                 end: BatchEnd::Failed(vec![err]),
                 records: Vec::new(),
-            };
+            });
         }
         BatchPull::Items {
             source_kind,
@@ -2191,7 +2305,7 @@ async fn run_stream_batch_compiled_uninstrumented<'a>(
     };
 
     if raw.is_empty() {
-        return finish_stream_batch(
+        return UnitOutcome::Committed(finish_stream_batch(
             record,
             source_kind,
             next_stream,
@@ -2199,7 +2313,7 @@ async fn run_stream_batch_compiled_uninstrumented<'a>(
             None,
             Vec::new(),
             Vec::new(),
-        );
+        ));
     }
 
     let start = record.next_index;
@@ -2244,8 +2358,11 @@ async fn run_stream_batch_compiled_uninstrumented<'a>(
         raw,
     )
     .await;
+    if op.abort_if_cancelled() {
+        return UnitOutcome::TimedOut;
+    }
     let all_errors = ctx.errors.into_errors();
-    finish_stream_batch(
+    UnitOutcome::Committed(finish_stream_batch(
         record,
         source_kind,
         next_stream,
@@ -2253,16 +2370,23 @@ async fn run_stream_batch_compiled_uninstrumented<'a>(
         failed_at,
         all_errors,
         Vec::new(),
-    )
+    ))
 }
 
 /// Execute the next batch of a stream without `EXECUTE` hooks.
 async fn run_stream_batch_uninstrumented<'a>(
     op: &'a OpCtx<'a>,
     record: Box<StreamRecord<'a>>,
-) -> StreamDone<'a> {
+) -> UnitOutcome<StreamDone<'a>> {
+    if op.abort_if_cancelled() {
+        return UnitOutcome::TimedOut;
+    }
     let unit = Unit::new(op);
-    run_stream_batch_body(unit, record).await
+    let done = run_stream_batch_body(unit, record).await;
+    if op.abort_if_cancelled() {
+        return UnitOutcome::TimedOut;
+    }
+    UnitOutcome::Committed(done)
 }
 
 /// Execute the next batch of a stream with `EXECUTE` instrumentation hooks.
@@ -2271,7 +2395,7 @@ async fn run_stream_batch_uninstrumented<'a>(
 async fn run_stream_batch_instrumented<'a>(
     op: &'a OpCtx<'a>,
     record: Box<StreamRecord<'a>>,
-) -> StreamDone<'a> {
+) -> UnitOutcome<StreamDone<'a>> {
     let unit = Unit::new_followup(op);
     let exec_ctx = ExecuteContext {
         info: unit.info(),
@@ -2279,7 +2403,7 @@ async fn run_stream_batch_instrumented<'a>(
     };
     let handoff = Mutex::new(StreamBatchHandoff::pending(record));
     let handoff_ref = &handoff;
-    let response = run_execute_chain(
+    let outcome = run_execute_chain(
         op.execute_instrumentations,
         op.request_states,
         op.execute_mask,
@@ -2298,6 +2422,10 @@ async fn run_stream_batch_instrumented<'a>(
         },
     )
     .await;
+    let response = match outcome {
+        ExecuteOutcome::Committed(resp) => resp,
+        ExecuteOutcome::TimedOut => return UnitOutcome::TimedOut,
+    };
     let items = match response.data {
         Some(Value::List(items)) => items,
         _ => Vec::new(),
@@ -2306,13 +2434,13 @@ async fn run_stream_batch_instrumented<'a>(
         .into_inner()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .collect();
-    StreamDone {
+    UnitOutcome::Committed(StreamDone {
         items,
         errors: response.errors,
         extensions: response.extensions,
         end,
         records,
-    }
+    })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2320,6 +2448,15 @@ async fn run_stream_batch_body<'a>(
     unit: Unit<'a>,
     mut record: Box<StreamRecord<'a>>,
 ) -> StreamDone<'a> {
+    if unit.ctx.is_cancelled() {
+        return StreamDone {
+            items: Vec::new(),
+            errors: Vec::new(),
+            extensions: OrderedMap::new(),
+            end: BatchEnd::Exhausted,
+            records: Vec::new(),
+        };
+    }
     let op = unit.op;
     let source = record.take_source();
     let pulled = match pull_sync_source(source) {
@@ -2367,6 +2504,15 @@ async fn run_stream_batch_body<'a>(
             next_stream,
         } => (source_kind, raw, item_locals, next_stream),
     };
+    if unit.ctx.is_cancelled() {
+        return StreamDone {
+            items: Vec::new(),
+            errors: Vec::new(),
+            extensions: OrderedMap::new(),
+            end: BatchEnd::Exhausted,
+            records: Vec::new(),
+        };
+    }
 
     let start = record.next_index;
     let StreamItemsCompleted { items, failed_at } = if let Some(plan) = record.item_plan.as_ref() {
@@ -2546,6 +2692,9 @@ fn execute_root_selection_step<'x, 'a: 'x>(
     mut defer_map: DeferMap,
     serial: bool,
 ) -> StepResult<'x, Result<OrderedMap<String, Value>, NullBubble>> {
+    if u.ctx.is_cancelled() {
+        return StepResult::Ready(Err(NullBubble));
+    }
     let env = u.collect_env();
     let collected = collect_tagged(&env, object_type, inputs);
     let plan = build_plan(collected.fields, defer_set, u.op.general);
@@ -2624,6 +2773,9 @@ async fn execute_owned_selection<'x, 'a: 'x>(
     defer_set: &'x DeferSet,
     mut defer_map: DeferMap,
 ) -> Result<OrderedMap<String, Value>, NullBubble> {
+    if u.ctx.is_cancelled() {
+        return Err(NullBubble);
+    }
     let env = u.collect_env();
     let collected = collect_tagged(&env, object_type, inputs);
     let plan = build_plan(collected.fields, defer_set, u.op.general);
@@ -2731,6 +2883,9 @@ fn execute_fields_step<'x, 'a: 'x>(
 
     let mut iter = fields.into_iter();
     while let Some((key, group)) = iter.next() {
+        if u.ctx.is_cancelled() {
+            return StepResult::Ready(Err(NullBubble));
+        }
         let step = if u.delegable(&group) {
             if let [only] = group.as_slice() {
                 delegate_field_step(
@@ -2789,6 +2944,9 @@ fn execute_fields_step<'x, 'a: 'x>(
                             FieldOutcome::NullBubble => return Err(NullBubble),
                         }
                         for (rkey, rgroup) in rest {
+                            if u.ctx.is_cancelled() {
+                                return Err(NullBubble);
+                            }
                             let outcome = if u.delegable(&rgroup) {
                                 let step = if let [only] = rgroup.as_slice() {
                                     delegate_field_step(
@@ -2856,6 +3014,10 @@ fn execute_fields_step<'x, 'a: 'x>(
         } else {
             Ok(OrderedMap::from_unique_entries(entries))
         });
+    }
+
+    if u.ctx.is_cancelled() {
+        return StepResult::Ready(Err(NullBubble));
     }
 
     StepResult::Pending(Box::pin(async move {
@@ -2956,6 +3118,9 @@ async fn spine_field<'x, 'a: 'x>(
     defer_map: DeferMap,
 ) -> FieldOutcome {
     let ctx = &u.ctx;
+    if ctx.is_cancelled() {
+        return FieldOutcome::NullBubble;
+    }
     let node = nodes[0];
     let field_name = node.name.as_str();
     let Some(field_def) = ctx.schema.get_object_field_def(parent_type, field_name) else {
@@ -3184,6 +3349,10 @@ async fn spine_field<'x, 'a: 'x>(
         }
     };
 
+    if ctx.is_cancelled() {
+        return FieldOutcome::NullBubble;
+    }
+
     match complete(
         u,
         &field_def.ty,
@@ -3222,6 +3391,9 @@ fn complete<'x, 'a: 'x>(
     defer_map: DeferMap,
 ) -> BoxFuture<'x, Result<Value, NullBubble>> {
     Box::pin(async move {
+        if u.ctx.is_cancelled() {
+            return Err(NullBubble);
+        }
         let is_null = matches!(resolved, Resolved::Value(ref rv) if rv.value.is_null());
         if let TypeRef::NonNull(inner) = ty {
             if is_null {
@@ -3513,6 +3685,9 @@ async fn complete_delegated_items<'x, 'a: 'x>(
     let mut pending_slots: Vec<usize> = Vec::new();
     let mut pending_futs: Vec<BoxFuture<'x, Result<Value, NullBubble>>> = Vec::new();
     for (i, item) in items.into_iter().enumerate() {
+        if ctx.is_cancelled() {
+            return vec![Err(NullBubble)];
+        }
         let item_tree = item_locals
             .as_mut()
             .and_then(|arr| arr.get_mut(i))
@@ -3538,6 +3713,9 @@ async fn complete_delegated_items<'x, 'a: 'x>(
         }
     }
     if !pending_futs.is_empty() {
+        if ctx.is_cancelled() {
+            return vec![Err(NullBubble)];
+        }
         for (slot, result) in pending_slots
             .into_iter()
             .zip(JoinAll::new(pending_futs).await)
@@ -3592,6 +3770,9 @@ fn complete_list<'x, 'a: 'x>(
                 let mut builder = ResolvedListBuilder::new();
                 let mut exhausted = false;
                 while builder.len() < initial_count {
+                    if u.ctx.is_cancelled() {
+                        return Err(NullBubble);
+                    }
                     match next_item(&mut source).await {
                         Some(Ok(item)) => builder.push(item),
                         Some(Err(err)) => {
@@ -3605,6 +3786,9 @@ fn complete_list<'x, 'a: 'x>(
                         }
                     }
                 }
+                if u.ctx.is_cancelled() {
+                    return Err(NullBubble);
+                }
                 let (initial, initial_locals) = builder.into_parts();
                 SplitListResult {
                     owned_list_local: None,
@@ -3614,6 +3798,9 @@ fn complete_list<'x, 'a: 'x>(
                 }
             }
         };
+        if u.ctx.is_cancelled() {
+            return Err(NullBubble);
+        }
         let list_local = owned_list_local.as_ref().unwrap_or(local);
 
         let will_stream = stream.is_some() && rest.is_some();
@@ -3696,6 +3883,9 @@ fn complete_list<'x, 'a: 'x>(
             }
             out
         };
+        if u.ctx.is_cancelled() {
+            return Err(NullBubble);
+        }
         if let (Some(stream), Some(source)) = (stream, rest) {
             u.record(NewRecord::Stream(StreamRecord {
                 path,

@@ -314,3 +314,289 @@ pub(crate) const fn stream_transition(
         },
     }
 }
+
+// ---------------------------------------------------------------------------
+// Timed incremental publisher commit & cancellation state machine
+// (model-checked in `spec/TimedIncrementalCommit.tla`)
+// ---------------------------------------------------------------------------
+
+/// Explicit commit/cancellation lifecycle phase of [`publish`](super::publisher::publish).
+///
+/// Coordinates per-unit [`ExecuteCommit`](crate::executor::ExecuteCommit)
+/// settlement with non-terminal (`hasNext: true`) emission gates and terminal
+/// (`InitialComplete` / `LastPayload`) request-hook settlement in
+/// `response_stream`:
+///
+/// - Once a terminal unit commits (`BeforeInitial -> TerminalCommitted` or
+///   `Streaming -> TerminalCommitted`), subsequent wall-clock expiry is ignored
+///   so `on_request_end` always pairs with the committed `on_execute_end` and
+///   yields the real terminal payload.
+/// - Non-terminal (`hasNext: true`) emissions (`InitialWithPending` and
+///   intermediate `Payload`) check cancellation before handing over the payload
+///   so post-deadline `hasNext: true` payloads are never emitted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum PublishCommitPhase {
+    /// Initial unit is running; nothing has been emitted or committed yet.
+    BeforeInitial,
+    /// `InitialWithPending` (`hasNext: true`) was emitted; follow-up units are running.
+    Streaming,
+    /// Terminal unit (`InitialComplete` or final follow-up) committed; outer
+    /// `response_stream` MUST run `owned_hooks.finish` and `out.finish_with`.
+    TerminalCommitted,
+    /// Cooperative cancellation aborted execution before committing a terminal
+    /// payload; outer `response_stream` MUST drop `owned_hooks` (`on_request_cancelled`).
+    Aborted,
+}
+
+/// Events driving [`publish_commit_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum PublishCommitEvent {
+    /// `run_initial` committed and `!graph.has_next()`.
+    InitialComplete,
+    /// `run_initial` committed with pending follow-up work; `cancelled` is
+    /// `Cancellation::is_cancelled()` sampled right before `out.emit_with`.
+    InitialWithPending { cancelled: bool },
+    /// Follow-up unit(s) committed and `!graph.has_next()`. A unit of a record
+    /// they cancelled may have timed out in the same pass; it is ignored.
+    FollowupLastPayload,
+    /// Follow-up unit(s) committed with entries to emit while `graph.has_next()`;
+    /// `cancelled` is `Cancellation::is_cancelled()` sampled right before `out.emit_with`.
+    FollowupMorePayload { cancelled: bool },
+    /// A unit returned `UnitOutcome::TimedOut` or cancellation was observed,
+    /// while pending work remains.
+    Cancelled,
+}
+
+/// Side effect prescribed by [`publish_commit_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum PublishCommitAction {
+    /// Return `PublishOutcome::Committed(FinalPayload::...)` so `response_stream`
+    /// runs `on_request_end` and `out.finish_with` without re-checking cancellation.
+    CommitTerminal,
+    /// Emit a non-terminal (`hasNext: true`) payload via `out.emit_with`.
+    EmitHasNext,
+    /// Trigger cancellation and return `PublishOutcome::TimedOut` so
+    /// `response_stream` drops `owned_hooks` (`on_request_cancelled`).
+    AbortTimeout,
+    /// Cancellation observed after `TerminalCommitted` or `Aborted` (ignored).
+    IgnoreCancel,
+    /// Impossible `(phase, event)` pair.
+    Invalid,
+}
+
+/// Pure 28-pair transition table for timed incremental publisher commit &
+/// cancellation.
+///
+/// Mirrors `PublishCommitTransition(p, ev)` in `spec/TimedIncrementalCommit.tla`.
+#[deny(clippy::wildcard_enum_match_arm)]
+pub(crate) const fn publish_commit_transition(
+    phase: PublishCommitPhase,
+    event: PublishCommitEvent,
+) -> (PublishCommitPhase, PublishCommitAction) {
+    use PublishCommitAction as A;
+    use PublishCommitEvent as E;
+    use PublishCommitPhase as P;
+    match phase {
+        P::BeforeInitial => match event {
+            E::InitialComplete => (P::TerminalCommitted, A::CommitTerminal),
+            E::InitialWithPending { cancelled: false } => (P::Streaming, A::EmitHasNext),
+            E::InitialWithPending { cancelled: true } | E::Cancelled => {
+                (P::Aborted, A::AbortTimeout)
+            }
+            E::FollowupLastPayload | E::FollowupMorePayload { .. } => {
+                (P::BeforeInitial, A::Invalid)
+            }
+        },
+        P::Streaming => match event {
+            E::FollowupLastPayload => (P::TerminalCommitted, A::CommitTerminal),
+            E::FollowupMorePayload { cancelled: false } => (P::Streaming, A::EmitHasNext),
+            E::FollowupMorePayload { cancelled: true } | E::Cancelled => {
+                (P::Aborted, A::AbortTimeout)
+            }
+            E::InitialComplete | E::InitialWithPending { .. } => (P::Streaming, A::Invalid),
+        },
+        P::TerminalCommitted => match event {
+            E::Cancelled => (P::TerminalCommitted, A::IgnoreCancel),
+            E::InitialComplete
+            | E::InitialWithPending { .. }
+            | E::FollowupLastPayload
+            | E::FollowupMorePayload { .. } => (P::TerminalCommitted, A::Invalid),
+        },
+        P::Aborted => match event {
+            E::Cancelled => (P::Aborted, A::IgnoreCancel),
+            E::InitialComplete
+            | E::InitialWithPending { .. }
+            | E::FollowupLastPayload
+            | E::FollowupMorePayload { .. } => (P::Aborted, A::Invalid),
+        },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Exhaustively pins all 28 `(PublishCommitPhase, PublishCommitEvent)` rows
+    /// of [`publish_commit_transition`] to `PublishCommitTransition` in
+    /// `spec/TimedIncrementalCommit.tla`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn publish_commit_transition_agrees_with_spec_on_every_pair() {
+        use PublishCommitAction as A;
+        use PublishCommitEvent as E;
+        use PublishCommitPhase as P;
+
+        let table: [(P, E, P, A); 28] = [
+            // BeforeInitial (7)
+            (
+                P::BeforeInitial,
+                E::InitialComplete,
+                P::TerminalCommitted,
+                A::CommitTerminal,
+            ),
+            (
+                P::BeforeInitial,
+                E::InitialWithPending { cancelled: false },
+                P::Streaming,
+                A::EmitHasNext,
+            ),
+            (
+                P::BeforeInitial,
+                E::InitialWithPending { cancelled: true },
+                P::Aborted,
+                A::AbortTimeout,
+            ),
+            (P::BeforeInitial, E::Cancelled, P::Aborted, A::AbortTimeout),
+            (
+                P::BeforeInitial,
+                E::FollowupLastPayload,
+                P::BeforeInitial,
+                A::Invalid,
+            ),
+            (
+                P::BeforeInitial,
+                E::FollowupMorePayload { cancelled: false },
+                P::BeforeInitial,
+                A::Invalid,
+            ),
+            (
+                P::BeforeInitial,
+                E::FollowupMorePayload { cancelled: true },
+                P::BeforeInitial,
+                A::Invalid,
+            ),
+            // Streaming (7)
+            (
+                P::Streaming,
+                E::FollowupLastPayload,
+                P::TerminalCommitted,
+                A::CommitTerminal,
+            ),
+            (
+                P::Streaming,
+                E::FollowupMorePayload { cancelled: false },
+                P::Streaming,
+                A::EmitHasNext,
+            ),
+            (
+                P::Streaming,
+                E::FollowupMorePayload { cancelled: true },
+                P::Aborted,
+                A::AbortTimeout,
+            ),
+            (P::Streaming, E::Cancelled, P::Aborted, A::AbortTimeout),
+            (P::Streaming, E::InitialComplete, P::Streaming, A::Invalid),
+            (
+                P::Streaming,
+                E::InitialWithPending { cancelled: false },
+                P::Streaming,
+                A::Invalid,
+            ),
+            (
+                P::Streaming,
+                E::InitialWithPending { cancelled: true },
+                P::Streaming,
+                A::Invalid,
+            ),
+            // TerminalCommitted (7)
+            (
+                P::TerminalCommitted,
+                E::Cancelled,
+                P::TerminalCommitted,
+                A::IgnoreCancel,
+            ),
+            (
+                P::TerminalCommitted,
+                E::InitialComplete,
+                P::TerminalCommitted,
+                A::Invalid,
+            ),
+            (
+                P::TerminalCommitted,
+                E::InitialWithPending { cancelled: false },
+                P::TerminalCommitted,
+                A::Invalid,
+            ),
+            (
+                P::TerminalCommitted,
+                E::InitialWithPending { cancelled: true },
+                P::TerminalCommitted,
+                A::Invalid,
+            ),
+            (
+                P::TerminalCommitted,
+                E::FollowupLastPayload,
+                P::TerminalCommitted,
+                A::Invalid,
+            ),
+            (
+                P::TerminalCommitted,
+                E::FollowupMorePayload { cancelled: false },
+                P::TerminalCommitted,
+                A::Invalid,
+            ),
+            (
+                P::TerminalCommitted,
+                E::FollowupMorePayload { cancelled: true },
+                P::TerminalCommitted,
+                A::Invalid,
+            ),
+            // Aborted (7)
+            (P::Aborted, E::Cancelled, P::Aborted, A::IgnoreCancel),
+            (P::Aborted, E::InitialComplete, P::Aborted, A::Invalid),
+            (
+                P::Aborted,
+                E::InitialWithPending { cancelled: false },
+                P::Aborted,
+                A::Invalid,
+            ),
+            (
+                P::Aborted,
+                E::InitialWithPending { cancelled: true },
+                P::Aborted,
+                A::Invalid,
+            ),
+            (P::Aborted, E::FollowupLastPayload, P::Aborted, A::Invalid),
+            (
+                P::Aborted,
+                E::FollowupMorePayload { cancelled: false },
+                P::Aborted,
+                A::Invalid,
+            ),
+            (
+                P::Aborted,
+                E::FollowupMorePayload { cancelled: true },
+                P::Aborted,
+                A::Invalid,
+            ),
+        ];
+
+        for (phase, event, expected_phase, expected_action) in table {
+            assert_eq!(
+                publish_commit_transition(phase, event),
+                (expected_phase, expected_action),
+                "mismatch for ({phase:?}, {event:?})"
+            );
+        }
+    }
+}

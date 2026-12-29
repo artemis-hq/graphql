@@ -1688,7 +1688,7 @@ pub(crate) async fn execute_operation_with_phases_outcome<'a>(
                         i + 1,
                         execute_mask,
                         base_ref,
-                        Some(&commit),
+                        &commit,
                     );
                     match env.instrumentations[i].wrap_execute(inner_ctx, next) {
                         ExecuteAction::Continue(returned_ctx, returned_next) => {
@@ -1706,6 +1706,15 @@ pub(crate) async fn execute_operation_with_phases_outcome<'a>(
                             fut_out = Some(fut);
                             break;
                         }
+                    }
+                    // `wrap_execute` may have crossed the deadline: start
+                    // neither the next layer nor the body.
+                    if commit.abort_if_cancelled(cancellation) {
+                        return commit.settle_outer_guard(
+                            cancellation,
+                            guard,
+                            ExecuteOutcome::TimedOut,
+                        );
                     }
                     i = next_slot_with_phase(
                         env.instrumentations,

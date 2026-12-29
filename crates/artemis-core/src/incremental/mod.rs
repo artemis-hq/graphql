@@ -121,7 +121,7 @@ use crate::types::Schema;
 use crate::value::Value;
 use exec::OpCtx;
 pub(crate) use publisher::StreamTimeout;
-use publisher::{Emitter, IncrementalStream, publish};
+use publisher::{Emitter, IncrementalStream, PublishOutcome, publish};
 
 /// The request error [`execute_incremental`] returns for a subscription.
 pub const INCREMENTAL_NOT_FOR_SUBSCRIPTIONS_MESSAGE: &str = "The operation is a subscription: execute \
@@ -471,7 +471,7 @@ where
         let ast::Definition::Operation(operation) = &document.definitions[index] else {
             unreachable!("prepare_operation selected an operation definition");
         };
-        let final_payload = {
+        let publish_outcome = {
             let fragments = index_fragments(&document);
             let probe = owned_hooks.data().get::<__private::IncrementalPathProbe>();
             let raw_insts = owned_hooks.instrumentations();
@@ -515,14 +515,14 @@ where
             };
             publish(&op, &root_value, dispatcher, &out).await
         };
-        if let Some(cancel) = owned_hooks.data().get::<Cancellation>()
-            && cancel.is_cancelled()
-        {
-            cancel.trigger();
-            return;
-        }
-        let Some(final_payload) = final_payload else {
-            return;
+        let final_payload = match publish_outcome {
+            PublishOutcome::Committed(final_payload) => final_payload,
+            PublishOutcome::TimedOut => {
+                if let Some(cancel) = owned_hooks.data().get::<Cancellation>() {
+                    cancel.trigger();
+                }
+                return;
+            }
         };
         // Close request hooks before transitioning to `Completed` and handing
         // over the terminal payload synchronously (no `YieldOnce`): if an

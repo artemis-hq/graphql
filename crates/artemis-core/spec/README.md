@@ -584,6 +584,37 @@ This directory holds TLA+ specifications for the explicit state machines in
   (`SetupTeardownSeesCancelled`, `SetupOkNeverCancels`). 83 distinct states
   (depth 6), all 10 probes reached. Regression tests live in
   `tests/incremental/stream_timeout_states.rs`.
+- [`TimedIncrementalCommit.tla`](TimedIncrementalCommit.tla) models the
+  explicit timed incremental execution commit & cancellation lifecycles
+  (`PublishCommitPhase`, `PublishCommitEvent`, `PublishCommitAction`,
+  `publish_commit_transition` in `src/incremental/lifecycle.rs`;
+  `ExecuteCommit` / `ExecuteOutcome` in `src/executor/timed.rs`;
+  `run_execute_chain` in `src/instrumentation/runners.rs`; `NextExecute::run`
+  with non-optional `&ExecuteCommit` in `src/instrumentation/next.rs`;
+  `UnitOutcome` in `src/incremental/exec.rs`; `publish` / `PublishOutcome` in
+  `src/incremental/publisher.rs`; and `response_stream` in
+  `src/incremental/mod.rs`). `PublishCommitTransition(p, ev)` mirrors
+  `publish_commit_transition` across all 28 `(PublishCommitPhase,
+  PublishCommitEvent)` pairs, pinned by
+  `incremental::lifecycle::tests::publish_commit_transition_agrees_with_spec_on_every_pair`.
+  It checks valid transitions (`NoInvalidTransition`), hook closing
+  (`HooksClosedWhenDone`), absence of execute/request and nested-execute
+  split-brain on `InitialComplete` and `LastPayload` (`NoTerminalSplitBrain`,
+  `NoNestedExecSplitBrain`, `NoTimeoutAfterTerminalExecEnd`), pre-start and
+  pre-end cancellation enforcement (`NoExecStartWhenAlreadyCancelled`,
+  `NoExecEndStartedWhileCancelled`), absence of post-deadline `hasNext: true`
+  emissions (`NoPostDeadlineHasNextPayload`), exact timeout/completion hook
+  pairing (`TimeoutPairsWithCancelHooks`, `CompletedPairsWithEndHooks`),
+  cancellation when the suspended publisher is dropped by the client or by
+  `IncrementalStream`'s timer (`PublisherDropped`,
+  `DroppedPairsWithCancelHooks`), unwind cancellation on panic
+  (`PanicEndsCancelled`), and temporal liveness/monotonicity
+  (`EventuallyDone`, `TerminalCommittedLeadsToOkOrPanic`,
+  `TerminalCommittedNeverReverts`). A drop while an outer `wrap_execute` still
+  awaits after its inner layer committed ends the inner layer and cancels the
+  outer one; only a drop or a panic can do that. 399 distinct states (depth
+  17), all 16 probes reached. Regression tests live in
+  `tests/incremental/stream_timeout_states.rs`.
 - [`TimedExecute.tla`](TimedExecute.tla) models the explicit timed
   single-response execution and request/execute hook settlement lifecycle
   (`TimedExecutePhase`, `TimedExecuteEvent`, `TimedExecuteAction`,
@@ -815,6 +846,16 @@ code or in the model.
   `response_stream` in `src/incremental/mod.rs`, or `subscribe_timed` in
   `src/subscription.rs` change (rerun `StreamTimeout.tla`, `Publisher.tla`,
   and `tests/incremental/stream_timeout_states.rs`).
+- `PublishCommitPhase`, `PublishCommitEvent`, `PublishCommitAction`,
+  `publish_commit_transition` in `src/incremental/lifecycle.rs`,
+  `run_execute_chain` in `src/instrumentation/runners.rs`, `NextExecute::run`
+  in `src/instrumentation/next.rs`, `ExecuteCommit` in `src/executor/timed.rs`,
+  `UnitOutcome` / incremental unit runners in `src/incremental/exec.rs`,
+  `publish` / `PublishOutcome` in `src/incremental/publisher.rs`, or
+  `response_stream` in `src/incremental/mod.rs` change (rerun
+  `TimedIncrementalCommit.tla`, `StreamTimeout.tla`, `TimedExecute.tla`,
+  `incremental::lifecycle::tests`, and
+  `tests/incremental/stream_timeout_states.rs`).
 - `TimedExecutePhase`, `TimedExecuteEvent`, `TimedExecuteAction`,
   `timed_execute_transition`, `ExecuteCommit`, `ExecuteOutcome`, or
   `TimedExecuteTracker` in `src/executor/timed.rs`, `execute_inner` /
@@ -1012,6 +1053,18 @@ code or in the model.
   / SSE / WebSocket timeout integration is covered by
   `crates/artemis-axum/tests/http/timeout.rs` and
   `crates/artemis-server/tests/streaming_and_lifecycle/timeout.rs`.
+- `TimedIncrementalCommit.tla` bounds incremental delivery to `0..2` follow-up
+  units (`InitialComplete`, `MultiOneFollowup`, `MultiTwoFollowups`) with up to
+  two nested `ExecuteHooksRange` layers (`run_execute_chain` +
+  `NextExecute::run`). Units run one after another; a sibling unit running or
+  queued in the same pass appears only as the `deadSibling` flag of
+  `PublishAfterFollowup` (its record was cancelled by the last live unit, so its
+  timeout is ignored by `end_cancelled` in `publisher.rs`). It abstracts graph
+  record lifecycles (covered by `Publisher.tla`), the `IncrementalStream` poll
+  and timer mechanics behind `PublisherDropped` (covered by
+  `StreamTimeout.tla`), and spine-loop cooperative cancellation inside
+  `execute_fields_step` / `start_group_step` / `complete_delegated_items` /
+  `complete_list` (covered by `tests/incremental/stream_timeout_states.rs`).
 - `TimedExecute.tla` models one single-response request across all four timed
   entry points with one outer `RequestHooks` layer and up to two nested
   `ExecuteHooksRange` layers (`execute_operation_with_phases_outcome` +
