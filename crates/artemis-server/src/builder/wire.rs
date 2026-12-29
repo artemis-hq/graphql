@@ -13,14 +13,15 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::{Arc, OnceLock};
 
+use artemis_core::{
+    DetachedCoreFieldResolver, DetachedCoreFieldResolverAdapter, FnTypeResolver, RequestData,
+    ResolverRegistry, Schema, Stream, SyncFieldResolver, SyncFieldResolverAdapter, TypeDef,
+    TypeResolver, Value, is_introspection_type,
+};
 #[cfg(doc)]
 use artemis_core::{
     FieldError, FieldResolver, ResolveContext, SubscriptionResolver,
     incremental::ListStreamResolver,
-};
-use artemis_core::{
-    FnTypeResolver, RequestData, ResolverRegistry, Schema, Stream, SyncFieldResolver,
-    SyncFieldResolverAdapter, TypeDef, TypeResolver, Value, is_introspection_type,
 };
 use artemis_dataloader::BatchLoader;
 use artemis_federation::{
@@ -440,6 +441,26 @@ impl<'a> SchemaWiringContext<'a> {
             marker::BuiltField {
                 kind: FieldKind::Resolver,
                 make: Make::FieldReady(Arc::new(SyncFieldResolverAdapter(resolver))),
+            },
+        )
+    }
+
+    /// Register a detached core field resolver ([`DetachedCoreFieldResolver`],
+    /// owned, `Arc<R>`, or `Arc<dyn DetachedCoreFieldResolver>`) for
+    /// `type_name.field_name` (mirrors
+    /// [`crate::ServerBuilder::detached_resolver_impl`]).
+    pub fn detached_resolver_impl(
+        &mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        resolver: impl DetachedCoreFieldResolver + 'static,
+    ) -> &mut Self {
+        self.push_built_field(
+            Target::Type(type_name.into()),
+            field_name,
+            marker::BuiltField {
+                kind: FieldKind::Resolver,
+                make: Make::FieldReady(Arc::new(DetachedCoreFieldResolverAdapter(resolver))),
             },
         )
     }

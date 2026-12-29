@@ -726,6 +726,10 @@ enum TransformedInput {
 /// - **`sync_`** (`sync_resolver`, `sync_resolver_impl`): the synchronous-only
 ///   counterpart of the method without the prefix; `sync_resolver_impl` takes
 ///   a [`SyncFieldResolver`](crate::SyncFieldResolver).
+/// - **`detached_`** (`detached_resolver_impl`): takes an `artemis-core`
+///   [`DetachedCoreFieldResolver`](crate::DetachedCoreFieldResolver) returning
+///   [`ResolveFuture`](crate::ResolveFuture) on the executor's detached fast
+///   path.
 /// - **`_async_fn`** (`resolver_async_fn`, `query_async_fn`,
 ///   `mutation_async_fn`, `subscription_async_fn`,
 ///   `subscription_event_async_fn`, `entity_async_fn`,

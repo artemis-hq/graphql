@@ -1372,3 +1372,129 @@ fn wire_schema_ignore_composes_with_explicit_resolvers_and_schema_predicates() {
         "{invalid_err}"
     );
 }
+
+struct WiredDetachedResolver {
+    prefix: String,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl artemis_server::DetachedCoreFieldResolver for WiredDetachedResolver {
+    fn resolve_detached<'a>(&'a self, ctx: ResolveContext<'_>) -> ResolveFuture<'a> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        if ctx.field_def.name == "readyField" {
+            return ResolveFuture::ready_value(Ok(Value::String(format!("{}ready", self.prefix))));
+        }
+        let id = ctx
+            .parent
+            .as_object()
+            .and_then(|o| o.get("id"))
+            .and_then(Value::as_str)
+            .unwrap_or(ctx.field_def.name.as_str())
+            .to_owned();
+        if id == "1" {
+            return ResolveFuture::ready_value(Ok(Value::String(format!("{}hit:1", self.prefix))));
+        }
+        ResolveFuture::pending_value(async move {
+            tokio::task::yield_now().await;
+            Ok(Value::String(format!("{}async:{id}", self.prefix)))
+        })
+    }
+}
+
+#[test]
+fn wire_schema_detached_resolver_impl_executes_satisfies_requirements_and_wraps_directives() {
+    use std::sync::atomic::AtomicUsize;
+
+    use artemis_server::DetachedCoreFieldResolver;
+
+    let shared = Arc::new(WiredDetachedResolver {
+        prefix: "w:".to_owned(),
+        calls: AtomicUsize::new(0),
+    });
+    let dyn_shared: Arc<dyn DetachedCoreFieldResolver> = Arc::clone(&shared) as _;
+
+    let sdl = r"
+        directive @upper on FIELD_DEFINITION
+        type Query {
+            readyField: String! @upper
+            pendingField: String! @upper
+            items: [Item!]!
+        }
+        type Item {
+            id: ID!
+            label: String! @upper
+        }
+    ";
+
+    let server = Server::builder()
+        .sdl(sdl)
+        .requirements(Requirements::default())
+        .directive("upper", |_site: &DirectiveSite<'_>, inner| {
+            Ok(Arc::new(UpperWrapper(inner)) as Arc<dyn FieldResolver>)
+        })
+        .wire_schema({
+            let shared = Arc::clone(&shared);
+            let dyn_shared = Arc::clone(&dyn_shared);
+            move |w| {
+                assert!(!w.has_resolver("Query", "readyField"));
+                w.detached_resolver_impl("Query", "readyField", Arc::clone(&shared));
+                assert!(w.has_resolver("Query", "readyField"));
+
+                w.detached_resolver_impl("Query", "pendingField", Arc::clone(&dyn_shared));
+                w.sync_resolver("Query", "items", |_| {
+                    Ok(vec![
+                        Value::object([("id", Value::from("1"))]),
+                        Value::object([("id", Value::from("2"))]),
+                    ])
+                });
+                w.detached_resolver_impl(
+                    "Item",
+                    "label",
+                    WiredDetachedResolver {
+                        prefix: "item:".to_owned(),
+                        calls: AtomicUsize::new(0),
+                    },
+                );
+            }
+        })
+        .build()
+        .expect("SchemaWiringContext::detached_resolver_impl satisfies Requirements::default()");
+
+    let resp = rt().block_on(server.execute(Request::new(
+        "{ readyField pendingField items { id label } }",
+    )));
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"readyField":"W:READY","pendingField":"W:ASYNC:PENDINGFIELD","items":[{"id":"1","label":"ITEM:HIT:1"},{"id":"2","label":"ITEM:ASYNC:2"}]}"#
+    );
+    assert_eq!(shared.calls.load(Ordering::SeqCst), 2);
+
+    // Invalid coordinates and duplicates registered via `SchemaWiringContext::detached_resolver_impl`
+    // surface structured diagnostics.
+    let err = Server::builder()
+        .sdl("type Query { ok: String! }")
+        .query("ok", |_| Ok("static"))
+        .wire_schema(|w| {
+            w.detached_resolver_impl(
+                "Query",
+                "ok",
+                WiredDetachedResolver {
+                    prefix: "dup:".to_owned(),
+                    calls: AtomicUsize::new(0),
+                },
+            );
+            w.detached_resolver_impl(
+                "Query",
+                "missing",
+                WiredDetachedResolver {
+                    prefix: "bad:".to_owned(),
+                    calls: AtomicUsize::new(0),
+                },
+            );
+        })
+        .build()
+        .unwrap_err();
+    assert!(err.has(DiagnosticCode::DuplicateResolver), "{err}");
+    assert!(err.has(DiagnosticCode::UnknownField), "{err}");
+}
