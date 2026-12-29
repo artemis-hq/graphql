@@ -11,8 +11,7 @@ use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceFlags, Tra
 use opentelemetry::{Context, global};
 
 use crate::lifecycle::{
-    ExtractDecision, ExtractFacts, ParentContextFacts, ParentContextSource, extract_decision,
-    parent_context_source,
+    ExtractDecision, ExtractFacts, ParentContextSource, extract_decision, select_parent_context,
 };
 
 const SUPPORTED_VERSION: u8 = 0;
@@ -408,23 +407,19 @@ impl RequestTraceContext {
 /// 3. The ambient [`Context::current()`] (preserving any active span,
 ///    `is_telemetry_suppressed()`, baggage, or custom values; an empty root
 ///    context when nothing is attached).
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) fn resolve_parent_context(data: &RequestData) -> Context {
-    let parent_trace = data.get::<ParentTraceContext>();
+    let parent_trace = data
+        .get::<ParentTraceContext>()
+        .map(ParentTraceContext::context);
     let raw_cx = if parent_trace.is_none() {
         data.get::<Context>()
     } else {
         None
     };
-    match parent_context_source(ParentContextFacts {
-        has_parent_trace_context: parent_trace.is_some(),
-        has_raw_context: raw_cx.is_some(),
-    }) {
-        ParentContextSource::ParentTraceContext => parent_trace
-            .expect("checked by parent_context_source")
-            .0
-            .clone(),
-        ParentContextSource::RawContext => {
-            raw_cx.expect("checked by parent_context_source").clone()
+    match select_parent_context(parent_trace, raw_cx) {
+        ParentContextSource::ParentTraceContext(cx) | ParentContextSource::RawContext(cx) => {
+            cx.clone()
         }
         ParentContextSource::Ambient => Context::current(),
     }

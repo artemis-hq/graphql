@@ -414,16 +414,7 @@ where
             OperationResolution::FromDocument {
                 document_arc: None,
                 requested_name,
-            } => {
-                let selected = selected_operation(document, requested_name);
-                let op_type = selected.map(|op| op.operation_type);
-                let op_name = requested_name
-                    .or_else(|| selected.and_then(|op| op.name.as_ref().map(ast::Name::as_str)))
-                    .map(|name| StringValue::from(Arc::<str>::from(name)));
-                let sanitized = want_sanitized
-                    .then(|| StringValue::from(Arc::<str>::from(sanitize_document(document))));
-                (op_type, op_name, sanitized)
-            }
+            } => doc_metadata_uncached(document, requested_name, want_sanitized),
             OperationResolution::Resolved {
                 operation_type,
                 operation_name,
@@ -539,11 +530,74 @@ struct CachedFieldMeta {
 const DOC_CACHE_SIZE: usize = 16;
 const DOC_CACHE_MASK: usize = DOC_CACHE_SIZE - 1;
 
+/// Single-operation summary of a parsed document.
+///
+/// Replaces coupled `(Option<OperationType>, Option<StringValue>)` fields so
+/// `(None, Some(_))` is unrepresentable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SoleOperation {
+    /// Document has zero or multiple operation definitions.
+    None,
+    /// Document has exactly one anonymous operation.
+    Unnamed(ast::OperationType),
+    /// Document has exactly one named operation.
+    Named {
+        op_type: ast::OperationType,
+        name: StringValue,
+    },
+}
+
+impl SoleOperation {
+    fn from_document(doc: &ast::Document) -> Self {
+        match selected_operation(doc, None) {
+            None => Self::None,
+            Some(op) => match &op.name {
+                None => Self::Unnamed(op.operation_type),
+                Some(name) => Self::Named {
+                    op_type: op.operation_type,
+                    name: StringValue::from(Arc::<str>::from(name.as_str())),
+                },
+            },
+        }
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn resolve(
+        &self,
+        doc: &ast::Document,
+        requested_operation_name: Option<&str>,
+    ) -> (Option<ast::OperationType>, Option<StringValue>) {
+        match self {
+            Self::None => match requested_operation_name {
+                None => (None, None),
+                Some(req_name) => {
+                    let selected = selected_operation(doc, Some(req_name));
+                    (
+                        selected.map(|op| op.operation_type),
+                        Some(StringValue::from(Arc::<str>::from(req_name))),
+                    )
+                }
+            },
+            Self::Unnamed(op_type) => match requested_operation_name {
+                None => (Some(*op_type), None),
+                // Document has exactly one operation and it is unnamed, so no
+                // named operation can match `req_name`.
+                Some(req_name) => (None, Some(StringValue::from(Arc::<str>::from(req_name)))),
+            },
+            Self::Named { op_type, name } => match requested_operation_name {
+                None => (Some(*op_type), Some(name.clone())),
+                Some(req_name) if name.as_str() == req_name => (Some(*op_type), Some(name.clone())),
+                // Document has exactly one operation and its name differs from
+                // `req_name`, so no operation in `doc` matches.
+                Some(req_name) => (None, Some(StringValue::from(Arc::<str>::from(req_name)))),
+            },
+        }
+    }
+}
+
 struct CachedDoc {
     doc: Weak<ast::Document>,
-    /// Populated when the document has exactly one operation definition.
-    sole_op_type: Option<ast::OperationType>,
-    sole_op_name: Option<StringValue>,
+    sole_op: SoleOperation,
     sanitized: Option<StringValue>,
 }
 
@@ -563,6 +617,26 @@ impl ThreadLocalCache {
     }
 }
 
+#[cold]
+fn doc_metadata_uncached(
+    document: &ast::Document,
+    requested_operation_name: Option<&str>,
+    want_sanitized: bool,
+) -> (
+    Option<ast::OperationType>,
+    Option<StringValue>,
+    Option<StringValue>,
+) {
+    let selected = selected_operation(document, requested_operation_name);
+    let op_type = selected.map(|op| op.operation_type);
+    let op_name = requested_operation_name
+        .or_else(|| selected.and_then(|op| op.name.as_ref().map(ast::Name::as_str)))
+        .map(|name| StringValue::from(Arc::<str>::from(name)));
+    let sanitized =
+        want_sanitized.then(|| StringValue::from(Arc::<str>::from(sanitize_document(document))));
+    (op_type, op_name, sanitized)
+}
+
 fn cached_doc_metadata(
     doc_arc: &Arc<ast::Document>,
     requested_operation_name: Option<&str>,
@@ -577,61 +651,37 @@ fn cached_doc_metadata(
     let idx = (addr.wrapping_shr(4) ^ addr.wrapping_shr(10)) & DOC_CACHE_MASK;
 
     TL_CACHE.with(|cell| {
-        let mut tl = cell.borrow_mut();
-        let is_hit = tl.doc_meta[idx]
+        let Ok(mut tl) = cell.try_borrow_mut() else {
+            return doc_metadata_uncached(doc_arc, requested_operation_name, want_sanitized);
+        };
+        let ThreadLocalCache {
+            doc_meta, path_buf, ..
+        } = &mut *tl;
+        let slot = &mut doc_meta[idx];
+        let is_hit = slot
             .as_ref()
             .is_some_and(|e| e.doc.strong_count() > 0 && std::ptr::eq(e.doc.as_ptr(), ptr));
-
         if !is_hit {
-            let sole = selected_operation(doc_arc, None);
-            let sole_op_type = sole.map(|op| op.operation_type);
-            let sole_op_name = sole
-                .and_then(|op| op.name.as_ref())
-                .map(|n| StringValue::from(Arc::<str>::from(n.as_str())));
-            tl.doc_meta[idx] = Some(CachedDoc {
-                doc: Arc::downgrade(doc_arc),
-                sole_op_type,
-                sole_op_name,
-                sanitized: None,
-            });
+            *slot = None;
         }
+        let entry = slot.get_or_insert_with(|| CachedDoc {
+            doc: Arc::downgrade(doc_arc),
+            sole_op: SoleOperation::from_document(doc_arc),
+            sanitized: None,
+        });
 
         let sanitized = if want_sanitized {
-            let existing = tl.doc_meta[idx].as_ref().and_then(|e| e.sanitized.clone());
-            if let Some(s) = existing {
-                Some(s)
-            } else {
-                tl.path_buf.clear();
-                sanitize_document_into(doc_arc, &mut tl.path_buf);
-                let val = StringValue::from(Arc::<str>::from(tl.path_buf.as_str()));
-                if let Some(entry) = tl.doc_meta[idx].as_mut() {
-                    entry.sanitized = Some(val.clone());
-                }
-                Some(val)
-            }
+            let val = entry.sanitized.get_or_insert_with(|| {
+                path_buf.clear();
+                sanitize_document_into(doc_arc, path_buf);
+                StringValue::from(Arc::<str>::from(path_buf.as_str()))
+            });
+            Some(val.clone())
         } else {
             None
         };
 
-        let entry = tl.doc_meta[idx].as_ref().expect("populated above");
-        let (op_type, op_name) = match requested_operation_name {
-            None => (entry.sole_op_type, entry.sole_op_name.clone()),
-            Some(req_name)
-                if entry
-                    .sole_op_name
-                    .as_ref()
-                    .is_some_and(|n| n.as_str() == req_name) =>
-            {
-                (entry.sole_op_type, entry.sole_op_name.clone())
-            }
-            Some(req_name) => {
-                let selected = selected_operation(doc_arc, Some(req_name));
-                (
-                    selected.map(|op| op.operation_type),
-                    Some(StringValue::from(Arc::<str>::from(req_name))),
-                )
-            }
-        };
+        let (op_type, op_name) = entry.sole_op.resolve(doc_arc, requested_operation_name);
         (op_type, op_name, sanitized)
     })
 }
@@ -676,28 +726,121 @@ fn path_matches_str(path: &[PathSegment], s: &str) -> bool {
     rest.is_empty()
 }
 
+#[inline]
+fn build_field_attrs_vec(
+    parent_type: StringValue,
+    field_name: StringValue,
+    return_type: StringValue,
+    path_val: StringValue,
+    has_field_attrs: bool,
+) -> Vec<KeyValue> {
+    const KEY_PARENT_TYPE: Key = Key::from_static_str(semconv::GRAPHQL_FIELD_PARENT_TYPE);
+    const KEY_FIELD_NAME: Key = Key::from_static_str(semconv::GRAPHQL_FIELD_NAME);
+    const KEY_RETURN_TYPE: Key = Key::from_static_str(semconv::GRAPHQL_FIELD_RETURN_TYPE);
+    const KEY_FIELD_PATH: Key = Key::from_static_str(semconv::GRAPHQL_FIELD_PATH);
+
+    if has_field_attrs {
+        let mut attrs = Vec::with_capacity(8);
+        attrs.push(KeyValue::new(KEY_PARENT_TYPE, parent_type));
+        attrs.push(KeyValue::new(KEY_FIELD_NAME, field_name));
+        attrs.push(KeyValue::new(KEY_RETURN_TYPE, return_type));
+        attrs.push(KeyValue::new(KEY_FIELD_PATH, path_val));
+        attrs
+    } else {
+        vec![
+            KeyValue::new(KEY_PARENT_TYPE, parent_type),
+            KeyValue::new(KEY_FIELD_NAME, field_name),
+            KeyValue::new(KEY_RETURN_TYPE, return_type),
+            KeyValue::new(KEY_FIELD_PATH, path_val),
+        ]
+    }
+}
+
+#[inline]
+fn build_field_span_name_and_attrs(
+    entry: &mut CachedFieldMeta,
+    path_buf: &mut String,
+    field_def: &FieldDef,
+    path: &[PathSegment],
+    has_field_attrs: bool,
+) -> (String, Vec<KeyValue>) {
+    let path_val = match path {
+        [] => StringValue::from(""),
+        [PathSegment::Field(name)] if name.as_str() == field_def.name.as_str() => {
+            entry.field_name.clone()
+        }
+        [
+            PathSegment::Field(root),
+            PathSegment::Index(idx),
+            PathSegment::Field(leaf),
+        ] => {
+            path_buf.clear();
+            path_buf.push_str(root);
+            path_buf.push('.');
+            push_usize(path_buf, *idx);
+            path_buf.push('.');
+            path_buf.push_str(leaf);
+            StringValue::from(Arc::<str>::from(path_buf.as_str()))
+        }
+        _ => {
+            if let Some(cached) = &entry.cached_path
+                && path_matches_str(path, cached.as_str())
+            {
+                cached.clone()
+            } else {
+                path_buf.clear();
+                write_path(path_buf, path);
+                let val = StringValue::from(Arc::<str>::from(path_buf.as_str()));
+                if !path.iter().any(|seg| matches!(seg, PathSegment::Index(_))) {
+                    entry.cached_path = Some(val.clone());
+                }
+                val
+            }
+        }
+    };
+
+    let span_name = entry.span_name.as_ref().to_owned();
+    let attrs = build_field_attrs_vec(
+        entry.parent_type.clone(),
+        entry.field_name.clone(),
+        entry.return_type.clone(),
+        path_val,
+        has_field_attrs,
+    );
+    (span_name, attrs)
+}
+
 #[cold]
-fn lookup_cross_request_or_insert_field_meta<'a>(
-    cache: &'a mut [Option<CachedFieldMeta>; FIELD_META_CACHE_SIZE],
+#[allow(clippy::too_many_arguments)]
+fn field_span_name_and_attrs_miss(
+    cache: &mut [Option<CachedFieldMeta>; FIELD_META_CACHE_SIZE],
+    path_buf: &mut String,
     indices: [usize; 2],
     execution_id: ExecutionId,
     parent_ptr: usize,
     field_ptr: usize,
     parent_type: &ObjectType,
     field_def: &FieldDef,
-) -> &'a mut CachedFieldMeta {
+    path: &[PathSegment],
+    has_field_attrs: bool,
+) -> (String, Vec<KeyValue>) {
     let [idx0, idx1] = indices;
     for idx in indices {
-        if let Some(entry) = &cache[idx]
+        if let Some(entry) = &mut cache[idx]
             && entry.parent_type.as_str() == parent_type.name
             && entry.field_name.as_str() == field_def.name
             && type_ref_matches(&field_def.ty, entry.return_type.as_str())
         {
-            let entry = cache[idx].as_mut().expect("checked Some above");
             entry.execution_id = execution_id;
             entry.parent_ptr = parent_ptr;
             entry.field_ptr = field_ptr;
-            return entry;
+            return build_field_span_name_and_attrs(
+                entry,
+                path_buf,
+                field_def,
+                path,
+                has_field_attrs,
+            );
         }
     }
 
@@ -720,7 +863,7 @@ fn lookup_cross_request_or_insert_field_meta<'a>(
     } else {
         idx1
     };
-    cache[slot].insert(CachedFieldMeta {
+    let entry = cache[slot].insert(CachedFieldMeta {
         execution_id,
         parent_ptr,
         field_ptr,
@@ -729,7 +872,35 @@ fn lookup_cross_request_or_insert_field_meta<'a>(
         field_name: field_val,
         return_type: return_val,
         cached_path: None,
-    })
+    });
+    build_field_span_name_and_attrs(entry, path_buf, field_def, path, has_field_attrs)
+}
+
+#[cold]
+fn field_span_name_and_attrs_uncached(
+    parent_type: &ObjectType,
+    field_def: &FieldDef,
+    path: &[PathSegment],
+    has_field_attrs: bool,
+) -> (String, Vec<KeyValue>) {
+    let parent_name = parent_type.name.as_str();
+    let field_name = field_def.name.as_str();
+    let mut span_name = String::with_capacity(parent_name.len() + 1 + field_name.len());
+    span_name.push_str(parent_name);
+    span_name.push('.');
+    span_name.push_str(field_name);
+
+    let parent_val = StringValue::from(Arc::<str>::from(parent_name));
+    let field_val = StringValue::from(Arc::<str>::from(field_name));
+    let return_val = StringValue::from(format_type_ref_arc(&field_def.ty));
+    let path_val = match path {
+        [] => StringValue::from(""),
+        [PathSegment::Field(name)] if name.as_str() == field_name => field_val.clone(),
+        _ => StringValue::from(Arc::<str>::from(format_path(path))),
+    };
+
+    let attrs = build_field_attrs_vec(parent_val, field_val, return_val, path_val, has_field_attrs);
+    (span_name, attrs)
 }
 
 #[inline]
@@ -740,11 +911,6 @@ fn field_span_name_and_attrs(
     path: &[PathSegment],
     has_field_attrs: bool,
 ) -> (String, Vec<KeyValue>) {
-    const KEY_PARENT_TYPE: Key = Key::from_static_str(semconv::GRAPHQL_FIELD_PARENT_TYPE);
-    const KEY_FIELD_NAME: Key = Key::from_static_str(semconv::GRAPHQL_FIELD_NAME);
-    const KEY_RETURN_TYPE: Key = Key::from_static_str(semconv::GRAPHQL_FIELD_RETURN_TYPE);
-    const KEY_FIELD_PATH: Key = Key::from_static_str(semconv::GRAPHQL_FIELD_PATH);
-
     let parent_ptr = std::ptr::from_ref(parent_type) as usize;
     let field_ptr = std::ptr::from_ref(field_def) as usize;
     let idx0 =
@@ -753,90 +919,57 @@ fn field_span_name_and_attrs(
     let idx1 = (idx0 + 1) & FIELD_META_CACHE_MASK;
 
     TL_CACHE.with(|cell| {
-        let tl = &mut *cell.borrow_mut();
-        let cache = &mut tl.field_meta;
-        let hit_idx = if let Some(entry) = &cache[idx0]
-            && entry.execution_id == execution_id
-            && entry.field_ptr == field_ptr
-            && entry.parent_ptr == parent_ptr
-        {
-            Some(idx0)
-        } else if let Some(entry) = &cache[idx1]
-            && entry.execution_id == execution_id
-            && entry.field_ptr == field_ptr
-            && entry.parent_ptr == parent_ptr
-        {
-            Some(idx1)
-        } else {
-            None
-        };
-        let entry = match hit_idx {
-            Some(idx) => cache[idx].as_mut().expect("checked Some above"),
-            None => lookup_cross_request_or_insert_field_meta(
-                cache,
-                [idx0, idx1],
-                execution_id,
-                parent_ptr,
-                field_ptr,
+        let Ok(mut tl) = cell.try_borrow_mut() else {
+            return field_span_name_and_attrs_uncached(
                 parent_type,
                 field_def,
-            ),
+                path,
+                has_field_attrs,
+            );
         };
-
-        let path_val = match path {
-            [] => StringValue::from(""),
-            [PathSegment::Field(name)] if name.as_str() == field_def.name.as_str() => {
-                entry.field_name.clone()
-            }
-            [
-                PathSegment::Field(root),
-                PathSegment::Index(idx),
-                PathSegment::Field(leaf),
-            ] => {
-                let buf = &mut tl.path_buf;
-                buf.clear();
-                buf.push_str(root);
-                buf.push('.');
-                push_usize(buf, *idx);
-                buf.push('.');
-                buf.push_str(leaf);
-                StringValue::from(Arc::<str>::from(buf.as_str()))
-            }
-            _ => {
-                if let Some(cached) = &entry.cached_path
-                    && path_matches_str(path, cached.as_str())
-                {
-                    cached.clone()
-                } else {
-                    let buf = &mut tl.path_buf;
-                    buf.clear();
-                    write_path(buf, path);
-                    let val = StringValue::from(Arc::<str>::from(buf.as_str()));
-                    if !path.iter().any(|seg| matches!(seg, PathSegment::Index(_))) {
-                        entry.cached_path = Some(val.clone());
-                    }
-                    val
-                }
-            }
-        };
-
-        let span_name = entry.span_name.as_ref().to_owned();
-        let attrs = if has_field_attrs {
-            let mut attrs = Vec::with_capacity(8);
-            attrs.push(KeyValue::new(KEY_PARENT_TYPE, entry.parent_type.clone()));
-            attrs.push(KeyValue::new(KEY_FIELD_NAME, entry.field_name.clone()));
-            attrs.push(KeyValue::new(KEY_RETURN_TYPE, entry.return_type.clone()));
-            attrs.push(KeyValue::new(KEY_FIELD_PATH, path_val));
-            attrs
-        } else {
-            vec![
-                KeyValue::new(KEY_PARENT_TYPE, entry.parent_type.clone()),
-                KeyValue::new(KEY_FIELD_NAME, entry.field_name.clone()),
-                KeyValue::new(KEY_RETURN_TYPE, entry.return_type.clone()),
-                KeyValue::new(KEY_FIELD_PATH, path_val),
-            ]
-        };
-        (span_name, attrs)
+        let ThreadLocalCache {
+            field_meta: cache,
+            path_buf,
+            ..
+        } = &mut *tl;
+        if let Some(entry) = &mut cache[idx0]
+            && entry.execution_id == execution_id
+            && entry.field_ptr == field_ptr
+            && entry.parent_ptr == parent_ptr
+        {
+            return build_field_span_name_and_attrs(
+                entry,
+                path_buf,
+                field_def,
+                path,
+                has_field_attrs,
+            );
+        }
+        if let Some(entry) = &mut cache[idx1]
+            && entry.execution_id == execution_id
+            && entry.field_ptr == field_ptr
+            && entry.parent_ptr == parent_ptr
+        {
+            return build_field_span_name_and_attrs(
+                entry,
+                path_buf,
+                field_def,
+                path,
+                has_field_attrs,
+            );
+        }
+        field_span_name_and_attrs_miss(
+            cache,
+            path_buf,
+            [idx0, idx1],
+            execution_id,
+            parent_ptr,
+            field_ptr,
+            parent_type,
+            field_def,
+            path,
+            has_field_attrs,
+        )
     })
 }
 
@@ -877,12 +1010,16 @@ impl TracedRequest {
     /// Parent of a field span: the span current while the field resolves
     /// (the execute / event span, attached by `wrap_execute`), or the request
     /// span if nothing valid is current.
-    fn field_parent<R>(&self, f: impl FnOnce(&Context) -> R) -> R {
+    ///
+    /// Returns an owned context: starting a span runs user code (samplers and
+    /// `SpanProcessor::on_start`), which may itself attach a context, and
+    /// `Context::map_current` holds a borrow that makes any attach panic.
+    fn field_parent(&self) -> Context {
         Context::map_current(|cx| {
             if cx.span().span_context().is_valid() {
-                f(cx)
+                cx.clone()
             } else {
-                f(self.request_cx())
+                self.request_cx().clone()
             }
         })
     }
@@ -975,8 +1112,7 @@ where
         // while `next.resolve` runs and on every poll of its future.
         // Either way the guard exists before any code that can unwind runs.
         if !ctx.has_custom_resolver {
-            let span =
-                state.field_parent(|parent| builder.start_with_context(&self.tracer, parent));
+            let span = builder.start_with_context(&self.tracer, &state.field_parent());
             let mut guard = SpanGuard::open(SpanHandle::Detached(span));
             return match next.resolve(ctx) {
                 ResolveFuture::Ready(res) => {
@@ -984,7 +1120,7 @@ where
                     ResolveFuture::Ready(res)
                 }
                 ResolveFuture::Pending(inner) => {
-                    let field_cx = state.field_parent(|parent| guard.slot_mut().attach_to(parent));
+                    let field_cx = guard.slot_mut().attach_to(&state.field_parent());
                     ResolveFuture::Pending(Box::pin(async move {
                         let res = inner.with_context(field_cx).await;
                         finish_field(guard, &res, path);
@@ -994,10 +1130,9 @@ where
             };
         }
 
-        let field_cx = state.field_parent(|parent| {
-            let span = builder.start_with_context(&self.tracer, parent);
-            parent.with_span(span)
-        });
+        let parent = state.field_parent();
+        let span = builder.start_with_context(&self.tracer, &parent);
+        let field_cx = parent.with_span(span);
         let guard = SpanGuard::open(field_cx.clone());
         let fut = {
             let _attach = field_cx.attach();
@@ -1577,4 +1712,107 @@ fn record_field_error(span: &mut impl SpanSlot, err: &FieldError, path: &[PathSe
         semconv::EVENT_GRAPHQL_ERROR,
         field_error_event_attrs(err, path),
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_doc(src: &str) -> Arc<ast::Document> {
+        Arc::new(
+            artemis_parser::parse(src)
+                .into_result()
+                .expect("valid GraphQL document"),
+        )
+    }
+
+    #[test]
+    fn sole_operation_invariants_and_cached_doc_metadata_match_uncached() {
+        let cases: &[(&str, SoleOperation, &[Option<&str>])] = &[
+            (
+                "fragment F on Query { a }",
+                SoleOperation::None,
+                &[None, Some("Unknown")],
+            ),
+            (
+                "{ a(x: \"secret\") }",
+                SoleOperation::Unnamed(ast::OperationType::Query),
+                &[None, Some("Other")],
+            ),
+            (
+                "mutation CreateUser { createUser(name: \"alice\") }",
+                SoleOperation::Named {
+                    op_type: ast::OperationType::Mutation,
+                    name: StringValue::from("CreateUser"),
+                },
+                &[None, Some("CreateUser"), Some("Other")],
+            ),
+            (
+                "query A { a } subscription B { b }",
+                SoleOperation::None,
+                &[None, Some("A"), Some("B"), Some("Missing")],
+            ),
+        ];
+
+        for &(src, ref expected_sole, requested_names) in cases {
+            let doc = parse_doc(src);
+            assert_eq!(SoleOperation::from_document(&doc), *expected_sole, "{src}");
+
+            for &req_name in requested_names {
+                for want_sanitized in [false, true] {
+                    let expected = doc_metadata_uncached(&doc, req_name, want_sanitized);
+                    // First call populates the thread-local cache; second call hits it.
+                    let first = cached_doc_metadata(&doc, req_name, want_sanitized);
+                    let second = cached_doc_metadata(&doc, req_name, want_sanitized);
+                    assert_eq!(
+                        first, expected,
+                        "{src} req={req_name:?} san={want_sanitized}"
+                    );
+                    assert_eq!(
+                        second, expected,
+                        "{src} (hit) req={req_name:?} san={want_sanitized}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn tl_cache_reentrant_borrow_falls_back_without_panicking() {
+        let doc = parse_doc("query Reentrant { item(id: 42) { name } }");
+        let schema = artemis_core::SchemaBuilder::new()
+            .add_sdl("type Query { item: Item } type Item { name: String! }")
+            .build()
+            .expect("valid schema");
+        let parent_type = schema.object_type("Item").expect("Item object");
+        let field_def = schema.field_def("Item", "name").expect("name field");
+        let path = [
+            PathSegment::Field("item".into()),
+            PathSegment::Index(0),
+            PathSegment::Field("name".into()),
+        ];
+
+        let expected_doc = doc_metadata_uncached(&doc, Some("Reentrant"), true);
+        let expected_field =
+            field_span_name_and_attrs_uncached(parent_type, field_def, &path, false);
+
+        // Hold a mutable borrow on `TL_CACHE` to simulate re-entrant execution
+        // on the same thread; both cached helpers must fall back cleanly instead
+        // of panicking with `BorrowMutError`.
+        TL_CACHE.with(|cell| {
+            let _active_borrow = cell.borrow_mut();
+
+            let actual_doc = cached_doc_metadata(&doc, Some("Reentrant"), true);
+            assert_eq!(actual_doc, expected_doc);
+
+            let actual_field = field_span_name_and_attrs(
+                ExecutionId::next(),
+                parent_type,
+                field_def,
+                &path,
+                false,
+            );
+            assert_eq!(actual_field, expected_field);
+        });
+    }
 }
