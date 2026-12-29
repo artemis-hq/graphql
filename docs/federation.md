@@ -209,8 +209,8 @@ assert!(plain.extensions.get(FEDERATED_TRACING_EXTENSION_KEY).is_none());
   which omits successful fields without a custom resolver (default property
   lookups and built-in introspection), matching `federation-jvm`'s
   `includeTrivialFields`. `should_trace_field(|ctx| ...)` adds a per-field
-  predicate over `FieldInstrumentationContext`, run once per field and only
-  on traced requests. Custom-resolved fields under skipped parents keep their
+  predicate over `FieldInstrumentationContext`, run at most once per field and
+  only on traced requests. Custom-resolved fields under skipped parents keep their
   exact path through bare container nodes (no type or timing), and errors on
   skipped fields are still recorded at their response paths.
 - **Subscriptions and `@defer`/`@stream`.** Inline `ftv1` traces belong to

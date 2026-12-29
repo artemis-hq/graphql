@@ -72,22 +72,43 @@ TLA+ specifications for the state machines in `artemis-federation`.
   cancellation, an instrumentation registered outside ftv1 that answers
   `wrap_subscribe` itself (`outer`), and, with `Hostile`, core breaking its
   contract (a second end, a field hook after the end, unpaired/duplicate
-  `on_field_end`, a foreign `field_state` token, or a poisoned `TraceTree`
-  mutex). `TraceState` holds one `TracePhase` (`Recording`, `Streaming`,
-  `Finished`) and every hook routes through three pure tables in
-  `lifecycle.rs`: `decide_field_start` (`DecideFieldStart`),
-  `classify_field_end` (`ClassifyFieldEnd`), and `transition` (`Step`).
-  It checks that a trace is emitted at most once and only on a single
-  response (`EmitAtMostOnce`, `EmitOnlyOnSingleResponses`), that no
-  subscription event and nothing after the end is recorded
-  (`NoEventRecording`, `NoRecordingAfterEnd`), that unstarted/duplicate
+  `on_field_end`, a foreign `field_state` token, concurrent `Subscribed` /
+  `SubscriptionField` / `Respond` / `EndStream` / `Cancel` transitions during
+  `on_field_start`, panics inside `should_trace_field`, or a poisoned
+  `TraceTree` mutex). `TraceState` holds one `TracePhase` (`Recording`,
+  `Streaming`, `Finished`) in an `AtomicU8` updated with `Ordering::Release`
+  under `Mutex<TraceTree>` (or atomically via `compare_exchange_weak(AcqRel,
+  Acquire)` on poison) and read lock-free with `Ordering::Acquire`. Every hook routes
+  through three pure tables in `lifecycle.rs`: `decide_field_start`
+  (`DecideFieldStart`), `classify_field_end` (`ClassifyFieldEnd`), and
+  `transition` (`Step`), pinned row-by-row by
+  `tracing::lifecycle::tests::decision_and_transition_tables_match_spec`.
+  `on_field_start` is modeled as its exact two-step protocol: lock-free
+  `Acquire` pre-check -> out-of-lock `should_trace_field` evaluation (which
+  may panic without poisoning `Mutex<TraceTree>`) -> locked commit via
+  `step_locked(FieldStart)`. It checks that a trace is emitted at most once
+  and only on a single response (`EmitAtMostOnce`,
+  `EmitOnlyOnSingleResponses`), that no subscription event and nothing after
+  the end is recorded (`NoEventRecording`, `NoRecordingAfterEnd`,
+  `EventStageNeverRecording`), that once `Streaming` or `Finished` is
+  published no newly started `on_field_start` invokes `should_trace_field`
+  (`NoNewPredicateAfterNonRecording`), that an in-flight `on_field_start`
+  raced by a concurrent transition or poison records zero nodes and returns
+  no `TracedField` token (`NoCommitAfterNonRecording`,
+  `NoTokenAfterNonRecording`), that a predicate panic never poisons
+  `Mutex<TraceTree>` (`PredicatePanicNeverPoisons`), that unstarted/duplicate
   `on_field_end` never mutates a node (`NoUnstartedFieldEnd`,
   `NoDoubleFieldEnd`), that `should_trace_field` never runs on skipped
   trivial fields or subscriptions (`PredicateSkipsTrivial`,
   `PredicateSkipsSubscriptions`), that a poisoned mutex fails closed
   (`PoisonedNeverEmits`), that a closed request's trace is `Finished` and
-  stays so, and that it is always released (`Releases`). 4,838 distinct
-  states, `MaxEvents = 2`.
+  stays so, and that it is always released (`Releases`). 7,408 distinct
+  states, `MaxEvents = 2`. Pinned by
+  `tracing::lifecycle::tests::decision_and_transition_tables_match_spec`,
+  `tracing::tests::concurrent_transition_during_field_predicate_discards_without_deadlock_or_token`,
+  `tracing::tests::predicate_panic_leaves_trace_tree_unpoisoned_and_subsequent_fields_record`,
+  `tracing::tests::duplicate_field_start_returns_no_token_and_cannot_end_the_span`,
+  and `tracing::tests::poisoned_mutex_during_predicate_and_concurrent_callers_fail_closed`.
 - [`TraceTree.tla`](TraceTree.tla) models the trace tree (`TraceTree` in
   `src/tracing/mod.rs` + `SpanState` in `src/tracing/proto.rs`) under the
   field events core delivers for `{ a l { x y } }` over a list of two items,
@@ -110,7 +131,7 @@ TLA+ specifications for the state machines in `artemis-federation`.
   `tracing::tests::ensure_node_agrees_with_a_map_in_every_lookup_mode` (the
   child lookup's linear, sequential-index and indexed modes), and
   `tracing::tests::field_cache_collisions_keep_names_and_types_apart` (the
-  64-slot direct-mapped metadata cache).
+  32-slot, 2-way set-associative metadata cache).
 - [`TraceEncoder.tla`](TraceEncoder.tla) models `encode_trace`
   (`src/tracing/proto.rs`) over every tree of 8 arena nodes: pass 1's
   reverse scan accumulating each node's encoded length bottom-up into its
@@ -187,7 +208,7 @@ npx --yes tla@0.0.15 -continue \
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 6 probes in
-`LinkResolution.cfg`, all 18 in `Entities.cfg`, all 13 in
+`LinkResolution.cfg`, all 18 in `Entities.cfg`, all 18 in
 `TraceLifecycle.cfg`, all 10 in `TraceTree.cfg`, all 4 in
 `TraceEncoder.cfg`, and all 10 in `SubgraphBuilder.cfg` must appear).
 Any other name in the list is a bug in the code or in the model; drop the
@@ -238,18 +259,21 @@ Any other name in the list is a bug in the code or in the model; drop the
   `tests/federation/implicit_states.rs`), the executor's own completion of
   `_Entity` values (sub-selection errors, null bubbling inside an entity), or
   resolver panics.
-- `TraceLifecycle.tla` checks 4,838 distinct states (`MaxEvents = 2`,
+- `TraceLifecycle.tla` checks 7,408 distinct states (`MaxEvents = 2`,
   `Hostile = TRUE`) across all 4 `FieldFilterPolicy` modes, `isCustom`,
-  `predResult`, `outer`, and `active`. It abstracts field execution to one
-  representative operation or event field; multi-field order and tree layout
-  are `TraceTree.tla`'s. It takes core's word that field hooks do not run
+  `predResult`, `outer`, and `active`, including the two-step lock-free
+  pre-check -> out-of-lock `should_trace_field` -> locked commit window,
+  concurrent phase transitions, predicate panics, and mutex poison before
+  `phase` publication. It abstracts field execution to one representative
+  operation or event field; multi-field order and tree layout are
+  `TraceTree.tla`'s. It takes core's word that field hooks do not run
   during `CreateSourceEventStream` (checked by reading `subscription.rs`,
   not by a model).
 - `TraceTree.tla` checks one query shape (5 fields, 2 list items, 2 levels,
   selective filtering on `a` and `l`, up to 1 error, and up to 1 hostile
   end/index-panic step; 61,954 distinct states). Wide parents (16 or more
   children, where the lookup map is built), the string table, and the
-  64-slot direct-mapped cache (`FIELD_CACHE_SIZE`) are covered by the unit
+  32-slot, 2-way set-associative cache (`FIELD_CACHE_SIZE`) are covered by the unit
   tests named above, not by the model. Times are abstract, so it says
   nothing about timing accuracy (see `docs/known-limitations.md` for a core
   issue that delays `on_field_end`).
