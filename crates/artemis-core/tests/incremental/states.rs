@@ -1010,6 +1010,901 @@ async fn dropping_stream_while_wrap_execute_awaits_after_body_drops_item_stream(
     );
 }
 
+/// Helper: drain an incremental response stream with a short timeout so any
+/// leaked/orphaned pending `ItemStream` fails fast instead of hanging.
+async fn drain_stream_json(mut stream: artemis_core::ResponseStream<'_>) -> Vec<String> {
+    let mut out = Vec::new();
+    while let Ok(item) =
+        tokio::time::timeout(std::time::Duration::from_millis(200), stream.next()).await
+    {
+        match item {
+            Some(resp) => out.push(resp.to_json_string()),
+            None => return out,
+        }
+    }
+    panic!("stream timed out waiting on leaked/orphaned pending work; emitted so far: {out:?}");
+}
+
+/// An async `ItemStream` that stays pending forever and sets `dropped` on `Drop`.
+struct PendingNestedStream(Arc<AtomicBool>);
+
+impl Stream for PendingNestedStream {
+    type Item = Result<Value, FieldError>;
+    fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Poll::Pending
+    }
+}
+
+impl Drop for PendingNestedStream {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+}
+
+/// SBH-1a (`AllDeliveredRecordsReachable` + `StreamDroppedWhenUnreachableOrAborted`
+/// + `NonListDataNeverContinues`):
+/// When `wrap_execute` or `on_execute_end` replaces a stream batch's `response.data`
+/// with `None`, `Some(Value::Null)`, `Some(Value::Int(42))` (non-list), or
+/// `Some(Value::List([]))`, nested `@defer` and nested `@stream` records discovered
+/// inside the original batch items must NOT be announced, and nested `ItemStream`s
+/// must be dropped immediately. For async streams, non-list data must also drop
+/// the outer continuation `ItemStream` and terminate the stream, whereas
+/// `Some(Value::List([]))` with no errors continues cleanly to the next item.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn stream_batch_hook_clearing_or_replacing_data_drops_nested_records_and_streams() {
+    use artemis_core::{
+        ExecuteAction, ExecuteContext, ExecutionInfo, ExecutionResponse, Instrumentation,
+        NextExecute, subscription,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Clone)]
+    enum HookMode {
+        WrapReplace(Option<Value>),
+        OnEndMutate(Option<Value>),
+    }
+
+    struct MutateFirstBatch {
+        calls: AtomicUsize,
+        mode: HookMode,
+    }
+
+    impl Instrumentation for MutateFirstBatch {
+        fn wrap_execute<'a>(
+            &'a self,
+            ctx: ExecuteContext<'a>,
+            next: NextExecute<'a>,
+        ) -> ExecuteAction<'a> {
+            let HookMode::WrapReplace(replacement) = &self.mode else {
+                return ExecuteAction::Continue(ctx, next);
+            };
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call != 1 {
+                return ExecuteAction::Continue(ctx, next);
+            }
+            let replacement = replacement.clone();
+            ExecuteAction::future(async move {
+                let mut resp = next.run(ctx).await;
+                resp.data = replacement;
+                resp
+            })
+        }
+
+        fn on_execute_end(&self, _info: &ExecutionInfo<'_>, response: &mut ExecutionResponse) {
+            let HookMode::OnEndMutate(replacement) = &self.mode else {
+                return;
+            };
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call == 1 {
+                response.data = replacement.clone();
+            }
+        }
+    }
+
+    let cases: &[(&str, HookMode, bool)] = &[
+        ("wrap_none", HookMode::WrapReplace(None), true),
+        ("wrap_null", HookMode::WrapReplace(Some(Value::Null)), true),
+        (
+            "wrap_non_list",
+            HookMode::WrapReplace(Some(Value::Int(42))),
+            true,
+        ),
+        (
+            "wrap_empty_list",
+            HookMode::WrapReplace(Some(Value::List(Vec::new()))),
+            false,
+        ),
+        ("on_end_none", HookMode::OnEndMutate(None), true),
+        (
+            "on_end_empty_list",
+            HookMode::OnEndMutate(Some(Value::List(Vec::new()))),
+            false,
+        ),
+    ];
+
+    for (label, mode, is_non_list) in cases {
+        for use_async_outer in [false, true] {
+            let inner_defer_ran = Arc::new(AtomicBool::new(false));
+            let inner_defer_flag = Arc::clone(&inner_defer_ran);
+            let nested_stream_dropped = Arc::new(AtomicBool::new(false));
+            let nested_stream_flag = Arc::clone(&nested_stream_dropped);
+            let outer_stream_dropped = Arc::new(AtomicBool::new(false));
+            let outer_stream_flag = Arc::clone(&outer_stream_dropped);
+
+            let mut builder = SchemaBuilder::new()
+                .add_sdl(
+                    "type Item { id: Int! extra: String! sub: [Int!] }
+                     type Query { items: [Item!] }",
+                )
+                .incremental_delivery(true)
+                .sync_resolver("Item", "extra", move |ctx| {
+                    let id = ctx
+                        .parent
+                        .as_object()
+                        .unwrap()
+                        .get("id")
+                        .unwrap()
+                        .as_i64()
+                        .unwrap();
+                    if id == 1 {
+                        inner_defer_flag.store(true, Ordering::SeqCst);
+                    }
+                    Ok(Value::from(format!("e{id}")))
+                })
+                .sync_list_stream("Item", "sub", move |ctx| {
+                    let id = ctx
+                        .parent
+                        .as_object()
+                        .unwrap()
+                        .get("id")
+                        .unwrap()
+                        .as_i64()
+                        .unwrap();
+                    if id == 1 {
+                        Ok(item_stream(PendingNestedStream(Arc::clone(
+                            &nested_stream_flag,
+                        ))))
+                    } else {
+                        Ok(item_stream(subscription::iter([Ok(Value::Int(99))])))
+                    }
+                });
+
+            if use_async_outer {
+                struct TrackedTwoItems {
+                    idx: usize,
+                    dropped: Arc<AtomicBool>,
+                }
+                impl Stream for TrackedTwoItems {
+                    type Item = Result<Value, FieldError>;
+                    fn poll_next(
+                        mut self: Pin<&mut Self>,
+                        _cx: &mut Context<'_>,
+                    ) -> Poll<Option<Self::Item>> {
+                        self.idx += 1;
+                        match self.idx {
+                            1 => Poll::Ready(Some(Ok(Value::object([("id", Value::Int(1))])))),
+                            2 => Poll::Ready(Some(Ok(Value::object([("id", Value::Int(2))])))),
+                            _ => Poll::Ready(None),
+                        }
+                    }
+                }
+                impl Drop for TrackedTwoItems {
+                    fn drop(&mut self) {
+                        self.dropped.store(true, Ordering::SeqCst);
+                    }
+                }
+                builder = builder.sync_list_stream("Query", "items", move |_| {
+                    Ok(item_stream(TrackedTwoItems {
+                        idx: 0,
+                        dropped: Arc::clone(&outer_stream_flag),
+                    }))
+                });
+            } else {
+                builder = builder.sync_resolver("Query", "items", |_| {
+                    Ok(Value::List(vec![Value::object([("id", Value::Int(1))])]))
+                });
+            }
+
+            let schema = builder.build().unwrap();
+            let mut req = ExecutionRequest::new(
+                r#"{ items @stream(initialCount: 0) { id ... @defer(label: "inner") { extra } sub @stream(initialCount: 0) } }"#,
+            );
+            req.instrumentations.push(Arc::new(MutateFirstBatch {
+                calls: AtomicUsize::new(0),
+                mode: mode.clone(),
+            }));
+
+            let stream = execute_incremental(&schema, req).await.unwrap();
+            let out = drain_stream_json(stream).await;
+
+            assert_well_formed(&out);
+            assert!(
+                !inner_defer_ran.load(Ordering::SeqCst),
+                "{label} (async={use_async_outer}): pruned item 1 defer must not run; payloads: {out:?}"
+            );
+            assert!(
+                nested_stream_dropped.load(Ordering::SeqCst),
+                "{label} (async={use_async_outer}): pruned item 1 nested ItemStream must be dropped"
+            );
+            if use_async_outer {
+                assert!(
+                    outer_stream_dropped.load(Ordering::SeqCst),
+                    "{label}: outer ItemStream must be dropped"
+                );
+                let joined = out.join("\n");
+                if *is_non_list {
+                    assert!(
+                        !joined.contains(r#""id":2"#),
+                        "{label}: non-list batch data must terminate async stream instead of continuing: {out:?}"
+                    );
+                } else {
+                    assert!(
+                        joined.contains(r#""id":2"#),
+                        "{label}: empty-list filter without errors should continue async stream to item 2: {out:?}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// SBH-1b (`AllDeliveredRecordsReachable` + `StreamDroppedWhenUnreachableOrAborted`):
+/// When `wrap_execute` truncates a multi-item sync stream batch AND prunes/wrong-types
+/// nested fields inside a surviving item, only records reachable in the final
+/// delivered items (with matching JSON container kinds) survive; unreachable
+/// records and nested `ItemStream`s are dropped immediately.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn stream_batch_hook_truncating_and_pruning_items_filters_nested_records() {
+    use artemis_core::{ExecuteAction, ExecuteContext, Instrumentation, NextExecute};
+    use std::sync::atomic::AtomicUsize;
+
+    struct TruncateAndPrune {
+        calls: AtomicUsize,
+        use_wrong_type: bool,
+    }
+
+    impl Instrumentation for TruncateAndPrune {
+        fn wrap_execute<'a>(
+            &'a self,
+            ctx: ExecuteContext<'a>,
+            next: NextExecute<'a>,
+        ) -> ExecuteAction<'a> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call != 1 {
+                return ExecuteAction::Continue(ctx, next);
+            }
+            let use_wrong_type = self.use_wrong_type;
+            ExecuteAction::future(async move {
+                let mut resp = next.run(ctx).await;
+                if let Some(Value::List(items)) = &mut resp.data {
+                    // Truncate item 1 away; keep only item 0.
+                    items.truncate(1);
+                    if let Some(Value::Object(item0)) = items.get_mut(0) {
+                        if use_wrong_type {
+                            item0.insert("prune".to_owned(), Value::from("redacted"));
+                            item0.insert("sub".to_owned(), Value::from("redacted"));
+                        } else {
+                            item0.insert("prune".to_owned(), Value::Null);
+                            item0.shift_remove("sub");
+                        }
+                    }
+                }
+                resp
+            })
+        }
+    }
+
+    for use_wrong_type in [false, true] {
+        let kept_ran = Arc::new(AtomicBool::new(false));
+        let kept_flag = Arc::clone(&kept_ran);
+        let pruned_ran = Arc::new(AtomicBool::new(false));
+        let pruned_flag = Arc::clone(&pruned_ran);
+        let truncated_ran = Arc::new(AtomicBool::new(false));
+        let truncated_flag = Arc::clone(&truncated_ran);
+        let sub_dropped = Arc::new(AtomicBool::new(false));
+        let sub_flag = Arc::clone(&sub_dropped);
+
+        let schema = SchemaBuilder::new()
+            .add_sdl(
+                "type Box { v: String! }
+                 type Item { id: Int! keep: Box prune: Box sub: [Int!] }
+                 type Query { items: [Item!] }",
+            )
+            .incremental_delivery(true)
+            .sync_resolver("Query", "items", |_| {
+                Ok(Value::List(vec![
+                    Value::object([("id", Value::Int(0))]),
+                    Value::object([("id", Value::Int(1))]),
+                ]))
+            })
+            .sync_resolver("Item", "keep", |ctx| {
+                let id = ctx
+                    .parent
+                    .as_object()
+                    .unwrap()
+                    .get("id")
+                    .unwrap()
+                    .as_i64()
+                    .unwrap();
+                let tag = if id == 0 { "kept" } else { "truncated" };
+                Ok(Value::object([("tag", Value::from(tag))]))
+            })
+            .sync_resolver("Item", "prune", |_| {
+                Ok(Value::object([("tag", Value::from("pruned"))]))
+            })
+            .sync_resolver("Box", "v", move |ctx| {
+                let tag = ctx
+                    .parent
+                    .as_object()
+                    .unwrap()
+                    .get("tag")
+                    .unwrap()
+                    .as_str()
+                    .unwrap();
+                match tag {
+                    "kept" => kept_flag.store(true, Ordering::SeqCst),
+                    "pruned" => pruned_flag.store(true, Ordering::SeqCst),
+                    "truncated" => truncated_flag.store(true, Ordering::SeqCst),
+                    _ => {}
+                }
+                Ok(Value::from(tag))
+            })
+            .sync_list_stream("Item", "sub", move |_| {
+                Ok(item_stream(PendingNestedStream(Arc::clone(&sub_flag))))
+            })
+            .build()
+            .unwrap();
+
+        let mut req = ExecutionRequest::new(
+            r#"{ items @stream(initialCount: 0) { id keep { ... @defer(label: "k") { v } } prune { ... @defer(label: "p") { v } } sub @stream(initialCount: 0) } }"#,
+        );
+        req.instrumentations.push(Arc::new(TruncateAndPrune {
+            calls: AtomicUsize::new(0),
+            use_wrong_type,
+        }));
+
+        let stream = execute_incremental(&schema, req).await.unwrap();
+        let out = drain_stream_json(stream).await;
+
+        assert_well_formed(&out);
+        assert!(
+            kept_ran.load(Ordering::SeqCst),
+            "reachable defer on item 0 must run"
+        );
+        assert!(
+            !pruned_ran.load(Ordering::SeqCst),
+            "pruned defer on item 0 must not run (use_wrong_type={use_wrong_type})"
+        );
+        assert!(
+            !truncated_ran.load(Ordering::SeqCst),
+            "truncated defer on item 1 must not run (use_wrong_type={use_wrong_type})"
+        );
+        assert!(
+            sub_dropped.load(Ordering::SeqCst),
+            "pruned nested ItemStream must be dropped (use_wrong_type={use_wrong_type})"
+        );
+        let joined = out.join("\n");
+        assert!(joined.contains(r#""label":"k""#), "{out:?}");
+        assert!(!joined.contains(r#""label":"p""#), "{out:?}");
+    }
+}
+
+/// SBH-2 (`NoDroppedErrors`):
+/// Whenever `items` is empty (`data: None`, `Some(Value::Null)`, or
+/// `Some(Value::List([]))`) and `response.errors` is non-empty — whether from
+/// sync/async short-circuit, cancelled/caught-unwind fallback, or post-body
+/// mutation by `wrap_execute`/`on_execute_end` — the errors MUST be reported
+/// in `completed: [{ id, errors }]` instead of being silently dropped, and any
+/// live outer `ItemStream` must be dropped immediately.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn stream_batch_empty_items_with_errors_reports_completed_errors() {
+    use artemis_core::{
+        ExecuteAction, ExecuteContext, ExecutionResponse, GraphQLError, Instrumentation,
+        NextExecute,
+    };
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Clone, Copy)]
+    enum ErrScenario {
+        SyncShortCircuitFromErrors,
+        AsyncShortCircuitEmptyListWithError,
+        CancelPendingWithError,
+        PostBodyClearDataWithError,
+        PostBodyEmptyListWithError,
+    }
+
+    struct ErrHook {
+        calls: AtomicUsize,
+        scenario: ErrScenario,
+    }
+
+    impl Instrumentation for ErrHook {
+        fn wrap_execute<'a>(
+            &'a self,
+            ctx: ExecuteContext<'a>,
+            next: NextExecute<'a>,
+        ) -> ExecuteAction<'a> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call != 1 {
+                return ExecuteAction::Continue(ctx, next);
+            }
+            match self.scenario {
+                ErrScenario::SyncShortCircuitFromErrors => ExecuteAction::Respond(
+                    ExecutionResponse::from_errors(vec![GraphQLError::new("denied")]),
+                ),
+                ErrScenario::AsyncShortCircuitEmptyListWithError => ExecuteAction::future(async {
+                    ExecutionResponse::new(
+                        Some(Value::List(Vec::new())),
+                        vec![GraphQLError::new("denied")],
+                    )
+                }),
+                ErrScenario::CancelPendingWithError => ExecuteAction::future(async move {
+                    let inner = next.run(ctx);
+                    let _ = PollOnceOrCancel(Some(inner)).await;
+                    ExecutionResponse::from_errors(vec![GraphQLError::new("denied")])
+                }),
+                ErrScenario::PostBodyClearDataWithError => ExecuteAction::future(async move {
+                    let mut resp = next.run(ctx).await;
+                    resp.data = None;
+                    resp.errors.push(GraphQLError::new("denied"));
+                    resp
+                }),
+                ErrScenario::PostBodyEmptyListWithError => ExecuteAction::future(async move {
+                    let mut resp = next.run(ctx).await;
+                    resp.data = Some(Value::List(Vec::new()));
+                    resp.errors.push(GraphQLError::new("denied"));
+                    resp
+                }),
+            }
+        }
+    }
+
+    for (label, scenario) in [
+        (
+            "sync_short_circuit",
+            ErrScenario::SyncShortCircuitFromErrors,
+        ),
+        (
+            "async_short_circuit_empty_list",
+            ErrScenario::AsyncShortCircuitEmptyListWithError,
+        ),
+        ("cancel_pending", ErrScenario::CancelPendingWithError),
+        ("post_body_none", ErrScenario::PostBodyClearDataWithError),
+        (
+            "post_body_empty_list",
+            ErrScenario::PostBodyEmptyListWithError,
+        ),
+    ] {
+        let outer_dropped = Arc::new(AtomicBool::new(false));
+        let outer_flag = Arc::clone(&outer_dropped);
+
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { items: [Int!] }")
+            .incremental_delivery(true)
+            .sync_list_stream("Query", "items", move |_| {
+                if matches!(scenario, ErrScenario::CancelPendingWithError) {
+                    Ok(endless(Arc::clone(&outer_flag)))
+                } else {
+                    struct TwoTracked(Arc<AtomicBool>, usize);
+                    impl Stream for TwoTracked {
+                        type Item = Result<Value, FieldError>;
+                        fn poll_next(
+                            mut self: Pin<&mut Self>,
+                            _cx: &mut Context<'_>,
+                        ) -> Poll<Option<Self::Item>> {
+                            self.1 += 1;
+                            match self.1 {
+                                1 => Poll::Ready(Some(Ok(Value::Int(1)))),
+                                2 => Poll::Ready(Some(Ok(Value::Int(2)))),
+                                _ => Poll::Ready(None),
+                            }
+                        }
+                    }
+                    impl Drop for TwoTracked {
+                        fn drop(&mut self) {
+                            self.0.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    Ok(item_stream(TwoTracked(Arc::clone(&outer_flag), 0)))
+                }
+            })
+            .build()
+            .unwrap();
+
+        let mut req = ExecutionRequest::new("{ items @stream(initialCount: 0) }");
+        req.instrumentations.push(Arc::new(ErrHook {
+            calls: AtomicUsize::new(0),
+            scenario,
+        }));
+
+        let stream = execute_incremental(&schema, req).await.unwrap();
+        let out = drain_stream_json(stream).await;
+
+        assert_well_formed(&out);
+        assert!(
+            outer_dropped.load(Ordering::SeqCst),
+            "{label}: outer ItemStream must be dropped"
+        );
+        assert_eq!(
+            out,
+            [
+                r#"{"data":{"items":[]},"pending":[{"id":"0","path":["items"]}],"hasNext":true}"#,
+                r#"{"completed":[{"id":"0","errors":[{"message":"denied"}]}],"hasNext":false}"#,
+            ],
+            "{label}: empty-items error must be emitted in completed[].errors"
+        );
+    }
+}
+
+/// SBH-3a (`HooksSeeTerminalErrors`):
+/// `on_execute_end` and `wrap_execute` must observe stream-terminating errors
+/// (`AsyncSourceError` and non-null item failure) in `response.errors`, and any
+/// redaction/mutation they apply to `response.errors` must take effect on the
+/// wire (`completed[].errors` and `incremental[].errors`).
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn stream_batch_hooks_observe_and_can_redact_terminal_errors() {
+    use artemis_core::{ExecutionInfo, ExecutionResponse, Instrumentation, subscription};
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicUsize;
+
+    struct RedactAndRecord {
+        calls: AtomicUsize,
+        seen_messages: Mutex<Vec<Vec<String>>>,
+        clear_all: bool,
+    }
+
+    impl Instrumentation for RedactAndRecord {
+        fn on_execute_end(&self, _info: &ExecutionInfo<'_>, response: &mut ExecutionResponse) {
+            if self.calls.fetch_add(1, Ordering::SeqCst) == 0 {
+                return;
+            }
+            let msgs: Vec<String> = response.errors.iter().map(|e| e.message.clone()).collect();
+            self.seen_messages.lock().unwrap().push(msgs);
+            if self.clear_all {
+                response.errors.clear();
+            } else {
+                for err in &mut response.errors {
+                    err.message = format!("redacted: {}", err.message);
+                }
+            }
+        }
+    }
+
+    // 1. AsyncSourceError
+    {
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { items: [Int!] }")
+            .incremental_delivery(true)
+            .sync_list_stream("Query", "items", |_| {
+                Ok(item_stream(subscription::iter([Err(FieldError::new(
+                    "secret-source-err",
+                ))])))
+            })
+            .build()
+            .unwrap();
+
+        let hook = Arc::new(RedactAndRecord {
+            calls: AtomicUsize::new(0),
+            seen_messages: Mutex::new(Vec::new()),
+            clear_all: false,
+        });
+        let mut req = ExecutionRequest::new("{ items @stream(initialCount: 0) }");
+        req.instrumentations.push(hook.clone());
+
+        let stream = execute_incremental(&schema, req).await.unwrap();
+        let out = drain_stream_json(stream).await;
+
+        assert_well_formed(&out);
+        assert_eq!(
+            *hook.seen_messages.lock().unwrap(),
+            vec![vec!["secret-source-err".to_owned()]],
+            "on_execute_end must see AsyncSourceError in response.errors"
+        );
+        let joined = out.join("\n");
+        assert!(
+            joined.contains("redacted: secret-source-err"),
+            "redacted source error must reach completed[].errors: {out:?}"
+        );
+        assert!(
+            !joined.contains(r#""message":"secret-source-err""#),
+            "unredacted source error must not leak: {out:?}"
+        );
+    }
+
+    // 2. Partial sync batch: item 0 has nullable error, item 1 has non-null terminal error.
+    {
+        let schema = SchemaBuilder::new()
+            .add_sdl(
+                "type Item { id: Int! opt: String req: String! } type Query { items: [Item!] }",
+            )
+            .incremental_delivery(true)
+            .sync_resolver("Query", "items", |_| {
+                Ok(Value::List(vec![
+                    Value::object([("id", Value::Int(0))]),
+                    Value::object([("id", Value::Int(1))]),
+                ]))
+            })
+            .sync_resolver("Item", "opt", |ctx| {
+                let id = ctx
+                    .parent
+                    .as_object()
+                    .unwrap()
+                    .get("id")
+                    .unwrap()
+                    .as_i64()
+                    .unwrap();
+                if id == 0 {
+                    Err(FieldError::new("secret-item0"))
+                } else {
+                    Ok(Value::from("ok"))
+                }
+            })
+            .sync_resolver("Item", "req", |ctx| {
+                let id = ctx
+                    .parent
+                    .as_object()
+                    .unwrap()
+                    .get("id")
+                    .unwrap()
+                    .as_i64()
+                    .unwrap();
+                if id == 1 {
+                    Err(FieldError::new("secret-item1-terminal"))
+                } else {
+                    Ok(Value::from("ok"))
+                }
+            })
+            .build()
+            .unwrap();
+
+        let hook = Arc::new(RedactAndRecord {
+            calls: AtomicUsize::new(0),
+            seen_messages: Mutex::new(Vec::new()),
+            clear_all: false,
+        });
+        let mut req = ExecutionRequest::new("{ items @stream(initialCount: 0) { id opt req } }");
+        req.instrumentations.push(hook.clone());
+
+        let stream = execute_incremental(&schema, req).await.unwrap();
+        let out = drain_stream_json(stream).await;
+
+        assert_well_formed(&out);
+        assert_eq!(
+            *hook.seen_messages.lock().unwrap(),
+            vec![vec![
+                "secret-item0".to_owned(),
+                "secret-item1-terminal".to_owned(),
+            ]],
+            "on_execute_end must see both item-level and terminal errors"
+        );
+        let batch = Value::from_json(&out[1]).unwrap();
+        let obj = batch.as_object().unwrap();
+        let inc_err = obj.get("incremental").unwrap().as_list().unwrap()[0]
+            .as_object()
+            .unwrap()
+            .get("errors")
+            .unwrap()
+            .as_list()
+            .unwrap()[0]
+            .as_object()
+            .unwrap()
+            .get("message")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        let comp_err = obj.get("completed").unwrap().as_list().unwrap()[0]
+            .as_object()
+            .unwrap()
+            .get("errors")
+            .unwrap()
+            .as_list()
+            .unwrap()[0]
+            .as_object()
+            .unwrap()
+            .get("message")
+            .unwrap()
+            .as_str()
+            .unwrap();
+        assert_eq!(inc_err, "redacted: secret-item0");
+        assert_eq!(comp_err, "redacted: secret-item1-terminal");
+
+        // 3. Clearing errors in on_execute_end suppresses completed[].errors.
+        let clear_hook = Arc::new(RedactAndRecord {
+            calls: AtomicUsize::new(0),
+            seen_messages: Mutex::new(Vec::new()),
+            clear_all: true,
+        });
+        let mut req2 = ExecutionRequest::new("{ items @stream(initialCount: 0) { id opt req } }");
+        req2.instrumentations.push(clear_hook);
+        let stream2 = execute_incremental(&schema, req2).await.unwrap();
+        let out2 = drain_stream_json(stream2).await;
+        assert_well_formed(&out2);
+        assert_eq!(
+            out2[1],
+            r#"{"incremental":[{"id":"0","items":[{"id":0,"opt":null,"req":"ok"}]}],"completed":[{"id":"0"}],"hasNext":false}"#
+        );
+    }
+}
+
+/// SBH-3b (`NextIndexMatchesDelivered`):
+/// When `wrap_execute` or `on_execute_end` changes the delivered `items.len()`
+/// of an async stream batch (filtering out an item -> len 0, or appending a
+/// synthetic item -> len 2), the continuation `StreamRecord::next_index` MUST
+/// advance by the final delivered `items.len()` so subsequent batches' error
+/// paths and nested `@defer` paths stay aligned with client list indices.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn stream_batch_hook_mutating_items_len_keeps_next_index_aligned() {
+    use artemis_core::{ExecuteAction, ExecuteContext, Instrumentation, NextExecute, subscription};
+    use std::sync::atomic::AtomicUsize;
+
+    #[derive(Clone, Copy)]
+    enum LenMutation {
+        DropFirstItem,
+        AppendSyntheticItem,
+    }
+
+    struct MutateFirstBatchLen {
+        calls: AtomicUsize,
+        mutation: LenMutation,
+    }
+
+    impl Instrumentation for MutateFirstBatchLen {
+        fn wrap_execute<'a>(
+            &'a self,
+            ctx: ExecuteContext<'a>,
+            next: NextExecute<'a>,
+        ) -> ExecuteAction<'a> {
+            let call = self.calls.fetch_add(1, Ordering::SeqCst);
+            if call != 1 {
+                return ExecuteAction::Continue(ctx, next);
+            }
+            let mutation = self.mutation;
+            ExecuteAction::future(async move {
+                let mut resp = next.run(ctx).await;
+                if let Some(Value::List(items)) = &mut resp.data {
+                    match mutation {
+                        LenMutation::DropFirstItem => items.clear(),
+                        LenMutation::AppendSyntheticItem => {
+                            items.push(Value::object([
+                                ("id", Value::Int(99)),
+                                ("note", Value::from("synthetic")),
+                            ]));
+                        }
+                    }
+                }
+                resp
+            })
+        }
+    }
+
+    for (label, mutation, expected_second_index) in [
+        ("drop_first_item", LenMutation::DropFirstItem, 0i64),
+        (
+            "append_synthetic_item",
+            LenMutation::AppendSyntheticItem,
+            2i64,
+        ),
+    ] {
+        let schema = SchemaBuilder::new()
+            .add_sdl(
+                "type Item { id: Int! note: String extra: String } type Query { items: [Item!] }",
+            )
+            .incremental_delivery(true)
+            .sync_list_stream("Query", "items", |_| {
+                Ok(item_stream(subscription::iter([
+                    Ok(Value::object([("id", Value::Int(1))])),
+                    Ok(Value::object([("id", Value::Int(2))])),
+                ])))
+            })
+            .sync_resolver("Item", "note", |ctx| {
+                let id = ctx
+                    .parent
+                    .as_object()
+                    .unwrap()
+                    .get("id")
+                    .unwrap()
+                    .as_i64()
+                    .unwrap();
+                if id == 2 {
+                    Err(FieldError::new("err-on-second"))
+                } else {
+                    Ok(Value::from("ok"))
+                }
+            })
+            .sync_resolver("Item", "extra", |ctx| {
+                let id = ctx
+                    .parent
+                    .as_object()
+                    .unwrap()
+                    .get("id")
+                    .unwrap()
+                    .as_i64()
+                    .unwrap();
+                Ok(Value::from(format!("e{id}")))
+            })
+            .build()
+            .unwrap();
+
+        let mut req = ExecutionRequest::new(
+            r#"{ items @stream(initialCount: 0) { id note ... @defer(label: "d") { extra } } }"#,
+        );
+        req.instrumentations.push(Arc::new(MutateFirstBatchLen {
+            calls: AtomicUsize::new(0),
+            mutation,
+        }));
+
+        let stream = execute_incremental(&schema, req).await.unwrap();
+        let out = drain_stream_json(stream).await;
+
+        assert_well_formed(&out);
+        // Find the payload carrying item 2's error and nested defer announcement.
+        let mut saw_error_path = None;
+        let mut saw_defer_path = None;
+        for json in &out {
+            let v = Value::from_json(json).unwrap();
+            let obj = v.as_object().unwrap();
+            if let Some(inc) = obj.get("incremental").and_then(Value::as_list) {
+                for entry in inc {
+                    if let Some(errs) = entry
+                        .as_object()
+                        .unwrap()
+                        .get("errors")
+                        .and_then(Value::as_list)
+                    {
+                        for e in errs {
+                            let eobj = e.as_object().unwrap();
+                            if eobj.get("message").and_then(Value::as_str) == Some("err-on-second")
+                            {
+                                saw_error_path = eobj.get("path").cloned();
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(pend) = obj.get("pending").and_then(Value::as_list) {
+                for entry in pend {
+                    let pobj = entry.as_object().unwrap();
+                    if pobj.get("label").and_then(Value::as_str) == Some("d") {
+                        // In AppendSyntheticItem, item 1's defer has path ["items", 0],
+                        // item 2's defer must have path ["items", 2].
+                        let path = pobj.get("path").cloned();
+                        if path
+                            == Some(Value::List(vec![
+                                Value::from("items"),
+                                Value::Int(expected_second_index),
+                            ]))
+                        {
+                            saw_defer_path = path;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            saw_error_path,
+            Some(Value::List(vec![
+                Value::from("items"),
+                Value::Int(expected_second_index),
+                Value::from("note"),
+            ])),
+            "{label}: item 2 error path must align with delivered list index; payloads: {out:?}"
+        );
+        assert_eq!(
+            saw_defer_path,
+            Some(Value::List(vec![
+                Value::from("items"),
+                Value::Int(expected_second_index),
+            ])),
+            "{label}: item 2 nested defer path must align with delivered list index; payloads: {out:?}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Publisher terminal emission & `OwnedRequestHooks` lifecycle
 // (`spec/Publisher.tla`)
