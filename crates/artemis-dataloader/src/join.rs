@@ -230,6 +230,26 @@ impl<F: Future> RunStorage<'_, '_, F> {
             Self::Done => RunDriverPhase::Done,
         }
     }
+
+    #[inline]
+    const fn matches_phase(&self, phase: RunDriverPhase) -> bool {
+        match self {
+            Self::Idle { .. } => matches!(
+                phase,
+                RunDriverPhase::Idle
+                    | RunDriverPhase::IdleAfterEmptyWave
+                    | RunDriverPhase::StartingWaves
+            ),
+            Self::Dispatching { .. } => matches!(
+                phase,
+                RunDriverPhase::DispatchingFresh
+                    | RunDriverPhase::DispatchingFutPolled
+                    | RunDriverPhase::DispatchingAfterEmptyWave
+                    | RunDriverPhase::SpawningWaves
+            ),
+            Self::Done => matches!(phase, RunDriverPhase::Done),
+        }
+    }
 }
 
 /// Drive `fut` to completion while concurrently dispatching pending waves from
@@ -265,6 +285,10 @@ where
     };
 
     loop {
+        debug_assert!(
+            storage.matches_phase(phase),
+            "RunStorage desynced from RunDriverPhase {phase:?}"
+        );
         match action {
             RunDriverAction::PollFut => {
                 let poll_res = match &mut storage {
@@ -326,26 +350,29 @@ where
                 let RunStorage::Idle { fut } = storage else {
                     unreachable!("StartWaves only valid from Idle");
                 };
-                if let Some(active) = source.collect_pending() {
+                let event = if let Some(active) = source.collect_pending() {
                     storage = RunStorage::Dispatching { active, fut };
-                    action = RunDriverAction::PollWaves;
+                    RunDriverEvent::WavesCollected
                 } else {
                     // Another task drained the pending keys between has_pending() and collect_pending().
-                    *storage_slot = RunStorage::Idle { fut };
-                    return Poll::Pending;
-                }
+                    storage = RunStorage::Idle { fut };
+                    RunDriverEvent::WavesDrained
+                };
+                (phase, action) =
+                    run_driver_transition(phase, event).expect("valid StartWaves transition");
             }
             RunDriverAction::SpawnWaves => {
                 let RunStorage::Dispatching { active, .. } = &mut storage else {
                     unreachable!("SpawnWaves only valid in Dispatching");
                 };
-                if source.spawn_pending_into(active) {
-                    action = RunDriverAction::PollWaves;
+                let event = if source.spawn_pending_into(active) {
+                    RunDriverEvent::WavesCollected
                 } else {
                     // Another task drained the pending keys between has_pending() and spawn_pending_into().
-                    *storage_slot = storage;
-                    return Poll::Pending;
-                }
+                    RunDriverEvent::WavesDrained
+                };
+                (phase, action) =
+                    run_driver_transition(phase, event).expect("valid SpawnWaves transition");
             }
             RunDriverAction::CheckPending => {
                 let event = if source.has_pending() {
@@ -759,5 +786,398 @@ mod tests {
             Poll::Pending
         );
         assert_eq!(storage2.phase(), RunDriverPhase::DispatchingFresh);
+    }
+
+    #[test]
+    fn run_with_dispatch_start_waves_concurrent_drain_completes_after_wake() {
+        use std::sync::Mutex;
+
+        struct StartDrainSource {
+            pending: AtomicBool,
+            fut_ready: Arc<AtomicBool>,
+        }
+        impl WaveSource for StartDrainSource {
+            fn has_pending(&self) -> bool {
+                self.pending.load(Ordering::SeqCst)
+            }
+            fn collect_pending(&self) -> Option<ActiveDispatches<'_>> {
+                self.pending.store(false, Ordering::SeqCst);
+                None
+            }
+            fn spawn_pending_into<'a>(&'a self, _active: &mut ActiveDispatches<'a>) -> bool {
+                false
+            }
+        }
+
+        let fut_ready = Arc::new(AtomicBool::new(false));
+        let source = StartDrainSource {
+            pending: AtomicBool::new(true),
+            fut_ready: Arc::clone(&fut_ready),
+        };
+        let waker_slot: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+        let waker_slot_fut = Arc::clone(&waker_slot);
+        let fut_ready_poll = Arc::clone(&fut_ready);
+        let fut = std::pin::pin!(std::future::poll_fn(move |cx| {
+            if fut_ready_poll.load(Ordering::SeqCst) {
+                Poll::Ready(42usize)
+            } else {
+                *waker_slot_fut.lock().unwrap() = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }));
+
+        let wake = Arc::new(CountingWake::default());
+        let waker = Waker::from(Arc::clone(&wake));
+        let mut cx = Context::from_waker(&waker);
+        let mut storage = RunStorage::Idle { fut };
+
+        assert_eq!(
+            poll_run_with_dispatch(&source, &mut storage, &mut cx),
+            Poll::Pending
+        );
+        assert_eq!(storage.phase(), RunDriverPhase::Idle);
+
+        // External drainer finishes and wakes the parked future.
+        source.fut_ready.store(true, Ordering::SeqCst);
+        waker_slot.lock().unwrap().take().unwrap().wake();
+        assert_eq!(wake.wakes.load(Ordering::SeqCst), 1);
+
+        assert_eq!(
+            poll_run_with_dispatch(&source, &mut storage, &mut cx),
+            Poll::Ready(42)
+        );
+        assert_eq!(storage.phase(), RunDriverPhase::Done);
+    }
+
+    #[test]
+    fn run_with_dispatch_spawn_waves_concurrent_drain_completes_after_wake() {
+        use std::sync::Mutex;
+
+        struct SpawnDrainSource {
+            pending: Arc<AtomicBool>,
+            wave1_ready: Arc<AtomicBool>,
+            wave1_waker: Arc<Mutex<Option<Waker>>>,
+        }
+        impl WaveSource for SpawnDrainSource {
+            fn has_pending(&self) -> bool {
+                self.pending.load(Ordering::SeqCst)
+            }
+            fn collect_pending(&self) -> Option<ActiveDispatches<'_>> {
+                self.pending.store(false, Ordering::SeqCst);
+                let gate = Arc::clone(&self.wave1_ready);
+                let waker_slot = Arc::clone(&self.wave1_waker);
+                Some(ActiveDispatches::single(Box::pin(std::future::poll_fn(
+                    move |cx| {
+                        if gate.load(Ordering::SeqCst) {
+                            Poll::Ready(1)
+                        } else {
+                            *waker_slot.lock().unwrap() = Some(cx.waker().clone());
+                            Poll::Pending
+                        }
+                    },
+                ))))
+            }
+            fn spawn_pending_into<'a>(&'a self, _active: &mut ActiveDispatches<'a>) -> bool {
+                self.pending.store(false, Ordering::SeqCst);
+                false
+            }
+        }
+
+        let pending = Arc::new(AtomicBool::new(true));
+        let wave1_ready = Arc::new(AtomicBool::new(false));
+        let wave2_drained_ready = Arc::new(AtomicBool::new(false));
+        let wave1_waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+        let drained_waker: Arc<Mutex<Option<Waker>>> = Arc::new(Mutex::new(None));
+        let source = SpawnDrainSource {
+            pending: Arc::clone(&pending),
+            wave1_ready: Arc::clone(&wave1_ready),
+            wave1_waker: Arc::clone(&wave1_waker),
+        };
+        let poll_num = AtomicUsize::new(0);
+        let pending_fut = Arc::clone(&pending);
+        let w1 = Arc::clone(&wave1_ready);
+        let w2 = Arc::clone(&wave2_drained_ready);
+        let drained_waker_fut = Arc::clone(&drained_waker);
+        let fut = std::pin::pin!(std::future::poll_fn(move |cx| {
+            let n = poll_num.fetch_add(1, Ordering::SeqCst);
+            if n == 1 {
+                // On poll 2 (from DispatchingFresh -> PollFut), queue a second key.
+                pending_fut.store(true, Ordering::SeqCst);
+            }
+            if w1.load(Ordering::SeqCst) && w2.load(Ordering::SeqCst) {
+                Poll::Ready(99usize)
+            } else {
+                *drained_waker_fut.lock().unwrap() = Some(cx.waker().clone());
+                Poll::Pending
+            }
+        }));
+
+        // Each poll uses its own waker so stale registrations cannot pass.
+        let first_wake = Arc::new(CountingWake::default());
+        let first_waker = Waker::from(Arc::clone(&first_wake));
+        let wake = Arc::new(CountingWake::default());
+        let waker = Waker::from(Arc::clone(&wake));
+        let mut cx = Context::from_waker(&waker);
+        let mut storage = RunStorage::Idle { fut };
+
+        // Poll 1: StartWaves collects Wave 1 (pending) -> parks in DispatchingFresh.
+        assert_eq!(
+            poll_run_with_dispatch(
+                &source,
+                &mut storage,
+                &mut Context::from_waker(&first_waker)
+            ),
+            Poll::Pending
+        );
+        assert_eq!(storage.phase(), RunDriverPhase::DispatchingFresh);
+
+        // Poll 2: PollWaves (Wave 1 pending) -> PollFut queues key 2 -> SpawnWaves sees
+        // concurrent drain (false) -> transitions via WavesDrained to DispatchingFresh!
+        assert_eq!(
+            poll_run_with_dispatch(&source, &mut storage, &mut cx),
+            Poll::Pending
+        );
+        assert_eq!(storage.phase(), RunDriverPhase::DispatchingFresh);
+
+        // `WavesDrained` parks without waking itself, so both the live wave and `fut`
+        // must hold Poll 2's waker.
+        assert_eq!(wake.wakes.load(Ordering::SeqCst), 0);
+        wave2_drained_ready.store(true, Ordering::SeqCst);
+        drained_waker.lock().unwrap().take().unwrap().wake();
+        assert_eq!(wake.wakes.load(Ordering::SeqCst), 1);
+        wave1_ready.store(true, Ordering::SeqCst);
+        wave1_waker.lock().unwrap().take().unwrap().wake();
+        assert_eq!(wake.wakes.load(Ordering::SeqCst), 2);
+        assert_eq!(first_wake.wakes.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            poll_run_with_dispatch(&source, &mut storage, &mut cx),
+            Poll::Ready(99)
+        );
+        assert_eq!(storage.phase(), RunDriverPhase::Done);
+    }
+
+    #[test]
+    fn run_with_dispatch_panic_in_start_and_spawn_waves_drops_active_and_marks_done() {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // Case 1: panic inside collect_pending() (StartWaves) leaves storage Done.
+        {
+            struct PanicOnCollect;
+            impl WaveSource for PanicOnCollect {
+                fn has_pending(&self) -> bool {
+                    true
+                }
+                fn collect_pending(&self) -> Option<ActiveDispatches<'_>> {
+                    panic!("boom in collect_pending");
+                }
+                fn spawn_pending_into<'a>(&'a self, _active: &mut ActiveDispatches<'a>) -> bool {
+                    false
+                }
+            }
+
+            let fut = std::pin::pin!(std::future::pending::<()>());
+            let mut storage = RunStorage::Idle { fut };
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| {
+                    poll_run_with_dispatch(&PanicOnCollect, &mut storage, &mut cx)
+                }))
+                .is_err()
+            );
+            assert_eq!(storage.phase(), RunDriverPhase::Done);
+            let repoll = catch_unwind(AssertUnwindSafe(|| {
+                poll_run_with_dispatch(&PanicOnCollect, &mut storage, &mut cx)
+            }));
+            let msg = repoll
+                .expect_err("re-poll after StartWaves panic must panic on Done")
+                .downcast_ref::<&str>()
+                .copied()
+                .unwrap_or("");
+            assert!(msg.contains("run_with_dispatch polled after completion"));
+        }
+
+        // Case 2: panic inside spawn_pending_into() (SpawnWaves) drops active sibling wave
+        // immediately during unwind and leaves storage Done.
+        {
+            struct PanicOnSpawn {
+                wave_dropped: Arc<AtomicBool>,
+            }
+            impl WaveSource for PanicOnSpawn {
+                fn has_pending(&self) -> bool {
+                    true
+                }
+                fn collect_pending(&self) -> Option<ActiveDispatches<'_>> {
+                    let flag = DropFlag(Arc::clone(&self.wave_dropped));
+                    Some(ActiveDispatches::single(Box::pin(async move {
+                        let _flag = flag;
+                        std::future::pending::<usize>().await
+                    })))
+                }
+                fn spawn_pending_into<'a>(&'a self, _active: &mut ActiveDispatches<'a>) -> bool {
+                    panic!("boom in spawn_pending_into");
+                }
+            }
+
+            let wave_dropped = Arc::new(AtomicBool::new(false));
+            let source = PanicOnSpawn {
+                wave_dropped: Arc::clone(&wave_dropped),
+            };
+            let fut = std::pin::pin!(std::future::pending::<()>());
+            let mut storage = RunStorage::Idle { fut };
+
+            // Poll 1: StartWaves collects pending wave -> PollWaves -> PendingQuiet ->
+            // CheckPending (has_pending = true) -> SpawnWaves -> panics!
+            assert!(
+                catch_unwind(AssertUnwindSafe(|| {
+                    poll_run_with_dispatch(&source, &mut storage, &mut cx)
+                }))
+                .is_err()
+            );
+            assert!(
+                wave_dropped.load(Ordering::SeqCst),
+                "active wave must be dropped immediately when SpawnWaves panics"
+            );
+            assert_eq!(storage.phase(), RunDriverPhase::Done);
+            let repoll = catch_unwind(AssertUnwindSafe(|| {
+                poll_run_with_dispatch(&source, &mut storage, &mut cx)
+            }));
+            let msg = repoll
+                .expect_err("re-poll after SpawnWaves panic must panic on Done")
+                .downcast_ref::<&str>()
+                .copied()
+                .unwrap_or("");
+            assert!(msg.contains("run_with_dispatch polled after completion"));
+        }
+    }
+
+    #[test]
+    fn run_with_dispatch_dispatching_after_empty_wave_check_pending_yields_then_completes() {
+        // Exercises the exact path:
+        // Idle -> StartWaves (1 pending + 1 empty wave) -> PollWaves (PendingEmptyOnly)
+        // -> DispatchingAfterEmptyWave (CheckPending) -> YieldAndWake
+        // -> next poll finishes cleanly once Wave 1 resolves!
+        struct EmptyThenResolveSource {
+            spawns: AtomicUsize,
+            pending: AtomicBool,
+            wave1_ready: Arc<AtomicBool>,
+        }
+        impl WaveSource for EmptyThenResolveSource {
+            fn has_pending(&self) -> bool {
+                self.pending.load(Ordering::SeqCst)
+            }
+            fn collect_pending(&self) -> Option<ActiveDispatches<'_>> {
+                self.spawns.fetch_add(1, Ordering::SeqCst);
+                let gate = Arc::clone(&self.wave1_ready);
+                let mut active =
+                    ActiveDispatches::single(Box::pin(std::future::poll_fn(move |_cx| {
+                        if gate.load(Ordering::SeqCst) {
+                            Poll::Ready(1)
+                        } else {
+                            Poll::Pending
+                        }
+                    })));
+                active.push(Box::pin(std::future::ready(0)), 2);
+                Some(active)
+            }
+            fn spawn_pending_into<'a>(&'a self, _active: &mut ActiveDispatches<'a>) -> bool {
+                false
+            }
+        }
+
+        let wave1_ready = Arc::new(AtomicBool::new(false));
+        let source = EmptyThenResolveSource {
+            spawns: AtomicUsize::new(0),
+            pending: AtomicBool::new(true),
+            wave1_ready: Arc::clone(&wave1_ready),
+        };
+        let wake = Arc::new(CountingWake::default());
+        let waker = Waker::from(Arc::clone(&wake));
+        let mut cx = Context::from_waker(&waker);
+
+        let gate_fut = Arc::clone(&wave1_ready);
+        let fut = std::pin::pin!(std::future::poll_fn(move |_cx| {
+            if gate_fut.load(Ordering::SeqCst) {
+                Poll::Ready(7usize)
+            } else {
+                Poll::Pending
+            }
+        }));
+        let mut storage = RunStorage::Idle { fut };
+
+        // Poll 1 hits DispatchingFutPolled -> WavesPendingEmptyOnly ->
+        // DispatchingAfterEmptyWave -> CheckPending -> PendingKeys -> YieldAndWake.
+        assert_eq!(
+            poll_run_with_dispatch(&source, &mut storage, &mut cx),
+            Poll::Pending
+        );
+        assert_eq!(source.spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(wake.wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(storage.phase(), RunDriverPhase::DispatchingFresh);
+
+        // Now clear the phantom pending flag and resolve Wave 1 -> completes!
+        source.pending.store(false, Ordering::SeqCst);
+        wave1_ready.store(true, Ordering::SeqCst);
+        assert_eq!(
+            poll_run_with_dispatch(&source, &mut storage, &mut cx),
+            Poll::Ready(7)
+        );
+        assert_eq!(storage.phase(), RunDriverPhase::Done);
+    }
+
+    #[test]
+    fn run_with_dispatch_mixed_empty_and_progressing_pass_polls_fut_without_yielding() {
+        // One pass finishes an empty wave and an `n > 0` wave while a third stays
+        // pending: progress wins over the empty wave, so `fut` is re-polled in the
+        // same `poll()` instead of taking the `YieldAndWake` path.
+        struct MixedSource {
+            pending: AtomicBool,
+            published: Arc<AtomicBool>,
+        }
+        impl WaveSource for MixedSource {
+            fn has_pending(&self) -> bool {
+                self.pending.load(Ordering::SeqCst)
+            }
+            fn collect_pending(&self) -> Option<ActiveDispatches<'_>> {
+                self.pending.store(false, Ordering::SeqCst);
+                let published = Arc::clone(&self.published);
+                let mut active = ActiveDispatches::single(Box::pin(std::future::ready(0)));
+                active.push(
+                    Box::pin(async move {
+                        published.store(true, Ordering::SeqCst);
+                        1
+                    }),
+                    3,
+                );
+                active.push(Box::pin(std::future::pending()), 3);
+                Some(active)
+            }
+            fn spawn_pending_into<'a>(&'a self, _active: &mut ActiveDispatches<'a>) -> bool {
+                false
+            }
+        }
+
+        let published = Arc::new(AtomicBool::new(false));
+        let source = MixedSource {
+            pending: AtomicBool::new(true),
+            published: Arc::clone(&published),
+        };
+        let wake = Arc::new(CountingWake::default());
+        let waker = Waker::from(Arc::clone(&wake));
+        let mut cx = Context::from_waker(&waker);
+        let fut = std::pin::pin!(std::future::poll_fn(move |_cx| {
+            if published.load(Ordering::SeqCst) {
+                Poll::Ready(5usize)
+            } else {
+                Poll::Pending
+            }
+        }));
+        let mut storage = RunStorage::Idle { fut };
+
+        assert_eq!(
+            poll_run_with_dispatch(&source, &mut storage, &mut cx),
+            Poll::Ready(5)
+        );
+        assert_eq!(wake.wakes.load(Ordering::SeqCst), 0);
+        assert_eq!(storage.phase(), RunDriverPhase::Done);
     }
 }

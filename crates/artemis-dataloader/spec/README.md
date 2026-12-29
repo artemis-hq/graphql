@@ -15,6 +15,7 @@ unit test that pins them, or the tests that cover the behaviour.
 | `LoadManyFuture.tla` | single-enum lifecycle of `LoadManyFuture` (`LoadManyState`) and `LoadManyOrderedFuture` (`LoadManyOrderedState`), including cached errors and `aborted()` unwinds | single-enum state (`Ready`, pending variants, `Completed`) in `src/slot.rs` | regression tests in `tests/suite/implicit_states.rs` |
 | `WaveDispatch.tla` | chained / re-entrant wave-driver loop shared by `DataLoader::dispatch` (`LoaderWaves`) and `LoaderRegistry::dispatch_all` (`DispatchAllFuture` + `ActiveDispatches`) | `wave_transition` (`WaveTransition`) | regression tests in `tests/suite/implicit_states.rs` |
 | `PendingQueue.tla` | `LoaderState` pending queue (`PendingQueue::{Empty, Open}` + `PendingTx` rollback guard) across cached, uncached-dedup, and uncached-no-dedup modes and unwinds | `pending_queue_transition` (`PendingQueueTransition`) | regression tests in `tests/suite/implicit_states.rs` |
+| `RunDriver.tla` | standalone `run_with_dispatch` concurrent wave driver (`RunStorage` + `poll_run_with_dispatch`) shared by `DataLoader::run_with_dispatch` and `LoaderRegistry::run_with_dispatch` | `run_driver_transition` (`RunDriverTransition`) | `run_driver_transition_invariants_and_zero_dead_rows` in `src/lifecycle.rs` + hostile-sequence tests in `src/join.rs` and `tests/suite/implicit_states.rs` |
 
 `KeyCache.tla` covers callers doing `load`, `prime`, `prime_overwrite`,
 `clear` and `clear_all` in any order (`caching = true`) while up to two
@@ -87,14 +88,36 @@ checked at `MaxOps = 5`: 3,349 distinct states, depth 14); all 8 probes
 reached, `TxEventuallyCompletes` holds. Historical pre-refactor models are
 preserved in git history.
 
+`RunDriver.tla` covers the explicit standalone `run_with_dispatch` future
+driver (`RunDriverPhase`, `RunDriverEvent`, `RunDriverAction`,
+`run_driver_transition` in `src/lifecycle.rs`, and `RunStorage` /
+`poll_run_with_dispatch` in `src/join.rs`) shared by
+`DataLoader::run_with_dispatch` and `LoaderRegistry::run_with_dispatch`. It
+models storage/phase lockstep across all 8 phases (including `StartingWaves`
+and `SpawningWaves`), hostile concurrent drainers racing `StartWaves`
+(`collect_pending() == None`), `SpawnWaves` (`spawn_pending_into() == false`),
+and `dispatch_once_boxed()` before `PollWaves` (empty `Ready(0)` waves),
+chunked partial-publish wakes inside `PollWaves`, multi-stage inner futures
+and re-entrant chained waves, mixed empty + progressing wave passes, anti-spin
+`YieldAndWake`, and caught panics/unwinds across `PollFut`, `PollWaves`,
+`StartWaves`, `SpawnWaves`, and `CheckPending`. `RunDriverTransition(p, ev)` mirrors
+`run_driver_transition` across all 104 `(RunDriverPhase, RunDriverEvent)` pairs
+(32 reachable transitions, 72 rejected pairs). 45,800 distinct states (depth
+30) with `MaxWaves = 3`, `MaxEmptyStalls = 1`, `MaxFutStages = 2`,
+`MaxChainedKeys = 2`, `MaxLoopSteps = 4`; all 16 probes reached,
+`StorageMatchesPhase`, `NeverParkedWithoutWakeup`, and `EventuallyDone` hold.
+`NeverParkedWithoutWakeup` requires that an unwoken, parked driver has polled
+`fut` and every live wave with the current waker, has left no real key queued,
+and is waiting on something that still exists.
+
 ## Run them
 
 Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by `npx`.
 
 ```bash
-for spec in KeyCache BatchWaiters WakerDrop ChunkedDispatch LoadManyFuture WaveDispatch PendingQueue; do
+for spec in KeyCache BatchWaiters WakerDrop ChunkedDispatch LoadManyFuture WaveDispatch PendingQueue RunDriver; do
   npx --yes tla@0.0.15 -continue crates/artemis-dataloader/spec/$spec.tla \
-    | grep "is violated" | sort | uniq -c
+    | grep -E "(is|was) violated" | sort | uniq -c
 done
 ```
 
@@ -102,10 +125,12 @@ Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all nine in
 `KeyCache.cfg`, all fifteen in `BatchWaiters.cfg`, all four in
 `WakerDrop.cfg`, all seven in `ChunkedDispatch.cfg`, all four in `LoadManyFuture.cfg`, all seven in
-`WaveDispatch.cfg`, and all eight in `PendingQueue.cfg` must appear). Any
+`WaveDispatch.cfg`, all eight in `PendingQueue.cfg`, and all sixteen in `RunDriver.cfg` must appear). Any
 other name in the list is a bug in the code or in the model; drop the `grep` to
-see its trace. `BatchWaiters.tla` also checks the temporal property
-`EveryFutureFinishes`; a violation prints `Temporal properties were violated`.
+see its trace. Specs whose `.cfg` has a `PROPERTIES` section (for example
+`EveryFutureFinishes` in `BatchWaiters.cfg` and `EventuallyDone` in
+`RunDriver.cfg`) also check temporal properties; a violation prints
+`Temporal property <name> was violated` and is a bug too.
 
 ## Rerun when
 
@@ -165,6 +190,15 @@ see its trace. `BatchWaiters.tla` also checks the temporal property
   `load_many*`, `load_many_ordered*`, `clear`, `clear_all`, `prime_overwrite`,
   `dispatch_once`, or `LoaderInner::drop` in `src/loader.rs` change.
 
+`RunDriver.tla`:
+
+- `RunDriverPhase`, `RunDriverEvent`, `RunDriverAction`, or
+  `run_driver_transition` in `src/lifecycle.rs` change;
+- `RunStorage`, `WaveSource`, `run_with_dispatch`, `poll_run_with_dispatch`,
+  or `ActiveDispatches::poll_pass` in `src/join.rs` change;
+- `WaveSource` implementations on `DataLoader` (`src/loader.rs`) or
+  `LoaderRegistry` (`src/registry.rs`) change.
+
 ## What they do not cover
 
 - `KeyCache.tla`: `caching = false`, `max_batch_size` chunking, and panics
@@ -202,3 +236,10 @@ see its trace. `BatchWaiters.tla` also checks the temporal property
   resolution (covered by `KeyCache.tla`, `BatchWaiters.tla`, and
   `ChunkedDispatch.tla`) and assuming `K::hash()`/`K::eq()` do not double-panic
   while removing rolled-back keys during an active unwind.
+- `RunDriver.tla`: `MaxWaves = 3`, `MaxEmptyStalls = 1`, `MaxFutStages = 2`,
+  `MaxChainedKeys = 2`, `MaxLoopSteps = 4` (45,800 distinct states, depth 30).
+  Abstracts `ActiveDispatches` inline-vs-spilled storage (covered by
+  `WaveDispatch.tla`), per-batch key caching and waiter registration (covered
+  by `KeyCache.tla` and `BatchWaiters.tla`), and multi-group chunk flushing
+  (covered by `ChunkedDispatch.tla`). Assumes inner futures and batch loaders
+  follow Rust's `Future::poll` waker contract when returning `Poll::Pending`.

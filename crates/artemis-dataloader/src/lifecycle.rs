@@ -25,9 +25,10 @@
 //! The batch and waiter machines are model-checked together in
 //! `spec/BatchWaiters.tla`, chunked dispatch coordination is model-checked
 //! in `spec/ChunkedDispatch.tla`, wave-loop dispatch is model-checked in
-//! `spec/WaveDispatch.tla`, and pending-queue coordination is model-checked in
-//! `spec/PendingQueue.tla`. No unit test compares the transition tables to
-//! their specs, so change both together.
+//! `spec/WaveDispatch.tla`, pending-queue coordination is model-checked in
+//! `spec/PendingQueue.tla`, and the standalone `run_with_dispatch` driver is
+//! model-checked in `spec/RunDriver.tla`. No unit test compares the transition
+//! tables to their specs, so change both together.
 
 /// Where a key is in its lifecycle, as far as the cache can tell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -516,6 +517,18 @@ pub(crate) const fn pending_queue_transition(
 /// Explicit lifecycle phase of the standalone `run_with_dispatch` future
 /// driver shared by [`DataLoader::run_with_dispatch`](crate::DataLoader::run_with_dispatch)
 /// and [`LoaderRegistry::run_with_dispatch`](crate::LoaderRegistry::run_with_dispatch).
+///
+/// Matches `RunDriverTransition(p, ev)` in `spec/RunDriver.tla`.
+///
+/// Storage alignment invariant:
+/// - `Idle`, `IdleAfterEmptyWave`, and `StartingWaves` correspond to `RunStorage::Idle`.
+/// - `DispatchingFresh`, `DispatchingFutPolled`, `DispatchingAfterEmptyWave`,
+///   and `SpawningWaves` correspond to `RunStorage::Dispatching`.
+/// - `Done` corresponds to `RunStorage::Done`.
+///
+/// Only `Idle`, `DispatchingFresh`, and `Done` persist across `Poll::Pending`
+/// boundaries; all other phases are strictly intra-poll and normalize on
+/// `ReturnPending` / `YieldAndWake`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RunDriverPhase {
     /// No dispatch waves are currently in flight; only the inner future is active.
@@ -525,6 +538,9 @@ pub(crate) enum RunDriverPhase {
     /// inner future stays pending while pending keys remain, yield via
     /// `wake_by_ref()` rather than spinning.
     IdleAfterEmptyWave,
+    /// No dispatch waves are in flight yet; collecting the initial wave set
+    /// from `WaveSource::collect_pending()`.
+    StartingWaves,
     /// At least one dispatch wave is in flight concurrently alongside the inner
     /// future, and the inner future has not yet been polled since poll entry or
     /// since active waves last made progress.
@@ -532,10 +548,13 @@ pub(crate) enum RunDriverPhase {
     /// At least one dispatch wave is in flight, and the inner future has
     /// already been polled since the last wave progress.
     DispatchingFutPolled,
-    /// At least one dispatch wave is in flight, the inner future has been
-    /// polled (or is about to be polled), and an empty (`Ready(0)`) wave
-    /// finished without any `n > 0` progress in this `poll()` call.
+    /// At least one dispatch wave is in flight, and an empty (`Ready(0)`) wave
+    /// finished without any `n > 0` progress in this `poll()` call; awaiting
+    /// either the `PollFut` or `CheckPending` outcome to yield or park.
     DispatchingAfterEmptyWave,
+    /// At least one dispatch wave is in flight; appending newly queued wave(s)
+    /// via `WaveSource::spawn_pending_into()`.
+    SpawningWaves,
     /// The inner future completed (or unwound via panic); owns no live futures.
     Done,
 }
@@ -561,6 +580,11 @@ pub(crate) enum RunDriverEvent {
     WavesPendingQuiet,
     /// No wave finished with `n > 0`, >=1 finished with `0`, and >=1 remains pending.
     WavesPendingEmptyOnly,
+    /// `collect_pending()` returned `Some(active)` or `spawn_pending_into()` returned `true`.
+    WavesCollected,
+    /// Another task concurrently drained pending keys (`collect_pending()` returned `None`
+    /// or `spawn_pending_into()` returned `false`).
+    WavesDrained,
     /// Pending keys exist (`has_pending() == true`).
     PendingKeys,
     /// No pending keys exist (`has_pending() == false`).
@@ -574,9 +598,9 @@ pub(crate) enum RunDriverAction {
     PollFut,
     /// Poll all active dispatch waves once.
     PollWaves,
-    /// Start the initial active wave set from `Idle` and poll it.
+    /// Start the initial active wave set from `Idle` (`collect_pending()`).
     StartWaves,
-    /// Append newly queued wave(s) into the active wave set and poll it.
+    /// Append newly queued wave(s) into the active wave set (`spawn_pending_into()`).
     SpawnWaves,
     /// Inspect `has_pending()` to decide whether to spawn chained waves or park.
     CheckPending,
@@ -589,8 +613,12 @@ pub(crate) enum RunDriverAction {
 }
 
 /// Pure transition table for the standalone `run_with_dispatch` driver
-/// (66 `(RunDriverPhase, RunDriverEvent)` pairs).
+/// (104 `(RunDriverPhase, RunDriverEvent)` pairs: 32 reachable transitions,
+/// 72 rejected pairs).
+///
+/// Mirrors `RunDriverTransition(p, ev)` in `spec/RunDriver.tla`.
 #[inline]
+#[allow(clippy::too_many_lines)]
 #[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn run_driver_transition(
     phase: RunDriverPhase,
@@ -604,64 +632,36 @@ pub(crate) const fn run_driver_transition(
         P::Idle => match event {
             E::PollEntered => Some((P::Idle, A::PollFut)),
             E::FutReady => Some((P::Done, A::ReturnReady)),
-            E::FutPendingWithKeys => Some((P::DispatchingFutPolled, A::StartWaves)),
+            E::FutPendingWithKeys => Some((P::StartingWaves, A::StartWaves)),
             E::FutPendingIdle => Some((P::Idle, A::ReturnPending)),
             E::WavesAllDoneNonEmpty
             | E::WavesAllDoneEmpty
             | E::WavesProgressed
             | E::WavesPendingQuiet
             | E::WavesPendingEmptyOnly
+            | E::WavesCollected
+            | E::WavesDrained
             | E::PendingKeys
             | E::NoPendingKeys => None,
         },
         P::IdleAfterEmptyWave => match event {
-            E::PollEntered => Some((P::Idle, A::PollFut)),
             E::FutReady => Some((P::Done, A::ReturnReady)),
             E::FutPendingWithKeys => Some((P::Idle, A::YieldAndWake)),
             E::FutPendingIdle => Some((P::Idle, A::ReturnPending)),
-            E::WavesAllDoneNonEmpty
+            E::PollEntered
+            | E::WavesAllDoneNonEmpty
             | E::WavesAllDoneEmpty
             | E::WavesProgressed
             | E::WavesPendingQuiet
             | E::WavesPendingEmptyOnly
+            | E::WavesCollected
+            | E::WavesDrained
             | E::PendingKeys
             | E::NoPendingKeys => None,
         },
-        P::DispatchingFresh => match event {
-            E::PollEntered | E::WavesProgressed => Some((P::DispatchingFresh, A::PollWaves)),
-            E::FutReady => Some((P::Done, A::ReturnReady)),
-            E::FutPendingWithKeys => Some((P::DispatchingFutPolled, A::SpawnWaves)),
-            E::FutPendingIdle => Some((P::DispatchingFresh, A::ReturnPending)),
-            E::WavesAllDoneNonEmpty => Some((P::Idle, A::PollFut)),
-            E::WavesAllDoneEmpty => Some((P::IdleAfterEmptyWave, A::PollFut)),
-            E::WavesPendingQuiet => Some((P::DispatchingFresh, A::PollFut)),
-            E::WavesPendingEmptyOnly => Some((P::DispatchingAfterEmptyWave, A::PollFut)),
-            E::PendingKeys | E::NoPendingKeys => None,
-        },
-        P::DispatchingFutPolled => match event {
-            E::PollEntered | E::WavesProgressed => Some((P::DispatchingFresh, A::PollWaves)),
-            E::FutReady => Some((P::Done, A::ReturnReady)),
-            E::FutPendingWithKeys | E::PendingKeys => {
-                Some((P::DispatchingFutPolled, A::SpawnWaves))
-            }
-            E::FutPendingIdle | E::NoPendingKeys => Some((P::DispatchingFresh, A::ReturnPending)),
-            E::WavesAllDoneNonEmpty => Some((P::Idle, A::PollFut)),
-            E::WavesAllDoneEmpty => Some((P::IdleAfterEmptyWave, A::PollFut)),
-            E::WavesPendingQuiet => Some((P::DispatchingFutPolled, A::CheckPending)),
-            E::WavesPendingEmptyOnly => Some((P::DispatchingAfterEmptyWave, A::CheckPending)),
-        },
-        P::DispatchingAfterEmptyWave => match event {
-            E::PollEntered | E::WavesProgressed => Some((P::DispatchingFresh, A::PollWaves)),
-            E::FutReady => Some((P::Done, A::ReturnReady)),
-            E::FutPendingWithKeys | E::PendingKeys => Some((P::DispatchingFresh, A::YieldAndWake)),
-            E::FutPendingIdle | E::NoPendingKeys => Some((P::DispatchingFresh, A::ReturnPending)),
-            E::WavesAllDoneNonEmpty => Some((P::Idle, A::PollFut)),
-            E::WavesAllDoneEmpty => Some((P::IdleAfterEmptyWave, A::PollFut)),
-            E::WavesPendingQuiet | E::WavesPendingEmptyOnly => {
-                Some((P::DispatchingAfterEmptyWave, A::CheckPending))
-            }
-        },
-        P::Done => match event {
+        P::StartingWaves => match event {
+            E::WavesCollected => Some((P::DispatchingFutPolled, A::PollWaves)),
+            E::WavesDrained => Some((P::Idle, A::ReturnPending)),
             E::PollEntered
             | E::FutReady
             | E::FutPendingWithKeys
@@ -674,41 +674,163 @@ pub(crate) const fn run_driver_transition(
             | E::PendingKeys
             | E::NoPendingKeys => None,
         },
+        P::DispatchingFresh => match event {
+            E::PollEntered | E::WavesProgressed => Some((P::DispatchingFresh, A::PollWaves)),
+            E::FutReady => Some((P::Done, A::ReturnReady)),
+            E::FutPendingWithKeys => Some((P::SpawningWaves, A::SpawnWaves)),
+            E::FutPendingIdle => Some((P::DispatchingFresh, A::ReturnPending)),
+            E::WavesAllDoneNonEmpty => Some((P::Idle, A::PollFut)),
+            E::WavesAllDoneEmpty => Some((P::IdleAfterEmptyWave, A::PollFut)),
+            E::WavesPendingQuiet => Some((P::DispatchingFresh, A::PollFut)),
+            E::WavesPendingEmptyOnly => Some((P::DispatchingAfterEmptyWave, A::PollFut)),
+            E::WavesCollected | E::WavesDrained | E::PendingKeys | E::NoPendingKeys => None,
+        },
+        P::DispatchingFutPolled => match event {
+            E::WavesProgressed => Some((P::DispatchingFresh, A::PollWaves)),
+            E::WavesAllDoneNonEmpty => Some((P::Idle, A::PollFut)),
+            E::WavesAllDoneEmpty => Some((P::IdleAfterEmptyWave, A::PollFut)),
+            E::WavesPendingQuiet => Some((P::DispatchingFutPolled, A::CheckPending)),
+            E::WavesPendingEmptyOnly => Some((P::DispatchingAfterEmptyWave, A::CheckPending)),
+            E::PendingKeys => Some((P::SpawningWaves, A::SpawnWaves)),
+            E::NoPendingKeys => Some((P::DispatchingFresh, A::ReturnPending)),
+            E::PollEntered
+            | E::FutReady
+            | E::FutPendingWithKeys
+            | E::FutPendingIdle
+            | E::WavesCollected
+            | E::WavesDrained => None,
+        },
+        P::DispatchingAfterEmptyWave => match event {
+            E::FutReady => Some((P::Done, A::ReturnReady)),
+            E::FutPendingWithKeys | E::PendingKeys => Some((P::DispatchingFresh, A::YieldAndWake)),
+            E::FutPendingIdle | E::NoPendingKeys => Some((P::DispatchingFresh, A::ReturnPending)),
+            E::PollEntered
+            | E::WavesAllDoneNonEmpty
+            | E::WavesAllDoneEmpty
+            | E::WavesProgressed
+            | E::WavesPendingQuiet
+            | E::WavesPendingEmptyOnly
+            | E::WavesCollected
+            | E::WavesDrained => None,
+        },
+        P::SpawningWaves => match event {
+            E::WavesCollected => Some((P::DispatchingFutPolled, A::PollWaves)),
+            E::WavesDrained => Some((P::DispatchingFresh, A::ReturnPending)),
+            E::PollEntered
+            | E::FutReady
+            | E::FutPendingWithKeys
+            | E::FutPendingIdle
+            | E::WavesAllDoneNonEmpty
+            | E::WavesAllDoneEmpty
+            | E::WavesProgressed
+            | E::WavesPendingQuiet
+            | E::WavesPendingEmptyOnly
+            | E::PendingKeys
+            | E::NoPendingKeys => None,
+        },
+        P::Done => match event {
+            E::PollEntered
+            | E::FutReady
+            | E::FutPendingWithKeys
+            | E::FutPendingIdle
+            | E::WavesAllDoneNonEmpty
+            | E::WavesAllDoneEmpty
+            | E::WavesProgressed
+            | E::WavesPendingQuiet
+            | E::WavesPendingEmptyOnly
+            | E::WavesCollected
+            | E::WavesDrained
+            | E::PendingKeys
+            | E::NoPendingKeys => None,
+        },
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::collections::{HashSet, VecDeque};
+
     use super::*;
 
-    /// Every `Done` transition must be rejected, and every `ReturnPending` /
-    /// `YieldAndWake` transition must normalize the phase to a storable
-    /// between-poll phase (`Idle` or `DispatchingFresh`).
-    #[test]
-    fn run_driver_transition_invariants() {
-        let phases = [
-            RunDriverPhase::Idle,
-            RunDriverPhase::IdleAfterEmptyWave,
-            RunDriverPhase::DispatchingFresh,
-            RunDriverPhase::DispatchingFutPolled,
-            RunDriverPhase::DispatchingAfterEmptyWave,
-            RunDriverPhase::Done,
-        ];
-        let events = [
-            RunDriverEvent::PollEntered,
-            RunDriverEvent::FutReady,
-            RunDriverEvent::FutPendingWithKeys,
-            RunDriverEvent::FutPendingIdle,
-            RunDriverEvent::WavesAllDoneNonEmpty,
-            RunDriverEvent::WavesAllDoneEmpty,
-            RunDriverEvent::WavesProgressed,
-            RunDriverEvent::WavesPendingQuiet,
-            RunDriverEvent::WavesPendingEmptyOnly,
-            RunDriverEvent::PendingKeys,
-            RunDriverEvent::NoPendingKeys,
-        ];
+    const ALL_PHASES: [RunDriverPhase; 8] = [
+        RunDriverPhase::Idle,
+        RunDriverPhase::IdleAfterEmptyWave,
+        RunDriverPhase::StartingWaves,
+        RunDriverPhase::DispatchingFresh,
+        RunDriverPhase::DispatchingFutPolled,
+        RunDriverPhase::DispatchingAfterEmptyWave,
+        RunDriverPhase::SpawningWaves,
+        RunDriverPhase::Done,
+    ];
 
-        for event in events {
+    const ALL_EVENTS: [RunDriverEvent; 13] = [
+        RunDriverEvent::PollEntered,
+        RunDriverEvent::FutReady,
+        RunDriverEvent::FutPendingWithKeys,
+        RunDriverEvent::FutPendingIdle,
+        RunDriverEvent::WavesAllDoneNonEmpty,
+        RunDriverEvent::WavesAllDoneEmpty,
+        RunDriverEvent::WavesProgressed,
+        RunDriverEvent::WavesPendingQuiet,
+        RunDriverEvent::WavesPendingEmptyOnly,
+        RunDriverEvent::WavesCollected,
+        RunDriverEvent::WavesDrained,
+        RunDriverEvent::PendingKeys,
+        RunDriverEvent::NoPendingKeys,
+    ];
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+    enum StorageKind {
+        Idle,
+        Dispatching,
+        Done,
+    }
+
+    const fn storage_for_phase(phase: RunDriverPhase) -> StorageKind {
+        match phase {
+            RunDriverPhase::Idle
+            | RunDriverPhase::IdleAfterEmptyWave
+            | RunDriverPhase::StartingWaves => StorageKind::Idle,
+            RunDriverPhase::DispatchingFresh
+            | RunDriverPhase::DispatchingFutPolled
+            | RunDriverPhase::DispatchingAfterEmptyWave
+            | RunDriverPhase::SpawningWaves => StorageKind::Dispatching,
+            RunDriverPhase::Done => StorageKind::Done,
+        }
+    }
+
+    /// Storage kind after `poll_run_with_dispatch` reports `event`, given the
+    /// kind it held before.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    const fn storage_after(before: StorageKind, event: RunDriverEvent) -> StorageKind {
+        match event {
+            RunDriverEvent::FutReady => StorageKind::Done,
+            RunDriverEvent::WavesAllDoneNonEmpty | RunDriverEvent::WavesAllDoneEmpty => {
+                StorageKind::Idle
+            }
+            RunDriverEvent::WavesCollected => StorageKind::Dispatching,
+            RunDriverEvent::PollEntered
+            | RunDriverEvent::FutPendingWithKeys
+            | RunDriverEvent::FutPendingIdle
+            | RunDriverEvent::WavesProgressed
+            | RunDriverEvent::WavesPendingQuiet
+            | RunDriverEvent::WavesPendingEmptyOnly
+            | RunDriverEvent::WavesDrained
+            | RunDriverEvent::PendingKeys
+            | RunDriverEvent::NoPendingKeys => before,
+        }
+    }
+
+    /// Every `Done` transition must be rejected, every `ReturnPending` /
+    /// `YieldAndWake` transition must normalize the phase to a storable
+    /// between-poll phase (`Idle` or `DispatchingFresh`) matching the storage
+    /// variant, and every single `Some(...)` row in `run_driver_transition`
+    /// must be reachable from the driver loop (zero dead rows, zero panics on
+    /// `.expect(...)` in `poll_run_with_dispatch`).
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn run_driver_transition_invariants_and_zero_dead_rows() {
+        for event in ALL_EVENTS {
             assert_eq!(
                 run_driver_transition(RunDriverPhase::Done, event),
                 None,
@@ -716,9 +838,11 @@ mod tests {
             );
         }
 
-        for phase in phases {
-            for event in events {
+        let mut all_some_rows = HashSet::new();
+        for (pi, &phase) in ALL_PHASES.iter().enumerate() {
+            for (ei, &event) in ALL_EVENTS.iter().enumerate() {
                 if let Some((next, action)) = run_driver_transition(phase, event) {
+                    all_some_rows.insert((pi, ei));
                     match action {
                         RunDriverAction::ReturnPending | RunDriverAction::YieldAndWake => {
                             assert!(
@@ -728,20 +852,120 @@ mod tests {
                                 ),
                                 "park action {action:?} from ({phase:?}, {event:?}) must normalize to Idle or DispatchingFresh, got {next:?}"
                             );
+                            assert_eq!(
+                                storage_for_phase(next),
+                                storage_for_phase(phase),
+                                "park action {action:?} from ({phase:?}, {event:?}) must preserve storage kind"
+                            );
                         }
                         RunDriverAction::ReturnReady => {
                             assert_eq!(next, RunDriverPhase::Done);
                         }
-                        RunDriverAction::PollFut
-                        | RunDriverAction::PollWaves
-                        | RunDriverAction::StartWaves
-                        | RunDriverAction::SpawnWaves
-                        | RunDriverAction::CheckPending => {
+                        RunDriverAction::StartWaves => {
+                            assert_eq!(storage_for_phase(next), StorageKind::Idle);
+                        }
+                        RunDriverAction::SpawnWaves | RunDriverAction::PollWaves => {
+                            assert_eq!(storage_for_phase(next), StorageKind::Dispatching);
+                        }
+                        RunDriverAction::PollFut | RunDriverAction::CheckPending => {
                             assert_ne!(next, RunDriverPhase::Done);
                         }
                     }
                 }
             }
         }
+
+        // BFS over reachable `(phase, action)` pairs emitted by `poll_run_with_dispatch`
+        // to prove:
+        // 1. Every action can only produce events accepted (`Some`) by `run_driver_transition`.
+        // 2. Every `Some` row in `run_driver_transition` is reached (zero dead rows).
+        // 3. Storage transitions match `storage_for_phase(next)` at every step.
+        let phase_idx = |p: RunDriverPhase| ALL_PHASES.iter().position(|&x| x == p).unwrap();
+        let event_idx = |e: RunDriverEvent| ALL_EVENTS.iter().position(|&x| x == e).unwrap();
+
+        let mut visited_states: HashSet<(usize, Option<usize>)> = HashSet::new();
+        let mut visited_rows: HashSet<(usize, usize)> = HashSet::new();
+        let mut queue: VecDeque<(RunDriverPhase, Option<RunDriverAction>)> = VecDeque::new();
+
+        // Driver starts in `Idle` between polls (`action = None`).
+        queue.push_back((RunDriverPhase::Idle, None));
+        visited_states.insert((phase_idx(RunDriverPhase::Idle), None));
+
+        let action_id = |a: RunDriverAction| match a {
+            RunDriverAction::PollFut => 0,
+            RunDriverAction::PollWaves => 1,
+            RunDriverAction::StartWaves => 2,
+            RunDriverAction::SpawnWaves => 3,
+            RunDriverAction::CheckPending => 4,
+            RunDriverAction::YieldAndWake => 5,
+            RunDriverAction::ReturnPending => 6,
+            RunDriverAction::ReturnReady => 7,
+        };
+
+        while let Some((phase, action)) = queue.pop_front() {
+            let cur_storage = storage_for_phase(phase);
+            let emitted: &[RunDriverEvent] = match action {
+                None => &[RunDriverEvent::PollEntered],
+                Some(RunDriverAction::PollFut) => &[
+                    RunDriverEvent::FutReady,
+                    RunDriverEvent::FutPendingWithKeys,
+                    RunDriverEvent::FutPendingIdle,
+                ],
+                Some(RunDriverAction::PollWaves) => &[
+                    RunDriverEvent::WavesAllDoneNonEmpty,
+                    RunDriverEvent::WavesAllDoneEmpty,
+                    RunDriverEvent::WavesProgressed,
+                    RunDriverEvent::WavesPendingQuiet,
+                    RunDriverEvent::WavesPendingEmptyOnly,
+                ],
+                Some(RunDriverAction::StartWaves | RunDriverAction::SpawnWaves) => {
+                    &[RunDriverEvent::WavesCollected, RunDriverEvent::WavesDrained]
+                }
+                Some(RunDriverAction::CheckPending) => {
+                    &[RunDriverEvent::PendingKeys, RunDriverEvent::NoPendingKeys]
+                }
+                Some(RunDriverAction::YieldAndWake | RunDriverAction::ReturnPending) => {
+                    // Parks and re-enters on next `poll()` from the normalized phase.
+                    assert!(matches!(
+                        phase,
+                        RunDriverPhase::Idle | RunDriverPhase::DispatchingFresh
+                    ));
+                    if visited_states.insert((phase_idx(phase), None)) {
+                        queue.push_back((phase, None));
+                    }
+                    continue;
+                }
+                Some(RunDriverAction::ReturnReady) => continue,
+            };
+
+            for &event in emitted {
+                let Some((next_phase, next_action)) = run_driver_transition(phase, event) else {
+                    panic!(
+                        "driver loop emitted unhandled event ({phase:?}, {event:?}) from action {action:?}"
+                    );
+                };
+                // Check storage kind updates performed by `poll_run_with_dispatch` match `next_phase`.
+                assert_eq!(
+                    storage_for_phase(next_phase),
+                    storage_after(cur_storage, event),
+                    "storage desync on ({phase:?}, {event:?}) -> {next_phase:?}"
+                );
+
+                visited_rows.insert((phase_idx(phase), event_idx(event)));
+                if visited_states.insert((phase_idx(next_phase), Some(action_id(next_action)))) {
+                    queue.push_back((next_phase, Some(next_action)));
+                }
+            }
+        }
+
+        let dead_rows: Vec<_> = all_some_rows
+            .difference(&visited_rows)
+            .map(|&(pi, ei)| (ALL_PHASES[pi], ALL_EVENTS[ei]))
+            .collect();
+        assert!(
+            dead_rows.is_empty(),
+            "unreachable Some(...) rows in run_driver_transition: {dead_rows:?}"
+        );
+        assert_eq!(all_some_rows.len(), 32);
     }
 }
