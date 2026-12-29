@@ -69,13 +69,15 @@ type SubscribeFuture =
 ///
 /// Transitions run under `ConnWake::task` via [`task_slot_transition`], which
 /// returns a [`TaskSlotEffect`] that the caller executes only after releasing
-/// the mutex so user `Waker::wake` and `Waker::drop` code never run under the
-/// lock (`spec/ConnWake.tla`).
+/// the mutex so user `Waker` code (`clone`, `wake`, `drop`) never runs under
+/// the lock (`spec/ConnWake.tla`).
 enum TaskSlot {
     /// Before the first [`Connection::poll_conn`]: no task waker is stored.
     Unregistered,
     /// Active task waker to wake on socket readability or ready operations.
-    Registered(Waker),
+    /// Shared so a wake takes its own handle without running the user's
+    /// `Waker::clone` under the lock.
+    Registered(Arc<Waker>),
     /// Terminal state entered when the connection closes or is dropped.
     Closed,
 }
@@ -83,7 +85,7 @@ enum TaskSlot {
 /// Inputs to [`task_slot_transition`].
 enum TaskSlotEvent {
     /// Register or replace the connection task's waker.
-    Set(Waker),
+    Set(Arc<Waker>),
     /// Wake the connection task if registered.
     Wake,
     /// Release any stored waker and reject future registrations or wakes.
@@ -95,8 +97,8 @@ enum TaskSlotEvent {
 #[must_use = "execute the effect (wake or drop waker) after releasing the task lock"]
 enum TaskSlotEffect {
     None,
-    DropWaker(Waker),
-    Wake(Waker),
+    DropWaker(Arc<Waker>),
+    Wake(Arc<Waker>),
 }
 
 impl TaskSlotEffect {
@@ -104,14 +106,14 @@ impl TaskSlotEffect {
         match self {
             Self::None => {}
             Self::DropWaker(waker) => drop(waker),
-            Self::Wake(waker) => waker.wake(),
+            Self::Wake(waker) => waker.wake_by_ref(),
         }
     }
 }
 
 /// Pure transition function for [`ConnWake`]'s task waker slot
-/// (`spec/ConnWake.tla`). Never calls `Waker::wake` or drops a `Waker` while
-/// the caller holds the mutex; any displaced, released, or cloned waker is
+/// (`spec/ConnWake.tla`). Never clones, wakes, or drops a `Waker` while the
+/// caller holds the mutex; any displaced, released, or shared waker handle is
 /// returned in [`TaskSlotEffect`] to run after unlocking.
 #[deny(clippy::wildcard_enum_match_arm)]
 fn task_slot_transition(slot: &mut TaskSlot, event: TaskSlotEvent) -> TaskSlotEffect {
@@ -132,12 +134,12 @@ fn task_slot_transition(slot: &mut TaskSlot, event: TaskSlotEvent) -> TaskSlotEf
                 let displaced = std::mem::replace(current, new_waker);
                 TaskSlotEffect::DropWaker(displaced)
             }
-            TaskSlotEvent::Wake => TaskSlotEffect::Wake(current.clone()),
+            TaskSlotEvent::Wake => TaskSlotEffect::Wake(Arc::clone(current)),
             TaskSlotEvent::Close => {
-                let TaskSlot::Registered(released) = std::mem::replace(slot, TaskSlot::Closed)
-                else {
-                    unreachable!("matched TaskSlot::Registered above");
-                };
+                // `released` keeps the waker alive past this assignment, so its
+                // `Drop` runs with the effect, not under the lock.
+                let released = Arc::clone(current);
+                *slot = TaskSlot::Closed;
                 TaskSlotEffect::DropWaker(released)
             }
         },
@@ -190,7 +192,7 @@ impl ConnWake {
     }
 
     fn set_task(&self, waker: Waker) {
-        self.apply_task_event(TaskSlotEvent::Set(waker));
+        self.apply_task_event(TaskSlotEvent::Set(Arc::new(waker)));
     }
 
     fn wake_task(&self) {
@@ -1642,6 +1644,57 @@ impl<F: Future + ?Sized> Future for CatchUnwind<F> {
 mod tests {
     use super::*;
 
+    /// A socket that never becomes readable or writable.
+    struct DummySocket;
+    impl Stream for DummySocket {
+        type Item = Result<Message, ()>;
+        fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            Poll::Pending
+        }
+    }
+    impl Sink<Message> for DummySocket {
+        type Error = ();
+        fn poll_ready(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Pending
+        }
+        fn start_send(self: Pin<&mut Self>, _item: Message) -> Result<(), Self::Error> {
+            Ok(())
+        }
+        fn poll_flush(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Pending
+        }
+        fn poll_close(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Result<(), Self::Error>> {
+            Poll::Pending
+        }
+    }
+
+    fn dummy_config() -> Arc<Config> {
+        let server = artemis_server::Server::builder()
+            .sdl("type Query { ok: Int }")
+            .query("ok", |_| Ok(1))
+            .build()
+            .expect("valid server");
+        Arc::new(Config {
+            server,
+            init: None,
+            on_operation: None,
+            init_timeout: Duration::from_secs(5),
+            keep_alive: None,
+            max_operations: 8,
+            max_message_size: 64 * 1024,
+            shutdown: None,
+        })
+    }
+
     /// A backpressured connection must not spin, and must not stall while it
     /// can still accept a readable message.
     #[test]
@@ -1673,54 +1726,7 @@ mod tests {
     async fn teardown_state_releases_frame_buf() {
         use crate::frame_buf::Stage as BufStage;
 
-        struct DummySocket;
-        impl Stream for DummySocket {
-            type Item = Result<Message, ()>;
-            fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-                Poll::Pending
-            }
-        }
-        impl Sink<Message> for DummySocket {
-            type Error = ();
-            fn poll_ready(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<Result<(), Self::Error>> {
-                Poll::Pending
-            }
-            fn start_send(self: Pin<&mut Self>, _item: Message) -> Result<(), Self::Error> {
-                Ok(())
-            }
-            fn poll_flush(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<Result<(), Self::Error>> {
-                Poll::Pending
-            }
-            fn poll_close(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<Result<(), Self::Error>> {
-                Poll::Pending
-            }
-        }
-
-        let server = artemis_server::Server::builder()
-            .sdl("type Query { ok: Int }")
-            .query("ok", |_| Ok(1))
-            .build()
-            .expect("valid server");
-        let config = Arc::new(Config {
-            server,
-            init: None,
-            on_operation: None,
-            init_timeout: Duration::from_secs(5),
-            keep_alive: None,
-            max_operations: 8,
-            max_message_size: 64 * 1024,
-            shutdown: None,
-        });
-        let mut conn = Connection::new(config, None, DummySocket);
+        let mut conn = Connection::new(dummy_config(), None, DummySocket);
 
         // Encode a frame so `frame_buf` holds an active bounded slab.
         let frames = OperationFrames::new("1");
@@ -1743,16 +1749,25 @@ mod tests {
         assert_eq!(conn.frame_buf.capacity(), 0);
     }
 
+    /// Run `f` on its own thread so a deadlock fails the test instead of
+    /// hanging it. A panic in `f` is re-raised with its own message.
     fn run_bounded(name: &str, f: impl FnOnce() + Send + 'static) {
+        use std::sync::mpsc::RecvTimeoutError;
+
         let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
+        let thread = std::thread::spawn(move || {
             f();
             let _ = tx.send(());
         });
-        assert!(
-            rx.recv_timeout(Duration::from_secs(2)).is_ok(),
-            "{name} deadlocked (timed out after 2s)"
-        );
+        match rx.recv_timeout(Duration::from_secs(10)) {
+            Ok(()) => {}
+            Err(RecvTimeoutError::Disconnected) => {
+                if let Err(panic) = thread.join() {
+                    std::panic::resume_unwind(panic);
+                }
+            }
+            Err(RecvTimeoutError::Timeout) => panic!("{name} deadlocked (timed out after 10s)"),
+        }
     }
 
     struct CountingWake(std::sync::atomic::AtomicUsize);
@@ -1922,38 +1937,6 @@ mod tests {
 
     #[test]
     fn poll_conn_reentrant_wake_and_waker_replacement_do_not_deadlock() {
-        struct DummySocket;
-        impl Stream for DummySocket {
-            type Item = Result<Message, ()>;
-            fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-                Poll::Pending
-            }
-        }
-        impl Sink<Message> for DummySocket {
-            type Error = ();
-            fn poll_ready(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<Result<(), Self::Error>> {
-                Poll::Pending
-            }
-            fn start_send(self: Pin<&mut Self>, _item: Message) -> Result<(), Self::Error> {
-                Ok(())
-            }
-            fn poll_flush(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<Result<(), Self::Error>> {
-                Poll::Pending
-            }
-            fn poll_close(
-                self: Pin<&mut Self>,
-                _cx: &mut Context<'_>,
-            ) -> Poll<Result<(), Self::Error>> {
-                Poll::Pending
-            }
-        }
-
         struct ReentrantWakeAndDrop {
             triggered: AtomicBool,
             on_wake: Box<dyn Fn() + Send + Sync>,
@@ -1984,22 +1967,7 @@ mod tests {
                 .expect("rt");
             let _guard = rt.enter();
 
-            let server = artemis_server::Server::builder()
-                .sdl("type Query { ok: Int }")
-                .query("ok", |_| Ok(1))
-                .build()
-                .expect("valid server");
-            let config = Arc::new(Config {
-                server,
-                init: None,
-                on_operation: None,
-                init_timeout: Duration::from_secs(5),
-                keep_alive: None,
-                max_operations: 8,
-                max_message_size: 64 * 1024,
-                shutdown: None,
-            });
-            let mut conn = Connection::new(config, None, DummySocket);
+            let mut conn = Connection::new(dummy_config(), None, DummySocket);
             let wake_on_wake = Arc::clone(&conn.wake);
             let wake_on_drop = Arc::clone(&conn.wake);
             let waker1 = Waker::from(Arc::new(ReentrantWakeAndDrop {
@@ -2071,6 +2039,58 @@ mod tests {
         });
     }
 
+    /// Closing or dropping the connection releases the task waker even while
+    /// a socket or operation still holds a waker backed by `ConnWake`.
+    #[test]
+    fn connection_teardown_releases_task_waker() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .build()
+            .expect("rt");
+        let _guard = rt.enter();
+
+        let polled = || {
+            let mut conn = Connection::new(dummy_config(), None, DummySocket);
+            let counter = Arc::new(CountingWake(std::sync::atomic::AtomicUsize::new(0)));
+            let waker = Waker::from(Arc::clone(&counter));
+            assert!(
+                Pin::new(&mut conn)
+                    .poll(&mut Context::from_waker(&waker))
+                    .is_pending()
+            );
+            drop(waker);
+            assert!(
+                Arc::strong_count(&counter) > 1,
+                "the connection keeps the waker"
+            );
+            (conn, counter)
+        };
+
+        let (mut conn, counter) = polled();
+        let read_waker = conn.read_waker.clone();
+        conn.enter_closed();
+        assert_eq!(Arc::strong_count(&counter), 1, "released on close");
+        read_waker.wake_by_ref();
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+
+        // A poll after the close registers nothing.
+        let late = Waker::from(Arc::clone(&counter));
+        assert!(
+            Pin::new(&mut conn)
+                .poll(&mut Context::from_waker(&late))
+                .is_ready()
+        );
+        drop(late);
+        assert_eq!(Arc::strong_count(&counter), 1, "not registered once closed");
+
+        let (conn, counter) = polled();
+        let read_waker = conn.read_waker.clone();
+        drop(conn);
+        assert_eq!(Arc::strong_count(&counter), 1, "released on drop");
+        read_waker.wake_by_ref();
+        assert_eq!(counter.0.load(Ordering::SeqCst), 0);
+    }
+
     /// Exhaustive table-driven test pinning all 9 `(TaskSlot, TaskSlotEvent)`
     /// pairs of `task_slot_transition` to `spec/ConnWake.tla`.
     #[test]
@@ -2099,13 +2119,22 @@ mod tests {
         use SlotTag as Sl;
 
         let mk = || {
-            Waker::from(Arc::new(CountingWake(std::sync::atomic::AtomicUsize::new(
-                0,
+            Arc::new(Waker::from(Arc::new(CountingWake(
+                std::sync::atomic::AtomicUsize::new(0),
             ))))
         };
         let (w1, w2) = (mk(), mk());
-        let waker_for = |id: u8| if id == 1 { w1.clone() } else { w2.clone() };
-        let id_of = |w: &Waker| if w.will_wake(&w1) { 1 } else { 2 };
+        let waker_for = |id: u8| Arc::clone(if id == 1 { &w1 } else { &w2 });
+        // Compared by handle: a transition runs under `ConnWake::task`, so it must
+        // move or share the `Arc`, never run the user's `Waker::clone`.
+        let id_of = |w: &Arc<Waker>| {
+            if Arc::ptr_eq(w, &w1) {
+                1
+            } else {
+                assert!(Arc::ptr_eq(w, &w2), "transition cloned the `Waker`");
+                2
+            }
+        };
 
         let cases = [
             (Sl::Unregistered, Ev::Set(1), Sl::Registered(1), Fx::None),

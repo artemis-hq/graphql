@@ -430,9 +430,9 @@ streaming transports. "§" is the
   `ready_ops`, `has_ready` and `readable`; the waker each operation's
   stream registered last; the socket's read and write registrations; the
   task (running, parked, woken) one step per line where another thread
-  can interleave (`push_ready`'s two halves against `drain_ready`'s swap
-  and append). Sources become ready at any time and wake whatever was
-  registered; a dropped stream may leave its waker registered elsewhere
+  can interleave (`push_ready`'s two halves against `drain_ready`'s
+  `has_ready` load and locked append). Sources become ready at any time
+  and wake whatever was registered; a dropped stream may leave its waker registered elsewhere
   and fire it later (a stale waker naming a freed, possibly reused slot:
   the ABA case); the client sends `subscribe` / `complete` at any time and
   stalls. Invariants: `Accounting` (the table's count is the live
@@ -525,8 +525,8 @@ npx --yes tla@0.0.11 -continue RequestTimeout.tla | grep "violated" | sort | uni
 npx --yes tla@0.0.11 -continue ResponseBuf.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue WsFrameBuf.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue ConnWake.tla | grep "violated" | sort | uniq -c
-npx --yes tla@0.0.11 -deadlock -config ConnWakePlantWakeLocked.cfg ConnWake.tla | grep "is violated"
-npx --yes tla@0.0.11 -deadlock -config ConnWakePlantDropLocked.cfg ConnWake.tla | grep "is violated"
+npx --yes tla@0.0.11 -continue -deadlock -config ConnWakePlantWakeLocked.cfg ConnWake.tla | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue -deadlock -config ConnWakePlantDropLocked.cfg ConnWake.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue ShutdownWait.tla | grep "violated" | sort | uniq -c
 # WsOpTable: rules (no violation), liveness (none), shared-waker socket
 # (ReadNoticed), then each probe (each "is violated").
@@ -547,8 +547,8 @@ all 13 in `WsConnection.cfg`, all 7 in `WsDriver.cfg`, all 9 in
 `MultipartBody.cfg`, all 16 in `ExtractorResponse.cfg`, all 16 in
 `RequestTimeout.cfg`, all 6 in `ResponseBuf.cfg`, all 12 in `WsFrameBuf.cfg`, all 9 in `ConnWake.cfg`). `MultipartBodyNoRefCheck.cfg`
 is expected to list `FramesIntact`, `ConnWakePlantWakeLocked.cfg` is expected to
-list `NoWakeUnderLock` / `NoSelfDeadlock`, and `ConnWakePlantDropLocked.cfg` is
-expected to list `NoDropUnderLock` / `NoSelfDeadlock`. The checker reports
+list both `NoWakeUnderLock` and `NoSelfDeadlock`, and `ConnWakePlantDropLocked.cfg` is
+expected to list both `NoDropUnderLock` and `NoSelfDeadlock`. The checker reports
 only the first invariant a state violates, in `.cfg` order, so rules come
 before probes there. Any other name is a bug in
 the code or in the model; drop the `grep` to see its shortest
@@ -561,10 +561,10 @@ would stop the run before the rules are checked), `Negotiation.tla` 262,144,
 (`MaxCalls = 2`; 133 at `MaxCalls = 3`), `WsFrameBuf.tla` 411 (`MaxFrames = 2`;
 863 at `MaxFrames = 3`), `ExtractorResponse.tla` 13,448, `WsConnection.tla`
 4,693, `WsDriver.tla` 150,236 (a few seconds, with 4 client messages and 3
-keep-alive ticks), `ConnWake.tla` 15,844 (depth 28, temporal properties included), `ShutdownWait.tla` 116, `WsOpTable.tla` 174,118,858 with
-`WsOpTable.cfg` (about 15 minutes and a few GB of heap, hence
-`NODE_OPTIONS`), 262,481 with `WsOpTableLiveness.cfg` (20 s, temporal
-properties included) and 55,161 with `WsOpTableSharedWaker.cfg`; each probe
+keep-alive ticks), `ConnWake.tla` 15,844 (depth 28, temporal properties included), `ShutdownWait.tla` 116, `WsOpTable.tla` 92,761,600 with
+`WsOpTable.cfg` (about 10 minutes and a few GB of heap, hence
+`NODE_OPTIONS`), 173,155 with `WsOpTableLiveness.cfg` (20 s, temporal
+properties included) and 37,545 with `WsOpTableSharedWaker.cfg`; each probe
 run stops at its probe. The others take seconds.
 
 ## Rerun when

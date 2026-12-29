@@ -13,6 +13,8 @@
 \*     user `Waker::wake` and `Waker::drop` code may synchronously re-enter
 \*     `ConnWake` (`wake_by_ref`, `OpWaker::wake_by_ref` -> `push_ready`,
 \*     `set_task`, `close_task`) without self-deadlocking or nesting locks.
+\*     `Registered` holds an `Arc<Waker>`, so `Wake(w)` takes a handle under
+\*     the lock without running user `Waker::clone` code.
 \*   - `has_ready` is updated only while holding `ready_ops` (`readyLock`), so
 \*     `hasReady <=> (readyOps # {})` holds whenever `readyLock = "none"`.
 \*

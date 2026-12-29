@@ -11,7 +11,7 @@
 \*
 \* The environment is hostile: a source becomes ready at any time and fires
 \* whatever waker its stream last registered, from another thread, and the
-\* two halves of `OpWaker::wake` (push under the lock; then `has_ready` and
+\* two halves of `OpWaker::wake` (push and `has_ready` under the lock; then
 \* the task wake) interleave with the task's `drain_ready`. A dropped
 \* stream may leave its waker registered somewhere (a broadcast list, a
 \* `select` arm) and that waker may fire later: a stale waker naming a slot
@@ -104,11 +104,11 @@ Running == task = "running" /\ ~dead /\ phase = "ready"
 \* Wakers (other threads).
 
 \* OpWaker::wake_by_ref, first half: `queued.swap(true)`; if it was clear,
-\* `push_ready` pushes the slot under the lock.
+\* `push_ready` pushes the slot and sets `has_ready` under the lock.
 Fire1(w) ==
-    IF wQueued[w] THEN UNCHANGED <<wQueued, shared, firing>>
+    IF wQueued[w] THEN UNCHANGED <<wQueued, shared, hasReady, firing>>
     ELSE /\ wQueued' = [wQueued EXCEPT ![w] = TRUE]
-         /\ shared' = Append(shared, wSlot[w])
+         /\ shared' = Append(shared, wSlot[w]) /\ hasReady' = TRUE
          /\ firing' = firing \cup {w}
 
 \* A source becomes ready and wakes what its stream registered.
@@ -117,10 +117,10 @@ Produce(s) ==
     /\ item' = [item EXCEPT ![s] = TRUE]
     /\ reg' = [reg EXCEPT ![s] = NoReg]
     /\ IF reg[s] > 0 THEN Fire1(reg[s]) /\ UNCHANGED woken
-       ELSE IF reg[s] = ConnW THEN woken' = TRUE /\ UNCHANGED <<wQueued, shared, firing>>
-       ELSE UNCHANGED <<woken, wQueued, shared, firing>>
+       ELSE IF reg[s] = ConnW THEN woken' = TRUE /\ UNCHANGED <<wQueued, shared, hasReady, firing>>
+       ELSE UNCHANGED <<woken, wQueued, shared, hasReady, firing>>
     /\ UNCHANGED <<opId, alive, subs, mode, sole, slots, free, active, indexOn, index,
-                   local, opWaker, nW, wSlot, stale, hasReady, task, pc, progress,
+                   local, opWaker, nW, wSlot, stale, task, pc, progress,
                    inbound, msgs, readable, readReg, writable, writeReg, blocks,
                    phase, dead, bad, hist>>
 
@@ -131,17 +131,17 @@ StaleFire(w) ==
     /\ stale' = stale \ {w}
     /\ hist' = [hist EXCEPT !.staleFired = TRUE]
     /\ UNCHANGED <<opId, alive, subs, item, reg, mode, sole, slots, free, active,
-                   indexOn, index, local, opWaker, nW, wSlot, hasReady, task, pc,
+                   indexOn, index, local, opWaker, nW, wSlot, task, pc,
                    woken, progress, inbound, msgs, readable, readReg, writable,
                    writeReg, blocks, phase, dead, bad>>
 
-\* Second half of push_ready: `has_ready.store(true)`, then wake_task.
+\* Second half of push_ready, after unlocking: wake_task.
 Fire2(w) ==
     /\ w \in firing
-    /\ hasReady' = TRUE /\ woken' = TRUE /\ firing' = firing \ {w}
+    /\ woken' = TRUE /\ firing' = firing \ {w}
     /\ UNCHANGED <<opId, alive, subs, item, reg, mode, sole, slots, free, active,
                    indexOn, index, local, opWaker, nW, wSlot, wQueued, stale, shared,
-                   task, pc, progress, inbound, msgs, readable, readReg, writable,
+                   hasReady, task, pc, progress, inbound, msgs, readable, readReg, writable,
                    writeReg, blocks, phase, dead, bad, hist>>
 
 -----------------------------------------------------------------------------
@@ -359,26 +359,26 @@ Write ==
 AfterDrain(after, l) ==
     IF l = <<>> THEN "end" ELSE IF after = "checkLocal" THEN "ready" ELSE "poll"
 
-\* ConnWake::drain_ready: `has_ready.swap(false)`, then (separately) the
-\* lock and append. `after` is where to go next.
+\* ConnWake::drain_ready: load `has_ready`, then (separately) append and
+\* clear `has_ready` under the lock. `after` is where to go next.
 DrainA(p, pB, after) ==
     /\ Running /\ pc = p
-    /\ IF hasReady THEN /\ hasReady' = FALSE /\ pc' = pB
-       ELSE /\ pc' = AfterDrain(after, local) /\ UNCHANGED hasReady
+    /\ pc' = IF hasReady THEN pB ELSE AfterDrain(after, local)
     /\ UNCHANGED <<opId, alive, subs, item, reg, mode, sole, slots, free, active, indexOn,
-                   index, local, opWaker, nW, wSlot, wQueued, stale, shared, firing,
+                   index, local, opWaker, nW, wSlot, wQueued, stale, shared, hasReady, firing,
                    task, woken, progress, inbound, msgs, readable, readReg, writable,
                    writeReg, blocks, phase, dead, bad, hist>>
 DrainB(pB, after) ==
     /\ Running /\ pc = pB
-    /\ local' = local \o shared /\ shared' = <<>> /\ pc' = AfterDrain(after, local \o shared)
+    /\ local' = local \o shared /\ shared' = <<>> /\ hasReady' = FALSE
+    /\ pc' = AfterDrain(after, local \o shared)
     /\ hist' = [hist EXCEPT !.dup = hist.dup \/
                    \E i, j \in 1..Len(local \o shared) :
                        i < j /\ (local \o shared)[i] = (local \o shared)[j],
                             !.staleEntry = hist.staleEntry \/
                    \E i \in 1..Len(shared) : shared[i] \notin Occupied]
     /\ UNCHANGED <<opId, alive, subs, item, reg, mode, sole, slots, free, active, indexOn,
-                   index, opWaker, nW, wSlot, wQueued, stale, hasReady, firing, task,
+                   index, opWaker, nW, wSlot, wQueued, stale, firing, task,
                    woken, progress, inbound, msgs, readable, readReg, writable,
                    writeReg, blocks, phase, dead, bad>>
 
