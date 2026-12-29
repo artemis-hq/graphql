@@ -720,7 +720,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   `REQUEST_TIMEOUT` field error in `Done`, avoiding hangs in nested executions
   without an enclosing `TimeoutFuture`), panic unwind, and `Drop`, while
   keeping zero future heap allocation on the sync fast path
-  (`ResolveFuture::Ready`). It checks transition validity
+  (a ready `ResolveFuture`). It checks transition validity
   (`NoInvalidTransition`), phase/resource ownership alignment
   (`PhaseMatchesResources`), immediate drop on `Ready(Ok/Err)` and cancellation
   (`StreamDroppedOnReady`, `BuilderClearedOnErr`), unwind and cancellation
@@ -794,9 +794,10 @@ This directory holds TLA+ specifications for the explicit state machines in
   delivery (`AtMostOneDelivery`), immediate inner-future drop on completion
   and panic (`InnerDroppedOnCompletion`, `InnerDroppedOnPanic`), absence of
   dead inner-future polls (`NeverPollDeadInner`), terminal `Done` alignment
-  (`TerminalIsDone`), and terminal monotonicity (`DoneIsTerminal`). 136
-  distinct states (depth 7) with `MaxPendingPolls = 2`, `MaxMaps = 1`,
-  `MaxHostileDoneOps = 1`, all 11 probes reached. Regression tests live in
+  (`TerminalIsDone`), that a trapped by-value `map` or `into_step` consumes the
+  future (`TrappedConsumerIsGone`), and terminal monotonicity
+  (`DoneIsTerminal`). 165 distinct states (depth 8) with `MaxPendingPolls = 2`,
+  `MaxMaps = 1`, `MaxHostileDoneOps = 2`, all 15 probes reached. Regression tests live in
   `resolver::resolve_future_state_tests`.
 
 Historical pre-refactor models are preserved in git history.
@@ -1251,7 +1252,9 @@ code or in the model.
   `tests/regressions/object_field_staging.rs`.
 - `ResolveFuture.tla` bounds repeated `Poll::Pending` yields to
   `MaxPendingPolls = 2`, `.map(...)` transforms to `MaxMaps = 1`, and hostile
-  post-`Done` calls to `MaxHostileDoneOps = 1` (136 distinct states, depth 7);
+  post-`Done` calls to `MaxHostileDoneOps = 2` (165 distinct states, depth 8).
+  `Future::poll` parking the slot in `Done` while it polls the inner future is
+  folded into one atomic step, since its exclusive borrow hides that window;
   real `BoxFuture` drop timing, `catch_unwind` stack unwinding, `map_value`
   local-context preservation, and `size_of::<ResolveFuture>() ==
   size_of::<ResolveStep>()` are verified by `resolver::resolve_future_state_tests`.

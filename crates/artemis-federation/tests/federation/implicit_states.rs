@@ -715,12 +715,12 @@ fn mixed_sync_and_async_batches_preserve_batch_error_order() {
 
 // ---------------------------------------------------------------------------
 // E-2 / E-3 (spec/Entities.tla, NoLeakedErrorsOnCancel):
-// Dropping `_entities`'s `ResolveFuture::Pending` mid-`.await` (e.g., timeout
+// Dropping `_entities`'s pending `ResolveFuture` mid-`.await` (e.g., timeout
 // or `tokio::select!` cancellation via a `FieldWrapper`) must not leave torn
 // partial errors already emitted into `ResolveContext`.
 // ---------------------------------------------------------------------------
 
-/// `FieldWrapper` that polls `_entities`'s `ResolveFuture::Pending` once so
+/// `FieldWrapper` that polls `_entities`'s pending `ResolveFuture` once so
 /// it is genuinely suspended mid-`.await`, then drops it and returns an empty
 /// list so any leaked errors in `ResolveContext` show up in `response.errors`.
 struct DropEntitiesMidAwait {

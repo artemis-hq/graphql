@@ -5,11 +5,19 @@
 \* `Transition(p, ev)` mirrors `resolve_future_transition` row-for-row across
 \* all 21 `(ResolveFuturePhase, ResolveFutureEvent)` pairs, pinned by
 \* `resolver::resolve_future_state_tests::resolve_future_transition_agrees_with_spec_on_every_pair`.
+\*
+\* `Future::poll` parks the slot in `Done` (`std::mem::replace`) while it polls
+\* the inner future. `poll` holds `&mut self`, so no other operation can observe
+\* that window; `PollPending*` therefore run `PollEntered` and the inner result
+\* as one atomic step whose panic outcome is `Done`.
+\*
+\* `map` and `into_step` take `self` by value: `into_step`, and either call
+\* panicking, consumes the future (`dropped`), so only `poll` can be repeated.
 EXTENDS Naturals
 
 MaxPendingPolls == 2
 MaxMaps == 1
-MaxHostileDoneOps == 1
+MaxHostileDoneOps == 2
 
 \* ---------------------------------------------------------------------------
 \* Pure transition table (3 phases x 7 events = 21 pairs).
@@ -39,7 +47,7 @@ Transition(p, ev) ==
 
 VARIABLES
     phase,               \* "Ready" | "Pending" | "Done" (ResolveFutureState)
-    dropped,             \* ResolveFuture consumed by Drop or into_step
+    dropped,             \* ResolveFuture consumed by Drop, into_step, or a panicking map
     unpacked,            \* ResolveFuture unpacked into ResolveStep via into_step
     readyAlive,          \* Ready(Result<ResolvedValue, FieldError>) owned by ResolveFuture
     innerAlive,          \* BoxFuture owned by ResolveFuture
@@ -194,6 +202,24 @@ MapInReadyOrPending ==
                    deliveries, polledDeadInner, trappedDonePoll, trappedDoneMap,
                    trappedDoneIntoStep, pendingPolls, doneOpCount>>
 
+\* The user closure panics while `map` runs it on a Ready payload. The payload
+\* and the future are dropped by unwinding. (On Pending the closure runs inside
+\* the boxed future, which is `PollPendingPanics`.)
+MapInReadyPanics ==
+    /\ ~dropped
+    /\ phase = "Ready"
+    /\ mapCount < MaxMaps
+    /\ LET r == Transition(phase, "Drop")
+       IN /\ phase' = r.ph
+          /\ invalidTransition' = (invalidTransition \/ r.act = "Invalid")
+          /\ dropped' = TRUE
+          /\ readyAlive' = FALSE
+          /\ outcome' = "Panicked"
+          /\ mapCount' = mapCount + 1
+    /\ UNCHANGED <<unpacked, innerAlive, innerState, deliveries, polledDeadInner,
+                   trappedDonePoll, trappedDoneMap, trappedDoneIntoStep,
+                   pendingPolls, doneOpCount>>
+
 MapInDone ==
     /\ ~dropped
     /\ phase = "Done"
@@ -202,8 +228,9 @@ MapInDone ==
        IN /\ phase' = r.ph
           /\ invalidTransition' = (invalidTransition \/ r.act = "Invalid")
           /\ trappedDoneMap' = (trappedDoneMap \/ r.act = "PanicDone")
+          /\ dropped' = TRUE
           /\ doneOpCount' = doneOpCount + 1
-    /\ UNCHANGED <<dropped, unpacked, readyAlive, innerAlive, innerState, outcome,
+    /\ UNCHANGED <<unpacked, readyAlive, innerAlive, innerState, outcome,
                    deliveries, polledDeadInner, trappedDonePoll, trappedDoneIntoStep,
                    pendingPolls, mapCount>>
 
@@ -233,8 +260,9 @@ IntoStepInDone ==
        IN /\ phase' = r.ph
           /\ invalidTransition' = (invalidTransition \/ r.act = "Invalid")
           /\ trappedDoneIntoStep' = (trappedDoneIntoStep \/ r.act = "PanicDone")
+          /\ dropped' = TRUE
           /\ doneOpCount' = doneOpCount + 1
-    /\ UNCHANGED <<dropped, unpacked, readyAlive, innerAlive, innerState, outcome,
+    /\ UNCHANGED <<unpacked, readyAlive, innerAlive, innerState, outcome,
                    deliveries, polledDeadInner, trappedDonePoll, trappedDoneMap,
                    pendingPolls, mapCount>>
 
@@ -265,6 +293,7 @@ Next ==
     \/ PollPendingPanics
     \/ PollInDone
     \/ MapInReadyOrPending
+    \/ MapInReadyPanics
     \/ MapInDone
     \/ IntoStepInReadyOrPending
     \/ IntoStepInDone
@@ -294,6 +323,9 @@ NeverPollDeadInner == ~polledDeadInner
 TerminalIsDone ==
     outcome \in {"ReturnedReal", "Panicked", "Unpacked", "Dropped"} => phase = "Done"
 
+\* A trapped by-value call leaves nothing behind to poll again.
+TrappedConsumerIsGone == (trappedDoneMap \/ trappedDoneIntoStep) => dropped
+
 DoneIsTerminal == [][phase = "Done" => phase' = "Done"]_vars
 
 \* ---------------------------------------------------------------------------
@@ -322,6 +354,16 @@ ProbePendingUnpacked ==
 
 ProbeDroppedMidFlight ==
     ~(dropped /\ ~unpacked /\ innerState = "Active")
+
+ProbeReadyMapPanicked ==
+    ~(phase = "Done" /\ outcome = "Panicked" /\ innerState = "None")
+
+ProbeDonePollTrappedTwice ==
+    ~(trappedDonePoll /\ ~trappedDoneMap /\ ~trappedDoneIntoStep /\ doneOpCount = 2)
+
+ProbeDonePollThenMapTrapped == ~(trappedDonePoll /\ trappedDoneMap)
+
+ProbeDonePollThenIntoStepTrapped == ~(trappedDonePoll /\ trappedDoneIntoStep)
 
 ProbeDonePollTrapped == ~trappedDonePoll
 

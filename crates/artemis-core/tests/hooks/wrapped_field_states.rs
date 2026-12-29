@@ -122,7 +122,7 @@ impl Instrumentation for DropUnpolledWrapper {
 
 /// Trace (`spec/WrappedField.tla`, `NoUnpolledInnerStartLeak`):
 /// `OuterObs::on_field_start` -> `OuterWrap` calls `next.resolve(ctx)` (async
-/// inner resolver) -> drops returned `ResolveFuture::Pending` without polling
+/// inner resolver) -> drops returned pending `ResolveFuture` without polling
 /// -> returns fallback -> `OuterObs::on_field_end` runs while
 /// `InnerObs::on_field_start` ran without any matching `InnerObs::on_field_end`.
 #[tokio::test]
@@ -286,7 +286,7 @@ async fn wf2_wrapped_list_sync_loop_stops_on_cooperative_cancellation() {
 }
 
 /// Trace (`spec/WrappedField.tla`, `NoWrappedListTailWorkWhenCancelled`):
-/// `items[0].a` returns `ResolveFuture::Pending`, switching
+/// `items[0].a` returns a pending `ResolveFuture`, switching
 /// `execute_list_objects_wrapped` into `finish_wrapped_list_async_tail`.
 /// `items[0].b` (sync) expires the timeout; remaining items 1..5 must NOT
 /// invoke `FieldWrapper::wrap_field`, `on_field_start`, or resolvers.
@@ -595,7 +595,7 @@ async fn wf4b_abstract_list_borrowed_stops_on_cooperative_cancellation() {
 }
 
 /// Verifies `NextFieldDispatch::EagerSyncLayer` (default property lookup with
-/// inner observer stays `ResolveFuture::Ready` and pairs start/end immediately)
+/// inner observer stays a ready `ResolveFuture` and pairs start/end immediately)
 /// and `NextFieldDispatch::LazyAsyncLayer` (polled to completion preserves exact
 /// onion order).
 #[tokio::test]
@@ -670,11 +670,11 @@ async fn next_field_dispatch_preserves_sync_ready_fast_path_and_lazy_onion_order
         )]))
     );
     // `Item.syncDefault` has `!has_custom_resolver` and no inner wrapper, so
-    // `NextField::resolve` takes `EagerSyncLayer` -> `ResolveFuture::Ready`.
+    // `NextField::resolve` takes `EagerSyncLayer` -> ready `ResolveFuture`.
     assert_eq!(
         saw_ready.load(Ordering::SeqCst),
         1,
-        "default field with inner observer must stay ResolveFuture::Ready"
+        "default field with inner observer must stay a ready ResolveFuture"
     );
 
     let recorded = events.lock().unwrap().clone();
