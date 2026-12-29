@@ -49,7 +49,7 @@ use futures_core::Stream;
 use crate::error::FieldError;
 use crate::local_context::{ResolvedListBuilder, ResolvedValue};
 use crate::resolver::{BoxFuture, FieldResolver, ResolveContext, ResolveFuture};
-use crate::timeout::Cancellation;
+use crate::timeout::{Cancellation, REQUEST_TIMEOUT_MESSAGE};
 use crate::value::Value;
 
 /// The items of a list stream: boxed, `Send` and `'static` (it can outlive
@@ -171,6 +171,13 @@ where
     }
 }
 
+#[cold]
+#[inline(never)]
+fn timeout_field_error() -> FieldError {
+    FieldError::new(REQUEST_TIMEOUT_MESSAGE)
+        .with_extension("code", Value::from(crate::codes::REQUEST_TIMEOUT))
+}
+
 /// The [`FieldResolver`] registered for a list-stream field: collects the
 /// whole stream into a list (how the field executes without an active
 /// `@stream`).
@@ -188,13 +195,9 @@ pub(crate) enum CollectPhase {
     /// Draining items from the active [`ItemStream`] into a
     /// [`ResolvedListBuilder`].
     Polling,
-    /// Cooperative request [`Cancellation`] was observed before completion;
-    /// owns no setup future, stream, or builder and returns [`Poll::Pending`]
-    /// so the owning timeout combinator aborts cleanly without fabricating a
-    /// field error.
-    Cancelled,
-    /// Terminal state: returned `Poll::Ready(Ok/Err)`, unwound on panic, or
-    /// dropped. Owns no setup future, stream, or builder; polling again panics.
+    /// Terminal state: returned `Poll::Ready(Ok/Err)` (including cooperative
+    /// cancellation), unwound on panic, or dropped. Owns no setup future,
+    /// stream, or builder; polling again panics.
     Done,
 }
 
@@ -233,16 +236,14 @@ pub(crate) enum CollectAction {
     DrainStream,
     /// Restore the active state variant and return `Poll::Pending`.
     RestoreAndPend,
-    /// Drop any owned `setup_fut`, `stream`, and `builder`, transition to
-    /// `Cancelled`, and return `Poll::Pending`.
-    DropAndPend,
-    /// Remain in `Cancelled` (no owned resources) and return `Poll::Pending`.
-    StayPending,
     /// Drop `stream` and return `Poll::Ready(Ok(builder.into_resolved()))`.
     ReturnOk,
     /// Drop any owned `setup_fut`, `stream`, and `builder`, and return
     /// `Poll::Ready(Err(err))`.
     ReturnErr,
+    /// Drop any owned `setup_fut`, `stream`, and `builder`, enter `Done`, and
+    /// return `Poll::Ready(Err(timeout_field_error()))`.
+    ReturnCancelled,
     /// State was already moved to `Done` before polling; drop local resources
     /// during unwind.
     DisposeOnUnwind,
@@ -250,8 +251,8 @@ pub(crate) enum CollectAction {
     DropResources,
     /// No state or resources left to release.
     Noop,
-    /// Panic because a completed or unwound `CollectStreamFuture` was polled
-    /// again.
+    /// Panic because a completed, cancelled, or unwound `CollectStreamFuture`
+    /// was polled again.
     PanicPolledAfterDone,
     /// Impossible `(CollectPhase, CollectEvent)` pair.
     Invalid,
@@ -269,7 +270,7 @@ pub(crate) const fn collect_transition(
     match phase {
         CollectPhase::AwaitingStream => match event {
             CollectEvent::PollEntered => (CollectPhase::AwaitingStream, CollectAction::PollSetup),
-            CollectEvent::CancelObserved => (CollectPhase::Cancelled, CollectAction::DropAndPend),
+            CollectEvent::CancelObserved => (CollectPhase::Done, CollectAction::ReturnCancelled),
             CollectEvent::SetupPending => {
                 (CollectPhase::AwaitingStream, CollectAction::RestoreAndPend)
             }
@@ -283,7 +284,7 @@ pub(crate) const fn collect_transition(
         },
         CollectPhase::Polling => match event {
             CollectEvent::PollEntered => (CollectPhase::Polling, CollectAction::DrainStream),
-            CollectEvent::CancelObserved => (CollectPhase::Cancelled, CollectAction::DropAndPend),
+            CollectEvent::CancelObserved => (CollectPhase::Done, CollectAction::ReturnCancelled),
             CollectEvent::SetupPending
             | CollectEvent::SetupReadyOk
             | CollectEvent::SetupReadyErr => (CollectPhase::Polling, CollectAction::Invalid),
@@ -292,19 +293,6 @@ pub(crate) const fn collect_transition(
             CollectEvent::StreamError => (CollectPhase::Done, CollectAction::ReturnErr),
             CollectEvent::PanicUnwind => (CollectPhase::Done, CollectAction::DisposeOnUnwind),
             CollectEvent::Drop => (CollectPhase::Done, CollectAction::DropResources),
-        },
-        CollectPhase::Cancelled => match event {
-            CollectEvent::PollEntered | CollectEvent::CancelObserved => {
-                (CollectPhase::Cancelled, CollectAction::StayPending)
-            }
-            CollectEvent::SetupPending
-            | CollectEvent::SetupReadyOk
-            | CollectEvent::SetupReadyErr
-            | CollectEvent::StreamPending
-            | CollectEvent::StreamExhausted
-            | CollectEvent::StreamError
-            | CollectEvent::PanicUnwind => (CollectPhase::Cancelled, CollectAction::Invalid),
-            CollectEvent::Drop => (CollectPhase::Done, CollectAction::Noop),
         },
         CollectPhase::Done => match event {
             CollectEvent::PollEntered | CollectEvent::CancelObserved => {
@@ -332,6 +320,19 @@ enum DrainOutcome {
     Pending,
     /// Cooperative [`Cancellation`] was observed before polling the next item.
     Cancelled,
+}
+
+/// Most items reserved up front from an [`ItemStream`]'s `size_hint`.
+const MAX_RESERVED_ITEMS: usize = 1024;
+
+/// An empty builder sized from `stream`'s `size_hint`, up to
+/// [`MAX_RESERVED_ITEMS`].
+///
+/// The lower bound is only a hint and may be `usize::MAX` (an unbounded
+/// iterator that ends with an `Err` item or is stopped by a timeout), so
+/// reserving all of it could panic or exhaust memory before the first poll.
+fn builder_for(stream: &ItemStream) -> ResolvedListBuilder {
+    ResolvedListBuilder::with_capacity(stream.size_hint().0.min(MAX_RESERVED_ITEMS))
 }
 
 /// Drain whatever `stream` has ready now into `builder`, stopping immediately
@@ -364,8 +365,6 @@ enum CollectState<'a> {
         stream: ItemStream,
         builder: ResolvedListBuilder,
     },
-    /// Cooperatively cancelled: holds no resources, yields `Poll::Pending`.
-    Cancelled,
     /// Terminal state: holds no resources; re-polling panics.
     Done,
 }
@@ -377,7 +376,6 @@ impl CollectState<'_> {
         match self {
             Self::AwaitingStream(_) => CollectPhase::AwaitingStream,
             Self::Polling { .. } => CollectPhase::Polling,
-            Self::Cancelled => CollectPhase::Cancelled,
             Self::Done => CollectPhase::Done,
         }
     }
@@ -391,8 +389,9 @@ impl CollectState<'_> {
 /// - `ItemStream` and `ResolvedListBuilder` drop immediately on `Ready(Ok)`,
 ///   `Ready(Err)`, cooperative cancellation, and panic unwind (never held while
 ///   sibling futures remain pending);
-/// - re-polling after `Ready(Ok/Err)` or a caught panic traps cleanly on `Done`
-///   without touching the exhausted/errored/panicked stream or setup future;
+/// - re-polling after `Ready(Ok/Err)` (including cancellation) or a caught
+///   panic traps cleanly on `Done` without touching the exhausted, errored,
+///   cancelled, or panicked stream or setup future;
 /// - async setup (`ListStreamFuture::Pending`) drains the produced stream using
 ///   the real task `Context` with a single heap allocation.
 struct CollectStreamFuture<'a> {
@@ -421,14 +420,6 @@ impl<'a> CollectStreamFuture<'a> {
         Self {
             state: CollectState::Polling { stream, builder },
             cancellation,
-        }
-    }
-
-    #[inline]
-    const fn cancelled() -> Self {
-        Self {
-            state: CollectState::Cancelled,
-            cancellation: None,
         }
     }
 
@@ -464,15 +455,13 @@ impl<'a> CollectStreamFuture<'a> {
                         self.state = CollectState::AwaitingStream(fut);
                         Poll::Pending
                     }
-                    CollectAction::DropAndPend => {
-                        debug_assert_eq!(next, CollectPhase::Cancelled);
+                    CollectAction::ReturnCancelled => {
+                        debug_assert_eq!(next, CollectPhase::Done);
                         drop(fut);
-                        self.state = CollectState::Cancelled;
-                        Poll::Pending
+                        Poll::Ready(Err(timeout_field_error()))
                     }
                     CollectAction::PollSetup
                     | CollectAction::DrainStream
-                    | CollectAction::StayPending
                     | CollectAction::ReturnOk
                     | CollectAction::ReturnErr
                     | CollectAction::DisposeOnUnwind
@@ -501,16 +490,14 @@ impl<'a> CollectStreamFuture<'a> {
                     let (c_next, c_act) = collect_transition(next, CollectEvent::CancelObserved);
                     debug_assert_eq!(
                         (c_next, c_act),
-                        (CollectPhase::Cancelled, CollectAction::DropAndPend)
+                        (CollectPhase::Done, CollectAction::ReturnCancelled)
                     );
                     drop(stream);
-                    self.state = CollectState::Cancelled;
-                    return Poll::Pending;
+                    return Poll::Ready(Err(timeout_field_error()));
                 }
                 let mut size_guard = CollectPanicGuard::arm(next);
-                let cap = stream.size_hint().0;
+                let builder = builder_for(&stream);
                 size_guard.disarm();
-                let builder = ResolvedListBuilder::with_capacity(cap);
                 self.poll_drain(next, stream, builder, cx)
             }
         }
@@ -546,12 +533,11 @@ impl<'a> CollectStreamFuture<'a> {
                 let (next, act) = collect_transition(phase, CollectEvent::CancelObserved);
                 debug_assert_eq!(
                     (next, act),
-                    (CollectPhase::Cancelled, CollectAction::DropAndPend)
+                    (CollectPhase::Done, CollectAction::ReturnCancelled)
                 );
                 drop(stream);
                 drop(builder);
-                self.state = CollectState::Cancelled;
-                Poll::Pending
+                Poll::Ready(Err(timeout_field_error()))
             }
             DrainOutcome::Pending => {
                 let ev = if self.is_cancelled() {
@@ -566,16 +552,14 @@ impl<'a> CollectStreamFuture<'a> {
                         self.state = CollectState::Polling { stream, builder };
                         Poll::Pending
                     }
-                    CollectAction::DropAndPend => {
-                        debug_assert_eq!(next, CollectPhase::Cancelled);
+                    CollectAction::ReturnCancelled => {
+                        debug_assert_eq!(next, CollectPhase::Done);
                         drop(stream);
                         drop(builder);
-                        self.state = CollectState::Cancelled;
-                        Poll::Pending
+                        Poll::Ready(Err(timeout_field_error()))
                     }
                     CollectAction::PollSetup
                     | CollectAction::DrainStream
-                    | CollectAction::StayPending
                     | CollectAction::ReturnOk
                     | CollectAction::ReturnErr
                     | CollectAction::DisposeOnUnwind
@@ -635,10 +619,9 @@ impl Drop for CollectStreamFuture<'_> {
             CollectAction::PollSetup
             | CollectAction::DrainStream
             | CollectAction::RestoreAndPend
-            | CollectAction::DropAndPend
-            | CollectAction::StayPending
             | CollectAction::ReturnOk
             | CollectAction::ReturnErr
+            | CollectAction::ReturnCancelled
             | CollectAction::DisposeOnUnwind
             | CollectAction::PanicPolledAfterDone
             | CollectAction::Invalid => unreachable!("unexpected action in Drop: {action:?}"),
@@ -669,16 +652,10 @@ impl Future for CollectStreamFuture<'_> {
                 debug_assert_eq!(phase, CollectPhase::Done);
                 panic!("CollectStreamFuture polled after completion");
             }
-            CollectAction::StayPending => {
-                debug_assert_eq!(phase, CollectPhase::Cancelled);
-                this.state = CollectState::Cancelled;
-                Poll::Pending
-            }
-            CollectAction::DropAndPend => {
-                debug_assert_eq!(phase, CollectPhase::Cancelled);
+            CollectAction::ReturnCancelled => {
+                debug_assert_eq!(phase, CollectPhase::Done);
                 drop(state);
-                this.state = CollectState::Cancelled;
-                Poll::Pending
+                Poll::Ready(Err(timeout_field_error()))
             }
             CollectAction::PollSetup => {
                 let CollectState::AwaitingStream(fut) = state else {
@@ -705,23 +682,18 @@ impl Future for CollectStreamFuture<'_> {
     }
 }
 
-/// Collect `stream`: synchronously when every item is ready now (zero future
-/// allocation), otherwise as an explicit [`CollectStreamFuture`].
-#[cfg_attr(not(test), allow(dead_code))]
-fn collect(stream: ItemStream) -> ResolveFuture<'static> {
-    collect_with_cancellation(stream, None)
-}
-
-/// Collect `stream` with optional cooperative [`Cancellation`].
+/// Collect `stream` with optional cooperative [`Cancellation`]: synchronously
+/// when every item is ready now (zero future allocation), otherwise as an
+/// explicit [`CollectStreamFuture`].
 fn collect_with_cancellation(
     mut stream: ItemStream,
     cancellation: Option<&Cancellation>,
 ) -> ResolveFuture<'static> {
     if cancellation.is_some_and(Cancellation::is_cancelled) {
         drop(stream);
-        return ResolveFuture::Pending(Box::pin(CollectStreamFuture::cancelled()));
+        return ResolveFuture::Ready(Err(timeout_field_error()));
     }
-    let mut builder = ResolvedListBuilder::with_capacity(stream.size_hint().0);
+    let mut builder = builder_for(&stream);
     let mut cx = Context::from_waker(Waker::noop());
     match drain_ready(&mut stream, &mut builder, &mut cx, cancellation) {
         DrainOutcome::Exhausted => {
@@ -736,13 +708,13 @@ fn collect_with_cancellation(
         DrainOutcome::Cancelled => {
             drop(stream);
             drop(builder);
-            ResolveFuture::Pending(Box::pin(CollectStreamFuture::cancelled()))
+            ResolveFuture::Ready(Err(timeout_field_error()))
         }
         DrainOutcome::Pending => {
             if cancellation.is_some_and(Cancellation::is_cancelled) {
                 drop(stream);
                 drop(builder);
-                return ResolveFuture::Pending(Box::pin(CollectStreamFuture::cancelled()));
+                return ResolveFuture::Ready(Err(timeout_field_error()));
             }
             ResolveFuture::Pending(Box::pin(CollectStreamFuture::polling(
                 stream,
@@ -757,7 +729,7 @@ impl FieldResolver for CollectListStream {
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
         let cancellation = ctx.cancellation();
         if cancellation.is_some_and(Cancellation::is_cancelled) {
-            return ResolveFuture::Pending(Box::pin(CollectStreamFuture::cancelled()));
+            return ResolveFuture::Ready(Err(timeout_field_error()));
         }
         match self.0.resolve_stream(ctx) {
             ListStreamFuture::Ready(Ok(stream)) => collect_with_cancellation(stream, cancellation),
@@ -765,7 +737,7 @@ impl FieldResolver for CollectListStream {
             ListStreamFuture::Pending(fut) => {
                 if cancellation.is_some_and(Cancellation::is_cancelled) {
                     drop(fut);
-                    return ResolveFuture::Pending(Box::pin(CollectStreamFuture::cancelled()));
+                    return ResolveFuture::Ready(Err(timeout_field_error()));
                 }
                 ResolveFuture::Pending(Box::pin(CollectStreamFuture::awaiting(
                     fut,
@@ -782,6 +754,10 @@ mod tests {
     use crate::local_context::{LocalContext, LocalContextTree, LocalContextUpdate};
     use crate::map::OrderedMap;
     use crate::subscription;
+
+    fn collect(stream: ItemStream) -> ResolveFuture<'static> {
+        collect_with_cancellation(stream, None)
+    }
 
     fn noop_tree() -> LocalContextTree {
         LocalContextTree::Scoped {
@@ -1185,8 +1161,8 @@ mod tests {
             (
                 P::AwaitingStream,
                 E::CancelObserved,
-                P::Cancelled,
-                A::DropAndPend,
+                P::Done,
+                A::ReturnCancelled,
             ),
             (
                 P::AwaitingStream,
@@ -1228,7 +1204,7 @@ mod tests {
             (P::AwaitingStream, E::Drop, P::Done, A::DropResources),
             // Polling (10)
             (P::Polling, E::PollEntered, P::Polling, A::DrainStream),
-            (P::Polling, E::CancelObserved, P::Cancelled, A::DropAndPend),
+            (P::Polling, E::CancelObserved, P::Done, A::ReturnCancelled),
             (P::Polling, E::SetupPending, P::Polling, A::Invalid),
             (P::Polling, E::SetupReadyOk, P::Polling, A::Invalid),
             (P::Polling, E::SetupReadyErr, P::Polling, A::Invalid),
@@ -1237,22 +1213,6 @@ mod tests {
             (P::Polling, E::StreamError, P::Done, A::ReturnErr),
             (P::Polling, E::PanicUnwind, P::Done, A::DisposeOnUnwind),
             (P::Polling, E::Drop, P::Done, A::DropResources),
-            // Cancelled (10)
-            (P::Cancelled, E::PollEntered, P::Cancelled, A::StayPending),
-            (
-                P::Cancelled,
-                E::CancelObserved,
-                P::Cancelled,
-                A::StayPending,
-            ),
-            (P::Cancelled, E::SetupPending, P::Cancelled, A::Invalid),
-            (P::Cancelled, E::SetupReadyOk, P::Cancelled, A::Invalid),
-            (P::Cancelled, E::SetupReadyErr, P::Cancelled, A::Invalid),
-            (P::Cancelled, E::StreamPending, P::Cancelled, A::Invalid),
-            (P::Cancelled, E::StreamExhausted, P::Cancelled, A::Invalid),
-            (P::Cancelled, E::StreamError, P::Cancelled, A::Invalid),
-            (P::Cancelled, E::PanicUnwind, P::Cancelled, A::Invalid),
-            (P::Cancelled, E::Drop, P::Done, A::Noop),
             // Done (10)
             (P::Done, E::PollEntered, P::Done, A::PanicPolledAfterDone),
             (P::Done, E::CancelObserved, P::Done, A::PanicPolledAfterDone),
@@ -1266,7 +1226,7 @@ mod tests {
             (P::Done, E::Drop, P::Done, A::Noop),
         ];
 
-        assert_eq!(expected.len(), 4 * 10);
+        assert_eq!(expected.len(), 3 * 10);
         for &(phase, event, next_phase, action) in expected {
             assert_eq!(
                 collect_transition(phase, event),
@@ -1361,9 +1321,14 @@ mod tests {
         }
     }
 
+    enum WakerCheckPhase {
+        BeforePending,
+        AfterPending,
+    }
+
     struct WakerCheckingStream {
         woke_real_waker: Arc<std::sync::atomic::AtomicBool>,
-        yielded_pending: bool,
+        phase: WakerCheckPhase,
         dropped: Arc<std::sync::atomic::AtomicBool>,
     }
 
@@ -1378,17 +1343,20 @@ mod tests {
         type Item = Result<ResolvedValue, FieldError>;
 
         fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-            if self.yielded_pending {
-                // Confirm the waker invoked during the first poll after async setup was real.
-                assert!(
-                    self.woke_real_waker
-                        .load(std::sync::atomic::Ordering::SeqCst)
-                );
-                Poll::Ready(None)
-            } else {
-                self.yielded_pending = true;
-                cx.waker().wake_by_ref();
-                Poll::Pending
+            match self.phase {
+                WakerCheckPhase::AfterPending => {
+                    // Confirm the waker invoked during the first poll after async setup was real.
+                    assert!(
+                        self.woke_real_waker
+                            .load(std::sync::atomic::Ordering::SeqCst)
+                    );
+                    Poll::Ready(None)
+                }
+                WakerCheckPhase::BeforePending => {
+                    self.phase = WakerCheckPhase::AfterPending;
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
             }
         }
     }
@@ -1414,7 +1382,7 @@ mod tests {
 
         let stream = scoped_item_stream(WakerCheckingStream {
             woke_real_waker: Arc::clone(&woke_real),
-            yielded_pending: false,
+            phase: WakerCheckPhase::BeforePending,
             dropped: Arc::clone(&stream_dropped),
         });
         let setup = HostileSetupFuture {
@@ -1628,21 +1596,23 @@ mod tests {
             item_local_dropped: Arc::clone(&item_local_dropped),
         });
 
-        let mut fut = match collect_with_cancellation(stream, Some(&cancel)) {
-            ResolveFuture::Pending(fut) => fut,
-            ResolveFuture::Ready(_) => panic!("cancelled collect must return Pending"),
-        };
+        let res = collect_with_cancellation(stream, Some(&cancel));
+        assert!(
+            matches!(res, ResolveFuture::Ready(Err(ref err)) if err.message == REQUEST_TIMEOUT_MESSAGE),
+            "cancelled sync collect must return Ready(Err(REQUEST_TIMEOUT)) without allocating a future"
+        );
         assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 1);
         assert!(stream_dropped.load(std::sync::atomic::Ordering::SeqCst));
         assert!(item_local_dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
 
-        // Polling the cancelled future stays Pending and never touches the dropped stream.
+    #[test]
+    fn cooperative_cancellation_while_polling_or_awaiting_setup_drops_and_traps_repoll() {
+        use crate::timeout::CancelGuard;
+
+        // 1. Cancellation latching while Polling drops stream & builder, returns Ready(Err),
+        //    and traps re-polls on Done without touching the stream again.
         let mut cx = Context::from_waker(Waker::noop());
-        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
-        assert!(matches!(fut.as_mut().poll(&mut cx), Poll::Pending));
-        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 1);
-
-        // 2. Cancellation latching while Polling drops stream & builder on next poll.
         let (mut guard2, cancel2) = CancelGuard::new(None);
         let polls2 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let stream_dropped2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1663,7 +1633,10 @@ mod tests {
         };
         let polls_before_cancel = polls2.load(std::sync::atomic::Ordering::SeqCst);
         guard2.cancel();
-        assert!(matches!(fut2.as_mut().poll(&mut cx), Poll::Pending));
+        assert!(matches!(
+            fut2.as_mut().poll(&mut cx),
+            Poll::Ready(Err(ref err)) if err.message == REQUEST_TIMEOUT_MESSAGE
+        ));
         assert_eq!(
             polls2.load(std::sync::atomic::Ordering::SeqCst),
             polls_before_cancel,
@@ -1671,8 +1644,16 @@ mod tests {
         );
         assert!(stream_dropped2.load(std::sync::atomic::Ordering::SeqCst));
         assert!(item_local_dropped2.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = fut2.as_mut().poll(&mut cx);
+            }))
+            .is_err(),
+            "re-polling after cancellation must trap on Done"
+        );
 
-        // 3. Cancellation latching while AwaitingStream drops setup future without polling it.
+        // 3. Cancellation latching while AwaitingStream drops setup future without polling it,
+        //    returns Ready(Err), and traps re-polls on Done.
         let (mut guard3, cancel3) = CancelGuard::new(None);
         let setup_polls3 = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let setup_dropped3 = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -1685,9 +1666,246 @@ mod tests {
             Some(cancel3),
         );
         guard3.cancel();
-        assert!(matches!(Pin::new(&mut fut3).poll(&mut cx), Poll::Pending));
+        assert!(matches!(
+            Pin::new(&mut fut3).poll(&mut cx),
+            Poll::Ready(Err(ref err)) if err.message == REQUEST_TIMEOUT_MESSAGE
+        ));
         assert_eq!(setup_polls3.load(std::sync::atomic::Ordering::SeqCst), 0);
         assert!(setup_dropped3.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = Pin::new(&mut fut3).poll(&mut cx);
+            }))
+            .is_err(),
+            "re-polling after setup cancellation must trap on Done"
+        );
+    }
+
+    /// Setup future that cancels the request while it is being polled.
+    struct CancelDuringSetup {
+        guard: crate::timeout::CancelGuard,
+        steps: std::collections::VecDeque<SetupStep>,
+        _dropped: DropFlag,
+    }
+
+    impl Future for CancelDuringSetup {
+        type Output = Result<ItemStream, FieldError>;
+
+        fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            self.guard.cancel();
+            match self.steps.pop_front() {
+                Some(SetupStep::Pending) => Poll::Pending,
+                Some(SetupStep::Ready(res)) => Poll::Ready(res),
+                Some(SetupStep::Panic(msg)) => panic!("{msg}"),
+                None => panic!("setup future polled past end"),
+            }
+        }
+    }
+
+    #[test]
+    fn cancellation_during_setup_poll_drops_setup_and_unpolled_stream() {
+        use crate::timeout::CancelGuard;
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // Setup returns Pending: the setup future drops in the same poll and resolves Err.
+        let (guard, cancel) = CancelGuard::new(None);
+        let setup_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut fut = CollectStreamFuture::awaiting(
+            Box::pin(CancelDuringSetup {
+                guard,
+                steps: std::collections::VecDeque::from([SetupStep::Pending]),
+                _dropped: DropFlag(Arc::clone(&setup_dropped)),
+            }),
+            Some(cancel),
+        );
+        assert!(matches!(
+            Pin::new(&mut fut).poll(&mut cx),
+            Poll::Ready(Err(ref err)) if err.message == REQUEST_TIMEOUT_MESSAGE
+        ));
+        assert!(matches!(fut.state, CollectState::Done));
+        assert!(setup_dropped.load(std::sync::atomic::Ordering::SeqCst));
+
+        // Setup returns a stream: it drops without ever being polled and resolves Err.
+        let (guard, cancel) = CancelGuard::new(None);
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let setup_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stream_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stream = scoped_item_stream(HostileStream {
+            steps: std::collections::VecDeque::from([HostileStep::End]),
+            polls: Arc::clone(&polls),
+            dropped: Arc::clone(&stream_dropped),
+        });
+        let mut fut = CollectStreamFuture::awaiting(
+            Box::pin(CancelDuringSetup {
+                guard,
+                steps: std::collections::VecDeque::from([SetupStep::Ready(Ok(stream))]),
+                _dropped: DropFlag(Arc::clone(&setup_dropped)),
+            }),
+            Some(cancel),
+        );
+        assert!(matches!(
+            Pin::new(&mut fut).poll(&mut cx),
+            Poll::Ready(Err(ref err)) if err.message == REQUEST_TIMEOUT_MESSAGE
+        ));
+        assert!(matches!(fut.state, CollectState::Done));
+        assert!(setup_dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(stream_dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn cancellation_during_pending_stream_poll_drops_stream_and_builder() {
+        /// Yields one item, then pends once, then cancels while pending.
+        struct CancelWhilePending {
+            guard: crate::timeout::CancelGuard,
+            steps: std::collections::VecDeque<HostileStep>,
+            _dropped: DropFlag,
+        }
+
+        impl Stream for CancelWhilePending {
+            type Item = Result<ResolvedValue, FieldError>;
+
+            fn poll_next(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Self::Item>> {
+                match self.steps.pop_front() {
+                    Some(HostileStep::Item(res)) => Poll::Ready(Some(res)),
+                    Some(HostileStep::Pending) => Poll::Pending,
+                    Some(HostileStep::Panic(msg)) => panic!("{msg}"),
+                    Some(HostileStep::End) | None => {
+                        self.guard.cancel();
+                        Poll::Pending
+                    }
+                }
+            }
+        }
+
+        let (guard, cancel) = crate::timeout::CancelGuard::new(None);
+        let stream_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let item_local_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stream = scoped_item_stream(CancelWhilePending {
+            guard,
+            steps: std::collections::VecDeque::from([
+                HostileStep::Item(Ok(ResolvedValue::new(Value::Int(1))
+                    .with_local(DropFlag(Arc::clone(&item_local_dropped))))),
+                HostileStep::Pending,
+                HostileStep::End,
+            ]),
+            _dropped: DropFlag(Arc::clone(&stream_dropped)),
+        });
+        let mut fut = match collect_with_cancellation(stream, Some(&cancel)) {
+            ResolveFuture::Pending(fut) => fut,
+            ResolveFuture::Ready(_) => panic!("expected Pending"),
+        };
+        assert!(!stream_dropped.load(std::sync::atomic::Ordering::SeqCst));
+
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            fut.as_mut().poll(&mut cx),
+            Poll::Ready(Err(ref err)) if err.message == REQUEST_TIMEOUT_MESSAGE
+        ));
+        assert!(stream_dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(item_local_dropped.load(std::sync::atomic::Ordering::SeqCst));
+    }
+
+    #[test]
+    fn nested_execute_with_inherited_cancellation_does_not_hang() {
+        use crate::timeout::CancelGuard;
+        use crate::{ExecutionRequest, SchemaBuilder, execute};
+
+        struct CancelOnItemOne {
+            guard_slot: Arc<std::sync::Mutex<Option<CancelGuard>>>,
+            polls: Arc<std::sync::atomic::AtomicUsize>,
+            dropped: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl Drop for CancelOnItemOne {
+            fn drop(&mut self) {
+                self.dropped
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+            }
+        }
+
+        impl Stream for CancelOnItemOne {
+            type Item = Result<ResolvedValue, FieldError>;
+
+            fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+                let n = self.polls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if let Some(mut g) = self.guard_slot.lock().unwrap().take() {
+                    g.cancel();
+                }
+                assert!(n < 5, "stream must stop immediately after cancel");
+                Poll::Ready(Some(Ok(ResolvedValue::new(Value::Int(
+                    i64::try_from(n).expect("small index"),
+                )))))
+            }
+        }
+
+        let (guard, cancel) = CancelGuard::new(None);
+        let guard_slot = Arc::new(std::sync::Mutex::new(Some(guard)));
+        let stream_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+
+        let guard_for_resolver = Arc::clone(&guard_slot);
+        let polls_for_resolver = Arc::clone(&polls);
+        let dropped_for_resolver = Arc::clone(&stream_dropped);
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { items: [Int!]! }")
+            .sync_list_stream("Query", "items", move |_| {
+                Ok(scoped_item_stream(CancelOnItemOne {
+                    guard_slot: Arc::clone(&guard_for_resolver),
+                    polls: Arc::clone(&polls_for_resolver),
+                    dropped: Arc::clone(&dropped_for_resolver),
+                }))
+            })
+            .build()
+            .unwrap();
+
+        // Nested `execute` receives `Cancellation` in `.data(...)` with NO
+        // enclosing `TimeoutFuture`: it must return REQUEST_TIMEOUT immediately
+        // instead of hanging in `Poll::Pending`.
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("runtime");
+        let resp = rt.block_on(execute(
+            &schema,
+            ExecutionRequest::new("{ items }").data(cancel),
+        ));
+        assert!(resp.data.is_none());
+        assert_eq!(resp.errors.len(), 1);
+        assert_eq!(resp.errors[0].message, REQUEST_TIMEOUT_MESSAGE);
+        assert!(stream_dropped.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(polls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn unbounded_size_hint_is_not_reserved_up_front() {
+        fn endless_until_error() -> ItemStream {
+            // The lower `size_hint` bound of this iterator is `usize::MAX`.
+            item_stream(subscription::iter((0i64..).map(|i| {
+                if i < 3 {
+                    Ok(Value::Int(i))
+                } else {
+                    Err(FieldError::new("stop"))
+                }
+            })))
+        }
+
+        assert!(matches!(
+            collect(endless_until_error()),
+            ResolveFuture::Ready(Err(_))
+        ));
+
+        let mut fut = CollectStreamFuture::awaiting(
+            Box::pin(std::future::ready(Ok(endless_until_error()))),
+            None,
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+        assert!(matches!(
+            Pin::new(&mut fut).poll(&mut cx),
+            Poll::Ready(Err(_))
+        ));
     }
 
     #[test]

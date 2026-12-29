@@ -676,27 +676,31 @@ This directory holds TLA+ specifications for the explicit state machines in
   `CollectStreamFuture`, `collect_with_cancellation`, and `drain_ready`
   (`CollectPhase`, `CollectEvent`, `CollectAction`, `collect_transition`,
   `CollectState`, `DrainOutcome` in `src/incremental/list_stream.rs`).
-  `CollectTransition(p, ev)` is the exact 40-pair transition table of
+  `CollectTransition(p, ev)` is the exact 30-pair transition table of
   `collect_transition`, pinned by
   `incremental::list_stream::tests::collect_transition_agrees_with_spec_on_every_pair`.
-  `CollectState::{AwaitingStream, Polling, Cancelled, Done}` replaces the
-  hand-rolled `std::future::poll_fn` closure (and the double-boxed `async move`
-  around `ListStreamFuture::Pending`), advancing via
+  `CollectState::{AwaitingStream, Polling, Done}` replaces the hand-rolled
+  `std::future::poll_fn` closure (and the double-boxed `async move` around
+  `ListStreamFuture::Pending`), advancing via
   `std::mem::replace(&mut self.state, CollectState::Done)` so `setup_fut`,
   `ItemStream`, and `ResolvedListBuilder` drop immediately on `Ready(Ok)`,
-  `Ready(Err)`, cooperative `Cancellation`, panic unwind, and `Drop`, while
+  `Ready(Err)`, cooperative `Cancellation` (which resolves to a
+  `REQUEST_TIMEOUT` field error in `Done`, avoiding hangs in nested executions
+  without an enclosing `TimeoutFuture`), panic unwind, and `Drop`, while
   keeping zero future heap allocation on the sync fast path
   (`ResolveFuture::Ready`). It checks transition validity
   (`NoInvalidTransition`), phase/resource ownership alignment
-  (`PhaseMatchesResources`), immediate drop on `Ready(Ok/Err)`
+  (`PhaseMatchesResources`), immediate drop on `Ready(Ok/Err)` and cancellation
   (`StreamDroppedOnReady`, `BuilderClearedOnErr`), unwind and cancellation
   cleanup (`ResourcesDroppedOnPanic`, `ResourcesDroppedOnCancel`,
   `ResourcesDroppedOnDrop`), absence of dead-stream/dead-setup re-polls
   (`NeverRepollDeadResource`), cooperative cancellation
   (`NoPollAfterCancelled`), exact delivered item count (`ExactItemCountOnOk`),
-  and terminal monotonicity (`DoneIsTerminal`). 251 distinct states (depth 6)
-  with `MaxItems = 2`, `MaxRepolls = 1` (also checked at `MaxItems = 3`: 323
-  distinct states, depth 6), all 14 probes reached. Regression tests live in
+  outcomes that match what the stream did (`OutcomeMatchesStream`), `Done` after
+  every completion, cancellation, unwind, and drop (`TerminalIsDone`), and
+  terminal monotonicity (`DoneIsTerminal`). 253 distinct states (depth 6)
+  with `MaxItems = 2`, `MaxRepolls = 1` (also checked at `MaxItems = 3`: 327
+  distinct states, depth 6), all 15 probes reached. Regression tests live in
   `incremental::list_stream::tests`.
 
 Historical pre-refactor models are preserved in git history.
@@ -1110,9 +1114,8 @@ code or in the model.
   `DataLoader` wave batching, error paths, and `TimeoutFuture` cancellation
   races are covered by `tests/incremental/stream_items_states.rs`.
 - `CollectListStream.tla` bounds the collected list to `MaxItems = 2` (also
-  checked at `MaxItems = 3`, 323 distinct states) and `MaxRepolls = 1`, and
-  relies on `Timeout.tla` / `StreamTimeout.tla` for the outer timeout
-  combinator abort when `CollectState::Cancelled` yields `Poll::Pending`;
-  `ResolvedListBuilder` canonicality and real waker propagation across async
-  setup and multi-pending polls are covered by
+  checked at `MaxItems = 3`, 327 distinct states) and `MaxRepolls = 1`;
+  `ResolvedListBuilder` canonicality, `size_hint` reservation capping, real
+  waker propagation across async setup and multi-pending polls, and nested
+  `execute` cancellation without an enclosing `TimeoutFuture` are covered by
   `incremental::list_stream::tests`.

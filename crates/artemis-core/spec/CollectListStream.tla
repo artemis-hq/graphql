@@ -3,7 +3,7 @@
 \* machine in `crates/artemis-core/src/incremental/list_stream.rs`.
 \*
 \* `CollectTransition(p, ev)` mirrors `collect_transition` row-for-row across
-\* all 40 `(CollectPhase, CollectEvent)` pairs, pinned by
+\* all 30 `(CollectPhase, CollectEvent)` pairs, pinned by
 \* `incremental::list_stream::tests::collect_transition_agrees_with_spec_on_every_pair`.
 EXTENDS Naturals
 
@@ -11,11 +11,11 @@ MaxItems == 2
 MaxRepolls == 1
 
 \* ---------------------------------------------------------------------------
-\* Pure transition table (4 phases x 10 events = 40 pairs).
+\* Pure transition table (3 phases x 10 events = 30 pairs).
 
 CollectTransition(p, ev) ==
     CASE p = "AwaitingStream" /\ ev = "PollEntered"     -> [ph |-> "AwaitingStream", act |-> "PollSetup"]
-      [] p = "AwaitingStream" /\ ev = "CancelObserved"  -> [ph |-> "Cancelled",      act |-> "DropAndPend"]
+      [] p = "AwaitingStream" /\ ev = "CancelObserved"  -> [ph |-> "Done",           act |-> "ReturnCancelled"]
       [] p = "AwaitingStream" /\ ev = "SetupPending"    -> [ph |-> "AwaitingStream", act |-> "RestoreAndPend"]
       [] p = "AwaitingStream" /\ ev = "SetupReadyOk"    -> [ph |-> "Polling",        act |-> "DrainStream"]
       [] p = "AwaitingStream" /\ ev = "SetupReadyErr"   -> [ph |-> "Done",           act |-> "ReturnErr"]
@@ -25,7 +25,7 @@ CollectTransition(p, ev) ==
       [] p = "AwaitingStream" /\ ev = "Drop"            -> [ph |-> "Done",           act |-> "DropResources"]
 
       [] p = "Polling" /\ ev = "PollEntered"            -> [ph |-> "Polling",        act |-> "DrainStream"]
-      [] p = "Polling" /\ ev = "CancelObserved"         -> [ph |-> "Cancelled",      act |-> "DropAndPend"]
+      [] p = "Polling" /\ ev = "CancelObserved"         -> [ph |-> "Done",           act |-> "ReturnCancelled"]
       [] p = "Polling" /\ ev \in {"SetupPending", "SetupReadyOk", "SetupReadyErr"}
                                                         -> [ph |-> "Polling",        act |-> "Invalid"]
       [] p = "Polling" /\ ev = "StreamPending"          -> [ph |-> "Polling",        act |-> "RestoreAndPend"]
@@ -33,13 +33,6 @@ CollectTransition(p, ev) ==
       [] p = "Polling" /\ ev = "StreamError"            -> [ph |-> "Done",           act |-> "ReturnErr"]
       [] p = "Polling" /\ ev = "PanicUnwind"            -> [ph |-> "Done",           act |-> "DisposeOnUnwind"]
       [] p = "Polling" /\ ev = "Drop"                   -> [ph |-> "Done",           act |-> "DropResources"]
-
-      [] p = "Cancelled" /\ ev \in {"PollEntered", "CancelObserved"}
-                                                        -> [ph |-> "Cancelled",      act |-> "StayPending"]
-      [] p = "Cancelled" /\ ev \in {"SetupPending", "SetupReadyOk", "SetupReadyErr",
-                                    "StreamPending", "StreamExhausted", "StreamError", "PanicUnwind"}
-                                                        -> [ph |-> "Cancelled",      act |-> "Invalid"]
-      [] p = "Cancelled" /\ ev = "Drop"                 -> [ph |-> "Done",           act |-> "Noop"]
 
       [] p = "Done" /\ ev \in {"PollEntered", "CancelObserved"}
                                                         -> [ph |-> "Done",           act |-> "PanicPolledAfterDone"]
@@ -49,10 +42,25 @@ CollectTransition(p, ev) ==
       [] p = "Done" /\ ev = "Drop"                      -> [ph |-> "Done",           act |-> "Noop"]
       [] OTHER -> [ph |-> "invalid", act |-> "Invalid"]
 
+\* Actions that release every owned `setup_fut`, `stream`, and `builder`. Poll and
+\* drop effects below derive from the prescribed action, so a wrong row in
+\* `CollectTransition` violates an invariant or loses a probe.
+Releases(act) ==
+    act \in {"ReturnOk", "ReturnErr", "ReturnCancelled", "DisposeOnUnwind", "DropResources"}
+
+\* Outcome the caller observes after `act`.
+OutcomeAfter(act, old) ==
+    CASE act = "ReturnOk"        -> "Ok"
+      [] act = "ReturnErr"       -> "Err"
+      [] act = "ReturnCancelled" -> "Cancelled"
+      [] act = "DisposeOnUnwind" -> "Panicked"
+      [] act = "RestoreAndPend"  -> "Running"
+      [] OTHER                   -> old
+
 VARIABLES
     entry,             \* "SyncReady" | "SyncErr" | "AsyncSetup"
     futKind,           \* "Init" | "ReadyOk" | "ReadyErr" | "PendingFuture" | "Dropped"
-    phase,             \* "None" | "AwaitingStream" | "Polling" | "Cancelled" | "Done"
+    phase,             \* "None" | "AwaitingStream" | "Polling" | "Done"
     setupAlive,        \* BoxFuture<Result<ItemStream, FieldError>> owned
     streamAlive,       \* ItemStream owned
     streamState,       \* "None" | "Active" | "Exhausted" | "Errored" | "Panicked" | "Cancelled"
@@ -66,7 +74,7 @@ VARIABLES
     polledAfterCancel, \* setup_fut.poll or ItemStream::poll_next invoked when cancelled = TRUE
     repollTrapped,     \* hostile re-poll in Done hit PanicPolledAfterDone
     invalidTransition, \* CollectTransition ever returned Invalid
-    repollCount        \* model-only bound on hostile re-polls in Done / Cancelled
+    repollCount        \* model-only bound on hostile re-polls in Done
 
 vars == <<
     entry, futKind, phase, setupAlive, streamAlive, streamState, builderItems,
@@ -77,7 +85,7 @@ vars == <<
 TypeOK ==
     /\ entry \in {"SyncReady", "SyncErr", "AsyncSetup"}
     /\ futKind \in {"Init", "ReadyOk", "ReadyErr", "PendingFuture", "Dropped"}
-    /\ phase \in {"None", "AwaitingStream", "Polling", "Cancelled", "Done"}
+    /\ phase \in {"None", "AwaitingStream", "Polling", "Done"}
     /\ setupAlive \in BOOLEAN
     /\ streamAlive \in BOOLEAN
     /\ streamState \in {"None", "Active", "Exhausted", "Errored", "Panicked", "Cancelled"}
@@ -125,15 +133,14 @@ CancelLatch ==
 \* CollectListStream::resolve entry transitions
 \* ===========================================================================
 
-\* Already cancelled before calling `resolve_stream(ctx)`: returns `Cancelled`
-\* future without invoking user resolver or stream.
+\* Already cancelled before calling `resolve_stream(ctx)`: returns `Ready(Err(REQUEST_TIMEOUT))`
+\* with zero heap allocation and without invoking user resolver or stream.
 ResolveAlreadyCancelled ==
     /\ futKind = "Init"
     /\ cancelled
-    /\ futKind' = "PendingFuture"
-    /\ phase' = "Cancelled"
+    /\ futKind' = "ReadyErr"
     /\ outcome' = "Cancelled"
-    /\ UNCHANGED <<entry, setupAlive, streamAlive, streamState, builderItems,
+    /\ UNCHANGED <<entry, phase, setupAlive, streamAlive, streamState, builderItems,
                    produced, delivered, cancelled, polledDeadStream, polledDeadSetup,
                    polledAfterCancel, repollTrapped, invalidTransition, repollCount>>
 
@@ -183,21 +190,20 @@ ResolveSyncDrainErr ==
                    polledDeadSetup, repollTrapped, invalidTransition, repollCount>>
 
 \* Cooperative cancellation latches mid-sync-drain (or right after `Pending`):
-\* `stream` and `builder` are dropped immediately and `CollectState::Cancelled` is returned.
+\* `stream` and `builder` are dropped immediately and `ResolveFuture::Ready(Err)` is returned (zero box).
 ResolveSyncDrainCancelled ==
     /\ futKind = "Init"
     /\ ~cancelled
     /\ entry = "SyncReady"
     /\ \E n \in 0..MaxItems :
-        /\ futKind' = "PendingFuture"
-        /\ phase' = "Cancelled"
+        /\ futKind' = "ReadyErr"
         /\ streamAlive' = FALSE
         /\ streamState' = "Cancelled"
         /\ builderItems' = 0
         /\ produced' = n
         /\ outcome' = "Cancelled"
         /\ cancelled' = TRUE
-    /\ UNCHANGED <<entry, setupAlive, delivered, polledDeadStream, polledDeadSetup,
+    /\ UNCHANGED <<entry, phase, setupAlive, delivered, polledDeadStream, polledDeadSetup,
                    polledAfterCancel, repollTrapped, invalidTransition, repollCount>>
 
 \* Initial sync `drain_ready` returns `Pending` -> boxes `CollectStreamFuture::polling`.
@@ -218,7 +224,7 @@ ResolveSyncDrainPending ==
                    repollTrapped, invalidTransition, repollCount>>
 
 \* `resolve_stream(ctx)` returns `ListStreamFuture::Pending(fut)` -> single box
-\* `CollectStreamFuture::awaiting` (or immediate `Cancelled` if cancellation latched
+\* `CollectStreamFuture::awaiting` (or immediate `Ready(Err)` if cancellation latched
 \* during `resolve_stream(ctx)`).
 ResolveAsyncSetup ==
     /\ futKind = "Init"
@@ -226,8 +232,8 @@ ResolveAsyncSetup ==
     /\ entry = "AsyncSetup"
     /\ \E cancelDuringResolve \in BOOLEAN :
         IF cancelDuringResolve
-        THEN /\ futKind' = "PendingFuture"
-             /\ phase' = "Cancelled"
+        THEN /\ futKind' = "ReadyErr"
+             /\ phase' = "None"
              /\ setupAlive' = FALSE
              /\ outcome' = "Cancelled"
              /\ cancelled' = TRUE
@@ -252,9 +258,9 @@ PollSetupCancelledOnEntry ==
     /\ LET r == CollectTransition(phase, "CancelObserved")
        IN /\ phase' = r.ph
           /\ invalidTransition' = (invalidTransition \/ r.act = "Invalid")
-          /\ setupAlive' = IF r.act = "DropAndPend" THEN FALSE ELSE setupAlive
+          /\ setupAlive' = (setupAlive /\ ~Releases(r.act))
           /\ polledAfterCancel' = (polledAfterCancel \/ r.act = "PollSetup")
-          /\ outcome' = IF r.act = "DropAndPend" THEN "Cancelled" ELSE outcome
+          /\ outcome' = OutcomeAfter(r.act, outcome)
     /\ UNCHANGED <<entry, futKind, streamAlive, streamState, builderItems, produced,
                    delivered, cancelled, polledDeadStream, polledDeadSetup,
                    repollTrapped, repollCount>>
@@ -269,13 +275,14 @@ PollSetupPending ==
         LET r0 == CollectTransition(phase, "PollEntered")
             ev == IF cancelDuringPoll THEN "CancelObserved" ELSE "SetupPending"
             r1 == CollectTransition(r0.ph, ev)
-        IN /\ phase' = r1.ph
+        IN /\ r0.act = "PollSetup"
+           /\ phase' = r1.ph
            /\ invalidTransition' = (invalidTransition \/ r0.act = "Invalid" \/ r1.act = "Invalid")
            /\ polledDeadSetup' = (polledDeadSetup \/ (r0.act = "PollSetup" /\ ~setupAlive))
            /\ polledAfterCancel' = (polledAfterCancel \/ (r0.act = "PollSetup" /\ cancelled))
            /\ cancelled' = cancelDuringPoll
-           /\ setupAlive' = IF r1.act = "DropAndPend" THEN FALSE ELSE TRUE
-           /\ outcome' = IF r1.act = "DropAndPend" THEN "Cancelled" ELSE "Running"
+           /\ setupAlive' = (setupAlive /\ ~Releases(r1.act))
+           /\ outcome' = OutcomeAfter(r1.act, outcome)
            /\ UNCHANGED <<entry, futKind, streamAlive, streamState, builderItems, produced,
                           delivered, polledDeadStream, repollTrapped, repollCount>>
 
@@ -286,12 +293,13 @@ PollSetupReadyErr ==
     /\ ~cancelled
     /\ LET r0 == CollectTransition(phase, "PollEntered")
            r1 == CollectTransition(r0.ph, "SetupReadyErr")
-       IN /\ phase' = r1.ph
+       IN /\ r0.act = "PollSetup"
+          /\ phase' = r1.ph
           /\ invalidTransition' = (invalidTransition \/ r0.act = "Invalid" \/ r1.act = "Invalid")
           /\ polledDeadSetup' = (polledDeadSetup \/ (r0.act = "PollSetup" /\ ~setupAlive))
           /\ polledAfterCancel' = (polledAfterCancel \/ (r0.act = "PollSetup" /\ cancelled))
-          /\ setupAlive' = FALSE
-          /\ outcome' = "Err"
+          /\ setupAlive' = (setupAlive /\ ~Releases(r1.act))
+          /\ outcome' = OutcomeAfter(r1.act, outcome)
     /\ UNCHANGED <<entry, futKind, streamAlive, streamState, builderItems, produced,
                    delivered, cancelled, polledDeadStream, repollTrapped, repollCount>>
 
@@ -303,12 +311,13 @@ PollSetupPanic ==
     /\ ~cancelled
     /\ LET r0 == CollectTransition(phase, "PollEntered")
            r1 == CollectTransition(r0.ph, "PanicUnwind")
-       IN /\ phase' = r1.ph
+       IN /\ r0.act = "PollSetup"
+          /\ phase' = r1.ph
           /\ invalidTransition' = (invalidTransition \/ r0.act = "Invalid" \/ r1.act = "Invalid")
           /\ polledDeadSetup' = (polledDeadSetup \/ (r0.act = "PollSetup" /\ ~setupAlive))
           /\ polledAfterCancel' = (polledAfterCancel \/ (r0.act = "PollSetup" /\ cancelled))
-          /\ setupAlive' = FALSE
-          /\ outcome' = "Panicked"
+          /\ setupAlive' = (setupAlive /\ ~Releases(r1.act))
+          /\ outcome' = OutcomeAfter(r1.act, outcome)
     /\ UNCHANGED <<entry, futKind, streamAlive, streamState, builderItems, produced,
                    delivered, cancelled, polledDeadStream, repollTrapped, repollCount>>
 
@@ -329,27 +338,24 @@ PollSetupReadyOkAndDrain ==
                      [] drainRes = "Cancelled" -> "CancelObserved"
                      [] drainRes = "Panic"     -> "PanicUnwind"
             r2 == CollectTransition(r1.ph, ev2)
-        IN /\ phase' = r2.ph
+        IN /\ r0.act = "PollSetup"
+           /\ phase' = r2.ph
            /\ invalidTransition' = (invalidTransition \/ r0.act = "Invalid"
                                                       \/ r1.act = "Invalid"
                                                       \/ r2.act = "Invalid")
            /\ polledDeadSetup' = (polledDeadSetup \/ (r0.act = "PollSetup" /\ ~setupAlive))
            /\ polledAfterCancel' = (polledAfterCancel \/ (r0.act = "PollSetup" /\ cancelled))
-           /\ setupAlive' = FALSE
-           /\ streamAlive' = (r2.act = "RestoreAndPend")
+           /\ setupAlive' = (r1.act /= "DrainStream")
+           /\ streamAlive' = (r1.act = "DrainStream" /\ ~Releases(r2.act))
            /\ streamState' = CASE drainRes = "Exhausted" -> "Exhausted"
                                [] drainRes = "Error"     -> "Errored"
                                [] drainRes = "Pending"   -> "Active"
                                [] drainRes = "Cancelled" -> "Cancelled"
                                [] drainRes = "Panic"     -> "Panicked"
            /\ produced' = n
-           /\ builderItems' = IF r2.act = "RestoreAndPend" THEN n ELSE 0
+           /\ builderItems' = IF r1.act = "DrainStream" /\ ~Releases(r2.act) THEN n ELSE 0
            /\ delivered' = IF r2.act = "ReturnOk" THEN n ELSE delivered
-           /\ outcome' = CASE drainRes = "Exhausted" -> "Ok"
-                           [] drainRes = "Error"     -> "Err"
-                           [] drainRes = "Pending"   -> "Running"
-                           [] drainRes = "Cancelled" -> "Cancelled"
-                           [] drainRes = "Panic"     -> "Panicked"
+           /\ outcome' = OutcomeAfter(r2.act, outcome)
            /\ cancelled' = IF drainRes = "Cancelled" THEN TRUE ELSE cancelled
            /\ UNCHANGED <<entry, futKind, polledDeadStream, repollTrapped, repollCount>>
 
@@ -366,10 +372,10 @@ PollDrainCancelledOnEntry ==
        IN /\ phase' = r.ph
           /\ invalidTransition' = (invalidTransition \/ r.act = "Invalid")
           /\ polledAfterCancel' = (polledAfterCancel \/ r.act = "DrainStream")
-          /\ streamAlive' = IF r.act = "DropAndPend" THEN FALSE ELSE streamAlive
-          /\ streamState' = IF r.act = "DropAndPend" THEN "Cancelled" ELSE streamState
-          /\ builderItems' = IF r.act = "DropAndPend" THEN 0 ELSE builderItems
-          /\ outcome' = IF r.act = "DropAndPend" THEN "Cancelled" ELSE outcome
+          /\ streamAlive' = (streamAlive /\ ~Releases(r.act))
+          /\ streamState' = IF Releases(r.act) THEN "Cancelled" ELSE streamState
+          /\ builderItems' = IF Releases(r.act) THEN 0 ELSE builderItems
+          /\ outcome' = OutcomeAfter(r.act, outcome)
     /\ UNCHANGED <<entry, futKind, setupAlive, produced, delivered, cancelled,
                    polledDeadStream, polledDeadSetup, repollTrapped, repollCount>>
 
@@ -384,16 +390,17 @@ PollDrainPending ==
         /\ LET r0 == CollectTransition(phase, "PollEntered")
                ev == IF cancelDuringPoll THEN "CancelObserved" ELSE "StreamPending"
                r1 == CollectTransition(r0.ph, ev)
-           IN /\ phase' = r1.ph
+           IN /\ r0.act = "DrainStream"
+              /\ phase' = r1.ph
               /\ invalidTransition' = (invalidTransition \/ r0.act = "Invalid" \/ r1.act = "Invalid")
               /\ polledDeadStream' = (polledDeadStream \/ (r0.act = "DrainStream" /\ (~streamAlive \/ streamState /= "Active")))
               /\ polledAfterCancel' = (polledAfterCancel \/ (r0.act = "DrainStream" /\ cancelled))
               /\ produced' = produced + delta
               /\ cancelled' = cancelDuringPoll
-              /\ streamAlive' = (r1.act = "RestoreAndPend")
-              /\ streamState' = IF r1.act = "DropAndPend" THEN "Cancelled" ELSE "Active"
-              /\ builderItems' = IF r1.act = "RestoreAndPend" THEN builderItems + delta ELSE 0
-              /\ outcome' = IF r1.act = "DropAndPend" THEN "Cancelled" ELSE "Running"
+              /\ streamAlive' = (streamAlive /\ ~Releases(r1.act))
+              /\ streamState' = IF Releases(r1.act) THEN "Cancelled" ELSE "Active"
+              /\ builderItems' = IF Releases(r1.act) THEN 0 ELSE builderItems + delta
+              /\ outcome' = OutcomeAfter(r1.act, outcome)
               /\ UNCHANGED <<entry, futKind, setupAlive, delivered, polledDeadSetup,
                              repollTrapped, repollCount>>
 
@@ -407,16 +414,17 @@ PollDrainExhausted ==
         /\ produced + delta <= MaxItems
         /\ LET r0 == CollectTransition(phase, "PollEntered")
                r1 == CollectTransition(r0.ph, "StreamExhausted")
-           IN /\ phase' = r1.ph
+           IN /\ r0.act = "DrainStream"
+              /\ phase' = r1.ph
               /\ invalidTransition' = (invalidTransition \/ r0.act = "Invalid" \/ r1.act = "Invalid")
               /\ polledDeadStream' = (polledDeadStream \/ (r0.act = "DrainStream" /\ (~streamAlive \/ streamState /= "Active")))
               /\ polledAfterCancel' = (polledAfterCancel \/ (r0.act = "DrainStream" /\ cancelled))
               /\ produced' = produced + delta
-              /\ streamAlive' = FALSE
+              /\ streamAlive' = (streamAlive /\ ~Releases(r1.act))
               /\ streamState' = "Exhausted"
-              /\ delivered' = builderItems + delta
-              /\ builderItems' = 0
-              /\ outcome' = "Ok"
+              /\ delivered' = IF r1.act = "ReturnOk" THEN builderItems + delta ELSE delivered
+              /\ builderItems' = IF Releases(r1.act) THEN 0 ELSE builderItems + delta
+              /\ outcome' = OutcomeAfter(r1.act, outcome)
               /\ UNCHANGED <<entry, futKind, setupAlive, cancelled, polledDeadSetup,
                              repollTrapped, repollCount>>
 
@@ -427,14 +435,15 @@ PollDrainError ==
     /\ ~cancelled
     /\ LET r0 == CollectTransition(phase, "PollEntered")
            r1 == CollectTransition(r0.ph, "StreamError")
-       IN /\ phase' = r1.ph
+       IN /\ r0.act = "DrainStream"
+          /\ phase' = r1.ph
           /\ invalidTransition' = (invalidTransition \/ r0.act = "Invalid" \/ r1.act = "Invalid")
           /\ polledDeadStream' = (polledDeadStream \/ (r0.act = "DrainStream" /\ (~streamAlive \/ streamState /= "Active")))
           /\ polledAfterCancel' = (polledAfterCancel \/ (r0.act = "DrainStream" /\ cancelled))
-          /\ streamAlive' = FALSE
+          /\ streamAlive' = (streamAlive /\ ~Releases(r1.act))
           /\ streamState' = "Errored"
-          /\ builderItems' = 0
-          /\ outcome' = "Err"
+          /\ builderItems' = IF Releases(r1.act) THEN 0 ELSE builderItems
+          /\ outcome' = OutcomeAfter(r1.act, outcome)
     /\ UNCHANGED <<entry, futKind, setupAlive, produced, delivered, cancelled,
                    polledDeadSetup, repollTrapped, repollCount>>
 
@@ -446,37 +455,23 @@ PollDrainPanic ==
     /\ ~cancelled
     /\ LET r0 == CollectTransition(phase, "PollEntered")
            r1 == CollectTransition(r0.ph, "PanicUnwind")
-       IN /\ phase' = r1.ph
+       IN /\ r0.act = "DrainStream"
+          /\ phase' = r1.ph
           /\ invalidTransition' = (invalidTransition \/ r0.act = "Invalid" \/ r1.act = "Invalid")
           /\ polledDeadStream' = (polledDeadStream \/ (r0.act = "DrainStream" /\ (~streamAlive \/ streamState /= "Active")))
           /\ polledAfterCancel' = (polledAfterCancel \/ (r0.act = "DrainStream" /\ cancelled))
-          /\ streamAlive' = FALSE
+          /\ streamAlive' = (streamAlive /\ ~Releases(r1.act))
           /\ streamState' = "Panicked"
-          /\ builderItems' = 0
-          /\ outcome' = "Panicked"
+          /\ builderItems' = IF Releases(r1.act) THEN 0 ELSE builderItems
+          /\ outcome' = OutcomeAfter(r1.act, outcome)
     /\ UNCHANGED <<entry, futKind, setupAlive, produced, delivered, cancelled,
                    polledDeadSetup, repollTrapped, repollCount>>
 
 \* ===========================================================================
-\* Re-polls in Cancelled & Done, plus Drop
+\* Re-polls in Done, plus Drop
 \* ===========================================================================
 
-\* Polling again in `Cancelled` stays `Cancelled`, touches no user resource.
-RepollCancelled ==
-    /\ futKind = "PendingFuture"
-    /\ phase = "Cancelled"
-    /\ repollCount < MaxRepolls
-    /\ LET ev == IF cancelled THEN "CancelObserved" ELSE "PollEntered"
-           r == CollectTransition(phase, ev)
-       IN /\ phase' = r.ph
-          /\ invalidTransition' = (invalidTransition \/ r.act = "Invalid")
-          /\ polledDeadSetup' = (polledDeadSetup \/ r.act = "PollSetup")
-          /\ polledDeadStream' = (polledDeadStream \/ r.act = "DrainStream")
-          /\ repollCount' = repollCount + 1
-    /\ UNCHANGED <<entry, futKind, setupAlive, streamAlive, streamState, builderItems,
-                   produced, delivered, outcome, cancelled, polledAfterCancel, repollTrapped>>
-
-\* Hostile caller re-polls after `Done` (after `Ok`, `Err`, or caught `Panicked`):
+\* Hostile caller re-polls after `Done` (after `Ok`, `Err`, `Cancelled`, or caught `Panicked`):
 \* hits `PanicPolledAfterDone` without touching any user setup future or stream!
 HostileRepollDone ==
     /\ futKind = "PendingFuture"
@@ -501,11 +496,11 @@ DropFuture ==
        THEN LET r == CollectTransition(phase, "Drop")
             IN /\ phase' = r.ph
                /\ invalidTransition' = (invalidTransition \/ r.act = "Invalid")
-       ELSE UNCHANGED <<phase, invalidTransition>>
+               /\ setupAlive' = (setupAlive /\ ~Releases(r.act))
+               /\ streamAlive' = (streamAlive /\ ~Releases(r.act))
+               /\ builderItems' = IF Releases(r.act) THEN 0 ELSE builderItems
+       ELSE UNCHANGED <<phase, invalidTransition, setupAlive, streamAlive, builderItems>>
     /\ futKind' = "Dropped"
-    /\ setupAlive' = FALSE
-    /\ streamAlive' = FALSE
-    /\ builderItems' = 0
     /\ outcome' = "Dropped"
     /\ UNCHANGED <<entry, streamState, produced, delivered, cancelled,
                    polledDeadStream, polledDeadSetup, polledAfterCancel,
@@ -534,7 +529,6 @@ Next ==
     \/ PollDrainExhausted
     \/ PollDrainError
     \/ PollDrainPanic
-    \/ RepollCancelled
     \/ HostileRepollDone
     \/ DropFuture
     \/ Terminated
@@ -551,13 +545,13 @@ PhaseMatchesResources ==
     futKind = "PendingFuture" =>
         /\ (phase = "AwaitingStream" => (setupAlive /\ ~streamAlive /\ builderItems = 0))
         /\ (phase = "Polling"        => (~setupAlive /\ streamAlive))
-        /\ (phase \in {"Cancelled", "Done"} => (~setupAlive /\ ~streamAlive /\ builderItems = 0))
+        /\ (phase = "Done"           => (~setupAlive /\ ~streamAlive /\ builderItems = 0))
 
 StreamDroppedOnReady ==
-    outcome \in {"Ok", "Err"} => (~setupAlive /\ ~streamAlive)
+    outcome \in {"Ok", "Err", "Cancelled"} => (~setupAlive /\ ~streamAlive)
 
 BuilderClearedOnErr ==
-    outcome = "Err" => builderItems = 0
+    outcome \in {"Err", "Cancelled"} => builderItems = 0
 
 ResourcesDroppedOnPanic ==
     outcome = "Panicked" =>
@@ -567,7 +561,7 @@ ResourcesDroppedOnPanic ==
 ResourcesDroppedOnCancel ==
     outcome = "Cancelled" =>
         (~setupAlive /\ ~streamAlive /\ builderItems = 0 /\
-         (futKind = "PendingFuture" => phase = "Cancelled"))
+         (futKind = "PendingFuture" => phase = "Done"))
 
 ResourcesDroppedOnDrop ==
     outcome = "Dropped" => (~setupAlive /\ ~streamAlive /\ builderItems = 0)
@@ -581,6 +575,21 @@ NoPollAfterCancelled ==
 ExactItemCountOnOk ==
     outcome = "Ok" => delivered = produced
 
+\* The caller observes what the stream actually did: `Ok` only after exhaustion,
+\* and stream errors, cancellations, and panics are never reported as anything else.
+OutcomeMatchesStream ==
+    /\ (outcome = "Ok" => streamState = "Exhausted")
+    /\ (streamState = "Exhausted" => outcome \in {"Ok", "Dropped"})
+    /\ (streamState = "Errored" => outcome \in {"Err", "Dropped"})
+    /\ (streamState = "Cancelled" => outcome \in {"Cancelled", "Dropped"})
+    /\ (streamState = "Panicked" => outcome \in {"Panicked", "Dropped"})
+
+\* A boxed future that returned `Ready` (including cancellation), unwound, or
+\* was dropped is `Done`.
+TerminalIsDone ==
+    /\ ((futKind = "PendingFuture" /\ outcome \in {"Ok", "Err", "Cancelled", "Panicked"}) => phase = "Done")
+    /\ (futKind = "Dropped" => phase \in {"None", "Done"})
+
 \* Temporal monotonicity: once `Done`, never leaves `Done` and never re-acquires resources.
 DoneIsTerminal ==
     [][(futKind = "PendingFuture" /\ phase = "Done") =>
@@ -593,15 +602,16 @@ DoneIsTerminal ==
 ProbeSyncReadyOk == ~(futKind = "ReadyOk" /\ outcome = "Ok" /\ delivered = MaxItems)
 ProbeSyncReadyErr == ~(entry = "SyncReady" /\ futKind = "ReadyErr" /\ outcome = "Err")
 ProbeSyncErr == ~(entry = "SyncErr" /\ futKind = "ReadyErr" /\ outcome = "Err")
-ProbeSyncCancelled == ~(entry = "SyncReady" /\ futKind = "PendingFuture" /\ phase = "Cancelled" /\ outcome = "Cancelled")
+ProbeSyncCancelled == ~(entry = "SyncReady" /\ futKind = "ReadyErr" /\ outcome = "Cancelled")
 ProbePendingOk == ~(entry = "SyncReady" /\ futKind = "PendingFuture" /\ phase = "Done" /\ outcome = "Ok" /\ delivered = MaxItems)
 ProbePendingErr == ~(futKind = "PendingFuture" /\ phase = "Done" /\ outcome = "Err" /\ produced > 0)
+ProbePendingCancelled == ~(futKind = "PendingFuture" /\ phase = "Done" /\ outcome = "Cancelled")
 ProbePendingPanic == ~(entry = "SyncReady" /\ futKind = "PendingFuture" /\ phase = "Done" /\ outcome = "Panicked")
 ProbeAsyncSetupOkInlineDrain == ~(entry = "AsyncSetup" /\ futKind = "PendingFuture" /\ phase = "Done" /\ outcome = "Ok" /\ delivered > 0)
 ProbeAsyncSetupToPolling == ~(entry = "AsyncSetup" /\ futKind = "PendingFuture" /\ phase = "Polling")
 ProbeAsyncSetupErr == ~(entry = "AsyncSetup" /\ futKind = "PendingFuture" /\ phase = "Done" /\ outcome = "Err" /\ produced = 0)
 ProbeAsyncSetupPanic == ~(entry = "AsyncSetup" /\ futKind = "PendingFuture" /\ phase = "Done" /\ outcome = "Panicked")
-ProbeCancelledRepoll == ~(phase = "Cancelled" /\ repollCount > 0)
-ProbeRepollDoneTrapped == ~(repollTrapped /\ phase = "Done")
+ProbeCancelledDoneTrapped == ~(outcome = "Cancelled" /\ repollTrapped /\ phase = "Done")
+ProbeRepollDoneTrapped == ~(outcome = "Ok" /\ repollTrapped /\ phase = "Done")
 ProbeDropped == ~(outcome = "Dropped")
 =============================================================================
