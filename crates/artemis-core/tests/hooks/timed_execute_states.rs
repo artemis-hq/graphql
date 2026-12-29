@@ -1,5 +1,5 @@
-//! Regression tests for timed single-response execution and hook settlement
-//! (`spec/TimedExecute.tla`, `TE-1`..`TE-7`).
+//! Regression tests for single-response execution and hook settlement
+//! (`spec/TimedExecute.tla`, `TE-1`..`TE-13`).
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -796,4 +796,678 @@ async fn te7_panic_in_on_execute_end_cancels_request_hooks_and_cancellation() {
         cancel.is_cancelled(),
         "CancelGuard must transition to Cancelled on panic during on_execute_end"
     );
+}
+
+/// Timeout of the outer request in the inherited-`Cancellation` tests. It is a
+/// `timeout`, not a precomputed `deadline`, so building the outer schema does
+/// not use it up.
+const NESTED_TIMEOUT: Duration = Duration::from_millis(80);
+
+/// The outer request's deadline, as carried by its inherited `Cancellation`.
+fn inherited_deadline(data: &artemis_core::RequestData) -> Instant {
+    data.get::<artemis_core::Cancellation>()
+        .and_then(artemis_core::Cancellation::deadline)
+        .expect("timed outer request carries a deadline")
+}
+
+/// Obtain a `RequestData` carrying an already-cancelled `Cancellation`
+/// from a real timed outer request, mirroring how a resolver clones `ctx.data`
+/// into a nested untimed `execute()` / `execute_document()` call.
+async fn capture_cancelled_inherited_data()
+-> (artemis_core::RequestData, artemis_core::Cancellation) {
+    let captured = Arc::new(Mutex::new(None));
+    let captured_for_resolver = Arc::clone(&captured);
+    let schema_slow = SchemaBuilder::new()
+        .add_sdl("type Query { capture: String! }")
+        .async_resolver("Query", "capture", move |ctx| {
+            let captured_ref = Arc::clone(&captured_for_resolver);
+            let data = ctx.data.clone();
+            async move {
+                let cancel = data
+                    .get::<artemis_core::Cancellation>()
+                    .cloned()
+                    .expect("timed request carries Cancellation");
+                *captured_ref.lock().unwrap() = Some((data, cancel));
+                tokio::time::sleep(Duration::from_secs(5)).await;
+                Ok(Value::from("never"))
+            }
+        })
+        .build()
+        .expect("valid schema");
+    let resp = execute(
+        &schema_slow,
+        ExecutionRequest::new("{ capture }").timeout(Some(NESTED_TIMEOUT)),
+    )
+    .await;
+    assert!(is_timeout_response(&resp));
+    let (data, cancel) = captured.lock().unwrap().take().expect("captured");
+    assert!(cancel.is_cancelled());
+    (data, cancel)
+}
+
+struct TrackParseHook {
+    parse_ran: Arc<AtomicBool>,
+}
+
+impl Instrumentation for TrackParseHook {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::PARSE
+    }
+
+    fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+        self.parse_ran.store(true, Ordering::SeqCst);
+        next.run(ctx)
+    }
+}
+
+struct TrackRequestStartHook {
+    respond: bool,
+    start_ran: Arc<AtomicBool>,
+}
+
+impl Instrumentation for TrackRequestStartHook {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::REQUEST
+    }
+
+    fn on_request_start(&self, _ctx: &mut RequestContext<'_>) -> RequestAction {
+        self.start_ran.store(true, Ordering::SeqCst);
+        if self.respond {
+            RequestAction::Respond(ExecutionResponse::new(
+                Some(Value::object([("ok", Value::from("short_circuited"))])),
+                Vec::new(),
+            ))
+        } else {
+            RequestAction::Continue
+        }
+    }
+}
+
+struct SkipAfterDeadlineHook {
+    deadline: Instant,
+}
+
+impl Instrumentation for SkipAfterDeadlineHook {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::REQUEST
+    }
+
+    fn on_request_start(&self, _ctx: &mut RequestContext<'_>) -> RequestAction {
+        sleep_past_deadline(Some(self.deadline));
+        RequestAction::Skip
+    }
+}
+
+/// TE-8: Nested untimed calls (on all four entry points) receiving an
+/// already-cancelled inherited `Cancellation` must abort immediately before
+/// `on_request_start`, `wrap_parse`, AST parsing, and `wrap_validate`,
+/// returning `request_timeout_response()` (never parse errors or
+/// `RequestAction::Respond` short-circuits).
+#[tokio::test]
+async fn te8_inherited_cancellation_already_cancelled_skips_parse_and_request_start() {
+    let (cancelled_data, _cancel) = capture_cancelled_inherited_data().await;
+
+    let schema = SchemaBuilder::new()
+        .add_sdl("type Query { ok: String! }")
+        .sync_resolver("Query", "ok", |_| Ok(Value::from("done")))
+        .build()
+        .expect("valid schema");
+    let doc = artemis_parser::parse("{ ok }").into_result().unwrap();
+
+    // 1. Uninstrumented `execute()` with syntax error must return timeout, NOT syntax error.
+    {
+        let mut req = ExecutionRequest::new("{ broken syntax");
+        req.data = cancelled_data.clone();
+        let resp = execute(&schema, req).await;
+        assert!(
+            is_timeout_response(&resp),
+            "TE-8 (uninstrumented syntax err): expected timeout, got: {resp:?}"
+        );
+    }
+
+    // 2. Parse-only `execute()` must NOT invoke `wrap_parse` when already cancelled.
+    {
+        let parse_ran = Arc::new(AtomicBool::new(false));
+        let mut req = ExecutionRequest::new("{ ok }").instrumentation(Arc::new(TrackParseHook {
+            parse_ran: Arc::clone(&parse_ran),
+        }));
+        req.data = cancelled_data.clone();
+        let resp = execute(&schema, req).await;
+        assert!(
+            is_timeout_response(&resp),
+            "TE-8 (parse-only): expected timeout, got: {resp:?}"
+        );
+        assert!(
+            !parse_ran.load(Ordering::SeqCst),
+            "TE-8 (parse-only): wrap_parse must not run when inherited Cancellation is already cancelled"
+        );
+    }
+
+    // 3. All four entry points with a `REQUEST` hook (both `Continue` and `Respond`)
+    //    must NOT invoke `on_request_start` or return a short-circuit response when already cancelled.
+    for respond in [false, true] {
+        for entry in [
+            "execute",
+            "execute_document",
+            "execute_incremental",
+            "subscribe",
+        ] {
+            let start_ran = Arc::new(AtomicBool::new(false));
+            let mut req =
+                ExecutionRequest::new("{ ok }").instrumentation(Arc::new(TrackRequestStartHook {
+                    respond,
+                    start_ran: Arc::clone(&start_ran),
+                }));
+            req.data = cancelled_data.clone();
+            let resp = run_single_entry(entry, &schema, &doc, req).await;
+            assert!(
+                is_timeout_response(&resp),
+                "TE-8 ({entry}, respond={respond}): expected timeout, got: {resp:?}"
+            );
+            assert!(
+                !start_ran.load(Ordering::SeqCst),
+                "TE-8 ({entry}, respond={respond}): on_request_start must not run when inherited Cancellation is already cancelled"
+            );
+        }
+    }
+}
+
+/// TE-9: Inherited `Cancellation` expiring during `wrap_parse` (returning `Err`
+/// or `Ok`) or during `on_request_start` returning `Skip` on untimed `execute()`
+/// must return `request_timeout_response()` and never leak parse errors or
+/// enter `wrap_validate` / `wrap_parse`.
+#[tokio::test]
+async fn te9_inherited_cancellation_expiring_during_parse_or_skip_returns_timeout() {
+    let inner_schema = Arc::new(
+        SchemaBuilder::new()
+            .add_sdl("type Query { ok: String! }")
+            .sync_resolver("Query", "ok", |_| Ok(Value::from("done")))
+            .build()
+            .expect("valid schema"),
+    );
+
+    // Case 1: `wrap_parse` expires the inherited deadline and returns Err -> must return timeout.
+    {
+        let inner = Arc::clone(&inner_schema);
+        let nested_resp: Arc<Mutex<Option<ExecutionResponse>>> = Arc::new(Mutex::new(None));
+        let nested_resp_ref = Arc::clone(&nested_resp);
+
+        let outer_schema = SchemaBuilder::new()
+            .add_sdl("type Query { run: String! }")
+            .async_resolver("Query", "run", move |ctx| {
+                let inner = Arc::clone(&inner);
+                let nested_resp_ref = Arc::clone(&nested_resp_ref);
+                let data = ctx.data.clone();
+                let deadline = inherited_deadline(&data);
+                async move {
+                    let hook: Arc<dyn Instrumentation> = Arc::new(SlowStartOrParseHook {
+                        sleep_in: SleepIn::Parse,
+                        parse_err: true,
+                        with_request_phase: false,
+                        deadline,
+                        validate_ran: Arc::new(AtomicBool::new(false)),
+                        events: Arc::new(Mutex::new(Vec::new())),
+                    });
+                    let mut req = ExecutionRequest::new("{ ok }").instrumentation(hook);
+                    req.data = data;
+                    let resp = execute(&inner, req).await;
+                    *nested_resp_ref.lock().unwrap() = Some(resp);
+                    Ok(Value::from("outer"))
+                }
+            })
+            .build()
+            .expect("valid schema");
+
+        let _ = execute(
+            &outer_schema,
+            ExecutionRequest::new("{ run }").timeout(Some(NESTED_TIMEOUT)),
+        )
+        .await;
+        let resp = nested_resp
+            .lock()
+            .unwrap()
+            .take()
+            .expect("nested execute completed");
+        assert!(
+            is_timeout_response(&resp),
+            "TE-9 (parse err after inherited deadline): expected timeout, got: {resp:?}"
+        );
+    }
+
+    // Case 2: `on_request_start` expires the inherited deadline and returns `Skip`
+    // (narrowing to `ParseValidateOnly`) -> `wrap_parse` must NOT run, must return timeout.
+    {
+        let inner = Arc::clone(&inner_schema);
+        let nested_resp: Arc<Mutex<Option<ExecutionResponse>>> = Arc::new(Mutex::new(None));
+        let nested_resp_ref = Arc::clone(&nested_resp);
+        let parse_ran = Arc::new(AtomicBool::new(false));
+        let parse_ran_ref = Arc::clone(&parse_ran);
+
+        let outer_schema = SchemaBuilder::new()
+            .add_sdl("type Query { run: String! }")
+            .async_resolver("Query", "run", move |ctx| {
+                let inner = Arc::clone(&inner);
+                let nested_resp_ref = Arc::clone(&nested_resp_ref);
+                let parse_ran_ref = Arc::clone(&parse_ran_ref);
+                let data = ctx.data.clone();
+                let deadline = inherited_deadline(&data);
+                async move {
+                    let mut req = ExecutionRequest::new("{ ok }")
+                        .instrumentation(Arc::new(SkipAfterDeadlineHook { deadline }))
+                        .instrumentation(Arc::new(TrackParseHook {
+                            parse_ran: parse_ran_ref,
+                        }));
+                    req.data = data;
+                    let resp = execute(&inner, req).await;
+                    *nested_resp_ref.lock().unwrap() = Some(resp);
+                    Ok(Value::from("outer"))
+                }
+            })
+            .build()
+            .expect("valid schema");
+
+        let _ = execute(
+            &outer_schema,
+            ExecutionRequest::new("{ run }").timeout(Some(NESTED_TIMEOUT)),
+        )
+        .await;
+        let resp = nested_resp
+            .lock()
+            .unwrap()
+            .take()
+            .expect("nested execute completed");
+        assert!(
+            is_timeout_response(&resp),
+            "TE-9 (Skip after inherited deadline): expected timeout, got: {resp:?}"
+        );
+        assert!(
+            !parse_ran.load(Ordering::SeqCst),
+            "TE-9 (Skip after inherited deadline): wrap_parse must not run"
+        );
+    }
+}
+
+/// TE-10: Inherited `Cancellation` expiring during `wrap_validate` on untimed
+/// `execute()` and `execute_document()` (uninstrumented / `ParseValidateOnly`
+/// AND instrumented) must return `request_timeout_response()`, never a
+/// validation error or `SUBSCRIPTION_NEEDS_STREAM_MESSAGE`.
+#[tokio::test]
+async fn te10_inherited_cancellation_expiring_during_prepare_returns_timeout() {
+    let inner_schema = Arc::new(
+        SchemaBuilder::new()
+            .add_sdl("type Query { ok: String! } type Subscription { tick: Int! }")
+            .sync_resolver("Query", "ok", |_| Ok(Value::from("done")))
+            .build()
+            .expect("valid schema"),
+    );
+    let query_doc = Arc::new(artemis_parser::parse("{ ok }").into_result().unwrap());
+    let sub_doc = Arc::new(
+        artemis_parser::parse("subscription { tick }")
+            .into_result()
+            .unwrap(),
+    );
+
+    for (entry, is_sub, validate_err, with_req_hook) in [
+        ("execute", false, true, false),
+        ("execute", true, false, false),
+        ("execute", false, true, true),
+        ("execute", true, false, true),
+        ("execute_document", false, true, false),
+        ("execute_document", true, false, false),
+        ("execute_document", false, true, true),
+        ("execute_document", true, false, true),
+    ] {
+        let inner = Arc::clone(&inner_schema);
+        let doc = if is_sub {
+            Arc::clone(&sub_doc)
+        } else {
+            Arc::clone(&query_doc)
+        };
+        let query = if is_sub {
+            "subscription { tick }"
+        } else {
+            "{ ok }"
+        };
+        let nested_resp: Arc<Mutex<Option<ExecutionResponse>>> = Arc::new(Mutex::new(None));
+        let nested_resp_ref = Arc::clone(&nested_resp);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_ref = Arc::clone(&events);
+
+        let outer_schema = SchemaBuilder::new()
+            .add_sdl("type Query { run: String! }")
+            .async_resolver("Query", "run", move |ctx| {
+                let inner = Arc::clone(&inner);
+                let doc = Arc::clone(&doc);
+                let nested_resp_ref = Arc::clone(&nested_resp_ref);
+                let events_ref = Arc::clone(&events_ref);
+                let data = ctx.data.clone();
+                let deadline = inherited_deadline(&data);
+                async move {
+                    let hook: Arc<dyn Instrumentation> = Arc::new(SlowValidateHook {
+                        validate_err,
+                        with_request_phase: with_req_hook,
+                        with_execute_phase: false,
+                        deadline,
+                        exec_started: Arc::new(AtomicBool::new(false)),
+                        events: events_ref,
+                    });
+                    let mut req = ExecutionRequest::new(query).instrumentation(hook);
+                    req.data = data;
+                    let resp = run_single_entry(entry, &inner, &doc, req).await;
+                    *nested_resp_ref.lock().unwrap() = Some(resp);
+                    Ok(Value::from("outer"))
+                }
+            })
+            .build()
+            .expect("valid schema");
+
+        let _ = execute(
+            &outer_schema,
+            ExecutionRequest::new("{ run }").timeout(Some(NESTED_TIMEOUT)),
+        )
+        .await;
+        let resp = nested_resp
+            .lock()
+            .unwrap()
+            .take()
+            .expect("nested execute completed");
+        assert!(
+            is_timeout_response(&resp),
+            "TE-10 ({entry}, is_sub={is_sub}, validate_err={validate_err}, req_hook={with_req_hook}): expected timeout, got: {resp:?}"
+        );
+        if with_req_hook {
+            assert_eq!(
+                *events.lock().unwrap(),
+                vec!["req_start", "req_cancel"],
+                "TE-10 ({entry}, is_sub={is_sub}, validate_err={validate_err}): request hook must cancel"
+            );
+        }
+    }
+}
+
+/// TE-11a: Nested untimed `execute()` and `execute_document()` completing
+/// normally with an active inherited `Cancellation` must NOT disarm or cancel
+/// the outer request's `Cancellation`.
+#[tokio::test]
+async fn te11_inherited_cancellation_normal_completion_preserves_outer_token() {
+    let inner_schema = Arc::new(
+        SchemaBuilder::new()
+            .add_sdl("type Query { ok: String! }")
+            .sync_resolver("Query", "ok", |_| Ok(Value::from("nested_ok")))
+            .build()
+            .expect("valid schema"),
+    );
+    let doc = Arc::new(artemis_parser::parse("{ ok }").into_result().unwrap());
+
+    for entry in ["execute", "execute_document"] {
+        let inner = Arc::clone(&inner_schema);
+        let doc = Arc::clone(&doc);
+        let outer_still_cancels = Arc::new(AtomicBool::new(false));
+        let outer_still_cancels_ref = Arc::clone(&outer_still_cancels);
+
+        let outer_schema = SchemaBuilder::new()
+            .add_sdl("type Query { run: String! }")
+            .async_resolver("Query", "run", move |ctx| {
+                let inner = Arc::clone(&inner);
+                let doc = Arc::clone(&doc);
+                let outer_still_cancels_ref = Arc::clone(&outer_still_cancels_ref);
+                let data = ctx.data.clone();
+                let deadline = inherited_deadline(&data);
+                async move {
+                    let cancel = data
+                        .get::<artemis_core::Cancellation>()
+                        .cloned()
+                        .expect("outer Cancellation");
+                    let mut req = ExecutionRequest::new("{ ok }");
+                    req.data = data;
+                    let resp = run_single_entry(entry, &inner, &doc, req).await;
+                    assert_eq!(
+                        resp.data
+                            .as_ref()
+                            .and_then(Value::as_object)
+                            .and_then(|o| o.get("ok")),
+                        Some(&Value::from("nested_ok"))
+                    );
+                    assert!(
+                        !cancel.is_cancelled(),
+                        "TE-11 ({entry}): normal nested completion must not cancel outer token"
+                    );
+                    sleep_past_deadline(Some(deadline));
+                    outer_still_cancels_ref.store(cancel.is_cancelled(), Ordering::SeqCst);
+                    Ok(Value::from("outer"))
+                }
+            })
+            .build()
+            .expect("valid schema");
+
+        let _ = execute(
+            &outer_schema,
+            ExecutionRequest::new("{ run }").timeout(Some(NESTED_TIMEOUT)),
+        )
+        .await;
+        assert!(
+            outer_still_cancels.load(Ordering::SeqCst),
+            "TE-11 ({entry}): outer Cancellation must remain active (not disarmed) after nested completion"
+        );
+    }
+}
+
+/// TE-11b: Deadline expiring during `on_execute_end` of a nested untimed
+/// `execute()` or `execute_document()` with inherited `Cancellation` preserves
+/// the committed response without split-brain hooks.
+#[tokio::test]
+async fn te11_inherited_cancellation_on_execute_end_preserves_response_without_split_brain() {
+    let inner_schema = Arc::new(
+        SchemaBuilder::new()
+            .add_sdl("type Query { ok: String! }")
+            .sync_resolver("Query", "ok", |_| Ok(Value::from("nested_ok")))
+            .build()
+            .expect("valid schema"),
+    );
+    let doc = Arc::new(artemis_parser::parse("{ ok }").into_result().unwrap());
+
+    for entry in ["execute", "execute_document"] {
+        let inner = Arc::clone(&inner_schema);
+        let doc = Arc::clone(&doc);
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let events_ref = Arc::clone(&events);
+        let nested_resp: Arc<Mutex<Option<ExecutionResponse>>> = Arc::new(Mutex::new(None));
+        let nested_resp_ref = Arc::clone(&nested_resp);
+
+        let outer_schema = SchemaBuilder::new()
+            .add_sdl("type Query { run: String! }")
+            .async_resolver("Query", "run", move |ctx| {
+                let inner = Arc::clone(&inner);
+                let doc = Arc::clone(&doc);
+                let events_ref = Arc::clone(&events_ref);
+                let nested_resp_ref = Arc::clone(&nested_resp_ref);
+                let data = ctx.data.clone();
+                let deadline = inherited_deadline(&data);
+                async move {
+                    let hook: Arc<dyn Instrumentation> = Arc::new(SlowExecuteEndHook {
+                        deadline,
+                        wrap_future: false,
+                        events: events_ref,
+                    });
+                    let mut req = ExecutionRequest::new("{ ok }").instrumentation(hook);
+                    req.data = data;
+                    let resp = run_single_entry(entry, &inner, &doc, req).await;
+                    *nested_resp_ref.lock().unwrap() = Some(resp);
+                    Ok(Value::from("outer"))
+                }
+            })
+            .build()
+            .expect("valid schema");
+
+        let _ = execute(
+            &outer_schema,
+            ExecutionRequest::new("{ run }").timeout(Some(NESTED_TIMEOUT)),
+        )
+        .await;
+        let resp = nested_resp
+            .lock()
+            .unwrap()
+            .take()
+            .expect("nested execute completed");
+        assert!(
+            !is_timeout_response(&resp),
+            "TE-11 ({entry}): committed nested response must be preserved: {resp:?}"
+        );
+        assert_eq!(
+            *events.lock().unwrap(),
+            vec!["req_start", "exec_start", "exec_end", "req_end"],
+            "TE-11 ({entry}): hooks must pair cleanly without split-brain"
+        );
+    }
+}
+
+/// TE-12: A nested call with its own `timeout` must not outlive an inherited
+/// `Cancellation` that is already cancelled: the fresh token of the owned
+/// timeout replaces the inherited one, so the entry gate has to check it first.
+#[tokio::test]
+async fn te12_owned_timeout_honours_already_cancelled_inherited_token() {
+    let (cancelled_data, _cancel) = capture_cancelled_inherited_data().await;
+    let resolver_ran = Arc::new(AtomicBool::new(false));
+    let resolver_ran_ref = Arc::clone(&resolver_ran);
+    let schema = SchemaBuilder::new()
+        .add_sdl("type Query { ok: String! }")
+        .sync_resolver("Query", "ok", move |_| {
+            resolver_ran_ref.store(true, Ordering::SeqCst);
+            Ok(Value::from("done"))
+        })
+        .build()
+        .expect("valid schema");
+    let doc = artemis_parser::parse("{ ok }").into_result().unwrap();
+
+    for with_hook in [false, true] {
+        for entry in [
+            "execute",
+            "execute_document",
+            "execute_incremental",
+            "subscribe",
+        ] {
+            let start_ran = Arc::new(AtomicBool::new(false));
+            let mut req = ExecutionRequest::new("{ ok }").timeout(Some(Duration::from_secs(30)));
+            if with_hook {
+                req = req.instrumentation(Arc::new(TrackRequestStartHook {
+                    respond: false,
+                    start_ran: Arc::clone(&start_ran),
+                }));
+            }
+            req.data = cancelled_data.clone();
+            let resp = run_single_entry(entry, &schema, &doc, req).await;
+            assert!(
+                is_timeout_response(&resp),
+                "TE-12 ({entry}, with_hook={with_hook}): expected timeout, got: {resp:?}"
+            );
+            assert!(
+                !start_ran.load(Ordering::SeqCst) && !resolver_ran.load(Ordering::SeqCst),
+                "TE-12 ({entry}, with_hook={with_hook}): no hook or resolver may run"
+            );
+        }
+    }
+}
+
+/// Outer request hook recording how it is closed.
+struct RecordRequestHook {
+    events: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl Instrumentation for RecordRequestHook {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::REQUEST
+    }
+
+    fn on_request_start(&self, _ctx: &mut RequestContext<'_>) -> RequestAction {
+        self.events.lock().unwrap().push("req_start");
+        RequestAction::Continue
+    }
+
+    fn on_request_end(
+        &self,
+        _ctx: &RequestEndContext<'_>,
+        _response: Option<&mut ExecutionResponse>,
+    ) {
+        self.events.lock().unwrap().push("req_end");
+    }
+
+    fn on_request_cancelled(&self, _ctx: &RequestEndContext<'_>) {
+        self.events.lock().unwrap().push("req_cancel");
+    }
+}
+
+/// Inner request hook returning `Respond`, optionally only once the token in
+/// `ctx.data` has expired, or after removing that token.
+struct RespondHook {
+    expire: bool,
+    remove_token: bool,
+}
+
+impl Instrumentation for RespondHook {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::REQUEST
+    }
+
+    fn on_request_start(&self, ctx: &mut RequestContext<'_>) -> RequestAction {
+        if self.expire {
+            let deadline = inherited_deadline(ctx.data());
+            sleep_past_deadline(Some(deadline));
+        }
+        if self.remove_token {
+            ctx.data_mut().remove::<artemis_core::Cancellation>();
+        }
+        RequestAction::Respond(ExecutionResponse::new(
+            Some(Value::object([("ok", Value::from("cached"))])),
+            Vec::new(),
+        ))
+    }
+}
+
+/// TE-13: `RequestAction::Respond` commits only while the request is not
+/// cancelled, like `ExecuteAction::Respond` (TE-2). After the deadline, started
+/// hooks close with `on_request_cancelled` and the caller gets the timeout
+/// response. The hook's own edits to `ctx.data` decide which token counts.
+#[tokio::test]
+async fn te13_request_respond_after_deadline_cancels_hooks_and_times_out() {
+    let schema = SchemaBuilder::new()
+        .add_sdl("type Query { ok: String! }")
+        .sync_resolver("Query", "ok", |_| Ok(Value::from("done")))
+        .build()
+        .expect("valid schema");
+    let doc = artemis_parser::parse("{ ok }").into_result().unwrap();
+
+    for (expire, remove_token, timed_out) in [
+        (false, false, false),
+        (true, false, true),
+        (true, true, false),
+    ] {
+        for entry in [
+            "execute",
+            "execute_document",
+            "execute_incremental",
+            "subscribe",
+        ] {
+            // The committing cases must not depend on the wall clock.
+            let timeout = if expire {
+                Duration::from_millis(30)
+            } else {
+                Duration::from_secs(30)
+            };
+            let events = Arc::new(Mutex::new(Vec::new()));
+            let req = ExecutionRequest::new("{ ok }")
+                .timeout(Some(timeout))
+                .instrumentation(Arc::new(RecordRequestHook {
+                    events: Arc::clone(&events),
+                }))
+                .instrumentation(Arc::new(RespondHook {
+                    expire,
+                    remove_token,
+                }));
+            let resp = run_single_entry(entry, &schema, &doc, req).await;
+            let label = format!("TE-13 ({entry}, expire={expire}, remove_token={remove_token})");
+            assert_eq!(is_timeout_response(&resp), timed_out, "{label}: {resp:?}");
+            let close = if timed_out { "req_cancel" } else { "req_end" };
+            assert_eq!(*events.lock().unwrap(), ["req_start", close], "{label}");
+        }
+    }
 }
