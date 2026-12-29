@@ -9,7 +9,7 @@ use crate::diag::Errors;
 use crate::emit::CratePath;
 use crate::func::{self, Func, Role, Site};
 use crate::names::did_you_mean;
-use crate::sdl::{FieldInfo, Kind, ResolvedRoot, Root, Schema, TypeInfo};
+use crate::sdl::{FieldInfo, Kind, ResolvedRoot, Root, Schema, SchemaIndex, TypeInfo};
 use crate::types::{Shape, unwrap_named};
 
 use super::{EntityMode, Marker, Target, UncheckedInfo, root_type};
@@ -23,6 +23,24 @@ pub(super) struct SdlCheck<'a> {
     pub(super) asserts: &'a mut TokenStream,
 }
 
+/// Why `root` is unset although a type has its default name, or `""`.
+fn unset_root_hint(root: Root, index: &SchemaIndex) -> String {
+    let name = root.default_name();
+    match index.get(name).map(|info| info.kind) {
+        None => String::new(),
+        // Unset despite an object type: only a `schema { ... }` definition
+        // turns the default names off.
+        Some(Kind::Object) => format!(
+            " (`type {name}` is defined, but the `schema {{ ... }}` definition does not declare \
+             `{}: {name}`)",
+            root.keyword()
+        ),
+        Some(
+            kind @ (Kind::Interface | Kind::Union | Kind::Scalar | Kind::Enum | Kind::InputObject),
+        ) => format!(" (`{name}` is {}, not an object type)", kind.describe()),
+    }
+}
+
 /// Resolve a root-operation field (`#[query]`, `#[mutation]`, `#[subscription]`)
 /// against `index`, emitting spanned diagnostics for unset, undefined, or
 /// non-object root types without panicking.
@@ -31,21 +49,31 @@ fn resolve_root_field<'a>(
     root: Root,
     field: &str,
     span: Span,
-    index: &'a crate::sdl::SchemaIndex,
+    index: &'a SchemaIndex,
     errors: &mut Errors,
 ) -> Option<&'a FieldInfo> {
     match index.resolve_root(root) {
         ResolvedRoot::Unset => {
-            errors.at(span, format!("the schema has no {} type", root.keyword()));
+            errors.at(
+                span,
+                format!(
+                    "the schema has no {} type{}",
+                    root.keyword(),
+                    unset_root_hint(root, index)
+                ),
+            );
             None
         }
         ResolvedRoot::Missing(root_name) => {
+            let objects = index
+                .type_names()
+                .filter(|n| index.get(n).is_some_and(|t| t.kind == Kind::Object));
             errors.at(
                 span,
                 format!(
                     "the schema's {} root type `{root_name}` is not defined in the schema{}",
                     root.keyword(),
-                    did_you_mean(root_name, index.type_names())
+                    did_you_mean(root_name, objects)
                 ),
             );
             None
@@ -390,27 +418,33 @@ pub(super) fn misplaced_stream(
     let Some(ret) = f.misplaced_stream() else {
         return;
     };
-    let streamed = |schema: &Schema, ty: Option<&str>, field: &str| {
-        let info = ty
-            .and_then(|t| schema.index.get(t))
-            .and_then(|t| t.field(field));
-        match (ty, info) {
-            (Some(t), Some(_)) if schema.index.subscription_root() == Some(t) => {
-                StreamedField::SubscriptionRoot
-            }
-            (_, Some(info)) if info.ty.list_item_ast().is_some() => StreamedField::List,
-            (_, Some(_)) => StreamedField::Single,
-            (_, None) => StreamedField::Unknown,
-        }
+    let shape = |info: Option<&FieldInfo>| match info {
+        Some(info) if info.ty.list_item_ast().is_some() => StreamedField::List,
+        Some(_) => StreamedField::Single,
+        None => StreamedField::Unknown,
     };
-    let field = match (target, schema) {
-        (Target::Root { root, field, .. }, Some(schema)) => {
-            streamed(schema, schema.index.root(*root), field)
-        }
-        (Target::Field { ty, field, .. }, Some(schema)) => {
-            streamed(schema, Some(ty.as_str()), field)
-        }
-        _ => StreamedField::Unknown,
+    let field = match schema.map(|s| &s.index) {
+        None => StreamedField::Unknown,
+        Some(index) => match target {
+            // Never `SubscriptionRoot`, even for a type that is also the
+            // subscription root: `check_sdl` accepts the target, so nothing
+            // else reports the stream.
+            Target::Root { root, field, .. } => shape(
+                index
+                    .root(*root)
+                    .and_then(|ty| index.get(ty))
+                    .and_then(|t| t.field(field)),
+            ),
+            Target::Field { ty, field, .. } => {
+                let info = index.get(ty).and_then(|t| t.field(field));
+                if info.is_some() && index.subscription_root() == Some(ty.as_str()) {
+                    StreamedField::SubscriptionRoot
+                } else {
+                    shape(info)
+                }
+            }
+            Target::Entity { .. } => return,
+        },
     };
     let what = marker.attr();
     let with_stream = match target {
@@ -632,6 +666,20 @@ impl std::fmt::Display for CoordOrigin<'_> {
     }
 }
 
+/// What a coordinate's name refers to: equal names of different scopes are
+/// different coordinates.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CoordScope {
+    /// A field of the named object type (roots included).
+    Field,
+    /// A field of a root the schema does not resolve. The name is only a label:
+    /// an ordinary type may have it (`type Mutation` that `schema { ... }`
+    /// leaves out).
+    UnresolvedRoot(Root),
+    /// An entity.
+    Entity,
+}
+
 /// Zero-allocation coordinate index for duplicate target detection inside a
 /// `#[resolvers]` block: stores each unique `(Target, CoordOrigin)` once and uses
 /// a linear scan for small blocks or an open-addressed `Vec<u32>` hash table
@@ -655,16 +703,28 @@ impl<'a> CoordIndex<'a> {
         }
     }
 
-    fn parts<'b>(target: &'b Target, schema: Option<&'b Schema>) -> (bool, &'b str, &'b str) {
+    fn parts<'b>(target: &'b Target, schema: Option<&'b Schema>) -> (CoordScope, &'b str, &'b str) {
         match target {
-            Target::Root { root, field, .. } => (false, root_type(*root, schema), field.as_str()),
-            Target::Field { ty, field, .. } => (false, ty.as_str(), field.as_str()),
-            Target::Entity { ty, .. } => (true, ty.as_str(), ""),
+            Target::Root { root, field, .. } => {
+                let scope = if schema.is_some_and(|s| s.index.root(*root).is_none()) {
+                    CoordScope::UnresolvedRoot(*root)
+                } else {
+                    CoordScope::Field
+                };
+                (scope, root_type(*root, schema), field.as_str())
+            }
+            Target::Field { ty, field, .. } => (CoordScope::Field, ty.as_str(), field.as_str()),
+            Target::Entity { ty, .. } => (CoordScope::Entity, ty.as_str(), ""),
         }
     }
 
-    fn hash(is_entity: bool, ty: &str, field: &str) -> u64 {
-        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ u64::from(is_entity);
+    fn hash(scope: CoordScope, ty: &str, field: &str) -> u64 {
+        let scope = match scope {
+            CoordScope::Field => 0,
+            CoordScope::Entity => 1,
+            CoordScope::UnresolvedRoot(_) => 2,
+        };
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325 ^ scope;
         for &b in ty.as_bytes() {
             h ^= u64::from(b);
             h = h.wrapping_mul(0x0100_0000_01b3);
@@ -725,7 +785,6 @@ impl<'a> CoordIndex<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::sdl::SchemaIndex;
     use std::sync::Arc;
 
     fn schema_from(sdl: &str) -> Schema {
@@ -876,5 +935,144 @@ mod tests {
             msg.contains("add `stream`"),
             "expected list-stream hint on non-root Subscription type, got: {msg}"
         );
+    }
+
+    fn root_target(root: Root, field: &str) -> Target {
+        Target::Root {
+            root,
+            field: field.to_owned(),
+            span: Span::call_site(),
+            stream: None,
+        }
+    }
+
+    fn field_target(ty: &str, field: &str) -> Target {
+        Target::Field {
+            ty: ty.to_owned(),
+            ty_span: Span::call_site(),
+            field: field.to_owned(),
+            field_span: Span::call_site(),
+            stream: None,
+        }
+    }
+
+    /// The diagnostic for each way a root fails to resolve, in full.
+    #[test]
+    fn unresolved_root_diagnostics_say_why() {
+        for (sdl, root, expected) in [
+            (
+                "type Query { a: Int }",
+                Root::Mutation,
+                "the schema has no mutation type",
+            ),
+            (
+                "schema { query: Query } type Query { a: Int } type Mutation { a: Int }",
+                Root::Mutation,
+                "the schema has no mutation type (`type Mutation` is defined, but the \
+                 `schema { ... }` definition does not declare `mutation: Mutation`)",
+            ),
+            (
+                "type Query { a: Int } input Mutation { a: Int }",
+                Root::Mutation,
+                "the schema has no mutation type (`Mutation` is an input object type, not an \
+                 object type)",
+            ),
+            (
+                "schema { query: RootQuer } type RootQuery { a: Int }",
+                Root::Query,
+                "the schema's query root type `RootQuer` is not defined in the schema (did you \
+                 mean `RootQuery`?)",
+            ),
+            // Only an object type can be a root, so only one is suggested.
+            (
+                "schema { query: RootQuer } input RootQuery { a: Int }",
+                Root::Query,
+                "the schema's query root type `RootQuer` is not defined in the schema",
+            ),
+            (
+                "schema { query: Q } union Q = A type A { a: Int }",
+                Root::Query,
+                "the schema's query root type `Q` is a union, not an object type",
+            ),
+            (
+                "type Query { hello: Int }",
+                Root::Query,
+                "`Query` has no field `helo` (did you mean `hello`?)",
+            ),
+        ] {
+            let schema = schema_from(sdl);
+            let mut errors = Errors::default();
+            let target = root_target(root, "helo");
+            assert!(resolve_sdl_field(&target, &schema, &mut errors).is_none());
+            let error = errors.finish().unwrap_err();
+            assert_eq!(error.to_string(), expected, "{sdl}");
+            assert_eq!(error.into_iter().count(), 1, "{sdl}");
+        }
+    }
+
+    /// An unresolved root is not the ordinary type that happens to have its
+    /// default name, so their fields are not duplicates of each other.
+    #[test]
+    fn unresolved_root_does_not_collide_with_default_named_type() {
+        let ordinary = schema_from(
+            "schema { query: Q }
+             type Q { a: Int }
+             type Mutation { m: Int }",
+        );
+        let missing = schema_from("schema { mutation: Gone } type Mutation { m: Int }");
+        let implicit = schema_from("type Mutation { m: Int }");
+        for (schema, duplicate) in [
+            (Some(&ordinary), false),
+            (Some(&missing), false),
+            (Some(&implicit), true),
+            (None, true),
+        ] {
+            // A linear scan and a hash table.
+            for cap in [2, 64] {
+                let mut seen = CoordIndex::with_capacity(cap);
+                let origin = CoordOrigin::EntityAttr;
+                let first = seen.insert(root_target(Root::Mutation, "m"), origin, schema);
+                assert!(first.is_ok());
+                let second = seen.insert(field_target("Mutation", "m"), origin, schema);
+                assert_eq!(second.is_err(), duplicate);
+                let again = seen.insert(root_target(Root::Mutation, "m"), origin, schema);
+                assert!(again.is_err());
+            }
+        }
+        assert_eq!(
+            root_target(Root::Mutation, "m").coordinate(Some(&missing)),
+            "Gone.m"
+        );
+    }
+
+    /// `check_sdl` leaves a returned stream to `misplaced_stream`, which must
+    /// therefore report it unless the SDL check refused the target itself.
+    #[test]
+    fn misplaced_stream_is_reported_on_a_query_root_shared_with_subscription() {
+        let schema = schema_from(
+            "schema { query: Root, subscription: Root }
+             type Root { one: Int, many: [Int!]! }",
+        );
+        let sig: syn::Signature =
+            syn::parse_str("fn f() -> impl futures::Stream<Item = i32>").unwrap();
+        let mut errors = Errors::default();
+        let f = func::parse(
+            &sig,
+            &[],
+            Site::Resolver,
+            crate::func::ReceiverMode::FreeFn,
+            &mut errors,
+        );
+        for (target, expected) in [
+            (root_target(Root::Query, "one"), "is not a list"),
+            (root_target(Root::Query, "many"), "add `stream`"),
+            (field_target("Root", "many"), ""),
+        ] {
+            let mut errors = Errors::default();
+            misplaced_stream(Marker::Query, &target, &f, Some(&schema), &mut errors);
+            let msg = errors_text(&errors);
+            assert_eq!(msg.is_empty(), expected.is_empty(), "{msg}");
+            assert!(msg.contains(expected), "{msg}");
+        }
     }
 }

@@ -235,7 +235,7 @@ impl Root {
     }
 
     #[deny(clippy::wildcard_enum_match_arm)]
-    const fn default_name(self) -> &'static str {
+    pub(crate) const fn default_name(self) -> &'static str {
         match self {
             Self::Query => "Query",
             Self::Mutation => "Mutation",
@@ -277,8 +277,9 @@ pub(crate) enum ResolvedRoot<'a> {
     NotObject { name: &'a str, kind: Kind },
 }
 
-/// Explicit root-operation resolution state during [`SchemaIndex`]
-/// construction (`spec/SchemaIndex.tla`).
+/// Root-operation bindings collected during [`SchemaIndex`] construction
+/// (`spec/SchemaIndex.tla`). [`finish`](Self::finish) consumes the state and
+/// returns the resolved [`RootSlot`]s, so an event after it does not compile.
 ///
 /// - [`Implicit`](Self::Implicit): no `schema { ... }` definition has been
 ///   seen yet. `extend schema { op: T }` records explicit bindings while
@@ -287,14 +288,10 @@ pub(crate) enum ResolvedRoot<'a> {
 /// - [`Explicit`](Self::Explicit): a `schema { ... }` definition was seen;
 ///   only explicitly declared root operations (from `schema` or
 ///   `extend schema`) are resolved, never implicit default names.
-/// - [`Resolved`](Self::Resolved): `Finish` has resolved every slot against
-///   the indexed type table (verifying existence and `Kind::Object`) and
-///   frozen the result.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum RootState {
     Implicit { declared: [Option<CompactStr>; 3] },
     Explicit { declared: [Option<CompactStr>; 3] },
-    Resolved { slots: [RootSlot; 3] },
 }
 
 /// Events that advance [`RootState`].
@@ -304,9 +301,6 @@ pub(crate) enum RootEvent {
     SchemaDef,
     /// A `schema { op: T }` or `extend schema { op: T }` root binding.
     Bind(Root, CompactStr),
-    /// End of all documents: resolve explicit bindings and (when `Implicit`)
-    /// fill unbound slots from default `Kind::Object` types.
-    Finish,
 }
 
 #[deny(clippy::wildcard_enum_match_arm)]
@@ -344,24 +338,13 @@ impl RootState {
     }
 
     #[deny(clippy::wildcard_enum_match_arm)]
-    pub(crate) fn transition(
-        self,
-        event: RootEvent,
-        lookup: impl Fn(&str) -> Option<(usize, Kind)>,
-    ) -> Self {
+    pub(crate) fn transition(self, event: RootEvent) -> Self {
         match self {
             Self::Implicit { mut declared } => match event {
                 RootEvent::SchemaDef => Self::Explicit { declared },
                 RootEvent::Bind(root, name) => {
                     declared[root.index()] = Some(name);
                     Self::Implicit { declared }
-                }
-                RootEvent::Finish => {
-                    let slots = ALL_ROOTS.map(|root| match declared[root.index()].take() {
-                        Some(name) => resolve_declared_slot(name, &lookup),
-                        None => resolve_default_slot(root, &lookup),
-                    });
-                    Self::Resolved { slots }
                 }
             },
             Self::Explicit { mut declared } => match event {
@@ -370,19 +353,28 @@ impl RootState {
                     declared[root.index()] = Some(name);
                     Self::Explicit { declared }
                 }
-                RootEvent::Finish => {
-                    let slots = ALL_ROOTS.map(|root| match declared[root.index()].take() {
-                        Some(name) => resolve_declared_slot(name, &lookup),
-                        None => RootSlot::Unset,
-                    });
-                    Self::Resolved { slots }
-                }
             },
-            Self::Resolved { slots } => match event {
-                RootEvent::SchemaDef | RootEvent::Bind(_, _) | RootEvent::Finish => {
-                    Self::Resolved { slots }
-                }
-            },
+        }
+    }
+
+    /// End of all documents: resolve explicit bindings against the indexed
+    /// types (existence and `Kind::Object`) and, when `Implicit`, fill unbound
+    /// slots from default-named `Kind::Object` types.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) fn finish(self, lookup: impl Fn(&str) -> Option<(usize, Kind)>) -> [RootSlot; 3] {
+        match self {
+            Self::Implicit { mut declared } => {
+                ALL_ROOTS.map(|root| match declared[root.index()].take() {
+                    Some(name) => resolve_declared_slot(name, &lookup),
+                    None => resolve_default_slot(root, &lookup),
+                })
+            }
+            Self::Explicit { mut declared } => {
+                ALL_ROOTS.map(|root| match declared[root.index()].take() {
+                    Some(name) => resolve_declared_slot(name, &lookup),
+                    None => RootSlot::Unset,
+                })
+            }
         }
     }
 }
@@ -402,6 +394,10 @@ pub struct SchemaIndex {
 struct SchemaIndexBuilder {
     types: Vec<(CompactStr, TypeInfo)>,
     by_name: HashMap<CompactStr, usize>,
+    /// Type extensions, merged by [`finish`](Self::finish) once every
+    /// definition is indexed: the definition decides a type's kind wherever it
+    /// appears, so an earlier extension of another kind cannot claim its name.
+    extensions: Vec<ast::TypeExtension>,
     root_state: RootState,
 }
 
@@ -411,6 +407,7 @@ impl SchemaIndexBuilder {
         let mut builder = Self {
             types: Vec::with_capacity(cap),
             by_name: HashMap::with_capacity(cap),
+            extensions: Vec::new(),
             root_state: RootState::new(),
         };
         for name in BUILTIN_SCALARS {
@@ -421,7 +418,7 @@ impl SchemaIndexBuilder {
 
     fn advance_roots(&mut self, event: RootEvent) {
         let prev = std::mem::replace(&mut self.root_state, RootState::new());
-        self.root_state = prev.transition(event, |_| None);
+        self.root_state = prev.transition(event);
     }
 
     fn add_roots(&mut self, roots: Vec<ast::RootOperationTypeDefinition>) {
@@ -433,6 +430,7 @@ impl SchemaIndexBuilder {
         }
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn add_definitions(&mut self, definitions: Vec<ast::Definition>) {
         for def in definitions {
             match def {
@@ -444,26 +442,27 @@ impl SchemaIndexBuilder {
                     self.add_roots(s.root_operation_types);
                 }
                 ast::Definition::Type(t) => self.add_type(t),
-                ast::Definition::TypeExtension(t) => self.add_extension(t),
-                _ => {}
+                ast::Definition::TypeExtension(t) => self.extensions.push(t),
+                ast::Definition::Directive(_)
+                | ast::Definition::DirectiveExtension(_)
+                | ast::Definition::Operation(_)
+                | ast::Definition::Fragment(_) => {}
             }
         }
     }
 
-    fn finish(self) -> SchemaIndex {
+    fn finish(mut self) -> SchemaIndex {
+        for ext in std::mem::take(&mut self.extensions) {
+            self.add_extension(ext);
+        }
         let Self {
             types,
             by_name,
+            extensions: _,
             root_state,
         } = self;
-        let roots = match root_state.transition(RootEvent::Finish, |name| {
-            by_name.get(name).map(|&idx| (idx, types[idx].1.kind))
-        }) {
-            RootState::Resolved { slots } => slots,
-            RootState::Implicit { .. } | RootState::Explicit { .. } => {
-                unreachable!("RootEvent::Finish always transitions to RootState::Resolved")
-            }
-        };
+        let roots =
+            root_state.finish(|name| by_name.get(name).map(|&idx| (idx, types[idx].1.kind)));
         SchemaIndex {
             types,
             by_name,
@@ -707,7 +706,8 @@ impl SchemaIndex {
         self.by_name.get(name).map(|&idx| &self.types[idx].1)
     }
 
-    /// Every type name, in definition order (built-in scalars first).
+    /// Every type name, in definition order (built-in scalars first, types that
+    /// are only extended last).
     pub fn type_names(&self) -> impl Iterator<Item = &str> {
         self.types.iter().map(|(n, _)| n.as_str())
     }
@@ -3472,40 +3472,43 @@ schema = [
     }
 
     /// Table-driven verification pinning every `(RootState, RootEvent)` transition
-    /// (including hostile post-`Resolved` events and all 6 `Kind`s) against
-    /// `spec/SchemaIndex.tla`.
+    /// and `finish` from both states against `spec/SchemaIndex.tla`. Events after
+    /// `finish` do not compile (it consumes the state).
     #[test]
     fn root_state_transition_table_agrees_with_model() {
+        let bind = |root, name| RootEvent::Bind(root, CompactStr::new(name));
+        let custom_m = [None, Some(CompactStr::new("CustomM")), None];
+
         // 1. Implicit + Bind preserves Implicit and records declared slot;
         //    Implicit + SchemaDef transitions to Explicit preserving declared bindings.
-        let s = RootState::new().transition(
-            RootEvent::Bind(Root::Mutation, CompactStr::new("CustomM")),
-            |_| None,
-        );
+        let implicit = RootState::new().transition(bind(Root::Mutation, "CustomM"));
         assert_eq!(
-            s,
+            implicit,
             RootState::Implicit {
-                declared: [None, Some(CompactStr::new("CustomM")), None],
+                declared: custom_m.clone(),
             }
         );
-
-        let s_explicit = s.clone().transition(RootEvent::SchemaDef, |_| None);
-        assert_eq!(
-            s_explicit,
-            RootState::Explicit {
-                declared: [None, Some(CompactStr::new("CustomM")), None],
-            }
-        );
+        let explicit = implicit.clone().transition(RootEvent::SchemaDef);
+        assert_eq!(explicit, RootState::Explicit { declared: custom_m });
 
         // Duplicate SchemaDef in Explicit is idempotent and keeps bindings.
+        assert_eq!(explicit.clone().transition(RootEvent::SchemaDef), explicit);
+
+        // Duplicate Bind replaces the binding and keeps the state (building the
+        // schema reports the duplicate).
+        let rebound = [None, Some(CompactStr::new("Other")), None];
         assert_eq!(
-            s_explicit
-                .clone()
-                .transition(RootEvent::SchemaDef, |_| None),
-            s_explicit
+            implicit.clone().transition(bind(Root::Mutation, "Other")),
+            RootState::Implicit {
+                declared: rebound.clone(),
+            }
+        );
+        assert_eq!(
+            explicit.clone().transition(bind(Root::Mutation, "Other")),
+            RootState::Explicit { declared: rebound }
         );
 
-        // 2. Implicit + Finish applies default Object for unbound slots, keeps
+        // 2. Implicit finish applies default Object for unbound slots, keeps
         //    explicit Bind for bound slots, and leaves non-Object defaults Unset.
         let lookup = |name: &str| match name {
             "Query" => Some((0, Kind::Object)),
@@ -3515,50 +3518,27 @@ schema = [
             _ => None,
         };
         assert_eq!(
-            s.transition(RootEvent::Finish, lookup),
-            RootState::Resolved {
-                slots: [RootSlot::Valid(0), RootSlot::Valid(2), RootSlot::Unset],
-            }
+            implicit.finish(lookup),
+            [RootSlot::Valid(0), RootSlot::Valid(2), RootSlot::Unset]
         );
 
-        // 3. Explicit + Finish never binds default Query/Mutation/Subscription.
-        let resolved_explicit = s_explicit.transition(RootEvent::Finish, lookup);
+        // 3. Explicit finish never binds default Query/Mutation/Subscription.
         assert_eq!(
-            resolved_explicit,
-            RootState::Resolved {
-                slots: [RootSlot::Unset, RootSlot::Valid(2), RootSlot::Unset],
-            }
+            explicit.finish(lookup),
+            [RootSlot::Unset, RootSlot::Valid(2), RootSlot::Unset]
         );
 
         // 4. Missing explicit binding produces Missing.
         assert_eq!(
             RootState::new()
-                .transition(
-                    RootEvent::Bind(Root::Subscription, CompactStr::new("GhostSub")),
-                    |_| None,
-                )
-                .transition(RootEvent::Finish, |_| None),
-            RootState::Resolved {
-                slots: [
-                    RootSlot::Unset,
-                    RootSlot::Unset,
-                    RootSlot::Missing(CompactStr::new("GhostSub")),
-                ],
-            }
+                .transition(bind(Root::Subscription, "GhostSub"))
+                .finish(|_| None),
+            [
+                RootSlot::Unset,
+                RootSlot::Unset,
+                RootSlot::Missing(CompactStr::new("GhostSub")),
+            ]
         );
-
-        // 5. Hostile post-Finish events in Resolved are strict no-ops.
-        for hostile in [
-            RootEvent::SchemaDef,
-            RootEvent::Bind(Root::Query, CompactStr::new("Hijack")),
-            RootEvent::Bind(Root::Mutation, CompactStr::new("Hijack")),
-            RootEvent::Finish,
-        ] {
-            assert_eq!(
-                resolved_explicit.clone().transition(hostile, lookup),
-                resolved_explicit
-            );
-        }
     }
 
     #[test]
@@ -3570,38 +3550,24 @@ schema = [
             Kind::Enum,
             Kind::InputObject,
         ] {
-            let implicit_default = RootState::new().transition(RootEvent::Finish, |name| {
-                (name == "Query").then_some((10, kind))
-            });
             assert_eq!(
-                implicit_default,
-                RootState::Resolved {
-                    slots: [RootSlot::Unset, RootSlot::Unset, RootSlot::Unset],
-                },
+                RootState::new().finish(|name| (name == "Query").then_some((10, kind))),
+                [RootSlot::Unset, RootSlot::Unset, RootSlot::Unset],
                 "default Query with kind {kind:?} should stay Unset"
             );
-
-            let explicit_bad = RootState::new()
-                .transition(RootEvent::SchemaDef, |_| None)
-                .transition(
-                    RootEvent::Bind(Root::Query, CompactStr::new("BadQ")),
-                    |_| None,
-                )
-                .transition(RootEvent::Finish, |name| {
-                    (name == "BadQ").then_some((10, kind))
-                });
             assert_eq!(
-                explicit_bad,
-                RootState::Resolved {
-                    slots: [
-                        RootSlot::NotObject {
-                            name: CompactStr::new("BadQ"),
-                            kind,
-                        },
-                        RootSlot::Unset,
-                        RootSlot::Unset,
-                    ],
-                },
+                RootState::new()
+                    .transition(RootEvent::SchemaDef)
+                    .transition(RootEvent::Bind(Root::Query, CompactStr::new("BadQ")))
+                    .finish(|name| (name == "BadQ").then_some((10, kind))),
+                [
+                    RootSlot::NotObject {
+                        name: CompactStr::new("BadQ"),
+                        kind,
+                    },
+                    RootSlot::Unset,
+                    RootSlot::Unset,
+                ],
                 "explicit BadQ with kind {kind:?} should be NotObject"
             );
         }
@@ -3731,6 +3697,54 @@ schema = [
             assert_eq!(q.kind, Kind::Object);
             assert!(q.field("a").is_some());
             assert!(q.field("b").is_some());
+        }
+    }
+
+    /// A definition decides its type's kind wherever it appears: an extension
+    /// of another kind listed first (e.g. in an earlier schema file) must not
+    /// claim the name and drop the definition.
+    #[test]
+    fn schema_index_definition_wins_over_earlier_mismatched_extension() {
+        let ext = "extend type Node { stray: Int }";
+        for (def, kind) in [
+            ("interface Node { id: ID! }", Kind::Interface),
+            ("union Node = A", Kind::Union),
+            ("scalar Node", Kind::Scalar),
+            ("enum Node { A }", Kind::Enum),
+            ("input Node { id: ID! }", Kind::InputObject),
+        ] {
+            for sources in [
+                [("a.graphql", ext), ("b.graphql", def)],
+                [("a.graphql", def), ("b.graphql", ext)],
+            ] {
+                let index = SchemaIndex::parse(&sources).unwrap();
+                let info = index.get("Node").unwrap();
+                assert_eq!(info.kind, kind, "{sources:?}");
+                assert!(info.field("stray").is_none(), "{sources:?}");
+            }
+        }
+
+        // Matching extensions survive a mismatched one, in every position.
+        let parts = [
+            "extend input Mutation { bad: Int }",
+            "extend type Mutation { b: Int }",
+            "type Mutation { a: Int }",
+        ];
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let sdl = order.map(|i| parts[i]).join("\n");
+            let index = SchemaIndex::parse(&[("s.graphql", &sdl)]).unwrap();
+            assert_eq!(index.root(Root::Mutation), Some("Mutation"), "{order:?}");
+            let info = index.get("Mutation").unwrap();
+            assert!(info.field("a").is_some(), "{order:?}");
+            assert!(info.field("b").is_some(), "{order:?}");
+            assert!(info.input_fields.is_empty(), "{order:?}");
         }
     }
 }
