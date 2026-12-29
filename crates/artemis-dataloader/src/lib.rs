@@ -8,13 +8,17 @@
 //!
 //! - [`BatchLoader`]: trait implemented by data sources to fetch a batch of keys at once,
 //!   returning a `HashMap<Self::Key, Self::Value>`.
+//! - [`PositionalBatchLoader`]: zero-`HashMap` variant for backends that return a
+//!   `Vec<Option<Self::Value>>` aligned 1:1 with the input `keys` slice, wrapped in
+//!   [`Positional`] via [`DataLoader::from_positional`].
 //! - [`DataLoader`]: per-request loader handle with [`DataLoader::load`],
-//!   [`DataLoader::load_many`], [`DataLoader::prime`], [`DataLoader::clear`], and
-//!   [`DataLoader::dispatch`].
+//!   [`DataLoader::load_many`], [`DataLoader::prime`], [`DataLoader::clear`],
+//!   [`DataLoader::dispatch`], and [`DataLoader::run_with_dispatch`].
 //! - [`LoaderConfig`]: configures caching, in-batch deduplication, error caching, and
 //!   maximum batch size splitting.
 //! - [`LoaderRegistry`]: standalone request-scoped registry holding heterogeneous
-//!   [`DataLoader`]s and driving concurrent [`LoaderRegistry::dispatch_all`] waves.
+//!   [`DataLoader`]s and driving concurrent [`LoaderRegistry::dispatch_all`] waves
+//!   (or standalone futures via [`LoaderRegistry::run_with_dispatch`]).
 //!
 //! # Explicit dispatch
 //!
@@ -98,6 +102,42 @@
 //! assert_eq!(rt.block_on(b).unwrap(), Some(16));
 //! assert_eq!(rt.block_on(again).unwrap(), Some(9));
 //! ```
+//!
+//! # Positional batch loading and `run_with_dispatch`
+//!
+//! Backends that already return values aligned 1:1 with `keys` can implement
+//! [`PositionalBatchLoader`] to skip intermediate `HashMap` allocation and key
+//! re-hashing, and standalone callers can use [`DataLoader::run_with_dispatch`]
+//! or [`LoaderRegistry::run_with_dispatch`] to drive waves automatically:
+//!
+//! ```
+//! use std::future::Future;
+//!
+//! use artemis_dataloader::{DataLoader, PositionalBatchLoader};
+//!
+//! struct Doubles;
+//!
+//! impl PositionalBatchLoader for Doubles {
+//!     type Key = u64;
+//!     type Value = u64;
+//!     type Error = std::convert::Infallible;
+//!
+//!     fn load_batch_positional(
+//!         &self,
+//!         keys: &[u64],
+//!     ) -> impl Future<Output = Result<Vec<Option<u64>>, Self::Error>> + Send {
+//!         std::future::ready(Ok(keys.iter().map(|&k| Some(k * 2)).collect()))
+//!     }
+//! }
+//!
+//! let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+//! let loader = DataLoader::from_positional(Doubles);
+//! let (a, b) = rt.block_on(loader.run_with_dispatch(async {
+//!     tokio::join!(loader.load(10), loader.load(21))
+//! }));
+//! assert_eq!(a.unwrap(), Some(20));
+//! assert_eq!(b.unwrap(), Some(42));
+//! ```
 
 mod hash;
 mod join;
@@ -106,6 +146,14 @@ mod loader;
 mod registry;
 mod slot;
 
-pub use loader::{BatchLoader, DataLoader, DispatchFuture, Dispatchable, LoaderConfig};
+#[doc(hidden)]
+pub mod __private {
+    pub use crate::loader::BatchOutput;
+}
+
+pub use loader::{
+    BatchLoader, DataLoader, DispatchFuture, Dispatchable, LoaderConfig, Positional,
+    PositionalBatchLoader,
+};
 pub use registry::LoaderRegistry;
 pub use slot::{LoadFuture, LoadManyFuture, LoadManyOrderedFuture};
