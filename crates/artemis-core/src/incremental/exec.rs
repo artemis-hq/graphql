@@ -3009,6 +3009,7 @@ async fn spine_field<'x, 'a: 'x>(
             field_def,
             has_custom_resolver,
             crate::instrumentation::field_depth_of_path(&path),
+            parent_value,
         );
 
     let inst_states = if !ctx.has_field_callbacks || use_wrappers {

@@ -597,7 +597,13 @@ pub(super) fn execute_compiled_fields_step<'a>(
     serial: bool,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
     if !serial {
-        if any_collected_field_wrapped(ctx, object_type, collected, path.field_depth() + 1) {
+        if any_collected_field_wrapped(
+            ctx,
+            object_type,
+            collected,
+            path.field_depth() + 1,
+            parent_value.as_ref(),
+        ) {
             if collected.len() > 1 {
                 return execute_compiled_fields_wrapped(
                     ctx,
@@ -4725,7 +4731,8 @@ pub(super) fn execute_field_step<'a>(
 
     // Field wrappers: run the full onion chain (on_field_start -> wrap_field -> on_field_end)
     // around custom resolvers, introspection, and default property lookups,
-    // unless every active wrapper opted out for this field via `wraps_field`.
+    // unless every active wrapper opted out for this field or parent via
+    // `wraps_field` / `wraps_parent`.
     if ctx.has_field_wrappers
         && any_wrapper_wraps_field(
             ctx.instrumentations,
@@ -4735,6 +4742,7 @@ pub(super) fn execute_field_step<'a>(
             field_def,
             has_custom_resolver,
             path.field_depth(),
+            parent_value,
         )
     {
         return execute_field_wrapped(

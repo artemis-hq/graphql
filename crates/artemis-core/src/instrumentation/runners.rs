@@ -888,7 +888,8 @@ pub(crate) const fn next_field_dispatch(
 }
 
 /// Return `true` when any active `FIELD` instrumentation at slot `>= start_index`
-/// exposes a [`crate::FieldWrapper`] whose `wraps_field` predicate matches.
+/// exposes a [`crate::FieldWrapper`] whose `wraps_field` and `wraps_parent`
+/// predicates both match.
 #[expect(clippy::too_many_arguments)]
 pub(super) fn has_matching_inner_wrapper(
     instrumentations: &[Arc<dyn Instrumentation>],
@@ -899,6 +900,7 @@ pub(super) fn has_matching_inner_wrapper(
     field_def: &FieldDef,
     has_custom_resolver: bool,
     depth: usize,
+    parent: &Value,
 ) -> bool {
     let total = instrumentations.len();
     let mut idx = next_slot_with_phase(
@@ -909,10 +911,10 @@ pub(super) fn has_matching_inner_wrapper(
         InstrumentationPhases::FIELD,
     );
     while idx < total {
-        if instrumentations[idx]
-            .field_wrapper()
-            .is_some_and(|w| w.wraps_field(parent_type, field_def, has_custom_resolver, depth))
-        {
+        if instrumentations[idx].field_wrapper().is_some_and(|w| {
+            w.wraps_field(parent_type, field_def, has_custom_resolver, depth)
+                && w.wraps_parent(parent)
+        }) {
             return true;
         }
         idx = next_slot_with_phase(
@@ -1055,15 +1057,16 @@ fn run_field_layer_split<'a>(
 
     if field_cb_mask == 0 && total <= 64 {
         let parent_type = ctx.resolve.parent_type;
+        let parent = ctx.resolve.parent;
         let field_def = ctx.resolve.field_def;
         let has_custom_resolver = ctx.has_custom_resolver;
         let depth = field_depth_of_path(ctx.resolve.path);
         let fut = loop {
             let inst = &instrumentations[idx];
-            if let Some(wrapper) = inst
-                .field_wrapper()
-                .filter(|w| w.wraps_field(parent_type, field_def, has_custom_resolver, depth))
-            {
+            if let Some(wrapper) = inst.field_wrapper().filter(|w| {
+                w.wraps_field(parent_type, field_def, has_custom_resolver, depth)
+                    && w.wraps_parent(parent)
+            }) {
                 ctx.request_state = states.get(idx);
                 let next = NextField {
                     instrumentations,
@@ -1099,6 +1102,7 @@ fn run_field_layer_split<'a>(
 
     let execution_id = ctx.execution_id;
     let parent_type = ctx.resolve.parent_type;
+    let parent = ctx.resolve.parent;
     let field_def = ctx.resolve.field_def;
     let response_name = ctx.response_name;
     let has_custom_resolver = ctx.has_custom_resolver;
@@ -1136,10 +1140,10 @@ fn run_field_layer_split<'a>(
             }
         }
 
-        if let Some(wrapper) = inst
-            .field_wrapper()
-            .filter(|w| w.wraps_field(parent_type, field_def, has_custom_resolver, depth))
-        {
+        if let Some(wrapper) = inst.field_wrapper().filter(|w| {
+            w.wraps_field(parent_type, field_def, has_custom_resolver, depth)
+                && w.wraps_parent(parent)
+        }) {
             entered_end = idx + 1;
             ctx.request_state = req_state;
             let next = NextField {
