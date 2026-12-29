@@ -261,76 +261,155 @@ struct PendingBatch<V, E> {
     batch: Arc<Batch<V, E>>,
 }
 
-struct BatchTable<V, E> {
-    first: Option<Arc<Batch<V, E>>>,
-    extra: Vec<Arc<Batch<V, E>>>,
-    base_id: u32,
+/// Explicit batch storage table mapping monotonic `batch_id`s (`base_id..`)
+/// to [`Arc<Batch<V, E>>`].
+///
+/// Replaces coupled `first: Option<Arc<Batch>>` + `extra: Vec<Arc<Batch>>` +
+/// `base_id: u32`, making `first == None && !extra.is_empty()` unrepresentable
+/// and eliminating `.expect(...)` on hot-path `get()` lookups with zero extra
+/// heap allocations (single-batch requests stay inline in `first` with an empty
+/// unallocated `extra`).
+///
+/// Model-checked in `spec/BatchTable.tla`.
+enum BatchTable<V, E> {
+    Empty {
+        base_id: u32,
+    },
+    NonEmpty {
+        base_id: u32,
+        first: Arc<Batch<V, E>>,
+        extra: Vec<Arc<Batch<V, E>>>,
+    },
 }
+
+const _: () = assert!(
+    std::mem::size_of::<BatchTable<(), ()>>()
+        <= std::mem::size_of::<(Option<Arc<Batch<(), ()>>>, Vec<Arc<Batch<(), ()>>>, u32)>()
+);
 
 impl<V, E> BatchTable<V, E> {
     const fn new() -> Self {
-        Self {
-            first: None,
-            extra: Vec::new(),
-            base_id: 0,
-        }
+        Self::Empty { base_id: 0 }
     }
 
     #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn get(&self, batch_id: u32) -> &Arc<Batch<V, E>> {
-        let offset = (batch_id - self.base_id) as usize;
-        if offset == 0 {
-            self.first
-                .as_ref()
-                .expect("artemis-dataloader: first batch must exist")
-        } else {
-            &self.extra[offset - 1]
+        match self {
+            Self::Empty { base_id } => {
+                panic!(
+                    "artemis-dataloader: batch_id {batch_id} looked up in empty BatchTable (base_id={base_id})"
+                )
+            }
+            Self::NonEmpty {
+                base_id,
+                first,
+                extra,
+            } => {
+                if batch_id == *base_id {
+                    first
+                } else {
+                    let Some(offset) = batch_id.checked_sub(*base_id) else {
+                        panic!(
+                            "artemis-dataloader: stale batch_id {batch_id} precedes base_id {base_id}"
+                        );
+                    };
+                    &extra[offset as usize - 1]
+                }
+            }
         }
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn push(&mut self, batch: Arc<Batch<V, E>>) -> u32 {
-        if self.first.is_none() {
-            self.first = Some(batch);
-            self.base_id
-        } else {
-            let offset = next_slot_idx(self.extra.len() + 1);
-            let id = self
-                .base_id
-                .checked_add(offset)
-                .expect("artemis-dataloader: batch count exceeds u32::MAX");
-            self.extra.push(batch);
-            id
+        match self {
+            Self::Empty { base_id } => {
+                let id = *base_id;
+                *self = Self::NonEmpty {
+                    base_id: id,
+                    first: batch,
+                    extra: Vec::new(),
+                };
+                id
+            }
+            Self::NonEmpty {
+                base_id,
+                first: _,
+                extra,
+            } => {
+                let offset = next_slot_idx(extra.len() + 1);
+                let id = base_id
+                    .checked_add(offset)
+                    .expect("artemis-dataloader: batch count exceeds u32::MAX");
+                extra.push(batch);
+                id
+            }
         }
     }
 
     /// Undo the most recent [`BatchTable::push`] when rolling back a batch
     /// newly opened inside a failed or short-circuited enqueue transaction.
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn pop_last(&mut self, expected_id: u32) {
-        if self.extra.pop().is_some() {
-            debug_assert_eq!(
-                self.base_id + u32::try_from(self.extra.len() + 1).unwrap_or(0),
-                expected_id
-            );
-        } else {
-            debug_assert_eq!(self.base_id, expected_id);
-            self.first = None;
+        match self {
+            Self::Empty { base_id } => {
+                panic!(
+                    "artemis-dataloader: pop_last({expected_id}) called on empty BatchTable (base_id={base_id})"
+                );
+            }
+            Self::NonEmpty {
+                base_id,
+                first: _,
+                extra,
+            } => {
+                if extra.is_empty() {
+                    let base = *base_id;
+                    assert_eq!(
+                        base, expected_id,
+                        "artemis-dataloader: pop_last expected_id {expected_id} does not match last batch id {base}"
+                    );
+                    *self = Self::Empty { base_id: base };
+                } else {
+                    let last_id = *base_id + next_slot_idx(extra.len());
+                    assert_eq!(
+                        last_id, expected_id,
+                        "artemis-dataloader: pop_last expected_id {expected_id} does not match last batch id {last_id}"
+                    );
+                    extra.pop();
+                }
+            }
         }
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn clear_keeping(&mut self, pending: Option<&mut PendingBatch<V, E>>, epoch: u64) {
-        let count = usize::from(self.first.is_some()) + self.extra.len();
-        let released = next_slot_idx(count);
-        self.base_id = self
-            .base_id
-            .checked_add(released)
-            .expect("artemis-dataloader: batch count exceeds u32::MAX");
-        self.first = None;
-        self.extra.clear();
-        if let Some(pb) = pending {
-            pb.id = self.base_id;
-            pb.epoch = epoch;
-            self.first = Some(Arc::clone(&pb.batch));
-        }
+        let new_base_id = match self {
+            Self::Empty { base_id } => *base_id,
+            Self::NonEmpty {
+                base_id,
+                first: _,
+                extra,
+            } => {
+                let released = next_slot_idx(1 + extra.len());
+                base_id
+                    .checked_add(released)
+                    .expect("artemis-dataloader: batch count exceeds u32::MAX")
+            }
+        };
+        *self = match pending {
+            Some(pb) => {
+                pb.id = new_base_id;
+                pb.epoch = epoch;
+                Self::NonEmpty {
+                    base_id: new_base_id,
+                    first: Arc::clone(&pb.batch),
+                    extra: Vec::new(),
+                }
+            }
+            None => Self::Empty {
+                base_id: new_base_id,
+            },
+        };
     }
 }
 
@@ -622,6 +701,7 @@ impl<K, V, E> PendingQueue<K, V, E> {
     }
 
     #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn drain(&mut self, has_pending: &AtomicBool) -> Option<(Vec<K>, PendingBatch<V, E>, bool)> {
         let (_, effect) = pending_queue_transition(self.phase(), PendingQueueEvent::Drain)
             .expect("Drain is valid in every PendingQueuePhase");
@@ -639,11 +719,19 @@ impl<K, V, E> PendingQueue<K, V, E> {
                 has_pending.store(false, Ordering::Release);
                 Some((keys, batch, may_have_dups))
             }
-            _ => unreachable!("Drain only does Nothing or DrainAndClearHasPending"),
+            PendingQueueEffect::OpenBatchAndSetHasPending
+            | PendingQueueEffect::AppendToOpen
+            | PendingQueueEffect::CloseAndClearHasPending
+            | PendingQueueEffect::TruncateOpen
+            | PendingQueueEffect::MarkMayHaveDups
+            | PendingQueueEffect::AbortAndClearHasPending => {
+                unreachable!("Drain only does Nothing or DrainAndClearHasPending")
+            }
         }
     }
 
     #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn drop_for_loader(&mut self, has_pending: &AtomicBool) -> Option<PendingBatch<V, E>> {
         let (_, effect) = pending_queue_transition(self.phase(), PendingQueueEvent::LoaderDropped)
             .expect("LoaderDropped is valid in every PendingQueuePhase");
@@ -656,7 +744,14 @@ impl<K, V, E> PendingQueue<K, V, E> {
                 has_pending.store(false, Ordering::Release);
                 Some(batch)
             }
-            _ => unreachable!("LoaderDropped only does Nothing or AbortAndClearHasPending"),
+            PendingQueueEffect::OpenBatchAndSetHasPending
+            | PendingQueueEffect::AppendToOpen
+            | PendingQueueEffect::CloseAndClearHasPending
+            | PendingQueueEffect::TruncateOpen
+            | PendingQueueEffect::MarkMayHaveDups
+            | PendingQueueEffect::DrainAndClearHasPending => {
+                unreachable!("LoaderDropped only does Nothing or AbortAndClearHasPending")
+            }
         }
     }
 }
@@ -694,6 +789,7 @@ impl<'a, K: Eq + Hash, V, E> PendingTx<'a, K, V, E> {
 
     #[cold]
     #[inline(never)]
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn rollback(&mut self) {
         if self.state.pending.len() <= self.initial_len {
             if self.initial_len == 0 {
@@ -750,7 +846,14 @@ impl<'a, K: Eq + Hash, V, E> PendingTx<'a, K, V, E> {
                     *may_have_dups = self.initial_may_have_dups;
                 }
             }
-            _ => unreachable!("Open rollback only closes or truncates"),
+            PendingQueueEffect::Nothing
+            | PendingQueueEffect::OpenBatchAndSetHasPending
+            | PendingQueueEffect::AppendToOpen
+            | PendingQueueEffect::MarkMayHaveDups
+            | PendingQueueEffect::DrainAndClearHasPending
+            | PendingQueueEffect::AbortAndClearHasPending => {
+                unreachable!("Open rollback only closes or truncates")
+            }
         }
     }
 }
@@ -802,6 +905,7 @@ impl<K, V, E> LoaderState<K, V, E> {
 
     /// Where an entry just taken out of `cache` was in the key lifecycle.
     #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn phase_of(&self, entry: Option<CacheEntry>, was_primed: bool) -> KeyPhase {
         if was_primed {
             return KeyPhase::Resolved;
@@ -810,7 +914,7 @@ impl<K, V, E> LoaderState<K, V, E> {
             None => KeyPhase::Absent,
             Some(e) => match self.pending.open_batch() {
                 Some(pb) if pb.id == e.batch_id => KeyPhase::Queued,
-                _ => KeyPhase::Dispatched,
+                Some(_) | None => KeyPhase::Dispatched,
             },
         }
     }
@@ -1465,7 +1569,7 @@ where
                     let hasher = *map.hasher();
                     Some(std::mem::replace(map, HashMap::with_hasher(hasher)))
                 }
-                _ => None,
+                KeyIndex::UncachedDedup(_) | KeyIndex::Cached(_) | KeyIndex::Uncached => None,
             };
             (
                 keys,
@@ -1504,7 +1608,7 @@ where
                 ))
                 .await;
             }
-            _ => {
+            Some(_) | None => {
                 let result = self.inner.batch_loader.load_batch_output(&keys).await;
                 resolve_single_batch(
                     &self.inner,
@@ -1841,13 +1945,16 @@ fn load_many_cached_cold<K, V, E, I>(
     cache_mutation_epoch: u64,
     chunk_layout: ChunkLayout,
     has_pending: &AtomicBool,
-    iter: I,
+    mut iter: I,
     lower: usize,
 ) -> LoadManyState<K, V, E>
 where
     K: Eq + Hash + Clone,
     I: Iterator<Item = K>,
 {
+    let Some(first_key) = iter.next() else {
+        return LoadManyState::Ready(Ok(HashMap::new()));
+    };
     let start_slot = next_slot_idx(pending.len());
     let mut keys_vec = Vec::with_capacity(lower.min(64));
     let init_cap = lower.min(28);
@@ -1855,18 +1962,11 @@ where
         cache.reserve(init_cap);
         pending.reserve_if_open(init_cap);
     }
-    let mut batch: Option<Arc<Batch<V, E>>> = None;
-    let mut seen = 0usize;
-    let mut unique = 0usize;
-    let mut iter = iter;
-    let mut first_batch_id = 0u32;
-    for key in iter.by_ref() {
-        seen += 1;
-        // `cache` started empty, so any `Occupied` entry was already
-        // enqueued earlier in this `load_many` call and is already in `keys_vec`.
-        if let Entry::Vacant(vac) = cache.entry(key) {
-            unique += 1;
-            let slot_idx = next_slot_idx(pending.len());
+    let mut seen = 1usize;
+    let mut unique = 1usize;
+    // `cache` started empty, so the very first key is guaranteed vacant.
+    let (first_batch_id, batch) = match cache.entry(first_key) {
+        Entry::Vacant(vac) => {
             // Clone BEFORE opening/mutating `pending` so a panicking `K::clone()`
             // leaves the queue unchanged before `PendingTx` rolls back prior keys.
             let key_for_keys_vec = vac.key().clone();
@@ -1879,56 +1979,52 @@ where
                 has_pending,
                 init_cap,
             );
-            first_batch_id = batch_id;
-            batch = Some(Arc::clone(batch_ref));
-            vac.insert(CacheEntry::batch(batch_id, slot_idx));
+            let batch = Arc::clone(batch_ref);
+            vac.insert(CacheEntry::batch(batch_id, start_slot));
             keys_vec.push(key_for_keys_vec);
-            break;
+            (batch_id, batch)
         }
-    }
-    if let Some(batch) = batch {
-        let PendingQueue::Open {
-            keys: pending_keys, ..
-        } = pending
+        Entry::Occupied(_) => unreachable!("cache started empty"),
+    };
+    let PendingQueue::Open {
+        keys: pending_keys, ..
+    } = pending
+    else {
+        unreachable!("PendingQueue is Open after push_cached");
+    };
+    const {
+        let Some((PendingQueuePhase::Open, PendingQueueEffect::AppendToOpen)) =
+            pending_queue_transition(PendingQueuePhase::Open, PendingQueueEvent::EnqueueKey)
         else {
-            unreachable!("PendingQueue is Open after push_cached");
+            panic!("Open + EnqueueKey must append");
         };
-        const {
-            let Some((PendingQueuePhase::Open, PendingQueueEffect::AppendToOpen)) =
-                pending_queue_transition(PendingQueuePhase::Open, PendingQueueEvent::EnqueueKey)
-            else {
-                panic!("Open + EnqueueKey must append");
-            };
-        }
-        for key in iter {
-            seen += 1;
-            if let Entry::Vacant(vac) = cache.entry(key) {
-                unique += 1;
-                let slot_idx = next_slot_idx(pending_keys.len());
-                let key_for_keys_vec = vac.key().clone();
-                let key_for_pending = vac.key().clone();
-                pending_keys.push(key_for_pending);
-                vac.insert(CacheEntry::batch(first_batch_id, slot_idx));
-                keys_vec.push(key_for_keys_vec);
-                // Adaptively reserve right at the initial 28-entry capacity boundary
-                // (before key #29 would trigger a throwaway 32 -> 64 rehash) for large
-                // mostly-unique batches without over-allocating high-duplication inputs.
-                if seen == 28 && unique >= 25 && lower > 28 {
-                    let remaining = lower - 28;
-                    pending_keys.reserve(remaining);
-                    cache.reserve(remaining);
-                    keys_vec.reserve(remaining);
-                }
+    }
+    for key in iter {
+        seen += 1;
+        if let Entry::Vacant(vac) = cache.entry(key) {
+            unique += 1;
+            let slot_idx = next_slot_idx(pending_keys.len());
+            let key_for_keys_vec = vac.key().clone();
+            let key_for_pending = vac.key().clone();
+            pending_keys.push(key_for_pending);
+            vac.insert(CacheEntry::batch(first_batch_id, slot_idx));
+            keys_vec.push(key_for_keys_vec);
+            // Adaptively reserve right at the initial 28-entry capacity boundary
+            // (before key #29 would trigger a throwaway 32 -> 64 rehash) for large
+            // mostly-unique batches without over-allocating high-duplication inputs.
+            if seen == 28 && unique >= 25 && lower > 28 {
+                let remaining = lower - 28;
+                pending_keys.reserve(remaining);
+                cache.reserve(remaining);
+                keys_vec.reserve(remaining);
             }
         }
-        LoadManyState::SingleContiguous {
-            batch,
-            start_slot,
-            keys: keys_vec,
-            waiter: SlotWaiter::UNREGISTERED,
-        }
-    } else {
-        LoadManyState::Ready(Ok(HashMap::new()))
+    }
+    LoadManyState::SingleContiguous {
+        batch,
+        start_slot,
+        keys: keys_vec,
+        waiter: SlotWaiter::UNREGISTERED,
     }
 }
 
@@ -2528,13 +2624,21 @@ fn load_many_ordered_cached_cold<K, V, E, I>(
     cache_mutation_epoch: u64,
     chunk_layout: ChunkLayout,
     has_pending: &AtomicBool,
-    iter: I,
+    mut iter: I,
     lower: usize,
 ) -> LoadManyOrderedState<V, E>
 where
     K: Eq + Hash + Clone,
     I: Iterator<Item = K>,
 {
+    enum ColdSlots {
+        Contiguous(u32),
+        Slots(Vec<u32>),
+    }
+
+    let Some(first_key) = iter.next() else {
+        return LoadManyOrderedState::Ready(Ok(Vec::new()));
+    };
     let start_slot = next_slot_idx(pending.len());
     // Reserve directly for small/medium batches (<= 112 keys) to eliminate
     // throwaway rehashes/reallocs; for larger inputs reserve 28 and expand
@@ -2544,97 +2648,86 @@ where
         cache.reserve(init);
         pending.reserve_if_open(init);
     }
-    let mut batch: Option<Arc<Batch<V, E>>> = None;
-    let mut contiguous_len = 0u32;
-    let mut slots: Option<Vec<u32>> = None;
-    let mut seen = 0usize;
-    let mut unique = 0usize;
-    let mut iter = iter;
-    let mut first_batch_id = 0u32;
-    if let Some(first_key) = iter.next() {
-        seen = 1;
-        unique = 1;
-        // `cache` started empty, so the very first key is guaranteed vacant.
-        let slot_idx = start_slot;
-        let key_for_pending = first_key.clone();
-        match cache.entry(first_key) {
+    let mut seen = 1usize;
+    let mut unique = 1usize;
+    // `cache` started empty, so the very first key is guaranteed vacant.
+    let key_for_pending = first_key.clone();
+    let (first_batch_id, batch) = match cache.entry(first_key) {
+        Entry::Vacant(vac) => {
+            let (batch_id, batch_ref, _) = pending.push_cached(
+                key_for_pending,
+                batches,
+                cache_mutation_epoch,
+                chunk_layout,
+                has_pending,
+                init,
+            );
+            let batch = Arc::clone(batch_ref);
+            vac.insert(CacheEntry::batch(batch_id, start_slot));
+            (batch_id, batch)
+        }
+        Entry::Occupied(_) => unreachable!("cache started empty"),
+    };
+    let PendingQueue::Open {
+        keys: pending_keys, ..
+    } = pending
+    else {
+        unreachable!("PendingQueue is Open after push_cached");
+    };
+    const {
+        let Some((PendingQueuePhase::Open, PendingQueueEffect::AppendToOpen)) =
+            pending_queue_transition(PendingQueuePhase::Open, PendingQueueEvent::EnqueueKey)
+        else {
+            panic!("Open + EnqueueKey must append");
+        };
+    }
+    let mut slots = ColdSlots::Contiguous(1);
+    for key in iter {
+        seen += 1;
+        let slot_idx = match cache.entry(key) {
+            Entry::Occupied(occ) => occ.get().slot_idx,
             Entry::Vacant(vac) => {
-                let (batch_id, batch_ref, _) = pending.push_cached(
-                    key_for_pending,
-                    batches,
-                    cache_mutation_epoch,
-                    chunk_layout,
-                    has_pending,
-                    init,
-                );
-                first_batch_id = batch_id;
-                batch = Some(Arc::clone(batch_ref));
-                vac.insert(CacheEntry::batch(batch_id, slot_idx));
-                contiguous_len = 1;
+                unique += 1;
+                let idx = next_slot_idx(pending_keys.len());
+                let key_for_pending = vac.key().clone();
+                pending_keys.push(key_for_pending);
+                vac.insert(CacheEntry::batch(first_batch_id, idx));
+                if seen == 28 && unique >= 25 && lower > 112 {
+                    let remaining = lower - 28;
+                    pending_keys.reserve(remaining);
+                    cache.reserve(remaining);
+                }
+                idx
             }
-            Entry::Occupied(_) => unreachable!("cache started empty"),
+        };
+        match &mut slots {
+            ColdSlots::Contiguous(len) => {
+                if start_slot + *len == slot_idx {
+                    *len += 1;
+                } else {
+                    let mut vec = Vec::with_capacity((*len as usize + 1).max(lower));
+                    for offset in 0..*len {
+                        vec.push(start_slot + offset);
+                    }
+                    vec.push(slot_idx);
+                    slots = ColdSlots::Slots(vec);
+                }
+            }
+            ColdSlots::Slots(vec) => vec.push(slot_idx),
         }
     }
-    if let Some(batch) = batch {
-        let PendingQueue::Open {
-            keys: pending_keys, ..
-        } = pending
-        else {
-            unreachable!("PendingQueue is Open after push_cached");
-        };
-        const {
-            let Some((PendingQueuePhase::Open, PendingQueueEffect::AppendToOpen)) =
-                pending_queue_transition(PendingQueuePhase::Open, PendingQueueEvent::EnqueueKey)
-            else {
-                panic!("Open + EnqueueKey must append");
-            };
-        }
-        for key in iter {
-            seen += 1;
-            let slot_idx = match cache.entry(key) {
-                Entry::Occupied(occ) => occ.get().slot_idx,
-                Entry::Vacant(vac) => {
-                    unique += 1;
-                    let idx = next_slot_idx(pending_keys.len());
-                    let key_for_pending = vac.key().clone();
-                    pending_keys.push(key_for_pending);
-                    vac.insert(CacheEntry::batch(first_batch_id, idx));
-                    if seen == 28 && unique >= 25 && lower > 112 {
-                        let remaining = lower - 28;
-                        pending_keys.reserve(remaining);
-                        cache.reserve(remaining);
-                    }
-                    idx
-                }
-            };
-            if let Some(vec) = &mut slots {
-                vec.push(slot_idx);
-            } else if start_slot + contiguous_len == slot_idx {
-                contiguous_len += 1;
-            } else {
-                let mut vec = Vec::with_capacity((contiguous_len as usize + 1).max(lower));
-                for offset in 0..contiguous_len {
-                    vec.push(start_slot + offset);
-                }
-                vec.push(slot_idx);
-                slots = Some(vec);
-            }
-        }
-        match slots {
-            None => LoadManyOrderedState::SingleContiguous {
-                batch,
-                start_slot,
-                len: contiguous_len,
-                waiter: SlotWaiter::UNREGISTERED,
-            },
-            Some(slots) => LoadManyOrderedState::SingleSlots {
-                batch,
-                slots,
-                waiter: SlotWaiter::UNREGISTERED,
-            },
-        }
-    } else {
-        LoadManyOrderedState::Ready(Ok(Vec::new()))
+    match slots {
+        ColdSlots::Contiguous(len) => LoadManyOrderedState::SingleContiguous {
+            batch,
+            start_slot,
+            len,
+            waiter: SlotWaiter::UNREGISTERED,
+        },
+        ColdSlots::Slots(slots) => LoadManyOrderedState::SingleSlots {
+            batch,
+            slots,
+            waiter: SlotWaiter::UNREGISTERED,
+        },
     }
 }
 
@@ -3100,6 +3193,7 @@ fn transition_to_chunked<L>(
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[deny(clippy::wildcard_enum_match_arm)]
 fn poll_group_slots<L, F>(
     inner: &LoaderInner<L>,
     keys: &[L::Key],
@@ -3175,27 +3269,40 @@ where
                             may_have_dups,
                         );
                     }
-                    _ => unreachable!("ChunkOk/ChunkErr only buffers, transitions, or publishes"),
+                    ChunkDispatchEffect::InitAndFlush
+                    | ChunkDispatchEffect::PublishAllUnified
+                    | ChunkDispatchEffect::Nothing => {
+                        unreachable!("ChunkOk/ChunkErr only buffers, transitions, or publishes")
+                    }
                 }
             }
             Poll::Pending => {
                 let (_, effect) =
                     chunk_dispatch_transition(storage.phase(), ChunkDispatchEvent::ChunkPending);
-                if effect == ChunkDispatchEffect::InitAndFlush {
-                    transition_to_chunked(
-                        storage,
-                        inner,
-                        keys,
-                        batch_id,
-                        batch_epoch,
-                        batch,
-                        pending_index,
-                        group_start_chunk,
-                        chunk_size,
-                        num_chunks,
-                        may_have_dups,
-                        &mut outputs[..offset],
-                    );
+                match effect {
+                    ChunkDispatchEffect::InitAndFlush => {
+                        transition_to_chunked(
+                            storage,
+                            inner,
+                            keys,
+                            batch_id,
+                            batch_epoch,
+                            batch,
+                            pending_index,
+                            group_start_chunk,
+                            chunk_size,
+                            num_chunks,
+                            may_have_dups,
+                            &mut outputs[..offset],
+                        );
+                    }
+                    ChunkDispatchEffect::Nothing => {}
+                    ChunkDispatchEffect::BufferUnified
+                    | ChunkDispatchEffect::PublishChunk
+                    | ChunkDispatchEffect::InitFlushAndPublishChunk
+                    | ChunkDispatchEffect::PublishAllUnified => {
+                        unreachable!("ChunkPending only transitions or does nothing")
+                    }
                 }
                 remaining += 1;
             }
@@ -3323,13 +3430,68 @@ where
     }
 }
 
+/// Explicit poll driver state for multi-group chunked dispatch
+/// (`num_chunks > CHUNK_GROUP_SIZE`).
+///
+/// Moves out to [`Done`](Self::Done) via [`std::mem::replace`] BEFORE polling
+/// any group future so a caught panic immediately drops all remaining group
+/// futures during unwind and leaves the driver terminal, and traps on any
+/// re-poll after completion.
+///
+/// Model-checked in `spec/ChunkedDispatch.tla`.
 enum MultiGroupState<F> {
     Init,
     Polling(Vec<Pin<Box<F>>>),
     Done,
 }
 
+impl<F, T> MultiGroupState<F>
+where
+    F: Future<Output = T>,
+{
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn poll_with<I>(&mut self, cx: &mut Context<'_>, init: I) -> Poll<()>
+    where
+        I: FnOnce(&mut Context<'_>) -> Vec<Pin<Box<F>>>,
+    {
+        match std::mem::replace(self, Self::Done) {
+            Self::Init => {
+                let pending_groups = init(cx);
+                if pending_groups.is_empty() {
+                    Poll::Ready(())
+                } else {
+                    *self = Self::Polling(pending_groups);
+                    Poll::Pending
+                }
+            }
+            Self::Polling(mut pending_groups) => {
+                let mut i = 0;
+                while i < pending_groups.len() {
+                    if pending_groups[i].as_mut().poll(cx).is_ready() {
+                        drop(pending_groups.swap_remove(i));
+                    } else {
+                        i += 1;
+                    }
+                }
+                if pending_groups.is_empty() {
+                    let (_, effect) = chunk_dispatch_transition(
+                        ChunkDispatchPhase::Chunked,
+                        ChunkDispatchEvent::AllGroupsDone,
+                    );
+                    debug_assert_eq!(effect, ChunkDispatchEffect::Nothing);
+                    Poll::Ready(())
+                } else {
+                    *self = Self::Polling(pending_groups);
+                    Poll::Pending
+                }
+            }
+            Self::Done => panic!("MultiGroupState polled after completion"),
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+#[deny(clippy::wildcard_enum_match_arm)]
 async fn dispatch_chunked<L>(
     inner: &LoaderInner<L>,
     keys: &[L::Key],
@@ -3376,8 +3538,8 @@ async fn dispatch_chunked<L>(
     let num_groups = num_chunks.div_ceil(CHUNK_GROUP_SIZE);
     let mut state = MultiGroupState::Init;
 
-    std::future::poll_fn(|cx| match &mut state {
-        MultiGroupState::Init => {
+    std::future::poll_fn(|cx| {
+        state.poll_with(cx, |cx| {
             let mut storage = ChunkDispatchStorage::Unified { unified: None };
             let mut pending_groups = Vec::new();
 
@@ -3418,6 +3580,11 @@ async fn dispatch_chunked<L>(
                 }
             }
 
+            if !pending_groups.is_empty() {
+                debug_assert_eq!(storage.phase(), ChunkDispatchPhase::Chunked);
+                return pending_groups;
+            }
+
             let (_, effect) =
                 chunk_dispatch_transition(storage.phase(), ChunkDispatchEvent::AllGroupsDone);
             match effect {
@@ -3427,39 +3594,17 @@ async fn dispatch_chunked<L>(
                     };
                     let resolved = unified.unwrap_or_else(|| alloc_none_vec(keys.len()));
                     batch.resolve_all_ok(resolved);
-                    state = MultiGroupState::Done;
-                    Poll::Ready(())
                 }
-                ChunkDispatchEffect::Nothing => {
-                    if pending_groups.is_empty() {
-                        state = MultiGroupState::Done;
-                        Poll::Ready(())
-                    } else {
-                        state = MultiGroupState::Polling(pending_groups);
-                        Poll::Pending
-                    }
-                }
-                _ => unreachable!("AllGroupsDone only publishes unified or does nothing"),
-            }
-        }
-        MultiGroupState::Polling(pending_groups) => {
-            let mut i = 0;
-            while i < pending_groups.len() {
-                if pending_groups[i].as_mut().poll(cx).is_ready() {
-                    drop(pending_groups.swap_remove(i));
-                } else {
-                    i += 1;
+                ChunkDispatchEffect::Nothing => {}
+                ChunkDispatchEffect::BufferUnified
+                | ChunkDispatchEffect::PublishChunk
+                | ChunkDispatchEffect::InitFlushAndPublishChunk
+                | ChunkDispatchEffect::InitAndFlush => {
+                    unreachable!("AllGroupsDone only publishes unified or does nothing")
                 }
             }
-
-            if pending_groups.is_empty() {
-                state = MultiGroupState::Done;
-                Poll::Ready(())
-            } else {
-                Poll::Pending
-            }
-        }
-        MultiGroupState::Done => Poll::Ready(()),
+            pending_groups
+        })
     })
     .await;
 }
@@ -3919,5 +4064,320 @@ where
         // Box a single-wave dispatch so registry/executor drivers finish polling
         // all sibling loaders in the current wave before launching Wave 2.
         Box::pin(self.dispatch_once())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::Arc;
+
+    use super::*;
+
+    fn mk_batch() -> Arc<Batch<u64, String>> {
+        Arc::new(Batch::new(ChunkLayout::from_max_batch_size(None)))
+    }
+
+    #[test]
+    fn batch_table_push_get_pop_last_clear_keeping_invariants() {
+        let mut table: BatchTable<u64, String> = BatchTable::new();
+        let b0 = mk_batch();
+        let b1 = mk_batch();
+        let b2 = mk_batch();
+
+        assert_eq!(table.push(Arc::clone(&b0)), 0);
+        assert!(Arc::ptr_eq(table.get(0), &b0));
+
+        assert_eq!(table.push(Arc::clone(&b1)), 1);
+        assert_eq!(table.push(Arc::clone(&b2)), 2);
+        assert!(Arc::ptr_eq(table.get(0), &b0));
+        assert!(Arc::ptr_eq(table.get(1), &b1));
+        assert!(Arc::ptr_eq(table.get(2), &b2));
+
+        // Rollback LIFO all the way back to empty; base_id stays 0.
+        table.pop_last(2);
+        assert!(Arc::ptr_eq(table.get(0), &b0));
+        assert!(Arc::ptr_eq(table.get(1), &b1));
+        table.pop_last(1);
+        assert!(Arc::ptr_eq(table.get(0), &b0));
+        table.pop_last(0);
+
+        // Next push after full rollback reuses base_id 0.
+        let b3 = mk_batch();
+        let b4 = mk_batch();
+        assert_eq!(table.push(Arc::clone(&b3)), 0);
+        assert_eq!(table.push(Arc::clone(&b4)), 1);
+
+        // Clear without pending advances base_id by count (2).
+        table.clear_keeping(None, 7);
+        let b5 = mk_batch();
+        assert_eq!(table.push(Arc::clone(&b5)), 2);
+        assert!(Arc::ptr_eq(table.get(2), &b5));
+
+        // Clear keeping a pending batch advances base_id past old ids and updates pb.
+        let b6 = mk_batch();
+        let id6 = table.push(Arc::clone(&b6));
+        assert_eq!(id6, 3);
+        let mut pb = PendingBatch {
+            id: id6,
+            epoch: 7,
+            batch: Arc::clone(&b6),
+        };
+        table.clear_keeping(Some(&mut pb), 9);
+        assert_eq!(pb.id, 4);
+        assert_eq!(pb.epoch, 9);
+        assert!(Arc::ptr_eq(table.get(4), &b6));
+
+        // Stale id < base_id must panic cleanly.
+        let stale = catch_unwind(AssertUnwindSafe(|| {
+            let _ = table.get(3);
+        }));
+        assert!(stale.is_err(), "stale batch_id < base_id must panic");
+    }
+
+    #[test]
+    fn batch_table_pop_last_on_empty_panics() {
+        let mut table: BatchTable<u64, String> = BatchTable::new();
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            table.pop_last(0);
+        }));
+        assert!(
+            res.is_err(),
+            "pop_last on an empty BatchTable must panic instead of silently succeeding"
+        );
+    }
+
+    #[test]
+    fn batch_table_get_on_empty_panics() {
+        let table: BatchTable<u64, String> = BatchTable::new();
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            let _ = table.get(0);
+        }));
+        assert!(res.is_err(), "get on an empty BatchTable must panic");
+    }
+
+    #[test]
+    fn batch_table_pop_last_mismatched_id_panics_without_corrupting() {
+        let mut table: BatchTable<u64, String> = BatchTable::new();
+        let b0 = mk_batch();
+        let b1 = mk_batch();
+        assert_eq!(table.push(Arc::clone(&b0)), 0);
+        assert_eq!(table.push(Arc::clone(&b1)), 1);
+
+        // Mismatched expected_id on NonEmpty with extra must panic before popping.
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            table.pop_last(0);
+        }));
+        assert!(res.is_err());
+        assert!(Arc::ptr_eq(table.get(0), &b0));
+        assert!(Arc::ptr_eq(table.get(1), &b1));
+
+        // Pop 1 cleanly, then mismatch expected_id on single-entry NonEmpty.
+        table.pop_last(1);
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            table.pop_last(1);
+        }));
+        assert!(res.is_err());
+        assert!(Arc::ptr_eq(table.get(0), &b0));
+    }
+
+    #[test]
+    fn batch_table_u32_max_boundary_and_overflow_preserves_state() {
+        let mut table: BatchTable<u64, String> = BatchTable::Empty { base_id: u32::MAX };
+        let b0 = mk_batch();
+        assert_eq!(table.push(Arc::clone(&b0)), u32::MAX);
+        assert!(Arc::ptr_eq(table.get(u32::MAX), &b0));
+
+        // Pushing a second batch overflows u32::MAX and must leave existing batch intact.
+        let b1 = mk_batch();
+        let push_overflow = catch_unwind(AssertUnwindSafe(|| {
+            let _ = table.push(Arc::clone(&b1));
+        }));
+        assert!(push_overflow.is_err());
+        assert!(Arc::ptr_eq(table.get(u32::MAX), &b0));
+
+        // clear_keeping from base_id == u32::MAX with 1 entry overflows before mutating state.
+        let clear_overflow = catch_unwind(AssertUnwindSafe(|| {
+            table.clear_keeping(None, 1);
+        }));
+        assert!(clear_overflow.is_err());
+        assert!(Arc::ptr_eq(table.get(u32::MAX), &b0));
+
+        // Rolling back the single u32::MAX batch returns cleanly to Empty { base_id: u32::MAX }.
+        table.pop_last(u32::MAX);
+        assert!(matches!(table, BatchTable::Empty { base_id: u32::MAX }));
+    }
+
+    struct TestGroupFut {
+        polls_left: usize,
+        panic_on_poll: bool,
+        _token: Arc<()>,
+    }
+
+    impl Future for TestGroupFut {
+        type Output = ();
+
+        fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<()> {
+            assert!(!self.panic_on_poll, "boom in TestGroupFut");
+            if self.polls_left == 0 {
+                Poll::Ready(())
+            } else {
+                self.polls_left -= 1;
+                Poll::Pending
+            }
+        }
+    }
+
+    fn expect_mg_polled_after_completion(state: &mut MultiGroupState<TestGroupFut>) {
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let panic = catch_unwind(AssertUnwindSafe(|| {
+            let _ = state.poll_with(&mut cx, |_| unreachable!("init must not run in Done"));
+        }))
+        .expect_err("polling MultiGroupState::Done must panic");
+        let msg = panic
+            .downcast_ref::<&str>()
+            .copied()
+            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+            .unwrap_or_default();
+        assert!(
+            msg.contains("MultiGroupState polled after completion"),
+            "unexpected panic message: {msg}"
+        );
+    }
+
+    #[test]
+    fn multi_group_state_init_all_ready_completes_and_repoll_traps() {
+        let mut state: MultiGroupState<TestGroupFut> = MultiGroupState::Init;
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+
+        assert_eq!(state.poll_with(&mut cx, |_| Vec::new()), Poll::Ready(()));
+        assert!(matches!(state, MultiGroupState::Done));
+        expect_mg_polled_after_completion(&mut state);
+    }
+
+    #[test]
+    fn multi_group_state_init_panic_leaves_done_drops_groups_and_repoll_traps() {
+        let mut state: MultiGroupState<TestGroupFut> = MultiGroupState::Init;
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let token = Arc::new(());
+
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = state.poll_with(&mut cx, |_| {
+                let _held = std::pin::pin!(TestGroupFut {
+                    polls_left: 1,
+                    panic_on_poll: false,
+                    _token: Arc::clone(&token),
+                });
+                panic!("boom during MultiGroupState::Init");
+            });
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            Arc::strong_count(&token),
+            1,
+            "pending group created during Init must be dropped on unwind"
+        );
+        assert!(matches!(state, MultiGroupState::Done));
+        expect_mg_polled_after_completion(&mut state);
+    }
+
+    #[test]
+    fn multi_group_state_polling_progress_completes_and_repoll_traps() {
+        let mut state: MultiGroupState<TestGroupFut> = MultiGroupState::Init;
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let t0 = Arc::new(());
+        let t1 = Arc::new(());
+
+        assert_eq!(
+            state.poll_with(&mut cx, |_| vec![
+                Box::pin(TestGroupFut {
+                    polls_left: 0,
+                    panic_on_poll: false,
+                    _token: Arc::clone(&t0),
+                }),
+                Box::pin(TestGroupFut {
+                    polls_left: 1,
+                    panic_on_poll: false,
+                    _token: Arc::clone(&t1),
+                }),
+            ]),
+            Poll::Pending
+        );
+        assert_eq!(Arc::strong_count(&t0), 2);
+        assert_eq!(Arc::strong_count(&t1), 2);
+
+        // Poll 2: group 0 finishes and drops immediately; group 1 stays pending.
+        assert_eq!(
+            state.poll_with(&mut cx, |_| unreachable!("init must not re-run")),
+            Poll::Pending
+        );
+        assert_eq!(Arc::strong_count(&t0), 1);
+        assert_eq!(Arc::strong_count(&t1), 2);
+
+        // Poll 3: group 1 finishes -> Ready(()) and transitions to Done.
+        assert_eq!(
+            state.poll_with(&mut cx, |_| unreachable!("init must not re-run")),
+            Poll::Ready(())
+        );
+        assert_eq!(Arc::strong_count(&t1), 1);
+        assert!(matches!(state, MultiGroupState::Done));
+        expect_mg_polled_after_completion(&mut state);
+    }
+
+    #[test]
+    fn multi_group_state_polling_panic_moves_out_drops_remaining_siblings_and_repoll_traps() {
+        let mut state: MultiGroupState<TestGroupFut> = MultiGroupState::Init;
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        let t_panicker = Arc::new(());
+        let t_sibling_before = Arc::new(());
+        let t_sibling_after = Arc::new(());
+
+        assert_eq!(
+            state.poll_with(&mut cx, |_| vec![
+                Box::pin(TestGroupFut {
+                    polls_left: 5,
+                    panic_on_poll: false,
+                    _token: Arc::clone(&t_sibling_before),
+                }),
+                Box::pin(TestGroupFut {
+                    polls_left: 5,
+                    panic_on_poll: true,
+                    _token: Arc::clone(&t_panicker),
+                }),
+                Box::pin(TestGroupFut {
+                    polls_left: 5,
+                    panic_on_poll: false,
+                    _token: Arc::clone(&t_sibling_after),
+                }),
+            ]),
+            Poll::Pending
+        );
+        assert_eq!(Arc::strong_count(&t_sibling_before), 2);
+        assert_eq!(Arc::strong_count(&t_panicker), 2);
+        assert_eq!(Arc::strong_count(&t_sibling_after), 2);
+
+        // Caught panic while polling group 1 must immediately drop ALL group futures
+        // (before and after the panicker) without dropping `state`, and leave `state` in `Done`.
+        let panicked = catch_unwind(AssertUnwindSafe(|| {
+            let _ = state.poll_with(&mut cx, |_| unreachable!("init must not re-run"));
+        }));
+        assert!(panicked.is_err());
+        assert_eq!(
+            Arc::strong_count(&t_sibling_before),
+            1,
+            "sibling before panicker must be dropped immediately during unwind"
+        );
+        assert_eq!(
+            Arc::strong_count(&t_panicker),
+            1,
+            "panicking group must be dropped immediately during unwind"
+        );
+        assert_eq!(
+            Arc::strong_count(&t_sibling_after),
+            1,
+            "sibling after panicker must be dropped immediately during unwind"
+        );
+        assert!(matches!(state, MultiGroupState::Done));
+        expect_mg_polled_after_completion(&mut state);
     }
 }

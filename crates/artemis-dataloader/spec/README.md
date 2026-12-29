@@ -11,7 +11,8 @@ unit test that pins them, or the tests that cover the behaviour.
 | `KeyCache.tla` | a key's cache entry, the pending queue, dispatches in flight | `transition` (`NextPhase`, `EvictionEffects`) | not pinned |
 | `BatchWaiters.tla` | a batch from queued to settled; each future's entry in the batch's waiter list | `batch_transition` (`BatchNext`, `BatchFx`), `waiter_transition` (`WaiterNext`, `WaiterFx`) | regression tests in `tests/suite/implicit_states.rs` |
 | `WakerDrop.tla` | a waker displaced from the waiter list: re-entrant locking when its drop frees another future on the batch | none (lock discipline of `Waiter::park` and `Batch::unregister`) | `dropping_a_displaced_waker_may_reenter_the_batch` in `tests/suite/implicit_states.rs` |
-| `ChunkedDispatch.tla` | chunked `dispatch_chunked()` storage mode (`Unified` vs `Chunked` vs `Settled`) and prefix flush across chunk groups | `chunk_dispatch_transition` (`ChunkDispatchNext`, `ChunkDispatchFx`) | regression tests in `tests/suite/implicit_states.rs` |
+| `ChunkedDispatch.tla` | chunked `dispatch_chunked()` storage mode (`Unified` vs `Chunked` vs `Settled`), prefix flush across chunk groups, and `MultiGroupState` move-out-before-poll / re-poll trap | `chunk_dispatch_transition` (`ChunkDispatchNext`, `ChunkDispatchFx`) + `MultiGroupState::poll_with` | unit tests in `src/loader.rs` + regression tests in `tests/suite/implicit_states.rs` |
+| `BatchTable.tla` | `BatchTable<V, E>` (`Empty { base_id }` vs `NonEmpty { base_id, first, extra }`) across `push`, `get`, `pop_last`, `clear_keeping`, and `u32` overflow bounds | `BatchTable::{push, get, pop_last, clear_keeping}` in `src/loader.rs` | unit tests in `src/loader.rs` |
 | `LoadManyFuture.tla` | single-enum lifecycle of `LoadFuture` (`LoadFutureInner`), `LoadManyFuture` (`LoadManyState`), and `LoadManyOrderedFuture` (`LoadManyOrderedState`), including cached errors, `aborted()` unwinds, and move-out-before-drain user-panic settlement unwinds | single-enum state (`Ready`, pending variants, `Completed`) + move-out settlement in `src/slot.rs` | regression tests in `tests/suite/implicit_states.rs` |
 | `WaveDispatch.tla` | chained / re-entrant wave-driver loop shared by `DataLoader::dispatch` (`LoaderWaves`) and `LoaderRegistry::dispatch_all` (`DispatchAllFuture` + `ActiveDispatches`) | `wave_transition` (`WaveTransition`) | regression tests in `tests/suite/implicit_states.rs` |
 | `PendingQueue.tla` | `LoaderState` pending queue (`PendingQueue::{Empty, Open}` + `PendingTx` rollback guard) across cached, uncached-dedup, and uncached-no-dedup modes and unwinds | `pending_queue_transition` (`PendingQueueTransition`) | regression tests in `tests/suite/implicit_states.rs` |
@@ -48,10 +49,20 @@ critical section (`NoWakerDropUnderLock`), and that every call returns
 unlocking and must violate `NoSelfDeadlock`; run it with
 `npx --yes tla@0.0.11 -deadlock -config WakerDropPlantDropLocked.cfg WakerDrop.tla`.
 
-`ChunkedDispatch.tla` covers `dispatch_chunked()`, `run_chunk_group()`, and
-`poll_group_slots()` across two chunk groups (5 chunks: Group 0 = chunks 1..2,
-Group 1 = chunks 3..5) with every combination of `Ok`, `Err`, `Pending`,
-`Panic`, and cancellation.
+`ChunkedDispatch.tla` covers `dispatch_chunked()`, `MultiGroupState::poll_with()`,
+`run_chunk_group()`, and `poll_group_slots()` across two chunk groups (5 chunks:
+Group 0 = chunks 1..2, Group 1 = chunks 3..5) with every combination of `Ok`,
+`Err`, `Pending`, `Panic`, cancellation, move-out-before-poll dropping remaining
+groups immediately on unwind, and hostile re-polls after `MultiGroupState::Done`
+(1,638 distinct states, depth 14; all 10 probes reached).
+
+`BatchTable.tla` covers the explicit `BatchTable<V, E>` enum (`Empty { base_id }`
+vs `NonEmpty { base_id, first, extra }`) in `src/loader.rs` across `push`, `get`,
+`pop_last`, and `clear_keeping` (with or without a retained pending batch),
+including empty/mismatched `pop_last`, empty/stale `get`, monotonic `base_id`
+advancement (`BaseIdMonotonic`), no reuse of released batch IDs
+(`ReleasedIdsNeverReused`), and unwind-safe `u32` overflow rejection
+(`MaxId = 3`, `MaxOps = 5`: 154 distinct states, depth 6; all 10 probes reached).
 
 `LoadManyFuture.tla` covers constructing and polling `LoadFuture`,
 `LoadManyFuture`, and `LoadManyOrderedFuture` across cached hits, misses,
@@ -124,7 +135,7 @@ and is waiting on something that still exists.
 Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by `npx`.
 
 ```bash
-for spec in KeyCache BatchWaiters WakerDrop ChunkedDispatch LoadManyFuture WaveDispatch PendingQueue RunDriver; do
+for spec in KeyCache BatchWaiters WakerDrop ChunkedDispatch BatchTable LoadManyFuture WaveDispatch PendingQueue RunDriver; do
   npx --yes tla@0.0.15 -continue crates/artemis-dataloader/spec/$spec.tla \
     | grep -E "(is|was) violated" | sort | uniq -c
 done
@@ -133,7 +144,8 @@ done
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all nine in
 `KeyCache.cfg`, all fifteen in `BatchWaiters.cfg`, all four in
-`WakerDrop.cfg`, all seven in `ChunkedDispatch.cfg`, all nine in `LoadManyFuture.cfg`, all seven in
+`WakerDrop.cfg`, all ten in `ChunkedDispatch.cfg`, all ten in
+`BatchTable.cfg`, all nine in `LoadManyFuture.cfg`, all seven in
 `WaveDispatch.cfg`, all eight in `PendingQueue.cfg`, and all sixteen in `RunDriver.cfg` must appear). Any
 other name in the list is a bug in the code or in the model; drop the `grep` to
 see its trace. Specs whose `.cfg` has a `PROPERTIES` section (for example
@@ -173,9 +185,15 @@ see its trace. Specs whose `.cfg` has a `PROPERTIES` section (for example
 
 - `chunk_dispatch_transition` in `src/lifecycle.rs` changes, or a phase, event,
   or effect is added;
-- `dispatch_chunked`, `run_chunk_group`, `poll_group_slots`,
+- `MultiGroupState`, `dispatch_chunked`, `run_chunk_group`, `poll_group_slots`,
   `transition_to_chunked`, `flush_unified_prefix`, or `Batch::init_chunks`
   change.
+
+`BatchTable.tla`:
+
+- `BatchTable` or any of `BatchTable::{new, get, push, pop_last, clear_keeping}`
+  in `src/loader.rs` change;
+- a new caller mutates `LoaderState::batches` or `PendingBatch::id`.
 
 `LoadManyFuture.tla`:
 
@@ -227,9 +245,13 @@ see its trace. Specs whose `.cfg` has a `PROPERTIES` section (for example
   lock-free fast path (`BatchWaiters.tla`), and wakers that panic when woken
   or dropped.
 - `ChunkedDispatch.tla`: 2 chunk groups (5 chunks: 2 in Group 0, 3 in Group 1;
-  1,211 distinct states, depth 13), abstracting `CHUNK_GROUP_SIZE = 4`. It does
+  1,638 distinct states, depth 14), abstracting `CHUNK_GROUP_SIZE = 4`. It does
   not model panics inside user `Hash`/`Eq`/`Clone` during `scatter_chunk_group_into`
   or `extract_batch_values`.
+- `BatchTable.tla`: `MaxId = 3` (abstracting `u32::MAX`) and `MaxOps = 5`
+  (154 distinct states, depth 6). Does not model `Arc<Batch>` reference counts
+  or cache entries pointing into `BatchTable` (covered by `KeyCache.tla` and
+  `PendingQueue.tla`).
 - `LoadManyFuture.tla`: 2 keys (80 distinct states, depth 8), abstracting the
   `Pending` variants into `single` and `multi` storage. One `hasWaiter` flag
   stands for every waiter the future holds; waiter registration details

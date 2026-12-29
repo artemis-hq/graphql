@@ -3815,3 +3815,215 @@ fn waker_clone_panic_while_parking_never_strands_a_waiter() {
     check_multi("many multi", |l| l.load_many([key(1), key(2)]));
     check_multi("ordered multi", |l| l.load_many_ordered([key(1), key(2)]));
 }
+
+// ---------------------------------------------------------------------------
+// Regression tests for `MultiGroupState` (`dispatch_chunked` poll_fn driver,
+// `spec/ChunkedDispatch.tla`).
+// ---------------------------------------------------------------------------
+
+/// MG-1 (`PanicMarksDoneAndDropsGroups`):
+///
+/// With 2 chunk groups (`num_chunks = 6`, `max_batch_size = 1`, group 0 =
+/// chunks `0..4`, group 1 = chunks `4..6`):
+/// - Poll 1: group 0 chunk 0 stays `Pending` (holding `group0_token`), chunks
+///   1..4 succeed; group 1 chunk 4 returns `Pending` on poll 1 and panics on
+///   poll 2, chunk 5 stays `Pending` (holding `group1_token`).
+/// - Poll 2 (wrapped in `catch_unwind`, WITHOUT dropping `dispatch` yet):
+///   chunk 4 panics while `MultiGroupState` is in `Polling`.
+///
+/// Because `MultiGroupState` must move out its `pending_groups` to `Done`
+/// BEFORE polling, the unwind must immediately drop EVERY remaining group
+/// future (`group0_token` and `group1_token` both reach `strong_count == 1`)
+/// before `dispatch` itself is dropped, and re-polling `dispatch` must trap.
+#[test]
+fn chunked_dispatch_multi_group_polling_panic_drops_remaining_groups_immediately() {
+    #[derive(Clone)]
+    struct MultiGroupPanicLoader {
+        group0_token: Arc<()>,
+        group1_token: Arc<()>,
+        chunk4_polls: Arc<AtomicUsize>,
+    }
+
+    struct MultiGroupChunkFut {
+        key: u64,
+        _token: Option<Arc<()>>,
+        chunk4_polls: Arc<AtomicUsize>,
+    }
+
+    impl Future for MultiGroupChunkFut {
+        type Output = Result<HashMap<u64, u64>, String>;
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            match self.key {
+                0 | 5 => Poll::Pending,
+                4 => {
+                    let poll_num = self.chunk4_polls.fetch_add(1, Ordering::SeqCst);
+                    if poll_num == 0 {
+                        Poll::Pending
+                    } else {
+                        panic!("scripted panic in chunk 4 on poll 2");
+                    }
+                }
+                k => Poll::Ready(Ok(HashMap::from([(k, k * 10)]))),
+            }
+        }
+    }
+
+    impl BatchLoader for MultiGroupPanicLoader {
+        type Key = u64;
+        type Value = u64;
+        type Error = String;
+
+        fn load_batch(
+            &self,
+            keys: &[u64],
+        ) -> impl Future<Output = Result<HashMap<u64, u64>, String>> + Send {
+            let key = keys[0];
+            let token = match key {
+                0 => Some(Arc::clone(&self.group0_token)),
+                5 => Some(Arc::clone(&self.group1_token)),
+                _ => None,
+            };
+            MultiGroupChunkFut {
+                key,
+                _token: token,
+                chunk4_polls: Arc::clone(&self.chunk4_polls),
+            }
+        }
+    }
+
+    let group0_token = Arc::new(());
+    let group1_token = Arc::new(());
+    let backend = MultiGroupPanicLoader {
+        group0_token: Arc::clone(&group0_token),
+        group1_token: Arc::clone(&group1_token),
+        chunk4_polls: Arc::new(AtomicUsize::new(0)),
+    };
+    let loader = DataLoader::with_config(backend, LoaderConfig::new().max_batch_size(1));
+    let noop = Waker::noop();
+
+    let mut futs: Vec<_> = (0..6).map(|k| loader.load(k)).collect();
+    let mut dispatch = Box::pin(loader.dispatch());
+
+    // Poll 1: both groups stay pending; tokens held inside MultiGroupState::Polling.
+    assert!(
+        dispatch
+            .as_mut()
+            .poll(&mut Context::from_waker(noop))
+            .is_pending()
+    );
+    assert_eq!(Arc::strong_count(&group0_token), 3); // local + loader + future
+    assert_eq!(Arc::strong_count(&group1_token), 3);
+
+    // Poll 2: chunk 4 panics inside MultiGroupState::Polling.
+    // Do NOT drop `dispatch` yet — remaining group futures must already be dropped.
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        let _ = dispatch.as_mut().poll(&mut Context::from_waker(noop));
+    }));
+    assert!(panicked.is_err(), "chunk 4 must panic on poll 2");
+
+    assert_eq!(
+        Arc::strong_count(&group0_token),
+        2,
+        "group 0 future must be dropped immediately during MultiGroupState::Polling unwind"
+    );
+    assert_eq!(
+        Arc::strong_count(&group1_token),
+        2,
+        "group 1 future must be dropped immediately during MultiGroupState::Polling unwind"
+    );
+
+    // Re-polling `dispatch` after the caught panic must trap.
+    let repoll = catch_unwind(AssertUnwindSafe(|| {
+        let _ = dispatch.as_mut().poll(&mut Context::from_waker(noop));
+    }));
+    assert!(repoll.is_err(), "re-polling after panic must trap");
+
+    // Dropping `dispatch` triggers `DispatchGuard::drop` to abort unresolved chunks.
+    drop(dispatch);
+    for (k, fut) in futs.iter_mut().enumerate() {
+        match k {
+            1..=3 => assert_eq!(poll_once(fut, noop), Poll::Ready(Ok(Some(k as u64 * 10)))),
+            0 | 4 | 5 => expect_abort_panic(fut, noop),
+            _ => unreachable!(),
+        }
+    }
+}
+
+/// MG-1 (`PanicMarksDoneAndDropsGroups`) during `Init`:
+///
+/// Group 0 stays `Pending` (holding `group0_token`), group 1 panics on Poll 1.
+/// Unwinding must drop group 0's future immediately before `dispatch` is dropped.
+#[test]
+fn chunked_dispatch_multi_group_init_panic_drops_earlier_pending_group_immediately() {
+    #[derive(Clone)]
+    struct InitPanicLoader {
+        group0_token: Arc<()>,
+    }
+
+    struct InitPanicFut {
+        key: u64,
+        _token: Option<Arc<()>>,
+    }
+
+    impl Future for InitPanicFut {
+        type Output = Result<HashMap<u64, u64>, String>;
+
+        fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+            match self.key {
+                0 => Poll::Pending,
+                4 => panic!("scripted panic in chunk 4 during Init"),
+                k => Poll::Ready(Ok(HashMap::from([(k, k * 10)]))),
+            }
+        }
+    }
+
+    impl BatchLoader for InitPanicLoader {
+        type Key = u64;
+        type Value = u64;
+        type Error = String;
+
+        fn load_batch(
+            &self,
+            keys: &[u64],
+        ) -> impl Future<Output = Result<HashMap<u64, u64>, String>> + Send {
+            let key = keys[0];
+            let token = (key == 0).then(|| Arc::clone(&self.group0_token));
+            InitPanicFut { key, _token: token }
+        }
+    }
+
+    let group0_token = Arc::new(());
+    let backend = InitPanicLoader {
+        group0_token: Arc::clone(&group0_token),
+    };
+    let loader = DataLoader::with_config(backend, LoaderConfig::new().max_batch_size(1));
+    let noop = Waker::noop();
+
+    let mut futs: Vec<_> = (0..5).map(|k| loader.load(k)).collect();
+    let mut dispatch = Box::pin(loader.dispatch());
+
+    let panicked = catch_unwind(AssertUnwindSafe(|| {
+        let _ = dispatch.as_mut().poll(&mut Context::from_waker(noop));
+    }));
+    assert!(panicked.is_err(), "chunk 4 must panic during Init");
+
+    assert_eq!(
+        Arc::strong_count(&group0_token),
+        2,
+        "group 0 future must be dropped immediately during Init unwind"
+    );
+    let repoll = catch_unwind(AssertUnwindSafe(|| {
+        let _ = dispatch.as_mut().poll(&mut Context::from_waker(noop));
+    }));
+    assert!(repoll.is_err(), "re-polling after Init panic must trap");
+
+    drop(dispatch);
+    for (k, fut) in futs.iter_mut().enumerate() {
+        match k {
+            1..=3 => assert_eq!(poll_once(fut, noop), Poll::Ready(Ok(Some(k as u64 * 10)))),
+            0 | 4 => expect_abort_panic(fut, noop),
+            _ => unreachable!(),
+        }
+    }
+}
