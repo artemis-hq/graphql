@@ -4,7 +4,7 @@
 \* (src/instrumentation.rs, src/lifecycle.rs).
 \*
 \* Mirrors the exact pure decision and transition tables in `src/lifecycle.rs`:
-\* - `ResolveSource`  -> `lifecycle::parent_context_source` (4 inputs)
+\* - `ResolveSource`  -> `lifecycle::select_parent_context` (4 inputs)
 \* - `ExtractDecision` -> `lifecycle::extract_decision` (8 inputs)
 \* - `RequestMode`    -> `lifecycle::request_mode` (16 inputs)
 \* - `SpanTransition` -> `lifecycle::span_transition` (6 pairs)
@@ -18,7 +18,7 @@ EXTENDS Naturals
 CONSTANTS
     Tracers \* subset of {"recording", "noop"}
 
-\* lifecycle::parent_context_source (src/lifecycle.rs)
+\* lifecycle::select_parent_context (src/lifecycle.rs)
 ResolveSource(hasParentTraceCtx, hasRawCtx) ==
     IF hasParentTraceCtx THEN "ParentTraceContext"
     ELSE IF hasRawCtx THEN "RawContext"
@@ -146,7 +146,7 @@ Extract ==
                 [] OTHER                          -> ext
     /\ UNCHANGED <<env, res, mode, seen, hasState, spanPhase, ends, endKind, firstOutcome, hookCalls>>
 
-\* resolve_parent_context (src/propagation.rs), driven by `parent_context_source`.
+\* resolve_parent_context (src/propagation.rs), driven by `select_parent_context`.
 Resolve ==
     /\ step = "extracted"
     /\ step' = "resolved"

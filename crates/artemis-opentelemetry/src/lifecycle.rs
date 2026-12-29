@@ -1,6 +1,6 @@
 //! Explicit state machines of a request's trace (see `spec/README.md`).
 //!
-//! - [`parent_context_source`] and [`extract_decision`] decide where a
+//! - [`select_parent_context`] and [`extract_decision`] decide where a
 //!   request's parent [`Context`] comes from and when carrier extraction
 //!   yields a [`crate::ParentTraceContext`] (`spec/ParentContext.tla`).
 //! - [`request_mode`] decides, once per request, whether the request is
@@ -19,35 +19,36 @@ use opentelemetry::{Context, KeyValue};
 use crate::semconv;
 
 /// Which source supplies the parent OpenTelemetry [`Context`] for a request
-/// (`spec/ParentContext.tla`, `ResolveSource`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ParentContextSource {
+/// (`spec/ParentContext.tla`, `ResolveSource`), carrying the borrowed
+/// [`Context`] on the variants that own one so callers never `.expect()` an
+/// `Option` after checking a tag.
+#[derive(Debug)]
+pub(crate) enum ParentContextSource<'a> {
     /// Explicit [`crate::ParentTraceContext`] attached to `RequestData`.
-    ParentTraceContext,
+    ParentTraceContext(&'a Context),
     /// Raw [`opentelemetry::Context`] attached to `RequestData`.
-    RawContext,
+    RawContext(&'a Context),
     /// Ambient [`Context::current()`] (preserving active spans, telemetry
     /// suppression, and baggage/custom values; empty when nothing is attached).
     Ambient,
 }
 
-/// Inputs to [`parent_context_source`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ParentContextFacts {
-    /// `RequestData` contains a [`crate::ParentTraceContext`].
-    pub(crate) has_parent_trace_context: bool,
-    /// `RequestData` contains a raw [`opentelemetry::Context`].
-    pub(crate) has_raw_context: bool,
-}
-
-/// Pure decision table of `spec/ParentContext.tla` (`ResolveSource`).
-pub(crate) const fn parent_context_source(facts: ParentContextFacts) -> ParentContextSource {
-    if facts.has_parent_trace_context {
-        ParentContextSource::ParentTraceContext
-    } else if facts.has_raw_context {
-        ParentContextSource::RawContext
-    } else {
-        ParentContextSource::Ambient
+/// Pure decision table of `spec/ParentContext.tla` (`ResolveSource`),
+/// consuming the optional lookups directly so callers never strip payloads
+/// into booleans or `.expect()`.
+#[deny(clippy::wildcard_enum_match_arm)]
+pub(crate) const fn select_parent_context<'a>(
+    parent_trace: Option<&'a Context>,
+    raw_cx: Option<&'a Context>,
+) -> ParentContextSource<'a> {
+    match parent_trace {
+        Some(cx) => match raw_cx {
+            Some(_) | None => ParentContextSource::ParentTraceContext(cx),
+        },
+        None => match raw_cx {
+            Some(cx) => ParentContextSource::RawContext(cx),
+            None => ParentContextSource::Ambient,
+        },
     }
 }
 
@@ -271,16 +272,20 @@ impl<S: Span + Send + Sync + 'static> SpanSlot for SpanHandle<S> {
 impl<S: Span + Send + Sync + 'static> SpanHandle<S> {
     /// Move a detached span into `parent.with_span(span)` and return that
     /// context.
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) fn attach_to(&mut self, parent: &Context) -> Context {
-        if let Self::Attached(cx) = self {
-            return cx.clone();
+        match std::mem::replace(self, Self::Attached(Context::new())) {
+            Self::Detached(span) => {
+                let cx = parent.with_span(span);
+                *self = Self::Attached(cx.clone());
+                cx
+            }
+            Self::Attached(cx) => {
+                let ret = cx.clone();
+                *self = Self::Attached(cx);
+                ret
+            }
         }
-        let Self::Detached(span) = std::mem::replace(self, Self::Attached(Context::new())) else {
-            unreachable!("checked above")
-        };
-        let cx = parent.with_span(span);
-        *self = Self::Attached(cx.clone());
-        cx
     }
 }
 
@@ -320,6 +325,7 @@ impl<H: SpanSlot> SpanGuard<H> {
         self.apply(SpanEvent::Failed);
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn apply(&mut self, event: SpanEvent) {
         let (phase, action) = span_transition(self.phase, event);
         self.phase = phase;
@@ -391,47 +397,62 @@ impl SharedSpanGuard {
     }
 
     /// The work finished without errors.
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) fn complete(&self) {
-        if self.apply_transition(SpanEvent::Completed) == SpanAction::End {
-            self.cx.span().end();
+        match self.apply_transition(SpanEvent::Completed) {
+            SpanAction::End => self.cx.span().end(),
+            SpanAction::EndCancelled | SpanAction::Ignore => {}
         }
     }
 
     /// The work finished without errors; `annotate` runs only if this call won
     /// the `Open -> Ended` transition.
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) fn complete_with(&self, annotate: impl FnOnce(&mut Context)) {
-        if self.apply_transition(SpanEvent::Completed) == SpanAction::End {
-            // Stack-local `SpanGuard` ensures `end()` (with
-            // `graphql.cancelled = true`) still runs if `annotate` unwinds.
-            let mut guard = SpanGuard::open(self.cx.clone());
-            annotate(guard.slot_mut());
-            guard.complete();
+        match self.apply_transition(SpanEvent::Completed) {
+            SpanAction::End => {
+                // Stack-local `SpanGuard` ensures `end()` (with
+                // `graphql.cancelled = true`) still runs if `annotate` unwinds.
+                let mut guard = SpanGuard::open(self.cx.clone());
+                annotate(guard.slot_mut());
+                guard.complete();
+            }
+            SpanAction::EndCancelled | SpanAction::Ignore => {}
         }
     }
 
     /// The work finished with errors; `annotate` runs only if this call won
     /// the `Open -> Ended` transition.
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) fn fail_with(&self, annotate: impl FnOnce(&mut Context)) {
-        if self.apply_transition(SpanEvent::Failed) == SpanAction::End {
-            // Stack-local `SpanGuard` ensures `end()` (with
-            // `graphql.cancelled = true`) still runs if `annotate` unwinds.
-            let mut guard = SpanGuard::open(self.cx.clone());
-            annotate(guard.slot_mut());
-            guard.fail();
+        match self.apply_transition(SpanEvent::Failed) {
+            SpanAction::End => {
+                // Stack-local `SpanGuard` ensures `end()` (with
+                // `graphql.cancelled = true`) still runs if `annotate` unwinds.
+                let mut guard = SpanGuard::open(self.cx.clone());
+                annotate(guard.slot_mut());
+                guard.fail();
+            }
+            SpanAction::EndCancelled | SpanAction::Ignore => {}
         }
     }
 
     /// The work was cancelled before completing.
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) fn cancel(&self) {
-        if self.apply_transition(SpanEvent::Abandoned) == SpanAction::EndCancelled {
-            let span = self.cx.span();
-            span.set_attribute(KeyValue::new(semconv::GRAPHQL_CANCELLED, true));
-            span.end();
+        match self.apply_transition(SpanEvent::Abandoned) {
+            SpanAction::EndCancelled => {
+                let span = self.cx.span();
+                span.set_attribute(KeyValue::new(semconv::GRAPHQL_CANCELLED, true));
+                span.end();
+            }
+            SpanAction::End | SpanAction::Ignore => {}
         }
     }
 }
 
 impl Drop for SharedSpanGuard {
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn drop(&mut self) {
         let slot = self.phase.get_mut();
         let (next_phase, action) = span_transition(SpanPhase::from_u8(*slot), SpanEvent::Abandoned);
@@ -450,24 +471,257 @@ impl Drop for SharedSpanGuard {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    use opentelemetry::trace::{SpanContext, SpanId, TraceFlags, TraceId, TraceState};
+
     use super::*;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    struct Tag(&'static str);
 
     #[test]
     fn parent_trace_context_wins_over_a_raw_context() {
-        for (has_parent_trace_context, has_raw_context, expected) in [
-            (true, true, ParentContextSource::ParentTraceContext),
-            (true, false, ParentContextSource::ParentTraceContext),
-            (false, true, ParentContextSource::RawContext),
-            (false, false, ParentContextSource::Ambient),
+        let parent_cx = Context::new().with_value(Tag("parent"));
+        let raw_cx = Context::new().with_value(Tag("raw"));
+
+        match select_parent_context(Some(&parent_cx), Some(&raw_cx)) {
+            ParentContextSource::ParentTraceContext(cx) => {
+                assert!(std::ptr::eq(cx, &raw const parent_cx));
+                assert_eq!(cx.get::<Tag>(), Some(&Tag("parent")));
+            }
+            other => panic!("expected ParentTraceContext, got {other:?}"),
+        }
+        match select_parent_context(Some(&parent_cx), None) {
+            ParentContextSource::ParentTraceContext(cx) => {
+                assert!(std::ptr::eq(cx, &raw const parent_cx));
+            }
+            other => panic!("expected ParentTraceContext, got {other:?}"),
+        }
+        match select_parent_context(None, Some(&raw_cx)) {
+            ParentContextSource::RawContext(cx) => {
+                assert!(std::ptr::eq(cx, &raw const raw_cx));
+                assert_eq!(cx.get::<Tag>(), Some(&Tag("raw")));
+            }
+            other => panic!("expected RawContext, got {other:?}"),
+        }
+        assert!(matches!(
+            select_parent_context(None, None),
+            ParentContextSource::Ambient
+        ));
+    }
+
+    /// Pins every `(SpanPhase, SpanEvent)` pair against `spec/SpanLifecycle.tla`.
+    #[test]
+    fn span_transition_matches_tla_table() {
+        for (phase, event, expected) in [
+            (
+                SpanPhase::Open,
+                SpanEvent::Completed,
+                (SpanPhase::Ended, SpanAction::End),
+            ),
+            (
+                SpanPhase::Open,
+                SpanEvent::Failed,
+                (SpanPhase::Ended, SpanAction::End),
+            ),
+            (
+                SpanPhase::Open,
+                SpanEvent::Abandoned,
+                (SpanPhase::Ended, SpanAction::EndCancelled),
+            ),
+            (
+                SpanPhase::Ended,
+                SpanEvent::Completed,
+                (SpanPhase::Ended, SpanAction::Ignore),
+            ),
+            (
+                SpanPhase::Ended,
+                SpanEvent::Failed,
+                (SpanPhase::Ended, SpanAction::Ignore),
+            ),
+            (
+                SpanPhase::Ended,
+                SpanEvent::Abandoned,
+                (SpanPhase::Ended, SpanAction::Ignore),
+            ),
         ] {
-            assert_eq!(
-                parent_context_source(ParentContextFacts {
-                    has_parent_trace_context,
-                    has_raw_context,
-                }),
-                expected,
-                "({has_parent_trace_context}, {has_raw_context})"
+            assert_eq!(span_transition(phase, event), expected);
+        }
+    }
+
+    #[derive(Default)]
+    struct MockSpanState {
+        ends: AtomicUsize,
+        cancelled: AtomicBool,
+        annotated: AtomicUsize,
+    }
+
+    struct MockSpan {
+        sc: SpanContext,
+        state: Arc<MockSpanState>,
+    }
+
+    impl MockSpan {
+        fn new(id: u64) -> (Self, Arc<MockSpanState>) {
+            let state = Arc::new(MockSpanState::default());
+            let sc = SpanContext::new(
+                TraceId::from(u128::from(id)),
+                SpanId::from(id),
+                TraceFlags::SAMPLED,
+                false,
+                TraceState::default(),
             );
+            (
+                Self {
+                    sc,
+                    state: Arc::clone(&state),
+                },
+                state,
+            )
+        }
+    }
+
+    impl Span for MockSpan {
+        fn add_event_with_timestamp<T>(
+            &mut self,
+            _name: T,
+            _timestamp: std::time::SystemTime,
+            _attributes: Vec<KeyValue>,
+        ) where
+            T: Into<std::borrow::Cow<'static, str>>,
+        {
+        }
+
+        fn span_context(&self) -> &SpanContext {
+            &self.sc
+        }
+
+        fn is_recording(&self) -> bool {
+            self.state.ends.load(Ordering::SeqCst) == 0
+        }
+
+        fn set_attribute(&mut self, attribute: KeyValue) {
+            if attribute.key.as_str() == semconv::GRAPHQL_CANCELLED
+                && attribute.value == opentelemetry::Value::Bool(true)
+            {
+                self.state.cancelled.store(true, Ordering::SeqCst);
+            } else {
+                self.state.annotated.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        fn set_status(&mut self, _status: Status) {}
+
+        fn update_name<T>(&mut self, _new_name: T)
+        where
+            T: Into<std::borrow::Cow<'static, str>>,
+        {
+        }
+
+        fn add_link(&mut self, _span_context: SpanContext, _attributes: Vec<KeyValue>) {}
+
+        fn end_with_timestamp(&mut self, _timestamp: std::time::SystemTime) {
+            self.state.ends.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn span_handle_attach_to_transitions_detached_and_is_idempotent() {
+        let (span, state) = MockSpan::new(1);
+        let expected_id = span.span_context().span_id();
+        let mut handle = SpanHandle::Detached(span);
+        let parent = Context::new().with_value(Tag("parent"));
+
+        let cx1 = handle.attach_to(&parent);
+        assert_eq!(cx1.span().span_context().span_id(), expected_id);
+        assert_eq!(cx1.get::<Tag>(), Some(&Tag("parent")));
+
+        // Calling attach_to again on an already-attached handle returns the
+        // same context without panicking or losing the span.
+        let cx2 = handle.attach_to(&Context::new());
+        assert_eq!(cx2.span().span_context().span_id(), expected_id);
+        assert_eq!(cx2.get::<Tag>(), Some(&Tag("parent")));
+
+        handle.end();
+        assert_eq!(state.ends.load(Ordering::SeqCst), 1);
+    }
+
+    /// Reproduces `SpanLifecycle.tla` `SharedBeginWith -> SharedLateOrConcurrentHook -> SharedAnnotatePanic -> DropAfterEnd`
+    /// on both `complete_with` and `fail_with`.
+    #[test]
+    fn shared_span_guard_panicking_annotate_and_reentrant_hooks_end_once_as_cancelled() {
+        for fail_path in [false, true] {
+            let (span, state) = MockSpan::new(2);
+            let guard = SharedSpanGuard::open(Context::new().with_span(span));
+            let reentrant_calls = AtomicUsize::new(0);
+
+            let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let run_body = |slot: &mut Context| {
+                    slot.set_attribute(KeyValue::new("before.panic", true));
+                    // Hostile re-entrant close calls while `annotate` is in flight
+                    // must all see `phase == Ended` and be ignored (neither
+                    // double-ending nor re-entering `annotate`).
+                    guard.cancel();
+                    guard.complete();
+                    guard.complete_with(|_| {
+                        reentrant_calls.fetch_add(1, Ordering::SeqCst);
+                    });
+                    guard.fail_with(|_| {
+                        reentrant_calls.fetch_add(1, Ordering::SeqCst);
+                    });
+                    assert_eq!(
+                        state.ends.load(Ordering::SeqCst),
+                        0,
+                        "re-entrant hook ended span while annotate was running"
+                    );
+                    panic!("annotate panicked");
+                };
+                if fail_path {
+                    guard.fail_with(run_body);
+                } else {
+                    guard.complete_with(run_body);
+                }
+            }));
+            assert!(res.is_err());
+
+            // Stack-local SpanGuard ended the span once as cancelled on unwind.
+            assert_eq!(reentrant_calls.load(Ordering::SeqCst), 0);
+            assert_eq!(state.annotated.load(Ordering::SeqCst), 1);
+            assert_eq!(state.ends.load(Ordering::SeqCst), 1);
+            assert!(state.cancelled.load(Ordering::SeqCst));
+
+            // Subsequent late hooks and dropping `SharedSpanGuard` must be no-ops.
+            guard.complete();
+            guard.cancel();
+            drop(guard);
+            assert_eq!(state.ends.load(Ordering::SeqCst), 1);
+            assert!(state.cancelled.load(Ordering::SeqCst));
+        }
+    }
+
+    /// Reproduces `SpanLifecycle.tla` `SharedBeginWith -> SharedLateOrConcurrentHook -> SharedAnnotateFinish -> DropAfterEnd`.
+    #[test]
+    fn shared_span_guard_reentrant_cancel_during_annotate_does_not_corrupt_outcome() {
+        for fail_path in [false, true] {
+            let (span, state) = MockSpan::new(3);
+            let guard = SharedSpanGuard::open(Context::new().with_span(span));
+            let annotate_body = |slot: &mut Context| {
+                guard.cancel();
+                slot.set_attribute(KeyValue::new("after.reentrant.cancel", true));
+                assert_eq!(state.ends.load(Ordering::SeqCst), 0);
+                assert!(!state.cancelled.load(Ordering::SeqCst));
+            };
+            if fail_path {
+                guard.fail_with(annotate_body);
+            } else {
+                guard.complete_with(annotate_body);
+            }
+            drop(guard);
+            assert_eq!(state.annotated.load(Ordering::SeqCst), 1);
+            assert_eq!(state.ends.load(Ordering::SeqCst), 1);
+            assert!(!state.cancelled.load(Ordering::SeqCst));
         }
     }
 

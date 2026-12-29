@@ -12,11 +12,12 @@ model's table; the unit test that pins the two is named where there is one.
   `TracedRequest`'s RAII span ownership (`SharedSpanGuard` in
   `src/lifecycle.rs`, used by `src/instrumentation.rs`). Every decision and
   transition mirrors a pure `const fn` in `src/lifecycle.rs`:
-  - `ResolveSource` -> `parent_context_source` (4 inputs):
+  - `ResolveSource` -> `select_parent_context` (4 inputs):
     `ParentTraceContext` beats raw `Context`, which beats ambient
     `Context::current()` (preserving active spans, `is_telemetry_suppressed()`,
     and baggage/custom values without discarding ambient context when no valid
-    span is active).
+    span is active), returning the chosen `&Context` directly on the enum
+    variant.
   - `ExtractDecision` -> `extract_decision` (8 inputs):
     when `extracted` and `ambient` share the same valid `SpanContext`,
     `ProbeEmpty` attaches an empty `Context::new()` and probes
@@ -36,26 +37,37 @@ model's table; the unit test that pins the two is named where there is one.
   `tests/suite/implicit_states.rs` and `tests/global_propagator.rs`.
 
 - [`SpanLifecycle.tla`](SpanLifecycle.tla) models every span the
-  instrumentation starts below the request span, and the request span's
-  close: `graphql.parse` / `graphql.validate` (around a synchronous
-  `next.run`), `graphql.execute` / `graphql.subscribe` /
-  `graphql.subscription.event` (a future), and field spans on both routes of
-  `wrap_field` (route A: a default field, span held detached and moved into a
-  context only if an inner wrapper returns `Pending`; route B: a custom
-  resolver, its context attached around `next.resolve` and on every poll).
+  instrumentation starts: `graphql.parse` / `graphql.validate` (around a
+  synchronous `next.run`, `SpanGuard<SpanHandle>`), `graphql.execute` /
+  `graphql.subscribe` / `graphql.subscription.event` (a future,
+  `SpanGuard<Context>`), field spans on both routes of `wrap_field` (route A:
+  a default field, `SpanHandle::Detached` moved into `SpanHandle::Attached`
+  via `SpanHandle::attach_to` only if an inner wrapper returns `Pending`;
+  route B: a custom resolver, its context attached around `next.resolve` and
+  on every poll), and the request span (`SharedSpanGuard` in
+  `src/lifecycle.rs`: `open`, `complete`, `complete_with`, `fail_with`,
+  `cancel`, and `Drop`, including the atomic `Open -> Ended` CAS handing off
+  to a stack-local `SpanGuard` while `response_attributes` runs).
   The environment is hostile: the inner call returns Ready (ok or error),
   returns Pending or unwinds; a pending future completes, unwinds in a poll,
-  or is dropped at any point, including before its first poll. Every span
-  is owned by a `SpanGuard` (`src/lifecycle.rs`) created in the step that
-  starts it. `Transition(p, e)` mirrors `span_transition` across all 6
-  `(SpanPhase, SpanEvent)` pairs. It
+  or is dropped at any point, including before its first poll; and on
+  `SharedSpanGuard`, `response_attributes` may unwind, hostile callers may
+  invoke duplicate/out-of-order/re-entrant close hooks (including while
+  `response_attributes` is running), or `SharedSpanGuard` may drop without any
+  close hook. Every span's phase changes only through `Transition(p, e)`
+  mirroring `span_transition` across all 6 `(SpanPhase, SpanEvent)` pairs. It
   checks that every started span is ended exactly once (`EndedOnce`,
-  `NoDoubleEnd`, `EndedIsFinal`), that `graphql.cancelled` is set exactly on
-  abandoned work (`CancelledIffAbandoned`), that the status matches the
-  outcome (`StatusMatchesOutcome`), that a running span always has a live
-  guard (`GuardedWhileRunning`), and that a field's context is never current
-  outside its own call or poll (`ContextRestored`). 44 distinct states.
-  Regression tests live in `tests/suite/implicit_states.rs`.
+  `NoDoubleEnd`, `EndedIsFinal`, `InnerEndedIsFinal`), that outer and
+  stack-local guards are never simultaneously `Open` (`NoDualOpenGuards`),
+  that `response_attributes` runs at most once (`AnnotationRunsAtMostOnce`),
+  that pending spans are attached (`PendingIsAttached`), that
+  `graphql.cancelled` is set exactly on abandoned work
+  (`CancelledIffAbandoned`), that the status matches the outcome
+  (`StatusMatchesOutcome`), that a running span always has a live `Open` guard
+  (`GuardedWhileRunning`), and that a field's context is never current outside
+  its own call or poll (`ContextRestored`). 76 distinct states
+  (`MaxHookCalls = 2`; 90 states with `MaxHookCalls = 3`). Regression tests
+  live in `tests/suite/implicit_states.rs` and `src/lifecycle.rs`.
 
 - [`RequestTrace.tla`](RequestTrace.tla) models one request's trace state:
   the decision in `on_request_start`, what it stores (`RequestTraceContext`
@@ -127,14 +139,14 @@ done
 
 ## When to re-run
 
-- `parent_context_source`, `extract_decision`, `SharedSpanGuard`
+- `select_parent_context`, `extract_decision`, `SharedSpanGuard`
   (`src/lifecycle.rs`), `ParentTraceContext::extract*`,
   `resolve_parent_context` (`src/propagation.rs`), or `TracedRequest`'s
   `on_request_end` / `on_request_cancelled` / `Drop` wiring change
   (`ParentContext.tla`).
-- `span_transition`, `SpanGuard` or `SpanHandle` (`src/lifecycle.rs`)
-  change, a hook starts a span without creating its guard in the same step,
-  or a new span site is added (`SpanLifecycle.tla`).
+- `span_transition`, `SpanGuard`, `SharedSpanGuard`, or `SpanHandle`
+  (`src/lifecycle.rs`) change, a hook starts a span without creating its
+  guard in the same step, or a new span site is added (`SpanLifecycle.tla`).
 - `request_mode`, `RequestFacts`, the `RequestState` modes, or what a hook
   attaches as current change; artemis-core changes its request hook
   guarantees; a new tracer or parent behaviour matters (for example a
@@ -154,7 +166,11 @@ done
 - `SpanLifecycle.tla` models one span site per behaviour; sibling fields
   are independent sites (their only interaction, a sibling's panic dropping
   an unpolled future, is the environment's `Abandon` before the first
-  poll). It does not model span *parenting*: that a field span is a child
+  poll). For `request` (`SharedSpanGuard`), hostile close calls are bounded by
+  `MaxHookCalls = 2` (also checked at `3` with the same result), and
+  `SharedSpanGuard::drop(&mut self)` is disabled while `complete_with(&self)`
+  or `fail_with(&self)` is on the stack (enforced by Rust's borrow checker).
+  It does not model span *parenting*: that a field span is a child
   of the execute or event span (flat, as documented in
   `docs/opentelemetry.md`) and that both routes give the same tree is
   covered by the integration tests, not the model.

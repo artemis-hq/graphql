@@ -1320,3 +1320,192 @@ async fn noop_tracer_with_valid_parent_propagates_parent_and_skips_field_hooks()
         Some(format!("00-{TRACE_ID}-{PARENT_ID}-01").as_str())
     );
 }
+
+/// Trace (`spec/SpanLifecycle.tla`: `SharedBeginWith -> SharedAnnotatePanic -> DropAfterEnd`):
+/// using a custom `CountingTracer` whose `Span` does NOT auto-end on `Drop`, a
+/// panicking `response_attributes` hook on both the success (`complete_with`)
+/// and failure (`fail_with`) close paths must still call `end()` exactly once
+/// with `graphql.cancelled = true` (even if `TracedRequest` is subsequently
+/// dropped during unwinding).
+#[tokio::test]
+async fn panicking_response_attributes_calls_end_exactly_once_as_cancelled_on_counting_tracer() {
+    for query in ["{ ok }", "{ fail }"] {
+        let counting = CountingTracer::new();
+        let server = Server::builder()
+            .sdl("type Query { ok: Int! fail: Int }")
+            .query("ok", |_| Ok(1_i64))
+            .query("fail", |_| {
+                Err::<Option<i64>, _>(artemis_server::Error::public(
+                    artemis_server::FieldError::new("boom"),
+                ))
+            })
+            .instrumentation(
+                OpenTelemetryInstrumentation::new(counting.clone()).response_attributes(
+                    |_ctx, _resp, _attrs| {
+                        panic!("response_attributes panicked");
+                    },
+                ),
+            )
+            .build()
+            .expect("valid server");
+
+        run_to_panic(server, query).await;
+
+        let spans = counting.snapshot();
+        // The first span started is always the root request span.
+        assert!(!spans.is_empty(), "`{query}`: no spans recorded");
+        assert_eq!(
+            spans[0].1, 1,
+            "`{query}`: root request span must end exactly once, got {spans:?}"
+        );
+        assert!(
+            spans[0].2,
+            "`{query}`: root request span must be marked cancelled on panic, got {spans:?}"
+        );
+    }
+}
+
+/// Trace (`spec/ParentContext.tla`: `PrecedenceRespected`):
+/// `resolve_parent_context` resolves `ParentTraceContext` > raw `Context` >
+/// ambient `Context::current()` end-to-end through `Server::execute`.
+#[tokio::test]
+async fn resolve_parent_context_precedence_end_to_end() {
+    let (provider, _exporter) = test_tracer();
+    let seen = Arc::new(Mutex::new(Vec::<Option<AmbientTag>>::new()));
+    let seen_q = Arc::clone(&seen);
+
+    let server = Server::builder()
+        .sdl("type Query { probe: Int! }")
+        .query("probe", move |_| {
+            seen_q
+                .lock()
+                .unwrap()
+                .push(current_context().get::<AmbientTag>().cloned());
+            Ok(1_i64)
+        })
+        .instrumentation(OpenTelemetryInstrumentation::new(provider.tracer("test")))
+        .build()
+        .expect("valid server");
+
+    let parent_tag = ParentTraceContext::new(Context::new().with_value(AmbientTag("parent-trace")));
+    let raw_tag = Context::new().with_value(AmbientTag("raw-context"));
+    let ambient_tag = Context::new().with_value(AmbientTag("ambient"));
+
+    // 1. ParentTraceContext wins over both raw Context and ambient Context.
+    let resp = server
+        .execute(
+            Request::new("{ probe }")
+                .data(parent_tag)
+                .data(raw_tag.clone()),
+        )
+        .with_context(ambient_tag.clone())
+        .await;
+    assert!(resp.is_ok(), "{:?}", resp.errors);
+
+    // 2. Raw Context wins over ambient Context when ParentTraceContext is absent.
+    let resp = server
+        .execute(Request::new("{ probe }").data(raw_tag))
+        .with_context(ambient_tag.clone())
+        .await;
+    assert!(resp.is_ok(), "{:?}", resp.errors);
+
+    // 3. Ambient Context is used when neither is attached to RequestData.
+    let resp = server
+        .execute(Request::new("{ probe }"))
+        .with_context(ambient_tag)
+        .await;
+    assert!(resp.is_ok(), "{:?}", resp.errors);
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            Some(AmbientTag("parent-trace")),
+            Some(AmbientTag("raw-context")),
+            Some(AmbientTag("ambient")),
+        ]
+    );
+}
+
+/// Regression guard for `CachedDoc` / `SoleOperation`: repeated execution of
+/// cached unnamed, sole-named, and multi-operation documents with sanitized
+/// recording produces exact operation type, name, and sanitized document attrs.
+#[tokio::test]
+async fn cached_doc_sole_operation_metadata_is_consistent_across_requests() {
+    use artemis_opentelemetry::DocumentRecording;
+
+    let (provider, exporter) = test_tracer();
+    let server = Server::builder()
+        .sdl("type Query { a(x: String): Int! b: Int! }")
+        .query("a", |_| Ok(1_i64))
+        .query("b", |_| Ok(2_i64))
+        .instrumentation(
+            OpenTelemetryInstrumentation::new(provider.tracer("test"))
+                .document_recording(DocumentRecording::Sanitized),
+        )
+        .build()
+        .expect("valid server");
+
+    // 1. Unnamed sole operation (hit twice to exercise TL_CACHE hit path).
+    for _ in 0..2 {
+        let resp = server.execute(Request::new("{ a(x: \"secret\") }")).await;
+        assert!(resp.is_ok(), "{:?}", resp.errors);
+    }
+
+    // 2. Named sole operation with and without explicit operation_name.
+    for op in [None, Some("GetA")] {
+        let mut req = Request::new("query GetA { a(x: \"secret\") }");
+        if let Some(name) = op {
+            req = req.operation_name(name);
+        }
+        let resp = server.execute(req).await;
+        assert!(resp.is_ok(), "{:?}", resp.errors);
+    }
+
+    // 3. Multi-operation document (SoleOperation::None) selecting each op.
+    let multi = "query First { a(x: \"s\") } query Second { b }";
+    for op in ["First", "Second"] {
+        let resp = server.execute(Request::new(multi).operation_name(op)).await;
+        assert!(resp.is_ok(), "{:?}", resp.errors);
+    }
+
+    let spans = exporter.get_finished_spans().unwrap();
+    let roots: Vec<&SpanData> = spans.iter().filter(|s| s.name == "query").collect();
+    assert_eq!(roots.len(), 6, "expected 6 root spans: {roots:?}");
+
+    let attr_str = |span: &SpanData, key: &str| -> Option<String> {
+        span.attributes
+            .iter()
+            .find_map(|kv| (kv.key.as_str() == key).then(|| kv.value.as_str().into_owned()))
+    };
+
+    // Unnamed sole op: no operation name, sanitized literal redacted.
+    for root in &roots[0..2] {
+        assert_eq!(
+            attr_str(root, semconv::GRAPHQL_OPERATION_TYPE).as_deref(),
+            Some("query")
+        );
+        assert_eq!(attr_str(root, semconv::GRAPHQL_OPERATION_NAME), None);
+        let doc = attr_str(root, semconv::GRAPHQL_DOCUMENT).expect("sanitized doc");
+        assert!(!doc.contains("secret"), "literal not redacted: {doc}");
+    }
+    // Named sole op: operation name == GetA on both miss and cache hit.
+    for root in &roots[2..4] {
+        assert_eq!(
+            attr_str(root, semconv::GRAPHQL_OPERATION_TYPE).as_deref(),
+            Some("query")
+        );
+        assert_eq!(
+            attr_str(root, semconv::GRAPHQL_OPERATION_NAME).as_deref(),
+            Some("GetA")
+        );
+    }
+    // Multi-op document: each request records its selected operation name.
+    assert_eq!(
+        attr_str(roots[4], semconv::GRAPHQL_OPERATION_NAME).as_deref(),
+        Some("First")
+    );
+    assert_eq!(
+        attr_str(roots[5], semconv::GRAPHQL_OPERATION_NAME).as_deref(),
+        Some("Second")
+    );
+}
