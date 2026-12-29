@@ -1213,3 +1213,382 @@ async fn registry_run_with_dispatch_fast_branch_advances_while_slow_in_flight() 
     assert_eq!(slow_res.unwrap(), Some(105));
     assert_eq!(fast_chain_res, 21);
 }
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn positional_short_overlong_and_empty_vec_in_async_chunked_mode() {
+    #[derive(Clone, Debug)]
+    struct Tracked {
+        val: u64,
+        drops: Option<Arc<AtomicUsize>>,
+    }
+
+    impl PartialEq for Tracked {
+        fn eq(&self, other: &Self) -> bool {
+            self.val == other.val
+        }
+    }
+
+    impl Eq for Tracked {}
+
+    impl Drop for Tracked {
+        fn drop(&mut self) {
+            if let Some(counter) = &self.drops {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+    }
+
+    struct AsyncVariedChunkLoader {
+        gate: Arc<Notify>,
+        extra_drops: Arc<AtomicUsize>,
+    }
+
+    impl PositionalBatchLoader for AsyncVariedChunkLoader {
+        type Key = u64;
+        type Value = Tracked;
+        type Error = std::convert::Infallible;
+
+        fn load_batch_positional(
+            &self,
+            keys: &[u64],
+        ) -> impl Future<Output = Result<Vec<Option<Tracked>>, Self::Error>> + Send {
+            let keys_owned = keys.to_vec();
+            let first = keys_owned[0];
+            let gate = Arc::clone(&self.gate);
+            let extra_drops = Arc::clone(&self.extra_drops);
+            async move {
+                // Group 0 (chunks 0..4, keys 0..8) settles synchronously into
+                // Unified prefix buffer; Group 1 chunk 4 (keys [8, 9]) settles
+                // sync into outputs[0], then chunk 5 (keys [10, 11]) parks on
+                // `gate` so `transition_to_chunked` exercises BOTH
+                // `flush_unified_prefix` AND `flush_group_outputs`, and chunk 5
+                // exercises async `resolve_chunk`.
+                if first == 10 {
+                    gate.notified().await;
+                }
+                let out = match first {
+                    // Empty vec -> all None
+                    0 => Vec::new(),
+                    // Short vec (len 1 for 2 keys) -> trailing None
+                    2 | 8 => vec![Some(Tracked {
+                        val: first * 10,
+                        drops: None,
+                    })],
+                    // Over-long vec (len 4 for 2 keys) -> 2 extra elements dropped
+                    4 | 10 => {
+                        let mut v: Vec<Option<Tracked>> = keys_owned
+                            .iter()
+                            .map(|&k| {
+                                Some(Tracked {
+                                    val: k * 10,
+                                    drops: None,
+                                })
+                            })
+                            .collect();
+                        for extra in [998, 999] {
+                            v.push(Some(Tracked {
+                                val: extra,
+                                drops: Some(Arc::clone(&extra_drops)),
+                            }));
+                        }
+                        v
+                    }
+                    // Exact vec
+                    _ => keys_owned
+                        .iter()
+                        .map(|&k| {
+                            Some(Tracked {
+                                val: k * 10,
+                                drops: None,
+                            })
+                        })
+                        .collect(),
+                };
+                Ok(out)
+            }
+        }
+    }
+
+    let gate = Arc::new(Notify::new());
+    let extra_drops = Arc::new(AtomicUsize::new(0));
+    let loader = DataLoader::from_positional_with_config(
+        AsyncVariedChunkLoader {
+            gate: Arc::clone(&gate),
+            extra_drops: Arc::clone(&extra_drops),
+        },
+        LoaderConfig::new().max_batch_size(2),
+    );
+
+    let (res, ()) = loader
+        .run_with_dispatch(async {
+            tokio::join!(loader.load_many_ordered(0..12), async {
+                tokio::task::yield_now().await;
+                gate.notify_one();
+            })
+        })
+        .await;
+
+    let got: Vec<Option<u64>> = res
+        .unwrap()
+        .into_iter()
+        .map(|opt| opt.map(|t| t.val))
+        .collect();
+    assert_eq!(
+        got,
+        vec![
+            None,
+            None, // chunk 0 (empty vec)
+            Some(20),
+            None, // chunk 1 (short vec in unified prefix)
+            Some(40),
+            Some(50), // chunk 2 (over-long vec in unified prefix)
+            Some(60),
+            Some(70), // chunk 3 (exact vec in unified prefix)
+            Some(80),
+            None, // chunk 4 (short vec via flush_group_outputs)
+            Some(100),
+            Some(110), // chunk 5 (over-long vec via async resolve_chunk)
+        ]
+    );
+    assert_eq!(
+        extra_drops.load(Ordering::SeqCst),
+        4,
+        "over-long trailing elements must be dropped in both Unified prefix and async Chunked paths"
+    );
+}
+
+#[tokio::test]
+async fn positional_zero_hashing_in_async_chunked_mode() {
+    #[derive(Clone)]
+    struct CountingKey {
+        id: u64,
+        hashes: Arc<AtomicUsize>,
+    }
+
+    impl PartialEq for CountingKey {
+        fn eq(&self, other: &Self) -> bool {
+            self.id == other.id
+        }
+    }
+
+    impl Eq for CountingKey {}
+
+    impl Hash for CountingKey {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.hashes.fetch_add(1, Ordering::SeqCst);
+            self.id.hash(state);
+        }
+    }
+
+    struct AsyncEchoPositional;
+
+    impl PositionalBatchLoader for AsyncEchoPositional {
+        type Key = CountingKey;
+        type Value = u64;
+        type Error = std::convert::Infallible;
+
+        fn load_batch_positional(
+            &self,
+            keys: &[CountingKey],
+        ) -> impl Future<Output = Result<Vec<Option<u64>>, Self::Error>> + Send {
+            let ids: Vec<u64> = keys.iter().map(|k| k.id).collect();
+            let delay = ids.contains(&4);
+            async move {
+                if delay {
+                    tokio::task::yield_now().await;
+                }
+                Ok(ids.into_iter().map(|id| Some(id * 7)).collect())
+            }
+        }
+    }
+
+    let hashes = Arc::new(AtomicUsize::new(0));
+    let loader = DataLoader::from_positional_with_config(
+        AsyncEchoPositional,
+        LoaderConfig::new().max_batch_size(2),
+    );
+    let keys: Vec<CountingKey> = (0..10)
+        .map(|id| CountingKey {
+            id,
+            hashes: Arc::clone(&hashes),
+        })
+        .collect();
+    let fut = loader.load_many_ordered(keys);
+
+    let hashes_before_dispatch = hashes.load(Ordering::SeqCst);
+    assert_eq!(loader.dispatch().await, 10);
+    let hashes_after_dispatch = hashes.load(Ordering::SeqCst);
+
+    assert_eq!(
+        hashes_after_dispatch, hashes_before_dispatch,
+        "async Chunked PositionalBatchLoader dispatch must perform ZERO key hashes"
+    );
+    assert_eq!(
+        fut.await.unwrap(),
+        (0..10).map(|id| Some(id * 7)).collect::<Vec<_>>()
+    );
+}
+
+#[tokio::test]
+async fn positional_chunked_cache_errors_and_panic_cleanup() {
+    struct ChunkErrorAndPanicLoader {
+        panic_key: Arc<AtomicUsize>,
+    }
+
+    impl PositionalBatchLoader for ChunkErrorAndPanicLoader {
+        type Key = u64;
+        type Value = u64;
+        type Error = String;
+
+        fn load_batch_positional(
+            &self,
+            keys: &[u64],
+        ) -> impl Future<Output = Result<Vec<Option<u64>>, String>> + Send {
+            let panic_target = self.panic_key.load(Ordering::SeqCst) as u64;
+            let keys_owned = keys.to_vec();
+            async move {
+                assert!(
+                    panic_target == u64::MAX || !keys_owned.contains(&panic_target),
+                    "chunk positional panic"
+                );
+                if keys_owned.contains(&2) {
+                    return Err("chunk-1-err".to_owned());
+                }
+                Ok(keys_owned.into_iter().map(|k| Some(k * 10)).collect())
+            }
+        }
+    }
+
+    // 1. Chunked cache_errors = true caches error for failed chunk only.
+    let loader = DataLoader::from_positional_with_config(
+        ChunkErrorAndPanicLoader {
+            panic_key: Arc::new(AtomicUsize::new(usize::MAX)),
+        },
+        LoaderConfig::new().max_batch_size(2).cache_errors(true),
+    );
+    let (f0, f1, f2, f3, f4) = (
+        loader.load(0),
+        loader.load(1),
+        loader.load(2),
+        loader.load(3),
+        loader.load(4),
+    );
+    assert_eq!(loader.dispatch().await, 5);
+    assert_eq!(f0.await.unwrap(), Some(0));
+    assert_eq!(f1.await.unwrap(), Some(10));
+    assert_eq!(f2.await, Err("chunk-1-err".to_owned()));
+    assert_eq!(f3.await, Err("chunk-1-err".to_owned()));
+    assert_eq!(f4.await.unwrap(), Some(40));
+    // Re-loading failed keys hits cached error immediately without queueing.
+    assert_eq!(loader.load(2).await, Err("chunk-1-err".to_owned()));
+    assert_eq!(loader.load(3).await, Err("chunk-1-err".to_owned()));
+    assert!(!loader.has_pending());
+
+    // 2. Panic on chunk 1 after chunk 0 completed in Unified mode inside
+    // run_with_dispatch cleans up cache and aborts external waiters on both chunks.
+    let panic_key = Arc::new(AtomicUsize::new(2));
+    let panic_loader = DataLoader::from_positional_with_config(
+        ChunkErrorAndPanicLoader {
+            panic_key: Arc::clone(&panic_key),
+        },
+        LoaderConfig::new().max_batch_size(2),
+    );
+    let external_chunk0 = panic_loader.load(0);
+    let external_chunk1_a = panic_loader.load(1);
+    let external_chunk1 = panic_loader.load(2);
+    let res = tokio::spawn({
+        let l = panic_loader.clone();
+        async move {
+            l.run_with_dispatch(async { tokio::join!(l.load(0), l.load(1), l.load(2), l.load(3)) })
+                .await
+        }
+    })
+    .await;
+    assert!(res.is_err(), "panic in batch loader must propagate");
+    assert_eq!(
+        panic_loader.cache_len(),
+        0,
+        "chunked panic inside run_with_dispatch must clean up cache"
+    );
+    for waiter in [external_chunk0, external_chunk1_a, external_chunk1] {
+        let aborted = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let waker = Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            let mut pinned = pin!(waiter);
+            pinned.as_mut().poll(&mut cx)
+        }));
+        assert!(aborted.is_err());
+    }
+
+    // Recovery after panic succeeds cleanly.
+    panic_key.store(usize::MAX, Ordering::SeqCst);
+    let ok = panic_loader
+        .run_with_dispatch(panic_loader.load(0))
+        .await
+        .unwrap();
+    assert_eq!(ok, Some(0));
+}
+
+#[tokio::test]
+async fn run_with_dispatch_early_select_completion_cancels_in_flight_wave() {
+    struct GatedLoader {
+        started: Arc<Notify>,
+        gate: Arc<Notify>,
+    }
+
+    impl PositionalBatchLoader for GatedLoader {
+        type Key = u64;
+        type Value = u64;
+        type Error = std::convert::Infallible;
+
+        fn load_batch_positional(
+            &self,
+            keys: &[u64],
+        ) -> impl Future<Output = Result<Vec<Option<u64>>, Self::Error>> + Send {
+            let started = Arc::clone(&self.started);
+            let gate = Arc::clone(&self.gate);
+            let keys_owned = keys.to_vec();
+            async move {
+                started.notify_one();
+                gate.notified().await;
+                Ok(keys_owned.into_iter().map(|k| Some(k + 1)).collect())
+            }
+        }
+    }
+
+    let started = Arc::new(Notify::new());
+    let gate = Arc::new(Notify::new());
+    let loader = DataLoader::from_positional(GatedLoader {
+        started: Arc::clone(&started),
+        gate: Arc::clone(&gate),
+    });
+
+    let external_waiter = loader.load(9);
+    let out = loader
+        .run_with_dispatch(async {
+            tokio::select! {
+                _ = loader.load(9) => 0usize,
+                () = started.notified() => 42usize,
+            }
+        })
+        .await;
+
+    assert_eq!(out, 42);
+    assert_eq!(
+        loader.cache_len(),
+        0,
+        "early inner-future completion must drop active wave and evict pending cache"
+    );
+
+    let aborted = std::panic::catch_unwind(AssertUnwindSafe(|| {
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        let mut pinned = pin!(external_waiter);
+        pinned.as_mut().poll(&mut cx)
+    }));
+    assert!(
+        aborted.is_err(),
+        "external waiter must be aborted when active wave is dropped on early completion"
+    );
+}

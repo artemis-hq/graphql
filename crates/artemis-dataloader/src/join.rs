@@ -652,4 +652,112 @@ mod tests {
             "in-flight wave must be dropped immediately when inner future finishes"
         );
     }
+
+    #[test]
+    fn run_with_dispatch_pending_after_empty_wave_yields_instead_of_spinning() {
+        struct MixedEmptyAndPendingSource {
+            spawns: AtomicUsize,
+        }
+
+        impl WaveSource for MixedEmptyAndPendingSource {
+            fn has_pending(&self) -> bool {
+                true
+            }
+
+            fn collect_pending(&self) -> Option<ActiveDispatches<'_>> {
+                self.spawns.fetch_add(1, Ordering::SeqCst);
+                let mut active = ActiveDispatches::single(Box::pin(std::future::pending()));
+                active.push(Box::pin(std::future::ready(0)), 2);
+                Some(active)
+            }
+
+            fn spawn_pending_into<'a>(&'a self, active: &mut ActiveDispatches<'a>) -> bool {
+                self.spawns.fetch_add(1, Ordering::SeqCst);
+                active.push(Box::pin(std::future::ready(0)), 2);
+                true
+            }
+        }
+
+        let source = MixedEmptyAndPendingSource {
+            spawns: AtomicUsize::new(0),
+        };
+        let wake = Arc::new(CountingWake::default());
+        let waker = Waker::from(Arc::clone(&wake));
+        let mut cx = Context::from_waker(&waker);
+
+        let fut = std::pin::pin!(std::future::pending::<()>());
+        let mut storage = RunStorage::Idle { fut };
+
+        // Poll 1: Idle -> StartWaves (1 pending + 1 empty) -> PendingAfterEmptyWave
+        // -> DispatchingAfterEmptyWave -> CheckPending -> YieldAndWake.
+        assert_eq!(
+            poll_run_with_dispatch(&source, &mut storage, &mut cx),
+            Poll::Pending
+        );
+        assert_eq!(source.spawns.load(Ordering::SeqCst), 1);
+        assert_eq!(wake.wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(storage.phase(), RunDriverPhase::DispatchingFresh);
+
+        // Poll 2: DispatchingFresh -> PollWaves (pending only) -> PollFut -> SpawnWaves
+        // (pushes empty wave) -> PendingAfterEmptyWave -> YieldAndWake (still no spin).
+        assert_eq!(
+            poll_run_with_dispatch(&source, &mut storage, &mut cx),
+            Poll::Pending
+        );
+        assert_eq!(source.spawns.load(Ordering::SeqCst), 2);
+        assert_eq!(wake.wakes.load(Ordering::SeqCst), 2);
+        assert_eq!(storage.phase(), RunDriverPhase::DispatchingFresh);
+    }
+
+    #[test]
+    fn run_with_dispatch_concurrent_drain_between_has_pending_and_collect_parks_cleanly() {
+        struct RacingDrainSource {
+            allow_first_collect: AtomicBool,
+        }
+
+        impl WaveSource for RacingDrainSource {
+            fn has_pending(&self) -> bool {
+                true
+            }
+
+            fn collect_pending(&self) -> Option<ActiveDispatches<'_>> {
+                if self.allow_first_collect.swap(false, Ordering::SeqCst) {
+                    Some(ActiveDispatches::single(Box::pin(std::future::pending())))
+                } else {
+                    None
+                }
+            }
+
+            fn spawn_pending_into<'a>(&'a self, _active: &mut ActiveDispatches<'a>) -> bool {
+                false
+            }
+        }
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // 1. StartWaves sees None (another task drained between has_pending and collect_pending).
+        let source_idle = RacingDrainSource {
+            allow_first_collect: AtomicBool::new(false),
+        };
+        let fut1 = std::pin::pin!(std::future::pending::<()>());
+        let mut storage1 = RunStorage::Idle { fut: fut1 };
+        assert_eq!(
+            poll_run_with_dispatch(&source_idle, &mut storage1, &mut cx),
+            Poll::Pending
+        );
+        assert_eq!(storage1.phase(), RunDriverPhase::Idle);
+
+        // 2. SpawnWaves sees false (another task drained between has_pending and spawn_pending_into).
+        let source_disp = RacingDrainSource {
+            allow_first_collect: AtomicBool::new(true),
+        };
+        let fut2 = std::pin::pin!(std::future::pending::<()>());
+        let mut storage2 = RunStorage::Idle { fut: fut2 };
+        assert_eq!(
+            poll_run_with_dispatch(&source_disp, &mut storage2, &mut cx),
+            Poll::Pending
+        );
+        assert_eq!(storage2.phase(), RunDriverPhase::DispatchingFresh);
+    }
 }
