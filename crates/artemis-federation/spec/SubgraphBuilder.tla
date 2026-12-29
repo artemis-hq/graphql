@@ -10,7 +10,11 @@
 \*   Transformed(t)            1 pre-transformed subgraph, 0 SDL/AST
 \*   DuplicateTransformed      >= 2 add_transformed calls, 0 SDL/AST
 \*   MixedWithSdl(errs)        1 add_transformed + >= 1 SDL/AST (0+ parse errors)
-\*   DuplicateAndMixedWithSdl  >= 2 add_transformed + >= 1 SDL/AST (0+ parse errors)
+\*   DuplicateAndMixedWithSdl(errs)
+\*                             >= 2 add_transformed + >= 1 SDL/AST (0+ parse errors)
+\*
+\* `parseErrs` counts failed `add_sdl` calls, not diagnostics: one failed call
+\* carries one or more diagnostics, and Rust keeps or drops them together.
 \*
 \* Every input method (`add_sdl`, `add_ast`, `add_transformed`) advances the
 \* state solely through `transition_schema_source` (= `Transition` below), and
@@ -207,7 +211,8 @@ Next == AddDocument \/ AddParseErrors \/ AddTransformed \/ Build \/ Terminated
 Spec == Init /\ [][Next]_vars /\ WF_vars(Build)
 
 -----------------------------------------------------------------------------
-\* Structural invariants (enforced by Rust's enum representation).
+\* Structural invariants. Rust's enum rules out payloads on the wrong variant;
+\* that `Raw` and `ParseFailed` are never empty comes from the transitions.
 
 DocsOnlyInRaw == (docCount > 0) <=> (source = "Raw")
 
@@ -219,6 +224,9 @@ TransformedOnlyInTransformed ==
     (transformedTag = "t1") <=> (source = "Transformed")
 
 \* Behavioral invariants.
+
+\* While the source is Raw, every call so far added a document; none was lost.
+AllDocsPreserved == (source = "Raw") => docCount = calls
 
 DuplicateTransformedFails ==
     (built /\ transformedCount > 1) => outcome \notin {"fromDocs", "fromTransformed"}
@@ -251,7 +259,8 @@ NoSpuriousConflictDiagnostics ==
 
 Finishes == <>built
 
-\* Probes (ordered most-specific to least-specific; all must be REACHABLE).
+\* Probes (mutually exclusive, so their order does not matter; all must be
+\* REACHABLE).
 ProbeDuplicateAndMixedWithParseErr ==
     ~(built /\ source = "DuplicateAndMixedWithSdl" /\ emittedParseErrs > 0 /\ emittedDupConflict /\ emittedMixedConflict)
 ProbeDuplicateAndMixedValidSdl ==
@@ -264,10 +273,10 @@ ProbeMixedWithValidSdl ==
     ~(built /\ source = "MixedWithSdl" /\ emittedMixedConflict /\ emittedParseErrs = 0)
 ProbeSingleTransformed ==
     ~(built /\ source = "Transformed" /\ outcome = "fromTransformed" /\ servedTransformed = "t1")
-ProbeParseErrorAfterValidSdl ==
-    ~(built /\ source = "ParseFailed" /\ outcome = "parseErr" /\ emittedParseErrs > 0 /\ calls > 1)
+ProbeParseErrorWithValidSdl ==
+    ~(built /\ source = "ParseFailed" /\ outcome = "parseErr" /\ emittedParseErrs > 0 /\ emittedParseErrs < calls)
 ProbeParseErrorOnly ==
-    ~(built /\ source = "ParseFailed" /\ outcome = "parseErr" /\ emittedParseErrs > 0)
+    ~(built /\ source = "ParseFailed" /\ outcome = "parseErr" /\ emittedParseErrs > 0 /\ emittedParseErrs = calls)
 ProbeRawSdlBuild ==
     ~(built /\ source = "Raw" /\ docCount > 0 /\ outcome = "fromDocs")
 ProbeEmptyBuild ==

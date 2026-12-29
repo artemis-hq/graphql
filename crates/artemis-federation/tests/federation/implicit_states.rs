@@ -1270,20 +1270,26 @@ fn duplicate_add_transformed_combined_with_sdl_or_ast_reports_both_conflicts_and
     }
 
     // 2. Invalid SDL + two transformed subgraphs preserves parse errors alongside both conflicts.
-    for err in [
-        SubgraphBuilder::new()
-            .add_sdl("type Broken {")
-            .add_transformed(TransformedSubgraph::from_sdl(SUBGRAPH_SOURCE_SDL_A).unwrap())
-            .add_transformed(TransformedSubgraph::from_sdl(SUBGRAPH_SOURCE_SDL_B).unwrap())
-            .build()
-            .expect_err("bad_sdl + t1 + t2 must fail"),
-        SubgraphBuilder::new()
-            .add_transformed(TransformedSubgraph::from_sdl(SUBGRAPH_SOURCE_SDL_A).unwrap())
-            .add_sdl("type Broken {")
-            .add_transformed(TransformedSubgraph::from_sdl(SUBGRAPH_SOURCE_SDL_B).unwrap())
-            .add_sdl("type AlsoBroken {")
-            .build()
-            .expect_err("t1 + bad_sdl + t2 + bad_sdl2 must fail"),
+    for (err, want_parse_errs) in [
+        (
+            SubgraphBuilder::new()
+                .add_sdl("type Broken {")
+                .add_transformed(TransformedSubgraph::from_sdl(SUBGRAPH_SOURCE_SDL_A).unwrap())
+                .add_transformed(TransformedSubgraph::from_sdl(SUBGRAPH_SOURCE_SDL_B).unwrap())
+                .build()
+                .expect_err("bad_sdl + t1 + t2 must fail"),
+            1,
+        ),
+        (
+            SubgraphBuilder::new()
+                .add_transformed(TransformedSubgraph::from_sdl(SUBGRAPH_SOURCE_SDL_A).unwrap())
+                .add_sdl("type Broken {")
+                .add_transformed(TransformedSubgraph::from_sdl(SUBGRAPH_SOURCE_SDL_B).unwrap())
+                .add_sdl("type AlsoBroken {")
+                .build()
+                .expect_err("t1 + bad_sdl + t2 + bad_sdl2 must fail"),
+            2,
+        ),
     ] {
         let conflicts = err
             .diagnostics
@@ -1296,10 +1302,14 @@ fn duplicate_add_transformed_combined_with_sdl_or_ast_reports_both_conflicts_and
             .filter(|d| d.code == DiagnosticCode::InvalidGraphQL)
             .count();
         assert_eq!(conflicts, 2, "expected 2 conflict diagnostics: {err}");
-        assert!(parse_errs >= 1, "expected parse errors preserved: {err}");
+        assert_eq!(
+            parse_errs, want_parse_errs,
+            "expected every parse error preserved: {err}"
+        );
     }
 }
 
+// Not a regression: this held before `SchemaSource` too (AllParseErrorsPreserved).
 #[test]
 fn mixed_transformed_and_invalid_sdl_preserves_all_parse_errors_regardless_of_order() {
     let err_before = SubgraphBuilder::new()

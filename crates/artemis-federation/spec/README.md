@@ -149,6 +149,7 @@ TLA+ specifications for the state machines in `artemis-federation`.
   `add_transformed` with `add_sdl` / `add_ast` always reports
   `ConflictingSchemaSource` (`MixedSourceReported`), that every `add_sdl` parse
   error is preserved regardless of call order (`AllParseErrorsPreserved`), that
+  no document is lost while every call adds one (`AllDocsPreserved`), that
   single `add_transformed` and clean raw SDL builds succeed without spurious
   diagnostics (`SingleTransformedSucceeds`, `CleanRawSdlSucceeds`,
   `NoSpuriousConflictDiagnostics`), that payloads only live on their owning
@@ -168,20 +169,20 @@ Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by `npx`
 
 ```bash
 npx --yes tla@0.0.15 -continue crates/artemis-federation/spec/LinkResolution.tla \
-  | grep "is violated" | sort | uniq -c
+  | grep "violated" | sort | uniq -c
 
 npx --yes tla@0.0.15 -continue crates/artemis-federation/spec/Entities.tla \
-  | grep "is violated" | sort | uniq -c
+  | grep "violated" | sort | uniq -c
 
 for m in TraceLifecycle TraceTree TraceEncoder SubgraphBuilder; do
   npx --yes tla@0.0.15 -continue crates/artemis-federation/spec/$m.tla \
-    | grep "is violated" | sort | uniq -c
+    | grep "violated" | sort | uniq -c
 done
 
 # Expected to report NoStaleRead and LengthsRight (see above).
 npx --yes tla@0.0.15 -continue \
   -config crates/artemis-federation/spec/TraceEncoderUnordered.cfg \
-  crates/artemis-federation/spec/TraceEncoder.tla | grep "is violated" | sort | uniq -c
+  crates/artemis-federation/spec/TraceEncoder.tla | grep "violated" | sort | uniq -c
 ```
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
