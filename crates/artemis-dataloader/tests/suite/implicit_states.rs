@@ -2331,3 +2331,418 @@ fn dropping_a_displaced_waker_may_reenter_the_batch() {
         "a displaced waker must be dropped outside the batch lock: {stuck:#?}"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Hostile-sequence tests for `run_with_dispatch` (`spec/RunDriver.tla`).
+// ---------------------------------------------------------------------------
+
+/// Drives a future to completion using a deterministic manual poll loop that
+/// only re-polls when `wake` is incremented, asserting no lost wakeups and a
+/// strict upper bound on poll iterations (no spin).
+fn drive_to_ready_with_wake_check<F: Future>(fut: F, max_polls: usize) -> (F::Output, usize) {
+    let wake = Arc::new(CountingWake::default());
+    let waker = Waker::from(Arc::clone(&wake));
+    let mut pinned = std::pin::pin!(fut);
+    let mut last_wakes = 0usize;
+
+    for poll_idx in 1..=max_polls {
+        let mut cx = Context::from_waker(&waker);
+        if let Poll::Ready(out) = pinned.as_mut().poll(&mut cx) {
+            return (out, poll_idx);
+        }
+        let current_wakes = wake.wakes.load(Ordering::SeqCst);
+        assert!(
+            current_wakes > last_wakes,
+            "lost wakeup after poll #{poll_idx}: future returned Pending without arming waker"
+        );
+        last_wakes = current_wakes;
+    }
+    panic!("run_with_dispatch did not complete within {max_polls} polls");
+}
+
+/// RD (`spec/RunDriver.tla`): chunked partial-publish wake inside
+/// `run_with_dispatch`.
+///
+/// With `max_batch_size = 1`:
+/// - Key 1 (chunk 0) resolves synchronously during `StartWaves -> PollWaves`.
+/// - Key 2 (chunk 1) stays `Poll::Pending` until key 10 (chained Wave 2) runs!
+/// - `PollWaves` returns `WavePass::PendingQuiet` while `phase` is
+///   `DispatchingFutPolled`, relying on chunk 0's partial-publish wakeup to
+///   schedule the next poll where Branch 1 queues key 10 (`SpawnWaves`),
+///   unblocking chunk 1.
+#[test]
+fn rd_run_with_dispatch_chunked_partial_publish_wakes_and_chains_wave() {
+    #[derive(Clone)]
+    struct ChunkedUnblockLoader {
+        gate: Arc<AtomicBool>,
+        gate_waker: Arc<Mutex<Option<Waker>>>,
+    }
+
+    struct ChunkedUnblockFut {
+        keys: Vec<u64>,
+        gate: Arc<AtomicBool>,
+        gate_waker: Arc<Mutex<Option<Waker>>>,
+    }
+
+    impl Future for ChunkedUnblockFut {
+        type Output = Result<HashMap<u64, u64>, String>;
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            if self.keys.contains(&2) && !self.gate.load(Ordering::SeqCst) {
+                *self.gate_waker.lock().unwrap() = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            if self.keys.contains(&10) {
+                self.gate.store(true, Ordering::SeqCst);
+                if let Some(w) = self.gate_waker.lock().unwrap().take() {
+                    w.wake();
+                }
+            }
+            Poll::Ready(Ok(self.keys.iter().map(|&k| (k, k * 10)).collect()))
+        }
+    }
+
+    impl BatchLoader for ChunkedUnblockLoader {
+        type Key = u64;
+        type Value = u64;
+        type Error = String;
+
+        fn load_batch(
+            &self,
+            keys: &[u64],
+        ) -> impl Future<Output = Result<HashMap<u64, u64>, String>> + Send {
+            ChunkedUnblockFut {
+                keys: keys.to_vec(),
+                gate: Arc::clone(&self.gate),
+                gate_waker: Arc::clone(&self.gate_waker),
+            }
+        }
+    }
+
+    let backend = ChunkedUnblockLoader {
+        gate: Arc::new(AtomicBool::new(false)),
+        gate_waker: Arc::new(Mutex::new(None)),
+    };
+    let loader = DataLoader::with_config(backend, LoaderConfig::new().max_batch_size(1));
+
+    let ((chained, slow), polls) = drive_to_ready_with_wake_check(
+        loader.run_with_dispatch(async {
+            let f1 = async {
+                let first = loader.load(1).await.unwrap().unwrap();
+                loader.load(first).await.unwrap().unwrap()
+            };
+            let f2 = loader.load(2);
+            let mut f1 = std::pin::pin!(f1);
+            let mut f2 = std::pin::pin!(f2);
+            let mut out1 = None;
+            let mut out2 = None;
+            std::future::poll_fn(|cx| {
+                if out1.is_none()
+                    && let Poll::Ready(v) = f1.as_mut().poll(cx)
+                {
+                    out1 = Some(v);
+                }
+                if out2.is_none()
+                    && let Poll::Ready(v) = f2.as_mut().poll(cx)
+                {
+                    out2 = Some(v);
+                }
+                match (out1, &out2) {
+                    (Some(a), Some(_)) => Poll::Ready((a, out2.take().unwrap())),
+                    _ => Poll::Pending,
+                }
+            })
+            .await
+        }),
+        10,
+    );
+
+    assert_eq!(chained, 100);
+    assert_eq!(slow, Ok(Some(20)));
+    assert!(
+        polls <= 4,
+        "expected deterministic completion without spin, took {polls} polls"
+    );
+    assert!(!loader.has_pending());
+}
+
+/// RD (`spec/RunDriver.tla`): concurrent external `dispatch()` racing
+/// `LoaderRegistry::run_with_dispatch` during both `StartWaves` and `SpawnWaves`
+/// (external drainer takes the pending batch, settles it asynchronously, and
+/// wakes the parked driver with no lost wakeup).
+#[test]
+#[allow(clippy::too_many_lines)]
+fn rd_run_with_dispatch_concurrent_external_drain_race_no_lost_wakeup() {
+    type BoxDispatchFut = Pin<Box<dyn Future<Output = usize> + Send>>;
+
+    #[derive(Clone, Default)]
+    struct TaggedGateLoader<const TAG: u64> {
+        open: Arc<AtomicBool>,
+        waker: Arc<Mutex<Option<Waker>>>,
+    }
+    struct TaggedGateFut<const TAG: u64> {
+        keys: Vec<u64>,
+        open: Arc<AtomicBool>,
+        waker: Arc<Mutex<Option<Waker>>>,
+    }
+    impl<const TAG: u64> Future for TaggedGateFut<TAG> {
+        type Output = Result<HashMap<u64, u64>, String>;
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+            if !self.open.load(Ordering::SeqCst) {
+                *self.waker.lock().unwrap() = Some(cx.waker().clone());
+                return Poll::Pending;
+            }
+            Poll::Ready(Ok(self.keys.iter().map(|&k| (k, k + TAG)).collect()))
+        }
+    }
+    impl<const TAG: u64> BatchLoader for TaggedGateLoader<TAG> {
+        type Key = u64;
+        type Value = u64;
+        type Error = String;
+        fn load_batch(
+            &self,
+            keys: &[u64],
+        ) -> impl Future<Output = Result<HashMap<u64, u64>, String>> + Send {
+            TaggedGateFut::<TAG> {
+                keys: keys.to_vec(),
+                open: Arc::clone(&self.open),
+                waker: Arc::clone(&self.waker),
+            }
+        }
+    }
+
+    let gate_a = TaggedGateLoader::<100>::default();
+    let gate_b = TaggedGateLoader::<20>::default();
+    let loader_a = DataLoader::new(gate_a.clone());
+    let loader_b = DataLoader::new(gate_b.clone());
+    let reg = LoaderRegistry::new()
+        .loader(loader_a.clone())
+        .loader(loader_b.clone());
+
+    let wake = Arc::new(CountingWake::default());
+    let waker = Waker::from(Arc::clone(&wake));
+    let noop = Waker::noop();
+
+    // Inner future queues key 1 on Loader A first; on poll 2 (while Wave A is still
+    // active in flight), it queues key 2 on Loader B, and concurrently an external
+    // `loader_b.dispatch()` drains key 2 before the driver collects it!
+    let external_b_dispatch: Arc<Mutex<Option<BoxDispatchFut>>> = Arc::new(Mutex::new(None));
+    let ext_slot = Arc::clone(&external_b_dispatch);
+    let loader_b_drain = loader_b.clone();
+
+    let driver = reg.run_with_dispatch(async {
+        let la = reg.get::<TaggedGateLoader<100>>().unwrap();
+        let lb = reg.get::<TaggedGateLoader<20>>().unwrap();
+        let mut fa = la.load(1);
+        let mut fb: Option<artemis_dataloader::LoadFuture<u64, String>> = None;
+        let mut a_val = None;
+        let mut b_val = None;
+        let mut polls = 0usize;
+
+        std::future::poll_fn(|cx| {
+            polls += 1;
+            if a_val.is_none()
+                && let Poll::Ready(v) = Pin::new(&mut fa).poll(cx)
+            {
+                a_val = Some(v);
+            }
+            if polls == 2 {
+                // Queue key 2 on Loader B, park `fb` on it, then immediately have
+                // an external task call `loader_b.dispatch()` to drain it before
+                // `run_with_dispatch` can collect it in `SpawnWaves`!
+                let mut f = lb.load(2);
+                assert!(Pin::new(&mut f).poll(cx).is_pending());
+                fb = Some(f);
+
+                let loader_owned = loader_b_drain.clone();
+                let mut ext = Box::pin(async move { loader_owned.dispatch().await });
+                assert!(
+                    ext.as_mut()
+                        .poll(&mut Context::from_waker(Waker::noop()))
+                        .is_pending()
+                );
+                *ext_slot.lock().unwrap() = Some(ext);
+            } else if let Some(ref mut f) = fb
+                && b_val.is_none()
+                && let Poll::Ready(v) = Pin::new(f).poll(cx)
+            {
+                b_val = Some(v);
+            }
+            match (&a_val, &b_val) {
+                (Some(_), Some(_)) => Poll::Ready((a_val.take().unwrap(), b_val.take().unwrap())),
+                _ => Poll::Pending,
+            }
+        })
+        .await
+    });
+    let mut driver = std::pin::pin!(driver);
+
+    // Poll 1: queues key 1 on Loader A, StartWaves starts Wave A (pending on gate_a).
+    assert!(
+        driver
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    assert!(external_b_dispatch.lock().unwrap().is_none());
+
+    // Poll 2: Wave A still pending -> PollFut queues key 2 on Loader B and external
+    // task drains Loader B -> driver parks cleanly in DispatchingFresh!
+    assert!(
+        driver
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+    assert!(external_b_dispatch.lock().unwrap().is_some());
+    let wakes_before = wake.wakes.load(Ordering::SeqCst);
+
+    // External drainer settles Loader B -> wakes driver!
+    gate_b.open.store(true, Ordering::SeqCst);
+    let mut ext_b = external_b_dispatch.lock().unwrap().take().unwrap();
+    assert_eq!(
+        ext_b.as_mut().poll(&mut Context::from_waker(noop)),
+        Poll::Ready(1)
+    );
+    assert!(
+        wake.wakes.load(Ordering::SeqCst) > wakes_before,
+        "external drainer resolving Loader B must wake run_with_dispatch"
+    );
+
+    // Poll 3: driver observes B resolved, Wave A still pending.
+    let wakes_before_a = wake.wakes.load(Ordering::SeqCst);
+    assert!(
+        driver
+            .as_mut()
+            .poll(&mut Context::from_waker(&waker))
+            .is_pending()
+    );
+
+    // Open gate_a -> wakes driver -> Poll 4 completes with both results!
+    gate_a.open.store(true, Ordering::SeqCst);
+    gate_a.waker.lock().unwrap().take().unwrap().wake();
+    assert!(
+        wake.wakes.load(Ordering::SeqCst) > wakes_before_a,
+        "Wave A resolving must wake run_with_dispatch"
+    );
+    let res = driver.as_mut().poll(&mut Context::from_waker(&waker));
+    assert_eq!(res, Poll::Ready((Ok(Some(101)), Ok(Some(22)))));
+    assert!(!reg.has_pending());
+}
+
+/// RD (`spec/RunDriver.tla`): mixed empty (`Ready(0)`) + progressing (`Ready(n > 0)`)
+/// waves and re-entrant chained waves inside `LoaderRegistry::run_with_dispatch`,
+/// plus mid-`.await` drop cleanup of remaining active waves.
+#[test]
+fn rd_run_with_dispatch_chained_waves_and_mid_flight_drop_aborts_waiters() {
+    #[derive(Clone)]
+    struct ChainSourceLoader {
+        downstream: DataLoader<GatedLoader>,
+    }
+
+    impl BatchLoader for ChainSourceLoader {
+        type Key = u64;
+        type Value = u64;
+        type Error = String;
+
+        fn load_batch(
+            &self,
+            keys: &[u64],
+        ) -> impl Future<Output = Result<HashMap<u64, u64>, String>> + Send {
+            let downstream = self.downstream.clone();
+            let keys_owned = keys.to_vec();
+            async move {
+                let mut out = HashMap::with_capacity(keys_owned.len());
+                for k in keys_owned {
+                    let v = downstream.load(k).await?.unwrap_or(0);
+                    out.insert(k, v + 1);
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    // 1. Normal completion through chained re-entrant wave (`CheckPending -> SpawnWaves`).
+    {
+        let gated_backend = GatedLoader::default();
+        let downstream = DataLoader::new(gated_backend.clone());
+        let upstream = DataLoader::new(ChainSourceLoader {
+            downstream: downstream.clone(),
+        });
+        let reg = LoaderRegistry::new()
+            .loader(upstream.clone())
+            .loader(downstream.clone());
+
+        let wake = Arc::new(CountingWake::default());
+        let waker = Waker::from(Arc::clone(&wake));
+
+        let mut driver =
+            std::pin::pin!(reg.run_with_dispatch(async {
+                reg.get::<ChainSourceLoader>().unwrap().load(1).await
+            }));
+
+        // Poll 1: starts upstream wave -> upstream queues downstream key 1 ->
+        // CheckPending -> SpawnWaves spawns downstream wave (parked on gate).
+        assert!(
+            driver
+                .as_mut()
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        assert!(
+            !reg.has_pending(),
+            "chained downstream wave must already be spawned in Poll 1"
+        );
+
+        // Open downstream gate and wake -> Poll 2 finishes both waves and inner future!
+        let wakes_before = wake.wakes.load(Ordering::SeqCst);
+        gated_backend.gate.store(true, Ordering::SeqCst);
+        gated_backend.waker.lock().unwrap().take().unwrap().wake();
+        assert!(wake.wakes.load(Ordering::SeqCst) > wakes_before);
+        assert_eq!(
+            driver.as_mut().poll(&mut Context::from_waker(&waker)),
+            Poll::Ready(Ok(Some(11)))
+        );
+    }
+
+    // 2. Dropping `run_with_dispatch` mid-flight while chained wave is pending
+    //    drops active waves, evicts pending cache entries, and aborts external waiters.
+    {
+        let gated_backend = GatedLoader::default();
+        let downstream = DataLoader::new(gated_backend.clone());
+        let upstream = DataLoader::new(ChainSourceLoader {
+            downstream: downstream.clone(),
+        });
+        let reg = LoaderRegistry::new()
+            .loader(upstream.clone())
+            .loader(downstream.clone());
+
+        let ext_wake = Arc::new(CountingWake::default());
+        let ext_waker = Waker::from(Arc::clone(&ext_wake));
+        let mut external_waiter = upstream.load(1);
+        assert!(poll_once(&mut external_waiter, &ext_waker).is_pending());
+
+        {
+            let mut driver = std::pin::pin!(reg.run_with_dispatch(async {
+                reg.get::<ChainSourceLoader>().unwrap().load(1).await
+            }));
+            assert!(
+                driver
+                    .as_mut()
+                    .poll(&mut Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+            // `driver` drops here while both upstream and downstream waves are active!
+        }
+
+        assert_eq!(upstream.cache_len(), 0);
+        assert_eq!(downstream.cache_len(), 0);
+        assert!(!reg.has_pending());
+        assert_eq!(
+            ext_wake.wakes.load(Ordering::SeqCst),
+            1,
+            "external waiter must be woken when run_with_dispatch drops mid-flight"
+        );
+        expect_abort_panic(&mut external_waiter, &ext_waker);
+    }
+}
