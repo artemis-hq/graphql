@@ -18,7 +18,7 @@ pre-fix models are preserved in git history.
 | `artemis-federation` | `Entities`, `LinkResolution`, `TraceLifecycle`, `TraceTree`, `TraceEncoder`, `SubgraphBuilder` |
 | `artemis-server` | `Build`, `RequestScope`, `SubscriptionScope`, `Pipeline`, `JoinAllFutures`, `CompositeDispatcher` |
 | `artemis-opentelemetry` | `ParentContext`, `SpanLifecycle`, `RequestTrace`, `OperationMetadata`, `Traceparent` |
-| `artemis-axum` | `HttpRequest`, `Negotiation`, `ExtractorResponse`, `RequestTimeout`, `ResponseBuf`, `SseResponse`, `MultipartBody`, `ShutdownWait`, `ShutdownDrain`, `WsConnection`, `WsDriver`, `WsDriverPoll`, `WsFrameBuf`, `WsOpTable`, `ConnWake` |
+| `artemis-axum` | `HttpRequest`, `Negotiation`, `ExtractorResponse`, `RequestTimeout`, `ContextHookChain`, `ResponseBuf`, `SseResponse`, `MultipartBody`, `ShutdownWait`, `ShutdownDrain`, `WsConnection`, `WsDriver`, `WsDriverPoll`, `WsFrameBuf`, `WsOpTable`, `ConnWake` |
 | `artemis-macros-impl` | `AttrArgs`, `Params`, `ObjectAttrs`, `InputFields`, `Expansion`, `EntityJoin`, `SchemaSource`, `MacroSdlCache` |
 | `artemis-code-first` | `TypeRegistration`, `SchemaEmission` |
 | `artemis-codegenerator` | `ModelBuild`, `Classification`, `Naming`, `Options`, `Output` |

@@ -549,7 +549,13 @@ impl GraphQL {
     /// - When a request timeout is active ([`GraphQL::timeout`] or
     ///   [`Server::timeout`]), one shared deadline spans the whole chain: on
     ///   expiry the in-flight hook's future is dropped, later hooks do not run,
-    ///   and the request gets `504 Gateway Timeout`. Dropping the request
+    ///   and the request gets `504 Gateway Timeout`. A stricter
+    ///   [`Request::timeout`] or [`Request::deadline`] set by one hook starts
+    ///   when the next asynchronous hook does, and from then on bounds the rest
+    ///   of the chain and the execution: a later hook replacing the request
+    ///   cannot reset it, and once it expired no asynchronous hook is started.
+    ///   (With no asynchronous hook left, it starts with the execution.)
+    ///   Dropping the request
     ///   future (a disconnected client) likewise drops the in-flight hook.
     ///
     /// ```
@@ -1284,21 +1290,39 @@ impl From<Result<Request, Response>> for ContextResult {
     }
 }
 
-/// Async context hook future: untimed hooks poll their future directly without
-/// an extra box; timed hooks race against the request deadline.
+/// Async context hook future: untimed single hooks poll their future directly
+/// without an extra wrapper; timed hooks and multi-hook async chains yield
+/// [`ContextResult`]; [`Done`](Self::Done) is terminal so completed or unwound
+/// inner futures are dropped immediately and can never be re-polled.
 enum ContextAsyncFuture {
     Untimed(BoxFuture<Result<Request, Response>>),
     Timed(BoxFuture<ContextResult>),
+    Done,
 }
 
 impl Future for ContextAsyncFuture {
     type Output = ContextResult;
 
     #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        match self.get_mut() {
-            Self::Untimed(fut) => fut.as_mut().poll(cx).map(ContextResult::from),
-            Self::Timed(fut) => fut.as_mut().poll(cx),
+        let this = self.get_mut();
+        match std::mem::replace(this, Self::Done) {
+            Self::Untimed(mut fut) => match fut.as_mut().poll(cx) {
+                Poll::Pending => {
+                    *this = Self::Untimed(fut);
+                    Poll::Pending
+                }
+                Poll::Ready(res) => Poll::Ready(ContextResult::from(res)),
+            },
+            Self::Timed(mut fut) => match fut.as_mut().poll(cx) {
+                Poll::Pending => {
+                    *this = Self::Timed(fut);
+                    Poll::Pending
+                }
+                Poll::Ready(res) => Poll::Ready(res),
+            },
+            Self::Done => unreachable!("ContextAsyncFuture polled after completion"),
         }
     }
 }
@@ -1335,6 +1359,38 @@ fn apply_request_budget(
     );
     request.deadline = clamped.deadline;
     request.timeout = clamped.timeout;
+}
+
+/// Enforce transport-level invariants on `request` between hooks so a hook
+/// replacing `Request` never exposes loosened `GET`/`HEAD` operation types or
+/// a dropped endpoint/server timeout budget to subsequent hooks.
+#[inline]
+fn normalize_mid_chain_request(
+    request: &mut Request,
+    method: MethodKind,
+    budget: Option<TimeoutBudget>,
+    policy: TimeoutPolicy,
+) {
+    method.restrict(request);
+    apply_request_budget(request, budget, policy);
+}
+
+/// Resolve the effective [`TimeoutBudget`] governing an upcoming async context
+/// hook, combining any endpoint/server budget with any stricter deadline or
+/// timeout set by earlier hooks in the chain.
+#[inline]
+fn resolve_step_budget(
+    request: &Request,
+    budget: Option<TimeoutBudget>,
+    policy: TimeoutPolicy,
+) -> Option<TimeoutBudget> {
+    let clamped = clamp_request_budget(
+        policy,
+        budget.map(|b| b.deadline),
+        request.deadline,
+        request.timeout,
+    );
+    resolve_timeout(clamped.deadline, clamped.timeout).or(budget)
 }
 
 /// Trailing owned-`Parts` hook (if any) to run after all borrowed hooks succeed.
@@ -1393,8 +1449,12 @@ enum ChainStep {
 /// Advance synchronously through `borrowed[start..]` and (if all succeed) any
 /// synchronous `tail` hook, stopping at the first error or the first
 /// asynchronous hook without invoking that async hook yet.
+#[allow(clippy::too_many_arguments)]
 #[deny(clippy::wildcard_enum_match_arm)]
 fn advance_sync_borrowed(
+    method: MethodKind,
+    budget: Option<TimeoutBudget>,
+    policy: TimeoutPolicy,
     parts: Box<Parts>,
     borrowed: &Arc<[BorrowedContextHook]>,
     start: usize,
@@ -1405,7 +1465,8 @@ fn advance_sync_borrowed(
     while let Some(hook) = borrowed.get(index) {
         match hook {
             BorrowedContextHook::Sync(f) => match f(&parts, request) {
-                Ok(next) => {
+                Ok(mut next) => {
+                    normalize_mid_chain_request(&mut next, method, budget, policy);
                     request = next;
                     index += 1;
                 }
@@ -1447,6 +1508,139 @@ fn advance_sync_borrowed(
     }
 }
 
+/// Result of an async hook (or chain) that ran under the `enforced` budget.
+///
+/// Clamps the returned request to the enforced deadline, so execution keeps
+/// consuming that budget instead of restarting a tightened `request.timeout`
+/// (or losing it, if the hook replaced the request).
+#[inline]
+fn finish_enforced_hook(
+    result: Result<Request, Response>,
+    enforced: Option<TimeoutBudget>,
+) -> ContextResult {
+    match result {
+        Ok(mut request) => {
+            if let Some(TimeoutBudget { deadline, .. }) = enforced {
+                request.deadline = Some(request.deadline.map_or(deadline, |d| d.min(deadline)));
+            }
+            ContextResult::Ok(request)
+        }
+        Err(response) => ContextResult::Rejected(response),
+    }
+}
+
+/// Explicit inner timer state for mid-chain tightened deadlines inside
+/// [`ContextChainFuture`] (strictly tighter than any outer `TimeoutFuture`).
+enum ChainTimer {
+    /// No mid-chain deadline strictly tighter than the outer timeout budget.
+    None,
+    /// A tighter deadline is active; sleep will be armed lazily on `Poll::Pending`.
+    Unarmed { budget: TimeoutBudget },
+    /// A sleep future is armed for the tightened deadline.
+    Armed {
+        budget: TimeoutBudget,
+        sleep: BoxFuture<()>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ChainTimerCheck {
+    Active,
+    Expired,
+}
+
+impl ChainTimer {
+    /// The mid-chain budget this timer enforces, if any.
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn budget(&self) -> Option<TimeoutBudget> {
+        match self {
+            Self::None => None,
+            Self::Unarmed { budget } | Self::Armed { budget, .. } => Some(*budget),
+        }
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn poll_before_inner(&mut self, cx: &mut Context<'_>) -> ChainTimerCheck {
+        match self {
+            Self::None => ChainTimerCheck::Active,
+            Self::Unarmed { budget } => {
+                if budget.is_expired() {
+                    ChainTimerCheck::Expired
+                } else {
+                    ChainTimerCheck::Active
+                }
+            }
+            Self::Armed { budget, sleep } => {
+                if budget.is_expired() || sleep.as_mut().poll(cx).is_ready() {
+                    ChainTimerCheck::Expired
+                } else {
+                    ChainTimerCheck::Active
+                }
+            }
+        }
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn arm_on_pending(self, timer: &Arc<dyn Timer>, cx: &mut Context<'_>) -> Result<Self, ()> {
+        match self {
+            Self::None => Ok(Self::None),
+            Self::Unarmed { budget } => {
+                if budget.is_expired() {
+                    return Err(());
+                }
+                let rem = budget.remaining().min(budget.duration);
+                if rem.is_zero() {
+                    return Err(());
+                }
+                let mut sleep = timer.sleep(rem);
+                if sleep.as_mut().poll(cx).is_ready() {
+                    return Err(());
+                }
+                Ok(Self::Armed { budget, sleep })
+            }
+            Self::Armed { budget, sleep } => {
+                if budget.is_expired() {
+                    Err(())
+                } else {
+                    Ok(Self::Armed { budget, sleep })
+                }
+            }
+        }
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn narrow(
+        self,
+        outer_deadline: Option<std::time::Instant>,
+        step_budget: Option<TimeoutBudget>,
+    ) -> Self {
+        let Some(sb) = step_budget else {
+            return self;
+        };
+        if outer_deadline.is_some_and(|outer| sb.deadline >= outer) {
+            return self;
+        }
+        match self {
+            Self::None => Self::Unarmed { budget: sb },
+            Self::Unarmed { budget } => {
+                if sb.deadline < budget.deadline {
+                    Self::Unarmed { budget: sb }
+                } else {
+                    Self::Unarmed { budget }
+                }
+            }
+            Self::Armed { budget, sleep } => {
+                if sb.deadline < budget.deadline {
+                    Self::Unarmed { budget: sb }
+                } else {
+                    Self::Armed { budget, sleep }
+                }
+            }
+        }
+    }
+}
+
 /// Explicit poll state machine for an in-flight asynchronous context hook chain.
 enum ChainState {
     /// Polling a borrowed async hook with more hooks (borrowed or owned)
@@ -1463,7 +1657,7 @@ enum ChainState {
     PollingLast {
         fut: BoxFuture<Result<Request, Response>>,
     },
-    /// Terminal state (completed, rejected, or moved out during a poll step).
+    /// Terminal state (completed, rejected, timed out, or moved out during a poll step).
     Done,
 }
 
@@ -1490,19 +1684,97 @@ fn start_borrowed_async_state(
 }
 
 /// Future driving a multi-hook context chain once an asynchronous hook is
-/// reached.
+/// reached, enforcing mid-chain tightened deadlines and endpoint invariants
+/// across hook boundaries.
 struct ContextChainFuture {
+    method: MethodKind,
+    policy: TimeoutPolicy,
+    /// Budget of the `TimeoutFuture` wrapping the whole chain: the endpoint or
+    /// server budget, or a stricter one set by the synchronous hook prefix.
+    outer_budget: Option<TimeoutBudget>,
+    timer: Arc<dyn Timer>,
+    chain_timer: ChainTimer,
     state: ChainState,
 }
 
+impl ContextChainFuture {
+    /// Advance the chain after a borrowed async hook resolved `Ok(request)`.
+    /// Returns `Some(result)` if the chain completed, rejected, or timed out,
+    /// or `None` after installing the next async hook state and narrowed timer.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn advance_after_borrowed_ok(
+        &mut self,
+        parts: Box<Parts>,
+        borrowed: &Arc<[BorrowedContextHook]>,
+        next_index: usize,
+        tail: TailHookRef<'_>,
+        mut request: Request,
+        chain_timer: ChainTimer,
+    ) -> Option<ContextResult> {
+        // A `chain_timer` is always strictly tighter than `outer_budget`, which
+        // is itself at least as tight as any endpoint budget.
+        let enforced = chain_timer.budget().or(self.outer_budget);
+        normalize_mid_chain_request(&mut request, self.method, enforced, self.policy);
+        match advance_sync_borrowed(
+            self.method,
+            enforced,
+            self.policy,
+            parts,
+            borrowed,
+            next_index,
+            tail,
+            request,
+        ) {
+            ChainStep::DoneWithParts { result, parts: _ } | ChainStep::DoneConsumed(result) => {
+                Some(finish_enforced_hook(result, enforced))
+            }
+            ChainStep::ReadyBorrowedAsync {
+                parts,
+                borrowed,
+                next_index,
+                hook,
+                tail,
+                request,
+            } => {
+                let step_budget = resolve_step_budget(&request, enforced, self.policy);
+                if step_budget.is_some_and(TimeoutBudget::is_expired) {
+                    return Some(ContextResult::TimedOut);
+                }
+                self.chain_timer =
+                    chain_timer.narrow(self.outer_budget.map(|b| b.deadline), step_budget);
+                self.state =
+                    start_borrowed_async_state(parts, borrowed, next_index, &*hook, tail, request);
+                None
+            }
+            ChainStep::ReadyOwnedAsync {
+                parts,
+                hook,
+                request,
+            } => {
+                let step_budget = resolve_step_budget(&request, enforced, self.policy);
+                if step_budget.is_some_and(TimeoutBudget::is_expired) {
+                    return Some(ContextResult::TimedOut);
+                }
+                self.chain_timer =
+                    chain_timer.narrow(self.outer_budget.map(|b| b.deadline), step_budget);
+                self.state = ChainState::PollingLast {
+                    fut: hook(*parts, request),
+                };
+                None
+            }
+        }
+    }
+}
+
 impl Future for ContextChainFuture {
-    type Output = Result<Request, Response>;
+    type Output = ContextResult;
 
     #[deny(clippy::wildcard_enum_match_arm)]
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.get_mut();
         loop {
             let state = std::mem::replace(&mut this.state, ChainState::Done);
+            let mut chain_timer = std::mem::replace(&mut this.chain_timer, ChainTimer::None);
             match state {
                 ChainState::PollingBorrowed {
                     parts,
@@ -1510,65 +1782,65 @@ impl Future for ContextChainFuture {
                     next_index,
                     tail,
                     mut fut,
-                } => match fut.as_mut().poll(cx) {
-                    Poll::Pending => {
-                        this.state = ChainState::PollingBorrowed {
-                            parts,
-                            borrowed,
-                            next_index,
-                            tail,
-                            fut,
-                        };
-                        return Poll::Pending;
+                } => {
+                    match chain_timer.poll_before_inner(cx) {
+                        ChainTimerCheck::Expired => return Poll::Ready(ContextResult::TimedOut),
+                        ChainTimerCheck::Active => {}
                     }
-                    Poll::Ready(Err(response)) => {
-                        return Poll::Ready(Err(response));
-                    }
-                    Poll::Ready(Ok(request)) => {
-                        match advance_sync_borrowed(
-                            parts,
-                            &borrowed,
-                            next_index,
-                            tail.as_ref(),
-                            request,
-                        ) {
-                            ChainStep::DoneWithParts { result, parts: _ }
-                            | ChainStep::DoneConsumed(result) => {
-                                return Poll::Ready(result);
-                            }
-                            ChainStep::ReadyBorrowedAsync {
-                                parts,
-                                borrowed,
-                                next_index,
-                                hook,
-                                tail,
-                                request,
-                            } => {
-                                this.state = start_borrowed_async_state(
-                                    parts, borrowed, next_index, &*hook, tail, request,
-                                );
-                            }
-                            ChainStep::ReadyOwnedAsync {
-                                parts,
-                                hook,
-                                request,
-                            } => {
-                                this.state = ChainState::PollingLast {
-                                    fut: hook(*parts, request),
+                    match fut.as_mut().poll(cx) {
+                        Poll::Pending => match chain_timer.arm_on_pending(&this.timer, cx) {
+                            Ok(armed) => {
+                                this.chain_timer = armed;
+                                this.state = ChainState::PollingBorrowed {
+                                    parts,
+                                    borrowed,
+                                    next_index,
+                                    tail,
+                                    fut,
                                 };
+                                return Poll::Pending;
+                            }
+                            Err(()) => return Poll::Ready(ContextResult::TimedOut),
+                        },
+                        Poll::Ready(Err(response)) => {
+                            return Poll::Ready(ContextResult::Rejected(response));
+                        }
+                        Poll::Ready(Ok(request)) => {
+                            // Release the completed hook before starting the next.
+                            drop(fut);
+                            if let Some(done) = this.advance_after_borrowed_ok(
+                                parts,
+                                &borrowed,
+                                next_index,
+                                tail.as_ref(),
+                                request,
+                                chain_timer,
+                            ) {
+                                return Poll::Ready(done);
                             }
                         }
                     }
-                },
-                ChainState::PollingLast { mut fut } => match fut.as_mut().poll(cx) {
-                    Poll::Pending => {
-                        this.state = ChainState::PollingLast { fut };
-                        return Poll::Pending;
+                }
+                ChainState::PollingLast { mut fut } => {
+                    match chain_timer.poll_before_inner(cx) {
+                        ChainTimerCheck::Expired => return Poll::Ready(ContextResult::TimedOut),
+                        ChainTimerCheck::Active => {}
                     }
-                    Poll::Ready(result) => {
-                        return Poll::Ready(result);
+                    match fut.as_mut().poll(cx) {
+                        Poll::Pending => match chain_timer.arm_on_pending(&this.timer, cx) {
+                            Ok(armed) => {
+                                this.chain_timer = armed;
+                                this.state = ChainState::PollingLast { fut };
+                                return Poll::Pending;
+                            }
+                            Err(()) => return Poll::Ready(ContextResult::TimedOut),
+                        },
+                        Poll::Ready(result) => {
+                            let enforced = chain_timer.budget().or(this.outer_budget);
+                            return Poll::Ready(finish_enforced_hook(result, enforced));
+                        }
                     }
-                },
+                }
                 ChainState::Done => {
                     unreachable!("ContextChainFuture polled after completion")
                 }
@@ -1580,8 +1852,22 @@ impl Future for ContextChainFuture {
 /// Outlined and boxed so multi-hook async chain state never bloats the common
 /// zero-hook or sync-hook request futures.
 #[cold]
-fn context_chain_boxed(state: ChainState) -> BoxFuture<Result<Request, Response>> {
-    Box::pin(ContextChainFuture { state })
+fn context_chain_boxed(chain: ContextChainFuture) -> BoxFuture<ContextResult> {
+    Box::pin(chain)
+}
+
+#[cold]
+fn timeout_context_chain_boxed(
+    chain: ContextChainFuture,
+    budget: TimeoutBudget,
+    timer: Option<Arc<dyn Timer>>,
+) -> BoxFuture<ContextResult> {
+    Box::pin(async move {
+        match TimeoutFuture::new(chain, budget, timer).await {
+            Ok(res) => res,
+            Err(_) => ContextResult::TimedOut,
+        }
+    })
 }
 
 #[inline]
@@ -1595,6 +1881,7 @@ fn expect_full_parts(parts: RequestParts) -> Box<Parts> {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn finish_async_context_step(
     config: &GraphQLConfig,
     method: MethodKind,
@@ -1602,11 +1889,10 @@ fn finish_async_context_step(
     budget: Option<TimeoutBudget>,
     policy: TimeoutPolicy,
     parts: Box<Parts>,
-    make_fut: impl FnOnce(Box<Parts>) -> BoxFuture<Result<Request, Response>>,
+    request: Request,
+    make_fut: impl FnOnce(Box<Parts>, Request) -> BoxFuture<Result<Request, Response>>,
 ) -> ContextStep {
-    if let Some(b) = budget {
-        let effective = policy.effective_timeout();
-        let rem = resolve_timeout(Some(b.deadline), effective).unwrap_or(b);
+    if let Some(rem) = resolve_step_budget(&request, budget, policy) {
         if rem.is_expired() {
             return ContextStep::Done(
                 finish_context(
@@ -1621,7 +1907,7 @@ fn finish_async_context_step(
             );
         }
         let timer = Some(resolve_timer(config));
-        let inner = make_fut(parts);
+        let inner = make_fut(parts, request);
         ContextStep::Async {
             method,
             stage,
@@ -1633,8 +1919,60 @@ fn finish_async_context_step(
             method,
             stage,
             budget,
-            fut: ContextAsyncFuture::Untimed(make_fut(parts)),
+            fut: ContextAsyncFuture::Untimed(make_fut(parts, request)),
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finish_async_chain_step(
+    config: &GraphQLConfig,
+    method: MethodKind,
+    stage: Stage,
+    budget: Option<TimeoutBudget>,
+    policy: TimeoutPolicy,
+    parts: Box<Parts>,
+    borrowed: Arc<[BorrowedContextHook]>,
+    next_index: usize,
+    hook: &AsyncBorrowedContextFn,
+    tail: TailHook,
+    request: Request,
+) -> ContextStep {
+    let step_budget = resolve_step_budget(&request, budget, policy);
+    if step_budget.is_some_and(TimeoutBudget::is_expired) {
+        return ContextStep::Done(
+            finish_context(
+                method,
+                stage,
+                budget,
+                policy,
+                ContextResult::TimedOut,
+                reclaim_headers(parts.headers),
+            ),
+            HeaderMap::new(),
+        );
+    }
+    let timer = resolve_timer(config);
+    let chain_state = start_borrowed_async_state(parts, borrowed, next_index, hook, tail, request);
+    let chain = ContextChainFuture {
+        method,
+        policy,
+        outer_budget: step_budget,
+        timer: Arc::clone(&timer),
+        chain_timer: ChainTimer::None,
+        state: chain_state,
+    };
+    let fut = match step_budget {
+        Some(rem) => {
+            ContextAsyncFuture::Timed(timeout_context_chain_boxed(chain, rem, Some(timer)))
+        }
+        None => ContextAsyncFuture::Timed(context_chain_boxed(chain)),
+    };
+    ContextStep::Async {
+        method,
+        stage,
+        budget,
+        fut,
     }
 }
 
@@ -1651,7 +1989,7 @@ fn run_borrowed_start(
     tail: TailHookRef<'_>,
     request: Request,
 ) -> ContextStep {
-    match advance_sync_borrowed(parts, borrowed, 0, tail, request) {
+    match advance_sync_borrowed(method, budget, policy, parts, borrowed, 0, tail, request) {
         ChainStep::DoneWithParts { result, parts } => {
             let headers = match &result {
                 Ok(_) => reclaim_headers(parts.headers),
@@ -1687,25 +2025,36 @@ fn run_borrowed_start(
             hook,
             tail,
             request,
-        } => {
-            finish_async_context_step(config, method, stage, budget, policy, parts, move |parts| {
-                match tail {
-                    TailHook::None if next_index >= borrowed.len() => hook(&parts, request),
-                    TailHook::None | TailHook::Owned(_) => {
-                        context_chain_boxed(start_borrowed_async_state(
-                            parts, borrowed, next_index, &*hook, tail, request,
-                        ))
-                    }
-                }
-            })
-        }
+        } => match tail {
+            TailHook::None if next_index >= borrowed.len() => finish_async_context_step(
+                config,
+                method,
+                stage,
+                budget,
+                policy,
+                parts,
+                request,
+                move |parts, request| hook(&parts, request),
+            ),
+            TailHook::None | TailHook::Owned(_) => finish_async_chain_step(
+                config, method, stage, budget, policy, parts, borrowed, next_index, &*hook, tail,
+                request,
+            ),
+        },
         ChainStep::ReadyOwnedAsync {
             parts,
             hook,
             request,
-        } => finish_async_context_step(config, method, stage, budget, policy, parts, |parts| {
-            hook(*parts, request)
-        }),
+        } => finish_async_context_step(
+            config,
+            method,
+            stage,
+            budget,
+            policy,
+            parts,
+            request,
+            |parts, request| hook(*parts, request),
+        ),
     }
 }
 
@@ -1778,11 +2127,16 @@ fn apply_context_hooks_start(
                     HeaderMap::new(),
                 )
             }
-            ContextHook::Async(hook) => {
-                finish_async_context_step(config, method, stage, budget, policy, parts, |p| {
-                    hook(*p, request)
-                })
-            }
+            ContextHook::Async(hook) => finish_async_context_step(
+                config,
+                method,
+                stage,
+                budget,
+                policy,
+                parts,
+                request,
+                |p, req| hook(*p, req),
+            ),
         },
         ContextHooks::Borrowed(borrowed) => run_borrowed_start(
             config,
@@ -1863,13 +2217,14 @@ fn timeout_context_hook_boxed(
 ) -> BoxFuture<ContextResult> {
     Box::pin(async move {
         match TimeoutFuture::new(inner, budget, timer).await {
-            Ok(res) => ContextResult::from(res),
+            Ok(res) => finish_enforced_hook(res, Some(budget)),
             Err(_) => ContextResult::TimedOut,
         }
     })
 }
 
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
 fn finish_context(
     method: MethodKind,
     stage: Stage,
@@ -2554,5 +2909,591 @@ mod tests {
 
         let replaced = three.on_response(|_, _| {});
         assert!(matches!(replaced.config.on_response, ResponseHooks::One(_)));
+    }
+
+    #[test]
+    fn context_async_future_drops_inner_on_ready_and_rejects_repoll() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::task::Waker;
+
+        struct TrackingFuture<T> {
+            polls: Arc<AtomicUsize>,
+            dropped: Arc<AtomicBool>,
+            make_out: fn() -> T,
+        }
+
+        impl<T> Future for TrackingFuture<T> {
+            type Output = T;
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                Poll::Ready((self.make_out)())
+            }
+        }
+
+        impl<T> Drop for TrackingFuture<T> {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // 1. Untimed variant
+        let polls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut fut = ContextAsyncFuture::Untimed(Box::pin(TrackingFuture {
+            polls: Arc::clone(&polls),
+            dropped: Arc::clone(&dropped),
+            make_out: || Ok(Request::new("{ ok }")),
+        }));
+        assert!(matches!(
+            Pin::new(&mut fut).poll(&mut cx),
+            Poll::Ready(ContextResult::Ok(_))
+        ));
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "Untimed inner future must be dropped immediately on Ready"
+        );
+        let repoll = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = Pin::new(&mut fut).poll(&mut cx);
+        }));
+        assert!(repoll.is_err(), "re-polling completed Untimed must panic");
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            1,
+            "re-polling must not touch inner future"
+        );
+
+        // 2. Timed variant
+        let polls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let mut fut = ContextAsyncFuture::Timed(Box::pin(TrackingFuture {
+            polls: Arc::clone(&polls),
+            dropped: Arc::clone(&dropped),
+            make_out: || ContextResult::TimedOut,
+        }));
+        assert!(matches!(
+            Pin::new(&mut fut).poll(&mut cx),
+            Poll::Ready(ContextResult::TimedOut)
+        ));
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "Timed inner future must be dropped immediately on Ready"
+        );
+        let repoll = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = Pin::new(&mut fut).poll(&mut cx);
+        }));
+        assert!(repoll.is_err(), "re-polling completed Timed must panic");
+        assert_eq!(
+            polls.load(Ordering::SeqCst),
+            1,
+            "re-polling must not touch inner future"
+        );
+    }
+
+    #[test]
+    fn context_async_future_drops_inner_on_panic_and_rejects_repoll() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::task::Waker;
+
+        struct PanickingFuture<T> {
+            polls: Arc<AtomicUsize>,
+            dropped: Arc<AtomicBool>,
+            _marker: std::marker::PhantomData<T>,
+        }
+
+        impl<T> Future for PanickingFuture<T> {
+            type Output = T;
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                panic!("boom in hook future");
+            }
+        }
+
+        impl<T> Drop for PanickingFuture<T> {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        for timed in [false, true] {
+            let polls = Arc::new(AtomicUsize::new(0));
+            let dropped = Arc::new(AtomicBool::new(false));
+            let mut fut = if timed {
+                ContextAsyncFuture::Timed(Box::pin(PanickingFuture::<ContextResult> {
+                    polls: Arc::clone(&polls),
+                    dropped: Arc::clone(&dropped),
+                    _marker: std::marker::PhantomData,
+                }))
+            } else {
+                ContextAsyncFuture::Untimed(Box::pin(
+                    PanickingFuture::<Result<Request, Response>> {
+                        polls: Arc::clone(&polls),
+                        dropped: Arc::clone(&dropped),
+                        _marker: std::marker::PhantomData,
+                    },
+                ))
+            };
+
+            let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = Pin::new(&mut fut).poll(&mut cx);
+            }));
+            assert!(first.is_err());
+            assert!(
+                dropped.load(Ordering::SeqCst),
+                "panicked inner future must be dropped immediately during unwind (timed={timed})"
+            );
+
+            let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = Pin::new(&mut fut).poll(&mut cx);
+            }));
+            assert!(second.is_err());
+            assert_eq!(
+                polls.load(Ordering::SeqCst),
+                1,
+                "re-polling after unwind must not re-poll panicked inner future (timed={timed})"
+            );
+        }
+    }
+
+    /// Exhaustively pins `ContextHooks::register` (4 states × 2 events = 8 pairs)
+    /// and `ResponseHooks::register` (3 states × 2 events = 6 pairs) against
+    /// `RegisterReplaceOwned`, `RegisterAppendBorrowed`, `RegisterReplaceResp`,
+    /// and `RegisterAppendResp` in `spec/ContextHookChain.tla`.
+    #[test]
+    fn registration_transition_tables_match_model() {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum CtxShape {
+            None,
+            Owned,
+            Borrowed(usize),
+            BorrowedThenOwned(usize),
+        }
+
+        #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+        enum RespShape {
+            None,
+            One,
+            Many(usize),
+        }
+
+        type CtxCase = (fn() -> ContextHooks, CtxShape, CtxShape);
+
+        fn ctx_shape(hooks: &ContextHooks) -> CtxShape {
+            match hooks {
+                ContextHooks::None => CtxShape::None,
+                ContextHooks::Owned(_) => CtxShape::Owned,
+                ContextHooks::Borrowed(b) => CtxShape::Borrowed(b.len()),
+                ContextHooks::BorrowedThenOwned { borrowed, .. } => {
+                    CtxShape::BorrowedThenOwned(borrowed.len())
+                }
+            }
+        }
+
+        fn resp_shape(hooks: &ResponseHooks) -> RespShape {
+            match hooks {
+                ResponseHooks::None => RespShape::None,
+                ResponseHooks::One(_) => RespShape::One,
+                ResponseHooks::Many(m) => RespShape::Many(m.len()),
+            }
+        }
+
+        let make_owned = || ContextHook::Sync(Arc::new(sync_fn));
+        let make_borrowed = || BorrowedContextHook::Sync(Arc::new(sync_borrowed_fn));
+
+        let ctx_cases: &[CtxCase] = &[
+            (
+                || ContextHooks::None,
+                CtxShape::Owned,
+                CtxShape::Borrowed(1),
+            ),
+            (
+                || ContextHooks::Owned(ContextHook::Sync(Arc::new(sync_fn))),
+                CtxShape::Owned,
+                CtxShape::BorrowedThenOwned(1),
+            ),
+            (
+                || {
+                    ContextHooks::Borrowed(Arc::from([BorrowedContextHook::Sync(Arc::new(
+                        sync_borrowed_fn,
+                    ))]))
+                },
+                CtxShape::Owned,
+                CtxShape::Borrowed(2),
+            ),
+            (
+                || ContextHooks::BorrowedThenOwned {
+                    borrowed: Arc::from([BorrowedContextHook::Sync(Arc::new(sync_borrowed_fn))]),
+                    owned: ContextHook::Sync(Arc::new(sync_fn)),
+                },
+                CtxShape::Owned,
+                CtxShape::BorrowedThenOwned(2),
+            ),
+        ];
+
+        for &(make_state, expected_replace, expected_append) in ctx_cases {
+            let replaced =
+                make_state().register(ContextHookRegistration::ReplaceOwned(make_owned()));
+            assert_eq!(ctx_shape(&replaced), expected_replace);
+
+            let appended =
+                make_state().register(ContextHookRegistration::AppendBorrowed(make_borrowed()));
+            assert_eq!(ctx_shape(&appended), expected_append);
+        }
+
+        let noop: Arc<ResponseHook> = Arc::new(|_, _| {});
+        let resp_cases: Vec<(ResponseHooks, RespShape, RespShape)> = vec![
+            (ResponseHooks::None, RespShape::One, RespShape::One),
+            (
+                ResponseHooks::One(Arc::clone(&noop)),
+                RespShape::One,
+                RespShape::Many(2),
+            ),
+            (
+                ResponseHooks::Many(Arc::from([Arc::clone(&noop), Arc::clone(&noop)])),
+                RespShape::One,
+                RespShape::Many(3),
+            ),
+        ];
+
+        for (state, expected_replace, expected_append) in resp_cases {
+            let replaced = state
+                .clone()
+                .register(ResponseHookRegistration::Replace(Arc::clone(&noop)));
+            assert_eq!(resp_shape(&replaced), expected_replace);
+
+            let appended = state.register(ResponseHookRegistration::Append(Arc::clone(&noop)));
+            assert_eq!(resp_shape(&appended), expected_append);
+        }
+    }
+
+    /// Exhaustively pins `ChainTimer::narrow` against `NarrowChainTimer` in
+    /// `spec/ContextHookChain.tla` across every combination of
+    /// `(ChainTimer variant, outer_deadline, step_budget)`.
+    #[test]
+    fn chain_timer_narrow_table_matches_model() {
+        use std::time::Instant;
+
+        type TimerFactory = (u8, fn(TimeoutBudget) -> ChainTimer);
+
+        let now = Instant::now();
+        let d_tighter = now + Duration::from_secs(1);
+        let d_mid = now + Duration::from_secs(5);
+        let d_looser = now + Duration::from_secs(10);
+
+        let budget_at = |deadline: Instant| TimeoutBudget {
+            deadline,
+            duration: deadline.saturating_duration_since(now),
+        };
+
+        let make_timers: &[TimerFactory] = &[
+            (0, |_| ChainTimer::None),
+            (1, |b| ChainTimer::Unarmed { budget: b }),
+            (2, |b| ChainTimer::Armed {
+                budget: b,
+                sleep: Box::pin(std::future::pending()),
+            }),
+        ];
+
+        let outer_opts = [None, Some(d_tighter), Some(d_mid), Some(d_looser)];
+        let step_opts = [None, Some(d_tighter), Some(d_mid), Some(d_looser)];
+
+        for &(kind, make_timer) in make_timers {
+            for outer in outer_opts {
+                for step in step_opts {
+                    let cur = make_timer(budget_at(d_mid));
+                    let next = cur.narrow(outer, step.map(budget_at));
+
+                    let strictly_tighter_than_outer = match (outer, step) {
+                        (_, None) => false,
+                        (None, Some(_)) => true,
+                        (Some(o), Some(s)) => s < o,
+                    };
+
+                    match (kind, strictly_tighter_than_outer, step) {
+                        (0, false, _) => assert!(matches!(next, ChainTimer::None)),
+                        (0, true, Some(s)) => {
+                            assert!(
+                                matches!(next, ChainTimer::Unarmed { budget } if budget.deadline == s)
+                            );
+                        }
+                        (1 | 2, true, Some(s)) if s < d_mid => {
+                            assert!(
+                                matches!(next, ChainTimer::Unarmed { budget } if budget.deadline == s)
+                            );
+                        }
+                        (1, _, _) => {
+                            assert!(
+                                matches!(next, ChainTimer::Unarmed { budget } if budget.deadline == d_mid)
+                            );
+                        }
+                        (2, _, _) => {
+                            assert!(
+                                matches!(next, ChainTimer::Armed { budget, .. } if budget.deadline == d_mid)
+                            );
+                        }
+                        _ => unreachable!(),
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn context_chain_future_drops_inner_on_panic_and_rejects_repoll() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::task::Waker;
+
+        struct PanickingHookFuture {
+            polls: Arc<AtomicUsize>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Future for PanickingHookFuture {
+            type Output = Result<Request, Response>;
+            fn poll(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                self.polls.fetch_add(1, Ordering::SeqCst);
+                panic!("boom inside chain hook");
+            }
+        }
+
+        impl Drop for PanickingHookFuture {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let polls = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicBool::new(false));
+        let (parts, ()) = http::Request::post("/graphql")
+            .body(())
+            .unwrap()
+            .into_parts();
+
+        let mut chain = ContextChainFuture {
+            method: MethodKind::Post,
+            policy: TimeoutPolicy {
+                endpoint: None,
+                server: None,
+            },
+            outer_budget: None,
+            timer: crate::timer::transport_timer(),
+            chain_timer: ChainTimer::Unarmed {
+                budget: TimeoutBudget {
+                    deadline: std::time::Instant::now() + Duration::from_secs(10),
+                    duration: Duration::from_secs(10),
+                },
+            },
+            state: ChainState::PollingBorrowed {
+                parts: Box::new(parts),
+                borrowed: Arc::from([BorrowedContextHook::Sync(Arc::new(sync_borrowed_fn))]),
+                next_index: 0,
+                tail: TailHook::None,
+                fut: Box::pin(PanickingHookFuture {
+                    polls: Arc::clone(&polls),
+                    dropped: Arc::clone(&dropped),
+                }),
+            },
+        };
+
+        let waker = Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = Pin::new(&mut chain).poll(&mut cx);
+        }));
+        assert!(first.is_err());
+        assert!(
+            dropped.load(Ordering::SeqCst),
+            "inner chain future must drop immediately on unwind"
+        );
+        assert!(matches!(chain.state, ChainState::Done));
+        assert!(matches!(chain.chain_timer, ChainTimer::None));
+
+        let second = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = Pin::new(&mut chain).poll(&mut cx);
+        }));
+        assert!(second.is_err());
+        assert_eq!(polls.load(Ordering::SeqCst), 1);
+    }
+
+    /// Runs the context hooks of `graphql` on a POST without an endpoint or
+    /// server timeout, up to (and excluding) `finish_context`.
+    async fn run_async_context(graphql: &GraphQL) -> ContextResult {
+        let (parts, ()) = http::Request::post("/graphql")
+            .body(())
+            .unwrap()
+            .into_parts();
+        let params = params::from_json_body(&Bytes::from_static(br#"{"query":"{ ok }"}"#)).unwrap();
+        match apply_context_start(
+            &graphql.config,
+            MethodKind::Post,
+            Stage::Decoded(Delivery::Single(
+                crate::format::ResponseFormat::GraphQLResponseJson,
+            )),
+            RequestParts::Full(Box::new(parts)),
+            params,
+            None,
+        ) {
+            ContextStep::Async { fut, .. } => fut.await,
+            ContextStep::Done(..) => panic!("expected an asynchronous hook to start"),
+        }
+    }
+
+    /// `EnforcedDeadlineReachesExecution` in `spec/ContextHookChain.tla`: the
+    /// deadline enforced on an async hook also bounds the execution, even if
+    /// a hook replaced the request.
+    #[tokio::test]
+    async fn tightened_deadline_enforced_on_async_hook_reaches_execution() {
+        const TIGHTENED: Duration = Duration::from_secs(50);
+
+        let tighten = |_: &Parts, request: Request| Ok(request.timeout(TIGHTENED));
+        let tighten_async =
+            |_: &Parts, request: Request| async move { Ok(request.timeout(TIGHTENED)) };
+        let replace = |_: &Parts, _: Request| async { Ok(Request::new("{ ok }")) };
+        let base = || GraphQL::new(test_server());
+
+        let cases = [
+            (
+                "sync, last async",
+                base().and_context(tighten).and_context(async_borrowed_fn),
+            ),
+            (
+                "sync, replacing last async",
+                base().and_context(tighten).and_context(replace),
+            ),
+            (
+                "sync, owned async",
+                base().context(async_fn).and_context(tighten),
+            ),
+            (
+                "sync, async, async",
+                base()
+                    .and_context(tighten)
+                    .and_context(async_borrowed_fn)
+                    .and_context(replace),
+            ),
+            (
+                "sync, async, sync",
+                base()
+                    .and_context(tighten)
+                    .and_context(replace)
+                    .and_context(sync_borrowed_fn),
+            ),
+            (
+                "async, async",
+                base().and_context(tighten_async).and_context(replace),
+            ),
+            (
+                "async, async, sync",
+                base()
+                    .and_context(tighten_async)
+                    .and_context(replace)
+                    .and_context(sync_borrowed_fn),
+            ),
+        ];
+        for (name, graphql) in cases {
+            let ContextResult::Ok(request) = run_async_context(&graphql).await else {
+                panic!("{name}: the hooks must succeed");
+            };
+            let deadline = request
+                .deadline
+                .unwrap_or_else(|| panic!("{name}: the enforced deadline was lost"));
+            assert!(
+                deadline <= std::time::Instant::now() + TIGHTENED,
+                "{name}: the enforced deadline was loosened"
+            );
+        }
+    }
+
+    /// `ProbeLateExpirySkipsNextAsync` in `spec/ContextHookChain.tla`: a hook
+    /// overrunning the enforced deadline without yielding resolves `Ok`, but
+    /// the next async hook must not be started with a fresh timeout.
+    #[tokio::test]
+    async fn deadline_overrun_without_yielding_skips_next_async_hook() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        const TIGHTENED: Duration = Duration::from_millis(5);
+
+        for async_tightens in [false, true] {
+            let next_called = Arc::new(AtomicBool::new(false));
+            let called = Arc::clone(&next_called);
+
+            let graphql = GraphQL::new(test_server());
+            let graphql = if async_tightens {
+                graphql.and_context(|_, request| async move { Ok(request.timeout(TIGHTENED)) })
+            } else {
+                graphql.and_context(|_, request| Ok(request.timeout(TIGHTENED)))
+            }
+            .and_context(|_, request| async move {
+                std::thread::sleep(TIGHTENED * 4);
+                Ok(request)
+            })
+            .and_context(move |_, request| {
+                called.store(true, Ordering::SeqCst);
+                async move { Ok(request) }
+            });
+
+            assert!(
+                matches!(run_async_context(&graphql).await, ContextResult::TimedOut),
+                "async_tightens={async_tightens}"
+            );
+            assert!(
+                !next_called.load(Ordering::SeqCst),
+                "async_tightens={async_tightens}: hook started after the deadline"
+            );
+        }
+    }
+
+    /// A completed hook's future is released before the next hook starts, so
+    /// a guard it holds is never still held by the time the next hook runs.
+    #[tokio::test]
+    async fn completed_hook_future_is_dropped_before_next_hook_starts() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        struct ReadyHook {
+            request: Option<Request>,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl Future for ReadyHook {
+            type Output = Result<Request, Response>;
+            fn poll(mut self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Self::Output> {
+                Poll::Ready(Ok(self.request.take().unwrap()))
+            }
+        }
+
+        impl Drop for ReadyHook {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::SeqCst);
+            }
+        }
+
+        let dropped = Arc::new(AtomicBool::new(false));
+        let seen = Arc::new(AtomicBool::new(false));
+        let (first, second, saw) = (
+            Arc::clone(&dropped),
+            Arc::clone(&dropped),
+            Arc::clone(&seen),
+        );
+        let graphql = GraphQL::new(test_server())
+            .and_context(move |_, request| ReadyHook {
+                request: Some(request),
+                dropped: Arc::clone(&first),
+            })
+            .and_context(move |_, request| {
+                saw.store(second.load(Ordering::SeqCst), Ordering::SeqCst);
+                Ok(request)
+            });
+
+        assert!(matches!(
+            run_async_context(&graphql).await,
+            ContextResult::Ok(_)
+        ));
+        assert!(seen.load(Ordering::SeqCst));
     }
 }
