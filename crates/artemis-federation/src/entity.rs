@@ -1067,8 +1067,8 @@ pub(crate) const fn dispatch_step(
     })
 }
 
-/// Result of applying [`settle`] to a single item before storing it in either
-/// [`AppendSlots`] or [`IndexedSlots`].
+/// Result of applying [`settle`] to a single item before storing it in
+/// [`AppendSlots`], [`DispatchSlots`], or [`IndexedSlots`].
 struct SettledItem {
     value: Value,
     local_context: Option<Box<LocalContextTree>>,
@@ -1077,8 +1077,9 @@ struct SettledItem {
 
 impl BatchEntity<'_> {
     /// Classify, validate, fill `__typename` if required, and build any item
-    /// error for one resolved item. Shared by [`AppendSlots`] and
-    /// [`IndexedSlots`] so both modes obey the exact same [`settle`] table.
+    /// error for one resolved item. Shared by [`AppendSlots`],
+    /// [`DispatchSlots`], and [`IndexedSlots`] so every writer obeys the exact
+    /// same [`settle`] table.
     #[inline]
     fn settle_value(self, schema: &Schema, item: Result<ResolvedValue, FieldError>) -> SettledItem {
         let (item_val, local_tree) = match item {
@@ -1288,6 +1289,7 @@ impl<'c, 'a> IndexedSlots<'c, 'a> {
         flush_errors(self.ctx, errors);
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn settle_batch(
         &mut self,
         entity: BatchEntity<'_>,
@@ -1744,18 +1746,13 @@ impl EntitiesResolver {
     ) -> ResolveFuture<'a> {
         let n = reps.len();
         let mut slots = DispatchSlots::new(n, ctx.schema);
-        let mut entries = Vec::with_capacity(batches.len());
+        let mut dispatched = Dispatched::with_capacity(batches.len());
         for batch in batches {
             let ectx = EntityContext::from_resolve(&ctx, batch.entity.type_name);
-            dispatch_batch_into_pending(&mut reps, batch, ectx, &mut slots, &mut entries);
+            dispatch_batch(&mut reps, batch, ectx, &mut slots, &mut dispatched);
         }
         drop(reps);
-        let list = slots.into_list();
-        if entries.is_empty() {
-            flush_errors(&ctx, routing_errors);
-            return ResolveFuture::Ready(Ok(list.into_resolved()));
-        }
-        Self::finish_many_batches(ctx, list, routing_errors, entries)
+        Self::finish_many_batches(ctx, slots.into_list(), routing_errors, dispatched)
     }
 
     fn resolve_many_all_sync_per_item<'a>(
@@ -1869,16 +1866,15 @@ impl EntitiesResolver {
         routing_errors: Vec<(usize, FieldError)>,
         sync_errors: Vec<(usize, FieldError)>,
     ) -> ResolveFuture<'a> {
-        let mut entries =
-            Vec::with_capacity(remaining_batches.len() + 1 + usize::from(!sync_errors.is_empty()));
-        if !sync_errors.is_empty() {
-            entries.push(JoinEntry::DeferredErrors(sync_errors));
-        }
+        let mut dispatched = Dispatched::with_capacity(
+            remaining_batches.len() + 1 + usize::from(!sync_errors.is_empty()),
+        );
+        dispatched.defer_errors(sync_errors);
         debug_assert_eq!(
             dispatch_step(DispatchState::SyncPerItem, DispatchEvent::ItemSyncFallback),
             Some(DispatchState::TryBatchSync)
         );
-        entries.push(dispatch_try_batch_sync(
+        dispatched.push(dispatch_try_batch_sync(
             entity,
             resolver,
             ectx,
@@ -1887,20 +1883,20 @@ impl EntitiesResolver {
         ));
         for batch in remaining_batches {
             let batch_ectx = EntityContext::from_resolve(&ctx, batch.entity.type_name);
-            dispatch_batch_into_pending(reps, batch, batch_ectx, &mut slots, &mut entries);
+            dispatch_batch(reps, batch, batch_ectx, &mut slots, &mut dispatched);
         }
-        let list = slots.into_list();
-        Self::finish_many_batches(ctx, list, routing_errors, entries)
+        Self::finish_many_batches(ctx, slots.into_list(), routing_errors, dispatched)
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn finish_many_batches<'a>(
         ctx: ResolveContext<'a>,
         list: ResolvedListBuilder,
         routing_errors: Vec<(usize, FieldError)>,
-        entries: Vec<JoinEntry<'a>>,
+        dispatched: Dispatched<'a>,
     ) -> ResolveFuture<'a> {
-        match JoinBatches::start(entries) {
-            JoinStart::AllReady(ready) => {
+        match dispatched {
+            Dispatched::AllReady(ready) => {
                 let mut slots = IndexedSlots::from_list(list, &ctx);
                 slots.report_deferred_errors(routing_errors);
                 for batch in ready {
@@ -1908,15 +1904,18 @@ impl EntitiesResolver {
                 }
                 ResolveFuture::Ready(Ok(slots.into_resolved()))
             }
-            JoinStart::Pending(join) => ResolveFuture::pending(async move {
-                let finished = join.await;
-                let mut slots = IndexedSlots::from_list(list, &ctx);
-                slots.report_deferred_errors(routing_errors);
-                for batch in finished {
-                    settle_finished_batch(&mut slots, batch);
-                }
-                Ok(slots.into_resolved())
-            }),
+            Dispatched::Pending(entries) => {
+                let join = JoinBatches::new(entries);
+                ResolveFuture::pending(async move {
+                    let finished = join.await;
+                    let mut slots = IndexedSlots::from_list(list, &ctx);
+                    slots.report_deferred_errors(routing_errors);
+                    for batch in finished {
+                        settle_finished_batch(&mut slots, batch);
+                    }
+                    Ok(slots.into_resolved())
+                })
+            }
         }
     }
 
@@ -2083,12 +2082,13 @@ fn settle_finished_batch(slots: &mut IndexedSlots<'_, '_>, batch: FinishedBatch<
 /// until all batches finish so batch error order and mid-await cancellation
 /// semantics stay identical, and falling back cleanly to
 /// `resolve_entities_sync` -> `resolve_entities` if any item returns `Err`.
-fn dispatch_batch_into_pending<'a>(
+#[deny(clippy::wildcard_enum_match_arm)]
+fn dispatch_batch<'a>(
     reps: &mut [Value],
     batch: Batch<'a>,
     ectx: EntityContext<'a>,
     slots: &mut DispatchSlots<'a>,
-    out: &mut Vec<JoinEntry<'a>>,
+    out: &mut Dispatched<'a>,
 ) {
     if !batch.resolver.is_sync_per_item() {
         debug_assert_eq!(
@@ -2143,7 +2143,7 @@ fn dispatch_sync_per_item_contiguous<'a>(
     ectx: EntityContext<'a>,
     len: usize,
     slots: &mut DispatchSlots<'a>,
-    out: &mut Vec<JoinEntry<'a>>,
+    out: &mut Dispatched<'a>,
 ) {
     let mut deferred_errors = Vec::new();
     for idx in 0..len {
@@ -2159,9 +2159,7 @@ fn dispatch_sync_per_item_contiguous<'a>(
                     dispatch_step(DispatchState::SyncPerItem, DispatchEvent::ItemSyncFallback),
                     Some(DispatchState::TryBatchSync)
                 );
-                if !deferred_errors.is_empty() {
-                    out.push(JoinEntry::DeferredErrors(deferred_errors));
-                }
+                out.defer_errors(deferred_errors);
                 let (rem_indices, rem_reps) =
                     collect_remaining_contiguous_slice(idx, len, first_rep, reps);
                 out.push(dispatch_try_batch_sync(
@@ -2179,9 +2177,7 @@ fn dispatch_sync_per_item_contiguous<'a>(
         dispatch_step(DispatchState::SyncPerItem, DispatchEvent::AllItemsSyncOk),
         Some(DispatchState::Ready)
     );
-    if !deferred_errors.is_empty() {
-        out.push(JoinEntry::DeferredErrors(deferred_errors));
-    }
+    out.defer_errors(deferred_errors);
 }
 
 fn dispatch_sync_per_item_sparse<'a>(
@@ -2191,7 +2187,7 @@ fn dispatch_sync_per_item_sparse<'a>(
     ectx: EntityContext<'a>,
     idxs: Vec<usize>,
     slots: &mut DispatchSlots<'a>,
-    out: &mut Vec<JoinEntry<'a>>,
+    out: &mut Dispatched<'a>,
 ) {
     let mut deferred_errors = Vec::new();
     let mut iter = idxs.into_iter();
@@ -2208,9 +2204,7 @@ fn dispatch_sync_per_item_sparse<'a>(
                     dispatch_step(DispatchState::SyncPerItem, DispatchEvent::ItemSyncFallback),
                     Some(DispatchState::TryBatchSync)
                 );
-                if !deferred_errors.is_empty() {
-                    out.push(JoinEntry::DeferredErrors(deferred_errors));
-                }
+                out.defer_errors(deferred_errors);
                 let (rem_indices, rem_reps) = collect_remaining_sparse(idx, first_rep, iter, reps);
                 out.push(dispatch_try_batch_sync(
                     entity,
@@ -2227,9 +2221,7 @@ fn dispatch_sync_per_item_sparse<'a>(
         dispatch_step(DispatchState::SyncPerItem, DispatchEvent::AllItemsSyncOk),
         Some(DispatchState::Ready)
     );
-    if !deferred_errors.is_empty() {
-        out.push(JoinEntry::DeferredErrors(deferred_errors));
-    }
+    out.defer_errors(deferred_errors);
 }
 
 /// Explicit single-batch join (`Polling` -> `Done`), avoiding `Vec<JoinEntry>`
@@ -2318,9 +2310,35 @@ impl<'a> JoinEntry<'a> {
             FinishedBatch::DeferredErrors(errors) => Self::DeferredErrors(errors),
         }
     }
+
+    /// Narrow to a [`FinishedBatch`], handing `self` back unchanged when its
+    /// resolver call is still `Pending`.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn into_finished(self) -> Result<FinishedBatch<'a>, Self> {
+        match self {
+            Self::DeferredErrors(errors) => Ok(FinishedBatch::DeferredErrors(errors)),
+            Self::Batch(BatchSlot {
+                entity,
+                indices,
+                state,
+            }) => match state {
+                BatchSlotState::Ready(result) => Ok(FinishedBatch::Ready {
+                    entity,
+                    indices,
+                    result,
+                }),
+                BatchSlotState::Pending(fut) => Err(Self::Batch(BatchSlot {
+                    entity,
+                    indices,
+                    state: BatchSlotState::Pending(fut),
+                })),
+            },
+        }
+    }
 }
 
-/// A completed entry returned by [`JoinBatches`] or [`JoinStart::AllReady`].
+/// A completed entry held by [`Dispatched::AllReady`] or returned by
+/// [`JoinBatches`].
 ///
 /// Pending futures cannot be represented in this type, so settlement is
 /// exhaustive without `unreachable!()`.
@@ -2334,12 +2352,12 @@ enum FinishedBatch<'a> {
 }
 
 /// Runtime-agnostic join over batched entity futures, preserving input order
-/// and keeping metadata inline so async multi-type requests allocate one
-/// vector instead of four.
+/// and keeping metadata inline so async multi-type requests allocate the
+/// `entries` vector plus one [`FinishedBatch`] vector on completion.
 ///
 /// The join itself is `Polling` until every `Batch` entry is `Ready`, then
-/// `Done` (polling it again is a contract violation). Pending counts are
-/// derived directly from `entries`, eliminating counter drift.
+/// `Done` (polling it again is a contract violation). Completion is derived
+/// directly from `entries`, eliminating counter drift.
 struct JoinBatches<'a> {
     state: JoinState<'a>,
 }
@@ -2349,13 +2367,51 @@ enum JoinState<'a> {
     Done,
 }
 
-/// Outcome of [`JoinBatches::start`]: either every entry is already finished
-/// (avoiding a boxed future) or at least one batch is `Pending`.
-enum JoinStart<'a> {
+/// Batches of one multi-batch request in dispatch order.
+///
+/// Stays [`Self::AllReady`] until the first batch goes async, so a fully
+/// synchronous request settles straight from this vector: no boxed future and
+/// no conversion pass.
+enum Dispatched<'a> {
+    /// Every batch dispatched so far finished synchronously.
     AllReady(Vec<FinishedBatch<'a>>),
-    Pending(JoinBatches<'a>),
+    /// At least one batch is awaiting its async resolver.
+    Pending(Vec<JoinEntry<'a>>),
 }
 
+impl<'a> Dispatched<'a> {
+    fn with_capacity(capacity: usize) -> Self {
+        Self::AllReady(Vec::with_capacity(capacity))
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn push(&mut self, entry: JoinEntry<'a>) {
+        match self {
+            Self::AllReady(finished) => match entry.into_finished() {
+                Ok(batch) => finished.push(batch),
+                Err(pending) => {
+                    let mut entries: Vec<_> = std::mem::take(finished)
+                        .into_iter()
+                        .map(JoinEntry::from_finished)
+                        .collect();
+                    entries.push(pending);
+                    *self = Self::Pending(entries);
+                }
+            },
+            Self::Pending(entries) => entries.push(entry),
+        }
+    }
+
+    /// Queue one batch's sync item errors at its position in the error order.
+    /// No-op when there are none.
+    fn defer_errors(&mut self, errors: Vec<(usize, FieldError)>) {
+        if !errors.is_empty() {
+            self.push(JoinEntry::DeferredErrors(errors));
+        }
+    }
+}
+
+#[cfg(test)]
 #[deny(clippy::wildcard_enum_match_arm)]
 fn count_pending(entries: &[JoinEntry<'_>]) -> usize {
     entries
@@ -2379,50 +2435,24 @@ fn collect_finished(
     let mut finished = Vec::with_capacity(entries.len());
     let mut iter = entries.into_iter();
     while let Some(entry) = iter.next() {
-        match entry {
-            JoinEntry::DeferredErrors(errors) => {
-                finished.push(FinishedBatch::DeferredErrors(errors));
+        match entry.into_finished() {
+            Ok(batch) => finished.push(batch),
+            Err(pending) => {
+                let mut restored = Vec::with_capacity(finished.len() + 1 + iter.len());
+                restored.extend(finished.into_iter().map(JoinEntry::from_finished));
+                restored.push(pending);
+                restored.extend(iter);
+                return Err(restored);
             }
-            JoinEntry::Batch(slot) => match slot.state {
-                BatchSlotState::Ready(result) => {
-                    finished.push(FinishedBatch::Ready {
-                        entity: slot.entity,
-                        indices: slot.indices,
-                        result,
-                    });
-                }
-                BatchSlotState::Pending(fut) => {
-                    let mut restored = Vec::with_capacity(finished.len() + 1 + iter.len());
-                    restored.extend(finished.into_iter().map(JoinEntry::from_finished));
-                    restored.push(JoinEntry::Batch(BatchSlot {
-                        entity: slot.entity,
-                        indices: slot.indices,
-                        state: BatchSlotState::Pending(fut),
-                    }));
-                    restored.extend(iter);
-                    return Err(restored);
-                }
-            },
         }
     }
     Ok(finished)
 }
 
 impl<'a> JoinBatches<'a> {
-    /// Start joining `entries`: if no entry is [`BatchSlotState::Pending`],
-    /// return [`JoinStart::AllReady`] immediately without boxing a future.
-    fn start(entries: Vec<JoinEntry<'a>>) -> JoinStart<'a> {
-        if count_pending(&entries) == 0 {
-            match collect_finished(entries) {
-                Ok(ready) => JoinStart::AllReady(ready),
-                Err(entries) => JoinStart::Pending(Self {
-                    state: JoinState::Polling { entries },
-                }),
-            }
-        } else {
-            JoinStart::Pending(Self {
-                state: JoinState::Polling { entries },
-            })
+    fn new(entries: Vec<JoinEntry<'a>>) -> Self {
+        Self {
+            state: JoinState::Polling { entries },
         }
     }
 
@@ -2474,6 +2504,8 @@ impl<'a> Future for JoinBatches<'a> {
         }
         match collect_finished(entries) {
             Ok(finished) => Poll::Ready(finished),
+            // `Err` means some entry is still `Pending`; it was polled above
+            // and holds the waker, so suspending again is sound.
             Err(entries) => {
                 self.state = JoinState::Polling { entries };
                 Poll::Pending
@@ -2694,8 +2726,23 @@ mod tests {
         });
     }
 
+    fn dispatched(entries: Vec<JoinEntry<'_>>) -> Dispatched<'_> {
+        let mut out = Dispatched::with_capacity(entries.len());
+        for entry in entries {
+            out.push(entry);
+        }
+        out
+    }
+
+    fn joining(entries: Vec<JoinEntry<'_>>) -> JoinBatches<'_> {
+        match dispatched(entries) {
+            Dispatched::Pending(entries) => JoinBatches::new(entries),
+            Dispatched::AllReady(_) => panic!("expected Dispatched::Pending"),
+        }
+    }
+
     #[test]
-    fn join_batches_start_derives_pending_count_and_preserves_order() {
+    fn dispatched_goes_pending_on_first_async_batch_and_preserves_order() {
         let entity = BatchEntity {
             type_name: "A",
             kind: EntityKind::Object,
@@ -2718,10 +2765,9 @@ mod tests {
         };
         let deferred = || JoinEntry::DeferredErrors(vec![(0, FieldError::new("deferred"))]);
 
-        // All Ready + DeferredErrors -> JoinStart::AllReady without allocating a JoinBatches future.
-        let JoinStart::AllReady(finished) = JoinBatches::start(vec![deferred(), ready(), ready()])
-        else {
-            panic!("expected JoinStart::AllReady");
+        // All Ready + DeferredErrors -> AllReady without a JoinBatches future.
+        let Dispatched::AllReady(finished) = dispatched(vec![deferred(), ready(), ready()]) else {
+            panic!("expected Dispatched::AllReady");
         };
         assert_eq!(finished.len(), 3);
         assert!(matches!(finished[0], FinishedBatch::DeferredErrors(ref e) if e.len() == 1));
@@ -2729,10 +2775,7 @@ mod tests {
         assert!(matches!(finished[2], FinishedBatch::Ready { .. }));
 
         // Mixed DeferredErrors + Ready + Pending -> pending_count() == 1.
-        let JoinStart::Pending(join) = JoinBatches::start(vec![deferred(), ready(), pending()])
-        else {
-            panic!("expected JoinStart::Pending");
-        };
+        let join = joining(vec![deferred(), ready(), pending()]);
         assert_eq!(join.pending_count(), 1);
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
@@ -2743,10 +2786,15 @@ mod tests {
         assert!(matches!(finished[1], FinishedBatch::Ready { .. }));
         assert!(matches!(finished[2], FinishedBatch::Ready { .. }));
 
+        // Entries finished after the first Pending one keep their position.
+        let finished = rt.block_on(joining(vec![pending(), deferred(), ready()]));
+        assert_eq!(finished.len(), 3);
+        assert!(matches!(finished[0], FinishedBatch::Ready { .. }));
+        assert!(matches!(finished[1], FinishedBatch::DeferredErrors(_)));
+        assert!(matches!(finished[2], FinishedBatch::Ready { .. }));
+
         // All Pending -> pending_count() == 2.
-        let JoinStart::Pending(join) = JoinBatches::start(vec![pending(), pending()]) else {
-            panic!("expected JoinStart::Pending");
-        };
+        let join = joining(vec![pending(), pending()]);
         assert_eq!(join.pending_count(), 2);
         let finished = rt.block_on(join);
         assert_eq!(finished.len(), 2);
@@ -2805,9 +2853,7 @@ mod tests {
             })),
         });
 
-        let JoinStart::Pending(mut join) = JoinBatches::start(vec![slow, deferred, fast]) else {
-            panic!("expected JoinStart::Pending");
-        };
+        let mut join = joining(vec![slow, deferred, fast]);
         assert_eq!(join.pending_count(), 2);
 
         let waker = std::task::Waker::noop();
@@ -2861,9 +2907,7 @@ mod tests {
                 ResolvedValue::new(Value::Null),
             )])))),
         });
-        let JoinStart::Pending(mut join) = JoinBatches::start(vec![entry]) else {
-            panic!("expected JoinStart::Pending");
-        };
+        let mut join = joining(vec![entry]);
         let waker = std::task::Waker::noop();
         let mut cx = Context::from_waker(waker);
         assert!(Pin::new(&mut join).poll(&mut cx).is_ready());
@@ -2900,19 +2944,22 @@ mod tests {
             E::BatchSyncFallback,
             E::AsyncComplete,
         ];
+        // Every enabled transition (`DispatchTable`); all other pairs are invalid.
+        let transitions = [
+            (S::Init, E::StartSyncPerItem, S::SyncPerItem),
+            (S::Init, E::StartBatch, S::TryBatchSync),
+            (S::SyncPerItem, E::AllItemsSyncOk, S::Ready),
+            (S::SyncPerItem, E::ItemSyncFallback, S::TryBatchSync),
+            (S::TryBatchSync, E::BatchSyncOk, S::Ready),
+            (S::TryBatchSync, E::BatchSyncFallback, S::Pending),
+            (S::Pending, E::AsyncComplete, S::Ready),
+        ];
         for state in all_states {
             for event in all_events {
-                let expected = match (state, event) {
-                    (S::Init, E::StartSyncPerItem) => Some(S::SyncPerItem),
-                    (S::Init, E::StartBatch) | (S::SyncPerItem, E::ItemSyncFallback) => {
-                        Some(S::TryBatchSync)
-                    }
-                    (S::SyncPerItem, E::AllItemsSyncOk)
-                    | (S::TryBatchSync, E::BatchSyncOk)
-                    | (S::Pending, E::AsyncComplete) => Some(S::Ready),
-                    (S::TryBatchSync, E::BatchSyncFallback) => Some(S::Pending),
-                    _ => None,
-                };
+                let expected = transitions
+                    .iter()
+                    .find(|(from, on, _)| *from == state && *on == event)
+                    .map(|(_, _, to)| *to);
                 assert_eq!(
                     dispatch_step(state, event),
                     expected,
@@ -2921,26 +2968,60 @@ mod tests {
             }
         }
 
-        let all_slot_events = [
-            SlotEvent::BatchFailed,
-            SlotEvent::WrongCount,
-            SlotEvent::Null,
-            SlotEvent::ItemError,
-            SlotEvent::NotAnObject,
-            SlotEvent::NoTypename,
-            SlotEvent::PossibleType,
-            SlotEvent::ImpossibleType,
+        // Expected outcome per event (`SlotTable`): (event, object, interface).
+        let slot_table = [
+            (
+                SlotEvent::BatchFailed,
+                SlotOutcome::Failed,
+                SlotOutcome::Failed,
+            ),
+            (
+                SlotEvent::WrongCount,
+                SlotOutcome::Failed,
+                SlotOutcome::Failed,
+            ),
+            (
+                SlotEvent::Null,
+                SlotOutcome::NotFound,
+                SlotOutcome::NotFound,
+            ),
+            (
+                SlotEvent::ItemError,
+                SlotOutcome::Failed,
+                SlotOutcome::Failed,
+            ),
+            (
+                SlotEvent::NotAnObject,
+                SlotOutcome::Failed,
+                SlotOutcome::Failed,
+            ),
+            (
+                SlotEvent::NoTypename,
+                SlotOutcome::EntityFillTypename,
+                SlotOutcome::Failed,
+            ),
+            (
+                SlotEvent::PossibleType,
+                SlotOutcome::Entity,
+                SlotOutcome::Entity,
+            ),
+            (
+                SlotEvent::ImpossibleType,
+                SlotOutcome::Failed,
+                SlotOutcome::Failed,
+            ),
         ];
-        for kind in [EntityKind::Object, EntityKind::Interface] {
-            for event in all_slot_events {
-                let expected = match (kind, event) {
-                    (_, SlotEvent::PossibleType) => SlotOutcome::Entity,
-                    (EntityKind::Object, SlotEvent::NoTypename) => SlotOutcome::EntityFillTypename,
-                    (_, SlotEvent::Null) => SlotOutcome::NotFound,
-                    _ => SlotOutcome::Failed,
-                };
-                assert_eq!(settle(kind, event), expected, "{kind:?} + {event:?}");
-            }
+        for (event, object, interface) in slot_table {
+            assert_eq!(
+                settle(EntityKind::Object, event),
+                object,
+                "Object + {event:?}"
+            );
+            assert_eq!(
+                settle(EntityKind::Interface, event),
+                interface,
+                "Interface + {event:?}"
+            );
         }
     }
 

@@ -3,8 +3,10 @@
 #![allow(dead_code, unreachable_pub)]
 
 use artemis_bench::corpora::federation::{EntityMix, PRODUCTS_SDL, representations};
-use artemis_core::{ExecutionRequest, OrderedMap, Value};
-use artemis_federation::{Subgraph, SubgraphBuilder};
+use artemis_core::{BoxFuture, ExecutionRequest, OrderedMap, ResolvedValue, Value};
+use artemis_federation::{
+    EntityBatchResult, EntityContext, EntityResolver, Representation, Subgraph, SubgraphBuilder,
+};
 
 /// Build the compatibility-suite `products` subgraph with cheap resolvers so
 /// the benches measure routing, coercion, and completion rather than data access.
@@ -88,6 +90,48 @@ pub fn products_mixed_async_subgraph() -> Subgraph {
         .sync_entity_resolver("Inventory", |_ctx, rep| Ok(rep.into_value()))
         .build()
         .expect("mixed async products subgraph builds")
+}
+
+/// Echoes representations through `resolve_entities_sync`, so every batch is
+/// dispatched as a batch and completes synchronously.
+struct BatchSyncEcho;
+
+impl EntityResolver for BatchSyncEcho {
+    fn resolve_entities_sync(
+        &self,
+        _ctx: EntityContext<'_>,
+        representations: Vec<Representation>,
+    ) -> Result<EntityBatchResult, Vec<Representation>> {
+        Ok(Ok(representations
+            .into_iter()
+            .map(|r| Ok(ResolvedValue::new(r.into_value())))
+            .collect()))
+    }
+
+    fn resolve_entities<'a>(
+        &'a self,
+        _ctx: EntityContext<'a>,
+        _representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        unreachable!("every batch completes in resolve_entities_sync")
+    }
+}
+
+/// `products` entities resolved by synchronous *batch* resolvers, exercising
+/// the all-ready multi-batch `_entities` path (no async, no fallback).
+pub fn products_batch_sync_subgraph() -> Subgraph {
+    SubgraphBuilder::new()
+        .add_sdl(PRODUCTS_SDL)
+        .sync_resolver("Query", "product", |_| Ok(Value::Null))
+        .sync_resolver("Query", "deprecatedProduct", |_| Ok(Value::Null))
+        .sync_resolver("User", "averageProductsCreatedPerYear", |_| Ok(Value::Null))
+        .entity_resolver_impl("Product", BatchSyncEcho)
+        .entity_resolver_impl("ProductResearch", BatchSyncEcho)
+        .entity_resolver_impl("User", BatchSyncEcho)
+        .entity_resolver_impl("DeprecatedProduct", BatchSyncEcho)
+        .entity_resolver_impl("Inventory", BatchSyncEcho)
+        .build()
+        .expect("batch sync products subgraph builds")
 }
 
 /// An `_entities` request carrying `count` representations of `mix`.

@@ -1020,6 +1020,99 @@ fn dropping_many_all_sync_partial_fallback_mid_await_leaks_no_errors() {
 }
 
 #[test]
+fn dropping_mixed_sync_and_async_batches_mid_await_leaks_no_errors() {
+    let subgraph = SubgraphBuilder::new()
+        .add_sdl(ENTITY_SDL)
+        .entity_resolver_impl("P", PartialSyncWithErrors { label: "P" })
+        .entity_resolver_impl("U", PendingAsyncOnly)
+        .entity_resolver_impl("Node", RepresentationEntityResolver)
+        .entity_resolver_impl("N1", RepresentationEntityResolver)
+        .build()
+        .expect("valid subgraph");
+    let query = "query($representations: [_Any!]!) { _entities(representations: $representations) { __typename ... on P { id } ... on U { id } } }";
+
+    // `resolve_many_mixed_batches`: `P` completes sync with an error while the
+    // async-only `U` batch is in flight. First with `P` contiguous and a
+    // trailing routing error, then with `P` sparse and a leading one.
+    for representations in [
+        r#"[
+            { __typename: "P", id: "err" },
+            { __typename: "U", id: "1" },
+            { __typename: "Unknown", id: "2" }
+        ]"#,
+        r#"[
+            { __typename: "Unknown", id: "0" },
+            { __typename: "U", id: "1" },
+            { __typename: "P", id: "err" }
+        ]"#,
+    ] {
+        let (resp, cancelled) = run_cancelled(&subgraph, query, representations);
+        assert_eq!(cancelled, 1);
+        assert!(
+            resp.errors.is_empty(),
+            "resolve_many_mixed_batches leaked errors on mid-await drop: {:?}",
+            resp.errors
+        );
+    }
+}
+
+#[test]
+fn single_batch_fallback_completed_reports_routing_then_sync_then_async_errors() {
+    let subgraph = SubgraphBuilder::new()
+        .add_sdl(ENTITY_SDL)
+        .entity_resolver_impl("P", PartialSyncWithErrors { label: "P" })
+        .entity_resolver_impl("U", RepresentationEntityResolver)
+        .entity_resolver_impl("Node", RepresentationEntityResolver)
+        .entity_resolver_impl("N1", RepresentationEntityResolver)
+        .build()
+        .expect("valid subgraph");
+    let query = "query($representations: [_Any!]!) { _entities(representations: $representations) { __typename ... on P { id } } }";
+
+    // Contiguous (`P` first) and sparse (`P` last) single-batch layouts.
+    for (representations, [routing, sync, fallback]) in [
+        (
+            r#"[
+                { __typename: "P", id: "err" },
+                { __typename: "P", id: "async_err" },
+                { __typename: "Unknown", id: "2" }
+            ]"#,
+            [2, 0, 1],
+        ),
+        (
+            r#"[
+                { __typename: "Unknown", id: "0" },
+                { __typename: "P", id: "err" },
+                { __typename: "P", id: "async_err" }
+            ]"#,
+            [0, 1, 2],
+        ),
+    ] {
+        let resp = run(subgraph.schema(), query, Some(&reps(representations)));
+        let summary: Vec<(&str, usize)> = resp
+            .errors
+            .iter()
+            .map(|e| {
+                let PathSegment::Index(i) = e.path[1] else {
+                    panic!("expected index path");
+                };
+                (e.message.as_str(), i)
+            })
+            .collect();
+        assert_eq!(
+            summary,
+            vec![
+                (
+                    "Type \"Unknown\" is not an entity type in this subgraph",
+                    routing
+                ),
+                ("P sync err", sync),
+                ("P async err", fallback),
+            ]
+        );
+    }
+}
+
+#[test]
 fn partial_sync_fallback_completed_preserves_deterministic_error_order() {
     let subgraph = SubgraphBuilder::new()
         .add_sdl(ENTITY_SDL)

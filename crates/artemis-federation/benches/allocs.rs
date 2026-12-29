@@ -34,6 +34,7 @@ fn main() {
     let large_sdl = graphql::large_sdl();
     let subgraph = support::products_subgraph();
     let mixed_async_subgraph = support::products_mixed_async_subgraph();
+    let batch_sync_subgraph = support::products_batch_sync_subgraph();
     let entities_doc = parse(ENTITIES_QUERY).into_result().unwrap();
     let service_doc = parse("{ _service { sdl } }").into_result().unwrap();
     let plain = ExecutionRequest::new("").validate(false);
@@ -130,6 +131,23 @@ fn main() {
     rows.push((
         "_entities mixed_sync_async x100 (per rep)".to_owned(),
         100,
+        r,
+    ));
+
+    // Whole-call count (not per rep) so one extra allocation is visible.
+    let req_batch_sync = support::entities_request(100, EntityMix::MixedTypes);
+    let (resp, r) = measure_allocs(|| {
+        rt.block_on(async {
+            black_box(
+                execute_document(batch_sync_subgraph.schema(), &entities_doc, &req_batch_sync)
+                    .await,
+            )
+        })
+    });
+    assert!(resp.data.is_some());
+    rows.push((
+        "_entities mixed_batch_sync x100 (per call)".to_owned(),
+        1,
         r,
     ));
 

@@ -40,12 +40,14 @@ TLA+ specifications for the state machines in `artemis-federation`.
   fall back safely on `Err(rep)` at any item position. Neither `group_batches`,
   `AppendSlots`, nor `DispatchSlots` holds `&ResolveContext`, so all routing
   and sync-per-item errors stay buffered until settlement. Pending batches are
-  joined by `JoinOne` (for `Batches::One`) or `JoinBatches::start` (for
+  joined by `JoinOne` (for `Batches::One`) or `JoinBatches` (for
   `Batches::Many`, tracking typed `JoinEntry::Batch(BatchSlot)` and
-  `JoinEntry::DeferredErrors` entries without dummy fields, deriving the
-  pending count directly from `BatchSlotState::Pending`, and returning
-  `JoinStart::AllReady(Vec<FinishedBatch>)` when zero so `settle_finished_batch`
-  is exhaustive without `unreachable!()`). Once committed, `IndexedSlots`
+  `JoinEntry::DeferredErrors` entries without dummy fields). `Dispatched`
+  collects a multi-batch request in dispatch order: it stays
+  `AllReady(Vec<FinishedBatch>)` until the first batch goes async and only then
+  becomes `Pending(Vec<JoinEntry>)`, so a fully synchronous request settles
+  without a future and `settle_finished_batch`
+  is exhaustive without `unreachable!()`. Once committed, `IndexedSlots`
   flushes buffered errors and settles each slot exactly once through
   `entity::settle(EntityKind, SlotEvent) -> SlotOutcome` (`SlotTable`).
   It checks that no error hits `ResolveContext` before settlement
@@ -174,10 +176,9 @@ Any other name in the list is a bug in the code or in the model; drop the
   `FederationSpec::from_links` / `Linkage` in `src/spec.rs` change, or the
   transform starts using links before checking for diagnostics;
 - `EntitiesResolver::resolve_reps`, `group_batches`, `resolve_one_batch`,
-  `resolve_many_batches`, `dispatch_step`, `dispatch_batch_into_pending`,
-  `settle`, `BatchEntity::classify`, `AppendSlots`, `DispatchSlots`,
-  `IndexedSlots`, `JoinOne`, `JoinBatches`, `JoinEntry`, or `FinishedBatch`
-  in `src/entity.rs` change, a new `DispatchState`, `DispatchEvent`,
+  `resolve_many_batches`, `dispatch_step`, `dispatch_batch`, `settle`,
+  `BatchEntity::classify`, `AppendSlots`, `DispatchSlots`, `IndexedSlots`,
+  `Dispatched`, `JoinOne`, `JoinBatches`, `JoinEntry`, or `FinishedBatch` in `src/entity.rs` change, a new `DispatchState`, `DispatchEvent`,
   `SlotEvent`, or `SlotOutcome` is added, or `_Entity` gains members that are
   not object entities;
 - `lifecycle::transition`, `decide_field_start`, `classify_field_end`,

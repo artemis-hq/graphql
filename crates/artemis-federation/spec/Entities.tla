@@ -24,15 +24,15 @@
 \*               A mid-batch fallback settles a strict prefix of the batch's
 \*               slots synchronously (`syncDone`) and dispatches the remaining
 \*               suffix through TryBatchSync -> Ready | Pending.
-\*   awaiting    JoinOne (for Batches::One with 1 Pending) or JoinBatches::start
-\*               (for Batches::Many, deriving pending count directly from
-\*               BatchSlotState::Pending entries and returning JoinStart::AllReady
-\*               with typed FinishedBatch entries when zero). Pending batches
+\*   awaiting    JoinOne (for Batches::One with 1 Pending) or JoinBatches (for
+\*               Batches::Many once `Dispatched` is Pending, i.e. any batch went
+\*               async; otherwise Dispatched::AllReady holds typed FinishedBatch
+\*               entries and settles without a future). Pending batches
 \*               may complete in any order (`Complete(t)`). While awaiting a
 \*               ResolveFuture::Pending (join_one / join_batches), the caller may
 \*               drop/cancel the future mid-`.await`, discarding all buffered
 \*               errors without leaking any error into `ctx`.
-\*   settled     Once committed (JoinStart::AllReady or after `.await`),
+\*   settled     Once committed (Dispatched::AllReady or after `.await`),
 \*               IndexedSlots flushes routing_errors + FinishedBatch entries
 \*               (Ready | DeferredErrors) into `ctx`, settling every slot exactly
 \*               once through settle(EntityKind, SlotEvent) -> SlotOutcome
@@ -284,8 +284,8 @@ BatchSyncFallback(t) ==
     /\ UNCHANGED <<reps, phase, pos, routed, indicesKind, contigLen, slotWriter,
                    usedFallback, joinMode, syncDone, shape, items, deferredErrs, out, errs>>
 
-\* JoinBatches::start / JoinOne::new: once every used batch is Ready or Pending,
-\* derive pending count directly from Pending batches.
+\* finish_many_batches (match on Dispatched) / JoinOne::new: once every used batch
+\* is Ready or Pending, any Pending batch selects a join, otherwise all_ready.
 StartJoin ==
     /\ phase = "dispatching"
     /\ \A t \in Used : dispatch[t] \in {"Ready", "Pending"}
