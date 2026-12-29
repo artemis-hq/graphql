@@ -6,6 +6,51 @@ the workspace shares one version. The format follows
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-29
+
+### Added
+
+- `artemis-core`, `artemis-server`, `artemis-federation`,
+  `artemis-codegenerator`, `artemis-test`: ref-counted string leaf variant
+  `Value::SharedStr(Arc<str>)` (plus `ObjectField::SharedStr(&'a Arc<str>)`,
+  `Value::shared_str`, `From<Arc<str>>`, `Value::into_string`, and
+  `FromValue` / `IntoValue` / `AsFieldValue` / `TakeFieldValue` /
+  `GraphQLType` / `InputType` / `OutputType` impls for `Arc<str>`), keeping
+  `size_of::<Value>()` at 32 bytes while eliminating per-field string
+  allocations on shared-string resolver paths. *(Breaking for exhaustive
+  `match` expressions on `artemis_core::Value` and `artemis_core::ObjectField`.)*
+- `artemis-core`, `artemis-server`: `DetachedCoreFieldResolver` trait (with
+  blanket `Arc<T>` impl), `DetachedCoreFieldResolverAdapter`, `ResolveFuture`
+  re-export in `artemis-server`, and `detached_resolver_impl` registration
+  helpers on `ResolverRegistry`, `SchemaBuilder`, `ServerBuilder`, and
+  `SchemaWiringContext` so stateful async resolvers can hit the executor's
+  detached borrowed fast path.
+- `artemis-server`: schema-aware requirement predicates
+  (`RequirementContext`, `ignore_field_with_schema`,
+  `ignore_entity_with_schema` on `Requirements` and `FilteredRequirements`)
+  and `SchemaWiringContext::ignore_field` / `SchemaWiringContext::ignore_entity`
+  for suppressing startup requirements from within `wire_schema`.
+- `artemis-core`, `artemis-server`: `ServerBuilder::outer_instrumentation`
+  for placing caller instrumentations outermost around `federated_tracing`,
+  `persisted_operations`, and `document_cache`, plus
+  `ParseResult::is_validated` for observing validated document-cache hits.
+- `artemis-core`: parent-aware `FieldWrapper::wraps_parent(&self, _parent: &Value) -> bool`
+  predicate so lazy-hydration and parent-conditional wrappers can skip
+  per-field wrapping overhead on already-hydrated objects and lists.
+- `artemis-dataloader`: `PositionalBatchLoader`, `Positional<L>`,
+  `DataLoader::from_positional` / `from_positional_with_config` for
+  zero-`HashMap`, zero-hashing positional batch settlement, and runtime-agnostic
+  `DataLoader::run_with_dispatch` / `LoaderRegistry::run_with_dispatch` helpers.
+
+### Fixed
+
+- `artemis-core`, `artemis-federation`, `artemis-server`: tracked directive
+  provenance (`DirectiveScope::{Base, TypeExtension, FieldExtension}`) on
+  `Schema` so `Requirements::ignore_tag` scopes `@tag` directives on
+  field-bearing `extend type` / `extend interface` blocks (including orphan
+  Federation v2 extensions) strictly to fields and `@key`s declared in that
+  extension instead of hiding sibling extensions or base-type fields.
+
 ## [0.1.0] - 2026-12-28
 
 First `0.1.0` release of the Artemis GraphQL stack on crates.io (`MIT OR Apache-2.0`).
@@ -599,7 +644,8 @@ First alpha prerelease on crates.io (`MIT OR Apache-2.0`).
 
 See [docs/known-limitations.md](docs/known-limitations.md).
 
-[Unreleased]: https://github.com/artemis-hq/graphql/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/artemis-hq/graphql/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/artemis-hq/graphql/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/artemis-hq/graphql/compare/v0.1.0-rc.1...v0.1.0
 [0.1.0-rc.1]: https://github.com/artemis-hq/graphql/compare/v0.1.0-beta.1...v0.1.0-rc.1
 [0.1.0-beta.1]: https://github.com/artemis-hq/graphql/compare/v0.1.0-alpha.4...v0.1.0-beta.1
