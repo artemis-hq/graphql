@@ -107,6 +107,7 @@ TLA+ specifications for the state machines in `artemis-federation`.
   `tracing::lifecycle::tests::decision_and_transition_tables_match_spec`,
   `tracing::tests::concurrent_transition_during_field_predicate_discards_without_deadlock_or_token`,
   `tracing::tests::predicate_panic_leaves_trace_tree_unpoisoned_and_subsequent_fields_record`,
+  `tracing::tests::duplicate_field_start_returns_no_token_and_cannot_end_the_span`,
   and `tracing::tests::poisoned_mutex_during_predicate_and_concurrent_callers_fail_closed`.
 - [`TraceTree.tla`](TraceTree.tla) models the trace tree (`TraceTree` in
   `src/tracing/mod.rs` + `SpanState` in `src/tracing/proto.rs`) under the
@@ -130,7 +131,7 @@ TLA+ specifications for the state machines in `artemis-federation`.
   `tracing::tests::ensure_node_agrees_with_a_map_in_every_lookup_mode` (the
   child lookup's linear, sequential-index and indexed modes), and
   `tracing::tests::field_cache_collisions_keep_names_and_types_apart` (the
-  64-slot direct-mapped metadata cache).
+  32-slot, 2-way set-associative metadata cache).
 - [`TraceEncoder.tla`](TraceEncoder.tla) models `encode_trace`
   (`src/tracing/proto.rs`) over every tree of 8 arena nodes: pass 1's
   reverse scan accumulating each node's encoded length bottom-up into its
@@ -272,7 +273,7 @@ Any other name in the list is a bug in the code or in the model; drop the
   selective filtering on `a` and `l`, up to 1 error, and up to 1 hostile
   end/index-panic step; 61,954 distinct states). Wide parents (16 or more
   children, where the lookup map is built), the string table, and the
-  64-slot direct-mapped cache (`FIELD_CACHE_SIZE`) are covered by the unit
+  32-slot, 2-way set-associative cache (`FIELD_CACHE_SIZE`) are covered by the unit
   tests named above, not by the model. Times are abstract, so it says
   nothing about timing accuracy (see `docs/known-limitations.md` for a core
   issue that delays `on_field_end`).

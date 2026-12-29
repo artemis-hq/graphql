@@ -810,6 +810,10 @@ impl TraceTree {
         idx == 0
     }
 
+    /// Start the field node at `path`, returning whether this call started it.
+    ///
+    /// `false` (nothing recorded) for a non-field path or a node that was
+    /// already started or ended.
     #[allow(clippy::too_many_arguments)]
     fn start_field(
         &mut self,
@@ -821,9 +825,9 @@ impl TraceTree {
         parent_ptr: usize,
         field_ptr: usize,
         start_time: u64,
-    ) {
+    ) -> bool {
         let Some((PathSegment::Field(_), parent_path)) = path.split_last() else {
-            return;
+            return false;
         };
         let meta = self.resolve_field_meta(
             parent_ptr,
@@ -841,7 +845,7 @@ impl TraceTree {
         let idx = self.ensure_field_child_id(parent_idx, response_id);
         let node = &mut self.nodes[idx as usize];
         if node.span_state() != SpanState::Bare {
-            return;
+            return false;
         }
         node.parent_type = meta.parent_type;
         node.return_type = meta.return_type;
@@ -852,6 +856,7 @@ impl TraceTree {
         node.end_time = start_time;
         node.set_span_state(SpanState::Started);
         self.last_started = idx;
+        true
     }
 
     fn end_field(&mut self, path: &[PathSegment], end_time: u64) {
@@ -1095,7 +1100,7 @@ impl Instrumentation for FederatedTracingInstrumentation {
         };
         let start_ns = state.elapsed_ns();
         if let Some((_, mut tree)) = state.step_locked(TraceEvent::FieldStart) {
-            tree.start_field(
+            let started = tree.start_field(
                 ctx.path,
                 ctx.response_name,
                 &ctx.field_def.name,
@@ -1105,7 +1110,9 @@ impl Instrumentation for FederatedTracingInstrumentation {
                 std::ptr::from_ref(ctx.field_def) as usize,
                 start_ns,
             );
-            if emit_token {
+            // A duplicate start gets no token, so its `on_field_end` cannot end
+            // the span the first start owns.
+            if started && emit_token {
                 return Some(Box::new(TracedField));
             }
         }
@@ -1334,10 +1341,10 @@ mod tests {
         let ty = TypeRef::Named("String".to_owned());
 
         // Non-field paths must not mark Root or Index nodes as Started.
-        tree.start_field(&[], "root", "root", "Query", &ty, 1, 2, 10);
+        assert!(!tree.start_field(&[], "root", "root", "Query", &ty, 1, 2, 10));
         assert_eq!(tree.nodes[0].span_state(), SpanState::Bare);
         let idx_path = vec![PathSegment::Field("l".to_owned()), PathSegment::Index(0)];
-        tree.start_field(&idx_path, "0", "0", "Query", &ty, 1, 2, 10);
+        assert!(!tree.start_field(&idx_path, "0", "0", "Query", &ty, 1, 2, 10));
         assert!(tree.find_node(&idx_path).is_none());
 
         // Create a bare node via record_error, then start & end it.
@@ -1354,18 +1361,18 @@ mod tests {
         let idx = tree.find_node(&p).expect("bare error node") as usize;
         assert_eq!(tree.nodes[idx].span_state(), SpanState::Bare);
 
-        tree.start_field(&p, "a", "a", "Query", &ty, 1, 3, 50);
+        assert!(tree.start_field(&p, "a", "a", "Query", &ty, 1, 3, 50));
         assert_eq!(tree.nodes[idx].span_state(), SpanState::Started);
         assert_eq!(tree.nodes[idx].start_time, 50);
         // Duplicate start while Started must not overwrite start_time.
-        tree.start_field(&p, "a", "a", "Query", &ty, 1, 3, 90);
+        assert!(!tree.start_field(&p, "a", "a", "Query", &ty, 1, 3, 90));
         assert_eq!(tree.nodes[idx].start_time, 50);
 
         tree.end_field(&p, 120);
         assert_eq!(tree.nodes[idx].span_state(), SpanState::Ended);
         assert_eq!(tree.nodes[idx].end_time, 120);
         // Duplicate start after Ended must not reset end_time or span_state.
-        tree.start_field(&p, "a", "a", "Query", &ty, 1, 3, 200);
+        assert!(!tree.start_field(&p, "a", "a", "Query", &ty, 1, 3, 200));
         assert_eq!(tree.nodes[idx].span_state(), SpanState::Ended);
         assert_eq!(tree.nodes[idx].start_time, 50);
         assert_eq!(tree.nodes[idx].end_time, 120);
@@ -1631,7 +1638,6 @@ mod tests {
         expected_phase: TracePhase,
         expect_emit_on_concurrent_step: bool,
     ) {
-        use std::sync::Barrier;
         use std::sync::atomic::{AtomicBool, AtomicUsize};
 
         let pred_calls = Arc::new(AtomicUsize::new(0));
@@ -1645,11 +1651,16 @@ mod tests {
                 let state = ctx
                     .state::<TraceState>()
                     .expect("TraceState installed by on_request_start");
-                let entered = Barrier::new(2);
-                let transitioned = Barrier::new(2);
+                // Fail here rather than deadlock below if the lock is ever held
+                // across the predicate.
+                assert!(
+                    state.tree.try_lock().is_ok(),
+                    "{label}: should_trace_field must run outside Mutex<TraceTree>"
+                );
+                // The scope joins the thread, so the transition lands inside
+                // the predicate window and a panic there fails the test.
                 std::thread::scope(|scope| {
                     scope.spawn(|| {
-                        entered.wait();
                         let outcome = if event == TraceEvent::SubscriptionField {
                             state.step_locked(event)
                         } else {
@@ -1658,11 +1669,7 @@ mod tests {
                         if matches!(outcome, Some((TraceAction::Emit, _))) {
                             emitted_cb.store(true, Ordering::Relaxed);
                         }
-                        drop(outcome);
-                        transitioned.wait();
                     });
-                    entered.wait();
-                    transitioned.wait();
                 });
                 assert_eq!(
                     state.phase(),
@@ -1722,7 +1729,7 @@ mod tests {
     /// (`spec/TraceLifecycle.tla`: `NoNewPredicateAfterNonRecording`,
     /// `NoCommitAfterNonRecording`, `NoTokenAfterNonRecording`):
     /// while `should_trace_field` is running on field `racing` *outside*
-    /// `Mutex<TraceTree>`, another OS thread synchronized on a `Barrier`
+    /// `Mutex<TraceTree>`, another OS thread, joined before the predicate returns,
     /// transitions `TraceState` via every non-recording event (`Subscribed`,
     /// `SubscriptionField`, `Respond`, `EndStream`, `Cancel`). Proves:
     /// 1. Zero deadlock (the mutex is never held across `should_trace_field`).
@@ -1837,6 +1844,88 @@ mod tests {
         assert!(after.start_time <= after.end_time);
     }
 
+    /// Calls the inner `on_field_start` twice per field and ends the duplicate
+    /// first, as a caller breaking the one-start-per-field contract would.
+    struct DuplicateStartTracer(FederatedTracingInstrumentation);
+
+    impl Instrumentation for DuplicateStartTracer {
+        fn phases(&self) -> InstrumentationPhases {
+            self.0.phases()
+        }
+
+        fn on_request_start(&self, ctx: &mut RequestContext<'_>) -> RequestAction {
+            self.0.on_request_start(ctx)
+        }
+
+        fn on_field_start(
+            &self,
+            ctx: &FieldInstrumentationContext<'_>,
+        ) -> Option<Box<dyn Any + Send>> {
+            let first = self.0.on_field_start(ctx);
+            assert!(first.is_some(), "the first start owns the span");
+            let duplicate = self.0.on_field_start(ctx);
+            assert!(duplicate.is_none(), "a duplicate start must get no token");
+            self.0.on_field_end(ctx, duplicate, Ok(&Value::Null));
+
+            let state = ctx.state::<TraceState>().expect("TraceState installed");
+            let tree = state.tree.lock().expect("unpoisoned tree");
+            let idx = tree.find_node(ctx.path).expect("started node") as usize;
+            assert_eq!(
+                tree.nodes[idx].span_state(),
+                SpanState::Started,
+                "the duplicate's end must not close the first start's span"
+            );
+            drop(tree);
+            first
+        }
+
+        fn on_field_end(
+            &self,
+            ctx: &FieldInstrumentationContext<'_>,
+            field_state: Option<Box<dyn Any + Send>>,
+            result: Result<&Value, &GraphQLError>,
+        ) {
+            self.0.on_field_end(ctx, field_state, result);
+            let state = ctx.state::<TraceState>().expect("TraceState installed");
+            let tree = state.tree.lock().expect("unpoisoned tree");
+            let idx = tree.find_node(ctx.path).expect("ended node") as usize;
+            assert_eq!(tree.nodes[idx].span_state(), SpanState::Ended);
+        }
+
+        fn on_request_end(
+            &self,
+            ctx: &RequestEndContext<'_>,
+            response: Option<&mut ExecutionResponse>,
+        ) {
+            self.0.on_request_end(ctx, response);
+        }
+    }
+
+    /// A duplicate `on_field_start` under `should_trace_field` returns no
+    /// `TracedField` token, so only the first start's end closes the span.
+    #[test]
+    fn duplicate_field_start_returns_no_token_and_cannot_end_the_span() {
+        let tracer = DuplicateStartTracer(FederatedTracingInstrumentation::with_options(
+            FederatedTracingOptions::new().should_trace_field(|_| true),
+        ));
+        let resp = artemis_test::block_on(artemis_core::execute(
+            &two_field_schema(),
+            artemis_core::ExecutionRequest::new("{ racing after }")
+                .data(FederatedTracingRequest::Ftv1)
+                .instrumentation(Arc::new(tracer)),
+        ));
+        assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+        let encoded = resp
+            .extensions
+            .get(FEDERATED_TRACING_EXTENSION_KEY)
+            .and_then(Value::as_str)
+            .expect("extensions.ftv1");
+        let trace = decode_ftv1(encoded).expect("valid ftv1 trace");
+        let root = trace.root.as_ref().expect("root node");
+        assert!(root.child_field("racing").is_some());
+        assert!(root.child_field("after").is_some());
+    }
+
     /// Deterministically exercises concurrent mutex poison during
     /// `should_trace_field` (`ProbeInFlightCommitPoisonDiscarded`) and
     /// multi-thread concurrent callers hitting the `Err(PoisonError)` path
@@ -1857,11 +1946,12 @@ mod tests {
             FederatedTracingOptions::new().should_trace_field(move |ctx| {
                 pred_calls_cb.fetch_add(1, Ordering::Relaxed);
                 let state = ctx.state::<TraceState>().expect("TraceState installed");
-                let entered = Barrier::new(2);
-                let poisoned = Barrier::new(2);
+                assert!(
+                    state.tree.try_lock().is_ok(),
+                    "should_trace_field must run outside Mutex<TraceTree>"
+                );
                 std::thread::scope(|scope| {
                     scope.spawn(|| {
-                        entered.wait();
                         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                             let _guard = state.tree.lock().unwrap();
                             panic!("simulated panic while holding TraceTree lock");
@@ -1869,10 +1959,7 @@ mod tests {
                         assert!(state.tree.is_poisoned());
                         // `phase` has NOT been updated yet until `step_locked` observes poison.
                         assert_eq!(state.phase(), TracePhase::Recording);
-                        poisoned.wait();
                     });
-                    entered.wait();
-                    poisoned.wait();
                 });
                 true
             }),

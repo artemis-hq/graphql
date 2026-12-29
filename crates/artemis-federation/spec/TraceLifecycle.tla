@@ -214,7 +214,8 @@ FieldEndHook(passedToken, src) ==
                   /\ endsApplied' = IF endsApplied < 2 THEN endsApplied + 1 ELSE 2
                   /\ recordedEvent' = (recordedEvent \/ src = "event")
                   /\ recordedLate' = (recordedLate \/ stage = "closed")
-                  /\ UNCHANGED badEnd
+                  \* Trips `NoUnstartedFieldEnd` if the guard above is weakened.
+                  /\ badEnd' = (badEnd \/ spanState /= "started")
               ELSE
                   \* TraceTree::end_field lookup-only + SpanState::Started guard:
                   \* ignores absent/bare/already-ended nodes without mutating them.
@@ -295,6 +296,11 @@ OperationFieldEvalPred ==
                    discardedStreaming, discardedFinished, discardedByPoison,
                    poisonSecondHit>>
 
+\* Whether `on_field_start` holds `Mutex<TraceTree>` while the predicate runs.
+\* `TRUE` models the lock being held across the callback and must violate
+\* `PredicatePanicNeverPoisons`.
+PredicateHoldsTreeLock == FALSE
+
 \* Step 2b: Out-of-lock `eval_field_predicate(ctx)` panics (unwinds without
 \* touching or poisoning `Mutex<TraceTree>`).
 OperationFieldPredPanic ==
@@ -304,9 +310,10 @@ OperationFieldPredPanic ==
     /\ predRanNonRec' = (predRanNonRec \/ phase /= "Recording")
     /\ fieldExec' = IF stage = "closed" THEN "done" ELSE "idle"
     /\ token' = "none"
+    /\ treePoisoned' = (treePoisoned \/ PredicateHoldsTreeLock)
     /\ UNCHANGED <<StaticEnv, stage, events, late, phase, spanState,
                    endsApplied, badEnd, emits, emittedOn,
-                   recordedEvent, recordedLate, treePoisoned,
+                   recordedEvent, recordedLate,
                    predEnteredNonRec, committedNonRec, tokenNonRec,
                    discardedStreaming, discardedFinished, discardedByPoison,
                    poisonSecondHit>>
