@@ -600,29 +600,111 @@ impl RecordedHint {
     }
 }
 
-/// Whether a recorded dynamic hint has already been folded into a wrapped
-/// field's policy, or must still be folded on its own in
-/// [`CacheControlTracker::finish`].
+/// Lifecycle phase of one recorded dynamic or entity cache hint entry.
+///
+/// Model-checked in `spec/CacheControl.tla`; [`hint_transition`] decides all
+/// 9 `(HintPhase, HintEvent)` pairs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HintUse {
-    /// Not yet applied to any wrapped field's policy.
+pub(crate) enum HintPhase {
+    /// No hint entry currently exists for this key.
+    Absent,
+    /// A hint has been recorded (initially, or updated after a prior apply)
+    /// and has not yet been folded into the tracker's overall policy since
+    /// the latest write.
     Pending,
-    /// Applied to a wrapped field's policy (which already restricted the
-    /// overall policy and recorded its extension hint).
+    /// The latest recorded hint has already been applied to a wrapped field's
+    /// policy (which restricted the overall policy and recorded its extension
+    /// hint), so [`CacheControlTracker::finish`] does not need to fold it.
     Applied,
 }
 
-#[derive(Clone, Copy)]
-struct DynamicHintEntry {
-    hint: CacheHint,
-    usage: HintUse,
+/// Event observed for one dynamic or entity cache hint entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HintEvent {
+    /// A non-empty dynamic or entity cache hint write arrived for this key.
+    Record,
+    /// A wrapped field read this hint while recording its policy.
+    Apply,
+    /// [`CacheControlTracker::finish`] is draining unapplied hints at
+    /// `on_execute_end`.
+    Finish,
+}
+
+/// Side effect to apply on a hint entry after [`hint_transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HintAction {
+    /// Insert a new `Pending(hint)` entry.
+    InsertPending,
+    /// Merge the new hint into the existing entry and keep/mark it `Pending`
+    /// so `finish` (or a later `Apply`) observes the update.
+    MergePending,
+    /// Return the stored hint and mark the entry `Applied`.
+    TakeApplied,
+    /// Fold the unapplied hint into the tracker's overall policy (updating any
+    /// existing extension hint at the same path instead of emitting a duplicate).
+    FoldOnFinish,
+    /// No-op (absent on apply/finish, or already applied on finish).
+    Ignore,
+}
+
+/// Pure 9-row transition table for one dynamic or entity cache hint entry.
+///
+/// Matches `HintTransition(p, ev)` in `spec/CacheControl.tla`.
+#[deny(clippy::wildcard_enum_match_arm)]
+pub(crate) const fn hint_transition(phase: HintPhase, event: HintEvent) -> (HintPhase, HintAction) {
+    use HintAction as A;
+    use HintEvent as E;
+    use HintPhase as P;
+    match phase {
+        P::Absent => match event {
+            E::Record => (P::Pending, A::InsertPending),
+            E::Apply | E::Finish => (P::Absent, A::Ignore),
+        },
+        P::Pending => match event {
+            E::Record => (P::Pending, A::MergePending),
+            E::Apply => (P::Applied, A::TakeApplied),
+            E::Finish => (P::Applied, A::FoldOnFinish),
+        },
+        P::Applied => match event {
+            E::Record => (P::Pending, A::MergePending),
+            E::Apply => (P::Applied, A::TakeApplied),
+            E::Finish => (P::Applied, A::Ignore),
+        },
+    }
+}
+
+/// Explicit state of a stored dynamic or entity cache hint entry: phase and
+/// payload live in one enum so illegal combinations are unrepresentable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HintEntry {
+    /// Recorded (or updated after a prior apply) and not yet folded into the
+    /// tracker's policy since the latest write.
+    Pending(CacheHint),
+    /// Latest write has already been applied to a wrapped field's policy.
+    Applied(CacheHint),
+}
+
+impl HintEntry {
+    #[inline]
+    const fn phase(self) -> HintPhase {
+        match self {
+            Self::Pending(_) => HintPhase::Pending,
+            Self::Applied(_) => HintPhase::Applied,
+        }
+    }
+
+    #[inline]
+    const fn hint(self) -> CacheHint {
+        match self {
+            Self::Pending(h) | Self::Applied(h) => h,
+        }
+    }
 }
 
 struct EntityHintEntry {
     response_name: String,
     type_name: String,
-    hint: CacheHint,
-    usage: HintUse,
+    state: HintEntry,
 }
 
 #[derive(Default)]
@@ -630,7 +712,7 @@ struct CacheControlTracker {
     overall_max_age: Option<u64>,
     overall_scope: CacheControlScope,
     hints: Vec<RecordedHint>,
-    dynamic_hints: OrderedMap<Vec<PathSegment>, DynamicHintEntry>,
+    dynamic_hints: OrderedMap<Vec<PathSegment>, HintEntry>,
     entity_hints: Vec<EntityHintEntry>,
 }
 
@@ -664,70 +746,162 @@ impl CacheControlTracker {
         }
     }
 
+    /// Restrict overall policy by `policy` and, when collecting extension
+    /// hints, either restrict an existing recorded hint at `path` in place
+    /// (avoiding duplicate entries when a dynamic hint arrived after the
+    /// field was already recorded) or append a new entry.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn record_or_restrict(
+        &mut self,
+        policy: FieldPolicy,
+        include_extension: bool,
+        path: Vec<PathSegment>,
+    ) {
+        self.restrict(policy.max_age, policy.scope);
+        if include_extension && (policy.max_age.is_some() || policy.scope.is_some()) {
+            if let Some(existing) = self.hints.iter_mut().find(|h| h.path == path) {
+                if let Some(ma) = policy.max_age {
+                    existing.max_age = Some(existing.max_age.map_or(ma, |cur| cur.min(ma)));
+                }
+                if let Some(sc) = policy.scope {
+                    existing.scope = Some(match existing.scope {
+                        Some(CacheControlScope::Private) => CacheControlScope::Private,
+                        Some(CacheControlScope::Public) | None => sc,
+                    });
+                }
+            } else {
+                self.hints.push(RecordedHint {
+                    path,
+                    max_age: policy.max_age,
+                    scope: policy.scope,
+                });
+            }
+        }
+    }
+
     /// Record a dynamic hint at `path`: last-write-wins per provided
     /// component, leaving `None` components of an earlier call intact.
+    /// Re-opens an already-`Applied` entry to `Pending` so post-`wrap_field`
+    /// writes (such as an outer `FieldWrapper` after `next.resolve(ctx).await`)
+    /// are folded in [`Self::finish`].
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn record_dynamic_hint(&mut self, path: &[PathSegment], hint: CacheHint) {
-        if let Some(entry) = self.dynamic_hints.get_mut(path) {
-            entry.hint.replace(hint);
-        } else {
-            self.dynamic_hints.insert(
-                path.to_vec(),
-                DynamicHintEntry {
-                    hint,
-                    usage: HintUse::Pending,
-                },
-            );
+        let phase = self
+            .dynamic_hints
+            .get(path)
+            .map_or(HintPhase::Absent, |entry| entry.phase());
+        let (_, action) = hint_transition(phase, HintEvent::Record);
+        match action {
+            HintAction::InsertPending => {
+                self.dynamic_hints
+                    .insert(path.to_vec(), HintEntry::Pending(hint));
+            }
+            HintAction::MergePending => {
+                if let Some(entry) = self.dynamic_hints.get_mut(path) {
+                    let mut merged = entry.hint();
+                    merged.replace(hint);
+                    *entry = HintEntry::Pending(merged);
+                }
+            }
+            HintAction::TakeApplied | HintAction::FoldOnFinish | HintAction::Ignore => {
+                unreachable!("HintEvent::Record only produces InsertPending or MergePending")
+            }
         }
     }
 
     /// Record a dynamic hint from an Apollo Federation entity resolver for
     /// `(response_name, type_name)`. Multiple calls for the same batch combine
-    /// conservatively via [`CacheHint::restrict`].
+    /// conservatively via [`CacheHint::restrict`], and writes arriving after
+    /// [`Self::entity_hint`] marked the entry `Applied` re-open it to `Pending`
+    /// so [`Self::finish`] (or a subsequent [`Self::entity_hint`]) observes them.
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn record_entity_hint(&mut self, response_name: &str, type_name: &str, hint: CacheHint) {
-        for entry in &mut self.entity_hints {
-            if entry.response_name == response_name && entry.type_name == type_name {
-                entry.hint.restrict(hint);
-                return;
+        let idx = self
+            .entity_hints
+            .iter()
+            .position(|e| e.response_name == response_name && e.type_name == type_name);
+        let phase = idx.map_or(HintPhase::Absent, |i| self.entity_hints[i].state.phase());
+        let (_, action) = hint_transition(phase, HintEvent::Record);
+        match action {
+            HintAction::InsertPending => {
+                self.entity_hints.push(EntityHintEntry {
+                    response_name: response_name.to_owned(),
+                    type_name: type_name.to_owned(),
+                    state: HintEntry::Pending(hint),
+                });
+            }
+            HintAction::MergePending => {
+                if let Some(i) = idx {
+                    let entry = &mut self.entity_hints[i];
+                    let mut merged = entry.state.hint();
+                    merged.restrict(hint);
+                    entry.state = HintEntry::Pending(merged);
+                }
+            }
+            HintAction::TakeApplied | HintAction::FoldOnFinish | HintAction::Ignore => {
+                unreachable!("HintEvent::Record only produces InsertPending or MergePending")
             }
         }
-        self.entity_hints.push(EntityHintEntry {
-            response_name: response_name.to_owned(),
-            type_name: type_name.to_owned(),
-            hint,
-            usage: HintUse::Pending,
-        });
     }
 
     /// The entity hint for `(response_name, type_name)`, if any, marked
     /// applied (it stays available for the batch's other items).
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn entity_hint(&mut self, response_name: &str, type_name: &str) -> Option<CacheHint> {
         if self.entity_hints.is_empty() {
             return None;
         }
-        let entry = self
+        let idx = self
             .entity_hints
-            .iter_mut()
-            .find(|e| e.response_name == response_name && e.type_name == type_name)?;
-        entry.usage = HintUse::Applied;
-        Some(entry.hint)
+            .iter()
+            .position(|e| e.response_name == response_name && e.type_name == type_name);
+        let phase = idx.map_or(HintPhase::Absent, |i| self.entity_hints[i].state.phase());
+        let (_, action) = hint_transition(phase, HintEvent::Apply);
+        match action {
+            HintAction::TakeApplied => {
+                let entry = &mut self.entity_hints[idx?];
+                let hint = entry.state.hint();
+                entry.state = HintEntry::Applied(hint);
+                Some(hint)
+            }
+            HintAction::Ignore => None,
+            HintAction::InsertPending | HintAction::MergePending | HintAction::FoldOnFinish => {
+                unreachable!("HintEvent::Apply only produces TakeApplied or Ignore")
+            }
+        }
     }
 
     /// The dynamic hint recorded at `path`, if any, marked applied.
     #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn take_dynamic_hint(&mut self, path: &[PathSegment]) -> Option<CacheHint> {
         if self.dynamic_hints.is_empty() {
             return None;
         }
-        let entry = self.dynamic_hints.get_mut(path)?;
-        entry.usage = HintUse::Applied;
-        Some(entry.hint)
+        let phase = self
+            .dynamic_hints
+            .get(path)
+            .map_or(HintPhase::Absent, |entry| entry.phase());
+        let (_, action) = hint_transition(phase, HintEvent::Apply);
+        match action {
+            HintAction::TakeApplied => {
+                let entry = self.dynamic_hints.get_mut(path)?;
+                let hint = entry.hint();
+                *entry = HintEntry::Applied(hint);
+                Some(hint)
+            }
+            HintAction::Ignore => None,
+            HintAction::InsertPending | HintAction::MergePending | HintAction::FoldOnFinish => {
+                unreachable!("HintEvent::Apply only produces TakeApplied or Ignore")
+            }
+        }
     }
 
-    /// Fold every dynamic and entity hint not applied to a wrapped field
+    /// Fold every dynamic and entity hint not applied since its latest write
     /// (fields [`FieldWrapper::wraps_field`] skips, wrapped fields with an
-    /// empty static policy, or entity batches without a matching resolved
-    /// item) into the overall policy, returning the final
-    /// `(max_age, scope, extensions hints)`.
+    /// empty static policy, post-`wrap_field` writes from outer wrappers, or
+    /// entity batches without a matching resolved item) into the overall
+    /// policy, returning the final `(max_age, scope, extensions hints)`.
     #[deny(clippy::wildcard_enum_match_arm)]
     fn finish(
         mut self,
@@ -735,23 +909,33 @@ impl CacheControlTracker {
     ) -> (Option<u64>, CacheControlScope, Vec<RecordedHint>) {
         let dynamic_hints = std::mem::take(&mut self.dynamic_hints);
         for (path, entry) in dynamic_hints {
-            match entry.usage {
-                HintUse::Applied => {}
-                HintUse::Pending => {
-                    let policy = FieldPolicy::from(entry.hint);
-                    self.record(policy, include_extension, || path);
+            let (_, action) = hint_transition(entry.phase(), HintEvent::Finish);
+            match action {
+                HintAction::FoldOnFinish => {
+                    let policy = FieldPolicy::from(entry.hint());
+                    self.record_or_restrict(policy, include_extension, path);
+                }
+                HintAction::Ignore => {}
+                HintAction::InsertPending | HintAction::MergePending | HintAction::TakeApplied => {
+                    unreachable!("HintEvent::Finish only produces FoldOnFinish or Ignore")
                 }
             }
         }
         let entity_hints = std::mem::take(&mut self.entity_hints);
         for entry in entity_hints {
-            match entry.usage {
-                HintUse::Applied => {}
-                HintUse::Pending => {
-                    let policy = FieldPolicy::from(entry.hint);
-                    self.record(policy, include_extension, || {
-                        vec![PathSegment::Field(entry.response_name)]
-                    });
+            let (_, action) = hint_transition(entry.state.phase(), HintEvent::Finish);
+            match action {
+                HintAction::FoldOnFinish => {
+                    let policy = FieldPolicy::from(entry.state.hint());
+                    self.record_or_restrict(
+                        policy,
+                        include_extension,
+                        vec![PathSegment::Field(entry.response_name)],
+                    );
+                }
+                HintAction::Ignore => {}
+                HintAction::InsertPending | HintAction::MergePending | HintAction::TakeApplied => {
+                    unreachable!("HintEvent::Finish only produces FoldOnFinish or Ignore")
                 }
             }
         }
@@ -1000,6 +1184,7 @@ impl CacheControlSessions {
     }
 
     #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn remove(&mut self, id: ExecutionId) -> Option<CacheControlTracker> {
         match self {
             Self::Empty => None,
@@ -1007,35 +1192,13 @@ impl CacheControlSessions {
                 if *cur == id {
                     match std::mem::take(self) {
                         Self::One(_, tracker) => Some(tracker),
-                        _ => unreachable!(),
+                        Self::Empty | Self::Many(_) => unreachable!(),
                     }
                 } else {
                     None
                 }
             }
             Self::Many(map) => map.remove(&id),
-        }
-    }
-
-    #[inline]
-    #[deny(clippy::wildcard_enum_match_arm)]
-    fn resolve_dynamic_target(&self, exec_id: Option<ExecutionId>) -> Option<ExecutionId> {
-        match self {
-            Self::Empty => None,
-            Self::One(cur, _) => match exec_id {
-                None => Some(*cur),
-                Some(id) => (*cur == id).then_some(*cur),
-            },
-            Self::Many(map) => match exec_id {
-                Some(id) => map.contains_key(&id).then_some(id),
-                None => {
-                    if map.len() == 1 {
-                        map.keys().next().copied()
-                    } else {
-                        None
-                    }
-                }
-            },
         }
     }
 }
@@ -1065,6 +1228,7 @@ impl CacheControlState {
     }
 
     #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn apply_lifecycle(
         &self,
         id: ExecutionId,
@@ -1094,23 +1258,8 @@ impl CacheControlState {
         Self::record_locked(&mut self.lock(), id, f);
     }
 
-    /// Record into the session of `exec_id`, or (for `None`, from contexts
-    /// that do not carry an [`ExecutionId`]) of the request's only active
-    /// session. An ambiguous `None` while several executions overlap is
-    /// dropped rather than attributed to the wrong execution.
     #[inline]
-    fn record_dynamic_with(
-        &self,
-        exec_id: Option<ExecutionId>,
-        f: impl FnOnce(&mut CacheControlTracker),
-    ) {
-        let mut sessions = self.lock();
-        if let Some(id) = sessions.resolve_dynamic_target(exec_id) {
-            Self::record_locked(&mut sessions, id, f);
-        }
-    }
-
-    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn record_locked(
         sessions: &mut CacheControlSessions,
         id: ExecutionId,
@@ -1118,21 +1267,28 @@ impl CacheControlState {
     ) {
         let (_, action) =
             cache_control_transition(sessions.phase(id), CacheControlEvent::RecordField);
-        if action == CacheControlAction::Record
-            && let Some(tracker) = sessions.get_mut(id)
-        {
-            f(tracker);
+        match action {
+            CacheControlAction::Record => {
+                if let Some(tracker) = sessions.get_mut(id) {
+                    f(tracker);
+                }
+            }
+            CacheControlAction::Ignore => {}
+            CacheControlAction::Open | CacheControlAction::Emit | CacheControlAction::Discard => {
+                unreachable!("RecordField only produces Record or Ignore")
+            }
         }
     }
 }
 
 /// Record a dynamic cache hint for the field at `path` into the active
-/// [`CacheControlInstrumentation`] session stored in `data`, if any.
+/// [`CacheControlInstrumentation`] session for `exec_id` stored in `data`,
+/// if any.
 #[cfg(test)]
 #[inline]
 fn record_dynamic_cache_hint_at(
     data: &RequestData,
-    exec_id: Option<ExecutionId>,
+    exec_id: ExecutionId,
     path: &[PathSegment],
     hint: CacheHint,
 ) {
@@ -1140,47 +1296,71 @@ fn record_dynamic_cache_hint_at(
 }
 
 /// Record a dynamic cache hint into the active [`CacheControlInstrumentation`]
-/// session stored in `data`, if any, materializing `path` only then.
+/// session for `exec_id` stored in `data`, if any, materializing `path` only
+/// then.
+///
+/// Always targets `exec_id` explicitly (never guessing a session when
+/// `exec_id == ExecutionId::NONE`), so concurrent queries never drop hints and
+/// untracked executions sharing `RequestData` never contaminate a query.
 #[inline]
 pub(crate) fn record_dynamic_cache_hint<'a>(
     data: &RequestData,
-    exec_id: Option<ExecutionId>,
+    exec_id: ExecutionId,
     path: impl FnOnce() -> &'a [PathSegment],
     hint: CacheHint,
 ) {
-    if hint.is_empty() {
+    if hint.is_empty() || exec_id == ExecutionId::NONE {
         return;
     }
     let Some(state) = data.get::<CacheControlState>() else {
         return;
     };
-    state.record_dynamic_with(exec_id, |tracker| {
+    state.record_with(exec_id, |tracker| {
         tracker.record_dynamic_hint(path(), hint);
     });
 }
 
 /// Record a dynamic cache hint from an Apollo Federation entity resolver
-/// (`EntityContext::set_cache_hint`).
+/// (`EntityContext::set_cache_hint`), scoped to the execution owning
+/// `response_headers`.
 ///
 /// Safe no-op when [`CacheControlInstrumentation`] is not installed or when
-/// no trackable query execution is active.
+/// the execution owning `response_headers` is not an active trackable query.
 #[doc(hidden)]
 #[inline]
-pub fn record_entity_cache_hint(
+pub fn record_entity_cache_hint_for(
     data: &RequestData,
+    response_headers: &crate::ResponseHeaderSink,
     response_name: &str,
     type_name: &str,
     hint: CacheHint,
 ) {
-    if hint.is_empty() {
+    let exec_id = response_headers.execution_id();
+    if hint.is_empty() || exec_id == ExecutionId::NONE {
         return;
     }
     let Some(state) = data.get::<CacheControlState>() else {
         return;
     };
-    state.record_dynamic_with(None, |tracker| {
+    state.record_with(exec_id, |tracker| {
         tracker.record_entity_hint(response_name, type_name, hint);
     });
+}
+
+/// Legacy untargeted entity cache hint entry point retained for backwards
+/// compatibility; superseded by [`record_entity_cache_hint_for`].
+///
+/// Without an execution-scoped [`crate::ResponseHeaderSink`], an untargeted
+/// write cannot safely identify its owning execution when `RequestData` is
+/// shared, so this function is a safe no-op.
+#[doc(hidden)]
+#[inline]
+pub fn record_entity_cache_hint(
+    _data: &RequestData,
+    _response_name: &str,
+    _type_name: &str,
+    _hint: CacheHint,
+) {
 }
 
 /// Static inputs for recording an abstract (interface / union) field's
@@ -1317,13 +1497,14 @@ fn parse_cache_control_header(value: &str) -> Option<CachePolicy> {
 /// Record a concrete (scalar, enum, or object) field's static `policy` and
 /// resolve it.
 ///
-/// A custom resolver may override that policy with
+/// A custom resolver or an inner [`FieldWrapper`] (even on a default-resolved
+/// field) may override `policy` with
 /// [`ResolveContext::set_cache_hint`](crate::ResolveContext::set_cache_hint)
-/// while it runs, so its policy is recorded once it completes (synchronously,
-/// without allocating, for a ready result). Fields without a custom resolver,
-/// and wrapped fields with an empty static policy (whose dynamic hint, if
-/// any, is folded in [`CacheControlTracker::finish`]), are recorded before
-/// resolving.
+/// while `next.resolve(ctx)` runs, so `policy` is always combined with any
+/// dynamic hint once `next.resolve(ctx)` completes (synchronously, without
+/// allocating, for a [`ResolveFuture::Ready`] result). Wrapped fields with an
+/// empty static policy skip this wrapper; any dynamic hint they record is
+/// folded in [`CacheControlTracker::finish`].
 #[inline]
 fn record_concrete<'a>(
     state: &'a CacheControlState,
@@ -1337,12 +1518,6 @@ fn record_concrete<'a>(
     }
     let execution_id = ctx.execution_id;
     let path = ctx.resolve.path;
-    if !ctx.has_custom_resolver {
-        state.record_with(execution_id, |tracker| {
-            tracker.record(policy, options.include_extension, || path.to_vec());
-        });
-        return next.resolve(ctx);
-    }
     next.resolve(ctx).map(move |res| {
         // Re-check the session under the lock so a completion after
         // end/cancellation is ignored. A failed field still restricts by its
@@ -1393,7 +1568,6 @@ impl FieldWrapper for CacheControlInstrumentation {
         let field_def = ctx.resolve.field_def;
         let path = ctx.resolve.path;
         let is_root = path.len() == 1;
-        let has_custom_resolver = ctx.has_custom_resolver;
         let field_dir = parse_cache_control(&field_def.directives);
         let return_type_name = field_def.ty.type_name();
         let options = self.options;
@@ -1448,12 +1622,9 @@ impl FieldWrapper for CacheControlInstrumentation {
                         Err(_) => (None, &Value::Null),
                     };
                     state.record_with(execution_id, |tracker| {
-                        // Only a custom resolver can have set a hint at this path.
-                        let field_hint = if has_custom_resolver {
-                            tracker.take_dynamic_hint(path)
-                        } else {
-                            None
-                        };
+                        // Also consult dynamic hints when `!has_custom_resolver`: an inner
+                        // `FieldWrapper` may have called `ctx.resolve.set_cache_hint(...)`.
+                        let field_hint = tracker.take_dynamic_hint(path);
                         field.record_value(tracker, reps, field_hint, path, value);
                     });
                     res
@@ -1946,32 +2117,32 @@ mod tests {
         cc.on_execute_cancelled(&info1);
         record_dynamic_cache_hint_at(
             data,
-            Some(exec1),
+            exec1,
             &[PathSegment::Field("pubField".to_owned())],
             CacheHint::no_cache().scope(CacheControlScope::Private),
         );
 
-        // 2. Overlapping executions isolate targeted dynamic hints and ignore ambiguous None target.
+        // 2. Overlapping executions isolate targeted dynamic hints and ignore ExecutionId::NONE.
         cc.on_execute_start(&info1);
         cc.on_execute_start(&info2);
         record_dynamic_cache_hint_at(
             data,
-            Some(exec1),
+            exec1,
             &[PathSegment::Field("pubField".to_owned())],
             CacheHint::new()
                 .max_age(10)
                 .scope(CacheControlScope::Private),
         );
-        // Ambiguous None while two sessions are active must not leak across executions.
+        // Untracked ExecutionId::NONE must never leak into any active session.
         record_dynamic_cache_hint_at(
             data,
-            None,
+            ExecutionId::NONE,
             &[PathSegment::Field("pubField".to_owned())],
             CacheHint::no_cache(),
         );
         record_dynamic_cache_hint_at(
             data,
-            Some(exec2),
+            exec2,
             &[PathSegment::Field("pubField".to_owned())],
             CacheHint::new().max_age(45),
         );
@@ -2091,5 +2262,190 @@ mod tests {
             Some("max-age=60, public")
         );
         assert!(req_tr.cow_calls.load(Ordering::SeqCst) >= 2);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn concurrent_queries_sharing_state_preserve_resolve_context_security_hints() {
+        let schema = SchemaBuilder::new()
+            .add_sdl(CACHE_CONTROL_DIRECTIVE_SDL)
+            .add_sdl("type Query { pubField: String! @cacheControl(maxAge: 60, scope: PUBLIC) }")
+            .build()
+            .expect("valid schema");
+
+        let doc = parse("{ pubField }").document;
+        let ast::Definition::Operation(ref op) = doc.definitions[0] else {
+            panic!("expected operation");
+        };
+        let query_type = schema.query_type();
+        let pub_field_def = schema
+            .get_object_field_def(query_type, "pubField")
+            .expect("pubField");
+        let ast::Selection::Field(pub_node) = &op.selection_set.selections[0] else {
+            panic!("expected field");
+        };
+
+        let cc = Arc::new(CacheControlInstrumentation::with_options(
+            CacheControlOptions::new()
+                .allow_zero_max_age(true)
+                .include_extension(true),
+        ));
+        let insts: [Arc<dyn Instrumentation>; 1] = [Arc::clone(&cc) as Arc<dyn Instrumentation>];
+        let req = ExecutionRequest::new("{ pubField }");
+        let masks = PhaseMasks::from_slice(&insts);
+        let Ok((_, states, overrides)) = start_request_ref(&schema, &req, &insts, masks.request)
+        else {
+            panic!("unexpected short-circuit");
+        };
+        let req_state = states.get(0);
+        let data = overrides.data(&req);
+        let exts = OrderedMap::new();
+        let vars = OrderedMap::new();
+        let args = OrderedMap::new();
+        let frags = std::collections::HashMap::new();
+        let local = LocalContext::default();
+        let errors = ErrorSink::new(None);
+        let exec1 = ExecutionId::next();
+        let exec2 = ExecutionId::next();
+        let exec_untracked = ExecutionId::next();
+        let headers1 = ResponseHeaderSink::with_execution_id(exec1);
+        let headers2 = ResponseHeaderSink::with_execution_id(exec2);
+        let headers_untracked = ResponseHeaderSink::with_execution_id(exec_untracked);
+        let headers_none = ResponseHeaderSink::new();
+        let parent = Value::Null;
+        let pub_path = vec![PathSegment::Field("pubField".to_owned())];
+        let pub_nodes = [pub_node];
+        let make_info = |id: ExecutionId| ExecutionInfo {
+            execution_id: id,
+            schema: &schema,
+            document: &doc,
+            operation_name: None,
+            operation_type: ast::OperationType::Query,
+            operation: op,
+            data,
+            extensions: &exts,
+            request_state: req_state,
+            is_incremental_followup: false,
+        };
+        let info1 = make_info(exec1);
+        let info2 = make_info(exec2);
+
+        // Two trackable queries overlap in the same CacheControlState (`Many` len == 2).
+        cc.on_execute_start(&info1);
+        cc.on_execute_start(&info2);
+
+        let rctx1 = ResolveContext {
+            schema: &schema,
+            parent: &parent,
+            parent_type: query_type,
+            field_def: pub_field_def,
+            field_node: pub_node,
+            field_nodes: &pub_nodes,
+            arguments: &args,
+            variables: &vars,
+            extensions: &exts,
+            path: &pub_path,
+            data,
+            local_context: &local,
+            operation: op,
+            fragments: &frags,
+            errors: &errors,
+            response_headers: &headers1,
+        };
+        let rctx2 = ResolveContext {
+            response_headers: &headers2,
+            ..rctx1
+        };
+        let rctx_untracked = ResolveContext {
+            response_headers: &headers_untracked,
+            ..rctx1
+        };
+        let rctx_none = ResolveContext {
+            response_headers: &headers_none,
+            ..rctx1
+        };
+
+        // Each query's resolver sets its own security-critical hint via ResolveContext::set_cache_hint
+        // and record_entity_cache_hint_for while both sessions overlap.
+        rctx1.set_cache_hint(CacheHint::no_cache().scope(CacheControlScope::Private));
+        rctx2.set_cache_hint(CacheHint::max_age_only(45));
+        record_entity_cache_hint_for(
+            data,
+            &headers2,
+            "_entities",
+            "Product",
+            CacheHint::max_age_only(25),
+        );
+        // Untracked executions (both distinct ExecutionId and ExecutionId::NONE) must be ignored.
+        rctx_untracked.set_cache_hint(CacheHint::no_cache().scope(CacheControlScope::Private));
+        rctx_none.set_cache_hint(CacheHint::no_cache().scope(CacheControlScope::Private));
+        record_entity_cache_hint_for(
+            data,
+            &headers_untracked,
+            "_entities",
+            "Product",
+            CacheHint::no_cache().scope(CacheControlScope::Private),
+        );
+        record_entity_cache_hint_for(
+            data,
+            &headers_none,
+            "_entities",
+            "Product",
+            CacheHint::no_cache().scope(CacheControlScope::Private),
+        );
+
+        let mut resp1 = ExecutionResponse::new(Some(Value::Object(OrderedMap::new())), Vec::new());
+        cc.on_execute_end(&info1, &mut resp1);
+        assert_eq!(
+            resp1.headers.get(CACHE_CONTROL_HEADER_NAME),
+            Some("max-age=0, private"),
+            "exec1's security-critical hint via ResolveContext::set_cache_hint must not be silently dropped under concurrent overlap"
+        );
+
+        // Even now that only exec2 remains (`Many` len == 1), untracked writes must NOT contaminate exec2.
+        rctx_untracked.set_cache_hint(CacheHint::no_cache().scope(CacheControlScope::Private));
+        rctx_none.set_cache_hint(CacheHint::no_cache().scope(CacheControlScope::Private));
+        record_entity_cache_hint_for(
+            data,
+            &headers_untracked,
+            "_entities",
+            "Product",
+            CacheHint::no_cache().scope(CacheControlScope::Private),
+        );
+
+        let mut resp2 = ExecutionResponse::new(Some(Value::Object(OrderedMap::new())), Vec::new());
+        cc.on_execute_end(&info2, &mut resp2);
+        assert_eq!(
+            resp2.headers.get(CACHE_CONTROL_HEADER_NAME),
+            Some("max-age=25, public"),
+            "exec2 must receive only its own hints (45 dynamic + 25 entity) without foreign contamination"
+        );
+    }
+
+    #[test]
+    fn hint_transition_agrees_with_spec_on_every_pair() {
+        use HintAction as A;
+        use HintEvent as E;
+        use HintPhase as P;
+
+        let expected = [
+            (P::Absent, E::Record, (P::Pending, A::InsertPending)),
+            (P::Absent, E::Apply, (P::Absent, A::Ignore)),
+            (P::Absent, E::Finish, (P::Absent, A::Ignore)),
+            (P::Pending, E::Record, (P::Pending, A::MergePending)),
+            (P::Pending, E::Apply, (P::Applied, A::TakeApplied)),
+            (P::Pending, E::Finish, (P::Applied, A::FoldOnFinish)),
+            (P::Applied, E::Record, (P::Pending, A::MergePending)),
+            (P::Applied, E::Apply, (P::Applied, A::TakeApplied)),
+            (P::Applied, E::Finish, (P::Applied, A::Ignore)),
+        ];
+        assert_eq!(expected.len(), 9);
+        for (phase, event, want) in expected {
+            assert_eq!(
+                hint_transition(phase, event),
+                want,
+                "hint_transition({phase:?}, {event:?})"
+            );
+        }
     }
 }

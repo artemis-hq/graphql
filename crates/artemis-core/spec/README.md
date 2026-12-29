@@ -459,33 +459,54 @@ This directory holds TLA+ specifications for the explicit state machines in
   (`CacheControlPhase`, `CacheControlEvent`, `CacheControlAction`,
   `cache_control_transition`, `CacheControlSessions`, `HeaderMergePhase`,
   `HeaderMergeEvent`, `HeaderMergeAction`, `header_merge_transition`,
-  `HeaderEmitAction`, `header_emit_decision` in `src/cache_control.rs`) and
-  incremental execution unit signaling (`ExecutionInfo::is_incremental_followup`
+  `HeaderEmitAction`, `header_emit_decision`, `HintPhase`, `HintEvent`,
+  `HintAction`, `hint_transition`, `HintEntry`, `record_dynamic_cache_hint`,
+  and `record_entity_cache_hint_for` in `src/cache_control.rs`),
+  execution-scoped `ResponseHeaderSink` `ExecutionId` routing
+  (`src/headers.rs`, `src/resolver.rs`, `crates/artemis-federation/src/entity.rs`),
+  and incremental execution unit signaling (`ExecutionInfo::is_incremental_followup`
   in `src/instrumentation/`, `run_initial_body` / `run_group_instrumented`
   / `run_stream_batch_instrumented` in `src/incremental/exec.rs`, and
   `PayloadBuilder::initial` in `src/incremental/wire.rs`). `SessionTransition`
   mirrors `cache_control_transition` across all 12 `(CacheControlPhase,
   CacheControlEvent)` pairs, `HeaderMergeTransition` mirrors
   `header_merge_transition` across all 6 `(HeaderMergePhase, HeaderMergeEvent)`
-  pairs, and `HeaderEmitDecision` mirrors `header_emit_decision` across all 12
-  `(HeaderMergePhase, bool, bool)` triples. Previously,
-  `CacheControlState` stored one unkeyed `active: AtomicBool` (`Relaxed`) and
-  one shared `Mutex<CacheControlTracker>` per request, `run_initial` invoked
-  `on_execute_end` before `PayloadBuilder::initial` set `response.incremental`,
-  abstract `wrap_field` `.map(...)` wrote after `.await` without checking
-  session liveness, and header merging inspected only `headers.get(...)` (entry
-  0). It checks per-`ExecutionId` session lifetime (`SessionIffRunning`),
-  suppression of `Cache-Control` headers and `extensions.cacheControl` on
-  incremental multi-payload initial and follow-up units
-  (`NoHeaderOnIncrementalInitial`, `NoExtOnIncrementalUnits`), absence of
-  cross-execution hint contamination (`NoForeignHints`), preservation of
+  pairs, `HeaderEmitDecision` mirrors `header_emit_decision` across all 12
+  `(HeaderMergePhase, bool, bool)` triples, and `HintTransition` mirrors
+  `hint_transition` across all 9 `(HintPhase, HintEvent)` pairs (pinned by
+  `cache_control::tests::hint_transition_agrees_with_spec_on_every_pair`).
+  Previously, `CacheControlState` stored one unkeyed `active: AtomicBool`
+  (`Relaxed`) and one shared `Mutex<CacheControlTracker>` per request,
+  `ResolveContext::set_cache_hint` and `record_entity_cache_hint` passed
+  `exec_id = None` to `resolve_dynamic_target` (silently dropping security
+  hints under concurrent overlap and contaminating an active query from an
+  untracked execution sharing `RequestData`), post-`Applied` dynamic/entity
+  writes mutated `entry.hint` without resetting `entry.usage` (dropped in
+  `finish()`), `!has_custom_resolver` concrete/abstract fields recorded
+  static policies eagerly or skipped `take_dynamic_hint` (breaking inner
+  `FieldWrapper` overrides and emitting duplicate path hints), `run_initial`
+  invoked `on_execute_end` before `PayloadBuilder::initial` set
+  `response.incremental`, abstract `wrap_field` `.map(...)` wrote after
+  `.await` without checking session liveness, and header merging inspected
+  only `headers.get(...)` (entry 0). It checks per-`ExecutionId` session
+  lifetime (`SessionIffRunning`), hint phase/payload alignment
+  (`HintPhaseConsistent`), suppression of `Cache-Control` headers and
+  `extensions.cacheControl` on incremental multi-payload initial and
+  follow-up units (`NoHeaderOnIncrementalInitial`,
+  `NoExtOnIncrementalUnits`), absence of cross-execution hint contamination
+  (`NoForeignHints`, `UntrackedNeverContaminatesQuery`), preservation of
+  security hints under concurrent overlap (`NoDroppedSecurityHint`),
+  preservation of post-`Applied` outer-wrapper and entity hint writes
+  (`PostApplyWriteNotLost`), inner `FieldWrapper` overrides on
+  default-resolved fields without duplicate path hints
+  (`InnerWrapperOverrideExact`, `NoDuplicatePathHints`), preservation of
   appended custom `Cache-Control` headers (`CustomHeaderNeverWiped`),
   restriction across all plugin-form entries (`MultiEntryRestrictsAll`),
   rejection of post-cancel abstract field completions
   (`NoPostCancelAbstractWrite`), and exact outcomes across single,
   `InitialComplete`, and concurrent query executions (`SingleResponseExact`,
-  `InitialCompleteExact`, `ConcurrentQueriesExact`). 333 distinct states
-  (depth 11), all 11 probes reached. Regression tests live in
+  `InitialCompleteExact`, `ConcurrentQueriesExact`). 484 distinct states
+  (depth 11), all 18 probes reached. Regression tests live in
   `cache_control::tests` and `tests/hooks/cache_control_states.rs`.
 - [`ResponseHeaders.tla`](ResponseHeaders.tla) models `ResponseHeaders`,
   `ResponseHeaderSink`, and `ResponseHeadersHandle` (`HeaderValidity`,
@@ -757,9 +778,16 @@ code or in the model.
 - `CacheControlPhase`, `CacheControlEvent`, `CacheControlAction`,
   `cache_control_transition`, `CacheControlSessions`, `HeaderMergePhase`,
   `HeaderMergeEvent`, `HeaderMergeAction`, `header_merge_transition`,
-  `HeaderEmitAction`, `header_emit_decision`, or `CacheControlInstrumentation`
-  hooks in `src/cache_control.rs`, `ExecutionInfo::is_incremental_followup` in
-  `src/instrumentation/`, `run_initial_body` / `run_group_instrumented` /
+  `HeaderEmitAction`, `header_emit_decision`, `HintPhase`, `HintEvent`,
+  `HintAction`, `hint_transition`, `HintEntry`, `record_dynamic_cache_hint`,
+  `record_entity_cache_hint_for`, `record_concrete`, or
+  `CacheControlInstrumentation` hooks in `src/cache_control.rs`,
+  `ResponseHeaderSink::with_execution_id` in `src/headers.rs`,
+  `ResolveContext::set_cache_hint` / `OwnedResolveContext::set_cache_hint` in
+  `src/resolver.rs`, `EntityContext::set_cache_hint` in
+  `crates/artemis-federation/src/entity.rs`,
+  `ExecutionInfo::is_incremental_followup` in `src/instrumentation/`,
+  `run_initial_body` / `run_group_instrumented` /
   `run_stream_batch_instrumented` in `src/incremental/exec.rs`, or
   `PayloadBuilder::initial` in `src/incremental/wire.rs` change (rerun
   `CacheControl.tla`, `cache_control::tests`, and

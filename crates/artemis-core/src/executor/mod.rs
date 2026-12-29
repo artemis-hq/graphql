@@ -1825,7 +1825,7 @@ pub(crate) async fn execute_operation_body_outcome<'a>(
         has_field_wrappers,
         execution_id,
         errors: ErrorSink::new(source),
-        response_headers: ResponseHeaderSink::new(),
+        response_headers: ResponseHeaderSink::with_execution_id(execution_id),
         cancellation: env.data.get::<Cancellation>(),
     };
 

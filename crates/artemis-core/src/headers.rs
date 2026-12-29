@@ -31,6 +31,8 @@
 use std::borrow::Cow;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
+use crate::instrumentation::ExecutionId;
+
 /// Maximum HTTP header name length accepted by `http::HeaderName` (`(1 << 15) - 1`).
 const MAX_HEADER_NAME_LEN: usize = 32_767;
 
@@ -558,9 +560,17 @@ impl ResponseHeadersHandle {
 /// Backing storage is allocated lazily on the first valid header write or
 /// [`ResponseHeaderSink::handle`] call, keeping the common zero-header path
 /// completely allocation-free and lock-free.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ResponseHeaderSink {
     shared: OnceLock<Arc<Mutex<SinkStorage>>>,
+    execution_id: ExecutionId,
+}
+
+impl Default for ResponseHeaderSink {
+    #[inline]
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl ResponseHeaderSink {
@@ -569,7 +579,24 @@ impl ResponseHeaderSink {
     pub const fn new() -> Self {
         Self {
             shared: OnceLock::new(),
+            execution_id: ExecutionId::NONE,
         }
+    }
+
+    /// Create an empty sink bound to `execution_id` (zero heap allocations).
+    #[inline]
+    pub(crate) const fn with_execution_id(execution_id: ExecutionId) -> Self {
+        Self {
+            shared: OnceLock::new(),
+            execution_id,
+        }
+    }
+
+    /// Return the [`ExecutionId`] bound to this sink (`ExecutionId::NONE` for
+    /// uninstrumented or standalone sinks).
+    #[inline]
+    pub(crate) const fn execution_id(&self) -> ExecutionId {
+        self.execution_id
     }
 
     #[inline]

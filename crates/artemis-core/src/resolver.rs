@@ -479,7 +479,12 @@ impl<'a> ResolveContext<'a> {
     /// subscriptions, and incremental (`@defer` / `@stream`) executions.
     #[inline]
     pub fn set_cache_hint(&self, hint: CacheHint) {
-        record_dynamic_cache_hint(self.data, None, || self.path, hint);
+        record_dynamic_cache_hint(
+            self.data,
+            self.response_headers.execution_id(),
+            || self.path,
+            hint,
+        );
     }
 
     /// Report an additional error located at this field, at the response path
@@ -892,12 +897,7 @@ impl<'a> OwnedResolveContext<'a> {
     /// [`ResolveContext::set_cache_hint`]).
     #[inline]
     pub fn set_cache_hint(&self, hint: CacheHint) {
-        record_dynamic_cache_hint(
-            self.exec.data,
-            Some(self.exec.execution_id),
-            || self.path(),
-            hint,
-        );
+        record_dynamic_cache_hint(self.exec.data, self.exec.execution_id, || self.path(), hint);
     }
 
     /// Borrow a [`ResolveContext`] referencing the fields owned by `self`.
