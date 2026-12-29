@@ -1264,3 +1264,218 @@ fn sync_resolver_and_sync_resolver_impl_verification_parity() {
         .expect("filtered requirements satisfied");
     assert_eq!(data(&server, Request::new("{ owned }")), r#"{"owned":7}"#);
 }
+
+mod detached_resolver_helpers {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    // Verify `DetachedCoreFieldResolver` can be implemented using only
+    // `artemis_server` re-exports (no direct `artemis_core` import needed).
+    use artemis_server::{
+        DetachedCoreFieldResolver, FieldError, ResolveContext, ResolveFuture, Value,
+    };
+
+    pub(super) struct CacheOrAsyncResolver {
+        pub(super) prefix: String,
+        pub(super) calls: AtomicUsize,
+    }
+
+    impl DetachedCoreFieldResolver for CacheOrAsyncResolver {
+        fn resolve_detached<'a>(&'a self, ctx: ResolveContext<'_>) -> ResolveFuture<'a> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            let name = ctx.field_def.name.as_str();
+            if name == "failSync" {
+                return ResolveFuture::ready_value(Err(FieldError::new("detached sync error")));
+            }
+            if name == "failAsync" {
+                return ResolveFuture::pending_value(async move {
+                    tokio::task::yield_now().await;
+                    Err(FieldError::new(format!("{}async error", self.prefix)))
+                });
+            }
+            let key = ctx
+                .arg_value("key")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    ctx.parent
+                        .as_object()
+                        .and_then(|o| o.get("id"))
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or("root")
+                .to_owned();
+            if key == "1" || key == "cached" {
+                return ResolveFuture::ready_value(Ok(Value::String(format!(
+                    "{}ready:{key}",
+                    self.prefix
+                ))));
+            }
+            // Borrow `&self` across `.await`.
+            ResolveFuture::pending_value(async move {
+                tokio::task::yield_now().await;
+                Ok(Value::String(format!("{}pending:{key}", self.prefix)))
+            })
+        }
+    }
+}
+
+#[test]
+fn detached_resolver_impl_executes_sync_and_async_and_satisfies_requirements() {
+    use artemis_server::{
+        DetachedCoreFieldResolver, DetachedCoreFieldResolverAdapter, Requirements, Value,
+    };
+    use detached_resolver_helpers::CacheOrAsyncResolver;
+
+    let shared = Arc::new(CacheOrAsyncResolver {
+        prefix: "d:".to_owned(),
+        calls: AtomicUsize::new(0),
+    });
+    let dyn_shared: Arc<dyn DetachedCoreFieldResolver> = Arc::clone(&shared) as _;
+
+    let server = Server::builder()
+        .sdl(
+            "
+            type Query {
+                rootReady(key: String!): String!
+                rootPending(key: String!): String!
+                viaAdapter(key: String!): String!
+                items: [Item!]!
+                failSync: String
+                failAsync: String
+            }
+            type Item {
+                id: ID!
+                label: String!
+            }
+            ",
+        )
+        .requirements(Requirements::default())
+        .detached_resolver_impl("Query", "rootReady", Arc::clone(&shared))
+        .detached_resolver_impl("Query", "rootPending", Arc::clone(&dyn_shared))
+        .resolver_impl(
+            "Query",
+            "viaAdapter",
+            DetachedCoreFieldResolverAdapter(Arc::clone(&shared)),
+        )
+        .sync_resolver("Query", "items", |_| {
+            Ok(vec![
+                Value::object([("id", Value::from("1"))]),
+                Value::object([("id", Value::from("2"))]),
+                Value::object([("id", Value::from("3"))]),
+            ])
+        })
+        .detached_resolver_impl("Item", "label", Arc::clone(&shared))
+        .detached_resolver_impl("Query", "failSync", Arc::clone(&shared))
+        .detached_resolver_impl(
+            "Query",
+            "failAsync",
+            CacheOrAsyncResolver {
+                prefix: "owned:".to_owned(),
+                calls: AtomicUsize::new(0),
+            },
+        )
+        .build()
+        .expect("detached_resolver_impl satisfies Requirements::default()");
+
+    let resp = run(
+        &server,
+        Request::new(
+            r#"{
+                rootReady(key: "cached")
+                rootPending(key: "slow")
+                viaAdapter(key: "adapted")
+                items { id label }
+                failSync
+                failAsync
+            }"#,
+        ),
+    );
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"rootReady":"d:ready:cached","rootPending":"d:pending:slow","viaAdapter":"d:pending:adapted","items":[{"id":"1","label":"d:ready:1"},{"id":"2","label":"d:pending:2"},{"id":"3","label":"d:pending:3"}],"failSync":null,"failAsync":null}"#
+    );
+    let msgs: Vec<&str> = resp.errors.iter().map(|e| e.message.as_str()).collect();
+    assert_eq!(msgs, vec!["detached sync error", "owned:async error"]);
+    // rootReady (1) + rootPending (1) + viaAdapter (1) + 3 items (3) + failSync (1) = 7.
+    assert_eq!(shared.calls.load(Ordering::SeqCst), 7);
+}
+
+#[test]
+fn detached_resolver_impl_verification_parity() {
+    use artemis_server::{
+        DetachedCoreFieldResolver, Requirements, ResolveContext, ResolveFuture, SyncFieldResolver,
+    };
+
+    struct ConstDetached(i64);
+    impl DetachedCoreFieldResolver for ConstDetached {
+        fn resolve_detached<'a>(&'a self, _ctx: ResolveContext<'_>) -> ResolveFuture<'a> {
+            ResolveFuture::ready_value(Ok(Value::Int(self.0)))
+        }
+    }
+
+    struct ConstSync(i64);
+    impl SyncFieldResolver for ConstSync {
+        fn resolve_sync(
+            &self,
+            _ctx: ResolveContext<'_>,
+        ) -> Result<Value, artemis_server::FieldError> {
+            Ok(Value::Int(self.0))
+        }
+    }
+
+    // Duplicate between `detached_resolver_impl` and `resolver`.
+    let err = build_err(
+        Server::builder()
+            .sdl("type Query { a: Int }")
+            .resolver("Query", "a", |_| Ok(1))
+            .detached_resolver_impl("Query", "a", ConstDetached(2)),
+    );
+    assert!(err.to_string().contains("DUPLICATE_RESOLVER"), "{err}");
+
+    // Duplicate between `detached_resolver_impl` and `sync_resolver_impl`.
+    let err = build_err(
+        Server::builder()
+            .sdl("type Query { a: Int }")
+            .sync_resolver_impl("Query", "a", ConstSync(1))
+            .detached_resolver_impl("Query", "a", ConstDetached(2)),
+    );
+    assert!(err.to_string().contains("DUPLICATE_RESOLVER"), "{err}");
+
+    // Duplicate between `detached_resolver_impl` and `property_field`.
+    let err = build_err(
+        Server::builder()
+            .sdl("type Query { a: Int }")
+            .detached_resolver_impl("Query", "a", ConstDetached(1))
+            .property_field("Query", "a"),
+    );
+    assert!(err.to_string().contains("DUPLICATE_RESOLVER"), "{err}");
+
+    // Unknown field is rejected.
+    let err = build_err(
+        Server::builder()
+            .sdl("type Query { a: Int }")
+            .detached_resolver_impl("Query", "a", ConstDetached(1))
+            .detached_resolver_impl("Query", "missing", ConstDetached(2)),
+    );
+    assert!(err.to_string().contains("UNKNOWN_FIELD"), "{err}");
+
+    // Root subscription field is rejected.
+    let err = build_err(
+        Server::builder()
+            .sdl("type Query { a: Int } type Subscription { ticks: Int }")
+            .detached_resolver_impl("Query", "a", ConstDetached(1))
+            .detached_resolver_impl("Subscription", "ticks", ConstDetached(1)),
+    );
+    assert!(
+        err.to_string().contains("RESOLVER_ON_SUBSCRIPTION_FIELD"),
+        "{err}"
+    );
+
+    // FilteredRequirements works identically with `detached_resolver_impl`.
+    let server = Server::builder()
+        .sdl("type Query { owned: Int ignored(x: Int): Int }")
+        .requirements(Requirements::default().ignore_field_when(|_, f| f.name == "ignored"))
+        .detached_resolver_impl("Query", "owned", ConstDetached(9))
+        .build()
+        .expect("filtered requirements satisfied");
+    assert_eq!(data(&server, Request::new("{ owned }")), r#"{"owned":9}"#);
+}

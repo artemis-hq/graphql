@@ -112,9 +112,10 @@ pub use persisted::{
     persisted_query_not_supported_response,
 };
 pub use resolver::{
-    AsyncFnResolver, AsyncScopedResolver, BoxFuture, FieldResolver, FnTypeResolver,
-    OwnedResolveContext, RequestData, ResolveContext, ResolveFuture, ResolverRegistry,
-    SyncFieldResolver, SyncFieldResolverAdapter, SyncResolver, SyncScopedResolver, TypeResolver,
+    AsyncFnResolver, AsyncScopedResolver, BoxFuture, DetachedCoreFieldResolver,
+    DetachedCoreFieldResolverAdapter, FieldResolver, FnTypeResolver, OwnedResolveContext,
+    RequestData, ResolveContext, ResolveFuture, ResolverRegistry, SyncFieldResolver,
+    SyncFieldResolverAdapter, SyncResolver, SyncScopedResolver, TypeResolver,
     default_field_resolver, default_type_resolver,
 };
 pub use schema_builder::{SchemaBuilder, SchemaValidationOptions};

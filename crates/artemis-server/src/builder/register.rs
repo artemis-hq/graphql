@@ -5,13 +5,15 @@ use std::future::Future;
 use std::marker::PhantomData;
 use std::sync::{Arc, OnceLock};
 
+use artemis_core::{
+    DetachedCoreFieldResolver, DetachedCoreFieldResolverAdapter, FnTypeResolver, RequestData,
+    ResolverRegistry, ScalarCoercer, SchemaBuilder, SyncFieldResolver, SyncFieldResolverAdapter,
+    TypeResolver, Value,
+};
 #[cfg(doc)]
 use artemis_core::{
-    FieldResolver, ResolveContext, SubscriptionResolver, incremental::ListStreamResolver,
-};
-use artemis_core::{
-    FnTypeResolver, RequestData, ResolverRegistry, ScalarCoercer, SchemaBuilder, SyncFieldResolver,
-    SyncFieldResolverAdapter, TypeResolver, Value,
+    FieldResolver, ResolveContext, ResolveFuture, SubscriptionResolver,
+    incremental::ListStreamResolver,
 };
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig};
 use artemis_federation::{EntityResolver, Representation, RepresentationEntityResolver};
@@ -253,6 +255,45 @@ impl ServerBuilder {
             marker::BuiltField {
                 kind: FieldKind::Resolver,
                 make: Make::FieldReady(Arc::new(SyncFieldResolverAdapter(resolver))),
+            },
+        )
+    }
+
+    /// Register a detached core field resolver ([`DetachedCoreFieldResolver`])
+    /// for `type_name.field_name`.
+    ///
+    /// Like [`sync_resolver_impl`](Self::sync_resolver_impl) and the
+    /// `artemis-core` [`FieldResolver`] path of
+    /// [`resolver_impl`](Self::resolver_impl),
+    /// [`DetachedCoreFieldResolver::resolve_detached`] receives
+    /// [`ResolveContext`] directly and returns [`ResolveFuture`] without going
+    /// through [`Ctx`] or the server's error-mapping layer. It may return
+    /// [`ResolveFuture::Ready`] on synchronous hits (avoiding future boxing) or
+    /// [`ResolveFuture::Pending`] for async I/O. The resolver is wrapped in
+    /// [`DetachedCoreFieldResolverAdapter`] so it always participates in the
+    /// executor's `resolve_detached_borrowed` fast path, avoiding parent
+    /// [`Value`] clones and extra wrapper futures across sibling fields and
+    /// lists.
+    ///
+    /// Pass an owned value, or an `Arc<R>` / `Arc<dyn DetachedCoreFieldResolver>`
+    /// to share a single resolver instance across multiple fields without
+    /// cloning its state.
+    ///
+    /// For higher-level resolvers that want [`Ctx`] (typed arguments, loaders,
+    /// and server error mapping), implement [`crate::DetachedFieldResolver`]
+    /// and register it with [`resolver_impl`](Self::resolver_impl).
+    pub fn detached_resolver_impl(
+        self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        resolver: impl DetachedCoreFieldResolver + 'static,
+    ) -> Self {
+        self.push_built_field(
+            Target::Type(type_name.into()),
+            field_name,
+            marker::BuiltField {
+                kind: FieldKind::Resolver,
+                make: Make::FieldReady(Arc::new(DetachedCoreFieldResolverAdapter(resolver))),
             },
         )
     }

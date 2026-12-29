@@ -929,6 +929,15 @@ impl<'a> OwnedResolveContext<'a> {
 /// Both `artemis-server` and `artemis-schema-first` target this trait.
 pub trait FieldResolver: Send + Sync {
     /// Resolve a field value given the current [`ResolveContext`].
+    ///
+    /// For struct-based resolvers whose future does not need to borrow from
+    /// [`ResolveContext`] across `.await`, prefer implementing
+    /// [`DetachedCoreFieldResolver`] (or overriding
+    /// [`FieldResolver::resolve_detached`] /
+    /// [`FieldResolver::resolve_detached_borrowed`]) — or [`SyncFieldResolver`]
+    /// for purely synchronous resolvers — so hot-path lists stay on the
+    /// executor's detached fast path without cloning parent [`Value`]s or
+    /// boxing an extra wrapper future.
     fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a>;
 
     /// Optional fast-path hook for resolvers whose result does not borrow from
@@ -1095,6 +1104,61 @@ impl<R: SyncFieldResolver> FieldResolver for SyncFieldResolverAdapter<R> {
     #[inline]
     fn resolve_detached(&self, ctx: ResolveContext<'_>) -> Option<ResolveFuture<'static>> {
         Some(ResolveFuture::ready_value(self.0.resolve_sync(ctx)))
+    }
+}
+
+/// Core field resolver whose returned [`ResolveFuture`] does not borrow from
+/// [`ResolveContext`] (it may still borrow from `&self`, and may return either
+/// [`ResolveFuture::Ready`] for synchronous fast paths without boxing a future
+/// or [`ResolveFuture::Pending`] for async I/O).
+///
+/// Implement this single-method trait instead of [`FieldResolver`] directly
+/// for struct-based `artemis-core` resolvers (such as DataLoader-backed,
+/// cache-backed, or precompiled dynamic resolvers) to guarantee participation
+/// in the executor's [`FieldResolver::resolve_detached_borrowed`] fast path via
+/// [`DetachedCoreFieldResolverAdapter`], avoiding parent [`Value`] clones and
+/// extra wrapper-future allocations across sibling fields and lists.
+///
+/// `Arc<T>` implements `DetachedCoreFieldResolver` for any
+/// `T: DetachedCoreFieldResolver + ?Sized`, so a single resolver instance
+/// (concrete `Arc<R>` or `Arc<dyn DetachedCoreFieldResolver>`) can be shared
+/// across multiple fields without cloning its state.
+///
+/// Note: `artemis-server` also defines a higher-level `DetachedFieldResolver`
+/// taking `Ctx<'_>` and returning `Result<impl Future<...>, Error>`. Use
+/// `DetachedCoreFieldResolver` when working directly with [`ResolveContext`]
+/// or when returning [`ResolveFuture::Ready`] on synchronous hits without
+/// boxing a future.
+pub trait DetachedCoreFieldResolver: Send + Sync {
+    /// Resolve a field without borrowing from `ctx`.
+    fn resolve_detached<'a>(&'a self, ctx: ResolveContext<'_>) -> ResolveFuture<'a>;
+}
+
+impl<T: DetachedCoreFieldResolver + ?Sized> DetachedCoreFieldResolver for Arc<T> {
+    #[inline]
+    fn resolve_detached<'a>(&'a self, ctx: ResolveContext<'_>) -> ResolveFuture<'a> {
+        (**self).resolve_detached(ctx)
+    }
+}
+
+/// Zero-cost adapter lifting any [`DetachedCoreFieldResolver`] into a
+/// [`FieldResolver`] that always takes the executor's
+/// [`FieldResolver::resolve_detached_borrowed`] fast path.
+#[derive(Debug, Clone, Copy)]
+pub struct DetachedCoreFieldResolverAdapter<R>(pub R);
+
+impl<R: DetachedCoreFieldResolver> FieldResolver for DetachedCoreFieldResolverAdapter<R> {
+    #[inline]
+    fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        self.0.resolve_detached(ctx)
+    }
+
+    #[inline]
+    fn resolve_detached_borrowed<'a>(
+        &'a self,
+        ctx: ResolveContext<'_>,
+    ) -> Option<ResolveFuture<'a>> {
+        Some(self.0.resolve_detached(ctx))
     }
 }
 
@@ -1512,6 +1576,23 @@ impl ResolverRegistry {
         resolver: impl SyncFieldResolver + 'static,
     ) -> &mut Self {
         self.register_resolver_impl(type_name, field_name, SyncFieldResolverAdapter(resolver))
+    }
+
+    /// Register a [`DetachedCoreFieldResolver`] (owned, `Arc<R>`, or
+    /// `Arc<dyn DetachedCoreFieldResolver>`) for `type_name.field_name`,
+    /// wrapped in [`DetachedCoreFieldResolverAdapter`] so it automatically
+    /// participates in the executor's `resolve_detached_borrowed` fast path.
+    pub fn register_detached_resolver_impl(
+        &mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+        resolver: impl DetachedCoreFieldResolver + 'static,
+    ) -> &mut Self {
+        self.register_resolver_impl(
+            type_name,
+            field_name,
+            DetachedCoreFieldResolverAdapter(resolver),
+        )
     }
 
     /// Convenience helper to register a synchronous resolver closure.
@@ -3105,6 +3186,562 @@ mod sync_field_resolver_tests {
         assert_eq!(resp.errors[0].message, "p:boom");
         // alpha (1) + beta (1) + 3 items (3) + fail (1) = 6 calls on the same shared instance.
         assert_eq!(shared.calls.load(Ordering::SeqCst), 6);
+    }
+}
+
+#[cfg(test)]
+mod detached_core_field_resolver_tests {
+    use std::collections::HashMap;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+    use crate::{ExecutionRequest, SchemaBuilder, execute};
+
+    #[derive(Debug)]
+    struct HybridDetachedResolver {
+        prefix: String,
+        cached: HashMap<String, String>,
+        calls: AtomicUsize,
+    }
+
+    impl DetachedCoreFieldResolver for HybridDetachedResolver {
+        fn resolve_detached<'a>(&'a self, ctx: ResolveContext<'_>) -> ResolveFuture<'a> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+
+            let key = ctx
+                .arg_value("key")
+                .and_then(Value::as_str)
+                .or_else(|| {
+                    ctx.parent
+                        .as_object()
+                        .and_then(|o| o.get("id"))
+                        .and_then(Value::as_str)
+                })
+                .unwrap_or(ctx.field_def.name.as_str())
+                .to_owned();
+
+            if key == "sync_err" {
+                return ResolveFuture::ready_value(Err(FieldError::new(format!(
+                    "{}sync-boom",
+                    self.prefix
+                ))));
+            }
+            if key == "async_err" {
+                return ResolveFuture::pending_value(async move {
+                    tokio::task::yield_now().await;
+                    Err(FieldError::new(format!("{}async-boom", self.prefix)))
+                });
+            }
+            if let Some(hit) = self.cached.get(&key) {
+                return ResolveFuture::ready_value(Ok(Value::String(format!(
+                    "{}hit:{hit}",
+                    self.prefix
+                ))));
+            }
+
+            // Borrow `&self` across `.await` to prove `resolve_detached_borrowed`
+            // does not require `'static` futures or per-call `Arc` clones.
+            ResolveFuture::pending_value(async move {
+                tokio::task::yield_now().await;
+                Ok(Value::String(format!("{}miss:{key}", self.prefix)))
+            })
+        }
+    }
+
+    fn make_hybrid(prefix: &str) -> HybridDetachedResolver {
+        let mut cached = HashMap::new();
+        cached.insert("1".to_owned(), "one".to_owned());
+        cached.insert("3".to_owned(), "three".to_owned());
+        cached.insert("hot".to_owned(), "cached".to_owned());
+        HybridDetachedResolver {
+            prefix: prefix.to_owned(),
+            cached,
+            calls: AtomicUsize::new(0),
+        }
+    }
+
+    #[tokio::test]
+    async fn adapter_returns_ready_on_sync_hits_and_pending_on_async_loads() {
+        struct VerifyAdapter {
+            adapter: DetachedCoreFieldResolverAdapter<HybridDetachedResolver>,
+            ready_count: Arc<AtomicUsize>,
+            pending_count: Arc<AtomicUsize>,
+        }
+
+        impl FieldResolver for VerifyAdapter {
+            fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+                let expect_ready = matches!(
+                    ctx.arg_value("key").and_then(Value::as_str),
+                    Some("hot" | "sync_err")
+                );
+
+                // Verify `resolve_detached_borrowed` returns Some(Ready) or Some(Pending).
+                let borrowed = self
+                    .adapter
+                    .resolve_detached_borrowed(ctx.with_arguments(ctx.arguments));
+                if expect_ready {
+                    assert!(
+                        matches!(borrowed, Some(ResolveFuture::Ready(_))),
+                        "expected Some(ResolveFuture::Ready(_)) on sync path"
+                    );
+                    self.ready_count.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    assert!(
+                        matches!(borrowed, Some(ResolveFuture::Pending(_))),
+                        "expected Some(ResolveFuture::Pending(_)) on async path"
+                    );
+                    self.pending_count.fetch_add(1, Ordering::SeqCst);
+                }
+
+                // Also verify `resolve` delegates identically.
+                let fut = self.adapter.resolve(ctx);
+                if expect_ready {
+                    assert!(matches!(fut, ResolveFuture::Ready(_)));
+                } else {
+                    assert!(matches!(fut, ResolveFuture::Pending(_)));
+                }
+                fut
+            }
+        }
+
+        let ready_count = Arc::new(AtomicUsize::new(0));
+        let pending_count = Arc::new(AtomicUsize::new(0));
+        let verifier = VerifyAdapter {
+            adapter: DetachedCoreFieldResolverAdapter(make_hybrid("v:")),
+            ready_count: Arc::clone(&ready_count),
+            pending_count: Arc::clone(&pending_count),
+        };
+
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { lookup(key: String!): String }")
+            .resolver_impl("Query", "lookup", verifier)
+            .build()
+            .unwrap();
+
+        let resp = execute(
+            &schema,
+            ExecutionRequest::new(
+                r#"{
+                    a: lookup(key: "hot")
+                    b: lookup(key: "cold")
+                    c: lookup(key: "sync_err")
+                    d: lookup(key: "async_err")
+                }"#,
+            ),
+        )
+        .await;
+        assert_eq!(ready_count.load(Ordering::SeqCst), 2);
+        assert_eq!(pending_count.load(Ordering::SeqCst), 2);
+        assert_eq!(
+            resp.data.as_ref().unwrap().to_json_string(),
+            r#"{"a":"v:hit:cached","b":"v:miss:cold","c":null,"d":null}"#
+        );
+        let msgs: Vec<&str> = resp.errors.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(msgs, vec!["v:sync-boom", "v:async-boom"]);
+    }
+
+    #[tokio::test]
+    async fn shared_arc_detached_core_field_resolver_executes_across_multiple_fields() {
+        let shared = Arc::new(make_hybrid("s:"));
+        let dyn_shared: Arc<dyn DetachedCoreFieldResolver> = Arc::clone(&shared) as _;
+
+        let mut registry = ResolverRegistry::new();
+        registry
+            .register_detached_resolver_impl("Query", "hot", Arc::clone(&shared))
+            .register_detached_resolver_impl("Query", "fail", Arc::clone(&dyn_shared));
+
+        let schema = SchemaBuilder::new()
+            .add_sdl(
+                "
+                type Query {
+                    hot(key: String!): String!
+                    cold(key: String!): String!
+                    items: [Item!]!
+                    fail(key: String!): String
+                }
+                type Item {
+                    id: ID!
+                    label: String!
+                }
+                ",
+            )
+            .resolvers(registry)
+            .detached_resolver_impl("Query", "cold", Arc::clone(&shared))
+            .sync_resolver("Query", "items", |_| {
+                Ok(Value::List(vec![
+                    Value::object([("id", Value::from("1"))]),
+                    Value::object([("id", Value::from("2"))]),
+                    Value::object([("id", Value::from("3"))]),
+                    Value::object([("id", Value::from("4"))]),
+                ]))
+            })
+            .detached_resolver_impl("Item", "label", Arc::clone(&dyn_shared))
+            .build()
+            .unwrap();
+
+        // 4 registrations + `shared` + `dyn_shared` = 6 handles to one instance.
+        assert_eq!(Arc::strong_count(&shared), 6);
+
+        let resp = execute(
+            &schema,
+            ExecutionRequest::new(
+                r#"{
+                    hot(key: "hot")
+                    cold(key: "remote")
+                    items { id label }
+                    fail(key: "async_err")
+                }"#,
+            ),
+        )
+        .await;
+        assert_eq!(
+            resp.data.as_ref().unwrap().to_json_string(),
+            r#"{"hot":"s:hit:cached","cold":"s:miss:remote","items":[{"id":"1","label":"s:hit:one"},{"id":"2","label":"s:miss:2"},{"id":"3","label":"s:hit:three"},{"id":"4","label":"s:miss:4"}],"fail":null}"#
+        );
+        assert_eq!(resp.errors.len(), 1);
+        assert_eq!(resp.errors[0].message, "s:async-boom");
+        // hot (1) + cold (1) + 4 list items (4) + fail (1) = 7 calls on one shared instance.
+        assert_eq!(shared.calls.load(Ordering::SeqCst), 7);
+    }
+
+    #[tokio::test]
+    async fn list_execution_hits_detached_borrowed_fast_path_for_sync_and_async_items() {
+        struct SpyDetached<R> {
+            adapter: DetachedCoreFieldResolverAdapter<R>,
+            detached_ready: Arc<AtomicUsize>,
+            detached_pending: Arc<AtomicUsize>,
+        }
+
+        impl<R: DetachedCoreFieldResolver> FieldResolver for SpyDetached<R> {
+            fn resolve<'a>(&'a self, _ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+                panic!("executor must take resolve_detached_borrowed, not resolve");
+            }
+
+            fn resolve_detached_borrowed<'a>(
+                &'a self,
+                ctx: ResolveContext<'_>,
+            ) -> Option<ResolveFuture<'a>> {
+                let fut = self.adapter.resolve_detached_borrowed(ctx)?;
+                match &fut {
+                    ResolveFuture::Ready(_) => {
+                        self.detached_ready.fetch_add(1, Ordering::SeqCst);
+                    }
+                    ResolveFuture::Pending(_) => {
+                        self.detached_pending.fetch_add(1, Ordering::SeqCst);
+                    }
+                }
+                Some(fut)
+            }
+        }
+
+        struct FallbackOnly(HybridDetachedResolver);
+
+        impl FieldResolver for FallbackOnly {
+            fn resolve<'a>(&'a self, ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+                self.0.resolve_detached(ctx)
+            }
+        }
+
+        let sdl = "
+            type Query { items: [Item!]! }
+            type Item { id: ID! label: String! }
+        ";
+        let make_items = |_: ResolveContext<'_>| {
+            Ok(Value::List(vec![
+                Value::object([("id", Value::from("1"))]),
+                Value::object([("id", Value::from("2"))]),
+                Value::object([("id", Value::from("3"))]),
+                Value::object([("id", Value::from("4"))]),
+            ]))
+        };
+
+        let detached_ready = Arc::new(AtomicUsize::new(0));
+        let detached_pending = Arc::new(AtomicUsize::new(0));
+
+        let fast_schema = SchemaBuilder::new()
+            .add_sdl(sdl)
+            .sync_resolver("Query", "items", make_items)
+            .resolver_impl(
+                "Item",
+                "label",
+                SpyDetached {
+                    adapter: DetachedCoreFieldResolverAdapter(make_hybrid("l:")),
+                    detached_ready: Arc::clone(&detached_ready),
+                    detached_pending: Arc::clone(&detached_pending),
+                },
+            )
+            .build()
+            .unwrap();
+
+        let fallback_schema = SchemaBuilder::new()
+            .add_sdl(sdl)
+            .sync_resolver("Query", "items", make_items)
+            .resolver_impl("Item", "label", FallbackOnly(make_hybrid("l:")))
+            .build()
+            .unwrap();
+
+        let query = "{ items { id label } }";
+        let fast_resp = execute(&fast_schema, ExecutionRequest::new(query)).await;
+        let fallback_resp = execute(&fallback_schema, ExecutionRequest::new(query)).await;
+
+        assert!(fast_resp.errors.is_empty(), "{:?}", fast_resp.errors);
+        assert_eq!(
+            fast_resp.data.as_ref().unwrap().to_json_string(),
+            fallback_resp.data.as_ref().unwrap().to_json_string()
+        );
+        assert_eq!(
+            fast_resp.data.as_ref().unwrap().to_json_string(),
+            r#"{"items":[{"id":"1","label":"l:hit:one"},{"id":"2","label":"l:miss:2"},{"id":"3","label":"l:hit:three"},{"id":"4","label":"l:miss:4"}]}"#
+        );
+        // Items 1 and 3 hit Ready; items 2 and 4 hit Pending — all via resolve_detached_borrowed.
+        assert_eq!(detached_ready.load(Ordering::SeqCst), 2);
+        assert_eq!(detached_pending.load(Ordering::SeqCst), 2);
+    }
+
+    struct PassThroughItemLabelWrapper;
+
+    impl crate::FieldWrapper for PassThroughItemLabelWrapper {
+        fn wraps_field(
+            &self,
+            parent_type: &ObjectType,
+            field_def: &FieldDef,
+            _has_custom_resolver: bool,
+            _depth: usize,
+        ) -> bool {
+            parent_type.name == "Item" && field_def.name == "label"
+        }
+
+        fn wrap_field<'a>(
+            &'a self,
+            ctx: crate::FieldWrapContext<'a>,
+            next: crate::NextField<'a>,
+        ) -> ResolveFuture<'a> {
+            next.resolve(ctx)
+        }
+    }
+
+    impl crate::Instrumentation for PassThroughItemLabelWrapper {
+        fn phases(&self) -> crate::InstrumentationPhases {
+            crate::InstrumentationPhases::FIELD
+        }
+
+        fn has_field_callbacks(&self) -> bool {
+            false
+        }
+
+        fn field_wrapper(&self) -> Option<&dyn crate::FieldWrapper> {
+            Some(self)
+        }
+    }
+
+    struct ParentSwapItemLabelWrapper;
+
+    impl crate::FieldWrapper for ParentSwapItemLabelWrapper {
+        fn wraps_field(
+            &self,
+            parent_type: &ObjectType,
+            field_def: &FieldDef,
+            _has_custom_resolver: bool,
+            _depth: usize,
+        ) -> bool {
+            parent_type.name == "Item" && field_def.name == "label"
+        }
+
+        fn wrap_field<'a>(
+            &'a self,
+            ctx: crate::FieldWrapContext<'a>,
+            next: crate::NextField<'a>,
+        ) -> ResolveFuture<'a> {
+            let swapped_id = match ctx
+                .resolve
+                .parent
+                .as_object()
+                .and_then(|o| o.get("id"))
+                .and_then(Value::as_str)
+            {
+                Some("1") => "3",
+                Some("2") => "20",
+                other => other.unwrap_or("unknown"),
+            };
+            let replaced = Value::object([("id", Value::from(swapped_id))]);
+            next.resolve_with_parent(ctx, replaced)
+        }
+    }
+
+    impl crate::Instrumentation for ParentSwapItemLabelWrapper {
+        fn phases(&self) -> crate::InstrumentationPhases {
+            crate::InstrumentationPhases::FIELD
+        }
+
+        fn has_field_callbacks(&self) -> bool {
+            false
+        }
+
+        fn field_wrapper(&self) -> Option<&dyn crate::FieldWrapper> {
+            Some(self)
+        }
+    }
+
+    struct AssertDetachedBorrowedSpy<R> {
+        adapter: DetachedCoreFieldResolverAdapter<R>,
+        detached_calls: Arc<AtomicUsize>,
+    }
+
+    impl<R: DetachedCoreFieldResolver> FieldResolver for AssertDetachedBorrowedSpy<R> {
+        fn resolve<'a>(&'a self, _ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+            panic!("resolve_with_parent must use resolve_detached_borrowed, not resolve");
+        }
+
+        fn resolve_detached_borrowed<'a>(
+            &'a self,
+            ctx: ResolveContext<'_>,
+        ) -> Option<ResolveFuture<'a>> {
+            self.detached_calls.fetch_add(1, Ordering::SeqCst);
+            self.adapter.resolve_detached_borrowed(ctx)
+        }
+    }
+
+    #[tokio::test]
+    async fn field_wrapper_resolve_and_resolve_with_parent_work_with_detached_core_resolver() {
+        let sdl = "
+            type Query { items: [Item!]! }
+            type Item { id: ID! label: String! }
+        ";
+        let make_items = |_: ResolveContext<'_>| {
+            Ok(Value::List(vec![
+                Value::object([("id", Value::from("1"))]),
+                Value::object([("id", Value::from("2"))]),
+            ]))
+        };
+
+        // 1. `next.resolve` exercises `DetachedCoreFieldResolverAdapter::resolve` forwarding
+        //    for both Ready (id=1) and Pending (id=2) items.
+        let schema_pass = SchemaBuilder::new()
+            .add_sdl(sdl)
+            .sync_resolver("Query", "items", make_items)
+            .detached_resolver_impl("Item", "label", make_hybrid("fw:"))
+            .build()
+            .unwrap();
+        let resp_pass = execute(
+            &schema_pass,
+            ExecutionRequest::new("{ items { id label } }")
+                .instrumentation(Arc::new(PassThroughItemLabelWrapper)),
+        )
+        .await;
+        assert!(resp_pass.errors.is_empty(), "{:?}", resp_pass.errors);
+        assert_eq!(
+            resp_pass.data.as_ref().unwrap().to_json_string(),
+            r#"{"items":[{"id":"1","label":"fw:hit:one"},{"id":"2","label":"fw:miss:2"}]}"#
+        );
+
+        // 2. `next.resolve_with_parent` takes the `resolve_detached_borrowed` fast path
+        //    on the replaced parent without falling back to `resolve`.
+        let detached_calls = Arc::new(AtomicUsize::new(0));
+        let schema_swap = SchemaBuilder::new()
+            .add_sdl(sdl)
+            .sync_resolver("Query", "items", make_items)
+            .resolver_impl(
+                "Item",
+                "label",
+                AssertDetachedBorrowedSpy {
+                    adapter: DetachedCoreFieldResolverAdapter(make_hybrid("sw:")),
+                    detached_calls: Arc::clone(&detached_calls),
+                },
+            )
+            .build()
+            .unwrap();
+        let resp_swap = execute(
+            &schema_swap,
+            ExecutionRequest::new("{ items { id label } }")
+                .instrumentation(Arc::new(ParentSwapItemLabelWrapper)),
+        )
+        .await;
+        assert!(resp_swap.errors.is_empty(), "{:?}", resp_swap.errors);
+        assert_eq!(
+            resp_swap.data.as_ref().unwrap().to_json_string(),
+            r#"{"items":[{"id":"1","label":"sw:hit:three"},{"id":"2","label":"sw:miss:20"}]}"#
+        );
+        assert_eq!(detached_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn dropping_pending_detached_core_future_mid_await_drops_cleanly_and_stays_reusable() {
+        use std::pin::pin;
+        use std::task::{Context, Poll};
+
+        struct DropGuard(Arc<AtomicUsize>);
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct SuspendableDetachedResolver {
+            prefix: String,
+            started: Arc<AtomicUsize>,
+            dropped: Arc<AtomicUsize>,
+        }
+
+        impl DetachedCoreFieldResolver for SuspendableDetachedResolver {
+            fn resolve_detached<'a>(&'a self, ctx: ResolveContext<'_>) -> ResolveFuture<'a> {
+                let suspend = ctx
+                    .arg_value("suspend")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !suspend {
+                    return ResolveFuture::pending_value(async move {
+                        tokio::task::yield_now().await;
+                        Ok(Value::String(format!("{}ok", self.prefix)))
+                    });
+                }
+                let started = Arc::clone(&self.started);
+                let dropped = Arc::clone(&self.dropped);
+                ResolveFuture::pending_value(async move {
+                    let _guard = DropGuard(dropped);
+                    started.fetch_add(1, Ordering::SeqCst);
+                    // Borrow `&self` across a never-completing `.await` point.
+                    std::future::pending::<()>().await;
+                    Ok(Value::String(format!("{}unreachable", self.prefix)))
+                })
+            }
+        }
+
+        let started = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let resolver = Arc::new(SuspendableDetachedResolver {
+            prefix: "cancel:".to_owned(),
+            started: Arc::clone(&started),
+            dropped: Arc::clone(&dropped),
+        });
+
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { run(suspend: Boolean!): String! }")
+            .detached_resolver_impl("Query", "run", Arc::clone(&resolver))
+            .build()
+            .unwrap();
+
+        {
+            let mut exec_fut = pin!(execute(
+                &schema,
+                ExecutionRequest::new("{ a: run(suspend: true) b: run(suspend: true) }"),
+            ));
+            let waker = std::task::Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            assert!(matches!(exec_fut.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!(started.load(Ordering::SeqCst), 2);
+            assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        }
+
+        // Dropping the execution future mid-`.await` drops both suspended futures cleanly.
+        assert_eq!(dropped.load(Ordering::SeqCst), 2);
+
+        // The shared resolver remains completely usable for subsequent executions.
+        let resp = execute(&schema, ExecutionRequest::new("{ run(suspend: false) }")).await;
+        assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+        assert_eq!(
+            resp.data.as_ref().unwrap().to_json_string(),
+            r#"{"run":"cancel:ok"}"#
+        );
     }
 }
 
