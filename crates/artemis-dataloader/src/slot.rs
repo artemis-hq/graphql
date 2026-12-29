@@ -668,6 +668,7 @@ where
     E: Clone,
 {
     #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn poll_outcome(&mut self, cx: &mut Context<'_>) -> Poll<Outcome<Option<V>, E>> {
         match &mut self.inner {
             LoadFutureInner::Ready(_) => {
@@ -864,7 +865,7 @@ const _: () = {
 /// `waiter_transition(Unregistered | RegisteredOnPublished, Finish)` is
 /// `(Unregistered, Nothing)`, which lets futures skip `Waiter::settle` once
 /// their parked slot (or `fast_outcome`) is known to be published.
-const _: () = {
+const PUBLISHED_FINISH_IS_NOOP: bool = {
     let phases = [
         WaiterPhase::Unregistered,
         WaiterPhase::RegisteredOnPublished,
@@ -876,7 +877,9 @@ const _: () = {
         assert!(matches!(effect, WaiterEffect::Nothing));
         i += 1;
     }
+    true
 };
+const _: () = assert!(PUBLISHED_FINISH_IS_NOOP);
 
 /// A [`Waiter`] together with the slot it last parked on, for the
 /// single-batch multi-key futures, whose wait slot changes between polls.
@@ -913,13 +916,13 @@ impl SlotWaiter {
 impl<V, E> Drop for LoadFuture<V, E> {
     #[inline]
     fn drop(&mut self) {
-        if let LoadFutureInner::Pending {
-            batch,
-            slot_idx,
-            waiter,
-        } = &mut self.inner
-        {
-            waiter.settle(batch, *slot_idx, WaiterEvent::Drop);
+        match &mut self.inner {
+            LoadFutureInner::Pending {
+                batch,
+                slot_idx,
+                waiter,
+            } => waiter.settle(batch, *slot_idx, WaiterEvent::Drop),
+            LoadFutureInner::Ready(_) | LoadFutureInner::Completed => {}
         }
     }
 }
@@ -1080,6 +1083,21 @@ fn read_chunked_error<V, E: Clone>(batch: &Batch<V, E>, chunk_idx: usize) -> E {
     err.clone()
 }
 
+/// Read one slot of a batch whose requested chunks were all classified
+/// [`SingleBatchReady::ChunkedResolved`].
+///
+/// Chunk outcomes are write-once, so any other outcome here is a bug; trap
+/// instead of silently omitting the key or shortening an ordered result.
+#[inline]
+fn read_chunked_resolved<V, E>(batch: &Batch<V, E>, slot_idx: u32) -> Option<&V> {
+    let chunked = batch.chunked.get().expect("chunked outcome initialized");
+    let (chunk_idx, in_chunk) = batch.chunk_layout.split_index(slot_idx);
+    let Some(FastOutcome::Resolved(values)) = chunked.chunks[chunk_idx].get() else {
+        unreachable!("ChunkedResolved chunk must hold FastOutcome::Resolved");
+    };
+    values[in_chunk as usize].as_ref()
+}
+
 #[inline]
 fn settle_many_contiguous<K, V, E>(
     batch: &Batch<V, E>,
@@ -1121,14 +1139,10 @@ where
             }
         }
         SingleBatchReady::ChunkedResolved => {
-            let chunked = batch.chunked.get().expect("chunked outcome initialized");
             let mut results = HashMap::with_capacity(keys.len());
             for (offset, key) in keys.into_iter().enumerate() {
                 let slot_idx = start_slot + u32::try_from(offset).expect("batch exceeds u32::MAX");
-                let (chunk_idx, in_chunk) = batch.chunk_layout.split_index(slot_idx);
-                if let Some(FastOutcome::Resolved(vals)) = chunked.chunks[chunk_idx].get()
-                    && let Some(val) = &vals[in_chunk as usize]
-                {
+                if let Some(val) = read_chunked_resolved(batch, slot_idx) {
                     results.insert(key, val.clone());
                 }
             }
@@ -1188,15 +1202,11 @@ where
             }
         }
         SingleBatchReady::ChunkedResolved => {
-            let chunked = batch.chunked.get().expect("chunked outcome initialized");
             if results.capacity() == 0 && !entries.is_empty() {
                 results.reserve(entries.len());
             }
             for (key, slot_idx) in entries {
-                let (chunk_idx, in_chunk) = batch.chunk_layout.split_index(slot_idx);
-                if let Some(FastOutcome::Resolved(vals)) = chunked.chunks[chunk_idx].get()
-                    && let Some(val) = &vals[in_chunk as usize]
-                {
+                if let Some(val) = read_chunked_resolved(batch, slot_idx) {
                     results.insert(key, val.clone());
                 }
             }
@@ -1344,6 +1354,10 @@ where
                 settle_many_indexed(&batch, entries, results, ready)
             }
             LoadManyState::Multi { .. } => {
+                // Moved out before polling: siblings run user `Clone`/`Hash`/`Eq`
+                // code as they resolve. A `Waker::clone` panic while parking one
+                // therefore also completes this future and unregisters the rest,
+                // unlike the single-batch states, which park in place.
                 let LoadManyState::Multi {
                     mut pending,
                     mut results,
@@ -1469,13 +1483,9 @@ fn settle_ordered_contiguous<V: Clone, E: Clone>(
             }
         }
         SingleBatchReady::ChunkedResolved => {
-            let chunked = batch.chunked.get().expect("chunked outcome initialized");
             let mut out = Vec::with_capacity(len as usize);
             for offset in 0..len {
-                let (chunk_idx, in_chunk) = batch.chunk_layout.split_index(start_slot + offset);
-                if let Some(FastOutcome::Resolved(vals)) = chunked.chunks[chunk_idx].get() {
-                    out.push(vals[in_chunk as usize].clone());
-                }
+                out.push(read_chunked_resolved(batch, start_slot + offset).cloned());
             }
             Poll::Ready(Ok(out))
         }
@@ -1514,13 +1524,9 @@ fn settle_ordered_slots<V: Clone, E: Clone>(
             }
         }
         SingleBatchReady::ChunkedResolved => {
-            let chunked = batch.chunked.get().expect("chunked outcome initialized");
             let mut out = Vec::with_capacity(slots.len());
             for slot_idx in slots {
-                let (chunk_idx, in_chunk) = batch.chunk_layout.split_index(slot_idx);
-                if let Some(FastOutcome::Resolved(vals)) = chunked.chunks[chunk_idx].get() {
-                    out.push(vals[in_chunk as usize].clone());
-                }
+                out.push(read_chunked_resolved(batch, slot_idx).cloned());
             }
             Poll::Ready(Ok(out))
         }
@@ -1569,19 +1575,11 @@ fn settle_ordered_indexed<V: Clone, E: Clone>(
             }
         }
         SingleBatchReady::ChunkedResolved => {
-            let chunked = batch.chunked.get().expect("chunked outcome initialized");
             let out = entries
                 .into_iter()
                 .map(|entry| match entry {
                     OrderedSlot::Ready(v) => v,
-                    OrderedSlot::Slot(slot_idx) => {
-                        let (chunk_idx, in_chunk) = batch.chunk_layout.split_index(slot_idx);
-                        let Some(FastOutcome::Resolved(vals)) = chunked.chunks[chunk_idx].get()
-                        else {
-                            unreachable!("ChunkedResolved chunk must hold FastOutcome::Resolved");
-                        };
-                        vals[in_chunk as usize].clone()
-                    }
+                    OrderedSlot::Slot(slot_idx) => read_chunked_resolved(batch, slot_idx).cloned(),
                 })
                 .collect();
             Poll::Ready(Ok(out))
@@ -1707,6 +1705,10 @@ where
                 settle_ordered_indexed(&batch, entries, ready)
             }
             LoadManyOrderedState::Multi { .. } => {
+                // Moved out before polling: siblings run user `Clone`
+                // code as they resolve. A `Waker::clone` panic while parking one
+                // therefore also completes this future and unregisters the rest,
+                // unlike the single-batch states, which park in place.
                 let LoadManyOrderedState::Multi { mut entries } =
                     std::mem::replace(&mut this.state, LoadManyOrderedState::Completed)
                 else {

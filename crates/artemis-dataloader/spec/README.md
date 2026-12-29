@@ -56,8 +56,15 @@ Group 1 = chunks 3..5) with every combination of `Ok`, `Err`, `Pending`,
 `LoadManyFuture.tla` covers constructing and polling `LoadFuture`,
 `LoadManyFuture`, and `LoadManyOrderedFuture` across cached hits, misses,
 cached errors, waiter parking, `FastOutcome::Aborted` unwinds, caught user
-panics during settlement (`V::clone`, `E::clone`, `K::hash`, `K::eq`), and
-re-polls after completion. Regression tests for the historical batch,
+panics during settlement (`V::clone`, `E::clone`, `K::hash`, `K::eq`,
+`Waker::drop`), and re-polls after completion. `poll` is split at every point
+where user code can unwind, so the order move out → settle waiter → read is
+checked (`UserCodeRunsAfterMoveOut`), as is `Multi` draining some siblings and
+putting the rest back. `LoadManyFuturePlantDrainInPlace.cfg` drains before
+moving out and must violate `UserPanicMarksCompleted`, `PendingHasEntries` and
+`UserCodeRunsAfterMoveOut`; run it from `spec/` with
+`npx --yes tla@0.0.15 -continue -config LoadManyFuturePlantDrainInPlace.cfg LoadManyFuture.tla`.
+Regression tests for the historical batch,
 waiter, chunked-dispatch, and load-many violations are in
 `tests/suite/implicit_states.rs`.
 
@@ -126,7 +133,7 @@ done
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all nine in
 `KeyCache.cfg`, all fifteen in `BatchWaiters.cfg`, all four in
-`WakerDrop.cfg`, all seven in `ChunkedDispatch.cfg`, all seven in `LoadManyFuture.cfg`, all seven in
+`WakerDrop.cfg`, all seven in `ChunkedDispatch.cfg`, all nine in `LoadManyFuture.cfg`, all seven in
 `WaveDispatch.cfg`, all eight in `PendingQueue.cfg`, and all sixteen in `RunDriver.cfg` must appear). Any
 other name in the list is a bug in the code or in the model; drop the `grep` to
 see its trace. Specs whose `.cfg` has a `PROPERTIES` section (for example
@@ -223,11 +230,12 @@ see its trace. Specs whose `.cfg` has a `PROPERTIES` section (for example
   1,211 distinct states, depth 13), abstracting `CHUNK_GROUP_SIZE = 4`. It does
   not model panics inside user `Hash`/`Eq`/`Clone` during `scatter_chunk_group_into`
   or `extract_batch_values`.
-- `LoadManyFuture.tla`: 2 keys (47 distinct states, depth 6), abstracting the
-  specific single-batch vs multi-batch storage variants into a single `Pending`
-  state with `pendingLen \in 0..2` and `hasWaiter`; waiter registration details
-  (including `Waker::clone` panics during `Waiter::park`) are covered by
-  `BatchWaiters.tla`.
+- `LoadManyFuture.tla`: 2 keys (80 distinct states, depth 8), abstracting the
+  `Pending` variants into `single` and `multi` storage. One `hasWaiter` flag
+  stands for every waiter the future holds; waiter registration details
+  (including `Waker::clone` panics while a single-batch future parks in place)
+  are covered by `BatchWaiters.tla`. Batch readiness is a free choice, so
+  wakeups are not modeled.
 - `WaveDispatch.tla`: abstracts `INLINE_JOIN_CAP = 4` to spill at `MaxWaves`
   (`MaxWaves = 3`, `MaxEmptyStalls = 1`, `MaxChainedKeys = 2`,
   `MaxLoopSteps = 4`: 871 distinct states, depth 27; also checked at
