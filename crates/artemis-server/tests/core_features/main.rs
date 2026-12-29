@@ -17,5 +17,6 @@ mod registration;
 mod request_scope_states;
 mod scalars_directives;
 mod sdl_export_and_default_sdl;
+mod sdl_index_states;
 mod verification;
 mod wire_schema;

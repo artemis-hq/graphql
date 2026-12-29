@@ -15,7 +15,7 @@ use crate::diagnostics::{Diagnostic, DiagnosticCode, hint};
 use crate::error::RegisteredMapper;
 use crate::lifecycle::{Federation, Stage};
 use crate::loaders::{LoaderFactory, LoaderKey};
-use crate::sdl::{FnvBuildHasher, Kind, SchemaIndex};
+use crate::sdl::{FnvBuildHasher, Kind, ResolvedRoot, SchemaIndex};
 
 use super::wire::{StaticWiringState, WiredCoverage};
 use super::{
@@ -840,16 +840,16 @@ impl<'a> Verifier<'a> {
         }
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn resolve_target<'t>(&mut self, target: &'t Target, field: &str) -> Option<&'t str>
     where
         'a: 't,
     {
         match target {
             Target::Type(t) => Some(t),
-            Target::Root(op) => {
-                if let Some(t) = self.index.root(*op) {
-                    Some(t)
-                } else {
+            Target::Root(op) => match self.index.resolve_root(*op) {
+                ResolvedRoot::Valid(t) => Some(t),
+                ResolvedRoot::Unset => {
                     if self.known {
                         self.diags.push(
                             Diagnostic::new(
@@ -861,7 +861,39 @@ impl<'a> Verifier<'a> {
                     }
                     None
                 }
-            }
+                ResolvedRoot::Missing(name) => {
+                    if self.known {
+                        self.diags.push(
+                            Diagnostic::new(
+                                DiagnosticCode::UnknownType,
+                                format!(
+                                    "the schema's {} root type \"{name}\" is not defined.{}",
+                                    op.as_str(),
+                                    hint(name, self.index.object_type_names()),
+                                ),
+                            )
+                            .at(format!("{name}.{field}")),
+                        );
+                    }
+                    None
+                }
+                ResolvedRoot::NotObject { name, kind } => {
+                    if self.known {
+                        self.diags.push(
+                            Diagnostic::new(
+                                DiagnosticCode::NotAnObjectType,
+                                format!(
+                                    "\"{name}\" is {}; {} root type must be an object type",
+                                    kind.describe(),
+                                    op.as_str(),
+                                ),
+                            )
+                            .at(format!("{name}.{field}")),
+                        );
+                    }
+                    None
+                }
+            },
         }
     }
 
@@ -985,18 +1017,32 @@ impl<'a> Verifier<'a> {
 
     /// `true` if `type_name` is the subscription root (where subscribe
     /// resolvers belong).
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn check_subscription_root(&mut self, type_name: &str, field: &str) -> bool {
-        if !self.known || self.index.root(OperationType::Subscription) == Some(type_name) {
+        if !self.known {
             return true;
         }
-        let message = match self.index.root(OperationType::Subscription) {
-            Some(root) => format!(
+        let message = match self.index.resolve_root(OperationType::Subscription) {
+            ResolvedRoot::Valid(root) if root == type_name => return true,
+            ResolvedRoot::Valid(root) => format!(
                 "subscribe resolvers are registered on root subscription fields (type \
                  \"{root}\"); this field is not one (register a field resolver instead)"
             ),
-            None => "subscribe resolvers are registered on root subscription fields, and the \
-                     schema has no subscription root type (register a field resolver instead)"
+            ResolvedRoot::Unset => "subscribe resolvers are registered on root subscription \
+                 fields, and the schema has no subscription root type (register a field resolver \
+                 instead)"
                 .to_owned(),
+            ResolvedRoot::Missing(root) => format!(
+                "subscribe resolvers are registered on root subscription fields, and the schema's \
+                 subscription root type \"{root}\" is not defined (register a field resolver \
+                 instead)"
+            ),
+            ResolvedRoot::NotObject { name, kind } => format!(
+                "subscribe resolvers are registered on root subscription fields, and the schema's \
+                 subscription root type \"{name}\" is {} rather than an object type (register a \
+                 field resolver instead)",
+                kind.describe()
+            ),
         };
         self.diags.push(
             Diagnostic::new(DiagnosticCode::NotASubscriptionField, message)
