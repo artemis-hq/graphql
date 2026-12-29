@@ -10,7 +10,7 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use artemis_core::cache_control::record_entity_cache_hint;
+use artemis_core::cache_control::record_entity_cache_hint_for;
 use artemis_core::{
     BoxFuture, CacheHint, FieldError, FieldResolver, LocalContext, LocalContextTree, OrderedMap,
     PathSegment, RequestData, ResolveContext, ResolveFuture, ResolvedListBuilder, ResolvedValue,
@@ -203,7 +203,13 @@ impl<'a> EntityContext<'a> {
             .as_ref()
             .unwrap_or(&self.field_node.name)
             .as_str();
-        record_entity_cache_hint(self.data, response_name, self.type_name, hint);
+        record_entity_cache_hint_for(
+            self.data,
+            self.response_headers,
+            response_name,
+            self.type_name,
+            hint,
+        );
     }
 
     /// Look up request-scoped data by type.

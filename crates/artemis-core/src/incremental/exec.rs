@@ -954,6 +954,11 @@ impl<'a> Unit<'a> {
     }
 
     fn with_kind(op: &'a OpCtx<'a>, is_followup: bool) -> Self {
+        let execution_id = if op.execute_instrumentations.is_empty() && !op.has_field_hooks {
+            ExecutionId::NONE
+        } else {
+            ExecutionId::next()
+        };
         Self {
             op,
             ctx: ExecCtx {
@@ -973,13 +978,9 @@ impl<'a> Unit<'a> {
                 has_field_hooks: op.has_field_hooks,
                 has_field_callbacks: op.has_field_callbacks,
                 has_field_wrappers: op.has_field_wrappers,
-                execution_id: if op.execute_instrumentations.is_empty() && !op.has_field_hooks {
-                    ExecutionId::NONE
-                } else {
-                    ExecutionId::next()
-                },
+                execution_id,
                 errors: ErrorSink::new(op.source),
-                response_headers: crate::ResponseHeaderSink::new(),
+                response_headers: crate::ResponseHeaderSink::with_execution_id(execution_id),
                 cancellation: op.data.get::<Cancellation>(),
             },
             records: Mutex::new(Vec::new()),
