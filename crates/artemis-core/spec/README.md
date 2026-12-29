@@ -733,6 +733,43 @@ This directory holds TLA+ specifications for the explicit state machines in
   with `MaxItems = 2`, `MaxRepolls = 1` (also checked at `MaxItems = 3`: 327
   distinct states, depth 6), all 15 probes reached. Regression tests live in
   `incremental::list_stream::tests`.
+- [`ObjectFieldStaging.tla`](ObjectFieldStaging.tla) models object field
+  staging, detached-field ownership, `ObjectResult`/`ResultSlot` non-null
+  bubbling, and the hybrid Phase-1 -> Phase-2 handoff (`FieldStep`,
+  `BubbleState`, `ObjectEntries`, `PendingFieldsPhase`, `PendingFieldsEvent`,
+  `PendingFieldsAction`, `pending_fields_transition`, `PendingObjectFields`,
+  `HybridQueuePhase`, `HybridQueueEvent`, `HybridQueueAction`,
+  `hybrid_queue_transition`, `HybridCustomQueue`, `HybridExecPhase`,
+  `HybridExecEvent`, `HybridExecAction`, `hybrid_exec_transition`,
+  `HybridPhase1`, `Phase1Errors`, `HybridStep`, `PendingListDetached`,
+  `fill_pending_slots`, `finalize_pending_futures`, and
+  `finalize_pending_object_results` in `src/executor/fields.rs`, reusing
+  `ObjectResult` / `ResultSlot` from `src/executor/wrapped.rs` and feeding
+  `finish_detached_item_object` / `PureDetachedFuture` in
+  `src/executor/complete.rs` and `complete_stream_items_inner` /
+  `delegate_field_step` in `src/executor/stream_items.rs`).
+  `PendingFieldsTransition` (8 pairs), `HybridQueueTransition` (30 pairs), and
+  `HybridExecTransition` (35 pairs) are pinned row-for-row by
+  `executor::fields::staging_state_tests`. Embedding `PendingDetachedField`
+  directly on `FieldStep::PendingDetached`, `PendingObjectFields::OneDetached`,
+  and `HybridCustomQueue::{One, ManyWithDetached}` eliminates all out-of-band
+  `Option<PendingDetachedField>` slots and `.expect()` unwraps with zero extra
+  heap allocations; `ObjectResult::{Building, Bubbled}` +
+  `ObjectEntries::{Building, Bubbled}` + `ResultSlot::{Active, Discarded}`
+  remove `DISCARDED_SLOT = usize::MAX` from the codebase; `Phase1Errors` flushes
+  undrained errors via `Drop` on early exit, cancellation, or unwind; and all
+  hybrid Phase-2 loops check `ctx.is_cancelled()`. It checks transition validity
+  (`NoInvalidTransition`), absence of Phase-2 work after cancellation
+  (`NoPhase2WorkWhenCancelled`), zero lost Phase-1 errors across completion,
+  cancellation, and unwind (`NoLostPhase1Errors`), `ResultSlot::Discarded`
+  alignment without OOB writes (`DiscardedOnlyWhenBubbled`), zero map pushes
+  after bubbling (`NoMapPushAfterBubble`), structural phase/payload alignment
+  (`PendingPhaseMatchesCount`, `QueuePhaseMatchesPayload`), and complete
+  Phase-1 queue/error draining after Phase 2 (`QueueDrainedAfterPhase2`). 561
+  distinct states (depth 9) with `MaxFields = 2` (also checked at
+  `MaxFields = 3`: 1,170 distinct states, depth 11), all 12 probes reached.
+  Regression tests live in `executor::fields::staging_state_tests` and
+  `tests/regressions/object_field_staging.rs`.
 
 Historical pre-refactor models are preserved in git history.
 
@@ -956,6 +993,18 @@ code or in the model.
   `collect_with_cancellation`, or `CollectListStream::resolve` in
   `src/incremental/list_stream.rs` change (rerun `CollectListStream.tla` and
   `incremental::list_stream::tests`).
+- `FieldStep`, `BubbleState`, `ObjectEntries`, `PendingFieldsPhase`,
+  `PendingFieldsEvent`, `PendingFieldsAction`, `pending_fields_transition`,
+  `PendingObjectFields`, `HybridQueuePhase`, `HybridQueueEvent`,
+  `HybridQueueAction`, `hybrid_queue_transition`, `HybridCustomQueue`,
+  `HybridExecPhase`, `HybridExecEvent`, `HybridExecAction`,
+  `hybrid_exec_transition`, `HybridPhase1`, `Phase1Errors`, `HybridStep`,
+  `PendingListDetached`, `fill_pending_slots`, `finalize_pending_futures`, or
+  `finalize_pending_object_results` in `src/executor/fields.rs`, `ObjectResult`
+  / `ResultSlot` in `src/executor/wrapped.rs`, or `finish_detached_item_object`
+  in `src/executor/complete.rs` change (rerun `ObjectFieldStaging.tla`,
+  `executor::fields::staging_state_tests`, and
+  `tests/regressions/object_field_staging.rs`).
 
 ## What they do not cover
 
@@ -1156,3 +1205,14 @@ code or in the model.
   waker propagation across async setup and multi-pending polls, and nested
   `execute` cancellation without an enclosing `TimeoutFuture` are covered by
   `incremental::list_stream::tests`.
+- `ObjectFieldStaging.tla` bounds object fields to `MaxFields = 2` (561
+  distinct states, depth 9; also checked at `MaxFields = 3`: 1,170 distinct
+  states, depth 11) and abstracts all four hybrid parent representations
+  (owned `Value::Object`, uniquely-owned `SharedSlice`, shared `SharedSlice`,
+  and `Value::Typed`) into one `hybrid_owned` site while delegating list-item
+  Stage 1 / Stage 2 batching to `DetachedListWork.tla` and `JoinAll` /
+  `DataLoader` wave scheduling to `DispatchDriver.tla`. Parent representation
+  parity, stack-size bounds, `Phase1Errors::Drop` ordering, and cooperative
+  cancellation under real `TimeoutFuture` are covered by
+  `executor::fields::staging_state_tests` and
+  `tests/regressions/object_field_staging.rs`.

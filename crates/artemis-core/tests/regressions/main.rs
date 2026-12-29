@@ -4,5 +4,6 @@
 mod common;
 
 mod implicit_states;
+mod object_field_staging;
 mod review_regressions;
 mod shape_differential;

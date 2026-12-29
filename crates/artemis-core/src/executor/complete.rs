@@ -24,13 +24,12 @@ use super::path::{
     ActivePathBuf, ExecCtx, ExecPath, FieldNodes, FieldOutcome, InstStates, NullBubble, PathNode,
     StepResult, ValueInput, any_collected_field_wrapped_for_list,
 };
-use super::wrapped::{WrappedListMeta, execute_list_objects_wrapped};
+use super::wrapped::{ObjectResult, ResultSlot, WrappedListMeta, execute_list_objects_wrapped};
 use crate::coerce::{serialize_leaf_value, serialize_leaf_value_owned};
 use crate::dispatch::JoinAll;
 use crate::error::{GraphQLError, PathSegment};
 use crate::instrumentation::FieldInstrumentationContext;
 use crate::local_context::{LocalContext, LocalContextTree, ResolvedValue};
-use crate::map::OrderedMap;
 use crate::resolver::{BoxFuture, SavedPath};
 use crate::types::{FieldDef, ObjectType, TypeDef, TypeRef};
 use crate::value::Value;
@@ -1242,22 +1241,15 @@ fn complete_owned_hybrid_object_list<'a>(
                 }
             }
             HybridStep::OneDetached {
-                result_map,
-                bubbled: item_bubbled,
-                slot_idx,
+                object,
+                slot,
                 pending,
             } => {
                 if detached_futs.is_empty() && len > 1 {
                     detached_futs.reserve(len - idx);
                     detached_meta.reserve(len - idx);
                 }
-                let (fut, meta_entry) = PendingListDetached::from_parts(
-                    idx,
-                    result_map,
-                    item_bubbled,
-                    slot_idx,
-                    pending,
-                );
+                let (fut, meta_entry) = PendingListDetached::from_parts(idx, object, slot, pending);
                 detached_futs.push(DetachedFutSlot::Stage1(fut));
                 detached_meta.push(meta_entry);
             }
@@ -2038,22 +2030,16 @@ fn complete_borrowed_object_list<'a>(
                     out.push(Value::Null);
                 }
                 HybridStep::OneDetached {
-                    result_map,
-                    bubbled: item_bubbled,
-                    slot_idx,
+                    object,
+                    slot,
                     pending,
                 } => {
                     if detached_futs.is_empty() && len > 1 {
                         detached_futs.reserve(len - idx);
                         detached_meta.reserve(len - idx);
                     }
-                    let (fut, meta_entry) = PendingListDetached::from_parts(
-                        out.len(),
-                        result_map,
-                        item_bubbled,
-                        slot_idx,
-                        pending,
-                    );
+                    let (fut, meta_entry) =
+                        PendingListDetached::from_parts(out.len(), object, slot, pending);
                     out.push(Value::Null);
                     detached_futs.push(DetachedFutSlot::Stage1(fut));
                     detached_meta.push(meta_entry);
@@ -2132,27 +2118,20 @@ fn complete_borrowed_object_list<'a>(
     )
 }
 
-/// Apply a resolved detached field outcome to its parent item object, guarding
-/// `DISCARDED_SLOT` via `item_bubbled`.
+/// Apply a resolved detached field outcome to its parent item object.
+///
+/// [`ObjectResult::Bubbled`] and [`ResultSlot::Discarded`] make out-of-bounds
+/// sentinel indexing unrepresentable.
 #[inline]
 pub(super) fn finish_detached_item_object(
-    mut result_map: OrderedMap<String, Value>,
-    item_bubbled: bool,
-    slot_idx: usize,
+    mut object: ObjectResult,
+    slot: ResultSlot,
     outcome: Result<Value, NullBubble>,
 ) -> Result<Value, NullBubble> {
     match outcome {
         Ok(val) => {
-            if item_bubbled {
-                Err(NullBubble)
-            } else {
-                debug_assert!(
-                    slot_idx < result_map.len(),
-                    "detached item slot_idx out of range"
-                );
-                result_map.set_value_at(slot_idx, val);
-                Ok(Value::Object(result_map))
-            }
+            object.set_slot(slot, val);
+            object.into_object_result()
         }
         Err(NullBubble) => Err(NullBubble),
     }
@@ -2246,7 +2225,7 @@ pub(super) async fn run_single_detached_item<'a>(
         }
     };
 
-    finish_detached_item_object(meta.result_map, meta.bubbled, meta.slot_idx, outcome)
+    finish_detached_item_object(meta.object, meta.slot, outcome)
 }
 
 /// Explicit future state for [`PureDetachedFuture`].
@@ -2351,12 +2330,10 @@ where
                                     let (_next, action) = detached_stage_transition(phase, ev);
                                     match action {
                                         DetachedStageAction::FinalizeOk => {
-                                            let result_map =
-                                                std::mem::take(&mut item_meta.result_map);
+                                            let object = item_meta.take_object();
                                             let item_res = finish_detached_item_object(
-                                                result_map,
-                                                item_meta.bubbled,
-                                                item_meta.slot_idx,
+                                                object,
+                                                item_meta.slot,
                                                 outcome,
                                             );
                                             on_item(item_meta.list_idx, item_res);
@@ -2409,12 +2386,10 @@ where
                                                 detached_stage_transition(child_phase, done_ev);
                                             match action {
                                                 DetachedStageAction::FinalizeOk => {
-                                                    let result_map =
-                                                        std::mem::take(&mut item_meta.result_map);
+                                                    let object = item_meta.take_object();
                                                     let item_res = finish_detached_item_object(
-                                                        result_map,
-                                                        item_meta.bubbled,
-                                                        item_meta.slot_idx,
+                                                        object,
+                                                        item_meta.slot,
                                                         outcome,
                                                     );
                                                     on_item(item_meta.list_idx, item_res);
@@ -2457,11 +2432,10 @@ where
                             );
                             match action {
                                 DetachedStageAction::FinalizeOk => {
-                                    let result_map = std::mem::take(&mut item_meta.result_map);
+                                    let object = item_meta.take_object();
                                     let item_res = finish_detached_item_object(
-                                        result_map,
-                                        item_meta.bubbled,
-                                        item_meta.slot_idx,
+                                        object,
+                                        item_meta.slot,
                                         outcome,
                                     );
                                     on_item(item_meta.list_idx, item_res);
@@ -2736,8 +2710,8 @@ mod tests {
         DetachedWorkShape, detached_dispatch_strategy, detached_stage_transition,
         finish_detached_item_object,
     };
-    use crate::executor::fields::DISCARDED_SLOT;
     use crate::executor::path::NullBubble;
+    use crate::executor::wrapped::{ObjectResult, ResultSlot};
     use crate::map::OrderedMap;
     use crate::value::Value;
 
@@ -2843,15 +2817,27 @@ mod tests {
         assert_eq!(checked, 25);
     }
 
-    /// Confirms `finish_detached_item_object` never indexes `DISCARDED_SLOT`
-    /// when `item_bubbled == true`.
+    /// Confirms `finish_detached_item_object` safely handles `ObjectResult::Bubbled`
+    /// and `ResultSlot::Discarded` without any sentinel indexing.
     #[test]
     fn finish_detached_item_object_guards_discarded_slot() {
-        let mut map = OrderedMap::new();
-        map.insert("id".to_owned(), Value::from("1"));
         assert!(matches!(
-            finish_detached_item_object(map, true, DISCARDED_SLOT, Ok(Value::from("ok"))),
+            finish_detached_item_object(
+                ObjectResult::Bubbled,
+                ResultSlot::Discarded,
+                Ok(Value::from("ok")),
+            ),
             Err(NullBubble)
         ));
+        let mut map = OrderedMap::new();
+        map.insert("id".to_owned(), Value::from("1"));
+        let Ok(res) = finish_detached_item_object(
+            ObjectResult::Building(map),
+            ResultSlot::Discarded,
+            Ok(Value::from("ignored")),
+        ) else {
+            panic!("Building with Discarded slot must ignore write without OOB");
+        };
+        assert_eq!(res.to_json_string(), r#"{"id":"1"}"#);
     }
 }

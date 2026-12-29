@@ -107,10 +107,10 @@ impl DynFieldBase for WrappedFieldBase<'_> {
     }
 }
 
-/// Explicit slot target for a pending wrapped field, replacing the
+/// Explicit slot target for a pending object field, replacing the
 /// `DISCARDED_SLOT = usize::MAX` sentinel.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ResultSlot {
+pub(super) enum ResultSlot {
     /// Reserved slot index inside the owning object's `OrderedMap`.
     Active(usize),
     /// Owning object already bubbled a non-null error; ignore any value
@@ -128,30 +128,35 @@ enum ListFieldPath {
     TailFlat(usize),
 }
 
-/// Explicit object accumulator for wrapped execution: once any non-null field
-/// bubbles, transitions monotonically to `Bubbled` (dropping the map
-/// immediately) and every subsequent slot reservation yields
+/// Explicit object accumulator for parallel, hybrid, and wrapped execution:
+/// once any non-null field bubbles, transitions monotonically to `Bubbled`
+/// (dropping the map immediately) and every subsequent slot reservation yields
 /// [`ResultSlot::Discarded`].
-enum ObjectResult {
+pub(super) enum ObjectResult {
     Building(OrderedMap<String, Value>),
     Bubbled,
 }
 
 impl ObjectResult {
     #[inline]
-    fn with_capacity(cap: usize) -> Self {
+    pub(super) fn with_capacity(cap: usize) -> Self {
         Self::Building(OrderedMap::with_capacity(cap))
     }
 
     #[inline]
-    fn push_value(&mut self, name: &str, val: Value) {
+    pub(super) const fn is_bubbled(&self) -> bool {
+        matches!(self, Self::Bubbled)
+    }
+
+    #[inline]
+    pub(super) fn push_value(&mut self, name: &str, val: Value) {
         if let Self::Building(map) = self {
             map.push_unique(name.to_owned(), val);
         }
     }
 
     #[inline]
-    fn reserve_slot(&mut self, name: &str) -> ResultSlot {
+    pub(super) fn reserve_slot(&mut self, name: &str) -> ResultSlot {
         match self {
             Self::Building(map) => {
                 let s = map.len();
@@ -162,20 +167,30 @@ impl ObjectResult {
         }
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     #[inline]
-    fn set_slot(&mut self, slot: ResultSlot, val: Value) {
-        if let (Self::Building(map), ResultSlot::Active(slot_idx)) = (self, slot) {
-            map.set_value_at(slot_idx, val);
+    pub(super) fn set_slot(&mut self, slot: ResultSlot, val: Value) {
+        match self {
+            Self::Building(map) => match slot {
+                ResultSlot::Active(slot_idx) => {
+                    debug_assert!(slot_idx < map.len(), "pending slot out of range");
+                    map.set_value_at(slot_idx, val);
+                }
+                ResultSlot::Discarded => {}
+            },
+            Self::Bubbled => match slot {
+                ResultSlot::Active(_) | ResultSlot::Discarded => {}
+            },
         }
     }
 
     #[inline]
-    fn bubble(&mut self) {
+    pub(super) fn bubble(&mut self) {
         *self = Self::Bubbled;
     }
 
     #[inline]
-    fn into_object_result(self) -> Result<Value, NullBubble> {
+    pub(super) fn into_object_result(self) -> Result<Value, NullBubble> {
         match self {
             Self::Building(map) => Ok(Value::Object(map)),
             Self::Bubbled => Err(NullBubble),
