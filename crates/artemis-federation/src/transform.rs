@@ -368,22 +368,79 @@ fn transform_documents(
         )
     };
 
-    // Promote orphan extensions in place without reallocating `definitions`.
+    // Handle orphan extensions:
+    // - For `Object` and `Interface` extensions, synthesize an empty base
+    //   `TypeDefinition` right before the first extension and keep every
+    //   `extend type` / `extend interface` as a `TypeExtension`. That preserves
+    //   extension-scoped directive provenance so directives on the first
+    //   `extend type` block never leak onto sibling `extend type` blocks.
+    // - For other kinds (`Scalar`, `Union`, `Enum`, `InputObject`), promote
+    //   the first extension in place as before (for example so `extend input`
+    //   carrying `@oneOf` becomes a valid base definition).
+    let mut empty_shells: Vec<(usize, ast::Definition)> = Vec::new();
     for idx in promote_indices {
-        let placeholder = ast::Definition::SchemaExtension(ast::SchemaExtension {
-            directives: Vec::new(),
-            root_operation_types: Vec::new(),
-            span: ast::Span::new(0, 0),
-        });
-        let prev = std::mem::replace(&mut definitions[idx], placeholder);
-        let ast::Definition::TypeExtension(ext) = prev else {
-            unreachable!("promote_indices only records TypeExtension indices");
-        };
-        definitions[idx] = ast::Definition::Type(promote_extension(ext));
+        match &definitions[idx] {
+            ast::Definition::TypeExtension(ast::TypeExtension::Object(e)) => {
+                empty_shells.push((
+                    idx,
+                    ast::Definition::Type(ast::TypeDefinition::Object(ast::ObjectTypeDefinition {
+                        description: None,
+                        name: e.name.clone(),
+                        interfaces: Vec::new(),
+                        directives: Vec::new(),
+                        fields: Vec::new(),
+                        span: e.span,
+                    })),
+                ));
+            }
+            ast::Definition::TypeExtension(ast::TypeExtension::Interface(e)) => {
+                empty_shells.push((
+                    idx,
+                    ast::Definition::Type(ast::TypeDefinition::Interface(
+                        ast::InterfaceTypeDefinition {
+                            description: None,
+                            name: e.name.clone(),
+                            interfaces: Vec::new(),
+                            directives: Vec::new(),
+                            fields: Vec::new(),
+                            span: e.span,
+                        },
+                    )),
+                ));
+            }
+            _ => {
+                let placeholder = ast::Definition::SchemaExtension(ast::SchemaExtension {
+                    directives: Vec::new(),
+                    root_operation_types: Vec::new(),
+                    span: ast::Span::new(0, 0),
+                });
+                let prev = std::mem::replace(&mut definitions[idx], placeholder);
+                let ast::Definition::TypeExtension(ext) = prev else {
+                    unreachable!("promote_indices only records TypeExtension indices");
+                };
+                definitions[idx] = ast::Definition::Type(promote_extension(ext));
+            }
+        }
     }
 
     let subgraph_def_count = if metadata.has_entity_union() { 4 } else { 3 };
-    definitions.reserve(spec_def_count + subgraph_def_count);
+    if empty_shells.is_empty() {
+        definitions.reserve(spec_def_count + subgraph_def_count);
+    } else {
+        let mut expanded = Vec::with_capacity(
+            definitions.len() + empty_shells.len() + spec_def_count + subgraph_def_count,
+        );
+        let mut shells = empty_shells.into_iter().peekable();
+        for (idx, def) in definitions.into_iter().enumerate() {
+            if let Some(&(shell_idx, _)) = shells.peek()
+                && shell_idx == idx
+            {
+                expanded.push(shells.next().expect("peeked shell").1);
+            }
+            expanded.push(def);
+        }
+        definitions = expanded;
+    }
     metadata
         .spec
         .push_definitions_ast(&mut definitions, &existing_defs);

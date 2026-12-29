@@ -1518,3 +1518,310 @@ fn server_default_type_resolver_impl_and_duplicates() {
         ]
     );
 }
+
+#[test]
+fn ignore_tag_scopes_extend_type_directives_to_extension_fields() {
+    // Concrete reproduction: `extend type Query @tag(name: "internal") { ... }`
+    // must only ignore fields in that extension, not base `Query` fields or
+    // fields from sibling untagged `extend type Query` blocks.
+    let sdl = r#"
+        directive @tag(name: String!) repeatable on OBJECT | FIELD_DEFINITION
+
+        type Query {
+            publicField: String
+        }
+
+        extend type Query {
+            publicSearch(q: String!): [String!]!
+        }
+
+        extend type Query @tag(name: "internal") {
+            adminField: String
+        }
+    "#;
+
+    let req = Requirements::default().ignore_tag("internal");
+
+    // Unwired: public fields still fail build; adminField is ignored.
+    let err = build_err(Server::builder().sdl(sdl).requirements(req.clone()));
+    assert_eq!(
+        problems(&err),
+        [
+            (C::MissingResolver, Some("Query.publicField".to_owned())),
+            (C::MissingResolver, Some("Query.publicSearch".to_owned())),
+        ]
+    );
+
+    // Wiring only the public fields passes build while adminField stays ignored.
+    let server = Server::builder()
+        .sdl(sdl)
+        .requirements(req)
+        .query("publicField", |_| Ok("home"))
+        .query("publicSearch", |_| Ok(vec!["hit"]))
+        .build()
+        .expect("wiring public fields satisfies ignore_tag(\"internal\")");
+    assert_eq!(
+        data(
+            &server,
+            Request::new(r#"{ publicField publicSearch(q: "x") }"#)
+        ),
+        r#"{"publicField":"home","publicSearch":["hit"]}"#
+    );
+
+    // SDL printing must not duplicate `@tag` onto `adminField`.
+    let printed = server.schema().to_sdl();
+    assert!(
+        !printed.contains("adminField: String @tag"),
+        "sdl_print must not duplicate extension @tag onto fields:\n{printed}"
+    );
+}
+
+#[test]
+fn ignore_tag_scopes_orphan_federation_extend_type_query_in_either_order() {
+    // Federation v2 SDL with ONLY `extend type Query` blocks (no base `type Query`).
+    // Both orderings (untagged first, and tagged first) must ignore only `adminB`
+    // and still require `publicA`, while leaving `_service { sdl }` untouched.
+    let untagged_first = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@tag"])
+
+        extend type Query {
+            publicA: String
+        }
+
+        extend type Query @tag(name: "internal") {
+            adminB: String
+        }
+    "#;
+    let tagged_first = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@tag"])
+
+        extend type Query @tag(name: "internal") {
+            adminB: String
+        }
+
+        extend type Query {
+            publicA: String
+        }
+    "#;
+
+    let req = Requirements::default().ignore_tag("internal");
+    for (label, sdl) in [
+        ("untagged_first", untagged_first),
+        ("tagged_first", tagged_first),
+    ] {
+        let err = build_err(Server::builder().sdl(sdl).requirements(req.clone()));
+        assert_eq!(
+            problems(&err),
+            [(C::MissingResolver, Some("Query.publicA".to_owned()))],
+            "{label}: Query.publicA must still require a resolver"
+        );
+
+        let server = Server::builder()
+            .sdl(sdl)
+            .requirements(req.clone())
+            .query("publicA", |_| Ok("ok"))
+            .build()
+            .unwrap_or_else(|e| panic!("{label}: build failed: {e}"));
+
+        // `_service { sdl }` must preserve the original user SDL without
+        // duplicating `@tag` onto individual fields.
+        let service_sdl = data(&server, Request::new("{ _service { sdl } }"));
+        assert!(
+            !service_sdl.contains("adminB: String @tag"),
+            "{label}: _service sdl must not duplicate @tag on field: {service_sdl}"
+        );
+        assert!(
+            service_sdl.contains(r#"extend type Query @tag(name: \"internal\")"#),
+            "{label}: _service sdl should keep original extension: {service_sdl}"
+        );
+        let printed = server.schema().to_sdl();
+        assert!(
+            !printed.contains("adminB: String @tag"),
+            "{label}: to_sdl must not duplicate @tag on field:\n{printed}"
+        );
+    }
+}
+
+#[test]
+fn ignore_tag_on_base_type_covers_extensions_and_shared_objects_stay_scoped() {
+    let sdl = r#"
+        directive @tag(name: String!) repeatable on OBJECT | FIELD_DEFINITION
+
+        type Query {
+            internalObj: InternalObj
+            product: Product
+        }
+
+        type Subscription {
+            publicEvents: String
+        }
+        extend type Subscription @tag(name: "internal") {
+            adminEvents: String
+        }
+
+        type InternalObj @tag(name: "internal") {
+            a(x: Int): String
+        }
+        extend type InternalObj {
+            b(x: Int): String
+        }
+
+        type Product {
+            publicArg(x: Int): String
+        }
+        extend type Product @tag(name: "internal") {
+            adminArg(x: Int): String
+        }
+    "#;
+
+    let req = Requirements::default().ignore_tag("internal");
+    let err = build_err(
+        Server::builder()
+            .sdl(sdl)
+            .requirements(req.clone())
+            .query("internalObj", |_| Ok(Value::Null))
+            .query("product", |_| Ok(Value::Null)),
+    );
+    assert_eq!(
+        problems(&err),
+        [
+            (
+                C::MissingSubscribeResolver,
+                Some("Subscription.publicEvents".to_owned()),
+            ),
+            (C::MissingResolver, Some("Product.publicArg".to_owned())),
+        ]
+    );
+
+    // Wiring only the non-ignored fields succeeds.
+    Server::builder()
+        .sdl(sdl)
+        .requirements(req)
+        .query("internalObj", |_| Ok(Value::Null))
+        .query("product", |_| Ok(Value::Null))
+        .subscription("publicEvents", |_| {
+            Ok(artemis_server::stream::iter(std::iter::empty::<String>()))
+        })
+        .resolver("Product", "publicArg", |_| Ok("ok"))
+        .build()
+        .expect("InternalObj.a, InternalObj.b, Product.adminArg, and Subscription.adminEvents are ignored");
+}
+
+#[test]
+fn ignore_tag_recognizes_aliased_federation_tag_on_extend_type() {
+    let sdl = r#"
+        extend schema @link(
+            url: "https://specs.apollo.dev/federation/v2.8",
+            import: [{ name: "@tag", as: "@fedTag" }]
+        )
+
+        extend type Query @fedTag(name: "internal") {
+            adminField: String
+        }
+
+        extend type Query {
+            publicField: String
+        }
+    "#;
+
+    let req = Requirements::default().ignore_tag("internal");
+    let err = build_err(Server::builder().sdl(sdl).requirements(req.clone()));
+    assert_eq!(
+        problems(&err),
+        [(C::MissingResolver, Some("Query.publicField".to_owned()))]
+    );
+
+    let server = Server::builder()
+        .sdl(sdl)
+        .requirements(req)
+        .query("publicField", |_| Ok("public"))
+        .build()
+        .expect("aliased @fedTag on extend type Query ignores only adminField");
+    assert_eq!(
+        data(&server, Request::new("{ publicField }")),
+        r#"{"publicField":"public"}"#
+    );
+}
+
+#[test]
+fn ignore_tag_entity_scoping_with_extensions_and_keys() {
+    let sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key", "@tag"])
+
+        type Query {
+            ping: Boolean
+        }
+
+        # Base entity extended by an internal field-bearing extension: entity
+        # still requires a resolver while the extension's field is ignored.
+        type Product @key(fields: "id") {
+            id: ID!
+            publicArg(x: Int): String
+        }
+        extend type Product @tag(name: "internal") {
+            adminArg(x: Int): String
+        }
+
+        # Orphan entity whose only resolvable @key is on a tagged extension:
+        # both the entity resolver and its extension field are ignored.
+        extend type SecretEntity @key(fields: "id") @tag(name: "internal") {
+            id: ID!
+            secretArg(x: Int): String
+        }
+
+        # Orphan entity with a public @key extension and a sibling tagged
+        # extension: entity still requires a resolver; tagged field is ignored.
+        extend type SharedEntity @key(fields: "id") {
+            id: ID!
+        }
+        extend type SharedEntity @tag(name: "internal") {
+            internalArg(x: Int): String
+        }
+
+        # Dual-key entity with one untagged resolvable @key and one tagged @key:
+        # still requires an entity resolver because an untagged resolvable @key remains.
+        type DualKey @key(fields: "id") {
+            id: ID!
+        }
+        extend type DualKey @key(fields: "sku") @tag(name: "internal") {
+            sku: ID!
+        }
+
+        # Entity whose base @key is resolvable: false and whose only resolvable
+        # @key lives on a tagged extension: ignored as an entity.
+        type OnlyTaggedResolvable @key(fields: "id", resolvable: false) {
+            id: ID!
+        }
+        extend type OnlyTaggedResolvable @key(fields: "sku") @tag(name: "internal") {
+            sku: ID!
+        }
+    "#;
+
+    let req = Requirements::default().ignore_tag("internal");
+    let err = build_err(
+        Server::builder()
+            .sdl(sdl)
+            .requirements(req.clone())
+            .query("ping", |_| Ok(true)),
+    );
+    assert_eq!(
+        problems(&err),
+        [
+            (C::MissingResolver, Some("Product.publicArg".to_owned())),
+            (C::MissingEntityResolver, Some("Product".to_owned())),
+            (C::MissingEntityResolver, Some("SharedEntity".to_owned())),
+            (C::MissingEntityResolver, Some("DualKey".to_owned())),
+        ]
+    );
+
+    Server::builder()
+        .sdl(sdl)
+        .requirements(req)
+        .query("ping", |_| Ok(true))
+        .resolver("Product", "publicArg", |_| Ok("ok"))
+        .entity_from_representation("Product")
+        .entity_from_representation("SharedEntity")
+        .entity_from_representation("DualKey")
+        .build()
+        .expect("wiring non-ignored entities and fields builds cleanly");
+}

@@ -132,7 +132,14 @@ impl Requirements {
     }
 
     /// Skip startup requirement checks for schema elements carrying
-    /// `@tag(name: tag)`.
+    /// `@tag(name: tag)` (including federated aliases such as `@federation__tag`).
+    ///
+    /// A `@tag` on a base type definition or a fieldless `extend type` applies
+    /// to the whole type; a `@tag` on a field-bearing `extend type ... { ... }`
+    /// is scoped to the fields (and `@key`s) declared in that extension block
+    /// rather than masking sibling extensions or base fields. An entity is
+    /// ignored when the type itself is tagged or when every resolvable `@key`
+    /// on it comes from a tagged block.
     #[must_use]
     pub fn ignore_tag(self, tag: impl Into<String>) -> FilteredRequirements {
         FilteredRequirements::from(self).ignore_tag(tag)
@@ -252,6 +259,13 @@ impl FilteredRequirements {
 
     /// Skip startup requirement checks for schema elements carrying
     /// `@tag(name: tag)` (including federated aliases such as `@federation__tag`).
+    ///
+    /// A `@tag` on a base type definition or a fieldless `extend type` applies
+    /// to the whole type; a `@tag` on a field-bearing `extend type ... { ... }`
+    /// is scoped to the fields (and `@key`s) declared in that extension block
+    /// rather than masking sibling extensions or base fields. An entity is
+    /// ignored when the type itself is tagged or when every resolvable `@key`
+    /// on it comes from a tagged block.
     #[must_use]
     pub fn ignore_tag(mut self, tag: impl Into<String>) -> Self {
         self.ignored_tags.push(tag.into());

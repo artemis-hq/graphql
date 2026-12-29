@@ -594,6 +594,67 @@ impl_directive_helpers!(InputValueDef, |s| s.directives);
 impl_directive_helpers!(DirectiveDef, |s| s.directives);
 impl_directive_helpers!(TypeDef, |s| s.directives());
 
+/// How a group of directives was applied to an [`ObjectType`] or
+/// [`InterfaceType`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DirectiveScope {
+    /// Applied on the base `type Name @...` or `interface Name @...`
+    /// definition.
+    Base,
+    /// Applied on a fieldless `extend type Name @...` or
+    /// `extend interface Name @...` extension (declaring no fields), so the
+    /// directive applies to the type as a whole.
+    TypeExtension,
+    /// Applied on a field-bearing `extend type Name @... { ... }` or
+    /// `extend interface Name @... { ... }` extension; its directives are
+    /// scoped to the fields (and co-declared directives such as `@key`) in
+    /// that extension block rather than leaking onto the base definition or
+    /// sibling extensions.
+    FieldExtension,
+}
+
+/// One contiguous range inside a type's `directives` `Vec` belonging to either
+/// the base definition or a single `extend type` / `extend interface` block.
+#[derive(Debug, Clone)]
+pub(crate) struct DirectiveBlock {
+    pub(crate) range: std::ops::Range<usize>,
+    pub(crate) scope: DirectiveScope,
+}
+
+/// Directive provenance for an [`ObjectType`] or [`InterfaceType`] that has
+/// at least one `extend type` / `extend interface` block carrying directives.
+#[derive(Debug, Clone)]
+pub(crate) struct TypeDirectiveProvenance {
+    /// Non-empty directive blocks in declaration order.
+    pub(crate) blocks: Vec<DirectiveBlock>,
+    /// Maps each field introduced by a directive-carrying, field-bearing
+    /// extension to its index in `blocks`.
+    pub(crate) field_blocks: OrderedMap<String, usize>,
+}
+
+enum DirectiveBlocksIter<'a> {
+    Single(Option<(DirectiveScope, &'a [AppliedDirective])>),
+    Provenance {
+        directives: &'a [AppliedDirective],
+        blocks: std::slice::Iter<'a, DirectiveBlock>,
+    },
+}
+
+impl<'a> Iterator for DirectiveBlocksIter<'a> {
+    type Item = (DirectiveScope, &'a [AppliedDirective]);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Single(slot) => slot.take(),
+            Self::Provenance { directives, blocks } => {
+                let block = blocks.next()?;
+                Some((block.scope, &directives[block.range.clone()]))
+            }
+        }
+    }
+}
+
 /// A validated, executable GraphQL schema.
 #[derive(Debug, Clone)]
 pub struct Schema {
@@ -617,6 +678,9 @@ pub struct Schema {
     pub(crate) implementations_interfaces: OrderedMap<String, Vec<String>>,
     /// Precomputed fast membership set for abstract types with > 12 possible types.
     pub(crate) possible_type_sets: OrderedMap<String, OrderedMap<String, ()>>,
+    /// Directive provenance for object and interface types extended by at least
+    /// one directive-carrying `extend type` / `extend interface` block.
+    pub(crate) type_directive_provenance: OrderedMap<String, TypeDirectiveProvenance>,
     /// Attached field & type resolvers.
     pub(crate) resolvers: ResolverRegistry,
     /// `true` when the schema declares the built-in `@defer` and `@stream`
@@ -850,6 +914,83 @@ impl Schema {
     #[inline]
     pub fn has_applied_directive(&self, name: &str) -> bool {
         self.applied_directive(name).is_some()
+    }
+
+    /// Return an iterator over the directive blocks applied to `type_name`,
+    /// grouped by their originating [`DirectiveScope`] in declaration order.
+    ///
+    /// - For a type with no directive-carrying `extend type` / `extend interface`
+    ///   blocks (or for non-object/non-interface types), this yields at most one
+    ///   [`DirectiveScope::Base`] block containing all of the type's directives.
+    /// - For an object or interface type extended with directive-carrying
+    ///   extensions, this yields separate blocks for the base definition, each
+    ///   fieldless extension ([`DirectiveScope::TypeExtension`]), and each
+    ///   field-bearing extension ([`DirectiveScope::FieldExtension`]).
+    /// - Returns an empty iterator if `type_name` does not exist or carries no
+    ///   directives.
+    #[inline]
+    pub fn type_directive_blocks<'a>(
+        &'a self,
+        type_name: &str,
+    ) -> impl Iterator<Item = (DirectiveScope, &'a [AppliedDirective])> + use<'a> {
+        let Some(td) = self.types.get_str(type_name) else {
+            return DirectiveBlocksIter::Single(None);
+        };
+        let directives = td.directives();
+        if let Some(prov) = self.type_directive_provenance.get_str(type_name) {
+            DirectiveBlocksIter::Provenance {
+                directives,
+                blocks: prov.blocks.iter(),
+            }
+        } else if directives.is_empty() {
+            DirectiveBlocksIter::Single(None)
+        } else {
+            DirectiveBlocksIter::Single(Some((DirectiveScope::Base, directives)))
+        }
+    }
+
+    /// Return an iterator over the directives that apply to `type_name` as a
+    /// whole: directives from its base `TypeDefinition` plus any fieldless
+    /// `extend type` / `extend interface` blocks (and all directives for
+    /// non-object/non-interface types).
+    ///
+    /// Directives declared on a field-bearing `extend type Name @... { ... }`
+    /// or `extend interface Name @... { ... }` block are excluded so they stay
+    /// scoped to the fields in that extension (see
+    /// [`Schema::field_extension_directives`]).
+    #[inline]
+    pub fn type_wide_directives<'a>(
+        &'a self,
+        type_name: &str,
+    ) -> impl Iterator<Item = &'a AppliedDirective> + use<'a> {
+        self.type_directive_blocks(type_name)
+            .filter(|(scope, _)| {
+                matches!(scope, DirectiveScope::Base | DirectiveScope::TypeExtension)
+            })
+            .flat_map(|(_, dirs)| dirs.iter())
+    }
+
+    /// Return the directives declared on the `extend type` / `extend interface`
+    /// block that introduced `type_name.field_name`, or an empty slice if the
+    /// field came from the base type definition or an extension without
+    /// directives.
+    #[inline]
+    pub fn field_extension_directives(
+        &self,
+        type_name: &str,
+        field_name: &str,
+    ) -> &[AppliedDirective] {
+        let Some(td) = self.types.get_str(type_name) else {
+            return &[];
+        };
+        let Some(prov) = self.type_directive_provenance.get_str(type_name) else {
+            return &[];
+        };
+        let Some(&block_idx) = prov.field_blocks.get_str(field_name) else {
+            return &[];
+        };
+        let range = prov.blocks[block_idx].range.clone();
+        &td.directives()[range]
     }
 
     /// Look up an [`ObjectType`] by name.

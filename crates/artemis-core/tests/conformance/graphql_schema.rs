@@ -902,3 +902,149 @@ fn validates_directive_extensions() {
         "directive @d on FIELD | INPUT_FIELD_DEFINITION directive @e(x: In) on DIRECTIVE_DEFINITION input In { f: Int } type Query { a(i: In): Int } extend directive @d @e",
     );
 }
+
+fn directive_names(dirs: &[artemis_core::AppliedDirective]) -> Vec<&str> {
+    dirs.iter().map(|d| d.name.as_str()).collect()
+}
+
+fn tag_arg_names(dirs: &[artemis_core::AppliedDirective]) -> Vec<&str> {
+    dirs.iter().filter_map(|d| d.arg_str("name")).collect()
+}
+
+#[test]
+fn tracks_base_vs_extension_directive_provenance() {
+    use artemis_core::DirectiveScope;
+
+    let sdl = r#"
+        directive @tag(name: String!) repeatable on OBJECT | INTERFACE | FIELD_DEFINITION
+        directive @baseMark on OBJECT | INTERFACE
+        directive @typeMark on OBJECT | INTERFACE
+
+        type Query @baseMark { publicHomepage: String }
+        extend type Query { publicSearch(q: String!): String }
+        extend type Query @tag(name: "internal") {
+            adminDiagnostics: String
+            adminAudit: String
+        }
+        extend type Query @typeMark
+        extend type Query @tag(name: "beta") { betaFeature: String }
+
+        interface Node @baseMark { id: ID! }
+        extend interface Node @tag(name: "internal") { internalCode: String }
+    "#;
+
+    let parsed = artemis_parser::parse_type_system(sdl)
+        .into_result()
+        .expect("valid SDL");
+
+    for schema in [
+        Schema::from_sdl(sdl).expect("from_sdl"),
+        Schema::from_ast(&parsed).expect("from_ast"),
+    ] {
+        assert_eq!(
+            directive_names(&schema.query_type().directives),
+            ["baseMark", "tag", "typeMark", "tag"]
+        );
+        assert_eq!(
+            schema
+                .type_wide_directives("Query")
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>(),
+            ["baseMark", "typeMark"]
+        );
+        assert_eq!(
+            schema.field_extension_directives("Query", "publicHomepage"),
+            []
+        );
+        assert_eq!(
+            schema.field_extension_directives("Query", "publicSearch"),
+            []
+        );
+        assert_eq!(
+            tag_arg_names(schema.field_extension_directives("Query", "adminDiagnostics")),
+            ["internal"]
+        );
+        assert_eq!(
+            tag_arg_names(schema.field_extension_directives("Query", "adminAudit")),
+            ["internal"]
+        );
+        assert_eq!(
+            tag_arg_names(schema.field_extension_directives("Query", "betaFeature")),
+            ["beta"]
+        );
+
+        let blocks: Vec<(DirectiveScope, Vec<&str>)> = schema
+            .type_directive_blocks("Query")
+            .map(|(scope, dirs)| (scope, directive_names(dirs)))
+            .collect();
+        assert_eq!(
+            blocks,
+            vec![
+                (DirectiveScope::Base, vec!["baseMark"]),
+                (DirectiveScope::FieldExtension, vec!["tag"]),
+                (DirectiveScope::TypeExtension, vec!["typeMark"]),
+                (DirectiveScope::FieldExtension, vec!["tag"]),
+            ]
+        );
+
+        assert_eq!(
+            schema
+                .type_wide_directives("Node")
+                .map(|d| d.name.as_str())
+                .collect::<Vec<_>>(),
+            ["baseMark"]
+        );
+        assert_eq!(schema.field_extension_directives("Node", "id"), []);
+        assert_eq!(
+            tag_arg_names(schema.field_extension_directives("Node", "internalCode")),
+            ["internal"]
+        );
+
+        let printed = schema.to_sdl();
+        assert!(
+            !printed.contains("adminDiagnostics: String @tag"),
+            "{printed}"
+        );
+        assert!(!printed.contains("betaFeature: String @tag"), "{printed}");
+    }
+}
+
+#[test]
+fn tracks_extension_directive_provenance_on_programmatic_base_type() {
+    let mut fields = artemis_core::OrderedMap::new();
+    fields.insert(
+        "baseField".to_owned(),
+        FieldDef {
+            name: "baseField".to_owned(),
+            description: None,
+            arguments: artemis_core::OrderedMap::new(),
+            ty: TypeRef::named("String"),
+            deprecation: None,
+            directives: Vec::new(),
+        },
+    );
+    let schema = Schema::builder()
+        .add_sdl(
+            r#"
+            directive @tag(name: String!) repeatable on OBJECT | FIELD_DEFINITION
+            extend type Query @tag(name: "internal") {
+                extField: String
+            }
+            "#,
+        )
+        .add_type(TypeDef::Object(ObjectType {
+            name: "Query".to_owned(),
+            description: None,
+            interfaces: Vec::new(),
+            fields,
+            directives: Vec::new(),
+        }))
+        .build()
+        .expect("programmatic + SDL extension builds");
+    assert_eq!(schema.type_wide_directives("Query").count(), 0);
+    assert_eq!(schema.field_extension_directives("Query", "baseField"), []);
+    assert_eq!(
+        tag_arg_names(schema.field_extension_directives("Query", "extField")),
+        ["internal"]
+    );
+}

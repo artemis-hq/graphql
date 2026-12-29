@@ -24,8 +24,8 @@ use crate::map::OrderedMap;
 use crate::resolver::{FieldResolver, ResolverRegistry, SyncFieldResolver, TypeResolver};
 use crate::types::{
     AppliedDirective, DirectiveDef, InputValueDef, ScalarCoercer, Schema, TypeDef,
-    builtin_directive_defs, builtin_scalar_bit, builtin_scalar_defs, incremental_directive_defs,
-    is_builtin_scalar, is_introspection_type,
+    TypeDirectiveProvenance, builtin_directive_defs, builtin_scalar_bit, builtin_scalar_defs,
+    incremental_directive_defs, is_builtin_scalar, is_introspection_type,
 };
 use crate::value::Value;
 
@@ -53,6 +53,7 @@ pub(crate) fn build_schema_from_ast(document: &ast::Document) -> Result<Schema, 
         type_extensions: Vec::new(),
         schema_extensions: Vec::new(),
         directive_extensions: Vec::new(),
+        type_directive_provenance: OrderedMap::new(),
         pending_dir_args: Vec::new(),
         errors: Vec::new(),
     };
@@ -64,6 +65,7 @@ pub(crate) fn build_schema_from_ast(document: &ast::Document) -> Result<Schema, 
     for ext in state.type_extensions {
         apply_type_extension::<BorrowedAst<'_>>(
             &mut state.types,
+            &mut state.type_directive_provenance,
             ext,
             &mut state.pending_dir_args,
             &mut state.errors,
@@ -91,6 +93,7 @@ pub(crate) fn build_schema_from_ast(document: &ast::Document) -> Result<Schema, 
             schema_directives: state.schema_directives,
             types: state.types,
             directives: state.directives,
+            type_directive_provenance: state.type_directive_provenance,
             resolvers: ResolverRegistry::new(),
             incremental_delivery: false,
             validation_options: SchemaValidationOptions::default(),
@@ -540,6 +543,7 @@ impl SchemaBuilder {
             type_extensions: Vec::new(),
             schema_extensions: Vec::new(),
             directive_extensions: Vec::new(),
+            type_directive_provenance: OrderedMap::new(),
             pending_dir_args: Vec::new(),
             errors,
         };
@@ -569,6 +573,7 @@ impl SchemaBuilder {
         for ext in state.type_extensions {
             apply_type_extension::<OwnedAst>(
                 &mut state.types,
+                &mut state.type_directive_provenance,
                 ext,
                 &mut state.pending_dir_args,
                 &mut state.errors,
@@ -625,6 +630,7 @@ impl SchemaBuilder {
                 schema_directives: state.schema_directives,
                 types: state.types,
                 directives: state.directives,
+                type_directive_provenance: state.type_directive_provenance,
                 resolvers: self.resolvers,
                 incremental_delivery: self.incremental_delivery,
                 validation_options: self.validation_options,
@@ -787,6 +793,7 @@ struct SchemaAssembly {
     schema_directives: Vec<AppliedDirective>,
     types: OrderedMap<String, TypeDef>,
     directives: OrderedMap<String, DirectiveDef>,
+    type_directive_provenance: OrderedMap<String, TypeDirectiveProvenance>,
     resolvers: ResolverRegistry,
     incremental_delivery: bool,
     validation_options: SchemaValidationOptions,
@@ -806,6 +813,7 @@ fn finalize_schema(
         schema_directives,
         mut types,
         directives,
+        type_directive_provenance,
         resolvers,
         incremental_delivery,
         validation_options,
@@ -858,6 +866,7 @@ fn finalize_schema(
         implementations_objects,
         implementations_interfaces,
         possible_type_sets,
+        type_directive_provenance,
         resolvers,
         incremental_delivery,
         referenced_builtin_scalars,

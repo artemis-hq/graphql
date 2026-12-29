@@ -14,9 +14,9 @@ use super::{PendingArgValues, PendingDirectiveArgs};
 use crate::error::GraphQLError;
 use crate::map::OrderedMap;
 use crate::types::{
-    AppliedDirective, Deprecation, DirectiveDef, EnumType, EnumValueDef, FieldDef, InputObjectType,
-    InputValueDef, InterfaceType, ObjectType, ScalarType, TypeDef, TypeRef, UnionType,
-    is_builtin_scalar, is_introspection_type,
+    AppliedDirective, Deprecation, DirectiveBlock, DirectiveDef, DirectiveScope, EnumType,
+    EnumValueDef, FieldDef, InputObjectType, InputValueDef, InterfaceType, ObjectType, ScalarType,
+    TypeDef, TypeDirectiveProvenance, TypeRef, UnionType, is_builtin_scalar, is_introspection_type,
 };
 use crate::value::Value;
 
@@ -620,6 +620,7 @@ pub(super) struct IngestState<'a, M: AstMode<'a>> {
     pub(super) type_extensions: Vec<M::Node<ast::TypeExtension>>,
     pub(super) schema_extensions: Vec<M::Node<ast::SchemaExtension>>,
     pub(super) directive_extensions: Vec<M::Node<ast::DirectiveExtension>>,
+    pub(super) type_directive_provenance: OrderedMap<String, TypeDirectiveProvenance>,
     pub(super) pending_dir_args: Vec<PendingDirectiveArgs<'a>>,
     pub(super) errors: Vec<GraphQLError>,
 }
@@ -1173,9 +1174,54 @@ fn convert_directive_def<'a, M: AstMode<'a>>(
     }
 }
 
+fn record_type_extension_directives(
+    provenance: &mut OrderedMap<String, TypeDirectiveProvenance>,
+    type_name: &str,
+    base_len: usize,
+    ext_range: std::ops::Range<usize>,
+    scope: DirectiveScope,
+    added_fields: &[String],
+) {
+    if ext_range.is_empty() {
+        return;
+    }
+    let prov = if let Some(existing) = provenance.get_mut(type_name) {
+        existing
+    } else {
+        let mut blocks = Vec::with_capacity(2);
+        if base_len > 0 {
+            blocks.push(DirectiveBlock {
+                range: 0..base_len,
+                scope: DirectiveScope::Base,
+            });
+        }
+        provenance.push_unique(
+            type_name.to_owned(),
+            TypeDirectiveProvenance {
+                blocks,
+                field_blocks: OrderedMap::new(),
+            },
+        );
+        provenance
+            .get_mut(type_name)
+            .expect("just inserted provenance entry")
+    };
+    let block_idx = prov.blocks.len();
+    prov.blocks.push(DirectiveBlock {
+        range: ext_range,
+        scope,
+    });
+    if scope == DirectiveScope::FieldExtension {
+        for field_name in added_fields {
+            prov.field_blocks.push_unique(field_name.clone(), block_idx);
+        }
+    }
+}
+
 #[expect(clippy::too_many_lines)]
 pub(super) fn apply_type_extension<'a, M: AstMode<'a>>(
     types: &mut OrderedMap<String, TypeDef>,
+    type_directive_provenance: &mut OrderedMap<String, TypeDirectiveProvenance>,
     ext: M::Node<ast::TypeExtension>,
     pending_dir_args: &mut Vec<PendingDirectiveArgs<'a>>,
     errors: &mut Vec<GraphQLError>,
@@ -1216,6 +1262,13 @@ pub(super) fn apply_type_extension<'a, M: AstMode<'a>>(
                     o.interfaces.push(M::take_name(iface));
                 }
             }
+            let has_fields = !M::as_slice(&fields).is_empty();
+            let has_directives = !M::as_slice(&directives).is_empty();
+            let mut added_fields = if has_fields && has_directives {
+                Vec::with_capacity(M::as_slice(&fields).len())
+            } else {
+                Vec::new()
+            };
             for f in M::into_iter(fields) {
                 let fname = M::as_ref(&f).name.as_str();
                 if fname.starts_with("__") {
@@ -1230,13 +1283,33 @@ pub(super) fn apply_type_extension<'a, M: AstMode<'a>>(
                 } else {
                     let fdef = convert_field::<M>(&name, f, pending_dir_args, errors);
                     let key = fdef.name.clone();
+                    if has_directives {
+                        added_fields.push(key.clone());
+                    }
                     o.fields.push_unique(key, fdef);
                 }
             }
-            o.directives.extend(
-                M::into_iter(directives)
-                    .map(|d| convert_applied_directive::<M>(d, pending_dir_args)),
-            );
+            if has_directives {
+                let dir_start = o.directives.len();
+                o.directives.extend(
+                    M::into_iter(directives)
+                        .map(|d| convert_applied_directive::<M>(d, pending_dir_args)),
+                );
+                let dir_end = o.directives.len();
+                let scope = if has_fields {
+                    DirectiveScope::FieldExtension
+                } else {
+                    DirectiveScope::TypeExtension
+                };
+                record_type_extension_directives(
+                    type_directive_provenance,
+                    &name,
+                    dir_start,
+                    dir_start..dir_end,
+                    scope,
+                    &added_fields,
+                );
+            }
         }
         (
             TypeDef::Interface(i),
@@ -1256,6 +1329,13 @@ pub(super) fn apply_type_extension<'a, M: AstMode<'a>>(
                     i.interfaces.push(M::take_name(iface));
                 }
             }
+            let has_fields = !M::as_slice(&fields).is_empty();
+            let has_directives = !M::as_slice(&directives).is_empty();
+            let mut added_fields = if has_fields && has_directives {
+                Vec::with_capacity(M::as_slice(&fields).len())
+            } else {
+                Vec::new()
+            };
             for f in M::into_iter(fields) {
                 let fname = M::as_ref(&f).name.as_str();
                 if fname.starts_with("__") {
@@ -1270,13 +1350,33 @@ pub(super) fn apply_type_extension<'a, M: AstMode<'a>>(
                 } else {
                     let fdef = convert_field::<M>(&name, f, pending_dir_args, errors);
                     let key = fdef.name.clone();
+                    if has_directives {
+                        added_fields.push(key.clone());
+                    }
                     i.fields.push_unique(key, fdef);
                 }
             }
-            i.directives.extend(
-                M::into_iter(directives)
-                    .map(|d| convert_applied_directive::<M>(d, pending_dir_args)),
-            );
+            if has_directives {
+                let dir_start = i.directives.len();
+                i.directives.extend(
+                    M::into_iter(directives)
+                        .map(|d| convert_applied_directive::<M>(d, pending_dir_args)),
+                );
+                let dir_end = i.directives.len();
+                let scope = if has_fields {
+                    DirectiveScope::FieldExtension
+                } else {
+                    DirectiveScope::TypeExtension
+                };
+                record_type_extension_directives(
+                    type_directive_provenance,
+                    &name,
+                    dir_start,
+                    dir_start..dir_end,
+                    scope,
+                    &added_fields,
+                );
+            }
         }
         (
             TypeDef::Union(u),
