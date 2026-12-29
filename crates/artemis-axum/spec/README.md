@@ -313,6 +313,32 @@ streaming transports. "§" is the
   `lifecycle::tests::timeout_budget_clamp_agrees_with_the_model` (all 360
   combinations of `endpoint × server × budget_deadline × req_deadline ×
   req_timeout`) and `tests/http/timeout.rs`.
+- [`ContextHookChain.tla`](ContextHookChain.tla) (`ContextHookChain.cfg`,
+  12,222 distinct states, depth 12, all 12 probes reached) models composable
+  `GraphQL` context and response hook registration (`ContextHooks::{None,
+  Owned, Borrowed, BorrowedThenOwned}`, `ResponseHooks::{None, One, Many}`)
+  and runtime execution (`ContextAsyncFuture::{Untimed, Timed, Done}`,
+  `ContextChainFuture`, `ChainState::{PollingBorrowed, PollingLast, Done}`,
+  `ChainTimer::{None, Unarmed, Armed}`, `advance_sync_borrowed`,
+  `normalize_mid_chain_request`, `resolve_step_budget`,
+  `finish_async_context_step`, `finish_async_chain_step`, `finish_context`,
+  and `finish_executed` in `src/service.rs`). Checks `RegistrationShapeValid`,
+  `AsyncHookRespectsTightenedDeadline` (mid-chain tightened or already-expired
+  `request.deadline`/`request.timeout` propagates to subsequent async hooks and
+  short-circuits before invoking them when expired), `ContextAsyncFutureEntersDone`
+  and `NoRepollOfConsumedInnerFuture` (`std::mem::replace(..., Done)` before
+  polling drops completed/unwound inner futures immediately and rejects
+  re-polls), `MidChainClampsEndpointInvariants` (mid-chain `Request`
+  replacement never exposes loosened `GET`/`HEAD` operation types or dropped
+  endpoint budgets to later hooks), `NoHookAfterShortCircuit`,
+  `OwnedRunsLast`, `EndpointInvariantsAtExecution`, `OnResponseSemantics`,
+  `DoneIsFinal`, and `Finishes`. Pinned by
+  `service::tests::{registration_transition_tables_match_model,
+  chain_timer_narrow_table_matches_model,
+  context_async_future_drops_inner_on_ready_and_rejects_repoll,
+  context_async_future_drops_inner_on_panic_and_rejects_repoll,
+  context_chain_future_drops_inner_on_panic_and_rejects_repoll}` and
+  `tests/http/composable_hooks.rs`.
 - [`ResponseBuf.tla`](ResponseBuf.tla) (`ResponseBuf.cfg`,
   89 distinct states at `MaxCalls = 2`, 133 at `MaxCalls = 3`, depth 11, all 6
   probes reached) models the thread-local `RESPONSE_BUF: RefCell<Option<BytesMut>>`
@@ -549,6 +575,7 @@ npx --yes tla@0.0.11 -continue MultipartBody.tla | grep "violated" | sort | uniq
 npx --yes tla@0.0.11 -config "$PWD/MultipartBodyNoRefCheck.cfg" MultipartBody.tla | grep "is violated"
 npx --yes tla@0.0.11 -continue ExtractorResponse.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue RequestTimeout.tla | grep "violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue ContextHookChain.tla | grep "violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue ResponseBuf.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue WsFrameBuf.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue ConnWake.tla | grep "violated" | sort | uniq -c
@@ -573,7 +600,7 @@ listed: each proves the model reaches that outcome (all 35 in
 `HttpRequestProbes.cfg`, one run each, all 10 in `Negotiation.cfg`, all 4 in `SseResponse.cfg`,
 all 13 in `WsConnection.cfg`, all 7 in `WsDriver.cfg`, all 9 in
 `MultipartBody.cfg`, all 16 in `ExtractorResponse.cfg`, all 16 in
-`RequestTimeout.cfg`, all 6 in `ResponseBuf.cfg`, all 12 in `WsFrameBuf.cfg`, all 9 in `ConnWake.cfg`, all 8 in `ShutdownWait.cfg`, all 11 in `ShutdownDrain.cfg`). `MultipartBodyNoRefCheck.cfg`
+`RequestTimeout.cfg`, all 12 in `ContextHookChain.cfg`, all 6 in `ResponseBuf.cfg`, all 12 in `WsFrameBuf.cfg`, all 9 in `ConnWake.cfg`, all 8 in `ShutdownWait.cfg`, all 11 in `ShutdownDrain.cfg`). `MultipartBodyNoRefCheck.cfg`
 is expected to list `FramesIntact`, `ConnWakePlantWakeLocked.cfg` is expected to
 list both `NoWakeUnderLock` and `NoSelfDeadlock`, and `ConnWakePlantDropLocked.cfg` is
 expected to list both `NoDropUnderLock` and `NoSelfDeadlock`. The checker reports
@@ -585,7 +612,7 @@ violated`. Distinct states: `HttpRequest.tla`
 2,211,874 (`HttpRequestOpenEnv.cfg` 2,508,970; the
 probes are in their own configuration because a probe found at depth 2
 would stop the run before the rules are checked), `Negotiation.tla` 262,144,
-`SseResponse.tla` 550, `RequestTimeout.tla` 3,633, `ResponseBuf.tla` 89
+`SseResponse.tla` 550, `RequestTimeout.tla` 3,633, `ContextHookChain.tla` 12,222, `ResponseBuf.tla` 89
 (`MaxCalls = 2`; 133 at `MaxCalls = 3`), `WsFrameBuf.tla` 411 (`MaxFrames = 2`;
 863 at `MaxFrames = 3`), `ExtractorResponse.tla` 13,448, `WsConnection.tla`
 4,693, `WsDriver.tla` 150,236 (a few seconds, with 4 client messages and 3
@@ -629,6 +656,12 @@ run stops at its probe. The others take seconds.
   `apply_context_start`, `apply_request_budget`, `finish_context`,
   `timeout_context_hook_boxed`, `execute_sse_boxed`, `execute_multipart_boxed`,
   `finish_executed`, or `Event::ContextTimedOut` / `Reply::ContextTimeout` change.
+- `ContextHookChain.tla`: `ContextHooks`, `ResponseHooks`, `ContextAsyncFuture`,
+  `ContextChainFuture`, `ChainState`, `ChainTimer`, `ChainStep`, `ContextStep`,
+  `advance_sync_borrowed`, `normalize_mid_chain_request`, `resolve_step_budget`,
+  `finish_async_context_step`, `finish_async_chain_step`, `run_borrowed_start`,
+  `apply_context_hooks_start`, `finish_context`, or `finish_executed` in
+  `src/service.rs` change.
 - `ResponseBuf.tla`: `encode_response_bytes`, `SlabGuard`, `RESPONSE_BUF`, or
   `RESPONSE_SLAB_*` retention/overflow thresholds change.
 - `WsFrameBuf.tla`: `frame_buf::{Stage, Event, Action, transition, FrameBuf,
