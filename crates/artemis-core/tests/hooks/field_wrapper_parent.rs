@@ -880,6 +880,7 @@ struct HydratedArticle {
     title: Value,
     body: Value,
     tag: Value,
+    details: Value,
 }
 
 impl HydratedArticle {
@@ -889,6 +890,10 @@ impl HydratedArticle {
             title: Value::String(format!("Title #{id}")),
             body: Value::String(format!("Body #{id}")),
             tag: Value::String(format!("tag-{id}")),
+            details: Value::object([
+                ("label", Value::String(format!("Label #{id}"))),
+                ("extra", Value::String(format!("Extra #{id}"))),
+            ]),
         }
     }
 
@@ -921,16 +926,18 @@ impl TypedObject for HydratedArticle {
             "title" => Some(ObjectField::Value(&self.title)),
             "body" => Some(ObjectField::Value(&self.body)),
             "tag" => Some(ObjectField::Value(&self.tag)),
+            "details" => Some(ObjectField::Value(&self.details)),
             _ => None,
         }
     }
 
     fn to_value_object(&self) -> OrderedMap<String, Value> {
-        let mut map = OrderedMap::with_capacity(4);
+        let mut map = OrderedMap::with_capacity(5);
         map.insert("id".to_owned(), self.id.clone());
         map.insert("title".to_owned(), self.title.clone());
         map.insert("body".to_owned(), self.body.clone());
         map.insert("tag".to_owned(), self.tag.clone());
+        map.insert("details".to_owned(), self.details.clone());
         map
     }
 
@@ -965,6 +972,12 @@ fn article_schema() -> Schema {
                 title: String!
                 body: String!
                 tag: String!
+                details: ArticleDetails!
+            }
+
+            type ArticleDetails {
+                label: String!
+                extra: String!
             }
             ",
         )
@@ -1666,4 +1679,418 @@ async fn wraps_parent_filters_incremental_defer_fields() {
         .map(|s| s.matches(r#""title":"Title #1""#).count())
         .sum();
     assert_eq!(title_hits, 2, "payloads={json_payloads:?}");
+
+    // Spine field (`details` contains `@defer`) hits `incremental/exec.rs`
+    // directly: `hydratedSingle.details` stays unwrapped while
+    // `lazySingle.details` is wrapped and hydrated.
+    let spine_wrap_calls = Arc::new(AtomicUsize::new(0));
+    let mut spine_stream = execute_incremental(
+        &schema,
+        ExecutionRequest::new(
+            "{ hydratedSingle { id details { label ... @defer { extra } } } lazySingle { id details { label ... @defer { extra } } } }",
+        )
+        .instrumentation(Arc::new(LazyRefHydrationWrapper::new(
+            true,
+            true,
+            Arc::new(AtomicUsize::new(0)),
+            Arc::clone(&spine_wrap_calls),
+        ))),
+    )
+    .await
+    .expect("incremental spine stream");
+
+    let mut spine_payloads = Vec::new();
+    while let Some(payload) = spine_stream.next().await {
+        assert!(payload.errors.is_empty(), "unexpected error: {payload:?}");
+        spine_payloads.push(payload.to_json_string());
+    }
+
+    assert_eq!(spine_wrap_calls.load(Ordering::SeqCst), 1);
+    assert!(
+        spine_payloads.len() >= 2,
+        "expected initial + deferred spine payloads, got {spine_payloads:?}"
+    );
+    let label_hits: usize = spine_payloads
+        .iter()
+        .map(|s| s.matches(r#""label":"Label #1""#).count())
+        .sum();
+    let extra_hits: usize = spine_payloads
+        .iter()
+        .map(|s| s.matches(r#""extra":"Extra #1""#).count())
+        .sum();
+    assert_eq!(label_hits, 2, "payloads={spine_payloads:?}");
+    assert_eq!(extra_hits, 2, "payloads={spine_payloads:?}");
+}
+
+struct NoopFieldInstrumentation;
+
+impl Instrumentation for NoopFieldInstrumentation {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::FIELD
+    }
+
+    fn has_field_callbacks(&self) -> bool {
+        false
+    }
+}
+
+#[tokio::test]
+async fn wraps_parent_works_with_more_than_64_instrumentations() {
+    let schema = article_schema();
+    let noop: Arc<dyn Instrumentation> = Arc::new(NoopFieldInstrumentation);
+
+    let add_65_noops = |mut req: ExecutionRequest| {
+        for _ in 0..65 {
+            req = req.instrumentation(Arc::clone(&noop));
+        }
+        req
+    };
+
+    // 1. Hydrated single + 100-item hydrated list with wrapper at slot 65 (> 64):
+    //    must stay unwrapped with 0 `wrap_field` calls and no bitmask overflow.
+    let wrap_calls = Arc::new(AtomicUsize::new(0));
+    let req = add_65_noops(ExecutionRequest::new(
+        "{ hydratedSingle { id title } hydratedList100 { id title } }",
+    ))
+    .instrumentation(Arc::new(LazyRefHydrationWrapper::new(
+        true,
+        true,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::clone(&wrap_calls),
+    )));
+    let resp = execute(&schema, req).await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(wrap_calls.load(Ordering::SeqCst), 0);
+
+    // 2. Mixed list + leading-lazy mixed list + onion `resolve_with_parent`
+    //    at slots 65, 66, 67 (> 64).
+    let outer_calls = Arc::new(AtomicUsize::new(0));
+    let inner_lazy_calls = Arc::new(AtomicUsize::new(0));
+    let inner_hydrated_calls = Arc::new(AtomicUsize::new(0));
+    let req = add_65_noops(ExecutionRequest::new(
+        "{ mixedList { id title } mixedListLeadingLazy { id title } }",
+    ))
+    .instrumentation(Arc::new(LazyRefHydrationWrapper::new(
+        true,
+        true,
+        Arc::new(AtomicUsize::new(0)),
+        Arc::clone(&outer_calls),
+    )))
+    .instrumentation(Arc::new(TypedParentTagWrapper {
+        match_hydrated: false,
+        tag: "lazy-inner",
+        wrap_calls: Arc::clone(&inner_lazy_calls),
+    }))
+    .instrumentation(Arc::new(TypedParentTagWrapper {
+        match_hydrated: true,
+        tag: "hydrated-inner",
+        wrap_calls: Arc::clone(&inner_hydrated_calls),
+    }));
+    let resp = execute(&schema, req).await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    // 2 lazy items in `mixedList` + 2 lazy items in `mixedListLeadingLazy` = 4.
+    assert_eq!(outer_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(inner_lazy_calls.load(Ordering::SeqCst), 0);
+    // 4 non-null items in `mixedList` + 4 non-null items in `mixedListLeadingLazy` = 8.
+    assert_eq!(inner_hydrated_calls.load(Ordering::SeqCst), 8);
+    let expected_mixed = Value::List(
+        (0..4)
+            .map(|i| {
+                Value::object([
+                    ("id", Value::Int(i)),
+                    ("title", Value::from(format!("Title #{i}[hydrated-inner]"))),
+                ])
+            })
+            .collect(),
+    );
+    let expected_leading = Value::List(vec![
+        Value::object([
+            ("id", Value::Int(0)),
+            ("title", Value::from("Title #0[hydrated-inner]")),
+        ]),
+        Value::object([
+            ("id", Value::Int(1)),
+            ("title", Value::from("Title #1[hydrated-inner]")),
+        ]),
+        Value::Null,
+        Value::object([
+            ("id", Value::Int(3)),
+            ("title", Value::from("Title #3[hydrated-inner]")),
+        ]),
+        Value::object([
+            ("id", Value::Int(4)),
+            ("title", Value::from("Title #4[hydrated-inner]")),
+        ]),
+    ]);
+    assert_eq!(
+        resp.data,
+        Some(Value::object([
+            ("mixedList", expected_mixed),
+            ("mixedListLeadingLazy", expected_leading),
+        ]))
+    );
+}
+
+struct SingleFieldParentTagWrapper {
+    field_name: &'static str,
+    match_hydrated: bool,
+    tag: &'static str,
+    wrap_calls: Arc<AtomicUsize>,
+}
+
+impl FieldWrapper for SingleFieldParentTagWrapper {
+    fn wraps_field(
+        &self,
+        parent_type: &ObjectType,
+        field_def: &FieldDef,
+        _has_custom_resolver: bool,
+        _depth: usize,
+    ) -> bool {
+        parent_type.name == "Article" && field_def.name == self.field_name
+    }
+
+    fn wraps_parent(&self, parent: &Value) -> bool {
+        match parent {
+            Value::Typed(obj) if self.match_hydrated => obj.as_any().is::<HydratedArticle>(),
+            Value::Typed(obj) => obj.as_any().is::<LazyRef>(),
+            _ => false,
+        }
+    }
+
+    fn wrap_field<'a>(
+        &'a self,
+        ctx: FieldWrapContext<'a>,
+        next: NextField<'a>,
+    ) -> ResolveFuture<'a> {
+        self.wrap_calls.fetch_add(1, Ordering::SeqCst);
+        let tag = self.tag;
+        next.resolve(ctx).map_value(move |res| {
+            res.map(|val| match val {
+                Value::String(s) => Value::String(format!("{s}[{tag}]")),
+                other => other,
+            })
+        })
+    }
+}
+
+impl Instrumentation for SingleFieldParentTagWrapper {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::FIELD
+    }
+
+    fn has_field_callbacks(&self) -> bool {
+        false
+    }
+
+    fn field_wrapper(&self) -> Option<&dyn FieldWrapper> {
+        Some(self)
+    }
+}
+
+#[tokio::test]
+async fn wraps_parent_disjoint_multi_wrapper_mixed_list_and_single_field_list() {
+    let schema = article_schema();
+
+    // 1. Disjoint `(field, parent)` masks across a mixed list:
+    //    - Wrapper 0 hydrates `LazyRef` on `title`/`body`.
+    //    - Wrapper 1 tags ONLY `title` when parent is `HydratedArticle`.
+    //    - Wrapper 2 tags ONLY `body` when parent is `HydratedArticle`.
+    //    On `mixedListLeadingLazy`, item 0 suspends so items 1..4 run inside
+    //    `finish_wrapped_list_async_tail` with per-field bitmasks.
+    let hydrate_calls = Arc::new(AtomicUsize::new(0));
+    let title_calls = Arc::new(AtomicUsize::new(0));
+    let body_calls = Arc::new(AtomicUsize::new(0));
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new("{ mixedListLeadingLazy { id title body } }")
+            .instrumentation(Arc::new(LazyRefHydrationWrapper::new(
+                true,
+                true,
+                Arc::new(AtomicUsize::new(0)),
+                Arc::clone(&hydrate_calls),
+            )))
+            .instrumentation(Arc::new(SingleFieldParentTagWrapper {
+                field_name: "title",
+                match_hydrated: true,
+                tag: "T",
+                wrap_calls: Arc::clone(&title_calls),
+            }))
+            .instrumentation(Arc::new(SingleFieldParentTagWrapper {
+                field_name: "body",
+                match_hydrated: true,
+                tag: "B",
+                wrap_calls: Arc::clone(&body_calls),
+            })),
+    )
+    .await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(hydrate_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(title_calls.load(Ordering::SeqCst), 4);
+    assert_eq!(body_calls.load(Ordering::SeqCst), 4);
+    let expected = Value::List(vec![
+        Value::object([
+            ("id", Value::Int(0)),
+            ("title", Value::from("Title #0[T]")),
+            ("body", Value::from("Body #0[B]")),
+        ]),
+        Value::object([
+            ("id", Value::Int(1)),
+            ("title", Value::from("Title #1[T]")),
+            ("body", Value::from("Body #1[B]")),
+        ]),
+        Value::Null,
+        Value::object([
+            ("id", Value::Int(3)),
+            ("title", Value::from("Title #3[T]")),
+            ("body", Value::from("Body #3[B]")),
+        ]),
+        Value::object([
+            ("id", Value::Int(4)),
+            ("title", Value::from("Title #4[T]")),
+            ("body", Value::from("Body #4[B]")),
+        ]),
+    ]);
+    assert_eq!(
+        resp.data,
+        Some(Value::object([("mixedListLeadingLazy", expected)]))
+    );
+
+    // 2. Single-field mixed list (`collected.len() == 1` bypasses
+    //    `execute_list_objects_wrapped` and dispatches per item).
+    let single_field_calls = Arc::new(AtomicUsize::new(0));
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new("{ mixedList { title } }").instrumentation(Arc::new(
+            LazyRefHydrationWrapper::new(
+                true,
+                true,
+                Arc::new(AtomicUsize::new(0)),
+                Arc::clone(&single_field_calls),
+            ),
+        )),
+    )
+    .await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(single_field_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        resp.data,
+        Some(Value::object([(
+            "mixedList",
+            Value::List(
+                (0..4)
+                    .map(|i| Value::object([("title", Value::from(format!("Title #{i}")))]))
+                    .collect()
+            ),
+        )]))
+    );
+}
+
+struct DropUnpolledNextWrapper;
+
+impl FieldWrapper for DropUnpolledNextWrapper {
+    fn wraps_field(
+        &self,
+        parent_type: &ObjectType,
+        field_def: &FieldDef,
+        _has_custom_resolver: bool,
+        _depth: usize,
+    ) -> bool {
+        parent_type.name == "Article" && field_def.name == "title"
+    }
+
+    fn wrap_field<'a>(
+        &'a self,
+        ctx: FieldWrapContext<'a>,
+        next: NextField<'a>,
+    ) -> ResolveFuture<'a> {
+        let unpolled = next.resolve(ctx);
+        drop(unpolled);
+        ResolveFuture::ready_value(Ok(Value::from("fallback")))
+    }
+}
+
+impl Instrumentation for DropUnpolledNextWrapper {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::FIELD
+    }
+
+    fn has_field_callbacks(&self) -> bool {
+        false
+    }
+
+    fn field_wrapper(&self) -> Option<&dyn FieldWrapper> {
+        Some(self)
+    }
+}
+
+#[tokio::test]
+async fn wraps_parent_eager_sync_layer_never_leaks_callbacks_when_inner_dropped_unpolled() {
+    let schema = article_schema();
+
+    // Case A (`EagerSyncLayer`): parent is Hydrated, inner wrapper matches ONLY
+    // LazyRef (`wraps_parent == false`), base is sync default field. Inner
+    // observer's `on_field_start` and `on_field_end` both run synchronously
+    // before `next.resolve(ctx)` returns, so dropping the returned future never
+    // leaves an unpaired `on_field_start`.
+    let events_hydrated = Arc::new(Mutex::new(Vec::new()));
+    let inner_calls_hydrated = Arc::new(AtomicUsize::new(0));
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new("{ hydratedSingle { title } }")
+            .instrumentation(Arc::new(DropUnpolledNextWrapper))
+            .instrumentation(Arc::new(ArticleLifecycleObserver {
+                label: "inner",
+                events: Arc::clone(&events_hydrated),
+            }))
+            .instrumentation(Arc::new(TypedParentTagWrapper {
+                match_hydrated: false,
+                tag: "lazy-only",
+                wrap_calls: Arc::clone(&inner_calls_hydrated),
+            })),
+    )
+    .await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data,
+        Some(Value::object([(
+            "hydratedSingle",
+            Value::object([("title", Value::from("fallback"))]),
+        )]))
+    );
+    assert_eq!(inner_calls_hydrated.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        *events_hydrated.lock().unwrap(),
+        vec!["inner:start:title", "inner:end:title:Ok"]
+    );
+
+    // Case B (`LazyAsyncLayer`): parent is LazyRef, inner wrapper matches
+    // LazyRef (`wraps_parent == true`). Inner observer is deferred until first
+    // poll, so dropping the unpolled future fires neither start nor end.
+    let events_lazy = Arc::new(Mutex::new(Vec::new()));
+    let inner_calls_lazy = Arc::new(AtomicUsize::new(0));
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new("{ lazySingle { title } }")
+            .instrumentation(Arc::new(DropUnpolledNextWrapper))
+            .instrumentation(Arc::new(ArticleLifecycleObserver {
+                label: "inner",
+                events: Arc::clone(&events_lazy),
+            }))
+            .instrumentation(Arc::new(TypedParentTagWrapper {
+                match_hydrated: false,
+                tag: "lazy-only",
+                wrap_calls: Arc::clone(&inner_calls_lazy),
+            })),
+    )
+    .await;
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data,
+        Some(Value::object([(
+            "lazySingle",
+            Value::object([("title", Value::from("fallback"))]),
+        )]))
+    );
+    assert_eq!(inner_calls_lazy.load(Ordering::SeqCst), 0);
+    assert!(events_lazy.lock().unwrap().is_empty());
 }

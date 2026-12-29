@@ -61,6 +61,13 @@ pub trait FieldWrapper: Send + Sync {
     /// (for example, skipping a lazy-hydration wrapper when `parent` is already
     /// hydrated rather than a lazy reference `Value::Typed`).
     ///
+    /// When an outer wrapper replaces the parent via
+    /// [`NextField::resolve_with_parent`], inner wrappers evaluate
+    /// `wraps_parent` against the replacement parent value. Implementations
+    /// should be pure and deterministic for a given `parent` value because the
+    /// executor may evaluate the predicate during pre-checks and layer
+    /// dispatch.
+    ///
     /// Defaults to `true`.
     #[inline]
     fn wraps_parent(&self, _parent: &Value) -> bool {
