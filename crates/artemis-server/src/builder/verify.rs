@@ -19,8 +19,8 @@ use crate::sdl::{FnvBuildHasher, Kind, SchemaIndex};
 
 use super::wire::{StaticWiringState, WiredCoverage};
 use super::{
-    EntityMake, FastHashMap, FastHashSet, FieldKind, FilteredRequirements, Requirements,
-    ScalarRegistrationMode, ServerBuilder, Target,
+    EntityMake, FastHashMap, FastHashSet, FieldKind, FilteredRequirements, RequirementContext,
+    Requirements, ScalarRegistrationMode, ServerBuilder, Target,
 };
 
 /// Per-scalar-name registration state folded across all scalar registrations
@@ -194,19 +194,29 @@ impl Required {
         }
     }
 
-    /// `true` if `wired` registered a resolver satisfying this requirement.
+    /// `true` if `wired` registered a resolver or opt-out satisfying this
+    /// requirement.
     #[deny(clippy::wildcard_enum_match_arm)]
     fn is_satisfied_by_wiring(&self, wired: &WiredCoverage) -> bool {
         match self {
             Self::Field { type_name, field } => {
-                wired.fields.contains(type_name, field) || wired.defaults.contains(type_name, field)
+                wired.fields.contains(type_name, field)
+                    || wired.defaults.contains(type_name, field)
+                    || wired.ignored_fields.contains(type_name, field)
             }
-            Self::SubscribeField { type_name, field }
-            | Self::SubscribeEvent { type_name, field } => {
+            Self::SubscribeField { type_name, field } => {
+                wired.subscribes.contains(type_name, field)
+                    || wired.ignored_fields.contains(type_name, field)
+            }
+            Self::SubscribeEvent { type_name, field } => {
                 wired.subscribes.contains(type_name, field)
             }
             Self::Scalar(_) => false,
-            Self::Entity(name) => wired.has_default_entity || wired.entities.contains(name),
+            Self::Entity(name) => {
+                wired.has_default_entity
+                    || wired.entities.contains(name)
+                    || wired.ignored_entities.contains(name)
+            }
         }
     }
 }
@@ -1360,11 +1370,12 @@ pub(super) fn report_held(
     wired: Option<&WiredCoverage>,
     diags: &mut Vec<Diagnostic>,
 ) {
+    let ctx = RequirementContext::new(schema, metadata);
     diags.extend(
         held.into_iter()
             .filter(|h| {
                 !wired.is_some_and(|w| h.element.is_satisfied_by_wiring(w))
-                    && !is_filtered_out(&h.element, req, schema, metadata)
+                    && !is_filtered_out(&h.element, req, &ctx)
             })
             .map(|h| h.diagnostic),
     );
@@ -1374,9 +1385,10 @@ pub(super) fn report_held(
 fn is_filtered_out(
     element: &Required,
     req: &FilteredRequirements,
-    schema: &Schema,
-    metadata: Option<&SubgraphMetadata>,
+    ctx: &RequirementContext<'_>,
 ) -> bool {
+    let schema = ctx.schema();
+    let metadata = ctx.federation_metadata();
     let tagged =
         |directives: &[AppliedDirective]| has_any_tag(directives, &req.ignored_tags, metadata);
     match element {
@@ -1386,7 +1398,7 @@ fn is_filtered_out(
                     || obj.fields.get(field).is_some_and(|f| {
                         tagged(&f.directives)
                             || tagged(schema.field_extension_directives(type_name, field))
-                            || req.ignores_field(obj, f)
+                            || req.ignores_field(ctx, obj, f)
                     })
             })
         }
@@ -1396,7 +1408,8 @@ fn is_filtered_out(
             .is_some_and(|t| tagged(t.directives())),
         Required::Entity(name) => schema.type_def(name).is_some_and(|t| {
             is_entity_tagged(schema, name, &req.ignored_tags, metadata)
-                || t.as_object().is_some_and(|obj| req.ignores_entity(obj))
+                || t.as_object()
+                    .is_some_and(|obj| req.ignores_entity(ctx, obj))
         }),
     }
 }
