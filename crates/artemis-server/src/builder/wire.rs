@@ -94,7 +94,9 @@ pub(super) struct WiredCoverage {
     pub(super) fields: CoordSet,
     pub(super) subscribes: CoordSet,
     pub(super) defaults: CoordSet,
+    pub(super) ignored_fields: CoordSet,
     pub(super) entities: FastHashSet<String>,
+    pub(super) ignored_entities: FastHashSet<String>,
     pub(super) has_default_entity: bool,
 }
 
@@ -119,11 +121,13 @@ pub struct SchemaWiringContext<'a> {
     fields: Vec<FieldRegistration>,
     subscribe_resolvers: Vec<SubscribeRegistration>,
     defaults: Vec<(Target, String)>,
+    ignored_fields: Vec<(String, String)>,
     type_resolvers: Vec<(String, InstallTypeResolver)>,
     default_type_resolvers: Vec<InstallTypeResolver>,
     entities: Vec<EntityRegistration>,
     multi_entities: Vec<MultiEntityRegistration>,
     default_entities: Vec<EntityMake>,
+    ignored_entities: Vec<String>,
     errors: Vec<Diagnostic>,
     // Live indexes of registrations pushed through this context so `has_*`
     // queries reflect earlier calls in the same callback and earlier
@@ -150,11 +154,13 @@ impl<'a> SchemaWiringContext<'a> {
             fields: Vec::new(),
             subscribe_resolvers: Vec::new(),
             defaults: Vec::new(),
+            ignored_fields: Vec::new(),
             type_resolvers: Vec::new(),
             default_type_resolvers: Vec::new(),
             entities: Vec::new(),
             multi_entities: Vec::new(),
             default_entities: Vec::new(),
+            ignored_entities: Vec::new(),
             errors: Vec::new(),
             live_fields: CoordSet::default(),
             live_subscribes: CoordSet::default(),
@@ -690,6 +696,40 @@ impl<'a> SchemaWiringContext<'a> {
     }
 
     // ------------------------------------------------------------------
+    // Requirement opt-outs
+    // ------------------------------------------------------------------
+
+    /// Mark `type_name.field_name` as ignored for startup [`crate::Requirements`]
+    /// validation without registering a resolver.
+    ///
+    /// Unlike [`Self::property_field`], this is a pure requirement opt-out: it
+    /// suppresses missing-resolver diagnostics for regular and root
+    /// subscription fields without registering a resolver or conflicting with
+    /// an explicit resolver registration. Unknown types, non-object types,
+    /// unknown fields, and reserved federation fields still emit build
+    /// diagnostics so typos are caught at startup.
+    pub fn ignore_field(
+        &mut self,
+        type_name: impl Into<String>,
+        field_name: impl Into<String>,
+    ) -> &mut Self {
+        self.ignored_fields
+            .push((type_name.into(), field_name.into()));
+        self
+    }
+
+    /// Mark entity `type_name` as ignored for startup [`crate::Requirements`]
+    /// validation without registering an entity resolver.
+    ///
+    /// Unknown types and types without `@key` emit
+    /// [`DiagnosticCode::NotAnEntityType`], and calling this on a non-federated
+    /// schema emits [`DiagnosticCode::FederationDisabled`].
+    pub fn ignore_entity(&mut self, type_name: impl Into<String>) -> &mut Self {
+        self.ignored_entities.push(type_name.into());
+        self
+    }
+
+    // ------------------------------------------------------------------
     // Type resolvers
     // ------------------------------------------------------------------
 
@@ -1015,11 +1055,13 @@ struct CollectedWiring {
     fields: Vec<FieldRegistration>,
     subscribe_resolvers: Vec<SubscribeRegistration>,
     defaults: Vec<(Target, String)>,
+    ignored_fields: Vec<(String, String)>,
     type_resolvers: Vec<(String, InstallTypeResolver)>,
     default_type_resolvers: Vec<InstallTypeResolver>,
     entities: Vec<EntityRegistration>,
     multi_entities: Vec<MultiEntityRegistration>,
     default_entities: Vec<EntityMake>,
+    ignored_entities: Vec<String>,
     errors: Vec<Diagnostic>,
 }
 
@@ -1050,11 +1092,13 @@ pub(super) fn apply_schema_wirers(
             fields: ctx.fields,
             subscribe_resolvers: ctx.subscribe_resolvers,
             defaults: ctx.defaults,
+            ignored_fields: ctx.ignored_fields,
             type_resolvers: ctx.type_resolvers,
             default_type_resolvers: ctx.default_type_resolvers,
             entities: ctx.entities,
             multi_entities: ctx.multi_entities,
             default_entities: ctx.default_entities,
+            ignored_entities: ctx.ignored_entities,
             errors: ctx.errors,
         }
     };
@@ -1218,6 +1262,19 @@ pub(super) fn apply_schema_wirers(
             }
         }
 
+        // 3b. `ignore_field` requirement opt-outs.
+        if !collected.ignored_fields.is_empty() {
+            let mut seen_ignored_fields = CoordSet::default();
+            for (type_name, field) in collected.ignored_fields {
+                if !seen_ignored_fields.insert(type_name.clone(), field.clone()) {
+                    continue;
+                }
+                if check_field_on_schema(schema, federated, &type_name, &field, diags) {
+                    coverage.ignored_fields.insert(type_name, field);
+                }
+            }
+        }
+
         // 4. Per-type abstract type resolvers.
         for (name, install) in collected.type_resolvers {
             if !static_state.type_resolvers.insert(name.clone()) {
@@ -1330,6 +1387,37 @@ pub(super) fn apply_schema_wirers(
                     DiagnosticCode::FederationDisabled,
                     format!(
                         "entity resolvers are registered ({}) but the schema is not a federation \
+                         subgraph (link the federation spec with @link, or use FederationMode::Enabled)",
+                        names.join(", ")
+                    ),
+                ));
+            }
+        }
+
+        // 7. `ignore_entity` requirement opt-outs.
+        if !collected.ignored_entities.is_empty() {
+            if let Some(metadata) = metadata {
+                let mut seen_ignored_entities = FastHashSet::with_hasher(FnvBuildHasher);
+                for type_name in collected.ignored_entities {
+                    if !seen_ignored_entities.insert(type_name.clone()) {
+                        continue;
+                    }
+                    if check_ignored_entity_on_schema(schema, metadata, &type_name, diags) {
+                        coverage.ignored_entities.insert(type_name);
+                    }
+                }
+            } else {
+                let mut seen = FastHashSet::with_hasher(FnvBuildHasher);
+                let names: Vec<&str> = collected
+                    .ignored_entities
+                    .iter()
+                    .map(String::as_str)
+                    .filter(|n| seen.insert(*n))
+                    .collect();
+                diags.push(Diagnostic::new(
+                    DiagnosticCode::FederationDisabled,
+                    format!(
+                        "ignored entities are declared ({}) but the schema is not a federation \
                          subgraph (link the federation spec with @link, or use FederationMode::Enabled)",
                         names.join(", ")
                     ),
@@ -1675,4 +1763,32 @@ fn verify_wired_entity(
             check_entity_key_against_metadata(metadata, type_name, field, diags)
         });
     valid_entity && valid_key
+}
+
+fn check_ignored_entity_on_schema(
+    schema: &Schema,
+    metadata: &SubgraphMetadata,
+    type_name: &str,
+    diags: &mut Vec<Diagnostic>,
+) -> bool {
+    if metadata.entity(type_name).is_some() {
+        return true;
+    }
+    let exists = !is_introspection_type(type_name) && schema.type_def(type_name).is_some();
+    let what = if exists {
+        format!("\"{type_name}\" is not an entity type (it has no @key)")
+    } else {
+        format!("the schema has no type \"{type_name}\"")
+    };
+    diags.push(
+        Diagnostic::new(
+            DiagnosticCode::NotAnEntityType,
+            format!(
+                "{what}.{}",
+                hint(type_name, metadata.entities.keys().map(String::as_str))
+            ),
+        )
+        .at(type_name.to_owned()),
+    );
+    false
 }

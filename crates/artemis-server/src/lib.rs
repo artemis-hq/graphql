@@ -176,7 +176,8 @@ pub use artemis_federation::{
     SubgraphMetadata, TransformedSubgraph, decode_ftv1, decode_ftv1_bytes,
 };
 pub use builder::{
-    FederationMode, FilteredRequirements, Requirements, SchemaWiringContext, ServerBuilder,
+    FederationMode, FilteredRequirements, RequirementContext, Requirements, SchemaWiringContext,
+    ServerBuilder,
 };
 pub use composite::CompositeDispatcher;
 pub use context::{ContextData, Ctx, EntityCtx, FromCtx, FromEntityCtx, LoaderContext};

@@ -1037,3 +1037,338 @@ fn service_sdl_field_is_reserved() {
         .unwrap_err();
     assert!(err.has(DiagnosticCode::ReservedField), "{err}");
 }
+
+// ---------------------------------------------------------------------------
+// 8. `SchemaWiringContext::ignore_field` & `ignore_entity`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn wire_schema_ignore_field_and_ignore_entity_suppress_requirements_without_registering_resolvers()
+{
+    let sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+
+        type Query {
+            owned: String!
+            ignoredRoot: String
+            foreignLookup(id: ID!): ForeignStub
+        }
+
+        type Subscription {
+            ignoredEvents: String
+        }
+
+        type OwnedEntity @key(fields: "id") {
+            id: ID!
+            ignoredArg(x: Int): String
+        }
+
+        type IgnoredEntity @key(fields: "id") {
+            id: ID!
+        }
+
+        type ForeignStub @key(fields: "id", resolvable: false) {
+            id: ID!
+        }
+    "#;
+
+    let server = Server::builder()
+        .sdl(sdl)
+        .query("owned", |_| Ok("hello"))
+        .entity_from_representation("OwnedEntity")
+        .wire_schema(|w| {
+            // Ignoring a field does NOT mark it as having a resolver, is
+            // idempotent, and does not conflict with an explicit resolver.
+            w.ignore_field("Query", "ignoredRoot");
+            w.ignore_field("Query", "ignoredRoot");
+            assert!(!w.has_resolver("Query", "ignoredRoot"));
+
+            // Ignoring an already-resolved field is a harmless no-op.
+            w.ignore_field("Query", "owned");
+
+            // Inspecting return type / federation metadata during the single
+            // wiring pass to ignore fields returning foreign stubs.
+            let meta = w.federation_metadata().expect("federated");
+            for obj in w.schema().object_types() {
+                for field in obj.fields.values() {
+                    if meta
+                        .entity(field.ty.named_type())
+                        .is_some_and(|e| !e.is_resolvable())
+                    {
+                        w.ignore_field(&obj.name, &field.name);
+                    }
+                }
+            }
+
+            // Ignore a non-root field with arguments and a root subscription field.
+            w.ignore_field("OwnedEntity", "ignoredArg");
+            w.ignore_field("Subscription", "ignoredEvents");
+            assert!(!w.has_subscribe_resolver("Subscription", "ignoredEvents"));
+
+            // Ignore a resolvable entity (idempotently) and an unresolvable
+            // entity stub (also accepted without error).
+            w.ignore_entity("IgnoredEntity");
+            w.ignore_entity("IgnoredEntity");
+            w.ignore_entity("ForeignStub");
+            assert!(!w.has_entity_resolver("IgnoredEntity"));
+        })
+        .build()
+        .expect("ignored fields and entities satisfy Requirements::default()");
+
+    // No runtime resolver was registered for `Query.ignoredRoot` or
+    // `OwnedEntity.ignoredArg`: `Query.owned` resolves normally while
+    // `Query.ignoredRoot` falls through to default property lookup (null).
+    assert!(
+        server
+            .schema()
+            .resolvers()
+            .field_resolver("Query", "ignoredRoot")
+            .is_none()
+    );
+    assert!(
+        server
+            .schema()
+            .resolvers()
+            .field_resolver("OwnedEntity", "ignoredArg")
+            .is_none()
+    );
+    assert!(
+        server
+            .schema()
+            .resolvers()
+            .subscription_resolver("Subscription", "ignoredEvents")
+            .is_none()
+    );
+
+    let resp = rt().block_on(server.execute(Request::new("{ owned ignoredRoot }")));
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"owned":"hello","ignoredRoot":null}"#
+    );
+}
+
+#[test]
+fn wire_schema_ignore_field_does_not_suppress_orphaned_subscription_event() {
+    let sdl = r"
+        type Query { ok: Boolean! }
+        type Subscription { ticks: Int! }
+    ";
+
+    // Static `subscription_event` without a subscribe resolver.
+    let err = Server::builder()
+        .sdl(sdl)
+        .query("ok", |_| Ok(true))
+        .subscription_event("ticks", |ctx| Ok(ctx.parent_value().clone()))
+        .wire_schema(|w| {
+            w.ignore_field("Subscription", "ticks");
+        })
+        .build()
+        .unwrap_err();
+    assert!(err.has(DiagnosticCode::MissingSubscribeResolver), "{err}");
+
+    // Wired `subscription_event` without a subscribe resolver.
+    let wired_err = Server::builder()
+        .sdl(sdl)
+        .query("ok", |_| Ok(true))
+        .wire_schema(|w| {
+            w.ignore_field("Subscription", "ticks");
+            w.subscription_event("ticks", |ctx| Ok(ctx.parent_value().clone()));
+        })
+        .build()
+        .unwrap_err();
+    assert!(
+        wired_err.has(DiagnosticCode::MissingSubscribeResolver),
+        "{wired_err}"
+    );
+}
+
+#[test]
+fn wire_schema_ignore_field_and_entity_validate_coordinates() {
+    let fed_sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        type Query { ok: Boolean! }
+        interface Node { id: ID! }
+        type User implements Node @key(fields: "id") { id: ID! name: String! }
+        type Plain { id: ID! }
+    "#;
+
+    let err = Server::builder()
+        .sdl(fed_sdl)
+        .query("ok", |_| Ok(true))
+        .entity_from_representation("User")
+        .wire_schema(|w| {
+            // Bogus field coordinates
+            w.ignore_field("Ghost", "field");
+            w.ignore_field("Ghost", "field"); // deduplicated
+            w.ignore_field("Node", "id");
+            w.ignore_field("User", "nmae");
+            w.ignore_field("Query", "_service");
+            // Bogus entity coordinates
+            w.ignore_entity("Usr");
+            w.ignore_entity("Usr"); // deduplicated
+            w.ignore_entity("Plain");
+        })
+        .build()
+        .unwrap_err();
+
+    assert_eq!(
+        err.diagnostics_with_code(DiagnosticCode::UnknownType)
+            .count(),
+        1,
+        "{err}"
+    );
+    assert_eq!(
+        err.diagnostics_with_code(DiagnosticCode::NotAnObjectType)
+            .count(),
+        1,
+        "{err}"
+    );
+    assert_eq!(
+        err.diagnostics_with_code(DiagnosticCode::UnknownField)
+            .count(),
+        1,
+        "{err}"
+    );
+    assert_eq!(
+        err.diagnostics_with_code(DiagnosticCode::ReservedField)
+            .count(),
+        1,
+        "{err}"
+    );
+    assert_eq!(
+        err.diagnostics_with_code(DiagnosticCode::NotAnEntityType)
+            .count(),
+        2,
+        "{err}"
+    );
+
+    let field_msg = err
+        .diagnostics_with_code(DiagnosticCode::UnknownField)
+        .next()
+        .unwrap();
+    assert_eq!(field_msg.coordinate.as_deref(), Some("User.nmae"));
+    assert!(
+        field_msg.message.contains("Did you mean \"name\"?"),
+        "{err}"
+    );
+
+    let entity_msgs: Vec<_> = err
+        .diagnostics_with_code(DiagnosticCode::NotAnEntityType)
+        .collect();
+    assert_eq!(entity_msgs[0].coordinate.as_deref(), Some("Usr"));
+    assert!(
+        entity_msgs[0].message.contains("Did you mean \"User\"?"),
+        "{err}"
+    );
+    assert_eq!(entity_msgs[1].coordinate.as_deref(), Some("Plain"));
+    assert!(entity_msgs[1].message.contains("no @key"), "{err}");
+
+    // `ignore_entity` on a plain (non-federated) schema emits `FederationDisabled`.
+    let plain_err = Server::builder()
+        .sdl("type Query { ok: Boolean! } type User { id: ID! }")
+        .query("ok", |_| Ok(true))
+        .wire_schema(|w| {
+            w.ignore_entity("User");
+        })
+        .build()
+        .unwrap_err();
+    assert!(
+        plain_err.has(DiagnosticCode::FederationDisabled),
+        "{plain_err}"
+    );
+}
+
+#[test]
+fn wire_schema_ignore_composes_with_explicit_resolvers_and_schema_predicates() {
+    let sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+
+        type Query {
+            resolvedAfterIgnore: String!
+            wiredIgnored: String
+            predicateIgnored: ForeignStub
+        }
+
+        type StaticEntity @key(fields: "id") { id: ID! }
+        type WiredEntity @key(fields: "id") { id: ID! label: String! }
+        type WiredIgnoredEntity @key(fields: "id") { id: ID! }
+        type PredicateIgnoredEntity @key(fields: "id") { id: ID! skipMe: Boolean }
+        type ForeignStub @key(fields: "id", resolvable: false) { id: ID! }
+    "#;
+
+    let req = Requirements::default()
+        .ignore_field_with_schema(|ctx, _obj, field| {
+            ctx.federation_metadata()
+                .and_then(|m| m.entity(field.ty.named_type()))
+                .is_some_and(|e| !e.is_resolvable())
+        })
+        .ignore_entity_with_schema(|ctx, obj| {
+            ctx.schema()
+                .object_type(&obj.name)
+                .is_some_and(|o| o.fields.contains_key("skipMe"))
+        });
+
+    let server = Server::builder()
+        .sdl(sdl)
+        .requirements(req)
+        .entity_from_representation("StaticEntity")
+        .wire_schema(|w| {
+            // Ignoring a field before wiring it (and ignoring entities that
+            // have static or wired resolvers) must not conflict.
+            w.ignore_field("Query", "resolvedAfterIgnore");
+            w.query("resolvedAfterIgnore", |_| Ok("from-resolver"));
+            w.ignore_field("Query", "wiredIgnored");
+
+            w.ignore_entity("StaticEntity");
+            w.ignore_entity("WiredEntity");
+            w.entity("WiredEntity", |_, rep| {
+                let id = rep
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+                    .to_owned();
+                Ok(Value::object([
+                    ("id", Value::from(id.as_str())),
+                    ("label", Value::from(format!("wired-{id}"))),
+                ]))
+            });
+            w.ignore_entity("WiredIgnoredEntity");
+        })
+        .build()
+        .expect("wire_schema ignore helpers compose cleanly with resolvers and schema predicates");
+
+    let resp = rt().block_on(server.execute(Request::new(
+        r#"{
+            resolvedAfterIgnore
+            wiredIgnored
+            _entities(representations: [
+                { __typename: "StaticEntity", id: "1" },
+                { __typename: "WiredEntity", id: "2" }
+            ]) {
+                ... on StaticEntity { id }
+                ... on WiredEntity { id label }
+            }
+        }"#,
+    )));
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"resolvedAfterIgnore":"from-resolver","wiredIgnored":null,"_entities":[{"id":"1"},{"id":"2","label":"wired-2"}]}"#
+    );
+
+    // Invalid SDL skips `wire_schema` and drops held requirements rather than
+    // reporting spurious diagnostics.
+    let invalid_err = Server::builder()
+        .sdl("type Query { broken: MissingType missingResolver: Int }")
+        .wire_schema(|w| {
+            w.ignore_field("Query", "missingResolver");
+        })
+        .build()
+        .unwrap_err();
+    assert_eq!(invalid_err.diagnostics.len(), 1, "{invalid_err}");
+    assert!(
+        invalid_err.has(DiagnosticCode::InvalidSchema),
+        "{invalid_err}"
+    );
+}

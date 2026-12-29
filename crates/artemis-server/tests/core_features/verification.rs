@@ -8,7 +8,8 @@ use crate::common::{build_err, data, message, problems};
 use artemis_core::FieldError;
 use artemis_dataloader::{BatchLoader, DataLoader};
 use artemis_server::{
-    DiagnosticCode as C, FederationMode, Request, Requirements, Server, ServerBuilder, Value,
+    DiagnosticCode as C, FederationMode, FilteredRequirements, Request, RequirementContext,
+    Requirements, Server, ServerBuilder, Value,
 };
 
 const LIBRARY: &str = r"
@@ -1197,6 +1198,14 @@ fn assert_noop_filter_parity(sdl: &str, req: Requirements) -> Vec<(C, Option<Str
         ("tag", req.ignore_tag("no-such-tag")),
         ("field predicate", req.ignore_field_when(|_, _| false)),
         ("entity predicate", req.ignore_entity_when(|_| false)),
+        (
+            "schema field predicate",
+            req.ignore_field_with_schema(|_, _, _| false),
+        ),
+        (
+            "schema entity predicate",
+            req.ignore_entity_with_schema(|_, _| false),
+        ),
     ] {
         let got = problems(&build_err(
             Server::builder().sdl(sdl).requirements(filtered),
@@ -1923,5 +1932,323 @@ fn ignore_tag_handles_fieldless_extensions_namespaced_tags_and_distinct_tags() {
     assert_eq!(
         problems(&err_pre),
         [(C::MissingResolver, Some("Query.publicOnly".to_owned()))]
+    );
+}
+
+#[test]
+fn ignore_field_with_schema_inspects_schema_return_type_and_plain_schema_metadata() {
+    // 1. Federated subgraph: inspect `ctx.schema()` to ignore fields whose
+    //    return type carries `@key(resolvable: false)` (foreign entity stubs),
+    //    while still requiring resolvers on owned return types.
+    let fed_sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+
+        type Query {
+            owned: OwnedItem
+            foreign(id: ID!): ForeignRef
+            foreignList(limit: Int): [ForeignRef!]!
+        }
+
+        type OwnedItem @key(fields: "id") {
+            id: ID!
+            relatedForeign(limit: Int): [ForeignRef!]!
+            relatedOwned(limit: Int): [OwnedItem!]!
+        }
+
+        type ForeignRef @key(fields: "id", resolvable: false) {
+            id: ID!
+        }
+    "#;
+
+    let is_foreign_return = |ctx: &RequirementContext<'_>,
+                             _obj: &artemis_server::ObjectType,
+                             field: &artemis_server::FieldDef| {
+        ctx.schema()
+            .object_type(field.ty.named_type())
+            .is_some_and(|ret| {
+                let mut keys = ret.directives.iter().filter(|d| d.name == "key").peekable();
+                keys.peek().is_some() && keys.all(|d| d.arg_bool("resolvable") == Some(false))
+            })
+    };
+
+    let err = build_err(
+        Server::builder()
+            .sdl(fed_sdl)
+            .requirements(Requirements::default().ignore_field_with_schema(is_foreign_return))
+            .entity_from_representation("OwnedItem"),
+    );
+    assert_eq!(
+        problems(&err),
+        [
+            (C::MissingResolver, Some("Query.owned".to_owned())),
+            (
+                C::MissingResolver,
+                Some("OwnedItem.relatedOwned".to_owned()),
+            ),
+        ]
+    );
+
+    let server = Server::builder()
+        .sdl(fed_sdl)
+        .requirements(Requirements::default().ignore_field_with_schema(is_foreign_return))
+        .query("owned", |_| Ok(Value::Null))
+        .resolver("OwnedItem", "relatedOwned", |_| Ok(Vec::<Value>::new()))
+        .entity_from_representation("OwnedItem")
+        .build()
+        .expect("owned fields wired; foreign-return fields ignored");
+    assert_eq!(
+        data(&server, Request::new("{ owned { id } }")),
+        r#"{"owned":null}"#
+    );
+
+    // 2. Plain schema: `ctx.federation_metadata()` is `None`, while
+    //    `ctx.schema()` still exposes interface implementations / directives.
+    let plain_sdl = r"
+        interface ExternalRef { id: ID! }
+        type RemoteStub implements ExternalRef { id: ID! }
+        type LocalItem { id: ID! }
+        type Query {
+            remote: RemoteStub
+            local: LocalItem
+        }
+    ";
+    let err = build_err(Server::builder().sdl(plain_sdl).requirements(
+        FilteredRequirements::default().ignore_field_with_schema(|ctx, _, field| {
+            assert!(ctx.federation_metadata().is_none());
+            ctx.schema()
+                .object_type(field.ty.named_type())
+                .is_some_and(|ret| ret.interfaces.iter().any(|iface| iface == "ExternalRef"))
+        }),
+    ));
+    assert_eq!(
+        problems(&err),
+        [(C::MissingResolver, Some("Query.local".to_owned()))]
+    );
+}
+
+#[test]
+fn ignore_field_with_schema_inspects_federation_metadata() {
+    let sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+
+        type Query {
+            foreign: ForeignEntity
+            owned: OwnedEntity
+            plain: PlainObj
+        }
+
+        type ForeignEntity @key(fields: "id", resolvable: false) { id: ID! }
+        type OwnedEntity @key(fields: "id") { id: ID! }
+        type PlainObj { title: String }
+    "#;
+
+    let req = Requirements::default().ignore_field_with_schema(|ctx, _obj, field| {
+        ctx.federation_metadata()
+            .and_then(|meta| meta.entity(field.ty.named_type()))
+            .is_some_and(|entity| !entity.is_resolvable())
+    });
+
+    let err = build_err(
+        Server::builder()
+            .sdl(sdl)
+            .requirements(req.clone())
+            .entity_from_representation("OwnedEntity"),
+    );
+    assert_eq!(
+        problems(&err),
+        [
+            (C::MissingResolver, Some("Query.owned".to_owned())),
+            (C::MissingResolver, Some("Query.plain".to_owned())),
+        ]
+    );
+
+    Server::builder()
+        .sdl(sdl)
+        .requirements(req)
+        .query("owned", |_| Ok(Value::Null))
+        .query("plain", |_| Ok(Value::Null))
+        .entity_from_representation("OwnedEntity")
+        .build()
+        .expect("builds once owned and plain fields are wired");
+}
+
+#[test]
+fn ignore_entity_with_schema_inspects_schema_and_federation_metadata() {
+    let sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        directive @legacy on OBJECT
+
+        type Query { ping: Boolean }
+
+        type LegacyEntity @key(fields: "id") @legacy { id: ID! }
+        type MultiKeyEntity @key(fields: "id") @key(fields: "slug") { id: ID! slug: String! }
+        type OwnedEntity @key(fields: "id") { id: ID! }
+    "#;
+
+    let req = Requirements::default()
+        .ignore_entity_with_schema(|ctx, obj| {
+            // Inspect `ctx.schema()` (e.g. directive on the entity object).
+            ctx.schema()
+                .object_type(&obj.name)
+                .is_some_and(|o| o.directive("legacy").is_some())
+        })
+        .ignore_entity_with_schema(|ctx, obj| {
+            // Inspect `ctx.federation_metadata()` (e.g. multiple `@key`s).
+            ctx.federation_metadata()
+                .and_then(|meta| meta.entity(&obj.name))
+                .is_some_and(|e| e.keys.len() > 1)
+        });
+
+    let debug_text = format!("{req:?}");
+    assert!(
+        debug_text.contains("schema_entity_predicate_count: 2")
+            && debug_text.contains("schema_field_predicate_count: 0"),
+        "{debug_text}"
+    );
+
+    let err = build_err(
+        Server::builder()
+            .sdl(sdl)
+            .requirements(req.clone())
+            .query("ping", |_| Ok(true)),
+    );
+    assert_eq!(
+        problems(&err),
+        [(C::MissingEntityResolver, Some("OwnedEntity".to_owned()))]
+    );
+
+    Server::builder()
+        .sdl(sdl)
+        .requirements(req)
+        .query("ping", |_| Ok(true))
+        .entity_from_representation("OwnedEntity")
+        .build()
+        .expect("schema-aware entity predicates ignore LegacyEntity and MultiKeyEntity");
+}
+
+#[test]
+fn schema_aware_predicates_compose_with_existing_filters_and_extension_tags() {
+    let sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key", "@tag"])
+
+        type Query {
+            publicField: String
+            legacyField: String
+            foreignField: ForeignStub
+        }
+
+        extend type Query @tag(name: "internal") {
+            adminField: String
+        }
+
+        type ForeignStub @key(fields: "id", resolvable: false) { id: ID! }
+        type SkippedByName @key(fields: "id") { id: ID! }
+        type SkippedBySchema @key(fields: "id") { id: ID! flag: Boolean }
+        type RequiredEntity @key(fields: "id") { id: ID! }
+    "#;
+
+    let req = Requirements::default()
+        .ignore_tag("internal")
+        .ignore_field_when(|_obj, field| field.name.starts_with("legacy"))
+        .ignore_field_with_schema(|ctx, _obj, field| {
+            ctx.federation_metadata()
+                .and_then(|m| m.entity(field.ty.named_type()))
+                .is_some_and(|e| !e.is_resolvable())
+        })
+        .ignore_entity_when(|obj| obj.name == "SkippedByName")
+        .ignore_entity_with_schema(|ctx, obj| {
+            ctx.schema()
+                .object_type(&obj.name)
+                .is_some_and(|o| o.fields.contains_key("flag"))
+        });
+
+    let err = build_err(Server::builder().sdl(sdl).requirements(req.clone()));
+    assert_eq!(
+        problems(&err),
+        [
+            (C::MissingResolver, Some("Query.publicField".to_owned())),
+            (C::MissingEntityResolver, Some("RequiredEntity".to_owned())),
+        ]
+    );
+
+    Server::builder()
+        .sdl(sdl)
+        .requirements(req)
+        .query("publicField", |_| Ok("ok"))
+        .entity_from_representation("RequiredEntity")
+        .build()
+        .expect("composed filters build cleanly");
+}
+
+#[test]
+fn invalid_sdl_reports_schema_errors_without_held_schema_predicate_diagnostics() {
+    let invalid_sdl = "type Query { broken: MissingType missingResolver: Int }";
+
+    for (label, req) in [
+        (
+            "ignore_field_with_schema",
+            Requirements::default().ignore_field_with_schema(|_, _, _| false),
+        ),
+        (
+            "ignore_entity_with_schema",
+            Requirements::default().ignore_entity_with_schema(|_, _| false),
+        ),
+    ] {
+        let err = build_err(Server::builder().sdl(invalid_sdl).requirements(req));
+        assert_eq!(
+            problems(&err),
+            [(C::InvalidSchema, None)],
+            "{label}: invalid SDL should report InvalidSchema without held MissingResolver noise"
+        );
+    }
+}
+
+#[test]
+fn ignore_field_with_schema_handles_subscription_fields_without_hiding_orphaned_events() {
+    let sdl = r"
+        type Query { ok: Boolean! }
+        type Subscription {
+            localTicks: Int!
+            foreignTicks: ForeignEvent!
+        }
+        type ForeignEvent { id: ID! }
+    ";
+
+    let req = Requirements::default().ignore_field_with_schema(|ctx, _obj, field| {
+        ctx.schema()
+            .object_type(field.ty.named_type())
+            .is_some_and(|ret| ret.name == "ForeignEvent")
+    });
+
+    // `Subscription.foreignTicks` is ignored while `Subscription.localTicks` is still required.
+    let err = build_err(
+        Server::builder()
+            .sdl(sdl)
+            .requirements(req.clone())
+            .query("ok", |_| Ok(true)),
+    );
+    assert_eq!(
+        problems(&err),
+        [(
+            C::MissingSubscribeResolver,
+            Some("Subscription.localTicks".to_owned()),
+        )]
+    );
+
+    // An orphaned `subscription_event` on an ignored subscription field must still fail build.
+    let orphan_err = build_err(
+        Server::builder()
+            .sdl(sdl)
+            .requirements(req)
+            .query("ok", |_| Ok(true))
+            .subscription("localTicks", |_| Ok(artemis_server::stream::iter([1_i32])))
+            .subscription_event("foreignTicks", |ctx| Ok(ctx.parent_value().clone())),
+    );
+    assert_eq!(
+        problems(&orphan_err),
+        [(
+            C::MissingSubscribeResolver,
+            Some("Subscription.foreignTicks".to_owned()),
+        )]
     );
 }

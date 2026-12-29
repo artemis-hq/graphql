@@ -20,7 +20,7 @@ use artemis_core::incremental::ListStreamResolver;
 use artemis_core::{
     ApqConfig, CacheControlOptions, DEFAULT_MAX_DEPTH, DEFAULT_PARSE_OPTIONS, DocumentCache,
     DocumentCacheConfig, FieldDef, FieldResolver, Instrumentation, ObjectType, ParseOptions,
-    PersistedOperations, ResolverRegistry, SchemaBuilder, SchemaValidationOptions, Stream,
+    PersistedOperations, ResolverRegistry, Schema, SchemaBuilder, SchemaValidationOptions, Stream,
     SubscriptionResolver, Timer, TrustedOperationsConfig,
 };
 #[cfg(doc)]
@@ -29,7 +29,8 @@ use artemis_dataloader::BatchLoader;
 #[cfg(doc)]
 use artemis_dataloader::DataLoader;
 use artemis_federation::{
-    EntityResolver, FederatedTracingOptions, FederationValidationOptions, TransformedSubgraph,
+    EntityResolver, FederatedTracingOptions, FederationValidationOptions, SubgraphMetadata,
+    TransformedSubgraph,
 };
 use artemis_parser::{self as ast, OperationType};
 
@@ -171,10 +172,79 @@ impl Requirements {
     {
         FilteredRequirements::from(self).ignore_entity_when(predicate)
     }
+
+    /// Skip startup requirement checks for any field where
+    /// `predicate(ctx, object, field)` returns `true`.
+    ///
+    /// Unlike [`Self::ignore_field_when`], the predicate receives a
+    /// [`RequirementContext`] providing the built [`Schema`] and optional
+    /// federation [`SubgraphMetadata`], allowing predicates to inspect a
+    /// field's return type, directives, or entity resolvability without
+    /// parsing the SDL twice.
+    #[must_use]
+    pub fn ignore_field_with_schema<F>(self, predicate: F) -> FilteredRequirements
+    where
+        F: Fn(&RequirementContext<'_>, &ObjectType, &FieldDef) -> bool + Send + Sync + 'static,
+    {
+        FilteredRequirements::from(self).ignore_field_with_schema(predicate)
+    }
+
+    /// Skip startup requirement checks for any object entity where
+    /// `predicate(ctx, object)` returns `true`.
+    ///
+    /// Unlike [`Self::ignore_entity_when`], the predicate receives a
+    /// [`RequirementContext`] providing the built [`Schema`] and optional
+    /// federation [`SubgraphMetadata`].
+    #[must_use]
+    pub fn ignore_entity_with_schema<F>(self, predicate: F) -> FilteredRequirements
+    where
+        F: Fn(&RequirementContext<'_>, &ObjectType) -> bool + Send + Sync + 'static,
+    {
+        FilteredRequirements::from(self).ignore_entity_with_schema(predicate)
+    }
+}
+
+/// Context passed to schema-aware [`FilteredRequirements`] predicates
+/// ([`FilteredRequirements::ignore_field_with_schema`] and
+/// [`FilteredRequirements::ignore_entity_with_schema`]).
+#[derive(Debug, Clone, Copy)]
+pub struct RequirementContext<'a> {
+    schema: &'a Schema,
+    federation_metadata: Option<&'a SubgraphMetadata>,
+}
+
+impl<'a> RequirementContext<'a> {
+    #[inline]
+    pub(crate) const fn new(
+        schema: &'a Schema,
+        federation_metadata: Option<&'a SubgraphMetadata>,
+    ) -> Self {
+        Self {
+            schema,
+            federation_metadata,
+        }
+    }
+
+    /// The merged, validated executable [`Schema`].
+    #[inline]
+    pub const fn schema(&self) -> &'a Schema {
+        self.schema
+    }
+
+    /// Federation subgraph metadata (`Some` for federation subgraphs, `None`
+    /// for plain GraphQL schemas).
+    #[inline]
+    pub const fn federation_metadata(&self) -> Option<&'a SubgraphMetadata> {
+        self.federation_metadata
+    }
 }
 
 type FieldReqPredicate = Arc<dyn Fn(&ObjectType, &FieldDef) -> bool + Send + Sync>;
 type EntityReqPredicate = Arc<dyn Fn(&ObjectType) -> bool + Send + Sync>;
+type SchemaFieldReqPredicate =
+    Arc<dyn Fn(&RequirementContext<'_>, &ObjectType, &FieldDef) -> bool + Send + Sync>;
+type SchemaEntityReqPredicate =
+    Arc<dyn Fn(&RequirementContext<'_>, &ObjectType) -> bool + Send + Sync>;
 
 /// Startup [`Requirements`] extended with composable tag, type, and predicate
 /// filters so shared multi-subgraph schemas keep strict build-time validation
@@ -196,6 +266,8 @@ pub struct FilteredRequirements {
     pub(crate) ignored_types: Vec<String>,
     pub(crate) field_predicates: Vec<FieldReqPredicate>,
     pub(crate) entity_predicates: Vec<EntityReqPredicate>,
+    pub(crate) schema_field_predicates: Vec<SchemaFieldReqPredicate>,
+    pub(crate) schema_entity_predicates: Vec<SchemaEntityReqPredicate>,
 }
 
 impl std::fmt::Debug for FilteredRequirements {
@@ -206,6 +278,14 @@ impl std::fmt::Debug for FilteredRequirements {
             .field("ignored_types", &self.ignored_types)
             .field("field_predicate_count", &self.field_predicates.len())
             .field("entity_predicate_count", &self.entity_predicates.len())
+            .field(
+                "schema_field_predicate_count",
+                &self.schema_field_predicates.len(),
+            )
+            .field(
+                "schema_entity_predicate_count",
+                &self.schema_entity_predicates.len(),
+            )
             .finish()
     }
 }
@@ -218,6 +298,8 @@ impl From<Requirements> for FilteredRequirements {
             ignored_types: Vec::new(),
             field_predicates: Vec::new(),
             entity_predicates: Vec::new(),
+            schema_field_predicates: Vec::new(),
+            schema_entity_predicates: Vec::new(),
         }
     }
 }
@@ -302,12 +384,46 @@ impl FilteredRequirements {
         self
     }
 
+    /// Skip startup requirement checks for any field where
+    /// `predicate(ctx, object, field)` returns `true`.
+    ///
+    /// Unlike [`Self::ignore_field_when`], the predicate receives a
+    /// [`RequirementContext`] providing the built [`Schema`] and optional
+    /// federation [`SubgraphMetadata`], allowing predicates to inspect a
+    /// field's return type, directives, or entity resolvability without
+    /// parsing the SDL twice.
+    #[must_use]
+    pub fn ignore_field_with_schema<F>(mut self, predicate: F) -> Self
+    where
+        F: Fn(&RequirementContext<'_>, &ObjectType, &FieldDef) -> bool + Send + Sync + 'static,
+    {
+        self.schema_field_predicates.push(Arc::new(predicate));
+        self
+    }
+
+    /// Skip startup requirement checks for any object entity where
+    /// `predicate(ctx, object)` returns `true`.
+    ///
+    /// Unlike [`Self::ignore_entity_when`], the predicate receives a
+    /// [`RequirementContext`] providing the built [`Schema`] and optional
+    /// federation [`SubgraphMetadata`].
+    #[must_use]
+    pub fn ignore_entity_with_schema<F>(mut self, predicate: F) -> Self
+    where
+        F: Fn(&RequirementContext<'_>, &ObjectType) -> bool + Send + Sync + 'static,
+    {
+        self.schema_entity_predicates.push(Arc::new(predicate));
+        self
+    }
+
     /// `true` if a filter can only be evaluated against the built schema.
     #[inline]
     pub(crate) const fn needs_schema(&self) -> bool {
         !self.ignored_tags.is_empty()
             || !self.field_predicates.is_empty()
             || !self.entity_predicates.is_empty()
+            || !self.schema_field_predicates.is_empty()
+            || !self.schema_entity_predicates.is_empty()
     }
 
     #[inline]
@@ -316,13 +432,23 @@ impl FilteredRequirements {
     }
 
     #[inline]
-    pub(crate) fn ignores_field(&self, obj: &ObjectType, field: &FieldDef) -> bool {
+    pub(crate) fn ignores_field(
+        &self,
+        ctx: &RequirementContext<'_>,
+        obj: &ObjectType,
+        field: &FieldDef,
+    ) -> bool {
         self.field_predicates.iter().any(|p| p(obj, field))
+            || self
+                .schema_field_predicates
+                .iter()
+                .any(|p| p(ctx, obj, field))
     }
 
     #[inline]
-    pub(crate) fn ignores_entity(&self, obj: &ObjectType) -> bool {
+    pub(crate) fn ignores_entity(&self, ctx: &RequirementContext<'_>, obj: &ObjectType) -> bool {
         self.entity_predicates.iter().any(|p| p(obj))
+            || self.schema_entity_predicates.iter().any(|p| p(ctx, obj))
     }
 }
 
