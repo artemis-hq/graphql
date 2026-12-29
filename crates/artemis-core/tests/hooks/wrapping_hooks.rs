@@ -129,7 +129,7 @@ impl Instrumentation for DocumentCache {
         self.misses.fetch_add(1, Ordering::SeqCst);
         let parsed = next.run(ctx);
         if !self.skip_validation_on_hit
-            && let Ok(doc) = &parsed.result
+            && let Some(doc) = parsed.document()
         {
             self.entries
                 .write()

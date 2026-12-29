@@ -841,8 +841,7 @@ pub(crate) fn start_request_ref<'a>(
 
 /// Run the parse hook chain (`on_parse_start` / `wrap_parse` / `on_parse_end`),
 /// returning the parse result together with the index of the layer that vouched
-/// for the final document as validated (`Some(idx)` iff `result.result.is_ok()`
-/// and `result.validated`).
+/// for the final document as validated (`Some(idx)` iff `result.is_validated()`).
 pub(crate) fn run_parse_chain<'a>(
     schema: &'a Schema,
     request: &'a ExecutionRequest,
@@ -869,7 +868,7 @@ pub(crate) fn run_parse_chain<'a>(
     }
     .run(ctx);
     let validated_by = validation.into_inner().validated_by();
-    debug_assert_eq!(validated_by.is_some(), res.result.is_ok() && res.validated);
+    debug_assert_eq!(validated_by.is_some(), res.is_validated());
     (res, validated_by)
 }
 

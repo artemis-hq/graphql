@@ -1270,29 +1270,29 @@ where
         }
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
         let Some(RequestState::Traced(state)) = ctx.state::<RequestState>() else {
             return next.run(ctx);
         };
         let guard = self.start_detached(state, semconv::SPAN_PARSE);
         let res = next.run(ctx);
-        match &res.result {
-            Ok(doc) => {
-                // If validation will be skipped (e.g. cached validated doc or
-                // `validate: false`), apply the metadata now.
-                if res.validated {
-                    let _ = self.operation_name(
-                        state,
-                        doc,
-                        OperationResolution::FromDocument {
-                            document_arc: Some(doc),
-                            requested_name: ctx.operation_name,
-                        },
-                    );
-                }
+        match &res {
+            ParseResult::Parsed(_) => guard.complete(),
+            ParseResult::Validated(doc) => {
+                // Validation will be skipped for a cached validated doc, so
+                // apply the operation metadata now.
+                let _ = self.operation_name(
+                    state,
+                    doc,
+                    OperationResolution::FromDocument {
+                        document_arc: Some(doc),
+                        requested_name: ctx.operation_name,
+                    },
+                );
                 guard.complete();
             }
-            Err(errs) => finish_with_errors(guard, semconv::ERROR_TYPE_PARSE, errs),
+            ParseResult::Errors(errs) => finish_with_errors(guard, semconv::ERROR_TYPE_PARSE, errs),
         }
         res
     }

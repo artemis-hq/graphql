@@ -64,12 +64,14 @@ async fn outer_downgrade_to_parsed_runs_builtin_validation() {
             InstrumentationPhases::PARSE
         }
         fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
-            let mut res = next.run(ctx);
+            let res = next.run(ctx);
             if let Some(doc) = &self.replacement {
                 ParseResult::parsed(Arc::clone(doc))
             } else {
-                res.validated = false;
-                res
+                match res {
+                    ParseResult::Validated(doc) => ParseResult::Parsed(doc),
+                    other @ (ParseResult::Parsed(_) | ParseResult::Errors(_)) => other,
+                }
             }
         }
     }
@@ -90,14 +92,15 @@ async fn outer_downgrade_to_parsed_runs_builtin_validation() {
         "downgraded replacement doc must fail built-in validation, got {resp:?}"
     );
 
-    // Case 2: outer mutates `res.validated = false` on the same Arc returned by inner.
+    // Case 2: outer downgrades `ParseResult::Validated` to `ParseResult::Parsed`
+    // on the same Arc returned by inner.
     let req_same = ExecutionRequest::new("{ doesNotExist }")
         .instrumentation(Arc::new(OuterDowngrade { replacement: None }))
         .instrumentation(Arc::new(InnerValidated(Arc::clone(&invalid_doc))));
     let resp_same = execute(&schema, req_same).await;
     assert!(
         !resp_same.errors.is_empty() && resp_same.data.is_none(),
-        "same-doc downgrade (`res.validated = false`) must run built-in validation, got {resp_same:?}"
+        "same-doc downgrade (`Validated -> Parsed`) must run built-in validation, got {resp_same:?}"
     );
 
     // Also check `execute_incremental` and `subscribe` entry points.
@@ -228,9 +231,10 @@ async fn three_layer_downgrade_then_upgrade_attributes_outer_validator() {
             InstrumentationPhases::PARSE.union(InstrumentationPhases::VALIDATE)
         }
         fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
-            let mut res = next.run(ctx);
-            res.validated = true;
-            res
+            match next.run(ctx) {
+                ParseResult::Parsed(doc) => ParseResult::Validated(doc),
+                other @ (ParseResult::Validated(_) | ParseResult::Errors(_)) => other,
+            }
         }
         fn wrap_validate<'a>(
             &'a self,
@@ -248,9 +252,10 @@ async fn three_layer_downgrade_then_upgrade_attributes_outer_validator() {
             InstrumentationPhases::PARSE
         }
         fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
-            let mut res = next.run(ctx);
-            res.validated = false;
-            res
+            match next.run(ctx) {
+                ParseResult::Validated(doc) => ParseResult::Parsed(doc),
+                other @ (ParseResult::Parsed(_) | ParseResult::Errors(_)) => other,
+            }
         }
     }
 
@@ -292,7 +297,7 @@ impl Instrumentation for OuterRecover {
     }
     fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
         let res = next.run(ctx);
-        assert!(res.result.is_err());
+        assert!(res.is_err());
         if self.mark_validated {
             ParseResult::validated(Arc::clone(&self.doc))
         } else {
@@ -334,16 +339,17 @@ impl Instrumentation for InnerPerReq {
 }
 
 /// Trace (`spec/ParseValidation.tla`, `ErrorNeverLatchesValidated`):
-/// Inner returns `ParseResult { result: Err(...), validated: true }` (public
-/// fields allow constructing this), and outer recovers by returning
+/// Inner returns `ParseResult::errors(...)` (with `ParseResult` as a 3-variant
+/// enum, pairing parse errors with `validated: true` is now unrepresentable at
+/// compile time), and outer recovers by returning
 /// `ParseResult::parsed(invalid_doc)` (or `ParseResult::validated(valid_doc)`).
-/// The `Err` must NEVER latch `validated_by`.
+/// The error must NEVER latch `validated_by`.
 #[tokio::test]
-async fn error_with_validated_true_does_not_latch_validation_for_outer_fallback() {
-    struct InnerErrValidated {
+async fn error_does_not_latch_validation_for_outer_fallback() {
+    struct InnerErr {
         validate_calls: AtomicUsize,
     }
-    impl Instrumentation for InnerErrValidated {
+    impl Instrumentation for InnerErr {
         fn phases(&self) -> InstrumentationPhases {
             InstrumentationPhases::PARSE.union(InstrumentationPhases::VALIDATE)
         }
@@ -351,10 +357,7 @@ async fn error_with_validated_true_does_not_latch_validation_for_outer_fallback(
             ValidationCacheability::PerRequest
         }
         fn wrap_parse<'a>(&'a self, _ctx: ParseContext<'a>, _next: NextParse<'a>) -> ParseResult {
-            ParseResult {
-                result: Err(vec![GraphQLError::new("boom")]),
-                validated: true,
-            }
+            ParseResult::errors(vec![GraphQLError::new("boom")])
         }
         fn wrap_validate<'a>(
             &'a self,
@@ -369,7 +372,7 @@ async fn error_with_validated_true_does_not_latch_validation_for_outer_fallback(
     let schema = test_schema();
 
     // Case 1: outer recovers with unvalidated invalid doc -> built-in validation must reject it.
-    let inner1 = Arc::new(InnerErrValidated {
+    let inner1 = Arc::new(InnerErr {
         validate_calls: AtomicUsize::new(0),
     });
     let outer1 = Arc::new(OuterRecover {
@@ -386,11 +389,11 @@ async fn error_with_validated_true_does_not_latch_validation_for_outer_fallback(
     .await;
     assert!(
         !resp1.errors.is_empty() && resp1.data.is_none(),
-        "fallback parsed doc after Err(validated: true) must fail built-in validation, got {resp1:?}"
+        "fallback parsed doc after ParseResult::Errors must fail built-in validation, got {resp1:?}"
     );
 
     // Case 2: outer recovers with validated valid doc -> attribution must be outer (0), not inner (1).
-    let inner2 = Arc::new(InnerErrValidated {
+    let inner2 = Arc::new(InnerErr {
         validate_calls: AtomicUsize::new(0),
     });
     let outer2 = Arc::new(OuterRecover {
@@ -414,7 +417,7 @@ async fn error_with_validated_true_does_not_latch_validation_for_outer_fallback(
     assert_eq!(
         inner2.validate_calls.load(Ordering::SeqCst),
         1,
-        "inner returned Err and must NOT be treated as validated_by; its PerRequest validate must run"
+        "inner returned Errors and must NOT be treated as validated_by; its PerRequest validate must run"
     );
 }
 
@@ -553,7 +556,7 @@ async fn outer_arc_make_mut_on_unique_validated_doc_reattributes_to_outer() {
         }
         fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
             let mut res = next.run(ctx);
-            if let Ok(doc_arc) = &mut res.result {
+            if let Some(doc_arc) = res.document_mut() {
                 let doc = Arc::make_mut(doc_arc);
                 *doc = artemis_parser::parse("{ b }").document;
             }

@@ -242,23 +242,26 @@ This directory holds TLA+ specifications for the explicit state machines in
   reached. Regression tests live in `tests/hooks/request_instrumentations.rs`
   and `executor::tests`.
 - [`ParseValidation.tla`](ParseValidation.tla) models parse-chain validation
-  attribution (`ParseValidationState`, `ParseValidationPhase`,
+  attribution (`ParseResult`, `ParseValidationState`, `ParseValidationPhase`,
   `ParseValidationEvent`, `ParseValidationAction`,
   `parse_validation_transition`, `NextParse::run`, and `run_parse_chain` in
   `src/instrumentation/`; `parse_request` and `prepare_operation_parts` in
   `src/executor/mod.rs`). `ValidationTransition(p, ev)` is the exact 12-row
-  transition table of `parse_validation_transition`, over every
-  `(ParseValidationPhase, ParseValidationEvent)` pair.
-  `ParseValidationState` carries `(by, Weak<ast::Document>)` only in its
-  `Validated` variant (eliminating address-reuse ABA and detecting
-  `Arc::make_mut` mutations on unique `Arc`s). It checks representation
-  alignment (`StateMatchesPhase`, `FinalFlagAgreesWithState`), built-in
+  transition table of `parse_validation_transition`, pinned across every
+  `(ParseValidationPhase, ParseValidationEvent)` pair by
+  `instrumentation::context::tests::parse_validation_transition_agrees_with_spec_on_every_pair`.
+  `ParseResult::{Parsed, Validated, Errors}` makes `(Err, validated: true)`
+  unrepresentable at compile time, and `ParseValidationState` carries
+  `(by, Weak<ast::Document>)` only in its `Validated` variant (eliminating
+  address-reuse ABA and detecting `Arc::make_mut` mutations on unique `Arc`s).
+  It checks representation alignment (`StateMatchesPhase`,
+  `ParseResultMatchesVariant`, `FinalFlagAgreesWithState`), built-in
   validation and fragment-cycle guard execution on unvalidated documents
   (`UnvalidatedRunsBuiltInValidation`, `UnvalidatedRunsCycleGuard`), absence of
-  latched validation on `Err` (`ErrorNeverLatchesValidated`), exact validator
+  latched validation on `Errors` (`ErrorNeverLatchesValidated`), exact validator
   attribution across pass-through, swaps, downgrades, and error recovery
   (`AttributedValidatorExact`), and exact `needs_cached_validate` dispatch
-  (`ValidationHookDispatchExact`). 438 distinct states, depth 9, all 9 probes
+  (`ValidationHookDispatchExact`). 390 distinct states, depth 9, all 9 probes
   reached. Regression tests live in `tests/hooks/parse_validation.rs`.
 - [`PersistedApq.tla`](PersistedApq.tla) models automatic persisted
   queries across requests: the APQ registry for one document, a
@@ -913,11 +916,13 @@ code or in the model.
   `RequestInstrumentations.tla`,
   `executor::tests::storage_transition_agrees_with_spec_on_every_pair`, and
   `tests/hooks/request_instrumentations.rs`);
-- `ParseValidationPhase`, `ParseValidationEvent`, `ParseValidationAction`,
-  `parse_validation_transition`, `ParseValidationState`, `NextParse::run`,
-  `run_parse_chain`, `needs_cached_validate`, or `parse_request` /
-  `prepare_operation_parts` in `src/instrumentation/` or `src/executor/mod.rs`
-  change (rerun `ParseValidation.tla`, `PersistedApq.tla`,
+- `ParseResult`, `ParseValidationPhase`, `ParseValidationEvent`,
+  `ParseValidationAction`, `parse_validation_transition`,
+  `ParseValidationState`, `NextParse::run`, `run_parse_chain`,
+  `needs_cached_validate`, or `parse_request` / `prepare_operation_parts` in
+  `src/instrumentation/` or `src/executor/mod.rs` change (rerun
+  `ParseValidation.tla`, `PersistedApq.tla`,
+  `instrumentation::context::tests::parse_validation_transition_agrees_with_spec_on_every_pair`,
   and `tests/hooks/parse_validation.rs`);
 - `PersistedOperations`' hooks, `validation_cacheability`,
   `needs_cached_validate` or `validated_by` change, or the server's

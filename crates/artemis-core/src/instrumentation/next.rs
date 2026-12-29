@@ -78,10 +78,7 @@ impl<'a> NextParse<'a> {
         let mut state = self.validation.take();
         state.on_hook_return(idx, &result);
         self.validation.set(state);
-        match &result.result {
-            Ok(_) => inst.on_parse_end(&[]),
-            Err(errs) => inst.on_parse_end(errs),
-        }
+        inst.on_parse_end(result.errors_slice());
         result
     }
 }

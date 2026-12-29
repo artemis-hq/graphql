@@ -72,10 +72,12 @@ VARIABLES
     delegated,        \* [Hooks -> BOOLEAN]
     \* Request's `validate: bool` flag
     validateFlag,     \* BOOLEAN
-    \* Current ParseResult flowing upward
-    resKind,          \* "none" | "Ok" | "Err"
+    \* Current `ParseResult` enum flowing upward:
+    \* "none" | "Parsed" | "Validated" | "Errors".
+    \* `Parsed` and `Validated` carry a document in `resDoc`; `Errors` carries
+    \* no document, making `(Err, validated: true)` structurally unrepresentable.
+    resKind,          \* "none" | "Parsed" | "Validated" | "Errors"
     resDoc,           \* DocOpt
-    resValidated,     \* BOOLEAN
     \* Explicit `ParseValidationState` representation:
     \* `valPhase = "Validated"` carries `(validatedBy, validatedDoc)`;
     \* `"Unvalidated"` and `"Error"` carry `(NoHook, "none")`.
@@ -93,7 +95,7 @@ VARIABLES
     builtinRan,       \* BOOLEAN
     cycleGuardRan     \* BOOLEAN
 
-vars == <<pc, cursor, delegated, validateFlag, resKind, resDoc, resValidated,
+vars == <<pc, cursor, delegated, validateFlag, resKind, resDoc,
           valPhase, validatedBy, validatedDoc, trueValidatedBy, trueDoc,
           sawDowngrade, sawReupgrade, sawErrRecover, builtinRan, cycleGuardRan>>
 
@@ -102,9 +104,8 @@ TypeOK ==
     /\ cursor \in 0..3
     /\ delegated \in [Hooks -> BOOLEAN]
     /\ validateFlag \in BOOLEAN
-    /\ resKind \in {"none", "Ok", "Err"}
+    /\ resKind \in {"none", "Parsed", "Validated", "Errors"}
     /\ resDoc \in DocOpt
-    /\ resValidated \in BOOLEAN
     /\ valPhase \in ValidationPhases
     /\ validatedBy \in HookOpt
     /\ validatedDoc \in DocOpt
@@ -123,7 +124,6 @@ Init ==
     /\ validateFlag \in BOOLEAN
     /\ resKind = "none"
     /\ resDoc = "none"
-    /\ resValidated = FALSE
     /\ valPhase = "Unvalidated"
     /\ validatedBy = NoHook
     /\ validatedDoc = "none"
@@ -137,10 +137,10 @@ Init ==
 
 \* Exact mirror of `ParseValidationState::on_hook_return(idx, result)` in
 \* src/instrumentation/: classify event, run `ValidationTransition`, apply action.
-ReturnFrame(idx, k, d, v) ==
+ReturnFrame(idx, k, d) ==
     LET ev ==
-            IF k = "Err" THEN "Error"
-            ELSE IF ~v THEN "Unvalidated"
+            IF k = "Errors" THEN "Error"
+            ELSE IF k = "Parsed" THEN "Unvalidated"
             ELSE IF valPhase = "Validated" /\ validatedDoc = d THEN "ValidatedSameDoc"
             ELSE "ValidatedNewDoc"
         tr == ValidationTransition(valPhase, ev)
@@ -149,7 +149,6 @@ ReturnFrame(idx, k, d, v) ==
     IN
     /\ resKind' = k
     /\ resDoc' = d
-    /\ resValidated' = v
     /\ valPhase' = nextP
     /\ CASE act = "ClearToUnvalidated" ->
                 /\ validatedBy' = NoHook
@@ -164,7 +163,7 @@ ReturnFrame(idx, k, d, v) ==
                 /\ validatedBy' = idx
                 /\ validatedDoc' = d
     \* Ghost ground truth
-    /\ IF k = "Ok" /\ v THEN
+    /\ IF k = "Validated" THEN
           IF trueValidatedBy # NoHook /\ trueDoc = d THEN
               /\ trueValidatedBy' = trueValidatedBy
               /\ trueDoc' = d
@@ -175,9 +174,9 @@ ReturnFrame(idx, k, d, v) ==
           /\ trueValidatedBy' = NoHook
           /\ trueDoc' = "none"
     \* Ghost probe markers
-    /\ sawDowngrade' = (sawDowngrade \/ (valPhase = "Validated" /\ k = "Ok" /\ ~v))
-    /\ sawReupgrade' = (sawReupgrade \/ (sawDowngrade /\ valPhase = "Unvalidated" /\ k = "Ok" /\ v))
-    /\ sawErrRecover' = (sawErrRecover \/ (valPhase = "Error" /\ k = "Ok"))
+    /\ sawDowngrade' = (sawDowngrade \/ (valPhase = "Validated" /\ k = "Parsed"))
+    /\ sawReupgrade' = (sawReupgrade \/ (sawDowngrade /\ valPhase = "Unvalidated" /\ k = "Validated"))
+    /\ sawErrRecover' = (sawErrRecover \/ (valPhase = "Error" /\ k \in {"Parsed", "Validated"}))
     /\ IF idx = 0 THEN
           /\ pc' = "prepare"
           /\ cursor' = 0
@@ -191,7 +190,7 @@ Delegate ==
     /\ cursor \in Hooks
     /\ delegated' = [delegated EXCEPT ![cursor] = TRUE]
     /\ cursor' = cursor + 1
-    /\ UNCHANGED <<pc, validateFlag, resKind, resDoc, resValidated,
+    /\ UNCHANGED <<pc, validateFlag, resKind, resDoc,
                    valPhase, validatedBy, validatedDoc, trueValidatedBy, trueDoc,
                    sawDowngrade, sawReupgrade, sawErrRecover, builtinRan, cycleGuardRan>>
 
@@ -203,9 +202,8 @@ DefaultParseOk(d) ==
     /\ d \in Docs
     /\ pc' = "up"
     /\ cursor' = 2
-    /\ resKind' = "Ok"
+    /\ resKind' = "Parsed"
     /\ resDoc' = d
-    /\ resValidated' = FALSE
     /\ valPhase' = tr[1]
     /\ validatedBy' = NoHook
     /\ validatedDoc' = "none"
@@ -218,9 +216,8 @@ DefaultParseErr ==
     /\ cursor = 3
     /\ pc' = "up"
     /\ cursor' = 2
-    /\ resKind' = "Err"
+    /\ resKind' = "Errors"
     /\ resDoc' = "none"
-    /\ resValidated' = FALSE
     /\ valPhase' = tr[1]
     /\ validatedBy' = NoHook
     /\ validatedDoc' = "none"
@@ -232,21 +229,20 @@ ShortCircuitParsed(d) ==
     /\ pc = "down"
     /\ cursor \in Hooks
     /\ d \in Docs
-    /\ ReturnFrame(cursor, "Ok", d, FALSE)
+    /\ ReturnFrame(cursor, "Parsed", d)
     /\ UNCHANGED <<delegated, validateFlag, builtinRan, cycleGuardRan>>
 
 ShortCircuitValidated(d) ==
     /\ pc = "down"
     /\ cursor \in Hooks
     /\ d \in Docs
-    /\ ReturnFrame(cursor, "Ok", d, TRUE)
+    /\ ReturnFrame(cursor, "Validated", d)
     /\ UNCHANGED <<delegated, validateFlag, builtinRan, cycleGuardRan>>
 
-ShortCircuitErr(v) ==
+ShortCircuitErr ==
     /\ pc = "down"
     /\ cursor \in Hooks
-    /\ v \in BOOLEAN
-    /\ ReturnFrame(cursor, "Err", "none", v)
+    /\ ReturnFrame(cursor, "Errors", "none")
     /\ UNCHANGED <<delegated, validateFlag, builtinRan, cycleGuardRan>>
 
 \* Delegating hook at `cursor` returns from `wrap_parse` after `next.run(ctx)`.
@@ -254,7 +250,7 @@ ReturnPassThrough ==
     /\ pc = "up"
     /\ cursor \in Hooks
     /\ delegated[cursor]
-    /\ ReturnFrame(cursor, resKind, resDoc, resValidated)
+    /\ ReturnFrame(cursor, resKind, resDoc)
     /\ UNCHANGED <<delegated, validateFlag, builtinRan, cycleGuardRan>>
 
 ReturnParsed(d) ==
@@ -262,7 +258,7 @@ ReturnParsed(d) ==
     /\ cursor \in Hooks
     /\ delegated[cursor]
     /\ d \in Docs
-    /\ ReturnFrame(cursor, "Ok", d, FALSE)
+    /\ ReturnFrame(cursor, "Parsed", d)
     /\ UNCHANGED <<delegated, validateFlag, builtinRan, cycleGuardRan>>
 
 ReturnValidated(d) ==
@@ -270,28 +266,27 @@ ReturnValidated(d) ==
     /\ cursor \in Hooks
     /\ delegated[cursor]
     /\ d \in Docs
-    /\ ReturnFrame(cursor, "Ok", d, TRUE)
+    /\ ReturnFrame(cursor, "Validated", d)
     /\ UNCHANGED <<delegated, validateFlag, builtinRan, cycleGuardRan>>
 
-ReturnErr(v) ==
+ReturnErr ==
     /\ pc = "up"
     /\ cursor \in Hooks
     /\ delegated[cursor]
-    /\ v \in BOOLEAN
-    /\ ReturnFrame(cursor, "Err", "none", v)
+    /\ ReturnFrame(cursor, "Errors", "none")
     /\ UNCHANGED <<delegated, validateFlag, builtinRan, cycleGuardRan>>
 
 \* `parse_request` + `prepare_operation_parts`.
 Prepare ==
     /\ pc = "prepare"
     /\ pc' = "done"
-    /\ IF resKind = "Ok" THEN
+    /\ IF resKind \in {"Parsed", "Validated"} THEN
           /\ builtinRan' = (validateFlag /\ validatedBy = NoHook)
           /\ cycleGuardRan' = (~validateFlag /\ validatedBy = NoHook)
        ELSE
           /\ builtinRan' = FALSE
           /\ cycleGuardRan' = FALSE
-    /\ UNCHANGED <<cursor, delegated, validateFlag, resKind, resDoc, resValidated,
+    /\ UNCHANGED <<cursor, delegated, validateFlag, resKind, resDoc,
                    valPhase, validatedBy, validatedDoc, trueValidatedBy, trueDoc,
                    sawDowngrade, sawReupgrade, sawErrRecover>>
 
@@ -305,11 +300,11 @@ Next ==
     \/ DefaultParseErr
     \/ \E d \in Docs : ShortCircuitParsed(d)
     \/ \E d \in Docs : ShortCircuitValidated(d)
-    \/ \E v \in BOOLEAN : ShortCircuitErr(v)
+    \/ ShortCircuitErr
     \/ ReturnPassThrough
     \/ \E d \in Docs : ReturnParsed(d)
     \/ \E d \in Docs : ReturnValidated(d)
-    \/ \E v \in BOOLEAN : ReturnErr(v)
+    \/ ReturnErr
     \/ Prepare
     \/ Done
 
@@ -318,38 +313,44 @@ Spec == Init /\ [][Next]_vars
 -----------------------------------------------------------------------------
 \* Safety invariants
 
-\* 0. Representation invariant: only `Validated` carries `(validatedBy, validatedDoc)`.
+\* 0a. Representation invariant: only `Validated` carries `(validatedBy, validatedDoc)`.
 StateMatchesPhase ==
     /\ (valPhase = "Validated") <=> (validatedBy \in Hooks /\ validatedDoc \in Docs)
     /\ (valPhase \in {"Unvalidated", "Error"}) <=> (validatedBy = NoHook /\ validatedDoc = "none")
 
+\* 0b. `ParseResult` enum invariant: only `Parsed`/`Validated` carry a document.
+ParseResultMatchesVariant ==
+    /\ (resKind \in {"Parsed", "Validated"}) <=> (resDoc \in Docs)
+    /\ (resKind \in {"none", "Errors"}) <=> (resDoc = "none")
+
 \* 1. At completion, `valPhase` and `validatedBy` agree unconditionally with `ParseResult`.
 FinalFlagAgreesWithState ==
     pc \in {"prepare", "done"} =>
-        /\ ((resKind = "Ok" /\ resValidated) <=> (valPhase = "Validated" /\ validatedBy # NoHook))
-        /\ ((resKind = "Ok" /\ ~resValidated) <=> (valPhase = "Unvalidated" /\ validatedBy = NoHook))
-        /\ ((resKind = "Err") <=> (valPhase = "Error" /\ validatedBy = NoHook))
+        /\ (resKind = "Validated" <=> (valPhase = "Validated" /\ validatedBy # NoHook))
+        /\ (resKind = "Parsed" <=> (valPhase = "Unvalidated" /\ validatedBy = NoHook))
+        /\ (resKind = "Errors" <=> (valPhase = "Error" /\ validatedBy = NoHook))
 
 \* 2. An unvalidated document under `validate: true` MUST run built-in validation.
 UnvalidatedRunsBuiltInValidation ==
-    (pc = "done" /\ resKind = "Ok" /\ ~resValidated /\ validateFlag) => builtinRan
+    (pc = "done" /\ resKind = "Parsed" /\ validateFlag) => builtinRan
 
 \* 3. An unvalidated document under `validate: false` MUST run the fragment-cycle guard.
 UnvalidatedRunsCycleGuard ==
-    (pc = "done" /\ resKind = "Ok" /\ ~resValidated /\ ~validateFlag) => cycleGuardRan
+    (pc = "done" /\ resKind = "Parsed" /\ ~validateFlag) => cycleGuardRan
 
-\* 4. Returning `Err` (even with `validated: true`) must never leave `validatedBy` set.
+\* 4. Returning `Errors` must never leave `validatedBy` set (and `(Err, validated: true)`
+\*    is structurally unrepresentable in the 3-variant `ParseResult` enum).
 ErrorNeverLatchesValidated ==
-    (pc \in {"up", "prepare", "done"} /\ resKind = "Err") => (valPhase = "Error" /\ validatedBy = NoHook)
+    (pc \in {"up", "prepare", "done"} /\ resKind = "Errors") => (valPhase = "Error" /\ validatedBy = NoHook)
 
 \* 5. Attribution matches the exact hook that vouched for the final document.
 AttributedValidatorExact ==
-    (pc = "done" /\ resKind = "Ok") => (validatedBy = trueValidatedBy)
+    (pc = "done" /\ resKind \in {"Parsed", "Validated"}) => (validatedBy = trueValidatedBy)
 
 \* 6. When a hook supplied a validated document, its own `wrap_validate` is skipped,
 \*    every outer hook runs, and every other `PerRequest` hook runs.
 ValidationHookDispatchExact ==
-    (pc = "done" /\ resKind = "Ok" /\ resValidated /\ validateFlag) =>
+    (pc = "done" /\ resKind = "Validated" /\ validateFlag) =>
         /\ validatedBy # NoHook
         /\ ~NeedsCachedValidate(trueValidatedBy, validatedBy, FALSE)
         /\ \A h \in Hooks : h < trueValidatedBy => NeedsCachedValidate(h, validatedBy, FALSE)
@@ -371,7 +372,7 @@ ProbeSwapDoc ==
 ProbeThreeLayerReupgrade ==
     ~(pc = "done" /\ valPhase = "Validated" /\ sawReupgrade /\ validatedBy = 0)
 ProbeErrorRecovered ==
-    ~(pc = "done" /\ resKind = "Ok" /\ sawErrRecover)
+    ~(pc = "done" /\ resKind \in {"Parsed", "Validated"} /\ sawErrRecover)
 ProbeErrorTerminal ==
     ~(pc = "done" /\ valPhase = "Error")
 =============================================================================
