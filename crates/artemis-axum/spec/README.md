@@ -430,9 +430,9 @@ streaming transports. "§" is the
   `ready_ops`, `has_ready` and `readable`; the waker each operation's
   stream registered last; the socket's read and write registrations; the
   task (running, parked, woken) one step per line where another thread
-  can interleave (`push_ready`'s two halves against `drain_ready`'s swap
-  and append). Sources become ready at any time and wake whatever was
-  registered; a dropped stream may leave its waker registered elsewhere
+  can interleave (`push_ready`'s two halves against `drain_ready`'s
+  `has_ready` load and locked append). Sources become ready at any time
+  and wake whatever was registered; a dropped stream may leave its waker registered elsewhere
   and fire it later (a stale waker naming a freed, possibly reused slot:
   the ABA case); the client sends `subscribe` / `complete` at any time and
   stalls. Invariants: `Accounting` (the table's count is the live
@@ -461,6 +461,28 @@ streaming transports. "§" is the
     a bug of axum's WebSocket (tokio-tungstenite `compat.rs` `set_waker`
     keeps the read waker across writes); a precondition, now documented on
     `GraphQLWs::serve`.
+- [`ConnWake.tla`](ConnWake.tla) (`ConnWake.cfg`, 15,844 distinct states,
+  depth 28, all 9 probes reached) models `ConnWake`'s task-waker lock-drop
+  protocol (`TaskSlot`, `TaskSlotEvent`, `TaskSlotEffect`,
+  `task_slot_transition`, `set_task`, `wake_task`, `close_task`, `push_ready`,
+  `drain_ready`, `clear_ready` in `src/ws/connection.rs`) alongside
+  `Connection::{poll_conn, enter_closed, drop}`. Every `TaskSlot` transition
+  runs synchronously under `ConnWake::task` and returns a `TaskSlotEffect`
+  (`None`, `DropWaker(w)`, or `Wake(w)`) executed strictly after releasing the
+  mutex, so user `Waker::wake` and `Waker::drop` code may synchronously
+  re-enter `ConnWake` (`wake_by_ref`, `OpWaker::wake_by_ref` → `push_ready`,
+  `set_task`, `close_task`) without self-deadlocking or nesting locks;
+  `has_ready` is mutated only while holding `ready_ops`. Checks
+  `NoSelfDeadlock`, `NoWakeUnderLock`, `NoDropUnderLock`, `NoLockNesting`,
+  `ReadyFlagMatchesQueue`, `ClosedIsTerminal`, and the temporal property
+  `CallsReturn`. [`ConnWakePlantWakeLocked.cfg`](ConnWakePlantWakeLocked.cfg)
+  (`Plant = "wakeLocked"`) and
+  [`ConnWakePlantDropLocked.cfg`](ConnWakePlantDropLocked.cfg)
+  (`Plant = "dropLocked"`) re-introduce the original wake-under-lock and
+  drop-under-lock bugs and must violate `NoSelfDeadlock` / `NoWakeUnderLock` /
+  `NoDropUnderLock`. Pinned across all 9 `(TaskSlot, TaskSlotEvent)` pairs by
+  `ws::connection::tests::task_slot_transition_table_matches_model` and
+  re-entrancy tests in `ws::connection::tests`.
 - [`ShutdownWait.tla`](ShutdownWait.tla) models `StreamShutdown::poll_triggered`
   (its `register_waiter` and `reregister_waiter`; until #208 `ShutdownWait::poll`) one
   line per step against `Shutdown::trigger`'s two steps and tokio's
@@ -502,6 +524,9 @@ npx --yes tla@0.0.11 -continue ExtractorResponse.tla | grep "is violated" | sort
 npx --yes tla@0.0.11 -continue RequestTimeout.tla | grep "violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue ResponseBuf.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue WsFrameBuf.tla | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue ConnWake.tla | grep "violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue -deadlock -config ConnWakePlantWakeLocked.cfg ConnWake.tla | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.11 -continue -deadlock -config ConnWakePlantDropLocked.cfg ConnWake.tla | grep "is violated" | sort | uniq -c
 npx --yes tla@0.0.11 -continue ShutdownWait.tla | grep "violated" | sort | uniq -c
 # WsOpTable: rules (no violation), liveness (none), shared-waker socket
 # (ReadNoticed), then each probe (each "is violated").
@@ -520,8 +545,10 @@ listed: each proves the model reaches that outcome (all 35 in
 `HttpRequestProbes.cfg`, one run each, all 10 in `Negotiation.cfg`, all 4 in `SseResponse.cfg`,
 all 13 in `WsConnection.cfg`, all 7 in `WsDriver.cfg`, all 9 in
 `MultipartBody.cfg`, all 16 in `ExtractorResponse.cfg`, all 16 in
-`RequestTimeout.cfg`, all 6 in `ResponseBuf.cfg`, all 12 in `WsFrameBuf.cfg`). `MultipartBodyNoRefCheck.cfg`
-is expected to list `FramesIntact`. The checker reports
+`RequestTimeout.cfg`, all 6 in `ResponseBuf.cfg`, all 12 in `WsFrameBuf.cfg`, all 9 in `ConnWake.cfg`). `MultipartBodyNoRefCheck.cfg`
+is expected to list `FramesIntact`, `ConnWakePlantWakeLocked.cfg` is expected to
+list both `NoWakeUnderLock` and `NoSelfDeadlock`, and `ConnWakePlantDropLocked.cfg` is
+expected to list both `NoDropUnderLock` and `NoSelfDeadlock`. The checker reports
 only the first invariant a state violates, in `.cfg` order, so rules come
 before probes there. Any other name is a bug in
 the code or in the model; drop the `grep` to see its shortest
@@ -534,10 +561,10 @@ would stop the run before the rules are checked), `Negotiation.tla` 262,144,
 (`MaxCalls = 2`; 133 at `MaxCalls = 3`), `WsFrameBuf.tla` 411 (`MaxFrames = 2`;
 863 at `MaxFrames = 3`), `ExtractorResponse.tla` 13,448, `WsConnection.tla`
 4,693, `WsDriver.tla` 150,236 (a few seconds, with 4 client messages and 3
-keep-alive ticks), `ShutdownWait.tla` 116, `WsOpTable.tla` 174,118,858 with
-`WsOpTable.cfg` (about 15 minutes and a few GB of heap, hence
-`NODE_OPTIONS`), 262,481 with `WsOpTableLiveness.cfg` (20 s, temporal
-properties included) and 55,161 with `WsOpTableSharedWaker.cfg`; each probe
+keep-alive ticks), `ConnWake.tla` 15,844 (depth 28, temporal properties included), `ShutdownWait.tla` 116, `WsOpTable.tla` 92,761,600 with
+`WsOpTable.cfg` (about 10 minutes and a few GB of heap, hence
+`NODE_OPTIONS`), 173,155 with `WsOpTableLiveness.cfg` (20 s, temporal
+properties included) and 37,545 with `WsOpTableSharedWaker.cfg`; each probe
 run stops at its probe. The others take seconds.
 
 ## Rerun when
@@ -590,6 +617,11 @@ run stops at its probe. The others take seconds.
   `clear_ready`, the `readable` gate), `poll_next_op`, the read loop of
   `poll_conn`, or `impl Drop for OpSlot` change; also for a socket type
   whose read and write wake-ups differ from tokio-tungstenite's.
+- `ConnWake.tla`: `TaskSlot`, `TaskSlotEvent`, `TaskSlotEffect`,
+  `task_slot_transition`, `ConnWake` (`apply_task_event`, `set_task`,
+  `wake_task`, `close_task`, `push_ready`, `drain_ready`, `clear_ready`), or
+  `Connection::{poll_conn, enter_closed, drop}` waker registration/teardown
+  change.
 - `ShutdownWait.tla`: `Shutdown::trigger` or `StreamShutdown::poll_triggered`
   (`register_waiter`, `reregister_waiter`, `poll_and_rearm`) change,
   or tokio's `Notify` changes how `notify_waiters` treats a `Notified`
