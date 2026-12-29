@@ -102,7 +102,8 @@ impl PersistedHooks {
 }
 
 /// What the instrumentations the caller installed
-/// ([`crate::ServerBuilder::instrumentation`])
+/// ([`crate::ServerBuilder::outer_instrumentation`] and
+/// [`crate::ServerBuilder::instrumentation`])
 /// do with a request without `query` text.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum UserHooks {
@@ -117,13 +118,18 @@ pub(crate) enum UserHooks {
 }
 
 impl UserHooks {
-    /// What `instrumentations` (the caller's) do.
+    /// What `outer` and `inner` (the caller's instrumentations) do.
     pub(crate) fn of(
-        instrumentations: &[std::sync::Arc<dyn artemis_core::Instrumentation>],
+        outer: &[std::sync::Arc<dyn artemis_core::Instrumentation>],
+        inner: &[std::sync::Arc<dyn artemis_core::Instrumentation>],
     ) -> Self {
-        if instrumentations.is_empty() {
+        if outer.is_empty() && inner.is_empty() {
             Self::None
-        } else if instrumentations.iter().any(|i| i.supplies_documents()) {
+        } else if outer
+            .iter()
+            .chain(inner.iter())
+            .any(|i| i.supplies_documents())
+        {
             Self::Supplying
         } else {
             Self::Observing
@@ -131,8 +137,9 @@ impl UserHooks {
     }
 }
 
-/// The assembled instrumentation list, outermost first: federated tracing,
-/// persisted operations, the document cache, then the caller's.
+/// The assembled instrumentation list, outermost first: outer caller
+/// instrumentations, federated tracing, persisted operations, the document
+/// cache, then inner caller instrumentations.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pipeline {
     /// Nothing installed: `artemis-core`'s uninstrumented path.

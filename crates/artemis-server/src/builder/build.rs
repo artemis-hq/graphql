@@ -608,6 +608,7 @@ impl ServerBuilder {
             DocumentCacheSetting::Config(cfg) => Some(Arc::new(DocumentCache::with_config(cfg))),
             DocumentCacheSetting::Shared(cache) => Some(cache),
         };
+        let outer_instrumentations = self.outer_instrumentations;
         let mut user_instrumentations = self.instrumentations;
         if let Some(opts) = self.cache_control {
             user_instrumentations.push(Arc::new(CacheControlInstrumentation::with_options(opts)));
@@ -616,9 +617,10 @@ impl ServerBuilder {
             self.federated_tracing.is_some(),
             PersistedHooks::of(persisted_operations.as_deref()),
             document_cache.is_some(),
-            UserHooks::of(&user_instrumentations),
+            UserHooks::of(&outer_instrumentations, &user_instrumentations),
         );
         let instrumentations = assemble_instrumentations(
+            outer_instrumentations,
             self.federated_tracing,
             persisted_operations.as_ref(),
             document_cache.as_ref(),
@@ -890,15 +892,17 @@ fn apply_federation(
     }
 }
 
-/// Assemble the runtime instrumentation slice outermost first. Avoids an
-/// intermediate `Vec` + copy in the common built-ins-only configurations.
+/// Assemble the runtime instrumentation slice outermost first:
+/// `outer_instrumentations -> federated_tracing -> persisted_operations -> document_cache -> user_instrumentations`.
+/// Avoids an intermediate `Vec` + copy in the common built-ins-only configurations.
 fn assemble_instrumentations(
+    outer_instrumentations: Vec<Arc<dyn Instrumentation>>,
     federated_tracing: Option<FederatedTracingOptions>,
     persisted_operations: Option<&Arc<PersistedOperations>>,
     document_cache: Option<&Arc<DocumentCache>>,
     user_instrumentations: Vec<Arc<dyn Instrumentation>>,
 ) -> Option<Arc<[Arc<dyn Instrumentation>]>> {
-    if user_instrumentations.is_empty() {
+    if outer_instrumentations.is_empty() && user_instrumentations.is_empty() {
         match (federated_tracing, persisted_operations, document_cache) {
             (None, None, None) => None,
             (None, None, Some(cache)) => {
@@ -940,13 +944,17 @@ fn assemble_instrumentations(
         let extra = usize::from(federated_tracing.is_some())
             + usize::from(persisted_operations.is_some())
             + usize::from(document_cache.is_some());
-        let mut insts = Vec::with_capacity(user_instrumentations.len() + extra);
+        let mut insts =
+            Vec::with_capacity(outer_instrumentations.len() + extra + user_instrumentations.len());
+        insts.extend(outer_instrumentations);
         if let Some(opts) = federated_tracing {
-            // Place federated tracing outermost so its duration covers the
-            // full request and its `on_request_end` runs after inner hooks.
-            // It does not observe PARSE or VALIDATE, so persisted operations
-            // and `document_cache` remain the outermost parse/validation
-            // instrumentations.
+            // Place federated tracing outside persisted operations,
+            // `document_cache`, and inner user instrumentations so its duration
+            // covers them and its `on_request_end` runs after inner hooks (while
+            // outer request-boundary observers wrap the full response including
+            // `extensions.ftv1`). Federated tracing does not observe PARSE or
+            // VALIDATE, so outer instrumentations, persisted operations, and
+            // `document_cache` run in that order for parse/validation.
             insts.push(
                 Arc::new(FederatedTracingInstrumentation::with_options(opts))
                     as Arc<dyn Instrumentation>,

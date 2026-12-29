@@ -18,8 +18,8 @@ use crate::value::Value;
 
 #[cfg(doc)]
 use super::{
-    FieldWrapper, NextParse, NextValidate, OwnedRequestHooks, compute_query_complexity,
-    run_parse_chain,
+    FieldWrapper, NextParse, NextValidate, OwnedRequestHooks, ValidationCacheability,
+    compute_query_complexity, run_parse_chain,
 };
 use super::{Instrumentation, NextExecute};
 
@@ -1066,6 +1066,20 @@ impl ParseResult {
     pub const fn is_ok(&self) -> bool {
         self.result.is_ok()
     }
+
+    /// `true` when this parse result carries an already-validated document
+    /// (for example, returned via [`ParseResult::validated`] from a parse &
+    /// validation cache hit such as [`crate::DocumentCache`] or
+    /// [`crate::PersistedOperations`]), indicating the built-in GraphQL
+    /// validator and inner [`ValidationCacheability::DocumentOnly`] validation
+    /// hooks will be skipped.
+    ///
+    /// Always returns `false` when `self.result` is `Err(_)`, even if
+    /// `self.validated` was manually set to `true`.
+    #[inline]
+    pub const fn is_validated(&self) -> bool {
+        self.result.is_ok() && self.validated
+    }
 }
 
 /// Lifecycle phase of parse-chain validation attribution.
@@ -1511,6 +1525,33 @@ impl<'a> FieldWrapContext<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parse_result_is_validated_reflects_constructor_and_ok_status() {
+        let doc = Arc::new(ast::parse("{ a }").into_result().expect("valid"));
+
+        let parsed = ParseResult::parsed(Arc::clone(&doc));
+        assert!(parsed.is_ok());
+        assert!(!parsed.is_validated());
+
+        let validated = ParseResult::validated(doc);
+        assert!(validated.is_ok());
+        assert!(validated.is_validated());
+
+        let errors = ParseResult::errors(vec![GraphQLError::new("syntax error")]);
+        assert!(!errors.is_ok());
+        assert!(!errors.is_validated());
+
+        // Manually setting `validated: true` on an `Err` result must still
+        // report `is_validated() == false`, matching the parse-chain state
+        // machine (`ParseValidationState::on_hook_return`).
+        let invalid_flag = ParseResult {
+            result: Err(vec![GraphQLError::new("syntax error")]),
+            validated: true,
+        };
+        assert!(!invalid_flag.is_ok());
+        assert!(!invalid_flag.is_validated());
+    }
 
     #[test]
     fn parse_validation_state_detects_drop_realloc_and_make_mut() {

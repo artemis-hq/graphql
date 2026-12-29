@@ -1009,3 +1009,405 @@ async fn server_reexports_document_cache_observer_and_fires_during_execution() {
     assert_eq!(cache.stats().entries, 1);
     assert_eq!(cache.stats().bytes, query.len());
 }
+
+// ---------------------------------------------------------------------------
+// 9. `ServerBuilder::outer_instrumentation` & `ParseResult::is_validated`
+// ---------------------------------------------------------------------------
+
+#[derive(Default)]
+struct OuterCacheObserver {
+    parse_observations: std::sync::Mutex<Vec<(bool, bool)>>,
+    validate_observations: std::sync::Mutex<Vec<bool>>,
+}
+
+impl Instrumentation for OuterCacheObserver {
+    fn phases(&self) -> artemis_core::InstrumentationPhases {
+        artemis_core::InstrumentationPhases::PARSE | artemis_core::InstrumentationPhases::VALIDATE
+    }
+
+    fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+        let res = next.run(ctx);
+        self.parse_observations
+            .lock()
+            .unwrap()
+            .push((res.is_ok(), res.is_validated()));
+        res
+    }
+
+    fn wrap_validate<'a>(
+        &'a self,
+        ctx: ValidateContext<'a>,
+        next: NextValidate<'a>,
+    ) -> ValidateResult {
+        self.validate_observations
+            .lock()
+            .unwrap()
+            .push(ctx.already_validated());
+        next.run(ctx)
+    }
+}
+
+#[tokio::test]
+async fn outer_instrumentation_observes_cache_miss_and_hit_while_skipping_inner_validation() {
+    let cache = Arc::new(DocumentCache::new());
+    let outer = Arc::new(OuterCacheObserver::default());
+    let inner = Arc::new(PhaseCounter::default());
+
+    let server = base_server_builder()
+        .shared_document_cache(Arc::clone(&cache))
+        .outer_instrumentation(Arc::clone(&outer))
+        .instrumentation(Arc::clone(&inner))
+        .build()
+        .unwrap();
+
+    assert!(server.has_instrumentations());
+
+    let query = "{ hello(name: \"Outer\") }";
+
+    // 1st request: cache miss -> outer sees freshly parsed & unvalidated;
+    // inner DocumentOnly hooks run once.
+    let r1 = server.execute(Request::new(query)).await;
+    assert!(r1.is_ok(), "{:?}", r1.errors);
+    assert_eq!(
+        *outer.parse_observations.lock().unwrap(),
+        vec![(true, false)]
+    );
+    assert_eq!(*outer.validate_observations.lock().unwrap(), vec![false]);
+    assert_eq!(inner.parse.load(Ordering::SeqCst), 1);
+    assert_eq!(inner.validate.load(Ordering::SeqCst), 1);
+    assert_eq!(inner.execute.load(Ordering::SeqCst), 1);
+    assert_eq!(cache.stats().misses, 1);
+    assert_eq!(cache.stats().hits, 0);
+    assert_eq!(cache.stats().entries, 1);
+
+    // 2nd identical request: cache hit -> outer wrap_parse STILL runs and sees
+    // `res.is_validated() == true`; outer wrap_validate sees
+    // `ctx.already_validated() == true`; inner DocumentOnly parse & validate
+    // hooks are NOT re-run (counters stay at 1).
+    let r2 = server.execute(Request::new(query)).await;
+    assert!(r2.is_ok(), "{:?}", r2.errors);
+    assert_eq!(
+        *outer.parse_observations.lock().unwrap(),
+        vec![(true, false), (true, true)]
+    );
+    assert_eq!(
+        *outer.validate_observations.lock().unwrap(),
+        vec![false, true]
+    );
+    assert_eq!(inner.parse.load(Ordering::SeqCst), 1);
+    assert_eq!(inner.validate.load(Ordering::SeqCst), 1);
+    assert_eq!(inner.execute.load(Ordering::SeqCst), 2);
+    assert_eq!(cache.stats().misses, 1);
+    assert_eq!(cache.stats().hits, 1);
+
+    // Syntax error: outer wrap_parse observes `(is_ok: false, is_validated: false)`
+    // and wrap_validate does not run.
+    let r_bad = server.execute(Request::new("{ hello(")).await;
+    assert!(!r_bad.is_ok());
+    assert_eq!(
+        *outer.parse_observations.lock().unwrap(),
+        vec![(true, false), (true, true), (false, false)]
+    );
+    assert_eq!(
+        *outer.validate_observations.lock().unwrap(),
+        vec![false, true]
+    );
+    assert_eq!(cache.stats().entries, 1);
+}
+
+#[tokio::test]
+async fn outer_parse_only_observer_skips_validate_phase_on_cache_hits() {
+    #[derive(Default)]
+    struct ParseOnlyObserver {
+        seen_validated: std::sync::Mutex<Vec<bool>>,
+        validate_calls: AtomicUsize,
+    }
+
+    impl Instrumentation for ParseOnlyObserver {
+        fn phases(&self) -> artemis_core::InstrumentationPhases {
+            artemis_core::InstrumentationPhases::PARSE
+        }
+
+        fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+            let res = next.run(ctx);
+            self.seen_validated.lock().unwrap().push(res.is_validated());
+            res
+        }
+
+        fn wrap_validate<'a>(
+            &'a self,
+            ctx: ValidateContext<'a>,
+            next: NextValidate<'a>,
+        ) -> ValidateResult {
+            self.validate_calls.fetch_add(1, Ordering::SeqCst);
+            next.run(ctx)
+        }
+    }
+
+    let outer = Arc::new(ParseOnlyObserver::default());
+    let inner = Arc::new(PhaseCounter::default());
+    let server = base_server_builder()
+        .outer_instrumentation(Arc::clone(&outer))
+        .instrumentation(Arc::clone(&inner))
+        .build()
+        .unwrap();
+
+    let q = "{ hello(name: \"Fast\") }";
+    assert!(server.execute(Request::new(q)).await.is_ok());
+    assert!(server.execute(Request::new(q)).await.is_ok());
+
+    assert_eq!(*outer.seen_validated.lock().unwrap(), vec![false, true]);
+    assert_eq!(outer.validate_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(inner.parse.load(Ordering::SeqCst), 1);
+    assert_eq!(inner.validate.load(Ordering::SeqCst), 1);
+    assert_eq!(inner.execute.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn outer_instrumentation_validate_rejection_aborts_even_on_cache_hit() {
+    struct OuterToggleValidator {
+        allow: AtomicBool,
+        saw_already_validated: AtomicUsize,
+    }
+
+    impl Instrumentation for OuterToggleValidator {
+        fn phases(&self) -> artemis_core::InstrumentationPhases {
+            artemis_core::InstrumentationPhases::VALIDATE
+        }
+
+        fn wrap_validate<'a>(
+            &'a self,
+            ctx: ValidateContext<'a>,
+            next: NextValidate<'a>,
+        ) -> ValidateResult {
+            if ctx.already_validated() {
+                self.saw_already_validated.fetch_add(1, Ordering::SeqCst);
+            }
+            let mut res = next.run(ctx);
+            if !self.allow.load(Ordering::SeqCst) {
+                res.errors
+                    .push(GraphQLError::new("blocked by outer validator"));
+            }
+            res
+        }
+    }
+
+    let outer = Arc::new(OuterToggleValidator {
+        allow: AtomicBool::new(true),
+        saw_already_validated: AtomicUsize::new(0),
+    });
+    let inner = Arc::new(PhaseCounter::default());
+    let server = base_server_builder()
+        .outer_instrumentation(Arc::clone(&outer))
+        .instrumentation(Arc::clone(&inner))
+        .build()
+        .unwrap();
+
+    let q = "{ hello(name: \"Guard\") }";
+    let r1 = server.execute(Request::new(q)).await;
+    assert!(r1.is_ok(), "{:?}", r1.errors);
+    assert_eq!(inner.validate.load(Ordering::SeqCst), 1);
+    assert_eq!(inner.execute.load(Ordering::SeqCst), 1);
+
+    outer.allow.store(false, Ordering::SeqCst);
+    let r2 = server.execute(Request::new(q)).await;
+    assert!(r2.data.is_none());
+    assert_eq!(r2.errors[0].message, "blocked by outer validator");
+    assert_eq!(outer.saw_already_validated.load(Ordering::SeqCst), 1);
+    // Built-in / inner DocumentOnly validator still skipped, and execution aborted.
+    assert_eq!(inner.validate.load(Ordering::SeqCst), 1);
+    assert_eq!(inner.execute.load(Ordering::SeqCst), 1);
+}
+
+struct OrderRecorder {
+    label: &'static str,
+    events: Arc<std::sync::Mutex<Vec<String>>>,
+    saw_ftv1_on_end: Arc<AtomicBool>,
+    parse_validated: Arc<std::sync::Mutex<Vec<bool>>>,
+}
+
+impl Instrumentation for OrderRecorder {
+    fn on_request_start(
+        &self,
+        _ctx: &mut artemis_core::RequestContext<'_>,
+    ) -> artemis_core::RequestAction {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("{}:req_start", self.label));
+        artemis_core::RequestAction::Continue
+    }
+
+    fn wrap_parse<'a>(&'a self, ctx: ParseContext<'a>, next: NextParse<'a>) -> ParseResult {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("{}:parse_enter", self.label));
+        let res = next.run(ctx);
+        self.parse_validated
+            .lock()
+            .unwrap()
+            .push(res.is_validated());
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("{}:parse_exit", self.label));
+        res
+    }
+
+    fn on_request_end(
+        &self,
+        _ctx: &artemis_core::RequestEndContext<'_>,
+        response: Option<&mut artemis_core::ExecutionResponse>,
+    ) {
+        if let Some(resp) = response
+            && resp
+                .extensions
+                .contains_key(artemis_server::FEDERATED_TRACING_EXTENSION_KEY)
+        {
+            self.saw_ftv1_on_end.store(true, Ordering::SeqCst);
+        }
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("{}:req_end", self.label));
+    }
+}
+
+#[tokio::test]
+async fn outer_instrumentation_onion_order_wraps_ftv1_apq_cache_and_inner() {
+    use artemis_server::{
+        ApqConfig, FEDERATED_TRACING_EXTENSION_KEY, FederatedTracingOptions,
+        FederatedTracingRequest, sha256_hex,
+    };
+
+    let events = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let outer1_ftv1 = Arc::new(AtomicBool::new(false));
+    let outer1_parse = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let inner_ftv1 = Arc::new(AtomicBool::new(false));
+    let inner_parse = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    let server = base_server_builder()
+        .federated_tracing(FederatedTracingOptions::new())
+        .apq(ApqConfig::default())
+        .outer_instrumentation(OrderRecorder {
+            label: "outer1",
+            events: Arc::clone(&events),
+            saw_ftv1_on_end: Arc::clone(&outer1_ftv1),
+            parse_validated: Arc::clone(&outer1_parse),
+        })
+        .outer_instrumentation(OrderRecorder {
+            label: "outer2",
+            events: Arc::clone(&events),
+            saw_ftv1_on_end: Arc::new(AtomicBool::new(false)),
+            parse_validated: Arc::new(std::sync::Mutex::new(Vec::new())),
+        })
+        .instrumentation(OrderRecorder {
+            label: "inner",
+            events: Arc::clone(&events),
+            saw_ftv1_on_end: Arc::clone(&inner_ftv1),
+            parse_validated: Arc::clone(&inner_parse),
+        })
+        .build()
+        .unwrap();
+
+    let query = "{ hello(name: \"Onion\") }";
+    let hash = sha256_hex(query.as_bytes());
+    let apq_exts = || {
+        let mut exts = artemis_server::OrderedMap::new();
+        exts.insert(
+            "persistedQuery".to_owned(),
+            Value::object([
+                ("version", Value::Int(1)),
+                ("sha256Hash", Value::from(hash.as_str())),
+            ]),
+        );
+        exts
+    };
+
+    // 1st request: APQ registration + ftv1 enabled.
+    let r1 = server
+        .execute(
+            Request::new(query)
+                .extensions(apq_exts())
+                .data(FederatedTracingRequest::Ftv1),
+        )
+        .await;
+    assert!(r1.is_ok(), "{:?}", r1.errors);
+    assert!(r1.extensions.contains_key(FEDERATED_TRACING_EXTENSION_KEY));
+    // outer1 sits outside federated_tracing so it observes `extensions.ftv1`;
+    // inner sits inside federated_tracing so it runs before ftv1 attaches it.
+    assert!(outer1_ftv1.load(Ordering::SeqCst));
+    assert!(!inner_ftv1.load(Ordering::SeqCst));
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "outer1:req_start",
+            "outer2:req_start",
+            "inner:req_start",
+            "outer1:parse_enter",
+            "outer2:parse_enter",
+            "inner:parse_enter",
+            "inner:parse_exit",
+            "outer2:parse_exit",
+            "outer1:parse_exit",
+            "inner:req_end",
+            "outer2:req_end",
+            "outer1:req_end",
+        ]
+    );
+    assert_eq!(*outer1_parse.lock().unwrap(), vec![false]);
+    assert_eq!(*inner_parse.lock().unwrap(), vec![false]);
+
+    // 2nd request: hash-only APQ hit -> outer instrumentations STILL run (full
+    // pipeline, not bypassed by Route::Resolve) and observe `is_validated() == true`,
+    // while inner wrap_parse is skipped by PersistedOperations.
+    events.lock().unwrap().clear();
+    let r2 = server
+        .execute(Request::new("").extensions(apq_exts()))
+        .await;
+    assert!(r2.is_ok(), "{:?}", r2.errors);
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "outer1:req_start",
+            "outer2:req_start",
+            "inner:req_start",
+            "outer1:parse_enter",
+            "outer2:parse_enter",
+            "outer2:parse_exit",
+            "outer1:parse_exit",
+            "inner:req_end",
+            "outer2:req_end",
+            "outer1:req_end",
+        ]
+    );
+    assert_eq!(*outer1_parse.lock().unwrap(), vec![false, true]);
+    assert_eq!(*inner_parse.lock().unwrap(), vec![false]);
+}
+
+#[tokio::test]
+async fn outer_instrumentation_runs_when_document_cache_is_disabled() {
+    let outer = Arc::new(OuterCacheObserver::default());
+    let server = base_server_builder()
+        .document_cache(None)
+        .outer_instrumentation(Arc::clone(&outer))
+        .build()
+        .unwrap();
+
+    assert!(server.has_instrumentations());
+    assert!(server.document_cache().is_none());
+
+    let q = "{ hello(name: \"NoCache\") }";
+    assert!(server.execute(Request::new(q)).await.is_ok());
+    assert!(server.execute(Request::new(q)).await.is_ok());
+
+    assert_eq!(
+        *outer.parse_observations.lock().unwrap(),
+        vec![(true, false), (true, false)]
+    );
+    assert_eq!(
+        *outer.validate_observations.lock().unwrap(),
+        vec![false, false]
+    );
+}
