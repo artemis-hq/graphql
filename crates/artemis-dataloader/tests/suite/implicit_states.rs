@@ -3817,11 +3817,34 @@ fn waker_clone_panic_while_parking_never_strands_a_waiter() {
 }
 
 // ---------------------------------------------------------------------------
-// Regression tests for `MultiGroupState` (`dispatch_chunked` poll_fn driver,
+// End-to-end tests for `MultiGroupState` (`dispatch_chunked` poll_fn driver,
 // `spec/ChunkedDispatch.tla`).
+//
+// These pin what a caller of `dispatch()` observes. The enclosing `async fn`
+// frames also drop their locals on unwind, so the move-out-before-poll order
+// itself is pinned by the `multi_group_state_*` unit tests in `src/loader.rs`.
 // ---------------------------------------------------------------------------
 
-/// MG-1 (`PanicMarksDoneAndDropsGroups`):
+/// Re-polling a `dispatch()` future after a caught panic must hit the re-poll
+/// trap, not run the scripted loader panic a second time.
+fn expect_repoll_trap<F: Future>(dispatch: Pin<&mut F>, waker: &Waker) {
+    let panic = catch_unwind(AssertUnwindSafe(|| {
+        let _ = dispatch.poll(&mut Context::from_waker(waker));
+    }))
+    .expect_err("re-polling after a caught panic must trap");
+    let msg = panic
+        .downcast_ref::<&str>()
+        .copied()
+        .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
+        .unwrap_or_default();
+    assert!(!msg.contains("scripted panic"), "unexpected panic: {msg}");
+    assert!(
+        msg.contains("polled after") || msg.contains("resumed after"),
+        "unexpected panic: {msg}"
+    );
+}
+
+/// MG-1 (`MultiGroupStorageConsistency`):
 ///
 /// With 2 chunk groups (`num_chunks = 6`, `max_batch_size = 1`, group 0 =
 /// chunks `0..4`, group 1 = chunks `4..6`):
@@ -3831,10 +3854,10 @@ fn waker_clone_panic_while_parking_never_strands_a_waiter() {
 /// - Poll 2 (wrapped in `catch_unwind`, WITHOUT dropping `dispatch` yet):
 ///   chunk 4 panics while `MultiGroupState` is in `Polling`.
 ///
-/// Because `MultiGroupState` must move out its `pending_groups` to `Done`
-/// BEFORE polling, the unwind must immediately drop EVERY remaining group
-/// future (`group0_token` and `group1_token` both reach `strong_count == 1`)
-/// before `dispatch` itself is dropped, and re-polling `dispatch` must trap.
+/// The unwind must immediately drop EVERY remaining group future (only the
+/// test's and the loader's handles on `group0_token` and `group1_token` are
+/// left, `strong_count == 2`) before `dispatch` itself is dropped, and
+/// re-polling `dispatch` must trap.
 #[test]
 fn chunked_dispatch_multi_group_polling_panic_drops_remaining_groups_immediately() {
     #[derive(Clone)]
@@ -3934,10 +3957,7 @@ fn chunked_dispatch_multi_group_polling_panic_drops_remaining_groups_immediately
     );
 
     // Re-polling `dispatch` after the caught panic must trap.
-    let repoll = catch_unwind(AssertUnwindSafe(|| {
-        let _ = dispatch.as_mut().poll(&mut Context::from_waker(noop));
-    }));
-    assert!(repoll.is_err(), "re-polling after panic must trap");
+    expect_repoll_trap(dispatch.as_mut(), noop);
 
     // Dropping `dispatch` triggers `DispatchGuard::drop` to abort unresolved chunks.
     drop(dispatch);
@@ -3950,7 +3970,7 @@ fn chunked_dispatch_multi_group_polling_panic_drops_remaining_groups_immediately
     }
 }
 
-/// MG-1 (`PanicMarksDoneAndDropsGroups`) during `Init`:
+/// MG-1 (`MultiGroupStorageConsistency`) during `Init`:
 ///
 /// Group 0 stays `Pending` (holding `group0_token`), group 1 panics on Poll 1.
 /// Unwinding must drop group 0's future immediately before `dispatch` is dropped.
@@ -4013,10 +4033,7 @@ fn chunked_dispatch_multi_group_init_panic_drops_earlier_pending_group_immediate
         2,
         "group 0 future must be dropped immediately during Init unwind"
     );
-    let repoll = catch_unwind(AssertUnwindSafe(|| {
-        let _ = dispatch.as_mut().poll(&mut Context::from_waker(noop));
-    }));
-    assert!(repoll.is_err(), "re-polling after Init panic must trap");
+    expect_repoll_trap(dispatch.as_mut(), noop);
 
     drop(dispatch);
     for (k, fut) in futs.iter_mut().enumerate() {

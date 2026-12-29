@@ -3,8 +3,9 @@
 \* NonEmpty { base_id, first, extra }`) in `crates/artemis-dataloader/src/loader.rs`.
 \*
 \* Checks every operation (`push`, `get`, `pop_last`, `clear_keeping`) including
-\* hostile calls (empty `pop_last`, mismatched `pop_last`, stale/empty `get`,
-\* and `u32::MAX` overflow bounds abstracted to `MaxId = 4`).
+\* hostile calls (empty `pop_last`, mismatched `pop_last`,
+\* stale/out-of-range/empty `get`,
+\* and `u32::MAX` overflow bounds abstracted to `MaxId = 3`).
 \*
 \* Bounds:
 \*   MaxId  = 3 (abstracting `u32::MAX`)
@@ -24,10 +25,11 @@ VARIABLES
     extraLen,         \* 0..MaxId (always 0 when phase = "Empty")
     everReleasedIds,  \* model-only ghost set: batch IDs cleared by `clear_keeping`
     ops,              \* model-only action bound (0..MaxOps)
-    lastReject,       \* "none" | "pushOverflow" | "clearOverflow" | "popEmpty" | "popMismatch" | "getEmpty" | "getStale"
+    lastReject,       \* "none" | "pushOverflow" | "clearOverflow" | "popEmpty" | "popMismatch" | "getEmpty" | "getStale" | "getOutOfRange"
+    keptPending,      \* model-only probe flag: TRUE while the latest step is a `clear_keeping(Some(pending))` that released IDs
     rolledBackToEmpty \* model-only probe flag: TRUE after NonEmpty(extraLen=0) -> Empty via pop_last
 
-vars == <<phase, baseId, extraLen, everReleasedIds, ops, lastReject, rolledBackToEmpty>>
+vars == <<phase, baseId, extraLen, everReleasedIds, ops, lastReject, keptPending, rolledBackToEmpty>>
 
 ActiveIds ==
     IF phase = "Empty"
@@ -46,6 +48,7 @@ Init ==
     /\ everReleasedIds = {}
     /\ ops = 0
     /\ lastReject = "none"
+    /\ keptPending = FALSE
     /\ rolledBackToEmpty = FALSE
 
 \* `BatchTable::push`:
@@ -65,6 +68,7 @@ Push ==
        ELSE \* Overflow panics BEFORE mutating `phase`, `baseId`, or `extraLen`.
             /\ UNCHANGED <<phase, extraLen>>
             /\ lastReject' = "pushOverflow"
+    /\ keptPending' = FALSE
     /\ ops' = ops + 1
     /\ UNCHANGED <<baseId, everReleasedIds, rolledBackToEmpty>>
 
@@ -74,6 +78,7 @@ GetValid(id) ==
     /\ phase = "NonEmpty"
     /\ id \in ActiveIds
     /\ lastReject' = "none"
+    /\ keptPending' = FALSE
     /\ ops' = ops + 1
     /\ UNCHANGED <<phase, baseId, extraLen, everReleasedIds, rolledBackToEmpty>>
 
@@ -82,7 +87,10 @@ GetInvalid(id) ==
     /\ ops < MaxOps
     /\ id \in Ids
     /\ (phase = "Empty" \/ id \notin ActiveIds)
-    /\ lastReject' = IF phase = "Empty" THEN "getEmpty" ELSE "getStale"
+    /\ lastReject' = IF phase = "Empty" THEN "getEmpty"
+                      ELSE IF id < baseId THEN "getStale"
+                      ELSE "getOutOfRange"
+    /\ keptPending' = FALSE
     /\ ops' = ops + 1
     /\ UNCHANGED <<phase, baseId, extraLen, everReleasedIds, rolledBackToEmpty>>
 
@@ -100,6 +108,7 @@ PopLastValid ==
             /\ extraLen' = extraLen - 1
             /\ UNCHANGED rolledBackToEmpty
     /\ lastReject' = "none"
+    /\ keptPending' = FALSE
     /\ ops' = ops + 1
     /\ UNCHANGED <<baseId, everReleasedIds>>
 
@@ -110,6 +119,7 @@ PopLastInvalid(expectedId) ==
     /\ expectedId \in Ids
     /\ (phase = "Empty" \/ expectedId # baseId + extraLen)
     /\ lastReject' = IF phase = "Empty" THEN "popEmpty" ELSE "popMismatch"
+    /\ keptPending' = FALSE
     /\ ops' = ops + 1
     /\ UNCHANGED <<phase, baseId, extraLen, everReleasedIds, rolledBackToEmpty>>
 
@@ -124,9 +134,11 @@ ClearKeeping(keepPending) ==
             /\ everReleasedIds' = everReleasedIds \cup ActiveIds
             /\ phase' = IF keepPending THEN "NonEmpty" ELSE "Empty"
             /\ extraLen' = 0
+            /\ keptPending' = (keepPending /\ phase = "NonEmpty")
             /\ lastReject' = "none"
        ELSE \* Overflow panics BEFORE mutating `phase`, `baseId`, or `extraLen`.
             /\ UNCHANGED <<phase, baseId, extraLen, everReleasedIds>>
+            /\ keptPending' = FALSE
             /\ lastReject' = "clearOverflow"
     /\ ops' = ops + 1
     /\ UNCHANGED rolledBackToEmpty
@@ -154,7 +166,8 @@ TypeOK ==
     /\ extraLen \in 0..MaxId
     /\ everReleasedIds \subseteq Ids
     /\ ops \in 0..MaxOps
-    /\ lastReject \in {"none", "pushOverflow", "clearOverflow", "popEmpty", "popMismatch", "getEmpty", "getStale"}
+    /\ lastReject \in {"none", "pushOverflow", "clearOverflow", "popEmpty", "popMismatch", "getEmpty", "getStale", "getOutOfRange"}
+    /\ keptPending \in BOOLEAN
     /\ rolledBackToEmpty \in BOOLEAN
 
 \* Rule 1: `Empty` never carries `extra` entries (unrepresentable in Rust enum).
@@ -180,9 +193,10 @@ ProbePushOverflow == lastReject # "pushOverflow"
 ProbePopMismatchRejected == lastReject # "popMismatch"
 ProbePopEmptyRejected == lastReject # "popEmpty"
 ProbeGetStaleRejected == lastReject # "getStale"
+ProbeGetOutOfRangeRejected == lastReject # "getOutOfRange"
 ProbeGetEmptyRejected == lastReject # "getEmpty"
 ProbeRollbackToEmpty == ~(phase = "Empty" /\ rolledBackToEmpty)
-ProbeClearKeepingPending == ~(phase = "NonEmpty" /\ baseId > 0 /\ extraLen = 0 /\ everReleasedIds # {})
+ProbeClearKeepingPending == ~(keptPending /\ phase = "NonEmpty" /\ baseId > 0 /\ extraLen = 0)
 ProbeClearToEmpty == ~(phase = "Empty" /\ baseId > 0 /\ everReleasedIds # {})
 ProbeManyBatches == ~(phase = "NonEmpty" /\ extraLen >= 2)
 =============================================================================

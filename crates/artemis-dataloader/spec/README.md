@@ -54,15 +54,18 @@ unlocking and must violate `NoSelfDeadlock`; run it with
 Group 0 = chunks 1..2, Group 1 = chunks 3..5) with every combination of `Ok`,
 `Err`, `Pending`, `Panic`, cancellation, move-out-before-poll dropping remaining
 groups immediately on unwind, and hostile re-polls after `MultiGroupState::Done`
-(1,638 distinct states, depth 14; all 10 probes reached).
+(2,093 distinct states, depth 17; all 11 probes reached). Group futures are
+owned either by `MultiGroupState::Polling` (`pendingGroups`) or by the running
+`poll_with` stack frame (`localGroups`); a panic drops only the frame, so
+`MultiGroupStorageConsistency` fails if a poll starts without moving out first.
 
 `BatchTable.tla` covers the explicit `BatchTable<V, E>` enum (`Empty { base_id }`
 vs `NonEmpty { base_id, first, extra }`) in `src/loader.rs` across `push`, `get`,
 `pop_last`, and `clear_keeping` (with or without a retained pending batch),
-including empty/mismatched `pop_last`, empty/stale `get`, monotonic `base_id`
+including empty/mismatched `pop_last`, empty/stale/out-of-range `get`, monotonic `base_id`
 advancement (`BaseIdMonotonic`), no reuse of released batch IDs
 (`ReleasedIdsNeverReused`), and unwind-safe `u32` overflow rejection
-(`MaxId = 3`, `MaxOps = 5`: 154 distinct states, depth 6; all 10 probes reached).
+(`MaxId = 3`, `MaxOps = 5`: 171 distinct states, depth 6; all 11 probes reached).
 
 `LoadManyFuture.tla` covers constructing and polling `LoadFuture`,
 `LoadManyFuture`, and `LoadManyOrderedFuture` across cached hits, misses,
@@ -144,7 +147,7 @@ done
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all nine in
 `KeyCache.cfg`, all fifteen in `BatchWaiters.cfg`, all four in
-`WakerDrop.cfg`, all ten in `ChunkedDispatch.cfg`, all ten in
+`WakerDrop.cfg`, all eleven in `ChunkedDispatch.cfg`, all eleven in
 `BatchTable.cfg`, all nine in `LoadManyFuture.cfg`, all seven in
 `WaveDispatch.cfg`, all eight in `PendingQueue.cfg`, and all sixteen in `RunDriver.cfg` must appear). Any
 other name in the list is a bug in the code or in the model; drop the `grep` to
@@ -245,11 +248,11 @@ see its trace. Specs whose `.cfg` has a `PROPERTIES` section (for example
   lock-free fast path (`BatchWaiters.tla`), and wakers that panic when woken
   or dropped.
 - `ChunkedDispatch.tla`: 2 chunk groups (5 chunks: 2 in Group 0, 3 in Group 1;
-  1,638 distinct states, depth 14), abstracting `CHUNK_GROUP_SIZE = 4`. It does
+  2,093 distinct states, depth 17), abstracting `CHUNK_GROUP_SIZE = 4`. It does
   not model panics inside user `Hash`/`Eq`/`Clone` during `scatter_chunk_group_into`
   or `extract_batch_values`.
 - `BatchTable.tla`: `MaxId = 3` (abstracting `u32::MAX`) and `MaxOps = 5`
-  (154 distinct states, depth 6). Does not model `Arc<Batch>` reference counts
+  (171 distinct states, depth 6). Does not model `Arc<Batch>` reference counts
   or cache entries pointing into `BatchTable` (covered by `KeyCache.tla` and
   `PendingQueue.tla`).
 - `LoadManyFuture.tla`: 2 keys (80 distinct states, depth 8), abstracting the

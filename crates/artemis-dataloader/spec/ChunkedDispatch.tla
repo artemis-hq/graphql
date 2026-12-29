@@ -23,10 +23,13 @@
 \* polling any subsequent chunk.
 \*
 \* `MultiGroupState` (`mgState \in {"Init", "Polling", "Done"}`) moves out to
-\* `Done` via `std::mem::replace` BEFORE polling any group future, so a caught
-\* panic during `Init` or `Polling` immediately drops all remaining
-\* `pendingGroups` during unwind and leaves `mgState = "Done"`, and any
-\* subsequent re-poll in `Done` traps instead of returning `Poll::Ready(())`.
+\* `Done` via `std::mem::replace` BEFORE polling any group future (`EnterInitPoll`,
+\* `EnterPollingPoll`). While a poll runs, the group futures belong to the
+\* `poll_with` stack frame (`localGroups`) and `mgState` is already `"Done"`.
+\* A panic drops only that frame: the panic actions leave `mgState` and
+\* `pendingGroups` alone, so `MultiGroupStorageConsistency` fails if a poll ever
+\* starts without moving out first. Any re-poll in `Done` traps instead of
+\* returning `Poll::Ready(())`.
 \*
 \* Rerun:
 \*   node /path/to/fix-implicit-states/scripts/check.mjs crates/artemis-dataloader/spec/ChunkedDispatch.tla
@@ -49,10 +52,12 @@ VARIABLES
     repollTrapped,  \* TRUE after a hostile re-poll in `MultiGroupState::Done` traps
 
     \* Execution step of dispatch_chunked / poll_group_slots
-    step,           \* "launching" | "in_group" | "group_returned" | "polling_pending" | "settled" | "aborted"
+    step,           \* "idle" | "launching" | "in_group" | "group_returned" | "polling_pending" | "polling_groups"
+                    \* | "settled" | "aborted" (caught panic) | "cancelled" (future dropped)
     curGroup,       \* 0 | 1
     unified,        \* chunks currently buffered in `ChunkDispatchStorage::Unified { unified }`
-    pendingGroups,  \* subset of {0, 1} owned by `MultiGroupState::Polling(pending_groups)` (or local Vec during Init)
+    pendingGroups,  \* subset of {0, 1} stored in `MultiGroupState::Polling(pending_groups)`
+    localGroups,    \* subset of {0, 1} owned by the running `poll_with` stack frame
     lastReturn,     \* "none" | "AllOk" | "ChunkedDone" | "Pending"
     curChunk,       \* next chunk index inside `poll_group_slots` (1..6)
     groupMaps,      \* chunks buffered in `maps[..offset]` during this poll
@@ -66,7 +71,7 @@ VARIABLES
     chunkOut        \* [c \in Chunks |-> "none" | "ok" | "err" | "aborted"]
 
 vars == <<storagePhase, mgState, enteredPolling, repollTrapped, step, curGroup,
-          unified, pendingGroups, lastReturn, curChunk, groupMaps, slotPending,
+          unified, pendingGroups, localGroups, lastReturn, curChunk, groupMaps, slotPending,
           succeeded, fastOutcome, chunkedInit, initChunkCalls, chunkOut>>
 
 \* ---- The explicit machine (`chunk_dispatch_transition`, src/lifecycle.rs) ----
@@ -92,10 +97,11 @@ Init ==
     /\ mgState = "Init"
     /\ enteredPolling = FALSE
     /\ repollTrapped = FALSE
-    /\ step = "launching"
+    /\ step = "idle"
     /\ curGroup = 0
     /\ unified = {}
     /\ pendingGroups = {}
+    /\ localGroups = {}
     /\ lastReturn = "none"
     /\ curChunk = 1
     /\ groupMaps = {}
@@ -108,10 +114,20 @@ Init ==
 
 \* ---- Actions ----
 
+\* First `MultiGroupState::poll_with`: replaces `Init` with `Done`, then runs `init`.
+EnterInitPoll ==
+    /\ mgState = "Init"
+    /\ step = "idle"
+    /\ mgState' = "Done"
+    /\ step' = "launching"
+    /\ UNCHANGED <<storagePhase, enteredPolling, repollTrapped, curGroup, unified,
+                   pendingGroups, localGroups, lastReturn, curChunk, groupMaps,
+                   slotPending, succeeded, fastOutcome, chunkedInit,
+                   initChunkCalls, chunkOut>>
+
 \* dispatch_chunked moves `ChunkDispatchStorage` (including `unified`) into
 \* `run_chunk_group` for group `curGroup` (inside `MultiGroupState::Init`).
 StartGroup ==
-    /\ mgState = "Init"
     /\ step = "launching"
     /\ curGroup \in {0, 1}
     /\ step' = "in_group"
@@ -119,12 +135,11 @@ StartGroup ==
     /\ groupMaps' = {}
     /\ lastReturn' = "none"
     /\ UNCHANGED <<storagePhase, mgState, enteredPolling, repollTrapped, curGroup,
-                   unified, pendingGroups, slotPending, succeeded, fastOutcome,
-                   chunkedInit, initChunkCalls, chunkOut>>
+                   unified, pendingGroups, localGroups, slotPending, succeeded,
+                   fastOutcome, chunkedInit, initChunkCalls, chunkOut>>
 
 \* poll_group_slots: slot returns Poll::Ready(Ok(map)).
 PollSlotOk ==
-    /\ mgState = "Init"
     /\ step = "in_group"
     /\ curChunk <= GroupEnd(curGroup)
     /\ LET nextPhase == ChunkDispatchNext(storagePhase, "ChunkOk")
@@ -139,7 +154,7 @@ PollSlotOk ==
                   /\ chunkOut' = [chunkOut EXCEPT ![curChunk] = "ok"]
                   /\ UNCHANGED groupMaps
     /\ UNCHANGED <<mgState, enteredPolling, repollTrapped, step, curGroup, unified,
-                   pendingGroups, lastReturn, slotPending, fastOutcome,
+                   pendingGroups, localGroups, lastReturn, slotPending, fastOutcome,
                    chunkedInit, initChunkCalls>>
 
 \* poll_group_slots: slot returns Poll::Ready(Err(e)).
@@ -147,7 +162,6 @@ PollSlotOk ==
 \* initializes `batch.chunked` once, flushes `unified` AND `groupMaps`, and
 \* then publishes `curChunk` as "err".
 PollSlotErr ==
-    /\ mgState = "Init"
     /\ step = "in_group"
     /\ curChunk <= GroupEnd(curGroup)
     /\ LET nextPhase == ChunkDispatchNext(storagePhase, "ChunkErr")
@@ -167,13 +181,12 @@ PollSlotErr ==
                   /\ chunkOut' = [chunkOut EXCEPT ![curChunk] = "err"]
                   /\ UNCHANGED <<chunkedInit, initChunkCalls, unified, groupMaps>>
     /\ UNCHANGED <<mgState, enteredPolling, repollTrapped, step, curGroup, pendingGroups,
-                   lastReturn, slotPending, succeeded, fastOutcome>>
+                   localGroups, lastReturn, slotPending, succeeded, fastOutcome>>
 
 \* poll_group_slots: slot returns Poll::Pending.
 \* On Unified -> Chunked (`InitAndFlush`), `transition_to_chunked` initializes
 \* `batch.chunked` once and flushes BOTH `unified` AND `groupMaps`.
 PollSlotPending ==
-    /\ mgState = "Init"
     /\ step = "in_group"
     /\ curChunk <= GroupEnd(curGroup)
     /\ LET nextPhase == ChunkDispatchNext(storagePhase, "ChunkPending")
@@ -192,34 +205,30 @@ PollSlotPending ==
              ELSE /\ fx = "Nothing"
                   /\ UNCHANGED <<chunkedInit, initChunkCalls, chunkOut, unified, groupMaps>>
     /\ UNCHANGED <<mgState, enteredPolling, repollTrapped, step, curGroup, pendingGroups,
-                   lastReturn, succeeded, fastOutcome>>
+                   localGroups, lastReturn, succeeded, fastOutcome>>
 
-\* A chunk future panics inside `fut.as_mut().poll(cx)` during `MultiGroupState::Init`.
-\* Because `MultiGroupState::poll_with` replaced `self` with `Done` BEFORE calling
-\* `init(cx)`, unwinding drops any already-spawned `pendingGroups` immediately,
-\* leaves `mgState = "Done"`, and unwinds to `DispatchGuard::drop` -> `abort_unresolved()`.
+\* A chunk future panics inside `fut.as_mut().poll(cx)` while `init(cx)` runs.
+\* Unwinding drops the frame's `localGroups` and reaches `DispatchGuard::drop`
+\* -> `abort_unresolved()`. `mgState` is already `Done` (`EnterInitPoll`).
 PollSlotPanic ==
-    /\ mgState = "Init"
     /\ step = "in_group"
     /\ curChunk <= GroupEnd(curGroup)
     /\ storagePhase' = "Settled"
-    /\ mgState' = "Done"
     /\ step' = "aborted"
     /\ unified' = {}
     /\ groupMaps' = {}
     /\ slotPending' = {}
-    /\ pendingGroups' = {}
+    /\ localGroups' = {}
     /\ IF chunkedInit
        THEN /\ chunkOut' = [c \in Chunks |-> IF chunkOut[c] = "none" THEN "aborted" ELSE chunkOut[c]]
             /\ UNCHANGED fastOutcome
        ELSE /\ fastOutcome' = "aborted"
             /\ UNCHANGED chunkOut
-    /\ UNCHANGED <<enteredPolling, repollTrapped, curGroup, lastReturn, curChunk,
-                   succeeded, chunkedInit, initChunkCalls>>
+    /\ UNCHANGED <<mgState, enteredPolling, repollTrapped, curGroup, pendingGroups,
+                   lastReturn, curChunk, succeeded, chunkedInit, initChunkCalls>>
 
 \* End of poll_group_slots loop: returns outcome to dispatch_chunked.
 FinishGroupFirstPoll ==
-    /\ mgState = "Init"
     /\ step = "in_group"
     /\ curChunk > GroupEnd(curGroup)
     /\ step' = "group_returned"
@@ -227,13 +236,13 @@ FinishGroupFirstPoll ==
                      ELSE IF storagePhase = "Unified" THEN "AllOk"
                      ELSE "ChunkedDone"
     /\ UNCHANGED <<storagePhase, mgState, enteredPolling, repollTrapped, curGroup,
-                   unified, pendingGroups, curChunk, groupMaps, slotPending,
-                   succeeded, fastOutcome, chunkedInit, initChunkCalls, chunkOut>>
+                   unified, pendingGroups, localGroups, curChunk, groupMaps,
+                   slotPending, succeeded, fastOutcome, chunkedInit,
+                   initChunkCalls, chunkOut>>
 
 \* dispatch_chunked handles GroupOutcome::AllOk: scatters groupMaps into
 \* `unified` and moves to next group, or publishes all unified on last group.
 HandleGroupAllOk ==
-    /\ mgState = "Init"
     /\ step = "group_returned"
     /\ lastReturn = "AllOk"
     /\ storagePhase = "Unified"
@@ -243,22 +252,21 @@ HandleGroupAllOk ==
        THEN /\ unified' = unified \cup groupMaps
             /\ curGroup' = 1
             /\ step' = "launching"
-            /\ UNCHANGED <<storagePhase, mgState, fastOutcome>>
+            /\ UNCHANGED <<storagePhase, fastOutcome>>
        ELSE \* Last group done: apply `chunk_dispatch_transition(Unified, AllGroupsDone)`
             /\ ChunkDispatchFx(storagePhase, "AllGroupsDone") = "PublishAllUnified"
             /\ storagePhase' = ChunkDispatchNext(storagePhase, "AllGroupsDone")
-            /\ mgState' = "Done"
             /\ fastOutcome' = "ok"
             /\ unified' = {}
             /\ step' = "settled"
             /\ UNCHANGED curGroup
-    /\ UNCHANGED <<enteredPolling, repollTrapped, pendingGroups, curChunk, slotPending,
-                   succeeded, chunkedInit, initChunkCalls, chunkOut>>
+    /\ UNCHANGED <<mgState, enteredPolling, repollTrapped, pendingGroups, localGroups,
+                   curChunk, slotPending, succeeded, chunkedInit, initChunkCalls,
+                   chunkOut>>
 
 \* dispatch_chunked handles GroupOutcome::ChunkedDone: storage is already
 \* Chunked and unified was already flushed; NO second init_chunks call!
 HandleGroupChunkedDone ==
-    /\ mgState = "Init"
     /\ step = "group_returned"
     /\ lastReturn = "ChunkedDone"
     /\ storagePhase = "Chunked"
@@ -266,35 +274,38 @@ HandleGroupChunkedDone ==
     /\ IF curGroup = 0
        THEN /\ curGroup' = 1
             /\ step' = "launching"
-            /\ UNCHANGED <<storagePhase, mgState, enteredPolling>>
-       ELSE IF pendingGroups = {}
+            /\ UNCHANGED <<storagePhase, mgState, enteredPolling, pendingGroups, localGroups>>
+       ELSE IF localGroups = {}
             THEN /\ ChunkDispatchFx(storagePhase, "AllGroupsDone") = "Nothing"
                  /\ storagePhase' = ChunkDispatchNext(storagePhase, "AllGroupsDone")
-                 /\ mgState' = "Done"
                  /\ step' = "settled"
-                 /\ UNCHANGED <<curGroup, enteredPolling>>
+                 /\ UNCHANGED <<curGroup, mgState, enteredPolling, pendingGroups, localGroups>>
             ELSE /\ mgState' = "Polling"
+                 /\ pendingGroups' = localGroups
+                 /\ localGroups' = {}
                  /\ enteredPolling' = TRUE
                  /\ step' = "polling_pending"
                  /\ UNCHANGED <<storagePhase, curGroup>>
-    /\ UNCHANGED <<repollTrapped, unified, pendingGroups, curChunk, groupMaps,
+    /\ UNCHANGED <<repollTrapped, unified, curChunk, groupMaps,
                    slotPending, succeeded, fastOutcome, chunkedInit,
                    initChunkCalls, chunkOut>>
 
 \* dispatch_chunked handles Poll::Pending: storage is already Chunked and
-\* unified was already flushed; push group to pendingGroups.
+\* unified was already flushed; push group to the local `pending_groups` Vec,
+\* which `poll_with` stores in `Polling` once `init` returns.
 HandleGroupPending ==
-    /\ mgState = "Init"
     /\ step = "group_returned"
     /\ lastReturn = "Pending"
     /\ storagePhase = "Chunked"
     /\ lastReturn' = "none"
-    /\ pendingGroups' = pendingGroups \cup {curGroup}
     /\ IF curGroup = 0
-       THEN /\ curGroup' = 1
+       THEN /\ localGroups' = localGroups \cup {curGroup}
+            /\ curGroup' = 1
             /\ step' = "launching"
-            /\ UNCHANGED <<mgState, enteredPolling>>
+            /\ UNCHANGED <<mgState, enteredPolling, pendingGroups>>
        ELSE /\ mgState' = "Polling"
+            /\ pendingGroups' = localGroups \cup {curGroup}
+            /\ localGroups' = {}
             /\ enteredPolling' = TRUE
             /\ step' = "polling_pending"
             /\ UNCHANGED curGroup
@@ -302,67 +313,103 @@ HandleGroupPending ==
                    slotPending, succeeded, fastOutcome, chunkedInit,
                    initChunkCalls, chunkOut>>
 
-\* Subsequent poll of `MultiGroupState::Polling` moves out `pendingGroups` to
-\* `Done`, resolves one pending chunk (Ok or Err) in Chunked mode, and restores
-\* `Polling(pendingGroups')` if any group remains pending or stays `Done`.
-ResolvePendingChunk(c, out) ==
+\* Subsequent `MultiGroupState::poll_with`: moves `pendingGroups` out of `Polling`
+\* into the stack frame and leaves `Done` behind BEFORE polling any group.
+EnterPollingPoll ==
     /\ mgState = "Polling"
     /\ step = "polling_pending"
+    /\ mgState' = "Done"
+    /\ localGroups' = pendingGroups
+    /\ pendingGroups' = {}
+    /\ step' = "polling_groups"
+    /\ UNCHANGED <<storagePhase, enteredPolling, repollTrapped, curGroup, unified,
+                   lastReturn, curChunk, groupMaps, slotPending, succeeded,
+                   fastOutcome, chunkedInit, initChunkCalls, chunkOut>>
+
+\* One pending chunk resolves (Ok or Err) in Chunked mode. A group whose last
+\* chunk resolved is dropped at once (`swap_remove`).
+ResolvePendingChunk(c, out) ==
+    /\ step = "polling_groups"
     /\ storagePhase = "Chunked"
     /\ c \in slotPending
     /\ out \in {"ok", "err"}
     /\ LET ev == IF out = "ok" THEN "ChunkOk" ELSE "ChunkErr"
        IN /\ ChunkDispatchFx(storagePhase, ev) = "PublishChunk"
+          /\ storagePhase' = ChunkDispatchNext(storagePhase, ev)
           /\ slotPending' = slotPending \ {c}
           /\ chunkOut' = [chunkOut EXCEPT ![c] = out]
           /\ succeeded' = IF out = "ok" THEN succeeded \cup {c} ELSE succeeded
-          /\ pendingGroups' = {g \in pendingGroups : (slotPending' \cap GroupChunks(g)) # {}}
-          /\ IF slotPending' = {}
-             THEN /\ ChunkDispatchFx(storagePhase, "AllGroupsDone") = "Nothing"
-                  /\ storagePhase' = ChunkDispatchNext(storagePhase, "AllGroupsDone")
-                  /\ mgState' = "Done"
-                  /\ step' = "settled"
-             ELSE /\ storagePhase' = ChunkDispatchNext(storagePhase, ev)
-                  /\ mgState' = "Polling"
-                  /\ step' = "polling_pending"
-    /\ UNCHANGED <<enteredPolling, repollTrapped, curGroup, unified, lastReturn,
-                   curChunk, groupMaps, fastOutcome, chunkedInit, initChunkCalls>>
+          /\ localGroups' = {g \in localGroups : (slotPending' \cap GroupChunks(g)) # {}}
+    /\ UNCHANGED <<mgState, enteredPolling, repollTrapped, step, curGroup, unified,
+                   pendingGroups, lastReturn, curChunk, groupMaps, fastOutcome,
+                   chunkedInit, initChunkCalls>>
 
-\* dispatch() future is cancelled/dropped or a pending chunk panics while polling
-\* `MultiGroupState::Polling`. Because `MultiGroupState::poll_with` replaced `self`
-\* with `Done` BEFORE polling `pending_groups`, unwinding immediately drops ALL
-\* remaining `pendingGroups` and leaves `mgState = "Done"` even if the caller
-\* catches the panic without dropping the outer future yet.
-CancelOrPanicPending ==
+\* End of the `pending_groups` loop: `AllGroupsDone` fires only when no group is
+\* left; otherwise `poll_with` stores the remaining groups back in `Polling`.
+FinishPollingPoll ==
+    /\ step = "polling_groups"
+    /\ IF localGroups = {}
+       THEN /\ ChunkDispatchFx(storagePhase, "AllGroupsDone") = "Nothing"
+            /\ storagePhase' = ChunkDispatchNext(storagePhase, "AllGroupsDone")
+            /\ step' = "settled"
+            /\ UNCHANGED <<mgState, pendingGroups, localGroups>>
+       ELSE /\ mgState' = "Polling"
+            /\ pendingGroups' = localGroups
+            /\ localGroups' = {}
+            /\ step' = "polling_pending"
+            /\ UNCHANGED storagePhase
+    /\ UNCHANGED <<enteredPolling, repollTrapped, curGroup, unified, lastReturn,
+                   curChunk, groupMaps, slotPending, succeeded, fastOutcome,
+                   chunkedInit, initChunkCalls, chunkOut>>
+
+\* A pending chunk panics while its group is polled. Unwinding drops the frame's
+\* `localGroups`, even if the caller catches the panic and keeps the outer future.
+PanicPending ==
+    /\ step = "polling_groups"
+    /\ localGroups # {}
+    /\ storagePhase' = "Settled"
+    /\ step' = "aborted"
+    /\ slotPending' = {}
+    /\ localGroups' = {}
+    /\ chunkOut' = [c \in Chunks |-> IF chunkOut[c] = "none" THEN "aborted" ELSE chunkOut[c]]
+    /\ UNCHANGED <<mgState, enteredPolling, repollTrapped, curGroup, unified,
+                   pendingGroups, lastReturn, curChunk, groupMaps, succeeded,
+                   fastOutcome, chunkedInit, initChunkCalls>>
+
+\* The dispatch() future is dropped between polls. `MultiGroupState` is dropped
+\* with it (modeled as `Done` with no groups), so it can never be polled again.
+CancelPending ==
     /\ mgState = "Polling"
     /\ step = "polling_pending"
     /\ storagePhase' = "Settled"
     /\ mgState' = "Done"
-    /\ step' = "aborted"
+    /\ step' = "cancelled"
     /\ slotPending' = {}
     /\ pendingGroups' = {}
     /\ chunkOut' = [c \in Chunks |-> IF chunkOut[c] = "none" THEN "aborted" ELSE chunkOut[c]]
-    /\ UNCHANGED <<enteredPolling, repollTrapped, curGroup, unified, lastReturn,
-                   curChunk, groupMaps, succeeded, fastOutcome, chunkedInit,
-                   initChunkCalls>>
+    /\ UNCHANGED <<enteredPolling, repollTrapped, curGroup, unified, localGroups,
+                   lastReturn, curChunk, groupMaps, succeeded, fastOutcome,
+                   chunkedInit, initChunkCalls>>
 
 \* Hostile re-poll after `MultiGroupState` entered `Done` (normal settle or caught
 \* panic): traps cleanly instead of silently returning `Poll::Ready(())`.
 RepollAfterDone ==
+    /\ step \in {"settled", "aborted"}
     /\ mgState = "Done"
     /\ ~repollTrapped
     /\ repollTrapped' = TRUE
     /\ UNCHANGED <<storagePhase, mgState, enteredPolling, step, curGroup, unified,
-                   pendingGroups, lastReturn, curChunk, groupMaps, slotPending,
-                   succeeded, fastOutcome, chunkedInit, initChunkCalls, chunkOut>>
+                   pendingGroups, localGroups, lastReturn, curChunk, groupMaps,
+                   slotPending, succeeded, fastOutcome, chunkedInit,
+                   initChunkCalls, chunkOut>>
 
 Terminated ==
-    /\ step \in {"settled", "aborted"}
+    /\ step = "cancelled" \/ (step \in {"settled", "aborted"} /\ repollTrapped)
     /\ mgState = "Done"
-    /\ repollTrapped
     /\ UNCHANGED vars
 
 Next ==
+    \/ EnterInitPoll
     \/ StartGroup
     \/ PollSlotOk
     \/ PollSlotErr
@@ -372,8 +419,11 @@ Next ==
     \/ HandleGroupAllOk
     \/ HandleGroupChunkedDone
     \/ HandleGroupPending
+    \/ EnterPollingPoll
     \/ \E c \in Chunks, out \in {"ok", "err"} : ResolvePendingChunk(c, out)
-    \/ CancelOrPanicPending
+    \/ FinishPollingPoll
+    \/ PanicPending
+    \/ CancelPending
     \/ RepollAfterDone
     \/ Terminated
 
@@ -386,10 +436,12 @@ TypeOK ==
     /\ mgState \in {"Init", "Polling", "Done"}
     /\ enteredPolling \in BOOLEAN
     /\ repollTrapped \in BOOLEAN
-    /\ step \in {"launching", "in_group", "group_returned", "polling_pending", "settled", "aborted"}
+    /\ step \in {"idle", "launching", "in_group", "group_returned", "polling_pending",
+                "polling_groups", "settled", "aborted", "cancelled"}
     /\ curGroup \in {0, 1}
     /\ unified \subseteq Chunks
     /\ pendingGroups \subseteq {0, 1}
+    /\ localGroups \subseteq {0, 1}
     /\ lastReturn \in {"none", "AllOk", "ChunkedDone", "Pending"}
     /\ curChunk \in 1..6
     /\ groupMaps \subseteq Chunks
@@ -413,7 +465,7 @@ PrefixFlushedBeforeLaterChunkPublished ==
 \* Rule 3: If any chunk in group 1 resolved (ok or err) before abort/panic,
 \* no already-succeeded chunk in group 0 may end up aborted.
 NoSucceededPrefixAbortedAfterLaterChunkPublished ==
-    (step = "aborted" /\ \E c \in Group1 : chunkOut[c] \in {"ok", "err"})
+    (step \in {"aborted", "cancelled"} /\ \E c \in Group1 : chunkOut[c] \in {"ok", "err"})
         => (\A p \in Group0 : p \in succeeded => chunkOut[p] = "ok")
 
 \* Rule 4: Once in Chunked or Settled phase, `unified` and `groupMaps` are empty.
@@ -431,20 +483,29 @@ AllChunksPublishedOnSettle ==
 
 \* Rule 7: When aborted, every chunk is readable (no waiter hangs).
 AllChunksSettledOnAbort ==
-    step = "aborted" =>
+    step \in {"aborted", "cancelled"} =>
         (fastOutcome = "aborted" \/ (chunkedInit /\ \A c \in Chunks : chunkOut[c] # "none"))
 
-\* Rule 8: `MultiGroupState` stays in lockstep with `step` and `pendingGroups`:
-\* - `Polling` always owns >=1 pending group.
-\* - `Done` (normal settle or caught panic/cancel) owns zero pending groups.
+\* Rule 8: `MultiGroupState` stays in lockstep with `step`, and every group future
+\* has exactly one owner:
+\* - `Polling` is only stored between polls and always owns >=1 pending group.
+\* - During a poll the state is already `Done` and owns nothing.
+\* - Once settled, panicked, or cancelled, no group future is left anywhere.
+\* - `AllGroupsDone` (step "settled") never fires while a chunk is pending.
 MultiGroupStorageConsistency ==
-    /\ (mgState = "Polling" <=> (step = "polling_pending" /\ pendingGroups # {}))
-    /\ (mgState = "Done" <=> step \in {"settled", "aborted"})
-    /\ (mgState = "Done" => pendingGroups = {})
+    /\ (mgState = "Init" <=> step = "idle")
+    /\ (mgState = "Polling" <=> step = "polling_pending")
+    /\ (mgState = "Polling" => (pendingGroups # {} /\ localGroups = {}))
+    /\ (mgState # "Polling" => pendingGroups = {})
+    /\ (step \in {"settled", "aborted", "cancelled"} => localGroups = {})
+    /\ (step = "settled" => slotPending = {})
+    /\ (step \in {"polling_pending", "polling_groups"} =>
+            (pendingGroups \cup localGroups)
+                = {g \in {0, 1} : (slotPending \cap GroupChunks(g)) # {}})
 
 \* Rule 9: Re-poll trap only triggers in terminal `Done` state with no groups retained.
 MultiGroupRepollOnlyInDone ==
-    repollTrapped => (mgState = "Done" /\ pendingGroups = {})
+    repollTrapped => (mgState = "Done" /\ pendingGroups = {} /\ localGroups = {})
 
 \* ---- Probes (most specific first; every probe must be REACHABLE) ----
 
@@ -473,4 +534,5 @@ ProbeSettledUnified == ~(step = "settled" /\ fastOutcome = "ok")
 ProbeSettledChunked == ~(step = "settled" /\ chunkedInit)
 ProbeAbortedUnified == ~(step = "aborted" /\ fastOutcome = "aborted")
 ProbeAbortedChunked == ~(step = "aborted" /\ chunkedInit)
+ProbeCancelledWhilePolling == ~(step = "cancelled" /\ chunkedInit)
 =============================================================================

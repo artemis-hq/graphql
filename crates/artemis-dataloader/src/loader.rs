@@ -836,10 +836,13 @@ impl<'a, K: Eq + Hash, V, E> PendingTx<'a, K, V, E> {
                 else {
                     unreachable!("CloseAndClearHasPending only occurs in Open phase");
                 };
+                // Clear `has_pending` before `pop_last`, which panics on a broken
+                // table invariant: the queue is already `Empty` here, so a stale
+                // `true` would keep dispatch drivers chasing keys that are gone.
+                self.has_pending.store(false, Ordering::Release);
                 if matches!(self.state.index, KeyIndex::Cached(_)) {
                     self.state.batches.pop_last(batch.id);
                 }
-                self.has_pending.store(false, Ordering::Release);
             }
             PendingQueueEffect::TruncateOpen => {
                 if let PendingQueue::Open { may_have_dups, .. } = &mut self.state.pending {
@@ -1542,6 +1545,7 @@ where
         Box::pin(self.dispatch_once())
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     async fn dispatch_once(&self) -> usize {
         if !self.inner.has_pending.load(Ordering::Acquire) {
             return 0;
@@ -4074,6 +4078,16 @@ mod tests {
 
     use super::*;
 
+    /// Runs `f`, which must panic, and returns its panic message.
+    fn panic_message(f: impl FnOnce()) -> String {
+        let panic = catch_unwind(AssertUnwindSafe(f)).expect_err("expected a panic");
+        panic
+            .downcast_ref::<&str>()
+            .map(ToString::to_string)
+            .or_else(|| panic.downcast_ref::<String>().cloned())
+            .unwrap_or_default()
+    }
+
     fn mk_batch() -> Arc<Batch<u64, String>> {
         Arc::new(Batch::new(ChunkLayout::from_max_batch_size(None)))
     }
@@ -4129,31 +4143,44 @@ mod tests {
         assert!(Arc::ptr_eq(table.get(4), &b6));
 
         // Stale id < base_id must panic cleanly.
-        let stale = catch_unwind(AssertUnwindSafe(|| {
+        let msg = panic_message(|| {
             let _ = table.get(3);
-        }));
-        assert!(stale.is_err(), "stale batch_id < base_id must panic");
+        });
+        assert!(
+            msg.contains("stale batch_id 3 precedes base_id 4"),
+            "unexpected panic message: {msg}"
+        );
+
+        // An id past the last batch must panic instead of aliasing another batch.
+        let msg = panic_message(|| {
+            let _ = table.get(5);
+        });
+        assert!(
+            msg.contains("index out of bounds"),
+            "unexpected panic message: {msg}"
+        );
     }
 
     #[test]
     fn batch_table_pop_last_on_empty_panics() {
         let mut table: BatchTable<u64, String> = BatchTable::new();
-        let res = catch_unwind(AssertUnwindSafe(|| {
-            table.pop_last(0);
-        }));
+        let msg = panic_message(|| table.pop_last(0));
         assert!(
-            res.is_err(),
-            "pop_last on an empty BatchTable must panic instead of silently succeeding"
+            msg.contains("called on empty BatchTable"),
+            "unexpected panic message: {msg}"
         );
     }
 
     #[test]
     fn batch_table_get_on_empty_panics() {
         let table: BatchTable<u64, String> = BatchTable::new();
-        let res = catch_unwind(AssertUnwindSafe(|| {
+        let msg = panic_message(|| {
             let _ = table.get(0);
-        }));
-        assert!(res.is_err(), "get on an empty BatchTable must panic");
+        });
+        assert!(
+            msg.contains("looked up in empty BatchTable"),
+            "unexpected panic message: {msg}"
+        );
     }
 
     #[test]
@@ -4165,19 +4192,21 @@ mod tests {
         assert_eq!(table.push(Arc::clone(&b1)), 1);
 
         // Mismatched expected_id on NonEmpty with extra must panic before popping.
-        let res = catch_unwind(AssertUnwindSafe(|| {
-            table.pop_last(0);
-        }));
-        assert!(res.is_err());
+        let msg = panic_message(|| table.pop_last(0));
+        assert!(
+            msg.contains("does not match last batch id 1"),
+            "unexpected panic message: {msg}"
+        );
         assert!(Arc::ptr_eq(table.get(0), &b0));
         assert!(Arc::ptr_eq(table.get(1), &b1));
 
         // Pop 1 cleanly, then mismatch expected_id on single-entry NonEmpty.
         table.pop_last(1);
-        let res = catch_unwind(AssertUnwindSafe(|| {
-            table.pop_last(1);
-        }));
-        assert!(res.is_err());
+        let msg = panic_message(|| table.pop_last(1));
+        assert!(
+            msg.contains("does not match last batch id 0"),
+            "unexpected panic message: {msg}"
+        );
         assert!(Arc::ptr_eq(table.get(0), &b0));
     }
 
@@ -4190,22 +4219,51 @@ mod tests {
 
         // Pushing a second batch overflows u32::MAX and must leave existing batch intact.
         let b1 = mk_batch();
-        let push_overflow = catch_unwind(AssertUnwindSafe(|| {
+        let msg = panic_message(|| {
             let _ = table.push(Arc::clone(&b1));
-        }));
-        assert!(push_overflow.is_err());
+        });
+        assert!(
+            msg.contains("batch count exceeds u32::MAX"),
+            "unexpected panic message: {msg}"
+        );
         assert!(Arc::ptr_eq(table.get(u32::MAX), &b0));
 
         // clear_keeping from base_id == u32::MAX with 1 entry overflows before mutating state.
-        let clear_overflow = catch_unwind(AssertUnwindSafe(|| {
-            table.clear_keeping(None, 1);
-        }));
-        assert!(clear_overflow.is_err());
+        let msg = panic_message(|| table.clear_keeping(None, 1));
+        assert!(
+            msg.contains("batch count exceeds u32::MAX"),
+            "unexpected panic message: {msg}"
+        );
         assert!(Arc::ptr_eq(table.get(u32::MAX), &b0));
 
         // Rolling back the single u32::MAX batch returns cleanly to Empty { base_id: u32::MAX }.
         table.pop_last(u32::MAX);
         assert!(matches!(table, BatchTable::Empty { base_id: u32::MAX }));
+    }
+
+    #[test]
+    fn batch_table_clear_keeping_overflow_leaves_table_and_pending_untouched() {
+        let mut table: BatchTable<u64, String> = BatchTable::Empty {
+            base_id: u32::MAX - 1,
+        };
+        let b0 = mk_batch();
+        let b1 = mk_batch();
+        assert_eq!(table.push(Arc::clone(&b0)), u32::MAX - 1);
+        assert_eq!(table.push(Arc::clone(&b1)), u32::MAX);
+
+        let mut pb = PendingBatch {
+            id: u32::MAX,
+            epoch: 3,
+            batch: Arc::clone(&b1),
+        };
+        let msg = panic_message(|| table.clear_keeping(Some(&mut pb), 4));
+        assert!(
+            msg.contains("batch count exceeds u32::MAX"),
+            "unexpected panic message: {msg}"
+        );
+        assert_eq!((pb.id, pb.epoch), (u32::MAX, 3));
+        assert!(Arc::ptr_eq(table.get(u32::MAX - 1), &b0));
+        assert!(Arc::ptr_eq(table.get(u32::MAX), &b1));
     }
 
     struct TestGroupFut {
@@ -4230,15 +4288,9 @@ mod tests {
 
     fn expect_mg_polled_after_completion(state: &mut MultiGroupState<TestGroupFut>) {
         let mut cx = Context::from_waker(std::task::Waker::noop());
-        let panic = catch_unwind(AssertUnwindSafe(|| {
+        let msg = panic_message(|| {
             let _ = state.poll_with(&mut cx, |_| unreachable!("init must not run in Done"));
-        }))
-        .expect_err("polling MultiGroupState::Done must panic");
-        let msg = panic
-            .downcast_ref::<&str>()
-            .copied()
-            .or_else(|| panic.downcast_ref::<String>().map(String::as_str))
-            .unwrap_or_default();
+        });
         assert!(
             msg.contains("MultiGroupState polled after completion"),
             "unexpected panic message: {msg}"
