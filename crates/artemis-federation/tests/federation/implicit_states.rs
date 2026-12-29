@@ -6,7 +6,11 @@ use crate::common;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use artemis_core::{BoxFuture, FieldError, PathSegment, ResolvedValue, Value};
+use artemis_core::{
+    BoxFuture, ExecutionRequest, FieldDef, FieldError, FieldWrapContext, FieldWrapper,
+    Instrumentation, InstrumentationPhases, NextField, ObjectType, PathSegment, ResolveFuture,
+    ResolvedValue, Value, execute,
+};
 use artemis_federation::{
     DiagnosticCode, EntityBatchResult, EntityContext, EntityResolver, FederationError,
     Representation, RepresentationEntityResolver, Subgraph, SubgraphBuilder,
@@ -706,5 +710,360 @@ fn mixed_sync_and_async_batches_preserve_batch_error_order() {
     assert_eq!(
         msgs2,
         vec!["U failed: \"0\"", "U failed: \"1\"", "P failed: \"2\""]
+    );
+}
+
+// ---------------------------------------------------------------------------
+// E-2 / E-3 (spec/Entities.tla, NoLeakedErrorsOnCancel):
+// Dropping `_entities`'s `ResolveFuture::Pending` mid-`.await` (e.g., timeout
+// or `tokio::select!` cancellation via a `FieldWrapper`) must not leave torn
+// partial errors already emitted into `ResolveContext`.
+// ---------------------------------------------------------------------------
+
+/// `FieldWrapper` that polls `_entities`'s `ResolveFuture::Pending` once so
+/// it is genuinely suspended mid-`.await`, then drops it and returns an empty
+/// list so any leaked errors in `ResolveContext` show up in `response.errors`.
+struct DropEntitiesMidAwait {
+    cancelled_count: AtomicUsize,
+}
+
+impl FieldWrapper for DropEntitiesMidAwait {
+    fn wraps_field(
+        &self,
+        _parent_type: &ObjectType,
+        field_def: &FieldDef,
+        _has_custom_resolver: bool,
+        _depth: usize,
+    ) -> bool {
+        field_def.name == "_entities"
+    }
+
+    fn wrap_field<'a>(
+        &'a self,
+        ctx: FieldWrapContext<'a>,
+        next: NextField<'a>,
+    ) -> ResolveFuture<'a> {
+        let mut fut = next.resolve(ctx);
+        match &mut fut {
+            ResolveFuture::Pending(inner) => {
+                // Poll once to ensure the async future is genuinely mid-`.await`.
+                let waker = std::task::Waker::noop();
+                let mut cx = std::task::Context::from_waker(waker);
+                let poll = inner.as_mut().poll(&mut cx);
+                assert!(
+                    poll.is_pending(),
+                    "expected _entities future to suspend mid-await"
+                );
+                // Drop the suspended future mid-`.await`.
+                drop(fut);
+                self.cancelled_count.fetch_add(1, Ordering::Relaxed);
+                ResolveFuture::Ready(Ok(ResolvedValue::new(Value::List(Vec::new()))))
+            }
+            ResolveFuture::Ready(_) => {
+                panic!("expected ResolveFuture::Pending for async fallback test")
+            }
+        }
+    }
+}
+
+impl Instrumentation for DropEntitiesMidAwait {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::FIELD
+    }
+
+    fn field_wrapper(&self) -> Option<&dyn FieldWrapper> {
+        Some(self)
+    }
+}
+
+/// Sync-per-item resolver whose behavior is driven by `id`:
+/// - `"err"` -> synchronous `Ok(Err(FieldError))`
+/// - `"bad_type"` -> synchronous `Ok(Ok({ __typename: "U", ... }))` (invalid typename for `P`)
+/// - `"async_pending"` -> falls back (`Err(rep)`) to a never-completing async future
+/// - `"async_err"` -> falls back (`Err(rep)`) to an async batch returning item error
+/// - anything else -> synchronous `Ok(Ok(rep))`
+struct PartialSyncWithErrors {
+    label: &'static str,
+}
+
+impl EntityResolver for PartialSyncWithErrors {
+    fn is_sync_per_item(&self) -> bool {
+        true
+    }
+
+    fn resolve_entity_sync(
+        &self,
+        _ctx: EntityContext<'_>,
+        representation: Representation,
+    ) -> Result<Result<ResolvedValue, FieldError>, Representation> {
+        match representation.get("id").and_then(Value::as_str) {
+            Some("err") => Ok(Err(FieldError::new(format!("{} sync err", self.label)))),
+            Some("bad_type") => Ok(Ok(ResolvedValue::new(returns_a_user()))),
+            Some("async_pending" | "async_err") => Err(representation),
+            _ => Ok(Ok(ResolvedValue::new(representation.into_value()))),
+        }
+    }
+
+    fn resolve_entities<'a>(
+        &'a self,
+        _ctx: EntityContext<'a>,
+        representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        let label = self.label;
+        if representations
+            .iter()
+            .any(|r| r.get("id").and_then(Value::as_str) == Some("async_pending"))
+        {
+            return Box::pin(std::future::pending());
+        }
+        Box::pin(async move {
+            let out = representations
+                .into_iter()
+                .map(|r| match r.get("id").and_then(Value::as_str) {
+                    Some("async_err") => Err(FieldError::new(format!("{label} async err"))),
+                    _ => Ok(ResolvedValue::new(r.into_value())),
+                })
+                .collect();
+            Ok(out)
+        })
+    }
+}
+
+struct PendingAsyncOnly;
+
+impl EntityResolver for PendingAsyncOnly {
+    fn resolve_entities<'a>(
+        &'a self,
+        _ctx: EntityContext<'a>,
+        _representations: Vec<Representation>,
+    ) -> BoxFuture<'a, EntityBatchResult> {
+        Box::pin(std::future::pending())
+    }
+}
+
+fn run_cancelled(
+    subgraph: &Subgraph,
+    query: &str,
+    representations: &str,
+) -> (artemis_core::ExecutionResponse, usize) {
+    let wrapper = Arc::new(DropEntitiesMidAwait {
+        cancelled_count: AtomicUsize::new(0),
+    });
+    let Value::Object(vars) = common::v(&reps(representations)) else {
+        panic!("variables must be an object");
+    };
+    let req = ExecutionRequest::new(query)
+        .variables(vars)
+        .instrumentation(Arc::clone(&wrapper) as Arc<dyn Instrumentation>);
+    let resp = artemis_test::block_on(execute(subgraph.schema(), req));
+    (resp, wrapper.cancelled_count.load(Ordering::Relaxed))
+}
+
+#[test]
+fn dropping_single_batch_partial_sync_fallback_mid_await_leaks_no_errors() {
+    let subgraph = SubgraphBuilder::new()
+        .add_sdl(ENTITY_SDL)
+        .entity_resolver_impl("P", PartialSyncWithErrors { label: "P" })
+        .entity_resolver_impl("U", PartialSyncWithErrors { label: "U" })
+        .entity_resolver_impl("Node", PendingAsyncOnly)
+        .entity_resolver_impl("N1", RepresentationEntityResolver)
+        .build()
+        .expect("valid subgraph");
+    let query = "query($representations: [_Any!]!) { _entities(representations: $representations) { __typename ... on P { id } ... on U { id } } }";
+
+    // 1. Full contiguous batch (`resolve_one_sync_append`): sync item error on slot 0,
+    //    async fallback on slot 1.
+    let (resp, cancelled) = run_cancelled(
+        &subgraph,
+        query,
+        r#"[{ __typename: "P", id: "err" }, { __typename: "P", id: "async_pending" }]"#,
+    );
+    assert_eq!(cancelled, 1);
+    assert!(
+        resp.errors.is_empty(),
+        "resolve_one_sync_append leaked errors on mid-await drop: {:?}",
+        resp.errors
+    );
+
+    // 2. Full contiguous batch (`resolve_one_sync_append`): invalid __typename on slot 0,
+    //    async fallback on slot 1.
+    let (resp, cancelled) = run_cancelled(
+        &subgraph,
+        query,
+        r#"[{ __typename: "P", id: "bad_type" }, { __typename: "P", id: "async_pending" }]"#,
+    );
+    assert_eq!(cancelled, 1);
+    assert!(
+        resp.errors.is_empty(),
+        "resolve_one_sync_append leaked invalid-typename error on mid-await drop: {:?}",
+        resp.errors
+    );
+
+    // 3. Partial contiguous batch (`resolve_one_sync_per_item`, Contiguous(len < n)):
+    //    sync item error on slot 0, async fallback on slot 1, routing error on slot 2.
+    let (resp, cancelled) = run_cancelled(
+        &subgraph,
+        query,
+        r#"[
+            { __typename: "P", id: "err" },
+            { __typename: "P", id: "async_pending" },
+            { __typename: "Unknown", id: "2" }
+        ]"#,
+    );
+    assert_eq!(cancelled, 1);
+    assert!(
+        resp.errors.is_empty(),
+        "resolve_one_sync_per_item (Contiguous len < n) leaked errors on mid-await drop: {:?}",
+        resp.errors
+    );
+
+    // 4. Sparse single batch (`resolve_one_sync_per_item`, Sparse):
+    //    routing error on slot 0, sync item error on slot 1, async fallback on slot 2.
+    let (resp, cancelled) = run_cancelled(
+        &subgraph,
+        query,
+        r#"[
+            { __typename: "Unknown", id: "0" },
+            { __typename: "P", id: "err" },
+            { __typename: "P", id: "async_pending" }
+        ]"#,
+    );
+    assert_eq!(cancelled, 1);
+    assert!(
+        resp.errors.is_empty(),
+        "resolve_one_sync_per_item (Sparse) leaked errors on mid-await drop: {:?}",
+        resp.errors
+    );
+
+    // 5. Routing error alongside a pure async batch.
+    let (resp, cancelled) = run_cancelled(
+        &subgraph,
+        query,
+        r#"[
+            { __typename: "Unknown", id: "0" },
+            { __typename: "Node", id: "1" }
+        ]"#,
+    );
+    assert_eq!(cancelled, 1);
+    assert!(
+        resp.errors.is_empty(),
+        "routing error leaked on mid-await drop: {:?}",
+        resp.errors
+    );
+}
+
+#[test]
+fn dropping_many_all_sync_partial_fallback_mid_await_leaks_no_errors() {
+    let subgraph = SubgraphBuilder::new()
+        .add_sdl(ENTITY_SDL)
+        .entity_resolver_impl("P", PartialSyncWithErrors { label: "P" })
+        .entity_resolver_impl("U", PartialSyncWithErrors { label: "U" })
+        .entity_resolver_impl("Node", RepresentationEntityResolver)
+        .entity_resolver_impl("N1", RepresentationEntityResolver)
+        .build()
+        .expect("valid subgraph");
+    let query = "query($representations: [_Any!]!) { _entities(representations: $representations) { __typename ... on P { id } ... on U { id } } }";
+
+    // Case A: batch 0 (`P`) fails sync on slot 0 and falls back async on slot 1;
+    // batch 1 (`U`) fails sync post-fallback.
+    let (resp, cancelled) = run_cancelled(
+        &subgraph,
+        query,
+        r#"[
+            { __typename: "P", id: "err" },
+            { __typename: "P", id: "async_pending" },
+            { __typename: "U", id: "err" }
+        ]"#,
+    );
+    assert_eq!(cancelled, 1);
+    assert!(
+        resp.errors.is_empty(),
+        "resolve_many_all_sync_per_item leaked pre-fallback error on mid-await drop: {:?}",
+        resp.errors
+    );
+
+    // Case B: batch 0 (`U`) completes sync with an error before batch 1 (`P`)
+    // falls back to async.
+    let (resp, cancelled) = run_cancelled(
+        &subgraph,
+        query,
+        r#"[
+            { __typename: "U", id: "err" },
+            { __typename: "P", id: "async_pending" }
+        ]"#,
+    );
+    assert_eq!(cancelled, 1);
+    assert!(
+        resp.errors.is_empty(),
+        "resolve_many_all_sync_per_item leaked earlier sync batch error on mid-await drop: {:?}",
+        resp.errors
+    );
+
+    // Case C: sparse batches where batch 0 (`U`) has an error before batch 1 (`P`)
+    // has a partial fallback.
+    let (resp, cancelled) = run_cancelled(
+        &subgraph,
+        query,
+        r#"[
+            { __typename: "U", id: "err" },
+            { __typename: "P", id: "err" },
+            { __typename: "U", id: "ok" },
+            { __typename: "P", id: "async_pending" }
+        ]"#,
+    );
+    assert_eq!(cancelled, 1);
+    assert!(
+        resp.errors.is_empty(),
+        "resolve_many_all_sync_per_item (sparse) leaked errors on mid-await drop: {:?}",
+        resp.errors
+    );
+}
+
+#[test]
+fn partial_sync_fallback_completed_preserves_deterministic_error_order() {
+    let subgraph = SubgraphBuilder::new()
+        .add_sdl(ENTITY_SDL)
+        .entity_resolver_impl("P", PartialSyncWithErrors { label: "P" })
+        .entity_resolver_impl("U", PartialSyncWithErrors { label: "U" })
+        .entity_resolver_impl("Node", RepresentationEntityResolver)
+        .entity_resolver_impl("N1", RepresentationEntityResolver)
+        .build()
+        .expect("valid subgraph");
+    let query = "query($representations: [_Any!]!) { _entities(representations: $representations) { __typename ... on P { id } ... on U { id } } }";
+
+    let resp = run(
+        subgraph.schema(),
+        query,
+        Some(&reps(
+            r#"[
+                { __typename: "Unknown", id: "0" },
+                { __typename: "P", id: "err" },
+                { __typename: "U", id: "err" },
+                { __typename: "P", id: "async_err" }
+            ]"#,
+        )),
+    );
+    let summary: Vec<(&str, usize)> = resp
+        .errors
+        .iter()
+        .map(|e| {
+            let PathSegment::Index(i) = e.path[1] else {
+                panic!("expected index path");
+            };
+            (e.message.as_str(), i)
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        vec![
+            ("Type \"Unknown\" is not an entity type in this subgraph", 0),
+            ("P sync err", 1),
+            ("P async err", 3),
+            ("U sync err", 2),
+        ]
+    );
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"_entities":[null,null,null,null]}"#
     );
 }

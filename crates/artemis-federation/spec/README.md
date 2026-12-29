@@ -24,32 +24,43 @@ TLA+ specifications for the state machines in `artemis-federation`.
 - [`Entities.tla`](Entities.tla) models one `Query._entities` call
   (`EntitiesResolver::resolve_reps` in `src/entity.rs`) over 3 representations
   of an object entity `A`, an entity interface `I` (implemented by `C`), or a
-  representation that fails routing, with hostile entity resolvers: a batch
-  may fail, return the wrong number of results, or return per item `null`,
-  an error, a non-object, an object without `__typename`, an object of a
-  possible type, or an object of another entity type (`X`). Routing builds
-  `Batches::Empty | One | Many` with `BatchIndices::Contiguous | Sparse`.
-  Each batch steps through one explicit dispatch table
-  `entity::dispatch_step(DispatchState, DispatchEvent)` (`DispatchTable`:
-  `Init -> SyncPerItem -> Ready | TryBatchSync -> Ready | Pending -> Ready`),
-  so `is_sync_per_item` resolvers always attempt `resolve_entity_sync` first
-  (including in mixed sync+async requests) and fall back safely on `Err(rep)`.
-  Pending batches are joined by `JoinOne` (for `Batches::One`) or
-  `JoinBatches::start` (for `Batches::Many`, deriving `remaining` directly
-  from the `Pending` slots and returning `JoinStart::AllReady` when zero).
-  `AppendSlots` (for single full-contiguous sync-per-item batches, converting
-  to `IndexedSlots` on fallback) and `IndexedSlots` share `BatchEntity::settle_value`
-  and settle each batched slot exactly once through
+  representation that fails routing, with hostile entity resolvers and
+  hostile mid-`.await` cancellation: a batch may fail, return the wrong number
+  of results, return per item `null`, an error, a non-object, an object without
+  `__typename`, an object of a possible type, or an object of another entity
+  type (`X`), or fall back mid-batch from `resolve_entity_sync` after settling
+  a prefix of items; and the caller may drop `ResolveFuture::Pending`
+  mid-`.await`. Routing builds `Batches::Empty | One | Many` with
+  `BatchIndices::Contiguous | Sparse` and buffers routing errors in
+  `routing_errors` (`deferredErrs`). Each batch steps through one explicit
+  dispatch table `entity::dispatch_step(DispatchState, DispatchEvent)`
+  (`DispatchTable`: `Init -> SyncPerItem -> Ready | TryBatchSync -> Ready |
+  Pending -> Ready`), so `is_sync_per_item` resolvers always attempt
+  `resolve_entity_sync` first (including in mixed sync+async requests) and
+  fall back safely on `Err(rep)` at any item position. Neither `group_batches`,
+  `AppendSlots`, nor `DispatchSlots` holds `&ResolveContext`, so all routing
+  and sync-per-item errors stay buffered until settlement. Pending batches are
+  joined by `JoinOne` (for `Batches::One`) or `JoinBatches::start` (for
+  `Batches::Many`, tracking typed `JoinEntry::Batch(BatchSlot)` and
+  `JoinEntry::DeferredErrors` entries without dummy fields, deriving the
+  pending count directly from `BatchSlotState::Pending`, and returning
+  `JoinStart::AllReady(Vec<FinishedBatch>)` when zero so `settle_finished_batch`
+  is exhaustive without `unreachable!()`). Once committed, `IndexedSlots`
+  flushes buffered errors and settles each slot exactly once through
   `entity::settle(EntityKind, SlotEvent) -> SlotOutcome` (`SlotTable`).
-  It checks that every slot ends as exactly one of entity / `null` /
-  `null` with one error, that an entity always has a possible type of its
-  representation's type (`ResultTypeMatches`), that slots settle only after
-  every batch is `Ready`, that `remaining` counts `Pending` batches, that
-  `AppendSlots` is used only for full-contiguous single batches
-  (`AppendOnlyWhenFullContiguousOne`), that `JoinOne` is used only for single
-  batches (`JoinOneOnlyForOne`), that `BatchIndices::Contiguous` matches
-  prefix routing (`IndicesKindAccurate`), and that the call finishes. 20,325
-  distinct states.
+  It checks that no error hits `ResolveContext` before settlement
+  (`NoErrorsBeforeSettle`), that dropping `ResolveFuture::Pending` mid-`.await`
+  leaks zero errors (`NoLeakedErrorsOnCancel`), that no buffered errors remain
+  in terminal states (`DeferredClearedOnTerminal`), that every slot ends as
+  exactly one of entity / `null` / `null` with one error, that an entity always
+  has a possible type of its representation's type (`ResultTypeMatches`), that
+  a sync-per-item prefix survives a fallback batch failure
+  (`SyncPrefixPreservedOnBatchFailure`), that slots settle only after every
+  batch is `Ready`, that `AppendSlots` is used only for full-contiguous single
+  batches (`AppendOnlyWhenFullContiguousOne`), that `JoinOne` is used only for
+  single batches (`JoinOneOnlyForOne`), that `BatchIndices::Contiguous` matches
+  prefix routing (`IndicesKindAccurate`), and that the call finishes
+  (`Settled \/ Cancelled`). 88,047 distinct states.
 - [`TraceLifecycle.tla`](TraceLifecycle.tla) models one request's Apollo
   federated trace (`ftv1`, `src/tracing/mod.rs` and `src/tracing/lifecycle.rs`)
   from `on_request_start` to `on_request_end` / `on_request_cancelled`, for a
@@ -150,7 +161,7 @@ npx --yes tla@0.0.15 -continue \
 
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (all 6 probes in
-`LinkResolution.cfg`, all 13 in `Entities.cfg`, all 13 in
+`LinkResolution.cfg`, all 18 in `Entities.cfg`, all 13 in
 `TraceLifecycle.cfg`, all 10 in `TraceTree.cfg` and all 4 in
 `TraceEncoder.cfg` must appear).
 Any other name in the list is a bug in the code or in the model; drop the
@@ -164,10 +175,11 @@ Any other name in the list is a bug in the code or in the model; drop the
   transform starts using links before checking for diagnostics;
 - `EntitiesResolver::resolve_reps`, `group_batches`, `resolve_one_batch`,
   `resolve_many_batches`, `dispatch_step`, `dispatch_batch_into_pending`,
-  `settle`, `BatchEntity::classify`, `AppendSlots`, `IndexedSlots`, `JoinOne`,
-  or `JoinBatches` in `src/entity.rs` change, a new `DispatchState`,
-  `DispatchEvent`, `SlotEvent`, or `SlotOutcome` is added, or `_Entity` gains
-  members that are not object entities;
+  `settle`, `BatchEntity::classify`, `AppendSlots`, `DispatchSlots`,
+  `IndexedSlots`, `JoinOne`, `JoinBatches`, `JoinEntry`, or `FinishedBatch`
+  in `src/entity.rs` change, a new `DispatchState`, `DispatchEvent`,
+  `SlotEvent`, or `SlotOutcome` is added, or `_Entity` gains members that are
+  not object entities;
 - `lifecycle::transition`, `decide_field_start`, `classify_field_end`,
   `FieldFilterPolicy`, `TraceState::step` / `step_locked` or any
   `FederatedTracingInstrumentation` hook in `src/tracing/` changes, the
@@ -189,13 +201,14 @@ Any other name in the list is a bug in the code or in the model; drop the
   `Link::from_directive` argument errors, import validation and version
   ranges are covered by unit tests, not by the model; the model treats a
   collected link as well-formed.
-- `Entities.tla` checks 3 representations and 2 entity types (20,325 distinct
+- `Entities.tla` checks 3 representations and 2 entity types (88,047 distinct
   states, counting every representation mix, routing shape, dispatch path,
-  fallback, join mode, and resolver answer). It does not model partial
-  per-item fallback mid-batch splitting one batch into two `PendingBatch`
-  entries (covered by `tests/federation/implicit_states.rs`), the executor's own
-  completion of `_Entity` values (sub-selection errors, null bubbling inside
-  an entity), resolver panics, or cancellation of the `_entities` future.
+  partial sync-per-item prefix fallback, deferred error buffering, join mode,
+  mid-`.await` cancellation, and resolver answer). It does not model exact
+  multi-batch error emission order (covered by
+  `tests/federation/implicit_states.rs`), the executor's own completion of
+  `_Entity` values (sub-selection errors, null bubbling inside an entity), or
+  resolver panics.
 - `TraceLifecycle.tla` checks 4,838 distinct states (`MaxEvents = 2`,
   `Hostile = TRUE`) across all 4 `FieldFilterPolicy` modes, `isCustom`,
   `predResult`, `outer`, and `active`. It abstracts field execution to one

@@ -1121,26 +1121,44 @@ impl BatchEntity<'_> {
     }
 }
 
+/// Flush buffered per-slot errors into `ctx` in order.
+///
+/// No-op with zero allocations when `errors` is empty (the common fast path).
+#[inline]
+fn flush_errors(ctx: &ResolveContext<'_>, errors: Vec<(usize, FieldError)>) {
+    for (idx, err) in errors {
+        ctx.report_error_at(&[PathSegment::Index(idx)], err);
+    }
+}
+
 /// Sequential, append-only writer for a single contiguous batch that covers
 /// every representation `0..expected_len`.
 ///
 /// The slot index is always `self.list.len()`, so it is impossible for an
 /// error's `PathSegment::Index` to disagree with the pushed element's position
-/// or for random-access writes to panic on an under-sized buffer. If a
-/// mid-stream sync-per-item fallback occurs, [`Self::into_indexed`] pads the
-/// remaining slots with `null` and transitions cleanly into [`IndexedSlots`].
-struct AppendSlots<'c, 'a> {
+/// or for random-access writes to panic on an under-sized buffer.
+///
+/// Because `AppendSlots` holds only `&Schema` (never `&ResolveContext`), item
+/// errors are buffered in `deferred_errors` (zero heap allocation when no item
+/// errors occur) and are only flushed to `ctx` once the batch commits to
+/// settling. If a mid-stream sync-per-item fallback occurs,
+/// [`Self::into_fallback_parts`] pads the remaining slots with `null` and
+/// hands both the list builder and any buffered errors to the fallback path so
+/// dropping an async future mid-`.await` never leaks partial errors.
+struct AppendSlots<'a> {
     list: ResolvedListBuilder,
     expected_len: usize,
-    ctx: &'c ResolveContext<'a>,
+    schema: &'a Schema,
+    deferred_errors: Vec<(usize, FieldError)>,
 }
 
-impl<'c, 'a> AppendSlots<'c, 'a> {
-    fn with_len(expected_len: usize, ctx: &'c ResolveContext<'a>) -> Self {
+impl<'a> AppendSlots<'a> {
+    fn with_len(expected_len: usize, schema: &'a Schema) -> Self {
         Self {
             list: ResolvedListBuilder::with_capacity(expected_len),
             expected_len,
-            ctx,
+            schema,
+            deferred_errors: Vec::new(),
         }
     }
 
@@ -1152,33 +1170,73 @@ impl<'c, 'a> AppendSlots<'c, 'a> {
             "AppendSlots overflow: pushed {idx} into expected_len {}",
             self.expected_len
         );
-        let settled = entity.settle_value(self.ctx.schema, item);
+        let settled = entity.settle_value(self.schema, item);
         self.list.push_parts(settled.value, settled.local_context);
         if let Some(err) = settled.error {
-            self.ctx.report_error_at(&[PathSegment::Index(idx)], err);
+            self.deferred_errors.push((idx, err));
         }
     }
 
-    /// Pad any remaining slots with `Value::Null` and switch to random-access
-    /// [`IndexedSlots`].
+    /// Pad any remaining slots with `Value::Null` and return the partial list
+    /// plus any buffered item errors for the fallback path.
     #[cold]
-    fn into_indexed(mut self) -> IndexedSlots<'c, 'a> {
+    fn into_fallback_parts(mut self) -> (ResolvedListBuilder, Vec<(usize, FieldError)>) {
         while self.list.len() < self.expected_len {
             self.list.push_parts(Value::Null, None);
         }
-        IndexedSlots {
-            list: self.list,
-            ctx: self.ctx,
-        }
+        (self.list, self.deferred_errors)
     }
 
-    fn into_resolved(self) -> ResolvedValue {
+    /// Commit all buffered item errors to `ctx` and finalize the resolved list.
+    fn finish(self, ctx: &ResolveContext<'a>) -> ResolvedValue {
         debug_assert_eq!(self.list.len(), self.expected_len);
+        flush_errors(ctx, self.deferred_errors);
         self.list.into_resolved()
     }
 }
 
-/// Pre-sized random-access writer for the response list of one `_entities` call.
+/// Pre-sized random-access list writer used during batch dispatch, before
+/// `_entities` commits to settling synchronously or awaiting async futures.
+///
+/// Holding only `&Schema` (never `&ResolveContext`) prevents dispatch paths
+/// from eagerly leaking partial item errors into `ctx` if an async batch is
+/// subsequently cancelled/dropped mid-`.await`.
+struct DispatchSlots<'a> {
+    list: ResolvedListBuilder,
+    schema: &'a Schema,
+}
+
+impl<'a> DispatchSlots<'a> {
+    fn new(len: usize, schema: &'a Schema) -> Self {
+        Self {
+            list: ResolvedListBuilder::with_len(len),
+            schema,
+        }
+    }
+
+    fn into_list(self) -> ResolvedListBuilder {
+        self.list
+    }
+
+    #[inline]
+    fn settle_item_deferred(
+        &mut self,
+        idx: usize,
+        entity: BatchEntity<'_>,
+        item: Result<ResolvedValue, FieldError>,
+        deferred_errors: &mut Vec<(usize, FieldError)>,
+    ) {
+        let settled = entity.settle_value(self.schema, item);
+        self.list
+            .set_parts(idx, settled.value, settled.local_context);
+        if let Some(err) = settled.error {
+            deferred_errors.push((idx, err));
+        }
+    }
+}
+
+/// Pre-sized random-access writer for settling the final response list of one
+/// `_entities` call into `ctx`.
 ///
 /// Every slot starts `null`; [`IndexedSlots::settle_item`] and
 /// [`IndexedSlots::settle_batch`] apply the [`settle`] table, so a slot is
@@ -1190,6 +1248,7 @@ struct IndexedSlots<'c, 'a> {
 }
 
 impl<'c, 'a> IndexedSlots<'c, 'a> {
+    #[cfg(test)]
     fn new(len: usize, ctx: &'c ResolveContext<'a>) -> Self {
         Self {
             list: ResolvedListBuilder::with_len(len),
@@ -1199,10 +1258,6 @@ impl<'c, 'a> IndexedSlots<'c, 'a> {
 
     fn from_list(list: ResolvedListBuilder, ctx: &'c ResolveContext<'a>) -> Self {
         Self { list, ctx }
-    }
-
-    fn into_list(self) -> ResolvedListBuilder {
-        self.list
     }
 
     #[inline]
@@ -1226,6 +1281,11 @@ impl<'c, 'a> IndexedSlots<'c, 'a> {
 
     fn fail(&self, idx: usize, error: FieldError) {
         self.ctx.report_error_at(&[PathSegment::Index(idx)], error);
+    }
+
+    #[inline]
+    fn report_deferred_errors(&self, errors: Vec<(usize, FieldError)>) {
+        flush_errors(self.ctx, errors);
     }
 
     fn settle_batch(
@@ -1318,33 +1378,35 @@ impl FieldResolver for EntitiesResolver {
 }
 
 impl EntitiesResolver {
-    fn group_batches<'a>(&'a self, ctx: &ResolveContext<'a>, reps: &[Value]) -> Batches<'a> {
+    fn group_batches<'a>(
+        &'a self,
+        reps: &[Value],
+        routing_errors: &mut Vec<(usize, FieldError)>,
+    ) -> Batches<'a> {
         let n = reps.len();
         let mut batches = Batches::Empty;
         let mut last_pos = 0usize;
         for (i, rep) in reps.iter().enumerate() {
             let Value::Object(fields) = rep else {
-                ctx.report_error_at(
-                    &[PathSegment::Index(i)],
+                routing_errors.push((
+                    i,
                     FieldError::new("_Any must be an object with a string \"__typename\""),
-                );
+                ));
                 continue;
             };
             let typename = match get_typename(fields) {
                 Some(Value::String(s)) => s.as_str(),
                 Some(Value::SharedStr(s)) => s.as_ref(),
                 Some(_) => {
-                    ctx.report_error_at(
-                        &[PathSegment::Index(i)],
-                        FieldError::new("_Any \"__typename\" must be a string"),
-                    );
+                    routing_errors
+                        .push((i, FieldError::new("_Any \"__typename\" must be a string")));
                     continue;
                 }
                 None => {
-                    ctx.report_error_at(
-                        &[PathSegment::Index(i)],
+                    routing_errors.push((
+                        i,
                         FieldError::new("_Any representation is missing \"__typename\""),
-                    );
+                    ));
                     continue;
                 }
             };
@@ -1376,8 +1438,9 @@ impl EntitiesResolver {
                 Ok((entity, resolver)) => {
                     batches.push_new(entity, resolver, i, n, &mut last_pos);
                 }
-                // Routing failure: the slot is Failed before any batch starts.
-                Err(err) => ctx.report_error_at(&[PathSegment::Index(i)], err),
+                // Routing failure: the slot is Failed; buffer error until settlement
+                // so a cancelled async batch cannot leak partial errors into `ctx`.
+                Err(err) => routing_errors.push((i, err)),
             }
         }
         batches
@@ -1388,14 +1451,18 @@ impl EntitiesResolver {
         ctx: ResolveContext<'a>,
         mut reps: Vec<Value>,
     ) -> ResolveFuture<'a> {
-        let batches = self.group_batches(&ctx, &reps);
+        let mut routing_errors = Vec::new();
+        let batches = self.group_batches(&reps, &mut routing_errors);
         match batches {
             Batches::Empty => {
+                flush_errors(&ctx, routing_errors);
                 reps.fill(Value::Null);
                 ResolveFuture::ready_value(Ok(Value::List(reps)))
             }
-            Batches::One(batch) => Self::resolve_one_batch(ctx, reps, batch),
-            Batches::Many(batches) => Self::resolve_many_batches(ctx, reps, batches),
+            Batches::One(batch) => Self::resolve_one_batch(ctx, reps, batch, routing_errors),
+            Batches::Many(batches) => {
+                Self::resolve_many_batches(ctx, reps, batches, routing_errors)
+            }
         }
     }
 
@@ -1403,11 +1470,12 @@ impl EntitiesResolver {
         ctx: ResolveContext<'a>,
         mut reps: Vec<Value>,
         batch: Batch<'a>,
+        routing_errors: Vec<(usize, FieldError)>,
     ) -> ResolveFuture<'a> {
         let n = reps.len();
         let ectx = EntityContext::from_resolve(&ctx, batch.entity.type_name);
         if batch.resolver.is_sync_per_item() {
-            return Self::resolve_one_sync_per_item(ctx, reps, batch, ectx);
+            return Self::resolve_one_sync_per_item(ctx, reps, batch, ectx, routing_errors);
         }
         debug_assert_eq!(
             dispatch_step(DispatchState::Init, DispatchEvent::StartBatch),
@@ -1423,6 +1491,8 @@ impl EntitiesResolver {
             ectx,
             batch.indices,
             representations,
+            routing_errors,
+            Vec::new(),
         )
     }
 
@@ -1432,9 +1502,14 @@ impl EntitiesResolver {
         entity: BatchEntity<'a>,
         resolver: &'a Arc<dyn EntityResolver>,
         ectx: EntityContext<'a>,
+        routing_errors: Vec<(usize, FieldError)>,
     ) -> ResolveFuture<'a> {
+        debug_assert!(
+            routing_errors.is_empty(),
+            "full contiguous batch cannot have routing errors"
+        );
         let n = reps.len();
-        let mut slots = AppendSlots::with_len(n, &ctx);
+        let mut slots = AppendSlots::with_len(n, ctx.schema);
         let mut iter = reps.into_iter().enumerate();
         while let Some((idx, rep_val)) = iter.next() {
             let Value::Object(fields) = rep_val else {
@@ -1443,7 +1518,7 @@ impl EntitiesResolver {
             match resolver.resolve_entity_sync(ectx, Representation { fields }) {
                 Ok(item) => slots.push_item(entity, item),
                 Err(first_rep) => {
-                    let list = slots.into_indexed().into_list();
+                    let (list, sync_errors) = slots.into_fallback_parts();
                     let (rem_indices, rem_reps) =
                         collect_remaining_contiguous(idx, n, first_rep, iter);
                     return Self::finish_one_batch_fallback(
@@ -1454,6 +1529,8 @@ impl EntitiesResolver {
                         ectx,
                         rem_indices,
                         rem_reps,
+                        routing_errors,
+                        sync_errors,
                     );
                 }
             }
@@ -1462,7 +1539,8 @@ impl EntitiesResolver {
             dispatch_step(DispatchState::SyncPerItem, DispatchEvent::AllItemsSyncOk),
             Some(DispatchState::Ready)
         );
-        ResolveFuture::Ready(Ok(slots.into_resolved()))
+        flush_errors(&ctx, routing_errors);
+        ResolveFuture::Ready(Ok(slots.finish(&ctx)))
     }
 
     fn resolve_one_sync_per_item<'a>(
@@ -1470,6 +1548,7 @@ impl EntitiesResolver {
         mut reps: Vec<Value>,
         batch: Batch<'a>,
         ectx: EntityContext<'a>,
+        routing_errors: Vec<(usize, FieldError)>,
     ) -> ResolveFuture<'a> {
         let n = reps.len();
         let entity = batch.entity;
@@ -1478,11 +1557,17 @@ impl EntitiesResolver {
             Some(DispatchState::SyncPerItem)
         );
         match batch.indices {
-            BatchIndices::Contiguous(len) if len == n => {
-                Self::resolve_one_sync_append(ctx, reps, entity, batch.resolver, ectx)
-            }
+            BatchIndices::Contiguous(len) if len == n => Self::resolve_one_sync_append(
+                ctx,
+                reps,
+                entity,
+                batch.resolver,
+                ectx,
+                routing_errors,
+            ),
             BatchIndices::Contiguous(len) => {
-                let mut slots = IndexedSlots::new(n, &ctx);
+                let mut slots = DispatchSlots::new(n, ctx.schema);
+                let mut sync_errors = Vec::new();
                 let mut iter = reps.into_iter().take(len).enumerate();
                 while let Some((idx, rep_val)) = iter.next() {
                     let Value::Object(fields) = rep_val else {
@@ -1492,7 +1577,7 @@ impl EntitiesResolver {
                         .resolver
                         .resolve_entity_sync(ectx, Representation { fields })
                     {
-                        Ok(item) => slots.settle_item(idx, entity, item),
+                        Ok(item) => slots.settle_item_deferred(idx, entity, item, &mut sync_errors),
                         Err(first_rep) => {
                             let list = slots.into_list();
                             let (rem_indices, rem_reps) =
@@ -1505,6 +1590,8 @@ impl EntitiesResolver {
                                 ectx,
                                 rem_indices,
                                 rem_reps,
+                                routing_errors,
+                                sync_errors,
                             );
                         }
                     }
@@ -1513,10 +1600,13 @@ impl EntitiesResolver {
                     dispatch_step(DispatchState::SyncPerItem, DispatchEvent::AllItemsSyncOk),
                     Some(DispatchState::Ready)
                 );
-                ResolveFuture::Ready(Ok(slots.into_resolved()))
+                flush_errors(&ctx, routing_errors);
+                flush_errors(&ctx, sync_errors);
+                ResolveFuture::Ready(Ok(slots.into_list().into_resolved()))
             }
             BatchIndices::Sparse(idxs) => {
-                let mut slots = IndexedSlots::new(n, &ctx);
+                let mut slots = DispatchSlots::new(n, ctx.schema);
+                let mut sync_errors = Vec::new();
                 let mut iter = idxs.into_iter();
                 while let Some(idx) = iter.next() {
                     let Value::Object(fields) = std::mem::replace(&mut reps[idx], Value::Null)
@@ -1527,7 +1617,7 @@ impl EntitiesResolver {
                         .resolver
                         .resolve_entity_sync(ectx, Representation { fields })
                     {
-                        Ok(item) => slots.settle_item(idx, entity, item),
+                        Ok(item) => slots.settle_item_deferred(idx, entity, item, &mut sync_errors),
                         Err(first_rep) => {
                             let list = slots.into_list();
                             let (rem_indices, rem_reps) =
@@ -1541,6 +1631,8 @@ impl EntitiesResolver {
                                 ectx,
                                 rem_indices,
                                 rem_reps,
+                                routing_errors,
+                                sync_errors,
                             );
                         }
                     }
@@ -1549,12 +1641,15 @@ impl EntitiesResolver {
                     dispatch_step(DispatchState::SyncPerItem, DispatchEvent::AllItemsSyncOk),
                     Some(DispatchState::Ready)
                 );
-                ResolveFuture::Ready(Ok(slots.into_resolved()))
+                flush_errors(&ctx, routing_errors);
+                flush_errors(&ctx, sync_errors);
+                ResolveFuture::Ready(Ok(slots.into_list().into_resolved()))
             }
         }
     }
 
     #[cold]
+    #[allow(clippy::too_many_arguments)]
     fn finish_one_batch_fallback<'a>(
         ctx: ResolveContext<'a>,
         list: ResolvedListBuilder,
@@ -1563,6 +1658,8 @@ impl EntitiesResolver {
         ectx: EntityContext<'a>,
         indices: BatchIndices,
         representations: Vec<Representation>,
+        routing_errors: Vec<(usize, FieldError)>,
+        sync_errors: Vec<(usize, FieldError)>,
     ) -> ResolveFuture<'a> {
         debug_assert_eq!(
             dispatch_step(DispatchState::SyncPerItem, DispatchEvent::ItemSyncFallback),
@@ -1576,9 +1673,12 @@ impl EntitiesResolver {
             ectx,
             indices,
             representations,
+            routing_errors,
+            sync_errors,
         )
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn finish_one_batch_sync_or_async<'a>(
         ctx: ResolveContext<'a>,
         list: ResolvedListBuilder,
@@ -1587,6 +1687,8 @@ impl EntitiesResolver {
         ectx: EntityContext<'a>,
         indices: BatchIndices,
         representations: Vec<Representation>,
+        routing_errors: Vec<(usize, FieldError)>,
+        sync_errors: Vec<(usize, FieldError)>,
     ) -> ResolveFuture<'a> {
         match resolver.resolve_entities_sync(ectx, representations) {
             Ok(result) => {
@@ -1595,6 +1697,8 @@ impl EntitiesResolver {
                     Some(DispatchState::Ready)
                 );
                 let mut slots = IndexedSlots::from_list(list, &ctx);
+                slots.report_deferred_errors(routing_errors);
+                slots.report_deferred_errors(sync_errors);
                 slots.settle_batch(entity, indices, result);
                 ResolveFuture::Ready(Ok(slots.into_resolved()))
             }
@@ -1610,6 +1714,8 @@ impl EntitiesResolver {
                 ResolveFuture::pending(async move {
                     let result = join.await;
                     let mut slots = IndexedSlots::from_list(list, &ctx);
+                    slots.report_deferred_errors(routing_errors);
+                    slots.report_deferred_errors(sync_errors);
                     slots.settle_batch(entity, indices, result);
                     Ok(slots.into_resolved())
                 })
@@ -1621,11 +1727,12 @@ impl EntitiesResolver {
         ctx: ResolveContext<'a>,
         reps: Vec<Value>,
         batches: Vec<Batch<'a>>,
+        routing_errors: Vec<(usize, FieldError)>,
     ) -> ResolveFuture<'a> {
         if batches.iter().all(|b| b.resolver.is_sync_per_item()) {
-            return Self::resolve_many_all_sync_per_item(ctx, reps, batches);
+            return Self::resolve_many_all_sync_per_item(ctx, reps, batches, routing_errors);
         }
-        Self::resolve_many_mixed_batches(ctx, reps, batches)
+        Self::resolve_many_mixed_batches(ctx, reps, batches, routing_errors)
     }
 
     #[inline(never)]
@@ -1633,28 +1740,32 @@ impl EntitiesResolver {
         ctx: ResolveContext<'a>,
         mut reps: Vec<Value>,
         batches: Vec<Batch<'a>>,
+        routing_errors: Vec<(usize, FieldError)>,
     ) -> ResolveFuture<'a> {
         let n = reps.len();
-        let mut slots = IndexedSlots::new(n, &ctx);
-        let mut pending = Vec::with_capacity(batches.len());
+        let mut slots = DispatchSlots::new(n, ctx.schema);
+        let mut entries = Vec::with_capacity(batches.len());
         for batch in batches {
             let ectx = EntityContext::from_resolve(&ctx, batch.entity.type_name);
-            dispatch_batch_into_pending(&mut reps, batch, ectx, &mut slots, &mut pending);
+            dispatch_batch_into_pending(&mut reps, batch, ectx, &mut slots, &mut entries);
         }
         drop(reps);
         let list = slots.into_list();
-        if pending.is_empty() {
+        if entries.is_empty() {
+            flush_errors(&ctx, routing_errors);
             return ResolveFuture::Ready(Ok(list.into_resolved()));
         }
-        Self::finish_many_batches(ctx, list, pending)
+        Self::finish_many_batches(ctx, list, routing_errors, entries)
     }
 
     fn resolve_many_all_sync_per_item<'a>(
         ctx: ResolveContext<'a>,
         mut reps: Vec<Value>,
         batches: Vec<Batch<'a>>,
+        routing_errors: Vec<(usize, FieldError)>,
     ) -> ResolveFuture<'a> {
-        let mut slots = IndexedSlots::new(reps.len(), &ctx);
+        let mut slots = DispatchSlots::new(reps.len(), ctx.schema);
+        let mut sync_errors = Vec::new();
         let mut batch_iter = batches.into_iter();
         while let Some(batch) = batch_iter.next() {
             debug_assert_eq!(
@@ -1674,15 +1785,16 @@ impl EntitiesResolver {
                             .resolver
                             .resolve_entity_sync(ectx, Representation { fields })
                         {
-                            Ok(item) => slots.settle_item(idx, entity, item),
+                            Ok(item) => {
+                                slots.settle_item_deferred(idx, entity, item, &mut sync_errors);
+                            }
                             Err(first_rep) => {
-                                let list = slots.into_list();
                                 let (rem_indices, rem_reps) = collect_remaining_contiguous_slice(
                                     idx, len, first_rep, &mut reps,
                                 );
                                 return Self::finish_many_batches_after_fallback(
                                     ctx,
-                                    list,
+                                    slots,
                                     &mut reps,
                                     entity,
                                     batch.resolver,
@@ -1690,6 +1802,8 @@ impl EntitiesResolver {
                                     rem_indices,
                                     rem_reps,
                                     batch_iter,
+                                    routing_errors,
+                                    sync_errors,
                                 );
                             }
                         }
@@ -1706,14 +1820,15 @@ impl EntitiesResolver {
                             .resolver
                             .resolve_entity_sync(ectx, Representation { fields })
                         {
-                            Ok(item) => slots.settle_item(idx, entity, item),
+                            Ok(item) => {
+                                slots.settle_item_deferred(idx, entity, item, &mut sync_errors);
+                            }
                             Err(first_rep) => {
-                                let list = slots.into_list();
                                 let (rem_indices, rem_reps) =
                                     collect_remaining_sparse(idx, first_rep, iter, &mut reps);
                                 return Self::finish_many_batches_after_fallback(
                                     ctx,
-                                    list,
+                                    slots,
                                     &mut reps,
                                     entity,
                                     batch.resolver,
@@ -1721,6 +1836,8 @@ impl EntitiesResolver {
                                     rem_indices,
                                     rem_reps,
                                     batch_iter,
+                                    routing_errors,
+                                    sync_errors,
                                 );
                             }
                         }
@@ -1732,14 +1849,16 @@ impl EntitiesResolver {
                 Some(DispatchState::Ready)
             );
         }
-        ResolveFuture::Ready(Ok(slots.into_resolved()))
+        flush_errors(&ctx, routing_errors);
+        flush_errors(&ctx, sync_errors);
+        ResolveFuture::Ready(Ok(slots.into_list().into_resolved()))
     }
 
     #[cold]
     #[allow(clippy::too_many_arguments)]
     fn finish_many_batches_after_fallback<'a>(
         ctx: ResolveContext<'a>,
-        list: ResolvedListBuilder,
+        mut slots: DispatchSlots<'a>,
         reps: &mut [Value],
         entity: BatchEntity<'a>,
         resolver: &'a Arc<dyn EntityResolver>,
@@ -1747,14 +1866,19 @@ impl EntitiesResolver {
         rem_indices: BatchIndices,
         rem_reps: Vec<Representation>,
         remaining_batches: std::vec::IntoIter<Batch<'a>>,
+        routing_errors: Vec<(usize, FieldError)>,
+        sync_errors: Vec<(usize, FieldError)>,
     ) -> ResolveFuture<'a> {
-        let mut slots = IndexedSlots::from_list(list, &ctx);
-        let mut pending = Vec::with_capacity(remaining_batches.len() + 1);
+        let mut entries =
+            Vec::with_capacity(remaining_batches.len() + 1 + usize::from(!sync_errors.is_empty()));
+        if !sync_errors.is_empty() {
+            entries.push(JoinEntry::DeferredErrors(sync_errors));
+        }
         debug_assert_eq!(
             dispatch_step(DispatchState::SyncPerItem, DispatchEvent::ItemSyncFallback),
             Some(DispatchState::TryBatchSync)
         );
-        pending.push(dispatch_try_batch_sync(
+        entries.push(dispatch_try_batch_sync(
             entity,
             resolver,
             ectx,
@@ -1763,20 +1887,22 @@ impl EntitiesResolver {
         ));
         for batch in remaining_batches {
             let batch_ectx = EntityContext::from_resolve(&ctx, batch.entity.type_name);
-            dispatch_batch_into_pending(reps, batch, batch_ectx, &mut slots, &mut pending);
+            dispatch_batch_into_pending(reps, batch, batch_ectx, &mut slots, &mut entries);
         }
         let list = slots.into_list();
-        Self::finish_many_batches(ctx, list, pending)
+        Self::finish_many_batches(ctx, list, routing_errors, entries)
     }
 
     fn finish_many_batches<'a>(
         ctx: ResolveContext<'a>,
         list: ResolvedListBuilder,
-        pending: Vec<PendingBatch<'a>>,
+        routing_errors: Vec<(usize, FieldError)>,
+        entries: Vec<JoinEntry<'a>>,
     ) -> ResolveFuture<'a> {
-        match JoinBatches::start(pending) {
+        match JoinBatches::start(entries) {
             JoinStart::AllReady(ready) => {
                 let mut slots = IndexedSlots::from_list(list, &ctx);
+                slots.report_deferred_errors(routing_errors);
                 for batch in ready {
                     settle_finished_batch(&mut slots, batch);
                 }
@@ -1785,6 +1911,7 @@ impl EntitiesResolver {
             JoinStart::Pending(join) => ResolveFuture::pending(async move {
                 let finished = join.await;
                 let mut slots = IndexedSlots::from_list(list, &ctx);
+                slots.report_deferred_errors(routing_errors);
                 for batch in finished {
                     settle_finished_batch(&mut slots, batch);
                 }
@@ -1906,14 +2033,14 @@ fn dispatch_try_batch_sync<'a>(
     ectx: EntityContext<'a>,
     indices: BatchIndices,
     representations: Vec<Representation>,
-) -> PendingBatch<'a> {
-    let slot = match resolver.resolve_entities_sync(ectx, representations) {
+) -> JoinEntry<'a> {
+    let state = match resolver.resolve_entities_sync(ectx, representations) {
         Ok(result) => {
             debug_assert_eq!(
                 dispatch_step(DispatchState::TryBatchSync, DispatchEvent::BatchSyncOk),
                 Some(DispatchState::Ready)
             );
-            JoinSlot::Ready(result)
+            BatchSlotState::Ready(result)
         }
         Err(representations) => {
             debug_assert_eq!(
@@ -1923,28 +2050,28 @@ fn dispatch_try_batch_sync<'a>(
                 ),
                 Some(DispatchState::Pending)
             );
-            JoinSlot::Pending(resolver.resolve_entities(ectx, representations))
+            BatchSlotState::Pending(resolver.resolve_entities(ectx, representations))
         }
     };
-    PendingBatch {
+    JoinEntry::Batch(BatchSlot {
         entity,
         indices,
-        slot,
-    }
+        state,
+    })
 }
 
-/// Settle one finished [`PendingBatch`] into `slots`.
+/// Settle one [`FinishedBatch`] into `slots`.
 #[inline]
-fn settle_finished_batch(slots: &mut IndexedSlots<'_, '_>, batch: PendingBatch<'_>) {
-    match batch.slot {
-        JoinSlot::Ready(result) => slots.settle_batch(batch.entity, batch.indices, result),
-        JoinSlot::DeferredErrors(errors) => {
-            for (idx, err) in errors {
-                slots.fail(idx, err);
-            }
-        }
-        JoinSlot::Pending(_) => {
-            unreachable!("JoinBatches completes only when every slot is Ready");
+#[deny(clippy::wildcard_enum_match_arm)]
+fn settle_finished_batch(slots: &mut IndexedSlots<'_, '_>, batch: FinishedBatch<'_>) {
+    match batch {
+        FinishedBatch::Ready {
+            entity,
+            indices,
+            result,
+        } => slots.settle_batch(entity, indices, result),
+        FinishedBatch::DeferredErrors(errors) => {
+            slots.report_deferred_errors(errors);
         }
     }
 }
@@ -1960,8 +2087,8 @@ fn dispatch_batch_into_pending<'a>(
     reps: &mut [Value],
     batch: Batch<'a>,
     ectx: EntityContext<'a>,
-    slots: &mut IndexedSlots<'_, 'a>,
-    out: &mut Vec<PendingBatch<'a>>,
+    slots: &mut DispatchSlots<'a>,
+    out: &mut Vec<JoinEntry<'a>>,
 ) {
     if !batch.resolver.is_sync_per_item() {
         debug_assert_eq!(
@@ -2009,31 +2136,14 @@ fn dispatch_batch_into_pending<'a>(
     }
 }
 
-#[inline]
-fn settle_sync_item_in_mixed(
-    slots: &mut IndexedSlots<'_, '_>,
-    idx: usize,
-    entity: BatchEntity<'_>,
-    item: Result<ResolvedValue, FieldError>,
-    deferred_errors: &mut Vec<(usize, FieldError)>,
-) {
-    let settled = entity.settle_value(slots.ctx.schema, item);
-    slots
-        .list
-        .set_parts(idx, settled.value, settled.local_context);
-    if let Some(err) = settled.error {
-        deferred_errors.push((idx, err));
-    }
-}
-
 fn dispatch_sync_per_item_contiguous<'a>(
     reps: &mut [Value],
     entity: BatchEntity<'a>,
     resolver: &'a Arc<dyn EntityResolver>,
     ectx: EntityContext<'a>,
     len: usize,
-    slots: &mut IndexedSlots<'_, 'a>,
-    out: &mut Vec<PendingBatch<'a>>,
+    slots: &mut DispatchSlots<'a>,
+    out: &mut Vec<JoinEntry<'a>>,
 ) {
     let mut deferred_errors = Vec::new();
     for idx in 0..len {
@@ -2042,7 +2152,7 @@ fn dispatch_sync_per_item_contiguous<'a>(
         };
         match resolver.resolve_entity_sync(ectx, Representation { fields }) {
             Ok(item) => {
-                settle_sync_item_in_mixed(slots, idx, entity, item, &mut deferred_errors);
+                slots.settle_item_deferred(idx, entity, item, &mut deferred_errors);
             }
             Err(first_rep) => {
                 debug_assert_eq!(
@@ -2050,11 +2160,7 @@ fn dispatch_sync_per_item_contiguous<'a>(
                     Some(DispatchState::TryBatchSync)
                 );
                 if !deferred_errors.is_empty() {
-                    out.push(PendingBatch {
-                        entity,
-                        indices: BatchIndices::Contiguous(0),
-                        slot: JoinSlot::DeferredErrors(deferred_errors),
-                    });
+                    out.push(JoinEntry::DeferredErrors(deferred_errors));
                 }
                 let (rem_indices, rem_reps) =
                     collect_remaining_contiguous_slice(idx, len, first_rep, reps);
@@ -2074,11 +2180,7 @@ fn dispatch_sync_per_item_contiguous<'a>(
         Some(DispatchState::Ready)
     );
     if !deferred_errors.is_empty() {
-        out.push(PendingBatch {
-            entity,
-            indices: BatchIndices::Contiguous(0),
-            slot: JoinSlot::DeferredErrors(deferred_errors),
-        });
+        out.push(JoinEntry::DeferredErrors(deferred_errors));
     }
 }
 
@@ -2088,8 +2190,8 @@ fn dispatch_sync_per_item_sparse<'a>(
     resolver: &'a Arc<dyn EntityResolver>,
     ectx: EntityContext<'a>,
     idxs: Vec<usize>,
-    slots: &mut IndexedSlots<'_, 'a>,
-    out: &mut Vec<PendingBatch<'a>>,
+    slots: &mut DispatchSlots<'a>,
+    out: &mut Vec<JoinEntry<'a>>,
 ) {
     let mut deferred_errors = Vec::new();
     let mut iter = idxs.into_iter();
@@ -2099,7 +2201,7 @@ fn dispatch_sync_per_item_sparse<'a>(
         };
         match resolver.resolve_entity_sync(ectx, Representation { fields }) {
             Ok(item) => {
-                settle_sync_item_in_mixed(slots, idx, entity, item, &mut deferred_errors);
+                slots.settle_item_deferred(idx, entity, item, &mut deferred_errors);
             }
             Err(first_rep) => {
                 debug_assert_eq!(
@@ -2107,11 +2209,7 @@ fn dispatch_sync_per_item_sparse<'a>(
                     Some(DispatchState::TryBatchSync)
                 );
                 if !deferred_errors.is_empty() {
-                    out.push(PendingBatch {
-                        entity,
-                        indices: BatchIndices::Contiguous(0),
-                        slot: JoinSlot::DeferredErrors(deferred_errors),
-                    });
+                    out.push(JoinEntry::DeferredErrors(deferred_errors));
                 }
                 let (rem_indices, rem_reps) = collect_remaining_sparse(idx, first_rep, iter, reps);
                 out.push(dispatch_try_batch_sync(
@@ -2130,16 +2228,13 @@ fn dispatch_sync_per_item_sparse<'a>(
         Some(DispatchState::Ready)
     );
     if !deferred_errors.is_empty() {
-        out.push(PendingBatch {
-            entity,
-            indices: BatchIndices::Contiguous(0),
-            slot: JoinSlot::DeferredErrors(deferred_errors),
-        });
+        out.push(JoinEntry::DeferredErrors(deferred_errors));
     }
 }
 
-/// Explicit single-batch join (`Polling` -> `Done`), avoiding `Vec<JoinSlot>`
-/// and `Vec<T>` allocations when a request routes to one entity type.
+/// Explicit single-batch join (`Polling` -> `Done`), avoiding `Vec<JoinEntry>`
+/// and `Vec<FinishedBatch>` allocations when a request routes to one entity
+/// type.
 struct JoinOne<'a, T> {
     state: JoinOneState<'a, T>,
 }
@@ -2162,9 +2257,11 @@ impl<T> Unpin for JoinOne<'_, T> {}
 impl<T> Future for JoinOne<'_, T> {
     type Output = T;
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<T> {
-        let JoinOneState::Polling(fut) = &mut self.state else {
-            panic!("JoinOne polled after completion");
+        let mut fut = match std::mem::replace(&mut self.state, JoinOneState::Done) {
+            JoinOneState::Polling(fut) => fut,
+            JoinOneState::Done => panic!("JoinOne polled after completion"),
         };
         match fut.as_mut().poll(cx) {
             Poll::Ready(v) => {
@@ -2172,66 +2269,169 @@ impl<T> Future for JoinOne<'_, T> {
                     dispatch_step(DispatchState::Pending, DispatchEvent::AsyncComplete),
                     Some(DispatchState::Ready)
                 );
-                self.state = JoinOneState::Done;
                 Poll::Ready(v)
             }
-            Poll::Pending => Poll::Pending,
+            Poll::Pending => {
+                self.state = JoinOneState::Polling(fut);
+                Poll::Pending
+            }
         }
     }
 }
 
-struct PendingBatch<'a> {
+/// Lifecycle state of one batched entity resolver call inside [`JoinEntry::Batch`].
+enum BatchSlotState<'a> {
+    Pending(BoxFuture<'a, EntityBatchResult>),
+    Ready(EntityBatchResult),
+}
+
+/// One batched entity resolver call with its target entity metadata and slot
+/// indices. Only batch entries carry `entity` and `indices`; deferred errors
+/// live in their own [`JoinEntry::DeferredErrors`] variant with no dummy fields.
+struct BatchSlot<'a> {
     entity: BatchEntity<'a>,
     indices: BatchIndices,
-    slot: JoinSlot<'a, EntityBatchResult>,
+    state: BatchSlotState<'a>,
+}
+
+/// One ordered entry tracked by [`JoinBatches`]: either a batch resolver call
+/// (`Pending` or `Ready`) or buffered item errors from an earlier synchronous
+/// per-item pass.
+enum JoinEntry<'a> {
+    Batch(BatchSlot<'a>),
+    DeferredErrors(Vec<(usize, FieldError)>),
+}
+
+impl<'a> JoinEntry<'a> {
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn from_finished(batch: FinishedBatch<'a>) -> Self {
+        match batch {
+            FinishedBatch::Ready {
+                entity,
+                indices,
+                result,
+            } => Self::Batch(BatchSlot {
+                entity,
+                indices,
+                state: BatchSlotState::Ready(result),
+            }),
+            FinishedBatch::DeferredErrors(errors) => Self::DeferredErrors(errors),
+        }
+    }
+}
+
+/// A completed entry returned by [`JoinBatches`] or [`JoinStart::AllReady`].
+///
+/// Pending futures cannot be represented in this type, so settlement is
+/// exhaustive without `unreachable!()`.
+enum FinishedBatch<'a> {
+    Ready {
+        entity: BatchEntity<'a>,
+        indices: BatchIndices,
+        result: EntityBatchResult,
+    },
+    DeferredErrors(Vec<(usize, FieldError)>),
 }
 
 /// Runtime-agnostic join over batched entity futures, preserving input order
 /// and keeping metadata inline so async multi-type requests allocate one
 /// vector instead of four.
 ///
-/// Each child is one [`JoinSlot`]; the join itself is `Polling` until every
-/// slot is `Ready`, then `Done` (polling it again is a contract violation).
+/// The join itself is `Polling` until every `Batch` entry is `Ready`, then
+/// `Done` (polling it again is a contract violation). Pending counts are
+/// derived directly from `entries`, eliminating counter drift.
 struct JoinBatches<'a> {
     state: JoinState<'a>,
 }
 
 enum JoinState<'a> {
-    Polling {
-        slots: Vec<PendingBatch<'a>>,
-        /// Number of `Pending` slots.
-        remaining: usize,
-    },
+    Polling { entries: Vec<JoinEntry<'a>> },
     Done,
 }
 
-enum JoinSlot<'a, T> {
-    Pending(BoxFuture<'a, T>),
-    Ready(T),
-    DeferredErrors(Vec<(usize, FieldError)>),
-}
-
-/// Outcome of [`JoinBatches::start`]: either every batch is already `Ready`
+/// Outcome of [`JoinBatches::start`]: either every entry is already finished
 /// (avoiding a boxed future) or at least one batch is `Pending`.
 enum JoinStart<'a> {
-    AllReady(Vec<PendingBatch<'a>>),
+    AllReady(Vec<FinishedBatch<'a>>),
     Pending(JoinBatches<'a>),
 }
 
+#[deny(clippy::wildcard_enum_match_arm)]
+fn count_pending(entries: &[JoinEntry<'_>]) -> usize {
+    entries
+        .iter()
+        .filter(|entry| match entry {
+            JoinEntry::Batch(slot) => match &slot.state {
+                BatchSlotState::Pending(_) => true,
+                BatchSlotState::Ready(_) => false,
+            },
+            JoinEntry::DeferredErrors(_) => false,
+        })
+        .count()
+}
+
+/// Convert `entries` into `Vec<FinishedBatch>` when no entry is `Pending`,
+/// restoring `entries` unchanged if any entry is still `Pending`.
+#[deny(clippy::wildcard_enum_match_arm)]
+fn collect_finished(
+    entries: Vec<JoinEntry<'_>>,
+) -> Result<Vec<FinishedBatch<'_>>, Vec<JoinEntry<'_>>> {
+    let mut finished = Vec::with_capacity(entries.len());
+    let mut iter = entries.into_iter();
+    while let Some(entry) = iter.next() {
+        match entry {
+            JoinEntry::DeferredErrors(errors) => {
+                finished.push(FinishedBatch::DeferredErrors(errors));
+            }
+            JoinEntry::Batch(slot) => match slot.state {
+                BatchSlotState::Ready(result) => {
+                    finished.push(FinishedBatch::Ready {
+                        entity: slot.entity,
+                        indices: slot.indices,
+                        result,
+                    });
+                }
+                BatchSlotState::Pending(fut) => {
+                    let mut restored = Vec::with_capacity(finished.len() + 1 + iter.len());
+                    restored.extend(finished.into_iter().map(JoinEntry::from_finished));
+                    restored.push(JoinEntry::Batch(BatchSlot {
+                        entity: slot.entity,
+                        indices: slot.indices,
+                        state: BatchSlotState::Pending(fut),
+                    }));
+                    restored.extend(iter);
+                    return Err(restored);
+                }
+            },
+        }
+    }
+    Ok(finished)
+}
+
 impl<'a> JoinBatches<'a> {
-    /// Derive `remaining` directly from the count of [`JoinSlot::Pending`]
-    /// entries in `slots`, making counter divergence impossible by construction.
-    fn start(slots: Vec<PendingBatch<'a>>) -> JoinStart<'a> {
-        let remaining = slots
-            .iter()
-            .filter(|b| matches!(b.slot, JoinSlot::Pending(_)))
-            .count();
-        if remaining == 0 {
-            JoinStart::AllReady(slots)
+    /// Start joining `entries`: if no entry is [`BatchSlotState::Pending`],
+    /// return [`JoinStart::AllReady`] immediately without boxing a future.
+    fn start(entries: Vec<JoinEntry<'a>>) -> JoinStart<'a> {
+        if count_pending(&entries) == 0 {
+            match collect_finished(entries) {
+                Ok(ready) => JoinStart::AllReady(ready),
+                Err(entries) => JoinStart::Pending(Self {
+                    state: JoinState::Polling { entries },
+                }),
+            }
         } else {
             JoinStart::Pending(Self {
-                state: JoinState::Polling { slots, remaining },
+                state: JoinState::Polling { entries },
             })
+        }
+    }
+
+    #[cfg(test)]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn pending_count(&self) -> usize {
+        match &self.state {
+            JoinState::Polling { entries } => count_pending(entries),
+            JoinState::Done => 0,
         }
     }
 }
@@ -2239,32 +2439,46 @@ impl<'a> JoinBatches<'a> {
 impl Unpin for JoinBatches<'_> {}
 
 impl<'a> Future for JoinBatches<'a> {
-    type Output = Vec<PendingBatch<'a>>;
+    type Output = Vec<FinishedBatch<'a>>;
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-        let JoinState::Polling { slots, remaining } = &mut self.state else {
-            panic!("JoinBatches polled after completion");
+        let mut entries = match std::mem::replace(&mut self.state, JoinState::Done) {
+            JoinState::Polling { entries } => entries,
+            JoinState::Done => panic!("JoinBatches polled after completion"),
         };
-        for batch in slots.iter_mut() {
-            if let JoinSlot::Pending(fut) = &mut batch.slot
-                && let Poll::Ready(v) = fut.as_mut().poll(cx)
-            {
-                debug_assert_eq!(
-                    dispatch_step(DispatchState::Pending, DispatchEvent::AsyncComplete),
-                    Some(DispatchState::Ready)
-                );
-                batch.slot = JoinSlot::Ready(v);
-                *remaining -= 1;
+        let mut all_ready = true;
+        for entry in &mut entries {
+            match entry {
+                JoinEntry::Batch(slot) => match &mut slot.state {
+                    BatchSlotState::Pending(fut) => match fut.as_mut().poll(cx) {
+                        Poll::Ready(v) => {
+                            debug_assert_eq!(
+                                dispatch_step(DispatchState::Pending, DispatchEvent::AsyncComplete),
+                                Some(DispatchState::Ready)
+                            );
+                            slot.state = BatchSlotState::Ready(v);
+                        }
+                        Poll::Pending => {
+                            all_ready = false;
+                        }
+                    },
+                    BatchSlotState::Ready(_) => {}
+                },
+                JoinEntry::DeferredErrors(_) => {}
             }
         }
-        if *remaining > 0 {
+        if !all_ready {
+            self.state = JoinState::Polling { entries };
             return Poll::Pending;
         }
-        let JoinState::Polling { slots, .. } = std::mem::replace(&mut self.state, JoinState::Done)
-        else {
-            unreachable!("checked above");
-        };
-        Poll::Ready(slots)
+        match collect_finished(entries) {
+            Ok(finished) => Poll::Ready(finished),
+            Err(entries) => {
+                self.state = JoinState::Polling { entries };
+                Poll::Pending
+            }
+        }
     }
 }
 
@@ -2433,18 +2647,26 @@ mod tests {
     }
 
     #[test]
-    fn append_slots_derives_index_and_transitions_to_indexed() {
+    fn append_slots_derives_index_and_defers_errors_across_fallback() {
         with_test_ctx(|ctx| {
             let entity = BatchEntity {
                 type_name: "A",
                 kind: EntityKind::Object,
             };
-            let mut append = AppendSlots::with_len(3, ctx);
+            let mut append = AppendSlots::with_len(3, ctx.schema);
             append.push_item(
                 entity,
                 Ok(ResolvedValue::new(Value::object([("id", Value::from("0"))])).with_local(10u32)),
             );
-            let mut indexed = append.into_indexed();
+            append.push_item(entity, Err(FieldError::new("slot 1 failed")));
+            // Errors stay buffered until settlement, so `into_fallback_parts`
+            // hands them over without touching `ctx`.
+            let (list, deferred_errors) = append.into_fallback_parts();
+            assert_eq!(deferred_errors.len(), 1);
+            assert_eq!(deferred_errors[0].0, 1);
+            assert_eq!(deferred_errors[0].1.message, "slot 1 failed");
+
+            let mut indexed = IndexedSlots::from_list(list, ctx);
             indexed.settle_item(
                 2,
                 entity,
@@ -2473,63 +2695,253 @@ mod tests {
     }
 
     #[test]
-    fn join_batches_start_derives_remaining_from_slots() {
+    fn join_batches_start_derives_pending_count_and_preserves_order() {
         let entity = BatchEntity {
             type_name: "A",
             kind: EntityKind::Object,
         };
-        let ready = || PendingBatch {
-            entity,
-            indices: BatchIndices::Contiguous(1),
-            slot: JoinSlot::Ready(Ok(vec![Ok(ResolvedValue::new(Value::Null))])),
+        let ready = || {
+            JoinEntry::Batch(BatchSlot {
+                entity,
+                indices: BatchIndices::Contiguous(1),
+                state: BatchSlotState::Ready(Ok(vec![Ok(ResolvedValue::new(Value::Null))])),
+            })
         };
-        let pending = || PendingBatch {
-            entity,
-            indices: BatchIndices::Sparse(vec![1]),
-            slot: JoinSlot::Pending(Box::pin(std::future::ready(Ok(vec![Ok(
-                ResolvedValue::new(Value::Null),
-            )])))),
+        let pending = || {
+            JoinEntry::Batch(BatchSlot {
+                entity,
+                indices: BatchIndices::Sparse(vec![1]),
+                state: BatchSlotState::Pending(Box::pin(std::future::ready(Ok(vec![Ok(
+                    ResolvedValue::new(Value::Null),
+                )])))),
+            })
         };
+        let deferred = || JoinEntry::DeferredErrors(vec![(0, FieldError::new("deferred"))]);
 
-        // All Ready -> JoinStart::AllReady without allocating a JoinBatches future.
-        assert!(matches!(
-            JoinBatches::start(vec![ready(), ready()]),
-            JoinStart::AllReady(v) if v.len() == 2
-        ));
+        // All Ready + DeferredErrors -> JoinStart::AllReady without allocating a JoinBatches future.
+        let JoinStart::AllReady(finished) = JoinBatches::start(vec![deferred(), ready(), ready()])
+        else {
+            panic!("expected JoinStart::AllReady");
+        };
+        assert_eq!(finished.len(), 3);
+        assert!(matches!(finished[0], FinishedBatch::DeferredErrors(ref e) if e.len() == 1));
+        assert!(matches!(finished[1], FinishedBatch::Ready { .. }));
+        assert!(matches!(finished[2], FinishedBatch::Ready { .. }));
 
-        // Mixed Ready + Pending -> remaining == 1.
-        let JoinStart::Pending(join) = JoinBatches::start(vec![ready(), pending()]) else {
+        // Mixed DeferredErrors + Ready + Pending -> pending_count() == 1.
+        let JoinStart::Pending(join) = JoinBatches::start(vec![deferred(), ready(), pending()])
+        else {
             panic!("expected JoinStart::Pending");
         };
-        assert!(matches!(
-            join.state,
-            JoinState::Polling { remaining: 1, .. }
-        ));
+        assert_eq!(join.pending_count(), 1);
         let rt = tokio::runtime::Builder::new_current_thread()
             .build()
             .expect("runtime");
+        let finished = rt.block_on(join);
+        assert_eq!(finished.len(), 3);
+        assert!(matches!(finished[0], FinishedBatch::DeferredErrors(_)));
+        assert!(matches!(finished[1], FinishedBatch::Ready { .. }));
+        assert!(matches!(finished[2], FinishedBatch::Ready { .. }));
+
+        // All Pending -> pending_count() == 2.
+        let JoinStart::Pending(join) = JoinBatches::start(vec![pending(), pending()]) else {
+            panic!("expected JoinStart::Pending");
+        };
+        assert_eq!(join.pending_count(), 2);
         let finished = rt.block_on(join);
         assert_eq!(finished.len(), 2);
         assert!(
             finished
                 .iter()
-                .all(|b| matches!(b.slot, JoinSlot::Ready(_)))
+                .all(|b| matches!(b, FinishedBatch::Ready { .. }))
         );
+    }
 
-        // All Pending -> remaining == 2.
-        let JoinStart::Pending(join) = JoinBatches::start(vec![pending(), pending()]) else {
+    #[test]
+    fn join_batches_multi_poll_preserves_order_and_defers_errors() {
+        use std::sync::atomic::{AtomicU8, Ordering};
+
+        struct PollNTimes {
+            remaining: AtomicU8,
+            tag: &'static str,
+        }
+
+        impl Future for PollNTimes {
+            type Output = EntityBatchResult;
+
+            fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+                let prev = self.remaining.fetch_sub(1, Ordering::Relaxed);
+                if prev == 0 {
+                    Poll::Ready(Ok(vec![Ok(ResolvedValue::new(Value::object([(
+                        "tag",
+                        Value::from(self.tag),
+                    )])))]))
+                } else {
+                    cx.waker().wake_by_ref();
+                    Poll::Pending
+                }
+            }
+        }
+
+        let entity = BatchEntity {
+            type_name: "A",
+            kind: EntityKind::Object,
+        };
+        let slow = JoinEntry::Batch(BatchSlot {
+            entity,
+            indices: BatchIndices::Sparse(vec![0]),
+            state: BatchSlotState::Pending(Box::pin(PollNTimes {
+                remaining: AtomicU8::new(2),
+                tag: "slow",
+            })),
+        });
+        let deferred = JoinEntry::DeferredErrors(vec![(1, FieldError::new("deferred"))]);
+        let fast = JoinEntry::Batch(BatchSlot {
+            entity,
+            indices: BatchIndices::Sparse(vec![2]),
+            state: BatchSlotState::Pending(Box::pin(PollNTimes {
+                remaining: AtomicU8::new(1),
+                tag: "fast",
+            })),
+        });
+
+        let JoinStart::Pending(mut join) = JoinBatches::start(vec![slow, deferred, fast]) else {
             panic!("expected JoinStart::Pending");
         };
+        assert_eq!(join.pending_count(), 2);
+
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+
+        // Poll 1: both pending -> still 2 pending.
+        assert!(Pin::new(&mut join).poll(&mut cx).is_pending());
+        assert_eq!(join.pending_count(), 2);
+
+        // Poll 2: `fast` finishes, `slow` still pending -> 1 pending.
+        assert!(Pin::new(&mut join).poll(&mut cx).is_pending());
+        assert_eq!(join.pending_count(), 1);
+
+        // Poll 3: `slow` finishes -> Ready in original input order!
+        let Poll::Ready(finished) = Pin::new(&mut join).poll(&mut cx) else {
+            panic!("expected JoinBatches to complete on poll 3");
+        };
+        assert_eq!(join.pending_count(), 0);
+        assert_eq!(finished.len(), 3);
         assert!(matches!(
-            join.state,
-            JoinState::Polling { remaining: 2, .. }
+            &finished[0],
+            FinishedBatch::Ready {
+                result: Ok(items),
+                ..
+            } if items[0].as_ref().unwrap().value == Value::object([("tag", Value::from("slow"))])
         ));
-        let finished = rt.block_on(join);
-        assert!(
-            finished
-                .iter()
-                .all(|b| matches!(b.slot, JoinSlot::Ready(_)))
-        );
+        assert!(matches!(
+            &finished[1],
+            FinishedBatch::DeferredErrors(errs) if errs.len() == 1 && errs[0].0 == 1
+        ));
+        assert!(matches!(
+            &finished[2],
+            FinishedBatch::Ready {
+                result: Ok(items),
+                ..
+            } if items[0].as_ref().unwrap().value == Value::object([("tag", Value::from("fast"))])
+        ));
+    }
+
+    #[test]
+    #[should_panic(expected = "JoinBatches polled after completion")]
+    fn join_batches_panics_when_polled_after_completion() {
+        let entity = BatchEntity {
+            type_name: "A",
+            kind: EntityKind::Object,
+        };
+        let entry = JoinEntry::Batch(BatchSlot {
+            entity,
+            indices: BatchIndices::Contiguous(1),
+            state: BatchSlotState::Pending(Box::pin(std::future::ready(Ok(vec![Ok(
+                ResolvedValue::new(Value::Null),
+            )])))),
+        });
+        let JoinStart::Pending(mut join) = JoinBatches::start(vec![entry]) else {
+            panic!("expected JoinStart::Pending");
+        };
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert!(Pin::new(&mut join).poll(&mut cx).is_ready());
+        let _ = Pin::new(&mut join).poll(&mut cx);
+    }
+
+    #[test]
+    #[should_panic(expected = "JoinOne polled after completion")]
+    fn join_one_panics_when_polled_after_completion() {
+        let mut join = JoinOne::new(Box::pin(std::future::ready(1u8)));
+        let waker = std::task::Waker::noop();
+        let mut cx = Context::from_waker(waker);
+        assert_eq!(Pin::new(&mut join).poll(&mut cx), Poll::Ready(1u8));
+        let _ = Pin::new(&mut join).poll(&mut cx);
+    }
+
+    #[test]
+    fn dispatch_step_and_settle_tables_match_spec() {
+        use DispatchEvent as E;
+        use DispatchState as S;
+        let all_states = [
+            S::Init,
+            S::SyncPerItem,
+            S::TryBatchSync,
+            S::Pending,
+            S::Ready,
+        ];
+        let all_events = [
+            E::StartSyncPerItem,
+            E::StartBatch,
+            E::AllItemsSyncOk,
+            E::ItemSyncFallback,
+            E::BatchSyncOk,
+            E::BatchSyncFallback,
+            E::AsyncComplete,
+        ];
+        for state in all_states {
+            for event in all_events {
+                let expected = match (state, event) {
+                    (S::Init, E::StartSyncPerItem) => Some(S::SyncPerItem),
+                    (S::Init, E::StartBatch) | (S::SyncPerItem, E::ItemSyncFallback) => {
+                        Some(S::TryBatchSync)
+                    }
+                    (S::SyncPerItem, E::AllItemsSyncOk)
+                    | (S::TryBatchSync, E::BatchSyncOk)
+                    | (S::Pending, E::AsyncComplete) => Some(S::Ready),
+                    (S::TryBatchSync, E::BatchSyncFallback) => Some(S::Pending),
+                    _ => None,
+                };
+                assert_eq!(
+                    dispatch_step(state, event),
+                    expected,
+                    "{state:?} + {event:?}"
+                );
+            }
+        }
+
+        let all_slot_events = [
+            SlotEvent::BatchFailed,
+            SlotEvent::WrongCount,
+            SlotEvent::Null,
+            SlotEvent::ItemError,
+            SlotEvent::NotAnObject,
+            SlotEvent::NoTypename,
+            SlotEvent::PossibleType,
+            SlotEvent::ImpossibleType,
+        ];
+        for kind in [EntityKind::Object, EntityKind::Interface] {
+            for event in all_slot_events {
+                let expected = match (kind, event) {
+                    (_, SlotEvent::PossibleType) => SlotOutcome::Entity,
+                    (EntityKind::Object, SlotEvent::NoTypename) => SlotOutcome::EntityFillTypename,
+                    (_, SlotEvent::Null) => SlotOutcome::NotFound,
+                    _ => SlotOutcome::Failed,
+                };
+                assert_eq!(settle(kind, event), expected, "{kind:?} + {event:?}");
+            }
+        }
     }
 
     #[tokio::test]
