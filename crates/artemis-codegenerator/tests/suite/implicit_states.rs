@@ -732,6 +732,122 @@ fn options_agree_with_the_model() {
     }
     assert_eq!(
         rows, 188,
-        "row count must match Options.tla distinct states"
+        "row count must match Section 1 (`ConfigOptions`) distinct states in Options.tla"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Generator OutputTarget (spec/Options.tla Section 2)
+// ---------------------------------------------------------------------------
+
+/// `OutputTargetMatchesHistory`, `OutputTargetBothIsAbsorbing`,
+/// `OutputTargetLaterReplacesEarlier`: calling both `out_file` and `write_to`
+/// in any order — even followed by another `out_file` or `write_to` call —
+/// stays in `Both` and emits the expected configuration diagnostic without
+/// writing any file. Repeating `write_to` writes only to the later path.
+#[test]
+fn output_target_conflict_is_order_independent_and_absorbing() {
+    let dir = scratch("output_target_conflict");
+    let p1 = dir.join("first.rs");
+    let p2 = dir.join("second.rs");
+    let expected = "`Generator::out_file` and `Generator::write_to` cannot both be set";
+
+    let conflicts = [
+        Generator::new()
+            .schema_str("s.graphql", SDL)
+            .out_file("a.rs")
+            .write_to(&p1),
+        Generator::new()
+            .schema_str("s.graphql", SDL)
+            .write_to(&p1)
+            .out_file("a.rs"),
+        // 3rd call must NOT clear `Both`:
+        Generator::new()
+            .schema_str("s.graphql", SDL)
+            .out_file("a.rs")
+            .write_to(&p1)
+            .out_file("b.rs"),
+        Generator::new()
+            .schema_str("s.graphql", SDL)
+            .out_file("a.rs")
+            .write_to(&p1)
+            .write_to(&p2),
+        Generator::new()
+            .schema_str("s.graphql", SDL)
+            .write_to(&p1)
+            .out_file("a.rs")
+            .out_file("b.rs"),
+        Generator::new()
+            .schema_str("s.graphql", SDL)
+            .write_to(&p1)
+            .out_file("a.rs")
+            .write_to(&p2),
+    ];
+
+    for (idx, generator) in conflicts.into_iter().enumerate() {
+        let render_err = generator.render().unwrap_err();
+        assert_eq!(messages(&render_err), [expected], "render case {idx}");
+        let gen_err = generator.generate().unwrap_err();
+        assert_eq!(messages(&gen_err), [expected], "generate case {idx}");
+    }
+    assert!(!p1.exists(), "conflicting generator must not write {p1:?}");
+    assert!(!p2.exists(), "conflicting generator must not write {p2:?}");
+
+    // Repeated `write_to`: later replaces earlier.
+    let generated = Generator::new()
+        .schema_str("s.graphql", SDL)
+        .write_to(&p1)
+        .write_to(&p2)
+        .generate()
+        .unwrap();
+    assert!(generated.written);
+    assert_eq!(generated.path, p2);
+    assert!(!p1.exists(), "earlier write_to path must not be created");
+    assert!(p2.is_file(), "later write_to path must be written");
+    // Module-file style (no wrapping `pub mod schema`) is preserved.
+    assert!(!generated.code.contains("pub mod schema"));
+}
+
+/// Repeated `out_file`: later replaces earlier and writes only the later file
+/// inside `OUT_DIR` wrapped in `pub mod schema`.
+#[test]
+fn output_target_repeated_out_file_replaces_earlier() {
+    use std::process::Command;
+
+    const CHILD_ENV: &str = "ARTEMIS_TEST_REPEATED_OUT_FILE_CHILD";
+    if std::env::var_os(CHILD_ENV).is_some() {
+        let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
+        let generated = Generator::new()
+            .schema_str("s.graphql", SDL)
+            .out_file("first.rs")
+            .out_file("second.rs")
+            .generate()
+            .unwrap();
+        assert!(generated.written);
+        assert_eq!(generated.path, out_dir.join("second.rs"));
+        assert!(generated.code.contains("pub mod schema {"));
+        assert!(!out_dir.join("first.rs").exists());
+        assert!(out_dir.join("second.rs").is_file());
+        return;
+    }
+
+    let dir = scratch("repeated_out_file");
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "implicit_states::output_target_repeated_out_file_replaces_earlier",
+            "--nocapture",
+        ])
+        .env("OUT_DIR", &dir)
+        .env(CHILD_ENV, "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child failed:\nstdout:\n{}\nstderr:\n{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!dir.join("first.rs").exists());
+    assert!(dir.join("second.rs").is_file());
 }

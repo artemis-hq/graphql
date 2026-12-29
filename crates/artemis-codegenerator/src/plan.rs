@@ -360,7 +360,22 @@ pub(crate) fn did_you_mean<'a>(
         .map(|(_, c)| format!("did you mean `{c}`?"))
 }
 
-struct Planner<'a> {
+/// Phase 1: validates configuration, claims schema type names and auxiliary
+/// names, and computes recursive boxing edges. `Paths` does not exist yet.
+struct NamingPhase {
+    types: Namer,
+    fns: Namer,
+}
+
+/// Phase 2: `Paths` has been snapshotted from all claimed type and function
+/// names (the `Namer`s are dropped), and Rust types / plan items are built.
+struct TypedPhase {
+    paths: Paths,
+    /// `Config::field_type` coordinates consumed during `build` (for `NoOptionIgnored`).
+    used_field_types: FxHashSet<String>,
+}
+
+struct Planner<'a, Phase> {
     model: &'a Model,
     sources: &'a [Source<'a>],
     config: &'a Config,
@@ -371,18 +386,68 @@ struct Planner<'a> {
     arena: StrArena,
     /// GraphQL type name → Rust name of the generated item or alias.
     names: FxHashMap<&'a str, Sym>,
-    types: Namer,
-    fns: Namer,
     /// Edges `(type, field)` whose struct field is boxed.
     boxed_edges: FxHashSet<(&'a str, &'a str)>,
     boxed_types: FxHashSet<&'a str>,
-    /// `Config::field_type` coordinates consumed during `build` (for `NoOptionIgnored`).
-    used_field_types: FxHashSet<String>,
-    paths: Option<Paths>,
     /// Reusable formatting buffer for type names, identifiers and lookups.
     scratch: String,
     /// Secondary scratch buffer so `role()` lookups don't collide with `scratch`.
     coord_buf: String,
+    phase: Phase,
+}
+
+/// Output item collections populated during [`TypedPhase`] and moved into
+/// [`Plan`] alongside `arena` and `paths` in [`Planner::finish`].
+struct PlanItems<'a> {
+    scalars: Vec<ScalarItem<'a>>,
+    enums: Vec<EnumItem<'a>>,
+    inputs: Vec<StructItem<'a>>,
+    objects: Vec<StructItem<'a>>,
+    abstracts: Vec<AbstractItem<'a>>,
+    keys: Vec<KeyItem<'a>>,
+    args: Vec<ArgsItem<'a>>,
+    traits: Vec<TraitItem<'a>>,
+    coercions: Vec<(&'a str, &'a str, &'a str)>,
+    properties: Vec<(&'a str, &'a str)>,
+    all_fields: Vec<FieldItem<'a>>,
+    all_enum_values: Vec<EnumValueItem<'a>>,
+    all_methods: Vec<Method<'a>>,
+    all_members: Vec<(&'a str, Sym)>,
+    all_resolved: Vec<&'a str>,
+}
+
+impl PlanItems<'_> {
+    fn with_capacities(
+        total_fields: usize,
+        total_values: usize,
+        total_types: usize,
+        total_members: usize,
+    ) -> Self {
+        Self {
+            scalars: Vec::new(),
+            enums: Vec::new(),
+            inputs: Vec::new(),
+            objects: Vec::new(),
+            abstracts: Vec::new(),
+            keys: Vec::new(),
+            args: Vec::new(),
+            traits: Vec::new(),
+            coercions: Vec::new(),
+            properties: Vec::new(),
+            all_fields: Vec::with_capacity(total_fields),
+            all_enum_values: Vec::with_capacity(total_values),
+            all_methods: Vec::with_capacity(total_types),
+            all_members: Vec::with_capacity(total_members),
+            all_resolved: Vec::new(),
+        }
+    }
+}
+
+/// Auxiliary names claimed during [`NamingPhase`] and consumed during [`TypedPhase`].
+struct AuxNames<'a> {
+    aux: Vec<Aux>,
+    args: Vec<(&'a str, Sym)>,
+    nested_keys: Vec<Sym>,
 }
 
 /// Plan the code for `model`, or return every problem found.
@@ -419,24 +484,8 @@ pub(crate) fn plan<'a>(
         }
     }
 
-    let mut p = Planner {
-        model,
-        sources,
-        config,
-        sorted,
-        implementers,
-        diags: Vec::new(),
-        arena: StrArena::with_capacity((n * 48 + total_fields * 24 + total_values * 16).max(1024)),
-        names: FxHashMap::with_capacity_and_hasher(n, FxBuildHasher::default()),
-        types: Namer::pascal_with_capacity(n * 2 + 8),
-        fns: Namer::snake_with_capacity(n / 2 + 16),
-        boxed_edges: FxHashSet::default(),
-        boxed_types: FxHashSet::default(),
-        used_field_types: FxHashSet::default(),
-        paths: None,
-        scratch: String::with_capacity(64),
-        coord_buf: String::with_capacity(64),
-    };
+    let arena_cap = (n * 48 + total_fields * 24 + total_values * 16).max(1024);
+    let mut p = Planner::new(model, sources, config, sorted, implementers, arena_cap);
     p.validate_config();
     p.check_scalars();
     if !p.diags.is_empty() {
@@ -449,43 +498,13 @@ pub(crate) fn plan<'a>(
     p.find_boxes();
     // Aux names: argument structs, keys and traits, claimed after every
     // schema type so schema names never get suffixes because of them.
-    let mut plan = Plan {
-        arena: StrArena::default(),
-        model_arena: &model.arena,
-        paths: Paths::new(|_| false),
-        layout: config.layout,
-        derives: &config.derives,
-        enum_derives: &config.enum_derives,
-        scalars: Vec::new(),
-        enums: Vec::new(),
-        inputs: Vec::new(),
-        objects: Vec::new(),
-        abstracts: Vec::new(),
-        keys: Vec::new(),
-        args: Vec::new(),
-        traits: Vec::new(),
-        coercions: Vec::new(),
-        properties: Vec::new(),
-        sdl,
-        all_fields: Vec::with_capacity(total_fields),
-        all_enum_values: Vec::with_capacity(total_values),
-        all_methods: Vec::with_capacity(n),
-        all_members: Vec::with_capacity(total_members),
-        all_resolved: Vec::new(),
-    };
-    let (aux, aux_args, aux_nested_keys) = p.claim_aux_names();
-    let types = &p.types;
-    let fns = &p.fns;
-    p.paths = Some(Paths::new(|n| types.is_taken(n) || fns.is_taken(n)));
-    p.build(&mut plan, &aux, &aux_args, &aux_nested_keys);
-    p.check_attribute_targets(&plan);
-    p.check_field_type_targets();
-    if !p.diags.is_empty() {
-        return Err(p.diags);
-    }
-    plan.paths = p.paths.take().expect("paths are set");
-    plan.arena = p.arena;
-    Ok(plan)
+    // `into_typed` claims them, snapshots `Paths`, and transitions to `TypedPhase`.
+    let (mut typed, aux) = p.into_typed();
+    let mut items = PlanItems::with_capacities(total_fields, total_values, n, total_members);
+    typed.build(&mut items, &aux);
+    typed.check_attribute_targets(&items);
+    typed.check_field_type_targets();
+    typed.finish(items, sdl)
 }
 
 /// Aux names claimed for one type (indexed parallel to `Planner::sorted`).
@@ -499,7 +518,7 @@ struct Aux {
     parsed_keys: Vec<Option<ast::SelectionSet>>,
 }
 
-impl<'a> Planner<'a> {
+impl<'a, Phase> Planner<'a, Phase> {
     #[inline]
     fn ms(&self, sym: Sym) -> &'a str {
         self.model.str(sym)
@@ -518,10 +537,6 @@ impl<'a> Planner<'a> {
         self.model.types.iter().map(|t| self.model.str(t.name))
     }
 
-    // ------------------------------------------------------------------
-    // Configuration and scalars
-    // ------------------------------------------------------------------
-
     fn config_error(&mut self, message: String, help: Option<String>) {
         let mut d = Diagnostic::config(message);
         d.help = help;
@@ -532,6 +547,68 @@ impl<'a> Planner<'a> {
         let help = did_you_mean(name, self.type_names());
         self.config_error(format!("{option}: the schema has no type `{name}`"), help);
     }
+
+    fn mapped(&self, name: &str) -> bool {
+        self.config.mapped_types.contains_key(name)
+    }
+
+    /// What `t.field` becomes (see [`classify`]).
+    #[inline]
+    fn role(&mut self, t: &TypeDef, field: &model::Field) -> FieldRole {
+        let tname = self.model.str(t.name);
+        let mode =
+            self.config
+                .field_mode_with_buf(tname, self.model.str(field.name), &mut self.coord_buf);
+        classify(
+            FieldFacts {
+                root: self.model.is_root(tname),
+                args: !field.args.is_empty(),
+                external: field.external,
+            },
+            mode,
+        )
+    }
+
+    /// Is `t.field` a struct field (not a resolver method)?
+    #[inline]
+    fn is_property(&mut self, t: &TypeDef, field: &model::Field) -> bool {
+        self.role(t, field).is_property()
+    }
+}
+
+impl<'a> Planner<'a, NamingPhase> {
+    fn new(
+        model: &'a Model,
+        sources: &'a [Source<'a>],
+        config: &'a Config,
+        sorted: Vec<&'a TypeDef>,
+        implementers: FxHashMap<&'a str, Vec<&'a TypeDef>>,
+        arena_cap: usize,
+    ) -> Self {
+        let n = sorted.len();
+        Self {
+            model,
+            sources,
+            config,
+            sorted,
+            implementers,
+            diags: Vec::new(),
+            arena: StrArena::with_capacity(arena_cap),
+            names: FxHashMap::with_capacity_and_hasher(n, FxBuildHasher::default()),
+            boxed_edges: FxHashSet::default(),
+            boxed_types: FxHashSet::default(),
+            scratch: String::with_capacity(64),
+            coord_buf: String::with_capacity(64),
+            phase: NamingPhase {
+                types: Namer::pascal_with_capacity(n * 2 + 8),
+                fns: Namer::snake_with_capacity(n / 2 + 16),
+            },
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Configuration and scalars
+    // ------------------------------------------------------------------
 
     #[allow(clippy::too_many_lines)]
     fn validate_config(&mut self) {
@@ -877,79 +954,6 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// Every `field_type` coordinate was applied (spec/Options.tla `NoOptionIgnored`).
-    fn check_field_type_targets(&mut self) {
-        if self.config.field_types.is_empty() {
-            return;
-        }
-        for coordinate in self.config.field_types.keys() {
-            if self.used_field_types.contains(coordinate.as_str()) {
-                continue;
-            }
-            let Some((type_name, _)) = coordinate.split_once('.') else {
-                continue;
-            };
-            let Some(target) = self.config.mapped_types.get(type_name) else {
-                continue;
-            };
-            let Some(t) = self.model.get(type_name) else {
-                continue;
-            };
-            if t.kind != Kind::Object {
-                continue;
-            }
-            self.config_error(
-                format!(
-                    "field_type(\"{coordinate}\"): `{type_name}` is mapped to `{target}` and `{coordinate}` is neither a resolver method nor an entity key field"
-                ),
-                None,
-            );
-        }
-    }
-
-    /// Every type named by `type_attribute` has a generated struct or enum
-    /// to put the attribute on (spec/Options.tla `NoOptionIgnored`).
-    fn check_attribute_targets(&mut self, plan: &Plan<'_>) {
-        if !self
-            .config
-            .type_attributes
-            .iter()
-            .any(|(name, _)| name != "*")
-        {
-            return;
-        }
-        let emitted: FxHashSet<&str> = plan
-            .enums
-            .iter()
-            .map(|e| e.name)
-            .chain(plan.inputs.iter().map(|s| s.name))
-            .chain(plan.objects.iter().map(|s| s.name))
-            .chain(plan.abstracts.iter().map(|a| a.name))
-            .collect();
-        let mut reported = FxHashSet::default();
-        for (name, _) in &self.config.type_attributes {
-            if name == "*" || emitted.contains(name.as_str()) || !reported.insert(name.as_str()) {
-                continue;
-            }
-            let Some(t) = self.model.get(name) else {
-                continue; // reported by validate_config
-            };
-            let why = if let Some(target) = self.config.mapped_types.get(name) {
-                format!("it is mapped to `{target}`")
-            } else if t.kind == Kind::Scalar {
-                "it is a scalar".to_owned()
-            } else {
-                "every field is a resolver method".to_owned()
-            };
-            self.config_error(
-                format!(
-                    "type_attribute(\"{name}\"): `{name}` has no generated type to put an attribute on: {why}"
-                ),
-                None,
-            );
-        }
-    }
-
     /// Every custom scalar a field, argument or input field uses must have
     /// a Rust type.
     fn check_scalars(&mut self) {
@@ -1000,7 +1004,7 @@ impl<'a> Planner<'a> {
     // ------------------------------------------------------------------
 
     fn name_types(&mut self) {
-        self.types.reserve("Resolvers");
+        self.phase.types.reserve("Resolvers");
         for name in [
             "register",
             "register_schema",
@@ -1011,7 +1015,7 @@ impl<'a> Planner<'a> {
             "missing_key",
             "one_of_error",
         ] {
-            self.fns.reserve(name);
+            self.phase.fns.reserve(name);
         }
         // Build all candidate PascalCase names into a single contiguous string
         // so we do one allocation instead of `sorted.len()`.
@@ -1038,7 +1042,7 @@ impl<'a> Planner<'a> {
                     .map(String::as_str),
             })
             .collect();
-        match decide_type_names(&mut self.types, &types, &mut self.arena) {
+        match decide_type_names(&mut self.phase.types, &types, &mut self.arena) {
             Ok(names) => {
                 for (t, rust) in self.sorted.iter().zip(names) {
                     self.names.insert(self.model.str(t.name), rust);
@@ -1074,33 +1078,6 @@ impl<'a> Planner<'a> {
                 }
             }
         }
-    }
-
-    fn mapped(&self, name: &str) -> bool {
-        self.config.mapped_types.contains_key(name)
-    }
-
-    /// What `t.field` becomes (see [`classify`]).
-    #[inline]
-    fn role(&mut self, t: &TypeDef, field: &model::Field) -> FieldRole {
-        let tname = self.model.str(t.name);
-        let mode =
-            self.config
-                .field_mode_with_buf(tname, self.model.str(field.name), &mut self.coord_buf);
-        classify(
-            FieldFacts {
-                root: self.model.is_root(tname),
-                args: !field.args.is_empty(),
-                external: field.external,
-            },
-            mode,
-        )
-    }
-
-    /// Is `t.field` a struct field (not a resolver method)?
-    #[inline]
-    fn is_property(&mut self, t: &TypeDef, field: &model::Field) -> bool {
-        self.role(t, field).is_property()
     }
 
     /// Strongly connected components over by-value containment (struct
@@ -1182,7 +1159,7 @@ impl<'a> Planner<'a> {
         }
     }
 
-    fn claim_aux_names(&mut self) -> (Vec<Aux>, Vec<(&'a str, Sym)>, Vec<Sym>) {
+    fn claim_aux_names(&mut self) -> AuxNames<'a> {
         let mut aux: Vec<Aux> = Vec::with_capacity(self.sorted.len());
         let mut aux_args: Vec<(&'a str, Sym)> = Vec::new();
         for idx in 0..self.sorted.len() {
@@ -1202,7 +1179,7 @@ impl<'a> Planner<'a> {
                             self.scratch.push_str(self.arena.get(rust_sym));
                             push_pascal_case(fname, &mut self.scratch);
                             self.scratch.push_str("Args");
-                            let name = self.types.claim_sym(&self.scratch, &mut self.arena);
+                            let name = self.phase.types.claim_sym(&self.scratch, &mut self.arena);
                             aux_args.push((fname, name));
                         }
                     }
@@ -1212,12 +1189,12 @@ impl<'a> Planner<'a> {
                     self.scratch.clear();
                     self.scratch.push_str(self.arena.get(rust_sym));
                     self.scratch.push_str("Resolvers");
-                    let name = self.types.claim_sym(&self.scratch, &mut self.arena);
+                    let name = self.phase.types.claim_sym(&self.scratch, &mut self.arena);
 
                     self.scratch.clear();
                     self.scratch.push_str("register_");
                     push_snake_case(self.arena.get(rust_sym), &mut self.scratch);
-                    let func = self.fns.claim_sym(&self.scratch, &mut self.arena);
+                    let func = self.phase.fns.claim_sym(&self.scratch, &mut self.arena);
 
                     entry.fields_trait = Some((name, func));
                 }
@@ -1226,26 +1203,26 @@ impl<'a> Planner<'a> {
                 self.scratch.clear();
                 self.scratch.push_str(self.arena.get(rust_sym));
                 self.scratch.push_str("Key");
-                entry.key = Some(self.types.claim_sym(&self.scratch, &mut self.arena));
+                entry.key = Some(self.phase.types.claim_sym(&self.scratch, &mut self.arena));
 
                 self.scratch.clear();
                 self.scratch.push_str(self.arena.get(rust_sym));
                 self.scratch.push_str("Entity");
-                let name = self.types.claim_sym(&self.scratch, &mut self.arena);
+                let name = self.phase.types.claim_sym(&self.scratch, &mut self.arena);
 
                 self.scratch.clear();
                 self.scratch.push_str("register_");
                 push_snake_case(self.arena.get(rust_sym), &mut self.scratch);
                 self.scratch.push_str("_entity");
-                let func = self.fns.claim_sym(&self.scratch, &mut self.arena);
+                let func = self.phase.fns.claim_sym(&self.scratch, &mut self.arena);
 
                 entry.entity_trait = Some((name, func));
             }
             aux.push(entry);
         }
         // Claim nested entity key names before `Paths::new` snapshots
-        // `self.types` and `self.fns`, preserving the exact claiming order
-        // (after all top-level aux names, in `sorted` entity order).
+        // `self.phase.types` and `self.phase.fns`, preserving the exact claiming
+        // order (after all top-level aux names, in `sorted` entity order).
         let mut aux_nested_keys: Vec<Sym> = Vec::new();
         for (idx, entry) in aux.iter_mut().enumerate() {
             let Some(entity_key) = entry.key else {
@@ -1265,7 +1242,32 @@ impl<'a> Planner<'a> {
             entry.nested_keys = IdxRange::new(nested_start, aux_nested_keys.len());
             entry.parsed_keys = parsed_keys;
         }
-        (aux, aux_args, aux_nested_keys)
+        AuxNames {
+            aux,
+            args: aux_args,
+            nested_keys: aux_nested_keys,
+        }
+    }
+
+    fn parse_key(&mut self, t: &TypeDef, key: &model::Key) -> Option<ast::SelectionSet> {
+        let key_fields = self.ms(key.fields);
+        let parsed = ast::parse_executable(&format!("{{{key_fields}}}"));
+        let doc = match parsed.into_result() {
+            Ok(doc) => doc,
+            Err(errors) => {
+                let message = format!(
+                    "invalid `@key(fields: {key_fields:?})` on `{}`: {}",
+                    self.ms(t.name),
+                    errors[0].message
+                );
+                self.diags.push(Diagnostic::new(self.loc(key.pos), message));
+                return None;
+            }
+        };
+        match doc.definitions.into_iter().next() {
+            Some(ast::Definition::Operation(op)) => Some(op.selection_set),
+            _ => None,
+        }
     }
 
     fn claim_nested_key_names(
@@ -1288,28 +1290,54 @@ impl<'a> Planner<'a> {
             };
             let base_name = field.ty.base(&self.model.arena);
             let base_def = self.model.get(base_name);
-            if let (Some(sub), Some(Kind::Object | Kind::Interface)) =
-                (&f.selection_set, base_def.map(|d| d.kind))
+            if let (Some(sub), Some(nested_def)) = (&f.selection_set, base_def)
+                && matches!(nested_def.kind, Kind::Object | Kind::Interface)
             {
-                let nested_def = base_def.expect("checked");
                 self.scratch.clear();
                 self.scratch.push_str(self.arena.get(entity_key));
                 push_pascal_case(name, &mut self.scratch);
-                let nested = self.types.claim_sym(&self.scratch, &mut self.arena);
+                let nested = self.phase.types.claim_sym(&self.scratch, &mut self.arena);
                 out.push(nested);
                 self.claim_nested_key_names(nested_def, entity_key, sub, out);
             }
         }
     }
 
+    /// Finish naming by claiming auxiliary names, snapshotting [`Paths`] over
+    /// all claimed type and function names, and transitioning into [`TypedPhase`].
+    fn into_typed(mut self) -> (Planner<'a, TypedPhase>, AuxNames<'a>) {
+        let aux = self.claim_aux_names();
+        let paths = Paths::new(|n| self.phase.types.is_taken(n) || self.phase.fns.is_taken(n));
+        let typed = Planner {
+            model: self.model,
+            sources: self.sources,
+            config: self.config,
+            sorted: self.sorted,
+            implementers: self.implementers,
+            diags: self.diags,
+            arena: self.arena,
+            names: self.names,
+            boxed_edges: self.boxed_edges,
+            boxed_types: self.boxed_types,
+            scratch: self.scratch,
+            coord_buf: self.coord_buf,
+            phase: TypedPhase {
+                paths,
+                used_field_types: FxHashSet::default(),
+            },
+        };
+        (typed, aux)
+    }
+}
+
+impl<'a> Planner<'a, TypedPhase> {
     // ------------------------------------------------------------------
     // Rust types
     // ------------------------------------------------------------------
 
+    #[inline]
     fn paths(&self) -> &Paths {
-        self.paths
-            .as_ref()
-            .expect("paths are set before types are written")
+        &self.phase.paths
     }
 
     /// The Rust type of named type `name`.
@@ -1406,7 +1434,7 @@ impl<'a> Planner<'a> {
             .get(self.coord_buf.as_str())
             .map(String::as_str);
         if target.is_some() {
-            self.used_field_types.insert(self.coord_buf.clone());
+            self.phase.used_field_types.insert(self.coord_buf.clone());
         }
         target
     }
@@ -1674,7 +1702,7 @@ impl<'a> Planner<'a> {
     /// `plan.all_fields` and return their range.
     fn push_input_fields(
         &mut self,
-        plan: &mut Plan<'a>,
+        plan: &mut PlanItems<'a>,
         t: &'a TypeDef,
         values: &'a [model::InputValue],
         one_of: bool,
@@ -1727,13 +1755,10 @@ impl<'a> Planner<'a> {
     }
 
     #[allow(clippy::too_many_lines)]
-    fn build(
-        &mut self,
-        plan: &mut Plan<'a>,
-        aux: &[Aux],
-        aux_args: &[(&'a str, Sym)],
-        aux_nested_keys: &[Sym],
-    ) {
+    fn build(&mut self, plan: &mut PlanItems<'a>, aux_names: &AuxNames<'a>) {
+        let aux = &aux_names.aux;
+        let aux_args = &aux_names.args;
+        let aux_nested_keys = &aux_names.nested_keys;
         // Track whether each of the 3 root types (Query/Mutation/Subscription)
         // is referenced as a field type anywhere in the schema.
         let mut root_referenced = [false; 3];
@@ -1964,7 +1989,7 @@ impl<'a> Planner<'a> {
 
     fn plan_methods(
         &mut self,
-        plan: &mut Plan<'a>,
+        plan: &mut PlanItems<'a>,
         t: &'a TypeDef,
         aux: &Aux,
         arg_names: &[(&'a str, Sym)],
@@ -2068,7 +2093,7 @@ impl<'a> Planner<'a> {
     #[allow(clippy::too_many_arguments)]
     fn plan_entity(
         &mut self,
-        plan: &mut Plan<'a>,
+        plan: &mut PlanItems<'a>,
         t: &'a TypeDef,
         key: Sym,
         trait_name: Sym,
@@ -2154,31 +2179,10 @@ impl<'a> Planner<'a> {
         derives
     }
 
-    fn parse_key(&mut self, t: &TypeDef, key: &model::Key) -> Option<ast::SelectionSet> {
-        let key_fields = self.ms(key.fields);
-        let parsed = ast::parse_executable(&format!("{{{key_fields}}}"));
-        let doc = match parsed.into_result() {
-            Ok(doc) => doc,
-            Err(errors) => {
-                let message = format!(
-                    "invalid `@key(fields: {key_fields:?})` on `{}`: {}",
-                    self.ms(t.name),
-                    errors[0].message
-                );
-                self.diags.push(Diagnostic::new(self.loc(key.pos), message));
-                return None;
-            }
-        };
-        match doc.definitions.into_iter().next() {
-            Some(ast::Definition::Operation(op)) => Some(op.selection_set),
-            _ => None,
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     fn key_fields(
         &mut self,
-        plan: &mut Plan<'a>,
+        plan: &mut PlanItems<'a>,
         owner: &'a TypeDef,
         selection: &ast::SelectionSet,
         nested_keys: &[Sym],
@@ -2214,9 +2218,10 @@ impl<'a> Planner<'a> {
             let fname = self.ms(field.name);
             let base_name = field.ty.base(&self.model.arena);
             let base_def = self.model.get(base_name);
-            let ty = match (&f.selection_set, base_def.map(|d| d.kind)) {
-                (Some(sub), Some(Kind::Object | Kind::Interface)) => {
-                    let nested_def = base_def.expect("checked");
+            let ty = match (&f.selection_set, base_def) {
+                (Some(sub), Some(nested_def))
+                    if matches!(nested_def.kind, Kind::Object | Kind::Interface) =>
+                {
                     // `nested_keys` was claimed in the exact same traversal order.
                     let nested = nested_keys[*nested_cursor];
                     *nested_cursor += 1;
@@ -2248,7 +2253,7 @@ impl<'a> Planner<'a> {
                     });
                     nested_ty
                 }
-                (None, Some(Kind::Scalar | Kind::Enum)) => {
+                (None, Some(def)) if matches!(def.kind, Kind::Scalar | Kind::Enum) => {
                     let field_ov = self.field_type_override(owner_name, fname);
                     let leaf_hashable = if let Some(rust) = field_ov {
                         is_hashable_rust_scalar(rust)
@@ -2256,8 +2261,7 @@ impl<'a> Planner<'a> {
                         is_hashable_rust_scalar(&scalar.rust_type)
                     } else {
                         matches!(base_name, "Int" | "String" | "ID" | "Boolean")
-                            || base_def
-                                .is_some_and(|d| d.kind == Kind::Enum && !self.mapped(base_name))
+                            || (def.kind == Kind::Enum && !self.mapped(base_name))
                     };
                     *hashable &= leaf_hashable;
                     self.ty_with_override(&field.ty, false, false, field_ov)
@@ -2283,6 +2287,113 @@ impl<'a> Planner<'a> {
                 default: None,
             });
         }
+    }
+
+    /// Every `field_type` coordinate was applied (spec/Options.tla `NoOptionIgnored`).
+    fn check_field_type_targets(&mut self) {
+        if self.config.field_types.is_empty() {
+            return;
+        }
+        for coordinate in self.config.field_types.keys() {
+            if self.phase.used_field_types.contains(coordinate.as_str()) {
+                continue;
+            }
+            let Some((type_name, _)) = coordinate.split_once('.') else {
+                continue;
+            };
+            let Some(target) = self.config.mapped_types.get(type_name) else {
+                continue;
+            };
+            let Some(t) = self.model.get(type_name) else {
+                continue;
+            };
+            if t.kind != Kind::Object {
+                continue;
+            }
+            self.config_error(
+                format!(
+                    "field_type(\"{coordinate}\"): `{type_name}` is mapped to `{target}` and `{coordinate}` is neither a resolver method nor an entity key field"
+                ),
+                None,
+            );
+        }
+    }
+
+    /// Every type named by `type_attribute` has a generated struct or enum
+    /// to put the attribute on (spec/Options.tla `NoOptionIgnored`).
+    fn check_attribute_targets(&mut self, plan: &PlanItems<'_>) {
+        if !self
+            .config
+            .type_attributes
+            .iter()
+            .any(|(name, _)| name != "*")
+        {
+            return;
+        }
+        let emitted: FxHashSet<&str> = plan
+            .enums
+            .iter()
+            .map(|e| e.name)
+            .chain(plan.inputs.iter().map(|s| s.name))
+            .chain(plan.objects.iter().map(|s| s.name))
+            .chain(plan.abstracts.iter().map(|a| a.name))
+            .collect();
+        let mut reported = FxHashSet::default();
+        for (name, _) in &self.config.type_attributes {
+            if name == "*" || emitted.contains(name.as_str()) || !reported.insert(name.as_str()) {
+                continue;
+            }
+            let Some(t) = self.model.get(name) else {
+                continue; // reported by validate_config
+            };
+            let why = if let Some(target) = self.config.mapped_types.get(name) {
+                format!("it is mapped to `{target}`")
+            } else if t.kind == Kind::Scalar {
+                "it is a scalar".to_owned()
+            } else {
+                "every field is a resolver method".to_owned()
+            };
+            self.config_error(
+                format!(
+                    "type_attribute(\"{name}\"): `{name}` has no generated type to put an attribute on: {why}"
+                ),
+                None,
+            );
+        }
+    }
+
+    fn finish(
+        self,
+        items: PlanItems<'a>,
+        sdl: Vec<SdlEmbed<'a>>,
+    ) -> Result<Plan<'a>, Vec<Diagnostic>> {
+        if !self.diags.is_empty() {
+            return Err(self.diags);
+        }
+        Ok(Plan {
+            arena: self.arena,
+            model_arena: &self.model.arena,
+            paths: self.phase.paths,
+            layout: self.config.layout,
+            derives: &self.config.derives,
+            enum_derives: &self.config.enum_derives,
+            scalars: items.scalars,
+            enums: items.enums,
+            inputs: items.inputs,
+            objects: items.objects,
+            abstracts: items.abstracts,
+            keys: items.keys,
+            args: items.args,
+            traits: items.traits,
+            coercions: items.coercions,
+            properties: items.properties,
+            sdl,
+            all_fields: items.all_fields,
+            all_enum_values: items.all_enum_values,
+            all_methods: items.all_methods,
+            all_members: items.all_members,
+            all_resolved: items.all_resolved,
+        })
     }
 }
 
@@ -2393,4 +2504,103 @@ fn tarjan(n: usize, starts: &[usize], targets: &[(usize, Option<&str>)]) -> Vec<
         }
     }
     s.component
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+
+    use super::*;
+
+    /// Verifies the compile-time phase pipeline (`NamingPhase` -> `into_typed`
+    /// -> `TypedPhase` -> `finish`): `Paths` is snapshotted once after both
+    /// schema type names and auxiliary names are claimed, qualifies runtime
+    /// items that collide with either, and is moved directly into `Plan` with
+    /// its recorded `used` bits intact (no dummy `Paths` or `Option<Paths>`).
+    #[test]
+    fn phase_typed_planner_snapshots_paths_and_transfers_into_plan() {
+        let sdl = "
+            type Query {
+                string: String!
+                value: Value
+                option: Option
+            }
+            type Value { id: ID! }
+            type Option { label: String }
+        ";
+        let sources = [Source {
+            name: Cow::Borrowed("test.graphql"),
+            text: Cow::Borrowed(sdl),
+            path: None,
+        }];
+        let (model, diags) = Model::build(&sources);
+        assert!(diags.is_empty(), "{diags:?}");
+        let config = Config::new();
+
+        let mut sorted: Vec<&TypeDef> = model.types.iter().filter(|t| !t.builtin).collect();
+        sorted.sort_unstable_by(|a, b| model.str(a.name).cmp(model.str(b.name)));
+        let n = sorted.len();
+        let mut p: Planner<'_, NamingPhase> = Planner::new(
+            &model,
+            &sources,
+            &config,
+            sorted,
+            FxHashMap::default(),
+            1024,
+        );
+        p.validate_config();
+        p.check_scalars();
+        assert!(p.diags.is_empty(), "{:?}", p.diags);
+        p.name_types();
+        assert!(p.diags.is_empty(), "{:?}", p.diags);
+        p.find_boxes();
+
+        let (mut typed, aux): (Planner<'_, TypedPhase>, AuxNames<'_>) = p.into_typed();
+        assert_eq!(typed.paths().get(Rt::Option), "::core::option::Option");
+        assert_eq!(typed.paths().get(Rt::Value), "::artemis_server::Value");
+        assert_eq!(typed.paths().get(Rt::String), "String");
+
+        let mut items = PlanItems::with_capacities(8, 0, n, 0);
+        typed.build(&mut items, &aux);
+        typed.check_attribute_targets(&items);
+        typed.check_field_type_targets();
+
+        let plan = typed.finish(items, Vec::new()).unwrap();
+        // Transferred `Paths` preserves qualification for colliding schema types.
+        assert_eq!(plan.paths.get(Rt::Option), "::core::option::Option");
+        assert_eq!(plan.paths.get(Rt::Value), "::artemis_server::Value");
+        assert_eq!(plan.paths.get(Rt::String), "String");
+        assert!(
+            plan.all_fields
+                .iter()
+                .any(|f| plan.str(f.ty) == "::core::option::Option<String>"),
+            "Option.label must use qualified ::core::option::Option<String>"
+        );
+    }
+
+    /// Auxiliary names (e.g., `QueryResolvers`, `FooArgs`, `FooKey`) are claimed
+    /// inside `into_typed` before `Paths` snapshots `types` and `fns`, so a
+    /// colliding auxiliary name still qualifies the runtime item.
+    #[test]
+    fn phase_typed_planner_includes_aux_names_in_paths_snapshot() {
+        let sdl = "
+            type Query {
+                stream(x: Int): String
+            }
+            type Error {
+                code: Int!
+            }
+        ";
+        let sources = [Source {
+            name: Cow::Borrowed("aux.graphql"),
+            text: Cow::Borrowed(sdl),
+            path: None,
+        }];
+        let (model, diags) = Model::build(&sources);
+        assert!(diags.is_empty(), "{diags:?}");
+        let config = Config::new();
+        let plan = plan(&model, &sources, &config, Vec::new()).unwrap();
+        assert_eq!(plan.paths.get(Rt::Error), "::artemis_server::Error");
+        assert_eq!(plan.paths.get(Rt::Result), "Result");
+    }
 }
