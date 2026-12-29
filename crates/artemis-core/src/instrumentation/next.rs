@@ -278,7 +278,7 @@ pub struct NextExecute<'a> {
     pub(super) index: usize,
     pub(super) execute_mask: u64,
     pub(super) base: &'a mut dyn DynExecuteBase<'a>,
-    pub(super) commit: Option<&'a crate::executor::ExecuteCommit>,
+    pub(super) commit: &'a crate::executor::ExecuteCommit,
 }
 
 impl<'a> NextExecute<'a> {
@@ -288,7 +288,7 @@ impl<'a> NextExecute<'a> {
         index: usize,
         execute_mask: u64,
         base: &'a mut dyn DynExecuteBase<'a>,
-        commit: Option<&'a crate::executor::ExecuteCommit>,
+        commit: &'a crate::executor::ExecuteCommit,
     ) -> Self {
         Self {
             instrumentations,
@@ -310,6 +310,7 @@ impl<'a> NextExecute<'a> {
         let states = self.states;
         let execute_mask = self.execute_mask;
         let commit = self.commit;
+        let cancellation = ctx.info.data.get::<crate::timeout::Cancellation>();
         let first = next_slot_with_phase(
             instrumentations,
             states,
@@ -318,11 +319,18 @@ impl<'a> NextExecute<'a> {
             InstrumentationPhases::EXECUTE,
         );
         if first >= instrumentations.len() {
+            if commit.abort_if_cancelled(cancellation) {
+                return Box::pin(std::future::ready(
+                    crate::timeout::request_timeout_response(),
+                ));
+            }
             return self.base.call(ctx);
         }
         let mut base = self.base;
-        let cancellation = ctx.info.data.get::<crate::timeout::Cancellation>();
         Box::pin(async move {
+            if commit.abort_if_cancelled(cancellation) {
+                return crate::timeout::request_timeout_response();
+            }
             let mut guard =
                 ExecuteHooksRange::new(ctx.info, instrumentations, states, first, execute_mask);
             let mut i = first;
@@ -342,20 +350,12 @@ impl<'a> NextExecute<'a> {
                         ctx = returned_ctx;
                         base = returned_next.base;
                     }
-                    ExecuteAction::Respond(mut resp) => {
-                        if let Some(commit) = commit {
-                            return commit.settle_nested_guard(cancellation, guard, resp);
-                        }
-                        guard.finish(&mut resp);
-                        return resp;
+                    ExecuteAction::Respond(resp) => {
+                        return commit.settle_nested_guard(cancellation, guard, resp);
                     }
                     ExecuteAction::Future(fut) => {
-                        let mut resp = fut.await;
-                        if let Some(commit) = commit {
-                            return commit.settle_nested_guard(cancellation, guard, resp);
-                        }
-                        guard.finish(&mut resp);
-                        return resp;
+                        let resp = fut.await;
+                        return commit.settle_nested_guard(cancellation, guard, resp);
                     }
                 }
                 i = next_slot_with_phase(
@@ -366,12 +366,8 @@ impl<'a> NextExecute<'a> {
                     InstrumentationPhases::EXECUTE,
                 );
             }
-            let mut resp = base.call(ctx).await;
-            if let Some(commit) = commit {
-                return commit.settle_nested_guard(cancellation, guard, resp);
-            }
-            guard.finish(&mut resp);
-            resp
+            let resp = base.call(ctx).await;
+            commit.settle_nested_guard(cancellation, guard, resp)
         })
     }
 }

@@ -205,6 +205,47 @@ impl ExecuteCommit {
         TimedExecutePhase::from_u8(self.phase.load(Ordering::Acquire))
     }
 
+    /// Check cooperative cancellation before opening a nested
+    /// `ExecuteHooksRange` (or calling the base executor) inside
+    /// `NextExecute::run`.
+    ///
+    /// Returns `true` when execution is already aborted (either `Done`, or
+    /// `Executing` observing `cancel.is_cancelled() == true` and transitioning
+    /// `Executing -> Done`).
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) fn abort_if_cancelled(&self, cancellation: Option<&Cancellation>) -> bool {
+        match self.phase() {
+            TimedExecutePhase::ExecuteCommitted => false,
+            TimedExecutePhase::Done => {
+                if let Some(cancel) = cancellation {
+                    cancel.trigger();
+                }
+                true
+            }
+            TimedExecutePhase::Executing => {
+                if !cancellation.is_some_and(Cancellation::is_cancelled) {
+                    return false;
+                }
+                let (next, action) = timed_execute_transition(
+                    TimedExecutePhase::Executing,
+                    TimedExecuteEvent::Cancelled,
+                );
+                debug_assert_eq!(
+                    (next, action),
+                    (TimedExecutePhase::Done, TimedExecuteAction::AbortTimeout)
+                );
+                self.phase.store(next as u8, Ordering::Release);
+                if let Some(cancel) = cancellation {
+                    cancel.trigger();
+                }
+                true
+            }
+            TimedExecutePhase::Parsing | TimedExecutePhase::Preparing => {
+                unreachable!("ExecuteCommit only operates in Executing/ExecuteCommitted/Done")
+            }
+        }
+    }
+
     /// Settle a nested `NextExecute::run` guard layer against this commit state.
     pub(crate) fn settle_nested_guard(
         &self,

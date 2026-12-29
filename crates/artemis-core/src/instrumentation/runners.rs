@@ -768,18 +768,33 @@ impl Drop for ExecuteHooksRange<'_> {
 /// Run the execute hook chain (`on_execute_start` / `wrap_execute` /
 /// `on_execute_end` / `on_execute_cancelled`) with zero `BoxFuture` allocation
 /// when every instrumentation returns [`ExecuteAction::Continue`] or
-/// [`ExecuteAction::Respond`].
+/// [`ExecuteAction::Respond`], coordinated with cooperative [`Cancellation`]
+/// via [`ExecuteCommit`](crate::executor::ExecuteCommit).
+///
+/// Returns [`ExecuteOutcome::Committed`] once the unit passed the commit gate
+/// and completed `on_execute_end`, or [`ExecuteOutcome::TimedOut`] when
+/// cooperative cancellation aborted before commit (cancelling all open execute
+/// hooks via `on_execute_cancelled`).
 pub(crate) async fn run_execute_chain<F, Fut>(
     instrumentations: &[Arc<dyn Instrumentation>],
     states: &RequestStates,
     execute_mask: u64,
     ctx: ExecuteContext<'_>,
     base: F,
-) -> ExecutionResponse
+) -> crate::executor::ExecuteOutcome
 where
     F: FnOnce() -> Fut + Send,
     Fut: Future<Output = ExecutionResponse> + Send,
 {
+    let cancellation = ctx.info.data.get::<crate::timeout::Cancellation>();
+    if let Some(cancel) = cancellation
+        && cancel.is_cancelled()
+    {
+        cancel.trigger();
+        return crate::executor::ExecuteOutcome::TimedOut;
+    }
+
+    let commit = crate::executor::ExecuteCommit::new();
     let mut guard = ExecuteHooksRange::new(ctx.info, instrumentations, states, 0, execute_mask);
     let mut base_holder = FnExecuteBase(Some(base));
     {
@@ -801,21 +816,27 @@ where
                 index: i + 1,
                 execute_mask,
                 base: base_ref,
-                commit: None,
+                commit: &commit,
             };
             match instrumentations[i].wrap_execute(inner_ctx, next) {
                 ExecuteAction::Continue(returned_ctx, returned_next) => {
                     inner_ctx = returned_ctx;
                     base_ref = returned_next.base;
                 }
-                ExecuteAction::Respond(mut resp) => {
-                    guard.finish(&mut resp);
-                    return resp;
+                ExecuteAction::Respond(resp) => {
+                    return commit.settle_outer_guard(
+                        cancellation,
+                        guard,
+                        crate::executor::ExecuteOutcome::Committed(resp),
+                    );
                 }
                 ExecuteAction::Future(fut) => {
-                    let mut resp = fut.await;
-                    guard.finish(&mut resp);
-                    return resp;
+                    let resp = fut.await;
+                    return commit.settle_outer_guard(
+                        cancellation,
+                        guard,
+                        crate::executor::ExecuteOutcome::Committed(resp),
+                    );
                 }
             }
             i = next_slot_with_phase(
@@ -832,9 +853,12 @@ where
         .take()
         .expect("base closure not consumed when all wrappers continued");
     drop(base_holder);
-    let mut resp = f().await;
-    guard.finish(&mut resp);
-    resp
+    let resp = f().await;
+    commit.settle_outer_guard(
+        cancellation,
+        guard,
+        crate::executor::ExecuteOutcome::Committed(resp),
+    )
 }
 
 /// Count the GraphQL field nesting depth of a response path (ignoring list

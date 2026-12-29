@@ -1688,7 +1688,7 @@ pub(crate) async fn execute_operation_with_phases_outcome<'a>(
                         i + 1,
                         execute_mask,
                         base_ref,
-                        Some(&commit),
+                        &commit,
                     );
                     match env.instrumentations[i].wrap_execute(inner_ctx, next) {
                         ExecuteAction::Continue(returned_ctx, returned_next) => {
