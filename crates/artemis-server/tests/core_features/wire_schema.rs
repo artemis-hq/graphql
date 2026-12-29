@@ -1498,3 +1498,122 @@ fn wire_schema_detached_resolver_impl_executes_satisfies_requirements_and_wraps_
     assert!(err.has(DiagnosticCode::DuplicateResolver), "{err}");
     assert!(err.has(DiagnosticCode::UnknownField), "{err}");
 }
+
+struct AssertDetachedOnly {
+    inner: Arc<dyn FieldResolver>,
+    ready_hits: Arc<std::sync::atomic::AtomicUsize>,
+    pending_hits: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+impl FieldResolver for AssertDetachedOnly {
+    fn resolve<'a>(&'a self, _ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+        panic!(
+            "MapResult directive wrapper must keep detached_resolver_impl on resolve_detached_borrowed"
+        );
+    }
+
+    fn resolve_detached_borrowed<'a>(
+        &'a self,
+        ctx: ResolveContext<'_>,
+    ) -> Option<ResolveFuture<'a>> {
+        let fut = self.inner.resolve_detached_borrowed(ctx)?;
+        match &fut {
+            ResolveFuture::Ready(_) => {
+                self.ready_hits.fetch_add(1, Ordering::SeqCst);
+            }
+            ResolveFuture::Pending(_) => {
+                self.pending_hits.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+        Some(fut)
+    }
+}
+
+#[test]
+fn wire_schema_detached_resolver_impl_sees_static_has_resolver_and_preserves_detached_path_under_map_result()
+ {
+    use std::sync::atomic::AtomicUsize;
+
+    use artemis_server::MapResult;
+
+    let ready_hits = Arc::new(AtomicUsize::new(0));
+    let pending_hits = Arc::new(AtomicUsize::new(0));
+    let seen_static_has_resolver = Arc::new(AtomicBool::new(false));
+
+    let sdl = r"
+        directive @shout on FIELD_DEFINITION
+        type Query {
+            staticDetached: String! @shout
+            readyField: String! @shout
+            pendingField: String! @shout
+        }
+    ";
+
+    let server = Server::builder()
+        .sdl(sdl)
+        .requirements(Requirements::default())
+        .detached_resolver_impl(
+            "Query",
+            "staticDetached",
+            WiredDetachedResolver {
+                prefix: "static:".to_owned(),
+                calls: AtomicUsize::new(0),
+            },
+        )
+        .directive("shout", {
+            let ready_hits = Arc::clone(&ready_hits);
+            let pending_hits = Arc::clone(&pending_hits);
+            move |_site: &DirectiveSite<'_>, inner| {
+                let spy: Arc<dyn FieldResolver> = Arc::new(AssertDetachedOnly {
+                    inner,
+                    ready_hits: Arc::clone(&ready_hits),
+                    pending_hits: Arc::clone(&pending_hits),
+                });
+                Ok(Arc::new(MapResult::new(spy, |res| {
+                    res.map(|v| match v {
+                        Value::String(s) => Value::String(s.to_uppercase()),
+                        other => other,
+                    })
+                })) as Arc<dyn FieldResolver>)
+            }
+        })
+        .wire_schema({
+            let seen_static_has_resolver = Arc::clone(&seen_static_has_resolver);
+            move |w| {
+                seen_static_has_resolver
+                    .store(w.has_resolver("Query", "staticDetached"), Ordering::SeqCst);
+                w.detached_resolver_impl(
+                    "Query",
+                    "readyField",
+                    WiredDetachedResolver {
+                        prefix: "w:".to_owned(),
+                        calls: AtomicUsize::new(0),
+                    },
+                );
+                w.detached_resolver_impl(
+                    "Query",
+                    "pendingField",
+                    WiredDetachedResolver {
+                        prefix: "w:".to_owned(),
+                        calls: AtomicUsize::new(0),
+                    },
+                );
+            }
+        })
+        .build()
+        .expect("static + wired detached_resolver_impl build cleanly with MapResult");
+
+    assert!(seen_static_has_resolver.load(Ordering::SeqCst));
+
+    let resp =
+        rt().block_on(server.execute(Request::new("{ staticDetached readyField pendingField }")));
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"staticDetached":"STATIC:ASYNC:STATICDETACHED","readyField":"W:READY","pendingField":"W:ASYNC:PENDINGFIELD"}"#
+    );
+    // readyField hits Ready (1); staticDetached + pendingField hit Pending (2),
+    // all via `resolve_detached_borrowed` through `MapResult`.
+    assert_eq!(ready_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(pending_hits.load(Ordering::SeqCst), 2);
+}

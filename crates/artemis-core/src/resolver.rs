@@ -3497,6 +3497,252 @@ mod detached_core_field_resolver_tests {
         assert_eq!(detached_ready.load(Ordering::SeqCst), 2);
         assert_eq!(detached_pending.load(Ordering::SeqCst), 2);
     }
+
+    struct PassThroughItemLabelWrapper;
+
+    impl crate::FieldWrapper for PassThroughItemLabelWrapper {
+        fn wraps_field(
+            &self,
+            parent_type: &ObjectType,
+            field_def: &FieldDef,
+            _has_custom_resolver: bool,
+            _depth: usize,
+        ) -> bool {
+            parent_type.name == "Item" && field_def.name == "label"
+        }
+
+        fn wrap_field<'a>(
+            &'a self,
+            ctx: crate::FieldWrapContext<'a>,
+            next: crate::NextField<'a>,
+        ) -> ResolveFuture<'a> {
+            next.resolve(ctx)
+        }
+    }
+
+    impl crate::Instrumentation for PassThroughItemLabelWrapper {
+        fn phases(&self) -> crate::InstrumentationPhases {
+            crate::InstrumentationPhases::FIELD
+        }
+
+        fn has_field_callbacks(&self) -> bool {
+            false
+        }
+
+        fn field_wrapper(&self) -> Option<&dyn crate::FieldWrapper> {
+            Some(self)
+        }
+    }
+
+    struct ParentSwapItemLabelWrapper;
+
+    impl crate::FieldWrapper for ParentSwapItemLabelWrapper {
+        fn wraps_field(
+            &self,
+            parent_type: &ObjectType,
+            field_def: &FieldDef,
+            _has_custom_resolver: bool,
+            _depth: usize,
+        ) -> bool {
+            parent_type.name == "Item" && field_def.name == "label"
+        }
+
+        fn wrap_field<'a>(
+            &'a self,
+            ctx: crate::FieldWrapContext<'a>,
+            next: crate::NextField<'a>,
+        ) -> ResolveFuture<'a> {
+            let swapped_id = match ctx
+                .resolve
+                .parent
+                .as_object()
+                .and_then(|o| o.get("id"))
+                .and_then(Value::as_str)
+            {
+                Some("1") => "3",
+                Some("2") => "20",
+                other => other.unwrap_or("unknown"),
+            };
+            let replaced = Value::object([("id", Value::from(swapped_id))]);
+            next.resolve_with_parent(ctx, replaced)
+        }
+    }
+
+    impl crate::Instrumentation for ParentSwapItemLabelWrapper {
+        fn phases(&self) -> crate::InstrumentationPhases {
+            crate::InstrumentationPhases::FIELD
+        }
+
+        fn has_field_callbacks(&self) -> bool {
+            false
+        }
+
+        fn field_wrapper(&self) -> Option<&dyn crate::FieldWrapper> {
+            Some(self)
+        }
+    }
+
+    struct AssertDetachedBorrowedSpy<R> {
+        adapter: DetachedCoreFieldResolverAdapter<R>,
+        detached_calls: Arc<AtomicUsize>,
+    }
+
+    impl<R: DetachedCoreFieldResolver> FieldResolver for AssertDetachedBorrowedSpy<R> {
+        fn resolve<'a>(&'a self, _ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+            panic!("resolve_with_parent must use resolve_detached_borrowed, not resolve");
+        }
+
+        fn resolve_detached_borrowed<'a>(
+            &'a self,
+            ctx: ResolveContext<'_>,
+        ) -> Option<ResolveFuture<'a>> {
+            self.detached_calls.fetch_add(1, Ordering::SeqCst);
+            self.adapter.resolve_detached_borrowed(ctx)
+        }
+    }
+
+    #[tokio::test]
+    async fn field_wrapper_resolve_and_resolve_with_parent_work_with_detached_core_resolver() {
+        let sdl = "
+            type Query { items: [Item!]! }
+            type Item { id: ID! label: String! }
+        ";
+        let make_items = |_: ResolveContext<'_>| {
+            Ok(Value::List(vec![
+                Value::object([("id", Value::from("1"))]),
+                Value::object([("id", Value::from("2"))]),
+            ]))
+        };
+
+        // 1. `next.resolve` exercises `DetachedCoreFieldResolverAdapter::resolve` forwarding
+        //    for both Ready (id=1) and Pending (id=2) items.
+        let schema_pass = SchemaBuilder::new()
+            .add_sdl(sdl)
+            .sync_resolver("Query", "items", make_items)
+            .detached_resolver_impl("Item", "label", make_hybrid("fw:"))
+            .build()
+            .unwrap();
+        let resp_pass = execute(
+            &schema_pass,
+            ExecutionRequest::new("{ items { id label } }")
+                .instrumentation(Arc::new(PassThroughItemLabelWrapper)),
+        )
+        .await;
+        assert!(resp_pass.errors.is_empty(), "{:?}", resp_pass.errors);
+        assert_eq!(
+            resp_pass.data.as_ref().unwrap().to_json_string(),
+            r#"{"items":[{"id":"1","label":"fw:hit:one"},{"id":"2","label":"fw:miss:2"}]}"#
+        );
+
+        // 2. `next.resolve_with_parent` takes the `resolve_detached_borrowed` fast path
+        //    on the replaced parent without falling back to `resolve`.
+        let detached_calls = Arc::new(AtomicUsize::new(0));
+        let schema_swap = SchemaBuilder::new()
+            .add_sdl(sdl)
+            .sync_resolver("Query", "items", make_items)
+            .resolver_impl(
+                "Item",
+                "label",
+                AssertDetachedBorrowedSpy {
+                    adapter: DetachedCoreFieldResolverAdapter(make_hybrid("sw:")),
+                    detached_calls: Arc::clone(&detached_calls),
+                },
+            )
+            .build()
+            .unwrap();
+        let resp_swap = execute(
+            &schema_swap,
+            ExecutionRequest::new("{ items { id label } }")
+                .instrumentation(Arc::new(ParentSwapItemLabelWrapper)),
+        )
+        .await;
+        assert!(resp_swap.errors.is_empty(), "{:?}", resp_swap.errors);
+        assert_eq!(
+            resp_swap.data.as_ref().unwrap().to_json_string(),
+            r#"{"items":[{"id":"1","label":"sw:hit:three"},{"id":"2","label":"sw:miss:20"}]}"#
+        );
+        assert_eq!(detached_calls.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn dropping_pending_detached_core_future_mid_await_drops_cleanly_and_stays_reusable() {
+        use std::pin::pin;
+        use std::task::{Context, Poll};
+
+        struct DropGuard(Arc<AtomicUsize>);
+        impl Drop for DropGuard {
+            fn drop(&mut self) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        struct SuspendableDetachedResolver {
+            prefix: String,
+            started: Arc<AtomicUsize>,
+            dropped: Arc<AtomicUsize>,
+        }
+
+        impl DetachedCoreFieldResolver for SuspendableDetachedResolver {
+            fn resolve_detached<'a>(&'a self, ctx: ResolveContext<'_>) -> ResolveFuture<'a> {
+                let suspend = ctx
+                    .arg_value("suspend")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                if !suspend {
+                    return ResolveFuture::pending_value(async move {
+                        tokio::task::yield_now().await;
+                        Ok(Value::String(format!("{}ok", self.prefix)))
+                    });
+                }
+                let started = Arc::clone(&self.started);
+                let dropped = Arc::clone(&self.dropped);
+                ResolveFuture::pending_value(async move {
+                    let _guard = DropGuard(dropped);
+                    started.fetch_add(1, Ordering::SeqCst);
+                    // Borrow `&self` across a never-completing `.await` point.
+                    std::future::pending::<()>().await;
+                    Ok(Value::String(format!("{}unreachable", self.prefix)))
+                })
+            }
+        }
+
+        let started = Arc::new(AtomicUsize::new(0));
+        let dropped = Arc::new(AtomicUsize::new(0));
+        let resolver = Arc::new(SuspendableDetachedResolver {
+            prefix: "cancel:".to_owned(),
+            started: Arc::clone(&started),
+            dropped: Arc::clone(&dropped),
+        });
+
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { run(suspend: Boolean!): String! }")
+            .detached_resolver_impl("Query", "run", Arc::clone(&resolver))
+            .build()
+            .unwrap();
+
+        {
+            let mut exec_fut = pin!(execute(
+                &schema,
+                ExecutionRequest::new("{ a: run(suspend: true) b: run(suspend: true) }"),
+            ));
+            let waker = std::task::Waker::noop();
+            let mut cx = Context::from_waker(waker);
+            assert!(matches!(exec_fut.as_mut().poll(&mut cx), Poll::Pending));
+            assert_eq!(started.load(Ordering::SeqCst), 2);
+            assert_eq!(dropped.load(Ordering::SeqCst), 0);
+        }
+
+        // Dropping the execution future mid-`.await` drops both suspended futures cleanly.
+        assert_eq!(dropped.load(Ordering::SeqCst), 2);
+
+        // The shared resolver remains completely usable for subsequent executions.
+        let resp = execute(&schema, ExecutionRequest::new("{ run(suspend: false) }")).await;
+        assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+        assert_eq!(
+            resp.data.as_ref().unwrap().to_json_string(),
+            r#"{"run":"cancel:ok"}"#
+        );
+    }
 }
 
 #[cfg(test)]
