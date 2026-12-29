@@ -8,7 +8,7 @@
 use std::collections::HashMap;
 use std::convert::Infallible;
 
-use artemis_code_first::{Interface, SimpleObject, Union, object};
+use artemis_code_first::{Interface, Schema, SimpleObject, Union, object};
 use artemis_dataloader::BatchLoader;
 use artemis_server::stream::{Stream, iter};
 
@@ -157,6 +157,72 @@ impl UsesBrokenDerives {
     fn i() -> BadInterface {
         unreachable!()
     }
+}
+
+// 7. Broken `#[object]` / `#[object(complex)]` / `#[object(extends)]` /
+//    `#[object(subscription)]` still emit fallback trait impls so referencing
+//    them in `Schema::builder()` or `#[derive(SimpleObject)] #[graphql(complex)]`
+//    adds zero cascading `E0277` errors. Dropped invalid earlier parameters also
+//    keep `#[graphql(...)]` diagnostics aligned with `Param::input_idx`.
+#[derive(SimpleObject)]
+#[graphql(complex)]
+struct ComplexWithBrokenImpl {
+    id: String,
+}
+
+#[object(complex)]
+impl ComplexWithBrokenImpl {
+    fn shifted(&self, bad: &String, #[data] #[graphql(default = 1)] db: &Db) -> i64 {
+        let _ = (bad, db);
+        1
+    }
+}
+
+struct BrokenQuery;
+
+#[object]
+impl BrokenQuery {
+    fn broken(bad: &String) -> i64 {
+        let _ = bad;
+        1
+    }
+}
+
+struct BrokenExt;
+
+#[object(extends, name = "Product")]
+impl BrokenExt {
+    fn broken(bad: &String) -> i64 {
+        let _ = bad;
+        1
+    }
+}
+
+struct BrokenSub;
+
+#[object(subscription)]
+impl BrokenSub {
+    fn broken(bad: &String) -> impl Stream<Item = i64> + Send + 'static {
+        let _ = bad;
+        iter(0..1)
+    }
+}
+
+// 8. `Interface` invalid `ty = "..."` reports only the type parse error
+//    (no spurious `` `field(...)` requires `ty = "..."` ``).
+#[derive(Interface)]
+#[graphql(field(name = "id", ty = "123 not a type"))]
+enum BadInterfaceTy {
+    Book(Product),
+}
+
+fn _use_broken_objects() {
+    let _ = Schema::builder()
+        .query(BrokenQuery)
+        .subscription(BrokenSub)
+        .extend_object(BrokenExt)
+        .register_type::<ComplexWithBrokenImpl>()
+        .build();
 }
 
 fn main() {}

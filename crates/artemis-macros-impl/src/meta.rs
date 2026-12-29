@@ -11,6 +11,93 @@ use crate::diag::Errors;
 use crate::emit::{self, CratePath};
 use crate::names::RenameRule;
 
+/// Explicit 3-state slot for a single-occurrence macro attribute whose value
+/// can fail validation (`Unset | Valid(T) | Invalid`).
+///
+/// Distinguishing `Invalid` from `Unset` prevents:
+/// - falling back to a crate/default source after an invalid explicit value
+///   (e.g., `#[graphql(schema = 123)]` falling back to `[package.metadata.artemis]`),
+/// - missing duplicate-key errors after an invalid first occurrence, and
+/// - emitting spurious "required attribute missing" errors after an invalid value.
+#[derive(Debug, Default)]
+pub(crate) enum AttrSlot<T> {
+    #[default]
+    Unset,
+    Valid(T),
+    Invalid,
+}
+
+/// Parsed outcome for one occurrence of a single-valued attribute.
+pub(crate) enum AttrEvent<T> {
+    Valid(T),
+    Invalid,
+}
+
+/// Outcome of applying an [`AttrEvent`] to an [`AttrSlot`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum AttrTransition {
+    /// First occurrence accepted (`Unset -> Valid`).
+    Accepted,
+    /// First occurrence failed validation (`Unset -> Invalid`).
+    Rejected,
+    /// Attribute was already specified (`Valid` or `Invalid`).
+    Duplicate,
+}
+
+impl<T> AttrSlot<T> {
+    /// Pure transition function over `(AttrSlot, AttrEvent)`.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) fn transition(self, event: AttrEvent<T>) -> (Self, AttrTransition) {
+        match self {
+            Self::Unset => match event {
+                AttrEvent::Valid(v) => (Self::Valid(v), AttrTransition::Accepted),
+                AttrEvent::Invalid => (Self::Invalid, AttrTransition::Rejected),
+            },
+            Self::Valid(prev) => match event {
+                AttrEvent::Valid(_) | AttrEvent::Invalid => {
+                    (Self::Valid(prev), AttrTransition::Duplicate)
+                }
+            },
+            Self::Invalid => match event {
+                AttrEvent::Valid(_) | AttrEvent::Invalid => {
+                    (Self::Invalid, AttrTransition::Duplicate)
+                }
+            },
+        }
+    }
+
+    /// Apply `event` to `self`, reporting `dup_msg` on `span` if the attribute
+    /// was already specified.
+    pub(crate) fn apply(
+        &mut self,
+        event: AttrEvent<T>,
+        span: Span,
+        dup_msg: &str,
+        errors: &mut Errors,
+    ) -> AttrTransition {
+        let prev = std::mem::take(self);
+        let (next, outcome) = prev.transition(event);
+        *self = next;
+        if matches!(outcome, AttrTransition::Duplicate) {
+            errors.at(span, dup_msg);
+        }
+        outcome
+    }
+
+    #[inline]
+    pub(crate) const fn is_unset(&self) -> bool {
+        matches!(self, Self::Unset)
+    }
+
+    #[inline]
+    pub(crate) fn take_valid(self) -> Option<T> {
+        match self {
+            Self::Valid(v) => Some(v),
+            Self::Unset | Self::Invalid => None,
+        }
+    }
+}
+
 /// Target module path for schema metadata types (`DirectiveMeta`, `ObjectMeta`,
 /// `GraphQLType`, `TypeRegistry`, etc.).
 #[derive(Clone, Copy)]
@@ -876,5 +963,61 @@ mod tests {
         assert!(res.is_err(), "duplicate deprecation must be rejected");
         assert!(dirs.has_deprecation());
         assert_eq!(dirs.items.len(), 1);
+    }
+
+    /// Exhaustively pins `AttrSlot::transition` against `spec/Expansion.tla`
+    /// Table 4 (`AttrSlotStep`, 3 states x 2 events = 6 rows, plus all 9
+    /// two-event sequences).
+    #[test]
+    fn attr_slot_transition_table_agrees_with_model() {
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum StateKind {
+            Unset,
+            Valid,
+            Invalid,
+        }
+        #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+        enum EventKind {
+            Valid,
+            Invalid,
+        }
+        let make_state = |k: StateKind| match k {
+            StateKind::Unset => AttrSlot::Unset,
+            StateKind::Valid => AttrSlot::Valid(1u8),
+            StateKind::Invalid => AttrSlot::Invalid,
+        };
+        let state_kind = |s: &AttrSlot<u8>| match s {
+            AttrSlot::Unset => StateKind::Unset,
+            AttrSlot::Valid(_) => StateKind::Valid,
+            AttrSlot::Invalid => StateKind::Invalid,
+        };
+        let make_event = |e: EventKind| match e {
+            EventKind::Valid => AttrEvent::Valid(2u8),
+            EventKind::Invalid => AttrEvent::Invalid,
+        };
+
+        let mut rows = 0usize;
+        for st in [StateKind::Unset, StateKind::Valid, StateKind::Invalid] {
+            for ev in [EventKind::Valid, EventKind::Invalid] {
+                let (next, outcome) = make_state(st).transition(make_event(ev));
+                let (want_state, want_outcome) = match (st, ev) {
+                    (StateKind::Unset, EventKind::Valid) => {
+                        (StateKind::Valid, AttrTransition::Accepted)
+                    }
+                    (StateKind::Unset, EventKind::Invalid) => {
+                        (StateKind::Invalid, AttrTransition::Rejected)
+                    }
+                    (StateKind::Valid, _) => (StateKind::Valid, AttrTransition::Duplicate),
+                    (StateKind::Invalid, _) => (StateKind::Invalid, AttrTransition::Duplicate),
+                };
+                assert_eq!(state_kind(&next), want_state, "({st:?}, {ev:?})");
+                assert_eq!(outcome, want_outcome, "({st:?}, {ev:?})");
+                if st == StateKind::Valid {
+                    assert_eq!(next.take_valid(), Some(1u8), "first valid value preserved");
+                }
+                rows += 1;
+            }
+        }
+        assert_eq!(rows, 6);
     }
 }

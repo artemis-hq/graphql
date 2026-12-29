@@ -8,16 +8,17 @@ use syn::spanned::Spanned;
 use syn::{Field, Ident, Item, ItemEnum, ItemStruct, LitStr, Type};
 
 use super::attrs::{
-    MemberVariant, Trait, check_dup, emit_abstract_into_value_body, for_each_graphql_attr,
-    parse_schema_attr, reject_generics, skip_meta_rest, wrong_item,
+    MemberVariant, SchemaAttrState, Trait, check_dup, emit_abstract_into_value_body,
+    for_each_graphql_attr, parse_schema_attr_into, reject_generics, skip_meta_rest, wrong_item,
 };
 use crate::diag::Errors;
 use crate::emit::{self, CratePath, lazy};
 use crate::meta::{
-    DirectiveMask, Directives, MetaPath, extract_doc_comment, ident_name, parse_rename_rule,
+    AttrEvent, AttrSlot, DirectiveMask, Directives, MetaPath, extract_doc_comment, ident_name,
+    parse_rename_rule,
 };
 use crate::names::{RenameRule, strip_raw_owned};
-use crate::sdl::{Loaded, SchemaSource};
+use crate::sdl::Loaded;
 
 // ---------------------------------------------------------------------------
 // Shared abstract-enum (`Union` / `Interface`) helpers
@@ -35,7 +36,7 @@ pub(super) const ABSTRACT_FALLBACK_TRAITS: &[Trait] = &[
 #[derive(Default)]
 pub(super) struct AbstractContainerAttrs {
     pub(super) name_override: Option<(String, Span)>,
-    pub(super) schema_source: Option<SchemaSource>,
+    pub(super) schema_source: SchemaAttrState,
     pub(super) crate_override: Option<Type>,
     pub(super) directives: Directives,
 }
@@ -100,15 +101,7 @@ pub(super) fn parse_abstract_container_attrs(
                 out.name_override = Some((s.value(), s.span()));
             }
         } else if meta.path.is_ident("schema") {
-            let parsed = parse_schema_attr(meta, errors);
-            if !check_dup(
-                out.schema_source.is_some(),
-                meta.path.span(),
-                "schema",
-                errors,
-            ) {
-                out.schema_source = parsed;
-            }
+            parse_schema_attr_into(&mut out.schema_source, meta, errors);
         } else if meta.path.is_ident("crate") {
             let ty: Type = meta.value()?.parse()?;
             if !check_dup(
@@ -239,8 +232,8 @@ pub(super) fn parse_struct_item(
 #[derive(Default)]
 pub(super) struct StructContainerAttrs {
     pub(super) name_override: Option<(String, Span)>,
-    pub(super) rename_all: Option<RenameRule>,
-    pub(super) schema_source: Option<SchemaSource>,
+    pub(super) rename_all: AttrSlot<RenameRule>,
+    pub(super) schema_source: SchemaAttrState,
     pub(super) crate_override: Option<Type>,
     pub(super) directives: Directives,
 }
@@ -266,26 +259,30 @@ impl StructContainerAttrs {
             }
             Ok(true)
         } else if meta.path.is_ident("rename_all") {
-            let s: LitStr = meta.value()?.parse()?;
-            if !check_dup(
-                self.rename_all.is_some(),
-                meta.path.span(),
-                "rename_all",
-                errors,
-            ) {
-                self.rename_all = parse_rename_rule(&s, errors);
+            if self.rename_all.is_unset() {
+                let s: LitStr = meta.value()?.parse()?;
+                let event = match parse_rename_rule(&s, errors) {
+                    Some(rule) => AttrEvent::Valid(rule),
+                    None => AttrEvent::Invalid,
+                };
+                self.rename_all.apply(
+                    event,
+                    meta.path.span(),
+                    "`rename_all` is given twice",
+                    errors,
+                );
+            } else {
+                skip_meta_rest(meta);
+                self.rename_all.apply(
+                    AttrEvent::Invalid,
+                    meta.path.span(),
+                    "`rename_all` is given twice",
+                    errors,
+                );
             }
             Ok(true)
         } else if meta.path.is_ident("schema") {
-            let parsed = parse_schema_attr(meta, errors);
-            if !check_dup(
-                self.schema_source.is_some(),
-                meta.path.span(),
-                "schema",
-                errors,
-            ) {
-                self.schema_source = parsed;
-            }
+            parse_schema_attr_into(&mut self.schema_source, meta, errors);
             Ok(true)
         } else if meta.path.is_ident("crate") {
             let ty: Type = meta.value()?.parse()?;
@@ -316,7 +313,10 @@ impl StructContainerAttrs {
     }
 
     pub(super) fn rename_rule(&self) -> RenameRule {
-        self.rename_all.unwrap_or(RenameRule::CamelCase)
+        match &self.rename_all {
+            AttrSlot::Valid(rule) => *rule,
+            AttrSlot::Unset | AttrSlot::Invalid => RenameRule::CamelCase,
+        }
     }
 }
 

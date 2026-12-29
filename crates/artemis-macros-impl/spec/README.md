@@ -65,8 +65,9 @@ lookups.
   real `parse`), and `func::tests::receiver_decision_table_agrees_with_the_model`
   (all 72 receiver rows through both `decide_receiver` and `func::parse`).
 - [`ObjectAttrs.tla`](ObjectAttrs.tla): `#[object]` container & method
-  attribute classification (`decide_container`, `decide_method`,
-  `prepare_method` in `src/code_first/object.rs`), 3-way `Receiver`
+  attribute classification (`ContainerMode`, `ModeFlag`, `decide_container`,
+  `decide_method`, `prepare_method`, and `ParamMetaTable` indexed by
+  `Param::input_idx` in `src/code_first/object.rs`), 3-way `Receiver`
   consistency (`needs_arc_this` vs `emit_closure_arg`), mutually exclusive
   `ArgDefault` (`default` vs `default_sdl` in `src/meta.rs`,
   `src/code_first/object.rs`, `src/derive/interface.rs`), `InputObject`
@@ -74,26 +75,33 @@ lookups.
   key-span tracking in `src/derive/input_object.rs`), and internal
   deprecation tracking in `Directives::add_rust_deprecated` + site-specific
   `DirectiveMask` (`OBJECT`, `SUBSCRIPTION`, `FIELD`, `INPUT_VALUE`, `UNION`,
-  `INTERFACE`). Rules: `desc` is never silently dropped on `complex`/`extends`
-  (`DescNotSilentlyDropped`), `#[object(subscription)]` rejects `implements`,
-  `#[entity]`, and federation entity directives (`SubscriptionRejectsEntity`,
-  `SubscriptionRejectsImplements`, `SubscriptionRejectsDisallowedDir`),
-  duplicate keys and invalid directives are rejected
-  (`NoDuplicateContainerKey`, `NoInvalidContainerDirective`), every helper
-  attribute is stripped on all paths (`AllHelpersStripped`), `local_errors`
-  are never dropped on `skip` (`LocalErrorsNotDropped`), `stream` on a
-  subscription is rejected rather than silently dropped
-  (`StreamNotSilentlyDropped`), `Arc::clone(&__artemis_this)` is never emitted
-  without a binding (`ArcCloneHasBinding`, `ComplexNeverSelfArc`,
-  `ComplexEntityNoSelf`, `ParentOnlyOnComplexField`), `default` and
-  `default_sdl` are mutually exclusive (`DefaultAndDefaultSdlMutuallyExclusive`,
+  `INTERFACE`). Rules: conflicting `#[object]` mode flags transition to
+  order-independent `ContainerMode::Conflict` without mode-specific secondary
+  errors (`ContainerModeOrderIndependent`), `desc` is never silently dropped
+  on `complex`/`extends` (`DescNotSilentlyDropped`), `#[object(subscription)]`
+  rejects `implements`, `#[entity]`, and federation entity directives
+  (`SubscriptionRejectsEntity`, `SubscriptionRejectsImplements`,
+  `SubscriptionRejectsDisallowedDir`), duplicate keys and invalid directives
+  are rejected (`NoDuplicateContainerKey`, `NoInvalidContainerDirective`),
+  every helper attribute is stripped on all paths (`AllHelpersStripped`),
+  `local_errors` are never dropped on `skip` (`LocalErrorsNotDropped`),
+  `stream` on a subscription is rejected rather than silently dropped
+  (`StreamNotSilentlyDropped`), `ParamMetaTable` indexes by `Param::input_idx`
+  so leading `&self` or dropped invalid parameters never shift or drop
+  parameter `#[graphql(...)]` diagnostics (`ParamMetaExactAttribution`),
+  `Arc::clone(&__artemis_this)` is never emitted without a binding
+  (`ArcCloneHasBinding`, `ComplexNeverSelfArc`, `ComplexEntityNoSelf`,
+  `ParentOnlyOnComplexField`), `default` and `default_sdl` are mutually
+  exclusive (`DefaultAndDefaultSdlMutuallyExclusive`,
   `InputDefaultMutuallyExclusive`), `InputObject` runtime and SDL defaults
   never diverge (`InputRuntimeAndSdlDefaultsAgree`), `skip` + `default`
   reports on the `default` key span (`InputSkipRejectsDefaultOnKeySpan`),
   and at most one `@deprecated` directive is added (`AtMostOneDeprecation`).
   Pinned by `derive::tests::input_object_field_default_table_agrees_with_model`
-  (32 rows) and `func::tests::receiver_decision_table_agrees_with_the_model`
-  (72 rows), alongside `code_first::object::tests`, `meta::tests`, and
+  (32 rows), `code_first::object::tests::container_mode_table_agrees_with_model`
+  (80 rows + flag commutativity), and
+  `func::tests::receiver_decision_table_agrees_with_the_model` (72 rows),
+  alongside `code_first::object::tests`, `meta::tests`, and
   `crates/artemis-code-first/tests/ui/implicit_states.rs`.
 - [`SchemaIndex.tla`](SchemaIndex.tla): root-operation resolution during
   `SchemaIndex` construction (`RootState`, `RootEvent`, `RootSlot`,
@@ -195,10 +203,21 @@ lookups.
   `DeriveInterfaceDuplicatesRejected`), `fallback()` `Box<Self>` parity
   (`DeriveFallbackMatchesBoxImpls`), and `#[graphql(unchecked)]` consistency
   across `SimpleObject`, `InputObject`, `Union`, and `Interface`
-  (`DeriveUncheckedDoesNotRequireGraphQLType`). Pinned by
+  (`DeriveUncheckedDoesNotRequireGraphQLType`). A fourth table, `attr_slot`,
+  models the 3-state `AttrSlot<T>` (`Unset | Valid(T) | Invalid`,
+  `src/meta.rs`) used by derive `schema = ...` (`SchemaAttrState`),
+  `rename_all = ...` (derives and `#[object]`), and `Interface` `field(...)` /
+  `arg(...)` `ty` / `name` / `desc` (plus `#[object]` method `ty`): invalid
+  explicit `schema` never falls back to `[package.metadata.artemis]`
+  (`AttrSlotInvalidNeverFallsBackToCrate`), duplicate keys after an invalid
+  first occurrence are always reported without overwriting
+  (`AttrSlotDuplicateAlwaysReported`, `AttrSlotInvalidNotOverwritten`), and
+  syntactically invalid `ty = "..."` never emits a spurious `requires ty`
+  error (`AttrSlotInterfaceInvalidTyNoSpuriousMissing`). Pinned by
+  `meta::tests::attr_slot_transition_table_agrees_with_model` (6 rows),
   `derive::tests::scalar_expansion_table_agrees_with_model` (32 rows),
   `derive::tests::interface_meta_recovery_table_agrees_with_model` (16 rows),
-  and the unit tests in `derive::tests`.
+  and the unit tests in `derive::tests` and `code_first::object::tests`.
 - [`InputFields.tla`](InputFields.tla): `check::input`, whether a Rust
   type can receive an argument or input field, against what reaches it at
   run time (after artemis-core's coercion fills SDL defaults). Unchanged;
@@ -237,9 +256,9 @@ be listed: each proves the model reaches that situation (all probes in
 each `.cfg` must appear). Any other name is a bug in the code or in the
 model; drop the `grep` to see its shortest counterexample. A temporal
 violation prints `Temporal property ... was violated`. Sizes: AttrArgs
-3,224 rows, Params 248,904, ObjectAttrs 3,129, SchemaIndex 14,454 states,
+3,224 rows, Params 248,904, ObjectAttrs 3,641, SchemaIndex 14,454 states,
 SchemaSource 6,611 states (3 edits), MacroSdlCache 42,635 states (2 workers,
-2 edits, 3 calls), Expansion 1,562, InputFields 16, EntityJoin 416; each runs
+2 edits, 3 calls), Expansion 1,590, InputFields 16, EntityJoin 416; each runs
 in seconds.
 
 ## Rerun when

@@ -26,8 +26,8 @@ use crate::forms::{
 use crate::func::{self, Func, Gen, Output, ReceiverMode, Role, Site, StrippedHelper};
 use crate::item::{EntityMode, RawImplFn, RawImplItem, RawItemImpl, emit_declared_entity_chain};
 use crate::meta::{
-    ArgDefault, DirectiveMask, Directives, emit_opt_desc, extract_doc_comment, parse_rename_rule,
-    push_syn_err,
+    ArgDefault, AttrEvent, AttrSlot, DirectiveMask, Directives, emit_opt_desc, extract_doc_comment,
+    parse_rename_rule, push_syn_err,
 };
 use crate::names::{RenameRule, strip_raw_owned};
 use crate::types::{last_path_segment, unwrap_first_arg, unwrap_named};
@@ -42,13 +42,77 @@ pub(crate) enum ObjectMode {
     Subscription,
 }
 
+/// An explicit mode flag on `#[object(...)]` (`complex`, `extends`, or
+/// `subscription`).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ModeFlag {
+    Complex,
+    Extends,
+    Subscription,
+}
+
+impl ModeFlag {
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) const fn into_object_mode(self) -> ObjectMode {
+        match self {
+            Self::Complex => ObjectMode::Complex,
+            Self::Extends => ObjectMode::Extends,
+            Self::Subscription => ObjectMode::Subscription,
+        }
+    }
+}
+
+/// Explicit state machine for `#[object(...)]` container mode selection
+/// (`spec/ObjectAttrs.tla`).
+///
+/// Replaces `(mode: ObjectMode, mode_count: usize)` so conflicting flags
+/// transition to a single order-independent `Conflict` state rather than
+/// letting the last flag overwrite `mode`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub(crate) enum ContainerMode {
+    #[default]
+    Default,
+    Single(ModeFlag),
+    Conflict,
+}
+
+impl ContainerMode {
+    /// Pure transition function over `(ContainerMode, ModeFlag)`
+    /// (`spec/ObjectAttrs.tla`).
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) const fn apply(self, flag: ModeFlag) -> Self {
+        match self {
+            Self::Default => match flag {
+                ModeFlag::Complex => Self::Single(ModeFlag::Complex),
+                ModeFlag::Extends => Self::Single(ModeFlag::Extends),
+                ModeFlag::Subscription => Self::Single(ModeFlag::Subscription),
+            },
+            Self::Single(_) => match flag {
+                ModeFlag::Complex | ModeFlag::Extends | ModeFlag::Subscription => Self::Conflict,
+            },
+            Self::Conflict => match flag {
+                ModeFlag::Complex | ModeFlag::Extends | ModeFlag::Subscription => Self::Conflict,
+            },
+        }
+    }
+
+    /// Resolve an unambiguous mode (`Default` or `Single`), or `None` on `Conflict`.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) const fn resolve(self) -> Option<ObjectMode> {
+        match self {
+            Self::Default => Some(ObjectMode::Object),
+            Self::Single(flag) => Some(flag.into_object_mode()),
+            Self::Conflict => None,
+        }
+    }
+}
+
 /// Abstract inputs to the `#[object]` container validation table
 /// (`spec/ObjectAttrs.tla`).
 #[allow(clippy::struct_excessive_bools)]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) struct ContainerSummary {
-    pub(crate) mode: ObjectMode,
-    pub(crate) mode_count: usize,
+    pub(crate) mode: ContainerMode,
     pub(crate) has_desc: bool,
     pub(crate) has_implements: bool,
     pub(crate) has_item_entity: bool,
@@ -67,15 +131,39 @@ pub(crate) struct ContainerErrors {
 }
 
 /// Pure decision function for `#[object]` container rules (`spec/ObjectAttrs.tla`).
+#[deny(clippy::wildcard_enum_match_arm)]
 pub(crate) const fn decide_container(s: ContainerSummary) -> ContainerErrors {
-    let is_sub = matches!(s.mode, ObjectMode::Subscription);
-    let is_augment = matches!(s.mode, ObjectMode::Complex | ObjectMode::Extends);
-    ContainerErrors {
-        multiple_modes: s.mode_count > 1,
-        desc_on_augment: s.has_desc && is_augment,
-        implements_on_subscription: s.has_implements && is_sub,
-        entity_on_subscription: s.has_item_entity && is_sub,
-        directive_on_subscription: s.has_sub_disallowed_directive && is_sub,
+    match s.mode {
+        ContainerMode::Default => ContainerErrors {
+            multiple_modes: false,
+            desc_on_augment: false,
+            implements_on_subscription: false,
+            entity_on_subscription: false,
+            directive_on_subscription: false,
+        },
+        ContainerMode::Single(flag) => match flag {
+            ModeFlag::Complex | ModeFlag::Extends => ContainerErrors {
+                multiple_modes: false,
+                desc_on_augment: s.has_desc,
+                implements_on_subscription: false,
+                entity_on_subscription: false,
+                directive_on_subscription: false,
+            },
+            ModeFlag::Subscription => ContainerErrors {
+                multiple_modes: false,
+                desc_on_augment: false,
+                implements_on_subscription: s.has_implements,
+                entity_on_subscription: s.has_item_entity,
+                directive_on_subscription: s.has_sub_disallowed_directive,
+            },
+        },
+        ContainerMode::Conflict => ContainerErrors {
+            multiple_modes: true,
+            desc_on_augment: false,
+            implements_on_subscription: false,
+            entity_on_subscription: false,
+            directive_on_subscription: false,
+        },
     }
 }
 
@@ -174,13 +262,24 @@ struct ParamMeta {
     directives: Directives,
 }
 
+/// Parameter metadata table indexed by `sig.inputs` position (`Param::input_idx`),
+/// so dropped invalid parameters or leading `&self` receivers can never shift
+/// `#[graphql(...)]` metadata onto the wrong parameter.
+struct ParamMetaTable(Vec<Option<ParamMeta>>);
+
+impl ParamMetaTable {
+    fn get(&self, param: &func::Param<'_>) -> Option<&ParamMeta> {
+        self.0.get(param.input_idx).and_then(Option::as_ref)
+    }
+}
+
 struct FieldEntry<'a> {
     gql_name: String,
     desc: Option<String>,
     directives: Directives,
     site: Site,
     func: Func<'a>,
-    param_metas: Vec<ParamMeta>,
+    param_metas: ParamMetaTable,
     ty_override: Option<Box<Type>>,
 }
 
@@ -202,8 +301,8 @@ enum PreparedMethod {
         desc: Option<String>,
         directives: Directives,
         site: Site,
-        param_metas: Vec<ParamMeta>,
-        ty_override: Option<Box<Type>>,
+        param_metas: ParamMetaTable,
+        ty_override: AttrSlot<Box<Type>>,
         helpers: Vec<StrippedHelper>,
     },
 }
@@ -225,17 +324,16 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
     }
 
     let mut name_override: Option<String> = None;
-    let mut mode = ObjectMode::Object;
-    let mut mode_count = 0usize;
-    let mut rename_fields: Option<RenameRule> = None;
+    let mut container_mode = ContainerMode::Default;
+    let mut rename_fields: AttrSlot<RenameRule> = AttrSlot::Unset;
     let mut cf = CfCrate::default_path();
-    let mut has_crate = false;
     let mut server_override: Option<Type> = None;
     let mut directives = Directives::default();
     let mut sub_disallowed_dir_span: Option<Span> = None;
     let mut implements: Vec<LitStr> = Vec::new();
     let mut desc_override: Option<(String, Span)> = None;
 
+    let mut attr_parsed_ok = true;
     if !attr.is_empty() {
         let parser = syn::meta::parser(|meta| {
             if meta.path.is_ident("name") {
@@ -262,13 +360,24 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                 Ok(())
             } else if meta.path.is_ident("rename_all") {
                 let s: LitStr = meta.value()?.parse()?;
-                if rename_fields.is_some() {
-                    errors.at(
+                if rename_fields.is_unset() {
+                    let event = match parse_rename_rule(&s, &mut errors) {
+                        Some(r) => AttrEvent::Valid(r),
+                        None => AttrEvent::Invalid,
+                    };
+                    rename_fields.apply(
+                        event,
                         meta.path.span(),
                         "`rename_all` cannot be specified more than once",
+                        &mut errors,
                     );
-                } else if let Some(r) = parse_rename_rule(&s, &mut errors) {
-                    rename_fields = Some(r);
+                } else {
+                    rename_fields.apply(
+                        AttrEvent::Invalid,
+                        meta.path.span(),
+                        "`rename_all` cannot be specified more than once",
+                        &mut errors,
+                    );
                 }
                 Ok(())
             } else if meta.path.is_ident("rename_fields") || meta.path.is_ident("rename_items") {
@@ -278,16 +387,13 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                     .map_or_else(String::new, ToString::to_string);
                 Err(meta.error(format!("use `rename_all` instead of `{bad}`")))
             } else if meta.path.is_ident("complex") {
-                mode = ObjectMode::Complex;
-                mode_count += 1;
+                container_mode = container_mode.apply(ModeFlag::Complex);
                 Ok(())
             } else if meta.path.is_ident("extends") {
-                mode = ObjectMode::Extends;
-                mode_count += 1;
+                container_mode = container_mode.apply(ModeFlag::Extends);
                 Ok(())
             } else if meta.path.is_ident("subscription") {
-                mode = ObjectMode::Subscription;
-                mode_count += 1;
+                container_mode = container_mode.apply(ModeFlag::Subscription);
                 Ok(())
             } else if meta.path.is_ident("implements") {
                 let s: LitStr = meta.value()?.parse()?;
@@ -295,13 +401,12 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                 Ok(())
             } else if meta.path.is_ident("crate") {
                 let ty = parse_crate_type(&meta)?;
-                if has_crate {
+                if cf.is_custom() {
                     errors.at(
                         meta.path.span(),
                         "`crate` cannot be specified more than once",
                     );
                 } else {
-                    has_crate = true;
                     cf.set(ty);
                 }
                 Ok(())
@@ -328,24 +433,38 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
             }
         });
         if let Err(e) = syn::parse::Parser::parse2(parser, attr) {
+            attr_parsed_ok = false;
             push_syn_err(&mut errors, e);
         }
     }
 
-    let rename_fields = rename_fields.unwrap_or(RenameRule::CamelCase);
+    let rename_fields = rename_fields.take_valid().unwrap_or(RenameRule::CamelCase);
 
-    let gql_name = if let Some(seg) = last_path_segment(&item.self_ty) {
-        name_override.unwrap_or_else(|| strip_raw_owned(seg.ident.to_string()))
+    let (gql_name, has_named_self_ty) = if let Some(seg) = last_path_segment(&item.self_ty) {
+        (
+            name_override.unwrap_or_else(|| strip_raw_owned(seg.ident.to_string())),
+            true,
+        )
     } else {
         errors.spanned(
             &item.self_ty,
             "`#[object]` requires a named type (or pass `name = \"...\"`)",
         );
-        name_override.unwrap_or_default()
+        (name_override.unwrap_or_default(), false)
+    };
+
+    let fallback_mode = if attr_parsed_ok && has_named_self_ty {
+        container_mode.resolve()
+    } else {
+        None
     };
 
     // Collect and strip impl-level `#[entity(...)]` attributes (e.g.
     // `#[entity(key = "sku", loader = ProductLoader)]` or `#[entity(from_representation)]`).
+    let is_subscription_container = matches!(
+        container_mode,
+        ContainerMode::Single(ModeFlag::Subscription)
+    );
     let mut item_entities: Vec<EntityMode> = Vec::new();
     let mut first_item_entity_span: Option<Span> = None;
     if !item.attrs.is_empty() {
@@ -354,7 +473,7 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
             if item.attrs[i].path().is_ident("entity") {
                 let entity_attr = item.attrs.remove(i);
                 first_item_entity_span.get_or_insert_with(|| entity_attr.span());
-                if mode != ObjectMode::Subscription
+                if !is_subscription_container
                     && let Some(ent) = parse_item_entity_attr(&entity_attr, &gql_name, &mut errors)
                 {
                     if item_entities.is_empty() {
@@ -369,7 +488,7 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
             } else if item.attrs[i].path().is_ident("entity_key") {
                 let attr = item.attrs.remove(i);
                 first_item_entity_span.get_or_insert_with(|| attr.span());
-                if mode != ObjectMode::Subscription {
+                if !is_subscription_container {
                     errors.spanned(
                         &attr,
                         "`#[entity_key]` goes on a method that computes a loader key; for a direct \
@@ -384,8 +503,7 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
     }
 
     let container_errs = decide_container(ContainerSummary {
-        mode,
-        mode_count,
+        mode: container_mode,
         has_desc: desc_override.is_some(),
         has_implements: !implements.is_empty(),
         has_item_entity: first_item_entity_span.is_some(),
@@ -435,7 +553,10 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
         .map(|(s, _)| s)
         .or_else(|| extract_doc_comment(&item.attrs));
 
-    let receiver_mode = if mode == ObjectMode::Complex {
+    // When container flags conflict, use `ObjectMode::Object` so method-level
+    // validation is order-independent and emits no mode-specific secondary errors.
+    let effective_mode = container_mode.resolve().unwrap_or(ObjectMode::Object);
+    let receiver_mode = if effective_mode == ObjectMode::Complex {
         ReceiverMode::Parent
     } else {
         ReceiverMode::SelfArc
@@ -450,7 +571,7 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
         if let Some(prep) = prepare_method(
             item_idx,
             method,
-            mode,
+            effective_mode,
             rename_fields,
             &gql_name,
             receiver_mode,
@@ -572,7 +693,7 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                         );
                     }
                     Site::Resolver => {
-                        if ty_override.is_none() {
+                        if ty_override.is_unset() {
                             match parsed.output {
                                 Output::Unit => {
                                     errors.at(
@@ -604,9 +725,9 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                     }
                     _ => {}
                 }
-                for (param_idx, p) in parsed.params.iter().enumerate() {
+                for p in &parsed.params {
                     if !matches!(p.role, Role::Input { .. })
-                        && let Some(span) = param_metas.get(param_idx).and_then(|m| m.attr_span)
+                        && let Some(span) = param_metas.get(p).and_then(|m| m.attr_span)
                     {
                         errors.at(
                             span,
@@ -621,7 +742,7 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
                     site,
                     func: parsed,
                     param_metas,
-                    ty_override,
+                    ty_override: ty_override.take_valid(),
                 });
             }
         }
@@ -629,11 +750,19 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
 
     if !errors.is_empty() {
         let errs = lazy(|out| errors.emit(out));
+        let fallback = fallback_mode
+            .map(|resolved_mode| emit_object_fallback(resolved_mode, &cf, &item))
+            .unwrap_or_default();
         return quote! {
             #item
+            #fallback
             #errs
         };
     }
+
+    let mode = container_mode
+        .resolve()
+        .expect("conflicting modes already reported an error");
 
     let self_ty = &item.self_ty;
     let (impl_generics, _, where_clause) = item.generics.split_for_impl();
@@ -851,6 +980,73 @@ pub(super) fn expand(attr: TokenStream, input: TokenStream) -> TokenStream {
     quote! {
         #item
         #trait_impls
+    }
+}
+
+/// Placeholder trait impls emitted alongside compile errors so downstream
+/// `Schema::build(...)` or `#[derive(SimpleObject)] #[graphql(complex)]`
+/// call sites do not add cascading `E0277` errors (`spec/Expansion.tla`,
+/// `ObjectMethodOutcome::implEmitted`).
+#[deny(clippy::wildcard_enum_match_arm)]
+fn emit_object_fallback(mode: ObjectMode, cf: &CfCrate, item: &RawItemImpl) -> TokenStream {
+    let self_ty = &item.self_ty;
+    let (impl_generics, _, where_clause) = item.generics.split_for_impl();
+    match mode {
+        ObjectMode::Object => quote! {
+            #[automatically_derived]
+            impl #impl_generics #cf::GraphQLType for #self_ty #where_clause {
+                fn type_name() -> ::std::borrow::Cow<'static, str> {
+                    ::core::unreachable!()
+                }
+                fn register(_: &mut #cf::TypeRegistry) {
+                    ::core::unreachable!()
+                }
+            }
+
+            #[automatically_derived]
+            impl #impl_generics #cf::ObjectType for #self_ty #where_clause {
+                fn register_resolvers(self, _: &mut #cf::TypeRegistry) {
+                    ::core::unreachable!()
+                }
+            }
+        },
+        ObjectMode::Complex => quote! {
+            #[automatically_derived]
+            impl #impl_generics #cf::ComplexObject for #self_ty #where_clause {
+                fn register_complex(_: &mut #cf::TypeRegistry) {
+                    ::core::unreachable!()
+                }
+            }
+        },
+        ObjectMode::Extends => quote! {
+            #[automatically_derived]
+            impl #impl_generics #cf::ObjectExtension for #self_ty #where_clause {
+                fn target_type_name() -> ::std::borrow::Cow<'static, str> {
+                    ::core::unreachable!()
+                }
+                fn register_extension(self, _: &mut #cf::TypeRegistry) {
+                    ::core::unreachable!()
+                }
+            }
+        },
+        ObjectMode::Subscription => quote! {
+            #[automatically_derived]
+            impl #impl_generics #cf::GraphQLType for #self_ty #where_clause {
+                fn type_name() -> ::std::borrow::Cow<'static, str> {
+                    ::core::unreachable!()
+                }
+                fn register(_: &mut #cf::TypeRegistry) {
+                    ::core::unreachable!()
+                }
+            }
+
+            #[automatically_derived]
+            impl #impl_generics #cf::SubscriptionType for #self_ty #where_clause {
+                fn register_subscription(self, _: &mut #cf::TypeRegistry) {
+                    ::core::unreachable!()
+                }
+            }
+        },
     }
 }
 
@@ -1087,25 +1283,22 @@ fn prepare_method(
     // 2. Parse all `#[graphql(...)]` options, collecting every error (never
     //    dropped even if `skip` is present).
     let mut name_override: Option<String> = None;
-    let mut is_skip = false;
     let mut skip_span: Option<Span> = None;
-    let mut is_stream = false;
     let mut stream_span: Option<Span> = None;
     let mut desc_override: Option<String> = None;
-    let mut ty_override: Option<Box<Type>> = None;
+    let mut ty_override: AttrSlot<Box<Type>> = AttrSlot::Unset;
     let mut directives = Directives::default();
     let mut other_opt_span: Option<Span> = None;
 
     for attr in &graphql_attrs {
         if let Err(e) = attr.parse_nested_meta(|meta| {
             if meta.path.is_ident("skip") {
-                if is_skip {
+                if skip_span.is_some() {
                     errors.at(
                         meta.path.span(),
                         "`skip` cannot be specified more than once",
                     );
                 } else {
-                    is_skip = true;
                     skip_span = Some(meta.path.span());
                 }
                 Ok(())
@@ -1134,23 +1327,39 @@ fn prepare_method(
                 }
                 Ok(())
             } else if meta.path.is_ident("stream") {
-                if is_stream {
+                if stream_span.is_some() {
                     errors.at(
                         meta.path.span(),
                         "`stream` cannot be specified more than once",
                     );
                 } else {
-                    is_stream = true;
                     stream_span = Some(meta.path.span());
                 }
                 Ok(())
             } else if meta.path.is_ident("ty") {
                 let s: LitStr = meta.value()?.parse()?;
                 other_opt_span.get_or_insert_with(|| meta.path.span());
-                if ty_override.is_some() {
-                    errors.at(meta.path.span(), "`ty` cannot be specified more than once");
+                if ty_override.is_unset() {
+                    let event = match s.parse::<Type>() {
+                        Ok(ty) => AttrEvent::Valid(Box::new(ty)),
+                        Err(e) => {
+                            push_syn_err(errors, e);
+                            AttrEvent::Invalid
+                        }
+                    };
+                    ty_override.apply(
+                        event,
+                        meta.path.span(),
+                        "`ty` cannot be specified more than once",
+                        errors,
+                    );
                 } else {
-                    ty_override = Some(Box::new(s.parse()?));
+                    ty_override.apply(
+                        AttrEvent::Invalid,
+                        meta.path.span(),
+                        "`ty` cannot be specified more than once",
+                        errors,
+                    );
                 }
                 Ok(())
             } else if directives.try_parse_meta_masked(&meta, DirectiveMask::FIELD)? {
@@ -1167,14 +1376,14 @@ fn prepare_method(
     // 3. Classify the method through the single explicit decision function.
     let has_other_graphql_opts = name_override.is_some()
         || desc_override.is_some()
-        || ty_override.is_some()
+        || !ty_override.is_unset()
         || !directives.items.is_empty();
     let cls = decide_method(MethodSummary {
         object_mode: mode,
         entity_count: entity_attrs.len(),
         has_subscription_attr: !sub_attrs.is_empty(),
-        has_skip: is_skip,
-        has_stream: is_stream,
+        has_skip: skip_span.is_some(),
+        has_stream: stream_span.is_some(),
         has_other_graphql_opts,
     });
 
@@ -1291,9 +1500,12 @@ fn prepare_method(
             method.add_allow_lint = true;
 
             // Extract and strip `#[graphql(...)]` from method parameters before `func::parse`.
+            // Indexed by `sig.inputs` position (`Param::input_idx`) so `FnArg::Receiver`
+            // and parameters dropped by `func::parse` never shift lookups.
             let mut param_metas = Vec::with_capacity(method.sig.inputs.len());
             for input in &mut method.sig.inputs {
                 let FnArg::Typed(pt) = input else {
+                    param_metas.push(None);
                     continue;
                 };
                 let mut pm = ParamMeta::default();
@@ -1336,7 +1548,7 @@ fn prepare_method(
                     pm.directives.add_rust_deprecated(&pt.attrs);
                     strip_attr_in_place(&mut pt.attrs, "graphql");
                 }
-                param_metas.push(pm);
+                param_metas.push(Some(pm));
             }
 
             let helpers = func::strip_helpers(&mut method.sig, errors);
@@ -1347,7 +1559,7 @@ fn prepare_method(
                 desc,
                 directives,
                 site,
-                param_metas,
+                param_metas: ParamMetaTable(param_metas),
                 ty_override,
                 helpers,
             })
@@ -1539,11 +1751,11 @@ fn emit_field_meta(f: &FieldEntry<'_>, cf: &CfCrate, server: CratePath<'_>, out:
         emit_field_output_type_ref(f, cf, server, a);
     });
     emit_opt_desc(f.desc.as_deref(), out);
-    for (param_meta_idx, p) in f.func.params.iter().enumerate() {
+    for p in &f.func.params {
         let Role::Input { name: arg_name, .. } = &p.role else {
             continue;
         };
-        let p_meta = f.param_metas.get(param_meta_idx);
+        let p_meta = f.param_metas.get(p);
         emit::punct(out, '.', Spacing::Alone, cs);
         emit::ident(out, "arg", cs);
         emit::group(out, Delimiter::Parenthesis, cs, |a| {
@@ -1736,5 +1948,317 @@ mod tests {
         });
         assert_eq!(got.kind, MethodKind::Entity);
         assert!(got.entity_with_subscription_attr);
+    }
+
+    fn collect_compile_errors(ts: TokenStream) -> Vec<String> {
+        use proc_macro2::TokenTree;
+        let tokens: Vec<TokenTree> = ts.into_iter().collect();
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < tokens.len() {
+            if let TokenTree::Ident(id) = &tokens[i]
+                && id == "compile_error"
+                && matches!(tokens.get(i + 1), Some(TokenTree::Punct(p)) if p.as_char() == '!')
+                && let Some(TokenTree::Group(g)) = tokens.get(i + 2)
+            {
+                let msg = g
+                    .stream()
+                    .into_iter()
+                    .find_map(|tt| match tt {
+                        TokenTree::Literal(lit) => syn::parse_str::<syn::LitStr>(&lit.to_string())
+                            .ok()
+                            .map(|s| s.value()),
+                        _ => None,
+                    })
+                    .unwrap_or_default();
+                out.push(msg);
+                i += 3;
+                continue;
+            }
+            if let TokenTree::Group(g) = &tokens[i] {
+                out.extend(collect_compile_errors(g.stream()));
+            }
+            i += 1;
+        }
+        out
+    }
+
+    #[test]
+    fn param_metas_index_shift_does_not_drop_or_misattribute_graphql_attr() {
+        // Case A: earlier invalid param dropped by `func::parse` must not drop
+        // `#[graphql(...)]` diagnostic on a subsequent non-input param.
+        let out_a = expand(
+            quote!(),
+            quote! {
+                impl Query {
+                    fn broken(bad: &String, #[data] #[graphql(default = 1)] db: &Db) -> i64 {
+                        let _ = (bad, db);
+                        1
+                    }
+                }
+            },
+        );
+        let errs_a = collect_compile_errors(out_a);
+        assert!(
+            errs_a
+                .iter()
+                .any(|m| m.contains("only applies to GraphQL arguments")),
+            "dropped earlier param must not suppress non-input `#[graphql]` error, got: {errs_a:?}"
+        );
+
+        // Case B: earlier invalid input param WITH `#[graphql(default = 1)]`
+        // followed by a clean `#[data]` param must NOT misattribute a non-input
+        // `#[graphql]` error onto the input param.
+        let out_b = expand(
+            quote!(),
+            quote! {
+                impl Query {
+                    fn broken(#[graphql(default = 1)] bad: &String, #[data] db: &Db) -> i64 {
+                        let _ = (bad, db);
+                        1
+                    }
+                }
+            },
+        );
+        let errs_b = collect_compile_errors(out_b);
+        assert!(
+            !errs_b
+                .iter()
+                .any(|m| m.contains("only applies to GraphQL arguments")),
+            "dropped input param's `#[graphql]` must not be misattributed to later `#[data]`, got: {errs_b:?}"
+        );
+
+        // Case C: with `&self` receiver before a dropped param and a `#[data]`
+        // param carrying `#[graphql(...)]`.
+        let out_c = expand(
+            quote!(),
+            quote! {
+                impl Query {
+                    fn broken(&self, bad: &String, #[data] #[graphql(default = 1)] db: &Db) -> i64 {
+                        let _ = (bad, db);
+                        1
+                    }
+                }
+            },
+        );
+        let errs_c = collect_compile_errors(out_c);
+        assert!(
+            errs_c
+                .iter()
+                .any(|m| m.contains("only applies to GraphQL arguments")),
+            "receiver + dropped param must not suppress non-input `#[graphql]` error, got: {errs_c:?}"
+        );
+    }
+
+    #[test]
+    fn conflicting_object_modes_are_order_independent() {
+        let item = quote! {
+            #[entity(from_representation)]
+            impl Mixed {
+                fn ping(&self) -> i64 {
+                    1
+                }
+            }
+        };
+        let errs_a = collect_compile_errors(expand(
+            quote!(
+                complex,
+                subscription,
+                implements = "Node",
+                desc = "d",
+                key = "id"
+            ),
+            item.clone(),
+        ));
+        let errs_b = collect_compile_errors(expand(
+            quote!(
+                subscription,
+                complex,
+                implements = "Node",
+                desc = "d",
+                key = "id"
+            ),
+            item,
+        ));
+        assert_eq!(
+            errs_a, errs_b,
+            "conflicting #[object] modes must produce identical diagnostics regardless of flag order"
+        );
+        assert!(
+            errs_a
+                .iter()
+                .any(|m| m
+                    .contains("accepts at most one of `complex`, `extends`, or `subscription`")),
+            "expected multiple-modes error, got: {errs_a:?}"
+        );
+    }
+
+    #[test]
+    fn object_rename_all_invalid_followed_by_valid_reports_duplicate() {
+        let errs = collect_compile_errors(expand(
+            quote!(rename_all = "bogus", rename_all = "snake_case"),
+            quote! {
+                impl Query {
+                    fn my_field() -> i64 {
+                        1
+                    }
+                }
+            },
+        ));
+        assert!(
+            errs.iter().any(|m| m.contains("unknown rename rule")),
+            "expected invalid rename_all error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|m| m.contains("`rename_all` cannot be specified more than once")),
+            "expected duplicate rename_all error after invalid first `rename_all`, got: {errs:?}"
+        );
+    }
+
+    #[test]
+    fn object_method_error_emits_fallback_trait_impls() {
+        let bad_impl = quote! {
+            impl Query {
+                fn bad(x: &String) -> i64 {
+                    let _ = x;
+                    1
+                }
+            }
+        };
+
+        let obj = expand(quote!(), bad_impl.clone()).to_string();
+        assert!(
+            obj.contains("GraphQLType for Query") && obj.contains("ObjectType for Query"),
+            "#[object] error must emit fallback GraphQLType + ObjectType impls, got:\n{obj}"
+        );
+
+        let complex = expand(quote!(complex), bad_impl.clone()).to_string();
+        assert!(
+            complex.contains("ComplexObject for Query"),
+            "#[object(complex)] error must emit fallback ComplexObject impl, got:\n{complex}"
+        );
+
+        let extends = expand(quote!(extends), bad_impl.clone()).to_string();
+        assert!(
+            extends.contains("ObjectExtension for Query"),
+            "#[object(extends)] error must emit fallback ObjectExtension impl, got:\n{extends}"
+        );
+
+        let sub = expand(quote!(subscription), bad_impl).to_string();
+        assert!(
+            sub.contains("GraphQLType for Query") && sub.contains("SubscriptionType for Query"),
+            "#[object(subscription)] error must emit fallback GraphQLType + SubscriptionType impls, got:\n{sub}"
+        );
+    }
+
+    /// Exhaustively pins `ContainerMode::apply` + `decide_container` against
+    /// `spec/ObjectAttrs.tla` Table 1 (all flag pairs for commutativity + all
+    /// 5 `ContainerMode` variants x 16 boolean flag combinations = 80 rows).
+    #[test]
+    fn container_mode_table_agrees_with_model() {
+        const FLAGS: [ModeFlag; 3] = [ModeFlag::Complex, ModeFlag::Extends, ModeFlag::Subscription];
+        for f1 in FLAGS {
+            assert_eq!(ContainerMode::Default.apply(f1), ContainerMode::Single(f1));
+            for f2 in FLAGS {
+                let fwd = ContainerMode::Default.apply(f1).apply(f2);
+                let rev = ContainerMode::Default.apply(f2).apply(f1);
+                assert_eq!(fwd, ContainerMode::Conflict, "({f1:?}, {f2:?})");
+                assert_eq!(fwd, rev, "mode transition must be commutative");
+                for f3 in FLAGS {
+                    assert_eq!(fwd.apply(f3), ContainerMode::Conflict);
+                }
+            }
+        }
+
+        let modes = [
+            ContainerMode::Default,
+            ContainerMode::Single(ModeFlag::Complex),
+            ContainerMode::Single(ModeFlag::Extends),
+            ContainerMode::Single(ModeFlag::Subscription),
+            ContainerMode::Conflict,
+        ];
+        let mut rows = 0usize;
+        for mode in modes {
+            for has_desc in [false, true] {
+                for has_implements in [false, true] {
+                    for has_item_entity in [false, true] {
+                        for has_sub_disallowed_directive in [false, true] {
+                            let got = decide_container(ContainerSummary {
+                                mode,
+                                has_desc,
+                                has_implements,
+                                has_item_entity,
+                                has_sub_disallowed_directive,
+                            });
+                            let want = ContainerErrors {
+                                multiple_modes: matches!(mode, ContainerMode::Conflict),
+                                desc_on_augment: has_desc
+                                    && matches!(
+                                        mode,
+                                        ContainerMode::Single(
+                                            ModeFlag::Complex | ModeFlag::Extends
+                                        )
+                                    ),
+                                implements_on_subscription: has_implements
+                                    && matches!(
+                                        mode,
+                                        ContainerMode::Single(ModeFlag::Subscription)
+                                    ),
+                                entity_on_subscription: has_item_entity
+                                    && matches!(
+                                        mode,
+                                        ContainerMode::Single(ModeFlag::Subscription)
+                                    ),
+                                directive_on_subscription: has_sub_disallowed_directive
+                                    && matches!(
+                                        mode,
+                                        ContainerMode::Single(ModeFlag::Subscription)
+                                    ),
+                            };
+                            assert_eq!(got, want);
+                            rows += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(rows, 80);
+    }
+
+    #[test]
+    fn object_method_invalid_ty_does_not_emit_spurious_unit_return_error() {
+        let errs = collect_compile_errors(expand(
+            quote!(),
+            quote! {
+                impl Query {
+                    #[graphql(ty = "123 not a type")]
+                    fn f() {}
+                }
+            },
+        ));
+        assert!(!errs.is_empty(), "expected type parse error");
+        assert!(
+            !errs
+                .iter()
+                .any(|m| m.contains("must declare a return type")),
+            "invalid `ty` must not emit spurious unit-return error, got: {errs:?}"
+        );
+
+        let dup_errs = collect_compile_errors(expand(
+            quote!(),
+            quote! {
+                impl Query {
+                    #[graphql(ty = "123 not a type", ty = "i64")]
+                    fn f() {}
+                }
+            },
+        ));
+        assert!(
+            dup_errs
+                .iter()
+                .any(|m| m.contains("`ty` cannot be specified more than once")),
+            "expected duplicate `ty` after invalid first `ty`, got: {dup_errs:?}"
+        );
     }
 }

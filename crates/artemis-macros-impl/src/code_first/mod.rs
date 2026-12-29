@@ -28,6 +28,10 @@ impl CfCrate {
         Self(None)
     }
 
+    pub(crate) const fn is_custom(&self) -> bool {
+        self.0.is_some()
+    }
+
     pub(crate) fn set(&mut self, ty: Type) {
         self.0 = Some(ty);
     }

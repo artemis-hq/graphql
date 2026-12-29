@@ -1,7 +1,7 @@
 use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::quote;
 
-use super::{input_object, interface, scalar, simple_object, union};
+use super::{enumeration, input_object, interface, scalar, simple_object, union};
 
 /// Extract all `compile_error! { "..." }` messages (and their macro-bang spans)
 /// emitted in an expanded token stream.
@@ -854,5 +854,224 @@ fn scalar_custom_against_sdl_requires_explicit_name() {
     assert!(
         builtin.iter().any(|(m, _)| m.contains("built-in scalar")),
         "got: {builtin:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Machine 3: 3-state `Unset | Valid | Invalid` for `schema`, `rename_all`,
+// and `Interface` `field(...)` / `arg(...)` `ty`
+// ---------------------------------------------------------------------------
+
+#[test]
+fn schema_attr_invalid_followed_by_valid_reports_duplicate_and_does_not_overwrite() {
+    let cases: [(&str, TokenStream); 6] = [
+        (
+            "SimpleObject",
+            simple_object(quote! {
+                #[graphql(schema = 123, schema = "does/not/exist.graphql")]
+                struct S { id: i32 }
+            }),
+        ),
+        (
+            "InputObject",
+            input_object(quote! {
+                #[graphql(schema = [], schema = "does/not/exist.graphql")]
+                struct I { id: i32 }
+            }),
+        ),
+        (
+            "Enum",
+            enumeration(quote! {
+                #[graphql(schema = 123, schema = "does/not/exist.graphql")]
+                enum E { A }
+            }),
+        ),
+        (
+            "Scalar",
+            scalar(quote! {
+                #[graphql(schema = 123, schema = "does/not/exist.graphql")]
+                struct Sc(String);
+            }),
+        ),
+        (
+            "Union",
+            union(quote! {
+                #[graphql(schema = 123, schema = "does/not/exist.graphql")]
+                enum U { A(Foo) }
+            }),
+        ),
+        (
+            "Interface",
+            interface(quote! {
+                #[graphql(schema = [], schema = "does/not/exist.graphql")]
+                enum Ifc { A(Foo) }
+            }),
+        ),
+    ];
+
+    for (name, out) in cases {
+        let errs = collect_compile_errors(out);
+        assert!(
+            errs.iter()
+                .any(|(m, _)| m.contains("`schema` takes a path")),
+            "{name}: expected invalid schema error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|(m, _)| m.contains("`schema` is given twice")),
+            "{name}: expected duplicate schema error after invalid first `schema`, got: {errs:?}"
+        );
+        assert!(
+            !errs
+                .iter()
+                .any(|(m, _)| m.contains("does/not/exist.graphql") || m.contains("cannot read")),
+            "{name}: invalid first `schema` must not be overwritten by second `schema`, got: {errs:?}"
+        );
+    }
+}
+
+#[test]
+fn schema_attr_invalid_does_not_fallback_to_crate_schema() {
+    let attr: syn::Attribute = syn::parse_quote!(#[graphql(schema = 123)]);
+    let mut errors = crate::diag::Errors::default();
+    let mut state = super::attrs::SchemaAttrState::Unset;
+    let _ = attr.parse_nested_meta(|meta| {
+        super::attrs::parse_schema_attr_into(&mut state, &meta, &mut errors);
+        Ok(())
+    });
+    assert!(!errors.is_empty(), "expected invalid schema parse error");
+
+    // Verify against a real temp crate directory that configures
+    // `[package.metadata.artemis] schema = "app.graphql"`: `Unset` loads the
+    // crate schema, whereas `Invalid` must NOT fall back to it.
+    let dir = std::env::temp_dir().join(format!(
+        "artemis_schema_attr_state_test_{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    std::fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"tmp\"\nversion = \"0.1.0\"\n\n[package.metadata.artemis]\nschema = \"app.graphql\"\n",
+    )
+    .expect("write Cargo.toml");
+    std::fs::write(dir.join("app.graphql"), "type Query { ok: Boolean! }\n")
+        .expect("write app.graphql");
+
+    let mut crate_errors = crate::diag::Errors::default();
+    let unset_loaded = super::attrs::load_schema_source_from(
+        super::attrs::SchemaAttrState::Unset,
+        Span::call_site(),
+        Some(&dir),
+        &mut crate_errors,
+    );
+    assert!(
+        unset_loaded.schema.is_some() && crate_errors.is_empty(),
+        "sanity check: Unset must load crate metadata schema"
+    );
+
+    let loaded =
+        super::attrs::load_schema_source_from(state, Span::call_site(), Some(&dir), &mut errors);
+    let mut tracking = TokenStream::new();
+    loaded.emit_tracking(&mut tracking);
+    let _ = std::fs::remove_dir_all(&dir);
+
+    assert!(
+        tracking.is_empty() && loaded.schema.is_none(),
+        "invalid explicit `schema` must not fall back to `SchemaSource::Crate` (got tracking={tracking}, schema={})",
+        loaded.schema.is_some()
+    );
+}
+
+#[test]
+fn rename_all_invalid_followed_by_valid_reports_duplicate() {
+    let cases: [(&str, TokenStream); 3] = [
+        (
+            "SimpleObject",
+            simple_object(quote! {
+                #[graphql(rename_all = "bogus", rename_all = "snake_case")]
+                struct S { my_field: i32 }
+            }),
+        ),
+        (
+            "InputObject",
+            input_object(quote! {
+                #[graphql(rename_all = "bogus", rename_all = "snake_case")]
+                struct I { my_field: i32 }
+            }),
+        ),
+        (
+            "Enum",
+            enumeration(quote! {
+                #[graphql(rename_all = "bogus", rename_all = "snake_case")]
+                enum E { MyVariant }
+            }),
+        ),
+    ];
+
+    for (name, out) in cases {
+        let errs = collect_compile_errors(out);
+        assert!(
+            errs.iter().any(|(m, _)| m.contains("unknown rename rule")),
+            "{name}: expected invalid rename_all error, got: {errs:?}"
+        );
+        assert!(
+            errs.iter()
+                .any(|(m, _)| m.contains("`rename_all` is given twice")),
+            "{name}: expected duplicate rename_all error after invalid first `rename_all`, got: {errs:?}"
+        );
+    }
+}
+
+#[test]
+fn interface_invalid_ty_does_not_emit_spurious_requires_or_miss_duplicate() {
+    // Field with syntactically invalid `ty = "..."`: must report the type parse
+    // error, NOT a spurious `` `field(...)` requires `ty = "..."` ``.
+    let bad_field_ty = collect_compile_errors(interface(quote! {
+        #[graphql(field(name = "id", ty = "123 not a type"))]
+        enum Node { Book(Book) }
+    }));
+    assert!(!bad_field_ty.is_empty(), "expected type parse error");
+    assert!(
+        !bad_field_ty
+            .iter()
+            .any(|(m, _)| m.contains("requires `ty =")),
+        "invalid `ty` on field must not emit spurious `requires ty`, got: {bad_field_ty:?}"
+    );
+
+    // Field with invalid `ty` followed by valid `ty`: must report duplicate `ty`.
+    let dup_field_ty = collect_compile_errors(interface(quote! {
+        #[graphql(field(name = "id", ty = "123 not a type", ty = "String"))]
+        enum Node { Book(Book) }
+    }));
+    assert!(
+        dup_field_ty
+            .iter()
+            .any(|(m, _)| m.contains("`ty` cannot be specified more than once")),
+        "expected duplicate `ty` error on field after invalid first `ty`, got: {dup_field_ty:?}"
+    );
+
+    // Arg with syntactically invalid `ty = "..."`: must NOT emit spurious
+    // `` `arg(...)` requires `ty = "..."` ``.
+    let bad_arg_ty = collect_compile_errors(interface(quote! {
+        #[graphql(field(name = "id", ty = "String", arg(name = "x", ty = "123 not a type")))]
+        enum Node { Book(Book) }
+    }));
+    assert!(!bad_arg_ty.is_empty(), "expected arg type parse error");
+    assert!(
+        !bad_arg_ty.iter().any(|(m, _)| m.contains("requires `ty =")),
+        "invalid `ty` on arg must not emit spurious `requires ty`, got: {bad_arg_ty:?}"
+    );
+
+    // Arg with invalid `ty` followed by valid `ty`: must report duplicate `ty`.
+    let dup_arg_ty = collect_compile_errors(interface(quote! {
+        #[graphql(field(name = "id", ty = "String", arg(name = "x", ty = "123 not a type", ty = "i32")))]
+        enum Node { Book(Book) }
+    }));
+    assert!(
+        dup_arg_ty
+            .iter()
+            .any(|(m, _)| m.contains("`ty` cannot be specified more than once")),
+        "expected duplicate `ty` error on arg after invalid first `ty`, got: {dup_arg_ty:?}"
     );
 }

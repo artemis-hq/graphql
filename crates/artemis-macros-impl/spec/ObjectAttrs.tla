@@ -1,10 +1,11 @@
 --------------------------- MODULE ObjectAttrs -----------------------------
 \* Explicit state machines for `#[object]` container & method classification,
-\* `Func` 3-way `Receiver`, `ArgDefault` (`default` vs `default_sdl`),
-\* `InputObject` `FieldDefault` (`default` / `default = <expr>` / `default_sdl`
-\* + `skip`), and `Directives` deprecation tracking:
-\*   - `src/code_first/object.rs` (`decide_container`, `decide_method`,
-\*     `prepare_method`)
+\* `ParamMetaTable` indexing by `Param::input_idx`, `Func` 3-way `Receiver`,
+\* `ArgDefault` (`default` vs `default_sdl`), `InputObject` `FieldDefault`
+\* (`default` / `default = <expr>` / `default_sdl` + `skip`), and `Directives`
+\* deprecation tracking:
+\*   - `src/code_first/object.rs` (`ContainerMode`, `ModeFlag`,
+\*     `decide_container`, `decide_method`, `prepare_method`, `ParamMetaTable`)
 \*   - `src/derive/input_object.rs` (`FieldDefault`, `FieldDefaultEvent`)
 \*   - `src/derive/{union,interface}.rs` (`Union`, `Interface`)
 \*   - `src/func.rs` (`Receiver`, `ReceiverMode`, `decide_receiver`)
@@ -12,18 +13,23 @@
 \*
 \* `FieldDefault` is pinned row by row by
 \* `derive::tests::input_object_field_default_table_agrees_with_model`;
+\* `ContainerMode` + `decide_container` are pinned by
+\* `code_first::object::tests::container_mode_table_agrees_with_model`;
 \* regression tests live in `code_first::object::tests` and `meta::tests`.
 EXTENDS Integers, FiniteSets
 
 ObjectModes == {"object", "complex", "extends", "subscription"}
+ModeFlags == {"none", "complex", "extends", "subscription"}
+ContainerModes == {"default", "complex", "extends", "subscription", "conflict"}
 MethodSites == {"resolver", "stream", "subscription", "entity_single", "entity_batch", "entity_loader"}
 ReceiverVals == {"none", "self_arc", "parent"}
 FieldDefaultVals == {"none", "trait", "expr", "sdl"}
 
 VARIABLES
     table,
-    \* Table 1: container (`decide_container` + duplicate keys + masked directives)
-    cMode, cModeCount, cDesc, cImplements, cHasEntity, cDupKey, cBadDir, cSubDisallowedDir,
+    \* Table 1: container (`ContainerMode::apply` + `decide_container` + dup keys + directives)
+    cFlag1, cFlag2, cMode, cModeSwapped, cDesc, cImplements, cHasEntity, cDupKey,
+    cBadDir, cSubDisallowedDir,
     cErr, cDescEmitted, cEntityRegistered, cImplsEmitted, cBadDirAccepted,
     \* Table 2: method classification & stripping (`decide_method` + `prepare_method`)
     mObjMode, mEntityCount, mHasSkip, mHasSubAttr, mHasStream, mHasOtherOpts,
@@ -37,11 +43,15 @@ VARIABLES
     aErr, aDefaultEmitted, aDepCount,
     \* Table 5: InputObject FieldDefault (`FieldDefault::apply` + `skip` span)
     iCur, iEvent, iSkip,
-    iNext, iApplyErr, iSkipErr, iErr, iRuntimeDefault, iSdlDefault, iDefaultErrSpan
+    iNext, iApplyErr, iSkipErr, iErr, iRuntimeDefault, iSdlDefault, iDefaultErrSpan,
+    \* Table 6: `ParamMetaTable` indexed by `Param::input_idx` (`object.rs`)
+    pHasRecv, p0Valid, p0Input, p0HasAttr, p1Valid, p1Input, p1HasAttr,
+    pReportedOn0, pReportedOn1
 
 vars == <<
     table,
-    cMode, cModeCount, cDesc, cImplements, cHasEntity, cDupKey, cBadDir, cSubDisallowedDir,
+    cFlag1, cFlag2, cMode, cModeSwapped, cDesc, cImplements, cHasEntity, cDupKey,
+    cBadDir, cSubDisallowedDir,
     cErr, cDescEmitted, cEntityRegistered, cImplsEmitted, cBadDirAccepted,
     mObjMode, mEntityCount, mHasSkip, mHasSubAttr, mHasStream, mHasOtherOpts,
     mHasLocalErr, mEntityParseErr, mHasMethodHelper, mHasParamHelper,
@@ -51,24 +61,34 @@ vars == <<
     aHasDefault, aHasDefaultSdl, aHasExplicitDep, aHasRustDep, aDirectCallAddRustDep,
     aErr, aDefaultEmitted, aDepCount,
     iCur, iEvent, iSkip,
-    iNext, iApplyErr, iSkipErr, iErr, iRuntimeDefault, iSdlDefault, iDefaultErrSpan
+    iNext, iApplyErr, iSkipErr, iErr, iRuntimeDefault, iSdlDefault, iDefaultErrSpan,
+    pHasRecv, p0Valid, p0Input, p0HasAttr, p1Valid, p1Input, p1HasAttr,
+    pReportedOn0, pReportedOn1
 >>
 
 \* ---------------------------------------------------------------------------
-\* Table 1: Container (`decide_container` + dup checks + DirectiveMask)
+\* Table 1: Container (`ContainerMode::apply` + `decide_container` + DirectiveMask)
 \* ---------------------------------------------------------------------------
+ApplyModeFlag(st, fl) ==
+    IF fl = "none" THEN st
+    ELSE IF st = "default" THEN fl
+    ELSE "conflict"
+
+ResolvedContainerMode == ApplyModeFlag(ApplyModeFlag("default", cFlag1), cFlag2)
+SwappedContainerMode == ApplyModeFlag(ApplyModeFlag("default", cFlag2), cFlag1)
+
 ContainerErr ==
-    \/ cModeCount > 1
-    \/ (cDesc /\ cMode \in {"complex", "extends"})
-    \/ (cImplements /\ cMode = "subscription")
-    \/ (cHasEntity /\ cMode = "subscription")
-    \/ (cSubDisallowedDir /\ cMode = "subscription")
+    \/ ResolvedContainerMode = "conflict"
+    \/ (cDesc /\ ResolvedContainerMode \in {"complex", "extends"})
+    \/ (cImplements /\ ResolvedContainerMode = "subscription")
+    \/ (cHasEntity /\ ResolvedContainerMode = "subscription")
+    \/ (cSubDisallowedDir /\ ResolvedContainerMode = "subscription")
     \/ cDupKey
     \/ cBadDir
 
 ContainerOut ==
     [err |-> ContainerErr,
-     descEmitted |-> ~ContainerErr /\ cDesc /\ cMode \in {"object", "subscription"},
+     descEmitted |-> ~ContainerErr /\ cDesc /\ ResolvedContainerMode \in {"default", "subscription"},
      entityRegistered |-> ~ContainerErr /\ cHasEntity,
      implsEmitted |-> ~ContainerErr /\ cImplements,
      badDirAccepted |-> FALSE]
@@ -136,7 +156,6 @@ ArgDepOut ==
                       ELSE IF aHasDefaultSdl THEN "sdl"
                       ELSE IF aHasDefault THEN "expr"
                       ELSE "none"
-        \* Directives::add_rust_deprecated checks self.has_deprecation() internally
         depCount == IF aHasExplicitDep \/ aHasRustDep THEN 1 ELSE 0
     IN [err |-> err,
         defEmitted |-> defEmitted,
@@ -165,21 +184,39 @@ InputDefaultOut ==
         sdl |-> sdl,
         errSpan |-> errSpan]
 
+\* ---------------------------------------------------------------------------
+\* Table 6: `ParamMetaTable` indexed by `Param::input_idx` (`object.rs`)
+\* ---------------------------------------------------------------------------
+\* `ParamMetaTable` stores one `Option<ParamMeta>` per `sig.inputs` slot
+\* (`None` for `FnArg::Receiver`, `Some(pm)` for `FnArg::Typed`), and lookups
+\* always key by `param.input_idx` rather than the post-filter enumerate index.
+ParamMetaLookup(idx) ==
+    LET base == IF pHasRecv THEN 1 ELSE 0
+    IN IF idx = base THEN p0HasAttr
+       ELSE IF idx = base + 1 THEN p1HasAttr
+       ELSE FALSE
+
+ParamMetaOut ==
+    LET base == IF pHasRecv THEN 1 ELSE 0
+    IN [rep0 |-> p0Valid /\ ~p0Input /\ ParamMetaLookup(base),
+        rep1 |-> p1Valid /\ ~p1Input /\ ParamMetaLookup(base + 1)]
+
 Init ==
-    /\ table \in {"container", "method", "receiver", "argdep", "input_default"}
+    /\ table \in {"container", "method", "receiver", "argdep", "input_default", "param_metas"}
     /\ IF table = "container"
-       THEN /\ cMode \in ObjectModes
-            /\ cModeCount \in 0..2
-            /\ (cMode = "object") => (cModeCount = 0)
-            /\ (cMode # "object") => (cModeCount \in 1..2)
+       THEN /\ cFlag1 \in ModeFlags
+            /\ cFlag2 \in ModeFlags
+            /\ (cFlag1 = "none") => (cFlag2 = "none")
             /\ cDesc \in BOOLEAN
             /\ cImplements \in BOOLEAN
             /\ cHasEntity \in BOOLEAN
             /\ cDupKey \in BOOLEAN
             /\ cBadDir \in BOOLEAN
             /\ cSubDisallowedDir \in BOOLEAN
-       ELSE /\ cMode = "object" /\ cModeCount = 0 /\ cDesc = FALSE /\ cImplements = FALSE
+       ELSE /\ cFlag1 = "none" /\ cFlag2 = "none" /\ cDesc = FALSE /\ cImplements = FALSE
             /\ cHasEntity = FALSE /\ cDupKey = FALSE /\ cBadDir = FALSE /\ cSubDisallowedDir = FALSE
+    /\ cMode = ResolvedContainerMode
+    /\ cModeSwapped = SwappedContainerMode
     /\ cErr = ContainerOut.err
     /\ cDescEmitted = ContainerOut.descEmitted
     /\ cEntityRegistered = ContainerOut.entityRegistered
@@ -249,6 +286,16 @@ Init ==
     /\ iSdlDefault = InputDefaultOut.sdl
     /\ iDefaultErrSpan = InputDefaultOut.errSpan
 
+    /\ IF table = "param_metas"
+       THEN /\ pHasRecv \in BOOLEAN
+            /\ p0Valid \in BOOLEAN /\ p0Input \in BOOLEAN /\ p0HasAttr \in BOOLEAN
+            /\ p1Valid \in BOOLEAN /\ p1Input \in BOOLEAN /\ p1HasAttr \in BOOLEAN
+       ELSE /\ pHasRecv = FALSE
+            /\ p0Valid = TRUE /\ p0Input = TRUE /\ p0HasAttr = FALSE
+            /\ p1Valid = TRUE /\ p1Input = TRUE /\ p1HasAttr = FALSE
+    /\ pReportedOn0 = ParamMetaOut.rep0
+    /\ pReportedOn1 = ParamMetaOut.rep1
+
 Next == UNCHANGED vars
 Spec == Init /\ [][Next]_vars
 
@@ -256,12 +303,17 @@ Spec == Init /\ [][Next]_vars
 \* All intended rules — every one must hold.
 
 TypeOK ==
+    /\ cMode \in ContainerModes
+    /\ cModeSwapped \in ContainerModes
     /\ rReceiver \in ReceiverVals
     /\ iCur \in FieldDefaultVals
     /\ iEvent \in FieldDefaultVals
     /\ iNext \in FieldDefaultVals
 
 \* Container rules
+ContainerModeOrderIndependent ==
+    (table = "container" /\ cFlag1 # "none" /\ cFlag2 # "none") =>
+        (cMode = cModeSwapped /\ cMode = "conflict" /\ cErr)
 DescNotSilentlyDropped == (table = "container" /\ cDesc /\ ~cErr) => cDescEmitted
 SubscriptionRejectsEntity == (table = "container" /\ cMode = "subscription" /\ cHasEntity) => cErr
 SubscriptionRejectsImplements == (table = "container" /\ cMode = "subscription" /\ cImplements) => cErr
@@ -295,10 +347,17 @@ InputRuntimeAndSdlDefaultsAgree ==
 InputSkipRejectsDefaultOnKeySpan ==
     (table = "input_default" /\ iSkip /\ iNext # "none") => (iSkipErr /\ iDefaultErrSpan = "default_key")
 
+\* ParamMetaTable rules
+ParamMetaExactAttribution ==
+    (table = "param_metas") =>
+        (/\ (pReportedOn0 = (p0Valid /\ ~p0Input /\ p0HasAttr))
+         /\ (pReportedOn1 = (p1Valid /\ ~p1Input /\ p1HasAttr)))
+
 \* Reachability probes (every probe must be REACHABLE)
-ProbeContainerOk == ~(table = "container" /\ ~cErr /\ cMode = "object")
+ProbeContainerOk == ~(table = "container" /\ ~cErr /\ cMode = "default")
 ProbeContainerComplexOk == ~(table = "container" /\ ~cErr /\ cMode = "complex")
 ProbeContainerSubOk == ~(table = "container" /\ ~cErr /\ cMode = "subscription" /\ cDesc)
+ProbeContainerConflict == ~(table = "container" /\ cMode = "conflict" /\ cErr)
 ProbeMethodEntityOk == ~(table = "method" /\ mEntityCount = 1 /\ ~mErr /\ mKind = "entity")
 ProbeMethodFieldOk == ~(table = "method" /\ mEntityCount = 0 /\ ~mErr /\ mSite = "resolver")
 ProbeMethodStreamOk == ~(table = "method" /\ mEntityCount = 0 /\ ~mErr /\ mSite = "stream")
@@ -315,4 +374,6 @@ ProbeInputDefaultExpr == ~(table = "input_default" /\ ~iErr /\ ~iSkip /\ iNext =
 ProbeInputDefaultSdl == ~(table = "input_default" /\ ~iErr /\ ~iSkip /\ iNext = "sdl")
 ProbeInputDefaultConflict == ~(table = "input_default" /\ iApplyErr /\ iCur = "trait" /\ iEvent = "sdl")
 ProbeInputSkipDefaultErr == ~(table = "input_default" /\ iSkipErr /\ iDefaultErrSpan = "default_key")
+ProbeParamDroppedEarlierKeepsLaterAttr == ~(table = "param_metas" /\ ~p0Valid /\ p1Valid /\ ~p1Input /\ p1HasAttr /\ pReportedOn1)
+ProbeParamWithReceiverAndDroppedEarlier == ~(table = "param_metas" /\ pHasRecv /\ ~p0Valid /\ p1Valid /\ ~p1Input /\ p1HasAttr /\ pReportedOn1)
 =============================================================================

@@ -6,15 +6,16 @@ use syn::spanned::Spanned;
 use syn::{Expr, Fields, Ident, Item, ItemStruct, LitStr, Type};
 
 use super::attrs::{
-    Trait, check_dup, fallback, finish_errors, for_each_graphql_attr, load_schema_source,
-    parse_schema_attr, reject_generics, report_unknown_attr, sdl_type, wrong_item,
+    SchemaAttrState, Trait, check_dup, fallback, finish_errors, for_each_graphql_attr,
+    load_schema_source, parse_schema_attr_into, reject_generics, report_unknown_attr, sdl_type,
+    wrong_item,
 };
 use crate::diag::Errors;
 use crate::emit::{self, CratePath, lazy};
 use crate::meta::{
     DirectiveMask, Directives, MetaPath, emit_opt_desc, extract_doc_comment, ident_name,
 };
-use crate::sdl::{Kind, SchemaSource};
+use crate::sdl::Kind;
 
 // ---------------------------------------------------------------------------
 // Explicit state machines for `#[derive(Scalar)]` attributes
@@ -511,7 +512,7 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
     reject_generics(&s.generics, "Scalar", &mut errors);
 
     let mut name_override: Option<(String, Span)> = None;
-    let mut schema_source: Option<SchemaSource> = None;
+    let mut schema_source: SchemaAttrState = SchemaAttrState::Unset;
     let mut crate_override: Option<Type> = None;
     let mut output_only = false;
     let mut coercer_input = CoercerInput::Unset;
@@ -525,10 +526,7 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
                 name_override = Some((s.value(), s.span()));
             }
         } else if meta.path.is_ident("schema") {
-            let parsed = parse_schema_attr(meta, errors);
-            if !check_dup(schema_source.is_some(), meta.path.span(), "schema", errors) {
-                schema_source = parsed;
-            }
+            parse_schema_attr_into(&mut schema_source, meta, errors);
         } else if meta.path.is_ident("crate") {
             let ty: Type = meta.value()?.parse()?;
             if !check_dup(crate_override.is_some(), meta.path.span(), "crate", errors) {

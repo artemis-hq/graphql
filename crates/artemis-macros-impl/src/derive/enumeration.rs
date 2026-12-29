@@ -6,17 +6,18 @@ use syn::spanned::Spanned;
 use syn::{Fields, Item, ItemEnum, LitStr, Type};
 
 use super::attrs::{
-    Trait, check_dup, fallback, finish_errors, for_each_graphql_attr, load_schema_source,
-    parse_schema_attr, reject_generics, report_unknown_attr, sdl_type, wrong_item,
+    SchemaAttrState, Trait, check_dup, fallback, finish_errors, for_each_graphql_attr,
+    load_schema_source, parse_schema_attr_into, reject_generics, report_unknown_attr, sdl_type,
+    skip_meta_rest, wrong_item,
 };
 use crate::diag::Errors;
 use crate::emit::{self, CratePath, lazy};
 use crate::meta::{
-    DirectiveMask, Directives, MetaPath, emit_opt_desc, extract_doc_comment, ident_name,
-    parse_rename_rule,
+    AttrEvent, AttrSlot, DirectiveMask, Directives, MetaPath, emit_opt_desc, extract_doc_comment,
+    ident_name, parse_rename_rule,
 };
 use crate::names::{RenameRule, did_you_mean, strip_raw_owned};
-use crate::sdl::{Kind, SchemaSource};
+use crate::sdl::Kind;
 
 // ---------------------------------------------------------------------------
 // Enum
@@ -59,8 +60,8 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
     reject_generics(&e.generics, "Enum", &mut errors);
 
     let mut name_override: Option<(String, Span)> = None;
-    let mut rename_all: Option<RenameRule> = None;
-    let mut schema_source: Option<SchemaSource> = None;
+    let mut rename_all: AttrSlot<RenameRule> = AttrSlot::Unset;
+    let mut schema_source: SchemaAttrState = SchemaAttrState::Unset;
     let mut crate_override: Option<Type> = None;
     let mut directives = Directives::default();
 
@@ -71,15 +72,29 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
                 name_override = Some((s.value(), s.span()));
             }
         } else if meta.path.is_ident("rename_all") {
-            let s: LitStr = meta.value()?.parse()?;
-            if !check_dup(rename_all.is_some(), meta.path.span(), "rename_all", errors) {
-                rename_all = parse_rename_rule(&s, errors);
+            if rename_all.is_unset() {
+                let s: LitStr = meta.value()?.parse()?;
+                let event = match parse_rename_rule(&s, errors) {
+                    Some(rule) => AttrEvent::Valid(rule),
+                    None => AttrEvent::Invalid,
+                };
+                rename_all.apply(
+                    event,
+                    meta.path.span(),
+                    "`rename_all` is given twice",
+                    errors,
+                );
+            } else {
+                skip_meta_rest(meta);
+                rename_all.apply(
+                    AttrEvent::Invalid,
+                    meta.path.span(),
+                    "`rename_all` is given twice",
+                    errors,
+                );
             }
         } else if meta.path.is_ident("schema") {
-            let parsed = parse_schema_attr(meta, errors);
-            if !check_dup(schema_source.is_some(), meta.path.span(), "schema", errors) {
-                schema_source = parsed;
-            }
+            parse_schema_attr_into(&mut schema_source, meta, errors);
         } else if meta.path.is_ident("crate") {
             let ty: Type = meta.value()?.parse()?;
             if !check_dup(crate_override.is_some(), meta.path.span(), "crate", errors) {
@@ -99,7 +114,9 @@ pub(crate) fn enumeration(item: TokenStream) -> TokenStream {
     let (type_name, name_span) =
         name_override.unwrap_or_else(|| (ident_name(&e.ident), e.ident.span()));
     let container_desc = extract_doc_comment(&e.attrs);
-    let rule = rename_all.unwrap_or(RenameRule::ScreamingSnakeCase);
+    let rule = rename_all
+        .take_valid()
+        .unwrap_or(RenameRule::ScreamingSnakeCase);
 
     struct V<'a> {
         ident: &'a syn::Ident,
