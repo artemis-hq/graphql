@@ -9,9 +9,11 @@
 \*     `trusted_operations` = allow-list or permissive,
 \*     `automatic_persisted_queries`) are decided by `decide_persisted`
 \*     (`DecidePersisted`); a conflict is INVALID_PERSISTED_OPERATIONS;
-\*   - the list is assembled outermost first: federated tracing, persisted
-\*     operations, the document cache, the caller's instrumentations
-\*     (`ListOf`), and described by one `Pipeline` value (`Assemble`).
+\*   - the list is assembled outermost first: outer caller instrumentations
+\*     (`outer_instrumentation`), federated tracing, persisted operations, the
+\*     document cache, inner caller instrumentations (`instrumentation`)
+\*     (`ListOf`, with caller instrumentations aggregated into `"user"` via
+\*     `UserHooks::of`), and described by one `Pipeline` value (`Assemble`).
 \*
 \* A request then arrives once (per behaviour) through a transport:
 \*   - `queryless`: no `query` text (an APQ hash or a `documentId`). A

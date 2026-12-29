@@ -84,15 +84,27 @@ fn an_observing_request_hook_does_not_handle_persisted_requests() {
         builder()
             .instrumentation(RequestObserver)
             .persisted_operations(Arc::new(PersistedOperations::apq_not_supported())),
+        builder().outer_instrumentation(RequestObserver),
+        builder()
+            .outer_instrumentation(RequestObserver)
+            .document_cache(None),
+        builder()
+            .outer_instrumentation(RequestObserver)
+            .federated_tracing(FederatedTracingOptions::new()),
+        builder()
+            .outer_instrumentation(RequestObserver)
+            .persisted_operations(Arc::new(PersistedOperations::apq_not_supported())),
     ] {
         let server = b.build().unwrap();
+        assert!(server.has_instrumentations());
         assert!(!server.handles_persisted_requests());
     }
 }
 
 /// A caller's instrumentation that supplies documents still gets requests
 /// without `query` text through to execution, alone, beside an observer,
-/// and behind federated tracing.
+/// and behind federated tracing — whether registered in the inner or outer
+/// ring.
 #[tokio::test]
 async fn a_supplying_instrumentation_handles_persisted_requests() {
     for b in [
@@ -103,6 +115,16 @@ async fn a_supplying_instrumentation_handles_persisted_requests() {
         builder()
             .federated_tracing(FederatedTracingOptions::new())
             .instrumentation(IdResolver),
+        builder().outer_instrumentation(IdResolver),
+        builder()
+            .outer_instrumentation(RequestObserver)
+            .outer_instrumentation(IdResolver),
+        builder()
+            .outer_instrumentation(IdResolver)
+            .instrumentation(RequestObserver),
+        builder()
+            .federated_tracing(FederatedTracingOptions::new())
+            .outer_instrumentation(IdResolver),
     ] {
         let server = b.build().unwrap();
         assert!(server.handles_persisted_requests());
@@ -171,7 +193,14 @@ enum Persisted {
     NotSupported,
 }
 
-fn persisted_builder(kind: Persisted, cache: bool, observer: bool) -> ServerBuilder {
+#[derive(Clone, Copy, Debug)]
+enum ObserverPlacement {
+    None,
+    Inner,
+    Outer,
+}
+
+fn persisted_builder(kind: Persisted, cache: bool, observer: ObserverPlacement) -> ServerBuilder {
     let mut manifest = OperationManifest::new();
     manifest.insert("op1", "{ hello }");
     manifest.insert("deep", DEEP);
@@ -198,10 +227,11 @@ fn persisted_builder(kind: Persisted, cache: bool, observer: bool) -> ServerBuil
     if !cache {
         b = b.document_cache(None);
     }
-    if observer {
-        b = b.instrumentation(Observer);
+    match observer {
+        ObserverPlacement::None => b,
+        ObserverPlacement::Inner => b.instrumentation(Observer),
+        ObserverPlacement::Outer => b.outer_instrumentation(Observer),
     }
-    b
 }
 
 const DEEP: &str = "{ node { child { child { child { child { label } } } } } }";
@@ -245,8 +275,9 @@ fn script() -> Vec<Request> {
 
 /// The property `Pipeline.tla` checks as `RoutesAgree`, run on the real
 /// server: for every persisted-operations configuration, with and without
-/// the document cache, the fast path and the full chain answer every request
-/// of the script the same way and leave the caches in the same state.
+/// the document cache, the fast path and the full chain (with either an inner
+/// or an outer observer) answer every request of the script the same way and
+/// leave the caches in the same state.
 #[tokio::test]
 async fn persisted_routes_agree_on_every_request_kind() {
     for kind in [
@@ -257,12 +288,21 @@ async fn persisted_routes_agree_on_every_request_kind() {
         Persisted::NotSupported,
     ] {
         for cache in [true, false] {
-            let fast = persisted_builder(kind, cache, false).build().unwrap();
-            let full = persisted_builder(kind, cache, true).build().unwrap();
-            for (i, (a, b)) in script().into_iter().zip(script()).enumerate() {
+            let fast = persisted_builder(kind, cache, ObserverPlacement::None)
+                .build()
+                .unwrap();
+            let full_inner = persisted_builder(kind, cache, ObserverPlacement::Inner)
+                .build()
+                .unwrap();
+            let full_outer = persisted_builder(kind, cache, ObserverPlacement::Outer)
+                .build()
+                .unwrap();
+            for (i, ((a, b), c)) in script().into_iter().zip(script()).zip(script()).enumerate() {
                 let ra = fast.execute(a).await.to_json_string();
-                let rb = full.execute(b).await.to_json_string();
-                assert_eq!(ra, rb, "{kind:?} cache={cache} request #{i}");
+                let rb = full_inner.execute(b).await.to_json_string();
+                let rc = full_outer.execute(c).await.to_json_string();
+                assert_eq!(ra, rb, "{kind:?} cache={cache} inner request #{i}");
+                assert_eq!(ra, rc, "{kind:?} cache={cache} outer request #{i}");
             }
             let stats = |s: &Server| {
                 (
@@ -272,7 +312,16 @@ async fn persisted_routes_agree_on_every_request_kind() {
                         .map(|c| c.stats()),
                 )
             };
-            assert_eq!(stats(&fast), stats(&full), "{kind:?} cache={cache}");
+            assert_eq!(
+                stats(&fast),
+                stats(&full_inner),
+                "{kind:?} cache={cache} inner"
+            );
+            assert_eq!(
+                stats(&fast),
+                stats(&full_outer),
+                "{kind:?} cache={cache} outer"
+            );
         }
     }
 }

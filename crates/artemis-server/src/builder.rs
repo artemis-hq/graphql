@@ -645,6 +645,7 @@ pub struct ServerBuilder {
     mappers: Vec<(&'static str, RegisteredMapper)>,
     expose_internal: bool,
     internal_hook: Option<Arc<InternalErrorHook>>,
+    outer_instrumentations: Vec<Arc<dyn Instrumentation>>,
     instrumentations: Vec<Arc<dyn Instrumentation>>,
     document_cache: DocumentCacheSetting,
     federated_tracing: Option<FederatedTracingOptions>,
@@ -1015,9 +1016,68 @@ impl ServerBuilder {
     }
 
     /// Add an `artemis-core` [`Instrumentation`] (owned, `Arc<I>`, or
-    /// `Arc<dyn Instrumentation>`) to every request.
+    /// `Arc<dyn Instrumentation>`) to every request, placed inside the built-in
+    /// layers (`federated_tracing`, `persisted_operations`, and
+    /// [`DocumentCache`]).
+    ///
+    /// Because inner instrumentations sit inside [`DocumentCache`], their
+    /// `wrap_parse` hook and any
+    /// [`ValidationCacheability::DocumentOnly`](artemis_core::ValidationCacheability::DocumentOnly)
+    /// validation hooks are skipped on cache hits. To observe cache-hit parse
+    /// and validation lifecycles (for example in a latency profiler or
+    /// request-level telemetry wrapper), register the instrumentation with
+    /// [`outer_instrumentation`](Self::outer_instrumentation) instead.
     pub fn instrumentation(mut self, instrumentation: impl Instrumentation + 'static) -> Self {
         self.instrumentations.push(instrumentation.into_shared());
+        self
+    }
+
+    /// Register an `artemis-core` [`Instrumentation`] (owned, `Arc<I>`, or
+    /// `Arc<dyn Instrumentation>`) in the outer ring — outside built-in
+    /// federated tracing, persisted-operation resolution, and
+    /// [`DocumentCache`].
+    ///
+    /// The assembled instrumentation onion runs outermost-to-innermost in this
+    /// order:
+    ///
+    /// 1. `outer_instrumentation(...)` (in registration order)
+    /// 2. `federated_tracing(...)` (if enabled)
+    /// 3. persisted operations (`apq`, `trusted_operations`, or
+    ///    `persisted_operations`, if enabled)
+    /// 4. `document_cache` (if enabled)
+    /// 5. `instrumentation(...)` (in registration order) and
+    ///    `cache_control(...)` (if enabled)
+    ///
+    /// # Observing cache hits
+    ///
+    /// Placing a timing or telemetry observer in the outer ring lets it measure
+    /// full request, parse/cache-lookup, and validation latency without
+    /// interfering with [`DocumentCache`] or [`PersistedOperations`] storage:
+    ///
+    /// - **`wrap_parse`** runs on both misses and hits; inspect
+    ///   [`ParseResult::is_validated`](artemis_core::ParseResult::is_validated)
+    ///   on the result returned by `next.run(ctx)` (`false` on a fresh parse,
+    ///   `true` on a validated cache or persisted-operation hit).
+    /// - **`wrap_validate`** (when the instrumentation includes
+    ///   [`InstrumentationPhases::VALIDATE`](artemis_core::InstrumentationPhases::VALIDATE))
+    ///   still runs on cache hits with
+    ///   [`ValidateContext::already_validated`](artemis_core::ValidateContext::already_validated)
+    ///   returning `true`, while the built-in GraphQL validator and inner
+    ///   [`ValidationCacheability::DocumentOnly`](artemis_core::ValidationCacheability::DocumentOnly)
+    ///   hooks are skipped. Pure parse/request observers that do not need
+    ///   per-hit validation callbacks can omit `InstrumentationPhases::VALIDATE`
+    ///   from [`Instrumentation::phases`], or check `ctx.already_validated()`
+    ///   inside `wrap_validate`.
+    /// - If an outer instrumentation returns `true` from
+    ///   [`Instrumentation::supplies_documents`],
+    ///   [`Server::handles_persisted_requests`] reflects it just like an inner
+    ///   instrumentation.
+    pub fn outer_instrumentation(
+        mut self,
+        instrumentation: impl Instrumentation + 'static,
+    ) -> Self {
+        self.outer_instrumentations
+            .push(instrumentation.into_shared());
         self
     }
 
@@ -1122,13 +1182,15 @@ impl ServerBuilder {
     /// turn caching off completely (giving an uninstrumented server zero cache
     /// overhead).
     ///
-    /// When enabled, the cache is installed as the outermost parse/validation
-    /// instrumentation so inner document-only validators (such as
-    /// [`artemis_core::MaxDepthInstrumentation`] and
+    /// When enabled, the cache is installed outside inner
+    /// [`ServerBuilder::instrumentation`] hooks (and inside any
+    /// [`ServerBuilder::outer_instrumentation`] hooks) so inner document-only
+    /// validators (such as [`artemis_core::MaxDepthInstrumentation`] and
     /// [`artemis_core::MaxComplexityInstrumentation`]) run before a document is
-    /// stored and are skipped on a hit, while per-request validation hooks
+    /// stored and are skipped on a hit, while outer hooks, per-request
+    /// validation hooks
     /// ([`artemis_core::ValidationCacheability::PerRequest`], the default for
-    /// custom instrumentations) and [`ServerBuilder::max_depth`] still run on
+    /// custom instrumentations), and [`ServerBuilder::max_depth`] still run on
     /// every hit.
     pub fn document_cache(mut self, config: Option<DocumentCacheConfig>) -> Self {
         self.document_cache = match config {
