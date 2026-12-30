@@ -37,8 +37,8 @@ use crate::introspection::{
 use crate::local_context::{LocalContext, ResolvedValue};
 use crate::map::{OrderedMap, fast_str_eq};
 use crate::resolver::{
-    BoxFuture, FieldResolver, OwnedResolveContext, ResolveContext, ResolveFuture, ResolveStep,
-    SavedPath,
+    BoxFuture, FieldResolver, OwnedFieldNodes, OwnedResolveContext, ResolveContext, ResolveFuture,
+    ResolveStep, SavedPath,
 };
 use crate::types::{EnumType, FieldDef, ObjectType, TypeDef, is_introspection_type};
 use crate::value::{ObjectField, TypedObject, Value};
@@ -248,7 +248,7 @@ fn resolve_field_args<'a, 'c>(
     }
 }
 
-/// Return value for [`execute_field_step`] and [`resolve_hybrid_custom_field`].
+/// Return value for [`execute_field_step`].
 ///
 /// Embeds [`PendingDetachedField`] directly on [`Self::PendingDetached`] so
 /// callers never couple enum variants with out-of-band `Option` slots or
@@ -264,22 +264,44 @@ pub(super) enum FieldStep<'a> {
     PendingFuture(BoxFuture<'a, FieldOutcome>),
 }
 
-/// Unboxed continuation state for a detached async resolver future.
+/// Reconstruct the response name from the first merged AST field node (avoids
+/// storing a redundant 16-byte `&str` on [`PendingDetachedField`] and
+/// [`PendingListDetached`]).
+#[inline]
+fn field_response_name<'a>(nodes: &OwnedFieldNodes<'a>) -> &'a str {
+    let first = nodes.first();
+    first
+        .alias
+        .as_ref()
+        .map_or_else(|| first.name.as_str(), ast::Name::as_str)
+}
+
+/// Unboxed continuation state for an uninstrumented detached async resolver
+/// future.
+///
+/// Omits redundant `response_name` (reconstructed from `field_nodes.first()`),
+/// `inst_states` (instrumented detached fields box directly via
+/// [`box_detached_with_inst`]), uses compact [`OwnedFieldNodes`], and stores
+/// `parent_path: SavedPath<'a, 2>` (preserving depth `<= 3` zero-allocation
+/// coverage while saving 72 bytes vs storing full path + metadata).
 pub(super) struct PendingDetachedField<'a> {
     pub(super) fut: BoxFuture<'a, Result<ResolvedValue, crate::error::FieldError>>,
     pub(super) parent_type: &'a ObjectType,
     pub(super) field_def: &'a FieldDef,
-    pub(super) response_name: &'a str,
-    pub(super) field_nodes: FieldNodes<'a>,
+    pub(super) field_nodes: OwnedFieldNodes<'a>,
     pub(super) named_return_type: Option<&'a TypeDef>,
     pub(super) child_selection: Option<Arc<CompiledSelection<'a>>>,
-    pub(super) path: SavedPath<'a>,
+    pub(super) parent_path: SavedPath<'a, 2>,
     pub(super) local_context: LocalContext,
-    pub(super) inst_states: InstStates,
 }
 
 impl<'a> PendingDetachedField<'a> {
+    #[cold]
+    #[inline(never)]
     pub(super) fn into_boxed(self, ctx: &'a ExecCtx<'a>) -> BoxFuture<'a, FieldOutcome> {
+        let response_name = field_response_name(&self.field_nodes);
+        let path = self.parent_path.into_default_cap_with_field(response_name);
+        let field_nodes = FieldNodes::from_owned_nodes(self.field_nodes);
         Box::pin(async move {
             let resolved = self.fut.await;
             // `finish_resolved_saved_async` observes cancellation itself, after
@@ -288,19 +310,60 @@ impl<'a> PendingDetachedField<'a> {
                 ctx,
                 self.parent_type,
                 self.field_def,
-                self.response_name,
+                response_name,
                 &self.field_def.name,
-                self.field_nodes,
+                field_nodes,
                 self.named_return_type,
                 self.child_selection.as_deref(),
-                self.path,
+                path,
                 &self.local_context,
-                self.inst_states,
+                InstStates::None,
                 resolved,
             )
             .await
         })
     }
+}
+
+#[cold]
+#[inline(never)]
+#[expect(clippy::too_many_arguments)]
+fn box_detached_with_inst<'a>(
+    ctx: &'a ExecCtx<'a>,
+    fut: BoxFuture<'a, Result<ResolvedValue, crate::error::FieldError>>,
+    parent_type: &'a ObjectType,
+    field_def: &'a FieldDef,
+    cf: &CollectedField<'a>,
+    path: &ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
+    inst_states: InstStates,
+) -> BoxFuture<'a, FieldOutcome> {
+    let response_name = cf.response_name;
+    let field_nodes = cf.nodes.clone_ref();
+    let named_return_type = cf.named_return_type;
+    let child_selection = cf.child_selection.clone();
+    let saved_path = path.to_saved();
+    let local_context = local.clone();
+    Box::pin(async move {
+        let resolved = fut.await;
+        // `finish_resolved_saved_async` observes cancellation itself, after
+        // pairing `on_field_start` with `on_field_end`.
+        finish_resolved_saved_async(
+            ctx,
+            parent_type,
+            field_def,
+            response_name,
+            &field_def.name,
+            field_nodes,
+            named_return_type,
+            child_selection.as_deref(),
+            saved_path,
+            &local_context,
+            inst_states,
+            resolved,
+        )
+        .await
+    })
 }
 
 /// Explicit monotonic bubble status for in-place compaction loops that must
@@ -482,8 +545,9 @@ impl<'a> PendingObjectFields<'a> {
         }
     }
 
+    #[cold]
+    #[inline(never)]
     #[deny(clippy::wildcard_enum_match_arm)]
-    #[inline]
     pub(super) fn push_detached(
         &mut self,
         ctx: &'a ExecCtx<'a>,
@@ -494,37 +558,40 @@ impl<'a> PendingObjectFields<'a> {
             pending_fields_transition(self.phase(), PendingFieldsEvent::PushDetached);
         match action {
             PendingFieldsAction::AppendDetachedToMany => {
-                if let Self::Many { slots, futs } = self {
-                    slots.push(slot);
-                    futs.push(pd.into_boxed(ctx));
-                }
+                let Self::Many { slots, futs } = self else {
+                    unreachable!("AppendDetachedToMany only fires on Many")
+                };
+                slots.push(slot);
+                futs.push(pd.into_boxed(ctx));
             }
             PendingFieldsAction::StoreOneDetached => {
                 *self = Self::OneDetached { slot, pending: pd };
             }
             PendingFieldsAction::PromoteDetachedAndDetached => {
-                if let Self::OneDetached {
+                let Self::OneDetached {
                     slot: first_slot,
                     pending: first_pd,
                 } = std::mem::replace(self, Self::None)
-                {
-                    *self = Self::Many {
-                        slots: vec![first_slot, slot],
-                        futs: vec![first_pd.into_boxed(ctx), pd.into_boxed(ctx)],
-                    };
-                }
+                else {
+                    unreachable!("PromoteDetachedAndDetached only fires on OneDetached")
+                };
+                *self = Self::Many {
+                    slots: vec![first_slot, slot],
+                    futs: vec![first_pd.into_boxed(ctx), pd.into_boxed(ctx)],
+                };
             }
             PendingFieldsAction::PromoteFutureAndDetached => {
-                if let Self::OneFuture {
+                let Self::OneFuture {
                     slot: first_slot,
                     fut: first_fut,
                 } = std::mem::replace(self, Self::None)
-                {
-                    *self = Self::Many {
-                        slots: vec![first_slot, slot],
-                        futs: vec![first_fut, pd.into_boxed(ctx)],
-                    };
-                }
+                else {
+                    unreachable!("PromoteFutureAndDetached only fires on OneFuture")
+                };
+                *self = Self::Many {
+                    slots: vec![first_slot, slot],
+                    futs: vec![first_fut, pd.into_boxed(ctx)],
+                };
             }
             PendingFieldsAction::StoreOneFuture
             | PendingFieldsAction::PromoteDetachedAndFuture
@@ -536,8 +603,9 @@ impl<'a> PendingObjectFields<'a> {
         debug_assert_eq!(self.phase(), expected_phase);
     }
 
+    #[cold]
+    #[inline(never)]
     #[deny(clippy::wildcard_enum_match_arm)]
-    #[inline]
     pub(super) fn push_future(
         &mut self,
         ctx: &'a ExecCtx<'a>,
@@ -548,37 +616,40 @@ impl<'a> PendingObjectFields<'a> {
             pending_fields_transition(self.phase(), PendingFieldsEvent::PushFuture);
         match action {
             PendingFieldsAction::AppendFutureToMany => {
-                if let Self::Many { slots, futs } = self {
-                    slots.push(slot);
-                    futs.push(fut);
-                }
+                let Self::Many { slots, futs } = self else {
+                    unreachable!("AppendFutureToMany only fires on Many")
+                };
+                slots.push(slot);
+                futs.push(fut);
             }
             PendingFieldsAction::StoreOneFuture => {
                 *self = Self::OneFuture { slot, fut };
             }
             PendingFieldsAction::PromoteDetachedAndFuture => {
-                if let Self::OneDetached {
+                let Self::OneDetached {
                     slot: first_slot,
                     pending: first_pd,
                 } = std::mem::replace(self, Self::None)
-                {
-                    *self = Self::Many {
-                        slots: vec![first_slot, slot],
-                        futs: vec![first_pd.into_boxed(ctx), fut],
-                    };
-                }
+                else {
+                    unreachable!("PromoteDetachedAndFuture only fires on OneDetached")
+                };
+                *self = Self::Many {
+                    slots: vec![first_slot, slot],
+                    futs: vec![first_pd.into_boxed(ctx), fut],
+                };
             }
             PendingFieldsAction::PromoteFutureAndFuture => {
-                if let Self::OneFuture {
+                let Self::OneFuture {
                     slot: first_slot,
                     fut: first_fut,
                 } = std::mem::replace(self, Self::None)
-                {
-                    *self = Self::Many {
-                        slots: vec![first_slot, slot],
-                        futs: vec![first_fut, fut],
-                    };
-                }
+                else {
+                    unreachable!("PromoteFutureAndFuture only fires on OneFuture")
+                };
+                *self = Self::Many {
+                    slots: vec![first_slot, slot],
+                    futs: vec![first_fut, fut],
+                };
             }
             PendingFieldsAction::StoreOneDetached
             | PendingFieldsAction::PromoteDetachedAndDetached
@@ -591,10 +662,25 @@ impl<'a> PendingObjectFields<'a> {
     }
 
     /// Convert finished object scan state into a [`HybridStep`], preserving the
-    /// unboxed `OneDetached` fast path for list/stream callers.
-    #[deny(clippy::wildcard_enum_match_arm)]
+    /// unboxed `OneDetached` fast path for list/stream callers while keeping
+    /// the synchronous `None` path inline without moving `PendingDetachedField`.
     #[inline]
     pub(super) fn into_hybrid_step(
+        self,
+        ctx: &'a ExecCtx<'a>,
+        object: ObjectResult,
+    ) -> HybridStep<'a> {
+        if self.is_none() {
+            HybridStep::Ready(object.into_object_result())
+        } else {
+            self.into_hybrid_step_pending(ctx, object)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn into_hybrid_step_pending(
         self,
         ctx: &'a ExecCtx<'a>,
         object: ObjectResult,
@@ -617,31 +703,138 @@ impl<'a> PendingObjectFields<'a> {
 }
 
 /// Compact 32-byte per-field outcome for multi-custom-field hybrid staging
-/// (`HybridCustomQueue::ManyFutures` / `ManyWithDetached`).
+/// (`HybridCustomQueue::OneCompact` / `ManyFutures` / `ManyWithDetached`).
 pub(super) enum HybridCompactSlot<'a> {
     Ready(FieldOutcome),
     PendingFuture(BoxFuture<'a, FieldOutcome>),
 }
 
-impl<'a> HybridCompactSlot<'a> {
-    #[deny(clippy::wildcard_enum_match_arm)]
+/// Inline-first buffer for multi-custom-field compact Phase-1 outcomes: stores
+/// up to 3 entries inline inside the footprint already paid by
+/// [`HybridCustomQueue::OneDetached`] (zero heap allocations for 2–3 custom
+/// fields, spilling to an exact-capacity `Vec` for 4+).
+pub(super) enum CompactEntries<'a> {
+    Inline {
+        len: u8,
+        slots: [(usize, HybridCompactSlot<'a>); 3],
+    },
+    Heap(Vec<(usize, HybridCompactSlot<'a>)>),
+}
+
+impl<'a> CompactEntries<'a> {
     #[inline]
-    fn from_field_step(ctx: &'a ExecCtx<'a>, step: FieldStep<'a>) -> Self {
-        match step {
-            FieldStep::Ready(o) => Self::Ready(o),
-            FieldStep::PendingFuture(f) => Self::PendingFuture(f),
-            FieldStep::PendingDetached(pd) => Self::PendingFuture(pd.into_boxed(ctx)),
+    fn len(&self) -> usize {
+        match self {
+            Self::Inline { len, .. } => usize::from(*len),
+            Self::Heap(v) => v.len(),
         }
     }
 
-    #[deny(clippy::wildcard_enum_match_arm)]
     #[inline]
-    fn into_field_step(self) -> FieldStep<'a> {
+    fn get_idx(&self, cursor: usize) -> Option<usize> {
         match self {
-            Self::Ready(o) => FieldStep::Ready(o),
-            Self::PendingFuture(f) => FieldStep::PendingFuture(f),
+            Self::Inline { len, slots } => (cursor < usize::from(*len)).then(|| slots[cursor].0),
+            Self::Heap(v) => v.get(cursor).map(|(i, _)| *i),
         }
     }
+
+    #[inline]
+    fn push(&mut self, idx: usize, slot: HybridCompactSlot<'a>, rest: &[CollectedField<'a>]) {
+        match self {
+            Self::Inline { len, slots } if usize::from(*len) < slots.len() => {
+                let i = usize::from(*len);
+                slots[i] = (idx, slot);
+                *len += 1;
+            }
+            Self::Inline { .. } => self.spill_to_heap(idx, slot, rest),
+            Self::Heap(v) => v.push((idx, slot)),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn spill_to_heap(
+        &mut self,
+        idx: usize,
+        slot: HybridCompactSlot<'a>,
+        rest: &[CollectedField<'a>],
+    ) {
+        let Self::Inline { len, slots } = self else {
+            unreachable!("only full Inline entries spill")
+        };
+        let staged = usize::from(*len);
+        let remaining = rest.iter().filter(|cf| cf.resolver.is_some()).count();
+        let mut vec = Vec::with_capacity(staged + 1 + remaining);
+        for entry in slots.iter_mut().take(staged) {
+            let entry_idx = entry.0;
+            let entry_slot =
+                std::mem::replace(&mut entry.1, HybridCompactSlot::Ready(FieldOutcome::Omit));
+            vec.push((entry_idx, entry_slot));
+        }
+        vec.push((idx, slot));
+        *self = Self::Heap(vec);
+    }
+
+    #[inline]
+    fn take_at(&mut self, cursor: usize) -> HybridCompactSlot<'a> {
+        match self {
+            Self::Inline { slots, .. } => std::mem::replace(
+                &mut slots[cursor].1,
+                HybridCompactSlot::Ready(FieldOutcome::Omit),
+            ),
+            Self::Heap(v) => std::mem::replace(
+                &mut v[cursor].1,
+                HybridCompactSlot::Ready(FieldOutcome::Omit),
+            ),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn into_vec(self) -> Vec<(usize, HybridCompactSlot<'a>)> {
+        match self {
+            Self::Heap(v) => v,
+            Self::Inline { len, mut slots } => {
+                let n = usize::from(len);
+                let mut v = Vec::with_capacity(n);
+                for entry in slots.iter_mut().take(n) {
+                    let entry_idx = entry.0;
+                    let entry_slot = std::mem::replace(
+                        &mut entry.1,
+                        HybridCompactSlot::Ready(FieldOutcome::Omit),
+                    );
+                    v.push((entry_idx, entry_slot));
+                }
+                v
+            }
+        }
+    }
+}
+
+/// Target for reserving a [`ResultSlot`] only when a staged custom field is
+/// actually pending, avoiding closure monomorphization on the cold detached
+/// path.
+enum SlotTarget<'a> {
+    Builder(&'a mut ObjectBuilder, &'a str),
+    InPlace(BubbleState, usize),
+}
+
+impl SlotTarget<'_> {
+    #[inline]
+    fn reserve(self) -> ResultSlot {
+        match self {
+            Self::Builder(entries, name) => entries.reserve_slot(name),
+            Self::InPlace(bubble, idx) => bubble.slot(idx),
+        }
+    }
+}
+
+/// Compact 32-byte outcome of consuming one staged Phase-1 custom field in
+/// Phase 2: synchronous outcomes return inline; pending futures and detached
+/// continuations are routed directly into [`PendingObjectFields`].
+enum TakenCustom {
+    Ready(FieldOutcome),
+    QueuedPending,
 }
 
 /// Explicit shape phase of [`HybridCustomQueue`], pinned to
@@ -738,25 +931,30 @@ pub(crate) const fn hybrid_queue_transition(
 /// Self-contained Phase-1 custom-resolver staging queue consumed in strictly
 /// increasing field-index order during Phase 2.
 ///
-/// Embeds any single unboxed [`PendingDetachedField`] directly on the owning
-/// variant (`One` or `ManyWithDetached`), eliminating external `Option` slots
-/// and `.expect()` calls while keeping the 1-custom-field fast path
-/// allocation-free and `Many` elements 32 bytes.
+/// Embeds a single unboxed [`PendingDetachedField`] on [`Self::OneDetached`]
+/// (zero heap allocations for 1-custom-field async lists), boxes the detached
+/// continuation only on the cold multi-custom [`Self::ManyWithDetached`]
+/// variant, and stores up to 3 compact outcomes inline on [`Self::ManyFutures`]
+/// inside the same footprint.
 pub(super) enum HybridCustomQueue<'a> {
     Empty,
-    One {
+    OneCompact {
         idx: usize,
-        slot: FieldStep<'a>,
+        slot: HybridCompactSlot<'a>,
+    },
+    OneDetached {
+        idx: usize,
+        pending: PendingDetachedField<'a>,
     },
     ManyFutures {
         cursor: usize,
-        entries: Vec<(usize, HybridCompactSlot<'a>)>,
+        entries: CompactEntries<'a>,
     },
     ManyWithDetached {
         cursor: usize,
         entries: Vec<(usize, HybridCompactSlot<'a>)>,
         detached_idx: usize,
-        detached: PendingDetachedField<'a>,
+        detached: Box<PendingDetachedField<'a>>,
     },
 }
 
@@ -770,117 +968,363 @@ impl<'a> HybridCustomQueue<'a> {
     pub(crate) const fn phase(&self) -> HybridQueuePhase {
         match self {
             Self::Empty => HybridQueuePhase::Empty,
-            Self::One {
-                slot: FieldStep::PendingDetached(_),
-                ..
-            } => HybridQueuePhase::OneDetached,
-            Self::One {
-                slot: FieldStep::Ready(_) | FieldStep::PendingFuture(_),
-                ..
-            } => HybridQueuePhase::OneCompact,
+            Self::OneCompact { .. } => HybridQueuePhase::OneCompact,
+            Self::OneDetached { .. } => HybridQueuePhase::OneDetached,
             Self::ManyFutures { .. } => HybridQueuePhase::ManyFutures,
             Self::ManyWithDetached { .. } => HybridQueuePhase::ManyWithDetached,
         }
     }
 
-    /// Kept out of line: inlining the promotion arms puts several
-    /// [`PendingDetachedField`]-sized temporaries on the recursive
-    /// [`execute_compiled_fields_hybrid_phase1`] frame.
+    /// Fast-path compact push (`Ready` / `PendingFuture`): handles `Empty`,
+    /// `OneCompact`, and `ManyFutures` inline without touching
+    /// [`PendingDetachedField`], outlining `OneDetached` / `ManyWithDetached`
+    /// transitions. `rest` is the selection after `idx`; it only sizes the heap
+    /// spill.
     #[deny(clippy::wildcard_enum_match_arm)]
-    #[inline(never)]
-    pub(super) fn push(&mut self, ctx: &'a ExecCtx<'a>, idx: usize, step: FieldStep<'a>) {
-        let ev = match &step {
-            FieldStep::Ready(_) | FieldStep::PendingFuture(_) => HybridQueueEvent::PushCompact,
-            FieldStep::PendingDetached(_) => HybridQueueEvent::PushDetached,
-        };
-        let (expected_phase, action) = hybrid_queue_transition(self.phase(), ev);
+    #[inline]
+    pub(super) fn push_compact(
+        &mut self,
+        idx: usize,
+        slot: HybridCompactSlot<'a>,
+        rest: &[CollectedField<'a>],
+    ) {
+        let (expected_phase, action) =
+            hybrid_queue_transition(self.phase(), HybridQueueEvent::PushCompact);
         match action {
             HybridQueueAction::StoreOne => {
-                *self = Self::One { idx, slot: step };
-            }
-            HybridQueueAction::AppendCompact | HybridQueueAction::BoxAndAppendIncoming => {
-                let compact = HybridCompactSlot::from_field_step(ctx, step);
-                match self {
-                    Self::ManyFutures { entries, .. } | Self::ManyWithDetached { entries, .. } => {
-                        entries.push((idx, compact));
-                    }
-                    Self::Empty | Self::One { .. } => {
-                        unreachable!("append action only fires on Many states")
-                    }
-                }
-            }
-            HybridQueueAction::AttachDetached => {
-                if let (
-                    Self::ManyFutures { cursor, entries },
-                    FieldStep::PendingDetached(detached),
-                ) = (std::mem::replace(self, Self::Empty), step)
-                {
-                    *self = Self::ManyWithDetached {
-                        cursor,
-                        entries,
-                        detached_idx: idx,
-                        detached,
-                    };
-                }
+                *self = Self::OneCompact { idx, slot };
             }
             HybridQueueAction::PromoteToManyFutures => {
-                if let Self::One {
-                    idx: first_idx,
-                    slot: first_slot,
-                } = std::mem::replace(self, Self::Empty)
-                {
-                    *self = Self::ManyFutures {
-                        cursor: 0,
-                        entries: vec![
-                            (
-                                first_idx,
-                                HybridCompactSlot::from_field_step(ctx, first_slot),
-                            ),
-                            (idx, HybridCompactSlot::from_field_step(ctx, step)),
-                        ],
-                    };
-                }
+                self.promote_one_compact_to_many(idx, slot);
             }
-            HybridQueueAction::PromoteToManyWithDetached
-            | HybridQueueAction::PromoteDetachedAndBoxIncoming => {
-                if let Self::One {
-                    idx: first_idx,
-                    slot: first_slot,
-                } = std::mem::replace(self, Self::Empty)
-                {
-                    match first_slot {
-                        FieldStep::PendingDetached(detached) => {
-                            *self = Self::ManyWithDetached {
-                                cursor: 0,
-                                entries: vec![(idx, HybridCompactSlot::from_field_step(ctx, step))],
-                                detached_idx: first_idx,
-                                detached,
-                            };
-                        }
-                        FieldStep::Ready(_) | FieldStep::PendingFuture(_) => {
-                            if let FieldStep::PendingDetached(detached) = step {
-                                *self = Self::ManyWithDetached {
-                                    cursor: 0,
-                                    entries: vec![(
-                                        first_idx,
-                                        HybridCompactSlot::from_field_step(ctx, first_slot),
-                                    )],
-                                    detached_idx: idx,
-                                    detached,
-                                };
-                            }
-                        }
-                    }
+            HybridQueueAction::AppendCompact => match self {
+                Self::ManyFutures { entries, .. } => entries.push(idx, slot, rest),
+                Self::ManyWithDetached { entries, .. } => entries.push((idx, slot)),
+                Self::Empty | Self::OneCompact { .. } | Self::OneDetached { .. } => {
+                    unreachable!("AppendCompact only fires on Many states")
                 }
+            },
+            HybridQueueAction::PromoteToManyWithDetached => {
+                self.promote_one_detached_with_compact(idx, slot);
             }
-            HybridQueueAction::PopOne
+            HybridQueueAction::PromoteDetachedAndBoxIncoming
+            | HybridQueueAction::AttachDetached
+            | HybridQueueAction::BoxAndAppendIncoming
+            | HybridQueueAction::PopOne
             | HybridQueueAction::PopEntry
             | HybridQueueAction::PopDetached
             | HybridQueueAction::Invalid => {
-                unreachable!("push event never produces pop/invalid action");
+                unreachable!("PushCompact never produces detached/pop/invalid action");
             }
         }
         debug_assert_eq!(self.phase(), expected_phase);
+    }
+
+    #[inline(never)]
+    fn promote_one_compact_to_many(&mut self, idx: usize, slot: HybridCompactSlot<'a>) {
+        let Self::OneCompact {
+            idx: first_idx,
+            slot: first_slot_ref,
+        } = self
+        else {
+            unreachable!("PromoteToManyFutures only fires on OneCompact")
+        };
+        let first_idx = *first_idx;
+        let first_slot =
+            std::mem::replace(first_slot_ref, HybridCompactSlot::Ready(FieldOutcome::Omit));
+        *self = Self::ManyFutures {
+            cursor: 0,
+            entries: CompactEntries::Inline {
+                len: 2,
+                slots: [
+                    (first_idx, first_slot),
+                    (idx, slot),
+                    (0, HybridCompactSlot::Ready(FieldOutcome::Omit)),
+                ],
+            },
+        };
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn promote_one_detached_with_compact(&mut self, idx: usize, slot: HybridCompactSlot<'a>) {
+        let Self::OneDetached {
+            idx: first_idx,
+            pending: detached,
+        } = std::mem::replace(self, Self::Empty)
+        else {
+            unreachable!("compact PromoteToManyWithDetached only fires on OneDetached")
+        };
+        *self = Self::ManyWithDetached {
+            cursor: 0,
+            entries: vec![(idx, slot)],
+            detached_idx: first_idx,
+            detached: Box::new(detached),
+        };
+    }
+
+    /// Cold detached push: writes `Empty -> OneDetached` directly in place and
+    /// outlines multi-custom promotion/boxing into [`Self::push_detached_non_empty`].
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(super) fn push_detached(
+        &mut self,
+        ctx: &'a ExecCtx<'a>,
+        idx: usize,
+        pd: PendingDetachedField<'a>,
+    ) {
+        if matches!(self, Self::Empty) {
+            let (expected_phase, action) =
+                hybrid_queue_transition(HybridQueuePhase::Empty, HybridQueueEvent::PushDetached);
+            debug_assert_eq!(action, HybridQueueAction::StoreOne);
+            *self = Self::OneDetached { idx, pending: pd };
+            debug_assert_eq!(self.phase(), expected_phase);
+            return;
+        }
+        self.push_detached_non_empty(ctx, idx, pd);
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn push_detached_non_empty(
+        &mut self,
+        ctx: &'a ExecCtx<'a>,
+        idx: usize,
+        pd: PendingDetachedField<'a>,
+    ) {
+        let (expected_phase, action) =
+            hybrid_queue_transition(self.phase(), HybridQueueEvent::PushDetached);
+        match action {
+            HybridQueueAction::StoreOne => {
+                *self = Self::OneDetached { idx, pending: pd };
+            }
+            HybridQueueAction::PromoteToManyWithDetached => {
+                let Self::OneCompact {
+                    idx: first_idx,
+                    slot: first_slot,
+                } = std::mem::replace(self, Self::Empty)
+                else {
+                    unreachable!("detached PromoteToManyWithDetached only fires on OneCompact")
+                };
+                *self = Self::ManyWithDetached {
+                    cursor: 0,
+                    entries: vec![(first_idx, first_slot)],
+                    detached_idx: idx,
+                    detached: Box::new(pd),
+                };
+            }
+            HybridQueueAction::PromoteDetachedAndBoxIncoming => {
+                let Self::OneDetached {
+                    idx: first_idx,
+                    pending: first_pd,
+                } = std::mem::replace(self, Self::Empty)
+                else {
+                    unreachable!("PromoteDetachedAndBoxIncoming only fires on OneDetached")
+                };
+                *self = Self::ManyWithDetached {
+                    cursor: 0,
+                    entries: vec![(idx, HybridCompactSlot::PendingFuture(pd.into_boxed(ctx)))],
+                    detached_idx: first_idx,
+                    detached: Box::new(first_pd),
+                };
+            }
+            HybridQueueAction::AttachDetached => {
+                let Self::ManyFutures { cursor, entries } = std::mem::replace(self, Self::Empty)
+                else {
+                    unreachable!("AttachDetached only fires on ManyFutures")
+                };
+                *self = Self::ManyWithDetached {
+                    cursor,
+                    entries: entries.into_vec(),
+                    detached_idx: idx,
+                    detached: Box::new(pd),
+                };
+            }
+            HybridQueueAction::BoxAndAppendIncoming => {
+                let Self::ManyWithDetached { entries, .. } = self else {
+                    unreachable!("BoxAndAppendIncoming only fires on ManyWithDetached")
+                };
+                entries.push((idx, HybridCompactSlot::PendingFuture(pd.into_boxed(ctx))));
+            }
+            HybridQueueAction::PromoteToManyFutures
+            | HybridQueueAction::AppendCompact
+            | HybridQueueAction::PopOne
+            | HybridQueueAction::PopEntry
+            | HybridQueueAction::PopDetached
+            | HybridQueueAction::Invalid => {
+                unreachable!("PushDetached never produces compact/pop/invalid action");
+            }
+        }
+        debug_assert_eq!(self.phase(), expected_phase);
+    }
+
+    /// Consume the next staged custom-field outcome at `target_idx`, returning
+    /// compact outcomes inline in 32 bytes and routing pending/detached fields
+    /// directly into `pending`.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    #[inline]
+    fn take_into(
+        &mut self,
+        ctx: &'a ExecCtx<'a>,
+        target_idx: usize,
+        pending: &mut PendingObjectFields<'a>,
+        target: SlotTarget<'_>,
+    ) -> Option<TakenCustom> {
+        match self {
+            Self::Empty => None,
+            Self::OneCompact { idx, slot } => {
+                if *idx != target_idx {
+                    return None;
+                }
+                let (expected_phase, action) = hybrid_queue_transition(
+                    HybridQueuePhase::OneCompact,
+                    HybridQueueEvent::TakeCompactLast,
+                );
+                debug_assert_eq!(action, HybridQueueAction::PopOne);
+                let taken = std::mem::replace(slot, HybridCompactSlot::Ready(FieldOutcome::Omit));
+                *self = Self::Empty;
+                debug_assert_eq!(self.phase(), expected_phase);
+                Some(match taken {
+                    HybridCompactSlot::Ready(o) => TakenCustom::Ready(o),
+                    HybridCompactSlot::PendingFuture(f) => {
+                        pending.push_future(ctx, target.reserve(), f);
+                        TakenCustom::QueuedPending
+                    }
+                })
+            }
+            Self::ManyFutures { cursor, entries } => {
+                if entries.get_idx(*cursor) != Some(target_idx) {
+                    return None;
+                }
+                let is_last = *cursor + 1 == entries.len();
+                let ev = if is_last {
+                    HybridQueueEvent::TakeCompactLast
+                } else {
+                    HybridQueueEvent::TakeCompactMore
+                };
+                let (expected_phase, action) =
+                    hybrid_queue_transition(HybridQueuePhase::ManyFutures, ev);
+                debug_assert_eq!(action, HybridQueueAction::PopEntry);
+                let taken = entries.take_at(*cursor);
+                *cursor += 1;
+                if is_last {
+                    *self = Self::Empty;
+                }
+                debug_assert_eq!(self.phase(), expected_phase);
+                Some(match taken {
+                    HybridCompactSlot::Ready(o) => TakenCustom::Ready(o),
+                    HybridCompactSlot::PendingFuture(f) => {
+                        pending.push_future(ctx, target.reserve(), f);
+                        TakenCustom::QueuedPending
+                    }
+                })
+            }
+            Self::OneDetached { .. } | Self::ManyWithDetached { .. } => {
+                self.take_detached_into(ctx, target_idx, pending, target)
+            }
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn take_detached_into(
+        &mut self,
+        ctx: &'a ExecCtx<'a>,
+        target_idx: usize,
+        pending: &mut PendingObjectFields<'a>,
+        target: SlotTarget<'_>,
+    ) -> Option<TakenCustom> {
+        let ev = self.next_take_event(target_idx)?;
+        let (expected_phase, action) = hybrid_queue_transition(self.phase(), ev);
+        let out = match action {
+            HybridQueueAction::PopOne => match std::mem::replace(self, Self::Empty) {
+                Self::OneDetached { pending: pd, .. } => {
+                    let slot = target.reserve();
+                    if pending.is_none() {
+                        let (exp_p, act_p) = pending_fields_transition(
+                            PendingFieldsPhase::None,
+                            PendingFieldsEvent::PushDetached,
+                        );
+                        debug_assert_eq!(act_p, PendingFieldsAction::StoreOneDetached);
+                        *pending = PendingObjectFields::OneDetached { slot, pending: pd };
+                        debug_assert_eq!(pending.phase(), exp_p);
+                    } else {
+                        pending.push_detached(ctx, slot, pd);
+                    }
+                    Some(TakenCustom::QueuedPending)
+                }
+                Self::Empty
+                | Self::OneCompact { .. }
+                | Self::ManyFutures { .. }
+                | Self::ManyWithDetached { .. } => {
+                    unreachable!("cold PopOne only fires on OneDetached")
+                }
+            },
+            HybridQueueAction::PopEntry => {
+                let slot = match self {
+                    Self::ManyWithDetached {
+                        cursor, entries, ..
+                    } => {
+                        let slot = std::mem::replace(
+                            &mut entries[*cursor].1,
+                            HybridCompactSlot::Ready(FieldOutcome::Omit),
+                        );
+                        *cursor += 1;
+                        slot
+                    }
+                    Self::Empty
+                    | Self::OneCompact { .. }
+                    | Self::OneDetached { .. }
+                    | Self::ManyFutures { .. } => {
+                        unreachable!("cold PopEntry only fires on ManyWithDetached")
+                    }
+                };
+                Some(match slot {
+                    HybridCompactSlot::Ready(o) => TakenCustom::Ready(o),
+                    HybridCompactSlot::PendingFuture(f) => {
+                        pending.push_future(ctx, target.reserve(), f);
+                        TakenCustom::QueuedPending
+                    }
+                })
+            }
+            HybridQueueAction::PopDetached => match std::mem::replace(self, Self::Empty) {
+                Self::ManyWithDetached {
+                    cursor,
+                    entries,
+                    detached,
+                    ..
+                } => {
+                    if cursor < entries.len() {
+                        *self = Self::ManyFutures {
+                            cursor,
+                            entries: CompactEntries::Heap(entries),
+                        };
+                    }
+                    pending.push_detached(ctx, target.reserve(), *detached);
+                    Some(TakenCustom::QueuedPending)
+                }
+                Self::Empty
+                | Self::OneCompact { .. }
+                | Self::OneDetached { .. }
+                | Self::ManyFutures { .. } => {
+                    unreachable!("PopDetached only fires on ManyWithDetached")
+                }
+            },
+            HybridQueueAction::StoreOne
+            | HybridQueueAction::PromoteToManyFutures
+            | HybridQueueAction::PromoteToManyWithDetached
+            | HybridQueueAction::PromoteDetachedAndBoxIncoming
+            | HybridQueueAction::AppendCompact
+            | HybridQueueAction::AttachDetached
+            | HybridQueueAction::BoxAndAppendIncoming
+            | HybridQueueAction::Invalid => {
+                unreachable!("validated take event never produces push/invalid action")
+            }
+        };
+        debug_assert_eq!(self.phase(), expected_phase);
+        out
     }
 
     #[deny(clippy::wildcard_enum_match_arm)]
@@ -888,20 +1332,14 @@ impl<'a> HybridCustomQueue<'a> {
     fn next_take_event(&self, target_idx: usize) -> Option<HybridQueueEvent> {
         match self {
             Self::Empty => None,
-            Self::One { idx, slot } => {
-                if *idx != target_idx {
-                    return None;
-                }
-                Some(match slot {
-                    FieldStep::PendingDetached(_) => HybridQueueEvent::TakeDetachedLast,
-                    FieldStep::Ready(_) | FieldStep::PendingFuture(_) => {
-                        HybridQueueEvent::TakeCompactLast
-                    }
-                })
+            Self::OneCompact { idx, .. } => {
+                (*idx == target_idx).then_some(HybridQueueEvent::TakeCompactLast)
+            }
+            Self::OneDetached { idx, .. } => {
+                (*idx == target_idx).then_some(HybridQueueEvent::TakeDetachedLast)
             }
             Self::ManyFutures { cursor, entries } => {
-                let entry = entries.get(*cursor)?;
-                if entry.0 != target_idx {
+                if entries.get_idx(*cursor) != Some(target_idx) {
                     return None;
                 }
                 Some(if *cursor + 1 == entries.len() {
@@ -931,80 +1369,6 @@ impl<'a> HybridCustomQueue<'a> {
                 }
             }
         }
-    }
-
-    /// Pop the next staged custom-field outcome at `target_idx` in strictly
-    /// increasing document order, returning `None` if empty or mismatched.
-    #[deny(clippy::wildcard_enum_match_arm)]
-    #[inline]
-    pub(super) fn take_next(&mut self, target_idx: usize) -> Option<FieldStep<'a>> {
-        let ev = self.next_take_event(target_idx)?;
-        let (expected_phase, action) = hybrid_queue_transition(self.phase(), ev);
-        let out = match action {
-            HybridQueueAction::PopOne => match std::mem::replace(self, Self::Empty) {
-                Self::One { slot, .. } => Some(slot),
-                Self::Empty | Self::ManyFutures { .. } | Self::ManyWithDetached { .. } => {
-                    unreachable!("PopOne only fires on One")
-                }
-            },
-            HybridQueueAction::PopEntry => {
-                let (slot, became_empty) = match self {
-                    Self::ManyFutures { cursor, entries } => {
-                        let slot = std::mem::replace(
-                            &mut entries[*cursor].1,
-                            HybridCompactSlot::Ready(FieldOutcome::Omit),
-                        );
-                        *cursor += 1;
-                        (slot, *cursor == entries.len())
-                    }
-                    Self::ManyWithDetached {
-                        cursor, entries, ..
-                    } => {
-                        let slot = std::mem::replace(
-                            &mut entries[*cursor].1,
-                            HybridCompactSlot::Ready(FieldOutcome::Omit),
-                        );
-                        *cursor += 1;
-                        (slot, false)
-                    }
-                    Self::Empty | Self::One { .. } => {
-                        unreachable!("PopEntry only fires on Many states")
-                    }
-                };
-                if became_empty {
-                    *self = Self::Empty;
-                }
-                Some(slot.into_field_step())
-            }
-            HybridQueueAction::PopDetached => match std::mem::replace(self, Self::Empty) {
-                Self::ManyWithDetached {
-                    cursor,
-                    entries,
-                    detached,
-                    ..
-                } => {
-                    if cursor < entries.len() {
-                        *self = Self::ManyFutures { cursor, entries };
-                    }
-                    Some(FieldStep::PendingDetached(detached))
-                }
-                Self::Empty | Self::One { .. } | Self::ManyFutures { .. } => {
-                    unreachable!("PopDetached only fires on ManyWithDetached")
-                }
-            },
-            HybridQueueAction::StoreOne
-            | HybridQueueAction::PromoteToManyFutures
-            | HybridQueueAction::PromoteToManyWithDetached
-            | HybridQueueAction::PromoteDetachedAndBoxIncoming
-            | HybridQueueAction::AppendCompact
-            | HybridQueueAction::AttachDetached
-            | HybridQueueAction::BoxAndAppendIncoming
-            | HybridQueueAction::Invalid => {
-                unreachable!("validated take event never produces push/invalid action")
-            }
-        };
-        debug_assert_eq!(self.phase(), expected_phase);
-        out
     }
 }
 
@@ -1215,23 +1579,42 @@ impl Drop for Phase1Errors<'_> {
     }
 }
 
-/// State carried across the hybrid Phase-1 -> Phase-2 handoff, owned by exactly
-/// one of [`HybridPhase1`] or [`HybridPhase2`].
-struct HybridStaged<'a> {
+/// Storage for the state carried across the hybrid Phase-1 -> Phase-2 handoff.
+///
+/// It stays put in the executing frame and is only reachable through the
+/// pointer-sized [`HybridPhase1`] / [`HybridPhase2`] typestates borrowing it, so
+/// consuming a phase never moves the (large) staging queue.
+pub(super) struct HybridStaged<'a> {
     queue: HybridCustomQueue<'a>,
     bubble: BubbleState,
     errors: Phase1Errors<'a>,
 }
 
-impl HybridStaged<'_> {
+impl<'a> HybridStaged<'a> {
+    #[inline]
+    const fn new() -> Self {
+        Self {
+            queue: HybridCustomQueue::Empty,
+            bubble: BubbleState::Building,
+            errors: Phase1Errors::new(),
+        }
+    }
+
+    #[inline]
+    const fn begin_phase1(&mut self) -> HybridPhase1<'_, 'a> {
+        HybridPhase1(self)
+    }
+
     /// Cooperative cancellation from `phase`: drop the staged outcomes and flush
     /// every buffered Phase-1 error.
-    #[inline]
-    fn abort(mut self, phase: HybridExecPhase) {
+    #[cold]
+    #[inline(never)]
+    fn abort(&mut self, phase: HybridExecPhase) {
         debug_assert_eq!(
             hybrid_exec_transition(phase, HybridExecEvent::Cancel).1,
             HybridExecAction::FlushAndAbortCancelled
         );
+        self.queue = HybridCustomQueue::Empty;
         self.errors.flush_remaining();
     }
 }
@@ -1239,46 +1622,56 @@ impl HybridStaged<'_> {
 /// Phase 1 of hybrid owned/typed object execution: custom resolvers start while
 /// the parent value is intact and their outcomes are staged.
 ///
-/// [`Self::enter_phase2`] consumes it, so staging after the handoff (or taking a
-/// staged field before it) does not compile.
-pub(super) struct HybridPhase1<'a>(HybridStaged<'a>);
+/// [`Self::enter_phase2`] and [`Self::abort`] consume it, so staging after the
+/// handoff, taking a staged field before it, or entering Phase 2 after an abort
+/// does not compile.
+pub(super) struct HybridPhase1<'s, 'a>(&'s mut HybridStaged<'a>);
 
 /// Phase 2 of hybrid owned/typed object execution: staged outcomes are taken in
 /// document order while default fields complete. Only
-/// [`HybridPhase1::enter_phase2`] creates it.
-pub(super) struct HybridPhase2<'a>(HybridStaged<'a>);
+/// [`HybridPhase1::enter_phase2`] creates it; [`Self::finish`] and
+/// [`Self::abort`] consume it.
+pub(super) struct HybridPhase2<'s, 'a>(&'s mut HybridStaged<'a>);
 
-impl<'a> HybridPhase1<'a> {
+impl<'s, 'a> HybridPhase1<'s, 'a> {
     #[inline]
-    const fn new() -> Self {
-        Self(HybridStaged {
-            queue: HybridCustomQueue::Empty,
-            bubble: BubbleState::Building,
-            errors: Phase1Errors::new(),
-        })
-    }
-
-    #[inline]
-    fn record_custom_step(
+    fn record_compact_step(
         &mut self,
         ctx: &'a ExecCtx<'a>,
         idx: usize,
         err_mark: usize,
-        step: FieldStep<'a>,
+        slot: HybridCompactSlot<'a>,
+        rest: &[CollectedField<'a>],
     ) {
         debug_assert_eq!(
             hybrid_exec_transition(HybridExecPhase::Phase1, HybridExecEvent::Phase1FieldDone).1,
             HybridExecAction::ContinuePhase1
         );
         self.0.errors.record_if_any(ctx, idx, err_mark);
-        if matches!(step, FieldStep::Ready(FieldOutcome::NullBubble)) {
+        if matches!(slot, HybridCompactSlot::Ready(FieldOutcome::NullBubble)) {
             self.0.bubble.bubble();
         }
-        self.0.queue.push(ctx, idx, step);
+        self.0.queue.push_compact(idx, slot, rest);
     }
 
     #[inline]
-    fn enter_phase2(self) -> HybridPhase2<'a> {
+    fn record_detached_step(
+        &mut self,
+        ctx: &'a ExecCtx<'a>,
+        idx: usize,
+        err_mark: usize,
+        pd: PendingDetachedField<'a>,
+    ) {
+        debug_assert_eq!(
+            hybrid_exec_transition(HybridExecPhase::Phase1, HybridExecEvent::Phase1FieldDone).1,
+            HybridExecAction::ContinuePhase1
+        );
+        self.0.errors.record_if_any(ctx, idx, err_mark);
+        self.0.queue.push_detached(ctx, idx, pd);
+    }
+
+    #[inline]
+    fn enter_phase2(self) -> HybridPhase2<'s, 'a> {
         debug_assert_eq!(
             hybrid_exec_transition(HybridExecPhase::Phase1, HybridExecEvent::Phase1Exhausted).1,
             HybridExecAction::EnterPhase2
@@ -1292,7 +1685,7 @@ impl<'a> HybridPhase1<'a> {
     }
 }
 
-impl<'a> HybridPhase2<'a> {
+impl<'a> HybridPhase2<'_, 'a> {
     /// Whether any Phase-1 custom field already bubbled a non-null error.
     #[inline]
     const fn bubble(&self) -> BubbleState {
@@ -1300,13 +1693,19 @@ impl<'a> HybridPhase2<'a> {
     }
 
     #[inline]
-    fn take_custom_field(&mut self, idx: usize) -> Option<FieldStep<'a>> {
+    fn take_custom_into(
+        &mut self,
+        ctx: &'a ExecCtx<'a>,
+        idx: usize,
+        pending: &mut PendingObjectFields<'a>,
+        target: SlotTarget<'_>,
+    ) -> Option<TakenCustom> {
         debug_assert_eq!(
             hybrid_exec_transition(HybridExecPhase::Phase2, HybridExecEvent::Phase2FieldDone).1,
             HybridExecAction::ContinuePhase2
         );
         self.0.errors.flush_field(idx);
-        self.0.queue.take_next(idx)
+        self.0.queue.take_into(ctx, idx, pending, target)
     }
 
     #[inline]
@@ -1315,7 +1714,7 @@ impl<'a> HybridPhase2<'a> {
     }
 
     #[inline]
-    fn finish(mut self, has_pending: bool) {
+    fn finish(self, has_pending: bool) {
         let (event, expected) = if has_pending {
             (
                 HybridExecEvent::Phase2HasPending,
@@ -1793,7 +2192,109 @@ pub(super) fn execute_compiled_fields_step<'a>(
     )
 }
 
-#[expect(clippy::too_many_lines, clippy::too_many_arguments)]
+#[cold]
+#[inline(never)]
+fn finish_last_serial_detached<'a>(
+    ctx: &'a ExecCtx<'a>,
+    mut result_map: OrderedMap<String, Value>,
+    response_name: &'a str,
+    pd: PendingDetachedField<'a>,
+) -> StepResult<'a, Result<Value, NullBubble>> {
+    let path = pd.parent_path.into_default_cap_with_field(response_name);
+    let field_nodes = FieldNodes::from_owned_nodes(pd.field_nodes);
+    StepResult::Pending(Box::pin(async move {
+        let resolved = pd.fut.await;
+        // `finish_resolved_saved_async` observes cancellation itself, after
+        // pairing `on_field_start` with `on_field_end`.
+        match finish_resolved_saved_async(
+            ctx,
+            pd.parent_type,
+            pd.field_def,
+            response_name,
+            &pd.field_def.name,
+            field_nodes,
+            pd.named_return_type,
+            pd.child_selection.as_deref(),
+            path,
+            &pd.local_context,
+            InstStates::None,
+            resolved,
+        )
+        .await
+        {
+            FieldOutcome::Value(val) => {
+                result_map.push_unique(response_name.to_owned(), val);
+                Ok(Value::Object(result_map))
+            }
+            FieldOutcome::Omit => Ok(Value::Object(result_map)),
+            FieldOutcome::NullBubble => Err(NullBubble),
+        }
+    }))
+}
+
+#[cold]
+#[inline(never)]
+fn finish_last_serial_future<'a>(
+    mut result_map: OrderedMap<String, Value>,
+    response_name: &'a str,
+    fut: BoxFuture<'a, FieldOutcome>,
+) -> StepResult<'a, Result<Value, NullBubble>> {
+    StepResult::Pending(Box::pin(async move {
+        match fut.await {
+            FieldOutcome::Value(val) => {
+                result_map.push_unique(response_name.to_owned(), val);
+                Ok(Value::Object(result_map))
+            }
+            FieldOutcome::Omit => Ok(Value::Object(result_map)),
+            FieldOutcome::NullBubble => Err(NullBubble),
+        }
+    }))
+}
+
+/// Whether a borrowed field loop (`execute_compiled_fields_borrowed` or
+/// `execute_compiled_fields_borrowed_parallel_raw`) must observe cancellation
+/// before field `idx`: once on entry, whenever field instrumentation hooks are
+/// active, and before every field that can run user code (a custom resolver,
+/// argument coercion, or custom scalar coercer), non-`__typename`
+/// introspection, or a child selection.
+///
+/// Built-in default leaves without hooks or arguments, uninstrumented
+/// `__typename`, and unknown omitted fields only read or clone values, while
+/// [`ExecCtx::is_cancelled`] reads the clock whenever the request has a
+/// deadline, so those fields skip the check. That includes built-in leaves read
+/// through [`TypedObject::field`], which the executor treats as a plain field
+/// read here and in hybrid Phase 2 even though a hand-written impl is user code.
+#[deny(clippy::wildcard_enum_match_arm)]
+#[inline]
+pub(super) fn borrowed_checks_cancellation(
+    idx: usize,
+    has_field_hooks: bool,
+    cf: &CollectedField<'_>,
+) -> bool {
+    if idx == 0 || has_field_hooks || cf.resolver.is_some() {
+        return true;
+    }
+    if cf.is_introspection {
+        return cf.field_name != "__typename";
+    }
+    let Some(fd) = cf.field_def else {
+        return false;
+    };
+    if !fd.arguments.is_empty() {
+        return true;
+    }
+    match cf.leaf_kind {
+        LeafKind::NotLeaf | LeafKind::CustomScalar(_) => true,
+        LeafKind::String
+        | LeafKind::Id
+        | LeafKind::Int
+        | LeafKind::Float
+        | LeafKind::Boolean
+        | LeafKind::Enum(_) => false,
+    }
+}
+
+#[expect(clippy::too_many_arguments)]
 pub(super) fn execute_compiled_fields_borrowed<'a>(
     ctx: &'a ExecCtx<'a>,
     object_type: &'a ObjectType,
@@ -1804,10 +2305,11 @@ pub(super) fn execute_compiled_fields_borrowed<'a>(
     local: &LocalContext,
     serial: bool,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
+    let has_field_hooks = ctx.has_field_hooks;
     if serial || collected.len() <= 1 {
         let mut result_map = OrderedMap::with_capacity(collected.len());
         for (idx, cf) in collected.iter().enumerate() {
-            if ctx.is_cancelled() {
+            if borrowed_checks_cancellation(idx, has_field_hooks, cf) && ctx.is_cancelled() {
                 return StepResult::Ready(Err(NullBubble));
             }
             let step = path.with_field(cf.response_name, |field_path| {
@@ -1823,36 +2325,8 @@ pub(super) fn execute_compiled_fields_borrowed<'a>(
                 }
                 FieldStep::PendingDetached(pd) => {
                     let response_name = cf.response_name;
-                    let has_remaining = idx + 1 < collected.len();
-                    if !has_remaining {
-                        return StepResult::Pending(Box::pin(async move {
-                            let resolved = pd.fut.await;
-                            // `finish_resolved_saved_async` observes cancellation itself, after
-                            // pairing `on_field_start` with `on_field_end`.
-                            match finish_resolved_saved_async(
-                                ctx,
-                                pd.parent_type,
-                                pd.field_def,
-                                pd.response_name,
-                                &pd.field_def.name,
-                                pd.field_nodes,
-                                pd.named_return_type,
-                                pd.child_selection.as_deref(),
-                                pd.path,
-                                &pd.local_context,
-                                pd.inst_states,
-                                resolved,
-                            )
-                            .await
-                            {
-                                FieldOutcome::Value(val) => {
-                                    result_map.push_unique(response_name.to_owned(), val);
-                                    Ok(Value::Object(result_map))
-                                }
-                                FieldOutcome::Omit => Ok(Value::Object(result_map)),
-                                FieldOutcome::NullBubble => Err(NullBubble),
-                            }
-                        }));
+                    if idx + 1 >= collected.len() {
+                        return finish_last_serial_detached(ctx, result_map, response_name, pd);
                     }
                     let fut = pd.into_boxed(ctx);
                     return continue_serial_pending(
@@ -1870,18 +2344,8 @@ pub(super) fn execute_compiled_fields_borrowed<'a>(
                 }
                 FieldStep::PendingFuture(fut) => {
                     let response_name = cf.response_name;
-                    let has_remaining = idx + 1 < collected.len();
-                    if !has_remaining {
-                        return StepResult::Pending(Box::pin(async move {
-                            match fut.await {
-                                FieldOutcome::Value(val) => {
-                                    result_map.push_unique(response_name.to_owned(), val);
-                                    Ok(Value::Object(result_map))
-                                }
-                                FieldOutcome::Omit => Ok(Value::Object(result_map)),
-                                FieldOutcome::NullBubble => Err(NullBubble),
-                            }
-                        }));
+                    if idx + 1 >= collected.len() {
+                        return finish_last_serial_future(result_map, response_name, fut);
                     }
                     return continue_serial_pending(
                         ctx,
@@ -1907,8 +2371,8 @@ pub(super) fn execute_compiled_fields_borrowed<'a>(
     let mut builder = ObjectBuilder::new(collected, shared_keys);
     let mut pending = PendingObjectFields::None;
 
-    for cf in collected {
-        if ctx.is_cancelled() {
+    for (idx, cf) in collected.iter().enumerate() {
+        if borrowed_checks_cancellation(idx, has_field_hooks, cf) && ctx.is_cancelled() {
             return StepResult::Ready(Err(NullBubble));
         }
         let step = path.with_field(cf.response_name, |field_path| {
@@ -1949,11 +2413,12 @@ pub(super) fn execute_compiled_fields_borrowed_parallel_raw<'a>(
     path: &mut ExecPath<'_, '_, 'a>,
     local: &LocalContext,
 ) -> HybridStep<'a> {
+    let has_field_hooks = ctx.has_field_hooks;
     let mut builder = ObjectBuilder::new(collected, shared_keys);
     let mut pending = PendingObjectFields::None;
 
-    for cf in collected {
-        if ctx.is_cancelled() {
+    for (idx, cf) in collected.iter().enumerate() {
+        if borrowed_checks_cancellation(idx, has_field_hooks, cf) && ctx.is_cancelled() {
             return HybridStep::Ready(Err(NullBubble));
         }
         let step = path.with_field(cf.response_name, |field_path| {
@@ -1978,9 +2443,14 @@ pub(super) fn execute_compiled_fields_borrowed_parallel_raw<'a>(
         }
     }
 
-    pending.into_hybrid_step(ctx, builder.into_object_result())
+    if pending.is_none() {
+        return HybridStep::Ready(builder.into_result());
+    }
+    pending.into_hybrid_step_pending(ctx, builder.into_object_result())
 }
 
+#[cold]
+#[inline(never)]
 #[expect(clippy::too_many_arguments)]
 pub(super) fn continue_serial_pending<'a>(
     ctx: &'a ExecCtx<'a>,
@@ -2023,6 +2493,9 @@ pub(super) fn continue_serial_pending<'a>(
             let outcome = match next_step {
                 FieldStep::Ready(o) => o,
                 FieldStep::PendingDetached(pd) => {
+                    let resp_name = field_response_name(&pd.field_nodes);
+                    let pd_path = pd.parent_path.into_default_cap_with_field(resp_name);
+                    let pd_nodes = FieldNodes::from_owned_nodes(pd.field_nodes);
                     let resolved = pd.fut.await;
                     // `finish_resolved_saved_async` observes cancellation itself, after
                     // pairing `on_field_start` with `on_field_end`.
@@ -2030,14 +2503,14 @@ pub(super) fn continue_serial_pending<'a>(
                         ctx,
                         pd.parent_type,
                         pd.field_def,
-                        pd.response_name,
+                        resp_name,
                         &pd.field_def.name,
-                        pd.field_nodes,
+                        pd_nodes,
                         pd.named_return_type,
                         pd.child_selection.as_deref(),
-                        pd.path,
+                        pd_path,
                         &pd.local_context,
-                        pd.inst_states,
+                        InstStates::None,
                         resolved,
                     )
                     .await
@@ -3307,6 +3780,7 @@ pub(super) fn execute_all_leaf_fields_typed<'a>(
 /// Fast path for owned [`Value::Typed`] objects when all collected fields are
 /// unique, argument-free, default-resolved fields (possibly with nested objects,
 /// lists, `__typename`, or field instrumentation).
+#[inline(never)]
 pub(super) fn execute_compiled_fields_typed<'a, const HAS_TYPENAME: bool>(
     ctx: &'a ExecCtx<'a>,
     object_type: &'a ObjectType,
@@ -3898,10 +4372,10 @@ pub(super) struct PendingListDetached<'a> {
     pub(super) slot: ResultSlot,
     parent_type: &'a ObjectType,
     field_def: &'a FieldDef,
-    field_nodes: FieldNodes<'a>,
+    field_nodes: OwnedFieldNodes<'a>,
     named_return_type: Option<&'a TypeDef>,
     child_selection: Option<Arc<CompiledSelection<'a>>>,
-    path: SavedPath<'a>,
+    parent_path: SavedPath<'a, 2>,
     local_context: LocalContext,
 }
 
@@ -3927,7 +4401,7 @@ impl<'a> PendingListDetached<'a> {
                 field_nodes: pd.field_nodes,
                 named_return_type: pd.named_return_type,
                 child_selection: pd.child_selection,
-                path: pd.path,
+                parent_path: pd.parent_path,
                 local_context: pd.local_context,
             },
         )
@@ -3951,11 +4425,14 @@ pub(super) fn complete_detached_field_step<'a>(
     shared_path_buf: &mut Option<ActivePathBuf<'a>>,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
     let field_node = meta.field_nodes.first();
+    let response_name = field_response_name(&meta.field_nodes);
     let field_name = &meta.field_def.name;
     match resolved {
         Err(field_err) => {
-            let gql_err =
-                field_err.into_graphql_error(ctx.location(field_node.span), meta.path.to_vec());
+            let gql_err = field_err.into_graphql_error(
+                ctx.location(field_node.span),
+                meta.parent_path.to_vec_with_trailing_field(response_name),
+            );
             ctx.push_error(gql_err);
             StepResult::Ready(if meta.field_def.ty.is_non_null() {
                 Err(NullBubble)
@@ -3976,7 +4453,7 @@ pub(super) fn complete_detached_field_step<'a>(
                             &meta.parent_type.name,
                             field_name,
                             field_node.span,
-                            meta.path.to_vec(),
+                            meta.parent_path.to_vec_with_trailing_field(response_name),
                         );
                         return StepResult::Ready(Err(NullBubble));
                     }
@@ -3985,8 +4462,10 @@ pub(super) fn complete_detached_field_step<'a>(
                 return StepResult::Ready(match serialize_leaf_value_owned(type_def, raw_value) {
                     Ok(v) => Ok(v),
                     Err(err) => {
-                        let gql_err = err
-                            .into_graphql_error(ctx.location(field_node.span), meta.path.to_vec());
+                        let gql_err = err.into_graphql_error(
+                            ctx.location(field_node.span),
+                            meta.parent_path.to_vec_with_trailing_field(response_name),
+                        );
                         ctx.push_error(gql_err);
                         if meta.field_def.ty.is_non_null() {
                             Err(NullBubble)
@@ -4001,17 +4480,15 @@ pub(super) fn complete_detached_field_step<'a>(
                 .child_selection
                 .as_deref()
                 .is_some_and(|c| c.has_custom);
+            let parent_node = PathNode::Saved(meta.parent_path.as_slice());
             let mut exec_path = if use_active {
-                let buf = match shared_path_buf.as_mut() {
-                    Some(buf) => {
-                        buf.set_from_saved(&meta.path);
-                        buf
-                    }
-                    None => shared_path_buf.insert(ActivePathBuf::from_saved(&meta.path)),
-                };
+                let parent = meta.parent_path.as_slice();
+                let buf = shared_path_buf
+                    .get_or_insert_with(|| ActivePathBuf::with_capacity((parent.len() + 1).max(8)));
+                buf.set_from_parent_and_field(parent, response_name);
                 ExecPath::Active(buf)
             } else {
-                ExecPath::Lazy(PathNode::Saved(meta.path.as_slice()))
+                ExecPath::Lazy(PathNode::Field(&parent_node, response_name))
             };
             complete_value_step(
                 ctx,
@@ -4030,7 +4507,39 @@ pub(super) fn complete_detached_field_step<'a>(
     }
 }
 
+#[cold]
+#[inline(never)]
+fn finalize_one_detached_object<'a>(
+    ctx: &'a ExecCtx<'a>,
+    object: ObjectResult,
+    slot: ResultSlot,
+    pending: PendingDetachedField<'a>,
+) -> StepResult<'a, Result<Value, NullBubble>> {
+    finalize_pending_object_results(
+        ctx,
+        object,
+        PendingObjectFields::OneDetached { slot, pending },
+    )
+}
+
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
+fn finish_hybrid_step<'a>(
+    ctx: &'a ExecCtx<'a>,
+    step: HybridStep<'a>,
+) -> StepResult<'a, Result<Value, NullBubble>> {
+    match step {
+        HybridStep::Ready(r) => StepResult::Ready(r),
+        HybridStep::Pending(fut) => StepResult::Pending(fut),
+        HybridStep::OneDetached {
+            object,
+            slot,
+            pending,
+        } => finalize_one_detached_object(ctx, object, slot, pending),
+    }
+}
+
+#[inline(never)]
 #[expect(clippy::too_many_arguments)]
 pub(super) fn execute_compiled_fields_hybrid_owned<'a>(
     ctx: &'a ExecCtx<'a>,
@@ -4042,31 +4551,22 @@ pub(super) fn execute_compiled_fields_hybrid_owned<'a>(
     path: &mut ExecPath<'_, '_, 'a>,
     local: &LocalContext,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
-    match execute_compiled_fields_hybrid_owned_raw(
+    finish_hybrid_step(
         ctx,
-        object_type,
-        parent_map,
-        collected,
-        shared_keys,
-        hints,
-        path,
-        local,
-    ) {
-        HybridStep::Ready(r) => StepResult::Ready(r),
-        HybridStep::Pending(fut) => StepResult::Pending(fut),
-        HybridStep::OneDetached {
-            object,
-            slot,
-            pending,
-        } => finalize_pending_object_results(
+        execute_compiled_fields_hybrid_owned_raw(
             ctx,
-            object,
-            PendingObjectFields::OneDetached { slot, pending },
+            object_type,
+            parent_map,
+            collected,
+            shared_keys,
+            hints,
+            path,
+            local,
         ),
-    }
+    )
 }
 
-#[inline]
+#[inline(never)]
 #[expect(clippy::too_many_arguments)]
 pub(super) fn execute_compiled_fields_hybrid_borrowed<'a>(
     ctx: &'a ExecCtx<'a>,
@@ -4079,33 +4579,136 @@ pub(super) fn execute_compiled_fields_hybrid_borrowed<'a>(
     path: &mut ExecPath<'_, '_, 'a>,
     local: &LocalContext,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
-    match execute_compiled_fields_hybrid_borrowed_raw(
+    finish_hybrid_step(
         ctx,
-        object_type,
-        parent_val,
-        parent_map,
-        collected,
-        shared_keys,
-        hints,
-        path,
-        local,
-    ) {
-        HybridStep::Ready(r) => StepResult::Ready(r),
-        HybridStep::Pending(fut) => StepResult::Pending(fut),
-        HybridStep::OneDetached {
-            object,
-            slot,
-            pending,
-        } => finalize_pending_object_results(
+        execute_compiled_fields_hybrid_borrowed_raw(
             ctx,
-            object,
-            PendingObjectFields::OneDetached { slot, pending },
+            object_type,
+            parent_val,
+            parent_map,
+            collected,
+            shared_keys,
+            hints,
+            path,
+            local,
         ),
+    )
+}
+
+/// Sink receiving the outcome of a single custom field resolved by
+/// [`resolve_hybrid_custom_into`], keeping the synchronous path free of
+/// `PendingDetachedField`-sized returns.
+enum HybridCustomSink<'a, 'b, 's> {
+    Phase1 {
+        phase1: &'b mut HybridPhase1<'s, 'a>,
+        idx: usize,
+        err_mark: usize,
+        /// Selection fields after `idx`, used to size a heap spill exactly.
+        rest: &'b [CollectedField<'a>],
+    },
+    Borrowed {
+        entries: &'b mut ObjectBuilder,
+        pending: &'b mut PendingObjectFields<'a>,
+        response_name: &'a str,
+    },
+}
+
+impl<'a> HybridCustomSink<'a, '_, '_> {
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn push_compact(self, ctx: &'a ExecCtx<'a>, slot: HybridCompactSlot<'a>) {
+        match self {
+            Self::Phase1 {
+                phase1,
+                idx,
+                err_mark,
+                rest,
+            } => phase1.record_compact_step(ctx, idx, err_mark, slot, rest),
+            Self::Borrowed {
+                entries,
+                pending,
+                response_name,
+            } => match slot {
+                HybridCompactSlot::Ready(FieldOutcome::Value(v)) => {
+                    entries.push_value(response_name, v);
+                }
+                HybridCompactSlot::Ready(FieldOutcome::Omit) => {
+                    entries.push_value(response_name, Value::Null);
+                }
+                HybridCompactSlot::Ready(FieldOutcome::NullBubble) => {
+                    entries.bubble();
+                }
+                HybridCompactSlot::PendingFuture(fut) => {
+                    let slot = entries.reserve_slot(response_name);
+                    pending.push_future(ctx, slot, fut);
+                }
+            },
+        }
+    }
+
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn push_detached(self, ctx: &'a ExecCtx<'a>, pd: PendingDetachedField<'a>) {
+        match self {
+            Self::Phase1 {
+                phase1,
+                idx,
+                err_mark,
+                ..
+            } => phase1.record_detached_step(ctx, idx, err_mark, pd),
+            Self::Borrowed {
+                entries,
+                pending,
+                response_name,
+            } => {
+                let slot = entries.reserve_slot(response_name);
+                if pending.is_none() {
+                    let (exp_p, act_p) = pending_fields_transition(
+                        PendingFieldsPhase::None,
+                        PendingFieldsEvent::PushDetached,
+                    );
+                    debug_assert_eq!(act_p, PendingFieldsAction::StoreOneDetached);
+                    *pending = PendingObjectFields::OneDetached { slot, pending: pd };
+                    debug_assert_eq!(pending.phase(), exp_p);
+                } else {
+                    pending.push_detached(ctx, slot, pd);
+                }
+            }
+        }
     }
 }
 
+#[cold]
+#[inline(never)]
+#[expect(clippy::too_many_arguments)]
+fn push_detached_hybrid_custom<'a>(
+    ctx: &'a ExecCtx<'a>,
+    object_type: &'a ObjectType,
+    field_def: &'a FieldDef,
+    cf: &CollectedField<'a>,
+    field_path: &ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
+    fut: BoxFuture<'a, Result<ResolvedValue, crate::error::FieldError>>,
+    sink: HybridCustomSink<'a, '_, '_>,
+) {
+    sink.push_detached(
+        ctx,
+        PendingDetachedField {
+            fut,
+            parent_type: object_type,
+            field_def,
+            field_nodes: cf.nodes.to_owned_nodes(),
+            named_return_type: cf.named_return_type,
+            child_selection: cf.child_selection.clone(),
+            parent_path: field_path.to_saved_parent_cap(cf.response_name),
+            local_context: local.clone(),
+        },
+    );
+}
+
 #[inline]
-pub(super) fn resolve_hybrid_custom_field<'a>(
+#[expect(clippy::too_many_arguments)]
+fn resolve_hybrid_custom_into<'a>(
     ctx: &'a ExecCtx<'a>,
     object_type: &'a ObjectType,
     parent_val: &Value,
@@ -4113,7 +4716,8 @@ pub(super) fn resolve_hybrid_custom_field<'a>(
     resolver: &'a Arc<dyn FieldResolver>,
     path: &mut ExecPath<'_, '_, 'a>,
     local: &LocalContext,
-) -> FieldStep<'a> {
+    sink: HybridCustomSink<'a, '_, '_>,
+) {
     let field_def = cf
         .field_def
         .expect("HybridCustomAndDefault guarantees field_def");
@@ -4121,7 +4725,10 @@ pub(super) fn resolve_hybrid_custom_field<'a>(
     path.with_field(cf.response_name, |field_path| {
         let arguments = match resolve_field_args(ctx, field_def, cf, field_path) {
             Ok(args) => args,
-            Err(outcome) => return FieldStep::Ready(outcome),
+            Err(outcome) => {
+                sink.push_compact(ctx, HybridCompactSlot::Ready(outcome));
+                return;
+            }
         };
 
         let p_cow = field_path.as_cow();
@@ -4148,34 +4755,38 @@ pub(super) fn resolve_hybrid_custom_field<'a>(
             .resolve_detached_borrowed(rctx)
             .map(ResolveFuture::into_step)
         {
-            Some(ResolveStep::Ready(res)) => match finish_resolved_value_step(
-                ctx,
-                object_type,
-                field_def,
-                cf,
-                field_path,
-                local,
-                InstStates::None,
-                res.map(|rv| (ValueInput::Owned(rv.value), rv.local_updates)),
-            ) {
-                StepResult::Ready(o) => FieldStep::Ready(o),
-                StepResult::Pending(f) => FieldStep::PendingFuture(f),
-            },
-            Some(ResolveStep::Pending(fut)) => FieldStep::PendingDetached(PendingDetachedField {
-                fut,
-                parent_type: object_type,
-                field_def,
-                response_name: cf.response_name,
-                field_nodes: cf.nodes.clone_ref(),
-                named_return_type: cf.named_return_type,
-                child_selection: cf.child_selection.clone(),
-                path: field_path.to_saved(),
-                local_context: local.clone(),
-                inst_states: InstStates::None,
-            }),
+            Some(ResolveStep::Ready(res)) => {
+                let compact = match finish_resolved_value_step(
+                    ctx,
+                    object_type,
+                    field_def,
+                    cf,
+                    field_path,
+                    local,
+                    InstStates::None,
+                    res.map(|rv| (ValueInput::Owned(rv.value), rv.local_updates)),
+                ) {
+                    StepResult::Ready(o) => HybridCompactSlot::Ready(o),
+                    StepResult::Pending(f) => HybridCompactSlot::PendingFuture(f),
+                };
+                sink.push_compact(ctx, compact);
+            }
+            Some(ResolveStep::Pending(fut)) => {
+                drop(p_cow);
+                push_detached_hybrid_custom(
+                    ctx,
+                    object_type,
+                    field_def,
+                    cf,
+                    field_path,
+                    local,
+                    fut,
+                    sink,
+                );
+            }
             None => {
                 drop(p_cow);
-                resolve_hybrid_owned_or_borrowed_async(
+                resolve_hybrid_owned_or_borrowed_async_into(
                     ctx,
                     parent_val,
                     object_type,
@@ -4185,10 +4796,39 @@ pub(super) fn resolve_hybrid_custom_field<'a>(
                     local,
                     resolver,
                     arguments.into_owned(),
-                )
+                    sink,
+                );
             }
         }
-    })
+    });
+}
+
+/// Whether single-pass hybrid borrowed execution
+/// (`execute_compiled_fields_hybrid_borrowed_raw`) must observe cancellation
+/// before field `idx`: once on entry, before every custom resolver, and before
+/// every default field that can run user code (custom scalar coercer) or a
+/// child selection.
+///
+/// Uninstrumented `__typename` and argument-free built-in leaves only read or
+/// clone values, so they skip [`ExecCtx::is_cancelled`] after index 0.
+#[deny(clippy::wildcard_enum_match_arm)]
+#[inline]
+pub(super) const fn hybrid_borrowed_checks_cancellation(
+    idx: usize,
+    cf: &CollectedField<'_>,
+) -> bool {
+    idx == 0
+        || cf.resolver.is_some()
+        || match cf.leaf_kind {
+            LeafKind::NotLeaf => !cf.is_introspection,
+            LeafKind::CustomScalar(_) => true,
+            LeafKind::String
+            | LeafKind::Id
+            | LeafKind::Int
+            | LeafKind::Float
+            | LeafKind::Boolean
+            | LeafKind::Enum(_) => false,
+        }
 }
 
 /// Single-pass document-order hybrid execution for borrowed or shared
@@ -4214,11 +4854,11 @@ pub(super) fn execute_compiled_fields_hybrid_borrowed_raw<'a>(
     let mut pending = PendingObjectFields::None;
 
     for (idx, cf) in collected.iter().enumerate() {
-        if ctx.is_cancelled() {
+        if hybrid_borrowed_checks_cancellation(idx, cf) && ctx.is_cancelled() {
             return HybridStep::Ready(Err(NullBubble));
         }
         if let Some(resolver) = cf.resolver {
-            let step = resolve_hybrid_custom_field(
+            resolve_hybrid_custom_into(
                 ctx,
                 object_type,
                 parent_val,
@@ -4226,26 +4866,12 @@ pub(super) fn execute_compiled_fields_hybrid_borrowed_raw<'a>(
                 resolver,
                 path,
                 local,
+                HybridCustomSink::Borrowed {
+                    entries: &mut entries,
+                    pending: &mut pending,
+                    response_name: cf.response_name,
+                },
             );
-            match step {
-                FieldStep::Ready(FieldOutcome::Value(v)) => {
-                    entries.push_value(cf.response_name, v);
-                }
-                FieldStep::Ready(FieldOutcome::Omit) => {
-                    entries.push_value(cf.response_name, Value::Null);
-                }
-                FieldStep::Ready(FieldOutcome::NullBubble) => {
-                    entries.bubble();
-                }
-                FieldStep::PendingDetached(pd) => {
-                    let slot = entries.reserve_slot(cf.response_name);
-                    pending.push_detached(ctx, slot, pd);
-                }
-                FieldStep::PendingFuture(fut) => {
-                    let slot = entries.reserve_slot(cf.response_name);
-                    pending.push_future(ctx, slot, fut);
-                }
-            }
         } else if cf.is_introspection {
             if entries.is_building() {
                 entries.push_value(cf.response_name, Value::String(object_type.name.clone()));
@@ -4351,7 +4977,10 @@ pub(super) fn execute_compiled_fields_hybrid_borrowed_raw<'a>(
         }
     }
 
-    pending.into_hybrid_step(ctx, entries.into_object_result())
+    if pending.is_none() {
+        return HybridStep::Ready(entries.into_result());
+    }
+    pending.into_hybrid_step_pending(ctx, entries.into_object_result())
 }
 
 /// Whether hybrid Phase 2 must observe cancellation before field `idx`: once on
@@ -4361,6 +4990,7 @@ pub(super) fn execute_compiled_fields_hybrid_borrowed_raw<'a>(
 /// Staged outcomes, `__typename`, and built-in leaves only read or move values, and
 /// [`ExecCtx::is_cancelled`] reads the clock whenever the request has a
 /// deadline, so those fields skip the check.
+#[deny(clippy::wildcard_enum_match_arm)]
 #[inline]
 const fn phase2_checks_cancellation(idx: usize, cf: &CollectedField<'_>) -> bool {
     idx == 0
@@ -4388,7 +5018,7 @@ pub(super) fn execute_compiled_fields_hybrid_shared_phase2<'a>(
     hints: &mut [usize],
     path: &mut ExecPath<'_, '_, 'a>,
     local: &LocalContext,
-    mut phase2: HybridPhase2<'a>,
+    mut phase2: HybridPhase2<'_, 'a>,
 ) -> HybridStep<'a> {
     let active = parent_map
         .try_as_slice()
@@ -4402,27 +5032,25 @@ pub(super) fn execute_compiled_fields_hybrid_shared_phase2<'a>(
             return HybridStep::Ready(Err(NullBubble));
         }
         if cf.resolver.is_some() {
-            let Some(step) = phase2.take_custom_field(idx) else {
+            let Some(taken) = phase2.take_custom_into(
+                ctx,
+                idx,
+                &mut pending,
+                SlotTarget::Builder(&mut entries, cf.response_name),
+            ) else {
                 unreachable!("Phase 1 must stage every custom field in order");
             };
-            match step {
-                FieldStep::Ready(FieldOutcome::Value(v)) => {
+            match taken {
+                TakenCustom::Ready(FieldOutcome::Value(v)) => {
                     entries.push_value(cf.response_name, v);
                 }
-                FieldStep::Ready(FieldOutcome::Omit) => {
+                TakenCustom::Ready(FieldOutcome::Omit) => {
                     entries.push_value(cf.response_name, Value::Null);
                 }
-                FieldStep::Ready(FieldOutcome::NullBubble) => {
+                TakenCustom::Ready(FieldOutcome::NullBubble) => {
                     entries.bubble();
                 }
-                FieldStep::PendingDetached(pd) => {
-                    let slot = entries.reserve_slot(cf.response_name);
-                    pending.push_detached(ctx, slot, pd);
-                }
-                FieldStep::PendingFuture(fut) => {
-                    let slot = entries.reserve_slot(cf.response_name);
-                    pending.push_future(ctx, slot, fut);
-                }
+                TakenCustom::QueuedPending => {}
             }
         } else if cf.is_introspection {
             if entries.is_building() {
@@ -4530,19 +5158,22 @@ pub(super) fn execute_compiled_fields_hybrid_shared_phase2<'a>(
     }
 
     phase2.finish(!pending.is_none());
-    pending.into_hybrid_step(ctx, entries.into_object_result())
+    if pending.is_none() {
+        return HybridStep::Ready(entries.into_result());
+    }
+    pending.into_hybrid_step_pending(ctx, entries.into_object_result())
 }
 
-pub(super) fn execute_compiled_fields_hybrid_phase1<'a>(
+#[inline(never)]
+pub(super) fn execute_compiled_fields_hybrid_phase1<'s, 'a>(
     ctx: &'a ExecCtx<'a>,
     object_type: &'a ObjectType,
     parent_val: &Value,
     collected: &[CollectedField<'a>],
     path: &mut ExecPath<'_, '_, 'a>,
     local: &LocalContext,
-) -> Result<HybridPhase2<'a>, NullBubble> {
-    let mut phase1 = HybridPhase1::new();
-
+    mut phase1: HybridPhase1<'s, 'a>,
+) -> Result<HybridPhase2<'s, 'a>, NullBubble> {
     // Phase 1: start custom resolvers while `parent_val` is intact. Any errors
     // pushed synchronously are extracted into `phase1.errors` so Phase 2 emits
     // them in document order alongside default-field errors (and flushes them
@@ -4556,12 +5187,152 @@ pub(super) fn execute_compiled_fields_hybrid_phase1<'a>(
             return Err(NullBubble);
         }
         let err_mark = ctx.errors.count_fast();
-        let step =
-            resolve_hybrid_custom_field(ctx, object_type, parent_val, cf, resolver, path, local);
-        phase1.record_custom_step(ctx, idx, err_mark, step);
+        resolve_hybrid_custom_into(
+            ctx,
+            object_type,
+            parent_val,
+            cf,
+            resolver,
+            path,
+            local,
+            HybridCustomSink::Phase1 {
+                phase1: &mut phase1,
+                idx,
+                err_mark,
+                rest: &collected[idx + 1..],
+            },
+        );
     }
 
     Ok(phase1.enter_phase2())
+}
+
+/// Outlined in-place Phase 2 for uniquely-owned `SharedSlice` maps when all
+/// selected default fields are present and custom/`__typename` slots sit after
+/// the last default field. Kept out of line so
+/// [`execute_compiled_fields_hybrid_owned_raw`] does not reserve two full
+/// Phase-2 stack frames.
+#[inline(never)]
+#[expect(clippy::too_many_arguments, clippy::too_many_lines)]
+fn execute_compiled_fields_hybrid_unique_shared_phase2<'a>(
+    ctx: &'a ExecCtx<'a>,
+    object_type: &'a ObjectType,
+    mut parent_map: OrderedMap<String, Value>,
+    collected: &[CollectedField<'a>],
+    hints: &mut [usize],
+    path: &mut ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
+    mut phase2: HybridPhase2<'_, 'a>,
+) -> HybridStep<'a> {
+    let n = collected.len();
+    let mut bubble = phase2.bubble();
+    let mut pending = PendingObjectFields::None;
+    {
+        let Some((slice, start, end)) = parent_map.try_unique_shared_mut() else {
+            unreachable!("caller verified uniquely-owned SharedSlice");
+        };
+        let active = &mut slice[start as usize..*end as usize];
+        for (idx, cf) in collected.iter().enumerate() {
+            if phase2_checks_cancellation(idx, cf) && ctx.is_cancelled() {
+                phase2.abort();
+                return HybridStep::Ready(Err(NullBubble));
+            }
+            if cf.resolver.is_some() {
+                let Some(taken) = phase2.take_custom_into(
+                    ctx,
+                    idx,
+                    &mut pending,
+                    SlotTarget::InPlace(bubble, idx),
+                ) else {
+                    unreachable!("Phase 1 must stage every custom field in order");
+                };
+                let val = match taken {
+                    TakenCustom::Ready(FieldOutcome::Value(v)) => v,
+                    TakenCustom::Ready(FieldOutcome::Omit) | TakenCustom::QueuedPending => {
+                        Value::Null
+                    }
+                    TakenCustom::Ready(FieldOutcome::NullBubble) => {
+                        bubble.bubble();
+                        Value::Null
+                    }
+                };
+                if !bubble.is_bubbled() {
+                    reuse_spare_key_in_place(active, idx, cf.response_name);
+                }
+                active[idx].1 = val;
+            } else if cf.is_introspection {
+                if !bubble.is_bubbled() {
+                    let keep = active[idx].0 == "__typename"
+                        && (matches!(&active[idx].1, Value::String(s) if *s == object_type.name)
+                            || matches!(&active[idx].1, Value::SharedStr(s) if s.as_ref() == object_type.name));
+                    reuse_spare_key_in_place(active, idx, cf.response_name);
+                    if !keep {
+                        active[idx].1 = Value::String(object_type.name.clone());
+                    }
+                }
+            } else {
+                let pos = find_entry_with_hint(active, idx, cf.field_name, hints)
+                    .expect("all_defaults_present verified");
+                if pos != idx {
+                    active.swap(idx, pos);
+                }
+                if !bubble.is_bubbled() && cf.is_aliased {
+                    active[idx].0.clear();
+                    active[idx].0.push_str(cf.response_name);
+                }
+                if matches!(cf.leaf_kind, LeafKind::NotLeaf) {
+                    let field_def = cf
+                        .field_def
+                        .expect("HybridCustomAndDefault guarantees field_def");
+                    let raw_val = std::mem::replace(&mut active[idx].1, Value::Null);
+                    let step = path.with_field(cf.response_name, |field_path| {
+                        let local_tree = RootFieldLocal::for_default_field(
+                            ctx.root_field_local,
+                            cf.field_name,
+                            || field_path.field_depth(),
+                        );
+                        finish_resolved_value_step(
+                            ctx,
+                            object_type,
+                            field_def,
+                            cf,
+                            field_path,
+                            local,
+                            InstStates::None,
+                            Ok((ValueInput::Owned(raw_val), local_tree)),
+                        )
+                    });
+                    match step {
+                        StepResult::Ready(FieldOutcome::Value(val)) => {
+                            active[idx].1 = val;
+                        }
+                        StepResult::Ready(FieldOutcome::Omit) => {}
+                        StepResult::Ready(FieldOutcome::NullBubble) => {
+                            bubble.bubble();
+                        }
+                        StepResult::Pending(fut) => {
+                            pending.push_future(ctx, bubble.slot(idx), fut);
+                        }
+                    }
+                } else if !is_valid_leaf_fast(cf.leaf_kind, &active[idx].1)
+                    && finish_leaf_slow(ctx, object_type, cf, path, &mut active[idx].1)
+                {
+                    bubble.bubble();
+                }
+            }
+        }
+        phase2.finish(!pending.is_none());
+        for entry in &mut active[n..] {
+            entry.0 = String::new();
+            entry.1 = Value::Null;
+        }
+        #[expect(clippy::cast_possible_truncation)]
+        {
+            *end = start + n as u32;
+        }
+    }
+    let object = bubble.into_object_result(parent_map);
+    pending.into_hybrid_step(ctx, object)
 }
 
 #[inline(never)]
@@ -4600,6 +5371,7 @@ pub(super) fn execute_compiled_fields_hybrid_owned_raw<'a>(
     }
 
     let parent_val = Value::Object(parent_map);
+    let mut staged = HybridStaged::new();
     let Ok(mut phase2) = execute_compiled_fields_hybrid_phase1(
         ctx,
         object_type,
@@ -4607,6 +5379,7 @@ pub(super) fn execute_compiled_fields_hybrid_owned_raw<'a>(
         collected,
         path,
         local,
+        staged.begin_phase1(),
     ) else {
         return HybridStep::Ready(Err(NullBubble));
     };
@@ -4614,7 +5387,7 @@ pub(super) fn execute_compiled_fields_hybrid_owned_raw<'a>(
     // Phase 2: nothing borrows `parent_val` anymore; compact `parent_map` in place
     // (or clone only the selected default fields if an async resolver in Phase 1
     // cloned `parent_val` and turned it shared).
-    let Value::Object(mut parent_map) = parent_val else {
+    let Value::Object(parent_map) = parent_val else {
         unreachable!("parent_val was constructed from Value::Object");
     };
     let n = collected.len();
@@ -4622,150 +5395,40 @@ pub(super) fn execute_compiled_fields_hybrid_owned_raw<'a>(
         .iter()
         .rposition(|cf| cf.resolver.is_none() && !cf.is_introspection);
 
-    if parent_map
-        .as_shared_slice()
-        .is_some_and(|(data, _, _)| Arc::strong_count(data) > 1 || Arc::weak_count(data) > 0)
-    {
-        return execute_compiled_fields_hybrid_shared_phase2(
-            ctx,
-            object_type,
-            &parent_map,
-            collected,
-            shared_keys,
-            hints,
-            path,
-            local,
-            phase2,
-        );
-    }
-
-    if let Some((slice, start, end)) = parent_map.try_unique_shared_mut() {
-        let active = &mut slice[start as usize..*end as usize];
+    if let Some((data, start, end)) = parent_map.as_shared_slice() {
+        if Arc::strong_count(data) > 1 || Arc::weak_count(data) > 0 {
+            return execute_compiled_fields_hybrid_shared_phase2(
+                ctx,
+                object_type,
+                &parent_map,
+                collected,
+                shared_keys,
+                hints,
+                path,
+                local,
+                phase2,
+            );
+        }
+        let active = &data[start..end];
         let can_compact_in_place = n <= active.len()
             && collected.iter().enumerate().all(|(idx, cf)| {
                 if cf.resolver.is_some() || cf.is_introspection {
                     last_default_idx.is_none_or(|last| idx > last)
                 } else {
-                    true
+                    active.iter().any(|(k, _)| fast_str_eq(k, cf.field_name))
                 }
             });
         if can_compact_in_place {
-            let mut bubble = phase2.bubble();
-            let mut pending = PendingObjectFields::None;
-            let mut all_defaults_present = true;
-            // Verify default fields exist before mutating custom slots.
-            for cf in collected {
-                if cf.resolver.is_none()
-                    && !cf.is_introspection
-                    && !active.iter().any(|(k, _)| fast_str_eq(k, cf.field_name))
-                {
-                    all_defaults_present = false;
-                    break;
-                }
-            }
-            if all_defaults_present {
-                for (idx, cf) in collected.iter().enumerate() {
-                    if phase2_checks_cancellation(idx, cf) && ctx.is_cancelled() {
-                        phase2.abort();
-                        return HybridStep::Ready(Err(NullBubble));
-                    }
-                    if cf.resolver.is_some() {
-                        let Some(step) = phase2.take_custom_field(idx) else {
-                            unreachable!("Phase 1 must stage every custom field in order");
-                        };
-                        let val = match step {
-                            FieldStep::Ready(FieldOutcome::Value(v)) => v,
-                            FieldStep::Ready(FieldOutcome::Omit) => Value::Null,
-                            FieldStep::Ready(FieldOutcome::NullBubble) => {
-                                bubble.bubble();
-                                Value::Null
-                            }
-                            FieldStep::PendingDetached(pd) => {
-                                pending.push_detached(ctx, bubble.slot(idx), pd);
-                                Value::Null
-                            }
-                            FieldStep::PendingFuture(fut) => {
-                                pending.push_future(ctx, bubble.slot(idx), fut);
-                                Value::Null
-                            }
-                        };
-                        if !bubble.is_bubbled() {
-                            reuse_spare_key_in_place(active, idx, cf.response_name);
-                        }
-                        active[idx].1 = val;
-                    } else if cf.is_introspection {
-                        if !bubble.is_bubbled() {
-                            let keep = active[idx].0 == "__typename"
-                                && (matches!(&active[idx].1, Value::String(s) if *s == object_type.name)
-                                    || matches!(&active[idx].1, Value::SharedStr(s) if s.as_ref() == object_type.name));
-                            reuse_spare_key_in_place(active, idx, cf.response_name);
-                            if !keep {
-                                active[idx].1 = Value::String(object_type.name.clone());
-                            }
-                        }
-                    } else {
-                        let pos = find_entry_with_hint(active, idx, cf.field_name, hints)
-                            .expect("all_defaults_present verified");
-                        if pos != idx {
-                            active.swap(idx, pos);
-                        }
-                        if !bubble.is_bubbled() && cf.is_aliased {
-                            active[idx].0.clear();
-                            active[idx].0.push_str(cf.response_name);
-                        }
-                        if matches!(cf.leaf_kind, LeafKind::NotLeaf) {
-                            let field_def = cf
-                                .field_def
-                                .expect("HybridCustomAndDefault guarantees field_def");
-                            let raw_val = std::mem::replace(&mut active[idx].1, Value::Null);
-                            let step = path.with_field(cf.response_name, |field_path| {
-                                let local_tree = RootFieldLocal::for_default_field(
-                                    ctx.root_field_local,
-                                    cf.field_name,
-                                    || field_path.field_depth(),
-                                );
-                                finish_resolved_value_step(
-                                    ctx,
-                                    object_type,
-                                    field_def,
-                                    cf,
-                                    field_path,
-                                    local,
-                                    InstStates::None,
-                                    Ok((ValueInput::Owned(raw_val), local_tree)),
-                                )
-                            });
-                            match step {
-                                StepResult::Ready(FieldOutcome::Value(val)) => {
-                                    active[idx].1 = val;
-                                }
-                                StepResult::Ready(FieldOutcome::Omit) => {}
-                                StepResult::Ready(FieldOutcome::NullBubble) => {
-                                    bubble.bubble();
-                                }
-                                StepResult::Pending(fut) => {
-                                    pending.push_future(ctx, bubble.slot(idx), fut);
-                                }
-                            }
-                        } else if !is_valid_leaf_fast(cf.leaf_kind, &active[idx].1)
-                            && finish_leaf_slow(ctx, object_type, cf, path, &mut active[idx].1)
-                        {
-                            bubble.bubble();
-                        }
-                    }
-                }
-                phase2.finish(!pending.is_none());
-                for entry in &mut active[n..] {
-                    entry.0 = String::new();
-                    entry.1 = Value::Null;
-                }
-                #[expect(clippy::cast_possible_truncation)]
-                {
-                    *end = start + n as u32;
-                }
-                let object = bubble.into_object_result(parent_map);
-                return pending.into_hybrid_step(ctx, object);
-            }
+            return execute_compiled_fields_hybrid_unique_shared_phase2(
+                ctx,
+                object_type,
+                parent_map,
+                collected,
+                hints,
+                path,
+                local,
+                phase2,
+            );
         }
     }
 
@@ -4781,22 +5444,16 @@ pub(super) fn execute_compiled_fields_hybrid_owned_raw<'a>(
             return HybridStep::Ready(Err(NullBubble));
         }
         if cf.resolver.is_some() {
-            let Some(step) = phase2.take_custom_field(idx) else {
+            let Some(taken) =
+                phase2.take_custom_into(ctx, idx, &mut pending, SlotTarget::InPlace(bubble, idx))
+            else {
                 unreachable!("Phase 1 must stage every custom field in order");
             };
-            let val = match step {
-                FieldStep::Ready(FieldOutcome::Value(v)) => v,
-                FieldStep::Ready(FieldOutcome::Omit) => Value::Null,
-                FieldStep::Ready(FieldOutcome::NullBubble) => {
+            let val = match taken {
+                TakenCustom::Ready(FieldOutcome::Value(v)) => v,
+                TakenCustom::Ready(FieldOutcome::Omit) | TakenCustom::QueuedPending => Value::Null,
+                TakenCustom::Ready(FieldOutcome::NullBubble) => {
                     bubble.bubble();
-                    Value::Null
-                }
-                FieldStep::PendingDetached(pd) => {
-                    pending.push_detached(ctx, bubble.slot(idx), pd);
-                    Value::Null
-                }
-                FieldStep::PendingFuture(fut) => {
-                    pending.push_future(ctx, bubble.slot(idx), fut);
                     Value::Null
                 }
             };
@@ -4920,7 +5577,7 @@ pub(super) fn execute_compiled_fields_hybrid_owned_raw<'a>(
     pending.into_hybrid_step(ctx, object)
 }
 
-#[inline]
+#[inline(never)]
 pub(super) fn execute_compiled_fields_hybrid_typed<'a>(
     ctx: &'a ExecCtx<'a>,
     object_type: &'a ObjectType,
@@ -4930,27 +5587,18 @@ pub(super) fn execute_compiled_fields_hybrid_typed<'a>(
     path: &mut ExecPath<'_, '_, 'a>,
     local: &LocalContext,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
-    match execute_compiled_fields_hybrid_typed_raw(
+    finish_hybrid_step(
         ctx,
-        object_type,
-        parent_arc,
-        collected,
-        shared_keys,
-        path,
-        local,
-    ) {
-        HybridStep::Ready(r) => StepResult::Ready(r),
-        HybridStep::Pending(fut) => StepResult::Pending(fut),
-        HybridStep::OneDetached {
-            object,
-            slot,
-            pending,
-        } => finalize_pending_object_results(
+        execute_compiled_fields_hybrid_typed_raw(
             ctx,
-            object,
-            PendingObjectFields::OneDetached { slot, pending },
+            object_type,
+            parent_arc,
+            collected,
+            shared_keys,
+            path,
+            local,
         ),
-    }
+    )
 }
 
 /// Hybrid execution path for owned [`Value::Typed`] parents mixing custom
@@ -4961,6 +5609,7 @@ pub(super) fn execute_compiled_fields_hybrid_typed<'a>(
 /// Phase 2 builds the response map, moving fields via `take_field` when no
 /// async resolver retained an `Arc` clone.
 #[inline(never)]
+#[expect(clippy::too_many_lines)]
 pub(super) fn execute_compiled_fields_hybrid_typed_raw<'a>(
     ctx: &'a ExecCtx<'a>,
     object_type: &'a ObjectType,
@@ -4971,6 +5620,7 @@ pub(super) fn execute_compiled_fields_hybrid_typed_raw<'a>(
     local: &LocalContext,
 ) -> HybridStep<'a> {
     let parent_val = Value::Typed(parent_arc);
+    let mut staged = HybridStaged::new();
     let Ok(mut phase2) = execute_compiled_fields_hybrid_phase1(
         ctx,
         object_type,
@@ -4978,6 +5628,7 @@ pub(super) fn execute_compiled_fields_hybrid_typed_raw<'a>(
         collected,
         path,
         local,
+        staged.begin_phase1(),
     ) else {
         return HybridStep::Ready(Err(NullBubble));
     };
@@ -5000,27 +5651,25 @@ pub(super) fn execute_compiled_fields_hybrid_typed_raw<'a>(
             return HybridStep::Ready(Err(NullBubble));
         }
         if cf.resolver.is_some() {
-            let Some(step) = phase2.take_custom_field(idx) else {
+            let Some(taken) = phase2.take_custom_into(
+                ctx,
+                idx,
+                &mut pending,
+                SlotTarget::Builder(&mut entries, cf.response_name),
+            ) else {
                 unreachable!("Phase 1 must stage every custom field in order");
             };
-            match step {
-                FieldStep::Ready(FieldOutcome::Value(v)) => {
+            match taken {
+                TakenCustom::Ready(FieldOutcome::Value(v)) => {
                     entries.push_value(cf.response_name, v);
                 }
-                FieldStep::Ready(FieldOutcome::Omit) => {
+                TakenCustom::Ready(FieldOutcome::Omit) => {
                     entries.push_value(cf.response_name, Value::Null);
                 }
-                FieldStep::Ready(FieldOutcome::NullBubble) => {
+                TakenCustom::Ready(FieldOutcome::NullBubble) => {
                     entries.bubble();
                 }
-                FieldStep::PendingDetached(pd) => {
-                    let slot = entries.reserve_slot(cf.response_name);
-                    pending.push_detached(ctx, slot, pd);
-                }
-                FieldStep::PendingFuture(fut) => {
-                    let slot = entries.reserve_slot(cf.response_name);
-                    pending.push_future(ctx, slot, fut);
-                }
+                TakenCustom::QueuedPending => {}
             }
         } else if cf.is_introspection {
             if entries.is_building() {
@@ -5074,7 +5723,10 @@ pub(super) fn execute_compiled_fields_hybrid_typed_raw<'a>(
     }
 
     phase2.finish(!pending.is_none());
-    pending.into_hybrid_step(ctx, entries.into_object_result())
+    if pending.is_none() {
+        return HybridStep::Ready(entries.into_result());
+    }
+    pending.into_hybrid_step_pending(ctx, entries.into_object_result())
 }
 
 /// Write the joined outcomes of an object's pending fields into their slots.
@@ -5163,6 +5815,9 @@ pub(super) fn finalize_pending_object_results<'a>(
     match pending {
         PendingObjectFields::None => StepResult::Ready(object.into_object_result()),
         PendingObjectFields::OneDetached { slot, pending: pd } => {
+            let response_name = field_response_name(&pd.field_nodes);
+            let path = pd.parent_path.into_default_cap_with_field(response_name);
+            let field_nodes = FieldNodes::from_owned_nodes(pd.field_nodes);
             StepResult::Pending(Box::pin(async move {
                 let resolved = pd.fut.await;
                 // `finish_resolved_saved_async` observes cancellation itself, after
@@ -5171,14 +5826,14 @@ pub(super) fn finalize_pending_object_results<'a>(
                     ctx,
                     pd.parent_type,
                     pd.field_def,
-                    pd.response_name,
+                    response_name,
                     &pd.field_def.name,
-                    pd.field_nodes,
+                    field_nodes,
                     pd.named_return_type,
                     pd.child_selection.as_deref(),
-                    pd.path,
+                    path,
                     &pd.local_context,
-                    pd.inst_states,
+                    InstStates::None,
                     resolved,
                 )
                 .await
@@ -5216,6 +5871,43 @@ pub(super) fn finalize_pending_object_results<'a>(
             fill_pending_slots(object, slots, results)
         })),
     }
+}
+
+#[cold]
+#[inline(never)]
+#[expect(clippy::too_many_arguments)]
+fn make_pending_detached_step<'a>(
+    ctx: &'a ExecCtx<'a>,
+    fut: BoxFuture<'a, Result<ResolvedValue, crate::error::FieldError>>,
+    parent_type: &'a ObjectType,
+    field_def: &'a FieldDef,
+    cf: &CollectedField<'a>,
+    path: &ExecPath<'_, '_, 'a>,
+    local: &LocalContext,
+    inst_states: InstStates,
+) -> FieldStep<'a> {
+    if !matches!(inst_states, InstStates::None) {
+        return FieldStep::PendingFuture(box_detached_with_inst(
+            ctx,
+            fut,
+            parent_type,
+            field_def,
+            cf,
+            path,
+            local,
+            inst_states,
+        ));
+    }
+    FieldStep::PendingDetached(PendingDetachedField {
+        fut,
+        parent_type,
+        field_def,
+        field_nodes: cf.nodes.to_owned_nodes(),
+        named_return_type: cf.named_return_type,
+        child_selection: cf.child_selection.clone(),
+        parent_path: path.to_saved_parent_cap(cf.response_name),
+        local_context: local.clone(),
+    })
 }
 
 #[expect(clippy::too_many_lines)]
@@ -5406,18 +6098,17 @@ pub(super) fn execute_field_step<'a>(
                 };
             }
             Some(ResolveStep::Pending(fut)) => {
-                return FieldStep::PendingDetached(PendingDetachedField {
+                drop(p_cow);
+                return make_pending_detached_step(
+                    ctx,
                     fut,
                     parent_type,
                     field_def,
-                    response_name,
-                    field_nodes: cf.nodes.clone_ref(),
-                    named_return_type: cf.named_return_type,
-                    child_selection: cf.child_selection.clone(),
-                    path: path.to_saved(),
-                    local_context: local.clone(),
+                    cf,
+                    path,
+                    local,
                     inst_states,
-                });
+                );
             }
             None => {
                 // Out-of-line path for owned-context async resolvers (`resolve_owned`) and
@@ -5558,9 +6249,10 @@ pub(super) fn box_borrowed_async_fallback<'a>(
     })
 }
 
+#[cold]
 #[expect(clippy::too_many_arguments)]
 #[inline(never)]
-pub(super) fn resolve_hybrid_owned_or_borrowed_async<'a>(
+fn resolve_hybrid_owned_or_borrowed_async_into<'a>(
     ctx: &'a ExecCtx<'a>,
     parent_val: &Value,
     object_type: &'a ObjectType,
@@ -5570,7 +6262,8 @@ pub(super) fn resolve_hybrid_owned_or_borrowed_async<'a>(
     local: &LocalContext,
     resolver: &'a Arc<dyn FieldResolver>,
     arguments: OrderedMap<String, Value>,
-) -> FieldStep<'a> {
+    sink: HybridCustomSink<'a, '_, '_>,
+) {
     let mut owned_slot = Some(OwnedResolveContext {
         exec: ctx,
         parent: parent_val.clone(),
@@ -5586,43 +6279,50 @@ pub(super) fn resolve_hybrid_owned_or_borrowed_async<'a>(
         .resolve_owned(&mut owned_slot)
         .map(ResolveFuture::into_step)
     {
-        Some(ResolveStep::Ready(res)) => match finish_resolved_value_step(
-            ctx,
-            object_type,
-            field_def,
-            cf,
-            field_path,
-            local,
-            InstStates::None,
-            res.map(|rv| (ValueInput::Owned(rv.value), rv.local_updates)),
-        ) {
-            StepResult::Ready(o) => FieldStep::Ready(o),
-            StepResult::Pending(f) => FieldStep::PendingFuture(f),
-        },
-        Some(ResolveStep::Pending(fut)) => FieldStep::PendingDetached(PendingDetachedField {
-            fut,
-            parent_type: object_type,
-            field_def,
-            response_name: cf.response_name,
-            field_nodes: cf.nodes.clone_ref(),
-            named_return_type: cf.named_return_type,
-            child_selection: cf.child_selection.clone(),
-            path: field_path.to_saved(),
-            local_context: local.clone(),
-            inst_states: InstStates::None,
-        }),
-        None => FieldStep::PendingFuture(box_borrowed_async_fallback(
-            ctx,
-            object_type,
-            field_def,
-            cf,
-            resolver,
-            owned_slot.expect("owned_slot populated when resolve_owned returns None"),
-            InstStates::None,
-        )),
+        Some(ResolveStep::Ready(res)) => {
+            let compact = match finish_resolved_value_step(
+                ctx,
+                object_type,
+                field_def,
+                cf,
+                field_path,
+                local,
+                InstStates::None,
+                res.map(|rv| (ValueInput::Owned(rv.value), rv.local_updates)),
+            ) {
+                StepResult::Ready(o) => HybridCompactSlot::Ready(o),
+                StepResult::Pending(f) => HybridCompactSlot::PendingFuture(f),
+            };
+            sink.push_compact(ctx, compact);
+        }
+        Some(ResolveStep::Pending(fut)) => {
+            push_detached_hybrid_custom(
+                ctx,
+                object_type,
+                field_def,
+                cf,
+                field_path,
+                local,
+                fut,
+                sink,
+            );
+        }
+        None => {
+            let fut = box_borrowed_async_fallback(
+                ctx,
+                object_type,
+                field_def,
+                cf,
+                resolver,
+                owned_slot.expect("owned_slot populated when resolve_owned returns None"),
+                InstStates::None,
+            );
+            sink.push_compact(ctx, HybridCompactSlot::PendingFuture(fut));
+        }
     }
 }
 
+#[cold]
 #[expect(clippy::too_many_arguments)]
 #[inline(never)]
 pub(super) fn execute_field_step_owned_or_borrowed_async<'a>(
@@ -5665,18 +6365,16 @@ pub(super) fn execute_field_step_owned_or_borrowed_async<'a>(
             StepResult::Ready(o) => FieldStep::Ready(o),
             StepResult::Pending(f) => FieldStep::PendingFuture(f),
         },
-        Some(ResolveStep::Pending(fut)) => FieldStep::PendingDetached(PendingDetachedField {
+        Some(ResolveStep::Pending(fut)) => make_pending_detached_step(
+            ctx,
             fut,
             parent_type,
             field_def,
-            response_name: cf.response_name,
-            field_nodes: cf.nodes.clone_ref(),
-            named_return_type: cf.named_return_type,
-            child_selection: cf.child_selection.clone(),
-            path: path.to_saved(),
-            local_context: local.clone(),
+            cf,
+            path,
+            local,
             inst_states,
-        }),
+        ),
         None => FieldStep::PendingFuture(box_borrowed_async_fallback(
             ctx,
             parent_type,
@@ -6134,8 +6832,9 @@ mod staging_state_tests {
         HybridExecEvent, HybridExecPhase, HybridQueueAction, HybridQueueEvent, HybridQueuePhase,
         HybridStep, ObjectBuilder, ObjectResult, PendingDetachedField, PendingFieldsAction,
         PendingFieldsEvent, PendingFieldsPhase, PendingFutures, PendingListDetached,
-        PendingObjectFields, Phase1Errors, ResultSlot, fill_pending_slots, hybrid_exec_transition,
-        hybrid_queue_transition, pending_fields_transition,
+        PendingObjectFields, Phase1Errors, ResultSlot, borrowed_checks_cancellation,
+        fill_pending_slots, hybrid_borrowed_checks_cancellation, hybrid_exec_transition,
+        hybrid_queue_transition, pending_fields_transition, phase2_checks_cancellation,
     };
     use crate::error::{ErrorSink, GraphQLError};
     use crate::executor::path::{FieldOutcome, NullBubble};
@@ -6336,6 +7035,10 @@ mod staging_state_tests {
         );
         let pd_size = size_of::<PendingDetachedField<'_>>();
         assert!(
+            pd_size <= 112,
+            "PendingDetachedField ({pd_size}) must stay <= 112B (compact OwnedFieldNodes + SavedPath<2>, no inst_states/response_name)"
+        );
+        assert!(
             size_of::<FieldStep<'_>>() <= pd_size + 8,
             "FieldStep ({}) must not exceed PendingDetachedField ({pd_size}) + 8B tag",
             size_of::<FieldStep<'_>>()
@@ -6346,8 +7049,8 @@ mod staging_state_tests {
             size_of::<PendingObjectFields<'_>>()
         );
         assert!(
-            size_of::<HybridCustomQueue<'_>>() <= pd_size + 48,
-            "HybridCustomQueue ({}) must stay compact relative to PendingDetachedField ({pd_size})",
+            size_of::<HybridCustomQueue<'_>>() <= pd_size + 24,
+            "HybridCustomQueue ({}) must stay <= PendingDetachedField ({pd_size}) + 24B (3 inline compact slots)",
             size_of::<HybridCustomQueue<'_>>()
         );
         assert!(
@@ -6483,28 +7186,197 @@ mod staging_state_tests {
         assert_eq!(msgs, vec!["err-field-1", "err-field-3a", "err-field-3b"]);
     }
 
-    /// Hostile sequences on `HybridCustomQueue`: out-of-order, duplicate, and
-    /// empty `take_next` return `None` without panicking.
+    /// Hostile sequences on the production drain `HybridCustomQueue::take_into`:
+    /// out-of-order, duplicate, and empty takes return `None`, leave the queue
+    /// untouched, and reserve no slot; inline (2–3), heap-spilled (4+), and
+    /// detached-carrying queues preserve strict FIFO order.
     #[test]
+    #[expect(clippy::too_many_lines)]
     fn hybrid_custom_queue_handles_hostile_takes_without_panicking() {
-        let mut q: HybridCustomQueue<'_> = HybridCustomQueue::Empty;
-        assert!(q.take_next(0).is_none());
-        q = HybridCustomQueue::One {
-            idx: 2,
-            slot: FieldStep::Ready(FieldOutcome::Value(Value::Int(7))),
+        use std::collections::HashMap;
+
+        use artemis_parser::{self as ast, parse};
+
+        use super::{CompactEntries, SlotTarget, TakenCustom};
+        use crate::SchemaBuilder;
+        use crate::executor::path::{EMPTY_REQUEST_STATES, ExecCtx};
+        use crate::headers::ResponseHeaderSink;
+        use crate::instrumentation::ExecutionId;
+        use crate::local_context::{LocalContext, ResolvedValue};
+        use crate::resolver::{OwnedFieldNodes, RequestData, SavedPath};
+
+        fn take<'a>(
+            q: &mut HybridCustomQueue<'a>,
+            ctx: &'a ExecCtx<'a>,
+            idx: usize,
+            pending: &mut PendingObjectFields<'a>,
+            entries: &mut ObjectBuilder,
+        ) -> Option<TakenCustom> {
+            q.take_into(ctx, idx, pending, SlotTarget::Builder(entries, "f"))
+        }
+        fn ready<'a>(v: i64) -> HybridCompactSlot<'a> {
+            HybridCompactSlot::Ready(FieldOutcome::Value(Value::Int(v)))
+        }
+        fn is_ready(taken: Option<&TakenCustom>, want: i64) -> bool {
+            matches!(
+                taken,
+                Some(TakenCustom::Ready(FieldOutcome::Value(Value::Int(v)))) if *v == want
+            )
+        }
+
+        let schema = SchemaBuilder::new()
+            .add_sdl("type Query { s: String }")
+            .build()
+            .expect("valid schema");
+        let doc = parse("{ s }").into_result().expect("valid doc");
+        let ast::Definition::Operation(operation) = &doc.definitions[0] else {
+            panic!("expected operation");
         };
+        let ast::Selection::Field(node) = &operation.selection_set.selections[0] else {
+            panic!("expected field");
+        };
+        let parent_type = schema.query_type();
+        let field_def = schema
+            .get_object_field_def(parent_type, "s")
+            .expect("field s");
+        let fragments = HashMap::new();
+        let variables = OrderedMap::new();
+        let extensions = OrderedMap::new();
+        let data = RequestData::default();
+        let ctx = ExecCtx {
+            schema: &schema,
+            source: None,
+            operation,
+            fragments: &fragments,
+            variables: &variables,
+            data: &data,
+            root_field_local: None,
+            extensions: &extensions,
+            request_resolvers: None,
+            instrumentations: &[],
+            request_states: &EMPTY_REQUEST_STATES,
+            field_mask: 0,
+            field_cb_mask: 0,
+            has_field_hooks: false,
+            has_field_callbacks: false,
+            has_field_wrappers: false,
+            execution_id: ExecutionId::NONE,
+            errors: ErrorSink::new(None),
+            response_headers: ResponseHeaderSink::new(),
+            cancellation: None,
+        };
+        let detached = || PendingDetachedField {
+            fut: Box::pin(async { Ok(ResolvedValue::from(Value::from("d"))) }),
+            parent_type,
+            field_def,
+            field_nodes: OwnedFieldNodes::One(node),
+            named_return_type: None,
+            child_selection: None,
+            parent_path: SavedPath::from_borrowed_slice(&[]),
+            local_context: LocalContext::default(),
+        };
+
+        let mut entries = ObjectBuilder::with_capacity(8);
+        let mut pending = PendingObjectFields::None;
+        let mut q: HybridCustomQueue<'_> = HybridCustomQueue::Empty;
+        assert!(take(&mut q, &ctx, 0, &mut pending, &mut entries).is_none());
+
+        // OneCompact: a wrong index leaves the queue intact; the matching index
+        // consumes it exactly once.
+        q.push_compact(2, ready(7), &[]);
+        assert!(take(&mut q, &ctx, 0, &mut pending, &mut entries).is_none());
         assert_eq!(q.phase(), HybridQueuePhase::OneCompact);
-        // Wrong index leaves queue intact.
-        assert!(q.take_next(0).is_none());
-        assert_eq!(q.phase(), HybridQueuePhase::OneCompact);
-        // Matching index consumes cleanly to Empty.
+        let taken = take(&mut q, &ctx, 2, &mut pending, &mut entries);
+        assert!(is_ready(taken.as_ref(), 7));
+        assert!(q.is_empty());
+        assert!(take(&mut q, &ctx, 2, &mut pending, &mut entries).is_none());
+
+        // Inline (2, 3) -> heap spill (4, 5): only the fourth push spills, and
+        // out-of-order or repeated takes never advance the cursor.
+        let fields = [1usize, 3, 4, 7, 9];
+        for (i, field_idx) in fields.into_iter().enumerate() {
+            q.push_compact(field_idx, ready(i64::try_from(i).expect("small")), &[]);
+            assert_eq!(
+                matches!(
+                    &q,
+                    HybridCustomQueue::ManyFutures {
+                        entries: CompactEntries::Heap(_),
+                        ..
+                    }
+                ),
+                i >= 3
+            );
+        }
+        assert_eq!(q.phase(), HybridQueuePhase::ManyFutures);
+        assert!(take(&mut q, &ctx, 0, &mut pending, &mut entries).is_none());
+        assert!(take(&mut q, &ctx, 9, &mut pending, &mut entries).is_none());
+        for (i, field_idx) in fields.into_iter().enumerate() {
+            let taken = take(&mut q, &ctx, field_idx, &mut pending, &mut entries);
+            assert!(is_ready(taken.as_ref(), i64::try_from(i).expect("small")));
+            assert!(take(&mut q, &ctx, field_idx, &mut pending, &mut entries).is_none());
+        }
+        assert!(q.is_empty());
+
+        // OneDetached: a rejected take must not queue the future or reserve a slot.
+        q.push_detached(&ctx, 1, detached());
+        assert!(take(&mut q, &ctx, 0, &mut pending, &mut entries).is_none());
+        assert_eq!(q.phase(), HybridQueuePhase::OneDetached);
+        assert_eq!(pending.phase(), PendingFieldsPhase::None);
         assert!(matches!(
-            q.take_next(2),
-            Some(FieldStep::Ready(FieldOutcome::Value(Value::Int(7))))
+            take(&mut q, &ctx, 1, &mut pending, &mut entries),
+            Some(TakenCustom::QueuedPending)
         ));
         assert!(q.is_empty());
-        // Duplicate take returns None instead of panicking.
-        assert!(q.take_next(2).is_none());
+        assert!(matches!(
+            &pending,
+            PendingObjectFields::OneDetached {
+                slot: ResultSlot::Active(0),
+                ..
+            }
+        ));
+        assert!(take(&mut q, &ctx, 1, &mut pending, &mut entries).is_none());
+        assert_eq!(pending.phase(), PendingFieldsPhase::OneDetached);
+
+        // ManyWithDetached with the detached field between compact ones, plus a
+        // second detached field that is boxed into the compact entries.
+        q.push_compact(0, ready(0), &[]);
+        q.push_compact(2, ready(2), &[]);
+        q.push_detached(&ctx, 3, detached());
+        q.push_detached(&ctx, 5, detached());
+        q.push_compact(6, ready(6), &[]);
+        assert_eq!(q.phase(), HybridQueuePhase::ManyWithDetached);
+        assert!(take(&mut q, &ctx, 2, &mut pending, &mut entries).is_none());
+        let taken = take(&mut q, &ctx, 0, &mut pending, &mut entries);
+        assert!(is_ready(taken.as_ref(), 0));
+        assert!(take(&mut q, &ctx, 0, &mut pending, &mut entries).is_none());
+        let taken = take(&mut q, &ctx, 2, &mut pending, &mut entries);
+        assert!(is_ready(taken.as_ref(), 2));
+        assert_eq!(q.phase(), HybridQueuePhase::ManyWithDetached);
+        for field_idx in [3usize, 5] {
+            assert!(matches!(
+                take(&mut q, &ctx, field_idx, &mut pending, &mut entries),
+                Some(TakenCustom::QueuedPending)
+            ));
+            assert_eq!(q.phase(), HybridQueuePhase::ManyFutures);
+            assert!(take(&mut q, &ctx, field_idx, &mut pending, &mut entries).is_none());
+        }
+        let taken = take(&mut q, &ctx, 6, &mut pending, &mut entries);
+        assert!(is_ready(taken.as_ref(), 6));
+        assert!(q.is_empty());
+
+        // Three accepted detached takes reserved exactly three slots, in order.
+        let PendingObjectFields::Many { slots, futs } = &pending else {
+            panic!("expected three queued futures");
+        };
+        assert_eq!(futs.len(), 3);
+        assert_eq!(
+            slots.as_slice(),
+            [
+                ResultSlot::Active(0),
+                ResultSlot::Active(1),
+                ResultSlot::Active(2)
+            ]
+        );
     }
 
     /// Covers uniquely-owned and shared `SharedSlice` hybrid Phase 2 paths
@@ -6656,5 +7528,147 @@ mod staging_state_tests {
                 "root={root}: Phase 2 must abort before running Tracked scalar coercer"
             );
         }
+    }
+
+    /// Pins `borrowed_checks_cancellation`, `hybrid_borrowed_checks_cancellation`,
+    /// and `phase2_checks_cancellation` across index 0, field hooks, resolvers,
+    /// introspection (`__typename` vs `__schema`/`__type`/introspection objects),
+    /// unknown fields, argumented fields, and every `LeafKind` variant.
+    #[test]
+    #[expect(clippy::too_many_lines)]
+    fn cancellation_gating_predicates_cover_every_field_kind() {
+        use std::sync::Arc;
+
+        use artemis_parser::{self as ast, parse};
+
+        use super::super::compile::{CollectedField, LeafKind};
+        use super::super::path::FieldNodes;
+        use crate::resolver::{FieldResolver, ResolveContext, ResolveFuture};
+        use crate::{Schema, SchemaBuilder, Value};
+
+        struct DummyResolver;
+        impl FieldResolver for DummyResolver {
+            fn resolve<'a>(&'a self, _ctx: ResolveContext<'a>) -> ResolveFuture<'a> {
+                ResolveFuture::ready(Ok(Value::Null))
+            }
+        }
+
+        let schema: Schema = SchemaBuilder::new()
+            .add_sdl(
+                r"
+                scalar Custom
+                enum Color { RED }
+                type Query {
+                    s: String
+                    id: ID
+                    i: Int
+                    f: Float
+                    b: Boolean
+                    e: Color
+                    c: Custom
+                    obj: Query
+                    withArg(x: Int): String
+                }
+                ",
+            )
+            .build()
+            .expect("valid schema");
+        let doc = parse("{ s }").into_result().expect("valid doc");
+        let ast::Definition::Operation(op) = &doc.definitions[0] else {
+            panic!("expected op");
+        };
+        let ast::Selection::Field(dummy_node) = &op.selection_set.selections[0] else {
+            panic!("expected field");
+        };
+        let q = schema.query_type();
+        let resolver: Arc<dyn FieldResolver> = Arc::new(DummyResolver);
+
+        let make_cf = |field_name: &'static str,
+                       has_resolver: bool,
+                       is_introspection: bool,
+                       leaf_kind,
+                       with_def: bool| CollectedField {
+            response_name: field_name,
+            field_name,
+            nodes: FieldNodes::One(dummy_node),
+            field_def: with_def
+                .then(|| schema.get_object_field_def(q, field_name))
+                .flatten(),
+            resolver: has_resolver.then_some(&resolver),
+            named_return_type: None,
+            leaf_kind,
+            non_null: false,
+            is_aliased: false,
+            is_introspection,
+            child_selection: None,
+            pre_coerced_args: None,
+        };
+
+        let Some(crate::types::TypeDef::Scalar(custom_scalar)) = schema.type_def("Custom") else {
+            panic!("missing Custom scalar");
+        };
+        let Some(crate::types::TypeDef::Enum(color_enum)) = schema.type_def("Color") else {
+            panic!("missing Color enum");
+        };
+
+        // Built-in argument-free leaves: check at idx 0 or when hooks active; skip at idx > 0.
+        for (name, kind) in [
+            ("s", LeafKind::String),
+            ("id", LeafKind::Id),
+            ("i", LeafKind::Int),
+            ("f", LeafKind::Float),
+            ("b", LeafKind::Boolean),
+            ("e", LeafKind::Enum(color_enum)),
+        ] {
+            let cf = make_cf(name, false, false, kind, true);
+            assert!(borrowed_checks_cancellation(0, false, &cf));
+            assert!(!borrowed_checks_cancellation(1, false, &cf));
+            assert!(borrowed_checks_cancellation(1, true, &cf));
+            assert!(hybrid_borrowed_checks_cancellation(0, &cf));
+            assert!(!hybrid_borrowed_checks_cancellation(1, &cf));
+            assert!(phase2_checks_cancellation(0, &cf));
+            assert!(!phase2_checks_cancellation(1, &cf));
+        }
+
+        // Custom scalar & non-leaf: always check even at idx > 0.
+        for (name, kind) in [
+            ("c", LeafKind::CustomScalar(custom_scalar)),
+            ("obj", LeafKind::NotLeaf),
+        ] {
+            let cf = make_cf(name, false, false, kind, true);
+            assert!(borrowed_checks_cancellation(1, false, &cf));
+            assert!(hybrid_borrowed_checks_cancellation(1, &cf));
+            assert!(phase2_checks_cancellation(1, &cf));
+        }
+
+        // Custom resolver: checked in single-pass borrowed/hybrid_borrowed, skipped in Phase 2 (already staged).
+        let custom_cf = make_cf("s", true, false, LeafKind::String, true);
+        assert!(borrowed_checks_cancellation(1, false, &custom_cf));
+        assert!(hybrid_borrowed_checks_cancellation(1, &custom_cf));
+        assert!(phase2_checks_cancellation(0, &custom_cf));
+        assert!(!phase2_checks_cancellation(1, &custom_cf));
+
+        // Argumented default leaf: must check in borrowed (argument coercion can invoke custom scalars).
+        let arg_cf = make_cf("withArg", false, false, LeafKind::String, true);
+        assert!(borrowed_checks_cancellation(1, false, &arg_cf));
+
+        // `__typename` skips when uninstrumented; other introspection checks.
+        let typename_cf = make_cf("__typename", false, true, LeafKind::String, false);
+        assert!(borrowed_checks_cancellation(0, false, &typename_cf));
+        assert!(!borrowed_checks_cancellation(1, false, &typename_cf));
+        assert!(borrowed_checks_cancellation(1, true, &typename_cf));
+        assert!(!hybrid_borrowed_checks_cancellation(1, &typename_cf));
+        assert!(!phase2_checks_cancellation(1, &typename_cf));
+
+        let schema_intro_cf = make_cf("__schema", false, true, LeafKind::NotLeaf, false);
+        assert!(borrowed_checks_cancellation(1, false, &schema_intro_cf));
+        let intro_leaf_cf = make_cf("name", false, true, LeafKind::String, false);
+        assert!(borrowed_checks_cancellation(1, false, &intro_leaf_cf));
+
+        // Unknown omitted field (`field_def: None`): skips when uninstrumented at idx > 0.
+        let unknown_cf = make_cf("s", false, false, LeafKind::NotLeaf, false);
+        assert!(borrowed_checks_cancellation(0, false, &unknown_cf));
+        assert!(!borrowed_checks_cancellation(1, false, &unknown_cf));
+        assert!(borrowed_checks_cancellation(1, true, &unknown_cf));
     }
 }

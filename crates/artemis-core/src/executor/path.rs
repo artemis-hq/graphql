@@ -557,14 +557,23 @@ impl<'a> ActivePathBuf<'a> {
         Self::from_saved(&saved)
     }
 
-    /// Update this buffer in place to match `saved`, reusing existing `String`
-    /// allocations when the field-name segments match (e.g. sibling list items
-    /// differing only in their index segment).
-    pub(super) fn set_from_saved(&mut self, saved: &SavedPath<'a>) {
-        let slice = saved.as_slice();
-        if self.borrowed.len() == slice.len() {
+    /// Update this buffer in place to match `parent` followed by `field`,
+    /// reusing existing `String` allocations when the field-name segments match
+    /// (e.g. sibling list items differing only in their index segment).
+    pub(super) fn set_from_parent_and_field(
+        &mut self,
+        parent: &[BorrowedPathSeg<'a>],
+        field: &'a str,
+    ) {
+        let segs = || {
+            parent
+                .iter()
+                .copied()
+                .chain(std::iter::once(BorrowedPathSeg::Field(field)))
+        };
+        if self.borrowed.len() == parent.len() + 1 {
             let mut all_fields_match = true;
-            for (cur, &want) in self.borrowed.iter().zip(slice.iter()) {
+            for (cur, want) in self.borrowed.iter().zip(segs()) {
                 match (cur, want) {
                     (BorrowedPathSeg::Field(a), BorrowedPathSeg::Field(b)) if *a == b => {}
                     (BorrowedPathSeg::Index(_), BorrowedPathSeg::Index(_)) => {}
@@ -575,7 +584,7 @@ impl<'a> ActivePathBuf<'a> {
                 }
             }
             if all_fields_match {
-                for (i, &want) in slice.iter().enumerate() {
+                for (i, want) in segs().enumerate() {
                     if let BorrowedPathSeg::Index(idx) = want {
                         self.segments[i] = PathSegment::Index(idx);
                         self.borrowed[i] = BorrowedPathSeg::Index(idx);
@@ -591,7 +600,7 @@ impl<'a> ActivePathBuf<'a> {
             }
         }
         self.borrowed.clear();
-        for &seg in slice {
+        for seg in segs() {
             match seg {
                 BorrowedPathSeg::Field(name) => self.push_field(name),
                 BorrowedPathSeg::Index(idx) => self.push_index(idx),

@@ -429,7 +429,6 @@ pub(super) struct StreamItemsPending<'a> {
     pending: PendingStreamItems<'a>,
 }
 
-#[expect(clippy::large_enum_variant)]
 pub(super) enum StreamItemsStep<'a> {
     Ready(StreamItemsCompleted),
     Pending(StreamItemsPending<'a>),

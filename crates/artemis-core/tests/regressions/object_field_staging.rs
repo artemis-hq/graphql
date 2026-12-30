@@ -1,7 +1,7 @@
 //! Regression and state-machine tests for object field staging in
 //! `src/executor/fields.rs` (`FieldStep`, `PendingObjectFields`,
 //! `HybridCustomQueue`, `HybridPhase1`, `Phase1Errors`, `ObjectResult`,
-//! `ResultSlot`, and `ObjectEntries`).
+//! `ResultSlot`, and `ObjectBuilder`).
 
 use std::any::Any;
 use std::sync::Arc;
@@ -11,8 +11,8 @@ use std::time::Duration;
 use artemis_core::resolver::{FieldResolver, OwnedResolveContext, ResolveContext, ResolveFuture};
 use artemis_core::{
     ExecutionRequest, FieldError, FieldInstrumentationContext, GraphQLError, Instrumentation,
-    InstrumentationPhases, ObjectField, OrderedMap, ScalarCoercer, SchemaBuilder, TypedObject,
-    Value, execute, is_timeout_response,
+    InstrumentationPhases, ObjectField, OrderedMap, PathSegment, ScalarCoercer, SchemaBuilder,
+    TypedObject, Value, execute, is_timeout_response,
 };
 
 type ValueFn = Arc<dyn Fn(&Value) -> Result<Value, FieldError> + Send + Sync>;
@@ -832,5 +832,456 @@ async fn hybrid_every_selection_order_yields_document_order_values() {
                 "{query}"
             );
         }
+    }
+}
+
+/// Scalar coercer that counts both `serialize` and `parse_value`/`parse_literal`
+/// invocations so cancellation gating tests can prove neither output coercion
+/// nor argument coercion runs after cooperative cancellation latches.
+struct CountingArgAndOutputScalar {
+    serialize_calls: Arc<AtomicUsize>,
+    parse_calls: Arc<AtomicUsize>,
+}
+
+impl ScalarCoercer for CountingArgAndOutputScalar {
+    fn serialize(&self, value: &Value) -> Result<Value, FieldError> {
+        self.serialize_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(value.clone())
+    }
+
+    fn parse_value(&self, value: &Value) -> Result<Value, FieldError> {
+        self.parse_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(value.clone())
+    }
+
+    fn parse_literal(&self, literal: &artemis_parser::Value) -> Result<Value, FieldError> {
+        self.parse_calls.fetch_add(1, Ordering::SeqCst);
+        match &literal.kind {
+            artemis_parser::ValueKind::String(s) => Ok(Value::String(s.value.as_str().to_owned())),
+            _ => Err(FieldError::new("expected string")),
+        }
+    }
+}
+
+/// Instrumentation that counts `on_field_start` calls for a target field name.
+struct FieldStartCounter {
+    target: &'static str,
+    starts: Arc<AtomicUsize>,
+}
+
+impl Instrumentation for FieldStartCounter {
+    fn phases(&self) -> InstrumentationPhases {
+        InstrumentationPhases::FIELD
+    }
+
+    fn on_field_start(&self, ctx: &FieldInstrumentationContext<'_>) -> Option<Box<dyn Any + Send>> {
+        if ctx.response_name == self.target {
+            self.starts.fetch_add(1, Ordering::SeqCst);
+        }
+        None
+    }
+}
+
+/// Verifies `borrowed_checks_cancellation` and
+/// `hybrid_borrowed_checks_cancellation` across:
+/// - `execute_compiled_fields_borrowed` (parallel `BorrowedOnly` and serial `Mutation`)
+/// - `execute_compiled_fields_borrowed_parallel_raw` (borrowed list with duplicate field)
+/// - `execute_compiled_fields_hybrid_borrowed_raw` (borrowed/shared object with custom + default)
+/// covering index-0 cancellation, custom resolvers, custom scalars, nested
+/// non-leaf fields, argumented default fields, and active field hooks even when
+/// built-in leaves and `__typename` sit in between.
+#[tokio::test]
+#[expect(clippy::too_many_lines)]
+async fn borrowed_and_hybrid_borrowed_cancellation_gating_stops_user_code_and_nested_fields() {
+    let custom_calls = Arc::new(AtomicUsize::new(0));
+    let nested_calls = Arc::new(AtomicUsize::new(0));
+    let serialize_calls = Arc::new(AtomicUsize::new(0));
+    let parse_calls = Arc::new(AtomicUsize::new(0));
+
+    let custom_calls_ref = Arc::clone(&custom_calls);
+    let custom_calls_mut = Arc::clone(&custom_calls);
+    let nested_calls_ref = Arc::clone(&nested_calls);
+
+    let schema = SchemaBuilder::new()
+        .add_sdl(
+            r"
+            scalar Tracked
+            type Query {
+                borrowedObj: Item
+                borrowedList: [Item!]!
+                preCancelledChild: Outer
+            }
+            type Mutation {
+                trigger: String!
+                id: String!
+                afterCustom: String!
+            }
+            type Outer {
+                trigger: String!
+                item: Item
+            }
+            type Item {
+                trigger: String!
+                id: String!
+                label: String!
+                afterCustom: String!
+                afterScalar: Tracked!
+                child: Child
+                withArg(x: Tracked): String!
+            }
+            type Child {
+                nestedCustom: String!
+            }
+            ",
+        )
+        .scalar_coercer(
+            "Tracked",
+            CountingArgAndOutputScalar {
+                serialize_calls: Arc::clone(&serialize_calls),
+                parse_calls: Arc::clone(&parse_calls),
+            },
+        )
+        .sync_resolver("Outer", "trigger", |ctx| {
+            while !ctx.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(Value::from("triggered"))
+        })
+        .sync_resolver("Item", "trigger", |ctx| {
+            while !ctx.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(Value::from("triggered"))
+        })
+        .sync_resolver("Item", "afterCustom", move |_| {
+            custom_calls_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(Value::from("custom"))
+        })
+        .sync_resolver("Child", "nestedCustom", move |_| {
+            nested_calls_ref.fetch_add(1, Ordering::SeqCst);
+            Ok(Value::from("nested"))
+        })
+        .sync_resolver("Mutation", "trigger", |ctx| {
+            while !ctx.is_cancelled() {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            Ok(Value::from("m-triggered"))
+        })
+        .sync_resolver("Mutation", "afterCustom", move |_| {
+            custom_calls_mut.fetch_add(1, Ordering::SeqCst);
+            Ok(Value::from("m-custom"))
+        })
+        .build()
+        .expect("valid schema");
+
+    let item_val = || {
+        Value::object([
+            ("id", Value::from("i1")),
+            ("label", Value::from("l1")),
+            ("afterScalar", Value::from("s1")),
+            ("withArg", Value::from("w1")),
+            ("child", Value::object([("nestedCustom", Value::from("n"))])),
+        ])
+    };
+    let root_val = Value::object([
+        ("borrowedObj", item_val()),
+        ("borrowedList", Value::List(vec![item_val()])),
+        ("preCancelledChild", Value::object([("item", item_val())])),
+        ("id", Value::from("m-id")),
+    ]);
+
+    let reset = || {
+        custom_calls.store(0, Ordering::SeqCst);
+        nested_calls.store(0, Ordering::SeqCst);
+        serialize_calls.store(0, Ordering::SeqCst);
+        parse_calls.store(0, Ordering::SeqCst);
+    };
+
+    // 1. Index-0 cancellation on entry to child object whose index-0 field is a
+    //    built-in leaf (`id`), across borrowed-only (`id dup: id`) and hybrid-borrowed.
+    for query in [
+        "{ preCancelledChild { trigger item { id label afterCustom } } }",
+        "{ preCancelledChild { trigger item { id dup: id label afterCustom } } }",
+    ] {
+        reset();
+        let mut req = ExecutionRequest::new(query)
+            .validate(false)
+            .timeout(Some(Duration::from_millis(20)));
+        req.root_value = root_val.clone();
+        let resp = execute(&schema, req).await;
+        assert!(is_timeout_response(&resp), "{query}: {resp:?}");
+        assert_eq!(custom_calls.load(Ordering::SeqCst), 0, "{query}");
+    }
+
+    // 2. Mid-object cancellation across built-in leaves + `__typename`:
+    //    a) `execute_compiled_fields_hybrid_borrowed_raw` (borrowedObj, borrowedList)
+    //    b) `execute_compiled_fields_borrowed` parallel (duplicate alias forces BorrowedOnly)
+    //    c) `execute_compiled_fields_borrowed_parallel_raw` (borrowedList with duplicate alias)
+    //    d) `execute_compiled_fields_borrowed` serial (mutation)
+    let mid_object_queries = [
+        // hybrid_borrowed_raw (single object + borrowed list)
+        "{ borrowedObj { trigger id __typename label afterCustom } }",
+        "{ borrowedObj { trigger id __typename afterScalar } }",
+        "{ borrowedObj { trigger id __typename child { nestedCustom } } }",
+        "{ borrowedList { trigger id __typename afterCustom afterScalar child { nestedCustom } } }",
+        // borrowed parallel (duplicate alias `dup: id` forces OwnedParentMode::BorrowedOnly)
+        "{ borrowedObj { trigger id dup: id __typename afterCustom } }",
+        "{ borrowedObj { trigger id dup: id __typename afterScalar } }",
+        "{ borrowedObj { trigger id dup: id __typename child { nestedCustom } } }",
+        "{ borrowedObj { trigger id __typename withArg(x: \"v\") } }",
+        // borrowed_parallel_raw (borrowed list + BorrowedOnly + custom)
+        "{ borrowedList { trigger id dup: id __typename afterCustom afterScalar child { nestedCustom } } }",
+        // serial mutation (built-in leaf `id` sits between `trigger` and `afterCustom`)
+        "mutation { trigger id afterCustom }",
+    ];
+
+    for query in mid_object_queries {
+        reset();
+        let mut req = ExecutionRequest::new(query)
+            .validate(false)
+            .timeout(Some(Duration::from_millis(20)));
+        req.root_value = root_val.clone();
+        let resp = execute(&schema, req).await;
+        assert!(is_timeout_response(&resp), "{query}: {resp:?}");
+        assert_eq!(
+            custom_calls.load(Ordering::SeqCst),
+            0,
+            "{query}: custom resolver must not run after cancellation"
+        );
+        assert_eq!(
+            nested_calls.load(Ordering::SeqCst),
+            0,
+            "{query}: nested selection must not run after cancellation"
+        );
+        assert_eq!(
+            serialize_calls.load(Ordering::SeqCst),
+            0,
+            "{query}: custom scalar serialize must not run after cancellation"
+        );
+        assert_eq!(
+            parse_calls.load(Ordering::SeqCst),
+            0,
+            "{query}: custom scalar arg coercion must not run after cancellation"
+        );
+    }
+
+    // 3. Field instrumentation hooks active: even a built-in leaf (`label`) after
+    //    `trigger` must observe cancellation before running `on_field_start`.
+    let label_starts = Arc::new(AtomicUsize::new(0));
+    let mut req = ExecutionRequest::new("{ borrowedObj { trigger label } }")
+        .validate(false)
+        .timeout(Some(Duration::from_millis(20)))
+        .instrumentation(Arc::new(FieldStartCounter {
+            target: "label",
+            starts: Arc::clone(&label_starts),
+        }) as Arc<dyn Instrumentation>);
+    req.root_value = root_val.clone();
+    let resp = execute(&schema, req).await;
+    assert!(is_timeout_response(&resp), "{resp:?}");
+    assert_eq!(
+        label_starts.load(Ordering::SeqCst),
+        0,
+        "built-in leaf must not invoke on_field_start after cancellation"
+    );
+}
+
+/// Exercises `HybridCustomQueue` across 1, 2, 3 (inline) and 4, 5 (heap-spilled)
+/// custom fields, plus mixed detached + spilled compact fields in both orders
+/// (`detached` before spill and `detached` after spill), verifying exact
+/// document-order values and error ordering across owned, typed, and shared parents.
+#[tokio::test]
+#[expect(clippy::too_many_lines)]
+async fn hybrid_multi_custom_fields_inline_and_heap_spill_order_and_errors() {
+    let item = || TypedItem {
+        id: "id".to_owned(),
+        label: Some("lbl".to_owned()),
+        tag: "tag".to_owned(),
+    };
+    let shared_typed = Arc::new(item());
+    let detached = |val: &'static str| DetachedAsyncResolver {
+        delay_yields: 1,
+        value_fn: Arc::new(move |_| Ok(Value::from(val))),
+        calls: None,
+    };
+
+    let schema = SchemaBuilder::new()
+        .add_sdl(
+            r"
+            type Query {
+                ownedObj: Item
+                uniqueTyped: Item
+                sharedTyped: Item
+            }
+            type Item {
+                id: String!
+                label: String!
+                tag: String!
+                c1: String
+                c2: String
+                c3: String
+                c4: String
+                c5: String
+                det: String
+                err1: String
+                err4: String
+            }
+            ",
+        )
+        .sync_resolver("Query", "ownedObj", move |_| {
+            Ok(Value::Object(item().to_value_object()))
+        })
+        .sync_resolver("Query", "uniqueTyped", move |_| {
+            Ok(Value::Typed(Arc::new(item())))
+        })
+        .sync_resolver("Query", "sharedTyped", move |_| {
+            Ok(Value::Typed(
+                Arc::clone(&shared_typed) as Arc<dyn TypedObject>
+            ))
+        })
+        .sync_resolver("Item", "c1", |_| Ok(Value::from("v1")))
+        .sync_resolver("Item", "c2", |_| Ok(Value::from("v2")))
+        .sync_resolver("Item", "c3", |_| Ok(Value::from("v3")))
+        .sync_resolver("Item", "c4", |_| Ok(Value::from("v4")))
+        .sync_resolver("Item", "c5", |_| Ok(Value::from("v5")))
+        .resolver_impl("Item", "det", detached("vd"))
+        .sync_resolver("Item", "err1", |_| Err(FieldError::new("e1")))
+        .sync_resolver("Item", "err4", |_| Err(FieldError::new("e4")))
+        .build()
+        .expect("valid schema");
+
+    for root in ["ownedObj", "uniqueTyped", "sharedTyped"] {
+        // 3 custom fields (inline CompactEntries)
+        let r = execute(
+            &schema,
+            ExecutionRequest::new(format!("{{ {root} {{ id c1 label c2 tag c3 }} }}")),
+        )
+        .await;
+        assert!(r.errors.is_empty(), "root={root}: {:?}", r.errors);
+        assert_eq!(
+            r.to_json_string(),
+            format!(
+                r#"{{"data":{{"{root}":{{"id":"id","c1":"v1","label":"lbl","c2":"v2","tag":"tag","c3":"v3"}}}}}}"#
+            )
+        );
+
+        // 5 custom fields (spills CompactEntries::Inline -> Heap)
+        let r = execute(
+            &schema,
+            ExecutionRequest::new(format!("{{ {root} {{ id c1 c2 label c3 c4 tag c5 }} }}")),
+        )
+        .await;
+        assert!(r.errors.is_empty(), "root={root}: {:?}", r.errors);
+        assert_eq!(
+            r.to_json_string(),
+            format!(
+                r#"{{"data":{{"{root}":{{"id":"id","c1":"v1","c2":"v2","label":"lbl","c3":"v3","c4":"v4","tag":"tag","c5":"v5"}}}}}}"#
+            )
+        );
+
+        // 4 compact custom fields (spill) THEN detached (`ManyFutures(Heap) -> ManyWithDetached`)
+        let r = execute(
+            &schema,
+            ExecutionRequest::new(format!("{{ {root} {{ id c1 c2 c3 c4 det tag }} }}")),
+        )
+        .await;
+        assert!(r.errors.is_empty(), "root={root}: {:?}", r.errors);
+        assert_eq!(
+            r.to_json_string(),
+            format!(
+                r#"{{"data":{{"{root}":{{"id":"id","c1":"v1","c2":"v2","c3":"v3","c4":"v4","det":"vd","tag":"tag"}}}}}}"#
+            )
+        );
+
+        // Detached FIRST, then 4 compact custom fields (`OneDetached -> ManyWithDetached`)
+        let r = execute(
+            &schema,
+            ExecutionRequest::new(format!("{{ {root} {{ det id c1 c2 c3 c4 tag }} }}")),
+        )
+        .await;
+        assert!(r.errors.is_empty(), "root={root}: {:?}", r.errors);
+        assert_eq!(
+            r.to_json_string(),
+            format!(
+                r#"{{"data":{{"{root}":{{"det":"vd","id":"id","c1":"v1","c2":"v2","c3":"v3","c4":"v4","tag":"tag"}}}}}}"#
+            )
+        );
+
+        // Document-order error preservation across heap-spilled custom fields
+        let r = execute(
+            &schema,
+            ExecutionRequest::new(format!("{{ {root} {{ id err1 c1 c2 c3 err4 tag }} }}")),
+        )
+        .await;
+        let msgs: Vec<&str> = r.errors.iter().map(|e| e.message.as_str()).collect();
+        assert_eq!(msgs, vec!["e1", "e4"], "root={root}: {:?}", r.errors);
+    }
+}
+
+/// Detached fields of deep list items complete through one path buffer reused
+/// across siblings (parent path beyond the inline `SavedPath` capacity). Every
+/// error raised below them must still carry its own item index and aliased
+/// response name.
+#[tokio::test]
+async fn deep_list_detached_fields_report_exact_error_paths() {
+    let detached_child = || DetachedAsyncResolver {
+        delay_yields: 1,
+        value_fn: Arc::new(|_| Ok(Value::Object(OrderedMap::new()))),
+        calls: None,
+    };
+    let schema = SchemaBuilder::new()
+        .add_sdl(
+            r"
+            type Query { outer: Outer }
+            type Outer { items: [Item] }
+            type Item { id: Int child: Child }
+            type Child { fail: String nested: Child }
+            ",
+        )
+        .sync_resolver("Query", "outer", |_| {
+            let items = (0..3)
+                .map(|i| {
+                    let mut m = OrderedMap::new();
+                    m.insert("id".to_owned(), Value::Int(i));
+                    Value::Object(m)
+                })
+                .collect::<Vec<_>>();
+            let mut outer = OrderedMap::new();
+            outer.insert("items".to_owned(), Value::from(items));
+            Ok(Value::Object(outer))
+        })
+        .resolver_impl("Item", "child", detached_child())
+        .sync_resolver("Child", "nested", |_| Ok(Value::Object(OrderedMap::new())))
+        .sync_resolver("Child", "fail", |_| Err(FieldError::new("boom")))
+        .build()
+        .expect("valid schema");
+
+    let resp = execute(
+        &schema,
+        ExecutionRequest::new(
+            "{ outer { items { id kid: child { fail nested { bad: fail } } } } }",
+        ),
+    )
+    .await;
+
+    let field = |name: &str| PathSegment::Field(name.to_owned());
+    let mut expected = Vec::new();
+    for i in 0..3 {
+        let kid = [
+            field("outer"),
+            field("items"),
+            PathSegment::Index(i),
+            field("kid"),
+        ];
+        expected.push([&kid[..], &[field("fail")]].concat());
+        expected.push([&kid[..], &[field("nested"), field("bad")]].concat());
+    }
+    assert_eq!(resp.errors.len(), expected.len(), "{:?}", resp.errors);
+    for path in &expected {
+        assert_eq!(
+            resp.errors.iter().filter(|e| e.path == *path).count(),
+            1,
+            "missing {path:?} in {:?}",
+            resp.errors
+        );
     }
 }
