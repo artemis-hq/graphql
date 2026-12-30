@@ -5,19 +5,22 @@
 \*   - `src/executor/wrapped.rs`:
 \*     `ObjectResult` (`Building` | `Bubbled`), `ResultSlot` (`Active` | `Discarded`)
 \*   - `src/executor/fields.rs`:
-\*     `FieldStep`, `BubbleState`, `ObjectEntries`,
+\*     `FieldStep`, `BubbleState`, `ObjectBuilder`,
 \*     `PendingFieldsPhase`, `PendingFieldsEvent`, `PendingFieldsAction`,
 \*     `pending_fields_transition`, `PendingObjectFields`,
 \*     `HybridQueuePhase`, `HybridQueueEvent`, `HybridQueueAction`,
 \*     `hybrid_queue_transition`, `HybridCustomQueue`,
 \*     `HybridExecPhase`, `HybridExecEvent`, `HybridExecAction`,
-\*     `hybrid_exec_transition`, `phase2_checks_cancellation`, `HybridPhase1`, `HybridPhase2`,
+\*     `hybrid_exec_transition`, `phase2_checks_cancellation`,
+\*     `borrowed_checks_cancellation`, `hybrid_borrowed_checks_cancellation`,
+\*     `HybridPhase1`, `HybridPhase2`,
 \*     `Phase1Errors` (with `Drop` flush),
 \*     `HybridStep`, `PendingListDetached`, `fill_pending_slots`,
 \*     `finalize_pending_futures`, `finalize_pending_object_results`,
 \*     `execute_compiled_fields_borrowed`, `execute_compiled_fields_borrowed_parallel_raw`,
 \*     `execute_compiled_fields_hybrid_borrowed_raw`,
 \*     `execute_compiled_fields_hybrid_shared_phase2`,
+\*     `execute_compiled_fields_hybrid_unique_shared_phase2`,
 \*     `execute_compiled_fields_hybrid_phase1`,
 \*     `execute_compiled_fields_hybrid_owned_raw`,
 \*     `execute_compiled_fields_hybrid_typed_raw`
@@ -182,22 +185,31 @@ TriggerCancel ==
         invalidTrans, producedErrs, bufferedErrs, emittedErrs
        >>
 
+\* `phase2_checks_cancellation` / `borrowed_checks_cancellation` /
+\* `hybrid_borrowed_checks_cancellation`: observe cancellation once on entry
+\* (`idx = 0`), then before every field that can run user code (resolver,
+\* argument coercion, custom scalar coercer, field hooks), non-`__typename`
+\* introspection, or a child selection. Taking a staged outcome or reading/moving
+\* an unhooked argument-free built-in leaf runs none of those.
+Phase2Checks(runsCode) == idx = 0 \/ runsCode
+
 \* ===========================================================================
 \* Site 1: borrowed_parallel (`execute_compiled_fields_borrowed` /
-\*         `execute_compiled_fields_borrowed_parallel_raw`)
+\*         `execute_compiled_fields_borrowed_parallel_raw` /
+\*         `execute_compiled_fields_hybrid_borrowed_raw`)
 \* ===========================================================================
-BorrowedStep(outcome) ==
+BorrowedStep(outcome, runsCode) ==
     /\ site = "borrowed_parallel"
     /\ execPhase = "Phase2"
     /\ idx < MaxFields
-    /\ IF cancelled THEN
+    /\ IF cancelled /\ Phase2Checks(runsCode) THEN
          /\ execPhase' = "Cancelled"
          /\ cancelledFrom' = "Phase2"
          /\ UNCHANGED <<idx, objState, pendingPhase, pendingOwnedCount,
                         hasDiscardedSlot, mapLen, fieldsRun, runAtCancel>>
        ELSE
          /\ idx' = idx + 1
-         /\ fieldsRun' = fieldsRun + 1
+         /\ fieldsRun' = IF runsCode THEN fieldsRun + 1 ELSE fieldsRun
          /\ IF outcome = "ReadyOk" THEN
               /\ mapLen' = MapPush(objState, mapLen)
               /\ UNCHANGED <<objState, pendingPhase, pendingOwnedCount,
@@ -311,11 +323,6 @@ HybridPhase1ToPhase2 ==
                    queuePhase, queueCompactRem, queueDetIdx, hasDiscardedSlot,
                    mapLen, oobSlotWrite, cancelled, cancelledFrom,
                    fieldsRun, runAtCancel, producedErrs, bufferedErrs, emittedErrs>>
-
-\* `phase2_checks_cancellation`: observe cancellation once on entry, then before
-\* every field that can run user code (custom scalar coercer) or a child selection.
-\* Taking a staged outcome or moving a built-in leaf runs neither.
-Phase2Checks(runsCode) == idx = 0 \/ runsCode
 
 HybridPhase2CustomStep(isPendingFuture) ==
     /\ site = "hybrid_owned"
@@ -487,10 +494,12 @@ Terminated ==
 
 Next ==
     \/ TriggerCancel
-    \/ BorrowedStep("ReadyOk")
-    \/ BorrowedStep("ReadyBubble")
-    \/ BorrowedStep("PendingDetached")
-    \/ BorrowedStep("PendingFuture")
+    \/ BorrowedStep("ReadyOk", FALSE)
+    \/ BorrowedStep("ReadyOk", TRUE)
+    \/ BorrowedStep("ReadyBubble", FALSE)
+    \/ BorrowedStep("ReadyBubble", TRUE)
+    \/ BorrowedStep("PendingDetached", TRUE)
+    \/ BorrowedStep("PendingFuture", TRUE)
     \/ BorrowedFinishScan
     \/ HybridPhase1Step("ReadyOk", FALSE)
     \/ HybridPhase1Step("ReadyOk", TRUE)
