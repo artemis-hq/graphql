@@ -22,6 +22,11 @@
 \* AND `groupMaps` (`maps[..offset]`) BEFORE publishing the triggering chunk or
 \* polling any subsequent chunk.
 \*
+\* A dispatch with a `LoaderObserver` attached starts in `Chunked` with
+\* `Batch::init_chunks` already called (`ChunkDispatchStorage::begin`), so it
+\* never buffers and every chunk is published before `on_batch_end` reports it.
+\* `Init` covers both starting phases.
+\*
 \* `MultiGroupState` (`mgState \in {"Init", "Polling", "Done"}`) moves out to
 \* `Done` via `std::mem::replace` BEFORE polling any group future (`EnterInitPoll`,
 \* `EnterPollingPoll`). While a poll runs, the group futures belong to the
@@ -93,7 +98,7 @@ ChunkDispatchFx(p, e) ==
       [] OTHER                                 -> "Nothing"
 
 Init ==
-    /\ storagePhase = "Unified"
+    /\ storagePhase \in {"Unified", "Chunked"}
     /\ mgState = "Init"
     /\ enteredPolling = FALSE
     /\ repollTrapped = FALSE
@@ -108,8 +113,8 @@ Init ==
     /\ slotPending = {}
     /\ succeeded = {}
     /\ fastOutcome = "none"
-    /\ chunkedInit = FALSE
-    /\ initChunkCalls = 0
+    /\ chunkedInit = (storagePhase = "Chunked")
+    /\ initChunkCalls = IF chunkedInit THEN 1 ELSE 0
     /\ chunkOut = [c \in Chunks |-> "none"]
 
 \* ---- Actions ----

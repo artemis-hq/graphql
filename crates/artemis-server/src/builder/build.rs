@@ -14,7 +14,7 @@ use artemis_federation::{
 };
 use artemis_parser as ast;
 
-use crate::context::Shared;
+use crate::context::{LoaderObserverConfig, Shared};
 use crate::diagnostics::{BuildError, Diagnostic, DiagnosticCode, hint};
 use crate::directive::{DirectiveSite, DirectiveTarget, DirectiveWiring};
 use crate::error::ErrorPolicy;
@@ -58,6 +58,10 @@ impl ServerBuilder {
 
         // 4. Build the executable schema with the valid registrations, so
         //    schema errors are reported alongside registration errors.
+        let loader_observer = LoaderObserverConfig::from_parts(
+            std::mem::take(&mut self.loader_observers),
+            std::mem::take(&mut self.loader_observer_factories),
+        );
         let shared = Arc::new(Shared::new(
             std::mem::take(&mut self.app),
             ErrorPolicy::new(
@@ -68,6 +72,7 @@ impl ServerBuilder {
                 std::mem::take(&mut self.field_error_transformers),
             ),
             std::mem::take(&mut self.loaders),
+            loader_observer,
         ));
         let registry = self.build_resolver_registry(
             &index,

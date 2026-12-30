@@ -25,9 +25,9 @@ use artemis_core::{
 };
 #[cfg(doc)]
 use artemis_core::{CACHE_CONTROL_DIRECTIVE_SDL, CacheControlInstrumentation};
-use artemis_dataloader::BatchLoader;
 #[cfg(doc)]
 use artemis_dataloader::DataLoader;
+use artemis_dataloader::{BatchLoader, LoaderObserver};
 use artemis_federation::{
     EntityResolver, FederatedTracingOptions, FederationValidationOptions, SubgraphMetadata,
     TransformedSubgraph,
@@ -36,7 +36,7 @@ use artemis_parser::{self as ast, OperationType};
 
 #[cfg(doc)]
 use crate::context::EntityCtx;
-use crate::context::{AppData, Ctx, Shared};
+use crate::context::{AppData, Ctx, LoaderObserverFactory, Shared};
 use crate::diagnostics::Diagnostic;
 use crate::directive::DirectiveWiring;
 use crate::entity::{EntityKey, LoaderEntity};
@@ -787,6 +787,8 @@ pub struct ServerBuilder {
     multi_entities: Vec<MultiEntityRegistration>,
     default_entities: Vec<EntityMake>,
     loaders: Vec<LoaderFactory>,
+    loader_observers: Vec<Arc<dyn LoaderObserver>>,
+    loader_observer_factories: Vec<LoaderObserverFactory>,
     app: AppData,
     app_types: Vec<(TypeId, &'static str)>,
     mappers: Vec<(&'static str, RegisteredMapper)>,

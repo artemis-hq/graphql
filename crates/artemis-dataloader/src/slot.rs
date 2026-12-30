@@ -121,6 +121,7 @@ struct ChunkedOutcome<V, E> {
 
 enum FastOutcome<V, E> {
     Resolved(Vec<Option<V>>),
+    Partial(Vec<Result<Option<V>, E>>),
     Failed(E),
     Aborted,
 }
@@ -339,6 +340,12 @@ impl<V, E> Batch<V, E> {
         self.set_fast_outcome(FastOutcome::Resolved(values));
     }
 
+    /// Resolve the entire single-chunk batch with per-key outcomes (indexed 1:1
+    /// with queued keys) and wake any registered waiters.
+    pub(crate) fn resolve_all_partial(&self, results: Vec<Result<Option<V>, E>>) {
+        self.set_fast_outcome(FastOutcome::Partial(results));
+    }
+
     /// Fail the entire single-chunk batch with `err` and wake any registered waiters.
     pub(crate) fn resolve_all_err(&self, err: E) {
         self.set_fast_outcome(FastOutcome::Failed(err));
@@ -486,6 +493,16 @@ impl<V, E> Batch<V, E> {
         self.set_chunk_outcome(chunk_idx, FastOutcome::Resolved(values));
     }
 
+    /// Resolve a contiguous chunk in a multi-chunk batch with per-key outcomes
+    /// lock-free and wake waiters attached to `chunk_idx`.
+    pub(crate) fn resolve_chunk_partial(
+        &self,
+        chunk_idx: usize,
+        results: Vec<Result<Option<V>, E>>,
+    ) {
+        self.set_chunk_outcome(chunk_idx, FastOutcome::Partial(results));
+    }
+
     /// Fail a contiguous chunk in a multi-chunk batch lock-free and wake
     /// waiters attached to `chunk_idx`.
     pub(crate) fn resolve_chunk_err(&self, chunk_idx: usize, err: E) {
@@ -577,12 +594,17 @@ fn aborted() -> ! {
 }
 
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
 fn read_fast_outcome<V: Clone, E: Clone>(
     outcome: &FastOutcome<V, E>,
     slot_idx: u32,
 ) -> Outcome<Option<V>, E> {
     match outcome {
         FastOutcome::Resolved(values) => Outcome::Ok(values[slot_idx as usize].clone()),
+        FastOutcome::Partial(results) => match &results[slot_idx as usize] {
+            Ok(val) => Outcome::Ok(val.clone()),
+            Err(err) => Outcome::Err(err.clone()),
+        },
         FastOutcome::Failed(err) => Outcome::Err(err.clone()),
         FastOutcome::Aborted => Outcome::Aborted,
     }
@@ -1004,14 +1026,17 @@ enum SingleBatchReady {
     /// `batch.fast_outcome` is published (publisher owns all waiters, so
     /// `WaiterEvent::Finish` is a no-op by `PUBLISHED_FINISH_IS_NOOP`).
     Fast,
-    /// Every requested slot in `batch.chunked` is `FastOutcome::Resolved`.
+    /// Every requested slot in `batch.chunked` resolved to `Ok(_)`.
     ChunkedResolved,
-    /// At least one requested slot in `batch.chunked` is `FastOutcome::Failed`.
+    /// At least one requested chunk in `batch.chunked` is `FastOutcome::Failed`.
     ChunkedFailed(usize),
-    /// At least one requested slot in `batch.chunked` is `FastOutcome::Aborted`.
+    /// At least one requested slot in a `FastOutcome::Partial` chunk is `Err(_)`.
+    ChunkedSlotFailed { chunk_idx: usize, in_chunk: u32 },
+    /// At least one requested chunk in `batch.chunked` is `FastOutcome::Aborted`.
     ChunkedAborted,
 }
 
+#[deny(clippy::wildcard_enum_match_arm)]
 fn check_contiguous_chunks<V, E>(
     batch: &Batch<V, E>,
     chunked: &ChunkedOutcome<V, E>,
@@ -1022,12 +1047,34 @@ fn check_contiguous_chunks<V, E>(
         return Ok(SingleBatchReady::ChunkedResolved);
     }
     let last_slot = start_slot + (len - 1);
-    let (start_chunk, _) = batch.chunk_layout.split_index(start_slot);
-    let (end_chunk, _) = batch.chunk_layout.split_index(last_slot);
+    let (start_chunk, start_in_chunk) = batch.chunk_layout.split_index(start_slot);
+    let (end_chunk, end_in_chunk) = batch.chunk_layout.split_index(last_slot);
     let mut first_pending = None;
     for chunk_idx in start_chunk..=end_chunk {
         match chunked.chunks[chunk_idx].get() {
             Some(FastOutcome::Resolved(_)) => {}
+            Some(FastOutcome::Partial(results)) => {
+                let range_start = if chunk_idx == start_chunk {
+                    start_in_chunk as usize
+                } else {
+                    0
+                };
+                let range_end = if chunk_idx == end_chunk {
+                    (end_in_chunk as usize + 1).min(results.len())
+                } else {
+                    results.len()
+                };
+                for (offset, res) in results[range_start..range_end].iter().enumerate() {
+                    if res.is_err() {
+                        let in_chunk = u32::try_from(range_start + offset)
+                            .expect("chunk slot offset exceeds u32::MAX");
+                        return Ok(SingleBatchReady::ChunkedSlotFailed {
+                            chunk_idx,
+                            in_chunk,
+                        });
+                    }
+                }
+            }
             Some(FastOutcome::Failed(_)) => return Ok(SingleBatchReady::ChunkedFailed(chunk_idx)),
             Some(FastOutcome::Aborted) => return Ok(SingleBatchReady::ChunkedAborted),
             None => {
@@ -1048,6 +1095,7 @@ fn check_contiguous_chunks<V, E>(
     }
 }
 
+#[deny(clippy::wildcard_enum_match_arm)]
 fn check_entries_chunks<K, V, E>(
     batch: &Batch<V, E>,
     chunked: &ChunkedOutcome<V, E>,
@@ -1055,9 +1103,17 @@ fn check_entries_chunks<K, V, E>(
 ) -> Result<SingleBatchReady, u32> {
     let mut first_pending = None;
     for &(_, slot_idx) in entries {
-        let (chunk_idx, _) = batch.chunk_layout.split_index(slot_idx);
+        let (chunk_idx, in_chunk) = batch.chunk_layout.split_index(slot_idx);
         match chunked.chunks[chunk_idx].get() {
             Some(FastOutcome::Resolved(_)) => {}
+            Some(FastOutcome::Partial(results)) => {
+                if results[in_chunk as usize].is_err() {
+                    return Ok(SingleBatchReady::ChunkedSlotFailed {
+                        chunk_idx,
+                        in_chunk,
+                    });
+                }
+            }
             Some(FastOutcome::Failed(_)) => return Ok(SingleBatchReady::ChunkedFailed(chunk_idx)),
             Some(FastOutcome::Aborted) => return Ok(SingleBatchReady::ChunkedAborted),
             None => {
@@ -1073,6 +1129,7 @@ fn check_entries_chunks<K, V, E>(
     }
 }
 
+#[deny(clippy::wildcard_enum_match_arm)]
 fn check_slots_chunks<V, E>(
     batch: &Batch<V, E>,
     chunked: &ChunkedOutcome<V, E>,
@@ -1080,9 +1137,17 @@ fn check_slots_chunks<V, E>(
 ) -> Result<SingleBatchReady, u32> {
     let mut first_pending = None;
     for &slot_idx in slots {
-        let (chunk_idx, _) = batch.chunk_layout.split_index(slot_idx);
+        let (chunk_idx, in_chunk) = batch.chunk_layout.split_index(slot_idx);
         match chunked.chunks[chunk_idx].get() {
             Some(FastOutcome::Resolved(_)) => {}
+            Some(FastOutcome::Partial(results)) => {
+                if results[in_chunk as usize].is_err() {
+                    return Ok(SingleBatchReady::ChunkedSlotFailed {
+                        chunk_idx,
+                        in_chunk,
+                    });
+                }
+            }
             Some(FastOutcome::Failed(_)) => return Ok(SingleBatchReady::ChunkedFailed(chunk_idx)),
             Some(FastOutcome::Aborted) => return Ok(SingleBatchReady::ChunkedAborted),
             None => {
@@ -1098,6 +1163,7 @@ fn check_slots_chunks<V, E>(
     }
 }
 
+#[deny(clippy::wildcard_enum_match_arm)]
 fn check_ordered_entries_chunks<V, E>(
     batch: &Batch<V, E>,
     chunked: &ChunkedOutcome<V, E>,
@@ -1106,9 +1172,17 @@ fn check_ordered_entries_chunks<V, E>(
     let mut first_pending = None;
     for entry in entries {
         if let OrderedSlot::Slot(slot_idx) = *entry {
-            let (chunk_idx, _) = batch.chunk_layout.split_index(slot_idx);
+            let (chunk_idx, in_chunk) = batch.chunk_layout.split_index(slot_idx);
             match chunked.chunks[chunk_idx].get() {
                 Some(FastOutcome::Resolved(_)) => {}
+                Some(FastOutcome::Partial(results)) => {
+                    if results[in_chunk as usize].is_err() {
+                        return Ok(SingleBatchReady::ChunkedSlotFailed {
+                            chunk_idx,
+                            in_chunk,
+                        });
+                    }
+                }
                 Some(FastOutcome::Failed(_)) => {
                     return Ok(SingleBatchReady::ChunkedFailed(chunk_idx));
                 }
@@ -1179,6 +1253,19 @@ fn read_chunked_error<V, E: Clone>(batch: &Batch<V, E>, chunk_idx: usize) -> E {
     err.clone()
 }
 
+#[cold]
+fn read_chunked_slot_error<V, E: Clone>(batch: &Batch<V, E>, chunk_idx: usize, in_chunk: u32) -> E {
+    let chunked = batch.chunked.get().expect("chunked outcome initialized");
+    let Some(FastOutcome::Partial(results)) = chunked.chunks[chunk_idx].get() else {
+        unreachable!("ChunkedSlotFailed chunk must hold FastOutcome::Partial");
+    };
+    let Err(err) = &results[in_chunk as usize] else {
+        unreachable!("ChunkedSlotFailed slot must hold Err");
+    };
+    err.clone()
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
 fn collect_many_contiguous_chunked<K, V, E>(
     chunk_layout: ChunkLayout,
     chunked: &ChunkedOutcome<V, E>,
@@ -1193,14 +1280,35 @@ where
     let mut key_iter = keys.into_iter();
     let (mut chunk_idx, mut in_chunk) = chunk_layout.split_index(start_slot);
     while key_iter.len() > 0 {
-        let Some(FastOutcome::Resolved(vals)) = chunked.chunks[chunk_idx].get() else {
-            unreachable!("ChunkedResolved chunk must hold FastOutcome::Resolved");
-        };
         let start = in_chunk as usize;
-        let take = key_iter.len().min(vals.len() - start);
-        for (key, maybe_val) in (&mut key_iter).take(take).zip(&vals[start..start + take]) {
-            if let Some(val) = maybe_val {
-                results.insert(key, val.clone());
+        match chunked.chunks[chunk_idx].get() {
+            Some(FastOutcome::Resolved(vals)) => {
+                let take = key_iter.len().min(vals.len() - start);
+                for (key, maybe_val) in (&mut key_iter).take(take).zip(&vals[start..start + take]) {
+                    if let Some(val) = maybe_val {
+                        results.insert(key, val.clone());
+                    }
+                }
+            }
+            Some(FastOutcome::Partial(chunk_results)) => {
+                let take = key_iter.len().min(chunk_results.len() - start);
+                for (key, slot_res) in (&mut key_iter)
+                    .take(take)
+                    .zip(&chunk_results[start..start + take])
+                {
+                    match slot_res {
+                        Ok(Some(val)) => {
+                            results.insert(key, val.clone());
+                        }
+                        Ok(None) => {}
+                        Err(_) => {
+                            unreachable!("ChunkedResolved verified requested slots are Ok")
+                        }
+                    }
+                }
+            }
+            Some(FastOutcome::Failed(_) | FastOutcome::Aborted) | None => {
+                unreachable!("ChunkedResolved chunk must hold Resolved or Partial");
             }
         }
         chunk_idx += 1;
@@ -1209,6 +1317,7 @@ where
     results
 }
 
+#[deny(clippy::wildcard_enum_match_arm)]
 fn collect_many_indexed_chunked<K, V, E>(
     chunk_layout: ChunkLayout,
     chunked: &ChunkedOutcome<V, E>,
@@ -1224,17 +1333,29 @@ where
     }
     for (key, slot_idx) in entries {
         let (chunk_idx, in_chunk) = chunk_layout.split_index(slot_idx);
-        let Some(FastOutcome::Resolved(vals)) = chunked.chunks[chunk_idx].get() else {
-            unreachable!("ChunkedResolved chunk must hold FastOutcome::Resolved");
-        };
-        if let Some(val) = &vals[in_chunk as usize] {
-            results.insert(key, val.clone());
+        match chunked.chunks[chunk_idx].get() {
+            Some(FastOutcome::Resolved(vals)) => {
+                if let Some(val) = &vals[in_chunk as usize] {
+                    results.insert(key, val.clone());
+                }
+            }
+            Some(FastOutcome::Partial(chunk_results)) => match &chunk_results[in_chunk as usize] {
+                Ok(Some(val)) => {
+                    results.insert(key, val.clone());
+                }
+                Ok(None) => {}
+                Err(_) => unreachable!("ChunkedResolved verified requested slots are Ok"),
+            },
+            Some(FastOutcome::Failed(_) | FastOutcome::Aborted) | None => {
+                unreachable!("ChunkedResolved chunk must hold Resolved or Partial");
+            }
         }
     }
     results
 }
 
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
 fn settle_many_contiguous<K, V, E>(
     batch: &Batch<V, E>,
     start_slot: u32,
@@ -1260,6 +1381,24 @@ where
                     for (key, maybe_val) in keys.into_iter().zip(slice.iter()) {
                         if let Some(val) = maybe_val {
                             results.insert(key, val.clone());
+                        }
+                    }
+                    Poll::Ready(Ok(results))
+                }
+                FastOutcome::Partial(slot_results) => {
+                    let start = start_slot as usize;
+                    let slice = &slot_results[start..start + keys.len()];
+                    let mut results = HashMap::with_capacity(keys.len());
+                    for (key, slot_res) in keys.into_iter().zip(slice.iter()) {
+                        match slot_res {
+                            Ok(Some(val)) => {
+                                results.insert(key, val.clone());
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                drop(results);
+                                return Poll::Ready(Err(err.clone()));
+                            }
                         }
                     }
                     Poll::Ready(Ok(results))
@@ -1290,6 +1429,13 @@ where
             drop(keys);
             Poll::Ready(Err(read_chunked_error(batch, chunk_idx)))
         }
+        SingleBatchReady::ChunkedSlotFailed {
+            chunk_idx,
+            in_chunk,
+        } => {
+            drop(keys);
+            Poll::Ready(Err(read_chunked_slot_error(batch, chunk_idx, in_chunk)))
+        }
         SingleBatchReady::ChunkedAborted => {
             drop(keys);
             aborted()
@@ -1298,6 +1444,7 @@ where
 }
 
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
 fn settle_many_indexed<K, V, E>(
     batch: &Batch<V, E>,
     entries: Vec<(K, u32)>,
@@ -1323,6 +1470,24 @@ where
                     for (key, slot_idx) in entries {
                         if let Some(val) = &values[slot_idx as usize] {
                             results.insert(key, val.clone());
+                        }
+                    }
+                    Poll::Ready(Ok(results))
+                }
+                FastOutcome::Partial(slot_results) => {
+                    if results.capacity() == 0 && !entries.is_empty() {
+                        results.reserve(entries.len());
+                    }
+                    for (key, slot_idx) in entries {
+                        match &slot_results[slot_idx as usize] {
+                            Ok(Some(val)) => {
+                                results.insert(key, val.clone());
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                drop(results);
+                                return Poll::Ready(Err(err.clone()));
+                            }
                         }
                     }
                     Poll::Ready(Ok(results))
@@ -1355,6 +1520,14 @@ where
             drop(entries);
             drop(results);
             Poll::Ready(Err(read_chunked_error(batch, chunk_idx)))
+        }
+        SingleBatchReady::ChunkedSlotFailed {
+            chunk_idx,
+            in_chunk,
+        } => {
+            drop(entries);
+            drop(results);
+            Poll::Ready(Err(read_chunked_slot_error(batch, chunk_idx, in_chunk)))
         }
         SingleBatchReady::ChunkedAborted => {
             drop(entries);
@@ -1605,6 +1778,7 @@ impl<V, E> Drop for LoadManyOrderedFuture<V, E> {
 
 impl<V, E> Unpin for LoadManyOrderedFuture<V, E> {}
 
+#[deny(clippy::wildcard_enum_match_arm)]
 fn collect_ordered_contiguous_chunked<V: Clone, E>(
     chunk_layout: ChunkLayout,
     chunked: &ChunkedOutcome<V, E>,
@@ -1615,12 +1789,29 @@ fn collect_ordered_contiguous_chunked<V: Clone, E>(
     let mut out = Vec::with_capacity(remaining);
     let (mut chunk_idx, mut in_chunk) = chunk_layout.split_index(start_slot);
     while remaining > 0 {
-        let Some(FastOutcome::Resolved(vals)) = chunked.chunks[chunk_idx].get() else {
-            unreachable!("ChunkedResolved chunk must hold FastOutcome::Resolved");
-        };
         let start = in_chunk as usize;
-        let take = remaining.min(vals.len() - start);
-        out.extend_from_slice(&vals[start..start + take]);
+        let take = match chunked.chunks[chunk_idx].get() {
+            Some(FastOutcome::Resolved(vals)) => {
+                let take = remaining.min(vals.len() - start);
+                out.extend_from_slice(&vals[start..start + take]);
+                take
+            }
+            Some(FastOutcome::Partial(chunk_results)) => {
+                let take = remaining.min(chunk_results.len() - start);
+                for slot_res in &chunk_results[start..start + take] {
+                    match slot_res {
+                        Ok(val) => out.push(val.clone()),
+                        Err(_) => {
+                            unreachable!("ChunkedResolved verified requested slots are Ok")
+                        }
+                    }
+                }
+                take
+            }
+            Some(FastOutcome::Failed(_) | FastOutcome::Aborted) | None => {
+                unreachable!("ChunkedResolved chunk must hold Resolved or Partial");
+            }
+        };
         remaining -= take;
         chunk_idx += 1;
         in_chunk = 0;
@@ -1628,6 +1819,7 @@ fn collect_ordered_contiguous_chunked<V: Clone, E>(
     out
 }
 
+#[deny(clippy::wildcard_enum_match_arm)]
 fn collect_ordered_slots_chunked<V: Clone, E>(
     chunk_layout: ChunkLayout,
     chunked: &ChunkedOutcome<V, E>,
@@ -1636,14 +1828,23 @@ fn collect_ordered_slots_chunked<V: Clone, E>(
     let mut out = Vec::with_capacity(slots.len());
     for &slot_idx in slots {
         let (chunk_idx, in_chunk) = chunk_layout.split_index(slot_idx);
-        let Some(FastOutcome::Resolved(vals)) = chunked.chunks[chunk_idx].get() else {
-            unreachable!("ChunkedResolved chunk must hold FastOutcome::Resolved");
-        };
-        out.push(vals[in_chunk as usize].clone());
+        match chunked.chunks[chunk_idx].get() {
+            Some(FastOutcome::Resolved(vals)) => {
+                out.push(vals[in_chunk as usize].clone());
+            }
+            Some(FastOutcome::Partial(chunk_results)) => match &chunk_results[in_chunk as usize] {
+                Ok(val) => out.push(val.clone()),
+                Err(_) => unreachable!("ChunkedResolved verified requested slots are Ok"),
+            },
+            Some(FastOutcome::Failed(_) | FastOutcome::Aborted) | None => {
+                unreachable!("ChunkedResolved chunk must hold Resolved or Partial");
+            }
+        }
     }
     out
 }
 
+#[deny(clippy::wildcard_enum_match_arm)]
 fn collect_ordered_indexed_chunked<V: Clone, E>(
     chunk_layout: ChunkLayout,
     chunked: &ChunkedOutcome<V, E>,
@@ -1655,16 +1856,27 @@ fn collect_ordered_indexed_chunked<V: Clone, E>(
             OrderedSlot::Ready(v) => v,
             OrderedSlot::Slot(slot_idx) => {
                 let (chunk_idx, in_chunk) = chunk_layout.split_index(slot_idx);
-                let Some(FastOutcome::Resolved(vals)) = chunked.chunks[chunk_idx].get() else {
-                    unreachable!("ChunkedResolved chunk must hold FastOutcome::Resolved");
-                };
-                vals[in_chunk as usize].clone()
+                match chunked.chunks[chunk_idx].get() {
+                    Some(FastOutcome::Resolved(vals)) => vals[in_chunk as usize].clone(),
+                    Some(FastOutcome::Partial(chunk_results)) => {
+                        match &chunk_results[in_chunk as usize] {
+                            Ok(val) => val.clone(),
+                            Err(_) => {
+                                unreachable!("ChunkedResolved verified requested slots are Ok")
+                            }
+                        }
+                    }
+                    Some(FastOutcome::Failed(_) | FastOutcome::Aborted) | None => {
+                        unreachable!("ChunkedResolved chunk must hold Resolved or Partial");
+                    }
+                }
             }
         })
         .collect()
 }
 
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
 fn settle_ordered_contiguous<V: Clone, E: Clone>(
     batch: &Batch<V, E>,
     start_slot: u32,
@@ -1681,6 +1893,18 @@ fn settle_ordered_contiguous<V: Clone, E: Clone>(
                 FastOutcome::Resolved(values) => {
                     let start = start_slot as usize;
                     Poll::Ready(Ok(values[start..start + len as usize].to_vec()))
+                }
+                FastOutcome::Partial(slot_results) => {
+                    let start = start_slot as usize;
+                    let slice = &slot_results[start..start + len as usize];
+                    let mut out = Vec::with_capacity(slice.len());
+                    for slot_res in slice {
+                        match slot_res {
+                            Ok(val) => out.push(val.clone()),
+                            Err(err) => return Poll::Ready(Err(err.clone())),
+                        }
+                    }
+                    Poll::Ready(Ok(out))
                 }
                 FastOutcome::Failed(err) => Poll::Ready(Err(err.clone())),
                 FastOutcome::Aborted => aborted(),
@@ -1701,11 +1925,16 @@ fn settle_ordered_contiguous<V: Clone, E: Clone>(
         SingleBatchReady::ChunkedFailed(chunk_idx) => {
             Poll::Ready(Err(read_chunked_error(batch, chunk_idx)))
         }
+        SingleBatchReady::ChunkedSlotFailed {
+            chunk_idx,
+            in_chunk,
+        } => Poll::Ready(Err(read_chunked_slot_error(batch, chunk_idx, in_chunk))),
         SingleBatchReady::ChunkedAborted => aborted(),
     }
 }
 
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
 fn settle_ordered_slots<V: Clone, E: Clone>(
     batch: &Batch<V, E>,
     slots: Vec<u32>,
@@ -1722,6 +1951,19 @@ fn settle_ordered_slots<V: Clone, E: Clone>(
                     .iter()
                     .map(|&idx| values[idx as usize].clone())
                     .collect())),
+                FastOutcome::Partial(slot_results) => {
+                    let mut out = Vec::with_capacity(slots.len());
+                    for &idx in &slots {
+                        match &slot_results[idx as usize] {
+                            Ok(val) => out.push(val.clone()),
+                            Err(err) => {
+                                drop(slots);
+                                return Poll::Ready(Err(err.clone()));
+                            }
+                        }
+                    }
+                    Poll::Ready(Ok(out))
+                }
                 FastOutcome::Failed(err) => {
                     drop(slots);
                     Poll::Ready(Err(err.clone()))
@@ -1747,6 +1989,13 @@ fn settle_ordered_slots<V: Clone, E: Clone>(
             drop(slots);
             Poll::Ready(Err(read_chunked_error(batch, chunk_idx)))
         }
+        SingleBatchReady::ChunkedSlotFailed {
+            chunk_idx,
+            in_chunk,
+        } => {
+            drop(slots);
+            Poll::Ready(Err(read_chunked_slot_error(batch, chunk_idx, in_chunk)))
+        }
         SingleBatchReady::ChunkedAborted => {
             drop(slots);
             aborted()
@@ -1755,6 +2004,7 @@ fn settle_ordered_slots<V: Clone, E: Clone>(
 }
 
 #[inline]
+#[deny(clippy::wildcard_enum_match_arm)]
 fn settle_ordered_indexed<V: Clone, E: Clone>(
     batch: &Batch<V, E>,
     entries: Vec<OrderedSlot<V>>,
@@ -1775,6 +2025,19 @@ fn settle_ordered_indexed<V: Clone, E: Clone>(
                             OrderedSlot::Slot(idx) => values[idx as usize].clone(),
                         })
                         .collect();
+                    Poll::Ready(Ok(out))
+                }
+                FastOutcome::Partial(slot_results) => {
+                    let mut out = Vec::with_capacity(entries.len());
+                    for entry in entries {
+                        match entry {
+                            OrderedSlot::Ready(v) => out.push(v),
+                            OrderedSlot::Slot(idx) => match &slot_results[idx as usize] {
+                                Ok(val) => out.push(val.clone()),
+                                Err(err) => return Poll::Ready(Err(err.clone())),
+                            },
+                        }
+                    }
                     Poll::Ready(Ok(out))
                 }
                 FastOutcome::Failed(err) => {
@@ -1798,6 +2061,13 @@ fn settle_ordered_indexed<V: Clone, E: Clone>(
         SingleBatchReady::ChunkedFailed(chunk_idx) => {
             drop(entries);
             Poll::Ready(Err(read_chunked_error(batch, chunk_idx)))
+        }
+        SingleBatchReady::ChunkedSlotFailed {
+            chunk_idx,
+            in_chunk,
+        } => {
+            drop(entries);
+            Poll::Ready(Err(read_chunked_slot_error(batch, chunk_idx, in_chunk)))
         }
         SingleBatchReady::ChunkedAborted => {
             drop(entries);

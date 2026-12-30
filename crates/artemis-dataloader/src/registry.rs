@@ -4,12 +4,14 @@ use std::any::{Any, TypeId};
 use std::borrow::Cow;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use crate::hash::FastHashMap;
 use crate::join::{ActiveDispatches, WavePass, WaveSource, run_with_dispatch};
 use crate::lifecycle::{WaveAction, WaveEvent, WavePhase, wave_transition};
 use crate::loader::{BatchLoader, DataLoader, DispatchFuture, Dispatchable};
+use crate::observer::LoaderObserver;
 
 /// Registries with at most this many loaders scan `loaders` linearly instead of
 /// allocating hash maps for `by_type` / `by_name`.
@@ -17,6 +19,7 @@ const SMALL_REGISTRY_LIMIT: usize = 8;
 
 trait RegisteredLoader: Dispatchable + Any + Send + Sync {
     fn clear_all(&self);
+    fn attach_observer(&mut self, observer: Arc<dyn LoaderObserver>, fallback_name: Option<&str>);
 }
 
 impl<L> RegisteredLoader for DataLoader<L>
@@ -25,6 +28,13 @@ where
 {
     fn clear_all(&self) {
         DataLoader::clear_all(self);
+    }
+
+    fn attach_observer(&mut self, observer: Arc<dyn LoaderObserver>, fallback_name: Option<&str>) {
+        self.attach_observer_in_place(observer);
+        if let Some(name) = fallback_name {
+            self.set_registered_name(name);
+        }
     }
 }
 
@@ -66,6 +76,8 @@ impl Default for RegistryStorage {
 #[derive(Default)]
 pub struct LoaderRegistry {
     storage: RegistryStorage,
+    /// Attached to every loader, in order; free of duplicate allocations.
+    observers: Vec<Arc<dyn LoaderObserver>>,
 }
 
 impl std::fmt::Debug for LoaderRegistry {
@@ -73,6 +85,7 @@ impl std::fmt::Debug for LoaderRegistry {
         f.debug_struct("LoaderRegistry")
             .field("len", &self.len())
             .field("pending_len", &self.pending_len())
+            .field("observed", &!self.observers.is_empty())
             .finish_non_exhaustive()
     }
 }
@@ -128,16 +141,58 @@ impl LoaderRegistry {
         }
     }
 
+    /// Attach a [`LoaderObserver`] to every loader currently in this registry
+    /// and to any loader registered afterwards.
+    ///
+    /// It sees the batches this registry dispatches. Other handles to the same
+    /// loaders are not affected, so nothing outlives the registry.
+    ///
+    /// Named loaders report their registered name unless overridden earlier via
+    /// [`DataLoader::with_name`]. Calling this multiple times composes observers
+    /// in registration order, deduplicating identical [`Arc`] handles.
+    pub fn with_observer(mut self, observer: impl LoaderObserver) -> Self {
+        let shared = observer.into_shared();
+        if self.observers.iter().any(|o| Arc::ptr_eq(o, &shared)) {
+            return self;
+        }
+        match &mut self.storage {
+            RegistryStorage::Small(entries) => {
+                for entry in entries {
+                    let fallback_name = match &entry.key {
+                        SmallKey::Type(_) => None,
+                        SmallKey::Named(name) => Some(name.as_ref()),
+                    };
+                    entry
+                        .loader
+                        .attach_observer(Arc::clone(&shared), fallback_name);
+                }
+            }
+            RegistryStorage::Indexed(indexed) => {
+                for &idx in indexed.by_type.values() {
+                    indexed.loaders[idx].attach_observer(Arc::clone(&shared), None);
+                }
+                for (name, &idx) in &indexed.by_name {
+                    indexed.loaders[idx].attach_observer(Arc::clone(&shared), Some(name.as_ref()));
+                }
+            }
+        }
+        self.observers.push(shared);
+        self
+    }
+
     /// Register a [`DataLoader`] keyed by its concrete [`BatchLoader`] type `L`.
     ///
     /// If a loader for the same [`BatchLoader`] type `L` was previously registered
     /// by type, it is replaced.
     /// If the replaced loader was its last handle, keys still queued on it are
     /// aborted (see [`DataLoader`]).
-    pub fn register<L>(&mut self, loader: DataLoader<L>) -> &mut Self
+    pub fn register<L>(&mut self, mut loader: DataLoader<L>) -> &mut Self
     where
         L: BatchLoader + 'static,
     {
+        for obs in &self.observers {
+            loader.attach_observer_in_place(Arc::clone(obs));
+        }
         let type_id = TypeId::of::<DataLoader<L>>();
         let should_promote = match &mut self.storage {
             RegistryStorage::Small(entries) => {
@@ -193,12 +248,16 @@ impl LoaderRegistry {
     pub fn register_named<L>(
         &mut self,
         name: impl Into<Cow<'static, str>>,
-        loader: DataLoader<L>,
+        mut loader: DataLoader<L>,
     ) -> &mut Self
     where
         L: BatchLoader + 'static,
     {
         let name = name.into();
+        for obs in &self.observers {
+            loader.attach_observer_in_place(Arc::clone(obs));
+        }
+        loader.set_registered_name(name.as_ref());
         let should_promote = match &mut self.storage {
             RegistryStorage::Small(entries) => {
                 if let Some(entry) = entries

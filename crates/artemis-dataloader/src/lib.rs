@@ -7,10 +7,20 @@
 //! # Core concepts
 //!
 //! - [`BatchLoader`]: trait implemented by data sources to fetch a batch of keys at once,
-//!   returning a `HashMap<Self::Key, Self::Value>`.
+//!   returning a `HashMap<Self::Key, Self::Value>`. May override
+//!   [`BatchLoader::default_config`] so [`DataLoader::new`] applies per-loader
+//!   defaults automatically.
 //! - [`PositionalBatchLoader`]: zero-`HashMap` variant for backends that return a
 //!   `Vec<Option<Self::Value>>` aligned 1:1 with the input `keys` slice, wrapped in
 //!   [`Positional`] via [`DataLoader::from_positional`].
+//! - [`TryBatchLoader`] and [`TryPositionalBatchLoader`]: per-key partial failure
+//!   variants (analogous to `DataLoader<K, Try<V>>`) wrapped in [`TryLoader`] /
+//!   [`TryPositional`] via [`DataLoader::from_try`] and
+//!   [`DataLoader::from_try_positional`], allowing sibling keys to succeed while
+//!   failed keys respect [`LoaderConfig::cache_errors`] individually.
+//! - [`LoaderObserver`]: zero-overhead batch lifecycle observer receiving
+//!   [`BatchStartEvent`] and [`BatchEndEvent`] per dispatched chunk (skips clock
+//!   reads and count computation completely when no observer is attached).
 //! - [`DataLoader`]: per-request loader handle with [`DataLoader::load`],
 //!   [`DataLoader::load_many`], [`DataLoader::prime`], [`DataLoader::clear`],
 //!   [`DataLoader::dispatch`], and [`DataLoader::run_with_dispatch`].
@@ -143,6 +153,7 @@ mod hash;
 mod join;
 mod lifecycle;
 mod loader;
+mod observer;
 mod registry;
 mod slot;
 
@@ -153,7 +164,8 @@ pub mod __private {
 
 pub use loader::{
     BatchLoader, DataLoader, DispatchFuture, Dispatchable, LoaderConfig, Positional,
-    PositionalBatchLoader,
+    PositionalBatchLoader, TryBatchLoader, TryLoader, TryPositional, TryPositionalBatchLoader,
 };
+pub use observer::{BatchEndEvent, BatchStartEvent, LoaderObserver};
 pub use registry::LoaderRegistry;
 pub use slot::{LoadFuture, LoadManyFuture, LoadManyOrderedFuture};

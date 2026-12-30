@@ -54,7 +54,7 @@ unlocking and must violate `NoSelfDeadlock`; run it with
 Group 0 = chunks 1..2, Group 1 = chunks 3..5) with every combination of `Ok`,
 `Err`, `Pending`, `Panic`, cancellation, move-out-before-poll dropping remaining
 groups immediately on unwind, and hostile re-polls after `MultiGroupState::Done`
-(2,093 distinct states, depth 17; all 11 probes reached). Group futures are
+(2,117 distinct states, depth 17; all 11 probes reached). Group futures are
 owned either by `MultiGroupState::Polling` (`pendingGroups`) or by the running
 `poll_with` stack frame (`localGroups`); a panic drops only the frame, so
 `MultiGroupStorageConsistency` fails if a poll starts without moving out first.
