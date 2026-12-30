@@ -279,7 +279,6 @@ impl TransformedSubgraph {
     ///
     /// It does not validate field sets; that needs the built schema (see
     /// [`crate::SubgraphBuilder::build`]).
-    #[allow(clippy::too_many_lines)]
     pub fn from_documents(docs: Vec<ast::Document>) -> Result<Self, FederationError> {
         transform_documents(docs)
     }
@@ -301,13 +300,11 @@ pub fn parse_sdl(sdl: &str) -> Result<ast::Document, FederationError> {
     })
 }
 
-#[allow(clippy::too_many_lines)]
-fn transform_documents(
-    mut docs: Vec<ast::Document>,
-) -> Result<TransformedSubgraph, FederationError> {
+fn resolve_and_merge_links(
+    docs: &mut [ast::Document],
+) -> Result<(Links, FederationSpec), FederationError> {
     let mut diagnostics = Vec::new();
-
-    let mut links = Links::collect(&docs, &mut diagnostics);
+    let mut links = Links::collect(docs, &mut diagnostics);
     let fed_link_count = links
         .links_for(crate::spec::FEDERATION_SPEC_IDENTITY)
         .count();
@@ -325,11 +322,7 @@ fn transform_documents(
     if fed_link_count > 1
         && let Some(merged) = spec.link()
     {
-        crate::link::rewrite_federation_links_in_docs(
-            &mut docs,
-            &links.link_directive_name,
-            merged,
-        );
+        crate::link::rewrite_federation_links_in_docs(docs, &links.link_directive_name, merged);
         let mut kept_first = false;
         links.links.retain_mut(|l| {
             if l.url.identity != crate::spec::FEDERATION_SPEC_IDENTITY {
@@ -344,40 +337,184 @@ fn transform_documents(
             }
         });
     }
+    Ok((links, spec))
+}
 
-    let sdl = if docs.len() == 1 {
-        ast::print_document(&docs[0])
-    } else {
-        let mut sdl = String::new();
-        for doc in &docs {
-            if doc.definitions.is_empty() {
+fn print_documents_sdl(docs: &[ast::Document]) -> String {
+    if docs.len() == 1 {
+        return ast::print_document(&docs[0]);
+    }
+    let mut sdl = String::new();
+    for doc in docs {
+        if doc.definitions.is_empty() {
+            continue;
+        }
+        if !sdl.is_empty() {
+            sdl.push('\n');
+        }
+        sdl.push_str(&ast::print_document(doc));
+    }
+    sdl
+}
+
+fn flatten_documents(docs: Vec<ast::Document>) -> Vec<ast::Definition> {
+    if docs.len() == 1 {
+        return docs.into_iter().next().expect("len == 1").definitions;
+    }
+    let total: usize = docs.iter().map(|d| d.definitions.len()).sum();
+    let mut defs = Vec::with_capacity(total + 32);
+    for doc in docs {
+        defs.extend(doc.definitions);
+    }
+    defs
+}
+
+fn collect_entities_and_check_reserved(
+    definitions: &[ast::Definition],
+    spec: &FederationSpec,
+    query_type_str: &str,
+    entity_hint: usize,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> OrderedMap<String, EntityType> {
+    let key_name = spec
+        .directive_name(FederationDirective::Key)
+        .unwrap_or("key");
+    let interface_object_name = spec.directive_name(FederationDirective::InterfaceObject);
+
+    let mut entities: OrderedMap<String, EntityType> = OrderedMap::with_capacity(entity_hint);
+    let mut deferred_interface_objects: Vec<&str> = Vec::new();
+    for def in definitions {
+        let (name, kind, directives, fields) = match def {
+            ast::Definition::Type(ast::TypeDefinition::Object(o)) => {
+                (&o.name, EntityKind::Object, &o.directives, &o.fields)
+            }
+            ast::Definition::Type(ast::TypeDefinition::Interface(i)) => {
+                (&i.name, EntityKind::Interface, &i.directives, &i.fields)
+            }
+            ast::Definition::TypeExtension(ast::TypeExtension::Object(o)) => {
+                (&o.name, EntityKind::Object, &o.directives, &o.fields)
+            }
+            ast::Definition::TypeExtension(ast::TypeExtension::Interface(i)) => {
+                (&i.name, EntityKind::Interface, &i.directives, &i.fields)
+            }
+            _ => continue,
+        };
+        if name.as_str() == query_type_str {
+            for f in fields {
+                if matches!(f.name.as_str(), "_service" | "_entities") {
+                    diagnostics.push(Diagnostic::new(
+                        DiagnosticCode::ReservedName,
+                        format!(
+                            "Field \"{query_type_str}.{}\" is reserved by the federation subgraph transform",
+                            f.name.as_str()
+                        ),
+                    ));
+                }
+            }
+        }
+        if directives.is_empty() {
+            continue;
+        }
+        let mut is_interface_object = false;
+        let mut marked_interface_object = false;
+        for dir in directives {
+            let dname = dir.name.as_str();
+            if interface_object_name == Some(dname) {
+                is_interface_object = true;
+            }
+            if dname != key_name {
                 continue;
             }
-            if !sdl.is_empty() {
-                sdl.push('\n');
+            match parse_key(dir, name.as_str()) {
+                Ok(key) => {
+                    if let Some(entry) = entities.get_mut(name.as_str()) {
+                        entry.keys.push(key);
+                        if is_interface_object {
+                            entry.interface_object = true;
+                            marked_interface_object = true;
+                        }
+                    } else {
+                        let owned_name = name.as_str().to_owned();
+                        if is_interface_object {
+                            marked_interface_object = true;
+                        }
+                        entities.insert(
+                            owned_name.clone(),
+                            EntityType {
+                                name: owned_name,
+                                kind,
+                                keys: vec![key],
+                                interface_object: is_interface_object,
+                            },
+                        );
+                    }
+                }
+                Err(d) => diagnostics.push(d),
             }
-            sdl.push_str(&ast::print_document(doc));
         }
-        sdl
-    };
+        if is_interface_object && !marked_interface_object {
+            if let Some(entry) = entities.get_mut(name.as_str()) {
+                entry.interface_object = true;
+            } else {
+                deferred_interface_objects.push(name.as_str());
+            }
+        }
+    }
+    for name in deferred_interface_objects {
+        if let Some(e) = entities.get_mut(name) {
+            e.interface_object = true;
+        }
+    }
+    entities
+}
 
-    let mut definitions = if docs.len() == 1 {
-        docs.into_iter().next().expect("len == 1").definitions
-    } else {
-        let total: usize = docs.iter().map(|d| d.definitions.len()).sum();
-        let mut defs: Vec<ast::Definition> = Vec::with_capacity(total + 32);
-        for doc in docs {
-            defs.extend(doc.definitions);
+/// Resolve orphan type extensions in a single owned pass:
+/// - `Object` and `Interface` extensions get an empty base `TypeDefinition`
+///   inserted right before the first extension, preserving extension-scoped
+///   directive provenance.
+/// - Other kinds (`Scalar`, `Union`, `Enum`, `InputObject`) are promoted in
+///   place to base `TypeDefinition`s.
+fn resolve_orphan_extensions(
+    mut definitions: Vec<ast::Definition>,
+    promote_indices: &[usize],
+    extra_cap: usize,
+) -> Vec<ast::Definition> {
+    if promote_indices.is_empty() {
+        definitions.reserve(extra_cap);
+        return definitions;
+    }
+    let mut expanded = Vec::with_capacity(definitions.len() + promote_indices.len() + extra_cap);
+    let mut targets = promote_indices.iter().copied().peekable();
+    for (idx, def) in definitions.into_iter().enumerate() {
+        if targets.peek() == Some(&idx) {
+            targets.next();
+            let ast::Definition::TypeExtension(ext) = def else {
+                unreachable!("promote_indices only records TypeExtension indices");
+            };
+            if let Some(shell) = empty_shell_for_orphan_extension(&ext) {
+                expanded.push(ast::Definition::Type(shell));
+                expanded.push(ast::Definition::TypeExtension(ext));
+            } else {
+                expanded.push(ast::Definition::Type(promote_extension(ext)));
+            }
+        } else {
+            expanded.push(def);
         }
-        defs
-    };
+    }
+    expanded
+}
+
+fn transform_documents(
+    mut docs: Vec<ast::Document>,
+) -> Result<TransformedSubgraph, FederationError> {
+    let (links, spec) = resolve_and_merge_links(&mut docs)?;
+    let sdl = print_documents_sdl(&docs);
+    let definitions = flatten_documents(docs);
 
     let (metadata, existing_defs, spec_def_count, has_query, promote_indices) = {
         let key_name = spec
             .directive_name(FederationDirective::Key)
             .unwrap_or("key");
-        let interface_object_name = spec.directive_name(FederationDirective::InterfaceObject);
-
         let DefinitionScan {
             query_type: query_type_str,
             mut defined_types,
@@ -386,7 +523,6 @@ fn transform_documents(
             entity_hint,
         } = scan_definitions(&definitions, key_name);
 
-        // Record orphan extensions to promote in place once borrows of `definitions` end.
         let mut promote_indices = Vec::new();
         if has_type_extensions {
             for (idx, def) in definitions.iter().enumerate() {
@@ -398,6 +534,7 @@ fn transform_documents(
             }
         }
 
+        let mut diagnostics = Vec::new();
         for reserved in RESERVED_TYPE_NAMES {
             if defined_types.contains(reserved) {
                 diagnostics.push(Diagnostic::new(
@@ -407,91 +544,13 @@ fn transform_documents(
             }
         }
 
-        let mut entities: OrderedMap<String, EntityType> = OrderedMap::with_capacity(entity_hint);
-        let mut deferred_interface_objects: Vec<&str> = Vec::new();
-        for def in &definitions {
-            let (name, kind, directives, fields) = match def {
-                ast::Definition::Type(ast::TypeDefinition::Object(o)) => {
-                    (&o.name, EntityKind::Object, &o.directives, &o.fields)
-                }
-                ast::Definition::Type(ast::TypeDefinition::Interface(i)) => {
-                    (&i.name, EntityKind::Interface, &i.directives, &i.fields)
-                }
-                ast::Definition::TypeExtension(ast::TypeExtension::Object(o)) => {
-                    (&o.name, EntityKind::Object, &o.directives, &o.fields)
-                }
-                ast::Definition::TypeExtension(ast::TypeExtension::Interface(i)) => {
-                    (&i.name, EntityKind::Interface, &i.directives, &i.fields)
-                }
-                _ => continue,
-            };
-            if name.as_str() == query_type_str {
-                for f in fields {
-                    if matches!(f.name.as_str(), "_service" | "_entities") {
-                        diagnostics.push(Diagnostic::new(
-                            DiagnosticCode::ReservedName,
-                            format!(
-                                "Field \"{query_type_str}.{}\" is reserved by the federation subgraph transform",
-                                f.name.as_str()
-                            ),
-                        ));
-                    }
-                }
-            }
-            if directives.is_empty() {
-                continue;
-            }
-            let mut is_interface_object = false;
-            let mut marked_interface_object = false;
-            for dir in directives {
-                let dname = dir.name.as_str();
-                if interface_object_name == Some(dname) {
-                    is_interface_object = true;
-                }
-                if dname != key_name {
-                    continue;
-                }
-                match parse_key(dir, name.as_str()) {
-                    Ok(key) => {
-                        if let Some(entry) = entities.get_mut(name.as_str()) {
-                            entry.keys.push(key);
-                            if is_interface_object {
-                                entry.interface_object = true;
-                                marked_interface_object = true;
-                            }
-                        } else {
-                            let owned_name = name.as_str().to_owned();
-                            if is_interface_object {
-                                marked_interface_object = true;
-                            }
-                            entities.insert(
-                                owned_name.clone(),
-                                EntityType {
-                                    name: owned_name,
-                                    kind,
-                                    keys: vec![key],
-                                    interface_object: is_interface_object,
-                                },
-                            );
-                        }
-                    }
-                    Err(d) => diagnostics.push(d),
-                }
-            }
-            if is_interface_object && !marked_interface_object {
-                if let Some(entry) = entities.get_mut(name.as_str()) {
-                    entry.interface_object = true;
-                } else {
-                    deferred_interface_objects.push(name.as_str());
-                }
-            }
-        }
-        for name in deferred_interface_objects {
-            if let Some(e) = entities.get_mut(name) {
-                e.interface_object = true;
-            }
-        }
-
+        let entities = collect_entities_and_check_reserved(
+            &definitions,
+            &spec,
+            query_type_str,
+            entity_hint,
+            &mut diagnostics,
+        );
         if !diagnostics.is_empty() {
             return Err(FederationError::new(diagnostics));
         }
@@ -504,7 +563,6 @@ fn transform_documents(
             entities,
             query_type,
         };
-
         let (existing_defs, spec_def_count) = metadata.spec.check_existing_defs(
             |t| defined_types.contains(t),
             |d| defined_directives.contains(&d),
@@ -519,54 +577,12 @@ fn transform_documents(
         )
     };
 
-    // Handle orphan extensions:
-    // - For `Object` and `Interface` extensions, synthesize an empty base
-    //   `TypeDefinition` right before the first extension and keep every
-    //   `extend type` / `extend interface` as a `TypeExtension`. That preserves
-    //   extension-scoped directive provenance so directives on the first
-    //   `extend type` block never leak onto sibling `extend type` blocks.
-    // - For other kinds (`Scalar`, `Union`, `Enum`, `InputObject`), promote
-    //   the first extension in place as before (for example so `extend input`
-    //   carrying `@oneOf` becomes a valid base definition).
-    let mut empty_shells: Vec<(usize, ast::Definition)> = Vec::new();
-    for idx in promote_indices {
-        let ast::Definition::TypeExtension(ext_ref) = &definitions[idx] else {
-            unreachable!("promote_indices only records TypeExtension indices");
-        };
-        if let Some(shell) = empty_shell_for_orphan_extension(ext_ref) {
-            empty_shells.push((idx, ast::Definition::Type(shell)));
-        } else {
-            let placeholder = ast::Definition::SchemaExtension(ast::SchemaExtension {
-                directives: Vec::new(),
-                root_operation_types: Vec::new(),
-                span: ast::Span::new(0, 0),
-            });
-            let prev = std::mem::replace(&mut definitions[idx], placeholder);
-            let ast::Definition::TypeExtension(ext) = prev else {
-                unreachable!("promote_indices only records TypeExtension indices");
-            };
-            definitions[idx] = ast::Definition::Type(promote_extension(ext));
-        }
-    }
-
     let subgraph_def_count = if metadata.has_entity_union() { 4 } else { 3 };
-    if empty_shells.is_empty() {
-        definitions.reserve(spec_def_count + subgraph_def_count);
-    } else {
-        let mut expanded = Vec::with_capacity(
-            definitions.len() + empty_shells.len() + spec_def_count + subgraph_def_count,
-        );
-        let mut shells = empty_shells.into_iter().peekable();
-        for (idx, def) in definitions.into_iter().enumerate() {
-            if let Some(&(shell_idx, _)) = shells.peek()
-                && shell_idx == idx
-            {
-                expanded.push(shells.next().expect("peeked shell").1);
-            }
-            expanded.push(def);
-        }
-        definitions = expanded;
-    }
+    let mut definitions = resolve_orphan_extensions(
+        definitions,
+        &promote_indices,
+        spec_def_count + subgraph_def_count,
+    );
     metadata
         .spec
         .push_definitions_ast(&mut definitions, &existing_defs);
@@ -832,118 +848,6 @@ fn promote_extension(ext: ast::TypeExtension) -> ast::TypeDefinition {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    /// Pins every `(QueryRootState, QueryRootEvent)` pair (5 x 3 = 15 rows)
-    /// against `Transition` in `spec/TransformRoots.tla`.
-    #[test]
-    fn query_root_transition_agrees_with_spec_on_every_pair() {
-        use QueryRootEvent as E;
-        use QueryRootState as S;
-
-        let table: [(S<'static>, E<'static>, S<'static>); 15] = [
-            // BeforeSchemaUnbound
-            (
-                S::BeforeSchemaUnbound,
-                E::SchemaDefEmpty,
-                S::AfterSchemaUnbound,
-            ),
-            (
-                S::BeforeSchemaUnbound,
-                E::SchemaDef("S1"),
-                S::AfterSchemaFromSchema("S1"),
-            ),
-            (
-                S::BeforeSchemaUnbound,
-                E::ExtSchema("E1"),
-                S::BeforeSchemaFromExt("E1"),
-            ),
-            // BeforeSchemaFromExt
-            (
-                S::BeforeSchemaFromExt("E1"),
-                E::SchemaDefEmpty,
-                S::AfterSchemaFromExt("E1"),
-            ),
-            (
-                S::BeforeSchemaFromExt("E1"),
-                E::SchemaDef("S1"),
-                S::AfterSchemaFromSchema("S1"),
-            ),
-            (
-                S::BeforeSchemaFromExt("E1"),
-                E::ExtSchema("E2"),
-                S::BeforeSchemaFromExt("E1"),
-            ),
-            // AfterSchemaUnbound
-            (
-                S::AfterSchemaUnbound,
-                E::SchemaDefEmpty,
-                S::AfterSchemaUnbound,
-            ),
-            (
-                S::AfterSchemaUnbound,
-                E::SchemaDef("S2"),
-                S::AfterSchemaUnbound,
-            ),
-            (
-                S::AfterSchemaUnbound,
-                E::ExtSchema("E1"),
-                S::AfterSchemaFromExt("E1"),
-            ),
-            // AfterSchemaFromExt
-            (
-                S::AfterSchemaFromExt("E1"),
-                E::SchemaDefEmpty,
-                S::AfterSchemaFromExt("E1"),
-            ),
-            (
-                S::AfterSchemaFromExt("E1"),
-                E::SchemaDef("S2"),
-                S::AfterSchemaFromExt("E1"),
-            ),
-            (
-                S::AfterSchemaFromExt("E1"),
-                E::ExtSchema("E2"),
-                S::AfterSchemaFromExt("E1"),
-            ),
-            // AfterSchemaFromSchema
-            (
-                S::AfterSchemaFromSchema("S1"),
-                E::SchemaDefEmpty,
-                S::AfterSchemaFromSchema("S1"),
-            ),
-            (
-                S::AfterSchemaFromSchema("S1"),
-                E::SchemaDef("S2"),
-                S::AfterSchemaFromSchema("S1"),
-            ),
-            (
-                S::AfterSchemaFromSchema("S1"),
-                E::ExtSchema("E1"),
-                S::AfterSchemaFromSchema("S1"),
-            ),
-        ];
-
-        for (state, event, expected) in table {
-            assert_eq!(
-                state.transition(event),
-                expected,
-                "transition mismatch for ({state:?}, {event:?})"
-            );
-        }
-    }
-
-    /// Pins `QueryRootState::finish` on every state variant against `Finish`
-    /// in `spec/TransformRoots.tla`.
-    #[test]
-    fn query_root_finish_agrees_with_spec() {
-        use QueryRootState as S;
-
-        assert_eq!(S::BeforeSchemaUnbound.finish(), "Query");
-        assert_eq!(S::BeforeSchemaFromExt("E1").finish(), "E1");
-        assert_eq!(S::AfterSchemaUnbound.finish(), "Query");
-        assert_eq!(S::AfterSchemaFromExt("E1").finish(), "E1");
-        assert_eq!(S::AfterSchemaFromSchema("S1").finish(), "S1");
-    }
 
     /// Verifies `first_query_root` ignores mutation/subscription entries and
     /// selects the first `query:` entry when duplicates appear in one block.

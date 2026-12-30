@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::cell::RefCell;
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::sync::{Arc, OnceLock, Weak};
 
 use artemis_core::{
@@ -19,7 +19,8 @@ use opentelemetry::trace::{FutureExt, Span, SpanKind, Status, TraceContextExt, T
 use opentelemetry::{Context, Key, KeyValue, StringValue};
 
 use crate::lifecycle::{
-    RequestFacts, RequestMode, SharedSpanGuard, SpanGuard, SpanHandle, SpanSlot, request_mode,
+    ParentTraceState, RequestMode, RequestSpanState, SharedSpanGuard, SpanGuard, SpanHandle,
+    SpanSlot, request_mode,
 };
 use crate::propagation::{RequestTraceContext, resolve_parent_context};
 use crate::sanitize::{sanitize_document, sanitize_document_into};
@@ -427,45 +428,30 @@ where
         };
 
         let span = request.request_cx().span();
-        let doc_attr = sanitized_doc.map(|doc| KeyValue::new(semconv::GRAPHQL_DOCUMENT, doc));
-
+        let attrs = [
+            operation_type.map(|ty| KeyValue::new(semconv::GRAPHQL_OPERATION_TYPE, ty.as_str())),
+            operation_name_val
+                .as_ref()
+                .map(|name| KeyValue::new(semconv::GRAPHQL_OPERATION_NAME, name.clone())),
+            sanitized_doc.map(|doc| KeyValue::new(semconv::GRAPHQL_DOCUMENT, doc)),
+        ];
+        if attrs.iter().any(Option::is_some) {
+            span.set_attributes(attrs.into_iter().flatten());
+        }
         if let Some(ty) = operation_type {
             let ty_str = ty.as_str();
-            let ty_attr = KeyValue::new(semconv::GRAPHQL_OPERATION_TYPE, ty_str);
-            if let Some(name_val) = operation_name_val.as_ref() {
+            if self.options.include_operation_name_in_span_name
+                && let Some(name_val) = operation_name_val.as_ref()
+            {
                 let name = name_val.as_str();
-                let name_attr = KeyValue::new(semconv::GRAPHQL_OPERATION_NAME, name_val.clone());
-                if let Some(doc_attr) = doc_attr {
-                    span.set_attributes([ty_attr, name_attr, doc_attr]);
-                } else {
-                    span.set_attributes([ty_attr, name_attr]);
-                }
-                if self.options.include_operation_name_in_span_name {
-                    let mut full = String::with_capacity(ty_str.len() + 1 + name.len());
-                    full.push_str(ty_str);
-                    full.push(' ');
-                    full.push_str(name);
-                    span.update_name(full);
-                } else {
-                    span.update_name(ty_str);
-                }
+                let mut full = String::with_capacity(ty_str.len() + 1 + name.len());
+                full.push_str(ty_str);
+                full.push(' ');
+                full.push_str(name);
+                span.update_name(full);
             } else {
-                if let Some(doc_attr) = doc_attr {
-                    span.set_attributes([ty_attr, doc_attr]);
-                } else {
-                    span.set_attribute(ty_attr);
-                }
                 span.update_name(ty_str);
             }
-        } else if let Some(name_val) = operation_name_val.as_ref() {
-            let name_attr = KeyValue::new(semconv::GRAPHQL_OPERATION_NAME, name_val.clone());
-            if let Some(doc_attr) = doc_attr {
-                span.set_attributes([name_attr, doc_attr]);
-            } else {
-                span.set_attribute(name_attr);
-            }
-        } else if let Some(doc_attr) = doc_attr {
-            span.set_attribute(doc_attr);
         }
         operation_name_val
     }
@@ -496,6 +482,44 @@ where
             .tracer
             .build_with_context(builder, request.request_cx());
         SpanGuard::open(SpanHandle::Detached(span))
+    }
+
+    /// Start an operation phase span (`graphql.subscribe`, `graphql.execute`,
+    /// or `graphql.subscription.event`) attached to a child `Context`.
+    fn start_operation_span(
+        &self,
+        state: &TracedRequest,
+        span_name: &'static str,
+        document: &ast::Document,
+        operation_type: ast::OperationType,
+        resolved_name: Option<&str>,
+    ) -> (Context, SpanGuard<Context>) {
+        const KEY_OP_TYPE: Key = Key::from_static_str(semconv::GRAPHQL_OPERATION_TYPE);
+        const KEY_OP_NAME: Key = Key::from_static_str(semconv::GRAPHQL_OPERATION_NAME);
+
+        let operation_name_val = self.operation_name(
+            state,
+            document,
+            OperationResolution::Resolved {
+                operation_type,
+                operation_name: resolved_name,
+            },
+        );
+        let attrs = match operation_name_val {
+            Some(name_val) => vec![
+                KeyValue::new(KEY_OP_TYPE, operation_type.as_str()),
+                KeyValue::new(KEY_OP_NAME, name_val),
+            ],
+            None => vec![KeyValue::new(KEY_OP_TYPE, operation_type.as_str())],
+        };
+
+        let mut builder = self.tracer.span_builder(span_name);
+        builder.span_kind = Some(SpanKind::Internal);
+        builder.attributes = Some(attrs);
+        let span = self.tracer.build_with_context(builder, state.request_cx());
+        let op_cx = state.request_cx().with_span(span);
+        let guard = SpanGuard::open(op_cx.clone());
+        (op_cx, guard)
     }
 }
 
@@ -756,17 +780,25 @@ fn build_field_attrs_vec(
     }
 }
 
+struct FieldSpanRequest<'a> {
+    execution_id: ExecutionId,
+    parent_ptr: usize,
+    field_ptr: usize,
+    parent_type: &'a ObjectType,
+    field_def: &'a FieldDef,
+    path: &'a [PathSegment],
+    has_field_attrs: bool,
+}
+
 #[inline]
 fn build_field_span_name_and_attrs(
     entry: &mut CachedFieldMeta,
     path_buf: &mut String,
-    field_def: &FieldDef,
-    path: &[PathSegment],
-    has_field_attrs: bool,
+    req: &FieldSpanRequest<'_>,
 ) -> (String, Vec<KeyValue>) {
-    let path_val = match path {
+    let path_val = match req.path {
         [] => StringValue::from(""),
-        [PathSegment::Field(name)] if name.as_str() == field_def.name.as_str() => {
+        [PathSegment::Field(name)] if name.as_str() == req.field_def.name.as_str() => {
             entry.field_name.clone()
         }
         [
@@ -775,23 +807,23 @@ fn build_field_span_name_and_attrs(
             PathSegment::Field(leaf),
         ] => {
             path_buf.clear();
-            path_buf.push_str(root);
-            path_buf.push('.');
-            push_usize(path_buf, *idx);
-            path_buf.push('.');
-            path_buf.push_str(leaf);
+            let _ = write!(path_buf, "{root}.{idx}.{leaf}");
             StringValue::from(Arc::<str>::from(path_buf.as_str()))
         }
         _ => {
             if let Some(cached) = &entry.cached_path
-                && path_matches_str(path, cached.as_str())
+                && path_matches_str(req.path, cached.as_str())
             {
                 cached.clone()
             } else {
                 path_buf.clear();
-                write_path(path_buf, path);
+                write_path(path_buf, req.path);
                 let val = StringValue::from(Arc::<str>::from(path_buf.as_str()));
-                if !path.iter().any(|seg| matches!(seg, PathSegment::Index(_))) {
+                if !req
+                    .path
+                    .iter()
+                    .any(|seg| matches!(seg, PathSegment::Index(_)))
+                {
                     entry.cached_path = Some(val.clone());
                 }
                 val
@@ -805,47 +837,34 @@ fn build_field_span_name_and_attrs(
         entry.field_name.clone(),
         entry.return_type.clone(),
         path_val,
-        has_field_attrs,
+        req.has_field_attrs,
     );
     (span_name, attrs)
 }
 
 #[cold]
-#[allow(clippy::too_many_arguments)]
 fn field_span_name_and_attrs_miss(
     cache: &mut [Option<CachedFieldMeta>; FIELD_META_CACHE_SIZE],
     path_buf: &mut String,
     indices: [usize; 2],
-    execution_id: ExecutionId,
-    parent_ptr: usize,
-    field_ptr: usize,
-    parent_type: &ObjectType,
-    field_def: &FieldDef,
-    path: &[PathSegment],
-    has_field_attrs: bool,
+    req: &FieldSpanRequest<'_>,
 ) -> (String, Vec<KeyValue>) {
     let [idx0, idx1] = indices;
     for idx in indices {
         if let Some(entry) = &mut cache[idx]
-            && entry.parent_type.as_str() == parent_type.name
-            && entry.field_name.as_str() == field_def.name
-            && type_ref_matches(&field_def.ty, entry.return_type.as_str())
+            && entry.parent_type.as_str() == req.parent_type.name
+            && entry.field_name.as_str() == req.field_def.name
+            && type_ref_matches(&req.field_def.ty, entry.return_type.as_str())
         {
-            entry.execution_id = execution_id;
-            entry.parent_ptr = parent_ptr;
-            entry.field_ptr = field_ptr;
-            return build_field_span_name_and_attrs(
-                entry,
-                path_buf,
-                field_def,
-                path,
-                has_field_attrs,
-            );
+            entry.execution_id = req.execution_id;
+            entry.parent_ptr = req.parent_ptr;
+            entry.field_ptr = req.field_ptr;
+            return build_field_span_name_and_attrs(entry, path_buf, req);
         }
     }
 
-    let parent_name = parent_type.name.as_str();
-    let field_name = field_def.name.as_str();
+    let parent_name = req.parent_type.name.as_str();
+    let field_name = req.field_def.name.as_str();
     let mut span_name = String::with_capacity(parent_name.len() + 1 + field_name.len());
     span_name.push_str(parent_name);
     span_name.push('.');
@@ -853,27 +872,27 @@ fn field_span_name_and_attrs_miss(
 
     let parent_val = StringValue::from(Arc::<str>::from(parent_name));
     let field_val = StringValue::from(Arc::<str>::from(field_name));
-    let return_val = StringValue::from(format_type_ref_arc(&field_def.ty));
+    let return_val = StringValue::from(format_type_ref_arc(&req.field_def.ty));
 
     let slot = if cache[idx0]
         .as_ref()
-        .is_none_or(|e| e.execution_id != execution_id)
+        .is_none_or(|e| e.execution_id != req.execution_id)
     {
         idx0
     } else {
         idx1
     };
     let entry = cache[slot].insert(CachedFieldMeta {
-        execution_id,
-        parent_ptr,
-        field_ptr,
+        execution_id: req.execution_id,
+        parent_ptr: req.parent_ptr,
+        field_ptr: req.field_ptr,
         span_name: span_name.into_boxed_str(),
         parent_type: parent_val,
         field_name: field_val,
         return_type: return_val,
         cached_path: None,
     });
-    build_field_span_name_and_attrs(entry, path_buf, field_def, path, has_field_attrs)
+    build_field_span_name_and_attrs(entry, path_buf, req)
 }
 
 #[cold]
@@ -911,11 +930,19 @@ fn field_span_name_and_attrs(
     path: &[PathSegment],
     has_field_attrs: bool,
 ) -> (String, Vec<KeyValue>) {
-    let parent_ptr = std::ptr::from_ref(parent_type) as usize;
-    let field_ptr = std::ptr::from_ref(field_def) as usize;
-    let idx0 =
-        (field_ptr.wrapping_shr(4) ^ field_ptr.wrapping_shr(10) ^ field_ptr.wrapping_shr(16))
-            & FIELD_META_CACHE_MASK;
+    let req = FieldSpanRequest {
+        execution_id,
+        parent_ptr: std::ptr::from_ref(parent_type) as usize,
+        field_ptr: std::ptr::from_ref(field_def) as usize,
+        parent_type,
+        field_def,
+        path,
+        has_field_attrs,
+    };
+    let idx0 = (req.field_ptr.wrapping_shr(4)
+        ^ req.field_ptr.wrapping_shr(10)
+        ^ req.field_ptr.wrapping_shr(16))
+        & FIELD_META_CACHE_MASK;
     let idx1 = (idx0 + 1) & FIELD_META_CACHE_MASK;
 
     TL_CACHE.with(|cell| {
@@ -932,44 +959,16 @@ fn field_span_name_and_attrs(
             path_buf,
             ..
         } = &mut *tl;
-        if let Some(entry) = &mut cache[idx0]
-            && entry.execution_id == execution_id
-            && entry.field_ptr == field_ptr
-            && entry.parent_ptr == parent_ptr
-        {
-            return build_field_span_name_and_attrs(
-                entry,
-                path_buf,
-                field_def,
-                path,
-                has_field_attrs,
-            );
+        for idx in [idx0, idx1] {
+            if let Some(entry) = &mut cache[idx]
+                && entry.execution_id == req.execution_id
+                && entry.field_ptr == req.field_ptr
+                && entry.parent_ptr == req.parent_ptr
+            {
+                return build_field_span_name_and_attrs(entry, path_buf, &req);
+            }
         }
-        if let Some(entry) = &mut cache[idx1]
-            && entry.execution_id == execution_id
-            && entry.field_ptr == field_ptr
-            && entry.parent_ptr == parent_ptr
-        {
-            return build_field_span_name_and_attrs(
-                entry,
-                path_buf,
-                field_def,
-                path,
-                has_field_attrs,
-            );
-        }
-        field_span_name_and_attrs_miss(
-            cache,
-            path_buf,
-            [idx0, idx1],
-            execution_id,
-            parent_ptr,
-            field_ptr,
-            parent_type,
-            field_def,
-            path,
-            has_field_attrs,
-        )
+        field_span_name_and_attrs_miss(cache, path_buf, [idx0, idx1], &req)
     })
 }
 
@@ -1111,8 +1110,9 @@ where
         // Route B. A custom resolver sees the field span as current, both
         // while `next.resolve` runs and on every poll of its future.
         // Either way the guard exists before any code that can unwind runs.
+        let parent = state.field_parent();
+        let span = builder.start_with_context(&self.tracer, &parent);
         if !ctx.has_custom_resolver {
-            let span = builder.start_with_context(&self.tracer, &state.field_parent());
             let mut guard = SpanGuard::open(SpanHandle::Detached(span));
             return match next.resolve(ctx).into_step() {
                 ResolveStep::Ready(res) => {
@@ -1120,7 +1120,7 @@ where
                     ResolveFuture::ready(res)
                 }
                 ResolveStep::Pending(inner) => {
-                    let field_cx = guard.slot_mut().attach_to(&state.field_parent());
+                    let field_cx = guard.slot_mut().attach_to(&parent);
                     ResolveFuture::pending(async move {
                         let res = inner.with_context(field_cx).await;
                         finish_field(guard, &res, path);
@@ -1130,8 +1130,6 @@ where
             };
         }
 
-        let parent = state.field_parent();
-        let span = builder.start_with_context(&self.tracer, &parent);
         let field_cx = parent.with_span(span);
         let guard = SpanGuard::open(field_cx.clone());
         let fut = {
@@ -1214,13 +1212,21 @@ where
         }
 
         let span = self.tracer.build_with_context(builder, &parent_cx);
-        let facts = RequestFacts {
-            span_valid: span.span_context().is_valid(),
-            span_recording: span.is_recording(),
-            parent_valid: parent_cx.span().span_context().is_valid(),
-            parent_suppressed,
+        let span_state = if span.is_recording() {
+            RequestSpanState::Recording
+        } else if span.span_context().is_valid() {
+            RequestSpanState::NonRecordingValid
+        } else {
+            RequestSpanState::Invalid
         };
-        match request_mode(facts) {
+        let parent_state = if parent_suppressed {
+            ParentTraceState::Suppressed
+        } else if parent_cx.span().span_context().is_valid() {
+            ParentTraceState::ValidSpan
+        } else {
+            ParentTraceState::Empty
+        };
+        match request_mode(span_state, parent_state) {
             RequestMode::Traced => {
                 let traced = TracedRequest::new(parent_cx.with_span(span));
                 // Expose the request span's context via `RequestData` as an
@@ -1325,8 +1331,6 @@ where
         ctx: SubscribeContext<'a>,
         next: NextSubscribe<'a>,
     ) -> BoxFuture<'a, Result<EventStream, ExecutionResponse>> {
-        const KEY_OP_TYPE: Key = Key::from_static_str(semconv::GRAPHQL_OPERATION_TYPE);
-        const KEY_OP_NAME: Key = Key::from_static_str(semconv::GRAPHQL_OPERATION_NAME);
         let state = match ctx.state::<RequestState>() {
             Some(RequestState::Traced(state)) => state,
             Some(RequestState::PassThrough(parent_cx)) => {
@@ -1341,31 +1345,13 @@ where
             .as_ref()
             .map(ast::Name::as_str)
             .or(ctx.operation_name);
-        let operation_name_val = self.operation_name(
+        let (sub_cx, guard) = self.start_operation_span(
             state,
+            semconv::SPAN_SUBSCRIBE,
             ctx.document,
-            OperationResolution::Resolved {
-                operation_type: ctx.operation.operation_type,
-                operation_name: resolved_name,
-            },
+            ctx.operation.operation_type,
+            resolved_name,
         );
-        let attrs = match operation_name_val {
-            Some(name_val) => vec![
-                KeyValue::new(KEY_OP_TYPE, ctx.operation.operation_type.as_str()),
-                KeyValue::new(KEY_OP_NAME, name_val),
-            ],
-            None => vec![KeyValue::new(
-                KEY_OP_TYPE,
-                ctx.operation.operation_type.as_str(),
-            )],
-        };
-
-        let mut builder = self.tracer.span_builder(semconv::SPAN_SUBSCRIBE);
-        builder.span_kind = Some(SpanKind::Internal);
-        builder.attributes = Some(attrs);
-        let span = self.tracer.build_with_context(builder, state.request_cx());
-        let sub_cx = state.request_cx().with_span(span);
-        let guard = SpanGuard::open(sub_cx.clone());
 
         Box::pin(async move {
             let res = next.run(ctx).with_context(sub_cx).await;
@@ -1382,8 +1368,6 @@ where
         ctx: ExecuteContext<'a>,
         next: NextExecute<'a>,
     ) -> ExecuteAction<'a> {
-        const KEY_OP_TYPE: Key = Key::from_static_str(semconv::GRAPHQL_OPERATION_TYPE);
-        const KEY_OP_NAME: Key = Key::from_static_str(semconv::GRAPHQL_OPERATION_NAME);
         let state = match ctx.state::<RequestState>() {
             Some(RequestState::Traced(state)) => state,
             Some(RequestState::PassThrough(parent_cx)) => {
@@ -1394,35 +1378,18 @@ where
             }
             None => return ExecuteAction::Continue(ctx, next),
         };
-        let operation_name_val = self.operation_name(
-            state,
-            ctx.info.document,
-            OperationResolution::Resolved {
-                operation_type: ctx.info.operation_type,
-                operation_name: ctx.info.resolved_operation_name(),
-            },
-        );
-
         let span_name = if ctx.info.operation_type == ast::OperationType::Subscription {
             semconv::SPAN_SUBSCRIPTION_EVENT
         } else {
             semconv::SPAN_EXECUTE
         };
-
-        let attrs = match operation_name_val {
-            Some(name_val) => vec![
-                KeyValue::new(KEY_OP_TYPE, ctx.info.operation_type.as_str()),
-                KeyValue::new(KEY_OP_NAME, name_val),
-            ],
-            None => vec![KeyValue::new(KEY_OP_TYPE, ctx.info.operation_type.as_str())],
-        };
-
-        let mut builder = self.tracer.span_builder(span_name);
-        builder.span_kind = Some(SpanKind::Internal);
-        builder.attributes = Some(attrs);
-        let span = self.tracer.build_with_context(builder, state.request_cx());
-        let exec_cx = state.request_cx().with_span(span);
-        let guard = SpanGuard::open(exec_cx.clone());
+        let (exec_cx, guard) = self.start_operation_span(
+            state,
+            span_name,
+            ctx.info.document,
+            ctx.info.operation_type,
+            ctx.info.resolved_operation_name(),
+        );
 
         ExecuteAction::future(async move {
             let resp = next.run(ctx).with_context(exec_cx).await;
@@ -1526,75 +1493,6 @@ fn selected_operation<'a>(
     }
 }
 
-const DIGIT_PAIRS: &str = "00010203040506070809\
-    10111213141516171819\
-    20212223242526272829\
-    30313233343536373839\
-    40414243444546474849\
-    50515253545556575859\
-    60616263646566676869\
-    70717273747576777879\
-    80818283848586878889\
-    90919293949596979899";
-
-#[inline]
-const fn usize_decimal_len(n: usize) -> usize {
-    if n < 10 {
-        1
-    } else if n < 100 {
-        2
-    } else if n < 1_000 {
-        3
-    } else if n < 10_000 {
-        4
-    } else {
-        let mut len = 4;
-        let mut v = n / 10_000;
-        while v > 0 {
-            len += 1;
-            v /= 10;
-        }
-        len
-    }
-}
-
-#[cold]
-#[allow(clippy::cast_possible_truncation)]
-fn push_usize_slow(out: &mut String, mut n: usize) {
-    let mut buf = [0u8; 20];
-    let mut i = 20;
-    while n > 0 {
-        i -= 1;
-        buf[i] = b'0' + (n % 10) as u8;
-        n /= 10;
-    }
-    for &b in &buf[i..] {
-        out.push(b as char);
-    }
-}
-
-#[inline]
-#[allow(clippy::cast_possible_truncation)]
-fn push_usize(out: &mut String, n: usize) {
-    if n < 10 {
-        out.push((b'0' + n as u8) as char);
-    } else if n < 100 {
-        let i = n * 2;
-        out.push_str(&DIGIT_PAIRS[i..i + 2]);
-    } else if n < 1_000 {
-        out.push((b'0' + (n / 100) as u8) as char);
-        let i = (n % 100) * 2;
-        out.push_str(&DIGIT_PAIRS[i..i + 2]);
-    } else if n < 10_000 {
-        let hi = (n / 100) * 2;
-        let lo = (n % 100) * 2;
-        out.push_str(&DIGIT_PAIRS[hi..hi + 2]);
-        out.push_str(&DIGIT_PAIRS[lo..lo + 2]);
-    } else {
-        push_usize_slow(out, n);
-    }
-}
-
 #[inline]
 fn write_path(out: &mut String, path: &[PathSegment]) {
     for (i, seg) in path.iter().enumerate() {
@@ -1603,7 +1501,9 @@ fn write_path(out: &mut String, path: &[PathSegment]) {
         }
         match seg {
             PathSegment::Field(name) => out.push_str(name),
-            PathSegment::Index(idx) => push_usize(out, *idx),
+            PathSegment::Index(idx) => {
+                let _ = write!(out, "{idx}");
+            }
         }
     }
 }
@@ -1640,7 +1540,7 @@ fn format_path(path: &[PathSegment]) -> String {
     for seg in path {
         cap += match seg {
             PathSegment::Field(name) => name.len(),
-            PathSegment::Index(idx) => usize_decimal_len(*idx),
+            PathSegment::Index(idx) => idx.checked_ilog10().map_or(1, |d| d as usize + 1),
         };
     }
     let mut out = String::with_capacity(cap);
@@ -1649,18 +1549,21 @@ fn format_path(path: &[PathSegment]) -> String {
 }
 
 #[cold]
-fn error_event_attrs(err: &GraphQLError) -> Vec<KeyValue> {
-    let code = err.extensions.get("code").and_then(Value::as_str);
-    let cap = 1 + usize::from(!err.path.is_empty()) + usize::from(code.is_some());
+fn build_error_event_attrs(
+    message: &str,
+    path: &[PathSegment],
+    code: Option<&str>,
+) -> Vec<KeyValue> {
+    let cap = 1 + usize::from(!path.is_empty()) + usize::from(code.is_some());
     let mut attrs = Vec::with_capacity(cap);
     attrs.push(KeyValue::new(
         semconv::EXCEPTION_MESSAGE,
-        err.message.clone(),
+        message.to_owned(),
     ));
-    if !err.path.is_empty() {
+    if !path.is_empty() {
         attrs.push(KeyValue::new(
             semconv::GRAPHQL_ERROR_PATH,
-            format_path(&err.path),
+            format_path(path),
         ));
     }
     if let Some(code) = code {
@@ -1677,29 +1580,12 @@ fn record_errors(span: &mut impl SpanSlot, error_type: &'static str, errors: &[G
     span.set_attribute(KeyValue::new(semconv::ERROR_TYPE, error_type));
     span.set_status(Status::error(Cow::Owned(errors[0].message.clone())));
     for err in errors {
-        span.add_event(semconv::EVENT_GRAPHQL_ERROR, error_event_attrs(err));
+        let code = err.extensions.get("code").and_then(Value::as_str);
+        span.add_event(
+            semconv::EVENT_GRAPHQL_ERROR,
+            build_error_event_attrs(&err.message, &err.path, code),
+        );
     }
-}
-
-#[cold]
-fn field_error_event_attrs(err: &FieldError, path: &[PathSegment]) -> Vec<KeyValue> {
-    let code = err.extensions.get("code").and_then(Value::as_str);
-    let cap = 1 + usize::from(!path.is_empty()) + usize::from(code.is_some());
-    let mut attrs = Vec::with_capacity(cap);
-    attrs.push(KeyValue::new(
-        semconv::EXCEPTION_MESSAGE,
-        err.message.clone(),
-    ));
-    if !path.is_empty() {
-        attrs.push(KeyValue::new(
-            semconv::GRAPHQL_ERROR_PATH,
-            format_path(path),
-        ));
-    }
-    if let Some(code) = code {
-        attrs.push(KeyValue::new(semconv::GRAPHQL_ERROR_CODE, code.to_owned()));
-    }
-    attrs
 }
 
 #[cold]
@@ -1709,9 +1595,10 @@ fn record_field_error(span: &mut impl SpanSlot, err: &FieldError, path: &[PathSe
         semconv::ERROR_TYPE_FIELD,
     ));
     span.set_status(Status::error(Cow::Owned(err.message.clone())));
+    let code = err.extensions.get("code").and_then(Value::as_str);
     span.add_event(
         semconv::EVENT_GRAPHQL_ERROR,
-        field_error_event_attrs(err, path),
+        build_error_event_attrs(&err.message, path, code),
     );
 }
 

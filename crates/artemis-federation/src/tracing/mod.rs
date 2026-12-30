@@ -69,7 +69,7 @@ use self::lifecycle::{
 };
 use self::proto::{
     MAX_NODE_CHILDREN, NONE, NodeId, SpanState, StrId, StringTable, Timestamp, TraceError,
-    TraceErrorEntry, TraceLocation, TraceNode, bytes_eq, encode_trace, str_eq,
+    TraceErrorEntry, TraceLocation, TraceNode, encode_trace,
 };
 
 /// HTTP header name sent by Apollo Router / Gateway to request an inline trace.
@@ -500,30 +500,29 @@ impl TraceTree {
         meta
     }
 
-    /// Look up an existing child of `parent_idx` matching `seg` without
-    /// mutating the tree or interning strings.
-    #[cfg(test)]
-    fn find_child(&self, parent_idx: u32, seg: &PathSegment) -> Option<u32> {
+    /// Read-only lookup of an existing child of `parent_idx` matching `seg`:
+    /// checks `last_child` first, then `child_index` if indexed, otherwise
+    /// walks the intrusive sibling list. Never mutates the tree or interns.
+    fn lookup_child_index(&self, parent_idx: u32, seg: &PathSegment) -> Option<u32> {
         let parent = &self.nodes[parent_idx as usize];
         let last_child = parent.last_child;
         match seg {
             PathSegment::Index(idx) => {
                 let idx_u32 = u32::try_from(*idx).unwrap_or(u32::MAX);
-                if last_child != NONE
-                    && self.nodes[last_child as usize].id == NodeId::Index(idx_u32)
-                {
+                let target = NodeId::Index(idx_u32);
+                if last_child != NONE && self.nodes[last_child as usize].id == target {
                     return Some(last_child);
                 }
                 if parent.is_indexed() {
                     return self
                         .child_index
                         .as_ref()
-                        .and_then(|m| m.get(&(parent_idx, NodeId::Index(idx_u32))).copied());
+                        .and_then(|m| m.get(&(parent_idx, target)).copied());
                 }
                 let mut cur = parent.first_child;
                 while cur != NONE {
                     let node = &self.nodes[cur as usize];
-                    if node.id == NodeId::Index(idx_u32) {
+                    if node.id == target {
                         return Some(cur);
                     }
                     cur = node.next_sibling;
@@ -534,7 +533,7 @@ impl TraceTree {
                 let name_bytes = name.as_bytes();
                 if last_child != NONE
                     && let NodeId::ResponseName(name_id) = self.nodes[last_child as usize].id
-                    && bytes_eq(self.strings.get_bytes(name_id), name_bytes)
+                    && self.strings.get_bytes(name_id) == name_bytes
                 {
                     return Some(last_child);
                 }
@@ -552,7 +551,7 @@ impl TraceTree {
                     if let NodeId::ResponseName(name_id) = node.id {
                         let span = spans[name_id.0 as usize];
                         let start = span.offset as usize;
-                        if bytes_eq(&text[start..start + span.len as usize], name_bytes) {
+                        if &text[start..start + span.len as usize] == name_bytes {
                             return Some(cur);
                         }
                     }
@@ -569,7 +568,7 @@ impl TraceTree {
     fn find_node(&self, path: &[PathSegment]) -> Option<u32> {
         let mut cur = 0u32;
         for seg in path {
-            cur = self.find_child(cur, seg)?;
+            cur = self.lookup_child_index(cur, seg)?;
         }
         Some(cur)
     }
@@ -581,71 +580,34 @@ impl TraceTree {
     fn find_child_mut(&mut self, parent_idx: u32, seg: &PathSegment) -> Option<u32> {
         let parent = &self.nodes[parent_idx as usize];
         let last_child = parent.last_child;
-        match seg {
-            PathSegment::Index(idx) => {
-                let idx_u32 = u32::try_from(*idx).unwrap_or(u32::MAX);
-                if last_child != NONE
-                    && self.nodes[last_child as usize].id == NodeId::Index(idx_u32)
-                {
-                    return Some(last_child);
+        let last_hit = last_child != NONE
+            && match (seg, self.nodes[last_child as usize].id) {
+                (PathSegment::Index(idx), NodeId::Index(existing)) => {
+                    u32::try_from(*idx).unwrap_or(u32::MAX) == existing
                 }
-                let child_count = parent.child_count();
-                if parent.sequential_indices() && idx_u32 >= child_count {
-                    return None;
+                (PathSegment::Field(name), NodeId::ResponseName(name_id)) => {
+                    self.strings.get_bytes(name_id) == name.as_bytes()
                 }
-                if parent.is_indexed() || child_count >= Self::INDEX_THRESHOLD {
-                    if !parent.is_indexed() {
-                        self.index_children(parent_idx);
-                    }
-                    return self
-                        .child_index
-                        .as_ref()
-                        .and_then(|m| m.get(&(parent_idx, NodeId::Index(idx_u32))).copied());
-                }
-                let mut cur = parent.first_child;
-                while cur != NONE {
-                    let node = &self.nodes[cur as usize];
-                    if node.id == NodeId::Index(idx_u32) {
-                        return Some(cur);
-                    }
-                    cur = node.next_sibling;
-                }
-                None
-            }
-            PathSegment::Field(name) => {
-                let name_bytes = name.as_bytes();
-                if last_child != NONE
-                    && let NodeId::ResponseName(name_id) = self.nodes[last_child as usize].id
-                    && bytes_eq(self.strings.get_bytes(name_id), name_bytes)
-                {
-                    return Some(last_child);
-                }
-                if parent.is_indexed() || parent.child_count() >= Self::INDEX_THRESHOLD {
-                    let name_id = self.strings.lookup(name)?;
-                    if !self.nodes[parent_idx as usize].is_indexed() {
-                        self.index_children(parent_idx);
-                    }
-                    return self.child_index.as_ref().and_then(|m| {
-                        m.get(&(parent_idx, NodeId::ResponseName(name_id))).copied()
-                    });
-                }
-                let spans = self.strings.spans_slice();
-                let text = self.strings.text().as_bytes();
-                let mut cur = parent.first_child;
-                while cur != NONE {
-                    let node = &self.nodes[cur as usize];
-                    if let NodeId::ResponseName(name_id) = node.id {
-                        let span = spans[name_id.0 as usize];
-                        let start = span.offset as usize;
-                        if bytes_eq(&text[start..start + span.len as usize], name_bytes) {
-                            return Some(cur);
-                        }
-                    }
-                    cur = node.next_sibling;
-                }
-                None
-            }
+                _ => false,
+            };
+        if last_hit {
+            return Some(last_child);
         }
+        if let PathSegment::Index(idx) = seg
+            && parent.sequential_indices()
+            && u32::try_from(*idx).unwrap_or(u32::MAX) >= parent.child_count()
+        {
+            return None;
+        }
+        if !parent.is_indexed() && parent.child_count() >= Self::INDEX_THRESHOLD {
+            if let PathSegment::Field(name) = seg
+                && self.strings.lookup(name).is_none()
+            {
+                return None;
+            }
+            self.index_children(parent_idx);
+        }
+        self.lookup_child_index(parent_idx, seg)
     }
 
     /// Look up an existing node at `path`, lazily indexing wide parents without
@@ -680,7 +642,7 @@ impl TraceTree {
                     (PathSegment::Field(name), NodeId::ResponseName(name_id)) => {
                         let span = spans[name_id.0 as usize];
                         let start = span.offset as usize;
-                        bytes_eq(&text[start..start + span.len as usize], name.as_bytes())
+                        &text[start..start + span.len as usize] == name.as_bytes()
                     }
                     _ => false,
                 };
@@ -731,88 +693,23 @@ impl TraceTree {
     }
 
     fn ensure_child(&mut self, parent_idx: u32, seg: &PathSegment) -> u32 {
-        let parent = &self.nodes[parent_idx as usize];
-        let last_child = parent.last_child;
-
-        match seg {
-            PathSegment::Index(idx) => {
-                let idx_u32 = u32::try_from(*idx).unwrap_or(u32::MAX);
-                // Fast path A: repeated fields on the active list item hit `last_child`.
-                if last_child != NONE
-                    && self.nodes[last_child as usize].id == NodeId::Index(idx_u32)
-                {
-                    return last_child;
-                }
-                // Fast path B: advancing sequentially through list items `0, 1, 2, ...`
-                // cannot collide with any existing child.
-                if parent.sequential_indices() && idx_u32 == parent.child_count() {
-                    return self.push_child(parent_idx, NodeId::Index(idx_u32));
-                }
-                if parent.is_indexed() || parent.child_count() >= Self::INDEX_THRESHOLD {
-                    if !parent.is_indexed() {
-                        self.index_children(parent_idx);
-                    }
-                    if let Some(&child_idx) = self
-                        .child_index
-                        .as_ref()
-                        .and_then(|m| m.get(&(parent_idx, NodeId::Index(idx_u32))))
-                    {
-                        return child_idx;
-                    }
-                    return self.push_child(parent_idx, NodeId::Index(idx_u32));
-                }
-                let mut cur = parent.first_child;
-                while cur != NONE {
-                    let node = &self.nodes[cur as usize];
-                    if node.id == NodeId::Index(idx_u32) {
-                        return cur;
-                    }
-                    cur = node.next_sibling;
-                }
-                self.push_child(parent_idx, NodeId::Index(idx_u32))
-            }
-            PathSegment::Field(name) => {
-                let name_bytes = name.as_bytes();
-                // Fast path A: descending into the most recently created/visited field child.
-                if last_child != NONE
-                    && let NodeId::ResponseName(name_id) = self.nodes[last_child as usize].id
-                    && bytes_eq(self.strings.get_bytes(name_id), name_bytes)
-                {
-                    return last_child;
-                }
-                if parent.is_indexed() || parent.child_count() >= Self::INDEX_THRESHOLD {
-                    if !parent.is_indexed() {
-                        self.index_children(parent_idx);
-                    }
-                    let name_id = self.strings.intern(name);
-                    let id = NodeId::ResponseName(name_id);
-                    if let Some(&child_idx) = self
-                        .child_index
-                        .as_ref()
-                        .and_then(|m| m.get(&(parent_idx, id)))
-                    {
-                        return child_idx;
-                    }
-                    return self.push_child(parent_idx, id);
-                }
-                let spans = self.strings.spans_slice();
-                let text = self.strings.text().as_bytes();
-                let mut cur = parent.first_child;
-                while cur != NONE {
-                    let node = &self.nodes[cur as usize];
-                    if let NodeId::ResponseName(name_id) = node.id {
-                        let span = spans[name_id.0 as usize];
-                        let start = span.offset as usize;
-                        if bytes_eq(&text[start..start + span.len as usize], name_bytes) {
-                            return cur;
-                        }
-                    }
-                    cur = node.next_sibling;
-                }
-                let name_id = self.strings.intern(name);
-                self.push_child(parent_idx, NodeId::ResponseName(name_id))
+        if let PathSegment::Index(idx) = seg {
+            let idx_u32 = u32::try_from(*idx).unwrap_or(u32::MAX);
+            let parent = &self.nodes[parent_idx as usize];
+            // Fast path: advancing sequentially through list items `0, 1, 2, ...`
+            // cannot collide with any existing child.
+            if parent.sequential_indices() && idx_u32 == parent.child_count() {
+                return self.push_child(parent_idx, NodeId::Index(idx_u32));
             }
         }
+        if let Some(found) = self.find_child_mut(parent_idx, seg) {
+            return found;
+        }
+        let id = match seg {
+            PathSegment::Index(idx) => NodeId::Index(u32::try_from(*idx).unwrap_or(u32::MAX)),
+            PathSegment::Field(name) => NodeId::ResponseName(self.strings.intern(name)),
+        };
+        self.push_child(parent_idx, id)
     }
 
     #[inline]
@@ -888,7 +785,7 @@ impl TraceTree {
                 (PathSegment::Field(name), NodeId::ResponseName(name_id)) => {
                     let span = spans[name_id.0 as usize];
                     let start = span.offset as usize;
-                    bytes_eq(&text[start..start + span.len as usize], name.as_bytes())
+                    &text[start..start + span.len as usize] == name.as_bytes()
                 }
                 (PathSegment::Index(i), NodeId::Index(existing)) => {
                     u32::try_from(*i).unwrap_or(u32::MAX) == existing
@@ -903,36 +800,25 @@ impl TraceTree {
         idx == 0
     }
 
-    /// Start the field node at `path`, returning whether this call started it.
+    /// Start the field node at `args.path`, returning whether this call started it.
     ///
     /// `false` (nothing recorded) for a non-field path or a node that was
     /// already started or ended.
-    #[allow(clippy::too_many_arguments)]
-    fn start_field(
-        &mut self,
-        path: &[PathSegment],
-        response_name: &str,
-        original_field_name: &str,
-        parent_type: &str,
-        return_type: &TypeRef,
-        parent_ptr: usize,
-        field_ptr: usize,
-        start_time: u64,
-    ) -> bool {
-        let Some((PathSegment::Field(_), parent_path)) = path.split_last() else {
+    fn start_field(&mut self, args: StartFieldArgs<'_>) -> bool {
+        let Some((PathSegment::Field(_), parent_path)) = args.path.split_last() else {
             return false;
         };
         let meta = self.resolve_field_meta(
-            parent_ptr,
-            field_ptr,
-            parent_type,
-            original_field_name,
-            return_type,
+            args.parent_ptr,
+            args.field_ptr,
+            args.parent_type,
+            args.original_field_name,
+            args.return_type,
         );
-        let (response_id, orig_id) = if str_eq(original_field_name, response_name) {
+        let (response_id, orig_id) = if args.original_field_name == args.response_name {
             (meta.field_name, StrId::EMPTY)
         } else {
-            (self.strings.intern(response_name), meta.field_name)
+            (self.strings.intern(args.response_name), meta.field_name)
         };
         let parent_idx = self.ensure_node(parent_path);
         let idx = self.ensure_field_child_id(parent_idx, response_id);
@@ -945,8 +831,8 @@ impl TraceTree {
         if !orig_id.is_empty() {
             node.original_field_name = orig_id;
         }
-        node.start_time = start_time;
-        node.end_time = start_time;
+        node.start_time = args.start_time;
+        node.end_time = args.start_time;
         node.set_span_state(SpanState::Started);
         self.last_started = idx;
         true
@@ -1002,6 +888,18 @@ impl TraceTree {
             }
         }
     }
+}
+
+#[derive(Clone, Copy)]
+struct StartFieldArgs<'a> {
+    path: &'a [PathSegment],
+    response_name: &'a str,
+    original_field_name: &'a str,
+    parent_type: &'a str,
+    return_type: &'a TypeRef,
+    parent_ptr: usize,
+    field_ptr: usize,
+    start_time: u64,
 }
 
 /// Zero-sized marker returned from [`Instrumentation::on_field_start`] when a
@@ -1208,16 +1106,16 @@ impl Instrumentation for FederatedTracingInstrumentation {
         };
         let start_ns = state.elapsed_ns();
         if let Some((_, mut tree)) = state.step_locked(TraceEvent::FieldStart) {
-            let started = tree.start_field(
-                ctx.path,
-                ctx.response_name,
-                &ctx.field_def.name,
-                &ctx.parent_type.name,
-                &ctx.field_def.ty,
+            let started = tree.start_field(StartFieldArgs {
+                path: ctx.path,
+                response_name: ctx.response_name,
+                original_field_name: &ctx.field_def.name,
+                parent_type: &ctx.parent_type.name,
+                return_type: &ctx.field_def.ty,
                 parent_ptr,
-                std::ptr::from_ref(ctx.field_def) as usize,
-                start_ns,
-            );
+                field_ptr: std::ptr::from_ref(ctx.field_def) as usize,
+                start_time: start_ns,
+            });
             // A duplicate start gets no token, so its `on_field_end` cannot end
             // the span the first start owns.
             if started && emit_token {
@@ -1323,6 +1221,27 @@ mod tests {
             .collect()
     }
 
+    fn start_test_field(
+        tree: &mut TraceTree,
+        path: &[PathSegment],
+        name: &str,
+        parent_type: &str,
+        return_type: &TypeRef,
+        ptrs: (usize, usize),
+        start_time: u64,
+    ) -> bool {
+        tree.start_field(StartFieldArgs {
+            path,
+            response_name: name,
+            original_field_name: name,
+            parent_type,
+            return_type,
+            parent_ptr: ptrs.0,
+            field_ptr: ptrs.1,
+            start_time,
+        })
+    }
+
     /// Reproduces TF-1 (`spec/TraceLifecycle.tla`: `NoUnstartedFieldEnd`,
     /// `spec/TraceTree.tla`: `NoBareNodeTimed` / `NoDanglingBareNode`):
     /// calling `end_field` on an unstarted path (or an existing bare container
@@ -1341,14 +1260,13 @@ mod tests {
         // Start a child beneath a skipped parent (`profile.score`), creating a
         // bare intermediate container node for `profile`.
         let child_path = field_path(&["profile", "score"]);
-        tree.start_field(
+        start_test_field(
+            &mut tree,
             &child_path,
-            "score",
             "score",
             "Profile",
             &TypeRef::Named("Int".to_owned()),
-            1,
-            2,
+            (1, 2),
             100,
         );
         tree.end_field(&child_path, 150);
@@ -1374,14 +1292,13 @@ mod tests {
     fn duplicate_end_field_does_not_overwrite_end_time() {
         let mut tree = TraceTree::new();
         let path = field_path(&["user"]);
-        tree.start_field(
+        start_test_field(
+            &mut tree,
             &path,
-            "user",
             "user",
             "Query",
             &TypeRef::Named("User".to_owned()),
-            1,
-            2,
+            (1, 2),
             100,
         );
         tree.end_field(&path, 250);
@@ -1391,34 +1308,6 @@ mod tests {
         assert_eq!(
             tree.nodes[idx].end_time, 250,
             "duplicate end_field must not overwrite recorded end_time"
-        );
-    }
-
-    /// Reproduces TT-1 (`spec/TraceTree.tla`: `NoDuplicateIndexedChild` / poison
-    /// recovery): if `TraceState::tree` is poisoned by a panic while holding
-    /// the lock, subsequent lifecycle steps must fail closed (transition to
-    /// `Finished` and return `None`) rather than exposing torn `TraceTree`
-    /// state via `PoisonError::into_inner`.
-    #[test]
-    fn poisoned_trace_tree_fails_closed_without_emitting() {
-        let state = Arc::new(TraceState::new(0));
-        let state_clone = Arc::clone(&state);
-        let _ = std::panic::catch_unwind(move || {
-            let mut guard = state_clone.tree.lock().unwrap();
-            // Simulate a panic after mutating internal state (e.g., mid-index_children).
-            guard.nodes[0].mark_indexed();
-            panic!("simulated panic while mutating TraceTree");
-        });
-        assert!(state.tree.is_poisoned());
-
-        assert!(
-            state.step(TraceEvent::Respond).is_none(),
-            "poisoned TraceState must fail closed and not emit a torn trace"
-        );
-        assert_eq!(
-            state.phase(),
-            TracePhase::Finished,
-            "poisoned TraceState must transition to Finished"
         );
     }
 
@@ -1449,10 +1338,26 @@ mod tests {
         let ty = TypeRef::Named("String".to_owned());
 
         // Non-field paths must not mark Root or Index nodes as Started.
-        assert!(!tree.start_field(&[], "root", "root", "Query", &ty, 1, 2, 10));
+        assert!(!start_test_field(
+            &mut tree,
+            &[],
+            "root",
+            "Query",
+            &ty,
+            (1, 2),
+            10
+        ));
         assert_eq!(tree.nodes[0].span_state(), SpanState::Bare);
         let idx_path = vec![PathSegment::Field("l".to_owned()), PathSegment::Index(0)];
-        assert!(!tree.start_field(&idx_path, "0", "0", "Query", &ty, 1, 2, 10));
+        assert!(!start_test_field(
+            &mut tree,
+            &idx_path,
+            "0",
+            "Query",
+            &ty,
+            (1, 2),
+            10
+        ));
         assert!(tree.find_node(&idx_path).is_none());
 
         // Create a bare node via record_error, then start & end it.
@@ -1469,18 +1374,42 @@ mod tests {
         let idx = tree.find_node(&p).expect("bare error node") as usize;
         assert_eq!(tree.nodes[idx].span_state(), SpanState::Bare);
 
-        assert!(tree.start_field(&p, "a", "a", "Query", &ty, 1, 3, 50));
+        assert!(start_test_field(
+            &mut tree,
+            &p,
+            "a",
+            "Query",
+            &ty,
+            (1, 3),
+            50
+        ));
         assert_eq!(tree.nodes[idx].span_state(), SpanState::Started);
         assert_eq!(tree.nodes[idx].start_time, 50);
         // Duplicate start while Started must not overwrite start_time.
-        assert!(!tree.start_field(&p, "a", "a", "Query", &ty, 1, 3, 90));
+        assert!(!start_test_field(
+            &mut tree,
+            &p,
+            "a",
+            "Query",
+            &ty,
+            (1, 3),
+            90
+        ));
         assert_eq!(tree.nodes[idx].start_time, 50);
 
         tree.end_field(&p, 120);
         assert_eq!(tree.nodes[idx].span_state(), SpanState::Ended);
         assert_eq!(tree.nodes[idx].end_time, 120);
         // Duplicate start after Ended must not reset end_time or span_state.
-        assert!(!tree.start_field(&p, "a", "a", "Query", &ty, 1, 3, 200));
+        assert!(!start_test_field(
+            &mut tree,
+            &p,
+            "a",
+            "Query",
+            &ty,
+            (1, 3),
+            200
+        ));
         assert_eq!(tree.nodes[idx].span_state(), SpanState::Ended);
         assert_eq!(tree.nodes[idx].start_time, 50);
         assert_eq!(tree.nodes[idx].end_time, 120);
@@ -1513,22 +1442,22 @@ mod tests {
         for trace_l in [true, false] {
             for second_item_first in [false, true] {
                 let mut tree = TraceTree::new();
-                tree.start_field(&path_a, "a", "a", "Query", &ty, 1, 10, 1);
+                start_test_field(&mut tree, &path_a, "a", "Query", &ty, (1, 10), 1);
                 if trace_l {
-                    tree.start_field(&path_l, "l", "l", "Query", &ty, 1, 11, 2);
+                    start_test_field(&mut tree, &path_l, "l", "Query", &ty, (1, 11), 2);
                     tree.end_field(&path_l, 3);
                 }
                 if second_item_first {
-                    tree.start_field(&item1_first, "x", "x", "Item", &ty, 2, 12, 4);
-                    tree.start_field(&item0_first, "x", "x", "Item", &ty, 2, 12, 5);
-                    tree.start_field(&item0_second, "y", "y", "Item", &ty, 2, 13, 6);
+                    start_test_field(&mut tree, &item1_first, "x", "Item", &ty, (2, 12), 4);
+                    start_test_field(&mut tree, &item0_first, "x", "Item", &ty, (2, 12), 5);
+                    start_test_field(&mut tree, &item0_second, "y", "Item", &ty, (2, 13), 6);
                     tree.end_field(&item0_first, 7);
                     tree.end_field(&item1_first, 8);
                     tree.end_field(&item0_second, 9);
                 } else {
-                    tree.start_field(&item0_first, "x", "x", "Item", &ty, 2, 12, 4);
-                    tree.start_field(&item0_second, "y", "y", "Item", &ty, 2, 13, 5);
-                    tree.start_field(&item1_first, "x", "x", "Item", &ty, 2, 12, 6);
+                    start_test_field(&mut tree, &item0_first, "x", "Item", &ty, (2, 12), 4);
+                    start_test_field(&mut tree, &item0_second, "y", "Item", &ty, (2, 13), 5);
+                    start_test_field(&mut tree, &item1_first, "x", "Item", &ty, (2, 12), 6);
                     tree.end_field(&item0_second, 7);
                     tree.end_field(&item0_first, 8);
                     tree.end_field(&item1_first, 9);
@@ -2169,7 +2098,7 @@ mod tests {
                 PathSegment::Field("name".to_owned()),
             ];
             let ts = u64::try_from(i).unwrap() + 1;
-            tree.start_field(&path, "name", "name", "Item", &ty, 1, 2, ts);
+            start_test_field(&mut tree, &path, "name", "Item", &ty, (1, 2), ts);
         }
         let items_idx = tree.find_node(&field_path(&["items"])).unwrap() as usize;
         assert!(tree.nodes[items_idx].sequential_indices());

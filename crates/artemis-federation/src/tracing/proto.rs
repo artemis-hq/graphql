@@ -85,71 +85,10 @@ impl StrSpan {
     const EMPTY: Self = Self { offset: 0, len: 0 };
 }
 
-/// Inline byte comparison fast path for short GraphQL identifiers (`<= 16`
-/// bytes) using overlapping fixed-width loads so LLVM inlines the common case
-/// without dynamic-library `memcmp` PLT calls or a large jump table.
-#[allow(clippy::inline_always)]
-#[inline(always)]
-pub(crate) fn bytes_eq(a: &[u8], b: &[u8]) -> bool {
-    let len = a.len();
-    if len != b.len() {
-        return false;
-    }
-    if len >= 8 {
-        if len <= 16
-            && let (Some(a_lo), Some(b_lo), Some(a_hi), Some(b_hi)) = (
-                a.first_chunk::<8>(),
-                b.first_chunk::<8>(),
-                a.last_chunk::<8>(),
-                b.last_chunk::<8>(),
-            )
-        {
-            return u64::from_ne_bytes(*a_lo) == u64::from_ne_bytes(*b_lo)
-                && u64::from_ne_bytes(*a_hi) == u64::from_ne_bytes(*b_hi);
-        }
-        return bytes_eq_long(a, b);
-    }
-    if len >= 4
-        && let (Some(a_lo), Some(b_lo), Some(a_hi), Some(b_hi)) = (
-            a.first_chunk::<4>(),
-            b.first_chunk::<4>(),
-            a.last_chunk::<4>(),
-            b.last_chunk::<4>(),
-        )
-    {
-        return u32::from_ne_bytes(*a_lo) == u32::from_ne_bytes(*b_lo)
-            && u32::from_ne_bytes(*a_hi) == u32::from_ne_bytes(*b_hi);
-    }
-    if len >= 2
-        && let (Some(a_lo), Some(b_lo), Some(a_hi), Some(b_hi)) = (
-            a.first_chunk::<2>(),
-            b.first_chunk::<2>(),
-            a.last_chunk::<2>(),
-            b.last_chunk::<2>(),
-        )
-    {
-        return u16::from_ne_bytes(*a_lo) == u16::from_ne_bytes(*b_lo)
-            && u16::from_ne_bytes(*a_hi) == u16::from_ne_bytes(*b_hi);
-    }
-    len == 0 || a[0] == b[0]
-}
-
-#[cold]
-#[inline(never)]
-fn bytes_eq_long(a: &[u8], b: &[u8]) -> bool {
-    a == b
-}
-
-#[inline]
-pub(crate) fn str_eq(a: &str, b: &str) -> bool {
-    bytes_eq(a.as_bytes(), b.as_bytes())
-}
-
-const INLINE_BUCKETS: usize = 64;
-const INLINE_SPANS: usize = 32;
+const INLINE_BUCKETS: usize = 32;
+const INLINE_SPANS: usize = 16;
 
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant)]
 enum BucketStorage {
     Inline([StrId; INLINE_BUCKETS]),
     Heap(Vec<StrId>),
@@ -174,7 +113,6 @@ impl BucketStorage {
 }
 
 #[derive(Debug)]
-#[allow(clippy::large_enum_variant)]
 enum SpanStorage {
     Inline {
         buf: [StrSpan; INLINE_SPANS],
@@ -311,7 +249,7 @@ impl StringTable {
             if span.len as usize == bytes.len() {
                 let start = span.offset as usize;
                 let end = start + span.len as usize;
-                if bytes_eq(&self.buf.as_bytes()[start..end], bytes) {
+                if &self.buf.as_bytes()[start..end] == bytes {
                     return Some(entry);
                 }
             }
@@ -339,7 +277,7 @@ impl StringTable {
             if span.len as usize == bytes.len() {
                 let start = span.offset as usize;
                 let end = start + span.len as usize;
-                if bytes_eq(&self.buf.as_bytes()[start..end], bytes) {
+                if &self.buf.as_bytes()[start..end] == bytes {
                     return entry;
                 }
             }
@@ -376,10 +314,7 @@ impl StringTable {
             if span.len as usize == written_len {
                 let e_start = span.offset as usize;
                 let e_end = e_start + span.len as usize;
-                if bytes_eq(
-                    &self.buf.as_bytes()[e_start..e_end],
-                    &self.buf.as_bytes()[start..],
-                ) {
+                if self.buf.as_bytes()[e_start..e_end] == self.buf.as_bytes()[start..] {
                     self.buf.truncate(start);
                     return entry;
                 }
@@ -1051,7 +986,7 @@ impl<'a> ProtoWriter<'a> {
             let (head, tail) = std::mem::take(&mut self.rest).split_at_mut(2 + len);
             head[0] = field_tag;
             head[1] = len as u8;
-            copy_short_bytes(&mut head[2..], bytes);
+            head[2..].copy_from_slice(bytes);
             self.rest = tail;
             return;
         }
@@ -1070,53 +1005,6 @@ impl<'a> ProtoWriter<'a> {
     #[inline]
     fn write_string(&mut self, field_tag: u8, s: &str) {
         self.write_bytes(field_tag, s.as_bytes());
-    }
-}
-
-#[allow(clippy::inline_always)]
-#[inline(always)]
-fn copy_short_bytes(dst: &mut [u8], src: &[u8]) {
-    let len = src.len();
-    debug_assert_eq!(dst.len(), len);
-    if len >= 8 {
-        if len <= 16
-            && let (Some(&lo), Some(&hi)) = (src.first_chunk::<8>(), src.last_chunk::<8>())
-        {
-            if let Some(d_lo) = dst.first_chunk_mut::<8>() {
-                *d_lo = lo;
-            }
-            if let Some(d_hi) = dst.last_chunk_mut::<8>() {
-                *d_hi = hi;
-            }
-            return;
-        }
-        dst.copy_from_slice(src);
-        return;
-    }
-    if len >= 4
-        && let (Some(&lo), Some(&hi)) = (src.first_chunk::<4>(), src.last_chunk::<4>())
-    {
-        if let Some(d_lo) = dst.first_chunk_mut::<4>() {
-            *d_lo = lo;
-        }
-        if let Some(d_hi) = dst.last_chunk_mut::<4>() {
-            *d_hi = hi;
-        }
-        return;
-    }
-    if len >= 2
-        && let (Some(&lo), Some(&hi)) = (src.first_chunk::<2>(), src.last_chunk::<2>())
-    {
-        if let Some(d_lo) = dst.first_chunk_mut::<2>() {
-            *d_lo = lo;
-        }
-        if let Some(d_hi) = dst.last_chunk_mut::<2>() {
-            *d_hi = hi;
-        }
-        return;
-    }
-    if len == 1 {
-        dst[0] = src[0];
     }
 }
 
@@ -1176,20 +1064,6 @@ mod tests {
             }
         }
         assert_eq!(varint_len_u64(u64::MAX), 10);
-    }
-
-    #[test]
-    fn bytes_eq_matches_slice_eq_across_lengths() {
-        for len in 0u8..=24 {
-            let a: Vec<u8> = (0..len).map(|i| b'a' + (i % 26)).collect();
-            let mut b = a.clone();
-            assert!(bytes_eq(&a, &b));
-            for pos in 0..usize::from(len) {
-                b[pos] ^= 1;
-                assert!(!bytes_eq(&a, &b), "missed diff at len={len}, pos={pos}");
-                b[pos] ^= 1;
-            }
-        }
     }
 
     #[test]

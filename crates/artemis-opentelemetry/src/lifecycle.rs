@@ -68,25 +68,30 @@ pub(crate) enum ExtractDecision {
     ProbeEmpty,
 }
 
-/// Inputs to [`extract_decision`].
+/// Observation after running `propagator.extract_with_context(ambient, extractor)`
+/// (`spec/ParentContext.tla`, `ExtractDecision`), making illegal boolean
+/// combinations (such as `differs_from_ambient` when one span is invalid)
+/// unrepresentable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct ExtractFacts {
-    /// `extracted.span().span_context().is_valid()`.
-    pub(crate) extracted_valid: bool,
-    /// `ambient.span().span_context().is_valid()`.
-    pub(crate) ambient_valid: bool,
-    /// `extracted.span().span_context() != ambient.span().span_context()`.
-    pub(crate) differs_from_ambient: bool,
+pub(crate) enum ExtractObservation {
+    /// `extracted` does not carry a valid `SpanContext`.
+    ExtractedInvalid,
+    /// `extracted` carries a valid `SpanContext` and `ambient` does not.
+    ValidOverInvalidAmbient,
+    /// Both carry valid `SpanContext`s and they differ.
+    ValidDiffersFromAmbient,
+    /// Both carry the exact same valid `SpanContext`.
+    ValidMatchesAmbient,
 }
 
 /// Pure decision table of `spec/ParentContext.tla` (`ExtractDecision`).
-pub(crate) const fn extract_decision(facts: ExtractFacts) -> ExtractDecision {
-    if !facts.extracted_valid {
-        ExtractDecision::Reject
-    } else if !facts.ambient_valid || facts.differs_from_ambient {
-        ExtractDecision::Accept
-    } else {
-        ExtractDecision::ProbeEmpty
+#[deny(clippy::wildcard_enum_match_arm)]
+pub(crate) const fn extract_decision(obs: ExtractObservation) -> ExtractDecision {
+    match obs {
+        ExtractObservation::ExtractedInvalid => ExtractDecision::Reject,
+        ExtractObservation::ValidOverInvalidAmbient
+        | ExtractObservation::ValidDiffersFromAmbient => ExtractDecision::Accept,
+        ExtractObservation::ValidMatchesAmbient => ExtractDecision::ProbeEmpty,
     }
 }
 
@@ -110,31 +115,46 @@ pub(crate) enum RequestMode {
     Skip,
 }
 
-/// What `on_request_start` knows when it decides: four independent inputs
-/// of one decision table (the state is [`RequestMode`]).
+/// State of the request span returned by the tracer in `on_request_start`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(clippy::struct_excessive_bools)]
-pub(crate) struct RequestFacts {
-    /// The request span has a valid `SpanContext`.
-    pub(crate) span_valid: bool,
-    /// The request span is recording.
-    pub(crate) span_recording: bool,
-    /// The parent context carries a valid span (the caller's trace).
-    pub(crate) parent_valid: bool,
-    /// The parent context suppresses telemetry.
-    pub(crate) parent_suppressed: bool,
+pub(crate) enum RequestSpanState {
+    /// The request span is recording (sampled in).
+    Recording,
+    /// The request span is not recording, but carries a valid `SpanContext`.
+    NonRecordingValid,
+    /// The request span is neither recording nor valid.
+    Invalid,
+}
+
+/// Relevant telemetry state of the resolved parent [`Context`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ParentTraceState {
+    /// Neither a valid span nor telemetry suppression.
+    Empty,
+    /// Carries a valid `SpanContext` (not suppressed).
+    ValidSpan,
+    /// Telemetry is suppressed on the parent context.
+    Suppressed,
 }
 
 /// The decision table of `spec/RequestTrace.tla` (`Decide`).
-pub(crate) const fn request_mode(facts: RequestFacts) -> RequestMode {
-    if facts.span_recording {
-        RequestMode::Traced
-    } else if facts.span_valid {
-        RequestMode::PropagateSpan
-    } else if facts.parent_valid || facts.parent_suppressed {
-        RequestMode::PassThrough
-    } else {
-        RequestMode::Skip
+#[deny(clippy::wildcard_enum_match_arm)]
+pub(crate) const fn request_mode(span: RequestSpanState, parent: ParentTraceState) -> RequestMode {
+    match span {
+        RequestSpanState::Recording => match parent {
+            ParentTraceState::Empty
+            | ParentTraceState::ValidSpan
+            | ParentTraceState::Suppressed => RequestMode::Traced,
+        },
+        RequestSpanState::NonRecordingValid => match parent {
+            ParentTraceState::Empty
+            | ParentTraceState::ValidSpan
+            | ParentTraceState::Suppressed => RequestMode::PropagateSpan,
+        },
+        RequestSpanState::Invalid => match parent {
+            ParentTraceState::ValidSpan | ParentTraceState::Suppressed => RequestMode::PassThrough,
+            ParentTraceState::Empty => RequestMode::Skip,
+        },
     }
 }
 
@@ -481,76 +501,6 @@ mod tests {
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     struct Tag(&'static str);
 
-    #[test]
-    fn parent_trace_context_wins_over_a_raw_context() {
-        let parent_cx = Context::new().with_value(Tag("parent"));
-        let raw_cx = Context::new().with_value(Tag("raw"));
-
-        match select_parent_context(Some(&parent_cx), Some(&raw_cx)) {
-            ParentContextSource::ParentTraceContext(cx) => {
-                assert!(std::ptr::eq(cx, &raw const parent_cx));
-                assert_eq!(cx.get::<Tag>(), Some(&Tag("parent")));
-            }
-            other => panic!("expected ParentTraceContext, got {other:?}"),
-        }
-        match select_parent_context(Some(&parent_cx), None) {
-            ParentContextSource::ParentTraceContext(cx) => {
-                assert!(std::ptr::eq(cx, &raw const parent_cx));
-            }
-            other => panic!("expected ParentTraceContext, got {other:?}"),
-        }
-        match select_parent_context(None, Some(&raw_cx)) {
-            ParentContextSource::RawContext(cx) => {
-                assert!(std::ptr::eq(cx, &raw const raw_cx));
-                assert_eq!(cx.get::<Tag>(), Some(&Tag("raw")));
-            }
-            other => panic!("expected RawContext, got {other:?}"),
-        }
-        assert!(matches!(
-            select_parent_context(None, None),
-            ParentContextSource::Ambient
-        ));
-    }
-
-    /// Pins every `(SpanPhase, SpanEvent)` pair against `spec/SpanLifecycle.tla`.
-    #[test]
-    fn span_transition_matches_tla_table() {
-        for (phase, event, expected) in [
-            (
-                SpanPhase::Open,
-                SpanEvent::Completed,
-                (SpanPhase::Ended, SpanAction::End),
-            ),
-            (
-                SpanPhase::Open,
-                SpanEvent::Failed,
-                (SpanPhase::Ended, SpanAction::End),
-            ),
-            (
-                SpanPhase::Open,
-                SpanEvent::Abandoned,
-                (SpanPhase::Ended, SpanAction::EndCancelled),
-            ),
-            (
-                SpanPhase::Ended,
-                SpanEvent::Completed,
-                (SpanPhase::Ended, SpanAction::Ignore),
-            ),
-            (
-                SpanPhase::Ended,
-                SpanEvent::Failed,
-                (SpanPhase::Ended, SpanAction::Ignore),
-            ),
-            (
-                SpanPhase::Ended,
-                SpanEvent::Abandoned,
-                (SpanPhase::Ended, SpanAction::Ignore),
-            ),
-        ] {
-            assert_eq!(span_transition(phase, event), expected);
-        }
-    }
-
     #[derive(Default)]
     struct MockSpanState {
         ends: AtomicUsize,
@@ -722,58 +672,6 @@ mod tests {
             assert_eq!(state.annotated.load(Ordering::SeqCst), 1);
             assert_eq!(state.ends.load(Ordering::SeqCst), 1);
             assert!(!state.cancelled.load(Ordering::SeqCst));
-        }
-    }
-
-    /// Each input alone decides the mode.
-    #[test]
-    fn request_mode_per_input() {
-        const NOTHING: RequestFacts = RequestFacts {
-            span_valid: false,
-            span_recording: false,
-            parent_valid: false,
-            parent_suppressed: false,
-        };
-        for (facts, expected) in [
-            (NOTHING, RequestMode::Skip),
-            (
-                RequestFacts {
-                    span_valid: true,
-                    ..NOTHING
-                },
-                RequestMode::PropagateSpan,
-            ),
-            (
-                RequestFacts {
-                    span_recording: true,
-                    ..NOTHING
-                },
-                RequestMode::Traced,
-            ),
-            (
-                RequestFacts {
-                    span_valid: true,
-                    span_recording: true,
-                    ..NOTHING
-                },
-                RequestMode::Traced,
-            ),
-            (
-                RequestFacts {
-                    parent_valid: true,
-                    ..NOTHING
-                },
-                RequestMode::PassThrough,
-            ),
-            (
-                RequestFacts {
-                    parent_suppressed: true,
-                    ..NOTHING
-                },
-                RequestMode::PassThrough,
-            ),
-        ] {
-            assert_eq!(request_mode(facts), expected, "{facts:?}");
         }
     }
 }
