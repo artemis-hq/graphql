@@ -808,7 +808,11 @@ mod avx2 {
     }
 }
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
 #[allow(unsafe_code)]
 mod neon {
     use std::arch::aarch64::{
@@ -929,7 +933,11 @@ fn bytes_need_json_escape_long(bytes: &[u8]) -> bool {
     if bytes.len() >= 32 {
         return avx2::bytes_need_json_escape(bytes);
     }
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
     if bytes.len() >= 16 {
         return neon::bytes_need_json_escape(bytes);
     }
@@ -964,7 +972,11 @@ fn scan_unescaped_prefix(bytes: &[u8]) -> usize {
     if bytes.len() >= 32 {
         return avx2::scan_unescaped_prefix(bytes);
     }
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
     if bytes.len() >= 16 {
         return neon::scan_unescaped_prefix(bytes);
     }
@@ -1156,6 +1168,8 @@ impl<O: JsonOut> JsonSink<'_, O> {
 
     #[inline]
     pub(crate) fn push_ascii(&mut self, b: u8) {
+        // `JsonOut for String` appends the stage without re-validating UTF-8.
+        debug_assert!(b.is_ascii());
         if self.pos == JSON_STAGE_CAP {
             self.flush();
         }

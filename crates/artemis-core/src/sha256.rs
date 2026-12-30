@@ -270,7 +270,7 @@ fn compress_blocks(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
 #[allow(unsafe_code)]
 mod aarch64_sha2 {
     use std::arch::aarch64::{
-        vaddq_u32, vld1q_u32, vld1q_u8, vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32,
+        vaddq_u32, vld1q_u8, vld1q_u32, vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32,
         vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
     };
 

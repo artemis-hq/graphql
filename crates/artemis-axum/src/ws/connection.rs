@@ -518,7 +518,8 @@ impl MultiOps {
 }
 
 /// Active operations on a connection: 0 or 1 operations live inline with zero
-/// table allocations; 2+ operations box [`MultiOps`].
+/// table allocations; a second concurrent operation boxes [`MultiOps`], which
+/// is kept until the last operation ends (no `Many <-> One` thrashing).
 enum OpTable {
     Empty,
     One(OpSlot),
@@ -578,13 +579,13 @@ impl OpTable {
             }
             Self::Many(multi) => {
                 let removed = multi.remove_by_id(id)?;
-                self.collapse_if_small(wake);
+                self.collapse_if_empty(wake);
                 Some(removed)
             }
         }
     }
 
-    fn collapse_if_small(&mut self, wake: &ConnWake) {
+    fn collapse_if_empty(&mut self, wake: &ConnWake) {
         if let Self::Many(multi) = self
             && multi.active == 0
         {
@@ -1569,13 +1570,15 @@ fn poll_next_op(
         }
         OpTable::Many(multi) => {
             let mut finished = false;
+            // Take every operation woken so far, then make one pass. One that
+            // wakes itself while it is polled (`FuturesUnordered` yielding, a
+            // `wake_by_ref(); Pending` stream) lands in `ready_ops` again and
+            // has woken the connection task, so it runs on the task's next poll. Draining
+            // again here would spin without ever yielding to the executor.
+            wake.drain_ready(&mut multi.local_ready);
             let out = loop {
                 let Some(slot) = multi.local_ready.pop_front() else {
-                    wake.drain_ready(&mut multi.local_ready);
-                    if multi.local_ready.is_empty() {
-                        break None;
-                    }
-                    continue;
+                    break None;
                 };
                 let Some(entry) = multi.slots.get_mut(slot).and_then(Option::as_mut) else {
                     continue;
@@ -1611,7 +1614,7 @@ fn poll_next_op(
                 }
             };
             if finished {
-                ops.collapse_if_small(wake);
+                ops.collapse_if_empty(wake);
             }
             out
         }
@@ -2320,5 +2323,36 @@ mod tests {
         assert!(ops.remove_by_id("a", &wake).is_some());
         assert!(matches!(ops, OpTable::Empty));
         assert!(ops.is_empty());
+    }
+
+    /// An operation that wakes itself on every poll is polled once per `poll_next_op` call and
+    /// reschedules the connection task, instead of spinning inside one poll.
+    #[test]
+    fn self_waking_operation_yields_to_the_executor() {
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let op_polls = Arc::clone(&polls);
+        let busy: SubscribeFuture = Box::pin(std::future::poll_fn(move |cx| {
+            let n = op_polls.fetch_add(1, Ordering::SeqCst);
+            assert!(n < 1_000, "operation spins inside a single poll");
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }));
+        let idle: SubscribeFuture = Box::pin(std::future::pending());
+
+        let wake = ConnWake::new();
+        let task = Arc::new(CountingWake(std::sync::atomic::AtomicUsize::new(0)));
+        let task_waker = Waker::from(Arc::clone(&task));
+        wake.set_task(task_waker.clone());
+        let mut cx = Context::from_waker(&task_waker);
+        let mut ops = OpTable::Empty;
+        ops.insert("busy", OpState::Subscribing(busy), &wake);
+        ops.insert("idle", OpState::Subscribing(idle), &wake);
+
+        let mut frame_buf = FrameBuf::new();
+        for round in 1..=4 {
+            assert!(poll_next_op(&mut ops, &wake, &mut cx, &mut frame_buf).is_none());
+            assert_eq!(polls.load(Ordering::SeqCst), round);
+            assert_eq!(task.0.load(Ordering::SeqCst), round);
+        }
     }
 }

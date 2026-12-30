@@ -748,6 +748,57 @@ fn panicking_source_drop_still_cancels_request_hooks() {
     );
 }
 
+/// Trace (`spec/HookClose.tla`, `ExactlyOneClose`): a compiled plan drops the
+/// request's local context during the subscribe handoff. If a value in it
+/// panics on drop, the source is released and every started `REQUEST` hook is cancelled.
+#[test]
+fn panicking_local_context_drop_cancels_request_hooks() {
+    let (tx, rx) = channel();
+    let rx = Mutex::new(Some(rx));
+    let armed = Arc::new(AtomicBool::new(false));
+    let armed_sub = Arc::clone(&armed);
+    let schema = SchemaBuilder::new()
+        .add_sdl("type Query { a: Int } type Subscription { n: Int }")
+        .sync_subscription("Subscription", "n", move |_| {
+            armed_sub.store(true, Ordering::SeqCst);
+            Ok(subscription::event_stream(
+                rx.lock().unwrap().take().unwrap(),
+            ))
+        })
+        .build()
+        .unwrap();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let res = catch_unwind(AssertUnwindSafe(|| {
+        // The executor path keeps the context in the stream instead, so drop
+        // that too: the hooks close the same way on both.
+        drop(
+            rt.block_on(subscribe(
+                &schema,
+                ExecutionRequest::new("subscription { n }")
+                    .local(PanickingDropTypedObject {
+                        armed: Arc::clone(&armed),
+                    })
+                    .instrumentation(RequestLogHook::new("A", &log))
+                    .instrumentation(RequestLogHook::new("B", &log)),
+            )),
+        );
+    }));
+    assert!(res.is_err(), "local context drop panic must propagate");
+    assert!(tx.receiver_dropped(), "source stream must be dropped");
+    assert_eq!(
+        *log.lock().unwrap(),
+        [
+            "A:req:start",
+            "B:req:start",
+            "B:req:cancelled",
+            "A:req:cancelled"
+        ]
+    );
+}
+
 /// How [`WrapSubscribe`] treats the base subscribe resolver.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum WrapMode {

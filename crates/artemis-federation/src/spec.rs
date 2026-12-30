@@ -245,7 +245,9 @@ const _: () = {
     while i < FederationDirective::LEX_SORTED.len() {
         mask |= FederationDirective::LEX_SORTED[i].bit();
         if i > 0 {
-            let prev = FederationDirective::LEX_SORTED[i - 1].spec_name().as_bytes();
+            let prev = FederationDirective::LEX_SORTED[i - 1]
+                .spec_name()
+                .as_bytes();
             let curr = FederationDirective::LEX_SORTED[i].spec_name().as_bytes();
             let min_len = if prev.len() < curr.len() {
                 prev.len()
@@ -1146,6 +1148,27 @@ impl FederationSpec {
                 ),
             };
             out.push(def);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `from_spec_name` is a hand-written `match`: it must invert `spec_name`
+    /// for every directive and type, and reject anything else.
+    #[test]
+    fn from_spec_name_inverts_spec_name() {
+        for d in FederationDirective::ALL {
+            assert_eq!(FederationDirective::from_spec_name(d.spec_name()), Some(d));
+        }
+        for t in FederationType::ALL {
+            assert_eq!(FederationType::from_spec_name(t.spec_name()), Some(t));
+        }
+        for name in ["", "@key", "Key", "federation__key", "link"] {
+            assert_eq!(FederationDirective::from_spec_name(name), None);
+            assert_eq!(FederationType::from_spec_name(name), None);
         }
     }
 }

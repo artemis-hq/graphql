@@ -569,6 +569,11 @@ impl<K: FromValue> EntityKey<K> for FieldKey {
 
     #[inline]
     fn extract_owned(&self, rep: Representation) -> Option<K> {
+        // `_Any` coercion shares representations copy-on-write: `get_mut` would
+        // deep-copy every entry of a shared map only to move one of them out.
+        if rep.fields().is_shared_or_projected() {
+            return self.extract(&rep);
+        }
         let mut fields = rep.into_fields();
         let val = std::mem::replace(fields.get_mut(&self.field)?, Value::Null);
         K::from_object_field(ObjectField::Owned(val)).ok()
@@ -1143,6 +1148,26 @@ mod join_all_tests {
         assert_eq!(
             <FieldKey as EntityKey<String>>::extract_owned(&key, rep).as_deref(),
             Some("u-42")
+        );
+
+        // A copy-on-write representation (what `_Any` coercion produces) is
+        // read in place and leaves the other handle untouched.
+        let map: artemis_core::OrderedMap<String, Value> = [
+            ("__typename".to_owned(), Value::from("User")),
+            ("id".to_owned(), Value::from("u-43")),
+        ]
+        .into_iter()
+        .collect();
+        let shared = Value::Object(map.into_shared());
+        let rep = Representation::new(shared.clone()).expect("valid representation");
+        assert!(rep.fields().is_shared_or_projected());
+        assert_eq!(
+            <FieldKey as EntityKey<String>>::extract_owned(&key, rep).as_deref(),
+            Some("u-43")
+        );
+        assert_eq!(
+            shared.as_object().and_then(|m| m.get("id")),
+            Some(&Value::from("u-43"))
         );
 
         let missing = Representation::new(Value::object([("__typename", Value::from("User"))]))

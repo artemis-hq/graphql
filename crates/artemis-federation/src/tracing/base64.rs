@@ -92,11 +92,7 @@ const NEON_CHUNK_OUT: usize = 64;
     target_feature = "neon"
 ))]
 #[allow(unsafe_code)]
-fn encode_in_place_neon(
-    buf: &mut [u8],
-    mut src_pos: usize,
-    mut dst_pos: usize,
-) -> (usize, usize) {
+fn encode_in_place_neon(buf: &mut [u8], mut src_pos: usize, mut dst_pos: usize) -> (usize, usize) {
     use std::arch::aarch64::{
         uint8x16x4_t, vandq_u8, vdupq_n_u8, vld1q_u8, vld3q_u8, vqtbl4q_u8, vshrq_n_u8, vsliq_n_u8,
         vst4q_u8,
@@ -388,9 +384,7 @@ pub(crate) fn decode(input: &str) -> Result<Vec<u8>, &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ALPHABET, decode, encode_chunks_in_place_scalar, encode_in_place, encoded_len,
-    };
+    use super::{ALPHABET, decode, encode_chunks_in_place_scalar, encode_in_place, encoded_len};
     use base64::Engine as _;
 
     fn encode(input: &[u8]) -> String {
@@ -412,8 +406,7 @@ mod tests {
                 slice[dst_pos + 3] = b'=';
             }
             2 => {
-                let n =
-                    (u32::from(slice[src_pos]) << 16) | (u32::from(slice[src_pos + 1]) << 8);
+                let n = (u32::from(slice[src_pos]) << 16) | (u32::from(slice[src_pos + 1]) << 8);
                 slice[dst_pos] = ALPHABET[((n >> 18) & 0x3F) as usize];
                 slice[dst_pos + 1] = ALPHABET[((n >> 12) & 0x3F) as usize];
                 slice[dst_pos + 2] = ALPHABET[((n >> 6) & 0x3F) as usize];
@@ -609,15 +602,15 @@ mod tests {
     #[allow(unsafe_code)]
     #[test]
     fn avx2_matches_scalar_directly_and_respects_bounds() {
+        const GUARD: usize = 16;
+        const SENTINEL: u8 = 0xA5;
+
         if !std::arch::is_x86_feature_detected!("avx2") {
             eprintln!(
                 "skipping avx2_matches_scalar_directly_and_respects_bounds: AVX2 not available on this host"
             );
             return;
         }
-
-        const GUARD: usize = 16;
-        const SENTINEL: u8 = 0xA5;
 
         for len in 0_usize..=512 {
             let input: Vec<u8> = (0..len)

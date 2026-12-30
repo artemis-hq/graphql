@@ -723,7 +723,11 @@ fn scan_string(bytes: &[u8], i: usize) -> usize {
         }
         return avx2::scan_string(bytes, probed);
     }
-    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
     if bytes.len().saturating_sub(i) >= neon::WIDTH {
         return neon::scan_string(bytes, i);
     }
@@ -809,7 +813,11 @@ mod avx2 {
     }
 }
 
-#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
 #[allow(unsafe_code)]
 mod neon {
     use std::arch::aarch64::{

@@ -521,14 +521,31 @@ struct WrappedFieldMeta<'a> {
     leaf_kind: LeafKind<'a>,
     child_selection: Option<Arc<CompiledSelection<'a>>>,
     location: Option<SourceLocation>,
-    is_wrapped: bool,
-    bypass_default: bool,
+    dispatch: ObjectFieldDispatch,
+}
+
+/// How one field of a wrapped object reaches its value (the object-path
+/// counterpart of [`FieldBypass`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ObjectFieldDispatch {
+    /// Plain default field that no wrapper wraps and no field callback
+    /// observes: read straight from the parent value.
+    BypassDefault,
+    /// No wrapper wraps this field, but it still runs a custom resolver,
+    /// introspection, argument coercion or field callbacks.
+    Unwrapped,
+    /// At least one field wrapper wraps this field.
+    Wrapped,
 }
 
 impl WrappedFieldMeta<'_> {
     #[inline]
     const fn needs_path_entry(&self) -> bool {
-        self.field_def.is_some() && !self.bypass_default
+        self.field_def.is_some()
+            && match self.dispatch {
+                ObjectFieldDispatch::BypassDefault => false,
+                ObjectFieldDispatch::Unwrapped | ObjectFieldDispatch::Wrapped => true,
+            }
     }
 }
 
@@ -859,11 +876,17 @@ fn build_wrapped_object_entries<'a>(
                 parent_value,
             )
         });
-        let bypass_default = !is_wrapped
-            && !ctx.has_field_callbacks
-            && cf.resolver.is_none()
-            && !cf.is_introspection
-            && !has_args;
+        let dispatch = if is_wrapped {
+            ObjectFieldDispatch::Wrapped
+        } else if ctx.has_field_callbacks
+            || cf.resolver.is_some()
+            || cf.is_introspection
+            || has_args
+        {
+            ObjectFieldDispatch::Unwrapped
+        } else {
+            ObjectFieldDispatch::BypassDefault
+        };
         entries.push(WrappedFieldEntry {
             meta: WrappedFieldMeta {
                 response_name: cf.response_name,
@@ -874,8 +897,7 @@ fn build_wrapped_object_entries<'a>(
                 leaf_kind: cf.leaf_kind,
                 child_selection: cf.child_selection.clone(),
                 location: ctx.location(cf.nodes.first().span),
-                is_wrapped,
-                bypass_default,
+                dispatch,
             },
             coerced_args: coerce_single_field_args(ctx, cf),
             base: WrappedFieldBase {
@@ -938,7 +960,7 @@ where
     // Fast path for unwrapped custom resolvers in a mixed wrapped object:
     // move owned coerced arguments directly into `resolve_taking_args` with
     // zero deep clones (e.g., `_entities` alongside a wrapped sibling field).
-    if !meta.is_wrapped
+    if meta.dispatch == ObjectFieldDispatch::Unwrapped
         && let Some(resolver) = base.resolver
     {
         let inst_states = if ctx.has_field_callbacks {
@@ -992,9 +1014,7 @@ where
                 Ok(fut) => fut,
                 Err(returned_args) => {
                     let stored = coerced_args.insert(Ok(returned_args));
-                    let Ok(args_ref) = stored else {
-                        unreachable!()
-                    };
+                    let Ok(args_ref) = stored else { unreachable!() };
                     let rctx = ResolveContext {
                         schema: ctx.schema,
                         parent: parent_val,
@@ -1174,6 +1194,12 @@ fn resolve_bypass_default_object_field<'a>(
             .map_or(Value::Null, ObjectField::into_value),
         _ => Value::Null,
     };
+    // A subscription event's root field carries its per-item local contexts on
+    // this path too (`spec/SubscriptionEventLocal.tla`).
+    let local_tree =
+        RootFieldLocal::for_default_field(ctx.root_field_local, meta.field_name, || {
+            saved_parent_path.as_slice().len() + 1
+        });
     apply_wrapped_object_ready(
         ctx,
         object_type,
@@ -1181,7 +1207,7 @@ fn resolve_bypass_default_object_field<'a>(
         owned_local,
         meta,
         field_def,
-        Ok(ResolvedValue::new(raw_val)),
+        Ok(ResolvedValue::with_local_updates(raw_val, local_tree)),
         state,
     );
 }
@@ -1269,9 +1295,7 @@ pub(super) fn execute_compiled_fields_wrapped<'a>(
     };
     let owned_local = local.clone();
     let saved_parent_path = path.to_saved();
-    let owned_shared_keys = shared_keys
-        .and_then(|s| s.get_or_init(collected))
-        .cloned();
+    let owned_shared_keys = shared_keys.and_then(|s| s.get_or_init(collected)).cloned();
     let n = collected.len();
     let mut entries = build_wrapped_object_entries(
         ctx,
@@ -1321,7 +1345,7 @@ pub(super) fn execute_compiled_fields_wrapped<'a>(
                     idx += 1;
                     continue;
                 };
-                if entry.meta.bypass_default {
+                if entry.meta.dispatch == ObjectFieldDispatch::BypassDefault {
                     resolve_bypass_default_object_field(
                         ctx,
                         object_type,
@@ -1399,7 +1423,8 @@ pub(super) fn execute_compiled_fields_wrapped<'a>(
                         for e in rest.iter() {
                             if e.meta.needs_path_entry() {
                                 push_borrowed_path(&mut flat_paths, parent_borrowed);
-                                flat_paths.push(PathSegment::Field(e.meta.response_name.to_owned()));
+                                flat_paths
+                                    .push(PathSegment::Field(e.meta.response_name.to_owned()));
                             }
                         }
 
@@ -1407,7 +1432,8 @@ pub(super) fn execute_compiled_fields_wrapped<'a>(
                         let mut pending_resolve_meta: Vec<PendingObjectResolveMeta> =
                             Vec::with_capacity(cap_hint);
                         let mut pending_ends = PendingFieldEnds::new();
-                        let mut pending_resolves: ResolveJoin<'_> = JoinAll::with_capacity(cap_hint);
+                        let mut pending_resolves: ResolveJoin<'_> =
+                            JoinAll::with_capacity(cap_hint);
                         pending_ends.push_with_cap(0, cap_hint, first_end);
                         pending_resolve_meta.push((first_slot, idx, ListFieldPath::FirstSync));
                         pending_resolves.push(first_fut);
@@ -1425,7 +1451,7 @@ pub(super) fn execute_compiled_fields_wrapped<'a>(
                             let Some(rem_field_def) = rem_entry.meta.field_def else {
                                 continue;
                             };
-                            if rem_entry.meta.bypass_default {
+                            if rem_entry.meta.dispatch == ObjectFieldDispatch::BypassDefault {
                                 resolve_bypass_default_object_field(
                                     ctx,
                                     object_type,
@@ -2583,19 +2609,19 @@ pub(super) fn execute_list_objects_wrapped<'a>(
         .and_then(|s| s.get_or_init(collected))
         .cloned()
         .or_else(|| {
-        let active_count = templates.iter().filter(|t| t.field_def.is_some()).count();
-        if (2..=crate::map::INDEX_THRESHOLD).contains(&active_count) {
-            Some(
-                templates
-                    .iter()
-                    .filter(|t| t.field_def.is_some())
-                    .map(|t| t.response_name.to_owned())
-                    .collect(),
-            )
-        } else {
-            None
-        }
-    });
+            let active_count = templates.iter().filter(|t| t.field_def.is_some()).count();
+            if (2..=crate::map::INDEX_THRESHOLD).contains(&active_count) {
+                Some(
+                    templates
+                        .iter()
+                        .filter(|t| t.field_def.is_some())
+                        .map(|t| t.response_name.to_owned())
+                        .collect(),
+                )
+            } else {
+                None
+            }
+        });
     // Coerce each field's arguments ONCE for the whole list (reusing any
     // pre-coerced arguments already attached to `collected`); if a field's
     // arguments fail coercion, record its error per non-null item below.
@@ -2675,8 +2701,7 @@ pub(super) fn execute_list_objects_wrapped<'a>(
                 .and_then(Option::as_ref)
                 .unwrap_or(&owned_local);
             let item_wrappers = compute_item_wrappers(ctx, list_wrapper_mask, parent_val);
-            let mut item_result =
-                ObjectResult::with_shared_keys(owned_shared_keys.as_ref(), n);
+            let mut item_result = ObjectResult::with_shared_keys(owned_shared_keys.as_ref(), n);
 
             for (f_idx, tpl) in templates.iter().enumerate() {
                 if ctx.is_cancelled() {
@@ -3498,7 +3523,9 @@ mod tests {
                     return Err(arguments);
                 }
                 let Some(Value::String(v)) = arguments.shift_remove("x") else {
-                    return Ok(ResolveFuture::ready_value(Err(FieldError::new("missing x"))));
+                    return Ok(ResolveFuture::ready_value(Err(FieldError::new(
+                        "missing x",
+                    ))));
                 };
                 if self.is_async {
                     Ok(ResolveFuture::pending_value(async move {
@@ -3548,10 +3575,11 @@ mod tests {
             .unwrap();
 
         let ends = Arc::new(AtomicUsize::new(0));
-        let req = ExecutionRequest::new(r#"{ a b(x: "hello") c(x: "world") }"#)
-            .instrumentation(Arc::new(WrapOnlyA {
+        let req = ExecutionRequest::new(r#"{ a b(x: "hello") c(x: "world") }"#).instrumentation(
+            Arc::new(WrapOnlyA {
                 ends: Arc::clone(&ends),
-            }));
+            }),
+        );
         let resp = execute(&schema, req).await;
         assert!(resp.errors.is_empty(), "errors: {:?}", resp.errors);
         assert_eq!(

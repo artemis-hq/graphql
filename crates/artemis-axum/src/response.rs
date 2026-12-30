@@ -642,10 +642,8 @@ mod tests {
                 ("lead", Value::from("a".repeat(3000))),
                 (
                     "big",
-                    Value::Typed(
-                        Arc::new(LargeTyped(RESPONSE_SLAB_MAX_RETAIN + 8192))
-                            as Arc<dyn TypedObject>,
-                    ),
+                    Value::Typed(Arc::new(LargeTyped(RESPONSE_SLAB_MAX_RETAIN + 8192))
+                        as Arc<dyn TypedObject>),
                 ),
             ])),
             Vec::new(),

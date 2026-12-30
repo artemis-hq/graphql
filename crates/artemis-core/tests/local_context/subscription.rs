@@ -7,10 +7,10 @@ use std::sync::{Arc, Mutex};
 
 use artemis_core::subscription::{self, __private::SubscriptionPlanProbe, scoped_event_stream};
 use artemis_core::{
-    ExecuteAction, ExecuteContext, ExecutionRequest, FieldInstrumentationContext, FieldWrapContext,
-    FieldWrapper, Instrumentation, InstrumentationPhases, LocalContext, LocalContextTree,
-    LocalContextUpdate, NextExecute, NextField, ResolveFuture, ResolvedValue, SchemaBuilder, Value,
-    subscribe,
+    ExecuteAction, ExecuteContext, ExecutionRequest, FieldDef, FieldInstrumentationContext,
+    FieldWrapContext, FieldWrapper, Instrumentation, InstrumentationPhases, LocalContext,
+    LocalContextTree, LocalContextUpdate, NextExecute, NextField, ObjectType, ResolveFuture,
+    ResolvedValue, SchemaBuilder, Value, subscribe,
 };
 
 use crate::{ItemTag, Tenant, block_on, empty_obj};
@@ -126,9 +126,23 @@ impl Instrumentation for OuterScopeRootWrapper {
     }
 }
 
-struct FallbackOtherWrapper;
+struct FallbackOtherWrapper {
+    /// `wraps_field` accepts only `Subscription.other`, so its sibling `items`
+    /// takes the unwrapped default path of the same wrapped object.
+    only_other: bool,
+}
 
 impl FieldWrapper for FallbackOtherWrapper {
+    fn wraps_field(
+        &self,
+        _parent_type: &ObjectType,
+        field_def: &FieldDef,
+        _has_custom_resolver: bool,
+        _depth: usize,
+    ) -> bool {
+        !self.only_other || field_def.name == "other"
+    }
+
     fn wrap_field<'a>(
         &'a self,
         ctx: FieldWrapContext<'a>,
@@ -155,6 +169,10 @@ impl FieldWrapper for FallbackOtherWrapper {
 impl Instrumentation for FallbackOtherWrapper {
     fn phases(&self) -> InstrumentationPhases {
         InstrumentationPhases::FIELD
+    }
+
+    fn has_field_callbacks(&self) -> bool {
+        false
     }
 
     fn field_wrapper(&self) -> Option<&dyn FieldWrapper> {
@@ -498,23 +516,26 @@ fn direct_root_field_does_not_leak_item_locals_to_wrapped_sibling_default_field(
         .build()
         .expect("schema");
 
-    let resp = block_on(async {
-        let mut sub = subscribe(
-            &schema,
-            ExecutionRequest::new("subscription { items { detail } other { detail } }")
-                .validate(false)
-                .instrumentation(Arc::new(FallbackOtherWrapper)),
-        )
-        .await
-        .expect("subscribe");
-        sub.next().await.expect("event")
-    });
-    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
-    assert_eq!(
-        resp.data.unwrap().to_json_string(),
-        r#"{"items":[{"detail":"only-for-items"}],"other":[{"detail":"-"}]}"#,
-        "WrappedFieldBase must not leak `items`'s root_field_local into sibling `other`"
-    );
+    for only_other in [false, true] {
+        let resp = block_on(async {
+            let mut sub = subscribe(
+                &schema,
+                ExecutionRequest::new("subscription { items { detail } other { detail } }")
+                    .validate(false)
+                    .instrumentation(Arc::new(FallbackOtherWrapper { only_other })),
+            )
+            .await
+            .expect("subscribe");
+            sub.next().await.expect("event")
+        });
+        assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+        assert_eq!(
+            resp.data.unwrap().to_json_string(),
+            r#"{"items":[{"detail":"only-for-items"}],"other":[{"detail":"-"}]}"#,
+            "only_other={only_other}: `items` keeps its item locals (wrapped or not) \
+             and never leaks them into sibling `other`"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

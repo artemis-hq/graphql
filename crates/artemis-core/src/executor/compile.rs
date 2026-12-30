@@ -76,9 +76,12 @@ impl<'a> LeafKind<'a> {
 ///
 /// Zero heap allocations until an object actually builds a fresh response map;
 /// zero-copy `SharedSlice` and in-place owned object paths never touch it.
-pub(super) struct LazySharedKeys {
-    eligible: bool,
-    keys: OnceLock<Arc<[String]>>,
+pub(super) enum LazySharedKeys {
+    /// Objects of this selection never use a shared-key map (too few or too
+    /// many fields, or a field missing from the schema that is omitted).
+    Ineligible,
+    /// Built by the first object that needs a fresh response map.
+    Lazy(OnceLock<Arc<[String]>>),
 }
 
 impl LazySharedKeys {
@@ -87,23 +90,24 @@ impl LazySharedKeys {
         let n = collected.len();
         let eligible = (2..=crate::map::INDEX_THRESHOLD).contains(&n)
             && collected.iter().all(|cf| cf.field_def.is_some());
-        Self {
-            eligible,
-            keys: OnceLock::new(),
+        if eligible {
+            Self::Lazy(OnceLock::new())
+        } else {
+            Self::Ineligible
         }
     }
 
     #[inline]
     pub(super) fn get_or_init(&self, collected: &[CollectedField<'_>]) -> Option<&Arc<[String]>> {
-        if !self.eligible {
-            return None;
+        match self {
+            Self::Ineligible => None,
+            Self::Lazy(keys) => Some(keys.get_or_init(|| {
+                collected
+                    .iter()
+                    .map(|cf| cf.response_name.to_owned())
+                    .collect()
+            })),
         }
-        Some(self.keys.get_or_init(|| {
-            collected
-                .iter()
-                .map(|cf| cf.response_name.to_owned())
-                .collect()
-        }))
     }
 }
 
@@ -427,10 +431,7 @@ pub(super) fn build_collected_field<'a>(
 
 /// Pre-coerce invariant field arguments once for a compiled selection set
 /// reused across multiple list elements.
-pub(super) fn precoerce_compiled_args<'a>(
-    ctx: &ExecCtx<'a>,
-    collected: &mut [CollectedField<'a>],
-) {
+pub(super) fn precoerce_compiled_args<'a>(ctx: &ExecCtx<'a>, collected: &mut [CollectedField<'a>]) {
     for cf in collected.iter_mut() {
         if cf.is_introspection {
             continue;

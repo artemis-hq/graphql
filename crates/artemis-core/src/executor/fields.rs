@@ -154,9 +154,7 @@ impl ObjectBuilder {
             Self::Keyed { keys, values } => {
                 Ok(Value::Object(OrderedMap::from_shared_keys(keys, values)))
             }
-            Self::Pairs(entries) => {
-                Ok(Value::Object(OrderedMap::from_unique_entries(entries)))
-            }
+            Self::Pairs(entries) => Ok(Value::Object(OrderedMap::from_unique_entries(entries))),
             Self::Bubbled => Err(NullBubble),
         }
     }

@@ -3,7 +3,6 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Wake, Waker};
 
@@ -64,43 +63,74 @@ pub(crate) struct JoinAll<F: Future + ?Sized> {
 /// instead of `O(N^2)`.
 const JOIN_INDEXED_THRESHOLD: usize = 16;
 
+/// Wake bookkeeping of one indexed [`JoinAll`]. Everything lives behind the one
+/// lock in [`WakeQueue`], so "is slot `i` queued" and "is `i` in `ready`" can
+/// never disagree.
 struct WakeQueueInner {
+    /// `queued[i]` iff `i` is in `ready`.
+    queued: Box<[bool]>,
+    /// Slots woken since the last [`WakeQueue::begin_pass`].
     ready: Vec<usize>,
-    parent: Option<Waker>,
+    /// Waker of the task that polled the [`JoinAll`] last.
+    parent: Waker,
 }
 
 struct WakeQueue {
-    queued: Box<[AtomicBool]>,
     inner: Mutex<WakeQueueInner>,
 }
 
 impl WakeQueue {
-    fn new(len: usize) -> Arc<Self> {
-        let queued = (0..len).map(|_| AtomicBool::new(false)).collect();
+    fn new(len: usize, parent: Waker) -> Arc<Self> {
         Arc::new(Self {
-            queued,
             inner: Mutex::new(WakeQueueInner {
+                queued: vec![false; len].into_boxed_slice(),
                 ready: Vec::new(),
-                parent: None,
+                parent,
             }),
         })
     }
 
+    fn lock(&self) -> std::sync::MutexGuard<'_, WakeQueueInner> {
+        self.inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Queue slot `index` once, waking the parent task only for the first slot
+    /// queued since the last [`Self::begin_pass`] (that wakeup already makes
+    /// the task drain the whole queue).
     fn push_and_wake(&self, index: usize) {
-        if self.queued[index].swap(true, Ordering::AcqRel) {
-            return;
-        }
         let parent = {
-            let mut inner = self
-                .inner
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let mut inner = self.lock();
+            if std::mem::replace(&mut inner.queued[index], true) {
+                return;
+            }
             inner.ready.push(index);
+            if inner.ready.len() > 1 {
+                return;
+            }
             inner.parent.clone()
         };
-        if let Some(waker) = parent {
-            waker.wake();
-        }
+        parent.wake();
+    }
+
+    /// Atomically register `waker` as the parent and move every queued slot
+    /// into the empty `batch`. Slots are un-queued here, before any of them is
+    /// polled, so a wake arriving during the pass queues its slot again and
+    /// wakes the parent for the next pass.
+    fn begin_pass(&self, waker: &Waker, batch: &mut Vec<usize>) {
+        debug_assert_eq!(batch.len(), 0, "a pass consumes its whole batch");
+        let displaced = {
+            let mut inner = self.lock();
+            std::mem::swap(batch, &mut inner.ready);
+            for &i in &*batch {
+                inner.queued[i] = false;
+            }
+            (!inner.parent.will_wake(waker))
+                .then(|| std::mem::replace(&mut inner.parent, waker.clone()))
+        };
+        // A waker's `Drop` is foreign code: run it after unlocking.
+        drop(displaced);
     }
 }
 
@@ -131,11 +161,14 @@ enum JoinAllState<F: Future + ?Sized> {
     },
     /// Indexed wake-queue polling phase for large staggered fan-outs
     /// (`remaining > JOIN_INDEXED_THRESHOLD` after 2 polls).
+    ///
+    /// Invariant: every unfinished slot is [`JoinSlot::Watched`], and
+    /// `remaining` counts them.
     PollingIndexed {
         slots: Vec<JoinSlot<F>>,
         remaining: usize,
         queue: Arc<WakeQueue>,
-        slot_wakers: Vec<Option<Waker>>,
+        /// Reused batch buffer; empty between polls.
         scratch: Vec<usize>,
     },
     /// Outputs have been extracted and returned from [`Future::poll`].
@@ -143,7 +176,14 @@ enum JoinAllState<F: Future + ?Sized> {
 }
 
 enum JoinSlot<F: Future + ?Sized> {
+    /// Unfinished child polled with the parent's waker ([`JoinAllState::Polling`]).
     Pending(Pin<Box<F>>),
+    /// Unfinished child polled with its own [`SlotWaker`]
+    /// ([`JoinAllState::PollingIndexed`]).
+    Watched {
+        fut: Pin<Box<F>>,
+        waker: Waker,
+    },
     Ready(F::Output),
 }
 
@@ -171,7 +211,9 @@ impl<F: Future + ?Sized> Iterator for JoinAllOutputs<F> {
     fn next(&mut self) -> Option<Self::Item> {
         self.slots.next().map(|slot| match slot {
             JoinSlot::Ready(v) => v,
-            JoinSlot::Pending(_) => unreachable!("all slots are Ready when JoinAll completes"),
+            JoinSlot::Pending(_) | JoinSlot::Watched { .. } => {
+                unreachable!("all slots are Ready when JoinAll completes")
+            }
         })
     }
 
@@ -266,7 +308,7 @@ impl<F: Future + ?Sized> JoinAll<F> {
     /// child in the poll that completes it (so per-child work, such as a
     /// field's `on_field_end`, happens when that child finishes, not when the
     /// last one does).
-    #[allow(clippy::too_many_lines)]
+    #[deny(clippy::wildcard_enum_match_arm)]
     pub(crate) fn poll_with(
         &mut self,
         cx: &mut Context<'_>,
@@ -275,143 +317,115 @@ impl<F: Future + ?Sized> JoinAll<F> {
         // Move `Polling*` out before polling children: if any child panics and
         // the unwind is caught, `self.state` is already `Done` and all sibling
         // child futures drop immediately during unwind.
-        let mut state = std::mem::replace(&mut self.state, JoinAllState::Done);
-        match &mut state {
+        let (slots, remaining) = match std::mem::replace(&mut self.state, JoinAllState::Done) {
             JoinAllState::Done => panic!("JoinAll polled after completion"),
+            // After 2 linear polls (which complete all 1-wave DataLoader
+            // batches with zero extra allocations), promote wide staggered
+            // fan-outs to per-slot wake tracking so subsequent staggered
+            // wakeups stay O(N) instead of O(N^2).
             JoinAllState::Polling {
                 slots,
-                remaining,
+                mut remaining,
+                polls,
+            } if polls >= 2 && remaining > JOIN_INDEXED_THRESHOLD => {
+                let queue = WakeQueue::new(slots.len(), cx.waker().clone());
+                let slots = slots
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, slot)| match slot {
+                        JoinSlot::Pending(mut fut) => {
+                            let waker = Waker::from(Arc::new(SlotWaker {
+                                queue: Arc::clone(&queue),
+                                index: i,
+                            }));
+                            match fut.as_mut().poll(&mut Context::from_waker(&waker)) {
+                                Poll::Ready(val) => {
+                                    on_ready(i, &val);
+                                    remaining -= 1;
+                                    JoinSlot::Ready(val)
+                                }
+                                Poll::Pending => JoinSlot::Watched { fut, waker },
+                            }
+                        }
+                        slot @ (JoinSlot::Watched { .. } | JoinSlot::Ready(_)) => slot,
+                    })
+                    .collect();
+                if remaining > 0 {
+                    self.state = JoinAllState::PollingIndexed {
+                        slots,
+                        remaining,
+                        queue,
+                        scratch: Vec::new(),
+                    };
+                    return Poll::Pending;
+                }
+                (slots, remaining)
+            }
+            JoinAllState::Polling {
+                mut slots,
+                mut remaining,
                 polls,
             } => {
-                if *remaining > 0 {
-                    // After 2 linear polls (which complete all 1-wave DataLoader
-                    // batches with zero extra allocations), promote wide
-                    // staggered fan-outs to per-slot wake tracking so subsequent
-                    // staggered wakeups stay O(N) instead of O(N^2).
-                    if *polls >= 2 && *remaining > JOIN_INDEXED_THRESHOLD {
-                        let queue = WakeQueue::new(slots.len());
-                        {
-                            let mut inner = queue
-                                .inner
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            inner.parent = Some(cx.waker().clone());
-                        }
-                        let mut slot_wakers: Vec<Option<Waker>> = vec![None; slots.len()];
-                        for (i, slot) in slots.iter_mut().enumerate() {
-                            if let JoinSlot::Pending(fut) = slot {
-                                let waker = Waker::from(Arc::new(SlotWaker {
-                                    queue: Arc::clone(&queue),
-                                    index: i,
-                                }));
-                                let mut slot_cx = Context::from_waker(&waker);
-                                if let Poll::Ready(val) = fut.as_mut().poll(&mut slot_cx) {
-                                    on_ready(i, &val);
-                                    *slot = JoinSlot::Ready(val);
-                                    *remaining -= 1;
-                                } else {
-                                    slot_wakers[i] = Some(waker);
-                                }
-                            }
-                        }
-                        if *remaining > 0 {
-                            let rem = *remaining;
-                            let JoinAllState::Polling { slots, .. } = state else {
-                                unreachable!()
-                            };
-                            self.state = JoinAllState::PollingIndexed {
-                                slots,
-                                remaining: rem,
-                                queue,
-                                slot_wakers,
-                                scratch: Vec::new(),
-                            };
-                            return Poll::Pending;
-                        }
-                    } else {
-                        *polls = polls.saturating_add(1);
-                        for (i, slot) in slots.iter_mut().enumerate() {
-                            if let JoinSlot::Pending(fut) = slot
-                                && let Poll::Ready(val) = fut.as_mut().poll(cx)
-                            {
-                                on_ready(i, &val);
-                                *slot = JoinSlot::Ready(val);
-                                *remaining -= 1;
-                            }
-                        }
+                for (i, slot) in slots.iter_mut().enumerate() {
+                    if let JoinSlot::Pending(fut) = slot
+                        && let Poll::Ready(val) = fut.as_mut().poll(cx)
+                    {
+                        on_ready(i, &val);
+                        *slot = JoinSlot::Ready(val);
+                        remaining -= 1;
                     }
                 }
-
-                if *remaining > 0 {
-                    self.state = state;
+                if remaining > 0 {
+                    self.state = JoinAllState::Polling {
+                        slots,
+                        remaining,
+                        polls: polls.saturating_add(1),
+                    };
                     return Poll::Pending;
                 }
+                (slots, remaining)
             }
             JoinAllState::PollingIndexed {
-                slots,
-                remaining,
+                mut slots,
+                mut remaining,
                 queue,
-                slot_wakers,
-                scratch,
+                mut scratch,
             } => {
-                loop {
+                // Exactly one pass per poll: a child that wakes itself while it
+                // is polled (`FuturesUnordered` yielding, a hand-written
+                // `wake_by_ref(); Pending`) is queued again and has woken the
+                // parent, so it runs on the next poll. Draining until `ready` stays empty would spin here
+                // forever without yielding to the executor.
+                queue.begin_pass(cx.waker(), &mut scratch);
+                for i in scratch.drain(..) {
+                    // A late or spurious wake may name a finished slot.
+                    if let JoinSlot::Watched { fut, waker } = &mut slots[i]
+                        && let Poll::Ready(val) = fut.as_mut().poll(&mut Context::from_waker(waker))
                     {
-                        let mut inner = queue
-                            .inner
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        match &mut inner.parent {
-                            Some(w) => w.clone_from(cx.waker()),
-                            None => inner.parent = Some(cx.waker().clone()),
-                        }
-                        std::mem::swap(scratch, &mut inner.ready);
-                    }
-                    if scratch.is_empty() {
-                        break;
-                    }
-                    for &i in scratch.iter() {
-                        queue.queued[i].swap(false, Ordering::AcqRel);
-                        if let JoinSlot::Pending(fut) = &mut slots[i]
-                            && let Some(waker) = slot_wakers[i].as_ref()
-                        {
-                            let mut slot_cx = Context::from_waker(waker);
-                            if let Poll::Ready(val) = fut.as_mut().poll(&mut slot_cx) {
-                                on_ready(i, &val);
-                                slots[i] = JoinSlot::Ready(val);
-                                slot_wakers[i] = None;
-                                *remaining -= 1;
-                            }
-                        }
-                    }
-                    scratch.clear();
-                    if *remaining == 0 {
-                        break;
+                        on_ready(i, &val);
+                        slots[i] = JoinSlot::Ready(val);
+                        remaining -= 1;
                     }
                 }
-
-                if *remaining > 0 {
-                    self.state = state;
+                if remaining > 0 {
+                    self.state = JoinAllState::PollingIndexed {
+                        slots,
+                        remaining,
+                        queue,
+                        scratch,
+                    };
                     return Poll::Pending;
                 }
+                (slots, remaining)
             }
-        }
+        };
 
-        // All slots are Ready: `self.state` is already `Done`; return a
+        // All slots are Ready and `self.state` is already `Done`: return a
         // zero-copy draining iterator over `slots`.
-        match state {
-            JoinAllState::Polling {
-                slots, remaining, ..
-            }
-            | JoinAllState::PollingIndexed {
-                slots, remaining, ..
-            } => {
-                debug_assert_eq!(remaining, 0);
-                Poll::Ready(JoinAllOutputs {
-                    slots: slots.into_iter(),
-                })
-            }
-            JoinAllState::Done => unreachable!("checked above"),
-        }
+        debug_assert_eq!(remaining, 0);
+        Poll::Ready(JoinAllOutputs {
+            slots: slots.into_iter(),
+        })
     }
 }
 
@@ -1364,5 +1378,221 @@ mod tests {
         assert_eq!(outputs.len(), 3);
         let collected: Vec<usize> = outputs.collect();
         assert_eq!(collected, vec![10, 20, 30]);
+    }
+
+    /// Child of an indexed [`JoinAll`]: counts polls, exposes its latest waker,
+    /// and optionally wakes itself on every poll.
+    struct Probe {
+        polls: Arc<AtomicUsize>,
+        waker: Arc<Mutex<Option<Waker>>>,
+        ready: Arc<AtomicBool>,
+        self_wake: bool,
+        _alive: DropFlag,
+    }
+
+    impl Future for Probe {
+        type Output = usize;
+
+        fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<usize> {
+            let n = self.polls.fetch_add(1, Ordering::SeqCst) + 1;
+            assert!(n < 1_000, "JoinAll spins inside a single poll");
+            *self.waker.lock().unwrap() = Some(cx.waker().clone());
+            if self.ready.load(Ordering::SeqCst) {
+                return Poll::Ready(n);
+            }
+            if self.self_wake {
+                cx.waker().wake_by_ref();
+            }
+            Poll::Pending
+        }
+    }
+
+    #[derive(Default, Clone)]
+    struct ProbeHandle {
+        polls: Arc<AtomicUsize>,
+        waker: Arc<Mutex<Option<Waker>>>,
+        ready: Arc<AtomicBool>,
+        dropped: Arc<AtomicBool>,
+    }
+
+    impl ProbeHandle {
+        fn child(&self, self_wake: bool) -> BoxFuture<'static, usize> {
+            Box::pin(Probe {
+                polls: Arc::clone(&self.polls),
+                waker: Arc::clone(&self.waker),
+                ready: Arc::clone(&self.ready),
+                self_wake,
+                _alive: DropFlag(Arc::clone(&self.dropped)),
+            })
+        }
+
+        fn polls(&self) -> usize {
+            self.polls.load(Ordering::SeqCst)
+        }
+
+        fn wake(&self) {
+            let waker = self.waker.lock().unwrap().clone();
+            waker.expect("child was polled").wake();
+        }
+    }
+
+    /// `JOIN_INDEXED_THRESHOLD + 4` probes polled until the join is indexed
+    /// (child 0 wakes itself on every poll when `self_wake`).
+    fn indexed_join(
+        self_wake: bool,
+        cx: &mut Context<'_>,
+    ) -> (
+        Vec<ProbeHandle>,
+        JoinAll<dyn Future<Output = usize> + Send + 'static>,
+    ) {
+        let handles: Vec<ProbeHandle> = (0..JOIN_INDEXED_THRESHOLD + 4)
+            .map(|_| ProbeHandle::default())
+            .collect();
+        let mut join = JoinAll::new(
+            handles
+                .iter()
+                .enumerate()
+                .map(|(i, h)| h.child(self_wake && i == 0))
+                .collect(),
+        );
+        for _ in 0..3 {
+            assert!(Pin::new(&mut join).poll(cx).is_pending());
+        }
+        assert!(matches!(join.state, JoinAllState::PollingIndexed { .. }));
+        (handles, join)
+    }
+
+    #[test]
+    fn indexed_join_all_polls_a_self_waking_child_once_per_poll() {
+        let wake = Arc::new(CountingWake::default());
+        let waker = Waker::from(Arc::clone(&wake));
+        let mut cx = Context::from_waker(&waker);
+        let (handles, mut join) = indexed_join(true, &mut cx);
+
+        for round in 1..=5 {
+            let before = wake.wakes.load(Ordering::SeqCst);
+            assert!(Pin::new(&mut join).poll(&mut cx).is_pending());
+            assert_eq!(handles[0].polls(), 3 + round, "one poll per pass");
+            assert_eq!(handles[1].polls(), 3, "quiet siblings are not polled");
+            assert_eq!(
+                wake.wakes.load(Ordering::SeqCst),
+                before + 1,
+                "a wake during the pass must reschedule the parent"
+            );
+        }
+    }
+
+    /// The same hazard end to end: a busy child must not starve the task that
+    /// would complete the join.
+    #[tokio::test]
+    async fn indexed_join_all_with_yielding_child_lets_other_tasks_run() {
+        let stop = Arc::new(AtomicBool::new(false));
+        let mut futs: Vec<BoxFuture<'static, ()>> = Vec::new();
+        for _ in 0..JOIN_INDEXED_THRESHOLD + 4 {
+            let stop = Arc::clone(&stop);
+            let mut polls = 0;
+            // Wakes itself directly; tokio's own `yield_now` defers its wake
+            // to the scheduler and so cannot expose a spin.
+            futs.push(Box::pin(std::future::poll_fn(move |cx| {
+                polls += 1;
+                assert!(polls < 1_000, "JoinAll starves other tasks");
+                if stop.load(Ordering::SeqCst) {
+                    return Poll::Ready(());
+                }
+                cx.waker().wake_by_ref();
+                Poll::Pending
+            })));
+        }
+        let stopper = tokio::spawn(async move {
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            stop.store(true, Ordering::SeqCst);
+        });
+        assert_eq!(JoinAll::new(futs).await.len(), JOIN_INDEXED_THRESHOLD + 4);
+        stopper.await.unwrap();
+    }
+
+    #[test]
+    fn indexed_join_all_tolerates_duplicate_late_and_cross_task_wakes() {
+        let first = Arc::new(CountingWake::default());
+        let first_waker = Waker::from(Arc::clone(&first));
+        let mut cx = Context::from_waker(&first_waker);
+        let (handles, mut join) = indexed_join(false, &mut cx);
+
+        // Duplicate and sibling wakes coalesce into one parent wake.
+        for h in [&handles[2], &handles[2], &handles[5]] {
+            h.wake();
+        }
+        assert_eq!(first.wakes.load(Ordering::SeqCst), 1);
+
+        // Another task polls the join: it drains the queue and becomes the
+        // parent; the old task is not woken again.
+        let second = Arc::new(CountingWake::default());
+        let second_waker = Waker::from(Arc::clone(&second));
+        let mut cx = Context::from_waker(&second_waker);
+        handles[2].ready.store(true, Ordering::SeqCst);
+        assert!(Pin::new(&mut join).poll(&mut cx).is_pending());
+        assert_eq!(handles[2].polls(), 4);
+        assert_eq!(handles[5].polls(), 4);
+
+        // Waking a finished child is harmless.
+        handles[2].wake();
+        assert_eq!(first.wakes.load(Ordering::SeqCst), 1);
+        assert_eq!(second.wakes.load(Ordering::SeqCst), 1);
+        assert!(Pin::new(&mut join).poll(&mut cx).is_pending());
+        assert_eq!(handles[2].polls(), 4, "a finished child is never re-polled");
+
+        for h in &handles {
+            h.ready.store(true, Ordering::SeqCst);
+        }
+        for h in handles.iter().rev() {
+            h.wake();
+        }
+        let Poll::Ready(outputs) = Pin::new(&mut join).poll(&mut cx) else {
+            panic!("every child is ready");
+        };
+        let polls: Vec<usize> = outputs.collect();
+        let expected: Vec<usize> = handles.iter().map(ProbeHandle::polls).collect();
+        assert_eq!(polls, expected, "outputs keep input order");
+
+        // Wakes after completion and after the join is gone are harmless.
+        drop(join);
+        for h in &handles {
+            h.wake();
+        }
+    }
+
+    #[test]
+    fn indexed_join_all_child_panic_drops_siblings_and_completes() {
+        let mut cx = Context::from_waker(Waker::noop());
+        let handles: Vec<ProbeHandle> = (0..JOIN_INDEXED_THRESHOLD + 4)
+            .map(|_| ProbeHandle::default())
+            .collect();
+        let bomb = Arc::new(Mutex::new(None::<Waker>));
+        let mut futs: Vec<BoxFuture<'static, usize>> =
+            handles.iter().map(|h| h.child(false)).collect();
+        let armed = Arc::clone(&bomb);
+        let mut polls = 0;
+        futs.push(Box::pin(std::future::poll_fn(move |cx| {
+            polls += 1;
+            *armed.lock().unwrap() = Some(cx.waker().clone());
+            assert!(polls <= 3, "boom in indexed child");
+            Poll::Pending
+        })));
+        let mut join = JoinAll::new(futs);
+        for _ in 0..3 {
+            assert!(Pin::new(&mut join).poll(&mut cx).is_pending());
+        }
+        let waker = bomb.lock().unwrap().clone().expect("bomb was polled");
+        waker.wake();
+        let res = catch_unwind(AssertUnwindSafe(|| {
+            Pin::new(&mut join).poll(&mut cx).is_pending()
+        }));
+        assert!(res.is_err(), "child panic must propagate");
+        assert!(matches!(join.state, JoinAllState::Done));
+        for h in &handles {
+            assert!(h.dropped.load(Ordering::SeqCst), "siblings drop on unwind");
+        }
     }
 }

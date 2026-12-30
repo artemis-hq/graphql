@@ -1126,10 +1126,7 @@ fn visit_type_def_directives<'a>(
 }
 
 #[deny(clippy::wildcard_enum_match_arm)]
-fn visit_type_ext_directives<'a>(
-    te: &'a ast::TypeExtension,
-    on_applied: &mut impl FnMut(&'a str),
-) {
+fn visit_type_ext_directives<'a>(te: &'a ast::TypeExtension, on_applied: &mut impl FnMut(&'a str)) {
     match te {
         ast::TypeExtension::Scalar(s) => visit_directives(&s.directives, on_applied),
         ast::TypeExtension::Object(o) => {

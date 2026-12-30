@@ -144,31 +144,32 @@ impl<'a> MergeValidator<'a> {
         parent_type: Option<&'a TypeDef>,
         ss: &'a ast::SelectionSet,
     ) -> bool {
-        let mut names: [&'a str; 32] = [""; 32];
-        let mut count = 0usize;
         let mut child_fields: [Option<(&'a str, &'a ast::SelectionSet)>; 32] = [None; 32];
-        let mut child_count = 0usize;
-
-        if !Self::collect_fast_distinct(
-            ss,
-            &mut names,
-            &mut count,
-            &mut child_fields,
-            &mut child_count,
-        ) {
+        if !Self::fields_are_distinct(ss, &mut child_fields) {
             return false;
         }
 
-        for item in child_fields.iter().take(child_count) {
-            if let Some((fname, sub)) = *item {
-                let next_parent = parent_type
-                    .and_then(|p| self.schema.get_type_field_def(p, fname))
-                    .and_then(|fd| self.schema.type_def(fd.ty.type_name()))
-                    .filter(|t| t.is_composite_type());
-                self.check_selection_set_recursive(next_parent, sub);
-            }
+        for (fname, sub) in child_fields.into_iter().map_while(|item| item) {
+            let next_parent = parent_type
+                .and_then(|p| self.schema.get_type_field_def(p, fname))
+                .and_then(|fd| self.schema.type_def(fd.ty.type_name()))
+                .filter(|t| t.is_composite_type());
+            self.check_selection_set_recursive(next_parent, sub);
         }
         true
+    }
+
+    /// Run [`Self::collect_fast_distinct`] over `ss`, filling a prefix of
+    /// `child_fields`. Not inlined, so the scratch `names` array does not stay
+    /// on the stack while [`Self::try_fast_distinct_fields`] recurses into
+    /// nested selection sets.
+    #[inline(never)]
+    fn fields_are_distinct(
+        ss: &'a ast::SelectionSet,
+        child_fields: &mut [Option<(&'a str, &'a ast::SelectionSet)>; 32],
+    ) -> bool {
+        let mut names: [&'a str; 32] = [""; 32];
+        Self::collect_fast_distinct(ss, &mut names, &mut 0, child_fields, &mut 0)
     }
 
     /// Flatten direct fields and untyped inline fragments (e.g. `... @defer { ... }`)

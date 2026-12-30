@@ -396,7 +396,8 @@ mod tests {
         }
 
         // Multi-byte UTF-8 right up to INLINE_CAP and across the heap threshold.
-        for sample in ["", "café", "日本語🚀", "ééééééééééé", "éééééééééééé"] {
+        for sample in ["", "café", "日本語🚀", "ééééééééééé", "éééééééééééé"]
+        {
             let cs = CompactStr::new(sample);
             assert_eq!(cs.as_str(), sample);
             assert_eq!(cs.as_bytes(), sample.as_bytes());

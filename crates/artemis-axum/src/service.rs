@@ -2778,25 +2778,16 @@ where
                 GraphQLFuture::ready(maybe_without_body(response, is_head))
             }
             Prepared::Post(post) => match post.stage {
-                Stage::ReadingBody(Delivery::Single(_)) => {
-                    GraphQLFuture::pending(Box::pin(run_post_single_service(
-                        Arc::clone(&self.config),
-                        post,
-                    )))
-                }
+                Stage::ReadingBody(Delivery::Single(_)) => GraphQLFuture::pending(Box::pin(
+                    run_post_single_service(Arc::clone(&self.config), post),
+                )),
                 #[cfg(feature = "sse")]
-                Stage::ReadingBody(Delivery::EventStream) => {
-                    GraphQLFuture::pending(Box::pin(run_post_sse_service(
-                        Arc::clone(&self.config),
-                        post,
-                    )))
-                }
-                Stage::ReadingBody(Delivery::Multipart) => {
-                    GraphQLFuture::pending(Box::pin(run_post_multipart_service(
-                        Arc::clone(&self.config),
-                        post,
-                    )))
-                }
+                Stage::ReadingBody(Delivery::EventStream) => GraphQLFuture::pending(Box::pin(
+                    run_post_sse_service(Arc::clone(&self.config), post),
+                )),
+                Stage::ReadingBody(Delivery::Multipart) => GraphQLFuture::pending(Box::pin(
+                    run_post_multipart_service(Arc::clone(&self.config), post),
+                )),
                 stage => unreachable!("PreparedPost must be in ReadingBody: {stage:?}"),
             },
             Prepared::Decoded {

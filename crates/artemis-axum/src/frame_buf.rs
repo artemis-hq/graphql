@@ -732,10 +732,7 @@ mod tests {
             )])),
             Vec::new(),
         );
-        let small = Response::new(
-            Some(Value::object([("n", Value::from(1))])),
-            Vec::new(),
-        );
+        let small = Response::new(Some(Value::object([("n", Value::from(1))])), Vec::new());
 
         let kept_big = fb.write_json_frame(
             ReservePolicy::StreamAmortized { frames_emitted: 2 },
@@ -780,10 +777,7 @@ mod tests {
         use artemis_server::Response;
 
         let mut fb = FrameBuf::new();
-        let small = Response::new(
-            Some(Value::object([("n", Value::from(1))])),
-            Vec::new(),
-        );
+        let small = Response::new(Some(Value::object([("n", Value::from(1))])), Vec::new());
         let huge = Response::new(
             Some(Value::object([(
                 "blob",

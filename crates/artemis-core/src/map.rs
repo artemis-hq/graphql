@@ -729,11 +729,12 @@ impl<K, V> OrderedMap<K, V> {
 
     /// Clone this map into a copy-on-write shared slice when it holds
     /// `1..=12` entries, applying `map_val` to each value (allocating a single
-    /// `Arc` slice with no intermediate `Vec`).
+    /// `Arc` slice with no intermediate `Vec`). Larger maps stay hashed, with
+    /// `map_val` applied to each value.
     ///
-    /// Maps already in `SharedSlice` / `Projected` form are cloned in O(1) via
-    /// `Arc::clone` when `skip_if_shared` is `true`, and empty maps return an
-    /// empty map.
+    /// A map that [is already shared](Self::is_shared_or_projected) is cloned
+    /// in O(1) *without* calling `map_val`, so `map_val` must only change how a
+    /// value is represented, never what it means.
     #[inline]
     pub fn clone_shared_with(&self, mut map_val: impl FnMut(&V) -> V) -> Self
     where
@@ -2709,7 +2710,8 @@ mod tests {
 
     #[test]
     fn keyed_values_accessors_mutations_and_sharing() {
-        let keys: Arc<[String]> = Arc::from(["id".to_owned(), "title".to_owned(), "score".to_owned()]);
+        let keys: Arc<[String]> =
+            Arc::from(["id".to_owned(), "title".to_owned(), "score".to_owned()]);
         let mut a = OrderedMap::from_shared_keys(Arc::clone(&keys), vec![1, 2, 3]);
         let b = OrderedMap::from_shared_keys(Arc::clone(&keys), vec![10, 20, 30]);
         assert!(matches!(a.repr, MapRepr::KeyedValues(_)));
