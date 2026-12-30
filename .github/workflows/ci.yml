@@ -176,6 +176,35 @@ jobs:
           path: ${{ runner.temp }}/graphql-tla-reports/*.json
           if-no-files-found: ignore
 
+  tla-specs:
+    name: TLA+ Specs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: scripts/tla/package-lock.json
+
+      - name: Install TLA+ model checker
+        run: npm ci --prefix scripts/tla
+
+      - name: Check TLA+ specs
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            node scripts/tla/check.mjs --changed "$PR_BASE_SHA"
+          else
+            node scripts/tla/check.mjs --canary
+          fi
+
   packaging:
     name: Workspace packaging & publish dry-run
     runs-on: ubuntu-latest
