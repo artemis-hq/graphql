@@ -12,4 +12,4 @@ stack for federation subgraphs. See the
 [instrumentation and limits](https://github.com/artemis-hq/graphql/blob/main/docs/limits.md),
 and [document cache](https://github.com/artemis-hq/graphql/blob/main/docs/document-cache.md).
 
-Artemis is at `0.2.0` (`0.x`): breaking API changes may still occur in minor releases.
+Artemis is at `0.3.0` (`0.x`): breaking API changes may still occur in minor releases.

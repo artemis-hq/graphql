@@ -8,8 +8,8 @@ you bring whichever SDK and exporter your service uses.
 
 ```toml
 [dependencies]
-artemis-server = "0.2.0"
-artemis-opentelemetry = "0.2.0"
+artemis-server = "0.3.0"
+artemis-opentelemetry = "0.3.0"
 opentelemetry = "0.33"
 opentelemetry_sdk = "0.33"
 # plus an exporter such as `opentelemetry-otlp`

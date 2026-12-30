@@ -26,12 +26,12 @@ automatically.
 
 ```toml
 [dependencies]
-artemis-server = "0.2.0"
-artemis-schema-first = "0.2.0"   # for #[derive(SimpleObject)]
-artemis-dataloader = "0.2.0"     # for entity_loader
+artemis-server = "0.3.0"
+artemis-schema-first = "0.3.0"   # for #[derive(SimpleObject)]
+artemis-dataloader = "0.3.0"     # for entity_loader
 
 [dev-dependencies]
-artemis-test = "0.2.0"
+artemis-test = "0.3.0"
 ```
 
 ## Entities

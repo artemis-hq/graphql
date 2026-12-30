@@ -584,10 +584,10 @@ runtime and `artemis-codegenerator` as a build dependency:
 
 ```toml
 [dependencies]
-artemis-server = "0.2.0"
+artemis-server = "0.3.0"
 
 [build-dependencies]
-artemis-codegenerator = "0.2.0"
+artemis-codegenerator = "0.3.0"
 ```
 
 It writes a struct per object type, an argument struct per field with

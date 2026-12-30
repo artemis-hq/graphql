@@ -11,4 +11,4 @@ stack for federation subgraphs. See the
 and the
 [subscriptions guide](https://github.com/artemis-hq/graphql/blob/main/docs/subscriptions.md).
 
-Artemis is at `0.2.0` (`0.x`): breaking API changes may still occur in minor releases.
+Artemis is at `0.3.0` (`0.x`): breaking API changes may still occur in minor releases.

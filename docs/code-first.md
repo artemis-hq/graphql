@@ -15,8 +15,8 @@ Because both paradigms target `ServerBuilder`, you can also mix them in one
 
 ```toml
 [dependencies]
-artemis-code-first = "0.2.0"
-artemis-server = "0.2.0"
+artemis-code-first = "0.3.0"
+artemis-server = "0.3.0"
 ```
 
 ## Defining types and resolvers

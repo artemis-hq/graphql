@@ -7,8 +7,8 @@
 
 ```toml
 [dependencies]
-artemis-server = "0.2.0"
-artemis-axum = "0.2.0"          # add features = ["ws"] for WebSocket, ["graphiql"] for GraphiQL
+artemis-server = "0.3.0"
+artemis-axum = "0.3.0"          # add features = ["ws"] for WebSocket, ["graphiql"] for GraphiQL
 axum = { version = "0.8", default-features = false, features = ["http1", "tokio"] }
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net"] }
 ```
