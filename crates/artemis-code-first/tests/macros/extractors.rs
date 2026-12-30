@@ -200,3 +200,246 @@ fn code_first_extractors_in_subscriptions_and_entities() {
         r#"{"_entities":[{"id":"p-UK"}]}"#
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn code_first_from_request_ctx_without_bridge_macro_and_custom_opt() {
+    use artemis_code_first::{FromRequestCtx, RequestCtx, impl_from_request_ctx};
+    use artemis_server::{FieldError, codes};
+
+    struct RawToken(&'static str);
+
+    #[derive(Debug)]
+    struct InvalidToken;
+
+    impl std::fmt::Display for InvalidToken {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("invalid token")
+        }
+    }
+
+    impl std::error::Error for InvalidToken {}
+
+    /// Unified extractor implementing only `FromRequestCtx` (no bridge macro).
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ReqAuth(String);
+
+    impl FromRequestCtx for ReqAuth {
+        fn from_request_ctx(ctx: &impl RequestCtx) -> Result<Self, Error> {
+            Self::from_request_ctx_opt(ctx)?
+                .ok_or_else(|| Error::new("auth required").with_code(codes::UNAUTHENTICATED))
+        }
+
+        fn from_request_ctx_opt(ctx: &impl RequestCtx) -> Result<Option<Self>, Error> {
+            let Some(tok) = ctx.data_opt::<RawToken>() else {
+                return Ok(None);
+            };
+            let Some(user) = tok.0.strip_prefix("ok:") else {
+                return Err(InvalidToken.into());
+            };
+            Ok(Some(Self(user.to_owned())))
+        }
+    }
+
+    /// Bridged type confirming `impl_from_request_ctx!` re-export works in
+    /// `artemis-code-first` without ambiguity.
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ReqLabel(&'static str);
+
+    impl FromRequestCtx for ReqLabel {
+        fn from_request_ctx(ctx: &impl RequestCtx) -> Result<Self, Error> {
+            Ok(Self(ctx.data::<Market>()?.0))
+        }
+    }
+    impl_from_request_ctx!(ReqLabel);
+
+    #[derive(SimpleObject, Clone)]
+    #[graphql(complex, key = "id")]
+    struct Item {
+        id: Id,
+    }
+
+    #[object(complex)]
+    impl Item {
+        fn tag(&self, #[extract] auth: ReqAuth, #[extract] label: ReqLabel) -> String {
+            format!("{}:{}:{}", self.id.as_str(), auth.0, label.0)
+        }
+
+        async fn opt_tag(&self, #[extract] auth: Option<ReqAuth>) -> String {
+            tokio::task::yield_now().await;
+            format!(
+                "{}:{}",
+                self.id.as_str(),
+                auth.map_or("anon".to_owned(), |a| a.0)
+            )
+        }
+
+        #[entity]
+        async fn resolve_item(
+            id: Id,
+            #[extract] auth: Option<ReqAuth>,
+            #[extract] label: ReqLabel,
+        ) -> Item {
+            tokio::task::yield_now().await;
+            let who = auth.map_or("anon".to_owned(), |a| a.0);
+            Item {
+                id: Id::from(format!("{}:{who}:{}", id.as_str(), label.0)),
+            }
+        }
+    }
+
+    #[derive(SimpleObject, Clone)]
+    #[graphql(complex, key = "id")]
+    struct BatchItem {
+        id: Id,
+    }
+
+    #[object(complex)]
+    impl BatchItem {
+        #[entity(batch)]
+        async fn resolve_batch(
+            #[field("id")] ids: Vec<Id>,
+            #[extract] auth: Option<ReqAuth>,
+            #[extract] label: ReqLabel,
+        ) -> Vec<BatchItem> {
+            tokio::task::yield_now().await;
+            let who = auth.map_or("anon".to_owned(), |a| a.0);
+            ids.into_iter()
+                .map(|id| BatchItem {
+                    id: Id::from(format!("{}:{who}:{}", id.as_str(), label.0)),
+                })
+                .collect()
+        }
+    }
+
+    struct Q;
+
+    #[object]
+    impl Q {
+        fn item(id: Id) -> Item {
+            Item { id }
+        }
+
+        async fn who(#[extract] auth: ReqAuth) -> String {
+            tokio::task::yield_now().await;
+            auth.0
+        }
+
+        async fn maybe_who(#[extract] auth: Option<ReqAuth>) -> Option<String> {
+            tokio::task::yield_now().await;
+            auth.map(|a| a.0)
+        }
+    }
+
+    struct Sub;
+
+    #[object(subscription)]
+    impl Sub {
+        fn auth_ticks(
+            #[extract] auth: ReqAuth,
+            #[extract] label: ReqLabel,
+        ) -> impl Stream<Item = String> + Send + 'static {
+            iter([format!("{}:{}", auth.0, label.0)])
+        }
+    }
+
+    let schema = Schema::builder()
+        .federation(FederationVersion::V2_7)
+        .query(Q)
+        .subscription(Sub)
+        .register_type::<BatchItem>()
+        .build();
+    let server = Server::builder()
+        .map_error(|e: &InvalidToken| {
+            FieldError::new(e.to_string())
+                .with_extension("code", Value::from(codes::UNAUTHENTICATED))
+        })
+        .register(schema)
+        .build()
+        .expect("server");
+
+    let mut vars = OrderedMap::new();
+    vars.insert(
+        "reps".to_owned(),
+        Value::List(vec![
+            Value::object([
+                ("__typename", Value::from("Item")),
+                ("id", Value::from("i1")),
+            ]),
+            Value::object([
+                ("__typename", Value::from("BatchItem")),
+                ("id", Value::from("b1")),
+            ]),
+        ]),
+    );
+    let q = r#"query($reps: [_Any!]!) {
+        who
+        maybeWho
+        item(id: "x") { tag optTag }
+        _entities(representations: $reps) {
+            ... on Item { id }
+            ... on BatchItem { id }
+        }
+    }"#;
+
+    let ok = block_on(
+        server.execute(
+            Request::new(q)
+                .variables(vars.clone())
+                .data(Market("US"))
+                .data(RawToken("ok:ada")),
+        ),
+    );
+    assert!(ok.errors.is_empty(), "{:?}", ok.errors);
+    assert_eq!(
+        ok.data.unwrap().to_json_string(),
+        r#"{"who":"ada","maybeWho":"ada","item":{"tag":"x:ada:US","optTag":"x:ada"},"_entities":[{"id":"i1:ada:US"},{"id":"b1:ada:US"}]}"#
+    );
+
+    // Malformed token propagates custom from_request_ctx_opt error across
+    // query, complex field, single entity, and batch entity.
+    let bad = block_on(
+        server.execute(
+            Request::new(
+                r#"query($reps: [_Any!]!) {
+                    maybeWho
+                    item(id: "x") { optTag }
+                    _entities(representations: $reps) {
+                        ... on Item { id }
+                        ... on BatchItem { id }
+                    }
+                }"#,
+            )
+            .variables(vars)
+            .data(Market("US"))
+            .data(RawToken("nope")),
+        ),
+    );
+    assert_eq!(bad.errors.len(), 4, "{:?}", bad.errors);
+    for err in &bad.errors {
+        assert_eq!(err.message, "invalid token");
+        assert_eq!(
+            err.extensions.get("code"),
+            Some(&Value::from(codes::UNAUTHENTICATED))
+        );
+    }
+
+    // Subscription
+    let events: Vec<String> = block_on(async {
+        let mut sub = server
+            .subscribe(
+                Request::new("subscription { authTicks }")
+                    .data(Market("DE"))
+                    .data(RawToken("ok:lin")),
+            )
+            .await
+            .expect("subscribe");
+        let mut out = Vec::new();
+        while let Some(r) = sub.next().await {
+            assert!(r.errors.is_empty(), "{:?}", r.errors);
+            out.push(r.data.unwrap().to_json_string());
+        }
+        out
+    });
+    assert_eq!(events, [r#"{"authTicks":"lin:DE"}"#]);
+}

@@ -181,7 +181,9 @@ pub use builder::{
     ServerBuilder,
 };
 pub use composite::CompositeDispatcher;
-pub use context::{ContextData, Ctx, EntityCtx, FromCtx, FromEntityCtx, LoaderContext};
+pub use context::{
+    ContextData, Ctx, EntityCtx, FromCtx, FromEntityCtx, FromRequestCtx, LoaderContext, RequestCtx,
+};
 pub use diagnostics::{BuildError, Diagnostic, DiagnosticCode};
 pub use directive::{DirectiveSite, DirectiveTarget, DirectiveWiring};
 pub use entity::AsyncEntityResolver;
@@ -226,8 +228,8 @@ pub mod __private {
     use std::sync::Arc;
 
     use crate::{
-        AsFieldValue, Ctx, Error, FromValue, IntoValue, ObjectField, TakeFieldValue, TypedObject,
-        Value,
+        AsFieldValue, Ctx, EntityCtx, Error, FromCtx, FromEntityCtx, FromRequestCtx, FromValue,
+        IntoValue, ObjectField, TakeFieldValue, TypedObject, Value,
     };
 
     // --- Borrowed field dispatch (`AsFieldValue` -> `IntoValue + Clone`) ---
@@ -424,6 +426,73 @@ pub mod __private {
         #[inline]
         fn __artemis_parent_owned(&self, ctx: &Ctx<'_>) -> Result<T, Error> {
             T::from_value(ctx.parent_value())
+        }
+    }
+
+    // --- #[extract] dispatch (`FromCtx` / `FromEntityCtx` -> `FromRequestCtx`) ---
+
+    pub struct Extract2<T>(PhantomData<fn() -> T>);
+    pub struct Extract1<T>(Extract2<T>);
+
+    impl<T> Extract1<T> {
+        #[inline]
+        pub const fn new() -> Self {
+            Self(Extract2(PhantomData))
+        }
+    }
+
+    impl<T> Default for Extract1<T> {
+        #[inline]
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl<T> Deref for Extract1<T> {
+        type Target = Extract2<T>;
+        #[inline]
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    pub trait ExtractCtxTier1<T> {
+        fn __artemis_extract_ctx(&self, ctx: &Ctx<'_>) -> Result<T, Error>;
+    }
+    impl<T: FromCtx> ExtractCtxTier1<T> for Extract1<T> {
+        #[inline]
+        fn __artemis_extract_ctx(&self, ctx: &Ctx<'_>) -> Result<T, Error> {
+            T::from_ctx(ctx)
+        }
+    }
+
+    pub trait ExtractCtxTier2<T> {
+        fn __artemis_extract_ctx(&self, ctx: &Ctx<'_>) -> Result<T, Error>;
+    }
+    impl<T: FromRequestCtx> ExtractCtxTier2<T> for Extract2<T> {
+        #[inline]
+        fn __artemis_extract_ctx(&self, ctx: &Ctx<'_>) -> Result<T, Error> {
+            T::from_request_ctx(ctx)
+        }
+    }
+
+    pub trait ExtractEntityCtxTier1<T> {
+        fn __artemis_extract_entity_ctx(&self, ctx: &EntityCtx<'_>) -> Result<T, Error>;
+    }
+    impl<T: FromEntityCtx> ExtractEntityCtxTier1<T> for Extract1<T> {
+        #[inline]
+        fn __artemis_extract_entity_ctx(&self, ctx: &EntityCtx<'_>) -> Result<T, Error> {
+            T::from_entity_ctx(ctx)
+        }
+    }
+
+    pub trait ExtractEntityCtxTier2<T> {
+        fn __artemis_extract_entity_ctx(&self, ctx: &EntityCtx<'_>) -> Result<T, Error>;
+    }
+    impl<T: FromRequestCtx> ExtractEntityCtxTier2<T> for Extract2<T> {
+        #[inline]
+        fn __artemis_extract_entity_ctx(&self, ctx: &EntityCtx<'_>) -> Result<T, Error> {
+            T::from_request_ctx(ctx)
         }
     }
 

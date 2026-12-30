@@ -1088,3 +1088,484 @@ fn app_data_many_small_wrapped_arc_without_direct() {
         r#"{"svc":"small-many"}"#
     );
 }
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn request_ctx_generic_helper_works_for_ctx_and_entity_ctx() {
+    use std::collections::HashMap;
+    use std::future::Future;
+    use std::time::Duration;
+
+    use artemis_dataloader::BatchLoader;
+    use artemis_server::{
+        CacheControlScope, CacheHint, Error, FromRequestCtx, LocalContext, RequestCtx,
+        impl_from_request_ctx,
+    };
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct AppBadge(&'static str);
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct ReqTenant(String);
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct LocalFlag(&'static str);
+
+    #[derive(Clone)]
+    struct TagLoader {
+        prefix: &'static str,
+    }
+
+    impl BatchLoader for TagLoader {
+        type Key = String;
+        type Value = String;
+        type Error = std::convert::Infallible;
+
+        fn load_batch(
+            &self,
+            keys: &[String],
+        ) -> impl Future<Output = Result<HashMap<String, String>, Self::Error>> + Send {
+            let prefix = self.prefix;
+            let map = keys
+                .iter()
+                .map(|k| (k.clone(), format!("{prefix}:{k}")))
+                .collect();
+            std::future::ready(Ok(map))
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct SummaryExt {
+        tenant: String,
+    }
+
+    impl FromRequestCtx for SummaryExt {
+        fn from_request_ctx(ctx: &impl RequestCtx) -> Result<Self, Error> {
+            Ok(Self {
+                tenant: ctx.data::<ReqTenant>()?.0.clone(),
+            })
+        }
+    }
+
+    impl_from_request_ctx!(SummaryExt);
+
+    fn inspect_shared(
+        ctx: &impl RequestCtx,
+        key: &str,
+        expect_timeout: bool,
+        want_field: &str,
+    ) -> Result<
+        (
+            String,
+            artemis_dataloader::DataLoader<TagLoader>,
+            artemis_dataloader::DataLoader<TagLoader>,
+        ),
+        Error,
+    > {
+        let badge = ctx.data::<AppBadge>()?.0;
+        assert_eq!(ctx.data_opt::<AppBadge>().map(|b| b.0), Some(badge));
+        assert_eq!(ctx.data_arc::<AppBadge>()?.0, badge);
+        assert_eq!(ctx.data_arc_opt::<AppBadge>().map(|b| b.0), Some(badge));
+
+        let tenant = ctx.data::<ReqTenant>()?.0.clone();
+        assert_eq!(
+            ctx.data_opt::<ReqTenant>().map(|t| t.0.as_str()),
+            Some(tenant.as_str())
+        );
+        assert_eq!(ctx.data_arc::<ReqTenant>()?.0, tenant);
+        assert_eq!(
+            ctx.data_arc_opt::<ReqTenant>().map(|t| t.0.clone()),
+            Some(tenant.clone())
+        );
+
+        let missing: Result<&u128, Error> = ctx.data::<u128>();
+        assert!(missing.is_err());
+
+        let owned = ctx.context_data();
+        assert_eq!(owned.data::<ReqTenant>()?.0, tenant);
+
+        let flag = ctx.local::<LocalFlag>()?.0;
+        assert_eq!(ctx.local_opt::<LocalFlag>().map(|f| f.0), Some(flag));
+        assert_eq!(ctx.local_arc::<LocalFlag>()?.0, flag);
+        assert_eq!(
+            ctx.local_context().get::<LocalFlag>().map(|f| f.0),
+            Some(flag)
+        );
+
+        assert!(ctx.schema().type_def("Item").is_some());
+        let trace = ctx
+            .request_extensions()
+            .and_then(|e| e.get("trace"))
+            .and_then(Value::as_str)
+            .unwrap_or("-");
+        assert!(ctx.selection_set().contains(want_field) || want_field.is_empty());
+
+        if expect_timeout {
+            assert!(ctx.cancellation().is_some());
+            assert!(ctx.deadline().is_some());
+            assert!(ctx.remaining_timeout().is_some());
+            assert!(!ctx.is_cancelled());
+        } else {
+            assert!(ctx.cancellation().is_none());
+            assert!(ctx.deadline().is_none());
+            assert!(ctx.remaining_timeout().is_none());
+            assert!(!ctx.is_cancelled());
+        }
+
+        ctx.set_response_header("x-shared", key.to_owned());
+        ctx.append_response_header("x-append", key.to_owned());
+        ctx.response_headers().append("x-handle", key.to_owned());
+        ctx.set_cache_hint(CacheHint {
+            max_age: Some(60),
+            scope: Some(CacheControlScope::Public),
+        });
+
+        let extracted: SummaryExt = ctx.extract()?;
+        assert_eq!(extracted.tenant, tenant);
+        let extracted_opt: Option<SummaryExt> = ctx.extract_opt()?;
+        assert_eq!(extracted_opt.as_ref(), Some(&extracted));
+        let owned_via_extract: ContextData = ctx.extract()?;
+        assert_eq!(owned_via_extract.data::<AppBadge>()?.0, badge);
+        let local_via_extract: LocalContext = ctx.extract()?;
+        assert_eq!(
+            local_via_extract.get::<LocalFlag>().map(|f| f.0),
+            Some(flag)
+        );
+
+        let typed_loader = ctx.loader::<TagLoader>()?;
+        let named_loader = ctx.loader_named::<TagLoader>("alt")?;
+        Ok((
+            format!("{badge}:{tenant}:{flag}:{trace}"),
+            typed_loader,
+            named_loader,
+        ))
+    }
+
+    let make_server = |timeout: Option<Duration>| {
+        Server::builder()
+            .sdl(
+                r#"
+                extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+                type Query { check: String! }
+                type Item @key(fields: "id") { id: ID! info: String! }
+                "#,
+            )
+            .app_data(AppBadge("app"))
+            .timeout(timeout)
+            .loader(TagLoader { prefix: "typed" })
+            .loader_factory_named("alt", || {
+                artemis_dataloader::DataLoader::new(TagLoader { prefix: "named" })
+            })
+            .query("check", move |ctx| {
+                // Verify inherent `Ctx::data` lifetime is NOT shadowed when
+                // `RequestCtx` is in scope.
+                let borrowed_badge: &str = ctx.data::<AppBadge>()?.0;
+                assert_eq!(borrowed_badge, "app");
+
+                let (summary, typed, named) =
+                    inspect_shared(&ctx, "q", timeout.is_some(), "")?;
+                Ok(async move {
+                    let a = typed.load("1".to_owned()).await?.unwrap_or_default();
+                    let b = named.load("1".to_owned()).await?.unwrap_or_default();
+                    Ok(format!("{summary}:{a}:{b}"))
+                })
+            })
+            .entity("Item", move |ctx, rep| {
+                let id = rep
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                let (summary, typed, named) =
+                    inspect_shared(&ctx, "e", timeout.is_some(), "info")?;
+                Ok(async move {
+                    let a = typed.load(id.clone()).await?.unwrap_or_default();
+                    let b = named.load(id.clone()).await?.unwrap_or_default();
+                    Ok(Value::object([
+                        ("id", Value::from(id)),
+                        ("info", Value::from(format!("{summary}:{a}:{b}"))),
+                    ]))
+                })
+            })
+            .build()
+            .expect("server builds")
+    };
+
+    let make_req = || {
+        let mut exts = OrderedMap::new();
+        exts.insert("trace".to_owned(), Value::from("t7"));
+        Request::new(
+            r#"{ check _entities(representations: [{ __typename: "Item", id: "9" }]) { ... on Item { info } } }"#,
+        )
+        .data(ReqTenant("acme".into()))
+        .local(LocalFlag("eu"))
+        .extensions(exts)
+    };
+
+    // Without timeout
+    let no_timeout_resp = run(&make_server(None), make_req());
+    assert!(
+        no_timeout_resp.errors.is_empty(),
+        "{:?}",
+        no_timeout_resp.errors
+    );
+    assert_eq!(
+        no_timeout_resp.data.unwrap().to_json_string(),
+        r#"{"check":"app:acme:eu:t7:typed:1:named:1","_entities":[{"info":"app:acme:eu:t7:typed:9:named:9"}]}"#
+    );
+    assert!(!no_timeout_resp.headers.is_empty());
+
+    // With timeout (cancellation, deadline, remaining_timeout populated)
+    let timeout_resp = run(&make_server(Some(Duration::from_secs(5))), make_req());
+    assert!(timeout_resp.errors.is_empty(), "{:?}", timeout_resp.errors);
+    assert_eq!(
+        timeout_resp.data.unwrap().to_json_string(),
+        r#"{"check":"app:acme:eu:t7:typed:1:named:1","_entities":[{"info":"app:acme:eu:t7:typed:9:named:9"}]}"#
+    );
+    let headers: Vec<(&str, &str)> = timeout_resp
+        .headers
+        .iter()
+        .map(|h| (h.name.as_ref(), h.value.as_ref()))
+        .collect();
+    assert!(headers.contains(&("x-append", "q")));
+    assert!(headers.contains(&("x-append", "e")));
+    assert!(headers.contains(&("x-handle", "q")));
+    assert!(headers.contains(&("x-handle", "e")));
+    assert!(headers.iter().any(|(k, _)| *k == "x-shared"));
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn from_request_ctx_and_bridge_macro() {
+    use artemis_server::{
+        EntityCtx, Error, FieldError, FromCtx, FromEntityCtx, FromRequestCtx, LocalContext,
+        RequestCtx, impl_from_request_ctx,
+    };
+
+    struct Token(String);
+
+    #[derive(Debug)]
+    struct BadToken;
+
+    impl std::fmt::Display for BadToken {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str("bad token")
+        }
+    }
+
+    impl std::error::Error for BadToken {}
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct SimpleReq(String);
+
+    impl FromRequestCtx for SimpleReq {
+        fn from_request_ctx(ctx: &impl RequestCtx) -> Result<Self, Error> {
+            Ok(Self(ctx.data::<Token>()?.0.clone()))
+        }
+    }
+    impl_from_request_ctx!(SimpleReq);
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct MultiA(&'static str);
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct MultiB(&'static str);
+
+    impl FromRequestCtx for MultiA {
+        fn from_request_ctx(ctx: &impl RequestCtx) -> Result<Self, Error> {
+            Ok(Self(ctx.data::<Locale>()?.0))
+        }
+    }
+    impl FromRequestCtx for MultiB {
+        fn from_request_ctx(ctx: &impl RequestCtx) -> Result<Self, Error> {
+            Ok(Self(ctx.data::<Locale>()?.0))
+        }
+    }
+    impl_from_request_ctx!(MultiA, MultiB,);
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct GenericReq<T>(T);
+
+    impl<T: Clone + Send + Sync + 'static> FromRequestCtx for GenericReq<T> {
+        fn from_request_ctx(ctx: &impl RequestCtx) -> Result<Self, Error> {
+            Ok(Self(ctx.data::<T>()?.clone()))
+        }
+    }
+    impl_from_request_ctx!(for [T: Clone + Send + Sync + 'static] GenericReq<T>);
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct WhereReq<T>(T);
+
+    impl<T> FromRequestCtx for WhereReq<T>
+    where
+        T: Clone + Send + Sync + 'static,
+    {
+        fn from_request_ctx(ctx: &impl RequestCtx) -> Result<Self, Error> {
+            Ok(Self(ctx.data::<T>()?.clone()))
+        }
+    }
+    impl_from_request_ctx!(for [T] WhereReq<T> where T: Clone + Send + Sync + 'static);
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct StrictToken(String);
+
+    impl FromRequestCtx for StrictToken {
+        fn from_request_ctx(ctx: &impl RequestCtx) -> Result<Self, Error> {
+            Self::from_request_ctx_opt(ctx)?
+                .ok_or_else(|| Error::new("token required").with_code(codes::UNAUTHENTICATED))
+        }
+
+        fn from_request_ctx_opt(ctx: &impl RequestCtx) -> Result<Option<Self>, Error> {
+            let Some(tok) = ctx.data_opt::<Token>() else {
+                return Ok(None);
+            };
+            let Some(user) = tok.0.strip_prefix("ok:") else {
+                return Err(BadToken.into());
+            };
+            Ok(Some(Self(user.to_owned())))
+        }
+    }
+    impl_from_request_ctx!(StrictToken);
+
+    // Backwards compatibility: standalone FromCtx / FromEntityCtx extractors
+    // continue to work alongside FromRequestCtx.
+    struct LegacyOnly(&'static str);
+    impl FromCtx for LegacyOnly {
+        fn from_ctx(ctx: &Ctx<'_>) -> Result<Self, Error> {
+            Ok(Self(ctx.data::<Locale>()?.0))
+        }
+    }
+    struct LegacyEntityOnly(&'static str);
+    impl FromEntityCtx for LegacyEntityOnly {
+        fn from_entity_ctx(ctx: &EntityCtx<'_>) -> Result<Self, Error> {
+            Ok(Self(ctx.data::<Locale>()?.0))
+        }
+    }
+
+    let server = Server::builder()
+        .sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            type Query {
+                all: String!
+                optStrict: String
+                reqStrict: String
+            }
+            type Item @key(fields: "id") {
+                id: ID!
+                info: String!
+            }
+            "#,
+        )
+        .app_data(Locale("us"))
+        .map_error(|e: &BadToken| {
+            FieldError::new(e.to_string())
+                .with_extension("code", Value::from(codes::UNAUTHENTICATED))
+        })
+        .query("all", |ctx| {
+            let simple: SimpleReq = ctx.extract()?;
+            let multi_a: MultiA = ctx.extract()?;
+            let multi_b: MultiB = ctx.extract()?;
+            let generic: GenericReq<u32> = ctx.extract()?;
+            let where_req: WhereReq<u32> = ctx.extract()?;
+            let leg: LegacyOnly = ctx.extract()?;
+            let lc: LocalContext = ctx.extract()?;
+            let cd: ContextData = ctx.extract()?;
+            assert_eq!(cd.data::<Locale>()?.0, leg.0);
+            assert!(lc.get::<u32>().is_none());
+            Ok(format!(
+                "{}:{}:{}:{}:{}",
+                simple.0, multi_a.0, multi_b.0, generic.0, where_req.0
+            ))
+        })
+        .query("optStrict", |ctx| {
+            let via_option: Option<StrictToken> = ctx.extract()?;
+            let via_method: Option<StrictToken> = ctx.extract_opt()?;
+            let via_trait: Option<StrictToken> = RequestCtx::extract(&ctx)?;
+            let via_trait_opt: Option<StrictToken> = RequestCtx::extract_opt(&ctx)?;
+            assert_eq!(via_option, via_method);
+            assert_eq!(via_option, via_trait);
+            assert_eq!(via_option, via_trait_opt);
+            Ok(via_option.map(|t| t.0))
+        })
+        .query("reqStrict", |ctx| {
+            let t: StrictToken = ctx.extract()?;
+            Ok(t.0)
+        })
+        .entity("Item", |ctx, rep| {
+            let id = rep
+                .get("id")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned();
+            let a: MultiA = ctx.extract()?;
+            let b: MultiB = ctx.extract()?;
+            let g: GenericReq<u32> = ctx.extract()?;
+            let w: WhereReq<u32> = ctx.extract()?;
+            let leg: LegacyEntityOnly = ctx.extract()?;
+            let opt: Option<StrictToken> = ctx.extract()?;
+            let opt2: Option<StrictToken> = ctx.extract_opt()?;
+            let trait_opt: Option<StrictToken> = RequestCtx::extract_opt(&ctx)?;
+            assert_eq!(opt, opt2);
+            assert_eq!(opt, trait_opt);
+            let lc: LocalContext = ctx.extract()?;
+            assert!(lc.get::<u32>().is_none());
+            let who = opt.as_ref().map_or("anon", |t| t.0.as_str());
+            Ok(Value::object([
+                ("id", Value::from(id)),
+                (
+                    "info",
+                    Value::from(format!("{}:{}:{}:{}:{}:{who}", a.0, b.0, g.0, w.0, leg.0)),
+                ),
+            ]))
+        })
+        .build()
+        .expect("server builds");
+
+    // Valid token
+    let ok = run(
+        &server,
+        Request::new(
+            r#"{ all optStrict reqStrict _entities(representations: [{ __typename: "Item", id: "1" }]) { ... on Item { info } } }"#,
+        )
+        .data(Token("ok:ada".into()))
+        .data(7_u32),
+    );
+    assert!(ok.errors.is_empty(), "{:?}", ok.errors);
+    assert_eq!(
+        ok.data.unwrap().to_json_string(),
+        r#"{"all":"ok:ada:us:us:7:7","optStrict":"ada","reqStrict":"ada","_entities":[{"info":"us:us:7:7:us:ada"}]}"#
+    );
+
+    // Absent token: optStrict is null, entity sees anon, reqStrict fails.
+    let absent = run(
+        &server,
+        Request::new(
+            r#"{ optStrict reqStrict _entities(representations: [{ __typename: "Item", id: "1" }]) { ... on Item { info } } }"#,
+        )
+        .data(7_u32),
+    );
+    assert_eq!(absent.errors.len(), 1);
+    assert_eq!(absent.errors[0].message, "token required");
+    assert_eq!(
+        absent.data.unwrap().to_json_string(),
+        r#"{"optStrict":null,"reqStrict":null,"_entities":[{"info":"us:us:7:7:us:anon"}]}"#
+    );
+
+    // Malformed token: custom from_request_ctx_opt error propagates everywhere!
+    let bad = run(
+        &server,
+        Request::new(
+            r#"{ optStrict reqStrict _entities(representations: [{ __typename: "Item", id: "1" }]) { ... on Item { info } } }"#,
+        )
+        .data(Token("garbage".into()))
+        .data(7_u32),
+    );
+    assert_eq!(bad.errors.len(), 3, "{:?}", bad.errors);
+    for err in &bad.errors {
+        assert_eq!(err.message, "bad token");
+        assert_eq!(
+            err.extensions.get("code"),
+            Some(&Value::from(codes::UNAUTHENTICATED))
+        );
+    }
+}
