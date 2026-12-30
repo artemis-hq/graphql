@@ -6,9 +6,9 @@ transport limits live in `artemis-axum`:
 
 ```toml
 [dependencies]
-artemis-server = "0.2.0"
-artemis-core = "0.2.0"
-artemis-axum = "0.2.0"
+artemis-server = "0.3.0"
+artemis-core = "0.3.0"
+artemis-axum = "0.3.0"
 ```
 
 ## Parser limits

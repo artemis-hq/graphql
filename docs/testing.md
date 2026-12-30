@@ -8,7 +8,7 @@ not depend on it.
 
 ```toml
 [dev-dependencies]
-artemis-test = { version = "0.2.0", features = ["ws"] } # or "http", or none
+artemis-test = { version = "0.3.0", features = ["ws"] } # or "http", or none
 ```
 
 ## Requests and assertions

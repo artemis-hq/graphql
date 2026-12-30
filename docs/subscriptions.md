@@ -6,11 +6,11 @@ You need `artemis-server` for subscription resolvers, `artemis-axum` with
 
 ```toml
 [dependencies]
-artemis-server = "0.2.0"
-artemis-axum = { version = "0.2.0", features = ["ws"] }
+artemis-server = "0.3.0"
+artemis-axum = { version = "0.3.0", features = ["ws"] }
 
 [dev-dependencies]
-artemis-test = { version = "0.2.0", features = ["ws"] }
+artemis-test = { version = "0.3.0", features = ["ws"] }
 ```
 
 A subscription field has a **subscribe** step that returns a stream of

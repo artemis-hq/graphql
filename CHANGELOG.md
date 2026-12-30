@@ -6,17 +6,20 @@ the workspace shares one version. The format follows
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-12-30
+
 ### Added
 
 - `artemis-dataloader`, `artemis-server`: per-key partial-failure loaders
   (`TryBatchLoader`, `TryPositionalBatchLoader`, `TryLoader`, `TryPositional`,
   `DataLoader::from_try` / `from_try_positional`, `ServerBuilder::loader_try*`,
   `Ctx::loader_try` / `loader_try_named`, `EntityCtx::loader_try` /
-  `loader_try_named`, with per-key error isolation in `entity_loader`),
-  zero-overhead batch lifecycle observation (`LoaderObserver`, `BatchStartEvent`,
-  `BatchEndEvent`, `LoaderContext::loader_observer`,
-  `ServerBuilder::loader_observer` / `loader_observer_factory`), and per-loader
-  `default_config()` defaults on the loader traits.
+  `loader_try_named`, `RequestCtx::loader_try` / `loader_try_named`, with
+  per-key error isolation in `entity_loader`), zero-overhead batch lifecycle
+  observation (`LoaderObserver`, `BatchStartEvent`, `BatchEndEvent`,
+  `LoaderContext::loader_observer`, `ServerBuilder::loader_observer` /
+  `loader_observer_factory`), and per-loader `default_config()` defaults on the
+  loader traits. (#280, #281)
 - `artemis-core`, `artemis-server`, `artemis-axum`: per-request document cache
   status (`document_cache_hit() -> Option<bool>` on `ExecutionInfo`,
   `ExecuteContext`, and `RequestEndContext`), fluent optional instrumentation
@@ -104,6 +107,17 @@ the workspace shares one version. The format follows
 - `artemis-axum`, `artemis-parser`: hardened the WebSocket init-hook and
   operation state machines and made enum matching exhaustive. (#278)
 - `artemis-federation`: aligned query root binding with `artemis-core`. (#274)
+- `artemis-server`, `artemis-macros-impl`, `artemis-codegenerator`: preserved
+  internal errors (`Error::is_internal()`) across input conversion wrappers
+  (`Ctx::arg`, `DirectiveSite::arg`, `input_field*`, `representation_field*`,
+  declarative compound `#[entity]` / `#[entity_key]`, and generated codegen
+  key/input helpers). (#282)
+- `artemis-dataloader`: dropped evicted user keys outside the state lock in
+  `clear` and `prime_overwrite` so panicking or re-entrant `Drop` impls cannot
+  leave stale duplicate tracking or deadlock. (#287)
+- `artemis-macros-impl`, `artemis-codegenerator`: fixed Federation `@link`
+  drift and reported entity types whose `@key` directives are all
+  `resolvable: false` accurately. (#286)
 
 ## [0.2.0] - 2026-12-29
 
@@ -743,7 +757,8 @@ First alpha prerelease on crates.io (`MIT OR Apache-2.0`).
 
 See [docs/known-limitations.md](docs/known-limitations.md).
 
-[Unreleased]: https://github.com/artemis-hq/graphql/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/artemis-hq/graphql/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/artemis-hq/graphql/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/artemis-hq/graphql/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/artemis-hq/graphql/compare/v0.1.0-rc.1...v0.1.0
 [0.1.0-rc.1]: https://github.com/artemis-hq/graphql/compare/v0.1.0-beta.1...v0.1.0-rc.1

@@ -71,11 +71,11 @@ For HTTP delivery you also need `artemis-axum` (and `artemis-test` with the
 
 ```toml
 [dependencies]
-artemis-server = "0.2.0"
-artemis-axum = "0.2.0"
+artemis-server = "0.3.0"
+artemis-axum = "0.3.0"
 
 [dev-dependencies]
-artemis-test = { version = "0.2.0", features = ["http"] }
+artemis-test = { version = "0.3.0", features = ["http"] }
 ```
 
 `artemis-axum` answers a query or mutation whose `Accept` lists

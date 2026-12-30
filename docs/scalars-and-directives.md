@@ -196,8 +196,8 @@ off-by-default `serde-json` feature on `artemis-server` (which enables
 
 ```toml
 [dependencies]
-artemis-server = { version = "0.2.0", features = ["serde-json"] }
-artemis-schema-first = "0.2.0"
+artemis-server = { version = "0.3.0", features = ["serde-json"] }
+artemis-schema-first = "0.3.0"
 ```
 
 ## Directives

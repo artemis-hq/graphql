@@ -10,9 +10,9 @@ yielded, so an N+1 query becomes one batch per level.
 
 ```toml
 [dependencies]
-artemis-dataloader = "0.2.0"
-artemis-server = "0.2.0"         # omit when using artemis-dataloader standalone
-artemis-schema-first = "0.2.0"   # for #[derive(SimpleObject)]
+artemis-dataloader = "0.3.0"
+artemis-server = "0.3.0"         # omit when using artemis-dataloader standalone
+artemis-schema-first = "0.3.0"   # for #[derive(SimpleObject)]
 ```
 
 ## Registering a loader
