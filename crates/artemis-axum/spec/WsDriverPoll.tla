@@ -3,7 +3,7 @@
 \* `should_self_wake` (src/ws/connection.rs) capturing the coupling between:
 \*   - the per-poll `BUDGET` loop,
 \*   - signal/future waker registration (`poll_signals`), where Tokio's
-\*     `Sleep`, `Interval`, and the async `HookFuture` only register their
+\*     `Sleep`, `Interval`, and the async `InitHookFuture` only register their
 \*     waker / begin executing on their first `poll(cx)`,
 \*   - the phase-DAG order of `poll_signals` (shutdown -> AwaitingInit ->
 \*     Initialising -> Ready -> Closing/Answering),

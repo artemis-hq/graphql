@@ -194,8 +194,8 @@ InitDropped ==
                       opDoneFrame, uncaughtPanic, doublePanic, repolled>>
 
 -----------------------------------------------------------------------------
-\* OpState transitions (`poll_op_parts`, `poll_op_inner`, `poll_op_streaming`,
-\* and `OpSlot::drop`).
+\* OpState transitions (`poll_op_parts`, `poll_op_inner`, and
+\* `OpSlot::drop`).
 
 OpImmediateError ==
     /\ opState = "immediateError"
@@ -260,7 +260,7 @@ OpStreamEnd ==
        /\ UNCHANGED <<initState, closureHeld, initFutHeld, initOutcome,
                       subFutHeld, opNexts, uncaughtPanic, doublePanic, repolled>>
 
-\* Serialization panic (or stream poll panic) inside `poll_op_streaming`:
+\* Serialization panic (or stream poll panic) inside `poll_op_inner`:
 \* `state` stays `Streaming(stream)` across the unwind boundary so `stream` is
 \* dropped only after `catch_unwind` in `poll_op_parts` via `drop_isolated`.
 \* (Note: a source that panics in both `poll_next` and `Drop` unwinds inside
