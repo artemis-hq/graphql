@@ -13,6 +13,15 @@ on:
         required: false
         default: ""
         type: string
+      suite:
+        description: "Criterion benchmark suite to run A/B against baseline_ref"
+        required: false
+        default: "avx2"
+        type: choice
+        options:
+          - avx2
+          - execute
+          - all
 
 permissions:
   contents: read
@@ -24,6 +33,11 @@ jobs:
   avx2-bench:
     name: x86_64 AVX2 Verification & Criterion A/B
     runs-on: ubuntu-latest
+    defaults:
+      run:
+        # An explicit `bash` runs with `pipefail` (the default shell does not),
+        # so a failure inside `{ ...; } | tee` fails its step.
+        shell: bash
     steps:
       - uses: actions/checkout@v4
         with:
@@ -35,6 +49,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
 
       - name: Report runner CPU capabilities
+        env:
+          SUITE: ${{ inputs.suite || 'avx2' }}
         run: |
           {
             echo "## Runner CPU"
@@ -45,11 +61,14 @@ jobs:
               echo "AVX2 detected on runner: **yes**"
             else
               echo "AVX2 detected on runner: **NO**"
-              exit 1
+              if [ "$SUITE" != "execute" ]; then
+                exit 1
+              fi
             fi
           } | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Verify AVX2 tests (runtime-detected and compile-time +avx2)
+        if: ${{ (inputs.suite || 'avx2') != 'execute' }}
         run: |
           cargo test -p artemis-core --lib json -- --nocapture
           cargo test -p artemis-core --lib value -- --nocapture
@@ -64,34 +83,52 @@ jobs:
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
           BASELINE_REF: ${{ inputs.baseline_ref }}
+          SUITE: ${{ inputs.suite || 'avx2' }}
         run: |
           git worktree add --detach ../baseline "$BASELINE_REF"
           cd ../baseline
-          cargo bench -p artemis-core --bench json -- --save-baseline before --noplot
-          cargo bench -p artemis-core --bench core -- '^serialize/' --save-baseline before --noplot
-          cargo bench -p artemis-parser --bench parser -- '^(lex|print)/' --save-baseline before --noplot
-          cargo bench -p artemis-federation --bench federation -- '^ftv1/' --save-baseline before --noplot
+          if [ "$SUITE" = "avx2" ] || [ "$SUITE" = "all" ]; then
+            cargo bench -p artemis-core --bench json -- --save-baseline before --noplot
+            cargo bench -p artemis-core --bench core -- '^serialize/' --save-baseline before --noplot
+            cargo bench -p artemis-parser --bench parser -- '^(lex|print)/' --save-baseline before --noplot
+            cargo bench -p artemis-federation --bench federation -- '^ftv1/' --save-baseline before --noplot
+          fi
+          if [ "$SUITE" = "execute" ] || [ "$SUITE" = "all" ]; then
+            cargo bench -p artemis-core --bench core -- '^execute/' --save-baseline before --noplot
+          fi
 
       - name: Run Criterion candidate against baseline
         env:
           CARGO_TARGET_DIR: ${{ github.workspace }}/target
           BASELINE_REF: ${{ inputs.baseline_ref }}
           RUSTFLAGS: ${{ inputs.rustflags }}
+          SUITE: ${{ inputs.suite || 'avx2' }}
         run: |
           {
-            echo "## Criterion A/B ($BASELINE_REF -> HEAD, RUSTFLAGS='$RUSTFLAGS')"
+            echo "## Criterion A/B ($BASELINE_REF -> HEAD, suite='$SUITE', RUSTFLAGS='$RUSTFLAGS')"
             echo '```text'
-            echo "=== artemis-core: json_decode ==="
-            cargo bench -p artemis-core --bench json -- --baseline before --noplot
-            echo ""
-            echo "=== artemis-core: serialize ==="
-            cargo bench -p artemis-core --bench core -- '^serialize/' --baseline before --noplot
-            echo ""
-            echo "=== artemis-parser: lex & print ==="
-            cargo bench -p artemis-parser --bench parser -- '^(lex|print)/' --baseline before --noplot
-            echo ""
-            echo "=== artemis-federation: ftv1 ==="
-            cargo bench -p artemis-federation --bench federation -- '^ftv1/' --baseline before --noplot
+            if [ "$SUITE" = "avx2" ] || [ "$SUITE" = "all" ]; then
+              echo "=== artemis-core: json_decode ==="
+              cargo bench -p artemis-core --bench json -- --baseline before --noplot
+              echo ""
+              echo "=== artemis-core: serialize ==="
+              cargo bench -p artemis-core --bench core -- '^serialize/' --baseline before --noplot
+              echo ""
+              echo "=== artemis-parser: lex & print ==="
+              cargo bench -p artemis-parser --bench parser -- '^(lex|print)/' --baseline before --noplot
+              echo ""
+              echo "=== artemis-federation: ftv1 ==="
+              cargo bench -p artemis-federation --bench federation -- '^ftv1/' --baseline before --noplot
+            fi
+            if [ "$SUITE" = "execute" ] || [ "$SUITE" = "all" ]; then
+              if [ "$SUITE" = "all" ]; then
+                echo ""
+              fi
+              echo "=== artemis-core: execute ==="
+              # Lenient: some `execute/` benchmarks are newer than the default
+              # `baseline_ref`, and `--baseline` panics at the first one missing.
+              cargo bench -p artemis-core --bench core -- '^execute/' --baseline-lenient before --noplot
+            fi
             echo '```'
           } | tee -a "$GITHUB_STEP_SUMMARY"
 

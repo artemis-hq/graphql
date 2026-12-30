@@ -3,6 +3,7 @@ Cargo.lock
 **/*.rs.bk
 *.profraw
 *.profdata
+*.asis
 flamegraph.svg
 perf.data
 perf.data.old
