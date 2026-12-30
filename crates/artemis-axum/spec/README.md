@@ -564,44 +564,44 @@ Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by
 
 ```bash
 cd crates/artemis-axum/spec
-npx --yes tla@0.0.11 HttpRequest.tla | grep -E "violated|distinct states found"   # rules: none
+npx --yes tla@0.0.37 HttpRequest.tla | grep -E "violated|distinct states found"   # rules: none
 for p in $(grep -o "Probe[A-Za-z0-9]*" HttpRequestProbes.cfg | grep -v '^Probes$' | sort -u); do  # each: 1
-  printf '%s ' $p; npx --yes tla@0.0.11 -config HttpRequestProbes.cfg -inv $p HttpRequest.tla | grep -c "is violated"
+  printf '%s ' $p; npx --yes tla@0.0.37 -config HttpRequestProbes.cfg -inv $p HttpRequest.tla | grep -c "is violated"
 done
-npx --yes tla@0.0.11 -config "$PWD/HttpRequestOpenEnv.cfg" HttpRequest.tla | grep -E "violated|distinct states found"  # none
+npx --yes tla@0.0.37 -config "$PWD/HttpRequestOpenEnv.cfg" HttpRequest.tla | grep -E "violated|distinct states found"  # none
 for p in ProbeLateRefusal ProbeLateRefusalExtractor ProbeLateRefusalHead ProbeLateRefusalStream \
          ProbeLateRefusalMultipart ProbeLateRefusalCustom ProbeSubscriptionStreamsOverGet; do  # each: 1
-  printf '%s ' $p; npx --yes tla@0.0.11 -config "$PWD/HttpRequestOpenEnv.cfg" -inv $p HttpRequest.tla | grep -c "is violated"
+  printf '%s ' $p; npx --yes tla@0.0.37 -config "$PWD/HttpRequestOpenEnv.cfg" -inv $p HttpRequest.tla | grep -c "is violated"
 done
-npx --yes tla@0.0.11 -continue Negotiation.tla | grep "is violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue SseResponse.tla | grep "is violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue WsConnection.tla | grep "is violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue WsDriver.tla | grep "violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue WsDriverPoll.tla | grep "violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue MultipartBody.tla | grep "violated" | sort | uniq -c
-npx --yes tla@0.0.11 -config "$PWD/MultipartBodyNoRefCheck.cfg" MultipartBody.tla | grep "is violated"
-npx --yes tla@0.0.11 -continue ExtractorResponse.tla | grep "is violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue RequestTimeout.tla | grep "violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue ContextHookChain.tla | grep "violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue ResponseBuf.tla | grep "is violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue WsFrameBuf.tla | grep "is violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue ConnWake.tla | grep "violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue -deadlock -config ConnWakePlantWakeLocked.cfg ConnWake.tla | grep "is violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue -deadlock -config ConnWakePlantDropLocked.cfg ConnWake.tla | grep "is violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue WsInitHook.tla | grep "violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue -config WsInitHookPlantCatchUnwind.cfg WsInitHook.tla | grep "is violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue -config WsInitHookPlantMoveBeforeCatch.cfg WsInitHook.tla | grep "is violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue ShutdownWait.tla | grep "violated" | sort | uniq -c
-npx --yes tla@0.0.11 -continue ShutdownDrain.tla | grep "violated" | sort | uniq -c
+npx --yes tla@0.0.37 -continue Negotiation.tla | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.37 -continue SseResponse.tla | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.37 -continue WsConnection.tla | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.37 -continue WsDriver.tla | grep "violated" | sort | uniq -c
+npx --yes tla@0.0.37 -continue WsDriverPoll.tla | grep "violated" | sort | uniq -c
+npx --yes tla@0.0.37 -continue MultipartBody.tla | grep "violated" | sort | uniq -c
+npx --yes tla@0.0.37 -config "$PWD/MultipartBodyNoRefCheck.cfg" MultipartBody.tla | grep "is violated"
+npx --yes tla@0.0.37 -continue ExtractorResponse.tla | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.37 -continue RequestTimeout.tla | grep "violated" | sort | uniq -c
+npx --yes tla@0.0.37 -continue ContextHookChain.tla | grep "violated" | sort | uniq -c
+npx --yes tla@0.0.37 -continue ResponseBuf.tla | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.37 -continue WsFrameBuf.tla | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.37 -continue ConnWake.tla | grep "violated" | sort | uniq -c
+npx --yes tla@0.0.37 -continue -deadlock -config ConnWakePlantWakeLocked.cfg ConnWake.tla | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.37 -continue -deadlock -config ConnWakePlantDropLocked.cfg ConnWake.tla | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.37 -continue WsInitHook.tla | grep "violated" | sort | uniq -c
+npx --yes tla@0.0.37 -continue -config WsInitHookPlantCatchUnwind.cfg WsInitHook.tla | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.37 -continue -config WsInitHookPlantMoveBeforeCatch.cfg WsInitHook.tla | grep "is violated" | sort | uniq -c
+npx --yes tla@0.0.37 -continue ShutdownWait.tla | grep "violated" | sort | uniq -c
+npx --yes tla@0.0.37 -continue ShutdownDrain.tla | grep "violated" | sort | uniq -c
 # WsOpTable: rules (no violation), liveness (none), shared-waker socket
 # (ReadNoticed), then each probe (each "is violated").
-NODE_OPTIONS=--max-old-space-size=32000 npx --yes tla@0.0.11 WsOpTable.tla | grep -E "violated|distinct states found"
-npx --yes tla@0.0.11 -config WsOpTableLiveness.cfg WsOpTable.tla | grep -E "violated|distinct states found"
-npx --yes tla@0.0.11 -config WsOpTableSharedWaker.cfg WsOpTable.tla | grep "violated"
+NODE_OPTIONS=--max-old-space-size=32000 npx --yes tla@0.0.37 WsOpTable.tla | grep -E "violated|distinct states found"
+npx --yes tla@0.0.37 -config WsOpTableLiveness.cfg WsOpTable.tla | grep -E "violated|distinct states found"
+npx --yes tla@0.0.37 -config WsOpTableSharedWaker.cfg WsOpTable.tla | grep "violated"
 for p in ProbeIndexBuilt ProbeShrunkWithIndex ProbeSlotReused ProbeCollapsedAndRegrown \
          ProbeStaleFired ProbeStaleEntry ProbeDuplicateEntry ProbeParkedBlocked \
          ProbeRefusedAtLimit ProbeClosed; do
-  npx --yes tla@0.0.11 -config WsOpTableProbes.cfg -inv $p WsOpTable.tla | grep "is violated"
+  npx --yes tla@0.0.37 -config WsOpTableProbes.cfg -inv $p WsOpTable.tla | grep "is violated"
 done
 ```
 

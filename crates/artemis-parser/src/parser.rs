@@ -17,7 +17,7 @@ use crate::compact_str::CompactStr;
 use crate::diagnostics::Diagnostics;
 use crate::error::{ParseError, ParseErrorKind};
 use crate::lexer::{Lexer, RawToken, TokenKind, decode_block_string, decode_single_line_string};
-use crate::span::{SourceLocation, Span};
+use crate::span::{LineCursor, Span};
 
 /// Configuration options for the GraphQL parser.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -470,8 +470,7 @@ struct Parser<'src> {
     token_count: usize,
     /// Cached line boundary from the most recent parser error so subsequent
     /// errors in source order compute their `SourceLocation` incrementally.
-    last_err_line: usize,
-    last_err_line_start: usize,
+    err_cursor: LineCursor,
 }
 
 impl<'src> Parser<'src> {
@@ -494,8 +493,7 @@ impl<'src> Parser<'src> {
             token_limit,
             depth: 0,
             token_count,
-            last_err_line: 1,
-            last_err_line_start: 0,
+            err_cursor: LineCursor::new(),
         }
     }
 
@@ -588,7 +586,7 @@ impl<'src> Parser<'src> {
     #[inline]
     fn name_from_tok(&self, tok: RawToken) -> Name {
         Name {
-            value: CompactStr::from_ascii_source(self.source, tok.start_usize(), tok.end_usize()),
+            value: CompactStr::from_source_slice(self.source, tok.start_usize(), tok.end_usize()),
             span: tok.span(),
         }
     }
@@ -642,39 +640,44 @@ impl<'src> Parser<'src> {
         self.error_unexpected(tok, &format!("'{kw}'"));
     }
 
-    /// Raise an error in the error list and keep the lexer's `report` flag in
-    /// step with its phase (the phase only changes on a raise).
+    /// Raise an error in the error list.
     #[inline]
     fn raise(&mut self, build: impl FnOnce() -> ParseError) {
         self.diag.raise(build);
-        self.lexer.sync_report(&self.diag);
     }
 
     #[cold]
     #[inline(never)]
-    fn push_error(&mut self, kind: ParseErrorKind, message: impl Into<String>, span: Span) {
+    fn record_error(&mut self, kind: ParseErrorKind, message: String, span: Span) {
         let source = self.source;
-        let mut last_line = self.last_err_line;
-        let mut last_line_start = self.last_err_line_start;
-        self.diag.raise(|| {
-            let (location, line_start) = SourceLocation::from_offset_since(
-                source,
-                span.start_usize(),
-                last_line,
-                last_line_start,
-            );
-            last_line = location.line;
-            last_line_start = line_start;
-            ParseError {
-                kind,
-                message: message.into(),
-                span,
-                location,
-            }
+        let cursor = &mut self.err_cursor;
+        self.diag.raise(|| ParseError {
+            kind,
+            message,
+            span,
+            location: cursor.location(source, span.start_usize()),
         });
-        self.last_err_line = last_line;
-        self.last_err_line_start = last_line_start;
-        self.lexer.sync_report(&self.diag);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_error(&mut self, kind: ParseErrorKind, message: &'static str, span: Span) {
+        if self.diag.wants() {
+            self.record_error(kind, message.to_owned(), span);
+        }
+    }
+
+    #[inline]
+    fn push_error_with<M: Into<String>>(
+        &mut self,
+        kind: ParseErrorKind,
+        span: Span,
+        message: impl FnOnce() -> M,
+    ) {
+        if self.diag.wants() {
+            let msg = message().into();
+            self.record_error(kind, msg, span);
+        }
     }
 
     #[cold]
@@ -713,7 +716,7 @@ impl<'src> Parser<'src> {
             }
             ParseErrorKind::UnexpectedToken
         };
-        self.push_error(kind, message, tok.span());
+        self.record_error(kind, message, tok.span());
     }
 
     /// Enter the body of a nested construct opened by `open` (`{` of a
@@ -746,20 +749,14 @@ impl<'src> Parser<'src> {
         self.error_nesting_limit(open.span());
         self.skip_balanced(open.kind, close);
     }
+
     #[cold]
     #[inline(never)]
     fn error_nesting_limit(&mut self, span: Span) {
-        if !self.diag.wants() {
-            return;
-        }
-        self.push_error(
-            ParseErrorKind::NestingLimitExceeded,
-            format!(
-                "maximum parser nesting depth of {} exceeded",
-                self.options.max_nesting_depth
-            ),
-            span,
-        );
+        let max_depth = self.options.max_nesting_depth;
+        self.push_error_with(ParseErrorKind::NestingLimitExceeded, span, || {
+            format!("maximum parser nesting depth of {max_depth} exceeded")
+        });
     }
 
     /// Leave a body entered with [`Self::enter_nested`].
@@ -1160,8 +1157,17 @@ impl<'src> Parser<'src> {
         })
     }
 
-    #[inline]
+    #[inline(never)]
     fn next_selection_item(&mut self) -> Option<Selection> {
+        self.next_selection_item_inline()
+    }
+
+    /// Body of [`Self::next_selection_item`], inlined into the long-selection
+    /// loop so each `Selection` is built in place instead of being returned
+    /// through a stack slot.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn next_selection_item_inline(&mut self) -> Option<Selection> {
         loop {
             if self.current.kind == TokenKind::Name {
                 let tok = self.advance();
@@ -1231,51 +1237,8 @@ impl<'src> Parser<'src> {
         selections.push(first);
         selections.push(second);
         selections.push(third);
-        loop {
-            if self.current.kind == TokenKind::Name {
-                let tok = self.advance();
-                if !matches!(
-                    self.current.kind,
-                    TokenKind::Colon | TokenKind::ParenL | TokenKind::At | TokenKind::BraceL
-                ) {
-                    let name = self.name_from_tok(tok);
-                    let span = name.span;
-                    selections.push(Selection::Field(Field {
-                        alias: None,
-                        name,
-                        arguments: Vec::new(),
-                        directives: Vec::new(),
-                        selection_set: None,
-                        span,
-                    }));
-                    continue;
-                }
-                let before = self.token_index().saturating_sub(1);
-                if let Some(field) = self.parse_field_after_name(tok) {
-                    selections.push(Selection::Field(field));
-                } else {
-                    self.recover_until(before, TokenKind::BraceR, |p| {
-                        p.at(TokenKind::Spread) || p.at(TokenKind::Name)
-                    });
-                }
-                continue;
-            }
-            if matches!(self.current.kind, TokenKind::BraceR | TokenKind::Eof) {
-                break;
-            }
-            let before = self.token_index();
-            if self.current.kind == TokenKind::Spread {
-                if let Some(sel) = self.parse_fragment_spread_or_inline() {
-                    selections.push(sel);
-                    continue;
-                }
-            } else {
-                let tok = self.current;
-                self.error_unexpected(tok, TokenKind::Name.as_str());
-            }
-            self.recover_until(before, TokenKind::BraceR, |p| {
-                p.at(TokenKind::Spread) || p.at(TokenKind::Name)
-            });
+        while let Some(sel) = self.next_selection_item_inline() {
+            selections.push(sel);
         }
         selections
     }
@@ -1448,19 +1411,17 @@ impl<'src> Parser<'src> {
                 }
                 let name = self.parse_name()?;
                 let span = dollar.span().merge(name.span);
-                if const_only && self.diag.wants() {
-                    self.push_error(
-                        ParseErrorKind::InvalidSyntax,
-                        format!("unexpected variable '${}' in constant value", name.value),
-                        span,
-                    );
+                if const_only {
+                    self.push_error_with(ParseErrorKind::InvalidSyntax, span, || {
+                        format!("unexpected variable '${}' in constant value", name.value)
+                    });
                 }
                 Some(Value::new(ValueKind::Variable(name), span))
             }
             TokenKind::Int => {
                 self.advance();
                 Some(Value::new(
-                    ValueKind::Int(CompactStr::from_ascii_source(
+                    ValueKind::Int(CompactStr::from_source_slice(
                         self.source,
                         tok.start_usize(),
                         tok.end_usize(),
@@ -1471,7 +1432,7 @@ impl<'src> Parser<'src> {
             TokenKind::Float => {
                 self.advance();
                 Some(Value::new(
-                    ValueKind::Float(CompactStr::from_ascii_source(
+                    ValueKind::Float(CompactStr::from_source_slice(
                         self.source,
                         tok.start_usize(),
                         tok.end_usize(),
@@ -1714,7 +1675,7 @@ impl<'src> Parser<'src> {
             let inner_end = end - 1;
             if !self.source.as_bytes()[inner_start..inner_end].contains(&b'\\') {
                 return Some(StringValue {
-                    value: CompactStr::from_ascii_source(self.source, inner_start, inner_end),
+                    value: CompactStr::from_source_slice(self.source, inner_start, inner_end),
                     block: false,
                     span,
                 });
@@ -1814,12 +1775,7 @@ impl<'src> Parser<'src> {
         })
     }
 
-    fn parse_object_type_definition(
-        &mut self,
-        description: Option<StringValue>,
-        kw_span: Span,
-    ) -> Option<ObjectTypeDefinition> {
-        let start_span = description.as_ref().map_or(kw_span, |d| d.span);
+    fn parse_fields_type_body(&mut self) -> Option<FieldsTypeBody> {
         let name = self.parse_name()?;
         let mut end_span = name.span;
 
@@ -1837,23 +1793,39 @@ impl<'src> Parser<'src> {
             end_span = last.span;
         }
 
-        let fields = if self.at(TokenKind::BraceL) {
-            let (fields, fields_end) = self.parse_fields_definition();
-            if let Some(sp) = fields_end {
-                end_span = sp;
-            }
-            fields
+        let (fields, fields_end) = if self.at(TokenKind::BraceL) {
+            self.parse_fields_definition()
         } else {
-            Vec::new()
+            (Vec::new(), None)
         };
+        if let Some(sp) = fields_end {
+            end_span = sp;
+        }
 
-        Some(ObjectTypeDefinition {
-            description,
+        Some(FieldsTypeBody {
             name,
             interfaces,
             directives,
             fields,
-            span: start_span.merge(end_span),
+            has_fields_block: fields_end.is_some(),
+            end_span,
+        })
+    }
+
+    fn parse_object_type_definition(
+        &mut self,
+        description: Option<StringValue>,
+        kw_span: Span,
+    ) -> Option<ObjectTypeDefinition> {
+        let start_span = description.as_ref().map_or(kw_span, |d| d.span);
+        let body = self.parse_fields_type_body()?;
+        Some(ObjectTypeDefinition {
+            description,
+            name: body.name,
+            interfaces: body.interfaces,
+            directives: body.directives,
+            fields: body.fields,
+            span: start_span.merge(body.end_span),
         })
     }
 
@@ -1864,40 +1836,14 @@ impl<'src> Parser<'src> {
         kw_span: Span,
     ) -> Option<InterfaceTypeDefinition> {
         let start_span = description.as_ref().map_or(kw_span, |d| d.span);
-        let name = self.parse_name()?;
-        let mut end_span = name.span;
-
-        let interfaces = if self.at(TokenKind::Name) {
-            self.parse_implements_interfaces()
-        } else {
-            Vec::new()
-        };
-        if let Some(last) = interfaces.last() {
-            end_span = last.span;
-        }
-
-        let directives = self.parse_directives(true);
-        if let Some(last) = directives.last() {
-            end_span = last.span;
-        }
-
-        let fields = if self.at(TokenKind::BraceL) {
-            let (fields, fields_end) = self.parse_fields_definition();
-            if let Some(sp) = fields_end {
-                end_span = sp;
-            }
-            fields
-        } else {
-            Vec::new()
-        };
-
+        let body = self.parse_fields_type_body()?;
         Some(InterfaceTypeDefinition {
             description,
-            name,
-            interfaces,
-            directives,
-            fields,
-            span: start_span.merge(end_span),
+            name: body.name,
+            interfaces: body.interfaces,
+            directives: body.directives,
+            fields: body.fields,
+            span: start_span.merge(body.end_span),
         })
     }
 
@@ -1955,48 +1901,28 @@ impl<'src> Parser<'src> {
 
     #[inline]
     fn parse_field_definition(&mut self) -> Option<FieldDefinition> {
-        // Fast path for plain SDL fields (`name: Type`) without description or arguments.
-        if self.current.kind == TokenKind::Name {
-            let name_tok = self.advance();
-            let name = self.name_from_tok(name_tok);
-            let arguments = if self.at(TokenKind::ParenL) {
-                self.parse_arguments_definition().0
-            } else {
-                Vec::new()
-            };
-            self.expect(TokenKind::Colon)?;
-            let ty = self.parse_type()?;
-            if !self.at(TokenKind::At) {
-                let span = Span::new(name.span.start, ty.span().end);
-                return Some(FieldDefinition {
-                    description: None,
-                    name,
-                    arguments,
-                    ty,
-                    directives: Vec::new(),
-                    span,
-                });
-            }
-            let directives = self.parse_directives_nonempty(true);
-            let end_span = directives.last().map_or_else(|| ty.span(), |d| d.span);
-            let start = name.span.start;
-            return Some(FieldDefinition {
-                description: None,
-                name,
-                arguments,
-                ty,
-                directives,
-                span: Span::new(start, end_span.end),
-            });
+        if self.at_string() {
+            return self.parse_described_field_definition();
         }
+        self.parse_field_definition_body(None)
+    }
 
-        let description = if self.at_string() {
-            Some(self.parse_string_value()?)
-        } else {
-            None
-        };
+    #[inline(never)]
+    fn parse_described_field_definition(&mut self) -> Option<FieldDefinition> {
+        let description = self.parse_string_value()?;
+        self.parse_field_definition_body(Some(description))
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn parse_field_definition_body(
+        &mut self,
+        description: Option<StringValue>,
+    ) -> Option<FieldDefinition> {
         let name = self.parse_name()?;
-        let start_span = description.as_ref().map_or(name.span, |d| d.span);
+        let start = description
+            .as_ref()
+            .map_or(name.span.start, |d| d.span.start);
         let arguments = if self.at(TokenKind::ParenL) {
             self.parse_arguments_definition().0
         } else {
@@ -2004,11 +1930,10 @@ impl<'src> Parser<'src> {
         };
         self.expect(TokenKind::Colon)?;
         let ty = self.parse_type()?;
-        let mut end_span = ty.span();
         let directives = self.parse_directives(true);
-        if let Some(last) = directives.last() {
-            end_span = last.span;
-        }
+        let end = directives
+            .last()
+            .map_or_else(|| ty.span().end, |d| d.span.end);
 
         Some(FieldDefinition {
             description,
@@ -2016,7 +1941,7 @@ impl<'src> Parser<'src> {
             arguments,
             ty,
             directives,
-            span: start_span.merge(end_span),
+            span: Span::new(start, end),
         })
     }
 
@@ -2048,59 +1973,35 @@ impl<'src> Parser<'src> {
 
     #[inline]
     fn parse_input_value_definition(&mut self) -> Option<InputValueDefinition> {
-        if self.current.kind == TokenKind::Name {
-            let name_tok = self.advance();
-            let name = self.name_from_tok(name_tok);
-            self.expect(TokenKind::Colon)?;
-            let ty = self.parse_type()?;
-            if !matches!(self.current.kind, TokenKind::Equals | TokenKind::At) {
-                let span = Span::new(name.span.start, ty.span().end);
-                return Some(InputValueDefinition {
-                    description: None,
-                    name,
-                    ty,
-                    default_value: None,
-                    directives: Vec::new(),
-                    span,
-                });
-            }
-            let mut end_span = ty.span();
-            let default_value = if self.eat(TokenKind::Equals).is_some() {
-                let val = self.parse_value(true)?;
-                end_span = val.span;
-                Some(val)
-            } else {
-                None
-            };
-            let directives = self.parse_directives(true);
-            if let Some(last) = directives.last() {
-                end_span = last.span;
-            }
-            let start = name.span.start;
-            return Some(InputValueDefinition {
-                description: None,
-                name,
-                ty,
-                default_value,
-                directives,
-                span: Span::new(start, end_span.end),
-            });
+        if self.at_string() {
+            return self.parse_described_input_value_definition();
         }
+        self.parse_input_value_definition_body(None)
+    }
 
-        let description = if self.at_string() {
-            Some(self.parse_string_value()?)
-        } else {
-            None
-        };
+    #[inline(never)]
+    fn parse_described_input_value_definition(&mut self) -> Option<InputValueDefinition> {
+        let description = self.parse_string_value()?;
+        self.parse_input_value_definition_body(Some(description))
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn parse_input_value_definition_body(
+        &mut self,
+        description: Option<StringValue>,
+    ) -> Option<InputValueDefinition> {
         let name = self.parse_name()?;
-        let start_span = description.as_ref().map_or(name.span, |d| d.span);
+        let start = description
+            .as_ref()
+            .map_or(name.span.start, |d| d.span.start);
         self.expect(TokenKind::Colon)?;
         let ty = self.parse_type()?;
-        let mut end_span = ty.span();
+        let mut end = ty.span().end;
 
         let default_value = if self.eat(TokenKind::Equals).is_some() {
             let val = self.parse_value(true)?;
-            end_span = val.span;
+            end = val.span.end;
             Some(val)
         } else {
             None
@@ -2108,7 +2009,7 @@ impl<'src> Parser<'src> {
 
         let directives = self.parse_directives(true);
         if let Some(last) = directives.last() {
-            end_span = last.span;
+            end = last.span.end;
         }
 
         Some(InputValueDefinition {
@@ -2117,7 +2018,7 @@ impl<'src> Parser<'src> {
             ty,
             default_value,
             directives,
-            span: start_span.merge(end_span),
+            span: Span::new(start, end),
         })
     }
 
@@ -2236,56 +2137,45 @@ impl<'src> Parser<'src> {
 
     #[inline]
     fn parse_enum_value_definition(&mut self) -> Option<EnumValueDefinition> {
-        if self.current.kind == TokenKind::Name {
-            let name = self.parse_enum_value_name()?;
-            if !self.at(TokenKind::At) {
-                let span = name.span;
-                return Some(EnumValueDefinition {
-                    description: None,
-                    name,
-                    directives: Vec::new(),
-                    span,
-                });
-            }
-            let directives = self.parse_directives_nonempty(true);
-            let end_span = directives.last().map_or(name.span, |d| d.span);
-            let start = name.span.start;
-            return Some(EnumValueDefinition {
-                description: None,
-                name,
-                directives,
-                span: Span::new(start, end_span.end),
-            });
+        if self.at_string() {
+            return self.parse_described_enum_value_definition();
         }
+        self.parse_enum_value_definition_body(None)
+    }
 
-        let description = if self.at_string() {
-            Some(self.parse_string_value()?)
-        } else {
-            None
-        };
+    #[inline(never)]
+    fn parse_described_enum_value_definition(&mut self) -> Option<EnumValueDefinition> {
+        let description = self.parse_string_value()?;
+        self.parse_enum_value_definition_body(Some(description))
+    }
+
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn parse_enum_value_definition_body(
+        &mut self,
+        description: Option<StringValue>,
+    ) -> Option<EnumValueDefinition> {
         let name = self.parse_enum_value_name()?;
-        let start_span = description.as_ref().map_or(name.span, |d| d.span);
+        let start = description
+            .as_ref()
+            .map_or(name.span.start, |d| d.span.start);
         let directives = self.parse_directives(true);
-        let end_span = directives.last().map_or(name.span, |d| d.span);
+        let end = directives.last().map_or(name.span.end, |d| d.span.end);
         Some(EnumValueDefinition {
             description,
             name,
             directives,
-            span: start_span.merge(end_span),
+            span: Span::new(start, end),
         })
     }
 
     fn parse_enum_value_name(&mut self) -> Option<Name> {
         let tok = self.expect(TokenKind::Name)?;
         if matches!(self.bytes(tok), b"true" | b"false" | b"null") {
-            if self.diag.wants() {
-                let text = self.text(tok);
-                self.push_error(
-                    ParseErrorKind::InvalidSyntax,
-                    format!("enum value cannot be named '{text}'"),
-                    tok.span(),
-                );
-            }
+            let text = self.text(tok);
+            self.push_error_with(ParseErrorKind::InvalidSyntax, tok.span(), || {
+                format!("enum value cannot be named '{text}'")
+            });
             return None;
         }
         Some(self.name_from_tok(tok))
@@ -2402,13 +2292,9 @@ impl<'src> Parser<'src> {
                 span: tok.span(),
             })
         } else {
-            if self.diag.wants() {
-                self.push_error(
-                    ParseErrorKind::InvalidSyntax,
-                    format!("unknown directive location '{text}'"),
-                    tok.span(),
-                );
-            }
+            self.push_error_with(ParseErrorKind::InvalidSyntax, tok.span(), || {
+                format!("unknown directive location '{text}'")
+            });
             None
         }
     }
@@ -2487,15 +2373,13 @@ impl<'src> Parser<'src> {
         let end_span = directives.last().map_or(name.span, |d| d.span);
         let span = extend_span.merge(end_span);
 
-        if directives.is_empty() && self.diag.wants() {
-            self.push_error(
-                ParseErrorKind::InvalidSyntax,
+        if directives.is_empty() {
+            self.push_error_with(ParseErrorKind::InvalidSyntax, span, || {
                 format!(
                     "directive extension '@{}' must specify at least one directive",
                     name.value
-                ),
-                span,
-            );
+                )
+            });
         }
 
         Some(DirectiveExtension {
@@ -2545,15 +2429,13 @@ impl<'src> Parser<'src> {
         let end_span = directives.last().map_or(name.span, |d| d.span);
         let span = extend_span.merge(end_span);
 
-        if directives.is_empty() && self.diag.wants() {
-            self.push_error(
-                ParseErrorKind::InvalidSyntax,
+        if directives.is_empty() {
+            self.push_error_with(ParseErrorKind::InvalidSyntax, span, || {
                 format!(
                     "scalar extension '{}' must specify at least one directive",
                     name.value
-                ),
-                span,
-            );
+                )
+            });
         }
 
         Some(ScalarTypeExtension {
@@ -2563,46 +2445,31 @@ impl<'src> Parser<'src> {
         })
     }
 
-    fn parse_object_type_extension(&mut self, extend_span: Span) -> Option<ObjectTypeExtension> {
-        let name = self.parse_name()?;
-        let mut end_span = name.span;
-
-        let interfaces = self.parse_implements_interfaces();
-        if let Some(last) = interfaces.last() {
-            end_span = last.span;
-        }
-
-        let directives = self.parse_directives(true);
-        if let Some(last) = directives.last() {
-            end_span = last.span;
-        }
-
-        let (fields, fields_end) = self.parse_fields_definition();
-        if let Some(sp) = fields_end {
-            end_span = sp;
-        }
-
-        let span = extend_span.merge(end_span);
-        if interfaces.is_empty()
-            && directives.is_empty()
-            && fields_end.is_none()
-            && self.diag.wants()
-        {
-            self.push_error(
-                ParseErrorKind::InvalidSyntax,
+    fn parse_fields_type_extension(
+        &mut self,
+        extend_span: Span,
+        kind_label: &'static str,
+    ) -> Option<(FieldsTypeBody, Span)> {
+        let body = self.parse_fields_type_body()?;
+        let span = extend_span.merge(body.end_span);
+        if body.interfaces.is_empty() && body.directives.is_empty() && !body.has_fields_block {
+            self.push_error_with(ParseErrorKind::InvalidSyntax, span, || {
                 format!(
-                    "object type extension '{}' must specify implements, directives, or fields",
-                    name.value
-                ),
-                span,
-            );
+                    "{kind_label} extension '{}' must specify implements, directives, or fields",
+                    body.name.value
+                )
+            });
         }
+        Some((body, span))
+    }
 
+    fn parse_object_type_extension(&mut self, extend_span: Span) -> Option<ObjectTypeExtension> {
+        let (body, span) = self.parse_fields_type_extension(extend_span, "object type")?;
         Some(ObjectTypeExtension {
-            name,
-            interfaces,
-            directives,
-            fields,
+            name: body.name,
+            interfaces: body.interfaces,
+            directives: body.directives,
+            fields: body.fields,
             span,
         })
     }
@@ -2611,45 +2478,12 @@ impl<'src> Parser<'src> {
         &mut self,
         extend_span: Span,
     ) -> Option<InterfaceTypeExtension> {
-        let name = self.parse_name()?;
-        let mut end_span = name.span;
-
-        let interfaces = self.parse_implements_interfaces();
-        if let Some(last) = interfaces.last() {
-            end_span = last.span;
-        }
-
-        let directives = self.parse_directives(true);
-        if let Some(last) = directives.last() {
-            end_span = last.span;
-        }
-
-        let (fields, fields_end) = self.parse_fields_definition();
-        if let Some(sp) = fields_end {
-            end_span = sp;
-        }
-
-        let span = extend_span.merge(end_span);
-        if interfaces.is_empty()
-            && directives.is_empty()
-            && fields_end.is_none()
-            && self.diag.wants()
-        {
-            self.push_error(
-                ParseErrorKind::InvalidSyntax,
-                format!(
-                    "interface extension '{}' must specify implements, directives, or fields",
-                    name.value
-                ),
-                span,
-            );
-        }
-
+        let (body, span) = self.parse_fields_type_extension(extend_span, "interface")?;
         Some(InterfaceTypeExtension {
-            name,
-            interfaces,
-            directives,
-            fields,
+            name: body.name,
+            interfaces: body.interfaces,
+            directives: body.directives,
+            fields: body.fields,
             span,
         })
     }
@@ -2669,15 +2503,13 @@ impl<'src> Parser<'src> {
         }
 
         let span = extend_span.merge(end_span);
-        if directives.is_empty() && !has_members_clause && self.diag.wants() {
-            self.push_error(
-                ParseErrorKind::InvalidSyntax,
+        if directives.is_empty() && !has_members_clause {
+            self.push_error_with(ParseErrorKind::InvalidSyntax, span, || {
                 format!(
                     "union extension '{}' must specify directives or member types",
                     name.value
-                ),
-                span,
-            );
+                )
+            });
         }
 
         Some(UnionTypeExtension {
@@ -2703,15 +2535,13 @@ impl<'src> Parser<'src> {
         }
 
         let span = extend_span.merge(end_span);
-        if directives.is_empty() && values_end.is_none() && self.diag.wants() {
-            self.push_error(
-                ParseErrorKind::InvalidSyntax,
+        if directives.is_empty() && values_end.is_none() {
+            self.push_error_with(ParseErrorKind::InvalidSyntax, span, || {
                 format!(
                     "enum extension '{}' must specify directives or enum values",
                     name.value
-                ),
-                span,
-            );
+                )
+            });
         }
 
         Some(EnumTypeExtension {
@@ -2740,15 +2570,13 @@ impl<'src> Parser<'src> {
         }
 
         let span = extend_span.merge(end_span);
-        if directives.is_empty() && fields_end.is_none() && self.diag.wants() {
-            self.push_error(
-                ParseErrorKind::InvalidSyntax,
+        if directives.is_empty() && fields_end.is_none() {
+            self.push_error_with(ParseErrorKind::InvalidSyntax, span, || {
                 format!(
                     "input object extension '{}' must specify directives or input fields",
                     name.value
-                ),
-                span,
-            );
+                )
+            });
         }
 
         Some(InputObjectTypeExtension {
@@ -2868,6 +2696,15 @@ impl<'src> Parser<'src> {
             }
         }
     }
+}
+
+struct FieldsTypeBody {
+    name: Name,
+    interfaces: Vec<Name>,
+    directives: Vec<Directive>,
+    fields: Vec<FieldDefinition>,
+    has_fields_block: bool,
+    end_span: Span,
 }
 
 fn is_value_start(parser: &mut Parser<'_>) -> bool {

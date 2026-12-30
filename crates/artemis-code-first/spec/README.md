@@ -1,6 +1,9 @@
 # Model-checked state machines
 
-TLA+ specifications for the state machines in `artemis-code-first`.
+TLA+ specifications for the `TypeRegistry` state machines used by
+`artemis-code-first`. (`TypeRegistry` itself lives in
+`crates/artemis-server/src/schema/registry.rs` and is re-exported by
+`artemis-code-first`.)
 
 - [`TypeRegistration.tla`](TypeRegistration.tla) models the per-type
   registration, augmentation, and finalization lifecycle in
@@ -59,7 +62,7 @@ works the same way:
 ```bash
 cd crates/artemis-code-first/spec
 for spec in TypeRegistration SchemaEmission; do
-  npx --yes tla@0.0.12 -continue $spec.tla | grep "is violated" | sort | uniq -c
+  npx --yes tla@0.0.37 -continue $spec.tla | grep "is violated" | sort | uniq -c
 done
 ```
 

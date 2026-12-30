@@ -11,10 +11,9 @@
 \* (= RaiseNext / RaiseDisposition below): Keep while not Saturated, Drop once
 \* Saturated. An error is BUILT (ParseError + its O(position) Location) only
 \* when the table says Keep: the parser calls Diagnostics::raise with a
-\* closure, and the lexer's `report` flag mirrors `wants()` (re-synced after
-\* every raise, the only event that changes the phase; debug builds assert it
-\* before each lexeme that can fail), so the lexer returns `None` instead of
-\* building an error the list would drop.
+\* closure, and the lexer's slow path passes `diag.wants()` directly to
+\* `error_if`, so the lexer returns `None` instead of building an error the
+\* list would drop.
 \* cap = max(max_errors, 1): the first error is always kept, so a failed parse
 \* is never reported as a success.
 EXTENDS Naturals

@@ -135,7 +135,7 @@ first in the `.cfg` (`ProbeCancelled` before `ProbeTraced`).
 
 ```bash
 for spec in ParentContext SpanLifecycle RequestTrace OperationMetadata Traceparent; do
-  npx --yes tla@0.0.22 -continue crates/artemis-opentelemetry/spec/$spec.tla \
+  npx --yes tla@0.0.37 -continue crates/artemis-opentelemetry/spec/$spec.tla \
     | grep "is violated" | sort | uniq -c
 done
 ```
