@@ -124,7 +124,7 @@ use crate::types::Schema;
 use crate::value::Value;
 use exec::OpCtx;
 pub(crate) use publisher::StreamTimeout;
-use publisher::{Emitter, IncrementalStream, PublishOutcome, publish};
+use publisher::{Emitter, IncrementalStream, PublishOutcome, StreamCancellation, publish};
 
 /// The request error [`execute_incremental`] returns for a subscription.
 pub const INCREMENTAL_NOT_FOR_SUBSCRIPTIONS_MESSAGE: &str = "The operation is a subscription: execute \
@@ -458,6 +458,14 @@ where
     let out = emitter.clone();
     // `owned_hooks` is already armed before `async move`, so even dropping the
     // `ResponseStream` before its first poll runs `on_request_cancelled`.
+    let cancellation = match timeout {
+        Some(t) => Some(StreamCancellation::Owned(t)),
+        None => owned_hooks
+            .data()
+            .get::<Cancellation>()
+            .cloned()
+            .map(StreamCancellation::inherited),
+    };
     let publisher = Box::pin(async move {
         let ast::Definition::Operation(operation) = &document.definitions[index] else {
             unreachable!("prepare_operation selected an operation definition");
@@ -528,7 +536,7 @@ where
         owned_hooks.finish(request_outcome, None);
         out.finish_with(final_payload);
     });
-    ResponseStream::new(IncrementalStream::new(publisher, emitter, timeout))
+    ResponseStream::new(IncrementalStream::new(publisher, emitter, cancellation))
 }
 
 /// Test support for checking the incremental fast paths against the general

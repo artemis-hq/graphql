@@ -1468,3 +1468,335 @@ async fn te13_request_respond_after_deadline_cancels_hooks_and_times_out() {
         }
     }
 }
+
+/// TE-14: A nested timed request (its own `timeout`/`deadline`) inheriting an
+/// active outer `Cancellation` with an earlier deadline must clamp its budget
+/// to the outer deadline across all four entry points (single-response and
+/// incremental `@defer`), so nested resolvers observe the clamped deadline and
+/// never outlive the enclosing request's deadline.
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn te14_nested_owned_timeout_clamps_to_earlier_active_inherited_deadline() {
+    let doc = Arc::new(artemis_parser::parse("{ slow }").into_result().unwrap());
+
+    for entry in [
+        "execute",
+        "execute_document",
+        "execute_incremental",
+        "subscribe",
+    ] {
+        let doc = Arc::clone(&doc);
+        let observed_deadline: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let observed_outer_deadline: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+        let nested_resp: Arc<Mutex<Option<ExecutionResponse>>> = Arc::new(Mutex::new(None));
+        let obs_d = Arc::clone(&observed_deadline);
+        let obs_outer_d = Arc::clone(&observed_outer_deadline);
+        let resp_ref = Arc::clone(&nested_resp);
+
+        let outer_schema = SchemaBuilder::new()
+            .add_sdl("type Query { run: String! }")
+            .async_resolver("Query", "run", move |ctx| {
+                let doc = Arc::clone(&doc);
+                let obs_d = Arc::clone(&obs_d);
+                let obs_outer_d = Arc::clone(&obs_outer_d);
+                let resp_ref = Arc::clone(&resp_ref);
+                let data = ctx.data.clone();
+                let outer_deadline = inherited_deadline(&data);
+                *obs_outer_d.lock().unwrap() = Some(outer_deadline);
+                async move {
+                    let obs_d_inner = Arc::clone(&obs_d);
+                    let inner_schema = SchemaBuilder::new()
+                        .add_sdl("type Query { slow: String! }")
+                        .incremental_delivery(true)
+                        .async_resolver("Query", "slow", move |ictx| {
+                            let obs_d_inner = Arc::clone(&obs_d_inner);
+                            let d = ictx.deadline();
+                            async move {
+                                *obs_d_inner.lock().unwrap() = d;
+                                tokio::time::sleep(Duration::from_secs(30)).await;
+                                Ok(Value::from("never"))
+                            }
+                        })
+                        .build()
+                        .expect("valid schema");
+
+                    // Nested request asks for 30s, but inherits an ~80ms outer deadline.
+                    let mut req =
+                        ExecutionRequest::new("{ slow }").timeout(Some(Duration::from_secs(30)));
+                    req.data = data;
+                    let resp = run_single_entry(entry, &inner_schema, &doc, req).await;
+                    *resp_ref.lock().unwrap() = Some(resp);
+                    Ok(Value::from("outer"))
+                }
+            })
+            .build()
+            .expect("valid schema");
+
+        let outer_resp = tokio::time::timeout(
+            Duration::from_secs(2),
+            execute(
+                &outer_schema,
+                ExecutionRequest::new("{ run }").timeout(Some(NESTED_TIMEOUT)),
+            ),
+        )
+        .await
+        .expect("TE-14: nested request must not hang for 30s");
+        assert!(is_timeout_response(&outer_resp));
+
+        let outer_d = observed_outer_deadline.lock().unwrap().expect("outer_d");
+        let nested_d = observed_deadline
+            .lock()
+            .unwrap()
+            .expect("nested resolver observed deadline");
+        assert_eq!(
+            nested_d, outer_d,
+            "TE-14 ({entry}): nested deadline must be clamped to active outer deadline"
+        );
+        // If nested finished before outer dropped it, it must also have timed out.
+        if let Some(resp) = nested_resp.lock().unwrap().take() {
+            assert!(
+                is_timeout_response(&resp),
+                "TE-14 ({entry}): nested response must be timeout: {resp:?}"
+            );
+        }
+    }
+
+    // Also verify a standalone (non-awaited-by-outer) nested call with a 30s timeout
+    // inheriting an active ~80ms outer Cancellation times out at the outer deadline,
+    // including for an incremental `@defer` stream.
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    let tx = Arc::new(Mutex::new(Some(tx)));
+    let outer_schema = SchemaBuilder::new()
+        .add_sdl("type Query { hold: String! }")
+        .async_resolver("Query", "hold", move |ctx| {
+            let tx = Arc::clone(&tx);
+            let data = ctx.data.clone();
+            async move {
+                if let Some(s) = tx.lock().unwrap().take() {
+                    let _ = s.send(data);
+                }
+                std::future::pending::<()>().await;
+                Ok(Value::from("never"))
+            }
+        })
+        .build()
+        .expect("valid schema");
+    let mut outer_fut = Box::pin(execute(
+        &outer_schema,
+        ExecutionRequest::new("{ hold }").timeout(Some(NESTED_TIMEOUT)),
+    ));
+    let waker = std::task::Waker::noop();
+    let mut cx = std::task::Context::from_waker(waker);
+    assert!(outer_fut.as_mut().poll(&mut cx).is_pending());
+    let active_data = rx.await.expect("outer data");
+    let outer_d = inherited_deadline(&active_data);
+
+    let inner_schema = SchemaBuilder::new()
+        .add_sdl("type Query { fast: String! deferred: String! }")
+        .incremental_delivery(true)
+        .sync_resolver("Query", "fast", |_| Ok(Value::from("first")))
+        .async_resolver("Query", "deferred", move |ctx| {
+            assert_eq!(ctx.deadline(), Some(outer_d));
+            async move {
+                std::future::pending::<()>().await;
+                Ok(Value::from("never"))
+            }
+        })
+        .build()
+        .expect("valid schema");
+
+    let mut req = ExecutionRequest::new("{ fast ... @defer { deferred } }")
+        .timeout(Some(Duration::from_secs(30)));
+    req.data = active_data;
+    let mut stream = execute_incremental(&inner_schema, req)
+        .await
+        .expect("stream starts");
+    let first = stream.next().await.expect("initial");
+    assert!(!first.is_last());
+    let second = tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("TE-14 (incremental): clamped StreamTimeout must fire at outer deadline")
+        .expect("incremental timeout payload");
+    assert!(stream.next().await.is_none());
+    assert!(is_timeout_response(&second));
+    assert!(second.is_last());
+    assert!(second.incremental.is_some());
+    drop(outer_fut);
+}
+
+/// TE-15: A nested timed request with a tighter deadline than the active outer
+/// `Cancellation` keeps its own tighter deadline; timing out or completing
+/// normally must leave the outer `Cancellation` active (neither cancelled nor
+/// disarmed).
+#[tokio::test]
+async fn te15_nested_tighter_timeout_keeps_own_deadline_and_preserves_outer() {
+    let doc = Arc::new(artemis_parser::parse("{ op }").into_result().unwrap());
+
+    for should_timeout in [true, false] {
+        let doc = Arc::clone(&doc);
+        let observed_outer_active = Arc::new(AtomicBool::new(false));
+        let observed_tighter = Arc::new(AtomicBool::new(false));
+        let outer_active_ref = Arc::clone(&observed_outer_active);
+        let tighter_ref = Arc::clone(&observed_tighter);
+
+        let outer_schema = SchemaBuilder::new()
+            .add_sdl("type Query { run: String! }")
+            .async_resolver("Query", "run", move |ctx| {
+                let doc = Arc::clone(&doc);
+                let outer_active_ref = Arc::clone(&outer_active_ref);
+                let tighter_ref = Arc::clone(&tighter_ref);
+                let data = ctx.data.clone();
+                let outer_cancel = data
+                    .get::<artemis_core::Cancellation>()
+                    .cloned()
+                    .expect("outer cancel");
+                let outer_deadline = outer_cancel.deadline().expect("outer deadline");
+                async move {
+                    let tighter_inner = Arc::clone(&tighter_ref);
+                    let inner_schema = SchemaBuilder::new()
+                        .add_sdl("type Query { op: String! }")
+                        .async_resolver("Query", "op", move |ictx| {
+                            let tighter_inner = Arc::clone(&tighter_inner);
+                            let nested_d = ictx.deadline().expect("nested deadline");
+                            tighter_inner.store(nested_d < outer_deadline, Ordering::SeqCst);
+                            async move {
+                                if should_timeout {
+                                    std::future::pending::<()>().await;
+                                }
+                                Ok(Value::from("nested_ok"))
+                            }
+                        })
+                        .build()
+                        .expect("valid schema");
+
+                    let mut req =
+                        ExecutionRequest::new("{ op }").timeout(Some(Duration::from_millis(40)));
+                    req.data = data;
+                    let resp = run_single_entry("execute", &inner_schema, &doc, req).await;
+                    assert_eq!(is_timeout_response(&resp), should_timeout);
+                    outer_active_ref.store(!outer_cancel.is_cancelled(), Ordering::SeqCst);
+                    Ok(Value::from("outer_ok"))
+                }
+            })
+            .build()
+            .expect("valid schema");
+
+        let resp = execute(
+            &outer_schema,
+            ExecutionRequest::new("{ run }").timeout(Some(Duration::from_secs(10))),
+        )
+        .await;
+        assert!(
+            !is_timeout_response(&resp),
+            "TE-15 (should_timeout={should_timeout}): outer request must still succeed: {resp:?}"
+        );
+        assert!(
+            observed_tighter.load(Ordering::SeqCst),
+            "TE-15 (should_timeout={should_timeout}): nested deadline must stay tighter than outer"
+        );
+        assert!(
+            observed_outer_active.load(Ordering::SeqCst),
+            "TE-15 (should_timeout={should_timeout}): outer Cancellation must remain active"
+        );
+    }
+}
+
+/// TE-16: A nested timed request receiving a disarmed outer `Cancellation`
+/// (outer completed normally, even after its old deadline has elapsed) uses its
+/// own budget unchanged; callers wanting detached work during an active outer
+/// request opt out explicitly via `request.data.remove::<Cancellation>()`.
+#[tokio::test]
+async fn te16_nested_owned_timeout_ignores_disarmed_outer_and_allows_explicit_detach() {
+    // 1. Disarmed outer token whose old deadline already elapsed must NOT clamp or abort.
+    let captured = Arc::new(Mutex::new(None));
+    let cap_ref = Arc::clone(&captured);
+    let outer_schema = SchemaBuilder::new()
+        .add_sdl("type Query { cap: String! }")
+        .sync_resolver("Query", "cap", move |ctx| {
+            *cap_ref.lock().unwrap() = Some(ctx.data.clone());
+            Ok(Value::from("done"))
+        })
+        .build()
+        .expect("valid schema");
+    let resp = execute(
+        &outer_schema,
+        ExecutionRequest::new("{ cap }").timeout(Some(Duration::from_millis(30))),
+    )
+    .await;
+    assert!(!is_timeout_response(&resp));
+    let disarmed_data = captured.lock().unwrap().take().expect("captured");
+    let old_deadline = inherited_deadline(&disarmed_data);
+    sleep_past_deadline(Some(old_deadline));
+
+    let inner_schema = SchemaBuilder::new()
+        .add_sdl("type Query { ok: String! }")
+        .incremental_delivery(true)
+        .sync_resolver("Query", "ok", move |ctx| {
+            let d = ctx.deadline().expect("own deadline");
+            assert!(
+                d > old_deadline,
+                "disarmed outer deadline must not clamp new request"
+            );
+            Ok(Value::from("fresh"))
+        })
+        .build()
+        .expect("valid schema");
+    let doc = artemis_parser::parse("{ ok }").into_result().unwrap();
+
+    for entry in [
+        "execute",
+        "execute_document",
+        "execute_incremental",
+        "subscribe",
+    ] {
+        let mut req = ExecutionRequest::new("{ ok }").timeout(Some(Duration::from_secs(10)));
+        req.data = disarmed_data.clone();
+        let resp = run_single_entry(entry, &inner_schema, &doc, req).await;
+        assert!(
+            !is_timeout_response(&resp),
+            "TE-16 ({entry}): disarmed outer token must not time out new request: {resp:?}"
+        );
+    }
+
+    // 2. Explicit detach via `data.remove::<Cancellation>()` preserves full nested deadline.
+    let detached_exceeded_outer = Arc::new(AtomicBool::new(false));
+    let deo = Arc::clone(&detached_exceeded_outer);
+    let detach_outer = SchemaBuilder::new()
+        .add_sdl("type Query { run: String! }")
+        .async_resolver("Query", "run", move |ctx| {
+            let deo = Arc::clone(&deo);
+            let mut data = ctx.data.clone();
+            let outer_d = inherited_deadline(&data);
+            data.remove::<artemis_core::Cancellation>();
+            async move {
+                let inner = SchemaBuilder::new()
+                    .add_sdl("type Query { ok: String! }")
+                    .sync_resolver("Query", "ok", move |ictx| {
+                        let nested_d = ictx.deadline().expect("own deadline");
+                        deo.store(nested_d > outer_d, Ordering::SeqCst);
+                        Ok(Value::from("detached"))
+                    })
+                    .build()
+                    .expect("valid schema");
+                let mut req =
+                    ExecutionRequest::new("{ ok }").timeout(Some(Duration::from_secs(30)));
+                req.data = data;
+                let resp = execute(&inner, req).await;
+                assert!(!is_timeout_response(&resp));
+                Ok(Value::from("outer"))
+            }
+        })
+        .build()
+        .expect("valid schema");
+
+    let resp = execute(
+        &detach_outer,
+        ExecutionRequest::new("{ run }").timeout(Some(NESTED_TIMEOUT)),
+    )
+    .await;
+    assert!(!is_timeout_response(&resp));
+    assert!(
+        detached_exceeded_outer.load(Ordering::SeqCst),
+        "TE-16: removing Cancellation detaches nested request from outer deadline"
+    );
+}

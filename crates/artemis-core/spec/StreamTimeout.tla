@@ -1,15 +1,19 @@
 -------------------------- MODULE StreamTimeout ---------------------------
-\* Model of the explicit `IncrementalStream` + `StreamTimeout` + `response_stream`
+\* Model of the explicit `IncrementalStream` + `StreamCancellation` (`Owned`
+\* `StreamTimeout`, `Inherited` `Cancellation`, or `Absent`) + `response_stream`
 \* lifecycle (`crates/artemis-core/src/incremental/lifecycle.rs`,
 \* `src/incremental/publisher.rs`, `src/incremental/mod.rs`) and the
 \* `CancelSlot` / `CancelHandoff` setup lifecycle (`execute_incremental_timed`,
 \* `subscribe_timed` in `src/incremental/mod.rs` and `src/subscription.rs`).
 \*
 \* `StreamTransition(p, ev)` mirrors `stream_transition` (24 pairs) in
-\* `src/incremental/lifecycle.rs` row for row.
+\* `src/incremental/lifecycle.rs` row for row, pinned by
+\* `incremental::lifecycle::tests::stream_transition_agrees_with_spec_on_every_pair`.
 EXTENDS Naturals
 
 Modes == {"Setup", "StreamInitialComplete", "StreamMultiPayload"}
+CancelModes == {"Owned", "InheritedActive", "InheritedCancelled", "InheritedDisarmed", "Absent"}
+InheritedModes == {"InheritedActive", "InheritedCancelled", "InheritedDisarmed"}
 
 PT(p, e) ==
     CASE p = "Initial" /\ e = "InitialWithPending" -> "Outstanding"
@@ -48,19 +52,22 @@ StreamTransition(p, ev) ==
 
 VARIABLES
     mode,
+    cancelMode,         \* "Owned" | "InheritedActive" | "InheritedCancelled" | "InheritedDisarmed" | "Absent"
     \* --- Cancellation & clock ---
-    cancelPhase,        \* "Active" | "Disarmed" | "Cancelled"
-    expired,            \* wall-clock Instant::now() >= budget.deadline
-    timerFired,         \* custom Timer sleep ready (may fire while ~expired under paused time)
+    cancelPhase,        \* "None" | "Active" | "Disarmed" | "Cancelled"
+    outerDisarmed,      \* TRUE if the outer request disarmed an inherited token
+    outerCancelled,     \* TRUE if the outer request explicitly cancelled an inherited token
+    expired,            \* wall-clock Instant::now() >= deadline
+    timerFired,         \* custom Timer sleep or CancelledFuture waiter ready
     slotPresent,        \* CancelSlot still holds Some(CancelGuard) (not yet taken by handoff)
     \* --- Setup phase (`execute_incremental_timed` / `subscribe_timed`) ---
     setupState,         \* "Running" | "OkIncremental" | "OkFallback" | "TimedOut" | "Dropped"
     setupDropSawCancel, \* "None" | "True" | "False"
-    \* --- Stream phase (`IncrementalStream` + `StreamTimeout` + `response_stream`) ---
+    \* --- Stream phase (`IncrementalStream` + `StreamCancellation` + `response_stream`) ---
     streamPhase,        \* StreamPhase: "BeforeInitial" | "Streaming" | "Done"
     phase,              \* Shared.phase (PublisherPhase)
     payload,            \* Shared.payload: "None" | "HasNext" | "Last"
-    sleepArmed,         \* StreamTimeout.sleep.is_some()
+    sleepArmed,         \* Owned sleep or Inherited CancelledFuture armed
     pubPc,              \* "Init" | "AfterInit" | "Loop" | "Done" | "Dead"
     hookOutcome,        \* "Open" | "Ended" | "Cancelled"
     streamOutcome,      \* "Ready" | "Pending" | "GotHasNext" | "GotLast" | "GotReqTimeout" | "GotIncTimeout" | "EndedNone" | "Panicked" | "Dropped"
@@ -68,15 +75,27 @@ VARIABLES
     emittedTimeout      \* consumer received request_timeout_response or incremental_timeout_response
 
 vars == <<
-    mode, cancelPhase, expired, timerFired, slotPresent,
+    mode, cancelMode, cancelPhase, outerDisarmed, outerCancelled, expired, timerFired, slotPresent,
     setupState, setupDropSawCancel,
     streamPhase, phase, payload, sleepArmed, pubPc, hookOutcome,
     streamOutcome, sawLast, emittedTimeout
 >>
 
+HasLiveDeadline ==
+    cancelMode = "Owned" \/ (cancelMode = "InheritedActive" /\ cancelPhase = "Active")
+
+IsTimedOutNow ==
+    CASE cancelMode = "Owned" -> (expired \/ timerFired)
+      [] cancelMode \in InheritedModes ->
+            (cancelPhase = "Cancelled" \/ (cancelPhase = "Active" /\ (expired \/ timerFired)))
+      [] OTHER -> FALSE
+
 TypeOK ==
     /\ mode \in Modes
-    /\ cancelPhase \in {"Active", "Disarmed", "Cancelled"}
+    /\ cancelMode \in CancelModes
+    /\ cancelPhase \in {"None", "Active", "Disarmed", "Cancelled"}
+    /\ outerDisarmed \in BOOLEAN
+    /\ outerCancelled \in BOOLEAN
     /\ expired \in BOOLEAN
     /\ timerFired \in BOOLEAN
     /\ slotPresent \in BOOLEAN
@@ -94,10 +113,17 @@ TypeOK ==
 
 Init ==
     /\ mode \in Modes
-    /\ cancelPhase = "Active"
-    /\ expired = FALSE
+    /\ cancelMode \in (IF mode = "Setup" THEN {"Owned"} ELSE CancelModes)
+    /\ cancelPhase = CASE cancelMode = "Owned" -> "Active"
+                       [] cancelMode = "InheritedActive" -> "Active"
+                       [] cancelMode = "InheritedCancelled" -> "Cancelled"
+                       [] cancelMode = "InheritedDisarmed" -> "Disarmed"
+                       [] cancelMode = "Absent" -> "None"
+    /\ outerDisarmed = (cancelMode = "InheritedDisarmed")
+    /\ outerCancelled = (cancelMode = "InheritedCancelled")
+    /\ expired = (cancelMode \in {"InheritedCancelled", "InheritedDisarmed"})
     /\ timerFired = FALSE
-    /\ slotPresent = TRUE
+    /\ slotPresent = (mode = "Setup")
     /\ setupState = "Running"
     /\ setupDropSawCancel = "None"
     /\ streamPhase = "BeforeInitial"
@@ -117,19 +143,19 @@ Init ==
 SetupClockExpires ==
     /\ mode = "Setup" /\ setupState = "Running" /\ ~expired
     /\ expired' = TRUE
-    /\ UNCHANGED <<mode, cancelPhase, timerFired, slotPresent, setupState, setupDropSawCancel,
+    /\ UNCHANGED <<mode, cancelMode, cancelPhase, outerDisarmed, outerCancelled, timerFired, slotPresent,
+                   setupState, setupDropSawCancel,
                    streamPhase, phase, payload, sleepArmed, pubPc, hookOutcome,
                    streamOutcome, sawLast, emittedTimeout>>
 
 SetupTimerFires ==
     /\ mode = "Setup" /\ setupState = "Running" /\ ~timerFired
     /\ timerFired' = TRUE
-    /\ UNCHANGED <<mode, cancelPhase, expired, slotPresent, setupState, setupDropSawCancel,
+    /\ UNCHANGED <<mode, cancelMode, cancelPhase, outerDisarmed, outerCancelled, expired, slotPresent,
+                   setupState, setupDropSawCancel,
                    streamPhase, phase, payload, sleepArmed, pubPc, hookOutcome,
                    streamOutcome, sawLast, emittedTimeout>>
 
-\* `TimeoutFuture::with_cancel_slot` times out: cancels `CancelSlot` FIRST
-\* (`Active -> Cancelled`), THEN drops `setup` (resolvers & `RequestHooks` observe `True`).
 SetupTimesOut ==
     /\ mode = "Setup" /\ setupState = "Running"
     /\ (expired \/ timerFired)
@@ -138,12 +164,10 @@ SetupTimesOut ==
     /\ setupDropSawCancel' = "True"
     /\ hookOutcome' = "Cancelled"
     /\ setupState' = "TimedOut"
-    /\ UNCHANGED <<mode, expired, timerFired,
+    /\ UNCHANGED <<mode, cancelMode, outerDisarmed, outerCancelled, expired, timerFired,
                    streamPhase, phase, payload, sleepArmed, pubPc,
                    streamOutcome, sawLast, emittedTimeout>>
 
-\* Outer future dropped while `TimeoutFuture::with_cancel_slot` is pending:
-\* `cancel` field drops BEFORE `inner` (`setup`), so `setup` sees `is_cancelled() == true`!
 SetupDropped ==
     /\ mode = "Setup" /\ setupState = "Running"
     /\ cancelPhase' = "Cancelled"
@@ -151,12 +175,10 @@ SetupDropped ==
     /\ setupDropSawCancel' = "True"
     /\ hookOutcome' = "Cancelled"
     /\ setupState' = "Dropped"
-    /\ UNCHANGED <<mode, expired, timerFired,
+    /\ UNCHANGED <<mode, cancelMode, outerDisarmed, outerCancelled, expired, timerFired,
                    streamPhase, phase, payload, sleepArmed, pubPc,
                    streamOutcome, sawLast, emittedTimeout>>
 
-\* Non-incremental fallback or subscription completes normally: `CancelSlot::disarm()`
-\* moves `Active -> Disarmed` (even if wall-clock crossed deadline during `on_request_end`).
 SetupFallbackOk ==
     /\ mode = "Setup" /\ setupState = "Running" /\ ~expired /\ ~timerFired
     /\ \E expiredDuringHook \in BOOLEAN :
@@ -165,42 +187,80 @@ SetupFallbackOk ==
         /\ cancelPhase' = "Disarmed"
         /\ slotPresent' = FALSE
         /\ setupState' = "OkFallback"
-        /\ UNCHANGED <<mode, timerFired, setupDropSawCancel,
+        /\ UNCHANGED <<mode, cancelMode, outerDisarmed, outerCancelled, timerFired, setupDropSawCancel,
                        streamPhase, phase, payload, sleepArmed, pubPc,
                        streamOutcome, sawLast, emittedTimeout>>
 
-\* Incremental branch claims `CancelGuard` via `CancelHandoff::take()`;
-\* `TimeoutFuture` then calls `CancelSlot::disarm()`, which sees `None` and
-\* leaves `CancelInner` `Active` under `StreamTimeout`'s ownership!
 SetupIncrementalOk ==
     /\ mode = "Setup" /\ setupState = "Running" /\ ~expired /\ ~timerFired
     /\ slotPresent' = FALSE
     /\ setupState' = "OkIncremental"
-    /\ UNCHANGED <<mode, cancelPhase, expired, timerFired, setupDropSawCancel,
+    /\ UNCHANGED <<mode, cancelMode, cancelPhase, outerDisarmed, outerCancelled, expired, timerFired, setupDropSawCancel,
                    streamPhase, phase, payload, sleepArmed, pubPc, hookOutcome,
                    streamOutcome, sawLast, emittedTimeout>>
 
 \* ===========================================================================
-\* Modes 2 & 3: `IncrementalStream` + `StreamTimeout` + `response_stream`
+\* Modes 2 & 3: `IncrementalStream` + `StreamCancellation` + `response_stream`
 \* ===========================================================================
 
+\* Wall clock is independent of `cancelPhase`: it also passes the old deadline
+\* of an inherited token the outer request already disarmed or cancelled.
 StreamClockExpires ==
     /\ mode /= "Setup"
-    /\ streamPhase /= "Done" /\ ~expired
+    /\ streamPhase /= "Done" /\ cancelMode \in {"Owned", "InheritedActive"} /\ ~expired
     /\ expired' = TRUE
-    /\ UNCHANGED <<mode, cancelPhase, timerFired, slotPresent, setupState, setupDropSawCancel,
+    /\ UNCHANGED <<mode, cancelMode, cancelPhase, outerDisarmed, outerCancelled, timerFired, slotPresent,
+                   setupState, setupDropSawCancel,
                    streamPhase, phase, payload, sleepArmed, pubPc, hookOutcome,
                    streamOutcome, sawLast, emittedTimeout>>
 
 StreamTimerFires ==
     /\ mode /= "Setup"
-    /\ streamPhase /= "Done" /\ sleepArmed /\ ~timerFired
+    /\ streamPhase /= "Done" /\ HasLiveDeadline /\ sleepArmed /\ ~timerFired
+    /\ (cancelMode = "Owned" \/ expired)
     /\ timerFired' = TRUE
-    /\ UNCHANGED <<mode, cancelPhase, expired, slotPresent, setupState, setupDropSawCancel,
+    /\ UNCHANGED <<mode, cancelMode, cancelPhase, outerDisarmed, outerCancelled, expired, slotPresent,
+                   setupState, setupDropSawCancel,
+                   streamPhase, phase, payload, sleepArmed, pubPc, hookOutcome,
+                   streamOutcome, sawLast, emittedTimeout>>
+
+\* Outer request drops/cancels an active inherited `Cancellation` (waking any
+\* armed `CancelledFuture` waiter immediately, even under paused virtual time).
+OuterCancels ==
+    /\ mode /= "Setup"
+    /\ cancelMode = "InheritedActive"
+    /\ streamPhase /= "Done"
+    /\ cancelPhase = "Active"
+    /\ cancelPhase' = "Cancelled"
+    /\ outerCancelled' = TRUE
+    /\ timerFired' = IF sleepArmed THEN TRUE ELSE timerFired
+    /\ UNCHANGED <<mode, cancelMode, outerDisarmed, expired, slotPresent,
+                   setupState, setupDropSawCancel,
+                   streamPhase, phase, payload, sleepArmed, pubPc, hookOutcome,
+                   streamOutcome, sawLast, emittedTimeout>>
+
+\* Outer request completes cleanly and disarms its `CancelGuard` while a
+\* nested stream inheriting it is still running: the inherited token stays
+\* non-cancelled even if its old deadline later passes. `cancel_transition` does
+\* not consult the clock, so a disarm also wins after the deadline as long as
+\* nothing latched `Cancelled` first (outer commit running past its deadline),
+\* even if the nested waiter's sleep already fired but was not yet polled.
+OuterDisarms ==
+    /\ mode /= "Setup"
+    /\ cancelMode = "InheritedActive"
+    /\ streamPhase /= "Done"
+    /\ cancelPhase = "Active"
+    /\ cancelPhase' = "Disarmed"
+    /\ outerDisarmed' = TRUE
+    /\ UNCHANGED <<mode, cancelMode, outerCancelled, expired, timerFired, slotPresent,
+                   setupState, setupDropSawCancel,
                    streamPhase, phase, payload, sleepArmed, pubPc, hookOutcome,
                    streamOutcome, sawLast, emittedTimeout>>
 
 \* Helper: `IncrementalStream::abort_timed_out` driven by `StreamTransition`.
+\* Both `Owned` and `Inherited` latch `cancelPhase -> Cancelled`, transition
+\* `Shared.phase` via `Cancel -> Cancelled`, drop `publisher` (`req_cancel`),
+\* and yield `request_timeout_response()` or `incremental_timeout_response()`.
 AbortWithAction(r) ==
     /\ streamPhase' = r.ph
     /\ cancelPhase' = "Cancelled"
@@ -215,27 +275,29 @@ AbortWithAction(r) ==
 PollPreAbort ==
     /\ mode /= "Setup"
     /\ streamPhase /= "Done"
-    /\ (expired \/ timerFired)
+    /\ IsTimedOutNow
     /\ LET r == StreamTransition(streamPhase, "PreTimeout")
        IN AbortWithAction(r)
-    /\ UNCHANGED <<mode, expired, timerFired, slotPresent, setupState, setupDropSawCancel, sawLast>>
+    /\ UNCHANGED <<mode, cancelMode, outerDisarmed, outerCancelled, expired, timerFired, slotPresent,
+                   setupState, setupDropSawCancel, sawLast>>
 
 PollPending ==
     /\ mode /= "Setup"
-    /\ streamPhase /= "Done" /\ ~expired /\ ~timerFired
+    /\ streamPhase /= "Done" /\ ~IsTimedOutNow
     /\ streamOutcome \in {"Ready", "Pending", "GotHasNext"}
     /\ pubPc \in {"Init", "AfterInit", "Loop"}
     /\ LET r == StreamTransition(streamPhase, "PublisherPendingNoPayload")
        IN /\ streamPhase' = r.ph
-          /\ sleepArmed' = TRUE
+          /\ sleepArmed' = IF cancelMode /= "Absent" THEN TRUE ELSE FALSE
           /\ pubPc' = IF pubPc = "AfterInit" THEN "Loop" ELSE pubPc
           /\ streamOutcome' = "Pending"
-    /\ UNCHANGED <<mode, cancelPhase, expired, timerFired, slotPresent, setupState, setupDropSawCancel,
+    /\ UNCHANGED <<mode, cancelMode, cancelPhase, outerDisarmed, outerCancelled, expired, timerFired, slotPresent,
+                   setupState, setupDropSawCancel,
                    phase, payload, hookOutcome, sawLast, emittedTimeout>>
 
 PollEmitInitialHasNext ==
     /\ mode = "StreamMultiPayload"
-    /\ streamPhase = "BeforeInitial" /\ ~expired /\ ~timerFired
+    /\ streamPhase = "BeforeInitial" /\ ~IsTimedOutNow
     /\ pubPc = "Init"
     /\ streamOutcome \in {"Ready", "Pending"}
     /\ LET r == StreamTransition(streamPhase, "PublisherPendingPayload")
@@ -244,26 +306,28 @@ PollEmitInitialHasNext ==
           /\ payload' = "None"
           /\ pubPc' = "AfterInit"
           /\ streamOutcome' = "GotHasNext"
-    /\ UNCHANGED <<mode, cancelPhase, expired, timerFired, slotPresent, setupState, setupDropSawCancel,
+    /\ UNCHANGED <<mode, cancelMode, cancelPhase, outerDisarmed, outerCancelled, expired, timerFired, slotPresent,
+                   setupState, setupDropSawCancel,
                    sleepArmed, hookOutcome, sawLast, emittedTimeout>>
 
-\* ST-1 fixed: `owned_hooks.finish(outcome, None)` and `out.finish_with(final_payload)`
+\* `owned_hooks.finish(outcome, None)` and `out.finish_with(final_payload)`
 \* completed before `publisher` returned `Poll::Ready(())`, so `shared.payload`
-\* is `Some(final_payload)`. `IncrementalStream::poll_next` takes `PublisherFinishedWithPayload`
-\* -> `DisarmAndYieldFinal`, disarming `CancelGuard` (`Active -> Disarmed`) and
-\* yielding `final_payload` even if wall-clock crossed `budget.deadline` during `on_request_end`!
+\* is `Some(final_payload)`. `IncrementalStream::poll_next` takes
+\* `PublisherFinishedWithPayload` -> `DisarmAndYieldFinal`:
+\* - `Owned`: disarms `CancelGuard` (`Active -> Disarmed`).
+\* - `Inherited*`: preserves outer `cancelPhase` unchanged (never disarms!).
 PollFinishPublisher ==
     /\ mode /= "Setup"
-    /\ streamPhase /= "Done" /\ ~expired /\ ~timerFired
+    /\ streamPhase /= "Done" /\ ~IsTimedOutNow
     /\ ((mode = "StreamInitialComplete" /\ pubPc = "Init")
         \/ (mode = "StreamMultiPayload" /\ pubPc \in {"AfterInit", "Loop"}))
     /\ streamOutcome \in {"Ready", "Pending", "GotHasNext"}
     /\ LET ev == IF mode = "StreamInitialComplete" THEN "InitialComplete" ELSE "LastPayload"
            r  == StreamTransition(streamPhase, "PublisherFinishedWithPayload")
-       IN \E expiredDuringEnd \in BOOLEAN :
-            /\ expired' = expiredDuringEnd
+       IN \E expiredDuringEnd \in (IF HasLiveDeadline THEN BOOLEAN ELSE {FALSE}) :
+            /\ expired' = (expired \/ expiredDuringEnd)
             /\ streamPhase' = r.ph
-            /\ cancelPhase' = "Disarmed"
+            /\ cancelPhase' = IF cancelMode = "Owned" THEN "Disarmed" ELSE cancelPhase
             /\ sleepArmed' = FALSE
             /\ phase' = PT(phase, ev)
             /\ payload' = "None"
@@ -271,40 +335,45 @@ PollFinishPublisher ==
             /\ hookOutcome' = "Ended"
             /\ sawLast' = TRUE
             /\ streamOutcome' = "GotLast"
-            /\ UNCHANGED <<mode, timerFired, slotPresent, setupState, setupDropSawCancel, emittedTimeout>>
+            /\ UNCHANGED <<mode, cancelMode, outerDisarmed, outerCancelled, timerFired, slotPresent,
+                           setupState, setupDropSawCancel, emittedTimeout>>
 
-\* Cooperative cancel check in `response_stream` before `on_request_end`:
-\* calls `cancel.trigger()`, drops `owned_hooks` (`on_request_cancelled`),
-\* returns `Poll::Ready(())` with `shared.payload = None` -> `PublisherFinishedCancelled`.
+\* Cooperative cancel check in `publish` / `response_stream` before
+\* `on_request_end`: triggers `cancel`, drops `owned_hooks`
+\* (`on_request_cancelled`), returns `Poll::Ready(())` with `shared.payload = None`
+\* -> `StreamEvent::PublisherFinishedCancelled` (handled identically for BOTH
+\* `Owned` and `Inherited` `StreamCancellation`!).
 PollCooperativeAbortBeforeEnd ==
     /\ mode /= "Setup"
-    /\ streamPhase /= "Done" /\ ~expired /\ ~timerFired
+    /\ streamPhase /= "Done" /\ ~IsTimedOutNow
+    /\ HasLiveDeadline
     /\ ((mode = "StreamInitialComplete" /\ pubPc = "Init")
         \/ (mode = "StreamMultiPayload" /\ pubPc \in {"AfterInit", "Loop"}))
     /\ streamOutcome \in {"Ready", "Pending", "GotHasNext"}
     /\ LET r == StreamTransition(streamPhase, "PublisherFinishedCancelled")
        IN /\ expired' = TRUE
           /\ AbortWithAction(r)
-    /\ UNCHANGED <<mode, timerFired, slotPresent, setupState, setupDropSawCancel, sawLast>>
+    /\ UNCHANGED <<mode, cancelMode, outerDisarmed, outerCancelled, timerFired, slotPresent,
+                   setupState, setupDropSawCancel, sawLast>>
 
-\* Resolver or `on_request_end` panics while polling publisher: `IncrementalStream`
-\* moved `Active` out to `Done`; reverse drop drops `timeout` FIRST (`Cancelled`),
-\* `StreamPanicGuard` moves `shared.phase` via `Panic -> Failed`, then drops `publisher`.
+\* Resolver or `on_request_end` panics while polling publisher:
+\* `Owned` drops `CancelGuard` (`Cancelled`); `Inherited` drops waiter without
+\* mutating the outer token; `StreamPanicGuard` moves `shared.phase -> Failed`.
 PollPublisherPanics ==
     /\ mode /= "Setup"
-    /\ streamPhase /= "Done" /\ ~expired /\ ~timerFired
+    /\ streamPhase /= "Done" /\ ~IsTimedOutNow
     /\ streamOutcome \in {"Ready", "Pending", "GotHasNext"}
     /\ LET r == StreamTransition(streamPhase, "PublisherPanic")
        IN /\ streamPhase' = r.ph
-          /\ cancelPhase' = "Cancelled"
+          /\ cancelPhase' = IF cancelMode = "Owned" THEN "Cancelled" ELSE cancelPhase
           /\ sleepArmed' = FALSE
           /\ phase' = PT(phase, "Panic")
           /\ payload' = "None"
           /\ pubPc' = "Dead"
           /\ hookOutcome' = IF hookOutcome = "Open" THEN "Cancelled" ELSE hookOutcome
           /\ streamOutcome' = "Panicked"
-    /\ UNCHANGED <<mode, expired, timerFired, slotPresent, setupState, setupDropSawCancel,
-                   sawLast, emittedTimeout>>
+    /\ UNCHANGED <<mode, cancelMode, outerDisarmed, outerCancelled, expired, timerFired, slotPresent,
+                   setupState, setupDropSawCancel, sawLast, emittedTimeout>>
 
 PollAfterTerminal ==
     /\ mode /= "Setup"
@@ -313,7 +382,8 @@ PollAfterTerminal ==
     /\ LET r == StreamTransition(streamPhase, "PublisherPendingNoPayload")
        IN /\ streamPhase' = r.ph
           /\ streamOutcome' = "EndedNone"
-    /\ UNCHANGED <<mode, cancelPhase, expired, timerFired, slotPresent, setupState, setupDropSawCancel,
+    /\ UNCHANGED <<mode, cancelMode, cancelPhase, outerDisarmed, outerCancelled, expired, timerFired, slotPresent,
+                   setupState, setupDropSawCancel,
                    phase, payload, sleepArmed, pubPc, hookOutcome, sawLast, emittedTimeout>>
 
 ConsumerDrop ==
@@ -322,7 +392,7 @@ ConsumerDrop ==
     /\ LET r == StreamTransition(streamPhase, "Drop")
        IN /\ streamPhase' = r.ph
           /\ IF r.act = "CancelOnDrop"
-             THEN /\ cancelPhase' = "Cancelled"
+             THEN /\ cancelPhase' = IF cancelMode = "Owned" THEN "Cancelled" ELSE cancelPhase
                   /\ sleepArmed' = FALSE
                   /\ phase' = PT(phase, "Cancel")
                   /\ payload' = "None"
@@ -330,8 +400,8 @@ ConsumerDrop ==
                   /\ hookOutcome' = IF hookOutcome = "Open" THEN "Cancelled" ELSE hookOutcome
              ELSE UNCHANGED <<cancelPhase, sleepArmed, phase, payload, pubPc, hookOutcome>>
           /\ streamOutcome' = "Dropped"
-    /\ UNCHANGED <<mode, expired, timerFired, slotPresent, setupState, setupDropSawCancel,
-                   sawLast, emittedTimeout>>
+    /\ UNCHANGED <<mode, cancelMode, outerDisarmed, outerCancelled, expired, timerFired, slotPresent,
+                   setupState, setupDropSawCancel, sawLast, emittedTimeout>>
 
 Terminated ==
     /\ \/ (mode = "Setup" /\ setupState /= "Running")
@@ -341,7 +411,8 @@ Terminated ==
 Next ==
     \/ SetupClockExpires \/ SetupTimerFires \/ SetupTimesOut \/ SetupDropped
     \/ SetupFallbackOk \/ SetupIncrementalOk
-    \/ StreamClockExpires \/ StreamTimerFires \/ PollPreAbort \/ PollPending
+    \/ StreamClockExpires \/ StreamTimerFires \/ OuterCancels \/ OuterDisarms
+    \/ PollPreAbort \/ PollPending
     \/ PollEmitInitialHasNext \/ PollFinishPublisher \/ PollCooperativeAbortBeforeEnd
     \/ PollPublisherPanics \/ PollAfterTerminal \/ ConsumerDrop
     \/ Terminated
@@ -360,13 +431,37 @@ NoTimeoutAfterHookEnded ==
     hookOutcome = "Ended" => ~emittedTimeout
 
 CompletedMatchesPayloadAndHook ==
-    phase = "Completed" => (hookOutcome = "Ended" /\ sawLast /\ ~emittedTimeout /\ cancelPhase = "Disarmed")
+    phase = "Completed" =>
+        /\ hookOutcome = "Ended"
+        /\ sawLast
+        /\ ~emittedTimeout
+        /\ (cancelMode = "Owned" => cancelPhase = "Disarmed")
 
 TimeoutPairsWithCancelHook ==
     emittedTimeout => (hookOutcome = "Cancelled" /\ phase = "Cancelled" /\ cancelPhase = "Cancelled")
 
+StreamDoneMeansPublisherTerminal ==
+    (mode /= "Setup" /\ streamPhase = "Done") => phase \in {"Completed", "Cancelled", "Failed"}
+
+CancelHookMatchesTerminalReason ==
+    (mode /= "Setup" /\ hookOutcome = "Cancelled") =>
+        (emittedTimeout \/ phase = "Failed" \/ streamOutcome = "Dropped")
+
+InheritedNeverDisarmsOuter ==
+    (mode /= "Setup" /\ cancelMode = "InheritedActive" /\ ~outerDisarmed) => cancelPhase /= "Disarmed"
+
+InheritedNormalOrDropNeverCancelsOuter ==
+    (mode /= "Setup" /\ cancelMode = "InheritedActive" /\ ~outerCancelled /\ ~expired /\ ~emittedTimeout
+        /\ streamOutcome \in {"GotLast", "Dropped", "Panicked"}) => cancelPhase /= "Cancelled"
+
+NoTimeoutWhenDisarmedOrAbsent ==
+    (mode /= "Setup" /\ (outerDisarmed \/ cancelMode = "Absent")) => ~emittedTimeout
+
 PanicEndsFailedAndCancelled ==
-    streamOutcome = "Panicked" => (phase = "Failed" /\ cancelPhase = "Cancelled" /\ streamPhase = "Done")
+    streamOutcome = "Panicked" =>
+        /\ phase = "Failed"
+        /\ streamPhase = "Done"
+        /\ (cancelMode = "Owned" => cancelPhase = "Cancelled")
 
 \* ST-2 accepted contract: timeout before initial payload -> `RequestTimeout`,
 \* timeout after initial payload -> `IncrementalTimeout` (`hasNext: false`).
@@ -386,10 +481,19 @@ ProbeSetupIncremental == ~(mode = "Setup" /\ setupState = "OkIncremental")
 ProbeSetupFallbackAfterDeadline == ~(mode = "Setup" /\ setupState = "OkFallback" /\ expired)
 ProbeSetupTimeoutPausedTime == ~(mode = "Setup" /\ setupState = "TimedOut" /\ ~expired /\ timerFired)
 ProbeSetupDropped == ~(mode = "Setup" /\ setupState = "Dropped")
-ProbeStreamInitialCompleteAfterDeadline == ~(mode = "StreamInitialComplete" /\ sawLast /\ expired)
-ProbeStreamMultiCompleteAfterDeadline == ~(mode = "StreamMultiPayload" /\ sawLast /\ expired)
-ProbeStreamPreInitialTimeout == ~(streamOutcome = "GotReqTimeout")
-ProbeStreamMidStreamTimeout == ~(streamOutcome = "GotIncTimeout")
-ProbeStreamPanic == ~(streamOutcome = "Panicked")
-ProbeStreamDropMidStream == ~(mode = "StreamMultiPayload" /\ streamOutcome = "Dropped" /\ phase = "Cancelled" /\ pubPc = "Dead")
+ProbeStreamInitialCompleteAfterDeadline == ~(mode = "StreamInitialComplete" /\ cancelMode = "Owned" /\ sawLast /\ expired)
+ProbeStreamMultiCompleteAfterDeadline == ~(mode = "StreamMultiPayload" /\ cancelMode = "Owned" /\ sawLast /\ expired)
+ProbeStreamPreInitialTimeout == ~(cancelMode = "Owned" /\ streamOutcome = "GotReqTimeout")
+ProbeStreamMidStreamTimeout == ~(cancelMode = "Owned" /\ streamOutcome = "GotIncTimeout")
+ProbeStreamPanic == ~(cancelMode = "Owned" /\ streamOutcome = "Panicked")
+ProbeStreamDropMidStream == ~(mode = "StreamMultiPayload" /\ cancelMode = "Owned" /\ streamOutcome = "Dropped" /\ phase = "Cancelled" /\ pubPc = "Dead")
+ProbeInheritedParkedOuterCancel == ~(mode = "StreamMultiPayload" /\ cancelMode = "InheritedActive" /\ outerCancelled /\ ~expired /\ streamOutcome = "GotIncTimeout" /\ phase = "Cancelled")
+ProbeInheritedPreInitialTimeout == ~(cancelMode = "InheritedActive" /\ streamOutcome = "GotReqTimeout" /\ phase = "Cancelled")
+ProbeInheritedMidStreamTimeout == ~(mode = "StreamMultiPayload" /\ cancelMode = "InheritedActive" /\ expired /\ ~outerCancelled /\ streamOutcome = "GotIncTimeout" /\ phase = "Cancelled")
+ProbeInheritedAlreadyCancelled == ~(cancelMode = "InheritedCancelled" /\ streamOutcome = "GotReqTimeout" /\ phase = "Cancelled")
+ProbeInheritedCompletePreservesActive == ~(mode = "StreamMultiPayload" /\ cancelMode = "InheritedActive" /\ sawLast /\ cancelPhase = "Active")
+ProbeInheritedDropPreservesActive == ~(mode = "StreamMultiPayload" /\ cancelMode = "InheritedActive" /\ streamOutcome = "Dropped" /\ phase = "Cancelled" /\ cancelPhase = "Active")
+ProbeInheritedDisarmedCompletesPastDeadline == ~(mode = "StreamMultiPayload" /\ cancelMode = "InheritedDisarmed" /\ sawLast /\ expired)
+ProbeInheritedDisarmedWhileParkedCompletes == ~(mode = "StreamMultiPayload" /\ cancelMode = "InheritedActive" /\ outerDisarmed /\ timerFired /\ sawLast)
+ProbeAbsentCompletes == ~(mode = "StreamMultiPayload" /\ cancelMode = "Absent" /\ sawLast)
 =============================================================================

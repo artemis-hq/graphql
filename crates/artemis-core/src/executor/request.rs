@@ -158,12 +158,24 @@ pub struct ExecutionRequest {
     /// synchronous resolvers/mutation fields/list items, runs
     /// `on_execute_cancelled` / `on_request_cancelled`, and returns
     /// [`crate::request_timeout_response`].
+    ///
+    /// If `data` also carries an active [`crate::Cancellation`] inherited from
+    /// an enclosing request, the stricter (earlier) deadline wins. That choice
+    /// is made once, when this request starts: it holds even if the enclosing
+    /// request completes first. Remove [`crate::Cancellation`] from `data` to
+    /// run detached nested work.
+    ///
+    /// For a subscription, the inherited deadline bounds only the setup; each
+    /// event execution gets a fresh `timeout`.
     pub timeout: Option<Duration>,
     /// Optional absolute deadline (default `None`). When both `deadline` and
-    /// `timeout` are set, the earlier (stricter) deadline wins.
+    /// `timeout` (or an active inherited [`crate::Cancellation`] in `data`) are
+    /// set, the earlier (stricter) deadline wins.
     pub deadline: Option<Instant>,
     /// Optional custom [`Timer`] driving async timeouts (default `None`: uses
-    /// the built-in lazy `std` timer thread).
+    /// the built-in lazy `std` timer thread). It drives this request's own
+    /// `timeout` / `deadline`; an incremental stream bounded only by an
+    /// inherited [`crate::Cancellation`] waits on the built-in timer.
     pub timer: Option<Arc<dyn Timer>>,
 }
 

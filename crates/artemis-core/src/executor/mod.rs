@@ -38,7 +38,7 @@ pub(crate) use self::stream_items::{
     delegate_field_step,
 };
 pub(crate) use self::timed::{
-    ExecuteCommit, ExecuteOutcome, TimedExecuteTracker, timed_entry_aborts,
+    ExecuteCommit, ExecuteOutcome, TimedExecuteTracker, resolve_timed_entry,
 };
 pub(crate) use self::wrapped::WrappedFieldBase;
 
@@ -351,9 +351,9 @@ fn execute_timed(
     budget: TimeoutBudget,
 ) -> BoxFuture<'_, ExecutionResponse> {
     Box::pin(async move {
-        if timed_entry_aborts(budget, &request.data) {
+        let Some(budget) = resolve_timed_entry(budget, &request.data) else {
             return request_timeout_response();
-        }
+        };
         request.timeout = None;
         request.deadline = None;
         let timer = request.timer.take();
@@ -590,9 +590,9 @@ fn execute_document_timed<'a>(
     budget: TimeoutBudget,
 ) -> BoxFuture<'a, ExecutionResponse> {
     Box::pin(async move {
-        if timed_entry_aborts(budget, &request.data) {
+        let Some(budget) = resolve_timed_entry(budget, &request.data) else {
             return request_timeout_response();
-        }
+        };
         let (cancel_guard, cancellation) = CancelGuard::new(Some(budget.deadline));
         let mut timed_req = ExecutionRequest {
             query: String::new(),
