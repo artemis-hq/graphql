@@ -674,3 +674,438 @@ mod derive_internal_error_preservation {
         }
     }
 }
+
+/// End-to-end integration of `#[entity]` and `#[entity(batch)]` combining:
+/// - `#[rep]` (`#[derive(Representation)]`),
+/// - `#[extract]` (`FromRequestCtx`, both required and `Option<T>`), and
+/// - a generic `&impl RequestCtx` helper calling `RequestCtx::loader_try` and
+///   `RequestCtx::loader_try_named`.
+mod entity_rep_extract_and_request_ctx_try_loaders {
+    use std::collections::HashMap;
+    use std::future::Future;
+    use std::sync::{Arc, Mutex};
+
+    use artemis_dataloader::{
+        BatchStartEvent, DataLoader, LoaderObserver, TryBatchLoader, TryLoader,
+    };
+    use artemis_schema_first::{Representation as DeriveRepresentation, resolvers};
+    use artemis_server::{Ctx, Error, FromRequestCtx, Request, RequestCtx, Server, Value, codes};
+
+    use crate::block_on;
+
+    const CROSS_SDL: &str = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        type Query {
+            probeLoaders(sku: String!): String!
+            checkDirectCtx: Boolean!
+        }
+        type SingleOffer @key(fields: "sku") {
+            sku: String!
+            summary: String!
+        }
+        type BatchOffer @key(fields: "sku") {
+            sku: String!
+            summary: String!
+        }
+    "#;
+
+    #[derive(Clone, Debug)]
+    struct TenantHeader(String);
+
+    #[derive(Clone, Debug)]
+    struct PromoHeader(String);
+
+    #[derive(Clone, Debug)]
+    struct OfferErr(&'static str);
+
+    impl From<OfferErr> for Error {
+        fn from(err: OfferErr) -> Self {
+            Error::new(err.0).with_code("OFFER_LOOKUP_FAILED")
+        }
+    }
+
+    #[derive(Clone)]
+    struct OfferTryLoader {
+        prefix: &'static str,
+    }
+
+    impl TryBatchLoader for OfferTryLoader {
+        type Key = String;
+        type Value = String;
+        type Error = OfferErr;
+
+        fn load_batch_try(
+            &self,
+            keys: &[String],
+        ) -> impl Future<Output = Result<HashMap<String, Result<String, OfferErr>>, OfferErr>> + Send
+        {
+            let mut out = HashMap::new();
+            for key in keys {
+                if key == "broken" {
+                    out.insert(key.clone(), Err(OfferErr("broken offer")));
+                } else if key != "missing" {
+                    out.insert(key.clone(), Ok(format!("{}:{key}", self.prefix)));
+                }
+            }
+            std::future::ready(Ok(out))
+        }
+    }
+
+    type OfferLoaderPair = (
+        DataLoader<TryLoader<OfferTryLoader>>,
+        DataLoader<TryLoader<OfferTryLoader>>,
+    );
+
+    /// Shared generic helper exercising `RequestCtx::loader_try` and
+    /// `RequestCtx::loader_try_named` across both `Ctx` and `EntityCtx`.
+    fn try_loaders_from_ctx(ctx: &impl RequestCtx) -> Result<OfferLoaderPair, Error> {
+        let primary = ctx.loader_try::<OfferTryLoader>()?;
+        let promo = ctx.loader_try_named::<OfferTryLoader>("promo")?;
+        Ok((primary, promo))
+    }
+
+    /// Required `FromRequestCtx` extractor (no bridge macro) carrying both the
+    /// tenant header and the try-loaders resolved via `&impl RequestCtx`.
+    struct OfferContext {
+        tenant: String,
+        primary: DataLoader<TryLoader<OfferTryLoader>>,
+        promo: DataLoader<TryLoader<OfferTryLoader>>,
+    }
+
+    impl FromRequestCtx for OfferContext {
+        fn from_request_ctx(ctx: &impl RequestCtx) -> Result<Self, Error> {
+            let tenant = ctx
+                .data_opt::<TenantHeader>()
+                .ok_or_else(|| Error::new("missing tenant").with_code("MISSING_TENANT"))?
+                .0
+                .clone();
+            let (primary, promo) = try_loaders_from_ctx(ctx)?;
+            Ok(Self {
+                tenant,
+                primary,
+                promo,
+            })
+        }
+    }
+
+    /// Optional `FromRequestCtx` extractor distinguishing absent (`Ok(None)`)
+    /// from malformed (`Err`).
+    struct PromoTag(String);
+
+    impl FromRequestCtx for PromoTag {
+        fn from_request_ctx(ctx: &impl RequestCtx) -> Result<Self, Error> {
+            Self::from_request_ctx_opt(ctx)?
+                .ok_or_else(|| Error::new("missing promo").with_code(codes::BAD_USER_INPUT))
+        }
+
+        fn from_request_ctx_opt(ctx: &impl RequestCtx) -> Result<Option<Self>, Error> {
+            let Some(header) = ctx.data_opt::<PromoHeader>() else {
+                return Ok(None);
+            };
+            if header.0.is_empty() {
+                return Err(Error::new("empty promo header").with_code(codes::BAD_USER_INPUT));
+            }
+            Ok(Some(Self(header.0.clone())))
+        }
+    }
+
+    #[derive(DeriveRepresentation, Debug, Clone)]
+    struct OfferKey {
+        sku: String,
+    }
+
+    struct OfferResolvers;
+
+    struct ProbeLoaders(OfferLoaderPair);
+
+    impl FromRequestCtx for ProbeLoaders {
+        fn from_request_ctx(ctx: &impl RequestCtx) -> Result<Self, Error> {
+            Ok(Self(try_loaders_from_ctx(ctx)?))
+        }
+    }
+
+    #[resolvers]
+    impl OfferResolvers {
+        #[query]
+        async fn probe_loaders(
+            #[extract] loaders: ProbeLoaders,
+            sku: String,
+        ) -> Result<String, Error> {
+            let (primary, promo) = loaders.0;
+            let a = primary.load(sku.clone()).await?.unwrap_or_default();
+            let b = promo.load(sku).await?.unwrap_or_default();
+            Ok(format!("{a}|{b}"))
+        }
+
+        #[query]
+        fn check_direct_ctx(ctx: &Ctx<'_>) -> Result<bool, Error> {
+            let _ = try_loaders_from_ctx(ctx)?;
+            Ok(true)
+        }
+
+        #[entity(SingleOffer)]
+        async fn single_offer(
+            #[rep] key: OfferKey,
+            #[extract] offer: OfferContext,
+            #[extract] promo: Option<PromoTag>,
+        ) -> Result<Value, Error> {
+            let loaded = if promo.is_some() {
+                offer.promo.load(key.sku.clone()).await?
+            } else {
+                offer.primary.load(key.sku.clone()).await?
+            };
+            let tag = promo.as_ref().map_or("none", |p| p.0.as_str());
+            Ok(Value::object([
+                ("sku", Value::from(key.sku)),
+                (
+                    "summary",
+                    Value::from(format!(
+                        "{}:{tag}:{}",
+                        offer.tenant,
+                        loaded.unwrap_or_else(|| "absent".to_owned())
+                    )),
+                ),
+            ]))
+        }
+
+        #[entity(BatchOffer, batch)]
+        async fn batch_offer(
+            #[rep] keys: Vec<OfferKey>,
+            #[extract] offer: OfferContext,
+            #[extract] promo: Option<PromoTag>,
+        ) -> Vec<Result<Value, Error>> {
+            let tag = promo.as_ref().map_or("none", |p| p.0.as_str());
+            let loader = if promo.is_some() {
+                &offer.promo
+            } else {
+                &offer.primary
+            };
+            // Enqueue all keys synchronously before awaiting so they coalesce into one batch.
+            let pending: Vec<_> = keys
+                .into_iter()
+                .map(|key| {
+                    let fut = loader.load(key.sku.clone());
+                    (key.sku, fut)
+                })
+                .collect();
+            let mut out = Vec::with_capacity(pending.len());
+            for (sku, fut) in pending {
+                out.push(fut.await.map_err(Error::from).map(|loaded| {
+                    Value::object([
+                        ("sku", Value::from(sku)),
+                        (
+                            "summary",
+                            Value::from(format!(
+                                "{}:{tag}:{}",
+                                offer.tenant,
+                                loaded.unwrap_or_else(|| "absent".to_owned())
+                            )),
+                        ),
+                    ])
+                }));
+            }
+            out
+        }
+    }
+
+    /// Records the key count of every dispatched batch.
+    #[derive(Clone, Default)]
+    struct BatchSizes(Arc<Mutex<Vec<usize>>>);
+
+    impl LoaderObserver for BatchSizes {
+        fn on_batch_start(&self, event: &BatchStartEvent<'_>) {
+            self.0.lock().unwrap().push(event.key_count);
+        }
+    }
+
+    fn build_cross_server(batch_sizes: BatchSizes) -> Server {
+        Server::builder()
+            .sdl(CROSS_SDL)
+            .loader_observer(batch_sizes)
+            .loader_try(OfferTryLoader { prefix: "std" })
+            .loader_try_factory_named_with_context("promo", |_ctx| OfferTryLoader {
+                prefix: "promo",
+            })
+            .register(OfferResolvers)
+            .build()
+            .expect("cross server builds")
+    }
+
+    const ENTITY_QUERY: &str = r#"{
+        _entities(representations: [
+            { __typename: "SingleOffer", sku: "A1" },
+            { __typename: "SingleOffer", sku: "broken" },
+            { __typename: "SingleOffer", sku: 99 },
+            { __typename: "BatchOffer", sku: "B1" },
+            { __typename: "BatchOffer", sku: "missing" },
+            { __typename: "BatchOffer", sku: "broken" },
+            { __typename: "BatchOffer", sku: 7 }
+        ]) {
+            __typename
+            ... on SingleOffer { sku summary }
+            ... on BatchOffer { sku summary }
+        }
+    }"#;
+
+    #[test]
+    fn entity_and_batch_combine_rep_extract_and_request_ctx_try_loaders() {
+        let server = build_cross_server(BatchSizes::default());
+
+        // 1. Direct query using `&Ctx<'_>` and `FromRequestCtx` through the generic
+        //    `&impl RequestCtx` helper.
+        let q = block_on(server.execute(Request::new(
+            r#"{ probeLoaders(sku: "S1") checkDirectCtx }"#,
+        )));
+        assert!(q.errors.is_empty(), "{:?}", q.errors);
+        assert_eq!(
+            q.data.unwrap().to_json_string(),
+            r#"{"probeLoaders":"std:S1|promo:S1","checkDirectCtx":true}"#
+        );
+
+        // 2. With both TenantHeader and PromoHeader -> uses named "promo" try-loader.
+        let with_promo = block_on(
+            server.execute(
+                Request::new(ENTITY_QUERY)
+                    .data(TenantHeader("acme".to_owned()))
+                    .data(PromoHeader("VIP".to_owned())),
+            ),
+        );
+        assert_eq!(
+            with_promo.data.unwrap().to_json_string(),
+            concat!(
+                r#"{"_entities":["#,
+                r#"{"__typename":"SingleOffer","sku":"A1","summary":"acme:VIP:promo:A1"},"#,
+                "null,null,",
+                r#"{"__typename":"BatchOffer","sku":"B1","summary":"acme:VIP:promo:B1"},"#,
+                r#"{"__typename":"BatchOffer","sku":"missing","summary":"acme:VIP:absent"},"#,
+                "null,null",
+                r#"]}"#
+            )
+        );
+        let err_summary: Vec<_> = with_promo
+            .errors
+            .iter()
+            .map(|e| {
+                (
+                    e.path.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                    e.message.as_str(),
+                    e.extensions.get("code").and_then(Value::as_str),
+                )
+            })
+            .collect();
+        assert_eq!(
+            err_summary,
+            [
+                (
+                    vec!["_entities".to_owned(), "1".to_owned()],
+                    "broken offer",
+                    Some("OFFER_LOOKUP_FAILED"),
+                ),
+                (
+                    vec!["_entities".to_owned(), "2".to_owned()],
+                    "representation for \"SingleOffer\" has invalid field \"sku\": expected String, found Int",
+                    Some(codes::BAD_USER_INPUT),
+                ),
+                (
+                    vec!["_entities".to_owned(), "5".to_owned()],
+                    "broken offer",
+                    Some("OFFER_LOOKUP_FAILED"),
+                ),
+                (
+                    vec!["_entities".to_owned(), "6".to_owned()],
+                    "representation for \"BatchOffer\" has invalid field \"sku\": expected String, found Int",
+                    Some(codes::BAD_USER_INPUT),
+                ),
+            ]
+        );
+
+        // 3. Without optional PromoHeader -> `Option<PromoTag>` is `None` and uses typed `loader_try`.
+        let without_promo = block_on(
+            server.execute(
+                Request::new(
+                    r#"{
+                        _entities(representations: [
+                            { __typename: "SingleOffer", sku: "A1" },
+                            { __typename: "BatchOffer", sku: "B1" }
+                        ]) {
+                            ... on SingleOffer { sku summary }
+                            ... on BatchOffer { sku summary }
+                        }
+                    }"#,
+                )
+                .data(TenantHeader("acme".to_owned())),
+            ),
+        );
+        assert!(
+            without_promo.errors.is_empty(),
+            "{:?}",
+            without_promo.errors
+        );
+        assert_eq!(
+            without_promo.data.unwrap().to_json_string(),
+            r#"{"_entities":[{"sku":"A1","summary":"acme:none:std:A1"},{"sku":"B1","summary":"acme:none:std:B1"}]}"#
+        );
+    }
+
+    #[test]
+    fn batch_entity_coalesces_keys_into_one_try_loader_batch() {
+        let batch_sizes = BatchSizes::default();
+        let server = build_cross_server(batch_sizes.clone());
+
+        let resp = block_on(
+            server.execute(
+                Request::new(
+                    r#"{
+                        _entities(representations: [
+                            { __typename: "BatchOffer", sku: "B1" },
+                            { __typename: "BatchOffer", sku: "B2" },
+                            { __typename: "BatchOffer", sku: "B3" }
+                        ]) { ... on BatchOffer { summary } }
+                    }"#,
+                )
+                .data(TenantHeader("acme".to_owned())),
+            ),
+        );
+        assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+        assert_eq!(*batch_sizes.0.lock().unwrap(), vec![3]);
+    }
+
+    #[test]
+    fn entity_extract_propagates_missing_required_and_malformed_optional_errors() {
+        let server = build_cross_server(BatchSizes::default());
+
+        // Malformed optional extractor (`from_request_ctx_opt` -> `Err`) propagates error.
+        let bad_promo = block_on(
+            server.execute(
+                Request::new(
+                    r#"{ _entities(representations: [{ __typename: "SingleOffer", sku: "A1" }]) { ... on SingleOffer { sku } } }"#,
+                )
+                .data(TenantHeader("acme".to_owned()))
+                .data(PromoHeader(String::new())),
+            ),
+        );
+        assert_eq!(bad_promo.errors.len(), 1);
+        assert_eq!(bad_promo.errors[0].message, "empty promo header");
+        assert_eq!(
+            bad_promo.errors[0]
+                .extensions
+                .get("code")
+                .and_then(Value::as_str),
+            Some(codes::BAD_USER_INPUT)
+        );
+
+        // Missing required extractor propagates error.
+        let missing_tenant = block_on(server.execute(Request::new(
+            r#"{ _entities(representations: [{ __typename: "BatchOffer", sku: "B1" }]) { ... on BatchOffer { sku } } }"#,
+        )));
+        assert_eq!(missing_tenant.errors.len(), 1);
+        assert_eq!(missing_tenant.errors[0].message, "missing tenant");
+        assert_eq!(
+            missing_tenant.errors[0]
+                .extensions
+                .get("code")
+                .and_then(Value::as_str),
+            Some("MISSING_TENANT")
+        );
+    }
+}

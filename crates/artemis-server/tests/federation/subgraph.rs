@@ -1486,3 +1486,289 @@ fn typed_batch_wrong_count_keeps_sibling_parse_errors() {
         );
     }
 }
+
+/// End-to-end intersection of `entity_loader_typed` + `TryLoader`
+/// (`PER_KEY_ERRORS = true`) + `LoaderObserver` + `map_error` +
+/// `fallback_error_mapper` + `transform_field_error`.
+mod entity_loader_typed_try_integration {
+    use std::collections::HashMap;
+    use std::future::Future;
+    use std::sync::{Arc, Mutex};
+
+    use artemis_dataloader::{BatchEndEvent, BatchLoader, BatchStartEvent, LoaderObserver};
+    use artemis_server::{
+        Error, ErrorOrigin, FieldError, FromRepresentation, Representation, Request, Server,
+        TryBatchLoader, TryLoader, Value, codes, representation_field,
+    };
+
+    use super::ENTITIES;
+    use crate::common::{run, v};
+
+    #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+    struct CatalogKey {
+        sku: String,
+    }
+
+    impl FromRepresentation for CatalogKey {
+        fn from_representation(rep: &Representation) -> Result<Self, Error> {
+            Ok(Self {
+                sku: representation_field(rep, "CatalogItem", "sku")?,
+            })
+        }
+    }
+
+    #[derive(Clone, Debug)]
+    struct DomainCatalogError(&'static str);
+
+    impl std::fmt::Display for DomainCatalogError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for DomainCatalogError {}
+
+    #[derive(Clone, Debug)]
+    struct SecretBackendError(&'static str);
+
+    impl std::fmt::Display for SecretBackendError {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.write_str(self.0)
+        }
+    }
+
+    impl std::error::Error for SecretBackendError {}
+
+    #[derive(Clone, Debug)]
+    enum PerKeyCatalogError {
+        Domain(&'static str),
+        Internal(&'static str),
+    }
+
+    impl From<PerKeyCatalogError> for Error {
+        fn from(err: PerKeyCatalogError) -> Self {
+            match err {
+                PerKeyCatalogError::Domain(msg) => Self::internal(DomainCatalogError(msg)),
+                PerKeyCatalogError::Internal(msg) => Self::internal(SecretBackendError(msg)),
+            }
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct CatalogTryLoader {
+        dispatched_batches: Arc<Mutex<Vec<Vec<String>>>>,
+    }
+
+    impl TryBatchLoader for CatalogTryLoader {
+        type Key = CatalogKey;
+        type Value = Value;
+        type Error = PerKeyCatalogError;
+
+        fn load_batch_try(
+            &self,
+            keys: &[CatalogKey],
+        ) -> impl Future<
+            Output = Result<HashMap<CatalogKey, Result<Value, Self::Error>>, Self::Error>,
+        > + Send {
+            self.dispatched_batches
+                .lock()
+                .unwrap()
+                .push(keys.iter().map(|k| k.sku.clone()).collect());
+            let mut out = HashMap::new();
+            for key in keys {
+                match key.sku.as_str() {
+                    "missing-in-db" => {}
+                    "fail-internal" => {
+                        out.insert(
+                            key.clone(),
+                            Err(PerKeyCatalogError::Internal("db password leaked")),
+                        );
+                    }
+                    "fail-domain" => {
+                        out.insert(key.clone(), Err(PerKeyCatalogError::Domain("sku archived")));
+                    }
+                    sku => {
+                        out.insert(
+                            key.clone(),
+                            Ok(Value::object([
+                                ("sku", Value::from(sku)),
+                                ("name", Value::from(format!("Item {sku}"))),
+                            ])),
+                        );
+                    }
+                }
+            }
+            std::future::ready(Ok(out))
+        }
+    }
+
+    // Confirm `TryLoader<CatalogTryLoader>` opts into per-key error isolation.
+    const _: () = assert!(<TryLoader<CatalogTryLoader> as BatchLoader>::PER_KEY_ERRORS);
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct RecordedBatchEnd {
+        key_count: usize,
+        ok_count: usize,
+        missing_count: usize,
+        err_count: usize,
+        batch_failed: bool,
+    }
+
+    #[derive(Clone, Default)]
+    struct BatchProbe {
+        starts: Arc<Mutex<Vec<usize>>>,
+        ends: Arc<Mutex<Vec<RecordedBatchEnd>>>,
+    }
+
+    impl LoaderObserver for BatchProbe {
+        fn on_batch_start(&self, event: &BatchStartEvent<'_>) {
+            self.starts.lock().unwrap().push(event.key_count);
+        }
+
+        fn on_batch_end(&self, event: &BatchEndEvent<'_>) {
+            self.ends.lock().unwrap().push(RecordedBatchEnd {
+                key_count: event.key_count,
+                ok_count: event.ok_count,
+                missing_count: event.missing_count,
+                err_count: event.err_count,
+                batch_failed: event.batch_failed,
+            });
+        }
+    }
+
+    fn build_catalog_server() -> (Server, CatalogTryLoader, BatchProbe) {
+        let origin_label = |origin: ErrorOrigin| match origin {
+            ErrorOrigin::Public => "public",
+            ErrorOrigin::Mapped => "mapped",
+            ErrorOrigin::UnmappedInternal => "unmapped",
+        };
+        let loader = CatalogTryLoader::default();
+        let probe = BatchProbe::default();
+        let server = Server::builder()
+            .sdl(
+                r#"
+                extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+                type Query { ping: Boolean }
+                type CatalogItem @key(fields: "sku") {
+                    sku: String!
+                    name: String!
+                }
+                "#,
+            )
+            .loader_try(loader.clone())
+            .loader_observer(probe.clone())
+            .query("ping", |_| Ok(true))
+            .map_error::<DomainCatalogError, _>(|err| {
+                FieldError::new(err.0).with_extension("code", Value::from("CATALOG_ARCHIVED"))
+            })
+            .fallback_error_mapper(|_| {
+                FieldError::new("catalog backend unavailable")
+                    .with_extension("code", Value::from("CATALOG_UNAVAILABLE"))
+            })
+            .transform_field_error(move |err, origin| {
+                err.extensions
+                    .insert("origin".to_owned(), Value::from(origin_label(origin)));
+            })
+            .entity_loader_typed::<TryLoader<CatalogTryLoader>>("CatalogItem")
+            .build()
+            .expect("server builds");
+        (server, loader, probe)
+    }
+
+    #[test]
+    fn entity_loader_typed_try_loader_observer_fallback_and_error_origins() {
+        let (server, loader, probe) = build_catalog_server();
+
+        let resp = run(
+            &server,
+            Request::new(format!("{ENTITIES}... on CatalogItem {{ sku name }} }} }}")).variable(
+                "representations",
+                v(r#"[
+                    { __typename: "CatalogItem", sku: "valid-1" },
+                    { __typename: "CatalogItem", sku: "missing-in-db" },
+                    { __typename: "CatalogItem", sku: 42 },
+                    { __typename: "CatalogItem" },
+                    { __typename: "CatalogItem", sku: "fail-internal" },
+                    { __typename: "CatalogItem", sku: "fail-domain" },
+                    { __typename: "CatalogItem", sku: "valid-2" }
+                ]"#),
+            ),
+        );
+
+        assert_eq!(
+            resp.data.unwrap().to_json_string(),
+            concat!(
+                r#"{"_entities":["#,
+                r#"{"sku":"valid-1","name":"Item valid-1"},"#,
+                "null,null,null,null,null,",
+                r#"{"sku":"valid-2","name":"Item valid-2"}"#,
+                r#"]}"#
+            )
+        );
+
+        // All five parseable keys coalesced into one batch despite sibling parse/missing-key errors.
+        assert_eq!(
+            *loader.dispatched_batches.lock().unwrap(),
+            vec![vec![
+                "valid-1".to_owned(),
+                "missing-in-db".to_owned(),
+                "fail-internal".to_owned(),
+                "fail-domain".to_owned(),
+                "valid-2".to_owned(),
+            ]]
+        );
+        assert_eq!(*probe.starts.lock().unwrap(), vec![5]);
+        assert_eq!(
+            *probe.ends.lock().unwrap(),
+            vec![RecordedBatchEnd {
+                key_count: 5,
+                ok_count: 2,
+                missing_count: 1,
+                err_count: 2,
+                batch_failed: false,
+            }]
+        );
+
+        let errors: Vec<_> = resp
+            .errors
+            .iter()
+            .map(|e| {
+                (
+                    e.path.iter().map(ToString::to_string).collect::<Vec<_>>(),
+                    e.message.as_str(),
+                    e.extensions.get("code").and_then(Value::as_str),
+                    e.extensions.get("origin").and_then(Value::as_str),
+                )
+            })
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                (
+                    vec!["_entities".to_owned(), "2".to_owned()],
+                    "representation for \"CatalogItem\" has invalid field \"sku\": expected String, found Int",
+                    Some(codes::BAD_USER_INPUT),
+                    Some("public"),
+                ),
+                (
+                    vec!["_entities".to_owned(), "3".to_owned()],
+                    "representation for \"CatalogItem\" is missing required field \"sku\"",
+                    Some(codes::BAD_USER_INPUT),
+                    Some("public"),
+                ),
+                (
+                    vec!["_entities".to_owned(), "4".to_owned()],
+                    "catalog backend unavailable",
+                    Some("CATALOG_UNAVAILABLE"),
+                    Some("unmapped"),
+                ),
+                (
+                    vec!["_entities".to_owned(), "5".to_owned()],
+                    "sku archived",
+                    Some("CATALOG_ARCHIVED"),
+                    Some("mapped"),
+                ),
+            ]
+        );
+    }
+}

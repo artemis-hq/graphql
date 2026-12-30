@@ -397,3 +397,227 @@ async fn skipped_on_rejections_context_errors_and_streams_but_runs_on_multipart_
         assert!(calls.lock().unwrap().is_empty());
     }
 }
+
+/// End-to-end HTTP pipeline test combining:
+/// - `DocumentCache` (`document_cache_hit()` observed via
+///   `optional_outer_instrumentation(Some(...))`),
+/// - `ServerBuilder::loader_observer` (per-request coalesced batch start/end),
+/// - `GraphQL::on_response_serialized` (encoded bytes, status, and duration).
+mod http_pipeline_observability {
+    use std::collections::HashMap;
+    use std::future::Future;
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use artemis_axum::{GraphQL, ResponseSerializeMetrics};
+    use artemis_core::{
+        ExecuteAction, ExecuteContext, ExecutionResponse, Instrumentation, InstrumentationPhases,
+        NextExecute, RequestEndContext, Value,
+    };
+    use artemis_server::{BatchEndEvent, BatchStartEvent, LoaderObserver, Server, TryBatchLoader};
+    use http::{HeaderValue, StatusCode};
+
+    use crate::common::{GQL, post, send};
+
+    #[derive(Default)]
+    struct OuterCacheHitProbe {
+        execute_hits: Mutex<Vec<Option<bool>>>,
+        request_end_hits: Mutex<Vec<Option<bool>>>,
+    }
+
+    impl Instrumentation for OuterCacheHitProbe {
+        fn phases(&self) -> InstrumentationPhases {
+            InstrumentationPhases::REQUEST | InstrumentationPhases::EXECUTE
+        }
+
+        fn wrap_execute<'a>(
+            &'a self,
+            ctx: ExecuteContext<'a>,
+            next: NextExecute<'a>,
+        ) -> ExecuteAction<'a> {
+            self.execute_hits
+                .lock()
+                .unwrap()
+                .push(ctx.document_cache_hit());
+            ExecuteAction::Continue(ctx, next)
+        }
+
+        fn on_request_end(
+            &self,
+            ctx: &RequestEndContext<'_>,
+            _response: Option<&mut ExecutionResponse>,
+        ) {
+            self.request_end_hits
+                .lock()
+                .unwrap()
+                .push(ctx.document_cache_hit());
+        }
+    }
+
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct BatchSummary {
+        key_count: usize,
+        ok_count: usize,
+        missing_count: usize,
+        err_count: usize,
+        batch_failed: bool,
+    }
+
+    #[derive(Clone, Default)]
+    struct BatchRecorder {
+        starts: Arc<Mutex<Vec<usize>>>,
+        ends: Arc<Mutex<Vec<BatchSummary>>>,
+    }
+
+    impl LoaderObserver for BatchRecorder {
+        fn on_batch_start(&self, event: &BatchStartEvent<'_>) {
+            self.starts.lock().unwrap().push(event.key_count);
+        }
+
+        fn on_batch_end(&self, event: &BatchEndEvent<'_>) {
+            self.ends.lock().unwrap().push(BatchSummary {
+                key_count: event.key_count,
+                ok_count: event.ok_count,
+                missing_count: event.missing_count,
+                err_count: event.err_count,
+                batch_failed: event.batch_failed,
+            });
+        }
+    }
+
+    #[derive(Clone)]
+    struct ItemTryLoader;
+
+    impl TryBatchLoader for ItemTryLoader {
+        type Key = i64;
+        type Value = String;
+        type Error = std::convert::Infallible;
+
+        fn load_batch_try(
+            &self,
+            keys: &[i64],
+        ) -> impl Future<Output = Result<HashMap<i64, Result<String, Self::Error>>, Self::Error>> + Send
+        {
+            let map = keys
+                .iter()
+                .filter(|&&id| id > 0)
+                .map(|&id| (id, Ok(format!("item-{id}"))))
+                .collect();
+            std::future::ready(Ok(map))
+        }
+    }
+
+    fn build_pipeline_server(
+        outer: Arc<OuterCacheHitProbe>,
+        loader_recorder: BatchRecorder,
+    ) -> Server {
+        Server::builder()
+            .sdl(
+                r"
+                type Query {
+                    items(ids: [Int!]!): [Item!]!
+                }
+                type Item {
+                    id: Int!
+                    label: String
+                }
+                ",
+            )
+            .loader_try(ItemTryLoader)
+            .loader_observer(loader_recorder)
+            .optional_outer_instrumentation(Some(outer))
+            .query("items", |ctx| {
+                let ids: Vec<i64> = ctx.arg("ids")?;
+                Ok(ids
+                    .into_iter()
+                    .map(|id| Value::object([("id", Value::Int(id))]))
+                    .collect::<Vec<_>>())
+            })
+            .resolver("Item", "label", |ctx| {
+                let loader = ctx.loader_try::<ItemTryLoader>()?;
+                let id: i64 = ctx.parent_field("id")?;
+                Ok(async move { Ok(loader.load(id).await?) })
+            })
+            .build()
+            .expect("valid server")
+    }
+
+    #[tokio::test]
+    async fn http_pipeline_combines_document_cache_hit_loader_observer_and_response_serialize() {
+        let outer = Arc::new(OuterCacheHitProbe::default());
+        let loader_recorder = BatchRecorder::default();
+        let serialize_metrics = Arc::new(Mutex::new(Vec::<ResponseSerializeMetrics>::new()));
+        let metrics_sink = Arc::clone(&serialize_metrics);
+
+        let server = build_pipeline_server(Arc::clone(&outer), loader_recorder.clone());
+        let svc = GraphQL::new(server).on_response_serialized(move |_gql, metrics, resp| {
+            assert_eq!(resp.status(), metrics.status);
+            metrics_sink.lock().unwrap().push(*metrics);
+            resp.headers_mut()
+                .insert("x-encoded-bytes", HeaderValue::from(metrics.encoded_bytes));
+        });
+
+        let body = r#"{"query":"{ items(ids: [1, 2, 0]) { id label } }"}"#;
+        let expected_json = r#"{"data":{"items":[{"id":1,"label":"item-1"},{"id":2,"label":"item-2"},{"id":0,"label":null}]}}"#;
+
+        // Request 1: DocumentCache miss, single coalesced batch of 3 keys (2 ok, 1 missing).
+        let first = send(svc.clone(), post(body, Some(GQL))).await;
+        assert_eq!(first.status, StatusCode::OK);
+        assert_eq!(first.body, expected_json);
+        assert_eq!(
+            first.headers["x-encoded-bytes"],
+            first.body.len().to_string()
+        );
+
+        // Request 2: identical document -> DocumentCache hit, fresh per-request loader batch.
+        let second = send(svc, post(body, Some(GQL))).await;
+        assert_eq!(second.status, StatusCode::OK);
+        assert_eq!(second.body, expected_json);
+        assert_eq!(
+            second.headers["x-encoded-bytes"],
+            second.body.len().to_string()
+        );
+
+        // Outer instrumentation observed miss then hit in both execute and request-end hooks.
+        assert_eq!(
+            *outer.execute_hits.lock().unwrap(),
+            vec![Some(false), Some(true)]
+        );
+        assert_eq!(
+            *outer.request_end_hits.lock().unwrap(),
+            vec![Some(false), Some(true)]
+        );
+
+        // LoaderObserver observed one coalesced 3-key batch per HTTP request.
+        assert_eq!(*loader_recorder.starts.lock().unwrap(), vec![3, 3]);
+        assert_eq!(
+            *loader_recorder.ends.lock().unwrap(),
+            vec![
+                BatchSummary {
+                    key_count: 3,
+                    ok_count: 2,
+                    missing_count: 1,
+                    err_count: 0,
+                    batch_failed: false,
+                },
+                BatchSummary {
+                    key_count: 3,
+                    ok_count: 2,
+                    missing_count: 1,
+                    err_count: 0,
+                    batch_failed: false,
+                },
+            ]
+        );
+
+        // ResponseSerializeMetrics recorded both responses with exact bytes, status, and duration.
+        let recorded = serialize_metrics.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        for (metrics, reply) in recorded.iter().zip([&first, &second]) {
+            assert_eq!(metrics.status, StatusCode::OK);
+            assert_eq!(metrics.encoded_bytes, reply.body.len());
+            assert_eq!(metrics.encoded_bytes, expected_json.len());
+            assert!(metrics.duration < Duration::from_secs(10));
+        }
+    }
+}
