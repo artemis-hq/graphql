@@ -1351,7 +1351,7 @@ fn mixed_transformed_and_invalid_sdl_preserves_all_parse_errors_regardless_of_or
 }
 
 // ---------------------------------------------------------------------------
-// TR-1 / TR-2 / TR-3 (spec/TransformRoots.tla): `transform_documents`
+// TR-2 / TR-3 / TR-4 (spec/TransformRoots.tla): `transform_documents`
 // previously resolved `query_type` with last-write-wins across both
 // `schema { ... }` and `extend schema { ... }`, disagreeing with
 // `artemis-core` when `extend schema` followed `schema`, when duplicate

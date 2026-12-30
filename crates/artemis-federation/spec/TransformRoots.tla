@@ -21,6 +21,9 @@
 \*   4. When no `schema` exists or the first `schema` omitted `query:`, the
 \*      first `extend schema { query: ... }` binding wins across all documents.
 \*   5. When neither source binds `query:`, `finish()` defaults to `"Query"`.
+\*      `artemis-core` applies that default only without an explicit
+\*      `schema { ... }`; after one that omitted `query:` it rejects the
+\*      document (`Query root type must be provided.`), which is not modeled.
 
 EXTENDS Integers, FiniteSets
 
@@ -206,7 +209,9 @@ Next ==
 Spec == Init /\ [][Next]_vars
 
 -----------------------------------------------------------------------------
-\* Reference oracle matching `artemis-core` (`ingest_definitions` + `apply_schema_extensions`):
+\* Reference oracle matching `artemis-core` (`ingest_definitions` + `apply_schema_extensions`)
+\* wherever core resolves a query root. For `schemaMode = "NoQuery"` with no extension
+\* binding, core reports an error instead, and `"Query"` is only the transform's default:
 ExpectedQueryType ==
     IF schemaMode \in {"WithQuery", "DupQuery"} THEN "S1"
     ELSE IF extCount >= 1 THEN "E1"
@@ -239,7 +244,8 @@ RepeatSchemaNeverBinds == bound # "S2"
 \* A second `extend schema { query: E2 }` never overwrites the first.
 SecondExtNeverBinds == bound # "E2"
 
-\* Finished result agrees with `artemis-core` in every document order.
+\* Finished result agrees with `artemis-core` in every document order (whenever
+\* core resolves a query root; see `ExpectedQueryType`).
 ResultMatchesCore == finished => (resolved = ExpectedQueryType)
 
 \* `finish()` only runs after every definition has been scanned.

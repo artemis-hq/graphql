@@ -203,7 +203,10 @@ TLA+ specifications for the state machines in `artemis-federation`.
   payload/state alignment (`PayloadMatchesState`), locked `schema` precedence
   (`SchemaBindingLocked`), that repeated `schema` blocks and duplicate `query:`
   entries never bind (`RepeatSchemaNeverBinds`, `SecondExtNeverBinds`), exact
-  order-independent agreement with `artemis-core` (`ResultMatchesCore`), and
+  order-independent agreement with `artemis-core` wherever core resolves a
+  query root (`ResultMatchesCore`; after an explicit `schema { ... }` with no
+  `query:` binding anywhere, core reports `Query root type must be provided.`
+  while the transform defaults to `"Query"`), and
   complete scanning before `finish()` (`FinishedOnlyWhenEmpty`). 243 distinct
   states (depth 6), all 9 probes reached. Regression tests live in
   `tests/federation/implicit_states.rs`.

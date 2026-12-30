@@ -60,7 +60,9 @@ impl Hasher for FnvHasher {
 /// - When the first `schema` omitted `query:` (or no `schema` exists), the
 ///   first `extend schema { query: ... }` binding wins across all documents.
 /// - If no `query:` binding exists from either source, [`finish`](Self::finish)
-///   defaults to `"Query"`.
+///   defaults to `"Query"`. `artemis-core` applies that default only when no
+///   explicit `schema { ... }` exists; after one that omitted `query:` it
+///   rejects the document (`Query root type must be provided.`).
 ///
 /// Schema-level duplicate diagnostics (`Must provide only one schema
 /// definition.`, `Must provide only one query type in schema.`) are left to

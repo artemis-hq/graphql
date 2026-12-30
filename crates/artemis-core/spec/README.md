@@ -17,7 +17,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   `wrapped_list_transition`, pinned by
   `executor::wrapped::tests::wrapped_list_transition_agrees_with_spec_on_every_pair`.
   `FieldLayerStep::{Ready, Pending}` makes `(Ready, Some(DeferredFieldEnds))`
-  unrepresentable, `ObjectResult::{Building, Bubbled}` + `ResultSlot::{Active,
+  unrepresentable, `ObjectResult::{Building, BuildingKeyed, Bubbled}` + `ResultSlot::{Active,
   Discarded}` replace the `DISCARDED_SLOT = usize::MAX` sentinel, and
   `ListFieldPath::{FirstSync, TailFlat}` replaces the `first_sync_path =
   usize::MAX` sentinel. It checks no leaked inner `on_field_start` on unpolled
@@ -817,7 +817,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   and `HybridCustomQueue::{OneDetached, ManyWithDetached}` (alongside the
   inline compact slot `HybridCustomQueue::OneCompact`) eliminates all
   out-of-band `Option<PendingDetachedField>` slots and `.expect()` unwraps with
-  zero extra heap allocations; `ObjectResult::{Building, Bubbled}` +
+  zero extra heap allocations; `ObjectResult::{Building, BuildingKeyed, Bubbled}` +
   `ObjectBuilder::{Keyed, Pairs, Bubbled}` + `ResultSlot::{Active, Discarded}`
   remove `DISCARDED_SLOT = usize::MAX` from the codebase; `Phase1Errors` flushes
   undrained errors via `Drop` on early exit, cancellation, or unwind; and all
