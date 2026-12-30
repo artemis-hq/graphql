@@ -922,19 +922,9 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
         let Some(sub_inst) = self.instrumentation.as_deref() else {
             return;
         };
-        let started = sub_inst.request_open_started.swap(0, Ordering::AcqRel);
-        let owner = if started == 0 {
-            HookOwnerPhase::Closed
-        } else {
-            HookOwnerPhase::StreamGuard
+        let Some(started) = take_open_request_hooks(&sub_inst.request_open_started) else {
+            return;
         };
-        match hook_owner_transition(owner, HookOwnerEvent::Close).1 {
-            HookOwnerAction::CloseActiveGuard => {}
-            HookOwnerAction::Noop
-            | HookOwnerAction::ArmOwnedGuard
-            | HookOwnerAction::ArmStreamGuard
-            | HookOwnerAction::Invalid => return,
-        }
         let insts = sub_inst.instrumentations.as_slice();
         close_request_hooks(
             &self.schema,
@@ -1198,11 +1188,84 @@ impl<S: Deref<Target = Schema>> Drop for Subscription<S> {
     }
 }
 
+/// Close a stream's `StreamGuard` (`spec/HookClose.tla`): the number of
+/// started REQUEST hooks to close, or `None` when they are closed already.
+/// `open_started` is zeroed atomically, so exactly one caller gets `Some`.
+#[deny(clippy::wildcard_enum_match_arm)]
+fn take_open_request_hooks(open_started: &AtomicUsize) -> Option<usize> {
+    let started = open_started.swap(0, Ordering::AcqRel);
+    let owner = if started == 0 {
+        HookOwnerPhase::Closed
+    } else {
+        HookOwnerPhase::StreamGuard
+    };
+    match hook_owner_transition(owner, HookOwnerEvent::Close).1 {
+        HookOwnerAction::CloseActiveGuard => Some(started),
+        HookOwnerAction::Noop
+        | HookOwnerAction::ArmOwnedGuard
+        | HookOwnerAction::ArmStreamGuard
+        | HookOwnerAction::Invalid => None,
+    }
+}
+
+/// Request-close state retained by [`SubscriptionRunner::Compiled`] when
+/// `REQUEST`-phase instrumentation (such as `PersistedOperations` or request
+/// logging) is installed without `EXECUTE` or `FIELD` hooks, allowing every
+/// subscription event to execute on the fast [`CompiledSubPlan`] while still
+/// firing `on_request_end` / `on_request_cancelled` when the stream ends.
+struct CompiledRequestClose {
+    instrumentations: OwnedInstrumentations,
+    request_mask: u64,
+    request_states: RequestStates,
+    request_open_started: AtomicUsize,
+    data: RequestData,
+    extensions: OrderedMap<String, Value>,
+    resolved_operation_name: Option<String>,
+}
+
+impl CompiledRequestClose {
+    fn close(&self, schema: &Schema, close: RequestClose<'_>) {
+        let Some(started) = take_open_request_hooks(&self.request_open_started) else {
+            return;
+        };
+        let insts = self.instrumentations.as_slice();
+        close_request_hooks(
+            schema,
+            &self.data,
+            &self.extensions,
+            insts,
+            &self.request_states,
+            started,
+            |i| {
+                slot_has_phase(
+                    insts,
+                    &self.request_states,
+                    self.request_mask,
+                    i,
+                    InstrumentationPhases::REQUEST,
+                )
+            },
+            close,
+        );
+    }
+
+    fn finish(&self, schema: &Schema, response: Option<&mut ExecutionResponse>) {
+        let outcome = RequestOutcome::Subscribed {
+            operation_name: self.resolved_operation_name.as_deref(),
+        };
+        self.close(schema, RequestClose::Finish { outcome, response });
+    }
+
+    fn cancel(&self, schema: &Schema) {
+        self.close(schema, RequestClose::Cancel);
+    }
+}
+
 /// How a subscription executes each source event: either through a precompiled
 /// synchronous [`CompiledSubPlan`] (inline, no `Arc`, no AST/query/variables
 /// retained, zero `BoxFuture` allocation per event) or through the general
 /// async executor ([`Subscription`]) when custom resolvers, abstract types, or
-/// instrumentations are present.
+/// per-event (`EXECUTE`/`FIELD`) instrumentations are present.
 enum SubscriptionRunner<S: Deref<Target = Schema>> {
     Compiled {
         schema: S,
@@ -1211,8 +1274,22 @@ enum SubscriptionRunner<S: Deref<Target = Schema>> {
         /// Boxed out-of-line so the common case (no custom `EventScope`) pays
         /// 8 bytes instead of 56 bytes per idle subscriber.
         event_scope: Option<Box<(Arc<dyn EventScope>, RequestData)>>,
+        /// Boxed out-of-line so uninstrumented subscriptions pay 8 bytes while
+        /// `REQUEST`-only instrumentations (e.g., `PersistedOperations`) still
+        /// use [`CompiledSubPlan`].
+        request_close: Option<Box<CompiledRequestClose>>,
     },
     Dynamic(Arc<Subscription<S>>),
+}
+
+impl<S: Deref<Target = Schema>> Drop for SubscriptionRunner<S> {
+    fn drop(&mut self) {
+        // Same backstop as `Subscription`'s `Drop`, for `CompiledRequestClose`:
+        // a no-op once `SourceEventMapper` closed the request hooks. It closes
+        // them when the source's `Drop` panicked before
+        // `SourceEventMapper::drop` reached `cancel_request`.
+        self.cancel_request();
+    }
 }
 
 impl<S: Deref<Target = Schema>> SubscriptionRunner<S> {
@@ -1238,14 +1315,32 @@ impl<S: Deref<Target = Schema>> SubscriptionRunner<S> {
     }
 
     fn finish_request(&self, response: Option<&mut ExecutionResponse>) {
-        if let Self::Dynamic(sub) = self {
-            sub.finish_request(response);
+        match self {
+            Self::Compiled {
+                schema,
+                request_close: Some(close),
+                ..
+            } => close.finish(schema, response),
+            Self::Compiled {
+                request_close: None,
+                ..
+            } => {}
+            Self::Dynamic(sub) => sub.finish_request(response),
         }
     }
 
     fn cancel_request(&self) {
-        if let Self::Dynamic(sub) = self {
-            sub.cancel_request();
+        match self {
+            Self::Compiled {
+                schema,
+                request_close: Some(close),
+                ..
+            } => close.cancel(schema),
+            Self::Compiled {
+                request_close: None,
+                ..
+            } => {}
+            Self::Dynamic(sub) => sub.cancel_request(),
         }
     }
 }
@@ -1325,6 +1420,7 @@ where
                             plan,
                             dispatcher,
                             event_scope,
+                            ..
                         } => {
                             // Verify the same Streaming -> Executing -> Streaming
                             // transitions pinned by `spec/SubscriptionStream.tla`.
@@ -1636,6 +1732,7 @@ where
             plan,
             dispatcher,
             event_scope,
+            request_close: None,
         }
     } else {
         SubscriptionRunner::Dynamic(Arc::new(Subscription {
@@ -1731,11 +1828,8 @@ where
     };
     let effective = started.masks.active;
     let has_subscribe = effective.contains(InstrumentationPhases::SUBSCRIBE);
-    let allow_compiled_plan = !effective.intersects(
-        InstrumentationPhases::REQUEST
-            .union(InstrumentationPhases::EXECUTE)
-            .union(InstrumentationPhases::FIELD),
-    );
+    let allow_compiled_plan =
+        !effective.intersects(InstrumentationPhases::EXECUTE.union(InstrumentationPhases::FIELD));
 
     let outcome = {
         let mut request_hooks = started.hooks(&schema, &request);
@@ -1988,27 +2082,22 @@ where
             let dispatcher = dispatcher.filter(|d| d.is_active());
             let runner = if let Some(plan) = root_info.compiled_plan {
                 // The compiled plan carries all schema indices and error locations and
-                // invokes no resolvers or instrumentation: skip resolver-only event
-                // scopes and drop `data` when no custom event scope needs it.
-                let event_scope = event_scope.filter(|scope| !scope.resolver_only());
-                let (
-                    OwnedRequestHooksParts {
-                        schema,
-                        data,
-                        extensions,
-                        instrumentations,
-                        states: _,
-                        request_mask: _,
-                    },
-                    active_started,
-                ) = owned_hooks.into_parts();
-                debug_assert_eq!(
-                    active_started, 0,
-                    "compiled subscription plan never runs with active REQUEST hooks"
-                );
-                let event_scope = event_scope.map(|scope| Box::new((scope, data)));
-                drop(extensions);
-                drop(instrumentations);
+                // invokes no resolvers or per-event instrumentation: skip resolver-only
+                // event scopes, and only retain request-close hooks when REQUEST phase
+                // instrumentation is active.
+                let active_scope = event_scope.filter(|scope| !scope.resolver_only());
+                let resolved_op_name = if effective.contains(InstrumentationPhases::REQUEST) {
+                    let ast::Definition::Operation(op) = &document.definitions[op_index] else {
+                        unreachable!("op_index points at the selected operation")
+                    };
+                    resolved_operation_name(op, operation_name.as_deref()).map(str::to_owned)
+                } else {
+                    None
+                };
+                // Everything the compiled plan does not retain drops here, while
+                // `owned_hooks` is still armed: a panicking user `Drop` (a local
+                // context value, a resolver, the timer) must cancel the started
+                // REQUEST hooks.
                 drop(document);
                 drop(query);
                 drop(operation_name);
@@ -2016,11 +2105,45 @@ where
                 drop(resolvers);
                 drop(variables);
                 drop(timer);
+                // All user callbacks and drops are complete; transfer ownership
+                // into the runner (`OwnedGuard -> StreamGuard` in
+                // `spec/HookClose.tla`).
+                let (
+                    OwnedRequestHooksParts {
+                        schema,
+                        data,
+                        extensions,
+                        instrumentations,
+                        states,
+                        request_mask,
+                    },
+                    active_started,
+                ) = owned_hooks.into_parts();
+                debug_assert_eq!(
+                    active_started > 0,
+                    effective.contains(InstrumentationPhases::REQUEST)
+                );
+                let (event_scope, request_close) = if active_started > 0 {
+                    let scope_box = active_scope.map(|scope| Box::new((scope, data.clone())));
+                    let close_box = Box::new(CompiledRequestClose {
+                        instrumentations,
+                        request_mask,
+                        request_states: states,
+                        request_open_started: AtomicUsize::new(active_started),
+                        data,
+                        extensions,
+                        resolved_operation_name: resolved_op_name,
+                    });
+                    (scope_box, Some(close_box))
+                } else {
+                    (active_scope.map(|scope| Box::new((scope, data))), None)
+                };
                 SubscriptionRunner::Compiled {
                     schema,
                     plan,
                     dispatcher,
                     event_scope,
+                    request_close,
                 }
             } else {
                 let needs_sub_inst = effective.intersects(

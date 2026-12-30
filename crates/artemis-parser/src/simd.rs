@@ -1,6 +1,7 @@
 //! Byte-scanning hot loops with runtime-dispatched (and compile-time-bypassed)
-//! AVX2 acceleration on `x86_64`, falling back cleanly to 8-byte SWAR loops for
-//! short scans, chunk tails, and non-AVX2 CPUs.
+//! AVX2 acceleration on `x86_64` and compile-time 16-byte NEON acceleration on
+//! `aarch64`, falling back cleanly to 8-byte SWAR loops for short scans, chunk
+//! tails, and non-SIMD CPUs.
 
 // =============================================================================
 // 8-byte SWAR Bitmask Helpers
@@ -506,11 +507,300 @@ mod avx2 {
 }
 
 // =============================================================================
+// aarch64 NEON 16-byte Scanners (all `unsafe` isolated here)
+// =============================================================================
+
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+#[allow(unsafe_code)]
+mod neon {
+    use std::arch::aarch64::{
+        vceqq_u8, vcgeq_u8, vcltq_s8, vcltq_u8, vdupq_n_s8, vdupq_n_u8, vget_lane_u64, vld1q_u8,
+        vmaxvq_u8, vorrq_u8, vreinterpret_u64_u8, vreinterpretq_s8_u8, vreinterpretq_u16_u8,
+        vshrn_n_u16, vsubq_u8,
+    };
+
+    use super::ScanStep;
+
+    /// Extract the index (`0..16`) of the first matching lane (`0xFF`) in a
+    /// non-zero little-endian NEON comparison mask.
+    ///
+    /// Reinterpreting 16 bytes as 8 little-endian `u16` lanes and shifting
+    /// right by 4 narrows each pair of byte masks into one byte whose low
+    /// nibble holds the even lane (`0x0` or `0xF`) and high nibble holds the
+    /// odd lane (`0x0` or `0xF`), so `trailing_zeros() >> 2` is the first
+    /// matching byte index.
+    macro_rules! first_match_lane {
+        ($mask:expr) => {{
+            let narrow = vshrn_n_u16::<4>(vreinterpretq_u16_u8($mask));
+            let bits = vget_lane_u64::<0>(vreinterpret_u64_u8(narrow));
+            (bits.trailing_zeros() as usize) >> 2
+        }};
+    }
+
+    /// Stop on `< 0x20`, `'"'`, `'\\'`, or `>= 0x80`.
+    ///
+    /// In signed `i8`, `0x20..=0x7F` maps to `32..=127`, while `< 0x20` maps to
+    /// `0..=31` and `>= 0x80` maps to `-128..=-1`, so `signed(v) < 0x20`
+    /// matches `< 0x20 || >= 0x80` in a single `vcltq_s8`.
+    #[inline]
+    pub(super) fn scan_ascii_string_safe(bytes: &[u8], pos: usize) -> ScanStep {
+        let Some(tail) = bytes.get(pos..) else {
+            return ScanStep::Continue(pos);
+        };
+        let (chunks, _) = tail.as_chunks::<16>();
+        if chunks.is_empty() {
+            return ScanStep::Continue(pos);
+        }
+        // SAFETY: `target_feature = "neon"` is enabled at compile time, and
+        // every `chunk` is `&[u8; 16]` (16 readable bytes) loaded via
+        // `vld1q_u8` which supports arbitrary alignment.
+        unsafe {
+            let min_printable = vdupq_n_s8(0x20);
+            let quote = vdupq_n_u8(b'"');
+            let backslash = vdupq_n_u8(b'\\');
+            let mut offset = pos;
+            for chunk in chunks {
+                let v = vld1q_u8(chunk.as_ptr());
+                let ctrl_or_non_ascii = vcltq_s8(vreinterpretq_s8_u8(v), min_printable);
+                let is_quote = vceqq_u8(v, quote);
+                let is_bs = vceqq_u8(v, backslash);
+                let bad = vorrq_u8(ctrl_or_non_ascii, vorrq_u8(is_quote, is_bs));
+                if vmaxvq_u8(bad) != 0 {
+                    return ScanStep::Found(offset + first_match_lane!(bad));
+                }
+                offset += 16;
+            }
+            ScanStep::Continue(offset)
+        }
+    }
+
+    /// Stop on `'"'` or `'\\'`.
+    #[inline]
+    pub(super) fn scan_until_quote_or_backslash(bytes: &[u8], pos: usize) -> ScanStep {
+        let Some(tail) = bytes.get(pos..) else {
+            return ScanStep::Continue(pos);
+        };
+        let (chunks, _) = tail.as_chunks::<16>();
+        if chunks.is_empty() {
+            return ScanStep::Continue(pos);
+        }
+        // SAFETY: `target_feature = "neon"` is enabled at compile time, and
+        // every `chunk` is `&[u8; 16]` loaded via `vld1q_u8`.
+        unsafe {
+            let quote = vdupq_n_u8(b'"');
+            let backslash = vdupq_n_u8(b'\\');
+            let mut offset = pos;
+            for chunk in chunks {
+                let v = vld1q_u8(chunk.as_ptr());
+                let hit = vorrq_u8(vceqq_u8(v, quote), vceqq_u8(v, backslash));
+                if vmaxvq_u8(hit) != 0 {
+                    return ScanStep::Found(offset + first_match_lane!(hit));
+                }
+                offset += 16;
+            }
+            ScanStep::Continue(offset)
+        }
+    }
+
+    /// Stop on `'\n'` or `'\r'`.
+    #[inline]
+    pub(super) fn scan_until_line_terminator(bytes: &[u8], pos: usize) -> ScanStep {
+        let Some(tail) = bytes.get(pos..) else {
+            return ScanStep::Continue(pos);
+        };
+        let (chunks, _) = tail.as_chunks::<16>();
+        if chunks.is_empty() {
+            return ScanStep::Continue(pos);
+        }
+        // SAFETY: `target_feature = "neon"` is enabled at compile time, and
+        // every `chunk` is `&[u8; 16]` loaded via `vld1q_u8`.
+        unsafe {
+            let lf = vdupq_n_u8(b'\n');
+            let cr = vdupq_n_u8(b'\r');
+            let mut offset = pos;
+            for chunk in chunks {
+                let v = vld1q_u8(chunk.as_ptr());
+                let hit = vorrq_u8(vceqq_u8(v, lf), vceqq_u8(v, cr));
+                if vmaxvq_u8(hit) != 0 {
+                    return ScanStep::Found(offset + first_match_lane!(hit));
+                }
+                offset += 16;
+            }
+            ScanStep::Continue(offset)
+        }
+    }
+
+    /// Stop on `'\n'`, `'\r'`, or `'\\'`.
+    #[inline]
+    pub(super) fn scan_until_block_special(bytes: &[u8], pos: usize) -> ScanStep {
+        let Some(tail) = bytes.get(pos..) else {
+            return ScanStep::Continue(pos);
+        };
+        let (chunks, _) = tail.as_chunks::<16>();
+        if chunks.is_empty() {
+            return ScanStep::Continue(pos);
+        }
+        // SAFETY: `target_feature = "neon"` is enabled at compile time, and
+        // every `chunk` is `&[u8; 16]` loaded via `vld1q_u8`.
+        unsafe {
+            let lf = vdupq_n_u8(b'\n');
+            let cr = vdupq_n_u8(b'\r');
+            let backslash = vdupq_n_u8(b'\\');
+            let mut offset = pos;
+            for chunk in chunks {
+                let v = vld1q_u8(chunk.as_ptr());
+                let hit = vorrq_u8(
+                    vorrq_u8(vceqq_u8(v, lf), vceqq_u8(v, cr)),
+                    vceqq_u8(v, backslash),
+                );
+                if vmaxvq_u8(hit) != 0 {
+                    return ScanStep::Found(offset + first_match_lane!(hit));
+                }
+                offset += 16;
+            }
+            ScanStep::Continue(offset)
+        }
+    }
+
+    /// Stop on `< 0x20` or `'"'`. Bytes `>= 0x80` are safe here.
+    #[inline]
+    pub(super) fn scan_block_print_special(bytes: &[u8], pos: usize) -> ScanStep {
+        let Some(tail) = bytes.get(pos..) else {
+            return ScanStep::Continue(pos);
+        };
+        let (chunks, _) = tail.as_chunks::<16>();
+        if chunks.is_empty() {
+            return ScanStep::Continue(pos);
+        }
+        // SAFETY: `target_feature = "neon"` is enabled at compile time, and
+        // every `chunk` is `&[u8; 16]` loaded via `vld1q_u8`.
+        unsafe {
+            let min_printable = vdupq_n_u8(0x20);
+            let quote = vdupq_n_u8(b'"');
+            let mut offset = pos;
+            for chunk in chunks {
+                let v = vld1q_u8(chunk.as_ptr());
+                let hit = vorrq_u8(vcltq_u8(v, min_printable), vceqq_u8(v, quote));
+                if vmaxvq_u8(hit) != 0 {
+                    return ScanStep::Found(offset + first_match_lane!(hit));
+                }
+                offset += 16;
+            }
+            ScanStep::Continue(offset)
+        }
+    }
+
+    /// Stop on `'\n'`.
+    #[inline]
+    pub(super) fn scan_until_lf(bytes: &[u8], pos: usize) -> ScanStep {
+        let Some(tail) = bytes.get(pos..) else {
+            return ScanStep::Continue(pos);
+        };
+        let (chunks, _) = tail.as_chunks::<16>();
+        if chunks.is_empty() {
+            return ScanStep::Continue(pos);
+        }
+        // SAFETY: `target_feature = "neon"` is enabled at compile time, and
+        // every `chunk` is `&[u8; 16]` loaded via `vld1q_u8`.
+        unsafe {
+            let lf = vdupq_n_u8(b'\n');
+            let mut offset = pos;
+            for chunk in chunks {
+                let v = vld1q_u8(chunk.as_ptr());
+                let hit = vceqq_u8(v, lf);
+                if vmaxvq_u8(hit) != 0 {
+                    return ScanStep::Found(offset + first_match_lane!(hit));
+                }
+                offset += 16;
+            }
+            ScanStep::Continue(offset)
+        }
+    }
+
+    /// Stop on `< 0x20`, `'"'`, `'\\'`, `0x7F` (DEL), or `>= 0x80`.
+    ///
+    /// Wrapping-subtracting `0x20` maps `0x20..=0x7E` to `0x00..=0x5E`, while
+    /// `0x7F` maps to `0x5F`, `0x80..=0xFF` to `0x60..=0xDF`, and
+    /// `0x00..=0x1F` to `0xE0..=0xFF`, so unsigned `(v - 0x20) >= 0x5F`
+    /// matches `< 0x20 || == 0x7F || >= 0x80` in one sub + one `vcgeq_u8`.
+    #[inline]
+    pub(super) fn scan_quoted_ascii_safe(bytes: &[u8], pos: usize) -> ScanStep {
+        let Some(tail) = bytes.get(pos..) else {
+            return ScanStep::Continue(pos);
+        };
+        let (chunks, _) = tail.as_chunks::<16>();
+        if chunks.is_empty() {
+            return ScanStep::Continue(pos);
+        }
+        // SAFETY: `target_feature = "neon"` is enabled at compile time, and
+        // every `chunk` is `&[u8; 16]` loaded via `vld1q_u8`.
+        unsafe {
+            let min_printable = vdupq_n_u8(0x20);
+            let range_len = vdupq_n_u8(0x5F);
+            let quote = vdupq_n_u8(b'"');
+            let backslash = vdupq_n_u8(b'\\');
+            let mut offset = pos;
+            for chunk in chunks {
+                let v = vld1q_u8(chunk.as_ptr());
+                let shifted = vsubq_u8(v, min_printable);
+                let ctrl_del_or_non_ascii = vcgeq_u8(shifted, range_len);
+                let is_quote = vceqq_u8(v, quote);
+                let is_bs = vceqq_u8(v, backslash);
+                let bad = vorrq_u8(ctrl_del_or_non_ascii, vorrq_u8(is_quote, is_bs));
+                if vmaxvq_u8(bad) != 0 {
+                    return ScanStep::Found(offset + first_match_lane!(bad));
+                }
+                offset += 16;
+            }
+            ScanStep::Continue(offset)
+        }
+    }
+
+    /// Stop on `'"'`.
+    #[inline]
+    pub(super) fn scan_until_quote(bytes: &[u8], pos: usize) -> ScanStep {
+        let Some(tail) = bytes.get(pos..) else {
+            return ScanStep::Continue(pos);
+        };
+        let (chunks, _) = tail.as_chunks::<16>();
+        if chunks.is_empty() {
+            return ScanStep::Continue(pos);
+        }
+        // SAFETY: `target_feature = "neon"` is enabled at compile time, and
+        // every `chunk` is `&[u8; 16]` loaded via `vld1q_u8`.
+        unsafe {
+            let quote = vdupq_n_u8(b'"');
+            let mut offset = pos;
+            for chunk in chunks {
+                let v = vld1q_u8(chunk.as_ptr());
+                let hit = vceqq_u8(v, quote);
+                if vmaxvq_u8(hit) != 0 {
+                    return ScanStep::Found(offset + first_match_lane!(hit));
+                }
+                offset += 16;
+            }
+            ScanStep::Continue(offset)
+        }
+    }
+}
+
+// =============================================================================
 // Crate-Internal Entry Points
 // =============================================================================
 
 /// Outcome of scanning a run of full chunks.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(
+    target_arch = "x86_64",
+    all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    )
+))]
 enum ScanStep {
     /// A stop byte was found at this absolute byte index.
     Found(usize),
@@ -555,9 +845,9 @@ fn scan_wide(
     wide(bytes, next)
 }
 
-/// Scan forward in 32-byte (AVX2) and 8-byte (SWAR) chunks, stopping at the
-/// first byte that is `< 0x20`, `'"'`, `'\\'`, or `>= 0x80` (or at the start
-/// of the `< 8`-byte tail).
+/// Scan forward in 32-byte (AVX2) / 16-byte (NEON) and 8-byte (SWAR) chunks,
+/// stopping at the first byte that is `< 0x20`, `'"'`, `'\\'`, or `>= 0x80`
+/// (or at the start of the `< 8`-byte tail).
 #[inline]
 pub(crate) fn scan_ascii_string_safe(bytes: &[u8], pos: usize) -> usize {
     #[cfg(target_arch = "x86_64")]
@@ -567,6 +857,15 @@ pub(crate) fn scan_ascii_string_safe(bytes: &[u8], pos: usize) -> usize {
         unsafe_ascii_string_mask,
         avx2::scan_ascii_string_safe,
     ) {
+        ScanStep::Found(idx) => return idx,
+        ScanStep::Continue(next) => next,
+    };
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    let pos = match neon::scan_ascii_string_safe(bytes, pos) {
         ScanStep::Found(idx) => return idx,
         ScanStep::Continue(next) => next,
     };
@@ -586,6 +885,15 @@ pub(crate) fn scan_until_quote_or_backslash(bytes: &[u8], pos: usize) -> usize {
         ScanStep::Found(idx) => return idx,
         ScanStep::Continue(next) => next,
     };
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    let pos = match neon::scan_until_quote_or_backslash(bytes, pos) {
+        ScanStep::Found(idx) => return idx,
+        ScanStep::Continue(next) => next,
+    };
     scan_until_quote_or_backslash_swar(bytes, pos)
 }
 
@@ -594,6 +902,15 @@ pub(crate) fn scan_until_quote_or_backslash(bytes: &[u8], pos: usize) -> usize {
 pub(crate) fn scan_until_line_terminator(bytes: &[u8], pos: usize) -> usize {
     #[cfg(target_arch = "x86_64")]
     let pos = match scan_wide(bytes, pos, lf_or_cr_mask, avx2::scan_until_line_terminator) {
+        ScanStep::Found(idx) => return idx,
+        ScanStep::Continue(next) => next,
+    };
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    let pos = match neon::scan_until_line_terminator(bytes, pos) {
         ScanStep::Found(idx) => return idx,
         ScanStep::Continue(next) => next,
     };
@@ -610,6 +927,15 @@ pub(crate) fn scan_until_block_special(bytes: &[u8], pos: usize) -> usize {
         block_special_mask,
         avx2::scan_until_block_special,
     ) {
+        ScanStep::Found(idx) => return idx,
+        ScanStep::Continue(next) => next,
+    };
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    let pos = match neon::scan_until_block_special(bytes, pos) {
         ScanStep::Found(idx) => return idx,
         ScanStep::Continue(next) => next,
     };
@@ -630,6 +956,15 @@ pub(crate) fn scan_block_print_special(bytes: &[u8], pos: usize) -> usize {
         ScanStep::Found(idx) => return idx,
         ScanStep::Continue(next) => next,
     };
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    let pos = match neon::scan_block_print_special(bytes, pos) {
+        ScanStep::Found(idx) => return idx,
+        ScanStep::Continue(next) => next,
+    };
     scan_block_print_special_swar(bytes, pos)
 }
 
@@ -641,12 +976,21 @@ pub(crate) fn scan_until_lf(bytes: &[u8], pos: usize) -> usize {
         ScanStep::Found(idx) => return idx,
         ScanStep::Continue(next) => next,
     };
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    let pos = match neon::scan_until_lf(bytes, pos) {
+        ScanStep::Found(idx) => return idx,
+        ScanStep::Continue(next) => next,
+    };
     scan_until_lf_swar(bytes, pos)
 }
 
-/// Scan forward in 32-byte (AVX2) and 8-byte (SWAR) chunks, stopping at the
-/// first byte that is `< 0x20`, `'"'`, `'\\'`, `0x7F`, or `>= 0x80` (or at the
-/// start of the `< 8`-byte tail).
+/// Scan forward in 32-byte (AVX2) / 16-byte (NEON) and 8-byte (SWAR) chunks,
+/// stopping at the first byte that is `< 0x20`, `'"'`, `'\\'`, `0x7F`, or
+/// `>= 0x80` (or at the start of the `< 8`-byte tail).
 #[inline]
 pub(crate) fn scan_quoted_ascii_safe(bytes: &[u8], pos: usize) -> usize {
     #[cfg(target_arch = "x86_64")]
@@ -659,6 +1003,15 @@ pub(crate) fn scan_quoted_ascii_safe(bytes: &[u8], pos: usize) -> usize {
         ScanStep::Found(idx) => return idx,
         ScanStep::Continue(next) => next,
     };
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    let pos = match neon::scan_quoted_ascii_safe(bytes, pos) {
+        ScanStep::Found(idx) => return idx,
+        ScanStep::Continue(next) => next,
+    };
     scan_quoted_ascii_safe_swar(bytes, pos)
 }
 
@@ -667,6 +1020,15 @@ pub(crate) fn scan_quoted_ascii_safe(bytes: &[u8], pos: usize) -> usize {
 pub(crate) fn scan_until_quote(bytes: &[u8], pos: usize) -> usize {
     #[cfg(target_arch = "x86_64")]
     let pos = match scan_wide(bytes, pos, quote_mask, avx2::scan_until_quote) {
+        ScanStep::Found(idx) => return idx,
+        ScanStep::Continue(next) => next,
+    };
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    let pos = match neon::scan_until_quote(bytes, pos) {
         ScanStep::Found(idx) => return idx,
         ScanStep::Continue(next) => next,
     };
@@ -1006,5 +1368,118 @@ mod tests {
             avx2::scan_until_quote(&buf, 0),
             ScanStep::Continue(64)
         ));
+    }
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    #[test]
+    fn neon_step_semantics_and_every_lane_verified() {
+        let mut buf = [b'a'; 38];
+        // No hits in 2 full 16-byte chunks -> Continue(32).
+        assert!(matches!(
+            neon::scan_ascii_string_safe(&buf, 0),
+            ScanStep::Continue(32)
+        ));
+        assert!(matches!(
+            neon::scan_quoted_ascii_safe(&buf, 0),
+            ScanStep::Continue(32)
+        ));
+        assert!(matches!(
+            neon::scan_until_lf(&buf, 0),
+            ScanStep::Continue(32)
+        ));
+        assert!(matches!(
+            neon::scan_until_quote(&buf, 0),
+            ScanStep::Continue(32)
+        ));
+        assert!(matches!(
+            neon::scan_until_line_terminator(&buf, 0),
+            ScanStep::Continue(32)
+        ));
+        assert!(matches!(
+            neon::scan_until_quote_or_backslash(&buf, 0),
+            ScanStep::Continue(32)
+        ));
+        assert!(matches!(
+            neon::scan_until_block_special(&buf, 0),
+            ScanStep::Continue(32)
+        ));
+        assert!(matches!(
+            neon::scan_block_print_special(&buf, 0),
+            ScanStep::Continue(32)
+        ));
+
+        // 0x7F is safe for `scan_ascii_string_safe` and `scan_block_print_special`,
+        // but stops `scan_quoted_ascii_safe`.
+        buf[17] = 0x7F;
+        assert!(matches!(
+            neon::scan_ascii_string_safe(&buf, 0),
+            ScanStep::Continue(32)
+        ));
+        assert!(matches!(
+            neon::scan_block_print_special(&buf, 0),
+            ScanStep::Continue(32)
+        ));
+        assert!(matches!(
+            neon::scan_quoted_ascii_safe(&buf, 0),
+            ScanStep::Found(17)
+        ));
+
+        // 0x80 is safe for `scan_block_print_special`, but stops both ASCII string scanners.
+        buf[17] = 0x80;
+        assert!(matches!(
+            neon::scan_block_print_special(&buf, 0),
+            ScanStep::Continue(32)
+        ));
+        assert!(matches!(
+            neon::scan_ascii_string_safe(&buf, 0),
+            ScanStep::Found(17)
+        ));
+        assert!(matches!(
+            neon::scan_quoted_ascii_safe(&buf, 0),
+            ScanStep::Found(17)
+        ));
+
+        // Tail-only hit at index 34 is outside the 2 full 16-byte chunks -> Continue(32).
+        buf[17] = b'a';
+        buf[34] = b'"';
+        assert!(matches!(
+            neon::scan_until_quote(&buf, 0),
+            ScanStep::Continue(32)
+        ));
+
+        // Sub-chunk input (< 16 bytes) returns Continue(pos) immediately.
+        assert!(matches!(
+            neon::scan_until_quote(&buf[..15], 0),
+            ScanStep::Continue(0)
+        ));
+        assert!(matches!(
+            neon::scan_until_quote(&buf, 23),
+            ScanStep::Continue(23)
+        ));
+    }
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    #[test]
+    fn neon_classifies_every_byte_at_every_16_byte_lane() {
+        // Verify every byte value `0..=255` at every 16-byte lane with unaligned starts.
+        let mut block = [b'z'; 48];
+        for start in [0usize, 1, 7, 15, 16] {
+            for lane in 0..16 {
+                let idx = start + lane;
+                for b in 0u8..=255 {
+                    block[idx] = b;
+                    assert_all_scanners_agree(&block, start);
+                }
+                block[idx] = b'z';
+            }
+        }
     }
 }

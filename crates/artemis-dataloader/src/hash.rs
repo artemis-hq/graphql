@@ -92,28 +92,40 @@ impl Hasher for FastHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
         let len = bytes.len();
-        self.mix_u64((len as u64).wrapping_mul(FALLBACK_MIX));
+        let state_len = self.state ^ (len as u64).wrapping_mul(FALLBACK_MIX);
 
-        if len >= 8 {
-            let (words, rest) = bytes.as_chunks::<8>();
-            for &word in words {
-                let word = u64::from_ne_bytes(word);
-                self.state = folded_mul(self.state ^ word, MULT);
-            }
-            if !rest.is_empty() {
+        if len <= 16 {
+            if len > 8 {
+                let head = u64::from_ne_bytes(bytes[..8].try_into().expect("head 8 bytes"));
                 let tail = u64::from_ne_bytes(bytes[len - 8..].try_into().expect("tail 8 bytes"));
-                self.mix_u64(tail);
+                let a = folded_mul(state_len ^ head, MULT);
+                let b = folded_mul(tail, self.secret);
+                self.state = a ^ b;
+            } else if len >= 4 {
+                let head = u32::from_ne_bytes(bytes[..4].try_into().expect("head 4 bytes"));
+                let tail = u32::from_ne_bytes(bytes[len - 4..].try_into().expect("tail 4 bytes"));
+                let word = u64::from(head) | (u64::from(tail) << 32);
+                self.state = folded_mul(state_len ^ word, self.secret);
+            } else if len > 0 {
+                let word = u64::from(bytes[0])
+                    | (u64::from(bytes[len >> 1]) << 8)
+                    | (u64::from(bytes[len - 1]) << 16);
+                self.state = folded_mul(state_len ^ word, self.secret);
+            } else {
+                self.state = folded_mul(state_len, self.secret);
             }
-        } else if len >= 4 {
-            let head = u32::from_ne_bytes(bytes[..4].try_into().expect("head 4 bytes"));
-            let tail = u32::from_ne_bytes(bytes[len - 4..].try_into().expect("tail 4 bytes"));
-            let word = u64::from(head) | (u64::from(tail) << 32);
-            self.mix_u64(word);
-        } else if len > 0 {
-            let word = u64::from(bytes[0])
-                | (u64::from(bytes[len >> 1]) << 8)
-                | (u64::from(bytes[len - 1]) << 16);
-            self.mix_u64(word);
+            return;
+        }
+
+        self.state = folded_mul(state_len, self.secret);
+        let (words, rest) = bytes.as_chunks::<8>();
+        for &word in words {
+            let word = u64::from_ne_bytes(word);
+            self.state = folded_mul(self.state ^ word, MULT);
+        }
+        if !rest.is_empty() {
+            let tail = u64::from_ne_bytes(bytes[len - 8..].try_into().expect("tail 8 bytes"));
+            self.mix_u64(tail);
         }
     }
 

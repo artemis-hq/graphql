@@ -456,9 +456,9 @@ fn select_into(
                 type_condition,
                 selections,
             } => {
-                let applies = type_condition
-                    .as_deref()
-                    .is_none_or(|cond| obj.get("__typename").and_then(Value::as_str) == Some(cond));
+                let applies = type_condition.as_deref().is_none_or(|cond| {
+                    crate::entity::get_typename(obj).and_then(Value::as_str) == Some(cond)
+                });
                 if applies {
                     select_into(selections, obj, out)?;
                 }

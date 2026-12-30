@@ -120,10 +120,10 @@ impl<'a> MergeValidator<'a> {
             return;
         }
 
-        // Zero-allocation fast path: a small selection set containing only direct
+        // Zero-allocation fast path: a selection set containing only direct
         // fields with pairwise distinct response names cannot have any conflicts
         // at this level; recurse directly into fields that carry sub-selections.
-        if ss.selections.len() <= 12 && self.try_fast_distinct_fields(parent_type, ss) {
+        if ss.selections.len() <= 32 && self.try_fast_distinct_fields(parent_type, ss) {
             return;
         }
 
@@ -144,41 +144,42 @@ impl<'a> MergeValidator<'a> {
         parent_type: Option<&'a TypeDef>,
         ss: &'a ast::SelectionSet,
     ) -> bool {
-        let mut names: [&'a str; 12] = [""; 12];
-        let mut count = 0usize;
-        let mut child_fields: [Option<(&'a str, &'a ast::SelectionSet)>; 12] = [None; 12];
-        let mut child_count = 0usize;
-
-        if !Self::collect_fast_distinct(
-            ss,
-            &mut names,
-            &mut count,
-            &mut child_fields,
-            &mut child_count,
-        ) {
+        let mut child_fields: [Option<(&'a str, &'a ast::SelectionSet)>; 32] = [None; 32];
+        if !Self::fields_are_distinct(ss, &mut child_fields) {
             return false;
         }
 
-        for item in child_fields.iter().take(child_count) {
-            if let Some((fname, sub)) = *item {
-                let next_parent = parent_type
-                    .and_then(|p| self.schema.get_type_field_def(p, fname))
-                    .and_then(|fd| self.schema.type_def(fd.ty.type_name()))
-                    .filter(|t| t.is_composite_type());
-                self.check_selection_set_recursive(next_parent, sub);
-            }
+        for (fname, sub) in child_fields.into_iter().map_while(|item| item) {
+            let next_parent = parent_type
+                .and_then(|p| self.schema.get_type_field_def(p, fname))
+                .and_then(|fd| self.schema.type_def(fd.ty.type_name()))
+                .filter(|t| t.is_composite_type());
+            self.check_selection_set_recursive(next_parent, sub);
         }
         true
     }
 
+    /// Run [`Self::collect_fast_distinct`] over `ss`, filling a prefix of
+    /// `child_fields`. Not inlined, so the scratch `names` array does not stay
+    /// on the stack while [`Self::try_fast_distinct_fields`] recurses into
+    /// nested selection sets.
+    #[inline(never)]
+    fn fields_are_distinct(
+        ss: &'a ast::SelectionSet,
+        child_fields: &mut [Option<(&'a str, &'a ast::SelectionSet)>; 32],
+    ) -> bool {
+        let mut names: [&'a str; 32] = [""; 32];
+        Self::collect_fast_distinct(ss, &mut names, &mut 0, child_fields, &mut 0)
+    }
+
     /// Flatten direct fields and untyped inline fragments (e.g. `... @defer { ... }`)
-    /// into stack arrays, succeeding iff all flattened fields fit within 12 entries
+    /// into stack arrays, succeeding iff all flattened fields fit within 32 entries
     /// and have pairwise distinct response names.
     fn collect_fast_distinct(
         ss: &'a ast::SelectionSet,
-        names: &mut [&'a str; 12],
+        names: &mut [&'a str; 32],
         count: &mut usize,
-        child_fields: &mut [Option<(&'a str, &'a ast::SelectionSet)>; 12],
+        child_fields: &mut [Option<(&'a str, &'a ast::SelectionSet)>; 32],
         child_count: &mut usize,
     ) -> bool {
         for sel in &ss.selections {
@@ -412,19 +413,63 @@ impl<'a> MergeValidator<'a> {
         conflicts
     }
 
+    /// Return `true` if `a` and `b` are provably identical conflict-free leaf
+    /// occurrences on the same parent type (no sub-selections, no arguments,
+    /// no directives, same parent type and field name), so comparing a later
+    /// copy cannot produce any new conflict.
+    #[inline]
+    fn is_duplicate_plain_leaf(a: FieldEntry<'a>, b: FieldEntry<'a>) -> bool {
+        a.field.selection_set.is_none()
+            && b.field.selection_set.is_none()
+            && a.field.arguments.is_empty()
+            && b.field.arguments.is_empty()
+            && a.field.directives.is_empty()
+            && b.field.directives.is_empty()
+            && a.field.name == b.field.name
+            && match (a.parent_type, b.parent_type) {
+                (Some(pa), Some(pb)) => std::ptr::eq(pa, pb),
+                (None, None) => true,
+                _ => false,
+            }
+    }
+
     fn enqueue_conflicts_within_map(field_map: &FieldMap<'a>, out: &mut Vec<ConflictTask<'a>>) {
         for (response_name, entries) in field_map {
             let slice = entries.as_slice();
             if slice.len() < 2 {
                 continue;
             }
-            for i in 0..slice.len() {
-                for j in (i + 1)..slice.len() {
+            if slice.len() <= 8 {
+                for i in 0..slice.len() {
+                    for j in (i + 1)..slice.len() {
+                        out.push(ConflictTask::FieldPair {
+                            mutually_exclusive: false,
+                            response_name,
+                            a: slice[i],
+                            b: slice[j],
+                        });
+                    }
+                }
+                continue;
+            }
+            // Deduplicate identical plain leaf occurrences so `{ a a ... (K times) }`
+            // stays O(K) instead of enqueueing K*(K-1)/2 redundant pairs.
+            let mut dedup: Vec<FieldEntry<'a>> = Vec::with_capacity(slice.len().min(16));
+            for &entry in slice {
+                if !dedup
+                    .iter()
+                    .any(|&prev| Self::is_duplicate_plain_leaf(prev, entry))
+                {
+                    dedup.push(entry);
+                }
+            }
+            for i in 0..dedup.len() {
+                for j in (i + 1)..dedup.len() {
                     out.push(ConflictTask::FieldPair {
                         mutually_exclusive: false,
                         response_name,
-                        a: slice[i],
-                        b: slice[j],
+                        a: dedup[i],
+                        b: dedup[j],
                     });
                 }
             }
@@ -439,8 +484,41 @@ impl<'a> MergeValidator<'a> {
     ) {
         for (response_name, entries_a) in map_a {
             if let Some(entries_b) = map_b.get(response_name) {
-                for &ea in entries_a.as_slice() {
-                    for &eb in entries_b.as_slice() {
+                let sa = entries_a.as_slice();
+                let sb = entries_b.as_slice();
+                if sa.len() <= 4 && sb.len() <= 4 {
+                    for &ea in sa {
+                        for &eb in sb {
+                            out.push(ConflictTask::FieldPair {
+                                mutually_exclusive: parent_fields_are_mutually_exclusive,
+                                response_name,
+                                a: ea,
+                                b: eb,
+                            });
+                        }
+                    }
+                    continue;
+                }
+                let mut da: Vec<FieldEntry<'a>> = Vec::with_capacity(sa.len().min(16));
+                for &ea in sa {
+                    if !da
+                        .iter()
+                        .any(|&prev| Self::is_duplicate_plain_leaf(prev, ea))
+                    {
+                        da.push(ea);
+                    }
+                }
+                let mut db: Vec<FieldEntry<'a>> = Vec::with_capacity(sb.len().min(16));
+                for &eb in sb {
+                    if !db
+                        .iter()
+                        .any(|&prev| Self::is_duplicate_plain_leaf(prev, eb))
+                    {
+                        db.push(eb);
+                    }
+                }
+                for &ea in &da {
+                    for &eb in &db {
                         out.push(ConflictTask::FieldPair {
                             mutually_exclusive: parent_fields_are_mutually_exclusive,
                             response_name,

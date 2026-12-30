@@ -143,22 +143,13 @@ fn part_into(
     response: &GraphQLResponseBody,
 ) -> Bytes {
     let emitted = *parts_emitted;
-    let frame = frame_buf.write_frame(
-        ReservePolicy::Multipart {
-            parts_emitted: emitted,
+    let frame = frame_buf.write_json_frame(
+        ReservePolicy::StreamAmortized {
+            frames_emitted: emitted,
         },
-        true,
-        |hint| {
-            if hint == 0 {
-                PART_HEAD.len() + response.json_size_hint()
-            } else {
-                hint as usize
-            }
-        },
-        |buf| {
-            buf.extend_from_slice(PART_HEAD);
-            response.write_json_bytes(|chunk| buf.extend_from_slice(chunk));
-        },
+        PART_HEAD,
+        response,
+        b"",
     );
     *parts_emitted = parts_emitted.saturating_add(1);
     frame

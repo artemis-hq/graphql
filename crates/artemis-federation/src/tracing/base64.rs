@@ -36,16 +36,116 @@ pub(crate) const fn encoded_len(input_len: usize) -> usize {
 }
 
 #[inline]
-fn encode_chunks_scalar(src: &[u8], dst: &mut [u8]) {
-    let (in_chunks, _) = src.as_chunks::<3>();
-    let (out_chunks, _) = dst.as_chunks_mut::<4>();
-    for (&[a, b, c], out) in in_chunks.iter().zip(out_chunks.iter_mut()) {
+fn encode_chunks_in_place_scalar(
+    buf: &mut [u8],
+    mut src_pos: usize,
+    mut dst_pos: usize,
+) -> (usize, usize) {
+    let end = buf.len();
+    while src_pos + 3 <= end && dst_pos + 4 <= end {
+        debug_assert!(
+            dst_pos + 4 <= src_pos + 3,
+            "scalar forward in-place write would overwrite unread input"
+        );
+        let a = buf[src_pos];
+        let b = buf[src_pos + 1];
+        let c = buf[src_pos + 2];
         let hi = (usize::from(a) << 4) | (usize::from(b) >> 4);
         let lo = ((usize::from(b) & 0x0F) << 8) | usize::from(c);
         let p0 = PAIR_TABLE[hi];
         let p1 = PAIR_TABLE[lo];
-        *out = [p0[0], p0[1], p1[0], p1[1]];
+        buf[dst_pos] = p0[0];
+        buf[dst_pos + 1] = p0[1];
+        buf[dst_pos + 2] = p1[0];
+        buf[dst_pos + 3] = p1[1];
+        src_pos += 3;
+        dst_pos += 4;
     }
+    (src_pos, dst_pos)
+}
+
+/// Bytes of input/output processed per ARM64 NEON iteration (16 3-byte groups).
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+const NEON_CHUNK_IN: usize = 48;
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+const NEON_CHUNK_OUT: usize = 64;
+
+/// Single-pass forward in-place ARM64 NEON base64 encoder: encodes 48 input
+/// bytes at `src_pos` into 64 ASCII output bytes at `dst_pos` per iteration
+/// using `vld3q_u8` + 6-bit split + `vqtbl4q_u8` + `vst4q_u8`, returning the
+/// updated `(src_pos, dst_pos)`.
+///
+/// Every load completes before its store, and the loop invariant
+/// `dst_pos + 64 <= src_pos + 48` guarantees no store ever overwrites an unread
+/// input byte at `>= src_pos + 48`.
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+#[allow(unsafe_code)]
+fn encode_in_place_neon(buf: &mut [u8], mut src_pos: usize, mut dst_pos: usize) -> (usize, usize) {
+    use std::arch::aarch64::{
+        uint8x16x4_t, vandq_u8, vdupq_n_u8, vld1q_u8, vld3q_u8, vqtbl4q_u8, vshrq_n_u8, vsliq_n_u8,
+        vst4q_u8,
+    };
+
+    let len = buf.len();
+    if src_pos + NEON_CHUNK_IN > len || dst_pos + NEON_CHUNK_OUT > src_pos + NEON_CHUNK_IN {
+        return (src_pos, dst_pos);
+    }
+
+    // SAFETY: `ALPHABET` is a 64-byte static array, so four 16-byte loads at
+    // offsets 0, 16, 32, and 48 are strictly in bounds; NEON is baseline on
+    // `aarch64` (`cfg(target_feature = "neon")`).
+    unsafe {
+        let alpha = ALPHABET.as_ptr();
+        let table = uint8x16x4_t(
+            vld1q_u8(alpha),
+            vld1q_u8(alpha.add(16)),
+            vld1q_u8(alpha.add(32)),
+            vld1q_u8(alpha.add(48)),
+        );
+        let mask_3f = vdupq_n_u8(0x3F);
+
+        let base = buf.as_mut_ptr();
+        while src_pos + NEON_CHUNK_IN <= len && dst_pos + NEON_CHUNK_OUT <= src_pos + NEON_CHUNK_IN
+        {
+            // SAFETY: `src_pos + NEON_CHUNK_IN <= len`, so reading 48 bytes at
+            // `base.add(src_pos)` is in bounds. Load completes before the store.
+            let input = vld3q_u8(base.add(src_pos).cast_const());
+
+            let s0 = vshrq_n_u8(input.0, 2);
+            let s1 = vandq_u8(vsliq_n_u8(vshrq_n_u8(input.1, 4), input.0, 4), mask_3f);
+            let s2 = vandq_u8(vsliq_n_u8(vshrq_n_u8(input.2, 6), input.1, 2), mask_3f);
+            let s3 = vandq_u8(input.2, mask_3f);
+
+            let ascii = uint8x16x4_t(
+                vqtbl4q_u8(table, s0),
+                vqtbl4q_u8(table, s1),
+                vqtbl4q_u8(table, s2),
+                vqtbl4q_u8(table, s3),
+            );
+
+            // SAFETY: `dst_pos + NEON_CHUNK_OUT <= src_pos + NEON_CHUNK_IN <= len`,
+            // so writing 64 bytes at `base.add(dst_pos)` is in bounds and never
+            // overwrites any unread byte at `>= src_pos + NEON_CHUNK_IN`.
+            vst4q_u8(base.add(dst_pos), ascii);
+
+            src_pos += NEON_CHUNK_IN;
+            dst_pos += NEON_CHUNK_OUT;
+        }
+    }
+
+    (src_pos, dst_pos)
 }
 
 /// Bytes of `src` one AVX2 iteration reads: 24 are encoded, and the second
@@ -53,18 +153,23 @@ fn encode_chunks_scalar(src: &[u8], dst: &mut [u8]) {
 #[cfg(target_arch = "x86_64")]
 const AVX2_READ_LEN: usize = 28;
 
-/// AVX2 base64 encoder (Wojciech Muła / Klomp algorithm): processes 24 input
-/// bytes into 32 ASCII output bytes per iteration, then delegates any `< 28`
-/// byte tail to [`encode_chunks_scalar`].
+/// Single-pass forward in-place AVX2 base64 encoder (Wojciech Muła / Klomp
+/// algorithm): encodes 24 input bytes at `src_pos` into 32 ASCII output bytes
+/// at `dst_pos` per iteration, returning the updated `(src_pos, dst_pos)`.
 ///
 /// # Safety
 ///
-/// The CPU must support AVX2. Slice lengths are not part of the contract: every
-/// load and store is bounds-checked against `src.len()` and `dst.len()`.
+/// The CPU must support AVX2. All loads and stores are bounds-checked against
+/// `buf.len()`, and `dst_pos + 32 <= src_pos + 24` ensures stores never
+/// overwrite unread input bytes at `>= src_pos + 24`.
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code, clippy::cast_ptr_alignment)]
 #[target_feature(enable = "avx2")]
-unsafe fn encode_chunks_avx2(src: &[u8], dst: &mut [u8]) {
+unsafe fn encode_in_place_avx2(
+    buf: &mut [u8],
+    mut src_pos: usize,
+    mut dst_pos: usize,
+) -> (usize, usize) {
     use std::arch::x86_64::{
         __m128i, __m256i, _mm_loadu_si128, _mm256_add_epi8, _mm256_and_si256, _mm256_cmpgt_epi8,
         _mm256_mulhi_epu16, _mm256_mullo_epi16, _mm256_or_si256, _mm256_set_m128i,
@@ -98,17 +203,17 @@ unsafe fn encode_chunks_avx2(src: &[u8], dst: &mut [u8]) {
     let c51 = _mm256_set1_epi8(51);
     let c25 = _mm256_set1_epi8(25);
 
-    let mut src_pos = 0usize;
-    let mut dst_pos = 0usize;
+    let len = buf.len();
+    let base = buf.as_mut_ptr();
 
     // Two 16-byte loads at `src_pos` and `src_pos + 12` read `[src_pos..src_pos + 28]`,
     // placing bytes `[0..12]` in lane 0 and bytes `[12..24]` in lane 1 with no
-    // out-of-bounds reads before `src` or past `src.len()`.
-    while src_pos + AVX2_READ_LEN <= src.len() && dst_pos + 32 <= dst.len() {
-        // SAFETY: `src_pos + AVX2_READ_LEN <= src.len()`, so both 16-byte unaligned loads
+    // out-of-bounds reads before `src` or past `len`.
+    while src_pos + AVX2_READ_LEN <= len && dst_pos + 32 <= src_pos + 24 {
+        // SAFETY: `src_pos + AVX2_READ_LEN <= len`, so both 16-byte unaligned loads
         // `[src_pos..src_pos + 16]` and `[src_pos + 12..src_pos + 28]` are in bounds.
         let (lo, hi) = unsafe {
-            let p = src.as_ptr().add(src_pos);
+            let p = base.add(src_pos).cast_const();
             (
                 _mm_loadu_si128(p.cast::<__m128i>()),
                 _mm_loadu_si128(p.add(12).cast::<__m128i>()),
@@ -134,103 +239,87 @@ unsafe fn encode_chunks_avx2(src: &[u8], dst: &mut [u8]) {
         let offsets = _mm256_shuffle_epi8(lut, lut_idx);
         let ascii = _mm256_add_epi8(indices, offsets);
 
-        // SAFETY: `dst_pos + 32 <= dst.len()`, so this 32-byte unaligned store is in bounds.
+        // SAFETY: `dst_pos + 32 <= src_pos + 24 < src_pos + AVX2_READ_LEN <= len`,
+        // so this 32-byte unaligned store is in bounds and never clobbers any
+        // unread byte at `>= src_pos + 24`.
         unsafe {
-            _mm256_storeu_si256(dst.as_mut_ptr().add(dst_pos).cast::<__m256i>(), ascii);
+            _mm256_storeu_si256(base.add(dst_pos).cast::<__m256i>(), ascii);
         }
 
         src_pos += 24;
         dst_pos += 32;
     }
 
-    encode_chunks_scalar(&src[src_pos..], &mut dst[dst_pos..]);
+    (src_pos, dst_pos)
 }
 
-/// Encode every full 3-byte group of `src` that fits in `dst`, using AVX2 when
-/// the CPU supports it.
-#[inline]
-fn encode_chunks(src: &[u8], dst: &mut [u8]) {
-    // The detection macro folds to `true` when AVX2 is enabled at compile time,
-    // so such builds carry no runtime dispatch.
-    #[cfg(target_arch = "x86_64")]
-    if src.len() >= AVX2_READ_LEN && std::arch::is_x86_feature_detected!("avx2") {
-        #[allow(unsafe_code)]
-        // SAFETY: Feature detection above confirmed AVX2 support.
-        unsafe {
-            encode_chunks_avx2(src, dst);
-        }
-        return;
-    }
-
-    encode_chunks_scalar(src, dst);
-}
-
-/// Encode the first `input_len` bytes of `buf` as standard base64 with `=`
-/// padding (RFC 4648 §4) **in place**, avoiding a second output buffer
-/// allocation. `buf.len()` must equal `encoded_len(input_len)`.
+/// Encode the last `input_len` bytes of `buf` (`buf[buf.len() - input_len..]`)
+/// as standard base64 with `=` padding (RFC 4648 §4) **in place** in a single
+/// forward pass, avoiding a second output buffer allocation. `buf.len()` must
+/// equal `encoded_len(input_len)`.
 pub(crate) fn encode_in_place(mut buf: Vec<u8>, input_len: usize) -> String {
     if input_len == 0 {
         return String::new();
     }
     let out_len = encoded_len(input_len);
-    debug_assert_eq!(buf.len(), out_len);
-    if buf.len() != out_len {
-        buf.resize(out_len, 0);
+    assert_eq!(
+        buf.len(),
+        out_len,
+        "base64 in-place buffer length must equal encoded_len(input_len)"
+    );
+
+    // Input starts at `offset = out_len - input_len`. After `k` 3-byte chunks,
+    // `src_pos = offset + 3k` and `dst_pos = 4k`, so `src_pos - dst_pos =
+    // offset - k >= full_chunks - k`: every load completes before its store and
+    // never overwrites any unread byte.
+    let (mut src_pos, mut dst_pos) = (out_len - input_len, 0usize);
+
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    {
+        (src_pos, dst_pos) = encode_in_place_neon(&mut buf, src_pos, dst_pos);
     }
 
-    let full_chunks = input_len / 3;
-    let rem = input_len % 3;
+    #[cfg(target_arch = "x86_64")]
+    if out_len - src_pos >= AVX2_READ_LEN && std::arch::is_x86_feature_detected!("avx2") {
+        #[allow(unsafe_code)]
+        // SAFETY: Runtime feature detection above confirmed AVX2 support.
+        {
+            (src_pos, dst_pos) = unsafe { encode_in_place_avx2(&mut buf, src_pos, dst_pos) };
+        }
+    }
 
-    // Encode remainder first (occupies the last 4 bytes, >= full_chunks * 3).
-    match rem {
+    (src_pos, dst_pos) = encode_chunks_in_place_scalar(&mut buf, src_pos, dst_pos);
+
+    match out_len - src_pos {
         0 => {}
         1 => {
-            let n = u32::from(buf[full_chunks * 3]) << 16;
-            let dst = full_chunks * 4;
-            buf[dst] = ALPHABET[((n >> 18) & 0x3F) as usize];
-            buf[dst + 1] = ALPHABET[((n >> 12) & 0x3F) as usize];
-            buf[dst + 2] = b'=';
-            buf[dst + 3] = b'=';
+            let n = u32::from(buf[src_pos]) << 16;
+            buf[dst_pos] = ALPHABET[((n >> 18) & 0x3F) as usize];
+            buf[dst_pos + 1] = ALPHABET[((n >> 12) & 0x3F) as usize];
+            buf[dst_pos + 2] = b'=';
+            buf[dst_pos + 3] = b'=';
         }
         2 => {
-            let src = full_chunks * 3;
-            let n = (u32::from(buf[src]) << 16) | (u32::from(buf[src + 1]) << 8);
-            let dst = full_chunks * 4;
-            buf[dst] = ALPHABET[((n >> 18) & 0x3F) as usize];
-            buf[dst + 1] = ALPHABET[((n >> 12) & 0x3F) as usize];
-            buf[dst + 2] = ALPHABET[((n >> 6) & 0x3F) as usize];
-            buf[dst + 3] = b'=';
+            let n = (u32::from(buf[src_pos]) << 16) | (u32::from(buf[src_pos + 1]) << 8);
+            buf[dst_pos] = ALPHABET[((n >> 18) & 0x3F) as usize];
+            buf[dst_pos + 1] = ALPHABET[((n >> 12) & 0x3F) as usize];
+            buf[dst_pos + 2] = ALPHABET[((n >> 6) & 0x3F) as usize];
+            buf[dst_pos + 3] = b'=';
         }
         _ => unreachable!(),
     }
 
-    // Encode full 3-byte chunks backwards directly in place without copying to
-    // a scratch buffer: choosing `take = remaining_chunks / 4` guarantees
-    // `dst_start = (remaining_chunks - take) * 4 >= remaining_chunks * 3 = src_end`,
-    // so `split_at_mut(dst_start)` gives strictly non-overlapping slices.
-    let mut remaining_chunks = full_chunks;
-    while remaining_chunks >= 4 {
-        let take = remaining_chunks / 4;
-        let start_chunk = remaining_chunks - take;
-        let src_start = start_chunk * 3;
-        let src_end = remaining_chunks * 3;
-        let dst_start = start_chunk * 4;
-        let dst_len = take * 4;
-        let (left, right) = buf.split_at_mut(dst_start);
-        encode_chunks(&left[src_start..src_end], &mut right[..dst_len]);
-        remaining_chunks = start_chunk;
+    debug_assert!(buf.is_ascii());
+    #[allow(unsafe_code)]
+    // SAFETY: Every byte in `buf[..out_len]` was written above from `ALPHABET`
+    // (`A-Z`, `a-z`, `0-9`, `+`, `/`) or `b'='`, all of which are valid ASCII UTF-8.
+    unsafe {
+        String::from_utf8_unchecked(buf)
     }
-
-    // At most 3 overlapping chunks (9 bytes) remain at the start of `buf`.
-    if remaining_chunks > 0 {
-        let mut tmp = [0u8; 9];
-        let src_len = remaining_chunks * 3;
-        tmp[..src_len].copy_from_slice(&buf[..src_len]);
-        encode_chunks(&tmp[..src_len], &mut buf[..remaining_chunks * 4]);
-    }
-
-    // Every byte written is ASCII from ALPHABET or '='.
-    String::from_utf8(buf).expect("base64 output is valid ASCII UTF-8")
 }
 
 /// Decode standard RFC 4648 base64 (with `=` padding) into raw bytes.
@@ -295,15 +384,47 @@ pub(crate) fn decode(input: &str) -> Result<Vec<u8>, &'static str> {
 
 #[cfg(test)]
 mod tests {
-    use super::{
-        ALPHABET, decode, encode_chunks, encode_chunks_scalar, encode_in_place, encoded_len,
-    };
+    use super::{ALPHABET, decode, encode_chunks_in_place_scalar, encode_in_place, encoded_len};
     use base64::Engine as _;
 
     fn encode(input: &[u8]) -> String {
-        let mut buf = vec![0u8; encoded_len(input.len())];
-        buf[..input.len()].copy_from_slice(input);
+        let out_len = encoded_len(input.len());
+        let mut buf = vec![0u8; out_len];
+        buf[out_len - input.len()..].copy_from_slice(input);
         encode_in_place(buf, input.len())
+    }
+
+    fn finish_in_place_tail(slice: &mut [u8], src_pos: usize, dst_pos: usize) {
+        let (src_pos, dst_pos) = encode_chunks_in_place_scalar(slice, src_pos, dst_pos);
+        match slice.len() - src_pos {
+            0 => {}
+            1 => {
+                let n = u32::from(slice[src_pos]) << 16;
+                slice[dst_pos] = ALPHABET[((n >> 18) & 0x3F) as usize];
+                slice[dst_pos + 1] = ALPHABET[((n >> 12) & 0x3F) as usize];
+                slice[dst_pos + 2] = b'=';
+                slice[dst_pos + 3] = b'=';
+            }
+            2 => {
+                let n = (u32::from(slice[src_pos]) << 16) | (u32::from(slice[src_pos + 1]) << 8);
+                slice[dst_pos] = ALPHABET[((n >> 18) & 0x3F) as usize];
+                slice[dst_pos + 1] = ALPHABET[((n >> 12) & 0x3F) as usize];
+                slice[dst_pos + 2] = ALPHABET[((n >> 6) & 0x3F) as usize];
+                slice[dst_pos + 3] = b'=';
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    fn encode_scalar_only(input: &[u8]) -> Vec<u8> {
+        if input.is_empty() {
+            return Vec::new();
+        }
+        let out_len = encoded_len(input.len());
+        let mut buf = vec![0u8; out_len];
+        buf[out_len - input.len()..].copy_from_slice(input);
+        finish_in_place_tail(&mut buf, out_len - input.len(), 0);
+        buf
     }
 
     fn pack_sextets(s0: u8, s1: u8, s2: u8, s3: u8) -> [u8; 3] {
@@ -327,7 +448,7 @@ mod tests {
     }
 
     #[test]
-    fn in_place_and_chunks_match_reference_across_lengths() {
+    fn in_place_matches_reference_and_scalar_across_lengths() {
         let mut input = Vec::with_capacity(512);
         for len in 0_usize..=512 {
             let actual = encode(&input);
@@ -339,23 +460,11 @@ mod tests {
                 "decode round-trip mismatch at length {len}"
             );
 
-            let full_bytes = (len / 3) * 3;
-            let chunk_out_len = (len / 3) * 4;
-            let mut chunk_out = vec![0u8; chunk_out_len];
-            encode_chunks(&input, &mut chunk_out);
-            let expected_chunks =
-                base64::engine::general_purpose::STANDARD.encode(&input[..full_bytes]);
+            let scalar_out = encode_scalar_only(&input);
             assert_eq!(
-                chunk_out.as_slice(),
-                expected_chunks.as_bytes(),
-                "encode_chunks mismatch at length {len}"
-            );
-
-            let mut scalar_out = vec![0u8; chunk_out_len];
-            encode_chunks_scalar(&input, &mut scalar_out);
-            assert_eq!(
-                chunk_out, scalar_out,
-                "encode_chunks vs scalar mismatch at length {len}"
+                actual.as_bytes(),
+                scalar_out.as_slice(),
+                "encode_in_place vs scalar mismatch at length {len}"
             );
 
             input.push(u8::try_from(len.wrapping_mul(37).wrapping_add(13) & 0xFF).unwrap());
@@ -363,15 +472,15 @@ mod tests {
     }
 
     #[test]
-    fn all_64_sextets_in_every_avx2_lane_position() {
-        // 12 groups of 3 bytes = 36 input bytes (>= 28 so `encode_chunks` enters
-        // the AVX2 path on x86_64) -> 48 output bytes; positions 0..32 cover all
-        // 4 sextet lanes across all 8 groups of a 256-bit vector iteration.
-        const GROUPS: usize = 12;
-        const AVX2_POSITIONS: usize = 32;
+    fn all_64_sextets_in_every_simd_lane_position() {
+        // 20 groups of 3 bytes = 60 input bytes (>= 48 for NEON and >= 28 for AVX2)
+        // -> 80 output bytes; positions 0..64 cover every lane of a full 64-byte
+        // NEON iteration and two full 32-byte AVX2 iterations.
+        const GROUPS: usize = 20;
+        const SIMD_POSITIONS: usize = 64;
 
         for bg in [0u8, 63u8] {
-            for pos in 0..AVX2_POSITIONS {
+            for pos in 0..SIMD_POSITIONS {
                 for val in 0u8..64 {
                     let mut sextets = [bg; GROUPS * 4];
                     sextets[pos] = val;
@@ -383,16 +492,14 @@ mod tests {
                         *group = pack_sextets(s0, s1, s2, s3);
                     }
 
-                    let mut dst = [0u8; GROUPS * 4];
-                    encode_chunks(&src, &mut dst);
+                    let actual = encode(&src);
                     let expected = base64::engine::general_purpose::STANDARD.encode(src);
                     assert_eq!(
-                        dst.as_slice(),
-                        expected.as_bytes(),
+                        actual, expected,
                         "sextet {val} at pos {pos} (bg={bg}) mismatch"
                     );
                     assert_eq!(
-                        dst[pos],
+                        actual.as_bytes()[pos],
                         ALPHABET[usize::from(val)],
                         "wrong character for sextet {val} at pos {pos}"
                     );
@@ -401,47 +508,107 @@ mod tests {
         }
     }
 
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
     #[test]
-    fn encode_chunks_writes_only_full_groups_that_fit() {
-        const UNTOUCHED: u8 = 0;
-        const GUARD: usize = 40;
+    fn neon_matches_scalar_directly_and_respects_bounds() {
+        const GUARD: usize = 16;
+        const SENTINEL: u8 = 0xA5;
 
-        let input: Vec<u8> = (0u8..=255).map(|i| i.wrapping_mul(37)).collect();
-        // Offsets make the source and destination pointers misaligned.
-        for offset in 0..4 {
-            for src_len in 0..=90 {
-                let src = &input[offset..offset + src_len];
-                for dst_len in 0..=130 {
-                    let mut buf = vec![UNTOUCHED; offset + dst_len + GUARD];
-                    encode_chunks(src, &mut buf[offset..offset + dst_len]);
+        for len in 0_usize..=512 {
+            let input: Vec<u8> = (0..len)
+                .map(|i| u8::try_from(i.wrapping_mul(37).wrapping_add(13) & 0xFF).unwrap())
+                .collect();
+            let out_len = encoded_len(len);
+            let scalar = encode_scalar_only(&input);
 
-                    let groups = (src_len / 3).min(dst_len / 4);
-                    let end = offset + groups * 4;
-                    let expected =
-                        base64::engine::general_purpose::STANDARD.encode(&src[..groups * 3]);
-                    assert_eq!(
-                        &buf[offset..end],
-                        expected.as_bytes(),
-                        "src_len {src_len}, dst_len {dst_len}, offset {offset}"
-                    );
-                    assert!(
-                        buf[..offset]
-                            .iter()
-                            .chain(&buf[end..])
-                            .all(|&b| b == UNTOUCHED),
-                        "stray write: src_len {src_len}, dst_len {dst_len}, offset {offset}"
-                    );
-                }
+            for align in 0..4 {
+                let mut padded = vec![SENTINEL; GUARD + align + out_len + GUARD];
+                let slice = &mut padded[GUARD + align..GUARD + align + out_len];
+                let offset = out_len - len;
+                slice[offset..].copy_from_slice(&input);
+
+                let (src_pos, dst_pos) = super::encode_in_place_neon(slice, offset, 0);
+                finish_in_place_tail(slice, src_pos, dst_pos);
+
+                assert_eq!(
+                    slice,
+                    scalar.as_slice(),
+                    "NEON vs scalar mismatch at len {len}, align {align}"
+                );
+                assert!(
+                    padded[..GUARD + align]
+                        .iter()
+                        .chain(&padded[GUARD + align + out_len..])
+                        .all(|&b| b == SENTINEL),
+                    "NEON stray write at len {len}, align {align}"
+                );
             }
+        }
+
+        // Patterned & pseudo-random inputs across multiple NEON iterations.
+        let mut all_sextets = Vec::with_capacity(48);
+        for s0 in (0u8..64).step_by(4) {
+            all_sextets.extend_from_slice(&pack_sextets(s0, s0 + 1, s0 + 2, s0 + 3));
+        }
+        let all_sextets_x3 = [
+            all_sextets.as_slice(),
+            all_sextets.as_slice(),
+            all_sextets.as_slice(),
+        ]
+        .concat();
+
+        let mut prng: u64 = 0x9E37_79B9_7F4A_7C15;
+        let random_bytes: Vec<u8> = (0..300)
+            .map(|_| {
+                prng ^= prng << 13;
+                prng ^= prng >> 7;
+                prng ^= prng << 17;
+                u8::try_from(prng & 0xFF).unwrap()
+            })
+            .collect();
+
+        let inc_bytes: Vec<u8> = (0u8..=255).chain(0u8..=255).take(264).collect();
+        let patterns: &[(&str, Vec<u8>)] = &[
+            ("zeros", vec![0x00; 144]),
+            ("ones", vec![0xFF; 144]),
+            ("0x55", vec![0x55; 144]),
+            ("0xAA", vec![0xAA; 144]),
+            ("incrementing", inc_bytes),
+            ("all_64_sextets", all_sextets_x3),
+            ("random", random_bytes),
+        ];
+
+        for (name, input) in patterns {
+            let actual = encode(input);
+            let scalar = encode_scalar_only(input);
+            assert_eq!(
+                actual.as_bytes(),
+                scalar.as_slice(),
+                "NEON vs scalar mismatch on pattern {name}"
+            );
+            let expected = base64::engine::general_purpose::STANDARD.encode(input);
+            assert_eq!(
+                actual, expected,
+                "NEON vs reference mismatch on pattern {name}"
+            );
         }
     }
 
     #[cfg(target_arch = "x86_64")]
     #[allow(unsafe_code)]
     #[test]
-    fn avx2_matches_scalar_directly() {
+    fn avx2_matches_scalar_directly_and_respects_bounds() {
+        const GUARD: usize = 16;
+        const SENTINEL: u8 = 0xA5;
+
         if !std::arch::is_x86_feature_detected!("avx2") {
-            eprintln!("skipping avx2_matches_scalar_directly: AVX2 not available on this host");
+            eprintln!(
+                "skipping avx2_matches_scalar_directly_and_respects_bounds: AVX2 not available on this host"
+            );
             return;
         }
 
@@ -449,16 +616,32 @@ mod tests {
             let input: Vec<u8> = (0..len)
                 .map(|i| u8::try_from(i.wrapping_mul(37).wrapping_add(13) & 0xFF).unwrap())
                 .collect();
-            let out_len = (len / 3) * 4;
-            let mut avx2_out = vec![0u8; out_len];
-            let mut scalar_out = vec![0u8; out_len];
+            let out_len = encoded_len(len);
+            let scalar = encode_scalar_only(&input);
 
-            // SAFETY: Runtime check above confirmed AVX2 support.
-            unsafe {
-                super::encode_chunks_avx2(&input, &mut avx2_out);
+            for align in 0..4 {
+                let mut padded = vec![SENTINEL; GUARD + align + out_len + GUARD];
+                let slice = &mut padded[GUARD + align..GUARD + align + out_len];
+                let offset = out_len - len;
+                slice[offset..].copy_from_slice(&input);
+
+                // SAFETY: Runtime check above confirmed AVX2 support.
+                let (src_pos, dst_pos) = unsafe { super::encode_in_place_avx2(slice, offset, 0) };
+                finish_in_place_tail(slice, src_pos, dst_pos);
+
+                assert_eq!(
+                    slice,
+                    scalar.as_slice(),
+                    "AVX2 vs scalar mismatch at len {len}, align {align}"
+                );
+                assert!(
+                    padded[..GUARD + align]
+                        .iter()
+                        .chain(&padded[GUARD + align + out_len..])
+                        .all(|&b| b == SENTINEL),
+                    "AVX2 stray write at len {len}, align {align}"
+                );
             }
-            encode_chunks_scalar(&input, &mut scalar_out);
-            assert_eq!(avx2_out, scalar_out, "AVX2 vs scalar mismatch at len {len}");
         }
 
         // Patterned inputs: constant bytes, incrementing bytes, and all 64 sextets.
@@ -466,7 +649,6 @@ mod tests {
         for s0 in (0u8..64).step_by(4) {
             all_sextets.extend_from_slice(&pack_sextets(s0, s0 + 1, s0 + 2, s0 + 3));
         }
-        // Repeat so all 64 sextets also span multiple AVX2 iterations.
         let all_sextets_x2 = [all_sextets.as_slice(), all_sextets.as_slice()].concat();
 
         let inc_bytes: Vec<u8> = (0u8..=255).chain(0u8..=255).take(264).collect();
@@ -480,23 +662,16 @@ mod tests {
         ];
 
         for (name, input) in patterns {
-            let out_len = (input.len() / 3) * 4;
-            let mut avx2_out = vec![0u8; out_len];
-            let mut scalar_out = vec![0u8; out_len];
-
-            // SAFETY: Runtime check above confirmed AVX2 support.
-            unsafe {
-                super::encode_chunks_avx2(input, &mut avx2_out);
-            }
-            encode_chunks_scalar(input, &mut scalar_out);
+            let actual = encode(input);
+            let scalar = encode_scalar_only(input);
             assert_eq!(
-                avx2_out, scalar_out,
+                actual.as_bytes(),
+                scalar.as_slice(),
                 "AVX2 vs scalar mismatch on pattern {name}"
             );
             let expected = base64::engine::general_purpose::STANDARD.encode(input);
             assert_eq!(
-                avx2_out.as_slice(),
-                expected.as_bytes(),
+                actual, expected,
                 "AVX2 vs reference mismatch on pattern {name}"
             );
         }

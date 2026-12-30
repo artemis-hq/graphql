@@ -1,4 +1,6 @@
-//! Dependency-free, `unsafe`-free FIPS 180-4 SHA-256 implementation.
+//! Dependency-free FIPS 180-4 SHA-256 implementation with runtime-dispatched
+//! hardware acceleration (`aarch64` `sha2`) and a safe portable scalar
+//! fallback.
 //!
 //! Used by Artemis's persisted operations and Automatic Persisted Queries
 //! (APQ) support to verify client-provided `sha256Hash` values and derive
@@ -133,8 +135,8 @@ impl Sha256 {
         }
 
         let (chunks, rem) = data.as_chunks::<64>();
-        for block in chunks {
-            compress(&mut self.state, block);
+        if !chunks.is_empty() {
+            compress_blocks(&mut self.state, chunks);
         }
 
         if !rem.is_empty() {
@@ -176,8 +178,8 @@ fn finish_state(mut state: [u32; 8], rem: &[u8], total_len: u64) -> [u8; 32] {
 pub fn sha256(data: &[u8]) -> [u8; 32] {
     let mut state = INITIAL_STATE;
     let (chunks, rem) = data.as_chunks::<64>();
-    for block in chunks {
-        compress(&mut state, block);
+    if !chunks.is_empty() {
+        compress_blocks(&mut state, chunks);
     }
     finish_state(state, rem, data.len() as u64)
 }
@@ -248,8 +250,136 @@ pub(crate) fn ct_eq_digest(a: &[u8; 32], b: &[u8; 32]) -> bool {
     diff == 0
 }
 
-#[allow(clippy::many_single_char_names, clippy::too_many_lines)]
+#[inline]
 fn compress(state: &mut [u32; 8], block: &[u8; 64]) {
+    compress_blocks(state, std::slice::from_ref(block));
+}
+
+#[inline]
+fn compress_blocks(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if aarch64_sha2::compress_blocks(state, blocks) {
+        return;
+    }
+    for block in blocks {
+        compress_scalar(state, block);
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[allow(unsafe_code)]
+mod aarch64_sha2 {
+    use std::arch::aarch64::{
+        vaddq_u32, vld1q_u8, vld1q_u32, vreinterpretq_u32_u8, vrev32q_u8, vsha256h2q_u32,
+        vsha256hq_u32, vsha256su0q_u32, vsha256su1q_u32, vst1q_u32,
+    };
+
+    use super::K;
+
+    /// Compress `blocks` using `ARMv8` Cryptography Extensions (`sha2`) when
+    /// supported by the CPU, returning `true` if handled.
+    #[inline]
+    pub(super) fn compress_blocks(state: &mut [u32; 8], blocks: &[[u8; 64]]) -> bool {
+        #[cfg(target_feature = "sha2")]
+        {
+            // SAFETY: `sha2` is enabled at compile time.
+            unsafe { compress_blocks_sha2(state, blocks) };
+            true
+        }
+        #[cfg(not(target_feature = "sha2"))]
+        {
+            if std::arch::is_aarch64_feature_detected!("sha2") {
+                // SAFETY: CPU support for `sha2` was just verified.
+                unsafe { compress_blocks_sha2(state, blocks) };
+                true
+            } else {
+                false
+            }
+        }
+    }
+
+    #[target_feature(enable = "sha2")]
+    #[allow(clippy::too_many_lines)]
+    pub(super) unsafe fn compress_blocks_sha2(state: &mut [u32; 8], blocks: &[[u8; 64]]) {
+        // SAFETY: `state` has 8 contiguous `u32` elements; `K` has 64.
+        let mut abcd = unsafe { vld1q_u32(state.as_ptr()) };
+        let mut efgh = unsafe { vld1q_u32(state.as_ptr().add(4)) };
+        let k_ptr = K.as_ptr();
+
+        macro_rules! round4 {
+            ($w:expr, $round:expr) => {{
+                let k = unsafe { vld1q_u32(k_ptr.add($round)) };
+                let wk = vaddq_u32($w, k);
+                let prev = abcd;
+                abcd = vsha256hq_u32(abcd, efgh, wk);
+                efgh = vsha256h2q_u32(efgh, prev, wk);
+            }};
+        }
+
+        macro_rules! sched4 {
+            ($w0:ident, $w1:ident, $w2:ident, $w3:ident) => {{
+                $w0 = vsha256su0q_u32($w0, $w1);
+                $w0 = vsha256su1q_u32($w0, $w2, $w3);
+            }};
+        }
+
+        for block in blocks {
+            let ptr = block.as_ptr();
+            // SAFETY: `block` is `[u8; 64]`, so offsets 0, 16, 32, 48 each have 16 readable bytes.
+            let mut w0 = vreinterpretq_u32_u8(vrev32q_u8(unsafe { vld1q_u8(ptr) }));
+            let mut w1 = vreinterpretq_u32_u8(vrev32q_u8(unsafe { vld1q_u8(ptr.add(16)) }));
+            let mut w2 = vreinterpretq_u32_u8(vrev32q_u8(unsafe { vld1q_u8(ptr.add(32)) }));
+            let mut w3 = vreinterpretq_u32_u8(vrev32q_u8(unsafe { vld1q_u8(ptr.add(48)) }));
+
+            let abcd_orig = abcd;
+            let efgh_orig = efgh;
+
+            round4!(w0, 0);
+            round4!(w1, 4);
+            round4!(w2, 8);
+            round4!(w3, 12);
+
+            sched4!(w0, w1, w2, w3);
+            round4!(w0, 16);
+            sched4!(w1, w2, w3, w0);
+            round4!(w1, 20);
+            sched4!(w2, w3, w0, w1);
+            round4!(w2, 24);
+            sched4!(w3, w0, w1, w2);
+            round4!(w3, 28);
+
+            sched4!(w0, w1, w2, w3);
+            round4!(w0, 32);
+            sched4!(w1, w2, w3, w0);
+            round4!(w1, 36);
+            sched4!(w2, w3, w0, w1);
+            round4!(w2, 40);
+            sched4!(w3, w0, w1, w2);
+            round4!(w3, 44);
+
+            sched4!(w0, w1, w2, w3);
+            round4!(w0, 48);
+            sched4!(w1, w2, w3, w0);
+            round4!(w1, 52);
+            sched4!(w2, w3, w0, w1);
+            round4!(w2, 56);
+            sched4!(w3, w0, w1, w2);
+            round4!(w3, 60);
+
+            abcd = vaddq_u32(abcd, abcd_orig);
+            efgh = vaddq_u32(efgh, efgh_orig);
+        }
+
+        // SAFETY: `state` has 8 contiguous `u32` elements.
+        unsafe {
+            vst1q_u32(state.as_mut_ptr(), abcd);
+            vst1q_u32(state.as_mut_ptr().add(4), efgh);
+        }
+    }
+}
+
+#[allow(clippy::many_single_char_names, clippy::too_many_lines)]
+fn compress_scalar(state: &mut [u32; 8], block: &[u8; 64]) {
     let (words, _) = block.as_chunks::<4>();
     let mut w = [
         u32::from_be_bytes(words[0]),
@@ -490,6 +620,28 @@ mod tests {
             }
             let hex = encode_hex(&oneshot);
             assert_eq!(decode_hex(&hex), Some(oneshot));
+        }
+    }
+
+    #[test]
+    fn hw_compression_matches_scalar() {
+        for num_blocks in [1usize, 2, 3, 7, 16] {
+            let blocks: Vec<[u8; 64]> = (0..num_blocks)
+                .map(|b| {
+                    let mut arr = [0u8; 64];
+                    for (i, slot) in arr.iter_mut().enumerate() {
+                        *slot = u8::try_from((b * 73 + i * 37 + 11) & 0xff).expect("masked");
+                    }
+                    arr
+                })
+                .collect();
+            let mut hw_state = INITIAL_STATE;
+            compress_blocks(&mut hw_state, &blocks);
+            let mut sw_state = INITIAL_STATE;
+            for block in &blocks {
+                compress_scalar(&mut sw_state, block);
+            }
+            assert_eq!(hw_state, sw_state, "num_blocks={num_blocks}");
         }
     }
 

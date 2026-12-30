@@ -61,6 +61,9 @@ impl CompactStr {
     /// observed because every accessor slices `&buf[..len]`.
     #[inline]
     pub(crate) fn from_ascii_source(source: &str, start: usize, end: usize) -> Self {
+        debug_assert!(
+            start <= end && source.is_char_boundary(start) && source.is_char_boundary(end)
+        );
         let len = end - start;
         if len <= INLINE_CAP {
             let bytes = source.as_bytes();
@@ -108,11 +111,15 @@ impl CompactStr {
 
     /// Return the string contents as a `&str`.
     #[inline]
+    #[allow(unsafe_code)]
     pub fn as_str(&self) -> &str {
         match &self.0 {
             Repr::Inline { len, buf } => {
-                // Invariant: constructors only store valid UTF-8 bytes in `buf[..*len]`.
-                std::str::from_utf8(&buf[..usize::from(*len)]).unwrap_or("")
+                let len = usize::from(*len);
+                debug_assert!(len <= INLINE_CAP);
+                // SAFETY: Every constructor of `Repr::Inline` guarantees
+                // `len <= INLINE_CAP` and that `buf[..len]` holds valid UTF-8.
+                unsafe { std::str::from_utf8_unchecked(buf.get_unchecked(..len)) }
             }
             Repr::Heap(s) => s,
         }
@@ -120,9 +127,16 @@ impl CompactStr {
 
     /// Return the underlying UTF-8 bytes without re-validating UTF-8.
     #[inline]
+    #[allow(unsafe_code)]
     pub fn as_bytes(&self) -> &[u8] {
         match &self.0 {
-            Repr::Inline { len, buf } => &buf[..usize::from(*len)],
+            Repr::Inline { len, buf } => {
+                let len = usize::from(*len);
+                debug_assert!(len <= INLINE_CAP);
+                // SAFETY: Every constructor of `Repr::Inline` guarantees
+                // `len <= INLINE_CAP`.
+                unsafe { buf.get_unchecked(..len) }
+            }
             Repr::Heap(s) => s.as_bytes(),
         }
     }
@@ -346,10 +360,48 @@ impl From<CompactStr> for String {
     #[inline]
     fn from(s: CompactStr) -> Self {
         match s.0 {
-            Repr::Inline { len, buf } => std::str::from_utf8(&buf[..usize::from(len)])
-                .unwrap_or("")
-                .to_owned(),
             Repr::Heap(b) => b.into_string(),
+            inline @ Repr::Inline { .. } => CompactStr(inline).as_str().to_owned(),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn inline_and_heap_accessors_preserve_exact_utf8_and_bytes() {
+        const ALPHABET: &[u8; 26] = b"abcdefghijklmnopqrstuvwxyz";
+        for len in 0..=INLINE_CAP + 8 {
+            let s: String = (0..len).map(|i| char::from(ALPHABET[i % 26])).collect();
+            let cs = CompactStr::new(&s);
+            assert_eq!(cs.len(), len);
+            assert_eq!(cs.is_empty(), len == 0);
+            assert_eq!(cs.as_str(), s.as_str());
+            assert_eq!(cs.as_bytes(), s.as_bytes());
+            assert_eq!(cs.as_inline().is_some(), len <= INLINE_CAP);
+            assert_eq!(String::from(cs.clone()), s);
+
+            // Exercise `from_ascii_source` both with trailing window and at tail.
+            let padded = format!("xx{s}yyyyyyyyyyyyyyyyyyyyyyyy");
+            let from_mid = CompactStr::from_ascii_source(&padded, 2, 2 + len);
+            assert_eq!(from_mid.as_str(), s.as_str());
+            assert_eq!(from_mid.as_bytes(), s.as_bytes());
+
+            let tail = format!("xx{s}");
+            let from_tail = CompactStr::from_ascii_source(&tail, 2, 2 + len);
+            assert_eq!(from_tail.as_str(), s.as_str());
+            assert_eq!(from_tail.as_bytes(), s.as_bytes());
+        }
+
+        // Multi-byte UTF-8 right up to INLINE_CAP and across the heap threshold.
+        for sample in ["", "café", "日本語🚀", "ééééééééééé", "éééééééééééé"]
+        {
+            let cs = CompactStr::new(sample);
+            assert_eq!(cs.as_str(), sample);
+            assert_eq!(cs.as_bytes(), sample.as_bytes());
+            assert_eq!(String::from(cs), sample);
         }
     }
 }

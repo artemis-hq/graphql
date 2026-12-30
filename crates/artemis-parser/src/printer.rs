@@ -174,8 +174,8 @@ pub fn is_printable_as_block_string(s: &str) -> bool {
 enum BlockKind {
     NotPrintable,
     PlainSingleLine,
-    SingleLine { has_quote: bool },
-    MultiLine { has_quote: bool },
+    SingleLine { has_triple_quote: bool },
+    MultiLine { has_triple_quote: bool },
 }
 
 #[inline]
@@ -192,7 +192,9 @@ fn analyze_block_bytes(bytes: &[u8]) -> BlockKind {
         } else if is_all_ws(bytes) {
             BlockKind::NotPrintable
         } else {
-            BlockKind::SingleLine { has_quote: false }
+            BlockKind::SingleLine {
+                has_triple_quote: false,
+            }
         };
     }
 
@@ -202,7 +204,7 @@ fn analyze_block_bytes(bytes: &[u8]) -> BlockKind {
 #[inline(never)]
 fn analyze_block_bytes_slow(bytes: &[u8], mut i: usize) -> BlockKind {
     let len = bytes.len();
-    let mut has_quote = false;
+    let mut has_triple_quote = false;
     let mut has_newline = false;
     let mut last_nl = 0usize;
     let mut has_zero_indent_after_first = false;
@@ -210,8 +212,12 @@ fn analyze_block_bytes_slow(bytes: &[u8], mut i: usize) -> BlockKind {
     loop {
         match bytes[i] {
             b'"' => {
-                has_quote = true;
-                i += 1;
+                if i + 2 < len && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+                    has_triple_quote = true;
+                    i += 3;
+                } else {
+                    i += 1;
+                }
             }
             b'\t' => {
                 i += 1;
@@ -242,10 +248,18 @@ fn analyze_block_bytes_slow(bytes: &[u8], mut i: usize) -> BlockKind {
     }
 
     if !has_newline {
-        return if matches!(bytes[0], b' ' | b'\t') && is_all_ws(bytes) {
-            BlockKind::NotPrintable
+        return if matches!(bytes[0], b' ' | b'\t') {
+            if is_all_ws(bytes) {
+                BlockKind::NotPrintable
+            } else {
+                BlockKind::SingleLine { has_triple_quote }
+            }
+        } else if !has_triple_quote {
+            BlockKind::PlainSingleLine
         } else {
-            BlockKind::SingleLine { has_quote }
+            BlockKind::SingleLine {
+                has_triple_quote: true,
+            }
         };
     }
 
@@ -255,7 +269,7 @@ fn analyze_block_bytes_slow(bytes: &[u8], mut i: usize) -> BlockKind {
     if matches!(bytes[0], b' ' | b'\t') && !has_zero_indent_after_first {
         return BlockKind::NotPrintable;
     }
-    BlockKind::MultiLine { has_quote }
+    BlockKind::MultiLine { has_triple_quote }
 }
 
 #[inline]
@@ -362,8 +376,12 @@ const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 /// Documents that fit inside [`STAGE_CAP`] never flush and allocate their exact
 /// final byte length once in [`Self::into_string`]; larger documents reserve
 /// `estimated_cap` once on the first flush.
+///
+/// Invariant: every write method only appends valid UTF-8 byte sequences, so
+/// [`Self::into_string`] converts the accumulated `Vec<u8>` directly to a
+/// `String` without re-validating the entire output.
 struct BufferedSink<'a> {
-    out: String,
+    out: Vec<u8>,
     estimated_cap: usize,
     stage: &'a mut [u8; STAGE_CAP],
     pos: usize,
@@ -373,7 +391,7 @@ impl<'a> BufferedSink<'a> {
     #[inline]
     fn new(stage: &'a mut [u8; STAGE_CAP], estimated_cap: usize) -> Self {
         Self {
-            out: String::new(),
+            out: Vec::new(),
             estimated_cap,
             stage,
             pos: 0,
@@ -387,9 +405,7 @@ impl<'a> BufferedSink<'a> {
         if self.out.is_empty() {
             self.out.reserve(self.estimated_cap.max(pos));
         }
-        if let Ok(s) = std::str::from_utf8(&self.stage[..pos]) {
-            self.out.push_str(s);
-        }
+        self.out.extend_from_slice(&self.stage[..pos]);
         self.pos = 0;
     }
 
@@ -401,16 +417,14 @@ impl<'a> BufferedSink<'a> {
             self.out.reserve(self.estimated_cap.max(pos + bytes.len()));
         }
         if pos > 0 {
-            if let Ok(s) = std::str::from_utf8(&self.stage[..pos]) {
-                self.out.push_str(s);
-            }
+            self.out.extend_from_slice(&self.stage[..pos]);
             self.pos = 0;
         }
         if bytes.len() <= STAGE_CAP / 2 {
             self.stage[..bytes.len()].copy_from_slice(bytes);
             self.pos = bytes.len();
-        } else if let Ok(s) = std::str::from_utf8(bytes) {
-            self.out.push_str(s);
+        } else {
+            self.out.extend_from_slice(bytes);
         }
     }
 
@@ -500,20 +514,22 @@ impl<'a> BufferedSink<'a> {
     }
 
     #[inline]
+    #[allow(unsafe_code)]
     fn into_string(mut self) -> String {
         let pos = self.pos.min(STAGE_CAP);
-        if self.out.is_empty() {
-            std::str::from_utf8(&self.stage[..pos])
-                .map(str::to_owned)
-                .unwrap_or_default()
+        let bytes = if self.out.is_empty() {
+            self.stage[..pos].to_vec()
         } else {
-            if pos > 0
-                && let Ok(s) = std::str::from_utf8(&self.stage[..pos])
-            {
-                self.out.push_str(s);
+            if pos > 0 {
+                self.out.extend_from_slice(&self.stage[..pos]);
             }
             self.out
-        }
+        };
+        debug_assert!(std::str::from_utf8(&bytes).is_ok());
+        // SAFETY: Every write method on `BufferedSink` only appends valid
+        // UTF-8 byte sequences (from `&str`, `CompactStr`, validated UTF-8
+        // subslices split on ASCII boundaries, or ASCII bytes).
+        unsafe { String::from_utf8_unchecked(bytes) }
     }
 }
 
@@ -548,6 +564,7 @@ impl Sink for BufferedSink<'_> {
 
     #[inline]
     fn write_compact_and_byte(&mut self, s: &CompactStr, suffix: u8) {
+        debug_assert!(suffix.is_ascii());
         if let Some((len, inline_buf)) = s.as_inline() {
             let mut pos = self.pos;
             if pos > STAGE_CAP - (INLINE_CAP + 1) {
@@ -592,6 +609,11 @@ impl Sink for BufferedSink<'_> {
         bytes: &[u8],
         suffix: &[u8; S],
     ) {
+        debug_assert!(
+            std::str::from_utf8(prefix).is_ok()
+                && std::str::from_utf8(bytes).is_ok()
+                && std::str::from_utf8(suffix).is_ok()
+        );
         let len = bytes.len();
         let total = P + len + S;
         let mut pos = self.pos;
@@ -614,6 +636,7 @@ impl Sink for BufferedSink<'_> {
 
     #[inline]
     fn write_prefixed_compact<const P: usize>(&mut self, prefix: &[u8; P], s: &CompactStr) {
+        debug_assert!(std::str::from_utf8(prefix).is_ok());
         let max_needed = P + INLINE_CAP;
         if let Some((slen, sbuf)) = s.as_inline()
             && max_needed <= STAGE_CAP
@@ -740,6 +763,7 @@ impl Sink for BufferedSink<'_> {
 
     #[inline]
     fn write_utf8_bytes(&mut self, bytes: &[u8]) {
+        debug_assert!(std::str::from_utf8(bytes).is_ok());
         let len = bytes.len();
         let pos = self.pos;
         if pos <= STAGE_CAP && len <= STAGE_CAP - pos {
@@ -752,6 +776,7 @@ impl Sink for BufferedSink<'_> {
 
     #[inline]
     fn write_ascii(&mut self, b: u8) {
+        debug_assert!(b.is_ascii());
         let mut pos = self.pos;
         if pos >= STAGE_CAP {
             self.flush();
@@ -905,17 +930,14 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
     fn write_indent(&mut self) {
         if !COMPACT {
             if DEFAULT_INDENT {
-                match self.indent_level {
-                    0 => {}
-                    1 => self.write_str("  "),
-                    2 => self.write_str("    "),
-                    3 => self.write_str("      "),
-                    4 => self.write_str("        "),
-                    n if n <= MAX_FAST_INDENT => self.write_str(&NEWLINE_SPACES[1..=(n * 2)]),
-                    n => {
-                        for _ in 0..n {
-                            self.write_str("  ");
-                        }
+                let level = self.indent_level;
+                if level == 0 {
+                    // Nothing to emit.
+                } else if level <= MAX_FAST_INDENT {
+                    self.write_str(&NEWLINE_SPACES[1..=level * 2]);
+                } else {
+                    for _ in 0..level {
+                        self.write_str("  ");
                     }
                 }
             } else {
@@ -932,11 +954,11 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
         if COMPACT {
             self.write_ascii(b' ');
         } else if DEFAULT_INDENT {
-            match self.indent_level {
-                1 => self.write_str("\n  "),
-                0 => self.write_ascii(b'\n'),
-                2 => self.write_str("\n    "),
-                _ => self.write_newline_indent_slow(),
+            let level = self.indent_level;
+            if level <= MAX_FAST_INDENT {
+                self.write_str(&NEWLINE_SPACES[..=level * 2]);
+            } else {
+                self.write_newline_indent_slow();
             }
         } else {
             self.write_newline_indent_slow();
@@ -945,24 +967,10 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
 
     #[inline(never)]
     fn write_newline_indent_slow(&mut self) {
-        if DEFAULT_INDENT {
-            match self.indent_level {
-                2 => self.write_str("\n    "),
-                3 => self.write_str("\n      "),
-                4 => self.write_str("\n        "),
-                n if n <= MAX_FAST_INDENT => self.write_str(&NEWLINE_SPACES[..=(n * 2)]),
-                n => {
-                    self.write_ascii(b'\n');
-                    for _ in 0..n {
-                        self.write_str("  ");
-                    }
-                }
-            }
-        } else {
-            self.write_ascii(b'\n');
-            for _ in 0..self.indent_level {
-                self.write_str(self.indent);
-            }
+        self.write_ascii(b'\n');
+        let unit = if DEFAULT_INDENT { "  " } else { self.indent };
+        for _ in 0..self.indent_level {
+            self.write_str(unit);
         }
     }
 
@@ -1331,12 +1339,12 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
                         self.write_str("\"\"\"");
                     }
                 }
-                BlockKind::SingleLine { has_quote } => {
+                BlockKind::SingleLine { has_triple_quote } => {
                     let has_leading_space = matches!(bytes[0], b' ' | b'\t');
                     if has_leading_space {
                         let has_trailing = matches!(bytes[bytes.len() - 1], b'"' | b'\\');
                         self.write_str("\"\"\"");
-                        if has_quote {
+                        if has_triple_quote {
                             self.write_block_line_escaped(bytes);
                         } else {
                             self.out.write_utf8_bytes(bytes);
@@ -1348,7 +1356,7 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
                     } else {
                         self.write_str("\"\"\"");
                         self.write_newline_indent();
-                        if has_quote {
+                        if has_triple_quote {
                             self.write_block_line_escaped(bytes);
                         } else {
                             self.out.write_utf8_bytes(bytes);
@@ -1357,8 +1365,8 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
                         self.write_str("\"\"\"");
                     }
                 }
-                BlockKind::MultiLine { has_quote } => {
-                    self.write_block_string_multiline(bytes, has_quote);
+                BlockKind::MultiLine { has_triple_quote } => {
+                    self.write_block_string_multiline(bytes, has_triple_quote);
                 }
                 BlockKind::NotPrintable => {
                     self.write_quoted_compact(&sv.value);
@@ -1440,7 +1448,7 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
     }
 
     #[inline(never)]
-    fn write_block_string_multiline(&mut self, bytes: &[u8], has_quote: bool) {
+    fn write_block_string_multiline(&mut self, bytes: &[u8], has_triple_quote: bool) {
         self.write_str("\"\"\"\n");
         let len = bytes.len();
         let mut start = 0usize;
@@ -1449,7 +1457,7 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
             let line = &bytes[start..nl];
             if !line.is_empty() {
                 self.write_indent();
-                if has_quote {
+                if has_triple_quote {
                     self.write_block_line_escaped(line);
                 } else {
                     self.out.write_utf8_bytes(line);
@@ -2037,14 +2045,23 @@ mod tests {
 
         use crate::parse;
 
-        // Overlapping/adjacent triple quotes, leading space + trailing slash/quote,
-        // and multiline block strings with blank lines.
+        // Overlapping/adjacent triple quotes, single/double quotes (non-triple),
+        // leading space + trailing slash/quote, and multiline block strings.
         let cases = [
+            "\"",
+            "\"\"",
             "\"\"\"",
             "\"\"\"\"",
             "\"\"\"\"\"\"",
+            "Say \"hello\" to \"\"world\"\"",
+            "trailing quote\"",
+            "trailing double\"\"",
+            "  leading with \"single\" quotes",
+            "  leading with trailing\"",
+            "  leading with trailing\"\"",
             "  leading with \"\"\" and trailing\\",
             "  leading with \"\"\"",
+            "line 1 with \"single\" and \"\"double\"\"\nline 2 with café\"",
             "first line with \"\"\" quotes\n\n  indented \"\"\"\"\"\" line\nlast line",
             "0123456789abcdef\n\"\"\"at_start\nplain_line_longer_than_eight_bytes\nend\"\"\"",
         ];
@@ -2087,5 +2104,22 @@ mod tests {
         assert!(printed.len() > STAGE_CAP);
         let reparsed = parse(&printed).into_result().expect("reparsed big SDL");
         assert_eq!(parsed.definitions.len(), reparsed.definitions.len());
+
+        // Deeply nested selection set exercising indentation past MAX_FAST_INDENT (32).
+        let depth = MAX_FAST_INDENT + 6;
+        let mut deep = String::new();
+        for _ in 0..depth {
+            deep.push_str("{ a ");
+        }
+        for _ in 0..depth {
+            deep.push_str("} ");
+        }
+        let deep_doc = parse(&deep).into_result().expect("valid deep query");
+        let deep_printed = print_document(&deep_doc);
+        assert!(deep_printed.contains(&format!("\n{}a\n", "  ".repeat(depth))));
+        let deep_reparsed = parse(&deep_printed)
+            .into_result()
+            .expect("reparsed deep query");
+        assert_eq!(deep_doc.definitions.len(), deep_reparsed.definitions.len());
     }
 }

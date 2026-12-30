@@ -370,6 +370,46 @@ impl BuiltSchema {
 
 pub(crate) type SharedInstrumentations = Arc<[Arc<dyn Instrumentation>]>;
 
+/// Cache-line-aligned stripe holding a lazily-cloned `Arc` handle to a shared
+/// instrumentation slice, preventing false sharing between adjacent stripes on
+/// 64-byte (`x86_64`) and 128-byte (Apple Silicon / ARM64) cache lines.
+#[repr(align(128))]
+pub(crate) struct AlignedInstStripe(OnceLock<SharedInstrumentations>);
+
+impl AlignedInstStripe {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self(OnceLock::new())
+    }
+
+    #[inline]
+    pub(crate) fn get_or_clone(&self, source: &SharedInstrumentations) -> SharedInstrumentations {
+        let shared = self.0.get_or_init(|| Arc::from(source.as_ref()));
+        Arc::clone(shared)
+    }
+}
+
+/// Cache-line-aligned striped table for a shared instrumentation slice so
+/// concurrent requests never contend or false-share on one `Arc` refcount.
+pub(crate) struct StripedInstrumentations {
+    source: SharedInstrumentations,
+    stripes: Box<[AlignedInstStripe; INST_STRIPES]>,
+}
+
+impl StripedInstrumentations {
+    pub(crate) fn new(source: SharedInstrumentations) -> Self {
+        Self {
+            source,
+            stripes: Box::new([const { AlignedInstStripe::new() }; INST_STRIPES]),
+        }
+    }
+
+    #[inline]
+    pub(crate) fn get_for_current_thread(&self) -> SharedInstrumentations {
+        self.stripes[thread_inst_stripe()].get_or_clone(&self.source)
+    }
+}
+
 enum ExecInstrumentations {
     ServerDefault,
     Shared(SharedInstrumentations),
@@ -383,11 +423,13 @@ pub(crate) struct ServerInner {
     pub(crate) event_loaders: Option<Arc<dyn artemis_core::EventScope>>,
     pub(crate) instrumentations: Option<SharedInstrumentations>,
     /// Per-thread lazily cloned `Arc` handles to the shared instrumentation
-    /// slice so concurrent requests do not contend on one `Arc` refcount.
-    pub(crate) inst_stripes: [OnceLock<SharedInstrumentations>; INST_STRIPES],
-    /// Pre-built single-element `[document_cache]` slice for plain queries on
-    /// `Route::Resolve` (`Pipeline::Persisted`), avoiding a per-request `Vec`.
-    pub(crate) cache_only_inst: Option<SharedInstrumentations>,
+    /// slice, cache-line-aligned so concurrent requests do not contend or
+    /// false-share on one `Arc` refcount.
+    pub(crate) inst_stripes: [AlignedInstStripe; INST_STRIPES],
+    /// Pre-built cache-line-aligned striped `[document_cache]` table for plain
+    /// queries on `Route::Resolve` (`Pipeline::Persisted`), avoiding a
+    /// per-request `Vec` and cross-thread `Arc` refcount contention.
+    pub(crate) cache_only_inst: Option<StripedInstrumentations>,
     pub(crate) document_cache: Option<Arc<DocumentCache>>,
     pub(crate) persisted_operations: Option<Arc<PersistedOperations>>,
     /// What `instrumentations` is made of (`spec/Pipeline.tla`): the one
@@ -514,7 +556,9 @@ impl Server {
             )),
             ServerPersistedResolution::PlainQuery => {
                 let insts = match &self.inner.cache_only_inst {
-                    Some(shared_cache) => ExecInstrumentations::Shared(Arc::clone(shared_cache)),
+                    Some(striped_cache) => {
+                        ExecInstrumentations::Shared(striped_cache.get_for_current_thread())
+                    }
                     None => ExecInstrumentations::Owned(Vec::new()),
                 };
                 Ok(self.execution_request_with(request, insts, false))
@@ -711,14 +755,18 @@ impl Server {
         exec.allowed_operations = allowed_operations;
         exec.timeout = timeout.or(self.inner.timeout);
         exec.deadline = deadline;
-        exec.timer = timer.or_else(|| self.inner.timer.clone());
+        exec.timer = if exec.timeout.is_some() || exec.deadline.is_some() {
+            timer.or_else(|| self.inner.timer.clone())
+        } else {
+            None
+        };
         match instrumentations {
             ExecInstrumentations::ServerDefault => {
                 if let Some(insts) = &self.inner.instrumentations {
                     let stripe = thread_inst_stripe();
-                    let shared_insts =
-                        self.inner.inst_stripes[stripe].get_or_init(|| Arc::from(insts.as_ref()));
-                    exec = exec.shared_instrumentations(Arc::clone(shared_insts));
+                    exec = exec.shared_instrumentations(
+                        self.inner.inst_stripes[stripe].get_or_clone(insts),
+                    );
                 }
             }
             ExecInstrumentations::Shared(insts) => {

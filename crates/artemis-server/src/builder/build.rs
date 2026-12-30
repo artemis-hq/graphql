@@ -27,7 +27,9 @@ use crate::pipeline::{
 };
 use crate::resolver::PropertyResolver;
 use crate::sdl::{FnvBuildHasher, SchemaIndex, SdlSource};
-use crate::server::{BuiltSchema, INST_STRIPES, Server, ServerInner};
+use crate::server::{
+    AlignedInstStripe, BuiltSchema, INST_STRIPES, Server, ServerInner, StripedInstrumentations,
+};
 
 use super::{
     DocumentCacheSetting, FastHashSet, FederationMode, Make, SchemaInput, ServerBuilder,
@@ -627,9 +629,9 @@ impl ServerBuilder {
             user_instrumentations,
         );
         let cache_only_inst = if pipeline.execute_route() == crate::pipeline::Route::Resolve {
-            document_cache
-                .as_ref()
-                .map(|c| Arc::new([Arc::clone(c) as Arc<dyn Instrumentation>]) as _)
+            document_cache.as_ref().map(|c| {
+                StripedInstrumentations::new(Arc::new([Arc::clone(c) as Arc<dyn Instrumentation>]))
+            })
         } else {
             None
         };
@@ -645,7 +647,7 @@ impl ServerBuilder {
             shared,
             event_loaders,
             instrumentations,
-            inst_stripes: [const { std::sync::OnceLock::new() }; INST_STRIPES],
+            inst_stripes: [const { AlignedInstStripe::new() }; INST_STRIPES],
             cache_only_inst,
             document_cache,
             persisted_operations,

@@ -150,25 +150,25 @@ impl Stage {
 /// `event: next\ndata: <response>\n\n`. The serializer escapes every
 /// control character, so the JSON is one line. Writes into `frame_buf` and
 /// splits off an immutable `Bytes` frame so subsequent frames reuse the slab
-/// once the previous frame is dropped; `FrameBuf` bounds the size hint and
+/// once the previous frame is dropped (or amortize into 4 KiB slabs once a
+/// consumer keeps prior frames in flight); `FrameBuf` bounds the size hint and
 /// retained slab and cleans up on panic unwind.
-pub(crate) fn next_event_into(frame_buf: &mut FrameBuf, response: &GraphQLResponseBody) -> Bytes {
-    frame_buf.write_frame(
-        ReservePolicy::Exact,
-        true,
-        |hint| {
-            if hint == 0 {
-                20 + response.json_size_hint()
-            } else {
-                hint as usize
-            }
+fn next_event_into(
+    frame_buf: &mut FrameBuf,
+    events_emitted: &mut u8,
+    response: &GraphQLResponseBody,
+) -> Bytes {
+    let emitted = *events_emitted;
+    let frame = frame_buf.write_json_frame(
+        ReservePolicy::StreamAmortized {
+            frames_emitted: emitted,
         },
-        |buf| {
-            buf.extend_from_slice(b"event: next\ndata: ");
-            response.write_json_bytes(|chunk| buf.extend_from_slice(chunk));
-            buf.extend_from_slice(b"\n\n");
-        },
-    )
+        b"event: next\ndata: ",
+        response,
+        b"\n\n",
+    );
+    *events_emitted = events_emitted.saturating_add(1);
+    frame
 }
 
 /// Keep-alive timer state for an event stream: avoids storing a ~144-byte
@@ -182,6 +182,7 @@ enum KeepAlive {
 /// The response body: the response stream as events.
 struct EventStreamBody {
     stage: Stage,
+    events_emitted: u8,
     stream: ResponseStream,
     keep_alive: KeepAlive,
     shutdown: crate::shutdown::StreamShutdown,
@@ -213,7 +214,7 @@ impl EventStreamBody {
     /// event into the already-cleaned framing buffer.
     fn encode_next(&mut self, response: &GraphQLResponseBody) -> Bytes {
         if let Ok(frame) = std::panic::catch_unwind(AssertUnwindSafe(|| {
-            next_event_into(&mut self.frame_buf, response)
+            next_event_into(&mut self.frame_buf, &mut self.events_emitted, response)
         })) {
             return frame;
         }
@@ -221,7 +222,7 @@ impl EventStreamBody {
         let _ = std::panic::catch_unwind(AssertUnwindSafe(move || drop(old)));
         let err =
             GraphQLResponseBody::from_errors(vec![GraphQLError::new("Internal server error")]);
-        next_event_into(&mut self.frame_buf, &err)
+        next_event_into(&mut self.frame_buf, &mut self.events_emitted, &err)
     }
 
     /// Poll the response stream, turning a panic into a last response
@@ -318,6 +319,7 @@ pub(crate) fn response(
 ) -> Response {
     let body = EventStreamBody {
         stage: Stage::Opening,
+        events_emitted: 0,
         stream,
         keep_alive: keep_alive.map_or(KeepAlive::Off, KeepAlive::Pending),
         shutdown: crate::shutdown::StreamShutdown::from_shutdown(shutdown),
@@ -369,8 +371,10 @@ mod tests {
         }
 
         let mut frame_buf = FrameBuf::new();
+        let mut emitted = 0u8;
         let ok = GraphQLResponseBody::new(Some(Value::object([("a", Value::from(1))])), vec![]);
-        let first = next_event_into(&mut frame_buf, &ok);
+        let first = next_event_into(&mut frame_buf, &mut emitted, &ok);
+        assert_eq!(emitted, 1);
         assert_eq!(&first[..], b"event: next\ndata: {\"data\":{\"a\":1}}\n\n");
 
         // Mid-serialization panic leaves `frame_buf` empty and clean.
@@ -384,11 +388,20 @@ mod tests {
             ])),
             vec![],
         );
-        assert!(catch_unwind(AssertUnwindSafe(|| next_event_into(&mut frame_buf, &bad))).is_err());
+        assert!(
+            catch_unwind(AssertUnwindSafe(|| next_event_into(
+                &mut frame_buf,
+                &mut emitted,
+                &bad
+            )))
+            .is_err()
+        );
+        assert_eq!(emitted, 1);
         assert_eq!(frame_buf.len(), 0);
         assert!(frame_buf.capacity() <= FRAME_SLAB_MAX_RETAIN);
 
-        let after = next_event_into(&mut frame_buf, &ok);
+        let after = next_event_into(&mut frame_buf, &mut emitted, &ok);
+        assert_eq!(emitted, 2);
         assert_eq!(&after[..], b"event: next\ndata: {\"data\":{\"a\":1}}\n\n");
 
         // Oversized event does not retain oversized slab or unbounded hint.
@@ -399,10 +412,42 @@ mod tests {
             )])),
             vec![],
         );
-        let big_frame = next_event_into(&mut frame_buf, &big);
+        let big_frame = next_event_into(&mut frame_buf, &mut emitted, &big);
         assert!(big_frame.len() > FRAME_SLAB_MAX_RETAIN);
         assert!((frame_buf.hint() as usize) <= FRAME_SLAB_MAX_RETAIN);
         assert!(frame_buf.capacity() <= FRAME_SLAB_MAX_RETAIN);
+    }
+
+    #[test]
+    fn next_event_into_amortizes_slabs_when_frames_stay_in_flight() {
+        const EVENT_SLAB_MIN: usize = 4096;
+        let event =
+            |n: usize| GraphQLResponseBody::from_errors(vec![GraphQLError::new("x".repeat(n))]);
+        let mut buf = FrameBuf::new();
+        let mut emitted = 0u8;
+
+        let first = next_event_into(&mut buf, &mut emitted, &event(10));
+        let slab = first.as_ptr();
+        let first_copy = first.to_vec();
+        assert!(first.len() + buf.capacity() < EVENT_SLAB_MIN);
+
+        drop(first);
+        let second = next_event_into(&mut buf, &mut emitted, &event(10));
+        assert_eq!(second.as_ptr(), slab);
+        assert_eq!(second.to_vec(), first_copy);
+
+        // With `second` still in flight after 2 events, allocate a 4 KiB slab
+        // and pack subsequent events contiguously into it.
+        let third = next_event_into(&mut buf, &mut emitted, &event(10));
+        assert_ne!(third.as_ptr(), second.as_ptr());
+        assert!(third.len() + buf.capacity() >= EVENT_SLAB_MIN);
+
+        let fourth = next_event_into(&mut buf, &mut emitted, &event(10));
+        assert_eq!(fourth.as_ptr(), third.as_ptr().wrapping_add(third.len()));
+
+        for frame in [&second, &third, &fourth] {
+            assert_eq!(frame.to_vec(), first_copy);
+        }
     }
 
     #[tokio::test(start_paused = true)]

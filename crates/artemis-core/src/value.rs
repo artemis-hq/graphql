@@ -465,14 +465,7 @@ impl Value {
                 }
                 total
             }
-            Self::Typed(obj) => {
-                let map = obj.to_value_object();
-                let mut total = 2 + map.len().saturating_sub(1);
-                for (k, v) in &map {
-                    total += k.len() + 3 + v.estimate_json_size();
-                }
-                total
-            }
+            Self::Typed(_) => 128,
         }
     }
 
@@ -815,6 +808,86 @@ mod avx2 {
     }
 }
 
+#[cfg(all(
+    target_arch = "aarch64",
+    target_endian = "little",
+    target_feature = "neon"
+))]
+#[allow(unsafe_code)]
+mod neon {
+    use std::arch::aarch64::{
+        vceqq_u8, vcleq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vorrq_u8,
+        vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16,
+    };
+
+    #[inline]
+    unsafe fn escape_mask_chunk(chunk: &[u8; 16]) -> u64 {
+        // SAFETY: NEON is baseline on `aarch64` and `chunk` has 16 readable bytes.
+        unsafe {
+            let v = vld1q_u8(chunk.as_ptr());
+            let max_ctrl = vdupq_n_u8(0x1F);
+            let quote = vdupq_n_u8(b'"');
+            let backslash = vdupq_n_u8(b'\\');
+            let needs = vorrq_u8(
+                vcleq_u8(v, max_ctrl),
+                vorrq_u8(vceqq_u8(v, quote), vceqq_u8(v, backslash)),
+            );
+            if vmaxvq_u8(needs) == 0 {
+                return 0;
+            }
+            let narrow = vshrn_n_u16(vreinterpretq_u16_u8(needs), 4);
+            vget_lane_u64(vreinterpret_u64_u8(narrow), 0)
+        }
+    }
+
+    #[inline]
+    pub(super) fn bytes_need_json_escape(bytes: &[u8]) -> bool {
+        debug_assert!(bytes.len() >= 16);
+        let (chunks, remainder) = bytes.as_chunks::<16>();
+        // SAFETY: NEON is mandatory on `aarch64`.
+        unsafe {
+            for chunk in chunks {
+                if escape_mask_chunk(chunk) != 0 {
+                    return true;
+                }
+            }
+            if remainder.is_empty() {
+                return false;
+            }
+            match bytes.last_chunk::<16>() {
+                Some(tail) => escape_mask_chunk(tail) != 0,
+                None => super::bytes_need_json_escape_swar(bytes),
+            }
+        }
+    }
+
+    #[inline]
+    pub(super) fn scan_unescaped_prefix(bytes: &[u8]) -> usize {
+        debug_assert!(bytes.len() >= 16);
+        let (chunks, remainder) = bytes.as_chunks::<16>();
+        // SAFETY: NEON is mandatory on `aarch64`.
+        unsafe {
+            for (idx, chunk) in chunks.iter().enumerate() {
+                let mask = escape_mask_chunk(chunk);
+                if mask != 0 {
+                    return idx * 16 + (mask.trailing_zeros() as usize >> 2);
+                }
+            }
+            if remainder.is_empty() {
+                return bytes.len();
+            }
+            let Some(tail) = bytes.last_chunk::<16>() else {
+                return super::scan_unescaped_prefix_swar(bytes);
+            };
+            let mask = escape_mask_chunk(tail);
+            if mask != 0 {
+                return (bytes.len() - 16) + (mask.trailing_zeros() as usize >> 2);
+            }
+            bytes.len()
+        }
+    }
+}
+
 #[inline]
 fn bytes_need_json_escape_swar(bytes: &[u8]) -> bool {
     let len = bytes.len();
@@ -860,6 +933,14 @@ fn bytes_need_json_escape_long(bytes: &[u8]) -> bool {
     if bytes.len() >= 32 {
         return avx2::bytes_need_json_escape(bytes);
     }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    if bytes.len() >= 16 {
+        return neon::bytes_need_json_escape(bytes);
+    }
     bytes_need_json_escape_swar(bytes)
 }
 
@@ -890,6 +971,14 @@ fn scan_unescaped_prefix(bytes: &[u8]) -> usize {
     #[cfg(target_arch = "x86_64")]
     if bytes.len() >= 32 {
         return avx2::scan_unescaped_prefix(bytes);
+    }
+    #[cfg(all(
+        target_arch = "aarch64",
+        target_endian = "little",
+        target_feature = "neon"
+    ))]
+    if bytes.len() >= 16 {
+        return neon::scan_unescaped_prefix(bytes);
     }
     scan_unescaped_prefix_swar(bytes)
 }
@@ -1011,9 +1100,13 @@ pub(crate) trait JsonOut: std::fmt::Write {
 
 impl JsonOut for &mut String {
     #[inline]
+    #[allow(unsafe_code)]
     fn write_stage(&mut self, bytes: &[u8]) {
-        if let Ok(s) = std::str::from_utf8(bytes) {
-            self.push_str(s);
+        // SAFETY: `JsonSink` is crate-private and writes exclusively valid
+        // UTF-8 `&str` slices and ASCII bytes into its staging buffer.
+        debug_assert!(std::str::from_utf8(bytes).is_ok());
+        unsafe {
+            self.as_mut_vec().extend_from_slice(bytes);
         }
     }
 
@@ -1075,6 +1168,8 @@ impl<O: JsonOut> JsonSink<'_, O> {
 
     #[inline]
     pub(crate) fn push_ascii(&mut self, b: u8) {
+        // `JsonOut for String` appends the stage without re-validating UTF-8.
+        debug_assert!(b.is_ascii());
         if self.pos == JSON_STAGE_CAP {
             self.flush();
         }
@@ -1484,6 +1579,16 @@ impl<O: JsonOut> JsonSink<'_, O> {
                     self.write_field_value(v0);
                     for &idx in rest {
                         let (k, v) = &data[usize::from(idx)];
+                        self.write_json_comma_key_colon(k);
+                        self.write_field_value(v);
+                    }
+                }
+            }
+            crate::map::MapEntriesView::KeyedValues { keys, values } => {
+                if let Some((k0, rest_keys)) = keys.split_first() {
+                    self.write_json_key_colon(k0);
+                    self.write_field_value(&values[0]);
+                    for (k, v) in rest_keys.iter().zip(&values[1..]) {
                         self.write_json_comma_key_colon(k);
                         self.write_field_value(v);
                     }

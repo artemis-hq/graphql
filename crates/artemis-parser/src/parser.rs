@@ -853,7 +853,6 @@ impl<'src> Parser<'src> {
         }
     }
 
-    #[cold]
     #[inline(never)]
     fn parse_described_definition(&mut self, description: StringValue) -> Option<Definition> {
         if self.at(TokenKind::Name) {

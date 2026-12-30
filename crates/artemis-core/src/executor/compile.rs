@@ -1,12 +1,13 @@
 //! Directive evaluation, GraphQL field collection, and compiled selection sets.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use artemis_parser as ast;
 
 use super::path::{ExecCtx, FieldNodes, TypeResolvers};
 use crate::coerce::coerce_argument_values;
+use crate::error::GraphQLError;
 use crate::map::OrderedMap;
 use crate::resolver::FieldResolver;
 use crate::types::{
@@ -49,7 +50,7 @@ pub(super) enum LeafKind<'a> {
 
 impl<'a> LeafKind<'a> {
     #[inline]
-    fn from_type_def(td: Option<&'a TypeDef>) -> Self {
+    pub(super) fn from_type_def(td: Option<&'a TypeDef>) -> Self {
         match td {
             Some(TypeDef::Scalar(scalar)) => {
                 if scalar.coercer.is_some() {
@@ -71,6 +72,45 @@ impl<'a> LeafKind<'a> {
     }
 }
 
+/// Lazily initialized shared response-key slice for homogeneous object lists.
+///
+/// Zero heap allocations until an object actually builds a fresh response map;
+/// zero-copy `SharedSlice` and in-place owned object paths never touch it.
+pub(super) enum LazySharedKeys {
+    /// Objects of this selection never use a shared-key map (too few or too
+    /// many fields, or a field missing from the schema that is omitted).
+    Ineligible,
+    /// Built by the first object that needs a fresh response map.
+    Lazy(OnceLock<Arc<[String]>>),
+}
+
+impl LazySharedKeys {
+    #[inline]
+    pub(super) fn for_fields(collected: &[CollectedField<'_>]) -> Self {
+        let n = collected.len();
+        let eligible = (2..=crate::map::INDEX_THRESHOLD).contains(&n)
+            && collected.iter().all(|cf| cf.field_def.is_some());
+        if eligible {
+            Self::Lazy(OnceLock::new())
+        } else {
+            Self::Ineligible
+        }
+    }
+
+    #[inline]
+    pub(super) fn get_or_init(&self, collected: &[CollectedField<'_>]) -> Option<&Arc<[String]>> {
+        match self {
+            Self::Ineligible => None,
+            Self::Lazy(keys) => Some(keys.get_or_init(|| {
+                collected
+                    .iter()
+                    .map(|cf| cf.response_name.to_owned())
+                    .collect()
+            })),
+        }
+    }
+}
+
 /// Pre-compiled selection set for a concrete [`ObjectType`] child (direct
 /// object field or list of objects), built once and shared across list
 /// elements and suspended async resolver continuations.
@@ -79,6 +119,8 @@ pub(super) struct CompiledSelection<'a> {
     pub(super) mode: OwnedParentMode,
     pub(super) all_leaves: bool,
     pub(super) has_custom: bool,
+    /// Lazily initialized shared response-key slice for homogeneous lists.
+    pub(super) shared_keys: LazySharedKeys,
 }
 
 /// Inline-first cache of observed `OrderedMap` key positions across elements
@@ -135,6 +177,10 @@ pub(super) struct CollectedField<'a> {
     /// Pre-compiled child selection set when this field returns a concrete
     /// `Object` (directly or wrapped in one or more `List`s).
     pub(super) child_selection: Option<Arc<CompiledSelection<'a>>>,
+    /// Pre-coerced field arguments computed once per compiled list selection
+    /// (since AST arguments and `ctx.variables` are invariant across list
+    /// elements), avoiding per-item `coerce_argument_values` calls.
+    pub(super) pre_coerced_args: Option<Result<OrderedMap<String, Value>, Box<GraphQLError>>>,
 }
 
 /// Evaluate `@skip` and `@include` directives on a selection node (Section 6.3.2).
@@ -379,6 +425,33 @@ pub(super) fn build_collected_field<'a>(
         is_aliased,
         is_introspection,
         child_selection: None,
+        pre_coerced_args: None,
+    }
+}
+
+/// Pre-coerce invariant field arguments once for a compiled selection set
+/// reused across multiple list elements.
+pub(super) fn precoerce_compiled_args<'a>(ctx: &ExecCtx<'a>, collected: &mut [CollectedField<'a>]) {
+    for cf in collected.iter_mut() {
+        if cf.is_introspection {
+            continue;
+        }
+        let Some(field_def) = cf.field_def else {
+            continue;
+        };
+        if field_def.arguments.is_empty() {
+            continue;
+        }
+        let field_node = cf.nodes.first();
+        let coerced = coerce_argument_values(
+            ctx.schema,
+            &field_def.arguments,
+            &field_node.arguments,
+            ctx.variables,
+            ctx.source,
+        )
+        .map(OrderedMap::into_shared);
+        cf.pre_coerced_args = Some(coerced);
     }
 }
 
@@ -391,7 +464,11 @@ pub(super) fn classify_owned_parent_mode(
 ) -> OwnedParentMode {
     let mut has_custom = false;
     let mut has_typename = false;
+    let mut any_aliased = false;
     for (i, cf) in collected.iter().enumerate() {
+        if cf.is_aliased {
+            any_aliased = true;
+        }
         if cf.is_introspection {
             if has_inst || cf.field_name != "__typename" || cf.field_def.is_none() || has_typename {
                 return OwnedParentMode::BorrowedOnly;
@@ -409,9 +486,13 @@ pub(super) fn classify_owned_parent_mode(
         if cf.field_def.is_some_and(|fd| !fd.arguments.is_empty()) {
             return OwnedParentMode::BorrowedOnly;
         }
-        for prev in &collected[..i] {
-            if prev.resolver.is_none() && prev.field_name == cf.field_name {
-                return OwnedParentMode::BorrowedOnly;
+        // `collect_compiled_fields` guarantees distinct `response_name`s, so
+        // duplicate `field_name`s are only possible when at least one field is aliased.
+        if any_aliased {
+            for prev in &collected[..i] {
+                if prev.resolver.is_none() && prev.field_name == cf.field_name {
+                    return OwnedParentMode::BorrowedOnly;
+                }
             }
         }
     }
@@ -489,15 +570,18 @@ pub(super) fn precompile_object_children<'a>(
             let mut children = with_sub_selection_sets(cf.nodes.as_slice(), |sub_sets| {
                 collect_compiled_fields(ctx, child_obj, sub_sets)
             });
+            precoerce_compiled_args(ctx, &mut children);
             precompile_object_children(ctx, &mut children, max_depth - 1);
             let mode = classify_owned_parent_mode(&children, has_inst);
             let all_leaves = is_all_leaves(&children);
             let has_custom = has_any_custom_resolver(&children);
+            let shared_keys = LazySharedKeys::for_fields(&children);
             cf.child_selection = Some(Arc::new(CompiledSelection {
                 fields: children.into_boxed_slice(),
                 mode,
                 all_leaves,
                 has_custom,
+                shared_keys,
             }));
         }
     }

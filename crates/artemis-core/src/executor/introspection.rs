@@ -137,6 +137,7 @@ pub(super) struct TypeRefCache<'a> {
 pub(super) struct IntrospectionPlan<'a> {
     objs: IntroSchemaObjs<'a>,
     sets: Vec<Vec<CompiledIntroField<'a>>>,
+    shared_keys: Vec<Option<Arc<[String]>>>,
     cacheable_type: Vec<bool>,
     /// Canonical `set_idx` for `NamedType` cache lookups: two cacheable
     /// `__Type` sets with identical `(response_name, op)` lists produce
@@ -151,6 +152,7 @@ impl<'a> IntrospectionPlan<'a> {
         Self {
             objs,
             sets: Vec::with_capacity(12),
+            shared_keys: Vec::with_capacity(12),
             cacheable_type: Vec::with_capacity(12),
             named_type_canon: Vec::with_capacity(12),
             index: OrderedMap::with_capacity(12),
@@ -173,6 +175,7 @@ impl<'a> IntrospectionPlan<'a> {
             }
             let slot_idx = self.sets.len();
             self.sets.push(Vec::new());
+            self.shared_keys.push(None);
             self.cacheable_type.push(false);
             self.named_type_canon.push(slot_idx);
             self.index.push_unique(key, slot_idx);
@@ -181,12 +184,20 @@ impl<'a> IntrospectionPlan<'a> {
             self.cacheable_type[slot_idx] = cacheable;
             if cacheable {
                 self.named_type_canon[slot_idx] = self.find_named_type_canon(slot_idx, &fields);
+            } else if (2..=crate::map::INDEX_THRESHOLD).contains(&fields.len()) {
+                self.shared_keys[slot_idx] = Some(
+                    fields
+                        .iter()
+                        .map(|cf| cf.response_name.to_owned())
+                        .collect(),
+                );
             }
             self.sets[slot_idx] = fields;
             slot_idx
         } else {
             let slot_idx = self.sets.len();
             self.sets.push(Vec::new());
+            self.shared_keys.push(None);
             self.cacheable_type.push(false);
             self.named_type_canon.push(slot_idx);
             let fields = self.compile_fields(ctx, obj_kind, selection_sets);
@@ -194,6 +205,13 @@ impl<'a> IntrospectionPlan<'a> {
             self.cacheable_type[slot_idx] = cacheable;
             if cacheable {
                 self.named_type_canon[slot_idx] = self.find_named_type_canon(slot_idx, &fields);
+            } else if (2..=crate::map::INDEX_THRESHOLD).contains(&fields.len()) {
+                self.shared_keys[slot_idx] = Some(
+                    fields
+                        .iter()
+                        .map(|cf| cf.response_name.to_owned())
+                        .collect(),
+                );
             }
             self.sets[slot_idx] = fields;
             slot_idx
@@ -391,6 +409,43 @@ where
     }
 }
 
+enum IntroEntries {
+    Keyed {
+        keys: Arc<[String]>,
+        values: Vec<Value>,
+    },
+    Pairs(Vec<(String, Value)>),
+}
+
+impl IntroEntries {
+    #[inline]
+    fn new(shared_keys: Option<&Arc<[String]>>, cap: usize) -> Self {
+        match shared_keys {
+            Some(keys) => Self::Keyed {
+                keys: Arc::clone(keys),
+                values: Vec::with_capacity(cap),
+            },
+            None => Self::Pairs(Vec::with_capacity(cap)),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, name: &str, val: Value) {
+        match self {
+            Self::Keyed { values, .. } => values.push(val),
+            Self::Pairs(entries) => entries.push((name.to_owned(), val)),
+        }
+    }
+
+    #[inline]
+    fn into_map(self) -> OrderedMap<String, Value> {
+        match self {
+            Self::Keyed { keys, values } => OrderedMap::from_shared_keys(keys, values),
+            Self::Pairs(entries) => OrderedMap::from_unique_entries(entries),
+        }
+    }
+}
+
 #[expect(clippy::too_many_lines)]
 pub(super) fn execute_introspection_plan_node<'a>(
     ctx: &'a ExecCtx<'a>,
@@ -422,7 +477,7 @@ pub(super) fn execute_introspection_plan_node<'a>(
     }
 
     let fields = &plan.sets[set_idx];
-    let mut entries: Vec<(String, Value)> = Vec::with_capacity(fields.len());
+    let mut entries = IntroEntries::new(plan.shared_keys[set_idx].as_ref(), fields.len());
     let mut bubbled = false;
 
     for cf in fields {
@@ -437,7 +492,9 @@ pub(super) fn execute_introspection_plan_node<'a>(
                         continue;
                     }
                     Err(None) => {
-                        entries.push((cf.response_name.to_owned(), Value::Null));
+                        if !bubbled {
+                            entries.push(cf.response_name, Value::Null);
+                        }
                         continue;
                     }
                 }
@@ -969,8 +1026,8 @@ pub(super) fn execute_introspection_plan_node<'a>(
                         field_path.to_vec(),
                     );
                     bubbled = true;
-                } else {
-                    entries.push((cf.response_name.to_owned(), val));
+                } else if !bubbled {
+                    entries.push(cf.response_name, val);
                 }
             }
             Err(NullBubble) => bubbled = true,
@@ -980,7 +1037,7 @@ pub(super) fn execute_introspection_plan_node<'a>(
     if bubbled {
         Err(NullBubble)
     } else {
-        Ok(Value::Object(OrderedMap::from_unique_entries(entries)))
+        Ok(Value::Object(entries.into_map()))
     }
 }
 

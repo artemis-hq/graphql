@@ -23,7 +23,7 @@ use crate::metadata::{EntityKind, SubgraphMetadata};
 /// Fast lookup for `"__typename"`, which is almost always the first key in
 /// federation representations and resolved entity objects.
 #[inline]
-fn get_typename(map: &OrderedMap<String, Value>) -> Option<&Value> {
+pub(crate) fn get_typename(map: &OrderedMap<String, Value>) -> Option<&Value> {
     if let Some((k, v)) = map.get_index(0)
         && k.as_bytes() == b"__typename"
     {
@@ -666,8 +666,55 @@ impl EntityResolverRegistry {
     }
 }
 
+/// Convert a borrowed `_Any` representation value into a copy-on-write shared
+/// form so downstream variable/argument/representation clones are O(1)
+/// `Arc::clone`s instead of deep-cloning every key and value string.
+fn share_any_value_ref(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            if map.is_shared_or_projected() {
+                Value::Object(map.clone())
+            } else {
+                Value::Object(map.clone_shared_with(share_any_value_ref))
+            }
+        }
+        Value::List(items) => Value::List(items.iter().map(share_any_value_ref).collect()),
+        _ => value.clone(),
+    }
+}
+
+/// Convert an owned `_Any` representation value into a copy-on-write shared
+/// form without cloning its entries.
+fn share_any_value_owned(value: Value) -> Value {
+    match value {
+        Value::Object(mut map) => {
+            if map.is_shared_or_projected() {
+                return Value::Object(map);
+            }
+            for (_, v) in map.iter_mut() {
+                if matches!(v, Value::Object(_) | Value::List(_)) {
+                    let owned = std::mem::replace(v, Value::Null);
+                    *v = share_any_value_owned(owned);
+                }
+            }
+            Value::Object(map.into_shared())
+        }
+        Value::List(mut items) => {
+            for item in &mut items {
+                if matches!(item, Value::Object(_) | Value::List(_)) {
+                    let owned = std::mem::replace(item, Value::Null);
+                    *item = share_any_value_owned(owned);
+                }
+            }
+            Value::List(items)
+        }
+        other => other,
+    }
+}
+
 /// [`ScalarCoercer`] for `_Any`: accepts objects with a string `__typename`
-/// and passes them through unchanged.
+/// and passes them through unchanged (wrapping small objects in copy-on-write
+/// shared slices so downstream clones stay O(1)).
 #[derive(Debug, Clone, Copy, Default)]
 pub struct AnyCoercer;
 
@@ -677,7 +724,7 @@ impl ScalarCoercer for AnyCoercer {
     }
 
     fn parse_value(&self, value: &Value) -> Result<Value, FieldError> {
-        coerce_any(value).map(|()| value.clone())
+        coerce_any(value).map(|()| share_any_value_ref(value))
     }
 
     fn parse_literal(&self, literal: &artemis_parser::Value) -> Result<Value, FieldError> {
@@ -685,7 +732,7 @@ impl ScalarCoercer for AnyCoercer {
             return Err(FieldError::new("expected constant scalar literal"));
         };
         coerce_any(&val)?;
-        Ok(val)
+        Ok(share_any_value_owned(val))
     }
 }
 
@@ -947,8 +994,7 @@ impl BatchEntity<'_> {
                 "Entity resolver for interface \"{type_name}\" must return objects with a \"__typename\""
             )),
             (SlotEvent::ImpossibleType, Ok(Value::Object(map))) => {
-                let returned = map
-                    .get("__typename")
+                let returned = get_typename(&map)
                     .map(Value::to_json_string)
                     .unwrap_or_default();
                 let expected = match self.kind {
@@ -3138,6 +3184,60 @@ mod tests {
             bad_resp.errors[0].message.contains("\"Other\""),
             "{:?}",
             bad_resp.errors
+        );
+    }
+
+    #[test]
+    fn any_coercer_shares_small_representations_and_isolates_mutations() {
+        let mut study = OrderedMap::new();
+        study.insert("caseNumber".to_owned(), Value::from("1234"));
+        let mut rep = OrderedMap::new();
+        rep.insert("__typename".to_owned(), Value::from("ProductResearch"));
+        rep.insert("study".to_owned(), Value::Object(study));
+        let raw = Value::Object(rep);
+
+        // parse_value converts Linear representations (and nested objects) to SharedSlice.
+        let coerced = AnyCoercer.parse_value(&raw).expect("valid _Any");
+        let map = coerced.as_object().expect("object");
+        assert!(map.is_shared_or_projected());
+        let nested = map.get("study").and_then(Value::as_object).expect("study");
+        assert!(nested.is_shared_or_projected());
+
+        // Mutating a clone does not affect the original shared representation.
+        let mut mutated = map.clone();
+        mutated.insert("extra".to_owned(), Value::Int(99));
+        assert_eq!(mutated.get("extra"), Some(&Value::Int(99)));
+        assert_eq!(map.get("extra"), None);
+
+        // parse_literal also produces shared-slice maps (including nested objects).
+        let ast_lit = artemis_parser::parse_const_value(
+            r#"{ __typename: "ProductResearch", study: { caseNumber: "5678" } }"#,
+        )
+        .expect("valid const literal");
+        let coerced_lit = AnyCoercer
+            .parse_literal(&ast_lit)
+            .expect("valid _Any literal");
+        let lit_map = coerced_lit.as_object().expect("object");
+        assert!(lit_map.is_shared_or_projected());
+        assert!(
+            lit_map
+                .get("study")
+                .and_then(Value::as_object)
+                .unwrap()
+                .is_shared_or_projected()
+        );
+
+        // Invalid inputs still fail cleanly.
+        assert!(AnyCoercer.parse_value(&Value::Int(1)).is_err());
+        assert!(
+            AnyCoercer
+                .parse_value(&Value::object([("id", Value::from("1"))]))
+                .is_err()
+        );
+        assert!(
+            AnyCoercer
+                .parse_value(&Value::object([("__typename", Value::Int(5))]))
+                .is_err()
         );
     }
 }

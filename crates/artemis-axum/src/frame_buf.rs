@@ -30,9 +30,14 @@ pub(crate) const FRAME_SLAB_MAX_RETAIN: usize = 64 * 1024;
 #[cfg(feature = "ws")]
 const WS_FRAME_SLAB_MIN: usize = 4096;
 
-/// Minimum slab size reserved by `multipart/mixed` once a consumer retains
-/// previous parts in flight (past the first two parts).
-const MULTIPART_SLAB_MIN: usize = 4096;
+/// Minimum slab size reserved by HTTP streaming transports (`multipart/mixed`
+/// and SSE) once a consumer retains previous frames in flight (past the first
+/// two frames).
+const STREAM_SLAB_MIN: usize = 4096;
+
+/// `artemis-core`'s `JsonSink` flushes in 2 KiB chunks, so a first chunk
+/// shorter than this is almost always the entire JSON payload.
+const SINGLE_CHUNK_LIMIT: usize = 2048;
 
 /// Explicit lifecycle stage of a [`FrameBuf`] (`spec/WsFrameBuf.tla`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -139,20 +144,17 @@ pub(crate) enum ReservePolicy {
     /// and tracks `slab_cap` for batch rewinds.
     #[cfg(feature = "ws")]
     WsAmortized,
-    /// SSE: reserves `needed` when spare capacity is short (letting `BytesMut`
-    /// reclaim when unique).
-    #[cfg(feature = "sse")]
-    Exact,
-    /// `multipart/mixed`: exact size for the first two parts, then at least
-    /// `MULTIPART_SLAB_MIN` when a consumer retains prior frames in flight.
-    Multipart { parts_emitted: u8 },
+    /// HTTP streaming (`multipart/mixed` and SSE): exact size for the first
+    /// two frames, then at least `STREAM_SLAB_MIN` when a consumer retains
+    /// prior frames in flight.
+    StreamAmortized { frames_emitted: u8 },
 }
 
 /// Reusable per-connection / per-body framing slab buffer governed by
 /// [`transition`].
 pub(crate) struct FrameBuf {
     buf: BytesMut,
-    /// Largest frame written so far, capped at [`FRAME_SLAB_MAX_RETAIN`].
+    /// Most recent frame size written, capped at [`FRAME_SLAB_MAX_RETAIN`].
     hint: u32,
     /// Capacity of the current bounded WS slab, capped at
     /// [`FRAME_SLAB_MAX_RETAIN`].
@@ -237,13 +239,14 @@ impl FrameBuf {
     ///   inside `Response::json_size_hint()` leaves the buffer clean.
     /// - `write` appends the frame bytes into the provided `&mut BytesMut`.
     /// - If `record_hint` is true, `hint` is updated to
-    ///   `hint.max(frame.len()).min(FRAME_SLAB_MAX_RETAIN)`.
+    ///   `frame.len().min(FRAME_SLAB_MAX_RETAIN)`.
     ///
     /// Oversized frames (`needed > FRAME_SLAB_MAX_RETAIN`) encode into a fresh
     /// one-shot buffer so an existing bounded slab is preserved and never
     /// grown past [`FRAME_SLAB_MAX_RETAIN`]. If a frame starts within the cap
     /// but grows past [`FRAME_SLAB_MAX_RETAIN`] while writing, the oversized
     /// backing slab is dropped on commit or unwind.
+    #[cfg(any(feature = "ws", test))]
     pub(crate) fn write_frame(
         &mut self,
         policy: ReservePolicy,
@@ -287,12 +290,100 @@ impl FrameBuf {
         frame
     }
 
+    /// Encode one `prefix + response JSON + suffix` frame under an RAII
+    /// [`FrameWriteGuard`] using `response.write_json_bytes`:
+    /// - Single-chunk JSON payloads (`< SINGLE_CHUNK_LIMIT`) know their exact
+    ///   size before reserving without calling `json_size_hint()` and without
+    ///   being inflated by an earlier large frame's `hint`.
+    /// - Multi-chunk payloads (`>= SINGLE_CHUNK_LIMIT`) consult
+    ///   `json_size_hint()` once and route oversized frames
+    ///   (`> FRAME_SLAB_MAX_RETAIN`) to a one-shot `Vec<u8>` without touching
+    ///   or destroying the reusable slab.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) fn write_json_frame(
+        &mut self,
+        policy: ReservePolicy,
+        prefix: &[u8],
+        response: &artemis_server::Response,
+        suffix: &[u8],
+    ) -> Bytes {
+        let prev_stage = self.stage;
+        let (next, action) = self.stage.on(Event::BeginWrite);
+        debug_assert_eq!(action, Action::Reserve);
+        self.stage = next;
+        let guard = FrameWriteGuard {
+            frame_buf: self,
+            prev_stage,
+        };
+
+        let mut state = JsonEncodeState::Initial;
+        response.write_json_bytes(|chunk| {
+            push_json_frame_chunk(
+                &mut state,
+                guard.frame_buf,
+                policy,
+                prefix,
+                suffix,
+                response,
+                chunk,
+            );
+        });
+
+        match state {
+            JsonEncodeState::Overflow(mut vec) => {
+                vec.extend_from_slice(suffix);
+                let frame = Bytes::from(vec);
+                guard.frame_buf.record_hint(frame.len());
+                let oversized = guard.frame_buf.buf.capacity() > FRAME_SLAB_MAX_RETAIN
+                    || (guard.frame_buf.slab_cap as usize) > FRAME_SLAB_MAX_RETAIN;
+                let retained = !oversized
+                    && (prev_stage == Stage::Ready || guard.frame_buf.buf.capacity() > 0);
+                guard.commit(retained);
+                frame
+            }
+            JsonEncodeState::Initial => {
+                let exact = prefix.len() + suffix.len();
+                if exact > FRAME_SLAB_MAX_RETAIN {
+                    let mut vec = Vec::with_capacity(exact);
+                    vec.extend_from_slice(prefix);
+                    vec.extend_from_slice(suffix);
+                    let frame = Bytes::from(vec);
+                    guard.frame_buf.record_hint(frame.len());
+                    guard.commit(prev_stage == Stage::Ready);
+                    return frame;
+                }
+                guard.frame_buf.reserve_for(exact, policy);
+                guard.frame_buf.buf.extend_from_slice(prefix);
+                guard.frame_buf.buf.extend_from_slice(suffix);
+                let grew_oversized = guard.frame_buf.buf.capacity() > FRAME_SLAB_MAX_RETAIN
+                    || (guard.frame_buf.slab_cap as usize) > FRAME_SLAB_MAX_RETAIN;
+                let frame = guard.frame_buf.buf.split().freeze();
+                guard.frame_buf.record_hint(frame.len());
+                guard.commit(!grew_oversized);
+                frame
+            }
+            JsonEncodeState::SmallFirstChunk | JsonEncodeState::SlabSized => {
+                guard.frame_buf.buf.extend_from_slice(suffix);
+                // Check capacity BEFORE `split()`, because `split()` reduces the
+                // remaining capacity view even when the underlying `Shared`
+                // allocation grew past `FRAME_SLAB_MAX_RETAIN`.
+                let grew_oversized = guard.frame_buf.buf.capacity() > FRAME_SLAB_MAX_RETAIN
+                    || (guard.frame_buf.slab_cap as usize) > FRAME_SLAB_MAX_RETAIN;
+                let frame = guard.frame_buf.buf.split().freeze();
+                guard.frame_buf.record_hint(frame.len());
+                guard.commit(!grew_oversized);
+                frame
+            }
+        }
+    }
+
     #[inline]
     fn record_hint(&mut self, len: usize) {
         let capped = len.min(FRAME_SLAB_MAX_RETAIN);
         #[allow(clippy::cast_possible_truncation)]
-        let capped_u32 = capped as u32;
-        self.hint = self.hint.max(capped_u32);
+        {
+            self.hint = capped as u32;
+        }
     }
 
     /// Ensure `self.buf` has at least `needed` bytes of *spare* capacity
@@ -333,14 +424,10 @@ impl FrameBuf {
                     self.slab_cap = cap as u32;
                 }
             }
-            #[cfg(feature = "sse")]
-            ReservePolicy::Exact => {
-                self.buf.reserve(needed);
-            }
-            ReservePolicy::Multipart { parts_emitted } => {
+            ReservePolicy::StreamAmortized { frames_emitted } => {
                 if !self.buf.try_reclaim(needed) {
-                    let reserve = if parts_emitted >= 2 {
-                        needed.max(MULTIPART_SLAB_MIN)
+                    let reserve = if frames_emitted >= 2 {
+                        needed.max(STREAM_SLAB_MIN)
                     } else {
                         needed
                     };
@@ -351,8 +438,99 @@ impl FrameBuf {
     }
 }
 
+/// Explicit chunk-encoding state for [`FrameBuf::write_json_frame`].
+enum JsonEncodeState {
+    /// Before the first JSON chunk arrives.
+    Initial,
+    /// First JSON chunk was `< SINGLE_CHUNK_LIMIT`; `prefix` + chunk 0 are
+    /// buffered in `frame_buf.buf` without calling `json_size_hint()`.
+    SmallFirstChunk,
+    /// `json_size_hint()` has been consulted and `frame_buf.buf` is sized for
+    /// this frame.
+    SlabSized,
+    /// Frame exceeded [`FRAME_SLAB_MAX_RETAIN`]; streaming into a one-shot
+    /// `Vec<u8>` without touching the reusable slab.
+    Overflow(Vec<u8>),
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+fn push_json_frame_chunk(
+    state: &mut JsonEncodeState,
+    frame_buf: &mut FrameBuf,
+    policy: ReservePolicy,
+    prefix: &[u8],
+    suffix: &[u8],
+    response: &artemis_server::Response,
+    chunk: &[u8],
+) {
+    let overhead = prefix.len() + suffix.len();
+    match state {
+        JsonEncodeState::Initial => {
+            if chunk.len() < SINGLE_CHUNK_LIMIT {
+                let exact = overhead + chunk.len();
+                if exact > FRAME_SLAB_MAX_RETAIN {
+                    let mut vec = Vec::with_capacity(exact);
+                    vec.extend_from_slice(prefix);
+                    vec.extend_from_slice(chunk);
+                    *state = JsonEncodeState::Overflow(vec);
+                    return;
+                }
+                frame_buf.reserve_for(exact, policy);
+                frame_buf.buf.extend_from_slice(prefix);
+                frame_buf.buf.extend_from_slice(chunk);
+                *state = JsonEncodeState::SmallFirstChunk;
+                return;
+            }
+            let est = overhead + response.json_size_hint().max(chunk.len());
+            if est > FRAME_SLAB_MAX_RETAIN {
+                let mut vec = Vec::with_capacity(est);
+                vec.extend_from_slice(prefix);
+                vec.extend_from_slice(chunk);
+                *state = JsonEncodeState::Overflow(vec);
+                return;
+            }
+            frame_buf.reserve_for(est, policy);
+            frame_buf.buf.extend_from_slice(prefix);
+            frame_buf.buf.extend_from_slice(chunk);
+            *state = JsonEncodeState::SlabSized;
+        }
+        JsonEncodeState::SmallFirstChunk => {
+            let est = overhead + response.json_size_hint();
+            let needed = est.max(frame_buf.buf.len() + chunk.len() + suffix.len());
+            if needed > FRAME_SLAB_MAX_RETAIN {
+                let mut vec = Vec::with_capacity(needed);
+                vec.extend_from_slice(&frame_buf.buf);
+                frame_buf.buf.clear();
+                vec.extend_from_slice(chunk);
+                *state = JsonEncodeState::Overflow(vec);
+                return;
+            }
+            if frame_buf.buf.capacity() < needed {
+                frame_buf.buf.reserve(needed - frame_buf.buf.len());
+                #[cfg(feature = "ws")]
+                if matches!(policy, ReservePolicy::WsAmortized) {
+                    let cap = frame_buf.buf.capacity().min(FRAME_SLAB_MAX_RETAIN);
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        frame_buf.slab_cap = cap as u32;
+                    }
+                }
+            }
+            frame_buf.buf.extend_from_slice(chunk);
+            *state = JsonEncodeState::SlabSized;
+        }
+        JsonEncodeState::SlabSized => {
+            frame_buf.buf.extend_from_slice(chunk);
+        }
+        JsonEncodeState::Overflow(vec) => {
+            vec.extend_from_slice(chunk);
+        }
+    }
+}
+
 /// Cold one-shot overflow path for frames whose upfront estimate exceeds
 /// [`FRAME_SLAB_MAX_RETAIN`], keeping any existing bounded slab untouched.
+#[cfg(any(feature = "ws", test))]
 #[cold]
 fn write_frame_overflow(
     guard: FrameWriteGuard<'_>,
@@ -386,6 +564,7 @@ struct FrameWriteGuard<'a> {
 
 impl FrameWriteGuard<'_> {
     #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn commit(self, retained: bool) {
         let (next, action) = self.frame_buf.stage.on(Event::Commit { retained });
         self.frame_buf.stage = next;
@@ -397,7 +576,9 @@ impl FrameWriteGuard<'_> {
                 self.frame_buf.buf = BytesMut::new();
                 self.frame_buf.slab_cap = 0;
             }
-            _ => unreachable!("unexpected action {action:?} on Commit"),
+            Action::Reserve | Action::Reclaim | Action::Release | Action::Noop => {
+                unreachable!("unexpected action {action:?} on Commit")
+            }
         }
         std::mem::forget(self);
     }
@@ -405,6 +586,7 @@ impl FrameWriteGuard<'_> {
 
 impl Drop for FrameWriteGuard<'_> {
     #[cold]
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn drop(&mut self) {
         let oversized = self.frame_buf.buf.capacity() > FRAME_SLAB_MAX_RETAIN
             || (self.frame_buf.slab_cap as usize) > FRAME_SLAB_MAX_RETAIN;
@@ -423,7 +605,9 @@ impl Drop for FrameWriteGuard<'_> {
                 self.frame_buf.buf = BytesMut::new();
                 self.frame_buf.slab_cap = 0;
             }
-            _ => unreachable!("unexpected action {action:?} on Abort"),
+            Action::Reserve | Action::Reclaim | Action::Release | Action::Noop => {
+                unreachable!("unexpected action {action:?} on Abort")
+            }
         }
     }
 }
@@ -442,7 +626,7 @@ mod tests {
         // Panic during small write leaves buffer empty and bounded.
         let res = catch_unwind(AssertUnwindSafe(|| {
             fb.write_frame(
-                ReservePolicy::Multipart { parts_emitted: 0 },
+                ReservePolicy::StreamAmortized { frames_emitted: 0 },
                 true,
                 |_| 64,
                 |buf| {
@@ -458,7 +642,7 @@ mod tests {
 
         // Subsequent write gets clean bytes with no leftover prefix.
         let clean = fb.write_frame(
-            ReservePolicy::Multipart { parts_emitted: 0 },
+            ReservePolicy::StreamAmortized { frames_emitted: 0 },
             true,
             |_| 16,
             |buf| buf.extend_from_slice(b"clean"),
@@ -469,7 +653,7 @@ mod tests {
         // Panic after growing past FRAME_SLAB_MAX_RETAIN drops the oversized slab.
         let res = catch_unwind(AssertUnwindSafe(|| {
             fb.write_frame(
-                ReservePolicy::Multipart { parts_emitted: 0 },
+                ReservePolicy::StreamAmortized { frames_emitted: 0 },
                 true,
                 |_| 128,
                 |buf| {
@@ -491,7 +675,7 @@ mod tests {
         let mut fb = FrameBuf::new();
         // Underestimated estimate forces `buf` to grow past FRAME_SLAB_MAX_RETAIN.
         let frame = fb.write_frame(
-            ReservePolicy::Multipart { parts_emitted: 0 },
+            ReservePolicy::StreamAmortized { frames_emitted: 0 },
             true,
             |_| 64,
             |buf| {
@@ -531,7 +715,109 @@ mod tests {
         assert_ne!(total, spare);
         assert!(spare < 40);
         fb.buf.clear();
-        fb.reserve_for(128, ReservePolicy::Multipart { parts_emitted: 0 });
+        fb.reserve_for(128, ReservePolicy::StreamAmortized { frames_emitted: 0 });
         assert!(fb.buf.capacity() - fb.buf.len() >= 128);
+    }
+
+    #[test]
+    fn large_frame_followed_by_tiny_frames_does_not_pin_64k_slab_per_frame() {
+        use artemis_core::Value;
+        use artemis_server::Response;
+
+        let mut fb = FrameBuf::new();
+        let big = Response::new(
+            Some(Value::object([(
+                "blob",
+                Value::from("x".repeat(FRAME_SLAB_MAX_RETAIN - 32)),
+            )])),
+            Vec::new(),
+        );
+        let small = Response::new(Some(Value::object([("n", Value::from(1))])), Vec::new());
+
+        let kept_big = fb.write_json_frame(
+            ReservePolicy::StreamAmortized { frames_emitted: 2 },
+            b"P:",
+            &big,
+            b"\n",
+        );
+        assert!(kept_big.len() > 60_000);
+
+        // Keep every subsequent tiny frame in flight: after one 4 KiB slab is
+        // allocated, all tiny frames must pack contiguously into it instead of
+        // allocating a fresh 64 KiB slab per frame.
+        let first_tiny = fb.write_json_frame(
+            ReservePolicy::StreamAmortized { frames_emitted: 3 },
+            b"P:",
+            &small,
+            b"\n",
+        );
+        assert_eq!(&first_tiny[..], b"P:{\"data\":{\"n\":1}}\n");
+        assert_eq!(fb.hint() as usize, first_tiny.len());
+        assert!(first_tiny.len() + fb.capacity() <= STREAM_SLAB_MIN + 256);
+
+        let mut prev_end = first_tiny.as_ptr().wrapping_add(first_tiny.len());
+        let mut kept = vec![kept_big, first_tiny];
+        for _ in 0..32 {
+            let f = fb.write_json_frame(
+                ReservePolicy::StreamAmortized { frames_emitted: 4 },
+                b"P:",
+                &small,
+                b"\n",
+            );
+            assert_eq!(f.as_ptr(), prev_end, "tiny frames must pack in one slab");
+            prev_end = f.as_ptr().wrapping_add(f.len());
+            kept.push(f);
+        }
+        assert_eq!(kept.len(), 34);
+    }
+
+    #[test]
+    fn tiny_initial_frame_followed_by_oversized_frame_preserves_slab() {
+        use artemis_core::Value;
+        use artemis_server::Response;
+
+        let mut fb = FrameBuf::new();
+        let small = Response::new(Some(Value::object([("n", Value::from(1))])), Vec::new());
+        let huge = Response::new(
+            Some(Value::object([(
+                "blob",
+                Value::from("z".repeat(FRAME_SLAB_MAX_RETAIN + 16_384)),
+            )])),
+            Vec::new(),
+        );
+
+        let f0 = fb.write_json_frame(
+            ReservePolicy::StreamAmortized { frames_emitted: 2 },
+            b"P:",
+            &small,
+            b"\n",
+        );
+        let cap_before = fb.capacity();
+        assert_eq!(fb.stage(), Stage::Ready);
+        assert!(cap_before >= STREAM_SLAB_MIN - f0.len());
+
+        // Oversized payload must route to one-shot overflow without touching
+        // or destroying the existing bounded slab.
+        let f_huge = fb.write_json_frame(
+            ReservePolicy::StreamAmortized { frames_emitted: 3 },
+            b"P:",
+            &huge,
+            b"\n",
+        );
+        assert!(f_huge.len() > FRAME_SLAB_MAX_RETAIN);
+        assert!(f_huge.starts_with(b"P:{\"data\":{\"blob\":\"zzz"));
+        assert!(f_huge.ends_with(b"zzz\"}}\n"));
+        assert_eq!(fb.stage(), Stage::Ready);
+        assert_eq!(fb.capacity(), cap_before);
+
+        // Next small frame packs right after `f0` in the untouched slab.
+        let f2 = fb.write_json_frame(
+            ReservePolicy::StreamAmortized { frames_emitted: 4 },
+            b"P:",
+            &small,
+            b"\n",
+        );
+        assert_eq!(f2.as_ptr(), f0.as_ptr().wrapping_add(f0.len()));
+        drop((f0, f_huge, f2));
     }
 }

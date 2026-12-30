@@ -204,15 +204,21 @@ impl ConnWake {
     }
 
     fn push_ready(&self, slot: usize) {
-        {
+        let should_wake = {
             let mut guard = self
                 .ready_ops
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let was_empty = guard.is_empty();
             guard.push(slot);
-            self.has_ready.store(true, Ordering::Release);
+            if was_empty {
+                self.has_ready.store(true, Ordering::Release);
+            }
+            was_empty
+        };
+        if should_wake {
+            self.wake_task();
         }
-        self.wake_task();
     }
 
     #[inline]
@@ -306,11 +312,12 @@ struct OpSlot {
     state: OpState,
 }
 
-/// Multi-operation slot pairing an [`OpSlot`] with its per-slot [`OpWaker`],
-/// keeping single-op [`OpSlot`] smaller while keeping multi-op slots at 64 B.
+/// Multi-operation slot pairing an [`OpSlot`] with its per-slot [`OpWaker`]
+/// and cached [`Waker`] (avoiding per-poll `Arc::clone`/drop).
 struct MultiOpSlot {
     op: OpSlot,
     op_waker: Arc<OpWaker>,
+    waker: Waker,
 }
 
 impl MultiOpSlot {
@@ -321,8 +328,13 @@ impl MultiOpSlot {
         local_ready: &mut VecDeque<usize>,
     ) -> Self {
         let op_waker = OpWaker::new(slot, Arc::clone(wake));
+        let waker = Waker::from(Arc::clone(&op_waker));
         op_waker.enqueue_local(local_ready);
-        Self { op, op_waker }
+        Self {
+            op,
+            op_waker,
+            waker,
+        }
     }
 }
 
@@ -503,16 +515,11 @@ impl MultiOps {
         }
         Some(entry.op)
     }
-
-    fn take_sole(&mut self) -> Option<OpSlot> {
-        let idx = self.slots.iter().position(Option::is_some)?;
-        let entry = self.slots[idx].take()?;
-        Some(entry.op)
-    }
 }
 
 /// Active operations on a connection: 0 or 1 operations live inline with zero
-/// table allocations; 2+ operations box [`MultiOps`].
+/// table allocations; a second concurrent operation boxes [`MultiOps`], which
+/// is kept until the last operation ends (no `Many <-> One` thrashing).
 enum OpTable {
     Empty,
     One(OpSlot),
@@ -572,22 +579,18 @@ impl OpTable {
             }
             Self::Many(multi) => {
                 let removed = multi.remove_by_id(id)?;
-                self.collapse_if_small(wake);
+                self.collapse_if_empty(wake);
                 Some(removed)
             }
         }
     }
 
-    fn collapse_if_small(&mut self, wake: &ConnWake) {
-        if let Self::Many(multi) = self {
-            if multi.active == 0 {
-                *self = Self::Empty;
-                wake.clear_ready();
-            } else if multi.active == 1 {
-                let sole = multi.take_sole().expect("active == 1");
-                *self = Self::One(sole);
-                wake.clear_ready();
-            }
+    fn collapse_if_empty(&mut self, wake: &ConnWake) {
+        if let Self::Many(multi) = self
+            && multi.active == 0
+        {
+            *self = Self::Empty;
+            wake.clear_ready();
         }
     }
 
@@ -953,25 +956,35 @@ where
                 return Poll::Ready(());
             }
             let mut progress = self.poll_signals(cx);
-            while budget > 0
-                && self.phase().is_open()
+            if self.phase().is_open()
                 && self.control.len() < CONTROL_LIMIT
                 && self.wake.take_readable()
             {
-                let mut read_cx = Context::from_waker(&self.read_waker);
-                match Pin::new(&mut self.socket).poll_next(&mut read_cx) {
-                    Poll::Ready(Some(Ok(message))) => {
-                        self.wake.readable.store(true, Ordering::Release);
-                        self.on_message(&message);
-                        budget -= 1;
-                        progress = true;
+                loop {
+                    let poll_res = {
+                        let mut read_cx = Context::from_waker(&self.read_waker);
+                        Pin::new(&mut self.socket).poll_next(&mut read_cx)
+                    };
+                    match poll_res {
+                        Poll::Ready(Some(Ok(message))) => {
+                            self.on_message(&message);
+                            budget -= 1;
+                            progress = true;
+                            if !self.phase().is_open() {
+                                break;
+                            }
+                            if budget == 0 || self.control.len() >= CONTROL_LIMIT {
+                                self.wake.readable.store(true, Ordering::Release);
+                                break;
+                            }
+                        }
+                        Poll::Ready(Some(Err(_)) | None) => {
+                            self.on(Event::PeerClosed);
+                            progress = true;
+                            break;
+                        }
+                        Poll::Pending => break,
                     }
-                    Poll::Ready(Some(Err(_)) | None) => {
-                        self.on(Event::PeerClosed);
-                        progress = true;
-                        break;
-                    }
-                    Poll::Pending => break,
                 }
             }
             if self.phase() != Phase::Closed {
@@ -1557,13 +1570,15 @@ fn poll_next_op(
         }
         OpTable::Many(multi) => {
             let mut finished = false;
+            // Take every operation woken so far, then make one pass. One that
+            // wakes itself while it is polled (`FuturesUnordered` yielding, a
+            // `wake_by_ref(); Pending` stream) lands in `ready_ops` again and
+            // has woken the connection task, so it runs on the task's next poll. Draining
+            // again here would spin without ever yielding to the executor.
+            wake.drain_ready(&mut multi.local_ready);
             let out = loop {
                 let Some(slot) = multi.local_ready.pop_front() else {
-                    wake.drain_ready(&mut multi.local_ready);
-                    if multi.local_ready.is_empty() {
-                        break None;
-                    }
-                    continue;
+                    break None;
                 };
                 let Some(entry) = multi.slots.get_mut(slot).and_then(Option::as_mut) else {
                     continue;
@@ -1572,8 +1587,7 @@ fn poll_next_op(
                 // Clear `queued` BEFORE polling so any wakeup arriving
                 // during `op.poll` re-enqueues this slot.
                 entry.op_waker.queued.store(false, Ordering::SeqCst);
-                let op_waker = Waker::from(Arc::clone(&entry.op_waker));
-                let mut op_cx = Context::from_waker(&op_waker);
+                let mut op_cx = Context::from_waker(&entry.waker);
                 let output =
                     poll_op_parts(&mut entry.op.state, &entry.op.frames, &mut op_cx, frame_buf);
                 match output {
@@ -1600,7 +1614,7 @@ fn poll_next_op(
                 }
             };
             if finished {
-                ops.collapse_if_small(wake);
+                ops.collapse_if_empty(wake);
             }
             out
         }
@@ -2249,5 +2263,96 @@ mod tests {
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn conn_wake_coalesces_ready_pushes_until_drained() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountWake(AtomicUsize);
+        impl Wake for CountWake {
+            fn wake(self: Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+            fn wake_by_ref(self: &Arc<Self>) {
+                self.0.fetch_add(1, Ordering::SeqCst);
+            }
+        }
+
+        let counter = Arc::new(CountWake(AtomicUsize::new(0)));
+        let wake = ConnWake::new();
+        wake.set_task(Waker::from(Arc::clone(&counter)));
+
+        // Multiple pushes before drain coalesce into a single task wakeup.
+        wake.push_ready(0);
+        wake.push_ready(1);
+        wake.push_ready(2);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 1);
+
+        let mut local = VecDeque::new();
+        wake.drain_ready(&mut local);
+        assert_eq!(local.into_iter().collect::<Vec<_>>(), vec![0, 1, 2]);
+
+        // Pushing after drain triggers a new wakeup.
+        wake.push_ready(3);
+        assert_eq!(counter.0.load(Ordering::SeqCst), 2);
+        let mut local = VecDeque::new();
+        wake.drain_ready(&mut local);
+        assert_eq!(local.into_iter().collect::<Vec<_>>(), vec![3]);
+    }
+
+    #[test]
+    fn op_table_only_collapses_many_when_empty() {
+        let wake = ConnWake::new();
+        let mut ops = OpTable::Empty;
+
+        ops.insert("a", OpState::ImmediateError(Box::new([])), &wake);
+        assert!(matches!(ops, OpTable::One(_)));
+
+        ops.insert("b", OpState::ImmediateError(Box::new([])), &wake);
+        assert!(matches!(ops, OpTable::Many(_)));
+        assert_eq!(ops.len(), 2);
+
+        // Removing one of two stays in `Many` (avoids `Many <-> One` thrashing).
+        assert!(ops.remove_by_id("b", &wake).is_some());
+        assert!(matches!(ops, OpTable::Many(_)));
+        assert_eq!(ops.len(), 1);
+        assert!(ops.contains_id("a"));
+
+        // Removing the last operation collapses `Many -> Empty`.
+        assert!(ops.remove_by_id("a", &wake).is_some());
+        assert!(matches!(ops, OpTable::Empty));
+        assert!(ops.is_empty());
+    }
+
+    /// An operation that wakes itself on every poll is polled once per `poll_next_op` call and
+    /// reschedules the connection task, instead of spinning inside one poll.
+    #[test]
+    fn self_waking_operation_yields_to_the_executor() {
+        let polls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let op_polls = Arc::clone(&polls);
+        let busy: SubscribeFuture = Box::pin(std::future::poll_fn(move |cx| {
+            let n = op_polls.fetch_add(1, Ordering::SeqCst);
+            assert!(n < 1_000, "operation spins inside a single poll");
+            cx.waker().wake_by_ref();
+            Poll::Pending
+        }));
+        let idle: SubscribeFuture = Box::pin(std::future::pending());
+
+        let wake = ConnWake::new();
+        let task = Arc::new(CountingWake(std::sync::atomic::AtomicUsize::new(0)));
+        let task_waker = Waker::from(Arc::clone(&task));
+        wake.set_task(task_waker.clone());
+        let mut cx = Context::from_waker(&task_waker);
+        let mut ops = OpTable::Empty;
+        ops.insert("busy", OpState::Subscribing(busy), &wake);
+        ops.insert("idle", OpState::Subscribing(idle), &wake);
+
+        let mut frame_buf = FrameBuf::new();
+        for round in 1..=4 {
+            assert!(poll_next_op(&mut ops, &wake, &mut cx, &mut frame_buf).is_none());
+            assert_eq!(polls.load(Ordering::SeqCst), round);
+            assert_eq!(task.0.load(Ordering::SeqCst), round);
+        }
     }
 }

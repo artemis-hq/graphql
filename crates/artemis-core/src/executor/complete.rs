@@ -8,9 +8,9 @@ use std::task::{Context, Poll};
 use artemis_parser as ast;
 
 use super::compile::{
-    CollectedField, CompiledSelection, LeafKind, OwnedParentMode, SlotHints,
+    CollectedField, CompiledSelection, LazySharedKeys, LeafKind, OwnedParentMode, SlotHints,
     classify_owned_parent_mode, collect_compiled_fields, has_any_custom_resolver, is_all_leaves,
-    precompile_object_children, with_sub_selection_sets,
+    precoerce_compiled_args, precompile_object_children, with_sub_selection_sets,
 };
 use super::fields::{
     HybridStep, PendingListDetached, complete_detached_field_step,
@@ -516,6 +516,7 @@ pub(super) fn complete_non_null_value_step<'a>(
                             obj_ty,
                             result,
                             &compiled.fields,
+                            Some(&compiled.shared_keys),
                             compiled.mode,
                             compiled.all_leaves,
                             &mut [],
@@ -612,6 +613,7 @@ struct ListFieldMeta<'a, 'b> {
 struct ObjectListPlan<'a, 'c> {
     item_obj: &'a ObjectType,
     collected: &'c [CollectedField<'a>],
+    shared_keys: Option<&'c LazySharedKeys>,
     mode: OwnedParentMode,
     all_leaves: bool,
     has_custom: bool,
@@ -890,6 +892,13 @@ fn complete_list_step<'a>(
                 result,
             );
         }
+
+        // Fast path: list of Scalar or Enum items (`[String!]!`, `[Int]`, `[Float!]!`,
+        // `[MyEnum!]!`) — classify `LeafKind` once, validate owned `Vec<Value>` in place
+        // without allocating a second `Vec`, and amortize cancellation checks.
+        if matches!(item_type_def, TypeDef::Scalar(_) | TypeDef::Enum(_)) {
+            return complete_leaf_list_step(ctx, meta, item_type_def, path, result);
+        }
     }
 
     complete_general_list_step(ctx, meta, len, path, item_locals, result)
@@ -909,29 +918,37 @@ fn complete_object_list_step<'a>(
         _ => unreachable!(),
     };
     let owned_collected;
-    let (collected, mode, all_leaves, has_custom): (
-        &[CollectedField<'a>],
-        OwnedParentMode,
-        bool,
-        bool,
-    ) = if let Some(compiled) = meta.precompiled_children {
-        (
-            &compiled.fields,
-            compiled.mode,
-            compiled.all_leaves,
-            compiled.has_custom,
-        )
-    } else {
-        let mut c = with_sub_selection_sets(meta.field_nodes, |sub_sets| {
-            collect_compiled_fields(ctx, item_obj, sub_sets)
-        });
-        precompile_object_children(ctx, &mut c, 8);
-        let mode = classify_owned_parent_mode(&c, ctx.has_field_hooks);
-        let all_leaves = is_all_leaves(&c);
-        let has_custom = has_any_custom_resolver(&c);
-        owned_collected = c;
-        (&owned_collected, mode, all_leaves, has_custom)
-    };
+    let owned_shared_keys;
+    let (collected, shared_keys, mode, all_leaves, has_custom) =
+        if let Some(compiled) = meta.precompiled_children {
+            (
+                compiled.fields.as_ref(),
+                Some(&compiled.shared_keys),
+                compiled.mode,
+                compiled.all_leaves,
+                compiled.has_custom,
+            )
+        } else {
+            let mut c = with_sub_selection_sets(meta.field_nodes, |sub_sets| {
+                collect_compiled_fields(ctx, item_obj, sub_sets)
+            });
+            if len > 1 {
+                precoerce_compiled_args(ctx, &mut c);
+            }
+            precompile_object_children(ctx, &mut c, 8);
+            let mode = classify_owned_parent_mode(&c, ctx.has_field_hooks);
+            let all_leaves = is_all_leaves(&c);
+            let has_custom = has_any_custom_resolver(&c);
+            owned_shared_keys = (len > 1).then(|| LazySharedKeys::for_fields(&c));
+            owned_collected = c;
+            (
+                owned_collected.as_slice(),
+                owned_shared_keys.as_ref(),
+                mode,
+                all_leaves,
+                has_custom,
+            )
+        };
 
     let items_slice = match result.as_ref() {
         Value::List(items) => items.as_slice(),
@@ -955,6 +972,7 @@ fn complete_object_list_step<'a>(
                 field_span: meta.field_nodes[0].span,
             },
             collected,
+            shared_keys,
             path,
             meta.local,
             item_locals,
@@ -993,6 +1011,7 @@ fn complete_object_list_step<'a>(
     let plan = ObjectListPlan {
         item_obj,
         collected,
+        shared_keys,
         mode,
         all_leaves,
         has_custom,
@@ -1080,6 +1099,7 @@ fn complete_owned_all_leaf_list<'a>(
                     plan.item_obj,
                     parent_arc,
                     plan.collected,
+                    plan.shared_keys,
                     item_path,
                 )
             });
@@ -1134,6 +1154,7 @@ fn complete_owned_all_leaf_list<'a>(
                 plan.item_obj,
                 slot,
                 plan.collected,
+                plan.shared_keys,
                 item_path,
                 meta.local,
                 false,
@@ -1196,6 +1217,7 @@ fn complete_owned_hybrid_object_list<'a>(
                     plan.item_obj,
                     parent_arc,
                     plan.collected,
+                    plan.shared_keys,
                     item_path,
                     item_local,
                 );
@@ -1206,6 +1228,7 @@ fn complete_owned_hybrid_object_list<'a>(
                     plan.item_obj,
                     parent_map,
                     plan.collected,
+                    plan.shared_keys,
                     hints,
                     item_path,
                     item_local,
@@ -1229,6 +1252,7 @@ fn complete_owned_hybrid_object_list<'a>(
                 plan.item_obj,
                 &item,
                 plan.collected,
+                plan.shared_keys,
                 item_path,
                 item_local,
             )
@@ -1329,6 +1353,7 @@ fn complete_owned_object_list<'a>(
                 plan.item_obj,
                 ValueInput::Owned(item),
                 plan.collected,
+                plan.shared_keys,
                 plan.mode,
                 plan.all_leaves,
                 hints,
@@ -1360,7 +1385,114 @@ fn complete_owned_object_list<'a>(
     )
 }
 
-/// General list completion (scalars, enums, nested lists, interfaces, unions).
+/// Fast-path list completion for lists of scalars or enums (`[String!]!`,
+/// `[Int]`, `[Float!]!`, `[Enum!]!`): classifies [`LeafKind`] once outside the
+/// loop and validates owned `Vec<Value>` buffers in place with zero extra
+/// allocations on valid inputs.
+fn complete_leaf_list_step<'a>(
+    ctx: &'a ExecCtx<'a>,
+    meta: ListFieldMeta<'a, '_>,
+    item_type_def: &'a TypeDef,
+    path: &mut ExecPath<'_, '_, 'a>,
+    result: ValueInput<'_>,
+) -> StepResult<'a, Result<Value, NullBubble>> {
+    let item_non_null = meta.item_non_null;
+    let leaf_kind = LeafKind::from_type_def(Some(item_type_def));
+    let mut bubbled = false;
+
+    match result {
+        ValueInput::Owned(Value::List(mut items)) => {
+            for (idx, item) in items.iter_mut().enumerate() {
+                if idx.trailing_zeros() >= 6 && ctx.is_cancelled() {
+                    return StepResult::Ready(Err(NullBubble));
+                }
+                if item.is_null() {
+                    if item_non_null {
+                        let err_path = path.with_index(idx, |p| p.to_vec());
+                        push_non_null_error(
+                            ctx,
+                            meta.parent_type_name,
+                            meta.field_name,
+                            meta.field_nodes[0].span,
+                            err_path,
+                        );
+                        bubbled = true;
+                    }
+                    continue;
+                }
+                if is_valid_leaf_fast(leaf_kind, item) {
+                    continue;
+                }
+                let raw = std::mem::replace(item, Value::Null);
+                match serialize_leaf_value_owned(item_type_def, raw) {
+                    Ok(coerced) => *item = coerced,
+                    Err(err) => {
+                        let err_path = path.with_index(idx, |p| p.to_vec());
+                        let gql_err = err
+                            .into_graphql_error(ctx.location(meta.field_nodes[0].span), err_path);
+                        ctx.push_error(gql_err);
+                        if item_non_null {
+                            bubbled = true;
+                        }
+                    }
+                }
+            }
+            if bubbled {
+                StepResult::Ready(Err(NullBubble))
+            } else {
+                StepResult::Ready(Ok(Value::List(items)))
+            }
+        }
+        ValueInput::Borrowed(Value::List(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for (idx, item) in items.iter().enumerate() {
+                if idx.trailing_zeros() >= 6 && ctx.is_cancelled() {
+                    return StepResult::Ready(Err(NullBubble));
+                }
+                if item.is_null() {
+                    if item_non_null {
+                        let err_path = path.with_index(idx, |p| p.to_vec());
+                        push_non_null_error(
+                            ctx,
+                            meta.parent_type_name,
+                            meta.field_name,
+                            meta.field_nodes[0].span,
+                            err_path,
+                        );
+                        bubbled = true;
+                    }
+                    out.push(Value::Null);
+                    continue;
+                }
+                if is_valid_leaf_fast(leaf_kind, item) {
+                    out.push(item.clone());
+                    continue;
+                }
+                match serialize_leaf_value(item_type_def, item) {
+                    Ok(coerced) => out.push(coerced),
+                    Err(err) => {
+                        let err_path = path.with_index(idx, |p| p.to_vec());
+                        let gql_err = err
+                            .into_graphql_error(ctx.location(meta.field_nodes[0].span), err_path);
+                        ctx.push_error(gql_err);
+                        if item_non_null {
+                            bubbled = true;
+                        }
+                        out.push(Value::Null);
+                    }
+                }
+            }
+            if bubbled {
+                StepResult::Ready(Err(NullBubble))
+            } else {
+                StepResult::Ready(Ok(Value::List(out)))
+            }
+        }
+        _ => unreachable!(),
+    }
+}
+
+/// General list completion (nested lists and fallback cases).
 fn complete_general_list_step<'a>(
     ctx: &'a ExecCtx<'a>,
     meta: ListFieldMeta<'a, '_>,
@@ -1470,6 +1602,7 @@ fn complete_general_list_step<'a>(
 struct CompiledAbstractMember<'a> {
     object_type: &'a ObjectType,
     collected: Vec<CollectedField<'a>>,
+    shared_keys: Option<LazySharedKeys>,
     mode: OwnedParentMode,
     all_leaves: bool,
     has_custom: bool,
@@ -1482,12 +1615,14 @@ enum AbstractMemberResolution {
     Error,
 }
 
+#[expect(clippy::too_many_arguments)]
 fn resolve_abstract_list_member<'a>(
     ctx: &'a ExecCtx<'a>,
     abstract_type_name: &'a str,
     meta: ListFieldMeta<'a, '_>,
     item_path: &ExecPath<'_, '_, 'a>,
     val_ref: &Value,
+    list_len: usize,
     cache: &mut Vec<CompiledAbstractMember<'a>>,
     last_idx: &mut usize,
 ) -> AbstractMemberResolution {
@@ -1543,15 +1678,20 @@ fn resolve_abstract_list_member<'a>(
     let mut collected = with_sub_selection_sets(meta.field_nodes, |sub_sets| {
         collect_compiled_fields(ctx, concrete_obj, sub_sets)
     });
+    if list_len > 1 {
+        precoerce_compiled_args(ctx, &mut collected);
+    }
     precompile_object_children(ctx, &mut collected, 8);
     let mode = classify_owned_parent_mode(&collected, ctx.has_field_hooks);
     let all_leaves = is_all_leaves(&collected);
     let has_custom = has_any_custom_resolver(&collected);
+    let shared_keys = (list_len > 1).then(|| LazySharedKeys::for_fields(&collected));
     let hints = SlotHints::new(collected.len());
     let idx = cache.len();
     cache.push(CompiledAbstractMember {
         object_type: concrete_obj,
         collected,
+        shared_keys,
         mode,
         all_leaves,
         has_custom,
@@ -1619,6 +1759,7 @@ fn complete_abstract_list_step<'a>(
                             meta,
                             item_path,
                             &item,
+                            len,
                             &mut cache,
                             &mut last_idx,
                         )
@@ -1660,6 +1801,7 @@ fn complete_abstract_list_step<'a>(
                             member.object_type,
                             ValueInput::Owned(item),
                             &member.collected,
+                            member.shared_keys.as_ref(),
                             member.mode,
                             member.all_leaves,
                             hints,
@@ -1675,6 +1817,7 @@ fn complete_abstract_list_step<'a>(
                             member.object_type,
                             ValueInput::Owned(item),
                             &member.collected,
+                            member.shared_keys.as_ref(),
                             member.mode,
                             member.all_leaves,
                             hints,
@@ -1746,6 +1889,7 @@ fn complete_abstract_list_step<'a>(
                             meta,
                             item_path,
                             item,
+                            len,
                             &mut cache,
                             &mut last_idx,
                         )
@@ -1791,6 +1935,7 @@ fn complete_abstract_list_step<'a>(
                             member.object_type,
                             ValueInput::Borrowed(item),
                             &member.collected,
+                            member.shared_keys.as_ref(),
                             member.mode,
                             member.all_leaves,
                             hints,
@@ -1806,6 +1951,7 @@ fn complete_abstract_list_step<'a>(
                             member.object_type,
                             ValueInput::Borrowed(item),
                             &member.collected,
+                            member.shared_keys.as_ref(),
                             member.mode,
                             member.all_leaves,
                             hints,
@@ -1844,6 +1990,7 @@ fn complete_abstract_list_step<'a>(
 }
 
 #[inline(never)]
+#[expect(clippy::too_many_lines)]
 fn complete_borrowed_all_leaf_list<'a>(
     ctx: &'a ExecCtx<'a>,
     meta: ListFieldMeta<'a, '_>,
@@ -1868,6 +2015,7 @@ fn complete_borrowed_all_leaf_list<'a>(
                     plan.item_obj,
                     parent_map,
                     plan.collected,
+                    plan.shared_keys,
                     hints,
                     item_path,
                     any_alias,
@@ -1891,6 +2039,7 @@ fn complete_borrowed_all_leaf_list<'a>(
                     plan.item_obj,
                     &mut arc_clone,
                     plan.collected,
+                    plan.shared_keys,
                     item_path,
                 )
             });
@@ -1926,6 +2075,7 @@ fn complete_borrowed_all_leaf_list<'a>(
                 plan.item_obj,
                 item,
                 plan.collected,
+                plan.shared_keys,
                 item_path,
                 local,
                 false,
@@ -1996,6 +2146,7 @@ fn complete_borrowed_object_list<'a>(
                             item,
                             parent_map,
                             plan.collected,
+                            plan.shared_keys,
                             hints,
                             item_path,
                             item_local,
@@ -2007,6 +2158,7 @@ fn complete_borrowed_object_list<'a>(
                             plan.item_obj,
                             Arc::clone(parent_arc),
                             plan.collected,
+                            plan.shared_keys,
                             item_path,
                             item_local,
                         );
@@ -2017,6 +2169,7 @@ fn complete_borrowed_object_list<'a>(
                     plan.item_obj,
                     item,
                     plan.collected,
+                    plan.shared_keys,
                     item_path,
                     item_local,
                 )
@@ -2071,6 +2224,7 @@ fn complete_borrowed_object_list<'a>(
                 plan.item_obj,
                 ValueInput::Borrowed(item),
                 plan.collected,
+                plan.shared_keys,
                 plan.mode,
                 plan.all_leaves,
                 hints,

@@ -181,12 +181,102 @@ impl FederationDirective {
         }
     }
 
+    /// Every federation directive in strict ASCII lexicographical order of
+    /// [`Self::spec_name`].
+    pub(crate) const LEX_SORTED: [Self; 18] = [
+        Self::Authenticated,
+        Self::ComposeDirective,
+        Self::Context,
+        Self::Cost,
+        Self::Extends,
+        Self::External,
+        Self::FromContext,
+        Self::Inaccessible,
+        Self::InterfaceObject,
+        Self::Key,
+        Self::ListSize,
+        Self::Override,
+        Self::Policy,
+        Self::Provides,
+        Self::Requires,
+        Self::RequiresScopes,
+        Self::Shareable,
+        Self::Tag,
+    ];
+
+    /// Single-bit mask identifying this directive within a `u32` bitset.
+    #[inline]
+    pub(crate) const fn bit(self) -> u32 {
+        1u32 << self.index()
+    }
+
     /// Look up a [`FederationDirective`] by its bare spec name (without `@`),
     /// returning `None` if `name` is not a Federation v2 directive.
+    #[inline]
     pub fn from_spec_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|d| d.spec_name() == name)
+        Some(match name {
+            "key" => Self::Key,
+            "requires" => Self::Requires,
+            "provides" => Self::Provides,
+            "external" => Self::External,
+            "tag" => Self::Tag,
+            "extends" => Self::Extends,
+            "shareable" => Self::Shareable,
+            "inaccessible" => Self::Inaccessible,
+            "override" => Self::Override,
+            "composeDirective" => Self::ComposeDirective,
+            "interfaceObject" => Self::InterfaceObject,
+            "authenticated" => Self::Authenticated,
+            "requiresScopes" => Self::RequiresScopes,
+            "policy" => Self::Policy,
+            "context" => Self::Context,
+            "fromContext" => Self::FromContext,
+            "cost" => Self::Cost,
+            "listSize" => Self::ListSize,
+            _ => return None,
+        })
     }
 }
+
+const _: () = {
+    assert!(FederationDirective::ALL.len() <= 32);
+    let mut mask = 0u32;
+    let mut i = 0;
+    while i < FederationDirective::LEX_SORTED.len() {
+        mask |= FederationDirective::LEX_SORTED[i].bit();
+        if i > 0 {
+            let prev = FederationDirective::LEX_SORTED[i - 1]
+                .spec_name()
+                .as_bytes();
+            let curr = FederationDirective::LEX_SORTED[i].spec_name().as_bytes();
+            let min_len = if prev.len() < curr.len() {
+                prev.len()
+            } else {
+                curr.len()
+            };
+            let mut j = 0;
+            let mut less = false;
+            let mut decided = false;
+            while j < min_len {
+                if prev[j] != curr[j] {
+                    less = prev[j] < curr[j];
+                    decided = true;
+                    break;
+                }
+                j += 1;
+            }
+            if !decided {
+                less = prev.len() < curr.len();
+            }
+            assert!(
+                less,
+                "FederationDirective::LEX_SORTED must be strictly sorted"
+            );
+        }
+        i += 1;
+    }
+    assert!(mask == (1u32 << FederationDirective::ALL.len()) - 1);
+};
 
 /// A federation spec type.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -249,8 +339,15 @@ impl FederationType {
         }
     }
 
+    #[inline]
     fn from_spec_name(name: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|t| t.spec_name() == name)
+        Some(match name {
+            "FieldSet" => Self::FieldSet,
+            "Scope" => Self::Scope,
+            "Policy" => Self::Policy,
+            "ContextFieldValue" => Self::ContextFieldValue,
+            _ => return None,
+        })
     }
 }
 
@@ -1051,6 +1148,27 @@ impl FederationSpec {
                 ),
             };
             out.push(def);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `from_spec_name` is a hand-written `match`: it must invert `spec_name`
+    /// for every directive and type, and reject anything else.
+    #[test]
+    fn from_spec_name_inverts_spec_name() {
+        for d in FederationDirective::ALL {
+            assert_eq!(FederationDirective::from_spec_name(d.spec_name()), Some(d));
+        }
+        for t in FederationType::ALL {
+            assert_eq!(FederationType::from_spec_name(t.spec_name()), Some(t));
+        }
+        for name in ["", "@key", "Key", "federation__key", "link"] {
+            assert_eq!(FederationDirective::from_spec_name(name), None);
+            assert_eq!(FederationType::from_spec_name(name), None);
         }
     }
 }

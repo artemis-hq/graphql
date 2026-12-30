@@ -1121,20 +1121,20 @@ impl Schema {
     /// Return all concrete [`ObjectType`] names that implement/belong to `abstract_type`.
     pub fn possible_types(&self, abstract_type: &str) -> &[String] {
         self.implementations_objects
-            .get(abstract_type)
+            .get_str(abstract_type)
             .map_or(&[], Vec::as_slice)
     }
 
     /// Return all interface names that implement `interface_name`.
     pub fn implementing_interfaces(&self, interface_name: &str) -> &[String] {
         self.implementations_interfaces
-            .get(interface_name)
+            .get_str(interface_name)
             .map_or(&[], Vec::as_slice)
     }
 
     /// Return `true` if `concrete_type` is a possible concrete object type of `abstract_type`.
     pub fn is_possible_type(&self, abstract_type: &str, concrete_type: &str) -> bool {
-        if let Some(set) = self.possible_type_sets.get(abstract_type) {
+        if let Some(set) = self.possible_type_sets.get_str(abstract_type) {
             return set.contains_key(concrete_type);
         }
         self.possible_types(abstract_type)
@@ -1195,10 +1195,18 @@ impl Schema {
             return true;
         }
         match (a.is_abstract_type(), b.is_abstract_type()) {
-            (true, true) => self
-                .possible_types(type_a)
-                .iter()
-                .any(|concrete| self.is_possible_type(type_b, concrete)),
+            (true, true) => {
+                let left = self.possible_types(type_a);
+                let right = self.possible_types(type_b);
+                if left.len() <= right.len() {
+                    left.iter()
+                        .any(|concrete| self.is_possible_type(type_b, concrete))
+                } else {
+                    right
+                        .iter()
+                        .any(|concrete| self.is_possible_type(type_a, concrete))
+                }
+            }
             (true, false) => self.is_possible_type(type_a, type_b),
             (false, true) => self.is_possible_type(type_b, type_a),
             (false, false) => false,
