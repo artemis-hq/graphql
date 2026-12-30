@@ -160,7 +160,7 @@ pub fn print_schema_coordinate(coord: &SchemaCoordinate) -> String {
 pub fn print_string(s: &str) -> String {
     let buf = Vec::with_capacity(s.len() + 2);
     let mut printer = Printer::<_, false, true>::new(buf, "  ");
-    printer.write_quoted_bytes(s.as_bytes());
+    printer.write_quoted_str(s);
     String::from_utf8(printer.into_sink()).unwrap_or_default()
 }
 
@@ -277,38 +277,54 @@ fn is_all_ws(bytes: &[u8]) -> bool {
     bytes.iter().all(|&b| b == b' ' || b == b'\t')
 }
 
+/// A validated ASCII byte (`< 0x80`), guaranteeing that appending it to a
+/// UTF-8 byte buffer preserves UTF-8 validity without runtime re-validation.
+#[derive(Clone, Copy)]
+struct AsciiByte(u8);
+
+impl AsciiByte {
+    #[inline]
+    const fn new(b: u8) -> Self {
+        assert!(b.is_ascii(), "expected ASCII byte");
+        Self(b)
+    }
+
+    #[inline]
+    const fn as_u8(self) -> u8 {
+        self.0
+    }
+}
+
 /// Output sink abstraction allowing `print_document*` to write UTF-8 bytes
 /// directly into a staged byte buffer (bypassing per-identifier UTF-8
 /// re-validation on `CompactStr` and per-char UTF-8 encoding) while
 /// `fmt::Display` writes into any `fmt::Formatter`.
+///
+/// Every method accepts only statically valid UTF-8 (`&str`, `&CompactStr`,
+/// [`AsciiByte`], or a Unicode scalar code point for `\uXXXX`), so
+/// [`BufferedSink::into_string`] never relies on unchecked `&[u8]` inputs.
 trait Sink {
     fn write_str(&mut self, s: &str);
     fn write_compact(&mut self, s: &CompactStr);
-    fn write_compact_and_byte(&mut self, s: &CompactStr, suffix: u8);
-    fn write_utf8_bytes(&mut self, bytes: &[u8]);
-    fn write_ascii(&mut self, b: u8);
+    fn write_compact_and_byte(&mut self, s: &CompactStr, suffix: AsciiByte);
+    fn write_ascii(&mut self, b: AsciiByte);
     fn write_unicode_escape(&mut self, code: u32);
 
     #[inline]
-    fn write_wrapped_utf8<const P: usize, const S: usize>(
-        &mut self,
-        prefix: &[u8; P],
-        bytes: &[u8],
-        suffix: &[u8; S],
-    ) {
-        self.write_utf8_bytes(prefix);
-        self.write_utf8_bytes(bytes);
-        self.write_utf8_bytes(suffix);
+    fn write_wrapped_str(&mut self, prefix: &str, s: &str, suffix: &str) {
+        self.write_str(prefix);
+        self.write_str(s);
+        self.write_str(suffix);
     }
 
     #[inline]
     fn write_quoted_compact(&mut self, s: &CompactStr) {
-        self.write_wrapped_utf8(b"\"", s.as_bytes(), b"\"");
+        self.write_wrapped_str("\"", s.as_str(), "\"");
     }
 
     #[inline]
-    fn write_prefixed_compact<const P: usize>(&mut self, prefix: &[u8; P], s: &CompactStr) {
-        self.write_utf8_bytes(prefix);
+    fn write_prefixed_compact(&mut self, prefix: &str, s: &CompactStr) {
+        self.write_str(prefix);
         self.write_compact(s);
     }
 
@@ -323,7 +339,7 @@ trait Sink {
         self.write_compact(name);
         self.write_str(": ");
         if non_null {
-            self.write_compact_and_byte(ty_name, b'!');
+            self.write_compact_and_byte(ty_name, AsciiByte::new(b'!'));
         } else {
             self.write_compact(ty_name);
         }
@@ -340,7 +356,7 @@ trait Sink {
         self.write_compact(name);
         self.write_str(if compact { ":" } else { ": " });
         if non_null {
-            self.write_compact_and_byte(ty_name, b'!');
+            self.write_compact_and_byte(ty_name, AsciiByte::new(b'!'));
         } else {
             self.write_compact(ty_name);
         }
@@ -353,16 +369,16 @@ trait Sink {
         item_non_null: bool,
         list_non_null: bool,
     ) {
-        self.write_ascii(b'[');
+        self.write_ascii(AsciiByte::new(b'['));
         if item_non_null {
-            self.write_compact_and_byte(name, b'!');
+            self.write_compact_and_byte(name, AsciiByte::new(b'!'));
         } else {
             self.write_compact(name);
         }
         if list_non_null {
             self.write_str("]!");
         } else {
-            self.write_ascii(b']');
+            self.write_ascii(AsciiByte::new(b']'));
         }
     }
 }
@@ -377,7 +393,8 @@ const HEX_UPPER: &[u8; 16] = b"0123456789ABCDEF";
 /// final byte length once in [`Self::into_string`]; larger documents reserve
 /// `estimated_cap` once on the first flush.
 ///
-/// Invariant: every write method only appends valid UTF-8 byte sequences, so
+/// Invariant: every write method accepts only valid UTF-8 (`&str`,
+/// `&CompactStr`, [`AsciiByte`], or ASCII `\uXXXX` escapes), so
 /// [`Self::into_string`] converts the accumulated `Vec<u8>` directly to a
 /// `String` without re-validating the entire output.
 struct BufferedSink<'a> {
@@ -411,7 +428,8 @@ impl<'a> BufferedSink<'a> {
 
     #[cold]
     #[inline(never)]
-    fn write_bytes_slow(&mut self, bytes: &[u8]) {
+    fn write_str_slow(&mut self, s: &str) {
+        let bytes = s.as_bytes();
         let pos = self.pos.min(STAGE_CAP);
         if self.out.is_empty() {
             self.out.reserve(self.estimated_cap.max(pos + bytes.len()));
@@ -440,7 +458,7 @@ impl<'a> BufferedSink<'a> {
         self.write_compact(name);
         self.write_str(": ");
         if non_null {
-            self.write_compact_and_byte(ty_name, b'!');
+            self.write_compact_and_byte(ty_name, AsciiByte::new(b'!'));
         } else {
             self.write_compact(ty_name);
         }
@@ -458,7 +476,7 @@ impl<'a> BufferedSink<'a> {
         self.write_compact(name);
         self.write_str(if compact { ":" } else { ": " });
         if non_null {
-            self.write_compact_and_byte(ty_name, b'!');
+            self.write_compact_and_byte(ty_name, AsciiByte::new(b'!'));
         } else {
             self.write_compact(ty_name);
         }
@@ -472,44 +490,44 @@ impl<'a> BufferedSink<'a> {
         item_non_null: bool,
         list_non_null: bool,
     ) {
-        self.write_ascii(b'[');
+        self.write_ascii(AsciiByte::new(b'['));
         if item_non_null {
-            self.write_compact_and_byte(name, b'!');
+            self.write_compact_and_byte(name, AsciiByte::new(b'!'));
         } else {
             self.write_compact(name);
         }
         if list_non_null {
             self.write_str("]!");
         } else {
-            self.write_ascii(b']');
+            self.write_ascii(AsciiByte::new(b']'));
         }
     }
 
     #[cold]
     #[inline(never)]
-    fn write_wrapped_utf8_slow(&mut self, prefix: &[u8], bytes: &[u8], suffix: &[u8]) {
-        self.write_utf8_bytes(prefix);
-        self.write_utf8_bytes(bytes);
-        self.write_utf8_bytes(suffix);
+    fn write_wrapped_str_slow(&mut self, prefix: &str, s: &str, suffix: &str) {
+        self.write_str(prefix);
+        self.write_str(s);
+        self.write_str(suffix);
     }
 
     #[cold]
     #[inline(never)]
-    fn write_prefixed_compact_slow(&mut self, prefix: &[u8], s: &CompactStr) {
-        self.write_utf8_bytes(prefix);
+    fn write_prefixed_compact_slow(&mut self, prefix: &str, s: &CompactStr) {
+        self.write_str(prefix);
         self.write_compact(s);
     }
 
     #[cold]
     #[inline(never)]
     fn write_compact_heap(&mut self, s: &CompactStr) {
-        self.write_utf8_bytes(s.as_bytes());
+        self.write_str(s.as_str());
     }
 
     #[cold]
     #[inline(never)]
-    fn write_compact_heap_and_byte(&mut self, s: &CompactStr, suffix: u8) {
-        self.write_utf8_bytes(s.as_bytes());
+    fn write_compact_heap_and_byte(&mut self, s: &CompactStr, suffix: AsciiByte) {
+        self.write_str(s.as_str());
         self.write_ascii(suffix);
     }
 
@@ -526,9 +544,9 @@ impl<'a> BufferedSink<'a> {
             self.out
         };
         debug_assert!(std::str::from_utf8(&bytes).is_ok());
-        // SAFETY: Every write method on `BufferedSink` only appends valid
-        // UTF-8 byte sequences (from `&str`, `CompactStr`, validated UTF-8
-        // subslices split on ASCII boundaries, or ASCII bytes).
+        // SAFETY: Every write method on `BufferedSink` only accepts valid UTF-8
+        // (`&str`, `&CompactStr`, `AsciiByte`, or ASCII `\uXXXX` escapes), so
+        // `stage[..pos]` and `out` contain exclusively valid UTF-8 bytes.
         unsafe { String::from_utf8_unchecked(bytes) }
     }
 }
@@ -543,7 +561,7 @@ impl Sink for BufferedSink<'_> {
             self.stage[pos..pos + len].copy_from_slice(bytes);
             self.pos = pos + len;
         } else {
-            self.write_bytes_slow(bytes);
+            self.write_str_slow(s);
         }
     }
 
@@ -556,15 +574,14 @@ impl Sink for BufferedSink<'_> {
                 pos = 0;
             }
             self.stage[pos..pos + INLINE_CAP].copy_from_slice(inline_buf);
-            self.pos = pos + len;
+            self.pos = pos + len.min(INLINE_CAP);
         } else {
             self.write_compact_heap(s);
         }
     }
 
     #[inline]
-    fn write_compact_and_byte(&mut self, s: &CompactStr, suffix: u8) {
-        debug_assert!(suffix.is_ascii());
+    fn write_compact_and_byte(&mut self, s: &CompactStr, suffix: AsciiByte) {
         if let Some((len, inline_buf)) = s.as_inline() {
             let mut pos = self.pos;
             if pos > STAGE_CAP - (INLINE_CAP + 1) {
@@ -574,7 +591,7 @@ impl Sink for BufferedSink<'_> {
             let stage = &mut *self.stage;
             stage[pos..pos + INLINE_CAP].copy_from_slice(inline_buf);
             let end = pos + len.min(INLINE_CAP);
-            stage[end] = suffix;
+            stage[end] = suffix.as_u8();
             self.pos = end + 1;
         } else {
             self.write_compact_heap_and_byte(s, suffix);
@@ -598,24 +615,19 @@ impl Sink for BufferedSink<'_> {
             stage[end] = b'"';
             self.pos = end + 1;
         } else {
-            self.write_wrapped_utf8(b"\"", s.as_bytes(), b"\"");
+            self.write_wrapped_str("\"", s.as_str(), "\"");
         }
     }
 
     #[inline]
-    fn write_wrapped_utf8<const P: usize, const S: usize>(
-        &mut self,
-        prefix: &[u8; P],
-        bytes: &[u8],
-        suffix: &[u8; S],
-    ) {
-        debug_assert!(
-            std::str::from_utf8(prefix).is_ok()
-                && std::str::from_utf8(bytes).is_ok()
-                && std::str::from_utf8(suffix).is_ok()
-        );
-        let len = bytes.len();
-        let total = P + len + S;
+    fn write_wrapped_str(&mut self, prefix: &str, s: &str, suffix: &str) {
+        let p_bytes = prefix.as_bytes();
+        let s_bytes = s.as_bytes();
+        let suf_bytes = suffix.as_bytes();
+        let total = p_bytes
+            .len()
+            .saturating_add(s_bytes.len())
+            .saturating_add(suf_bytes.len());
         let mut pos = self.pos;
         if total <= STAGE_CAP {
             if pos > STAGE_CAP - total {
@@ -623,21 +635,21 @@ impl Sink for BufferedSink<'_> {
                 pos = 0;
             }
             let stage = &mut *self.stage;
-            stage[pos..pos + P].copy_from_slice(prefix);
-            pos += P;
-            stage[pos..pos + len].copy_from_slice(bytes);
-            pos += len;
-            stage[pos..pos + S].copy_from_slice(suffix);
-            self.pos = pos + S;
+            stage[pos..pos + p_bytes.len()].copy_from_slice(p_bytes);
+            pos += p_bytes.len();
+            stage[pos..pos + s_bytes.len()].copy_from_slice(s_bytes);
+            pos += s_bytes.len();
+            stage[pos..pos + suf_bytes.len()].copy_from_slice(suf_bytes);
+            self.pos = pos + suf_bytes.len();
         } else {
-            self.write_wrapped_utf8_slow(prefix, bytes, suffix);
+            self.write_wrapped_str_slow(prefix, s, suffix);
         }
     }
 
     #[inline]
-    fn write_prefixed_compact<const P: usize>(&mut self, prefix: &[u8; P], s: &CompactStr) {
-        debug_assert!(std::str::from_utf8(prefix).is_ok());
-        let max_needed = P + INLINE_CAP;
+    fn write_prefixed_compact(&mut self, prefix: &str, s: &CompactStr) {
+        let p_bytes = prefix.as_bytes();
+        let max_needed = p_bytes.len().saturating_add(INLINE_CAP);
         if let Some((slen, sbuf)) = s.as_inline()
             && max_needed <= STAGE_CAP
         {
@@ -647,8 +659,8 @@ impl Sink for BufferedSink<'_> {
                 pos = 0;
             }
             let stage = &mut *self.stage;
-            stage[pos..pos + P].copy_from_slice(prefix);
-            pos += P;
+            stage[pos..pos + p_bytes.len()].copy_from_slice(p_bytes);
+            pos += p_bytes.len();
             stage[pos..pos + INLINE_CAP].copy_from_slice(sbuf);
             self.pos = pos + slen.min(INLINE_CAP);
         } else {
@@ -762,27 +774,13 @@ impl Sink for BufferedSink<'_> {
     }
 
     #[inline]
-    fn write_utf8_bytes(&mut self, bytes: &[u8]) {
-        debug_assert!(std::str::from_utf8(bytes).is_ok());
-        let len = bytes.len();
-        let pos = self.pos;
-        if pos <= STAGE_CAP && len <= STAGE_CAP - pos {
-            self.stage[pos..pos + len].copy_from_slice(bytes);
-            self.pos = pos + len;
-        } else {
-            self.write_bytes_slow(bytes);
-        }
-    }
-
-    #[inline]
-    fn write_ascii(&mut self, b: u8) {
-        debug_assert!(b.is_ascii());
+    fn write_ascii(&mut self, b: AsciiByte) {
         let mut pos = self.pos;
         if pos >= STAGE_CAP {
             self.flush();
             pos = 0;
         }
-        self.stage[pos] = b;
+        self.stage[pos] = b.as_u8();
         self.pos = pos + 1;
     }
 
@@ -819,19 +817,14 @@ impl Sink for Vec<u8> {
     }
 
     #[inline]
-    fn write_compact_and_byte(&mut self, s: &CompactStr, suffix: u8) {
+    fn write_compact_and_byte(&mut self, s: &CompactStr, suffix: AsciiByte) {
         self.extend_from_slice(s.as_bytes());
-        self.push(suffix);
+        self.push(suffix.as_u8());
     }
 
     #[inline]
-    fn write_utf8_bytes(&mut self, bytes: &[u8]) {
-        self.extend_from_slice(bytes);
-    }
-
-    #[inline]
-    fn write_ascii(&mut self, b: u8) {
-        self.push(b);
+    fn write_ascii(&mut self, b: AsciiByte) {
+        self.push(b.as_u8());
     }
 
     #[cold]
@@ -849,39 +842,65 @@ impl Sink for Vec<u8> {
     }
 }
 
-impl Sink for &mut fmt::Formatter<'_> {
+/// Formatter-backed sink that records the first [`fmt::Error`] and
+/// short-circuits all subsequent writes so [`fmt::Display`] propagates errors.
+enum FmtSink<'a, 'b> {
+    Open(&'a mut fmt::Formatter<'b>),
+    Failed(fmt::Error),
+}
+
+impl<'a, 'b> FmtSink<'a, 'b> {
     #[inline]
-    fn write_str(&mut self, s: &str) {
-        let _ = fmt::Write::write_str(*self, s);
+    fn new(fmt: &'a mut fmt::Formatter<'b>) -> Self {
+        Self::Open(fmt)
     }
 
     #[inline]
-    fn write_compact(&mut self, s: &CompactStr) {
-        let _ = fmt::Write::write_str(*self, s.as_str());
-    }
-
-    #[inline]
-    fn write_compact_and_byte(&mut self, s: &CompactStr, suffix: u8) {
-        let _ = fmt::Write::write_str(*self, s.as_str());
-        let _ = fmt::Write::write_char(*self, char::from(suffix));
-    }
-
-    #[inline]
-    fn write_utf8_bytes(&mut self, bytes: &[u8]) {
-        if let Ok(s) = std::str::from_utf8(bytes) {
-            let _ = fmt::Write::write_str(*self, s);
+    fn finish(self) -> fmt::Result {
+        match self {
+            Self::Open(_) => Ok(()),
+            Self::Failed(err) => Err(err),
         }
     }
 
     #[inline]
-    fn write_ascii(&mut self, b: u8) {
-        let _ = fmt::Write::write_char(*self, char::from(b));
+    fn write(&mut self, f: impl FnOnce(&mut fmt::Formatter<'b>) -> fmt::Result) {
+        if let Self::Open(fmt) = self
+            && let Err(err) = f(fmt)
+        {
+            *self = Self::Failed(err);
+        }
+    }
+}
+
+impl Sink for FmtSink<'_, '_> {
+    #[inline]
+    fn write_str(&mut self, s: &str) {
+        self.write(|f| fmt::Write::write_str(f, s));
+    }
+
+    #[inline]
+    fn write_compact(&mut self, s: &CompactStr) {
+        self.write(|f| fmt::Write::write_str(f, s.as_str()));
+    }
+
+    #[inline]
+    fn write_compact_and_byte(&mut self, s: &CompactStr, suffix: AsciiByte) {
+        self.write(|f| {
+            fmt::Write::write_str(f, s.as_str())?;
+            fmt::Write::write_char(f, char::from(suffix.as_u8()))
+        });
+    }
+
+    #[inline]
+    fn write_ascii(&mut self, b: AsciiByte) {
+        self.write(|f| fmt::Write::write_char(f, char::from(b.as_u8())));
     }
 
     #[cold]
     #[inline(never)]
     fn write_unicode_escape(&mut self, code: u32) {
-        let _ = write!(*self, "\\u{code:04X}");
+        self.write(|f| write!(f, "\\u{code:04X}"));
     }
 }
 
@@ -918,12 +937,12 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
 
     #[inline]
     fn write_compact_and_byte(&mut self, s: &CompactStr, suffix: u8) {
-        self.out.write_compact_and_byte(s, suffix);
+        self.out.write_compact_and_byte(s, AsciiByte::new(suffix));
     }
 
     #[inline]
     fn write_ascii(&mut self, b: u8) {
-        self.out.write_ascii(b);
+        self.out.write_ascii(AsciiByte::new(b));
     }
 
     #[inline]
@@ -1083,7 +1102,7 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
             {
                 if COMPACT {
                     if i > 0 {
-                        self.out.write_prefixed_compact(b" ", &f.name.value);
+                        self.out.write_prefixed_compact(" ", &f.name.value);
                     } else {
                         self.write_compact(&f.name.value);
                     }
@@ -1091,15 +1110,15 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
                 } else if DEFAULT_INDENT {
                     match self.indent_level {
                         1 => {
-                            self.out.write_prefixed_compact(b"\n  ", &f.name.value);
+                            self.out.write_prefixed_compact("\n  ", &f.name.value);
                             continue;
                         }
                         2 => {
-                            self.out.write_prefixed_compact(b"\n    ", &f.name.value);
+                            self.out.write_prefixed_compact("\n    ", &f.name.value);
                             continue;
                         }
                         3 => {
-                            self.out.write_prefixed_compact(b"\n      ", &f.name.value);
+                            self.out.write_prefixed_compact("\n      ", &f.name.value);
                             continue;
                         }
                         _ => {}
@@ -1253,55 +1272,41 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
             Type::NonNullNamed { name, .. } => {
                 self.write_compact_and_byte(&name.value, b'!');
             }
-            Type::List { inner, .. } => match inner.as_ref() {
-                Type::Named(name) => self.out.write_list_named_type(&name.value, false, false),
-                Type::NonNullNamed { name, .. } => {
-                    self.out.write_list_named_type(&name.value, true, false);
-                }
-                other => {
-                    self.write_ascii(b'[');
-                    self.print_type_recursive(other);
-                    self.write_ascii(b']');
-                }
-            },
-            Type::NonNullList { inner, .. } => match inner.as_ref() {
-                Type::Named(name) => self.out.write_list_named_type(&name.value, false, true),
-                Type::NonNullNamed { name, .. } => {
-                    self.out.write_list_named_type(&name.value, true, true);
-                }
-                other => {
-                    self.write_ascii(b'[');
-                    self.print_type_recursive(other);
-                    self.write_str("]!");
-                }
-            },
+            Type::List { inner, .. } => self.print_list_type(inner, false),
+            Type::NonNullList { inner, .. } => self.print_list_type(inner, true),
+        }
+    }
+
+    #[inline]
+    fn print_list_type(&mut self, inner: &Type, list_non_null: bool) {
+        match inner {
+            Type::Named(name) => {
+                self.out
+                    .write_list_named_type(&name.value, false, list_non_null);
+            }
+            Type::NonNullNamed { name, .. } => {
+                self.out
+                    .write_list_named_type(&name.value, true, list_non_null);
+            }
+            other => self.print_nested_list_type(other, list_non_null),
         }
     }
 
     #[inline(never)]
-    fn print_type_recursive(&mut self, ty: &Type) {
-        match ty {
-            Type::Named(name) => self.write_compact(&name.value),
-            Type::NonNullNamed { name, .. } => {
-                self.write_compact_and_byte(&name.value, b'!');
-            }
-            Type::List { inner, .. } => {
-                self.write_ascii(b'[');
-                self.print_type_recursive(inner);
-                self.write_ascii(b']');
-            }
-            Type::NonNullList { inner, .. } => {
-                self.write_ascii(b'[');
-                self.print_type_recursive(inner);
-                self.write_str("]!");
-            }
+    fn print_nested_list_type(&mut self, inner: &Type, list_non_null: bool) {
+        self.write_ascii(b'[');
+        self.print_type(inner);
+        if list_non_null {
+            self.write_str("]!");
+        } else {
+            self.write_ascii(b']');
         }
     }
 
     #[inline]
     fn print_directives(&mut self, directives: &[Directive]) {
         for dir in directives {
-            self.out.write_prefixed_compact(b" @", &dir.name.value);
+            self.out.write_prefixed_compact(" @", &dir.name.value);
             if !dir.arguments.is_empty() {
                 self.print_arguments(&dir.arguments);
             }
@@ -1318,7 +1323,8 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
     }
 
     fn print_string_value(&mut self, sv: &StringValue) {
-        let bytes = sv.value.as_bytes();
+        let s = sv.value.as_str();
+        let bytes = s.as_bytes();
         if sv.block && !COMPACT {
             if bytes.is_empty() {
                 self.write_str("\"\"\"\"\"\"");
@@ -1327,14 +1333,13 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
             match analyze_block_bytes(bytes) {
                 BlockKind::PlainSingleLine => {
                     if DEFAULT_INDENT && self.indent_level == 0 {
-                        self.out.write_wrapped_utf8(b"\"\"\"\n", bytes, b"\n\"\"\"");
+                        self.out.write_wrapped_str("\"\"\"\n", s, "\n\"\"\"");
                     } else if DEFAULT_INDENT && self.indent_level == 1 {
-                        self.out
-                            .write_wrapped_utf8(b"\"\"\"\n  ", bytes, b"\n  \"\"\"");
+                        self.out.write_wrapped_str("\"\"\"\n  ", s, "\n  \"\"\"");
                     } else {
                         self.write_str("\"\"\"");
                         self.write_newline_indent();
-                        self.out.write_utf8_bytes(bytes);
+                        self.write_str(s);
                         self.write_newline_indent();
                         self.write_str("\"\"\"");
                     }
@@ -1345,9 +1350,9 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
                         let has_trailing = matches!(bytes[bytes.len() - 1], b'"' | b'\\');
                         self.write_str("\"\"\"");
                         if has_triple_quote {
-                            self.write_block_line_escaped(bytes);
+                            self.write_block_line_escaped(s);
                         } else {
-                            self.out.write_utf8_bytes(bytes);
+                            self.write_str(s);
                         }
                         if has_trailing {
                             self.write_newline_indent();
@@ -1357,16 +1362,16 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
                         self.write_str("\"\"\"");
                         self.write_newline_indent();
                         if has_triple_quote {
-                            self.write_block_line_escaped(bytes);
+                            self.write_block_line_escaped(s);
                         } else {
-                            self.out.write_utf8_bytes(bytes);
+                            self.write_str(s);
                         }
                         self.write_newline_indent();
                         self.write_str("\"\"\"");
                     }
                 }
                 BlockKind::MultiLine { has_triple_quote } => {
-                    self.write_block_string_multiline(bytes, has_triple_quote);
+                    self.write_block_string_multiline(s, has_triple_quote);
                 }
                 BlockKind::NotPrintable => {
                     self.write_quoted_compact(&sv.value);
@@ -1379,27 +1384,28 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
 
     #[inline]
     fn write_quoted_compact(&mut self, s: &CompactStr) {
-        let bytes = s.as_bytes();
-        let i = scan_quoted_safe(bytes);
-        if i == bytes.len() {
+        let str_val = s.as_str();
+        let i = scan_quoted_safe(str_val.as_bytes());
+        if i == str_val.len() {
             self.out.write_quoted_compact(s);
             return;
         }
-        self.write_quoted_bytes_escaped(bytes, i);
+        self.write_quoted_str_escaped(str_val, i);
     }
 
-    fn write_quoted_bytes(&mut self, bytes: &[u8]) {
-        let i = scan_quoted_safe(bytes);
-        if i == bytes.len() {
-            self.out.write_wrapped_utf8(b"\"", bytes, b"\"");
+    fn write_quoted_str(&mut self, s: &str) {
+        let i = scan_quoted_safe(s.as_bytes());
+        if i == s.len() {
+            self.out.write_wrapped_str("\"", s, "\"");
             return;
         }
-        self.write_quoted_bytes_escaped(bytes, i);
+        self.write_quoted_str_escaped(s, i);
     }
 
     #[cold]
     #[inline(never)]
-    fn write_quoted_bytes_escaped(&mut self, bytes: &[u8], mut i: usize) {
+    fn write_quoted_str_escaped(&mut self, s: &str, mut i: usize) {
+        let bytes = s.as_bytes();
         let len = bytes.len();
         self.write_ascii(b'"');
         let mut chunk_start = 0usize;
@@ -1416,7 +1422,7 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
                     continue;
                 }
                 if i > chunk_start {
-                    self.out.write_utf8_bytes(&bytes[chunk_start..i]);
+                    self.write_str(&s[chunk_start..i]);
                 }
                 self.out.write_unicode_escape(u32::from(bytes[i + 1]));
                 i += 2;
@@ -1425,7 +1431,7 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
             }
 
             if i > chunk_start {
-                self.out.write_utf8_bytes(&bytes[chunk_start..i]);
+                self.write_str(&s[chunk_start..i]);
             }
             match b {
                 b'"' => self.write_str("\\\""),
@@ -1442,25 +1448,26 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
         }
 
         if chunk_start < len {
-            self.out.write_utf8_bytes(&bytes[chunk_start..]);
+            self.write_str(&s[chunk_start..]);
         }
         self.write_ascii(b'"');
     }
 
     #[inline(never)]
-    fn write_block_string_multiline(&mut self, bytes: &[u8], has_triple_quote: bool) {
+    fn write_block_string_multiline(&mut self, s: &str, has_triple_quote: bool) {
         self.write_str("\"\"\"\n");
+        let bytes = s.as_bytes();
         let len = bytes.len();
         let mut start = 0usize;
         loop {
             let nl = scan_until_lf(bytes, start);
-            let line = &bytes[start..nl];
+            let line = &s[start..nl];
             if !line.is_empty() {
                 self.write_indent();
                 if has_triple_quote {
                     self.write_block_line_escaped(line);
                 } else {
-                    self.out.write_utf8_bytes(line);
+                    self.write_str(line);
                 }
             }
             self.write_ascii(b'\n');
@@ -1474,7 +1481,8 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
     }
 
     #[inline(never)]
-    fn write_block_line_escaped(&mut self, bytes: &[u8]) {
+    fn write_block_line_escaped(&mut self, s: &str) {
+        let bytes = s.as_bytes();
         let len = bytes.len();
         let mut chunk_start = 0usize;
         let mut i = 0usize;
@@ -1485,7 +1493,7 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
             }
             if bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
                 if i > chunk_start {
-                    self.out.write_utf8_bytes(&bytes[chunk_start..i]);
+                    self.write_str(&s[chunk_start..i]);
                 }
                 self.write_str("\\\"\"\"");
                 i += 3;
@@ -1495,7 +1503,7 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
             }
         }
         if chunk_start < len {
-            self.out.write_utf8_bytes(&bytes[chunk_start..]);
+            self.write_str(&s[chunk_start..]);
         }
     }
 
@@ -1557,7 +1565,7 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
 
     fn print_object_definition(&mut self, obj: &ObjectTypeDefinition) {
         self.print_description(obj.description.as_ref());
-        self.out.write_prefixed_compact(b"type ", &obj.name.value);
+        self.out.write_prefixed_compact("type ", &obj.name.value);
         if !obj.interfaces.is_empty() {
             self.print_implements(&obj.interfaces);
         }
@@ -1572,7 +1580,7 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
     fn print_interface_definition(&mut self, iface: &InterfaceTypeDefinition) {
         self.print_description(iface.description.as_ref());
         self.out
-            .write_prefixed_compact(b"interface ", &iface.name.value);
+            .write_prefixed_compact("interface ", &iface.name.value);
         if !iface.interfaces.is_empty() {
             self.print_implements(&iface.interfaces);
         }
@@ -1597,29 +1605,23 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
         }
     }
 
-    fn print_fields_definition(&mut self, fields: &[FieldDefinition]) {
-        if fields.is_empty() {
+    #[inline]
+    fn print_typed_field_block<T>(
+        &mut self,
+        items: &[T],
+        simple_parts: impl Fn(&T) -> Option<(&CompactStr, &CompactStr, bool)>,
+        print_one: impl Fn(&mut Self, &T),
+    ) {
+        if items.is_empty() {
             return;
         }
         self.write_str(" {");
         self.indent_level += 1;
         let fast_indented = !COMPACT && DEFAULT_INDENT && self.indent_level == 1;
-        for (i, field) in fields.iter().enumerate() {
-            if fast_indented
-                && field.description.is_none()
-                && field.arguments.is_empty()
-                && field.directives.is_empty()
-            {
-                let simple_ty = match &field.ty {
-                    Type::Named(ty_name) => Some((&ty_name.value, false)),
-                    Type::NonNullNamed { name: ty_name, .. } => Some((&ty_name.value, true)),
-                    Type::List { .. } | Type::NonNullList { .. } => None,
-                };
-                if let Some((ty_name, non_null)) = simple_ty {
-                    self.out
-                        .write_indented_typed_field(&field.name.value, ty_name, non_null);
-                    continue;
-                }
+        for (i, item) in items.iter().enumerate() {
+            if fast_indented && let Some((name, ty_name, non_null)) = simple_parts(item) {
+                self.out.write_indented_typed_field(name, ty_name, non_null);
+                continue;
             }
             if COMPACT {
                 if i > 0 {
@@ -1628,13 +1630,27 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
             } else {
                 self.write_newline_indent();
             }
-            self.print_field_definition(field);
+            print_one(self, item);
         }
         self.indent_level -= 1;
         if !COMPACT {
             self.write_newline_indent();
         }
         self.write_ascii(b'}');
+    }
+
+    fn print_fields_definition(&mut self, fields: &[FieldDefinition]) {
+        self.print_typed_field_block(
+            fields,
+            |field| {
+                (field.description.is_none()
+                    && field.arguments.is_empty()
+                    && field.directives.is_empty())
+                .then(|| simple_named_type(&field.ty).map(|(ty, nn)| (&field.name.value, ty, nn)))
+                .flatten()
+            },
+            Self::print_field_definition,
+        );
     }
 
     fn print_field_definition(&mut self, field: &FieldDefinition) {
@@ -1727,7 +1743,7 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
     fn print_enum_definition(&mut self, enum_def: &EnumTypeDefinition) {
         self.print_description(enum_def.description.as_ref());
         self.out
-            .write_prefixed_compact(b"enum ", &enum_def.name.value);
+            .write_prefixed_compact("enum ", &enum_def.name.value);
         self.print_directives(&enum_def.directives);
         self.print_enum_values(&enum_def.values);
     }
@@ -1741,7 +1757,7 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
         let fast_indented = !COMPACT && DEFAULT_INDENT && self.indent_level == 1;
         for (i, val) in values.iter().enumerate() {
             if fast_indented && val.description.is_none() && val.directives.is_empty() {
-                self.out.write_prefixed_compact(b"\n  ", &val.name.value);
+                self.out.write_prefixed_compact("\n  ", &val.name.value);
                 continue;
             }
             if COMPACT {
@@ -1766,8 +1782,7 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
 
     fn print_input_object_definition(&mut self, input: &InputObjectTypeDefinition) {
         self.print_description(input.description.as_ref());
-        self.out
-            .write_prefixed_compact(b"input ", &input.name.value);
+        self.out.write_prefixed_compact("input ", &input.name.value);
         if !input.directives.is_empty() {
             self.print_directives(&input.directives);
         }
@@ -1777,43 +1792,17 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
     }
 
     fn print_input_fields(&mut self, fields: &[InputValueDefinition]) {
-        if fields.is_empty() {
-            return;
-        }
-        self.write_str(" {");
-        self.indent_level += 1;
-        let fast_indented = !COMPACT && DEFAULT_INDENT && self.indent_level == 1;
-        for (i, field) in fields.iter().enumerate() {
-            if fast_indented
-                && field.description.is_none()
-                && field.default_value.is_none()
-                && field.directives.is_empty()
-            {
-                let simple_ty = match &field.ty {
-                    Type::Named(ty_name) => Some((&ty_name.value, false)),
-                    Type::NonNullNamed { name: ty_name, .. } => Some((&ty_name.value, true)),
-                    Type::List { .. } | Type::NonNullList { .. } => None,
-                };
-                if let Some((ty_name, non_null)) = simple_ty {
-                    self.out
-                        .write_indented_typed_field(&field.name.value, ty_name, non_null);
-                    continue;
-                }
-            }
-            if COMPACT {
-                if i > 0 {
-                    self.write_ascii(b' ');
-                }
-            } else {
-                self.write_newline_indent();
-            }
-            self.print_input_value_definition(field);
-        }
-        self.indent_level -= 1;
-        if !COMPACT {
-            self.write_newline_indent();
-        }
-        self.write_ascii(b'}');
+        self.print_typed_field_block(
+            fields,
+            |field| {
+                (field.description.is_none()
+                    && field.default_value.is_none()
+                    && field.directives.is_empty())
+                .then(|| simple_named_type(&field.ty).map(|(ty, nn)| (&field.name.value, ty, nn)))
+                .flatten()
+            },
+            Self::print_input_value_definition,
+        );
     }
 
     fn print_directive_definition(&mut self, dir: &DirectiveDefinition) {
@@ -1872,7 +1861,7 @@ impl<S: Sink, const COMPACT: bool, const DEFAULT_INDENT: bool> Printer<S, COMPAC
 
     fn print_object_extension(&mut self, ext: &ObjectTypeExtension) {
         self.out
-            .write_prefixed_compact(b"extend type ", &ext.name.value);
+            .write_prefixed_compact("extend type ", &ext.name.value);
         if !ext.interfaces.is_empty() {
             self.print_implements(&ext.interfaces);
         }
@@ -1949,45 +1938,54 @@ impl fmt::Display for SchemaCoordinate {
     }
 }
 
+#[inline]
+fn simple_named_type(ty: &Type) -> Option<(&CompactStr, bool)> {
+    match ty {
+        Type::Named(ty_name) => Some((&ty_name.value, false)),
+        Type::NonNullNamed { name: ty_name, .. } => Some((&ty_name.value, true)),
+        Type::List { .. } | Type::NonNullList { .. } => None,
+    }
+}
+
 impl fmt::Display for Document {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut printer = Printer::<_, false, true>::new(f, "  ");
+        let mut printer = Printer::<_, false, true>::new(FmtSink::new(f), "  ");
         printer.print_document(self);
-        Ok(())
+        printer.into_sink().finish()
     }
 }
 
 impl fmt::Display for Definition {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut printer = Printer::<_, false, true>::new(f, "  ");
+        let mut printer = Printer::<_, false, true>::new(FmtSink::new(f), "  ");
         printer.print_definition(self);
-        Ok(())
+        printer.into_sink().finish()
     }
 }
 
 impl fmt::Display for Type {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut printer = Printer::<_, false, true>::new(f, "  ");
+        let mut printer = Printer::<_, false, true>::new(FmtSink::new(f), "  ");
         printer.print_type(self);
-        Ok(())
+        printer.into_sink().finish()
     }
 }
 
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut printer = Printer::<_, false, true>::new(f, "  ");
+        let mut printer = Printer::<_, false, true>::new(FmtSink::new(f), "  ");
         printer.print_value(self);
-        Ok(())
+        printer.into_sink().finish()
     }
 }
 
 impl fmt::Display for Directive {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut printer = Printer::<_, false, true>::new(f, "  ");
+        let mut printer = Printer::<_, false, true>::new(FmtSink::new(f), "  ");
         printer.write_ascii(b'@');
         printer.write_compact(&self.name.value);
         printer.print_arguments(&self.arguments);
-        Ok(())
+        printer.into_sink().finish()
     }
 }
 
@@ -2121,5 +2119,87 @@ mod tests {
             .into_result()
             .expect("reparsed deep query");
         assert_eq!(deep_doc.definitions.len(), deep_reparsed.definitions.len());
+    }
+
+    #[test]
+    fn display_propagates_fmt_error_and_short_circuits_writes() {
+        use std::fmt::Write as _;
+
+        struct FailingWriter {
+            remaining: usize,
+            calls_after_error: usize,
+            failed: bool,
+        }
+
+        impl fmt::Write for FailingWriter {
+            fn write_str(&mut self, _s: &str) -> fmt::Result {
+                if self.failed {
+                    self.calls_after_error += 1;
+                    return Err(fmt::Error);
+                }
+                if self.remaining == 0 {
+                    self.failed = true;
+                    return Err(fmt::Error);
+                }
+                self.remaining -= 1;
+                Ok(())
+            }
+        }
+
+        let doc = crate::parse(
+            "type Query { user(id: ID! = \"a\\u0001\"): [User!]! @auth(role: ADMIN) }",
+        )
+        .into_result()
+        .expect("valid SDL");
+        let def = &doc.definitions[0];
+        let Definition::Type(TypeDefinition::Object(obj)) = def else {
+            panic!("expected object");
+        };
+        let field = &obj.fields[0];
+        let ty = &field.ty;
+        let val = field.arguments[0].default_value.as_ref().expect("default");
+        let dir = &field.directives[0];
+
+        for budget in [0usize, 1, 2, 3] {
+            let mut w = FailingWriter {
+                remaining: budget,
+                calls_after_error: 0,
+                failed: false,
+            };
+            assert!(write!(w, "{doc}").is_err());
+            assert_eq!(w.calls_after_error, 0);
+
+            let mut w = FailingWriter {
+                remaining: budget,
+                calls_after_error: 0,
+                failed: false,
+            };
+            assert!(write!(w, "{def}").is_err());
+            assert_eq!(w.calls_after_error, 0);
+
+            let mut w = FailingWriter {
+                remaining: budget,
+                calls_after_error: 0,
+                failed: false,
+            };
+            assert!(write!(w, "{ty}").is_err());
+            assert_eq!(w.calls_after_error, 0);
+
+            let mut w = FailingWriter {
+                remaining: budget,
+                calls_after_error: 0,
+                failed: false,
+            };
+            assert!(write!(w, "{val}").is_err());
+            assert_eq!(w.calls_after_error, 0);
+
+            let mut w = FailingWriter {
+                remaining: budget,
+                calls_after_error: 0,
+                failed: false,
+            };
+            assert!(write!(w, "{dir}").is_err());
+            assert_eq!(w.calls_after_error, 0);
+        }
     }
 }

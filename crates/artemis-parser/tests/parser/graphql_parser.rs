@@ -495,6 +495,31 @@ fn parser_useful_errors_and_locations() {
             out.errors
         );
     }
+
+    // Empty documents, empty arg/var lists, double non-null, and variables in const positions.
+    for (src, expected_kind) in [
+        ("", ParseErrorKind::UnexpectedEof),
+        ("# comment only\n   ", ParseErrorKind::UnexpectedEof),
+        ("{ field() }", ParseErrorKind::InvalidSyntax),
+        ("query () { a }", ParseErrorKind::InvalidSyntax),
+        ("query ($x: Int!!) { a }", ParseErrorKind::InvalidSyntax),
+        ("query ($x: Int = $y) { a }", ParseErrorKind::InvalidSyntax),
+        (
+            "query ($x: [Int] = [$y]) { a }",
+            ParseErrorKind::InvalidSyntax,
+        ),
+        (
+            "query ($x: Int @dir(a: $y)) { a }",
+            ParseErrorKind::InvalidSyntax,
+        ),
+    ] {
+        let out = parse(src);
+        assert!(
+            out.errors.iter().any(|e| e.kind == expected_kind),
+            "expected {expected_kind:?} for {src:?}, got {:?}",
+            out.errors
+        );
+    }
 }
 
 #[test]
@@ -747,6 +772,7 @@ fn parse_value_const_value_type_and_schema_coordinate() {
 // =============================================================================
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn schema_parser_definitions_and_extensions() {
     // Simple type + exact byte spans
     let simple = "type Hello {\n  world: String\n}";
@@ -784,8 +810,8 @@ fn schema_parser_definitions_and_extensions() {
     let doc = parse(consec_iface).into_result().unwrap();
     assert_eq!(doc.definitions.len(), 2);
 
-    // Extensions without anything throw
-    for empty_ext in [
+    // Extensions without anything throw, as do empty SDL blocks and variables in SDL const positions.
+    for invalid_sdl in [
         "extend schema",
         "extend scalar Hello",
         "extend type Hello",
@@ -794,10 +820,19 @@ fn schema_parser_definitions_and_extensions() {
         "extend enum Hello",
         "extend input Hello",
         "extend directive @Hello",
+        "type Empty {}",
+        "interface Empty {}",
+        "enum Empty {}",
+        "input Empty {}",
+        "schema {}",
+        "type Q { f(): Int }",
+        "\"desc\" extend schema @d",
+        "type T @d(arg: $var) { a: Int }",
+        "input In { f: Int = $var }",
     ] {
         assert!(
-            parse(empty_ext).has_errors(),
-            "expected error for {empty_ext:?}"
+            parse(invalid_sdl).has_errors(),
+            "expected error for {invalid_sdl:?}"
         );
     }
 
@@ -859,6 +894,17 @@ fn schema_parser_definitions_and_extensions() {
     assert_eq!(ext.directives.len(), 1);
     assert_eq!(ext.directives[0].name.as_str(), "bar");
     assert_eq!(ext.span, Span::new(0, 26));
+
+    // Leading `&` in `implements` and all 19 classic + `DIRECTIVE_DEFINITION` locations.
+    let leading_amp = parse("type User implements & Node & Resource { id: ID! }")
+        .into_result()
+        .expect("leading & in implements");
+    let Definition::Type(TypeDefinition::Object(obj)) = &leading_amp.definitions[0] else {
+        panic!("expected object");
+    };
+    assert_eq!(obj.interfaces.len(), 2);
+    assert_eq!(obj.interfaces[0].as_str(), "Node");
+    assert_eq!(obj.interfaces[1].as_str(), "Resource");
 }
 
 // =============================================================================

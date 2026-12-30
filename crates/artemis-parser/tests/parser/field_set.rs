@@ -1,8 +1,8 @@
-//! Tests for `parse_field_set`, `parse_field_set_with_options`, and `ast::Directive` helpers.
+//! Tests for `parse_field_set` and `parse_field_set_with_options`.
 
 use artemis_parser::{
-    Definition, Name, ParseErrorKind, ParseOptions, Selection, Span, TypeDefinition,
-    parse_field_set, parse_field_set_with_options, parse_type_system,
+    Name, ParseErrorKind, ParseOptions, Selection, Span, parse_field_set,
+    parse_field_set_with_options,
 };
 
 #[test]
@@ -252,80 +252,4 @@ fn parse_field_set_with_options_enforces_limits() {
             .iter()
             .any(|e| e.kind == ParseErrorKind::InvalidSyntax)
     );
-}
-
-#[test]
-fn ast_directive_argument_helpers() {
-    let doc = parse_type_system(
-        r#"
-        type Widget @meta(
-            s: "hello"
-            block: """world"""
-            bTrue: true
-            bFalse: false
-            pos: 42
-            neg: -7
-            huge: 999999999999999999999999999
-            f: 2.5
-            inf: 1e500
-            e: ACTIVE
-            n: null
-        ) {
-            id: ID!
-        }
-        "#,
-    )
-    .into_result()
-    .expect("valid SDL");
-
-    let Definition::Type(TypeDefinition::Object(obj)) = &doc.definitions[0] else {
-        panic!("expected object type definition");
-    };
-    let dir = &obj.directives[0];
-
-    assert!(dir.arg("s").is_some());
-    assert!(dir.arg("missing").is_none());
-
-    assert_eq!(dir.arg_str("s"), Some("hello"));
-    assert_eq!(dir.arg_str("block"), Some("world"));
-    assert_eq!(dir.arg_str("e"), None);
-    assert_eq!(dir.arg_str("pos"), None);
-    assert_eq!(dir.arg_str("n"), None);
-    assert_eq!(dir.arg_str("missing"), None);
-
-    assert_eq!(dir.arg_bool("bTrue"), Some(true));
-    assert_eq!(dir.arg_bool("bFalse"), Some(false));
-    assert_eq!(dir.arg_bool("s"), None);
-    assert_eq!(dir.arg_bool("pos"), None);
-    assert_eq!(dir.arg_bool("missing"), None);
-
-    assert_eq!(dir.arg_int("pos"), Some(42));
-    assert_eq!(dir.arg_int("neg"), Some(-7));
-    assert_eq!(dir.arg_int("huge"), None);
-    assert_eq!(dir.arg_int("f"), None);
-    assert_eq!(dir.arg_int("s"), None);
-    assert_eq!(dir.arg_int("missing"), None);
-
-    assert_eq!(
-        dir.arg_float("f").map(f64::to_bits),
-        Some(2.5_f64.to_bits())
-    );
-    assert_eq!(
-        dir.arg_float("pos").map(f64::to_bits),
-        Some(42.0_f64.to_bits())
-    );
-    assert_eq!(
-        dir.arg_float("neg").map(f64::to_bits),
-        Some((-7.0_f64).to_bits())
-    );
-    assert_eq!(dir.arg_float("inf"), None);
-    assert_eq!(dir.arg_float("s"), None);
-    assert_eq!(dir.arg_float("bTrue"), None);
-    assert_eq!(dir.arg_float("missing"), None);
-
-    assert_eq!(dir.arg_enum("e"), Some("ACTIVE"));
-    assert_eq!(dir.arg_enum("s"), None);
-    assert_eq!(dir.arg_enum("bTrue"), None);
-    assert_eq!(dir.arg_enum("n"), None);
-    assert_eq!(dir.arg_enum("missing"), None);
 }

@@ -9,7 +9,7 @@ use crate::simd::{
     scan_ascii_string_safe, scan_until_block_special, scan_until_line_terminator,
     scan_until_quote_or_backslash,
 };
-use crate::span::{SourceLocation, Span};
+use crate::span::{LineCursor, Span};
 
 /// A lexical error, built only if someone will read it.
 ///
@@ -335,17 +335,10 @@ pub struct Lexer<'src> {
     pos: usize,
     comment_count: usize,
     max_comments: usize,
-    /// Whether lexical errors are built (`true` for [`Lexer::next_token`]).
-    /// For the parser's lexer it mirrors `Diagnostics::wants()`, re-synced
-    /// (by [`Lexer::sync_report`]) after every raise, the only event that
-    /// changes the error list's phase, so the lexer never builds an error the
-    /// list would drop. Syncing per lexeme instead cost ~3% on SDL parsing.
-    report: bool,
     /// Cached line boundary from the most recent lexical error so subsequent
-    /// errors in source order compute their [`SourceLocation`] incrementally
-    /// instead of rescanning from byte 0.
-    last_err_line: usize,
-    last_err_line_start: usize,
+    /// errors in source order compute their [`crate::SourceLocation`]
+    /// incrementally instead of rescanning from byte 0.
+    err_cursor: LineCursor,
 }
 
 impl<'src> Lexer<'src> {
@@ -358,9 +351,7 @@ impl<'src> Lexer<'src> {
             pos: 0,
             comment_count: 0,
             max_comments: usize::MAX,
-            report: true,
-            last_err_line: 1,
-            last_err_line_start: 0,
+            err_cursor: LineCursor::new(),
         }
     }
 
@@ -389,25 +380,6 @@ impl<'src> Lexer<'src> {
         self.pos
     }
 
-    /// Re-read whether `diag` will keep the next error (see `report`).
-    #[inline]
-    pub(crate) fn sync_report(&mut self, diag: &Diagnostics) {
-        self.report = diag.wants();
-    }
-
-    /// Build a lexical error if `self.report` is `true`, else return `None`
-    /// without building it (see [`LexError`]).
-    #[cold]
-    #[inline(never)]
-    fn error<M: Into<String>>(
-        &mut self,
-        kind: ParseErrorKind,
-        span: Span,
-        message: impl FnOnce() -> M,
-    ) -> LexError {
-        self.error_if(self.report, kind, span, message)
-    }
-
     /// Build a lexical error if `report` is `true`, else return `None` without
     /// building it (see [`LexError`]).
     #[cold]
@@ -420,14 +392,7 @@ impl<'src> Lexer<'src> {
         message: impl FnOnce() -> M,
     ) -> LexError {
         if report {
-            let (location, line_start) = SourceLocation::from_offset_since(
-                self.source,
-                span.start_usize(),
-                self.last_err_line,
-                self.last_err_line_start,
-            );
-            self.last_err_line = location.line;
-            self.last_err_line_start = line_start;
+            let location = self.err_cursor.location(self.source, span.start_usize());
             Some(Box::new(ParseError {
                 kind,
                 message: message().into(),
@@ -450,35 +415,16 @@ impl<'src> Lexer<'src> {
         let mut pos = self.pos;
 
         loop {
-            if pos >= len {
-                self.pos = pos;
-                let eof = Span::from_usize(pos, pos);
+            let Some((next_pos, tag)) = skip_ignored(bytes, pos) else {
+                self.pos = len;
+                let eof = Span::from_usize(len, len);
                 return Ok(Token {
                     kind: TokenKind::Eof,
                     span: eof,
                     text: "",
                 });
-            }
-
-            let mut tag = DISPATCH[bytes[pos] as usize];
-            if tag == D_IGNORED {
-                loop {
-                    pos += 1;
-                    if pos >= len {
-                        self.pos = pos;
-                        let eof = Span::from_usize(pos, pos);
-                        return Ok(Token {
-                            kind: TokenKind::Eof,
-                            span: eof,
-                            text: "",
-                        });
-                    }
-                    tag = DISPATCH[bytes[pos] as usize];
-                    if tag != D_IGNORED {
-                        break;
-                    }
-                }
-            }
+            };
+            pos = next_pos;
 
             if tag < 13 {
                 let start = pos;
@@ -505,7 +451,7 @@ impl<'src> Lexer<'src> {
             }
             if tag == D_HASH {
                 self.pos = pos;
-                if let Err(limit) = self.skip_comment() {
+                if let Err(limit) = self.skip_comment(true) {
                     return Err(reported(limit.err));
                 }
                 pos = self.pos;
@@ -517,7 +463,7 @@ impl<'src> Lexer<'src> {
             }
 
             self.pos = pos;
-            let (kind, span) = self.lex_other(pos, tag).map_err(reported)?;
+            let (kind, span) = self.lex_other(pos, tag, true).map_err(reported)?;
             let text = if kind == TokenKind::Spread {
                 "..."
             } else {
@@ -553,26 +499,10 @@ impl<'src> Lexer<'src> {
     ) -> RawToken {
         let bytes = self.bytes;
         let len = bytes.len();
-        let mut pos = self.pos;
-
-        if pos >= len {
-            return RawToken::from_usize(TokenKind::Eof, pos, pos);
-        }
-
-        let mut tag = DISPATCH[bytes[pos] as usize];
-        if tag == D_IGNORED {
-            loop {
-                pos += 1;
-                if pos >= len {
-                    self.pos = pos;
-                    return RawToken::from_usize(TokenKind::Eof, pos, pos);
-                }
-                tag = DISPATCH[bytes[pos] as usize];
-                if tag != D_IGNORED {
-                    break;
-                }
-            }
-        }
+        let Some((mut pos, tag)) = skip_ignored(bytes, self.pos) else {
+            self.pos = len;
+            return RawToken::from_usize(TokenKind::Eof, len, len);
+        };
 
         if tag < 13 {
             let count = *token_count;
@@ -629,76 +559,38 @@ impl<'src> Lexer<'src> {
                 pos += 3;
             } else {
                 self.pos = pos;
-                debug_assert_eq!(self.report, diag.wants(), "report out of step with diag");
+                let report = diag.wants();
                 if tag == D_HASH {
-                    match self.skip_comment() {
-                        Ok(()) => {
-                            pos = self.pos;
-                            if pos >= len {
-                                return RawToken::from_usize(TokenKind::Eof, pos, pos);
-                            }
-                            tag = DISPATCH[bytes[pos] as usize];
-                            if tag == D_IGNORED {
-                                loop {
-                                    pos += 1;
-                                    if pos >= len {
-                                        self.pos = pos;
-                                        return RawToken::from_usize(TokenKind::Eof, pos, pos);
-                                    }
-                                    tag = DISPATCH[bytes[pos] as usize];
-                                    if tag != D_IGNORED {
-                                        break;
-                                    }
-                                }
-                            }
-                            if tag < 13 || tag == D_NAME {
-                                self.pos = pos;
-                                return self.next_parser_token(diag, token_count, token_limit);
-                            }
-                            continue;
-                        }
+                    match self.skip_comment(report) {
+                        Ok(()) => pos = self.pos,
                         Err(limit) => {
                             diag.record(limit.err);
-                            self.sync_report(diag);
                             return RawToken::new(TokenKind::Eof, limit.span);
                         }
                     }
-                }
-
-                match self.lex_other(pos, tag) {
-                    Ok((kind, span)) => {
-                        if *token_count >= token_limit {
-                            return self.token_limit_exceeded(diag, token_limit, span);
+                } else {
+                    match self.lex_other(pos, tag, report) {
+                        Ok((kind, span)) => {
+                            if *token_count >= token_limit {
+                                return self.token_limit_exceeded(diag, token_limit, span);
+                            }
+                            *token_count += 1;
+                            return RawToken::new(kind, span);
                         }
-                        *token_count += 1;
-                        return RawToken::new(kind, span);
-                    }
-                    Err(err) => {
-                        diag.record(err);
-                        self.sync_report(diag);
-                        pos = self.pos;
+                        Err(err) => {
+                            diag.record(err);
+                            pos = self.pos;
+                        }
                     }
                 }
             }
 
-            if pos >= len {
-                self.pos = pos;
-                return RawToken::from_usize(TokenKind::Eof, pos, pos);
-            }
-            tag = DISPATCH[bytes[pos] as usize];
-            if tag == D_IGNORED {
-                loop {
-                    pos += 1;
-                    if pos >= len {
-                        self.pos = pos;
-                        return RawToken::from_usize(TokenKind::Eof, pos, pos);
-                    }
-                    tag = DISPATCH[bytes[pos] as usize];
-                    if tag != D_IGNORED {
-                        break;
-                    }
-                }
-            }
+            let Some((next_pos, next_tag)) = skip_ignored(bytes, pos) else {
+                self.pos = len;
+                return RawToken::from_usize(TokenKind::Eof, len, len);
+            };
+            pos = next_pos;
+            tag = next_tag;
             if tag < 13 || tag == D_NAME {
                 self.pos = pos;
                 return self.next_parser_token(diag, token_count, token_limit);
@@ -719,41 +611,32 @@ impl<'src> Lexer<'src> {
     ) -> RawToken {
         self.pos = self.bytes.len();
         let source = self.source;
-        let mut last_line = self.last_err_line;
-        let mut last_line_start = self.last_err_line_start;
-        diag.raise(|| {
-            let (location, line_start) = SourceLocation::from_offset_since(
-                source,
-                span.start_usize(),
-                last_line,
-                last_line_start,
-            );
-            last_line = location.line;
-            last_line_start = line_start;
-            ParseError {
-                kind: ParseErrorKind::TokenLimitExceeded,
-                message: format!("document contains more than {limit} tokens; parsing aborted"),
-                span,
-                location,
-            }
+        let cursor = &mut self.err_cursor;
+        diag.raise(|| ParseError {
+            kind: ParseErrorKind::TokenLimitExceeded,
+            message: format!("document contains more than {limit} tokens; parsing aborted"),
+            span,
+            location: cursor.location(source, span.start_usize()),
         });
-        self.last_err_line = last_line;
-        self.last_err_line_start = last_line_start;
-        self.sync_report(diag);
         RawToken::eof(span.start)
     }
 
     #[inline]
-    fn lex_other(&mut self, pos: usize, tag: u8) -> Result<(TokenKind, Span), LexError> {
+    fn lex_other(
+        &mut self,
+        pos: usize,
+        tag: u8,
+        report: bool,
+    ) -> Result<(TokenKind, Span), LexError> {
         let bytes = self.bytes;
         let len = bytes.len();
         match tag {
-            D_DIGIT | D_MINUS => self.lex_number(pos),
+            D_DIGIT | D_MINUS => self.lex_number(pos, report),
             D_QUOTE => {
                 if pos + 2 < len && bytes[pos + 1] == b'"' && bytes[pos + 2] == b'"' {
-                    self.lex_block_string(pos)
+                    self.lex_block_string(pos, report)
                 } else {
-                    self.lex_string(pos)
+                    self.lex_string(pos, report)
                 }
             }
             D_DOT => {
@@ -761,19 +644,19 @@ impl<'src> Lexer<'src> {
                     self.pos = pos + 3;
                     Ok((TokenKind::Spread, Span::from_usize(pos, self.pos)))
                 } else {
-                    self.lex_dot_error(pos)
+                    self.lex_dot_error(pos, report)
                 }
             }
             D_SQUOTE => {
                 self.pos = pos + 1;
-                self.lex_single_quote_error(pos)
+                self.lex_single_quote_error(pos, report)
             }
-            _ => self.lex_unexpected_char(pos),
+            _ => self.lex_unexpected_char(pos, report),
         }
     }
 
     #[inline(never)]
-    fn skip_comment(&mut self) -> Result<(), CommentLimitError> {
+    fn skip_comment(&mut self, report: bool) -> Result<(), CommentLimitError> {
         let bytes = self.bytes;
         let len = bytes.len();
         let comment_start = self.pos;
@@ -781,7 +664,7 @@ impl<'src> Lexer<'src> {
             let limit = self.max_comments;
             self.pos = len;
             let span = Span::from_usize(comment_start, comment_start + 1);
-            let err = self.error(ParseErrorKind::CommentLimitExceeded, span, || {
+            let err = self.error_if(report, ParseErrorKind::CommentLimitExceeded, span, || {
                 format!("document contains more than {limit} comments; parsing aborted")
             });
             return Err(CommentLimitError { err, span });
@@ -793,24 +676,27 @@ impl<'src> Lexer<'src> {
 
     #[cold]
     #[inline(never)]
-    fn lex_dot_error(&mut self, start: usize) -> Result<(TokenKind, Span), LexError> {
+    fn lex_dot_error(&mut self, start: usize, report: bool) -> Result<(TokenKind, Span), LexError> {
         if self.bytes.get(start..start + 2) == Some(b"..") {
             self.pos = start + 2;
-            Err(self.error(
+            Err(self.error_if(
+                report,
                 ParseErrorKind::UnexpectedCharacter,
                 Span::from_usize(start, self.pos),
                 || "unexpected \"..\", did you mean \"...\"?",
             ))
         } else if self.bytes.get(start + 1).is_some_and(u8::is_ascii_digit) {
             self.pos = start + 1;
-            Err(self.error(
+            Err(self.error_if(
+                report,
                 ParseErrorKind::InvalidNumber,
                 Span::from_usize(start, self.pos),
                 || "invalid number, expected digit before '.'",
             ))
         } else {
             self.pos = start + 1;
-            Err(self.error(
+            Err(self.error_if(
+                report,
                 ParseErrorKind::UnexpectedCharacter,
                 Span::from_usize(start, self.pos),
                 || "unexpected character '.'",
@@ -820,8 +706,13 @@ impl<'src> Lexer<'src> {
 
     #[cold]
     #[inline(never)]
-    fn lex_single_quote_error(&mut self, start: usize) -> Result<(TokenKind, Span), LexError> {
-        Err(self.error(
+    fn lex_single_quote_error(
+        &mut self,
+        start: usize,
+        report: bool,
+    ) -> Result<(TokenKind, Span), LexError> {
+        Err(self.error_if(
+            report,
             ParseErrorKind::UnexpectedCharacter,
             Span::from_usize(start, start + 1),
             || "unexpected single quote character ('), did you mean to use a double quote (\")?",
@@ -830,10 +721,15 @@ impl<'src> Lexer<'src> {
 
     #[cold]
     #[inline(never)]
-    fn lex_unexpected_char(&mut self, start: usize) -> Result<(TokenKind, Span), LexError> {
+    fn lex_unexpected_char(
+        &mut self,
+        start: usize,
+        report: bool,
+    ) -> Result<(TokenKind, Span), LexError> {
         let ch = self.source[start..].chars().next().unwrap_or('\0');
         self.pos = start + ch.len_utf8();
-        Err(self.error(
+        Err(self.error_if(
+            report,
             ParseErrorKind::UnexpectedCharacter,
             Span::from_usize(start, self.pos),
             || format!("unexpected character {}", format_char_for_error(ch)),
@@ -841,7 +737,7 @@ impl<'src> Lexer<'src> {
     }
 
     /// Scan an `IntValue` or `FloatValue` starting at `start`.
-    fn lex_number(&mut self, start: usize) -> Result<(TokenKind, Span), LexError> {
+    fn lex_number(&mut self, start: usize, report: bool) -> Result<(TokenKind, Span), LexError> {
         let bytes = self.bytes;
         let len = bytes.len();
         let mut pos = start;
@@ -853,7 +749,8 @@ impl<'src> Lexer<'src> {
 
         if pos >= len || !bytes[pos].is_ascii_digit() {
             self.pos = pos;
-            return Err(self.error(
+            return Err(self.error_if(
+                report,
                 ParseErrorKind::InvalidNumber,
                 Span::from_usize(pos, (pos + 1).min(len)),
                 || "invalid number, expected digit after '-'",
@@ -868,7 +765,8 @@ impl<'src> Lexer<'src> {
                     pos += 1;
                 }
                 self.pos = pos;
-                return Err(self.error(
+                return Err(self.error_if(
+                    report,
                     ParseErrorKind::InvalidNumber,
                     Span::from_usize(err_pos, pos),
                     || "invalid number, unexpected digit after '0'",
@@ -887,7 +785,8 @@ impl<'src> Lexer<'src> {
             pos += 1;
             if pos >= len || !bytes[pos].is_ascii_digit() {
                 self.pos = pos;
-                return Err(self.error(
+                return Err(self.error_if(
+                    report,
                     ParseErrorKind::InvalidNumber,
                     Span::from_usize(pos, (pos + 1).min(len)),
                     || "invalid number, expected digit after '.'",
@@ -908,7 +807,8 @@ impl<'src> Lexer<'src> {
             }
             if pos >= len || !bytes[pos].is_ascii_digit() {
                 self.pos = pos;
-                return Err(self.error(
+                return Err(self.error_if(
+                    report,
                     ParseErrorKind::InvalidNumber,
                     Span::from_usize(pos, (pos + 1).min(len)),
                     || "invalid number, expected digit in exponent",
@@ -927,7 +827,8 @@ impl<'src> Lexer<'src> {
             let err_start = pos;
             pos += 1;
             self.pos = pos;
-            return Err(self.error(
+            return Err(self.error_if(
+                report,
                 ParseErrorKind::InvalidNumber,
                 Span::from_usize(err_start, pos),
                 || {
@@ -950,7 +851,7 @@ impl<'src> Lexer<'src> {
     /// Scan a single-line string literal `"..."` starting at `start`, validating
     /// escape sequences.
     #[inline]
-    fn lex_string(&mut self, start: usize) -> Result<(TokenKind, Span), LexError> {
+    fn lex_string(&mut self, start: usize, report: bool) -> Result<(TokenKind, Span), LexError> {
         let bytes = self.bytes;
         let len = bytes.len();
         let mut pos = scan_ascii_string_safe(bytes, start + 1); // opening '"'
@@ -965,7 +866,7 @@ impl<'src> Lexer<'src> {
         }
 
         self.pos = pos;
-        self.lex_string_slow(start)
+        self.lex_string_slow(start, report)
     }
 
     /// Finish a single-line string that the fast path could not: one with an
@@ -977,7 +878,11 @@ impl<'src> Lexer<'src> {
     /// the literal reports its first error and later ones are not built.
     #[cold]
     #[inline(never)]
-    fn lex_string_slow(&mut self, start: usize) -> Result<(TokenKind, Span), LexError> {
+    fn lex_string_slow(
+        &mut self,
+        start: usize,
+        report: bool,
+    ) -> Result<(TokenKind, Span), LexError> {
         let bytes = self.bytes;
         let len = bytes.len();
         let mut literal = StringScan::Clean;
@@ -988,7 +893,7 @@ impl<'src> Lexer<'src> {
             let (event, err) = if self.pos >= len {
                 let span = Span::from_usize(self.pos, self.pos);
                 let err = self.error_if(
-                    literal.builds(self.report),
+                    literal.builds(report),
                     ParseErrorKind::UnterminatedString,
                     span,
                     || "unterminated string literal",
@@ -1003,14 +908,14 @@ impl<'src> Lexer<'src> {
                     b'\n' | b'\r' => {
                         let span = Span::from_usize(self.pos, self.pos);
                         let err = self.error_if(
-                            literal.builds(self.report),
+                            literal.builds(report),
                             ParseErrorKind::UnterminatedString,
                             span,
                             || "unterminated string literal",
                         );
                         (ScanEvent::End, err)
                     }
-                    b'\\' => match self.validate_string_escape(literal.builds(self.report)) {
+                    b'\\' => match self.validate_string_escape(literal.builds(report)) {
                         EscapeOutcome::Continue => continue,
                         EscapeOutcome::Error(err) => (ScanEvent::Error, err),
                         EscapeOutcome::Unterminated(err) => (ScanEvent::End, err),
@@ -1095,8 +1000,9 @@ impl<'src> Lexer<'src> {
             let mut value: u32 = 0;
             let mut overflow = false;
 
-            while self.pos < len && bytes[self.pos].is_ascii_hexdigit() {
-                let d = hex_digit(bytes[self.pos]);
+            while self.pos < len
+                && let Some(d) = try_hex_digit(bytes[self.pos])
+            {
                 if value > 0x0010_FFFF {
                     overflow = true;
                 } else {
@@ -1184,12 +1090,11 @@ impl<'src> Lexer<'src> {
         }
         let mut value = 0u32;
         for i in 0..4 {
-            let b = bytes[self.pos + i];
-            if !b.is_ascii_hexdigit() {
+            let Some(d) = try_hex_digit(bytes[self.pos + i]) else {
                 self.pos += i;
                 return None;
-            }
-            value = (value << 4) | hex_digit(b);
+            };
+            value = (value << 4) | d;
         }
         self.pos += 4;
         Some(value)
@@ -1197,7 +1102,11 @@ impl<'src> Lexer<'src> {
 
     /// Scan a block string literal `"""..."""` starting at `start`.
     #[inline(never)]
-    fn lex_block_string(&mut self, start: usize) -> Result<(TokenKind, Span), LexError> {
+    fn lex_block_string(
+        &mut self,
+        start: usize,
+        report: bool,
+    ) -> Result<(TokenKind, Span), LexError> {
         let bytes = self.bytes;
         let len = bytes.len();
         let mut pos = start + 3; // opening `"""`
@@ -1226,14 +1135,19 @@ impl<'src> Lexer<'src> {
         }
 
         self.pos = pos;
-        self.unterminated_block_string(pos)
+        self.unterminated_block_string(pos, report)
     }
 
     #[cold]
     #[inline(never)]
-    fn unterminated_block_string(&mut self, pos: usize) -> Result<(TokenKind, Span), LexError> {
+    fn unterminated_block_string(
+        &mut self,
+        pos: usize,
+        report: bool,
+    ) -> Result<(TokenKind, Span), LexError> {
         let span = Span::from_usize(pos, pos);
-        Err(self.error(
+        Err(self.error_if(
+            report,
             ParseErrorKind::UnterminatedString,
             span,
             || "unterminated block string literal",
@@ -1364,22 +1278,55 @@ fn decode_unicode_escape(
     span: Span,
     source: &str,
 ) -> Result<(char, usize), ParseError> {
+    let invalid =
+        |msg: &'static str| ParseError::new(ParseErrorKind::InvalidEscape, msg, span, source);
     let len = bytes.len();
     let code_point = if i < len && bytes[i] == b'{' {
         i += 1;
+        let digits_start = i;
         let mut val = 0u32;
+        let mut overflow = false;
         while i < len && bytes[i] != b'}' {
-            val = (val << 4) | hex_digit(bytes[i]);
+            let Some(d) = try_hex_digit(bytes[i]) else {
+                return Err(invalid("invalid Unicode escape sequence"));
+            };
+            if val > 0x0010_FFFF {
+                overflow = true;
+            } else {
+                val = (val << 4) | d;
+            }
             i += 1;
+        }
+        if i >= len || bytes[i] != b'}' {
+            return Err(invalid("invalid Unicode escape sequence, expected '}'"));
+        }
+        if i == digits_start || overflow {
+            return Err(invalid("invalid Unicode escape sequence"));
         }
         i += 1; // '}'
         val
     } else {
-        let hi = parse_hex4(&bytes[i..i + 4]);
+        let Some(hi) = bytes.get(i..).and_then(try_parse_hex4) else {
+            return Err(invalid(
+                "invalid Unicode escape sequence, expected 4 hex digits",
+            ));
+        };
         i += 4;
         if (0xD800..=0xDBFF).contains(&hi) {
-            i += 2; // `\u`
-            let lo = parse_hex4(&bytes[i..i + 4]);
+            if bytes.get(i..i + 2) != Some(b"\\u") {
+                return Err(invalid(
+                    "unpaired high surrogate in Unicode escape sequence",
+                ));
+            }
+            i += 2;
+            let Some(lo) = bytes.get(i..).and_then(try_parse_hex4) else {
+                return Err(invalid("invalid low surrogate in Unicode escape sequence"));
+            };
+            if !(0xDC00..=0xDFFF).contains(&lo) {
+                return Err(invalid(
+                    "unpaired high surrogate in Unicode escape sequence",
+                ));
+            }
             i += 4;
             0x10000 + ((hi - 0xD800) << 10) + (lo - 0xDC00)
         } else {
@@ -1387,14 +1334,7 @@ fn decode_unicode_escape(
         }
     };
 
-    let ch = char::from_u32(code_point).ok_or_else(|| {
-        ParseError::new(
-            ParseErrorKind::InvalidEscape,
-            "invalid Unicode scalar value",
-            span,
-            source,
-        )
-    })?;
+    let ch = char::from_u32(code_point).ok_or_else(|| invalid("invalid Unicode scalar value"))?;
     Ok((ch, i))
 }
 
@@ -1815,14 +1755,29 @@ const fn string_scan_transition(phase: ScanPhase, event: ScanEvent) -> ScanStep 
     }
 }
 
-/// Surface an error from a lexer that always reports ([`Lexer::next_token`]
-/// never clears `report`).
+/// Advance `pos` past any ignored bytes (`D_IGNORED`), returning the next
+/// non-ignored offset and its dispatch tag, or `None` if EOF is reached.
+#[inline]
+fn skip_ignored(bytes: &[u8], mut pos: usize) -> Option<(usize, u8)> {
+    let len = bytes.len();
+    while pos < len {
+        let tag = DISPATCH[bytes[pos] as usize];
+        if tag != D_IGNORED {
+            return Some((pos, tag));
+        }
+        pos += 1;
+    }
+    None
+}
+
+/// Surface an error from a call site that passed `report = true`
+/// ([`Lexer::next_token`]).
 #[cold]
 #[inline(never)]
 fn reported(err: LexError) -> ParseError {
     match err {
         Some(err) => *err,
-        None => unreachable!("Lexer::next_token always builds its errors"),
+        None => unreachable!("Lexer::next_token always passes report = true"),
     }
 }
 
@@ -1842,21 +1797,24 @@ const fn is_name_start(b: u8) -> bool {
 }
 
 #[inline]
-const fn hex_digit(b: u8) -> u32 {
+const fn try_hex_digit(b: u8) -> Option<u32> {
     match b {
-        b'0'..=b'9' => (b - b'0') as u32,
-        b'a'..=b'f' => (b - b'a' + 10) as u32,
-        b'A'..=b'F' => (b - b'A' + 10) as u32,
-        _ => 0,
+        b'0'..=b'9' => Some((b - b'0') as u32),
+        b'a'..=b'f' => Some((b - b'a' + 10) as u32),
+        b'A'..=b'F' => Some((b - b'A' + 10) as u32),
+        _ => None,
     }
 }
 
 #[inline]
-fn parse_hex4(bytes: &[u8]) -> u32 {
-    (hex_digit(bytes[0]) << 12)
-        | (hex_digit(bytes[1]) << 8)
-        | (hex_digit(bytes[2]) << 4)
-        | hex_digit(bytes[3])
+fn try_parse_hex4(bytes: &[u8]) -> Option<u32> {
+    let [b0, b1, b2, b3] = *bytes.first_chunk::<4>()?;
+    Some(
+        (try_hex_digit(b0)? << 12)
+            | (try_hex_digit(b1)? << 8)
+            | (try_hex_digit(b2)? << 4)
+            | try_hex_digit(b3)?,
+    )
 }
 
 fn format_char_for_error(ch: char) -> String {
@@ -1976,6 +1934,8 @@ mod tests {
 
     #[test]
     fn incremental_lexical_error_locations_match_from_offset() {
+        use crate::span::SourceLocation;
+
         let src = "a 'b' ..\r\ncafé ? \"\\z\" 01\rline3 ~\n  \"unterminated\n  foo bar";
         let mut lexer = Lexer::new(src);
         let mut err_count = 0usize;
@@ -1994,5 +1954,67 @@ mod tests {
             }
         }
         assert!(err_count >= 6);
+    }
+
+    #[test]
+    fn decode_string_rejects_malformed_unicode_escapes_without_panicking() {
+        let malformed = [
+            r#""\u""#,
+            r#""\u12""#,
+            r#""\u123""#,
+            r#""\u123g""#,
+            r#""\uZZZZ""#,
+            r#""\uD800""#,
+            r#""\uD800abc""#,
+            r#""\uD800\u""#,
+            r#""\uD800\u12""#,
+            r#""\uD800\u0001""#,
+            r#""\uD800\uE000""#,
+            r#""\uD800\uD800""#,
+            r#""\uD800\u123g""#,
+            r#""\uD800\u{DC00}""#,
+            r#""\uDC00""#,
+            r#""\u{""#,
+            r#""\u{}""#,
+            r#""\u{1234""#,
+            r#""\u{12g4}""#,
+            r#""\u{D800}""#,
+            r#""\u{110000}""#,
+            r#""\u{100000000}""#,
+            r#""\u{FFFFFFFFFFFFFFFF}""#,
+            r#""prefix\u{1234""#,
+        ];
+
+        for raw in malformed {
+            let tok = Token {
+                kind: TokenKind::String,
+                span: Span::from_usize(0, raw.len()),
+                text: raw,
+            };
+            let err = tok
+                .decode_string(raw)
+                .expect_err(&format!("expected InvalidEscape for {raw}"));
+            assert_eq!(
+                err.kind,
+                ParseErrorKind::InvalidEscape,
+                "unexpected error kind for {raw}: {err:?}"
+            );
+        }
+
+        // Valid Unicode escapes still decode accurately.
+        for (raw, expected) in [
+            (r#""\u0041""#, "A"),
+            (r#""\uD83D\uDE80""#, "🚀"),
+            (r#""\u{1F680}""#, "🚀"),
+            (r#""\u{0000000041}""#, "A"),
+            (r#""a\uD800\uDC00b""#, "a\u{10000}b"),
+        ] {
+            let tok = Token {
+                kind: TokenKind::String,
+                span: Span::from_usize(0, raw.len()),
+                text: raw,
+            };
+            assert_eq!(tok.decode_string(raw).unwrap(), expected);
+        }
     }
 }

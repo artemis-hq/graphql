@@ -622,7 +622,7 @@ This directory holds TLA+ specifications for the explicit state machines in
   `PendingHasWorker`: `TimerWorkerPlantUncaughtWake.cfg` (a panicking waker
   unwinds the worker) and `TimerWorkerPlantIgnoredSpawnErr.cfg` (a failed spawn
   is discarded). Run them with
-  `npx --yes tla@0.0.11 -deadlock -config <cfg> TimerWorker.tla`.
+  `npx --yes tla@0.0.37 -deadlock -config <cfg> TimerWorker.tla`.
 - [`StreamTimeout.tla`](StreamTimeout.tla) models `IncrementalStream` +
   `StreamCancellation` (`Owned(StreamTimeout)`, `Inherited { cancel, waiter }`,
   and `None`) + `response_stream` (`src/incremental/lifecycle.rs`,
@@ -874,13 +874,12 @@ trace per violation and verifies every `Probe*` invariant is reachable):
 
 ```bash
 for spec in crates/artemis-core/spec/*.tla; do
-  TLA_VERSION=0.0.11 node ~/.claude/skills/fix-implicit-states/scripts/check.mjs "$PWD/$spec"
+  TLA_VERSION=0.0.37 node ~/.claude/skills/fix-implicit-states/scripts/check.mjs "$PWD/$spec"
 done
 ```
 
-(`TLA_VERSION=0.0.11` avoids a `tla@0.0.22` typed-tier JIT crash on specs with
->16 state variables; `WrappedField.tla` also passes under `tla@0.0.21`.)
-Or run any spec directly with `npx --yes tla@0.0.11 -continue <Spec>.tla`.
+(`scripts/tla/package.json` pins `tla@0.0.37` for CI via `npm --prefix scripts/tla run all`.)
+Or run any spec directly with `npx --yes tla@0.0.37 -continue <Spec>.tla`.
 Invariants named `Probe*` are reachability probes and are *supposed* to be
 reported as violated; any other invariant or temporal violation is a bug in the
 code or in the model.

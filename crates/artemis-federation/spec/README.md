@@ -220,19 +220,19 @@ covering the original violations live in `tests/federation/implicit_states.rs`,
 Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by `npx`.
 
 ```bash
-npx --yes tla@0.0.15 -continue crates/artemis-federation/spec/LinkResolution.tla \
+npx --yes tla@0.0.37 -continue crates/artemis-federation/spec/LinkResolution.tla \
   | grep "violated" | sort | uniq -c
 
-npx --yes tla@0.0.15 -continue crates/artemis-federation/spec/Entities.tla \
+npx --yes tla@0.0.37 -continue crates/artemis-federation/spec/Entities.tla \
   | grep "violated" | sort | uniq -c
 
 for m in TraceLifecycle TraceTree TraceEncoder SubgraphBuilder TransformRoots; do
-  npx --yes tla@0.0.15 -continue crates/artemis-federation/spec/$m.tla \
+  npx --yes tla@0.0.37 -continue crates/artemis-federation/spec/$m.tla \
     | grep "violated" | sort | uniq -c
 done
 
 # Expected to report NoStaleRead and LengthsRight (see above).
-npx --yes tla@0.0.15 -continue \
+npx --yes tla@0.0.37 -continue \
   -config crates/artemis-federation/spec/TraceEncoderUnordered.cfg \
   crates/artemis-federation/spec/TraceEncoder.tla | grep "violated" | sort | uniq -c
 ```

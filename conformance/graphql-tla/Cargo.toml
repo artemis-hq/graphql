@@ -18,6 +18,6 @@ artemis-core = { workspace = true }
 artemis-parser = { workspace = true }
 artemis-server = { workspace = true }
 # Oneshot and unbounded channels between the kit's messages and the pending
-# resolvers. Already in the lock file through the transport crates.
-futures-channel = "0.3"
+# resolvers.
+futures-channel = { workspace = true }
 futures-util = { workspace = true }
