@@ -6,8 +6,9 @@
 //!
 //! Building an error allocates (the `Box` and its message), so the
 //! deterministic signal is that allocations do not grow with the number of
-//! dropped errors. Counts are tracked per thread so this test stays
-//! deterministic when run concurrently inside the shared `parser` harness.
+//! dropped errors. This lives in its own integration test binary so the
+//! `#[global_allocator]` wrapper only instruments this test rather than adding
+//! TLS overhead to every other parser test.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -50,7 +51,11 @@ unsafe impl GlobalAlloc for ThreadCountingAllocator {
 
     unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, new_size: usize) -> *mut u8 {
         // SAFETY: Forwarded directly to `System::realloc` with identical arguments.
-        unsafe { System.realloc(ptr, layout, new_size) }
+        let new_ptr = unsafe { System.realloc(ptr, layout, new_size) };
+        if !new_ptr.is_null() {
+            THREAD_ALLOCS.with(|c| c.set(c.get().wrapping_add(1)));
+        }
+        new_ptr
     }
 }
 

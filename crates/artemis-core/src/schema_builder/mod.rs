@@ -1060,6 +1060,7 @@ fn resolve_input_field_default_by_idx(
             },
         )
         .map(Some)
+        .map_err(|e| e.message)
     } else if let Some(raw_val) = &fdef.default_value {
         let path = format!("{type_name}.{field_name}");
         coerce_input_value_with_default_resolver(

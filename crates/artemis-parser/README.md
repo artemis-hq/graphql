@@ -6,7 +6,9 @@ node carries a source span, errors carry line and column, and the parser
 recovers to report several problems at once.
 
 Part of [Artemis](https://github.com/artemis-hq/graphql), a Rust GraphQL
-stack for federation subgraphs. The crate documentation has the API and a
-tested example; the repository's `docs/` directory has the guides.
+stack for federation subgraphs. See the
+[guide index](https://github.com/artemis-hq/graphql/blob/main/docs/README.md)
+and the
+[performance guide](https://github.com/artemis-hq/graphql/blob/main/docs/performance.md).
 
 Artemis is at `0.2.0` (`0.x`): breaking API changes may still occur in minor releases.

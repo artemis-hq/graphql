@@ -4,7 +4,7 @@ TLA+ specifications for the lifecycles inside `artemis-test`'s helpers.
 They are test helpers, so the failure that matters most is a helper that
 passes when the server is wrong; then a helper that hangs; then a
 misleading message. Each model is checked with
-[`tla`](https://www.npmjs.com/package/tla) (`npx --yes tla@0.0.11`), with
+[`tla`](https://www.npmjs.com/package/tla) (`npx --yes tla@0.0.37`), with
 the bounds stated. Historical pre-refactor models are preserved in git
 history; "Bugs found" below names the regression test
 (`tests/suite/implicit_states.rs` unless another module is given) or the
@@ -279,21 +279,21 @@ index.
 From this directory:
 
 ```sh
-npx --yes tla@0.0.11 -continue -deadlock BlockOn.tla | grep violated | sort | uniq -c
-npx --yes tla@0.0.11 -continue -deadlock TestStream.tla | grep violated | sort | uniq -c
-npx --yes tla@0.0.11 -continue -deadlock IncrementalMerge.tla | grep violated | sort | uniq -c
-npx --yes tla@0.0.11 -continue -deadlock WsClient.tla | grep violated | sort | uniq -c
-npx --yes tla@0.0.11 -continue -deadlock SseReader.tla | grep violated | sort | uniq -c
-npx --yes tla@0.0.15 -continue -deadlock SseStream.tla | grep violated | sort | uniq -c
-npx --yes tla@0.0.15 -continue -deadlock WsSocket.tla | grep violated | sort | uniq -c
+npx --yes tla@0.0.37 -continue -deadlock BlockOn.tla | grep violated | sort | uniq -c
+npx --yes tla@0.0.37 -continue -deadlock TestStream.tla | grep violated | sort | uniq -c
+npx --yes tla@0.0.37 -continue -deadlock IncrementalMerge.tla | grep violated | sort | uniq -c
+npx --yes tla@0.0.37 -continue -deadlock WsClient.tla | grep violated | sort | uniq -c
+npx --yes tla@0.0.37 -continue -deadlock SseReader.tla | grep violated | sort | uniq -c
+npx --yes tla@0.0.37 -continue -deadlock SseStream.tla | grep violated | sort | uniq -c
+npx --yes tla@0.0.37 -continue -deadlock WsSocket.tla | grep violated | sort | uniq -c
 # Each plant: the check passes, then its probe is reached.
 for f in WsClientPlant*.cfg; do
-  npx --yes tla@0.0.11 -deadlock -config $f WsClient.tla | grep -E "violated|No error"
+  npx --yes tla@0.0.37 -deadlock -config $f WsClient.tla | grep -E "violated|No error"
   sed s/PlantCaught/ProbePlanted/ $f > /tmp/probe.cfg
-  npx --yes tla@0.0.11 -deadlock -config /tmp/probe.cfg WsClient.tla | grep violated
+  npx --yes tla@0.0.37 -deadlock -config /tmp/probe.cfg WsClient.tla | grep violated
 done
 for f in SseReaderPlant*.cfg; do
-  npx --yes tla@0.0.11 -deadlock -config $f SseReader.tla | grep -E "violated|No error"
+  npx --yes tla@0.0.37 -deadlock -config $f SseReader.tla | grep -E "violated|No error"
 done
 ```
 

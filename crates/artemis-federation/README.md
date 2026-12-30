@@ -6,7 +6,7 @@ directives, `_Any`, `_Service`, `_Entity`, `Query._service` and
 federation-jvm analog.
 
 Part of [Artemis](https://github.com/artemis-hq/graphql), a Rust GraphQL
-stack for federation subgraphs. The crate documentation has the API and a
-tested example; the repository's `docs/` directory has the guides.
+stack for federation subgraphs. See the
+[federation guide](https://github.com/artemis-hq/graphql/blob/main/docs/federation.md).
 
 Artemis is at `0.2.0` (`0.x`): breaking API changes may still occur in minor releases.

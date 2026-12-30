@@ -258,33 +258,33 @@ for the original `Build` violations live in
 Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by `npx`.
 
 ```bash
-npx --yes tla@0.0.11 -continue crates/artemis-server/spec/Build.tla \
+npx --yes tla@0.0.37 -continue crates/artemis-server/spec/Build.tla \
   | grep "is violated" | sort | uniq -c
 
-npx --yes tla@0.0.11 -continue \
+npx --yes tla@0.0.37 -continue \
   -config crates/artemis-server/spec/BuildSubscriptions.cfg \
   crates/artemis-server/spec/Build.tla | grep "is violated" | sort | uniq -c
 
-npx --yes tla@0.0.11 -continue \
+npx --yes tla@0.0.37 -continue \
   -config crates/artemis-server/spec/BuildWireSchema.cfg \
   crates/artemis-server/spec/Build.tla | grep "is violated" | sort | uniq -c
 
-npx --yes tla@0.0.11 -continue crates/artemis-server/spec/RequestScope.tla \
+npx --yes tla@0.0.37 -continue crates/artemis-server/spec/RequestScope.tla \
   | grep "is violated" | sort | uniq -c
 
-npx --yes tla@0.0.22 -continue crates/artemis-server/spec/JoinAllFutures.tla \
+npx --yes tla@0.0.37 -continue crates/artemis-server/spec/JoinAllFutures.tla \
   | grep "violated" | sort | uniq -c
 
-npx --yes tla@0.0.22 -continue crates/artemis-server/spec/CompositeDispatcher.tla \
+npx --yes tla@0.0.37 -continue crates/artemis-server/spec/CompositeDispatcher.tla \
   | grep "violated" | sort | uniq -c
 
-npx --yes tla@0.0.11 -continue crates/artemis-server/spec/Pipeline.tla \
+npx --yes tla@0.0.37 -continue crates/artemis-server/spec/Pipeline.tla \
   | grep "violated" | sort | uniq -c
 
-npx --yes tla@0.0.11 -continue crates/artemis-server/spec/SubscriptionScope.tla \
+npx --yes tla@0.0.37 -continue crates/artemis-server/spec/SubscriptionScope.tla \
   | grep "violated" | sort | uniq -c
 
-npx --yes tla@0.0.36 -continue crates/artemis-server/spec/SdlIndex.tla \
+npx --yes tla@0.0.37 -continue crates/artemis-server/spec/SdlIndex.tla \
   | grep "violated" | sort | uniq -c
 ```
 

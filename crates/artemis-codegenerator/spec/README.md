@@ -131,7 +131,7 @@ Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by
 cd crates/artemis-codegenerator/spec
 for spec in ModelBuild Classification Naming Options Output; do
   echo "== $spec"
-  npx --yes tla@0.0.15 -continue $spec.tla | grep -E "is violated" | sort | uniq -c
+  npx --yes tla@0.0.37 -continue $spec.tla | grep -E "is violated" | sort | uniq -c
 done
 ```
 

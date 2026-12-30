@@ -11,7 +11,7 @@ GraphQL's built-in scalars, so one domain struct can be used across tiers:
 | `Boolean` | `bool` | `bool` | `bool` | `bool` |
 | `Int` | `i32`, `i64`, `u32`, `u64`, `usize` | `i32`, `i64`, `u32`, `u64`, `usize` | `i32` default; `Config::scalar`, `Config::field_type`, `Config::arg_type` for `i32`, `i64`, `u32`, `u64`, `usize` | `i32`, `i64`, `u32`, `u64`, `usize` |
 | `Float` | `f64` | `f64` (outputs also accept the five `Int` types) | `f64` | `f64` |
-| `String` | `String`; `&str` / `Cow<'_, str>` on output (`&str` via `FromValueRef`) | `String`, `&str`, `Cow<'_, str>` | `String` (`&str` on `{Type}Ref<'_>`) | `String`; `&str` on output |
+| `String` | `String`, `Arc<str>` (`Value::SharedStr`); `&str` / `Cow<'_, str>` on output (`&str` via `FromValueRef`) | `String`, `Arc<str>`, `&str`, `Cow<'_, str>` | `String` default; `Config::scalar`, `Config::field_type`, `Config::arg_type` for `Arc<str>` | `String`, `Arc<str>`; `&str` / `Cow<'_, str>` on output |
 | `ID` | `Id`, `String` | `Id`, `String` (outputs also accept the five `Int` types) | `String` default; `Config::scalar("ID", ScalarType::new("artemis_server::Id"))`, `Config::field_type`, `Config::arg_type` for `Id` | `Id` (`String` emits GraphQL `String`) |
 
 ### `ID` and `artemis_server::Id`
@@ -79,8 +79,24 @@ tester
 
 ## Custom scalars
 
-A custom scalar declared in the SDL needs a coercion. Without one, the
-build fails. `scalar` takes two functions. `serialize` turns the value a
+By default (`Requirements::scalars` is `false`), a custom scalar declared in
+the SDL without a registered coercion passes values through unchanged. To
+require a coercion for every declared custom scalar (failing `build` with
+`DiagnosticCode::MissingScalar`), enable `Requirements::scalars`:
+
+```rust
+use artemis_server::{DiagnosticCode, Requirements, Server};
+
+let err = Server::builder()
+    .sdl("scalar Money type Query { amount: Money }")
+    .requirements(Requirements { scalars: true, ..Default::default() })
+    .query("amount", |_| Ok(Option::<i64>::None))
+    .build()
+    .unwrap_err();
+assert!(err.diagnostics.iter().any(|d| d.code == DiagnosticCode::MissingScalar));
+```
+
+`scalar` takes two functions. `serialize` turns the value a
 resolver produced into the wire value. `parse` turns an input (a literal or
 a variable) into the value resolvers receive:
 
@@ -119,9 +135,70 @@ tester
     .assert_error(ExpectedError::message_containing("Money needs two decimals"));
 ```
 
-`scalar_impl` takes an `artemis_core::ScalarCoercer` implementation instead. The
-macros' `Scalar` derive and the codegenerator's `ScalarType::coercion`
-register the same calls.
+`scalar_impl` takes an `artemis_core::ScalarCoercer` implementation instead.
+For shared bootstrap libraries that register common scalars without knowing
+which ones a subgraph declares, `scalar_if_declared` and
+`scalar_impl_if_declared` install a scalar only if the SDL declares
+`scalar <name>` (silently skipping absent names; an explicit `scalar` or
+`scalar_impl` overrides a conditional registration regardless of order).
+
+### `CustomScalar` and `#[derive(Scalar)]`
+
+`#[derive(Scalar)]` (from `artemis-schema-first` or `artemis-code-first`)
+derives value conversions and schema metadata, and generates `register_scalar`
+for `ServerBuilder::register` (or auto-registers the coercer in a code-first
+`Schema`). It supports three coercion and direction options:
+
+- `#[graphql(coercer = MyCoercer)]` (or `#[graphql(serialize = f, parse = g)]`):
+  binds a `ScalarCoercer` (or pair of functions) to a single-field newtype.
+- `#[graphql(custom)]`: delegates conversions and coercion to an
+  `artemis_server::CustomScalar` implementation (`NAME`, `to_value`, optional
+  `into_value_owned`, `from_scalar_value`, `coercer`), allowing any struct —
+  not just single-field newtypes — to be a custom scalar.
+- `#[graphql(output_only)]`: omits `FromValue` and `InputType` so the scalar
+  can only appear in output positions.
+
+The codegenerator's `ScalarType::coercion` registers the same coercer calls.
+
+### JSON scalar
+
+`artemis_server::JsonCoercer` is a built-in `ScalarCoercer` accepting any
+JSON-representable GraphQL value (in variables, outputs, and inline literals)
+and rejecting `Value::Enum`, non-finite floats, and unresolved variables. Pair
+it with `#[derive(Scalar)]` around `artemis_server::Value` with no extra
+features:
+
+```rust
+use artemis_schema_first::Scalar;
+use artemis_server::{JsonCoercer, Server, Value};
+use artemis_test::Tester;
+
+#[derive(Scalar)]
+#[graphql(name = "JSON", coercer = JsonCoercer)]
+struct Json(Value);
+
+let server = Server::builder()
+    .sdl("scalar JSON type Query { echo(input: JSON!): JSON! }")
+    .register(Json::register_scalar)
+    .query("echo", |ctx| ctx.arg::<Json>("input"))
+    .build()
+    .unwrap();
+
+Tester::new(server)
+    .execute_blocking(r#"{ echo(input: { ok: true, n: 3 }) }"#)
+    .assert_data(r#"{"echo":{"ok":true,"n":3}}"#);
+```
+
+To wrap `serde_json::Value` (`struct Json(pub serde_json::Value)`) or convert
+between `artemis_core::Value` and `serde_json::Value`, enable the
+off-by-default `serde-json` feature on `artemis-server` (which enables
+`artemis-core/serde-json`):
+
+```toml
+[dependencies]
+artemis-server = { version = "0.2.0", features = ["serde-json"] }
+artemis-schema-first = "0.2.0"
+```
 
 ## Directives
 
@@ -225,7 +302,7 @@ Tester::new(server)
 ```
 
 A wiring that returns `Err(message)` rejects the site, and the build fails
-with a `DIRECTIVE_WIRING_FAILED` diagnostic. Wirings cover the
+with a `DiagnosticCode::DirectiveWiringFailed` diagnostic. Wirings cover the
 `FIELD_DEFINITION`, `ARGUMENT_DEFINITION`, and `OBJECT` locations only.
 Directives on other locations are kept in the schema (`Schema::type_def(..)`
 and the applied directives on each definition) but nothing is wired for them.

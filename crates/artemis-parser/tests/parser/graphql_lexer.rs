@@ -116,6 +116,17 @@ fn lexer_skips_whitespace_and_comments() {
         (t4.kind, t4.span.start, t4.span.end, t4.text),
         (TokenKind::Name, 3, 6, "foo")
     );
+
+    // Every ignored token kind at once: BOM, spaces, tabs, commas, CRLF, and
+    // comments ended by a lone CR, by LF, and by the end of input.
+    let mixed = "\u{FEFF}  \t , , \r\n # comment 1\r# comment 2\n foo , bar # trailing";
+    let mut lexer = Lexer::new(mixed);
+    let texts: Vec<_> = std::iter::from_fn(|| {
+        let tok = lexer.next_token().expect("valid ignored tokens");
+        (tok.kind != TokenKind::Eof).then_some((tok.kind, tok.text))
+    })
+    .collect();
+    assert_eq!(texts, [(TokenKind::Name, "foo"), (TokenKind::Name, "bar")]);
 }
 
 #[test]
@@ -172,6 +183,11 @@ fn lexer_strings() {
         ("\"\\u{000000000}\"", "\0"),
         ("\"\\u{000000041}!\"", "A!"),
         ("\"\\u{0000010FFFF}\"", "\u{10FFFF}"),
+        // Adjacent escapes of different widths.
+        (
+            "\"var \\u{41}\\u{1F600}\\u{000001F680}\"",
+            "var A\u{1F600}\u{1F680}",
+        ),
         (
             "\"string with unicode surrogate pair escape \\uD83D\\uDE00\"",
             "string with unicode surrogate pair escape \u{1F600}",
@@ -345,6 +361,16 @@ fn lexer_string_errors_and_locations() {
             ParseErrorKind::InvalidEscape,
             SourceLocation::new(1, 6),
         ),
+        (
+            "\"unpaired high \\uD83D\"",
+            ParseErrorKind::InvalidEscape,
+            SourceLocation::new(1, 16),
+        ),
+        (
+            "\"high + non-low \\uD83D\\u0041\"",
+            ParseErrorKind::InvalidEscape,
+            SourceLocation::new(1, 17),
+        ),
     ];
 
     for (src, expected_kind, expected_loc) in cases {
@@ -386,6 +412,19 @@ fn lexer_block_strings_and_line_advancement() {
             "\"\"\"\n\n        spans\n          multiple\n            lines\n\n        \"\"\"",
             "spans\n  multiple\n    lines",
         ),
+        // Spec example: the common indent goes, relative indent and interior
+        // blank lines stay.
+        (
+            "\"\"\"\n    Hello,\n      World!\n\n    Yours,\n      GraphQL.\n  \"\"\"",
+            "Hello,\n  World!\n\nYours,\n  GraphQL.",
+        ),
+        // The first line's indent is kept and is not part of the common indent.
+        (
+            "\"\"\"  first\n    second\n      third\n\"\"\"",
+            "  first\nsecond\n  third",
+        ),
+        // Only whitespace-only lines.
+        ("\"\"\"   \n\t\n  \"\"\"", ""),
     ];
 
     for (src, expected) in cases {
@@ -410,6 +449,9 @@ fn lexer_block_strings_and_line_advancement() {
     let err = lex_err("\"\"\"no end quote");
     assert_eq!(err.kind, ParseErrorKind::UnterminatedString);
     assert_eq!(err.location, SourceLocation::new(1, 16));
+
+    let err = lex_err("\"\"\"escaped end \\\"\"\"");
+    assert_eq!(err.kind, ParseErrorKind::UnterminatedString);
 }
 
 #[test]
@@ -421,6 +463,9 @@ fn lexer_numbers_and_number_errors() {
         ("-4", TokenKind::Int),
         ("9", TokenKind::Int),
         ("0", TokenKind::Int),
+        ("-0", TokenKind::Int),
+        ("0.0", TokenKind::Float),
+        ("-0.0", TokenKind::Float),
         ("-4.123", TokenKind::Float),
         ("0.123", TokenKind::Float),
         ("123e4", TokenKind::Float),
@@ -560,6 +605,36 @@ fn lexer_numbers_and_number_errors() {
             ParseErrorKind::InvalidNumber,
             SourceLocation::new(1, 6),
         ),
+        (
+            "-",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 2),
+        ),
+        (
+            "-01",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 3),
+        ),
+        (
+            "1e+",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 4),
+        ),
+        (
+            "1e-",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 4),
+        ),
+        (
+            "1.2e+",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 6),
+        ),
+        (
+            "1.2e3abc",
+            ParseErrorKind::InvalidNumber,
+            SourceLocation::new(1, 6),
+        ),
     ];
 
     for (src, expected_kind, expected_loc) in errors {
@@ -604,11 +679,26 @@ fn lexer_unknown_chars_dashes_comments_and_is_punctuator() {
     assert_eq!(lex_one("# Comment\r\nAnother").text, "Another");
     assert_eq!(lex_one("# Comment \u{1F600}").kind, TokenKind::Eof);
 
-    // is_punctuator
-    for p in [
-        "!", "$", "&", "(", ")", "...", ":", "=", "@", "[", "]", "{", "|", "}",
+    // All 14 punctuators map to their exact `TokenKind` and report `is_punctuator()`.
+    for (p, expected_kind) in [
+        ("!", TokenKind::Bang),
+        ("$", TokenKind::Dollar),
+        ("&", TokenKind::Amp),
+        ("(", TokenKind::ParenL),
+        (")", TokenKind::ParenR),
+        ("...", TokenKind::Spread),
+        (":", TokenKind::Colon),
+        ("=", TokenKind::Equals),
+        ("@", TokenKind::At),
+        ("[", TokenKind::BracketL),
+        ("]", TokenKind::BracketR),
+        ("{", TokenKind::BraceL),
+        ("|", TokenKind::Pipe),
+        ("}", TokenKind::BraceR),
     ] {
-        assert!(lex_one(p).kind.is_punctuator(), "expected punctuator: {p}");
+        let tok = lex_one(p);
+        assert_eq!(tok.kind, expected_kind, "wrong kind for punctuator: {p}");
+        assert!(tok.kind.is_punctuator(), "expected punctuator: {p}");
     }
     for non_p in ["", "name", "1", "3.14", "\"str\"", "\"\"\"str\"\"\""] {
         assert!(

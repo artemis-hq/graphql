@@ -12,6 +12,10 @@ categories = ["web-programming", "asynchronous"]
 # Benches need the unpublished `artemis-bench` crate; `spec/` holds TLA+ models.
 exclude = ["benches/", "spec/"]
 
+# Document the optional `serde-json` feature.
+[package.metadata.docs.rs]
+all-features = true
+
 [lints]
 workspace = true
 

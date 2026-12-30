@@ -9,15 +9,18 @@ arguments and parents, and the `SimpleObject`, `InputObject`, `Enum`,
 and types against the SDL at compile time.
 
 Part of [Artemis](https://github.com/artemis-hq/graphql), a Rust GraphQL
-stack for federation subgraphs. Artemis is at `0.2.0` (`0.x`): breaking API
-changes may still occur in minor releases.
+stack for federation subgraphs. See the
+[schema-first resolvers guide](https://github.com/artemis-hq/graphql/blob/main/docs/resolvers.md)
+and `examples/subgraph-macros`.
+
+Artemis is at `0.2.0` (`0.x`): breaking API changes may still occur in minor releases.
 
 ## Importing
 
 ```toml
 [dependencies]
-artemis-server = "0.2"
-artemis-schema-first = "0.2"
+artemis-server = "0.2.0"
+artemis-schema-first = "0.2.0"
 ```
 
 ```rust,ignore

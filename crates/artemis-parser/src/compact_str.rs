@@ -52,15 +52,16 @@ impl CompactStr {
     }
 
     /// Internal fast constructor for validated UTF-8 lexer tokens (`Name`, `Int`,
-    /// `Float`, unescaped short strings) that avoids `&str` UTF-8 char-boundary
-    /// checks and length-dependent branching on the inline fast path (`len <= 22`).
+    /// `Float`, unescaped short strings — including arbitrary UTF-8) that avoids
+    /// `&str` UTF-8 char-boundary checks and length-dependent branching on the
+    /// inline fast path (`len <= 22`).
     ///
     /// When at least `INLINE_CAP` bytes remain in `source` from `start`, this
     /// copies a fixed 22-byte window directly into the inline buffer with zero
     /// length branches and zero pre-zeroing; bytes at `len..INLINE_CAP` are never
     /// observed because every accessor slices `&buf[..len]`.
     #[inline]
-    pub(crate) fn from_ascii_source(source: &str, start: usize, end: usize) -> Self {
+    pub(crate) fn from_source_slice(source: &str, start: usize, end: usize) -> Self {
         debug_assert!(
             start <= end && source.is_char_boundary(start) && source.is_char_boundary(end)
         );
@@ -383,14 +384,14 @@ mod tests {
             assert_eq!(cs.as_inline().is_some(), len <= INLINE_CAP);
             assert_eq!(String::from(cs.clone()), s);
 
-            // Exercise `from_ascii_source` both with trailing window and at tail.
+            // Exercise `from_source_slice` both with trailing window and at tail.
             let padded = format!("xx{s}yyyyyyyyyyyyyyyyyyyyyyyy");
-            let from_mid = CompactStr::from_ascii_source(&padded, 2, 2 + len);
+            let from_mid = CompactStr::from_source_slice(&padded, 2, 2 + len);
             assert_eq!(from_mid.as_str(), s.as_str());
             assert_eq!(from_mid.as_bytes(), s.as_bytes());
 
             let tail = format!("xx{s}");
-            let from_tail = CompactStr::from_ascii_source(&tail, 2, 2 + len);
+            let from_tail = CompactStr::from_source_slice(&tail, 2, 2 + len);
             assert_eq!(from_tail.as_str(), s.as_str());
             assert_eq!(from_tail.as_bytes(), s.as_bytes());
         }

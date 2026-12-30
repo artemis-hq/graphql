@@ -6,6 +6,105 @@ the workspace shares one version. The format follows
 
 ## [Unreleased]
 
+### Added
+
+- `artemis-dataloader`, `artemis-server`: per-key partial-failure loaders
+  (`TryBatchLoader`, `TryPositionalBatchLoader`, `TryLoader`, `TryPositional`,
+  `DataLoader::from_try` / `from_try_positional`, `ServerBuilder::loader_try*`,
+  `Ctx::loader_try` / `loader_try_named`, `EntityCtx::loader_try` /
+  `loader_try_named`, with per-key error isolation in `entity_loader`),
+  zero-overhead batch lifecycle observation (`LoaderObserver`, `BatchStartEvent`,
+  `BatchEndEvent`, `LoaderContext::loader_observer`,
+  `ServerBuilder::loader_observer` / `loader_observer_factory`), and per-loader
+  `default_config()` defaults on the loader traits.
+- `artemis-core`, `artemis-server`, `artemis-axum`: per-request document cache
+  status (`document_cache_hit() -> Option<bool>` on `ExecutionInfo`,
+  `ExecuteContext`, and `RequestEndContext`), fluent optional instrumentation
+  hooks (`ServerBuilder::optional_instrumentation`,
+  `optional_outer_instrumentation`), and opt-in single-response JSON
+  serialization timing (`ResponseSerializeMetrics`,
+  `GraphQL::on_response_serialized`, `and_on_response_serialized`) with zero
+  clock overhead when unregistered.
+- `artemis-server`, `artemis-schema-first`, `artemis-code-first`,
+  `artemis-macros-impl`: unified `RequestCtx` trait, `FromRequestCtx`
+  extractor (with `Option<T>` blanket impl, `from_request_ctx_opt`, and
+  `impl_from_request_ctx!` bridge macro for `FromCtx` / `FromEntityCtx`),
+  `EntityCtx::schema`, and two-tier `#[extract]` dispatch across resolvers,
+  streams, subscriptions, and entity resolvers.
+- `artemis-server`: customizable unmapped internal error policy
+  (`ServerBuilder::fallback_error_mapper`, `FallbackErrorMapper`,
+  `UnmappedErrorContext`) and post-mapping error hooks
+  (`ServerBuilder::transform_field_error`, `FieldErrorTransformer`,
+  `ErrorOrigin`) covering field, scalar, entity, subscription, and incremental
+  errors.
+- `artemis-server`, `artemis-schema-first`, `artemis-code-first`: typed
+  `@key` representation extraction (`FromRepresentation`,
+  `RepresentationExt`, `#[derive(Representation)]`, `#[rep]` parameters, and
+  the `entity_typed*` / `entity_batch_typed*` / `entity_loader*_typed`
+  registration methods). (#279)
+- `artemis-core`, `artemis-server`: custom scalar input errors keep their
+  `extensions` through input coercion and validation. (#283)
+
+### Changed
+
+- `artemis-core`, `artemis-server`: refactored `ParseResult` into a
+  three-variant enum (`ParseResult::{Parsed, Validated, Errors}`) with
+  `errors(&self) -> &[GraphQLError]` (normalizing empty `Errors` to a generic
+  `"parse failed"` error), and made `ResolveFuture` an explicit state machine
+  with a terminal `Done` state, `ResolveStep::{Ready, Pending}` / `into_step()`,
+  and `ResolveFuture::{ok, err}` helpers. *(Breaking for callers accessing
+  `ParseResult` struct fields or matching `ResolveFuture` directly.)*
+- `artemis-parser`, `artemis-core`, `artemis-dataloader`, `artemis-federation`,
+  `artemis-server`, `artemis-axum`: runtime optimization pass across the stack,
+  plus smaller detached object-field staging types, outlined cold paths, and
+  gated borrowed-loop cancellation in `artemis-core`.
+
+### Fixed
+
+- `artemis-server`, `artemis-macros-impl`, `artemis-codegenerator`: modeled
+  root operation resolution as explicit TLA+-verified state machines
+  (`spec/SdlIndex.tla`, `spec/SchemaIndex.tla`, `spec/ModelBuild.tla`),
+  enforcing first-wins duplicate root operation bindings, preserving implicit
+  defaults under `extend schema`, ignoring repeated `schema` definitions, and
+  rejecting missing or non-object root types.
+- `artemis-core`: bounded `DocumentCache` `TinyLfuFilter` and shard table
+  sizing against huge-config overflow, and hardened lock-free stats publication
+  and observer unwind handling (`spec/DocumentCacheTable.tla`).
+- `artemis-core`: handled inherited `Cancellation` expiry on incremental
+  streams, clamped nested deadlines, unified non-timed `execute()` inherited
+  cancellation with `TimedExecute`, and made timed incremental commit and
+  cancellation explicit (`spec/TimedExecute.tla`, `spec/StreamTimeout.tla`,
+  `spec/TimedIncrementalCommit.tla`).
+- `artemis-core`: replaced implicit state machines across `CollectListStream`
+  (`spec/CollectListStream.tla`), `StreamBatchHandoff`
+  (`spec/StreamBatchHandoff.tla`), streaming `RequestHooks` handoff
+  (`spec/HookClose.tla`), object field staging and detached ownership
+  (`spec/ObjectFieldStaging.tla`), and dynamic/entity `@cacheControl` hints
+  (`spec/CacheControl.tla`).
+- `artemis-axum`: registered WebSocket shutdown guards before the `101` upgrade
+  (requiring `hyper >= 1.13.1`) and model-checked drain
+  (`spec/ShutdownDrain.tla`); woke and dropped `ConnWake` task wakers outside
+  the mutex (`spec/ConnWake.tla`); enforced mid-chain clamped deadlines and
+  terminal `ContextAsyncFuture::Done` on context hook chains
+  (`spec/ContextHookChain.tla`).
+- `artemis-dataloader`: made `run_with_dispatch` (`spec/RunDriver.tla`),
+  `LoadManyFuture` / `LoadFuture` completion-before-drain
+  (`spec/LoadManyFuture.tla`), and `BatchTable` / `MultiGroupState`
+  (`spec/BatchTable.tla`) explicit and TLA+-verified.
+- `artemis-federation`: deferred entity sync-fallback errors and typed
+  `JoinBatches` output (`spec/Entities.tla`); modeled `SubgraphBuilder` schema
+  sources explicitly; hardened `TraceState` ordering and field-predicate
+  windows (`spec/TraceLifecycle.tla`).
+- `artemis-opentelemetry`, `artemis-codegenerator`, `artemis-macros-impl`:
+  eliminated implicit states in OpenTelemetry `TL_CACHE` /
+  `ParentContextSource` / `SharedSpanGuard` (`spec/SpanLifecycle.tla`),
+  `artemis-codegenerator` `Planner` / `OutputTarget` (`spec/Options.tla`), and
+  proc-macro derive / `#[object]` attribute slots (`spec/Expansion.tla`,
+  `spec/ObjectAttrs.tla`).
+- `artemis-axum`, `artemis-parser`: hardened the WebSocket init-hook and
+  operation state machines and made enum matching exhaustive. (#278)
+- `artemis-federation`: aligned query root binding with `artemis-core`. (#274)
+
 ## [0.2.0] - 2026-12-29
 
 ### Added

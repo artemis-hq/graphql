@@ -11,6 +11,61 @@ use crate::map::OrderedMap;
 use crate::types::{InputValueDef, ScalarType, Schema, TypeDef, TypeRef, is_builtin_scalar};
 use crate::value::Value;
 
+/// Internal coercion error carrying an optional boxed `extensions` map from
+/// custom scalar [`FieldError`]s. Allocates nothing extra on the happy path or
+/// when extensions are empty.
+pub(crate) struct CoerceError {
+    pub(crate) message: String,
+    pub(crate) extensions: Option<Box<OrderedMap<String, Value>>>,
+}
+
+impl CoerceError {
+    #[inline]
+    fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            extensions: None,
+        }
+    }
+
+    #[inline]
+    fn from_field_error(err: FieldError, message: String) -> Self {
+        let extensions = if err.extensions.is_empty() {
+            None
+        } else {
+            Some(Box::new(err.extensions))
+        };
+        Self {
+            message,
+            extensions,
+        }
+    }
+
+    #[inline]
+    fn into_graphql_error(self, message: String) -> GraphQLError {
+        let mut err = GraphQLError::new(message);
+        if let Some(extensions) = self.extensions {
+            err.extensions = *extensions;
+        }
+        err
+    }
+}
+
+impl From<FieldError> for CoerceError {
+    #[inline]
+    fn from(err: FieldError) -> Self {
+        let extensions = if err.extensions.is_empty() {
+            None
+        } else {
+            Some(Box::new(err.extensions))
+        };
+        Self {
+            message: err.message,
+            extensions,
+        }
+    }
+}
+
 /// Coerce raw runtime variable values against an operation's variable definitions
 /// (GraphQL spec Section 6.1.2 `CoerceVariableValues`).
 pub fn coerce_variable_values(
@@ -38,16 +93,18 @@ pub fn coerce_variable_values(
 
         let Some(raw_val) = raw_variables.get_str(var_name) else {
             if let Some(default_ast) = &var_def.default_value {
-                match coerce_ast_value(schema, default_ast, &var_type, &OrderedMap::new()) {
+                match coerce_ast_value_inner(schema, default_ast, &var_type, &OrderedMap::new()) {
                     Ok(val) => {
                         coerced.insert(var_name.to_owned(), val);
                     }
-                    Err(msg) => {
+                    Err(ce) => {
+                        let msg = format!(
+                            "Variable \"${var_name}\" has invalid default value: {}",
+                            ce.message
+                        );
                         errors.push(
-                            GraphQLError::new(format!(
-                                "Variable \"${var_name}\" has invalid default value: {msg}"
-                            ))
-                            .with_span(source, default_ast.span),
+                            ce.into_graphql_error(msg)
+                                .with_span(source, default_ast.span),
                         );
                     }
                 }
@@ -92,13 +149,9 @@ pub fn coerce_variable_values(
                 coerced.insert(var_name.to_owned(), val);
             }
             Err(errs) => {
-                for msg in errs {
-                    errors.push(
-                        GraphQLError::new(format!(
-                            "Variable \"${var_name}\" got invalid value: {msg}"
-                        ))
-                        .with_span(source, var_def.span),
-                    );
+                for ce in errs {
+                    let msg = format!("Variable \"${var_name}\" got invalid value: {}", ce.message);
+                    errors.push(ce.into_graphql_error(msg).with_span(source, var_def.span));
                 }
             }
         }
@@ -182,14 +235,14 @@ pub fn coerce_argument_values(
                     }
                     coerced.push_unique(arg_name.clone(), Value::Null);
                 }
-                _ => match coerce_ast_value(schema, &node.value, &arg_def.ty, variables) {
+                _ => match coerce_ast_value_inner(schema, &node.value, &arg_def.ty, variables) {
                     Ok(val) => {
                         coerced.push_unique(arg_name.clone(), val);
                     }
-                    Err(msg) => {
-                        let mut err = GraphQLError::new(format!(
-                            "Argument \"{arg_name}\" has invalid value: {msg}"
-                        ));
+                    Err(ce) => {
+                        let msg =
+                            format!("Argument \"{arg_name}\" has invalid value: {}", ce.message);
+                        let mut err = ce.into_graphql_error(msg);
                         if let Some(loc) = location(node.value.span) {
                             err = err.with_location(loc);
                         }
@@ -253,6 +306,7 @@ where
     F: FnMut(&str, &str) -> Result<Option<Value>, String>,
 {
     coerce_input_value_inner(schema, value, ty, CoercePath::Root(path), resolve_default)
+        .map_err(|errs| errs.into_iter().map(|e| e.message).collect())
 }
 
 #[allow(clippy::too_many_lines)]
@@ -262,16 +316,16 @@ fn coerce_input_value_inner<F>(
     ty: &TypeRef,
     path: CoercePath<'_>,
     resolve_default: &mut F,
-) -> Result<Value, Vec<String>>
+) -> Result<Value, Vec<CoerceError>>
 where
     F: FnMut(&str, &str) -> Result<Option<Value>, String>,
 {
     match ty {
         TypeRef::NonNull(inner) => {
             if value.is_null() {
-                return Err(vec![format!(
+                return Err(vec![CoerceError::new(format!(
                     "Expected non-nullable type \"{ty}\" not to be null at {path}."
-                )]);
+                ))]);
             }
             coerce_input_value_inner(schema, value, inner, path, resolve_default)
         }
@@ -293,9 +347,9 @@ where
                             if item.is_null() {
                                 if item_non_null {
                                     let item_path = CoercePath::Index(&path, i);
-                                    errors.push(format!(
+                                    errors.push(CoerceError::new(format!(
                                         "Expected non-nullable type \"{inner}\" not to be null at {item_path}."
-                                    ));
+                                    )));
                                 } else {
                                     out.push(Value::Null);
                                 }
@@ -305,7 +359,8 @@ where
                                 Ok(v) => out.push(v),
                                 Err(e) => {
                                     let item_path = CoercePath::Index(&path, i);
-                                    errors.push(format!("{} at {item_path}.", e.message));
+                                    let msg = format!("{} at {item_path}.", e.message);
+                                    errors.push(CoerceError::from_field_error(e, msg));
                                 }
                             }
                         }
@@ -349,41 +404,45 @@ where
                 return Ok(Value::Null);
             }
             let Some(type_def) = schema.type_def(name) else {
-                return Err(vec![format!("Unknown input type \"{name}\" at {path}.")]);
+                return Err(vec![CoerceError::new(format!(
+                    "Unknown input type \"{name}\" at {path}."
+                ))]);
             };
             match type_def {
-                TypeDef::Scalar(scalar) => coerce_scalar_input(scalar, value)
-                    .map_err(|e| vec![format!("{} at {path}.", e.message)]),
+                TypeDef::Scalar(scalar) => coerce_scalar_input(scalar, value).map_err(|e| {
+                    let msg = format!("{} at {path}.", e.message);
+                    vec![CoerceError::from_field_error(e, msg)]
+                }),
                 TypeDef::Enum(enum_ty) => match value.as_str() {
                     Some(s) => {
                         if enum_ty.values.contains_str(s) {
                             Ok(Value::Enum(s.to_owned()))
                         } else {
-                            Err(vec![format!(
+                            Err(vec![CoerceError::new(format!(
                                 "Value \"{s}\" does not exist in \"{}\" enum at {path}.",
                                 enum_ty.name
-                            )])
+                            ))])
                         }
                     }
-                    None => Err(vec![format!(
+                    None => Err(vec![CoerceError::new(format!(
                         "Enum \"{}\" cannot represent non-string value at {path}.",
                         enum_ty.name
-                    )]),
+                    ))]),
                 },
                 TypeDef::InputObject(input_obj) => {
                     let Some(obj) = value.as_object() else {
-                        return Err(vec![format!(
+                        return Err(vec![CoerceError::new(format!(
                             "Expected type \"{}\" to be an object at {path}.",
                             input_obj.name
-                        )]);
+                        ))]);
                     };
                     let mut errors = Vec::new();
                     for (k, _) in obj {
                         if !input_obj.fields.contains_str(k) {
-                            errors.push(format!(
+                            errors.push(CoerceError::new(format!(
                                 "Field \"{k}\" is not defined by type \"{}\" at {path}.",
                                 input_obj.name
-                            ));
+                            )));
                         }
                     }
                     let coerced_map = if input_obj.fields.len() <= crate::map::INDEX_THRESHOLD {
@@ -399,13 +458,13 @@ where
                                     }
                                     Ok(None) => {
                                         if fdef.ty.is_non_null() {
-                                            errors.push(format!(
+                                            errors.push(CoerceError::new(format!(
                                                 "Field \"{fname}\" of required type \"{}\" was not provided at {path}.",
                                                 fdef.ty
-                                            ));
+                                            )));
                                         }
                                     }
-                                    Err(msg) => errors.push(msg),
+                                    Err(msg) => errors.push(CoerceError::new(msg)),
                                 },
                                 Some(val) => {
                                     match coerce_input_value_inner(
@@ -445,13 +504,13 @@ where
                                     }
                                     Ok(None) => {
                                         if fdef.ty.is_non_null() {
-                                            errors.push(format!(
+                                            errors.push(CoerceError::new(format!(
                                                 "Field \"{fname}\" of required type \"{}\" was not provided at {path}.",
                                                 fdef.ty
-                                            ));
+                                            )));
                                         }
                                     }
-                                    Err(msg) => errors.push(msg),
+                                    Err(msg) => errors.push(CoerceError::new(msg)),
                                 },
                                 Some(val) => {
                                     match coerce_input_value_inner(
@@ -473,17 +532,17 @@ where
                     };
                     if input_obj.is_one_of {
                         if obj.len() != 1 {
-                            errors.push(format!(
+                            errors.push(CoerceError::new(format!(
                                 "Exactly one key must be specified for OneOf type \"{}\" at {path}.",
                                 input_obj.name
-                            ));
+                            )));
                         } else if let Some((k, v)) = obj.iter().next()
                             && v.is_null()
                         {
-                            errors.push(format!(
+                            errors.push(CoerceError::new(format!(
                                 "Field \"{k}\" for OneOf type \"{}\" must be non-null at {path}.",
                                 input_obj.name
-                            ));
+                            )));
                         }
                     }
                     if errors.is_empty() {
@@ -494,7 +553,9 @@ where
                         Err(errors)
                     }
                 }
-                _ => Err(vec![format!("Type \"{name}\" is not an input type.")]),
+                _ => Err(vec![CoerceError::new(format!(
+                    "Type \"{name}\" is not an input type."
+                ))]),
             }
         }
     }
@@ -507,6 +568,15 @@ pub fn coerce_ast_value(
     ty: &TypeRef,
     variables: &OrderedMap<String, Value>,
 ) -> Result<Value, String> {
+    coerce_ast_value_inner(schema, node, ty, variables).map_err(|e| e.message)
+}
+
+fn coerce_ast_value_inner(
+    schema: &Schema,
+    node: &ast::Value,
+    ty: &TypeRef,
+    variables: &OrderedMap<String, Value>,
+) -> Result<Value, CoerceError> {
     coerce_ast_value_with_default_resolver(schema, node, ty, variables, &mut |tname, fname| {
         Ok(schema
             .type_def(tname)
@@ -526,7 +596,7 @@ pub(crate) fn coerce_ast_value_with_default_resolver<F>(
     ty: &TypeRef,
     variables: &OrderedMap<String, Value>,
     resolve_default: &mut F,
-) -> Result<Value, String>
+) -> Result<Value, CoerceError>
 where
     F: FnMut(&str, &str) -> Result<Option<Value>, String>,
 {
@@ -535,18 +605,18 @@ where
         return match variables.get(vname) {
             Some(val) => {
                 if val.is_null() && ty.is_non_null() {
-                    Err(format!(
+                    Err(CoerceError::new(format!(
                         "Variable \"${vname}\" of value null cannot be used for non-null type \"{ty}\"."
-                    ))
+                    )))
                 } else {
                     Ok(val.clone())
                 }
             }
             None => {
                 if ty.is_non_null() {
-                    Err(format!(
+                    Err(CoerceError::new(format!(
                         "Variable \"${vname}\" was not provided for non-null type \"{ty}\"."
-                    ))
+                    )))
                 } else {
                     Ok(Value::Null)
                 }
@@ -557,7 +627,9 @@ where
     match ty {
         TypeRef::NonNull(inner) => {
             if matches!(node.kind, ast::ValueKind::Null) {
-                return Err(format!("Expected non-null type \"{ty}\", found null."));
+                return Err(CoerceError::new(format!(
+                    "Expected non-null type \"{ty}\", found null."
+                )));
             }
             coerce_ast_value_with_default_resolver(schema, node, inner, variables, resolve_default)
         }
@@ -572,10 +644,10 @@ where
                         && !variables.contains_key(vn.as_str())
                     {
                         if inner.is_non_null() {
-                            return Err(format!(
+                            return Err(CoerceError::new(format!(
                                 "Variable \"${}\" was not provided for list item of type \"{inner}\".",
                                 vn.as_str()
-                            ));
+                            )));
                         }
                         out.push(Value::Null);
                         continue;
@@ -605,38 +677,44 @@ where
                 return Ok(Value::Null);
             }
             let Some(type_def) = schema.type_def(name) else {
-                return Err(format!("Unknown input type \"{name}\"."));
+                return Err(CoerceError::new(format!("Unknown input type \"{name}\".")));
             };
             match type_def {
                 TypeDef::Scalar(scalar) => {
                     if scalar.coercer.is_none() && !is_builtin_scalar(&scalar.name) {
                         // Untyped custom scalar literals may embed variables (e.g. `{a: $x}`).
                         return value_from_ast_untyped(node, variables).ok_or_else(|| {
-                            format!("Invalid literal for scalar \"{}\"", scalar.name)
+                            CoerceError::new(format!(
+                                "Invalid literal for scalar \"{}\"",
+                                scalar.name
+                            ))
                         });
                     }
-                    coerce_scalar_literal(scalar, node).map_err(|e| e.message)
+                    coerce_scalar_literal(scalar, node).map_err(CoerceError::from)
                 }
                 TypeDef::Enum(enum_ty) => match &node.kind {
                     ast::ValueKind::Enum(ev) => {
                         if enum_ty.values.contains_key(ev.as_str()) {
                             Ok(Value::Enum(ev.as_str().to_owned()))
                         } else {
-                            Err(format!(
+                            Err(CoerceError::new(format!(
                                 "Value \"{}\" does not exist in \"{}\" enum.",
                                 ev.as_str(),
                                 enum_ty.name
-                            ))
+                            )))
                         }
                     }
-                    _ => Err(format!("Expected enum value of type \"{}\".", enum_ty.name)),
+                    _ => Err(CoerceError::new(format!(
+                        "Expected enum value of type \"{}\".",
+                        enum_ty.name
+                    ))),
                 },
                 TypeDef::InputObject(input_obj) => {
                     let ast::ValueKind::Object(ast_fields) = &node.kind else {
-                        return Err(format!(
+                        return Err(CoerceError::new(format!(
                             "Expected input object of type \"{}\".",
                             input_obj.name
-                        ));
+                        )));
                     };
                     let mut provided_count = 0usize;
                     let mut provided_non_null_count = 0usize;
@@ -644,27 +722,29 @@ where
 
                     for f in ast_fields {
                         if !input_obj.fields.contains_key(f.name.as_str()) {
-                            return Err(format!(
+                            return Err(CoerceError::new(format!(
                                 "Field \"{}\" is not defined by type \"{}\".",
                                 f.name.as_str(),
                                 input_obj.name
-                            ));
+                            )));
                         }
                     }
 
                     for (fname, fdef) in &input_obj.fields {
                         let ast_field = ast_fields.iter().find(|f| f.name.as_str() == fname);
                         match ast_field {
-                            None => match resolve_default(&input_obj.name, fname)? {
+                            None => match resolve_default(&input_obj.name, fname)
+                                .map_err(CoerceError::new)?
+                            {
                                 Some(default_val) => {
                                     out.insert(fname.clone(), default_val);
                                 }
                                 None => {
                                     if fdef.ty.is_non_null() {
-                                        return Err(format!(
+                                        return Err(CoerceError::new(format!(
                                             "Field \"{fname}\" of required type \"{}\" was not provided.",
                                             fdef.ty
-                                        ));
+                                        )));
                                     }
                                 }
                             },
@@ -674,16 +754,18 @@ where
                                 if let ast::ValueKind::Variable(vn) = &af.value.kind
                                     && !variables.contains_key(vn.as_str())
                                 {
-                                    match resolve_default(&input_obj.name, fname)? {
+                                    match resolve_default(&input_obj.name, fname)
+                                        .map_err(CoerceError::new)?
+                                    {
                                         Some(default_val) => {
                                             out.insert(fname.clone(), default_val);
                                         }
                                         None => {
                                             if fdef.ty.is_non_null() {
-                                                return Err(format!(
+                                                return Err(CoerceError::new(format!(
                                                     "Field \"{fname}\" of required type \"{}\" was not provided.",
                                                     fdef.ty
-                                                ));
+                                                )));
                                             }
                                         }
                                     }
@@ -707,15 +789,17 @@ where
 
                     if input_obj.is_one_of && (provided_count != 1 || provided_non_null_count != 1)
                     {
-                        return Err(format!(
+                        return Err(CoerceError::new(format!(
                             "OneOf Input Object \"{}\" must specify exactly one non-null field.",
                             input_obj.name
-                        ));
+                        )));
                     }
 
                     Ok(Value::Object(out))
                 }
-                _ => Err(format!("Type \"{name}\" is not an input type.")),
+                _ => Err(CoerceError::new(format!(
+                    "Type \"{name}\" is not an input type."
+                ))),
             }
         }
     }
@@ -1079,5 +1163,327 @@ pub(crate) fn serialize_leaf_value_owned(
             "Type \"{}\" is not a leaf type",
             type_def.name()
         ))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::schema_builder::SchemaBuilder;
+    use crate::types::ScalarCoercer;
+    use crate::validation::validate_with_source;
+
+    struct TaggedScalar;
+
+    impl ScalarCoercer for TaggedScalar {
+        fn serialize(&self, value: &Value) -> Result<Value, FieldError> {
+            Ok(value.clone())
+        }
+
+        fn parse_value(&self, value: &Value) -> Result<Value, FieldError> {
+            match value.as_str() {
+                Some("OK") => Ok(Value::String("OK".to_owned())),
+                Some("EMPTY") => Err(FieldError::new("plain value rejection")),
+                _ => Err(FieldError::new(format!("invalid value: {value}"))
+                    .with_extension("code", Value::from("BAD_SCALAR_VALUE"))
+                    .with_extension("source", Value::from("parse_value"))),
+            }
+        }
+
+        fn parse_literal(&self, literal: &ast::Value) -> Result<Value, FieldError> {
+            match &literal.kind {
+                ast::ValueKind::String(s) if s.value.as_str() == "OK" => {
+                    Ok(Value::String("OK".to_owned()))
+                }
+                ast::ValueKind::String(s) if s.value.as_str() == "EMPTY" => {
+                    Err(FieldError::new("plain literal rejection"))
+                }
+                _ => Err(FieldError::new("invalid literal")
+                    .with_extension("code", Value::from("BAD_SCALAR_LITERAL"))
+                    .with_extension("source", Value::from("parse_literal"))),
+            }
+        }
+    }
+
+    fn tagged_schema() -> Schema {
+        SchemaBuilder::new()
+            .add_sdl(
+                r"
+                scalar Tagged
+                directive @mark(tag: Tagged!) on FIELD | QUERY | FRAGMENT_DEFINITION | VARIABLE_DEFINITION
+                input Inner { s: Tagged! }
+                input Outer { inner: Inner! list: [Tagged!] }
+                input WideInput {
+                    f1: Int f2: Int f3: Int f4: Int f5: Int f6: Int f7: Int f8: Int
+                    f9: Int f10: Int f11: Int f12: Int f13: Int f14: Int f15: Int f16: Int
+                    f17: Tagged!
+                }
+                type Query {
+                    one(x: Tagged!): String
+                    many(xs: [Tagged!]!): String
+                    nested(input: Outer!): String
+                    wide(input: WideInput!): String
+                    num(n: Int!): Int
+                }
+                ",
+            )
+            .scalar_coercer("Tagged", TaggedScalar)
+            .build()
+            .expect("valid schema")
+    }
+
+    fn parse_op(src: &str) -> (ast::Document, ast::OperationDefinition) {
+        let parsed = artemis_parser::parse(src);
+        assert!(parsed.errors.is_empty(), "{:?}", parsed.errors);
+        let op = parsed
+            .document
+            .definitions
+            .iter()
+            .find_map(|d| match d {
+                ast::Definition::Operation(op) => Some(op.clone()),
+                _ => None,
+            })
+            .expect("operation");
+        (parsed.document, op)
+    }
+
+    fn first_field(op: &ast::OperationDefinition) -> &ast::Field {
+        match &op.selection_set.selections[0] {
+            ast::Selection::Field(f) => f,
+            other => panic!("expected field, got {other:?}"),
+        }
+    }
+
+    fn assert_value_ext(err: &GraphQLError) {
+        assert_eq!(
+            err.extensions.get("code"),
+            Some(&Value::from("BAD_SCALAR_VALUE")),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.extensions.get("source"),
+            Some(&Value::from("parse_value")),
+            "{err:?}"
+        );
+    }
+
+    fn assert_literal_ext(err: &GraphQLError) {
+        assert_eq!(
+            err.extensions.get("code"),
+            Some(&Value::from("BAD_SCALAR_LITERAL")),
+            "{err:?}"
+        );
+        assert_eq!(
+            err.extensions.get("source"),
+            Some(&Value::from("parse_literal")),
+            "{err:?}"
+        );
+    }
+
+    #[test]
+    fn variable_coercion_preserves_scalar_extensions_across_scalars_lists_and_input_objects() {
+        let schema = tagged_schema();
+
+        // 1. Direct runtime variable ($x)
+        let src = "query($x: Tagged!) { one(x: $x) }";
+        let (_, op) = parse_op(src);
+        let vars = OrderedMap::from_iter([("x".to_owned(), Value::from("BAD"))]);
+        let errs = coerce_variable_values(&schema, &op, &vars, Some(src)).unwrap_err();
+        assert_eq!(errs.len(), 1);
+        assert!(errs[0].message.contains("invalid value"), "{:?}", errs[0]);
+        assert_eq!(errs[0].locations.len(), 1);
+        assert_value_ext(&errs[0]);
+
+        // 2. List-of-scalars fast path ([Tagged!]!) with mixed valid, failing, null, and empty-ext items
+        let src = "query($xs: [Tagged!]!) { many(xs: $xs) }";
+        let (_, op) = parse_op(src);
+        let vars = OrderedMap::from_iter([(
+            "xs".to_owned(),
+            Value::List(vec![
+                Value::from("OK"),
+                Value::from("BAD1"),
+                Value::Null,
+                Value::from("EMPTY"),
+                Value::from("BAD2"),
+            ]),
+        )]);
+        let errs = coerce_variable_values(&schema, &op, &vars, Some(src)).unwrap_err();
+        assert_eq!(errs.len(), 4, "{errs:?}");
+        assert!(errs[0].message.contains("$xs[1]"), "{:?}", errs[0]);
+        assert_value_ext(&errs[0]);
+        assert!(errs[1].message.contains("$xs[2]"), "{:?}", errs[1]);
+        assert!(errs[1].extensions.is_empty(), "{:?}", errs[1]);
+        assert!(errs[2].message.contains("$xs[3]"), "{:?}", errs[2]);
+        assert!(errs[2].extensions.is_empty(), "{:?}", errs[2]);
+        assert!(errs[3].message.contains("$xs[4]"), "{:?}", errs[3]);
+        assert_value_ext(&errs[3]);
+
+        // 3. Single item coerced into a 1-element list
+        let vars = OrderedMap::from_iter([("xs".to_owned(), Value::from("BAD"))]);
+        let errs = coerce_variable_values(&schema, &op, &vars, Some(src)).unwrap_err();
+        assert_eq!(errs.len(), 1);
+        assert_value_ext(&errs[0]);
+
+        // 4. Nested input objects (small <= INDEX_THRESHOLD)
+        let src = "query($in: Outer!) { nested(input: $in) }";
+        let (_, op) = parse_op(src);
+        let vars = OrderedMap::from_iter([(
+            "in".to_owned(),
+            Value::object([
+                ("inner", Value::object([("s", Value::from("BAD"))])),
+                ("list", Value::List(vec![Value::from("BAD2")])),
+            ]),
+        )]);
+        let errs = coerce_variable_values(&schema, &op, &vars, Some(src)).unwrap_err();
+        assert_eq!(errs.len(), 2, "{errs:?}");
+        assert!(errs[0].message.contains("$in.inner.s"), "{:?}", errs[0]);
+        assert_value_ext(&errs[0]);
+        assert!(errs[1].message.contains("$in.list[0]"), "{:?}", errs[1]);
+        assert_value_ext(&errs[1]);
+
+        // 5. Wide input object (> INDEX_THRESHOLD branch)
+        let src = "query($w: WideInput!) { wide(input: $w) }";
+        let (_, op) = parse_op(src);
+        let vars =
+            OrderedMap::from_iter([("w".to_owned(), Value::object([("f17", Value::from("BAD"))]))]);
+        let errs = coerce_variable_values(&schema, &op, &vars, Some(src)).unwrap_err();
+        assert_eq!(errs.len(), 1, "{errs:?}");
+        assert!(errs[0].message.contains("$w.f17"), "{:?}", errs[0]);
+        assert_value_ext(&errs[0]);
+    }
+
+    #[test]
+    fn literal_validation_and_coercion_preserve_scalar_extensions() {
+        let schema = tagged_schema();
+        let query_ty = schema.query_type();
+        let empty_vars = OrderedMap::new();
+
+        // 1. Inline argument literals (direct, list, nested input object)
+        for (src, field_name) in [
+            (r#"{ one(x: "BAD") }"#, "one"),
+            (r#"{ many(xs: ["OK", "BAD"]) }"#, "many"),
+            (r#"{ nested(input: { inner: { s: "BAD" } }) }"#, "nested"),
+        ] {
+            let (doc, op) = parse_op(src);
+            let validation_errs = validate_with_source(&schema, &doc, Some(src));
+            assert_eq!(validation_errs.len(), 1, "{src}: {validation_errs:?}");
+            assert_eq!(validation_errs[0].message, "invalid literal");
+            assert_eq!(validation_errs[0].locations.len(), 1);
+            assert_literal_ext(&validation_errs[0]);
+
+            let field = first_field(&op);
+            let fdef = query_ty.fields.get(field_name).expect("field");
+            let arg_err = coerce_argument_values(
+                &schema,
+                &fdef.arguments,
+                &field.arguments,
+                &empty_vars,
+                Some(src),
+            )
+            .unwrap_err();
+            assert!(arg_err.message.contains("invalid literal"), "{arg_err:?}");
+            assert_eq!(arg_err.locations.len(), 1);
+            assert_literal_ext(&arg_err);
+        }
+
+        // 2. Directive argument literals across directive locations
+        for src in [
+            r#"{ one(x: "OK") @mark(tag: "BAD") }"#,
+            r#"query @mark(tag: "BAD") { one(x: "OK") }"#,
+            r#"fragment F on Query @mark(tag: "BAD") { one(x: "OK") } query { ...F }"#,
+            r#"query($x: Tagged = "OK" @mark(tag: "BAD")) { one(x: $x) }"#,
+        ] {
+            let (doc, _) = parse_op(src);
+            let val_errs = validate_with_source(&schema, &doc, Some(src));
+            assert_eq!(val_errs.len(), 1, "{src}: {val_errs:?}");
+            assert_literal_ext(&val_errs[0]);
+        }
+
+        // Direct coerce_argument_values on a directive node
+        let src = r#"{ one(x: "OK") @mark(tag: "BAD") }"#;
+        let (_, op) = parse_op(src);
+        let dir = &first_field(&op).directives[0];
+        let dir_def = schema.directive("mark").expect("@mark");
+        let dir_err = coerce_argument_values(
+            &schema,
+            &dir_def.arguments,
+            &dir.arguments,
+            &empty_vars,
+            Some(src),
+        )
+        .unwrap_err();
+        assert!(dir_err.message.contains("invalid literal"), "{dir_err:?}");
+        assert_literal_ext(&dir_err);
+
+        // 3. Variable default values (direct scalar and nested input object)
+        for src in [
+            r#"query($x: Tagged = "BAD") { one(x: $x) }"#,
+            r#"query($in: Outer = { inner: { s: "BAD" } }) { nested(input: $in) }"#,
+        ] {
+            let (doc, op) = parse_op(src);
+            let validation_errs = validate_with_source(&schema, &doc, Some(src));
+            assert_eq!(validation_errs.len(), 1, "{src}: {validation_errs:?}");
+            assert_literal_ext(&validation_errs[0]);
+
+            let coercion_errs =
+                coerce_variable_values(&schema, &op, &empty_vars, Some(src)).unwrap_err();
+            assert_eq!(coercion_errs.len(), 1, "{src}: {coercion_errs:?}");
+            assert!(
+                coercion_errs[0]
+                    .message
+                    .contains("has invalid default value: invalid literal"),
+                "{:?}",
+                coercion_errs[0]
+            );
+            assert_literal_ext(&coercion_errs[0]);
+        }
+    }
+
+    #[test]
+    fn empty_extensions_and_public_coerce_apis_remain_unchanged() {
+        let schema = tagged_schema();
+
+        // Empty-extension custom scalar error produces no `extensions` key on the wire.
+        let src = r#"{ one(x: "EMPTY") }"#;
+        let (doc, op) = parse_op(src);
+        let val_errs = validate_with_source(&schema, &doc, Some(src));
+        assert_eq!(val_errs.len(), 1);
+        assert!(val_errs[0].extensions.is_empty());
+        assert!(
+            !val_errs[0]
+                .to_value()
+                .to_json_string()
+                .contains("extensions")
+        );
+
+        // Standard built-in scalar errors remain extension-free.
+        let bad_int_src = r#"{ num(n: "not-an-int") }"#;
+        let (bad_int_doc, _) = parse_op(bad_int_src);
+        let bad_int_errs = validate_with_source(&schema, &bad_int_doc, Some(bad_int_src));
+        assert_eq!(bad_int_errs.len(), 1);
+        assert!(bad_int_errs[0].extensions.is_empty());
+        assert!(
+            !bad_int_errs[0]
+                .to_value()
+                .to_json_string()
+                .contains("extensions")
+        );
+
+        // Public API signatures remain `Result<Value, Vec<String>>` and `Result<Value, String>`.
+        let input_res: Result<Value, Vec<String>> = coerce_input_value(
+            &schema,
+            &Value::from("BAD"),
+            &TypeRef::named("Tagged"),
+            "$x",
+        );
+        assert_eq!(
+            input_res.unwrap_err(),
+            vec!["invalid value: \"BAD\" at $x.".to_owned()]
+        );
+
+        let lit = &first_field(&op).arguments[0].value;
+        let ast_res: Result<Value, String> =
+            coerce_ast_value(&schema, lit, &TypeRef::named("Tagged"), &OrderedMap::new());
+        assert_eq!(ast_res.unwrap_err(), "plain literal rejection");
     }
 }

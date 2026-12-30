@@ -90,12 +90,13 @@ assert_eq!(*logged.lock().unwrap(), ["db password is hunter2"]);
   (request errors, null in a non-null field, built-in scalar coercion,
   timeouts, `_entities` input or results the federation layer rejects) and `FieldError`s
   returned by `artemis-core`-level resolvers, `ScalarCoercer`s, and directive
-  wirings. For a custom scalar's input errors, only the message reaches the
-  client, not the extensions.
+  wirings.
 - `artemis_server::codes` has the well-known codes (`BAD_USER_INPUT`,
   `NOT_FOUND`, `UNAUTHENTICATED`, `FORBIDDEN`, `INTERNAL_SERVER_ERROR`).
 - Errors in deferred and streamed fields, entity resolvers, subscription
-  events and scalar coercions go through the same policy.
+  events, and closure-based scalar coercions (`ServerBuilder::scalar` /
+  `scalar_if_declared`) go through the same policy; `scalar_impl` coercers
+  bypass it.
 - `server.error_policy().map(...)` maps an error the same way outside a
   resolver, for example in a transport.
 

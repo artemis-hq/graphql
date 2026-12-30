@@ -261,7 +261,7 @@ by `npx`.
 
 ```bash
 for spec in AttrArgs Params ObjectAttrs SchemaIndex SchemaSource MacroSdlCache Expansion InputFields EntityJoin; do
-  npx --yes tla@0.0.15 -continue crates/artemis-macros-impl/spec/$spec.tla \
+  npx --yes tla@0.0.37 -continue crates/artemis-macros-impl/spec/$spec.tla \
     | grep -E "is violated|was violated" | sort | uniq -c
 done
 ```
