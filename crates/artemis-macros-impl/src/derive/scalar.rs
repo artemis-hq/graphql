@@ -44,148 +44,152 @@ enum CoercerEvent {
     Custom(Span),
 }
 
+const ERR_COERCER_SER_PARSE: &str = "`coercer` cannot be combined with `serialize` or `parse`";
+
+fn coercer_err(errors: &mut Errors, span: Span, msg: &str, next: CoercerInput) -> CoercerInput {
+    errors.at(span, msg);
+    next
+}
+
+fn custom_err(errors: &mut Errors, span: Span, what: &str, next: CoercerInput) -> CoercerInput {
+    errors.at(
+        span,
+        format!("{what} (implement `CustomScalar::coercer` instead)"),
+    );
+    next
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+fn transition_coercer_from_custom(event: &CoercerEvent, errors: &mut Errors) -> CoercerInput {
+    match *event {
+        CoercerEvent::Serialize(_, s) => custom_err(
+            errors,
+            s,
+            "`serialize` cannot be combined with `custom`",
+            CoercerInput::Custom,
+        ),
+        CoercerEvent::Parse(_, s) => custom_err(
+            errors,
+            s,
+            "`parse` cannot be combined with `custom`",
+            CoercerInput::Custom,
+        ),
+        CoercerEvent::Coercer(_, s) => custom_err(
+            errors,
+            s,
+            "`coercer` cannot be combined with `custom`",
+            CoercerInput::Custom,
+        ),
+        CoercerEvent::Custom(s) => {
+            coercer_err(errors, s, "`custom` is given twice", CoercerInput::Custom)
+        }
+    }
+}
+
 /// Pure transition function for scalar coercer attributes.
 #[deny(clippy::wildcard_enum_match_arm)]
-#[expect(clippy::too_many_lines)]
 fn transition_coercer(
     state: CoercerInput,
     event: CoercerEvent,
     errors: &mut Errors,
 ) -> CoercerInput {
+    use CoercerEvent as E;
+    use CoercerInput as S;
     match state {
-        CoercerInput::Unset => match event {
-            CoercerEvent::Serialize(expr, span) => CoercerInput::SerializeOnly(expr, span),
-            CoercerEvent::Parse(expr, span) => CoercerInput::ParseOnly(expr, span),
-            CoercerEvent::Coercer(expr, _) => CoercerInput::CoercerImpl(expr),
-            CoercerEvent::Custom(_) => CoercerInput::Custom,
+        S::Unset => match event {
+            E::Serialize(expr, span) => S::SerializeOnly(expr, span),
+            E::Parse(expr, span) => S::ParseOnly(expr, span),
+            E::Coercer(expr, _) => S::CoercerImpl(expr),
+            E::Custom(_) => S::Custom,
         },
-        CoercerInput::SerializeOnly(serialize, ser_span) => match event {
-            CoercerEvent::Serialize(_, span) => {
-                errors.at(span, "`serialize` is given twice");
-                CoercerInput::SerializeOnly(serialize, ser_span)
-            }
-            CoercerEvent::Parse(parse, _) => CoercerInput::SerializeAndParse { serialize, parse },
-            CoercerEvent::Coercer(_, span) => {
-                errors.at(
-                    span,
-                    "`coercer` cannot be combined with `serialize` or `parse`",
-                );
-                CoercerInput::Conflict
-            }
-            CoercerEvent::Custom(span) => {
-                errors.at(
-                    span,
-                    "`custom` cannot be combined with `serialize` (implement `CustomScalar::coercer` instead)",
-                );
-                CoercerInput::Conflict
-            }
+        S::SerializeOnly(ser, ser_span) => match event {
+            E::Serialize(_, s) => coercer_err(
+                errors,
+                s,
+                "`serialize` is given twice",
+                S::SerializeOnly(ser, ser_span),
+            ),
+            E::Parse(parse, _) => S::SerializeAndParse {
+                serialize: ser,
+                parse,
+            },
+            E::Coercer(_, s) => coercer_err(errors, s, ERR_COERCER_SER_PARSE, S::Conflict),
+            E::Custom(s) => custom_err(
+                errors,
+                s,
+                "`custom` cannot be combined with `serialize`",
+                S::Conflict,
+            ),
         },
-        CoercerInput::ParseOnly(parse, parse_span) => match event {
-            CoercerEvent::Serialize(serialize, _) => {
-                CoercerInput::SerializeAndParse { serialize, parse }
-            }
-            CoercerEvent::Parse(_, span) => {
-                errors.at(span, "`parse` is given twice");
-                CoercerInput::ParseOnly(parse, parse_span)
-            }
-            CoercerEvent::Coercer(_, span) => {
-                errors.at(
-                    span,
-                    "`coercer` cannot be combined with `serialize` or `parse`",
-                );
-                CoercerInput::Conflict
-            }
-            CoercerEvent::Custom(span) => {
-                errors.at(
-                    span,
-                    "`custom` cannot be combined with `parse` (implement `CustomScalar::coercer` instead)",
-                );
-                CoercerInput::Conflict
-            }
+        S::ParseOnly(parse, parse_span) => match event {
+            E::Serialize(serialize, _) => S::SerializeAndParse { serialize, parse },
+            E::Parse(_, s) => coercer_err(
+                errors,
+                s,
+                "`parse` is given twice",
+                S::ParseOnly(parse, parse_span),
+            ),
+            E::Coercer(_, s) => coercer_err(errors, s, ERR_COERCER_SER_PARSE, S::Conflict),
+            E::Custom(s) => custom_err(
+                errors,
+                s,
+                "`custom` cannot be combined with `parse`",
+                S::Conflict,
+            ),
         },
-        CoercerInput::SerializeAndParse { serialize, parse } => match event {
-            CoercerEvent::Serialize(_, span) => {
-                errors.at(span, "`serialize` is given twice");
-                CoercerInput::SerializeAndParse { serialize, parse }
-            }
-            CoercerEvent::Parse(_, span) => {
-                errors.at(span, "`parse` is given twice");
-                CoercerInput::SerializeAndParse { serialize, parse }
-            }
-            CoercerEvent::Coercer(_, span) => {
-                errors.at(
-                    span,
-                    "`coercer` cannot be combined with `serialize` or `parse`",
-                );
-                CoercerInput::Conflict
-            }
-            CoercerEvent::Custom(span) => {
-                errors.at(
-                    span,
-                    "`custom` cannot be combined with `serialize` or `parse` (implement `CustomScalar::coercer` instead)",
-                );
-                CoercerInput::Conflict
-            }
+        S::SerializeAndParse { serialize, parse } => match event {
+            E::Serialize(_, s) => coercer_err(
+                errors,
+                s,
+                "`serialize` is given twice",
+                S::SerializeAndParse { serialize, parse },
+            ),
+            E::Parse(_, s) => coercer_err(
+                errors,
+                s,
+                "`parse` is given twice",
+                S::SerializeAndParse { serialize, parse },
+            ),
+            E::Coercer(_, s) => coercer_err(errors, s, ERR_COERCER_SER_PARSE, S::Conflict),
+            E::Custom(s) => custom_err(
+                errors,
+                s,
+                "`custom` cannot be combined with `serialize` or `parse`",
+                S::Conflict,
+            ),
         },
-        CoercerInput::CoercerImpl(coercer) => match event {
-            CoercerEvent::Serialize(_, span) => {
-                errors.at(span, "`serialize` cannot be combined with `coercer`");
-                CoercerInput::Conflict
+        S::CoercerImpl(c) => match event {
+            E::Serialize(_, s) => coercer_err(
+                errors,
+                s,
+                "`serialize` cannot be combined with `coercer`",
+                S::Conflict,
+            ),
+            E::Parse(_, s) => coercer_err(
+                errors,
+                s,
+                "`parse` cannot be combined with `coercer`",
+                S::Conflict,
+            ),
+            E::Coercer(_, s) => {
+                coercer_err(errors, s, "`coercer` is given twice", S::CoercerImpl(c))
             }
-            CoercerEvent::Parse(_, span) => {
-                errors.at(span, "`parse` cannot be combined with `coercer`");
-                CoercerInput::Conflict
-            }
-            CoercerEvent::Coercer(_, span) => {
-                errors.at(span, "`coercer` is given twice");
-                CoercerInput::CoercerImpl(coercer)
-            }
-            CoercerEvent::Custom(span) => {
-                errors.at(
-                    span,
-                    "`custom` cannot be combined with `coercer` (implement `CustomScalar::coercer` instead)",
-                );
-                CoercerInput::Conflict
-            }
+            E::Custom(s) => custom_err(
+                errors,
+                s,
+                "`custom` cannot be combined with `coercer`",
+                S::Conflict,
+            ),
         },
-        CoercerInput::Custom => match event {
-            CoercerEvent::Serialize(_, span) => {
-                errors.at(
-                    span,
-                    "`serialize` cannot be combined with `custom` (implement `CustomScalar::coercer` instead)",
-                );
-                CoercerInput::Custom
-            }
-            CoercerEvent::Parse(_, span) => {
-                errors.at(
-                    span,
-                    "`parse` cannot be combined with `custom` (implement `CustomScalar::coercer` instead)",
-                );
-                CoercerInput::Custom
-            }
-            CoercerEvent::Coercer(_, span) => {
-                errors.at(
-                    span,
-                    "`coercer` cannot be combined with `custom` (implement `CustomScalar::coercer` instead)",
-                );
-                CoercerInput::Custom
-            }
-            CoercerEvent::Custom(span) => {
-                errors.at(span, "`custom` is given twice");
-                CoercerInput::Custom
-            }
-        },
-        CoercerInput::Conflict => match event {
-            CoercerEvent::Serialize(_, _)
-            | CoercerEvent::Parse(_, _)
-            | CoercerEvent::Coercer(_, _) => CoercerInput::Conflict,
-            CoercerEvent::Custom(span) => {
-                errors.at(
-                    span,
-                    "`custom` cannot be combined with `coercer`, `serialize`, or `parse` (implement `CustomScalar::coercer` instead)",
-                );
-                CoercerInput::Conflict
-            }
+        S::Custom => transition_coercer_from_custom(&event, errors),
+        S::Conflict => match event {
+            E::Serialize(_, _) | E::Parse(_, _) | E::Coercer(_, _) => S::Conflict,
+            E::Custom(s) => custom_err(
+                errors,
+                s,
+                "`custom` cannot be combined with `coercer`, `serialize`, or `parse`",
+                S::Conflict,
+            ),
         },
     }
 }
@@ -465,21 +469,32 @@ fn finalize_value_conv<'a>(
 }
 
 // ---------------------------------------------------------------------------
-// Scalar derive entry point
+// Attribute parsing
 // ---------------------------------------------------------------------------
 
-/// `#[derive(Scalar)]`.
-#[expect(clippy::too_many_lines)]
-pub(crate) fn scalar(item: TokenStream) -> TokenStream {
-    const FALLBACK_TRAITS: &[Trait] = &[
-        Trait::FromValue,
-        Trait::IntoValue,
-        Trait::AsFieldValue,
-        Trait::TakeFieldValue,
-        Trait::GraphQLType,
-        Trait::InputType,
-        Trait::OutputType,
-    ];
+struct ScalarAttrs {
+    name_override: Option<(String, Span)>,
+    schema_source: SchemaAttrState,
+    crate_override: Option<Type>,
+    output_only: bool,
+    coercer_input: CoercerInput,
+    value_conv_input: ValueConvInput,
+    directives: Directives,
+}
+
+impl ScalarAttrs {
+    fn on_coercer(&mut self, event: CoercerEvent, errors: &mut Errors) {
+        let prev = std::mem::replace(&mut self.coercer_input, CoercerInput::Unset);
+        self.coercer_input = transition_coercer(prev, event, errors);
+    }
+
+    fn on_value_conv(&mut self, event: ValueConvEvent, errors: &mut Errors) {
+        let prev = std::mem::replace(&mut self.value_conv_input, ValueConvInput::DefaultNewtype);
+        self.value_conv_input = transition_value_conv(prev, event, errors);
+    }
+}
+
+fn parse_scalar_attrs(attrs: &[syn::Attribute], errors: &mut Errors) -> ScalarAttrs {
     const CONTAINER_ALLOWED: &[&str] = &[
         "name",
         "schema",
@@ -497,6 +512,112 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
         "directive",
     ];
 
+    let mut out = ScalarAttrs {
+        name_override: None,
+        schema_source: SchemaAttrState::Unset,
+        crate_override: None,
+        output_only: false,
+        coercer_input: CoercerInput::Unset,
+        value_conv_input: ValueConvInput::DefaultNewtype,
+        directives: Directives::default(),
+    };
+
+    for_each_graphql_attr(attrs, errors, |meta, errors| {
+        let span = meta.path.span();
+        if meta.path.is_ident("name") {
+            let s: LitStr = meta.value()?.parse()?;
+            if !check_dup(out.name_override.is_some(), span, "name", errors) {
+                out.name_override = Some((s.value(), s.span()));
+            }
+        } else if meta.path.is_ident("schema") {
+            parse_schema_attr_into(&mut out.schema_source, meta, errors);
+        } else if meta.path.is_ident("crate") {
+            let ty: Type = meta.value()?.parse()?;
+            if !check_dup(out.crate_override.is_some(), span, "crate", errors) {
+                out.crate_override = Some(ty);
+            }
+        } else if meta.path.is_ident("serialize") {
+            let expr: Expr = meta.value()?.parse()?;
+            out.on_coercer(CoercerEvent::Serialize(Box::new(expr), span), errors);
+        } else if meta.path.is_ident("parse") {
+            let expr: Expr = meta.value()?.parse()?;
+            out.on_coercer(CoercerEvent::Parse(Box::new(expr), span), errors);
+        } else if meta.path.is_ident("coercer") {
+            let expr: Expr = meta.value()?.parse()?;
+            out.on_coercer(CoercerEvent::Coercer(Box::new(expr), span), errors);
+        } else if meta.path.is_ident("output_only") {
+            if !check_dup(out.output_only, span, "output_only", errors) {
+                out.output_only = true;
+            }
+        } else if meta.path.is_ident("custom") {
+            out.on_coercer(CoercerEvent::Custom(span), errors);
+            out.on_value_conv(ValueConvEvent::Custom(span), errors);
+        } else if meta.path.is_ident("to_value") {
+            let expr: Expr = meta.value()?.parse()?;
+            out.on_value_conv(ValueConvEvent::ToValue(Box::new(expr), span), errors);
+        } else if meta.path.is_ident("from_value") {
+            let expr: Expr = meta.value()?.parse()?;
+            out.on_value_conv(ValueConvEvent::FromValue(Box::new(expr), span), errors);
+        } else if out
+            .directives
+            .try_parse_meta_masked(meta, DirectiveMask::SCALAR)?
+        {
+            // handled
+        } else {
+            report_unknown_attr(meta, "#[graphql] on a scalar", CONTAINER_ALLOWED, errors);
+        }
+        Ok(())
+    });
+
+    out
+}
+
+fn check_scalar_sdl(
+    schema_source: SchemaAttrState,
+    type_name: &str,
+    name_span: Span,
+    name_is_known: bool,
+    errors: &mut Errors,
+) -> crate::sdl::Loaded {
+    let is_builtin = name_is_known && crate::sdl::SchemaIndex::is_builtin_scalar(type_name);
+    if is_builtin {
+        errors.at(
+            name_span,
+            format!("`{type_name}` is a built-in scalar; its coercion cannot be replaced"),
+        );
+    }
+    let loaded = load_schema_source(schema_source, name_span, errors);
+    if !is_builtin && let Some(schema) = &loaded.schema {
+        if name_is_known {
+            sdl_type(schema, type_name, name_span, Kind::Scalar, "Scalar", errors);
+        } else {
+            errors.at(
+                name_span,
+                "a `#[graphql(custom)]` scalar checked against an SDL schema needs \
+                 `#[graphql(name = \"...\")]` (matching `CustomScalar::NAME`): the derive \
+                 cannot read the trait constant",
+            );
+        }
+    }
+    loaded
+}
+
+// ---------------------------------------------------------------------------
+// Scalar derive entry point
+// ---------------------------------------------------------------------------
+
+/// `#[derive(Scalar)]`.
+pub(crate) fn scalar(item: TokenStream) -> TokenStream {
+    const FALLBACK_TRAITS: &[Trait] = &[
+        Trait::FromValue,
+        Trait::IntoValue,
+        Trait::AsFieldValue,
+        Trait::TakeFieldValue,
+        Trait::GraphQLType,
+        Trait::InputType,
+        Trait::OutputType,
+    ];
+
     let mut errors = Errors::default();
     let s: ItemStruct = match syn::parse2::<Item>(item) {
         Ok(Item::Struct(s)) => s,
@@ -511,175 +632,72 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
     };
     reject_generics(&s.generics, "Scalar", &mut errors);
 
-    let mut name_override: Option<(String, Span)> = None;
-    let mut schema_source: SchemaAttrState = SchemaAttrState::Unset;
-    let mut crate_override: Option<Type> = None;
-    let mut output_only = false;
-    let mut coercer_input = CoercerInput::Unset;
-    let mut value_conv_input = ValueConvInput::DefaultNewtype;
-    let mut directives = Directives::default();
-
-    for_each_graphql_attr(&s.attrs, &mut errors, |meta, errors| {
-        if meta.path.is_ident("name") {
-            let s: LitStr = meta.value()?.parse()?;
-            if !check_dup(name_override.is_some(), meta.path.span(), "name", errors) {
-                name_override = Some((s.value(), s.span()));
-            }
-        } else if meta.path.is_ident("schema") {
-            parse_schema_attr_into(&mut schema_source, meta, errors);
-        } else if meta.path.is_ident("crate") {
-            let ty: Type = meta.value()?.parse()?;
-            if !check_dup(crate_override.is_some(), meta.path.span(), "crate", errors) {
-                crate_override = Some(ty);
-            }
-        } else if meta.path.is_ident("serialize") {
-            let expr: Expr = meta.value()?.parse()?;
-            let span = meta.path.span();
-            let prev = std::mem::replace(&mut coercer_input, CoercerInput::Unset);
-            coercer_input =
-                transition_coercer(prev, CoercerEvent::Serialize(Box::new(expr), span), errors);
-        } else if meta.path.is_ident("parse") {
-            let expr: Expr = meta.value()?.parse()?;
-            let span = meta.path.span();
-            let prev = std::mem::replace(&mut coercer_input, CoercerInput::Unset);
-            coercer_input =
-                transition_coercer(prev, CoercerEvent::Parse(Box::new(expr), span), errors);
-        } else if meta.path.is_ident("coercer") {
-            let expr: Expr = meta.value()?.parse()?;
-            let span = meta.path.span();
-            let prev = std::mem::replace(&mut coercer_input, CoercerInput::Unset);
-            coercer_input =
-                transition_coercer(prev, CoercerEvent::Coercer(Box::new(expr), span), errors);
-        } else if meta.path.is_ident("output_only") {
-            if !check_dup(output_only, meta.path.span(), "output_only", errors) {
-                output_only = true;
-            }
-        } else if meta.path.is_ident("custom") {
-            let span = meta.path.span();
-            let prev_c = std::mem::replace(&mut coercer_input, CoercerInput::Unset);
-            coercer_input = transition_coercer(prev_c, CoercerEvent::Custom(span), errors);
-            let prev_v = std::mem::replace(&mut value_conv_input, ValueConvInput::DefaultNewtype);
-            value_conv_input = transition_value_conv(prev_v, ValueConvEvent::Custom(span), errors);
-        } else if meta.path.is_ident("to_value") {
-            let expr: Expr = meta.value()?.parse()?;
-            let span = meta.path.span();
-            let prev = std::mem::replace(&mut value_conv_input, ValueConvInput::DefaultNewtype);
-            value_conv_input =
-                transition_value_conv(prev, ValueConvEvent::ToValue(Box::new(expr), span), errors);
-        } else if meta.path.is_ident("from_value") {
-            let expr: Expr = meta.value()?.parse()?;
-            let span = meta.path.span();
-            let prev = std::mem::replace(&mut value_conv_input, ValueConvInput::DefaultNewtype);
-            value_conv_input = transition_value_conv(
-                prev,
-                ValueConvEvent::FromValue(Box::new(expr), span),
-                errors,
-            );
-        } else if directives.try_parse_meta_masked(meta, DirectiveMask::SCALAR)? {
-            // handled
-        } else {
-            report_unknown_attr(meta, "#[graphql] on a scalar", CONTAINER_ALLOWED, errors);
-        }
-        Ok(())
-    });
-
-    let krate = crate_override
+    let parsed = parse_scalar_attrs(&s.attrs, &mut errors);
+    let krate = parsed
+        .crate_override
         .as_ref()
         .map_or(CratePath::Default, CratePath::Custom);
-    let is_custom = matches!(value_conv_input, ValueConvInput::Custom);
-    let attr_name_override = name_override.as_ref().map(|(n, _)| n.clone());
-    let (type_name, name_span) =
-        name_override.unwrap_or_else(|| (ident_name(&s.ident), s.ident.span()));
+    let is_custom = matches!(parsed.value_conv_input, ValueConvInput::Custom);
+    let attr_name_override = parsed.name_override.as_ref().map(|(n, _)| n.clone());
+    let (type_name, name_span) = parsed
+        .name_override
+        .unwrap_or_else(|| (ident_name(&s.ident), s.ident.span()));
     let container_desc = extract_doc_comment(&s.attrs);
 
     let value_conv = finalize_value_conv(
-        value_conv_input,
-        output_only,
+        parsed.value_conv_input,
+        parsed.output_only,
         &s.fields,
         &s.ident,
         &mut errors,
     );
-    let coercer_outcome = finalize_coercer(coercer_input, &mut errors);
+    let coercer_outcome = finalize_coercer(parsed.coercer_input, &mut errors);
 
-    // For `#[graphql(custom)]` without an explicit `name = "..."`, the scalar's
-    // GraphQL name comes from `<Self as CustomScalar>::NAME` and is checked via
-    // a compile-time `const` assertion.
     let name_is_known = !is_custom || attr_name_override.is_some();
-    let is_builtin = name_is_known && crate::sdl::SchemaIndex::is_builtin_scalar(&type_name);
-    if is_builtin {
-        errors.at(
-            name_span,
-            format!("`{type_name}` is a built-in scalar; its coercion cannot be replaced"),
-        );
-    }
-
-    let loaded = load_schema_source(schema_source, name_span, &mut errors);
-    if !is_builtin && let Some(schema) = &loaded.schema {
-        if name_is_known {
-            sdl_type(
-                schema,
-                &type_name,
-                name_span,
-                Kind::Scalar,
-                "Scalar",
-                &mut errors,
-            );
-        } else {
-            // The derive cannot read `CustomScalar::NAME`, so checking the Rust
-            // identifier against the SDL would report the wrong type.
-            errors.at(
-                name_span,
-                "a `#[graphql(custom)]` scalar checked against an SDL schema needs \
-                 `#[graphql(name = \"...\")]` (matching `CustomScalar::NAME`): the derive \
-                 cannot read the trait constant",
-            );
-        }
-    }
+    let loaded = check_scalar_sdl(
+        parsed.schema_source,
+        &type_name,
+        name_span,
+        name_is_known,
+        &mut errors,
+    );
 
     let emit_register_fallback = coercer_outcome.fallback_has_register_scalar();
     let error_fallback = |errors: &Errors| {
         finish_errors(
             errors,
-            scalar_fallback(krate, &s, emit_register_fallback, output_only),
+            scalar_fallback(krate, &s, emit_register_fallback, parsed.output_only),
         )
     };
     if !errors.is_empty() {
         return error_fallback(&errors);
     }
-    // `None` / `Invalid` are only produced after reporting an error, so this
-    // `else` is unreachable in practice; it still recovers with the fallback.
     let (Some(value_conv), CoercerOutcome::Resolved(coercer)) = (value_conv, coercer_outcome)
     else {
         return error_fallback(&errors);
     };
 
     let ident = &s.ident;
-    let vis = &s.vis;
     let meta = MetaPath::ServerSchema(krate);
-    let container_desc_call = lazy(|out| emit_opt_desc(container_desc.as_deref(), out));
-    let container_dir_calls = lazy(|out| directives.emit_calls(meta, out));
     let tracking = lazy(|out| loaded.emit_tracking(out));
-
-    let value_impls = emit_value_impls(ident, krate, &value_conv, output_only);
-    let graphql_type_impl = emit_graphql_type_impl(
+    let value_impls = emit_value_impls(ident, krate, &value_conv, parsed.output_only);
+    let graphql_type_impl = emit_graphql_type_impl(&ScalarEmitCtx {
         ident,
         krate,
         meta,
-        &type_name,
-        attr_name_override.as_deref(),
-        &coercer,
-        &container_desc_call,
-        &container_dir_calls,
-    );
-    let register = emit_register_scalar(ident, vis, krate, &type_name, &coercer);
-    let input_type_impl = if output_only {
-        TokenStream::new()
-    } else {
+        type_name: &type_name,
+        attr_name_override: attr_name_override.as_deref(),
+        coercer: &coercer,
+        container_desc: container_desc.as_deref(),
+        directives: &parsed.directives,
+    });
+    let register = emit_register_scalar(ident, &s.vis, krate, &type_name, &coercer);
+    let input_type_impl = (!parsed.output_only).then(|| {
         quote! {
             #[automatically_derived]
             impl #meta::InputType for #ident {}
         }
-    };
+    });
 
     quote! {
         #value_impls
@@ -692,184 +710,169 @@ pub(crate) fn scalar(item: TokenStream) -> TokenStream {
     }
 }
 
-#[expect(clippy::too_many_lines)]
+struct ValueBodies {
+    from: Option<TokenStream>,
+    into: TokenStream,
+    as_field: TokenStream,
+    take_field: TokenStream,
+}
+
+fn newtype_value_bodies(
+    krate: CratePath<'_>,
+    inner_ty: &Type,
+    field_name: Option<&Ident>,
+    output_only: bool,
+) -> ValueBodies {
+    let access = lazy(|out| match field_name {
+        None => out.append(Literal::usize_unsuffixed(0)),
+        Some(id) => id.to_tokens(out),
+    });
+    let wrap = lazy(|out| {
+        let cs = Span::call_site();
+        match field_name {
+            None => emit::ident(out, "Self", cs),
+            Some(id) => {
+                emit::punct(out, '|', Spacing::Alone, cs);
+                emit::ident(out, "__artemis_inner", cs);
+                emit::punct(out, '|', Spacing::Alone, cs);
+                emit::ident(out, "Self", cs);
+                emit::group(out, Delimiter::Brace, cs, |g| {
+                    id.to_tokens(g);
+                    emit::punct(g, ':', Spacing::Alone, cs);
+                    emit::ident(g, "__artemis_inner", cs);
+                });
+            }
+        }
+    });
+    let from = (!output_only).then(|| {
+        quote! {
+            #[inline]
+            fn from_value(__artemis_value: &#krate::Value) -> ::core::result::Result<Self, #krate::Error> {
+                <#inner_ty as #krate::FromValue>::from_value(__artemis_value).map(#wrap)
+            }
+
+            #[inline]
+            fn absent() -> ::core::option::Option<Self> {
+                <#inner_ty as #krate::FromValue>::absent().map(#wrap)
+            }
+        }
+    });
+    ValueBodies {
+        from,
+        into: quote!(<#inner_ty as #krate::IntoValue>::into_value(self.#access)),
+        as_field: quote! {
+            use #krate::__private::{FieldTier1 as _, FieldTier2 as _};
+            #krate::__private::Field1::new(&self.#access).__artemis_field()
+        },
+        take_field: quote! {
+            use #krate::__private::{TakeTier1 as _, TakeTier2 as _, TakeTier3 as _};
+            #krate::__private::Take1::new(&mut self.#access).__artemis_take()
+        },
+    }
+}
+
 fn emit_value_impls(
     ident: &Ident,
     krate: CratePath<'_>,
     value_conv: &ResolvedValueConv<'_>,
     output_only: bool,
 ) -> TokenStream {
-    match value_conv {
+    let bodies = match value_conv {
         ResolvedValueConv::Newtype {
             inner_ty,
             field_name,
-        } => {
-            let access = lazy(|out| match field_name {
-                None => out.append(Literal::usize_unsuffixed(0)),
-                Some(id) => id.to_tokens(out),
-            });
-            let wrap = lazy(|out| {
-                let cs = Span::call_site();
-                match field_name {
-                    None => emit::ident(out, "Self", cs),
-                    Some(id) => {
-                        emit::punct(out, '|', Spacing::Alone, cs);
-                        emit::ident(out, "__artemis_inner", cs);
-                        emit::punct(out, '|', Spacing::Alone, cs);
-                        emit::ident(out, "Self", cs);
-                        emit::group(out, Delimiter::Brace, cs, |g| {
-                            id.to_tokens(g);
-                            emit::punct(g, ':', Spacing::Alone, cs);
-                            emit::ident(g, "__artemis_inner", cs);
-                        });
-                    }
-                }
-            });
-            let from_impl = if output_only {
-                TokenStream::new()
-            } else {
-                quote! {
-                    #[automatically_derived]
-                    impl #krate::FromValue for #ident {
-                        #[inline]
-                        fn from_value(__artemis_value: &#krate::Value) -> ::core::result::Result<Self, #krate::Error> {
-                            <#inner_ty as #krate::FromValue>::from_value(__artemis_value).map(#wrap)
-                        }
-
-                        #[inline]
-                        fn absent() -> ::core::option::Option<Self> {
-                            <#inner_ty as #krate::FromValue>::absent().map(#wrap)
-                        }
-                    }
-                }
-            };
-            quote! {
-                #from_impl
-                #[automatically_derived]
-                impl #krate::IntoValue for #ident {
-                    #[inline]
-                    fn into_value(self) -> #krate::Value {
-                        <#inner_ty as #krate::IntoValue>::into_value(self.#access)
-                    }
-                }
-                #[automatically_derived]
-                impl #krate::AsFieldValue for #ident {
-                    #[inline]
-                    fn as_field_value(&self) -> #krate::ObjectField<'_> {
-                        use #krate::__private::{FieldTier1 as _, FieldTier2 as _};
-                        #krate::__private::Field1::new(&self.#access).__artemis_field()
-                    }
-                }
-                #[automatically_derived]
-                impl #krate::TakeFieldValue for #ident {
-                    #[inline]
-                    fn take_field_value(&mut self) -> #krate::Value {
-                        use #krate::__private::{TakeTier1 as _, TakeTier2 as _, TakeTier3 as _};
-                        #krate::__private::Take1::new(&mut self.#access).__artemis_take()
-                    }
-                }
-            }
-        }
+        } => newtype_value_bodies(krate, inner_ty, *field_name, output_only),
         ResolvedValueConv::InlineFns {
             to_value,
             from_value,
-        } => {
-            let from_impl = from_value.as_ref().map(|from_fn| {
+        } => ValueBodies {
+            from: from_value.as_ref().map(|from_fn| {
                 quote! {
-                    #[automatically_derived]
-                    impl #krate::FromValue for #ident {
-                        #[inline]
-                        fn from_value(__artemis_value: &#krate::Value) -> ::core::result::Result<Self, #krate::Error> {
-                            (#from_fn)(__artemis_value)
-                        }
-                    }
-                }
-            });
-            quote! {
-                #from_impl
-                #[automatically_derived]
-                impl #krate::IntoValue for #ident {
                     #[inline]
-                    fn into_value(self) -> #krate::Value {
-                        (#to_value)(&self)
+                    fn from_value(__artemis_value: &#krate::Value) -> ::core::result::Result<Self, #krate::Error> {
+                        (#from_fn)(__artemis_value)
                     }
                 }
-                #[automatically_derived]
-                impl #krate::AsFieldValue for #ident {
+            }),
+            into: quote!((#to_value)(&self)),
+            as_field: quote!(#krate::ObjectField::Owned((#to_value)(self))),
+            take_field: quote!((#to_value)(self)),
+        },
+        ResolvedValueConv::CustomTrait => ValueBodies {
+            from: (!output_only).then(|| {
+                quote! {
                     #[inline]
-                    fn as_field_value(&self) -> #krate::ObjectField<'_> {
-                        #krate::ObjectField::Owned((#to_value)(self))
+                    fn from_value(__artemis_value: &#krate::Value) -> ::core::result::Result<Self, #krate::Error> {
+                        <Self as #krate::CustomScalar>::from_scalar_value(__artemis_value)
                     }
                 }
-                #[automatically_derived]
-                impl #krate::TakeFieldValue for #ident {
-                    #[inline]
-                    fn take_field_value(&mut self) -> #krate::Value {
-                        (#to_value)(self)
-                    }
-                }
+            }),
+            into: quote!(<Self as #krate::CustomScalar>::into_value_owned(self)),
+            as_field: quote!(#krate::ObjectField::Owned(<Self as #krate::CustomScalar>::to_value(self))),
+            take_field: quote!(<Self as #krate::CustomScalar>::to_value(self)),
+        },
+    };
+
+    let from_impl = bodies.from.map(|body| {
+        quote! {
+            #[automatically_derived]
+            impl #krate::FromValue for #ident {
+                #body
             }
         }
-        ResolvedValueConv::CustomTrait => {
-            let from_impl = if output_only {
-                TokenStream::new()
-            } else {
-                quote! {
-                    #[automatically_derived]
-                    impl #krate::FromValue for #ident {
-                        #[inline]
-                        fn from_value(__artemis_value: &#krate::Value) -> ::core::result::Result<Self, #krate::Error> {
-                            <Self as #krate::CustomScalar>::from_scalar_value(__artemis_value)
-                        }
-                    }
-                }
-            };
-            quote! {
-                #from_impl
-                #[automatically_derived]
-                impl #krate::IntoValue for #ident {
-                    #[inline]
-                    fn into_value(self) -> #krate::Value {
-                        <Self as #krate::CustomScalar>::into_value_owned(self)
-                    }
-                }
-                #[automatically_derived]
-                impl #krate::AsFieldValue for #ident {
-                    #[inline]
-                    fn as_field_value(&self) -> #krate::ObjectField<'_> {
-                        #krate::ObjectField::Owned(<Self as #krate::CustomScalar>::to_value(self))
-                    }
-                }
-                #[automatically_derived]
-                impl #krate::TakeFieldValue for #ident {
-                    #[inline]
-                    fn take_field_value(&mut self) -> #krate::Value {
-                        <Self as #krate::CustomScalar>::to_value(self)
-                    }
-                }
+    });
+    let into_body = bodies.into;
+    let as_field_body = bodies.as_field;
+    let take_field_body = bodies.take_field;
+    quote! {
+        #from_impl
+        #[automatically_derived]
+        impl #krate::IntoValue for #ident {
+            #[inline]
+            fn into_value(self) -> #krate::Value {
+                #into_body
+            }
+        }
+        #[automatically_derived]
+        impl #krate::AsFieldValue for #ident {
+            #[inline]
+            fn as_field_value(&self) -> #krate::ObjectField<'_> {
+                #as_field_body
+            }
+        }
+        #[automatically_derived]
+        impl #krate::TakeFieldValue for #ident {
+            #[inline]
+            fn take_field_value(&mut self) -> #krate::Value {
+                #take_field_body
             }
         }
     }
 }
 
-#[expect(clippy::too_many_arguments)]
+struct ScalarEmitCtx<'a> {
+    ident: &'a Ident,
+    krate: CratePath<'a>,
+    meta: MetaPath<'a>,
+    type_name: &'a str,
+    attr_name_override: Option<&'a str>,
+    coercer: &'a ScalarCoercer,
+    container_desc: Option<&'a str>,
+    directives: &'a Directives,
+}
+
 #[deny(clippy::wildcard_enum_match_arm)]
-fn emit_graphql_type_impl<D: ToTokens, C: ToTokens>(
-    ident: &Ident,
-    krate: CratePath<'_>,
-    meta: MetaPath<'_>,
-    type_name: &str,
-    attr_name_override: Option<&str>,
-    coercer: &ScalarCoercer,
-    container_desc_call: &D,
-    container_dir_calls: &C,
-) -> TokenStream {
-    // `name`: the GraphQL name expression inside the impl; `prelude`: items
-    // emitted before the impl; `register_coercer`: the code-first coercer
-    // registration inside `GraphQLType::register`.
-    let (name, prelude, register_coercer) = match coercer {
+fn emit_graphql_type_impl(ctx: &ScalarEmitCtx<'_>) -> TokenStream {
+    let ident = ctx.ident;
+    let krate = ctx.krate;
+    let meta = ctx.meta;
+    let type_name = ctx.type_name;
+    let container_desc_call = lazy(|out| emit_opt_desc(ctx.container_desc, out));
+    let container_dir_calls = lazy(|out| ctx.directives.emit_calls(meta, out));
+
+    let (name, prelude, register_coercer) = match ctx.coercer {
         ScalarCoercer::CustomTrait => {
-            let attr_name_opt = if let Some(name) = attr_name_override {
+            let attr_name_opt = if let Some(name) = ctx.attr_name_override {
                 quote!(::core::option::Option::Some(#name))
             } else {
                 quote!(::core::option::Option::None)

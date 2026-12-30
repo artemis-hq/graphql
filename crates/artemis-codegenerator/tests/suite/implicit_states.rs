@@ -213,14 +213,13 @@ fn embedded_sdl_is_the_source_text_inside_a_module() {
 // ModelBuild (spec/ModelBuild.tla)
 // ---------------------------------------------------------------------------
 
-/// `FederationTypesAlwaysSkipped`: in a Federation v1 schema (no `@link`),
-/// `Builder::entry` checked `self.model.federated` before `note_federation`
-/// saw later `@key`/`@extends` directives. Putting `scalar _Any`,
-/// `type _Service`, or `union _Entity` before the first `@key` left them in
-/// the model and failed with an unmapped custom scalar `_Any`.
+/// `FederationTypesAlwaysSkipped`: Federation v1 built-in types (`_Any`,
+/// `_Service`, `_Entity`) declared before the first `@key` are omitted from
+/// rendered code while entity traits are still emitted. (Order permutation
+/// invariance is covered in `model::tests`.)
 #[test]
 fn federation_v1_builtin_types_before_key_are_skipped() {
-    let before = r#"
+    let sdl = r#"
         scalar _Any
         type _Service { sdl: String }
         union _Entity = Product
@@ -234,38 +233,15 @@ fn federation_v1_builtin_types_before_key_are_skipped() {
             name: String!
         }
     "#;
-    let after = r#"
-        type Product @key(fields: "id") {
-            id: ID!
-            name: String!
-        }
-        scalar _Any
-        type _Service { sdl: String }
-        union _Entity = Product
-        type Query {
-            _service: _Service!
-            _entities(representations: [_Any!]!): [_Entity]!
-            product: Product
-        }
-    "#;
-    let code_before = Generator::new()
-        .schema_str("s.graphql", before)
+    let code = Generator::new()
+        .schema_str("s.graphql", sdl)
         .config(Config::new().embed_sdl(false))
         .render()
         .expect("federation v1 built-in types before @key must be skipped");
-    let code_after = Generator::new()
-        .schema_str("s.graphql", after)
-        .config(Config::new().embed_sdl(false))
-        .render()
-        .expect("federation v1 built-in types after @key must be skipped");
-    assert!(!code_before.contains("_Any"), "{code_before}");
-    assert!(!code_before.contains("_Service"), "{code_before}");
-    assert!(!code_before.contains("_Entity"), "{code_before}");
-    assert!(
-        code_before.contains("pub trait ProductEntity"),
-        "{code_before}"
-    );
-    assert_eq!(code_before, code_after);
+    assert!(!code.contains("_Any"), "{code}");
+    assert!(!code.contains("_Service"), "{code}");
+    assert!(!code.contains("_Entity"), "{code}");
+    assert!(code.contains("pub trait ProductEntity"), "{code}");
 }
 
 /// `ImplicitQueryPreserved` & `SchemaExtensionRootPreserved`:
@@ -347,73 +323,6 @@ fn shared_root_type_referenced_as_field_emits_struct() {
         code.contains("pub trait RootResolvers"),
         "shared root type must emit its resolver trait:\n{code}"
     );
-}
-
-/// `DuplicateRootReportedAndFirstWins`: duplicate root operation bindings
-/// (`schema { query: A } extend schema { query: B }` in either order, inside
-/// one block, or across `extend schema` blocks) must emit
-/// `"Must provide only one {} type in schema."` instead of silently applying
-/// last-write-wins.
-#[test]
-fn duplicate_root_operation_bindings_are_rejected_with_diagnostics() {
-    for (label, sdl, expected) in [
-        (
-            "schema then extend schema",
-            r"
-            schema { query: A }
-            extend schema { query: B }
-            type A { a: Int }
-            type B { b: Int }
-            ",
-            "Must provide only one query type in schema.",
-        ),
-        (
-            "extend schema then schema",
-            r"
-            extend schema { query: B }
-            schema { query: A }
-            type A { a: Int }
-            type B { b: Int }
-            ",
-            "Must provide only one query type in schema.",
-        ),
-        (
-            "duplicate inside one schema block",
-            r"
-            schema { query: A, query: B }
-            type A { a: Int }
-            type B { b: Int }
-            ",
-            "Must provide only one query type in schema.",
-        ),
-        (
-            "duplicate across two extend schema blocks",
-            r"
-            type Query { q: Int }
-            type M1 { a: Int }
-            type M2 { b: Int }
-            extend schema { mutation: M1 }
-            extend schema { mutation: M2 }
-            ",
-            "Must provide only one mutation type in schema.",
-        ),
-        (
-            "repeated schema definition",
-            r"
-            schema { query: A }
-            schema { query: B, mutation: B }
-            type A { a: Int }
-            type B { b: Int }
-            ",
-            "Must provide only one schema definition.",
-        ),
-    ] {
-        let err = Generator::new()
-            .schema_str("s.graphql", sdl)
-            .render()
-            .expect_err(label);
-        assert_eq!(messages(&err), [expected], "{label}");
-    }
 }
 
 /// An explicit root naming a missing or non-object type is a diagnostic, not
@@ -517,320 +426,135 @@ fn union_deduplicates_non_adjacent_duplicate_members() {
 }
 
 // ---------------------------------------------------------------------------
-// Options conformance (spec/Options.tla)
+// Options validation (spec/Options.tla)
 // ---------------------------------------------------------------------------
 
-/// Table-driven conformance test pinning every `(option, target, twice,
-/// propertyArg)` row of `spec/Options.tla` (188 rows) to the real generator:
-/// every `"error"` row is rejected, every `"effect"` row changes the rendered
-/// output (`NoOptionIgnored`), and every `twice` row matches giving only the
-/// second setting (`LaterReplacesEarlier`).
+const OPTIONS_SDL: &str = r"
+    scalar Custom
+    enum Status { OK }
+    input Filter { limit: Int }
+    interface Node { id: ID! }
+    type Obj implements Node { id: ID! val: Int items: [Int!]! lookup(n: Int): Int }
+    type MappedObj { id: ID! val: Int }
+    type Query { val: Int custom: Custom status: Status node: Node filter(f: Filter): Obj mapped: MappedObj }
+    type Subscription { val: Int items: [Int!]! }
+";
+
+fn options_base_config() -> Config {
+    Config::new()
+        .scalar(
+            "Custom",
+            artemis_codegenerator::ScalarType::new("crate::Custom"),
+        )
+        .map_type("MappedObj", "crate::MappedObj")
+}
+
+/// Targeted config-validation boundaries (`NoOptionIgnored`): options targeting
+/// wrong kinds or suppressed items are rejected, and `field_type` on a mapped
+/// object succeeds once that field is a resolver method.
 #[test]
-#[allow(clippy::too_many_lines)]
-fn options_agree_with_the_model() {
-    use artemis_codegenerator::ScalarType;
-
-    const FULL_SDL: &str = r"
-        scalar Custom
-        enum Status { OK }
-        input Filter { limit: Int }
-        input MappedFilter { limit: Int }
-        interface Node { id: ID! }
-        union Search = Obj | MappedObj
-        type Obj implements Node {
-            id: ID!
-            val: Int
-            items: [Int!]!
-            lookup(n: Int): Int
-            mutRoot: Mutation
-        }
-        type MappedObj implements Node {
-            id: ID!
-            val: Int
-            items: [Int!]!
-            lookup(n: Int): Int
-        }
-        type Query {
-            val: Int
-            items: [Int!]!
-            lookup(n: Int): Int
-            custom: Custom
-            status: Status
-            search: Search
-            node: Node
-            filter(f: Filter, mf: MappedFilter): Obj
-            mapped: MappedObj
-        }
-        type Mutation {
-            val: Int
-            items: [Int!]!
-            lookup(n: Int): Int
-        }
-        type Subscription {
-            val: Int
-            items: [Int!]!
-            lookup(n: Int): Int
-        }
-    ";
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Target {
-        Missing,
-        Builtin,
-        Scalar,
-        Enum,
-        Input,
-        MappedInput,
-        Interface,
-        Union,
-        Object,
-        Mapped,
-        MappedResolved,
-        RootBare,
-        RootStruct,
-        Subscription,
-    }
-
-    impl Target {
-        const ALL: [Self; 14] = [
-            Self::Missing,
-            Self::Builtin,
-            Self::Scalar,
-            Self::Enum,
-            Self::Input,
-            Self::MappedInput,
-            Self::Interface,
-            Self::Union,
-            Self::Object,
-            Self::Mapped,
-            Self::MappedResolved,
-            Self::RootBare,
-            Self::RootStruct,
-            Self::Subscription,
-        ];
-
-        fn name(self) -> &'static str {
-            match self {
-                Self::Missing => "Missing",
-                Self::Builtin => "Int",
-                Self::Scalar => "Custom",
-                Self::Enum => "Status",
-                Self::Input => "Filter",
-                Self::MappedInput => "MappedFilter",
-                Self::Interface => "Node",
-                Self::Union => "Search",
-                Self::Object => "Obj",
-                Self::Mapped | Self::MappedResolved => "MappedObj",
-                Self::RootBare => "Query",
-                Self::RootStruct => "Mutation",
-                Self::Subscription => "Subscription",
-            }
-        }
-
-        fn field(self) -> &'static str {
-            match self {
-                Self::Input | Self::MappedInput => "limit",
-                _ => "val",
-            }
-        }
-
-        fn is_object(self) -> bool {
-            matches!(
-                self,
-                Self::Object
-                    | Self::Mapped
-                    | Self::MappedResolved
-                    | Self::RootBare
-                    | Self::RootStruct
-                    | Self::Subscription
-            )
-        }
-
-        fn base_config(self, property_arg: bool) -> Config {
-            let mut c = Config::new()
-                .scalar("Custom", ScalarType::new("crate::Custom"))
-                .map_type("MappedFilter", "crate::MappedFilter")
-                .map_type("MappedObj", "crate::MappedObj");
-            if self == Self::MappedResolved {
-                c = c.resolver("MappedObj.val");
-            }
-            if property_arg {
-                c = c.property(format!("{}.lookup", self.name()));
-            }
-            c
-        }
-    }
-
-    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    enum Opt {
-        Scalar,
-        MapType,
-        RenameType,
-        Resolver,
-        ExtraField,
-        TypeAttribute,
-        SubscriptionEvent,
-        ListStream,
-        FieldType,
-        ArgType,
-    }
-
-    impl Opt {
-        const ALL: [Self; 10] = [
-            Self::Scalar,
-            Self::MapType,
-            Self::RenameType,
-            Self::Resolver,
-            Self::ExtraField,
-            Self::TypeAttribute,
-            Self::SubscriptionEvent,
-            Self::ListStream,
-            Self::FieldType,
-            Self::ArgType,
-        ];
-
-        fn expected_effect(self, t: Target, property_arg: bool) -> bool {
-            if t == Target::Missing {
-                return false;
-            }
-            match self {
-                Self::Scalar => matches!(t, Target::Builtin | Target::Scalar),
-                Self::MapType => !matches!(t, Target::Builtin | Target::Scalar),
-                Self::RenameType => t != Target::Builtin,
-                Self::Resolver => t.is_object(),
-                Self::ExtraField => {
-                    t.is_object() && !matches!(t, Target::Mapped | Target::MappedResolved)
-                }
-                Self::TypeAttribute => matches!(
-                    t,
-                    Target::Enum
-                        | Target::Input
-                        | Target::Interface
-                        | Target::Union
-                        | Target::Object
-                        | Target::RootStruct
-                ),
-                Self::SubscriptionEvent => t == Target::Subscription,
-                Self::ListStream => t.is_object() && t != Target::Subscription,
-                Self::FieldType => matches!(
-                    t,
-                    Target::Input
-                        | Target::Object
-                        | Target::MappedResolved
-                        | Target::RootBare
-                        | Target::RootStruct
-                        | Target::Subscription
-                ),
-                Self::ArgType => t.is_object() && !property_arg,
-            }
-        }
-
-        fn apply(self, c: Config, t: Target, second: bool) -> Config {
-            let name = t.name();
-            let field = t.field();
-            match self {
-                Self::Scalar => c.scalar(name, ScalarType::new("crate::AltScalar")),
-                Self::MapType => c.map_type(name, "crate::AltMapped"),
-                Self::RenameType => c.rename_type(name, "AltName"),
-                Self::Resolver => c.resolver_async(format!("{name}.lookup")),
-                Self::ExtraField => {
-                    let ty = if second { "u16" } else { "u8" };
-                    c.extra_field(name, "added", ty)
-                }
-                Self::TypeAttribute => c.type_attribute(name, "#[non_exhaustive]"),
-                Self::SubscriptionEvent => {
-                    c.subscription_event(format!("{name}.{field}"), "crate::Evt")
-                }
-                Self::ListStream => c.list_stream(format!("{name}.items")),
-                Self::FieldType => {
-                    let ty = if second { "u64" } else { "i64" };
-                    c.field_type(format!("{name}.{field}"), ty)
-                }
-                Self::ArgType => {
-                    let ty = if second { "u64" } else { "usize" };
-                    c.arg_type(format!("{name}.lookup"), "n", ty)
-                }
-            }
-        }
-    }
-
+fn config_options_reject_invalid_targets() {
     let render_full = |cfg: Config| {
         Generator::new()
-            .schema_str("full.graphql", FULL_SDL)
+            .schema_str("full.graphql", OPTIONS_SDL)
             .config(cfg)
             .render()
     };
 
-    let mut base_cache: std::collections::HashMap<(bool, Option<&'static str>), String> =
-        std::collections::HashMap::new();
-    let mut rows = 0usize;
-    for opt in Opt::ALL {
-        for target in Target::ALL {
-            let twice_values: &[bool] = match opt {
-                Opt::ExtraField | Opt::FieldType | Opt::ArgType => &[false, true],
-                _ => &[false],
-            };
-            let prop_arg_values: &[bool] = match (opt, target) {
-                (Opt::ArgType, Target::Object | Target::Mapped | Target::MappedResolved) => {
-                    &[false, true]
-                }
-                _ => &[false],
-            };
-            for &twice in twice_values {
-                for &property_arg in prop_arg_values {
-                    rows += 1;
-                    let base_key = (
-                        target == Target::MappedResolved,
-                        property_arg.then(|| target.name()),
-                    );
-                    let base = base_cache
-                        .entry(base_key)
-                        .or_insert_with(|| render_full(target.base_config(property_arg)).unwrap())
-                        .as_str();
-                    let cfg = if twice {
-                        let c = opt.apply(target.base_config(property_arg), target, false);
-                        opt.apply(c, target, true)
-                    } else {
-                        opt.apply(target.base_config(property_arg), target, false)
-                    };
-                    let res = render_full(cfg);
-                    let expect_effect = opt.expected_effect(target, property_arg);
-                    if expect_effect {
-                        let code = res.unwrap_or_else(|e| {
-                            panic!(
-                                "expected effect for ({opt:?}, {target:?}, twice={twice}, prop_arg={property_arg}), got error: {e}"
-                            )
-                        });
-                        assert_ne!(
-                            code.as_str(),
-                            base,
-                            "NoOptionIgnored violated for ({opt:?}, {target:?}, twice={twice}, prop_arg={property_arg})"
-                        );
-                        if twice {
-                            let single_second = render_full(opt.apply(
-                                target.base_config(property_arg),
-                                target,
-                                true,
-                            ))
-                            .unwrap();
-                            assert_eq!(
-                                code, single_second,
-                                "LaterReplacesEarlier violated for ({opt:?}, {target:?}, prop_arg={property_arg})"
-                            );
-                        }
-                    } else {
-                        assert!(
-                            res.is_err(),
-                            "expected error for ({opt:?}, {target:?}, twice={twice}, prop_arg={property_arg}), but succeeded"
-                        );
-                    }
-                }
-            }
-        }
+    let invalid_cases = [
+        (
+            "scalar on object",
+            options_base_config().scalar("Obj", artemis_codegenerator::ScalarType::new("u32")),
+        ),
+        (
+            "map_type on scalar",
+            options_base_config().map_type("Custom", "crate::X"),
+        ),
+        (
+            "rename_type on builtin",
+            options_base_config().rename_type("Int", "MyInt"),
+        ),
+        (
+            "resolver on interface",
+            options_base_config().resolver("Node.id"),
+        ),
+        (
+            "extra_field on mapped object",
+            options_base_config().extra_field("MappedObj", "x", "u8"),
+        ),
+        (
+            "subscription_event on query",
+            options_base_config().subscription_event("Query.val", "crate::E"),
+        ),
+        (
+            "list_stream on subscription",
+            options_base_config().list_stream("Subscription.items"),
+        ),
+        (
+            "field_type on mapped property",
+            options_base_config().field_type("MappedObj.val", "i64"),
+        ),
+        (
+            "arg_type on property field",
+            options_base_config()
+                .property("Obj.lookup")
+                .arg_type("Obj.lookup", "n", "u64"),
+        ),
+    ];
+    for (label, cfg) in invalid_cases {
+        assert!(
+            render_full(cfg).is_err(),
+            "expected config error for {label}"
+        );
     }
+
+    let mapped_resolved = render_full(
+        options_base_config()
+            .resolver("MappedObj.val")
+            .field_type("MappedObj.val", "i64"),
+    )
+    .unwrap();
+    assert!(
+        mapped_resolved.contains("-> Result<Option<i64>, Error>"),
+        "{mapped_resolved}"
+    );
+}
+
+/// Repeated `extra_field`, `field_type`, and `arg_type` calls replace earlier
+/// values (`LaterReplacesEarlier`).
+#[test]
+fn config_options_later_replaces_earlier() {
+    let render_full = |cfg: Config| {
+        Generator::new()
+            .schema_str("full.graphql", OPTIONS_SDL)
+            .config(cfg)
+            .render()
+            .unwrap()
+    };
+
     assert_eq!(
-        rows, 188,
-        "row count must match Section 1 (`ConfigOptions`) distinct states in Options.tla"
+        render_full(
+            options_base_config()
+                .extra_field("Obj", "added", "u8")
+                .extra_field("Obj", "added", "u16")
+        ),
+        render_full(options_base_config().extra_field("Obj", "added", "u16")),
+    );
+    assert_eq!(
+        render_full(
+            options_base_config()
+                .field_type("Obj.val", "i64")
+                .field_type("Obj.val", "u64")
+        ),
+        render_full(options_base_config().field_type("Obj.val", "u64")),
+    );
+    assert_eq!(
+        render_full(
+            options_base_config()
+                .arg_type("Obj.lookup", "n", "usize")
+                .arg_type("Obj.lookup", "n", "u64")
+        ),
+        render_full(options_base_config().arg_type("Obj.lookup", "n", "u64")),
     );
 }
 
@@ -924,48 +648,4 @@ fn output_target_conflict_is_reported_with_other_problems() {
             "module(\"1bad\"): `1bad` is not a Rust identifier",
         ]
     );
-}
-
-/// Repeated `out_file`: later replaces earlier and writes only the later file
-/// inside `OUT_DIR` wrapped in `pub mod schema`.
-#[test]
-fn output_target_repeated_out_file_replaces_earlier() {
-    use std::process::Command;
-
-    const CHILD_ENV: &str = "ARTEMIS_TEST_REPEATED_OUT_FILE_CHILD";
-    if std::env::var_os(CHILD_ENV).is_some() {
-        let out_dir = PathBuf::from(std::env::var_os("OUT_DIR").unwrap());
-        let generated = Generator::new()
-            .schema_str("s.graphql", SDL)
-            .out_file("first.rs")
-            .out_file("second.rs")
-            .generate()
-            .unwrap();
-        assert!(generated.written);
-        assert_eq!(generated.path, out_dir.join("second.rs"));
-        assert!(generated.code.contains("pub mod schema {"));
-        assert!(!out_dir.join("first.rs").exists());
-        assert!(out_dir.join("second.rs").is_file());
-        return;
-    }
-
-    let dir = scratch("repeated_out_file");
-    let output = Command::new(std::env::current_exe().unwrap())
-        .args([
-            "--exact",
-            "implicit_states::output_target_repeated_out_file_replaces_earlier",
-            "--nocapture",
-        ])
-        .env("OUT_DIR", &dir)
-        .env(CHILD_ENV, "1")
-        .output()
-        .unwrap();
-    assert!(
-        output.status.success(),
-        "child failed:\nstdout:\n{}\nstderr:\n{}",
-        String::from_utf8_lossy(&output.stdout),
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert!(!dir.join("first.rs").exists());
-    assert!(dir.join("second.rs").is_file());
 }

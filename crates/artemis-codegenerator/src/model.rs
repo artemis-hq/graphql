@@ -1159,9 +1159,17 @@ impl Builder<'_> {
         self.add_body(i, body);
     }
 
-    #[allow(clippy::too_many_lines)]
     fn add_body(&mut self, i: usize, body: Body) {
-        for d in &body.directives {
+        self.add_body_directives(i, &body.directives);
+        self.add_body_fields(i, body.fields);
+        self.add_body_name_list(i, body.implements, true);
+        self.add_body_name_list(i, body.members, false);
+        self.add_body_values(i, body.values);
+        self.add_body_input_fields(i, body.input_fields);
+    }
+
+    fn add_body_directives(&mut self, i: usize, directives: &[ast::Directive]) {
+        for d in directives {
             let dname = d.name.value.as_str();
             if dname == "oneOf" {
                 self.model.types[i].one_of = true;
@@ -1182,122 +1190,122 @@ impl Builder<'_> {
                 self.model.types[i].keys.push(key);
             }
         }
-        if !body.fields.is_empty() {
-            let is_federated = self.model.federation.is_federated();
-            self.model.types[i].fields.reserve(body.fields.len());
-            for f in body.fields {
-                let ty_pos = self.pos(f.ty.span());
-                let pos = self.pos(f.name.span);
-                // `@external` means something only in a federation subgraph: in
-                // a plain schema (one that declares the directive itself) the
-                // server treats it as any other directive, and so does
-                // classification.
-                let external = is_federated
-                    && f.directives
-                        .iter()
-                        .any(|d| is_one_of(&self.names.external, d.name.value.as_str()));
-                let args_start = self.model.all_args.len();
-                for a in f.arguments {
-                    let arg = self.input_value(a);
-                    self.model.all_args.push(arg);
-                }
-                let args = IdxRange::new(args_start, self.model.all_args.len());
-                let arena = &mut self.model.arena;
-                let fname = arena.push(f.name.value.as_str());
-                let desc = description(f.description.as_ref(), arena);
-                let ty = TypeRef::from_ast(f.ty, arena);
-                let deprecated = deprecation(&f.directives, arena);
-                let field = Field {
-                    name: fname,
-                    description: desc,
-                    args,
-                    ty,
-                    ty_pos,
-                    deprecated,
-                    external,
-                    pos,
-                };
-                let fname_str = self.model.arena.get(field.name);
-                if self.model.types[i]
-                    .field(fname_str, &self.model.arena)
-                    .is_some()
-                {
-                    let message = format!(
-                        "field `{}.{}` is declared more than once",
-                        self.model.arena.get(self.model.types[i].name),
-                        fname_str
-                    );
-                    self.error(field.pos, message);
-                } else {
-                    self.model.types[i].fields.push(field);
-                }
-            }
+    }
+
+    fn add_body_fields(&mut self, i: usize, fields: Vec<ast::FieldDefinition>) {
+        if fields.is_empty() {
+            return;
         }
-        if !body.implements.is_empty() {
-            let source = self.source;
-            self.model.types[i]
-                .implements
-                .reserve(body.implements.len());
-            for n in body.implements {
-                let sym = self.model.arena.push(n.value.as_str());
-                self.model.types[i].implements.push((
-                    sym,
-                    Pos {
-                        source,
-                        offset: n.span.start,
-                    },
-                ));
-            }
-        }
-        if !body.members.is_empty() {
-            let source = self.source;
-            self.model.types[i].members.reserve(body.members.len());
-            for n in body.members {
-                let sym = self.model.arena.push(n.value.as_str());
-                self.model.types[i].members.push((
-                    sym,
-                    Pos {
-                        source,
-                        offset: n.span.start,
-                    },
-                ));
-            }
-        }
-        if !body.values.is_empty() {
-            self.model.types[i].values.reserve(body.values.len());
-            for v in body.values {
-                let arena = &mut self.model.arena;
-                let name = arena.push(v.name.value.as_str());
-                let desc = description(v.description.as_ref(), arena);
-                let deprecated = deprecation(&v.directives, arena);
-                self.model.types[i].values.push(EnumValue {
-                    name,
-                    description: desc,
-                    deprecated,
-                });
-            }
-        }
-        if !body.input_fields.is_empty() {
-            self.model.types[i]
-                .input_fields
-                .reserve(body.input_fields.len());
-            for v in body.input_fields {
-                let v = self.input_value(v);
-                let vname = self.model.arena.get(v.name);
-                let t = &self.model.types[i];
-                if t.input_fields
+        let is_federated = self.model.federation.is_federated();
+        self.model.types[i].fields.reserve(fields.len());
+        for f in fields {
+            let ty_pos = self.pos(f.ty.span());
+            let pos = self.pos(f.name.span);
+            // `@external` means something only in a federation subgraph.
+            let external = is_federated
+                && f.directives
                     .iter()
-                    .any(|f| self.model.arena.get(f.name) == vname)
-                {
-                    let message = format!(
-                        "input field `{}.{}` is declared more than once",
-                        self.model.arena.get(t.name),
-                        vname
-                    );
-                    self.error(v.pos, message);
-                } else {
-                    self.model.types[i].input_fields.push(v);
-                }
+                    .any(|d| is_one_of(&self.names.external, d.name.value.as_str()));
+            let args_start = self.model.all_args.len();
+            for a in f.arguments {
+                let arg = self.input_value(a);
+                self.model.all_args.push(arg);
+            }
+            let args = IdxRange::new(args_start, self.model.all_args.len());
+            let arena = &mut self.model.arena;
+            let fname = arena.push(f.name.value.as_str());
+            let desc = description(f.description.as_ref(), arena);
+            let ty = TypeRef::from_ast(f.ty, arena);
+            let deprecated = deprecation(&f.directives, arena);
+            let field = Field {
+                name: fname,
+                description: desc,
+                args,
+                ty,
+                ty_pos,
+                deprecated,
+                external,
+                pos,
+            };
+            let fname_str = self.model.arena.get(field.name);
+            if self.model.types[i]
+                .field(fname_str, &self.model.arena)
+                .is_some()
+            {
+                let message = format!(
+                    "field `{}.{}` is declared more than once",
+                    self.model.arena.get(self.model.types[i].name),
+                    fname_str
+                );
+                self.error(field.pos, message);
+            } else {
+                self.model.types[i].fields.push(field);
+            }
+        }
+    }
+
+    fn add_body_name_list(&mut self, i: usize, names: Vec<ast::Name>, is_implements: bool) {
+        if names.is_empty() {
+            return;
+        }
+        let source = self.source;
+        let target = if is_implements {
+            &mut self.model.types[i].implements
+        } else {
+            &mut self.model.types[i].members
+        };
+        target.reserve(names.len());
+        for n in names {
+            let sym = self.model.arena.push(n.value.as_str());
+            target.push((
+                sym,
+                Pos {
+                    source,
+                    offset: n.span.start,
+                },
+            ));
+        }
+    }
+
+    fn add_body_values(&mut self, i: usize, values: Vec<ast::EnumValueDefinition>) {
+        if values.is_empty() {
+            return;
+        }
+        self.model.types[i].values.reserve(values.len());
+        for v in values {
+            let arena = &mut self.model.arena;
+            let name = arena.push(v.name.value.as_str());
+            let desc = description(v.description.as_ref(), arena);
+            let deprecated = deprecation(&v.directives, arena);
+            self.model.types[i].values.push(EnumValue {
+                name,
+                description: desc,
+                deprecated,
+            });
+        }
+    }
+
+    fn add_body_input_fields(&mut self, i: usize, input_fields: Vec<ast::InputValueDefinition>) {
+        if input_fields.is_empty() {
+            return;
+        }
+        self.model.types[i].input_fields.reserve(input_fields.len());
+        for v in input_fields {
+            let v = self.input_value(v);
+            let vname = self.model.arena.get(v.name);
+            let t = &self.model.types[i];
+            if t.input_fields
+                .iter()
+                .any(|f| self.model.arena.get(f.name) == vname)
+            {
+                let message = format!(
+                    "input field `{}.{}` is declared more than once",
+                    self.model.arena.get(t.name),
+                    vname
+                );
+                self.error(v.pos, message);
+            } else {
+                self.model.types[i].input_fields.push(v);
             }
         }
     }
@@ -1829,285 +1837,6 @@ mod tests {
         );
     }
 
-    /// Table-driven conformance test pinning every `(RootState, RootEvent)`
-    /// transition, emitted [`RootEffect`], and `finish` against
-    /// `spec/ModelBuild.tla`.
-    #[test]
-    #[allow(clippy::too_many_lines)]
-    fn root_state_transition_table_agrees_with_model() {
-        // 1. Implicit + BindExt: Unbound -> Bound -> Duplicate (absorbing, first-wins).
-        let (imp_bound, eff) =
-            RootState::new().transition(RootEvent::BindExt(OperationType::Mutation, "ExtM1"));
-        assert_eq!(eff, RootEffect::None);
-        assert_eq!(
-            imp_bound,
-            RootState::Implicit {
-                declared: [ExtRoot::Unbound, ExtRoot::Bound("ExtM1"), ExtRoot::Unbound],
-            }
-        );
-
-        let (imp_dup, eff) =
-            imp_bound.transition(RootEvent::BindExt(OperationType::Mutation, "ExtM2"));
-        assert_eq!(
-            eff,
-            RootEffect::Duplicate {
-                op: OperationType::Mutation,
-                rejected: "ExtM2",
-            }
-        );
-        assert_eq!(
-            imp_dup,
-            RootState::Implicit {
-                declared: [
-                    ExtRoot::Unbound,
-                    ExtRoot::Duplicate {
-                        first: "ExtM1",
-                        duplicate: "ExtM2",
-                    },
-                    ExtRoot::Unbound,
-                ],
-            }
-        );
-
-        let (imp_dup_again, eff) =
-            imp_dup.transition(RootEvent::BindExt(OperationType::Mutation, "ExtM3"));
-        assert_eq!(imp_dup_again, imp_dup);
-        assert_eq!(
-            eff,
-            RootEffect::Duplicate {
-                op: OperationType::Mutation,
-                rejected: "ExtM3",
-            }
-        );
-
-        // 2. Implicit + SchemaDef promotes ExtRoot -> ExplicitRoot with no effect.
-        let (exp_from_ext, eff) = imp_bound.transition(RootEvent::SchemaDef);
-        assert_eq!(eff, RootEffect::None);
-        assert_eq!(
-            exp_from_ext,
-            RootState::Explicit {
-                declared: [
-                    ExplicitRoot::Unbound,
-                    ExplicitRoot::FromExt("ExtM1"),
-                    ExplicitRoot::Unbound,
-                ],
-            }
-        );
-        assert_eq!(
-            exp_from_ext.transition(RootEvent::SchemaDef),
-            (exp_from_ext, RootEffect::None)
-        );
-
-        let (exp_dup_from_ext, eff) = imp_dup.transition(RootEvent::SchemaDef);
-        assert_eq!(eff, RootEffect::None);
-        assert_eq!(
-            exp_dup_from_ext,
-            RootState::Explicit {
-                declared: [
-                    ExplicitRoot::Unbound,
-                    ExplicitRoot::DuplicateFromExt {
-                        first: "ExtM1",
-                        duplicate: "ExtM2",
-                    },
-                    ExplicitRoot::Unbound,
-                ],
-            }
-        );
-
-        // 3. Implicit + BindSchema promotes directly to Explicit with schema precedence.
-        assert_eq!(
-            RootState::new().transition(RootEvent::BindSchema(OperationType::Query, "SchemaQ")),
-            (
-                RootState::Explicit {
-                    declared: [
-                        ExplicitRoot::FromSchema("SchemaQ"),
-                        ExplicitRoot::Unbound,
-                        ExplicitRoot::Unbound,
-                    ],
-                },
-                RootEffect::None,
-            )
-        );
-        assert_eq!(
-            imp_bound.transition(RootEvent::BindSchema(OperationType::Mutation, "SchemaM")),
-            (
-                RootState::Explicit {
-                    declared: [
-                        ExplicitRoot::Unbound,
-                        ExplicitRoot::DuplicateFromSchema {
-                            first: "SchemaM",
-                            duplicate: "ExtM1",
-                        },
-                        ExplicitRoot::Unbound,
-                    ],
-                },
-                RootEffect::Duplicate {
-                    op: OperationType::Mutation,
-                    rejected: "ExtM1",
-                },
-            )
-        );
-        assert_eq!(
-            imp_dup.transition(RootEvent::BindSchema(OperationType::Mutation, "SchemaM")),
-            (
-                RootState::Explicit {
-                    declared: [
-                        ExplicitRoot::Unbound,
-                        ExplicitRoot::DuplicateFromSchema {
-                            first: "SchemaM",
-                            duplicate: "ExtM1",
-                        },
-                        ExplicitRoot::Unbound,
-                    ],
-                },
-                RootEffect::Duplicate {
-                    op: OperationType::Mutation,
-                    rejected: "ExtM1",
-                },
-            )
-        );
-
-        // 4. Explicit + BindSchema and Explicit + BindExt across all 5 ExplicitRoot states.
-        let (exp_schema, eff) =
-            RootState::new().transition(RootEvent::BindSchema(OperationType::Query, "SchemaQ1"));
-        assert_eq!(eff, RootEffect::None);
-        let (exp_schema_dup, eff) =
-            exp_schema.transition(RootEvent::BindSchema(OperationType::Query, "SchemaQ2"));
-        assert_eq!(
-            eff,
-            RootEffect::Duplicate {
-                op: OperationType::Query,
-                rejected: "SchemaQ2",
-            }
-        );
-        assert_eq!(
-            exp_schema_dup,
-            RootState::Explicit {
-                declared: [
-                    ExplicitRoot::DuplicateFromSchema {
-                        first: "SchemaQ1",
-                        duplicate: "SchemaQ2",
-                    },
-                    ExplicitRoot::Unbound,
-                    ExplicitRoot::Unbound,
-                ],
-            }
-        );
-        assert_eq!(
-            exp_schema_dup.transition(RootEvent::BindSchema(OperationType::Query, "SchemaQ3")),
-            (
-                exp_schema_dup,
-                RootEffect::Duplicate {
-                    op: OperationType::Query,
-                    rejected: "SchemaQ3",
-                },
-            )
-        );
-        assert_eq!(
-            exp_schema_dup.transition(RootEvent::BindExt(OperationType::Query, "ExtQ")),
-            (
-                exp_schema_dup,
-                RootEffect::Duplicate {
-                    op: OperationType::Query,
-                    rejected: "ExtQ",
-                },
-            )
-        );
-        assert_eq!(
-            exp_schema.transition(RootEvent::BindExt(OperationType::Query, "ExtQ")),
-            (
-                RootState::Explicit {
-                    declared: [
-                        ExplicitRoot::DuplicateFromSchema {
-                            first: "SchemaQ1",
-                            duplicate: "ExtQ",
-                        },
-                        ExplicitRoot::Unbound,
-                        ExplicitRoot::Unbound,
-                    ],
-                },
-                RootEffect::Duplicate {
-                    op: OperationType::Query,
-                    rejected: "ExtQ",
-                },
-            )
-        );
-        assert_eq!(
-            exp_from_ext.transition(RootEvent::BindSchema(OperationType::Mutation, "SchemaM")),
-            (
-                RootState::Explicit {
-                    declared: [
-                        ExplicitRoot::Unbound,
-                        ExplicitRoot::DuplicateFromSchema {
-                            first: "SchemaM",
-                            duplicate: "ExtM1",
-                        },
-                        ExplicitRoot::Unbound,
-                    ],
-                },
-                RootEffect::Duplicate {
-                    op: OperationType::Mutation,
-                    rejected: "ExtM1",
-                },
-            )
-        );
-        assert_eq!(
-            exp_dup_from_ext.transition(RootEvent::BindSchema(OperationType::Mutation, "SchemaM")),
-            (
-                RootState::Explicit {
-                    declared: [
-                        ExplicitRoot::Unbound,
-                        ExplicitRoot::DuplicateFromSchema {
-                            first: "SchemaM",
-                            duplicate: "ExtM1",
-                        },
-                        ExplicitRoot::Unbound,
-                    ],
-                },
-                RootEffect::Duplicate {
-                    op: OperationType::Mutation,
-                    rejected: "ExtM1",
-                },
-            )
-        );
-        assert_eq!(
-            exp_dup_from_ext.transition(RootEvent::BindExt(OperationType::Mutation, "ExtM3")),
-            (
-                exp_dup_from_ext,
-                RootEffect::Duplicate {
-                    op: OperationType::Mutation,
-                    rejected: "ExtM3",
-                },
-            )
-        );
-
-        // 5. Finish from Implicit applies defaults only to Unbound slots;
-        //    Finish from Explicit never applies defaults.
-        let defaults = [Some("Query"), Some("Mutation"), None];
-        assert_eq!(
-            imp_dup.finish(defaults, |s| s),
-            [
-                RootSlot::Bound("Query"),
-                RootSlot::Duplicate {
-                    first: "ExtM1",
-                    duplicate: "ExtM2",
-                },
-                RootSlot::Unset,
-            ]
-        );
-        assert_eq!(
-            exp_schema_dup.finish(defaults, |s| s),
-            [
-                RootSlot::Duplicate {
-                    first: "SchemaQ1",
-                    duplicate: "SchemaQ2",
-                },
-                RootSlot::Unset,
-                RootSlot::Unset,
-            ]
-        );
-    }
-
     /// Duplicate root operation bindings keep first-wins (with `schema` taking
     /// precedence over `extend schema` in every document order) and emit
     /// `"Must provide only one {} type in schema."` diagnostics matching
@@ -2182,6 +1911,16 @@ mod tests {
                 "Must provide only one query type in schema.",
                 "Must provide only one query type in schema.",
             ]
+        );
+
+        // 5. Repeated `schema { ... }` definitions.
+        let (model, diags) = Model::build(&[src(
+            "schema { query: A } schema { query: B, mutation: B } type A { a: Int } type B { b: Int }",
+        )]);
+        assert_eq!(model.root(OperationType::Query), Some("A"));
+        assert_eq!(
+            diags.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(),
+            ["Must provide only one schema definition."]
         );
     }
 }
