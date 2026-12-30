@@ -11,7 +11,7 @@ help: the trait `FromRequestCtx` is not implemented for `NoImpl`
    | ^^^^^^^^^^^^^
    = note: implement `FromRequestCtx` to share one extractor across both `Ctx` and `EntityCtx`, or implement `FromCtx` (resolvers) / `FromEntityCtx` (`#[entity]` functions) for context-specific extraction
 help: the following other types implement trait `FromRequestCtx`
-  --> $WORKSPACE/crates/artemis-server/src/context.rs
+  --> $WORKSPACE/crates/artemis-server/src/context/extract.rs
    |
    | impl<T: FromRequestCtx> FromRequestCtx for Option<T> {
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Option<T>`
@@ -43,7 +43,7 @@ help: the trait `FromRequestCtx` is not implemented for `NoImpl`
    | ^^^^^^^^^^^^^
    = note: implement `FromRequestCtx` to share one extractor across both `Ctx` and `EntityCtx`, or implement `FromCtx` (resolvers) / `FromEntityCtx` (`#[entity]` functions) for context-specific extraction
 help: the following other types implement trait `FromRequestCtx`
-  --> $WORKSPACE/crates/artemis-server/src/context.rs
+  --> $WORKSPACE/crates/artemis-server/src/context/extract.rs
    |
    | impl<T: FromRequestCtx> FromRequestCtx for Option<T> {
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Option<T>`
@@ -76,7 +76,7 @@ help: the trait `FromRequestCtx` is not implemented for `NoImpl`
    | ^^^^^^^^^^^^^
    = note: implement `FromRequestCtx` to share one extractor across both `Ctx` and `EntityCtx`, or implement `FromCtx` (resolvers) / `FromEntityCtx` (`#[entity]` functions) for context-specific extraction
 help: the following other types implement trait `FromRequestCtx`
-  --> $WORKSPACE/crates/artemis-server/src/context.rs
+  --> $WORKSPACE/crates/artemis-server/src/context/extract.rs
    |
    | impl<T: FromRequestCtx> FromRequestCtx for Option<T> {
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Option<T>`
