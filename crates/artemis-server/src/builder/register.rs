@@ -681,8 +681,8 @@ impl ServerBuilder {
 
     /// Register custom scalar `name` from two closures: `serialize` turns
     /// a resolver's value into the wire value; `parse` validates and
-    /// converts client input. Return [`Error::new`] for invalid input — the
-    /// message reaches the client.
+    /// converts client input. Return [`Error::new`] for invalid input — its
+    /// message and extensions reach the client.
     ///
     /// Fails [`ServerBuilder::build`] with [`DiagnosticCode::NotACustomScalar`]
     /// if the schema does not declare a custom scalar named `name`. For
