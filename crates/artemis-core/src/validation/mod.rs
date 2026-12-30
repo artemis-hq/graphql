@@ -12,7 +12,7 @@ use std::hash::BuildHasher;
 
 use artemis_parser as ast;
 
-use crate::error::{GraphQLError, codes};
+use crate::error::{FieldError, GraphQLError, codes};
 use crate::map::OrderedMap;
 use crate::types::{Schema, TypeDef};
 use crate::validation::rules_variables::VarUsage;
@@ -403,10 +403,65 @@ impl<'a> ValidationContext<'a> {
     }
 }
 
+/// Internal validation diagnostic carrying optional boxed extensions from
+/// custom scalar literal validation (`FieldError.extensions`).
+struct ValidationError {
+    message: String,
+    span: ast::Span,
+    extensions: Option<Box<OrderedMap<String, Value>>>,
+}
+
+/// Ordered collector for fused validation diagnostics.
+///
+/// Allocates nothing on valid documents and adds zero extra heap allocations
+/// for standard diagnostics without extensions.
+#[derive(Default)]
+pub(crate) struct ValidationErrors(Vec<ValidationError>);
+
+impl ValidationErrors {
+    #[inline]
+    pub(crate) const fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    #[inline]
+    pub(crate) fn push(&mut self, message: String, span: ast::Span) {
+        self.0.push(ValidationError {
+            message,
+            span,
+            extensions: None,
+        });
+    }
+
+    #[cold]
+    pub(crate) fn push_field_error(&mut self, err: FieldError, span: ast::Span) {
+        let extensions = if err.extensions.is_empty() {
+            None
+        } else {
+            Some(Box::new(err.extensions))
+        };
+        self.0.push(ValidationError {
+            message: err.message,
+            span,
+            extensions,
+        });
+    }
+
+    fn report_into(self, ctx: &mut ValidationContext<'_>) {
+        for err in self.0 {
+            let mut gql_err = GraphQLError::new(err.message).with_span(ctx.source, err.span);
+            if let Some(extensions) = err.extensions {
+                gql_err.extensions = *extensions;
+            }
+            ctx.errors.push(gql_err);
+        }
+    }
+}
+
 /// Single-pass traversal of all fragment and operation selection sets.
 #[allow(clippy::too_many_lines)]
 fn walk_document_fused(ctx: &mut ValidationContext<'_>) {
-    let mut errors: Vec<(String, ast::Span)> = Vec::new();
+    let mut errors = ValidationErrors::new();
     let mut saw_incremental = false;
     let has_fragments = !ctx.fragments.is_empty();
 
@@ -439,18 +494,18 @@ fn walk_document_fused(ctx: &mut ValidationContext<'_>) {
 
             match type_def {
                 None => {
-                    errors.push((
+                    errors.push(
                         format!("Unknown type \"{tc_str}\"."),
                         frag.type_condition.span,
-                    ));
+                    );
                 }
                 Some(ty) if !ty.is_composite_type() => {
-                    errors.push((
+                    errors.push(
                         format!(
                             "Fragment \"{fname}\" cannot condition on non composite type \"{tc_str}\"."
                         ),
                         frag.type_condition.span,
-                    ));
+                    );
                 }
                 Some(_) => {}
             }
@@ -523,13 +578,13 @@ fn walk_document_fused(ctx: &mut ValidationContext<'_>) {
 
         let root_type = ctx.schema.root_type_def(op.operation_type);
         if root_type.is_none() {
-            errors.push((
+            errors.push(
                 format!(
                     "Schema is not configured for {} operations.",
                     op.operation_type.as_str()
                 ),
                 op.span,
-            ));
+            );
         }
 
         walk_selection_set_fused(
@@ -577,9 +632,7 @@ fn walk_document_fused(ctx: &mut ValidationContext<'_>) {
     }
 
     ctx.saw_incremental = saw_incremental;
-    for (msg, span) in errors {
-        ctx.report(msg, span);
-    }
+    errors.report_into(ctx);
 }
 
 /// `true` if `directives` contains `@defer` or `@stream`.
@@ -599,7 +652,7 @@ fn walk_selection_set_fused<'a>(
     ss: &'a ast::SelectionSet,
     spreads: &mut FragSpreads<'a>,
     var_usages: &mut Vec<VarUsage<'a>>,
-    errors: &mut Vec<(String, ast::Span)>,
+    errors: &mut ValidationErrors,
     saw_incremental: &mut bool,
 ) {
     for sel in &ss.selections {
@@ -625,35 +678,35 @@ fn walk_selection_set_fused<'a>(
                         if let Some(target_ty) = schema.type_def(named) {
                             if target_ty.is_leaf_type() {
                                 if let Some(sub) = &field.selection_set {
-                                    errors.push((
+                                    errors.push(
                                         format!(
                                             "Field \"{fname}\" must not have a selection since type \"{}\" has no subfields.",
                                             fd.ty
                                         ),
                                         sub.span,
-                                    ));
+                                    );
                                 }
                             } else {
                                 if field.selection_set.is_none() {
-                                    errors.push((
+                                    errors.push(
                                         format!(
                                             "Field \"{fname}\" of type \"{}\" must have a selection of subfields.",
                                             fd.ty
                                         ),
                                         field.span,
-                                    ));
+                                    );
                                 }
                                 child_parent = Some(target_ty);
                             }
                         }
                     } else {
-                        errors.push((
+                        errors.push(
                             format!(
                                 "Cannot query field \"{fname}\" on type \"{}\".",
                                 parent_def.name()
                             ),
                             field.span,
-                        ));
+                        );
                     }
                     fdef
                 } else {
@@ -703,29 +756,29 @@ fn walk_selection_set_fused<'a>(
                         let tc_name = tc.as_str();
                         match schema.type_def(tc_name) {
                             None => {
-                                errors.push((format!("Unknown type \"{tc_name}\"."), tc.span));
+                                errors.push(format!("Unknown type \"{tc_name}\"."), tc.span);
                                 (None, spread_parent)
                             }
                             Some(ty) if !ty.is_composite_type() => {
-                                errors.push((
+                                errors.push(
                                     format!(
                                         "Fragment cannot condition on non composite type \"{tc_name}\"."
                                     ),
                                     tc.span,
-                                ));
+                                );
                                 (None, spread_parent)
                             }
                             Some(ty) => {
                                 if let Some(p) = spread_parent
                                     && !schema.do_type_defs_overlap(p, ty)
                                 {
-                                    errors.push((
+                                    errors.push(
                                         format!(
                                             "Fragment cannot be spread here as objects of type \"{}\" can never be of type \"{tc_name}\".",
                                             p.name()
                                         ),
                                         inline.span,
-                                    ));
+                                    );
                                 }
                                 (Some(ty), Some(ty))
                             }
@@ -762,17 +815,17 @@ fn walk_selection_set_fused<'a>(
                     if let (Some(p), Some(frag_ty)) = (spread_parent, entry.composite_type)
                         && !schema.do_type_defs_overlap(p, frag_ty)
                     {
-                        errors.push((
+                        errors.push(
                             format!(
                                 "Fragment \"{sname}\" cannot be spread here as objects of type \"{}\" can never be of type \"{}\".",
                                 p.name(),
                                 frag_ty.name()
                             ),
                             spread.span,
-                        ));
+                        );
                     }
                 } else {
-                    errors.push((format!("Unknown fragment \"{sname}\"."), spread.name.span));
+                    errors.push(format!("Unknown fragment \"{sname}\"."), spread.name.span);
                 }
             }
         }
