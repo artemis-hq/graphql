@@ -50,8 +50,10 @@
 //!   [`ServerBuilder::resolver`] produce their items as a stream.
 //! - **Errors.** Resolvers return [`Result<T, Error>`](Error); internal
 //!   errors are hidden from clients unless mapped ([`ToFieldError`],
-//!   [`ServerBuilder::map_error`], [`ServerBuilder::map_error_impl`]) or
-//!   explicitly exposed.
+//!   [`ServerBuilder::map_error`], [`ServerBuilder::map_error_impl`]),
+//!   customized via [`ServerBuilder::fallback_error_mapper`], or explicitly
+//!   exposed. [`ServerBuilder::transform_field_error`] hooks run on every
+//!   [`FieldError`] the [`ErrorPolicy`] produces.
 //!
 //! Everything is plain method calls — no macros are needed. Front-end
 //! crates such as `artemis-schema-first` (proc macros with compile-time
@@ -184,12 +186,15 @@ pub use builder::{
     ServerBuilder,
 };
 pub use composite::CompositeDispatcher;
-pub use context::{ContextData, Ctx, EntityCtx, FromCtx, FromEntityCtx, LoaderContext};
+pub use context::{
+    ContextData, Ctx, EntityCtx, FromCtx, FromEntityCtx, FromRequestCtx, LoaderContext, RequestCtx,
+};
 pub use diagnostics::{BuildError, Diagnostic, DiagnosticCode};
 pub use directive::{DirectiveSite, DirectiveTarget, DirectiveWiring};
 pub use entity::AsyncEntityResolver;
 pub use error::{
-    Error, ErrorPolicy, INTERNAL_ERROR_MESSAGE, InternalErrorHook, Result, ToFieldError, codes,
+    Error, ErrorOrigin, ErrorPolicy, FallbackErrorMapper, FieldErrorTransformer,
+    INTERNAL_ERROR_MESSAGE, InternalErrorHook, Result, ToFieldError, UnmappedErrorContext, codes,
 };
 pub use handler::{
     AsyncCtxFn, AsyncEntityBatchCtxFn, AsyncEntityCtxFn, EntityOutput, EventOutput, FieldItem,
@@ -229,8 +234,8 @@ pub mod __private {
     use std::sync::Arc;
 
     use crate::{
-        AsFieldValue, Ctx, Error, FromValue, IntoValue, ObjectField, TakeFieldValue, TypedObject,
-        Value,
+        AsFieldValue, Ctx, EntityCtx, Error, FromCtx, FromEntityCtx, FromRequestCtx, FromValue,
+        IntoValue, ObjectField, TakeFieldValue, TypedObject, Value,
     };
 
     // --- Borrowed field dispatch (`AsFieldValue` -> `IntoValue + Clone`) ---
@@ -427,6 +432,88 @@ pub mod __private {
         #[inline]
         fn __artemis_parent_owned(&self, ctx: &Ctx<'_>) -> Result<T, Error> {
             T::from_value(ctx.parent_value())
+        }
+    }
+
+    // --- #[extract] dispatch (`FromCtx` / `FromEntityCtx` -> `FromRequestCtx`) ---
+    //
+    // Tier 2 bounds its *methods*, not its impls, on `FromRequestCtx`: it is
+    // always selected when tier 1 does not apply, so a type implementing no
+    // extractor trait reports `T: FromRequestCtx` (with that trait's
+    // `on_unimplemented` note) instead of a missing `__artemis_*` method.
+
+    pub struct Extract2<T>(PhantomData<fn() -> T>);
+    pub struct Extract1<T>(Extract2<T>);
+
+    impl<T> Extract1<T> {
+        #[inline]
+        pub const fn new() -> Self {
+            Self(Extract2(PhantomData))
+        }
+    }
+
+    impl<T> Default for Extract1<T> {
+        #[inline]
+        fn default() -> Self {
+            Self::new()
+        }
+    }
+
+    impl<T> Deref for Extract1<T> {
+        type Target = Extract2<T>;
+        #[inline]
+        fn deref(&self) -> &Self::Target {
+            &self.0
+        }
+    }
+
+    pub trait ExtractCtxTier1<T> {
+        fn __artemis_extract_ctx(&self, ctx: &Ctx<'_>) -> Result<T, Error>;
+    }
+    impl<T: FromCtx> ExtractCtxTier1<T> for Extract1<T> {
+        #[inline]
+        fn __artemis_extract_ctx(&self, ctx: &Ctx<'_>) -> Result<T, Error> {
+            T::from_ctx(ctx)
+        }
+    }
+
+    pub trait ExtractCtxTier2<T> {
+        fn __artemis_extract_ctx(&self, ctx: &Ctx<'_>) -> Result<T, Error>
+        where
+            T: FromRequestCtx;
+    }
+    impl<T> ExtractCtxTier2<T> for Extract2<T> {
+        #[inline]
+        fn __artemis_extract_ctx(&self, ctx: &Ctx<'_>) -> Result<T, Error>
+        where
+            T: FromRequestCtx,
+        {
+            T::from_request_ctx(ctx)
+        }
+    }
+
+    pub trait ExtractEntityCtxTier1<T> {
+        fn __artemis_extract_entity_ctx(&self, ctx: &EntityCtx<'_>) -> Result<T, Error>;
+    }
+    impl<T: FromEntityCtx> ExtractEntityCtxTier1<T> for Extract1<T> {
+        #[inline]
+        fn __artemis_extract_entity_ctx(&self, ctx: &EntityCtx<'_>) -> Result<T, Error> {
+            T::from_entity_ctx(ctx)
+        }
+    }
+
+    pub trait ExtractEntityCtxTier2<T> {
+        fn __artemis_extract_entity_ctx(&self, ctx: &EntityCtx<'_>) -> Result<T, Error>
+        where
+            T: FromRequestCtx;
+    }
+    impl<T> ExtractEntityCtxTier2<T> for Extract2<T> {
+        #[inline]
+        fn __artemis_extract_entity_ctx(&self, ctx: &EntityCtx<'_>) -> Result<T, Error>
+        where
+            T: FromRequestCtx,
+        {
+            T::from_request_ctx(ctx)
         }
     }
 

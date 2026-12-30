@@ -1,6 +1,7 @@
 //! [`GraphQLResponse`]: an executed GraphQL response encoded for HTTP.
 
 use std::cell::RefCell;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::response::{IntoResponse, Response};
@@ -264,6 +265,21 @@ pub(crate) fn reply_response(reply: Reply, response: &artemis_server::Response) 
     reply_response_with_headers(reply, response, http::HeaderMap::new())
 }
 
+/// Metrics captured while encoding a single GraphQL HTTP response body.
+///
+/// Passed to [`GraphQL::on_response_serialized`](crate::GraphQL::on_response_serialized)
+/// and [`GraphQL::and_on_response_serialized`](crate::GraphQL::and_on_response_serialized).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct ResponseSerializeMetrics {
+    /// Time spent encoding the GraphQL response into JSON bytes.
+    pub duration: Duration,
+    /// Encoded JSON payload size in bytes.
+    pub encoded_bytes: usize,
+    /// HTTP status code of the encoded response.
+    pub status: http::StatusCode,
+}
+
 /// Like [`reply_response`], reusing an already-cleared `HeaderMap` when one is
 /// available from the incoming request.
 pub(crate) fn reply_response_with_headers(
@@ -275,6 +291,42 @@ pub(crate) fn reply_response_with_headers(
         unreachable!("not a GraphQL body: {reply:?}")
     };
     let body = encode_response_bytes(response);
+    build_reply_response(reply, response, status, format, body, headers)
+}
+
+/// Like [`reply_response_with_headers`], timing strictly the JSON body encoding
+/// and returning [`ResponseSerializeMetrics`]. Only called when at least one
+/// serialization hook is registered.
+#[inline(never)]
+pub(crate) fn reply_response_with_headers_timed(
+    reply: Reply,
+    response: &artemis_server::Response,
+    headers: http::HeaderMap,
+) -> (Response, ResponseSerializeMetrics) {
+    let (Some(status), Some(format)) = (reply.status(), reply.format()) else {
+        unreachable!("not a GraphQL body: {reply:?}")
+    };
+    let start = Instant::now();
+    let body = encode_response_bytes(response);
+    let duration = start.elapsed();
+    let metrics = ResponseSerializeMetrics {
+        duration,
+        encoded_bytes: body.len(),
+        status,
+    };
+    let resp = build_reply_response(reply, response, status, format, body, headers);
+    (resp, metrics)
+}
+
+#[inline]
+fn build_reply_response(
+    reply: Reply,
+    response: &artemis_server::Response,
+    status: http::StatusCode,
+    format: ResponseFormat,
+    body: Bytes,
+    headers: http::HeaderMap,
+) -> Response {
     let allow = reply.allow();
     let cache = reply.cache_control();
     let custom = response.headers.as_slice();

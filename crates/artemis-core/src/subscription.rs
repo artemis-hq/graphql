@@ -91,10 +91,10 @@ use crate::executor::{
     execute_operation_with_phases, has_any_field_callbacks, has_any_field_wrapper, index_fragments,
 };
 use crate::instrumentation::{
-    ExecutionId, HookOwnerAction, HookOwnerEvent, HookOwnerPhase, InstrumentationPhases,
-    OwnedInstrumentations, OwnedRequestHooksParts, PhaseMasks, RequestClose, RequestHookHandoff,
-    RequestOutcome, RequestStates, SubscribeContext, close_request_hooks, hook_owner_transition,
-    resolved_operation_name, run_subscribe_chain, slot_has_phase,
+    DocumentCacheStatus, ExecutionId, HookOwnerAction, HookOwnerEvent, HookOwnerPhase,
+    InstrumentationPhases, OwnedInstrumentations, OwnedRequestHooksParts, PhaseMasks, RequestClose,
+    RequestHookHandoff, RequestOutcome, RequestStates, SubscribeContext, close_request_hooks,
+    hook_owner_transition, resolved_operation_name, run_subscribe_chain, slot_has_phase,
 };
 use crate::local_context::{LocalContext, LocalContextTree, ResolvedValue};
 use crate::map::OrderedMap;
@@ -682,6 +682,7 @@ struct SubInstrumentation {
     /// Number of started request hooks still open (`0` once closed or when no
     /// `REQUEST` hooks are active).
     request_open_started: AtomicUsize,
+    document_cache: DocumentCacheStatus,
     has_field_wrappers: bool,
 }
 
@@ -942,6 +943,7 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
                     InstrumentationPhases::REQUEST,
                 )
             },
+            sub_inst.document_cache,
             close,
         );
     }
@@ -1023,6 +1025,7 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
             instrumentations: insts,
             request_states,
             operation_name: self.operation_name.as_deref(),
+            document_cache: DocumentCacheStatus::NotRun,
         };
         let fragments = if self.has_fragments {
             index_fragments(&self.document)
@@ -1109,6 +1112,7 @@ impl<S: Deref<Target = Schema>> Subscription<S> {
             instrumentations: sub_inst.instrumentations.as_slice(),
             request_states: &sub_inst.request_states,
             operation_name: self.operation_name.as_deref(),
+            document_cache: sub_inst.document_cache,
         };
         let fragments = if self.has_fragments {
             index_fragments(&self.document)
@@ -1218,6 +1222,7 @@ struct CompiledRequestClose {
     request_mask: u64,
     request_states: RequestStates,
     request_open_started: AtomicUsize,
+    document_cache: DocumentCacheStatus,
     data: RequestData,
     extensions: OrderedMap<String, Value>,
     resolved_operation_name: Option<String>,
@@ -1245,6 +1250,7 @@ impl CompiledRequestClose {
                     InstrumentationPhases::REQUEST,
                 )
             },
+            self.document_cache,
             close,
         );
     }
@@ -1627,7 +1633,7 @@ where
         .await;
     }
     let mut tracker = TimedExecuteTracker::new_parsing(request.data.get::<Cancellation>());
-    let (document, validated_by) = parse_stream_document(
+    let (document, validated_by, document_cache) = parse_stream_document(
         &schema,
         &request,
         &EMPTY_REQUEST_STATES,
@@ -1661,6 +1667,7 @@ where
                     analysis,
                     RequestStates::EMPTY,
                     PhaseMasks::EMPTY,
+                    document_cache,
                     handoff,
                     timeout_handoff,
                 ));
@@ -1807,6 +1814,7 @@ where
             index: usize,
             variables: OrderedMap<String, Value>,
             analysis: crate::incremental::Analysis,
+            document_cache: DocumentCacheStatus,
             handoff: RequestHookHandoff,
         },
         Single(Box<ExecutionResponse>),
@@ -1818,6 +1826,7 @@ where
             has_fragments: bool,
             source: EventStream,
             root_info: RootFieldInfo,
+            document_cache: DocumentCacheStatus,
             handoff: RequestHookHandoff,
         },
     }
@@ -1844,13 +1853,14 @@ where
             &mut request_hooks,
         ) {
             Err(response) => SetupOutcome::Error(response),
-            Ok((document, validated_by)) => {
+            Ok((document, validated_by, document_cache)) => {
                 enum PrepStep {
                     Error(Box<ExecutionResponse>),
                     Incremental(
                         usize,
                         OrderedMap<String, Value>,
                         crate::incremental::Analysis,
+                        DocumentCacheStatus,
                         RequestHookHandoff,
                     ),
                     Single(Box<ExecutionResponse>),
@@ -1860,6 +1870,7 @@ where
                         bool,
                         EventStream,
                         RootFieldInfo,
+                        DocumentCacheStatus,
                         RequestHookHandoff,
                     ),
                 }
@@ -1913,6 +1924,7 @@ where
                                             has_fragments,
                                             source,
                                             root_info,
+                                            document_cache,
                                             handoff,
                                         )
                                     }
@@ -1939,6 +1951,7 @@ where
                                 prepared.index,
                                 prepared.variables,
                                 analysis,
+                                document_cache,
                                 handoff,
                             )
                         } else {
@@ -1948,6 +1961,7 @@ where
                                 &request,
                                 &prepared,
                                 &started,
+                                document_cache,
                                 &mut tracker,
                             )
                             .await;
@@ -1973,12 +1987,13 @@ where
                 };
                 match step {
                     PrepStep::Error(response) => SetupOutcome::Error(response),
-                    PrepStep::Incremental(index, variables, analysis, handoff) => {
+                    PrepStep::Incremental(index, variables, analysis, document_cache, handoff) => {
                         SetupOutcome::Incremental {
                             document,
                             index,
                             variables,
                             analysis,
+                            document_cache,
                             handoff,
                         }
                     }
@@ -1989,6 +2004,7 @@ where
                         has_fragments,
                         source,
                         root_info,
+                        document_cache,
                         handoff,
                     ) => SetupOutcome::Sub {
                         document,
@@ -1997,6 +2013,7 @@ where
                         has_fragments,
                         source,
                         root_info,
+                        document_cache,
                         handoff,
                     },
                 }
@@ -2011,6 +2028,7 @@ where
             index,
             variables,
             analysis,
+            document_cache,
             handoff,
         } => {
             let (owned_hooks, parts) = handoff_to_owned_hooks(
@@ -2018,6 +2036,7 @@ where
                 request,
                 started.states,
                 started.masks.request,
+                document_cache,
                 handoff,
             );
             drop(timer);
@@ -2040,6 +2059,7 @@ where
             has_fragments,
             source,
             root_info,
+            document_cache,
             handoff,
         } => {
             // Atomically transfer open REQUEST hooks from `RequestHooks` into
@@ -2051,6 +2071,7 @@ where
                 request,
                 started.states,
                 started.masks.request,
+                document_cache,
                 handoff,
             );
             // Rebind `source` after `owned_hooks`: locals drop in reverse, so a
@@ -2116,6 +2137,7 @@ where
                         instrumentations,
                         states,
                         request_mask,
+                        document_cache,
                     },
                     active_started,
                 ) = owned_hooks.into_parts();
@@ -2130,6 +2152,7 @@ where
                         request_mask,
                         request_states: states,
                         request_open_started: AtomicUsize::new(active_started),
+                        document_cache,
                         data,
                         extensions,
                         resolved_operation_name: resolved_op_name,
@@ -2169,6 +2192,7 @@ where
                         instrumentations: owned_instrumentations,
                         states: request_states,
                         request_mask,
+                        document_cache,
                     },
                     active_started,
                 ) = owned_hooks.into_parts();
@@ -2186,6 +2210,7 @@ where
                         field_cb_mask: started.masks.field_callbacks,
                         request_states,
                         request_open_started: AtomicUsize::new(active_started),
+                        document_cache,
                         has_field_wrappers,
                     })
                 });

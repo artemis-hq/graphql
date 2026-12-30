@@ -7,13 +7,13 @@ use std::sync::Arc;
 use artemis_parser as ast;
 
 use super::{
-    DynExecuteBase, DynFieldBase, ExecuteAction, ExecuteContext, ExecutionId, ExecutionInfo,
-    FieldInstrumentationContext, FieldWrapContext, FnExecuteBase, FnSubscribeBase, Instrumentation,
-    InstrumentationPhases, NextExecute, NextField, NextParse, NextSubscribe, NextValidate,
-    OwnedInstrumentations, ParseContext, ParseResult, ParseValidationState, PhaseMasks,
-    RequestAction, RequestContext, RequestEndContext, RequestOutcome, RequestRefOverrides,
-    RequestStates, SubscribeContext, ValidateContext, ValidateResult, next_slot_with_phase,
-    slot_has_field_callbacks, slot_has_phase,
+    DocumentCacheStatus, DynExecuteBase, DynFieldBase, ExecuteAction, ExecuteContext, ExecutionId,
+    ExecutionInfo, FieldInstrumentationContext, FieldWrapContext, FnExecuteBase, FnSubscribeBase,
+    Instrumentation, InstrumentationPhases, NextExecute, NextField, NextParse, NextSubscribe,
+    NextValidate, OwnedInstrumentations, ParseContext, ParseResult, ParseValidationState,
+    PhaseMasks, RequestAction, RequestContext, RequestEndContext, RequestOutcome,
+    RequestRefOverrides, RequestStates, SubscribeContext, ValidateContext, ValidateResult,
+    next_slot_with_phase, slot_has_field_callbacks, slot_has_phase,
 };
 use crate::error::{PathSegment, SourceLocation};
 use crate::executor::{ExecutionRequest, ExecutionResponse, TimedExecuteTracker};
@@ -184,6 +184,7 @@ pub(crate) fn close_request_hooks(
     states: &RequestStates,
     started: usize,
     is_open: impl Fn(usize) -> bool,
+    document_cache: DocumentCacheStatus,
     close: RequestClose<'_>,
 ) {
     let (event, finish_outcome, mut response) = match close {
@@ -210,6 +211,7 @@ pub(crate) fn close_request_hooks(
             extensions,
             state: states.get(i),
             outcome,
+            document_cache,
         };
         match how {
             HookClose::End => instrumentations[i].on_request_end(&ctx, response.as_deref_mut()),
@@ -330,6 +332,9 @@ pub(crate) struct RequestHooks<'a> {
     states: &'a RequestStates,
     request_mask: u64,
     started: usize,
+    /// Written directly by the parse chain, so a panic after the lookup still
+    /// reports it to `on_request_cancelled`.
+    document_cache: Cell<DocumentCacheStatus>,
 }
 
 impl<'a> RequestHooks<'a> {
@@ -350,7 +355,14 @@ impl<'a> RequestHooks<'a> {
             states,
             request_mask,
             started,
+            document_cache: Cell::new(DocumentCacheStatus::NotRun),
         }
+    }
+
+    /// The slot [`run_parse_chain`] records the document cache lookup in.
+    #[inline]
+    pub(crate) fn document_cache_slot(&self) -> &Cell<DocumentCacheStatus> {
+        &self.document_cache
     }
 
     pub(crate) fn finish(
@@ -381,6 +393,7 @@ impl<'a> RequestHooks<'a> {
                     InstrumentationPhases::REQUEST,
                 )
             },
+            self.document_cache.get(),
             close,
         );
     }
@@ -446,6 +459,7 @@ pub(crate) struct OwnedRequestHooksParts<S> {
     pub(crate) instrumentations: OwnedInstrumentations,
     pub(crate) states: RequestStates,
     pub(crate) request_mask: u64,
+    pub(crate) document_cache: DocumentCacheStatus,
 }
 
 /// Explicit state of [`OwnedRequestHooks`]: `started` exists only while `Open`,
@@ -476,7 +490,7 @@ pub(crate) struct OwnedRequestHooks<S: Deref<Target = Schema>> {
 impl<S: Deref<Target = Schema>> OwnedRequestHooks<S> {
     /// Construct an owned guard from a [`RequestHookHandoff`] token produced
     /// by [`RequestHooks::into_handoff`] (or [`RequestHookHandoff::EMPTY`]).
-    #[expect(clippy::needless_pass_by_value)] // linear token: consumed by value so it cannot be reused
+    #[expect(clippy::needless_pass_by_value, clippy::too_many_arguments)] // linear token: consumed by value so it cannot be reused
     pub(crate) fn from_handoff(
         schema: S,
         data: RequestData,
@@ -484,6 +498,7 @@ impl<S: Deref<Target = Schema>> OwnedRequestHooks<S> {
         instrumentations: OwnedInstrumentations,
         states: RequestStates,
         request_mask: u64,
+        document_cache: DocumentCacheStatus,
         handoff: RequestHookHandoff,
     ) -> Self {
         let parts = OwnedRequestHooksParts {
@@ -493,6 +508,7 @@ impl<S: Deref<Target = Schema>> OwnedRequestHooks<S> {
             instrumentations,
             states,
             request_mask,
+            document_cache,
         };
         let state = if handoff.started == 0 {
             OwnedHookGuardState::Closed { parts }
@@ -559,6 +575,11 @@ impl<S: Deref<Target = Schema>> OwnedRequestHooks<S> {
     #[inline]
     pub(crate) fn states(&self) -> &RequestStates {
         &self.parts().states
+    }
+
+    #[inline]
+    pub(crate) fn document_cache(&self) -> DocumentCacheStatus {
+        self.parts().document_cache
     }
 
     /// Atomically disarm this guard (`Open`/`Closed` -> `Transferred`) and
@@ -646,6 +667,7 @@ impl<S: Deref<Target = Schema>> OwnedRequestHooks<S> {
                     InstrumentationPhases::REQUEST,
                 )
             },
+            parts.document_cache,
             close,
         );
     }
@@ -730,6 +752,7 @@ fn close_started(
                     InstrumentationPhases::REQUEST,
                 )
         },
+        DocumentCacheStatus::NotRun,
         close,
     );
 }
@@ -842,11 +865,13 @@ pub(crate) fn start_request_ref<'a>(
 /// Run the parse hook chain (`on_parse_start` / `wrap_parse` / `on_parse_end`),
 /// returning the parse result together with the index of the layer that vouched
 /// for the final document as validated (`Some(idx)` iff `result.is_validated()`).
+/// Document cache lookups are recorded in `document_cache` as they happen.
 pub(crate) fn run_parse_chain<'a>(
     schema: &'a Schema,
     request: &'a ExecutionRequest,
     states: &'a RequestStates,
     parse_mask: u64,
+    document_cache: &Cell<DocumentCacheStatus>,
 ) -> (ParseResult, Option<usize>) {
     let validation = Cell::new(ParseValidationState::Unvalidated);
     let ctx = ParseContext {
@@ -865,6 +890,7 @@ pub(crate) fn run_parse_chain<'a>(
         parse_mask,
         parse_options: &request.parse_options,
         validation: &validation,
+        document_cache,
     }
     .run(ctx);
     let validated_by = validation.into_inner().validated_by();

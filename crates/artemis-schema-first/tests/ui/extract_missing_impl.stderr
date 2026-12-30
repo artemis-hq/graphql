@@ -1,0 +1,96 @@
+error[E0277]: the trait bound `NoImpl: FromRequestCtx` is not satisfied
+  --> tests/ui/extract_missing_impl.rs:15:31
+   |
+15 |     fn required(#[extract] m: NoImpl) -> i32 {
+   |                               ^^^^^^ unsatisfied trait bound
+   |
+help: the trait `FromRequestCtx` is not implemented for `NoImpl`
+  --> tests/ui/extract_missing_impl.rs:8:1
+   |
+ 8 | struct NoImpl;
+   | ^^^^^^^^^^^^^
+   = note: implement `FromRequestCtx` to share one extractor across both `Ctx` and `EntityCtx`, or implement `FromCtx` (resolvers) / `FromEntityCtx` (`#[entity]` functions) for context-specific extraction
+help: the following other types implement trait `FromRequestCtx`
+  --> $WORKSPACE/crates/artemis-server/src/context.rs
+   |
+   | impl<T: FromRequestCtx> FromRequestCtx for Option<T> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Option<T>`
+...
+   | impl FromRequestCtx for ContextData {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ContextData`
+...
+   | impl FromRequestCtx for LocalContext {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `LocalContext`
+note: required by a bound in `artemis_server::__private::ExtractCtxTier2::__artemis_extract_ctx`
+  --> $WORKSPACE/crates/artemis-server/src/lib.rs
+   |
+   |     pub trait ExtractCtxTier2<T> {
+   |         fn __artemis_extract_ctx(&self, ctx: &Ctx<'_>) -> Result<T, Error>
+   |         where
+   |             T: FromRequestCtx;
+   |                ^^^^^^^^^^^^^^ required by this bound in `ExtractCtxTier2::__artemis_extract_ctx`
+
+error[E0277]: the trait bound `NoImpl: FromRequestCtx` is not satisfied
+  --> tests/ui/extract_missing_impl.rs:20:37
+   |
+20 |     async fn optional(#[extract] m: Option<NoImpl>) -> i32 {
+   |                                     ^^^^^^ unsatisfied trait bound
+   |
+help: the trait `FromRequestCtx` is not implemented for `NoImpl`
+  --> tests/ui/extract_missing_impl.rs:8:1
+   |
+ 8 | struct NoImpl;
+   | ^^^^^^^^^^^^^
+   = note: implement `FromRequestCtx` to share one extractor across both `Ctx` and `EntityCtx`, or implement `FromCtx` (resolvers) / `FromEntityCtx` (`#[entity]` functions) for context-specific extraction
+help: the following other types implement trait `FromRequestCtx`
+  --> $WORKSPACE/crates/artemis-server/src/context.rs
+   |
+   | impl<T: FromRequestCtx> FromRequestCtx for Option<T> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Option<T>`
+...
+   | impl FromRequestCtx for ContextData {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ContextData`
+...
+   | impl FromRequestCtx for LocalContext {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `LocalContext`
+   = note: required for `Option<NoImpl>` to implement `FromRequestCtx`
+note: required by a bound in `artemis_server::__private::ExtractCtxTier2::__artemis_extract_ctx`
+  --> $WORKSPACE/crates/artemis-server/src/lib.rs
+   |
+   |     pub trait ExtractCtxTier2<T> {
+   |         fn __artemis_extract_ctx(&self, ctx: &Ctx<'_>) -> Result<T, Error>
+   |         where
+   |             T: FromRequestCtx;
+   |                ^^^^^^^^^^^^^^ required by this bound in `ExtractCtxTier2::__artemis_extract_ctx`
+
+error[E0277]: the trait bound `NoImpl: FromRequestCtx` is not satisfied
+  --> tests/ui/extract_missing_impl.rs:25:39
+   |
+25 |     fn item(id: String, #[extract] m: NoImpl) -> Value {
+   |                                       ^^^^^^ unsatisfied trait bound
+   |
+help: the trait `FromRequestCtx` is not implemented for `NoImpl`
+  --> tests/ui/extract_missing_impl.rs:8:1
+   |
+ 8 | struct NoImpl;
+   | ^^^^^^^^^^^^^
+   = note: implement `FromRequestCtx` to share one extractor across both `Ctx` and `EntityCtx`, or implement `FromCtx` (resolvers) / `FromEntityCtx` (`#[entity]` functions) for context-specific extraction
+help: the following other types implement trait `FromRequestCtx`
+  --> $WORKSPACE/crates/artemis-server/src/context.rs
+   |
+   | impl<T: FromRequestCtx> FromRequestCtx for Option<T> {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `Option<T>`
+...
+   | impl FromRequestCtx for ContextData {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `ContextData`
+...
+   | impl FromRequestCtx for LocalContext {
+   | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `LocalContext`
+note: required by a bound in `artemis_server::__private::ExtractEntityCtxTier2::__artemis_extract_entity_ctx`
+  --> $WORKSPACE/crates/artemis-server/src/lib.rs
+   |
+   |     pub trait ExtractEntityCtxTier2<T> {
+   |         fn __artemis_extract_entity_ctx(&self, ctx: &EntityCtx<'_>) -> Result<T, Error>
+   |         where
+   |             T: FromRequestCtx;
+   |                ^^^^^^^^^^^^^^ required by this bound in `ExtractEntityCtxTier2::__artemis_extract_entity_ctx`

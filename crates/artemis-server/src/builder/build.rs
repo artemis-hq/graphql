@@ -64,7 +64,13 @@ impl ServerBuilder {
         );
         let shared = Arc::new(Shared::new(
             std::mem::take(&mut self.app),
-            ErrorPolicy::new(mappers, self.expose_internal, self.internal_hook.take()),
+            ErrorPolicy::new(
+                mappers,
+                self.expose_internal,
+                self.internal_hook.take(),
+                self.fallback_error_mapper.take(),
+                std::mem::take(&mut self.field_error_transformers),
+            ),
             std::mem::take(&mut self.loaders),
             loader_observer,
         ));

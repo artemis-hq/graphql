@@ -11,9 +11,9 @@ use std::sync::{Arc, Mutex};
 use crate::common::{data, run, v};
 use artemis_bench::corpora::federation::PRODUCTS_SDL;
 use artemis_server::{
-    EntityCtx, Error, FEDERATED_TRACING_EXTENSION_KEY, FederatedTracingOptions,
-    FederatedTracingRequest, Representation, Request, SelectedField, SelectionSetLookahead, Server,
-    Value, codes, decode_ftv1,
+    EntityCtx, Error, ErrorOrigin, FEDERATED_TRACING_EXTENSION_KEY, FederatedTracingOptions,
+    FederatedTracingRequest, FieldError, Representation, Request, SelectedField,
+    SelectionSetLookahead, Server, Value, codes, decode_ftv1,
 };
 
 fn field<'a>(value: &'a Value, name: &str) -> Option<&'a Value> {
@@ -943,4 +943,182 @@ fn server_builder_allow_nested_external_requires() {
         .federation_validation_options(opts)
         .build()
         .expect("server should build with FederationValidationOptions");
+}
+
+#[derive(Debug, Clone)]
+struct LoaderBackendError(&'static str);
+
+impl std::fmt::Display for LoaderBackendError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.0)
+    }
+}
+
+impl std::error::Error for LoaderBackendError {}
+
+#[derive(Clone)]
+struct FailingItemLoader;
+
+impl artemis_dataloader::BatchLoader for FailingItemLoader {
+    type Key = i64;
+    type Value = Value;
+    type Error = LoaderBackendError;
+
+    fn load_batch(
+        &self,
+        _keys: &[i64],
+    ) -> impl Future<Output = Result<HashMap<i64, Value>, Self::Error>> + Send {
+        std::future::ready(Err(LoaderBackendError("loader backend down")))
+    }
+}
+
+fn entity_error_server() -> Server {
+    let origin_label = |origin: ErrorOrigin| match origin {
+        ErrorOrigin::Public => "public",
+        ErrorOrigin::Mapped => "mapped",
+        ErrorOrigin::UnmappedInternal => "unmapped",
+    };
+
+    Server::builder()
+        .sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            type Query { ok: Boolean }
+            type SyncEnt @key(fields: "id") { id: ID! }
+            type AsyncEnt @key(fields: "id") { id: ID! }
+            type BatchEnt @key(fields: "id") { id: ID! }
+            type WholeBatchEnt @key(fields: "id") { id: ID! }
+            type LoadedEnt @key(fields: "id") { id: Int! }
+            "#,
+        )
+        .loader(FailingItemLoader)
+        .query("ok", |_| Ok(true))
+        .fallback_error_mapper(|_| {
+            FieldError::new("entity unavailable")
+                .with_extension("errorType", Value::from("UNAVAILABLE"))
+        })
+        .transform_field_error(move |err, origin| {
+            err.extensions
+                .insert("origin".to_owned(), Value::from(origin_label(origin)));
+        })
+        .entity("SyncEnt", |_ctx, _rep| -> Result<Value, Error> {
+            Err(std::io::Error::other("sync secret").into())
+        })
+        .entity("AsyncEnt", |_ctx, _rep| async {
+            Err::<Value, Error>(std::io::Error::other("async secret").into())
+        })
+        .entity_batch("BatchEnt", |_ctx, reps| async move {
+            Ok(reps
+                .into_iter()
+                .map(|rep| {
+                    if rep.get("id").and_then(Value::as_str) == Some("pub") {
+                        Err::<Value, Error>(Error::new("bad batch item"))
+                    } else {
+                        Err::<Value, Error>(std::io::Error::other("item secret").into())
+                    }
+                })
+                .collect())
+        })
+        .entity_batch("WholeBatchEnt", |_ctx, _reps| async {
+            Err::<Vec<Result<Value, Error>>, Error>(
+                std::io::Error::other("whole batch secret").into(),
+            )
+        })
+        .entity_loader::<FailingItemLoader>("LoadedEnt", "id")
+        .build()
+        .expect("server builds")
+}
+
+#[test]
+fn entity_resolvers_apply_fallback_and_transformers() {
+    let server = entity_error_server();
+
+    // Per-item errors across sync, async, and entity_batch resolvers.
+    let per_item = run(
+        &server,
+        Request::new(format!("{ENTITIES}__typename }} }}")).variable(
+            "representations",
+            v(r#"[
+                { __typename: "SyncEnt", id: "1" },
+                { __typename: "AsyncEnt", id: "2" },
+                { __typename: "BatchEnt", id: "pub" },
+                { __typename: "BatchEnt", id: "int" }
+            ]"#),
+        ),
+    );
+    assert_eq!(per_item.errors.len(), 4, "{:?}", per_item.errors);
+    let summary: Vec<_> = per_item
+        .errors
+        .iter()
+        .map(|e| {
+            (
+                e.message.as_str(),
+                e.extensions.get("errorType").and_then(Value::as_str),
+                e.extensions.get("origin").and_then(Value::as_str),
+            )
+        })
+        .collect();
+    assert_eq!(
+        summary,
+        [
+            ("entity unavailable", Some("UNAVAILABLE"), Some("unmapped")),
+            ("entity unavailable", Some("UNAVAILABLE"), Some("unmapped")),
+            ("bad batch item", None, Some("public")),
+            ("entity unavailable", Some("UNAVAILABLE"), Some("unmapped")),
+        ]
+    );
+
+    // Whole-batch failure in entity_batch.
+    let whole_batch = run(
+        &server,
+        Request::new(format!("{ENTITIES}__typename }} }}")).variable(
+            "representations",
+            v(r#"[{ __typename: "WholeBatchEnt", id: "1" }]"#),
+        ),
+    );
+    assert_eq!(whole_batch.errors.len(), 1, "{:?}", whole_batch.errors);
+    assert_eq!(whole_batch.errors[0].message, "entity unavailable");
+    assert_eq!(
+        whole_batch.errors[0].extensions.get("origin"),
+        Some(&Value::from("unmapped"))
+    );
+
+    // LoaderEntity missing-key-fields error passes through transform_field_error.
+    let missing_key = run(
+        &server,
+        Request::new(format!("{ENTITIES}__typename }} }}"))
+            .variable("representations", v(r#"[{ __typename: "LoadedEnt" }]"#)),
+    );
+    assert_eq!(missing_key.errors.len(), 1, "{:?}", missing_key.errors);
+    assert_eq!(
+        missing_key.errors[0].message,
+        "representation of LoadedEnt does not contain its key fields"
+    );
+    assert_eq!(
+        missing_key.errors[0].extensions.get("code"),
+        Some(&Value::from(codes::BAD_USER_INPUT))
+    );
+    assert_eq!(
+        missing_key.errors[0].extensions.get("origin"),
+        Some(&Value::from("public"))
+    );
+
+    // LoaderEntity backend batch failure flows through fallback + transformer.
+    let loader_err = run(
+        &server,
+        Request::new(format!("{ENTITIES}__typename }} }}")).variable(
+            "representations",
+            v(r#"[{ __typename: "LoadedEnt", id: 7 }]"#),
+        ),
+    );
+    assert_eq!(loader_err.errors.len(), 1, "{:?}", loader_err.errors);
+    assert_eq!(loader_err.errors[0].message, "entity unavailable");
+    assert_eq!(
+        loader_err.errors[0].extensions.get("errorType"),
+        Some(&Value::from("UNAVAILABLE"))
+    );
+    assert_eq!(
+        loader_err.errors[0].extensions.get("origin"),
+        Some(&Value::from("unmapped"))
+    );
 }

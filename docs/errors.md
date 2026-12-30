@@ -13,7 +13,8 @@ public or internal:
 The server's error policy turns an internal error into a GraphQL error. It
 tries the error and then each error in its `source()` chain against the
 registered mappers. If none matches, the error goes to the
-`on_internal_error` hook and is masked.
+`on_internal_error` hook and is masked, or built by the
+`fallback_error_mapper` if one is set.
 
 ```rust
 use std::fmt;
@@ -72,7 +73,25 @@ assert_eq!(*logged.lock().unwrap(), ["db password is hunter2"]);
   `ToFieldError`. `map_error(|e: &E| ...)` does the same for types you do
   not own.
 - `expose_internal_errors(true)` sends internal errors' `Display` text
-  instead of masking it. Use it in development only.
+  instead of masking it. Use it in development only. A
+  `fallback_error_mapper` takes over the message and has to check the flag
+  itself.
+- `fallback_error_mapper(|ctx| ...)` customizes the `FieldError` returned for
+  unmapped internal errors (`on_internal_error` still runs first, and per-type
+  mappers and source-chain `FieldError` / `GraphQLError` values still take
+  precedence). `ctx` is an `UnmappedErrorContext` carrying `ctx.error` and
+  `ctx.expose_internal_errors`. The mapper replaces the default error
+  completely, so set `extensions.code` in it if clients need one.
+- `transform_field_error(|err, origin| ...)` runs in registration order on
+  every `FieldError` the policy produces, after mapping and throw-site
+  extension merging, with `origin` set to `ErrorOrigin::Public`,
+  `ErrorOrigin::Mapped`, or `ErrorOrigin::UnmappedInternal`. Errors that never
+  pass through the policy skip these hooks: those the executor creates itself
+  (request errors, null in a non-null field, built-in scalar coercion,
+  timeouts, `_entities` input or results the federation layer rejects) and `FieldError`s
+  returned by `artemis-core`-level resolvers, `ScalarCoercer`s, and directive
+  wirings. For a custom scalar's input errors, only the message reaches the
+  client, not the extensions.
 - `artemis_server::codes` has the well-known codes (`BAD_USER_INPUT`,
   `NOT_FOUND`, `UNAUTHENTICATED`, `FORBIDDEN`, `INTERNAL_SERVER_ERROR`).
 - Errors in deferred and streamed fields, entity resolvers, subscription

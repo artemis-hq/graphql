@@ -188,6 +188,35 @@ impl GraphQLRejection {
         }
         response
     }
+
+    /// Like [`Self::into_response_with_headers`], timing JSON body encoding and
+    /// returning [`crate::ResponseSerializeMetrics`].
+    #[inline(never)]
+    pub(crate) fn into_response_with_headers_timed(
+        self,
+        headers: http::HeaderMap,
+    ) -> (Response, crate::ResponseSerializeMetrics) {
+        let status = self.status();
+        let format = self.format();
+        let allow = Reply::Rejected(self.failure).allow();
+        let header_cap = 1 + usize::from(allow.is_some());
+        let start = std::time::Instant::now();
+        let body = Bytes::from(self.body().into_bytes());
+        let duration = start.elapsed();
+        let metrics = crate::ResponseSerializeMetrics {
+            duration,
+            encoded_bytes: body.len(),
+            status,
+        };
+        let mut response =
+            json_response_bytes_with_headers(status, format, body, header_cap, headers);
+        if let Some(allow) = allow {
+            response
+                .headers_mut()
+                .insert(ALLOW, HeaderValue::from_static(allow));
+        }
+        (response, metrics)
+    }
 }
 
 impl IntoResponse for GraphQLRejection {

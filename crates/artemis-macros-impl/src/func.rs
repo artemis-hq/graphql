@@ -11,7 +11,7 @@
 //! | `name: T` in `#[entity]`, `#[field("field")]` | representation field | `input_field::<T>(rep.fields(), ..)` |
 //! | `#[data] x: &T` / `Option<&T>` / `Arc<T>` / `Option<Arc<T>>` / `T` / `Option<T>` | app or request data | `ctx.data` / `data_opt` / `data_arc` / `data_arc_opt` / `.cloned()` |
 //! | `data: ContextData` (with or without `#[data]` / `#[extract]`) | owned request + app data handle | `ctx.context_data()` |
-//! | `#[extract] x: T` / `Option<T>` | custom `FromCtx` / `FromEntityCtx` extractor (sync + `async fn`) | `ctx.extract::<T>()` |
+//! | `#[extract] x: T` / `Option<T>` | custom `FromRequestCtx` / `FromCtx` / `FromEntityCtx` extractor (sync + `async fn`) | `Extract1::<T>::new().__artemis_extract[_entity]_ctx(&ctx)` |
 //! | `#[local] x: &T` / `Option<&T>` / `Arc<T>` / `Option<Arc<T>>` / `T` / `Option<T>` | subtree local context | `ctx.local` / `local_opt` / `local_arc` / `.cloned()` |
 //! | `local: &LocalContext` / `LocalContext` (with or without `#[local]`) | the local context map | `ctx.local_context()` / `.clone()` |
 //! | `x: DataLoader<L>`, `#[loader("name")]` | this request's dataloader | `ctx.loader::<L>()` |
@@ -1406,7 +1406,55 @@ fn emit_extraction_expr(
             emit::empty_parens(out, empty, span);
         }
         Role::Extract => {
-            emit_method_turbo1_empty(out, ctx, "extract", ty, empty, span);
+            let cs = Span::call_site();
+            let (tier1, tier2, method) = if g.site.is_entity() {
+                (
+                    "ExtractEntityCtxTier1",
+                    "ExtractEntityCtxTier2",
+                    "__artemis_extract_entity_ctx",
+                )
+            } else {
+                (
+                    "ExtractCtxTier1",
+                    "ExtractCtxTier2",
+                    "__artemis_extract_ctx",
+                )
+            };
+            emit::group(out, Delimiter::Brace, span, |blk| {
+                emit::ident(blk, "use", cs);
+                krate.emit(blk, cs);
+                emit::colon2(blk, cs);
+                emit::ident(blk, "__private", cs);
+                emit::colon2(blk, cs);
+                emit::group(blk, Delimiter::Brace, cs, |u| {
+                    emit::ident(u, tier1, cs);
+                    emit::ident(u, "as", cs);
+                    emit::ident(u, "_", cs);
+                    emit::punct(u, ',', Spacing::Alone, cs);
+                    emit::ident(u, tier2, cs);
+                    emit::ident(u, "as", cs);
+                    emit::ident(u, "_", cs);
+                });
+                emit::punct(blk, ';', Spacing::Alone, cs);
+                krate.emit(blk, span);
+                emit::colon2(blk, span);
+                emit::ident(blk, "__private", span);
+                emit::colon2(blk, span);
+                emit::ident(blk, "Extract1", span);
+                emit::colon2(blk, span);
+                emit::punct(blk, '<', Spacing::Alone, span);
+                ty.to_tokens(blk);
+                emit::punct(blk, '>', Spacing::Alone, span);
+                emit::colon2(blk, span);
+                emit::ident(blk, "new", span);
+                emit::empty_parens(blk, empty, span);
+                emit::punct(blk, '.', Spacing::Alone, span);
+                emit::ident(blk, method, span);
+                emit::group(blk, Delimiter::Parenthesis, span, |a| {
+                    emit::punct(a, '&', Spacing::Alone, span);
+                    emit::ident(a, ctx, span);
+                });
+            });
         }
         Role::Local(d) => match *d {
             Data::Ref(t) => emit_method_turbo1_empty(out, ctx, "local", t, empty, span),
@@ -2843,5 +2891,100 @@ mod tests {
             }
         }
         assert!(rows > 1_000, "unexpectedly few pairwise rows: {rows}");
+    }
+
+    #[test]
+    fn extract_emits_two_tier_dispatch_for_ctx_and_entity_sites() {
+        let empty = TokenStream::new();
+        let custom_krate: syn::Type = parse_quote!(::my_server);
+        let krate = CratePath::Custom(&custom_krate);
+
+        // Resolver site (Ctx): ExtractCtxTier1 / ExtractCtxTier2
+        let mut sig: Signature = parse_quote!(fn f(#[extract] m: Market) -> String);
+        let mut errors = Errors::default();
+        let helpers = strip_helpers(&mut sig, &mut errors);
+        let func = parse(
+            &sig,
+            &helpers,
+            Site::Resolver,
+            ReceiverMode::FreeFn,
+            &mut errors,
+        );
+        assert!(errors.is_empty());
+        let g = Gen {
+            krate,
+            callee: Callee::Free(func.ident),
+            type_name: "Query",
+            site: Site::Resolver,
+            empty: &empty,
+        };
+        let mut out = TokenStream::new();
+        emit_resolver_closure(&g, &func, &mut out);
+        let code = out.to_string();
+        assert!(
+            code.contains("ExtractCtxTier1 as _")
+                && code.contains("ExtractCtxTier2 as _")
+                && code.contains(":: my_server :: __private :: Extract1 :: < Market > :: new () . __artemis_extract_ctx (& __artemis_ctx)"),
+            "unexpected resolver expansion: {code}"
+        );
+
+        // Single entity site (EntityCtx): ExtractEntityCtxTier1 / ExtractEntityCtxTier2
+        let mut sig: Signature = parse_quote!(fn e(id: String, #[extract] m: Market) -> Value);
+        let mut errors = Errors::default();
+        let helpers = strip_helpers(&mut sig, &mut errors);
+        let func = parse(
+            &sig,
+            &helpers,
+            Site::EntitySingle,
+            ReceiverMode::FreeFn,
+            &mut errors,
+        );
+        assert!(errors.is_empty());
+        let g = Gen {
+            krate,
+            callee: Callee::Free(func.ident),
+            type_name: "Item",
+            site: Site::EntitySingle,
+            empty: &empty,
+        };
+        let mut out = TokenStream::new();
+        emit_entity_single_closure(&g, &func, &mut out);
+        let code = out.to_string();
+        assert!(
+            code.contains("ExtractEntityCtxTier1 as _")
+                && code.contains("ExtractEntityCtxTier2 as _")
+                && code.contains(":: my_server :: __private :: Extract1 :: < Market > :: new () . __artemis_extract_entity_ctx (& __artemis_ctx)"),
+            "unexpected entity single expansion: {code}"
+        );
+
+        // Batch entity site (EntityCtx): ExtractEntityCtxTier1 / ExtractEntityCtxTier2
+        let mut sig: Signature = parse_quote!(fn eb(#[field("id")] ids: Vec<String>, #[extract] m: Option<Market>) -> Vec<Value>);
+        let mut errors = Errors::default();
+        let helpers = strip_helpers(&mut sig, &mut errors);
+        let func = parse(
+            &sig,
+            &helpers,
+            Site::EntityBatch,
+            ReceiverMode::FreeFn,
+            &mut errors,
+        );
+        assert!(errors.is_empty());
+        let out_kind = batch_output(&func).expect("batch output");
+        let g = Gen {
+            krate,
+            callee: Callee::Free(func.ident),
+            type_name: "Item",
+            site: Site::EntityBatch,
+            empty: &empty,
+        };
+        let mut out = TokenStream::new();
+        emit_entity_batch_closure(&g, &func, out_kind, &mut out);
+        let code = out.to_string();
+        assert!(
+            code.contains("ExtractEntityCtxTier1 as _")
+                && code.contains("ExtractEntityCtxTier2 as _")
+                && code.contains(":: my_server :: __private :: Extract1 :: < Option < Market > > :: new () . __artemis_extract_entity_ctx (& __artemis_ctx)"),
+            "unexpected entity batch expansion: {code}"
+        );
     }
 }

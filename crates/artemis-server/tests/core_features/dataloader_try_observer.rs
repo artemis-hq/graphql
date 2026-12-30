@@ -573,6 +573,7 @@ fn server_loader_with_its_own_observer_fires_once_under_the_registered_name() {
 /// `entity_loader` over a per-key fallible loader fails only the entities whose
 /// key failed, as a hand-written `entity` resolver would, still in one batch.
 #[test]
+#[allow(clippy::too_many_lines)]
 fn entity_loader_isolates_per_key_errors() {
     fn hydrate(id: i64) -> Option<Result<Value, BackendErr>> {
         match id {
@@ -622,7 +623,12 @@ fn entity_loader_isolates_per_key_errors() {
         type Query { ok: Boolean }
         type Item @key(fields: "id") { id: Int! }
     "#;
-    let builder = || Server::builder().sdl(sdl).query("ok", |_| Ok(true));
+    let builder = || {
+        Server::builder()
+            .sdl(sdl)
+            .transform_field_error(|err, _origin| err.message.push_str(" (hooked)"))
+            .query("ok", |_| Ok(true))
+    };
     let (keyed, aligned) = (Keyed::default(), Aligned::default());
     let servers = [
         builder()
@@ -668,9 +674,9 @@ fn entity_loader_isolates_per_key_errors() {
         assert_eq!(
             errors,
             [
-                ("inventory backend timeout", "1".to_owned()),
+                ("inventory backend timeout (hooked)", "1".to_owned()),
                 (
-                    "representation of Item does not contain its key fields",
+                    "representation of Item does not contain its key fields (hooked)",
                     "3".to_owned()
                 ),
             ]

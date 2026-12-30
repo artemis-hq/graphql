@@ -14,7 +14,7 @@ use futures_util::stream::FuturesUnordered;
 use futures_util::{FutureExt, Stream};
 
 use crate::context::{EntityCtx, Shared};
-use crate::error::{Error, ErrorPolicy, codes};
+use crate::error::{Error, ErrorOrigin, ErrorPolicy, codes};
 use crate::handler::{AsyncEntityBatchCtxFn, AsyncEntityCtxFn};
 use crate::join::{JoinAction, JoinEvent, JoinPhase, join_transition};
 use crate::local::IntoResolvedValue;
@@ -623,11 +623,14 @@ fn entity_or_null<V: IntoResolvedValue>(value: Option<V>) -> ResolvedValue {
 
 #[cold]
 #[inline(never)]
-fn missing_key_error(type_name: &str) -> FieldError {
-    FieldError::new(format!(
-        "representation of {type_name} does not contain its key fields"
-    ))
-    .with_extension("code", Value::from(codes::BAD_USER_INPUT))
+fn missing_key_error(policy: &ErrorPolicy, type_name: &str) -> FieldError {
+    policy.apply_transformers(
+        FieldError::new(format!(
+            "representation of {type_name} does not contain its key fields"
+        ))
+        .with_extension("code", Value::from(codes::BAD_USER_INPUT)),
+        ErrorOrigin::Public,
+    )
 }
 
 impl<L, K> EntityResolver for LoaderEntity<L, K>
@@ -661,7 +664,7 @@ where
                     Some(k) => {
                         Slot::Pending(Box::pin(loader.load(k).map(|res| res.map(entity_or_null))))
                     }
-                    None => Slot::Ready(Err(missing_key_error(type_name))),
+                    None => Slot::Ready(Err(missing_key_error(policy, type_name))),
                 })
                 .collect();
             return Box::pin(JoinAll::new(slots, policy));
@@ -702,7 +705,7 @@ where
                             if has {
                                 Ok(entity_or_null(values.next().flatten()))
                             } else {
-                                Err(missing_key_error(type_name))
+                                Err(missing_key_error(policy, type_name))
                             }
                         })
                         .collect())
