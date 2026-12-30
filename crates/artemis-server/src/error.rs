@@ -184,8 +184,8 @@ impl ErrorInner for InputError {
         self.error.fmt_display(f)
     }
 
-    fn into_field_error(self: Box<Self>, _policy: &ErrorPolicy) -> FieldError {
-        self.error.0
+    fn into_field_error(self: Box<Self>, _policy: &ErrorPolicy) -> (FieldError, ErrorOrigin) {
+        (self.error.0, ErrorOrigin::Public)
     }
 }
 

@@ -1180,7 +1180,9 @@ where
                     KeyExtraction::Key(k) => {
                         Slot::Pending(Box::pin(loader.load(k).map(|res| res.map(entity_or_null))))
                     }
-                    KeyExtraction::Missing => Slot::Ready(Err(missing_key_error(policy, type_name))),
+                    KeyExtraction::Missing => {
+                        Slot::Ready(Err(missing_key_error(policy, type_name)))
+                    }
                     KeyExtraction::Error(e) => Slot::Ready(Err(policy.map(e))),
                 })
                 .collect();
