@@ -456,3 +456,86 @@ fn server_default_config_loader_with_config_overrides_and_dedup_factory_observer
     assert_eq!(dedup_probe.spans().len(), 1);
     assert_eq!(dedup_probe.spans()[0].loader_name, "manual-obs");
 }
+
+#[derive(Clone)]
+struct EchoLoader;
+
+impl BatchLoader for EchoLoader {
+    type Key = i64;
+    type Value = i64;
+    type Error = std::convert::Infallible;
+
+    fn load_batch(
+        &self,
+        keys: &[i64],
+    ) -> impl Future<Output = Result<HashMap<i64, i64>, Self::Error>> + Send {
+        std::future::ready(Ok(keys.iter().map(|&k| (k, k)).collect()))
+    }
+}
+
+/// A factory may hand out clones of a loader that outlives the request. Each
+/// request's probe must see that request's batches only, under the registered
+/// name, and must be released with the request.
+#[test]
+fn server_per_request_observer_is_scoped_on_a_shared_named_loader() {
+    let shared = DataLoader::with_config(EchoLoader, LoaderConfig::new().caching(false));
+    let server = Server::builder()
+        .sdl("type Query { echo(id: Int!): Int! }")
+        .loader_factory_named("users", move || shared.clone())
+        .loader_observer_factory(|ctx| ctx.data_arc::<SpanRecorder>())
+        .query("echo", |ctx| {
+            let loader = ctx.loader_named::<EchoLoader>("users")?;
+            let id: i64 = ctx.arg("id")?;
+            Ok(async move { Ok(loader.load(id).await?.unwrap_or_default()) })
+        })
+        .build()
+        .expect("builds");
+
+    let probes = [(); 2].map(|()| Arc::new(SpanRecorder::default()));
+    for probe in &probes {
+        let json = data(
+            &server,
+            Request::new("{ echo(id: 7) }").data_arc(Arc::clone(probe)),
+        );
+        assert_eq!(json, r#"{"echo":7}"#);
+    }
+    for probe in &probes {
+        let spans = probe.spans();
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].loader_name, "users");
+        assert_eq!(Arc::strong_count(probe), 1);
+    }
+}
+
+/// One observer registered globally, returned again by the per-request factory,
+/// and attached by hand next to a loader's own observer still fires once.
+#[test]
+fn server_observer_registered_through_several_paths_fires_once() {
+    let [global, other, own] = [(); 3].map(|()| Arc::new(SpanRecorder::default()));
+    let (from_factory, on_loader) = (Arc::clone(&global), Arc::clone(&own));
+    let server = Server::builder()
+        .sdl("type Query { one: Int! }")
+        .loader_factory_with_context(move |ctx| {
+            let dl = DataLoader::new(EchoLoader).with_observer(Arc::clone(&on_loader));
+            match ctx.loader_observer() {
+                Some(obs) => dl.add_observer(obs),
+                None => dl,
+            }
+        })
+        .loader_observer(Arc::clone(&global))
+        .loader_observer(Arc::clone(&other))
+        .loader_observer(Arc::clone(&global))
+        .loader_observer_factory(move |_| Some(Arc::clone(&from_factory)))
+        .query("one", |ctx| {
+            let loader = ctx.loader::<EchoLoader>()?;
+            Ok(async move { Ok(loader.load(1).await?.unwrap_or_default()) })
+        })
+        .build()
+        .expect("builds");
+
+    assert_eq!(data(&server, Request::new("{ one }")), r#"{"one":1}"#);
+    assert_eq!(
+        [&global, &other, &own].map(|obs| obs.spans().len()),
+        [1, 1, 1]
+    );
+}

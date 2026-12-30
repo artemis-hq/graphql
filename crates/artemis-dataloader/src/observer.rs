@@ -3,10 +3,9 @@
 
 use std::any::TypeId;
 use std::borrow::Cow;
-use std::ops::Deref;
 use std::panic::{RefUnwindSafe, UnwindSafe};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 /// Event emitted immediately before a batch (or chunk) is dispatched to its
 /// underlying loader.
@@ -48,7 +47,11 @@ pub struct BatchEndEvent<'a> {
     /// Total number of chunks in the parent batch (`1` when unchunked).
     pub chunk_count: usize,
     /// Wall-clock duration between [`LoaderObserver::on_batch_start`] and
-    /// completion of this chunk's load future.
+    /// completion of this chunk's load future (publishing its results and
+    /// waking waiters is not included).
+    ///
+    /// The chunks of a batch are polled in turn on one task, so a chunk's time
+    /// includes any synchronous work its siblings do before it completes.
     pub elapsed: Duration,
     /// Number of keys in this chunk that resolved to `Ok(Some(_))`.
     pub ok_count: usize,
@@ -65,12 +68,29 @@ pub struct BatchEndEvent<'a> {
 /// When no observer is attached to a [`DataLoader`](crate::DataLoader),
 /// dispatch performs zero clock reads and zero allocations.
 ///
+/// # Scope
+///
+/// Observers belong to the [`DataLoader`](crate::DataLoader) handle they were
+/// attached to (and to handles later cloned from it), and see the batches that
+/// handle dispatches, whichever handle queued the keys. Attaching one to a
+/// registry's or a server request's handle therefore never affects other
+/// handles that share the same queue and cache.
+///
+/// # Ordering, cancellation, and panics
+///
 /// Callbacks always run outside all internal loader locks, so observers may
 /// safely inspect [`DataLoader::cache_len`](crate::DataLoader::cache_len) or
 /// [`DataLoader::pending_len`](crate::DataLoader::pending_len) without
-/// deadlocking. On single-chunk batches, [`Self::on_batch_end`] runs after the
-/// batch outcome is published and the dispatch guard is settled, so a panic in
-/// `on_batch_end` never rolls back already-published results.
+/// deadlocking.
+///
+/// [`Self::on_batch_end`] runs once its batch or chunk is published, so results
+/// it reports stay readable even if a callback or a later chunk panics. A panic
+/// in a callback propagates out of `dispatch()` and aborts the chunks of that
+/// batch that are still unpublished.
+///
+/// A start is **not** always followed by an end: if the dispatch is cancelled
+/// (dropped mid-flight) or panics, unfinished chunks never report
+/// [`Self::on_batch_end`]. Do not rely on pairing for in-flight gauges or spans.
 ///
 /// All methods default to no-ops; implement only the hooks you need.
 pub trait LoaderObserver: Send + Sync + 'static {
@@ -130,74 +150,99 @@ impl LoaderObserver for Arc<dyn LoaderObserver> {
 /// outside every internal lock and at coherent lifecycle boundaries, and the
 /// loader never hands the observer back out.
 #[derive(Clone)]
-pub(crate) struct SharedObserver(Arc<dyn LoaderObserver>);
+struct SharedObserver(Arc<dyn LoaderObserver>);
 
 impl UnwindSafe for SharedObserver {}
 impl RefUnwindSafe for SharedObserver {}
 
-impl SharedObserver {
-    #[inline]
-    pub(crate) const fn new(observer: Arc<dyn LoaderObserver>) -> Self {
-        Self(observer)
-    }
-
-    #[inline]
-    pub(crate) fn ptr_eq(&self, other: &Arc<dyn LoaderObserver>) -> bool {
-        Arc::ptr_eq(&self.0, other)
-    }
-
-    #[inline]
-    pub(crate) fn clone_arc(&self) -> Arc<dyn LoaderObserver> {
-        Arc::clone(&self.0)
-    }
+/// Observers attached to one `DataLoader` handle, in attachment order.
+///
+/// Kept flat (never nested composites) so [`Self::insert`] recognises every
+/// observer that is already attached. Never empty.
+#[derive(Clone)]
+pub(crate) struct ObserverSet {
+    loader_type_id: TypeId,
+    observers: Vec<SharedObserver>,
 }
 
-impl Deref for SharedObserver {
-    type Target = dyn LoaderObserver;
-
-    #[inline]
-    fn deref(&self) -> &Self::Target {
-        &*self.0
-    }
-}
-
-/// Pre-bound observer metadata stored inside `LoaderInner`.
-pub(crate) struct ActiveObserver {
-    pub(crate) observer: SharedObserver,
-    pub(crate) loader_name: Cow<'static, str>,
-    pub(crate) loader_type_id: TypeId,
-}
-
-struct CompositeObserver {
-    observers: Box<[Arc<dyn LoaderObserver>]>,
-}
-
-impl LoaderObserver for CompositeObserver {
-    fn on_batch_start(&self, event: &BatchStartEvent<'_>) {
-        for observer in &self.observers {
-            observer.on_batch_start(event);
+impl ObserverSet {
+    pub(crate) fn new(loader_type_id: TypeId, observer: Arc<dyn LoaderObserver>) -> Self {
+        Self {
+            loader_type_id,
+            observers: vec![SharedObserver(observer)],
         }
     }
 
-    fn on_batch_end(&self, event: &BatchEndEvent<'_>) {
-        for observer in &self.observers {
-            observer.on_batch_end(event);
+    /// Append `observer` unless the exact same allocation is already attached.
+    pub(crate) fn insert(&mut self, observer: Arc<dyn LoaderObserver>) {
+        if !self.observers.iter().any(|o| Arc::ptr_eq(&o.0, &observer)) {
+            self.observers.push(SharedObserver(observer));
         }
     }
 }
 
-/// Combine two observers in order, deduplicating when both handles point to the
-/// exact same allocation via [`Arc::ptr_eq`].
-pub(crate) fn combine_observers(
-    first: Arc<dyn LoaderObserver>,
-    second: Arc<dyn LoaderObserver>,
-) -> Arc<dyn LoaderObserver> {
-    if Arc::ptr_eq(&first, &second) {
-        return first;
+/// Name and observers of one `DataLoader` handle, shared by its clones.
+#[derive(Clone, Default)]
+pub(crate) struct HandleMeta {
+    pub(crate) name: Option<Cow<'static, str>>,
+    pub(crate) observers: Option<ObserverSet>,
+}
+
+/// Borrowed view of a handle's observers for one dispatch.
+#[derive(Clone, Copy)]
+pub(crate) struct ActiveObserver<'a> {
+    set: &'a ObserverSet,
+    loader_name: &'a str,
+}
+
+impl<'a> ActiveObserver<'a> {
+    #[inline]
+    pub(crate) const fn new(set: &'a ObserverSet, loader_name: &'a str) -> Self {
+        Self { set, loader_name }
     }
-    Arc::new(CompositeObserver {
-        observers: Box::new([first, second]),
-    })
+
+    pub(crate) fn batch_start(self, chunk_index: usize, chunk_count: usize, key_count: usize) {
+        let event = BatchStartEvent {
+            loader_name: self.loader_name,
+            loader_type_id: self.set.loader_type_id,
+            key_count,
+            chunk_index,
+            chunk_count,
+        };
+        for observer in &self.set.observers {
+            observer.0.on_batch_start(&event);
+        }
+    }
+
+    pub(crate) fn batch_end(
+        self,
+        chunk_index: usize,
+        chunk_count: usize,
+        key_count: usize,
+        elapsed: Duration,
+        counts: BatchCounts,
+    ) {
+        debug_assert_eq!(
+            counts.ok_count + counts.missing_count + counts.err_count,
+            key_count,
+            "BatchEndEvent counts must sum to key_count"
+        );
+        let event = BatchEndEvent {
+            loader_name: self.loader_name,
+            loader_type_id: self.set.loader_type_id,
+            key_count,
+            chunk_index,
+            chunk_count,
+            elapsed,
+            ok_count: counts.ok_count,
+            missing_count: counts.missing_count,
+            err_count: counts.err_count,
+            batch_failed: counts.batch_failed,
+        };
+        for observer in &self.set.observers {
+            observer.0.on_batch_end(&event);
+        }
+    }
 }
 
 /// Outcome counters computed for [`BatchEndEvent`] only when an observer is
@@ -259,83 +304,4 @@ impl BatchCounts {
             batch_failed: true,
         }
     }
-}
-
-/// Explicit per-chunk timing state machine for observed chunked dispatches.
-pub(crate) enum ChunkTiming {
-    Running(Instant),
-    Finished(Duration),
-}
-
-impl ChunkTiming {
-    #[inline]
-    pub(crate) fn start() -> Self {
-        Self::Running(Instant::now())
-    }
-
-    #[inline]
-    #[deny(clippy::wildcard_enum_match_arm)]
-    pub(crate) fn finish(&mut self) {
-        match *self {
-            Self::Running(started) => {
-                *self = Self::Finished(started.elapsed());
-            }
-            Self::Finished(_) => {}
-        }
-    }
-
-    #[inline]
-    #[deny(clippy::wildcard_enum_match_arm)]
-    pub(crate) fn elapsed(&self) -> Duration {
-        match *self {
-            Self::Running(started) => started.elapsed(),
-            Self::Finished(elapsed) => elapsed,
-        }
-    }
-}
-
-#[inline]
-pub(crate) fn fire_batch_start(
-    active: &ActiveObserver,
-    chunk_index: usize,
-    chunk_count: usize,
-    key_count: usize,
-) {
-    let event = BatchStartEvent {
-        loader_name: active.loader_name.as_ref(),
-        loader_type_id: active.loader_type_id,
-        key_count,
-        chunk_index,
-        chunk_count,
-    };
-    active.observer.on_batch_start(&event);
-}
-
-#[inline]
-pub(crate) fn fire_batch_end(
-    active: &ActiveObserver,
-    chunk_index: usize,
-    chunk_count: usize,
-    key_count: usize,
-    elapsed: Duration,
-    counts: BatchCounts,
-) {
-    debug_assert_eq!(
-        counts.ok_count + counts.missing_count + counts.err_count,
-        key_count,
-        "BatchEndEvent counts must sum to key_count"
-    );
-    let event = BatchEndEvent {
-        loader_name: active.loader_name.as_ref(),
-        loader_type_id: active.loader_type_id,
-        key_count,
-        chunk_index,
-        chunk_count,
-        elapsed,
-        ok_count: counts.ok_count,
-        missing_count: counts.missing_count,
-        err_count: counts.err_count,
-        batch_failed: counts.batch_failed,
-    };
-    active.observer.on_batch_end(&event);
 }

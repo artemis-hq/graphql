@@ -8,9 +8,9 @@ use std::future::Future;
 use std::hash::Hash;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::hash::{FastBuildHasher, FastHashMap};
 use crate::join::{ActiveDispatches, WavePass, WaveSource, run_with_dispatch};
@@ -20,10 +20,7 @@ use crate::lifecycle::{
     PendingQueuePhase, WaveAction, WaveEvent, WavePhase, batch_transition,
     chunk_dispatch_transition, pending_queue_transition, transition, wave_transition,
 };
-use crate::observer::{
-    ActiveObserver, BatchCounts, ChunkTiming, LoaderObserver, SharedObserver, combine_observers,
-    fire_batch_end, fire_batch_start,
-};
+use crate::observer::{ActiveObserver, BatchCounts, HandleMeta, LoaderObserver, ObserverSet};
 use crate::slot::{
     Batch, ChunkLayout, LoadFuture, LoadManyFuture, LoadManyOrderedFuture, LoadManyOrderedState,
     LoadManyState, OrderedEntry, OrderedSlot, SlotWaiter,
@@ -1183,24 +1180,8 @@ impl<K, V, E> LoaderState<K, V, E> {
 struct LoaderInner<L: BatchLoader> {
     batch_loader: L,
     config: LoaderConfig,
-    custom_name: Option<Cow<'static, str>>,
-    observer: OnceLock<Box<ActiveObserver>>,
     has_pending: AtomicBool,
     state: Mutex<LoaderState<L::Key, L::Value, L::Error>>,
-}
-
-impl<L: BatchLoader> LoaderInner<L> {
-    #[inline]
-    fn active_observer(&self) -> Option<&ActiveObserver> {
-        self.observer.get().map(Box::as_ref)
-    }
-
-    #[inline]
-    fn effective_name(&self) -> Cow<'static, str> {
-        self.custom_name
-            .clone()
-            .unwrap_or_else(|| Cow::Borrowed(type_name::<L>()))
-    }
 }
 
 impl<L: BatchLoader> Drop for LoaderInner<L> {
@@ -1229,14 +1210,22 @@ impl<L: BatchLoader> Drop for LoaderInner<L> {
 /// Dropping the last handle while keys are still queued aborts them: nothing
 /// can dispatch them any more, so their futures are woken and panic when
 /// polled, exactly as if their `dispatch()` had been cancelled.
+///
+/// The [`loader_name`](Self::loader_name) and any attached [`LoaderObserver`]s
+/// belong to the handle: clones inherit them, but changing them on one handle
+/// leaves the others alone.
 pub struct DataLoader<L: BatchLoader> {
     inner: Arc<LoaderInner<L>>,
+    /// `None` until this handle is named or observed, so unobserved dispatches
+    /// and clones only pay for a null check.
+    meta: Option<Arc<HandleMeta>>,
 }
 
 impl<L: BatchLoader> Clone for DataLoader<L> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
+            meta: self.meta.clone(),
         }
     }
 }
@@ -1256,7 +1245,7 @@ where
             .field("config", &self.inner.config)
             .field("cache_len", &cache_len)
             .field("pending_len", &state.pending.len())
-            .field("observed", &self.inner.observer.get().is_some())
+            .field("observed", &self.active_observer().is_some())
             .finish_non_exhaustive()
     }
 }
@@ -1280,55 +1269,47 @@ where
             inner: Arc::new(LoaderInner {
                 batch_loader,
                 config,
-                custom_name: None,
-                observer: OnceLock::new(),
                 has_pending: AtomicBool::new(false),
                 state: Mutex::new(state),
             }),
+            meta: None,
         }
     }
 
-    /// Return this loader's display name for observer events (defaults to
-    /// `std::any::type_name::<L>()` unless overridden via [`Self::with_name`]
-    /// or a registry/server registration name).
+    /// Return this handle's display name for observer events: the name set via
+    /// [`Self::with_name`], else `std::any::type_name::<L>()`.
+    ///
+    /// A registry or server registration name is applied as the fallback only
+    /// when an observer is attached, since nothing else reads it.
     pub fn loader_name(&self) -> &str {
-        self.inner
-            .custom_name
+        self.meta
             .as_deref()
+            .and_then(|meta| meta.name.as_deref())
             .unwrap_or_else(|| type_name::<L>())
     }
 
-    /// Override the loader name reported to [`LoaderObserver`] events.
-    ///
-    /// Intended to be called before cloning the handle; on a shared handle this
-    /// is a no-op.
+    /// Override the loader name this handle reports to [`LoaderObserver`] events.
     pub fn with_name(mut self, name: impl Into<Cow<'static, str>>) -> Self {
-        let name = name.into();
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            if let Some(active) = inner.observer.get_mut() {
-                active.loader_name.clone_from(&name);
-            }
-            inner.custom_name = Some(name);
-        }
+        self.meta_mut().name = Some(name.into());
         self
     }
 
     /// Set a fallback loader name reported to [`LoaderObserver`] events only if
     /// no explicit name has already been configured via [`Self::with_name`].
-    ///
-    /// Intended to be called before cloning the handle; on a shared handle this
-    /// is a no-op.
     pub fn with_default_name(mut self, name: impl Into<Cow<'static, str>>) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.inner)
-            && inner.custom_name.is_none()
-        {
-            let name = name.into();
-            if let Some(active) = inner.observer.get_mut() {
-                active.loader_name.clone_from(&name);
-            }
-            inner.custom_name = Some(name);
-        }
+        self.meta_mut().name.get_or_insert_with(|| name.into());
         self
+    }
+
+    /// This handle's metadata, unshared from its clones first.
+    fn meta_mut(&mut self) -> &mut HandleMeta {
+        Arc::make_mut(self.meta.get_or_insert_default())
+    }
+
+    #[inline]
+    fn active_observer(&self) -> Option<ActiveObserver<'_>> {
+        let set = self.meta.as_deref()?.observers.as_ref()?;
+        Some(ActiveObserver::new(set, self.loader_name()))
     }
 
     /// Poll `fut` to completion, automatically dispatching queued batches on
@@ -1894,7 +1875,7 @@ where
         };
 
         let dispatched = keys.len();
-        let active_observer = self.inner.active_observer();
+        let observer = self.active_observer();
         let mut guard = DispatchGuard {
             inner: &self.inner,
             keys: &keys,
@@ -1918,16 +1899,18 @@ where
                     pending_index.as_ref(),
                     chunk_size,
                     may_have_dups,
+                    observer,
                 ))
                 .await;
                 guard.phase = batch_transition(guard.phase, BatchEvent::Settle).0;
             }
             Some(_) | None => {
-                let started = active_observer.map(|obs| {
-                    fire_batch_start(obs, 0, 1, keys.len());
-                    (obs, Instant::now())
+                let started = observer.map(|active| {
+                    active.batch_start(0, 1, keys.len());
+                    (active, Instant::now())
                 });
                 let result = self.inner.batch_loader.load_batch_output(&keys).await;
+                let timed = started.map(|(active, at)| (active, at.elapsed()));
                 let counts = resolve_single_batch(
                     &self.inner,
                     &keys,
@@ -1937,13 +1920,13 @@ where
                     pending_index.as_ref(),
                     result,
                     may_have_dups,
-                    started.is_some(),
+                    timed.is_some(),
                 );
                 // Settle before invoking `on_batch_end` so a panicking observer
                 // never triggers `DispatchGuard::drop` to abort a published batch.
                 guard.phase = batch_transition(guard.phase, BatchEvent::Settle).0;
-                if let Some((obs, started_at)) = started {
-                    fire_batch_end(obs, 0, 1, keys.len(), started_at.elapsed(), counts);
+                if let Some((active, elapsed)) = timed {
+                    active.batch_end(0, 1, keys.len(), elapsed, counts);
                 }
             }
         }
@@ -1963,58 +1946,23 @@ where
         config: LoaderConfig,
         observer: impl LoaderObserver,
     ) -> Self {
-        let state = LoaderState::new(&config);
-        let observer = OnceLock::from(Box::new(ActiveObserver {
-            observer: SharedObserver::new(observer.into_shared()),
-            loader_name: Cow::Borrowed(type_name::<L>()),
-            loader_type_id: TypeId::of::<L>(),
-        }));
-        Self {
-            inner: Arc::new(LoaderInner {
-                batch_loader,
-                config,
-                custom_name: None,
-                observer,
-                has_pending: AtomicBool::new(false),
-                state: Mutex::new(state),
-            }),
-        }
+        Self::with_config(batch_loader, config).with_observer(observer)
     }
 
-    /// Attach a [`LoaderObserver`], replacing any previously attached observer.
+    /// Attach a [`LoaderObserver`] to this handle, replacing any observers
+    /// attached to it before.
     ///
-    /// Intended to be called before cloning the handle; on a shared handle this
-    /// only succeeds if no observer has been attached yet.
+    /// The observer sees every batch dispatched through this handle and handles
+    /// cloned from it afterwards; see [`LoaderObserver`].
     pub fn with_observer(mut self, observer: impl LoaderObserver) -> Self {
-        let shared = observer.into_shared();
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            let active = Box::new(ActiveObserver {
-                observer: SharedObserver::new(shared),
-                loader_name: inner.effective_name(),
-                loader_type_id: TypeId::of::<L>(),
-            });
-            match inner.observer.get_mut() {
-                Some(existing) => *existing = active,
-                None => {
-                    let _ = inner.observer.set(active);
-                }
-            }
-        } else if self.inner.observer.get().is_none() {
-            let _ = self.inner.observer.set(Box::new(ActiveObserver {
-                observer: SharedObserver::new(shared),
-                loader_name: self.inner.effective_name(),
-                loader_type_id: TypeId::of::<L>(),
-            }));
-        }
+        self.meta_mut().observers =
+            Some(ObserverSet::new(TypeId::of::<L>(), observer.into_shared()));
         self
     }
 
-    /// Attach an additional [`LoaderObserver`] without replacing an existing
-    /// observer, deduplicating if both point to the exact same allocation via
-    /// [`Arc::ptr_eq`].
-    ///
-    /// Intended to be called before cloning the handle; on a shared handle this
-    /// only succeeds if no observer has been attached yet.
+    /// Attach an additional [`LoaderObserver`] to this handle, after any already
+    /// attached. A no-op if the same allocation ([`Arc::ptr_eq`]) is already
+    /// attached.
     pub fn add_observer(mut self, observer: impl LoaderObserver) -> Self {
         self.attach_observer_in_place(observer.into_shared(), None);
         self
@@ -2022,43 +1970,16 @@ where
 
     pub(crate) fn attach_observer_in_place(
         &mut self,
-        shared: Arc<dyn LoaderObserver>,
+        observer: Arc<dyn LoaderObserver>,
         fallback_name: Option<&str>,
     ) {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            if let Some(name) = fallback_name
-                && inner.custom_name.is_none()
-            {
-                let name: Cow<'static, str> = Cow::Owned(name.to_owned());
-                if let Some(active) = inner.observer.get_mut() {
-                    active.loader_name.clone_from(&name);
-                }
-                inner.custom_name = Some(name);
-            }
-            if let Some(active) = inner.observer.get_mut() {
-                if !active.observer.ptr_eq(&shared) {
-                    let combined = combine_observers(active.observer.clone_arc(), shared);
-                    active.observer = SharedObserver::new(combined);
-                }
-            } else {
-                let _ = inner.observer.set(Box::new(ActiveObserver {
-                    observer: SharedObserver::new(shared),
-                    loader_name: inner.effective_name(),
-                    loader_type_id: TypeId::of::<L>(),
-                }));
-            }
-        } else if self.inner.observer.get().is_none() {
-            let loader_name = self.inner.custom_name.clone().unwrap_or_else(|| {
-                fallback_name.map_or_else(
-                    || Cow::Borrowed(type_name::<L>()),
-                    |name| Cow::Owned(name.to_owned()),
-                )
-            });
-            let _ = self.inner.observer.set(Box::new(ActiveObserver {
-                observer: SharedObserver::new(shared),
-                loader_name,
-                loader_type_id: TypeId::of::<L>(),
-            }));
+        let meta = self.meta_mut();
+        if meta.name.is_none() {
+            meta.name = fallback_name.map(|name| Cow::Owned(name.to_owned()));
+        }
+        match &mut meta.observers {
+            Some(set) => set.insert(observer),
+            None => meta.observers = Some(ObserverSet::new(TypeId::of::<L>(), observer)),
         }
     }
 }
@@ -3970,38 +3891,12 @@ where
 
 const CHUNK_GROUP_SIZE: usize = 4;
 
-/// Explicit observer state threaded into chunk-group polling so unobserved
-/// dispatches perform zero clock reads and zero counter computation.
-enum GroupObserver<'a, 'b> {
-    Off,
-    On {
-        active: &'a ActiveObserver,
-        timings: &'b mut [ChunkTiming],
-    },
-}
-
-/// Owned observer state for a single chunk group of size `N`, pairing the
-/// observer handle and its per-chunk timings inside one explicit enum.
-enum GroupObserverOwned<'a, const N: usize> {
-    Off,
-    On {
-        active: &'a ActiveObserver,
-        timings: [ChunkTiming; N],
-    },
-}
-
-impl<'a, const N: usize> GroupObserverOwned<'a, N> {
-    #[inline]
-    #[deny(clippy::wildcard_enum_match_arm)]
-    fn as_mut(&mut self) -> GroupObserver<'a, '_> {
-        match self {
-            Self::Off => GroupObserver::Off,
-            Self::On { active, timings } => GroupObserver::On {
-                active,
-                timings: timings.as_mut_slice(),
-            },
-        }
-    }
+/// Observer state of one chunk group: when each of its chunks started. Absent
+/// for unobserved dispatches, which perform no clock reads or counting.
+#[derive(Clone, Copy)]
+struct GroupObserver<'a> {
+    active: ActiveObserver<'a>,
+    started: &'a [Instant],
 }
 
 /// Explicit storage state for an in-flight chunked dispatch, matching
@@ -4013,12 +3908,27 @@ impl<'a, const N: usize> GroupObserverOwned<'a, N> {
 /// initializes `Batch::chunked` once and flushes `unified` (`0..group_start_chunk`)
 /// plus the current group's `outputs[..offset]` before publishing any chunk of the
 /// current group.
+///
+/// An observed dispatch starts in `Chunked`: buffering would report chunks to
+/// `on_batch_end` while no waiter can read them, and a later panic would abort
+/// them after they were reported as loaded.
 enum ChunkDispatchStorage<V> {
     Unified { unified: Option<Vec<Option<V>>> },
     Chunked,
 }
 
 impl<V> ChunkDispatchStorage<V> {
+    /// Storage a chunked dispatch of `batch` starts with.
+    #[inline]
+    fn begin<E>(batch: &Batch<V, E>, num_chunks: usize, observed: bool) -> Self {
+        if observed {
+            batch.init_chunks(num_chunks);
+            Self::Chunked
+        } else {
+            Self::Unified { unified: None }
+        }
+    }
+
     #[inline]
     const fn phase(&self) -> ChunkDispatchPhase {
         match self {
@@ -4055,7 +3965,6 @@ fn transition_to_chunked<L>(
     num_chunks: usize,
     may_have_dups: bool,
     outputs: &mut [Option<LoaderOutput<L>>],
-    observer: &GroupObserver<'_, '_>,
 ) where
     L: BatchLoader,
 {
@@ -4077,10 +3986,8 @@ fn transition_to_chunked<L>(
         pending_index,
         group_start_chunk,
         chunk_size,
-        num_chunks,
         may_have_dups,
         outputs,
-        observer,
     );
 }
 
@@ -4099,7 +4006,7 @@ fn poll_group_slots<L, F>(
     may_have_dups: bool,
     storage: &mut ChunkDispatchStorage<L::Value>,
     slots: &mut [Option<Pin<&mut F>>],
-    observer: &mut GroupObserver<'_, '_>,
+    observer: Option<GroupObserver<'_>>,
     cx: &mut std::task::Context<'_>,
 ) -> Poll<GroupOutcome<L::Value>>
 where
@@ -4121,9 +4028,8 @@ where
         match fut.as_mut().poll(cx) {
             Poll::Ready(result) => {
                 *slot = None;
-                if let GroupObserver::On { timings, .. } = observer {
-                    timings[offset].finish();
-                }
+                let timed: Option<(ActiveObserver<'_>, Duration)> =
+                    observer.map(|obs| (obs.active, obs.started[offset].elapsed()));
                 let event = match &result {
                     Ok(out) if !output_has_per_key_error(out, end - start) => {
                         ChunkDispatchEvent::ChunkOk
@@ -4151,10 +4057,8 @@ where
                                 num_chunks,
                                 may_have_dups,
                                 &mut outputs[..offset],
-                                observer,
                             );
                         }
-                        let observe = matches!(observer, GroupObserver::On { .. });
                         let counts = resolve_chunk(
                             inner,
                             &keys[start..end],
@@ -4166,17 +4070,10 @@ where
                             start,
                             result,
                             may_have_dups,
-                            observe,
+                            timed.is_some(),
                         );
-                        if let GroupObserver::On { active, timings } = observer {
-                            fire_batch_end(
-                                active,
-                                chunk_idx,
-                                num_chunks,
-                                end - start,
-                                timings[offset].elapsed(),
-                                counts,
-                            );
+                        if let Some((active, elapsed)) = timed {
+                            active.batch_end(chunk_idx, num_chunks, end - start, elapsed, counts);
                         }
                     }
                     ChunkDispatchEffect::InitAndFlush
@@ -4204,7 +4101,6 @@ where
                             num_chunks,
                             may_have_dups,
                             &mut outputs[..offset],
-                            observer,
                         );
                     }
                     ChunkDispatchEffect::Nothing => {}
@@ -4238,22 +4134,6 @@ where
                     may_have_dups,
                     &mut resolved,
                 );
-                if let GroupObserver::On { active, timings } = observer {
-                    for (offset, timing) in timings.iter().enumerate().take(count) {
-                        let chunk_idx = group_start_chunk + offset;
-                        let start = chunk_idx * chunk_size;
-                        let end = (start + chunk_size).min(keys.len());
-                        let counts = BatchCounts::from_resolved(&resolved[start..end]);
-                        fire_batch_end(
-                            active,
-                            chunk_idx,
-                            num_chunks,
-                            end - start,
-                            timing.elapsed(),
-                            counts,
-                        );
-                    }
-                }
                 Poll::Ready(GroupOutcome::AllOk(resolved))
             }
             ChunkDispatchStorage::Chunked => Poll::Ready(GroupOutcome::ChunkedDone),
@@ -4273,20 +4153,18 @@ fn flush_group_outputs<L>(
     pending_index: Option<&FastHashMap<L::Key, u32>>,
     group_start_chunk: usize,
     chunk_size: usize,
-    num_chunks: usize,
     may_have_dups: bool,
     outputs: &mut [Option<LoaderOutput<L>>],
-    observer: &GroupObserver<'_, '_>,
 ) where
     L: BatchLoader,
 {
-    let observe = matches!(observer, GroupObserver::On { .. });
     for (offset, output_slot) in outputs.iter_mut().enumerate() {
         if let Some(output) = output_slot.take() {
             let chunk_idx = group_start_chunk + offset;
             let start = chunk_idx * chunk_size;
             let end = (start + chunk_size).min(keys.len());
-            let counts = resolve_chunk(
+            // Unobserved: observed dispatches never buffer outputs.
+            let _ = resolve_chunk(
                 inner,
                 &keys[start..end],
                 batch_id,
@@ -4297,18 +4175,8 @@ fn flush_group_outputs<L>(
                 start,
                 Ok(output),
                 may_have_dups,
-                observe,
+                false,
             );
-            if let GroupObserver::On { active, timings } = observer {
-                fire_batch_end(
-                    active,
-                    chunk_idx,
-                    num_chunks,
-                    end - start,
-                    timings[offset].elapsed(),
-                    counts,
-                );
-            }
         }
     }
 }
@@ -4327,6 +4195,7 @@ async fn run_chunk_group<L>(
     num_chunks: usize,
     may_have_dups: bool,
     mut storage: ChunkDispatchStorage<L::Value>,
+    observer: Option<ActiveObserver<'_>>,
 ) -> GroupOutcome<L::Value>
 where
     L: BatchLoader,
@@ -4337,25 +4206,17 @@ where
         &keys[start..end]
     };
 
-    let active_observer = inner.active_observer();
-
     macro_rules! run_n {
         ($($var:ident : $idx:expr),+ $(,)?) => {{
-            let mut group_observer = match active_observer {
-                None => GroupObserverOwned::Off,
-                Some(active) => GroupObserverOwned::On {
-                    active,
-                    timings: [$({
-                        let slice = chunk_slice($idx);
-                        fire_batch_start(active, group_start_chunk + $idx, num_chunks, slice.len());
-                        ChunkTiming::start()
-                    },)+],
-                },
-            };
+            let started = observer.map(|active| {
+                (active, [$({
+                    active.batch_start(group_start_chunk + $idx, num_chunks, chunk_slice($idx).len());
+                    Instant::now()
+                },)+])
+            });
             $(let $var = std::pin::pin!(inner.batch_loader.load_batch_output(chunk_slice($idx)));)+
             let mut slots = [$(Some($var),)+];
             std::future::poll_fn(|cx| {
-                let mut obs = group_observer.as_mut();
                 poll_group_slots(
                     inner,
                     keys,
@@ -4369,7 +4230,9 @@ where
                     may_have_dups,
                     &mut storage,
                     &mut slots,
-                    &mut obs,
+                    started
+                        .as_ref()
+                        .map(|(active, started)| GroupObserver { active: *active, started }),
                     cx,
                 )
             })
@@ -4457,6 +4320,7 @@ async fn dispatch_chunked<L>(
     pending_index: Option<&FastHashMap<L::Key, u32>>,
     chunk_size: usize,
     may_have_dups: bool,
+    observer: Option<ActiveObserver<'_>>,
 ) where
     L: BatchLoader,
 {
@@ -4477,7 +4341,8 @@ async fn dispatch_chunked<L>(
             chunk_size,
             num_chunks,
             may_have_dups,
-            ChunkDispatchStorage::Unified { unified: None },
+            ChunkDispatchStorage::begin(batch, num_chunks, observer.is_some()),
+            observer,
         )
         .await
         {
@@ -4496,7 +4361,7 @@ async fn dispatch_chunked<L>(
 
     std::future::poll_fn(|cx| {
         state.poll_with(cx, |cx| {
-            let mut storage = ChunkDispatchStorage::Unified { unified: None };
+            let mut storage = ChunkDispatchStorage::begin(batch, num_chunks, observer.is_some());
             let mut pending_groups = Vec::new();
 
             for group_idx in 0..num_groups {
@@ -4516,6 +4381,7 @@ async fn dispatch_chunked<L>(
                     num_chunks,
                     may_have_dups,
                     group_storage,
+                    observer,
                 ));
                 match grp.as_mut().poll(cx) {
                     Poll::Ready(GroupOutcome::AllOk(resolved)) => {

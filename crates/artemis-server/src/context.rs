@@ -213,32 +213,22 @@ impl LoaderObserver for ServerCompositeObserver {
     }
 }
 
-fn combine_server_observers(
-    first: Arc<dyn LoaderObserver>,
-    second: Arc<dyn LoaderObserver>,
-) -> Arc<dyn LoaderObserver> {
-    if Arc::ptr_eq(&first, &second) {
-        return first;
-    }
-    Arc::new(ServerCompositeObserver(Box::new([first, second])))
-}
-
-fn resolve_observer_factories(
-    factories: &[LoaderObserverFactory],
-    data: &RequestData,
-    app: &AppData,
+/// Combine observers into one, in order, dropping repeats of the same
+/// allocation ([`Arc::ptr_eq`]).
+fn compose_observers(
+    observers: impl IntoIterator<Item = Arc<dyn LoaderObserver>>,
 ) -> Option<Arc<dyn LoaderObserver>> {
-    let ctx = LoaderContext::new(data, app, None);
-    let mut combined: Option<Arc<dyn LoaderObserver>> = None;
-    for factory in factories {
-        if let Some(obs) = factory(ctx) {
-            combined = Some(match combined {
-                None => obs,
-                Some(prev) => combine_server_observers(prev, obs),
-            });
+    let mut unique: Vec<Arc<dyn LoaderObserver>> = Vec::new();
+    for observer in observers {
+        if !unique.iter().any(|seen| Arc::ptr_eq(seen, &observer)) {
+            unique.push(observer);
         }
     }
-    combined
+    if unique.len() > 1 {
+        Some(Arc::new(ServerCompositeObserver(unique.into_boxed_slice())))
+    } else {
+        unique.pop()
+    }
 }
 
 /// Explicit configuration for server-wide and per-request [`LoaderObserver`]s.
@@ -247,11 +237,10 @@ pub(crate) enum LoaderObserverConfig {
     None,
     /// One or more global observers shared across every request.
     Global(Arc<dyn LoaderObserver>),
-    /// Per-request observer factories evaluated once when a request scope initializes.
-    PerRequest(Box<[LoaderObserverFactory]>),
-    /// Both global observer(s) and per-request observer factories, composed in order.
-    GlobalAndPerRequest {
-        global: Arc<dyn LoaderObserver>,
+    /// Per-request observer factories evaluated once when a request scope
+    /// initializes, composed after the global observers (if any).
+    PerRequest {
+        globals: Box<[Arc<dyn LoaderObserver>]>,
         factories: Box<[LoaderObserverFactory]>,
     },
 }
@@ -261,22 +250,13 @@ impl LoaderObserverConfig {
         globals: Vec<Arc<dyn LoaderObserver>>,
         factories: Vec<LoaderObserverFactory>,
     ) -> Self {
-        let global = match globals.len() {
-            0 => None,
-            1 => globals.into_iter().next(),
-            _ => Some(
-                Arc::new(ServerCompositeObserver(globals.into_boxed_slice()))
-                    as Arc<dyn LoaderObserver>,
-            ),
-        };
-        match (global, factories.is_empty()) {
-            (None, true) => Self::None,
-            (Some(global), true) => Self::Global(global),
-            (None, false) => Self::PerRequest(factories.into_boxed_slice()),
-            (Some(global), false) => Self::GlobalAndPerRequest {
-                global,
+        if factories.is_empty() {
+            compose_observers(globals).map_or(Self::None, Self::Global)
+        } else {
+            Self::PerRequest {
+                globals: globals.into_boxed_slice(),
                 factories: factories.into_boxed_slice(),
-            },
+            }
         }
     }
 
@@ -289,13 +269,15 @@ impl LoaderObserverConfig {
     ) -> Option<Arc<dyn LoaderObserver>> {
         match self {
             Self::None => None,
-            Self::Global(obs) => Some(Arc::clone(obs)),
-            Self::PerRequest(factories) => resolve_observer_factories(factories, data, app),
-            Self::GlobalAndPerRequest { global, factories } => {
-                match resolve_observer_factories(factories, data, app) {
-                    None => Some(Arc::clone(global)),
-                    Some(per_req) => Some(combine_server_observers(Arc::clone(global), per_req)),
-                }
+            Self::Global(observer) => Some(Arc::clone(observer)),
+            Self::PerRequest { globals, factories } => {
+                let ctx = LoaderContext::new(data, app, None);
+                compose_observers(
+                    globals
+                        .iter()
+                        .cloned()
+                        .chain(factories.iter().filter_map(|factory| factory(ctx))),
+                )
             }
         }
     }

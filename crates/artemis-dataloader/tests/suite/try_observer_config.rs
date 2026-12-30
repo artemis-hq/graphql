@@ -13,9 +13,9 @@ use std::task::{Context, Poll, Waker};
 use std::time::Duration;
 
 use artemis_dataloader::{
-    BatchEndEvent, BatchLoader, BatchStartEvent, DataLoader, LoaderConfig, LoaderObserver,
-    LoaderRegistry, PositionalBatchLoader, TryBatchLoader, TryLoader, TryPositional,
-    TryPositionalBatchLoader,
+    BatchEndEvent, BatchLoader, BatchStartEvent, DataLoader, LoadFuture, LoaderConfig,
+    LoaderObserver, LoaderRegistry, PositionalBatchLoader, TryBatchLoader, TryLoader,
+    TryPositional, TryPositionalBatchLoader,
 };
 use tokio::sync::Notify;
 
@@ -1243,4 +1243,227 @@ async fn default_config_applies_and_explicit_config_overrides() {
     let direct_pos: DataLoader<TryPositional<ConfiguredTryPosLoader>> =
         DataLoader::new(TryPositional(ConfiguredTryPosLoader));
     assert_eq!(direct_pos.config().max_batch_size, Some(5));
+}
+
+// ============================================================================
+// Observer publication order, handle scoping, and composition regressions
+// ============================================================================
+
+/// Synchronous identity loader that panics when asked for `panic_on`.
+struct EchoLoader {
+    panic_on: Option<u64>,
+}
+
+impl BatchLoader for EchoLoader {
+    type Key = u64;
+    type Value = u64;
+    type Error = ();
+
+    fn load_batch(
+        &self,
+        keys: &[u64],
+    ) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
+        assert!(
+            !self.panic_on.is_some_and(|k| keys.contains(&k)),
+            "echo loader panic"
+        );
+        std::future::ready(Ok(keys.iter().map(|&k| (k, k)).collect()))
+    }
+}
+
+type EchoFuture = LoadFuture<u64, ()>;
+
+fn poll_dispatch_catching(loader: &DataLoader<EchoLoader>) -> std::thread::Result<Poll<usize>> {
+    catch_unwind(AssertUnwindSafe(|| {
+        let mut cx = Context::from_waker(Waker::noop());
+        pin!(loader.dispatch()).poll(&mut cx)
+    }))
+}
+
+/// `Some(outcome)` if the key loaded, `None` if its batch was aborted. Fails the
+/// test if the waiter is still pending.
+fn settled_value(fut: EchoFuture) -> Option<u64> {
+    let mut fut = pin!(fut);
+    match catch_unwind(AssertUnwindSafe(|| {
+        fut.as_mut().poll(&mut Context::from_waker(Waker::noop()))
+    })) {
+        Ok(Poll::Ready(res)) => Some(res.expect("echo never errors").expect("echo never misses")),
+        Ok(Poll::Pending) => panic!("waiter left pending"),
+        Err(_) => None,
+    }
+}
+
+#[test]
+fn observer_chunk_end_fires_only_after_that_chunk_is_readable() {
+    struct ReadOnEnd {
+        chunk_size: usize,
+        futures: Arc<Mutex<Vec<Option<EchoFuture>>>>,
+        ended: Arc<AtomicUsize>,
+    }
+    impl LoaderObserver for ReadOnEnd {
+        fn on_batch_end(&self, event: &BatchEndEvent<'_>) {
+            let start = event.chunk_index * self.chunk_size;
+            for slot in start..start + event.key_count {
+                let fut = self.futures.lock().unwrap()[slot].take().unwrap();
+                let got = pin!(fut).poll(&mut Context::from_waker(Waker::noop()));
+                assert_eq!(got, Poll::Ready(Ok(Some(slot as u64))));
+            }
+            self.ended.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    // One group (3 chunks), an exact group (4), and several groups (5 and 9).
+    for chunks in [3usize, 4, 5, 9] {
+        let futures = Arc::new(Mutex::new(Vec::new()));
+        let ended = Arc::new(AtomicUsize::new(0));
+        let loader = DataLoader::with_config_and_observer(
+            EchoLoader { panic_on: None },
+            LoaderConfig::new().max_batch_size(2),
+            ReadOnEnd {
+                chunk_size: 2,
+                futures: Arc::clone(&futures),
+                ended: Arc::clone(&ended),
+            },
+        );
+        let keys = chunks * 2 - 1;
+        *futures.lock().unwrap() = (0..keys as u64).map(|k| Some(loader.load(k))).collect();
+        let polled = poll_dispatch_catching(&loader).expect("no panic");
+        assert_eq!(polled, Poll::Ready(keys));
+        assert_eq!(ended.load(Ordering::SeqCst), chunks);
+    }
+}
+
+#[test]
+fn chunked_panics_keep_every_chunk_reported_to_the_observer() {
+    struct PanicOnEnd {
+        ended: Arc<Mutex<Vec<usize>>>,
+        panic_chunk: Option<usize>,
+    }
+    impl LoaderObserver for PanicOnEnd {
+        fn on_batch_end(&self, event: &BatchEndEvent<'_>) {
+            self.ended.lock().unwrap().push(event.chunk_index);
+            assert_ne!(Some(event.chunk_index), self.panic_chunk, "observer boom");
+        }
+    }
+
+    // (loader panics on key, observer panics on chunk, chunks reported as ended)
+    let cases = [
+        (None, Some(1), vec![0, 1]),
+        (None, Some(4), vec![0, 1, 2, 3, 4]),
+        (Some(8), None, vec![0, 1, 2, 3]),
+    ];
+    for (panic_on, panic_chunk, want_ended) in cases {
+        let ended = Arc::new(Mutex::new(Vec::new()));
+        let loader = DataLoader::with_config_and_observer(
+            EchoLoader { panic_on },
+            LoaderConfig::new().max_batch_size(2),
+            PanicOnEnd {
+                ended: Arc::clone(&ended),
+                panic_chunk,
+            },
+        );
+        let futures: Vec<_> = (0..12).map(|k| loader.load(k)).collect();
+        assert!(poll_dispatch_catching(&loader).is_err());
+        assert_eq!(*ended.lock().unwrap(), want_ended);
+        assert_eq!(loader.cache_len(), 0);
+        for (k, fut) in (0u64..).zip(futures) {
+            let reported = want_ended.contains(&(usize::try_from(k).unwrap() / 2));
+            assert_eq!(settled_value(fut), reported.then_some(k), "key {k}");
+        }
+    }
+}
+
+#[test]
+fn observer_elapsed_excludes_waking_waiters() {
+    struct SlowWaker;
+    impl std::task::Wake for SlowWaker {
+        fn wake(self: Arc<Self>) {
+            std::thread::sleep(Duration::from_millis(300));
+        }
+    }
+
+    for config in [
+        LoaderConfig::new(),
+        LoaderConfig::new().max_batch_size(1), // chunked
+    ] {
+        let observer = RecordingObserver::default();
+        let loader = DataLoader::with_config_and_observer(
+            EchoLoader { panic_on: None },
+            config,
+            observer.clone(),
+        );
+        let mut parked = loader.load(1);
+        let _other = loader.load(2);
+        let waker = Waker::from(Arc::new(SlowWaker));
+        assert!(
+            pin!(&mut parked)
+                .poll(&mut Context::from_waker(&waker))
+                .is_pending()
+        );
+        assert!(poll_dispatch_catching(&loader).is_ok());
+        // Chunk 0 is the one whose waiter is slow to wake.
+        let end = &observer.ends()[0];
+        assert_eq!(end.chunk_index, 0);
+        assert!(
+            end.elapsed < Duration::from_millis(150),
+            "chunk 0 of {}: {:?}",
+            end.chunk_count,
+            end.elapsed
+        );
+    }
+}
+
+#[tokio::test]
+async fn observers_compose_on_shared_handles_and_fire_once_each() {
+    let [a, b, own] = [(); 3].map(|()| Arc::new(RecordingObserver::default()));
+    let ends = || [a.ends().len(), b.ends().len(), own.ends().len()];
+
+    // Another live handle (`dl`), an observer already attached, and `a`
+    // attached twice through the registry around `b`.
+    let dl = DataLoader::new(EchoLoader { panic_on: None }).with_observer(Arc::clone(&own));
+    let registry = LoaderRegistry::new()
+        .loader(dl.clone())
+        .with_observer(Arc::clone(&a))
+        .with_observer(Arc::clone(&b))
+        .with_observer(Arc::clone(&a));
+    let _f = dl.load(1);
+    assert_eq!(registry.dispatch_all().await, 1);
+    assert_eq!(ends(), [1, 1, 1]);
+
+    // Same, registering after the observers: `a` is already on the loader.
+    let dl = DataLoader::new(EchoLoader { panic_on: None })
+        .with_observer(Arc::clone(&own))
+        .add_observer(Arc::clone(&a));
+    let registry = LoaderRegistry::new()
+        .with_observer(Arc::clone(&a))
+        .with_observer(Arc::clone(&b))
+        .loader_named("users", dl.clone());
+    let _f = dl.load(1);
+    assert_eq!(registry.dispatch_all().await, 1);
+    assert_eq!(ends(), [2, 2, 2]);
+    // The fallback name applies although `dl` is shared and was observed.
+    assert_eq!(b.ends()[1].loader_name, "users");
+
+    // Names belong to the handle too.
+    let renamed = dl.clone().with_name("renamed");
+    assert_eq!(renamed.clone().loader_name(), "renamed");
+    assert!(dl.loader_name().contains("EchoLoader"));
+}
+
+#[tokio::test]
+async fn registry_observer_does_not_outlive_its_registry_on_a_shared_loader() {
+    let shared = DataLoader::new(EchoLoader { panic_on: None });
+    let probes = [(); 2].map(|()| Arc::new(RecordingObserver::default()));
+    for (key, probe) in (0u64..).zip(&probes) {
+        let registry = LoaderRegistry::new()
+            .with_observer(Arc::clone(probe))
+            .loader(shared.clone());
+        let f = registry.get::<EchoLoader>().unwrap().load(key);
+        assert_eq!(registry.dispatch_all().await, 1);
+        assert_eq!(f.await, Ok(Some(key)));
+    }
+    assert_eq!(probes[0].ends().len(), 1);
+    assert_eq!(probes[1].ends().len(), 1);
+    // Nothing keeps a finished request's probe alive.
+    assert_eq!(Arc::strong_count(&probes[0]), 1);
 }

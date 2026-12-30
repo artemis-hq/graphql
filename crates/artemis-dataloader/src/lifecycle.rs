@@ -238,6 +238,10 @@ pub(crate) const fn waiter_transition(
 /// it switches once to [`Chunked`](Self::Chunked), initializing
 /// `Batch::chunked` and flushing every already-completed prefix chunk before
 /// publishing any chunk from the current group.
+///
+/// A dispatch with a [`LoaderObserver`](crate::LoaderObserver) attached starts
+/// in [`Chunked`](Self::Chunked) instead, so each chunk is published before its
+/// `on_batch_end` fires.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ChunkDispatchPhase {
     /// No per-chunk storage exists yet; completed prefix groups are buffered in

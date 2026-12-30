@@ -11,7 +11,7 @@ use crate::hash::FastHashMap;
 use crate::join::{ActiveDispatches, WavePass, WaveSource, run_with_dispatch};
 use crate::lifecycle::{WaveAction, WaveEvent, WavePhase, wave_transition};
 use crate::loader::{BatchLoader, DataLoader, DispatchFuture, Dispatchable};
-use crate::observer::{LoaderObserver, combine_observers};
+use crate::observer::LoaderObserver;
 
 /// Registries with at most this many loaders scan `loaders` linearly instead of
 /// allocating hash maps for `by_type` / `by_name`.
@@ -73,7 +73,8 @@ impl Default for RegistryStorage {
 #[derive(Default)]
 pub struct LoaderRegistry {
     storage: RegistryStorage,
-    observer: Option<Arc<dyn LoaderObserver>>,
+    /// Attached to every loader, in order; free of duplicate allocations.
+    observers: Vec<Arc<dyn LoaderObserver>>,
 }
 
 impl std::fmt::Debug for LoaderRegistry {
@@ -81,7 +82,7 @@ impl std::fmt::Debug for LoaderRegistry {
         f.debug_struct("LoaderRegistry")
             .field("len", &self.len())
             .field("pending_len", &self.pending_len())
-            .field("observed", &self.observer.is_some())
+            .field("observed", &!self.observers.is_empty())
             .finish_non_exhaustive()
     }
 }
@@ -140,15 +141,17 @@ impl LoaderRegistry {
     /// Attach a [`LoaderObserver`] to every loader currently in this registry
     /// and to any loader registered afterwards.
     ///
+    /// It sees the batches this registry dispatches. Other handles to the same
+    /// loaders are not affected, so nothing outlives the registry.
+    ///
     /// Named loaders report their registered name unless overridden earlier via
     /// [`DataLoader::with_name`]. Calling this multiple times composes observers
     /// in registration order, deduplicating identical [`Arc`] handles.
     pub fn with_observer(mut self, observer: impl LoaderObserver) -> Self {
         let shared = observer.into_shared();
-        let combined = match self.observer.take() {
-            Some(existing) => combine_observers(existing, Arc::clone(&shared)),
-            None => Arc::clone(&shared),
-        };
+        if self.observers.iter().any(|o| Arc::ptr_eq(o, &shared)) {
+            return self;
+        }
         match &mut self.storage {
             RegistryStorage::Small(entries) => {
                 for entry in entries {
@@ -170,7 +173,7 @@ impl LoaderRegistry {
                 }
             }
         }
-        self.observer = Some(combined);
+        self.observers.push(shared);
         self
     }
 
@@ -184,7 +187,7 @@ impl LoaderRegistry {
     where
         L: BatchLoader + 'static,
     {
-        if let Some(obs) = &self.observer {
+        for obs in &self.observers {
             loader.attach_observer_in_place(Arc::clone(obs), None);
         }
         let type_id = TypeId::of::<DataLoader<L>>();
@@ -248,7 +251,7 @@ impl LoaderRegistry {
         L: BatchLoader + 'static,
     {
         let name = name.into();
-        if let Some(obs) = &self.observer {
+        for obs in &self.observers {
             loader.attach_observer_in_place(Arc::clone(obs), Some(name.as_ref()));
         }
         let should_promote = match &mut self.storage {
