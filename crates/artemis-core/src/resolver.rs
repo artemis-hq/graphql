@@ -326,8 +326,7 @@ impl<'a> ResolveFuture<'a> {
 
     /// Return `true` if this future has already completed (or unwound on a
     /// poll) and cannot be polled again.
-    #[cfg_attr(not(test), allow(dead_code))]
-    #[inline]
+    #[cfg(test)]
     #[must_use]
     pub(crate) const fn is_done(&self) -> bool {
         matches!(self.0, ResolveFutureState::Done)

@@ -1038,6 +1038,10 @@ pub enum ParseResult {
     /// validation-time guards such as depth/complexity limits), so the
     /// built-in GraphQL validator and inner
     /// [`ValidationCacheability::DocumentOnly`] hooks are skipped.
+    ///
+    /// Editing the document in place (for example with `Arc::make_mut`) keeps
+    /// this variant, so the editing hook vouches for the edited document.
+    /// Return [`Self::Parsed`] instead to have it validated.
     Validated(Arc<ast::Document>),
     /// Syntax/parse errors, aborting the request before validation or
     /// execution.

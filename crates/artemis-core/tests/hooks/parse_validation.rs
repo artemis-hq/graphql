@@ -218,8 +218,8 @@ async fn outer_swap_validated_doc_reattributes_validator_and_runs_inner_per_requ
 }
 
 /// Trace (`spec/ParseValidation.tla`, `AttributedValidatorExact`):
-/// Three-layer chain: hook 2 returns `validated(doc_a)`, hook 1 downgrades
-/// to `parsed(doc_a)`, hook 0 upgrades back to `validated(doc_a)`.
+/// Three-layer chain: hook 2 returns `Validated(doc_a)`, hook 1 downgrades
+/// to `Parsed(doc_a)`, hook 0 upgrades back to `Validated(doc_a)`.
 /// Attribution must be hook 0, not hook 2.
 #[tokio::test]
 async fn three_layer_downgrade_then_upgrade_attributes_outer_validator() {
@@ -617,7 +617,7 @@ async fn outer_arc_make_mut_on_unique_validated_doc_reattributes_to_outer() {
 
 /// Trace (`spec/ParseValidation.tla`, `ProbeErrorRecovered` via
 /// `DefaultParseErr`): the default parser (not a hook) fails, and the outer
-/// hook recovers. A `parsed` recovery must be validated; a `validated` one must
+/// hook recovers. A `Parsed` recovery must be validated; a `Validated` one must
 /// be attributed to the recovering hook.
 #[tokio::test]
 async fn outer_recovers_from_default_parser_error() {

@@ -46,7 +46,7 @@ impl<'a> NextParse<'a> {
             InstrumentationPhases::PARSE,
         );
         if idx >= self.instrumentations.len() {
-            let mut result =
+            let result =
                 match ast::parse_with_options(ctx.source, *self.parse_options).into_result() {
                     Ok(doc) => ParseResult::Parsed(Arc::new(doc)),
                     Err(parse_errs) => ParseResult::Errors(
@@ -56,7 +56,10 @@ impl<'a> NextParse<'a> {
                             .collect(),
                     ),
                 };
-            result.normalize_empty_errors();
+            debug_assert!(
+                result.is_ok() || !result.errors().is_empty(),
+                "a failed default parse must report at least one error"
+            );
             let mut state = self.validation.take();
             state.on_default_parse(result.is_ok());
             self.validation.set(state);

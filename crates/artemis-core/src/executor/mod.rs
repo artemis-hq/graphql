@@ -467,14 +467,11 @@ pub(crate) fn parse_request(
         crate::ParseResult::Parsed(doc) | crate::ParseResult::Validated(doc) => {
             Ok((ParsedDoc::Shared(doc), validated_by))
         }
-        crate::ParseResult::Errors(mut errors) => {
+        crate::ParseResult::Errors(errors) => {
             debug_assert!(
                 !errors.is_empty(),
-                "run_parse_chain must normalize empty ParseResult::Errors"
+                "NextParse::run must normalize empty ParseResult::Errors"
             );
-            if errors.is_empty() {
-                errors.push(GraphQLError::new("parse failed"));
-            }
             Err(ExecutionResponse::from_errors(errors))
         }
     }
