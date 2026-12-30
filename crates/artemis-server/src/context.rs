@@ -211,6 +211,10 @@ impl LoaderObserver for ServerCompositeObserver {
             observer.on_batch_end(event);
         }
     }
+
+    fn fan_out(&self) -> &[Arc<dyn LoaderObserver>] {
+        &self.0
+    }
 }
 
 /// Combine observers into one, in order, dropping repeats of the same
@@ -331,6 +335,10 @@ impl<'a> LoaderContext<'a> {
     /// Loaders returned from [`crate::ServerBuilder`] factories receive this
     /// observer automatically; manually attaching the same [`Arc`] handle is
     /// safely deduplicated via `Arc::ptr_eq`.
+    ///
+    /// Always `None` inside a
+    /// [`loader_observer_factory`](crate::ServerBuilder::loader_observer_factory)
+    /// closure, which runs before the scope's observer is resolved.
     #[inline]
     pub fn loader_observer(&self) -> Option<Arc<dyn LoaderObserver>> {
         self.observer.cloned()

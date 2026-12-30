@@ -31,7 +31,10 @@ where
     }
 
     fn attach_observer(&mut self, observer: Arc<dyn LoaderObserver>, fallback_name: Option<&str>) {
-        self.attach_observer_in_place(observer, fallback_name);
+        self.attach_observer_in_place(observer);
+        if let Some(name) = fallback_name {
+            self.set_registered_name(name);
+        }
     }
 }
 
@@ -188,7 +191,7 @@ impl LoaderRegistry {
         L: BatchLoader + 'static,
     {
         for obs in &self.observers {
-            loader.attach_observer_in_place(Arc::clone(obs), None);
+            loader.attach_observer_in_place(Arc::clone(obs));
         }
         let type_id = TypeId::of::<DataLoader<L>>();
         let should_promote = match &mut self.storage {
@@ -252,8 +255,9 @@ impl LoaderRegistry {
     {
         let name = name.into();
         for obs in &self.observers {
-            loader.attach_observer_in_place(Arc::clone(obs), Some(name.as_ref()));
+            loader.attach_observer_in_place(Arc::clone(obs));
         }
+        loader.set_registered_name(name.as_ref());
         let should_promote = match &mut self.storage {
             RegistryStorage::Small(entries) => {
                 if let Some(entry) = entries

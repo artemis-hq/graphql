@@ -599,6 +599,9 @@ where
 /// one `load_many_ordered`, and the values come back in representation
 /// order. A key the loader does not return resolves to `null` (not found).
 ///
+/// A loader with [`BatchLoader::PER_KEY_ERRORS`] is loaded key by key instead
+/// (still one batch), so a failed key fails only its own representations.
+///
 /// The batch is dispatched by the executor together with any other loads of
 /// the same level, and the loader's per-request cache is shared with field
 /// resolvers using the same loader.
@@ -607,6 +610,24 @@ pub(crate) struct LoaderEntity<L, K> {
     pub(crate) name: Option<String>,
     pub(crate) shared: Arc<Shared>,
     pub(crate) _types: PhantomData<fn() -> L>,
+}
+
+/// A loaded entity, or `null` when the loader did not find its key.
+#[inline]
+fn entity_or_null<V: IntoResolvedValue>(value: Option<V>) -> ResolvedValue {
+    value.map_or_else(
+        || ResolvedValue::new(Value::Null),
+        IntoResolvedValue::into_resolved_value,
+    )
+}
+
+#[cold]
+#[inline(never)]
+fn missing_key_error(type_name: &str) -> FieldError {
+    FieldError::new(format!(
+        "representation of {type_name} does not contain its key fields"
+    ))
+    .with_extension("code", Value::from(codes::BAD_USER_INPUT))
 }
 
 impl<L, K> EntityResolver for LoaderEntity<L, K>
@@ -630,6 +651,21 @@ where
             Ok(loader) => loader,
             Err(e) => return Box::pin(std::future::ready(Err(self.shared.policy.map(e)))),
         };
+        let type_name = ctx.type_name();
+        let policy = &self.shared.policy;
+        if L::PER_KEY_ERRORS {
+            // `load` enqueues right away, so all keys share one batch.
+            let slots = representations
+                .into_iter()
+                .map(|r| match self.key.extract_owned(r) {
+                    Some(k) => {
+                        Slot::Pending(Box::pin(loader.load(k).map(|res| res.map(entity_or_null))))
+                    }
+                    None => Slot::Ready(Err(missing_key_error(type_name))),
+                })
+                .collect();
+            return Box::pin(JoinAll::new(slots, policy));
+        }
         let len = representations.len();
         let mut keys = Vec::with_capacity(len);
         // Only allocate a presence mask when some representation is missing
@@ -651,19 +687,12 @@ where
             }
         }
         let fut = loader.load_many_ordered(keys);
-        let policy = &self.shared.policy;
-        let type_name = ctx.type_name();
         Box::pin(fut.map(move |res| {
             let values = res.map_err(|e| policy.map(e.into()))?;
             match has_key {
                 None => Ok(values
                     .into_iter()
-                    .map(|opt| {
-                        Ok(opt.map_or_else(
-                            || ResolvedValue::new(Value::Null),
-                            IntoResolvedValue::into_resolved_value,
-                        ))
-                    })
+                    .map(|opt| Ok(entity_or_null(opt)))
                     .collect()),
                 Some(mask) => {
                     let mut values = values.into_iter();
@@ -671,15 +700,9 @@ where
                         .into_iter()
                         .map(|has| {
                             if has {
-                                Ok(values.next().flatten().map_or_else(
-                                    || ResolvedValue::new(Value::Null),
-                                    IntoResolvedValue::into_resolved_value,
-                                ))
+                                Ok(entity_or_null(values.next().flatten()))
                             } else {
-                                Err(FieldError::new(format!(
-                                    "representation of {type_name} does not contain its key fields"
-                                ))
-                                .with_extension("code", Value::from(codes::BAD_USER_INPUT)))
+                                Err(missing_key_error(type_name))
                             }
                         })
                         .collect())

@@ -100,6 +100,17 @@ pub trait LoaderObserver: Send + Sync + 'static {
     /// Called after a batch or chunk finishes and its results are published.
     fn on_batch_end(&self, _event: &BatchEndEvent<'_>) {}
 
+    /// The observers a pure fan-out observer forwards every event to, or empty
+    /// for an ordinary observer.
+    ///
+    /// Attaching a fan-out attaches its members instead, so one that is also
+    /// attached by itself is still recognised and fires once.
+    #[doc(hidden)]
+    #[inline]
+    fn fan_out(&self) -> &[Arc<dyn LoaderObserver>] {
+        &[]
+    }
+
     /// Convert into a shared trait object without double-wrapping an existing
     /// [`Arc`].
     #[doc(hidden)]
@@ -122,6 +133,11 @@ macro_rules! forward_loader_observer_arc {
         #[inline]
         fn on_batch_end(&self, event: &BatchEndEvent<'_>) {
             (**self).on_batch_end(event);
+        }
+
+        #[inline]
+        fn fan_out(&self) -> &[Arc<dyn LoaderObserver>] {
+            (**self).fan_out()
         }
 
         #[inline]
@@ -157,8 +173,9 @@ impl RefUnwindSafe for SharedObserver {}
 
 /// Observers attached to one `DataLoader` handle, in attachment order.
 ///
-/// Kept flat (never nested composites) so [`Self::insert`] recognises every
-/// observer that is already attached. Never empty.
+/// Kept flat (a [`LoaderObserver::fan_out`] is replaced by its members) so
+/// [`Self::insert`] recognises every observer that is already attached. Never
+/// empty.
 #[derive(Clone)]
 pub(crate) struct ObserverSet {
     loader_type_id: TypeId,
@@ -167,14 +184,24 @@ pub(crate) struct ObserverSet {
 
 impl ObserverSet {
     pub(crate) fn new(loader_type_id: TypeId, observer: Arc<dyn LoaderObserver>) -> Self {
-        Self {
+        let mut set = Self {
             loader_type_id,
-            observers: vec![SharedObserver(observer)],
-        }
+            observers: Vec::with_capacity(1),
+        };
+        set.insert(observer);
+        set
     }
 
-    /// Append `observer` unless the exact same allocation is already attached.
+    /// Append `observer` (or the members of a fan-out) unless the exact same
+    /// allocation is already attached.
     pub(crate) fn insert(&mut self, observer: Arc<dyn LoaderObserver>) {
+        let members = observer.fan_out();
+        if !members.is_empty() {
+            for member in members {
+                self.insert(Arc::clone(member));
+            }
+            return;
+        }
         if !self.observers.iter().any(|o| Arc::ptr_eq(&o.0, &observer)) {
             self.observers.push(SharedObserver(observer));
         }

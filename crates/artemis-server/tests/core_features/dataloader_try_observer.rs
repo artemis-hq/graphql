@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 use artemis_dataloader::{
     BatchEndEvent, BatchLoader, BatchStartEvent, DataLoader, LoaderConfig, LoaderObserver,
-    TryBatchLoader, TryLoader,
+    TryBatchLoader, TryLoader, TryPositional, TryPositionalBatchLoader,
 };
 use artemis_server::{Error, Request, Server, Value, stream};
 
@@ -538,4 +538,143 @@ fn server_observer_registered_through_several_paths_fires_once() {
         [&global, &other, &own].map(|obs| obs.spans().len()),
         [1, 1, 1]
     );
+}
+
+/// An observer the factory attaches directly (not via `ctx.loader_observer()`)
+/// is recognised among several server observers, and is told the registered name
+/// even when the server has no observer.
+#[test]
+fn server_loader_with_its_own_observer_fires_once_under_the_registered_name() {
+    for server_observers in 0..3 {
+        let [shared, other] = [(); 2].map(|()| Arc::new(SpanRecorder::default()));
+        let on_loader = Arc::clone(&shared);
+        let mut builder = Server::builder()
+            .sdl("type Query { one: Int! }")
+            .loader_factory_named("users", move || {
+                DataLoader::new(EchoLoader).with_observer(Arc::clone(&on_loader))
+            })
+            .query("one", |ctx| {
+                let loader = ctx.loader_named::<EchoLoader>("users")?;
+                Ok(async move { Ok(loader.load(1).await?.unwrap_or_default()) })
+            });
+        for observer in [&shared, &other].into_iter().take(server_observers) {
+            builder = builder.loader_observer(Arc::clone(observer));
+        }
+        let server = builder.build().expect("builds");
+
+        assert_eq!(data(&server, Request::new("{ one }")), r#"{"one":1}"#);
+        let spans = shared.spans();
+        assert_eq!(spans.len(), 1, "{server_observers} server observers");
+        assert_eq!(spans[0].loader_name, "users");
+        assert_eq!(other.spans().len(), usize::from(server_observers == 2));
+    }
+}
+
+/// `entity_loader` over a per-key fallible loader fails only the entities whose
+/// key failed, as a hand-written `entity` resolver would, still in one batch.
+#[test]
+fn entity_loader_isolates_per_key_errors() {
+    fn hydrate(id: i64) -> Option<Result<Value, BackendErr>> {
+        match id {
+            2 => Some(Err(BackendErr("inventory backend timeout"))),
+            3 => None,
+            _ => Some(Ok(Value::object([("id", Value::Int(id))]))),
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Keyed(Arc<Mutex<Vec<Vec<i64>>>>);
+    impl TryBatchLoader for Keyed {
+        type Key = i64;
+        type Value = Value;
+        type Error = BackendErr;
+        fn load_batch_try(
+            &self,
+            keys: &[i64],
+        ) -> impl Future<Output = Result<HashMap<i64, Result<Value, BackendErr>>, BackendErr>> + Send
+        {
+            self.0.lock().unwrap().push(keys.to_vec());
+            std::future::ready(Ok(keys
+                .iter()
+                .filter_map(|&k| Some((k, hydrate(k)?)))
+                .collect()))
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct Aligned(Arc<Mutex<Vec<Vec<i64>>>>);
+    impl TryPositionalBatchLoader for Aligned {
+        type Key = i64;
+        type Value = Value;
+        type Error = BackendErr;
+        fn load_batch_try_positional(
+            &self,
+            keys: &[i64],
+        ) -> impl Future<Output = Result<Vec<Option<Result<Value, BackendErr>>>, BackendErr>> + Send
+        {
+            self.0.lock().unwrap().push(keys.to_vec());
+            std::future::ready(Ok(keys.iter().map(|&k| hydrate(k)).collect()))
+        }
+    }
+
+    let sdl = r#"
+        extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+        type Query { ok: Boolean }
+        type Item @key(fields: "id") { id: Int! }
+    "#;
+    let builder = || Server::builder().sdl(sdl).query("ok", |_| Ok(true));
+    let (keyed, aligned) = (Keyed::default(), Aligned::default());
+    let servers = [
+        builder()
+            .loader_try(keyed.clone())
+            .entity_loader::<TryLoader<Keyed>>("Item", "id")
+            .build()
+            .expect("builds"),
+        builder()
+            .loader(TryPositional(aligned.clone()))
+            .entity_loader::<TryPositional<Aligned>>("Item", "id")
+            .build()
+            .expect("builds"),
+    ];
+
+    for (server, batches) in servers.iter().zip([&keyed.0, &aligned.0]) {
+        let item = |id| Value::object([("__typename", Value::from("Item")), ("id", id)]);
+        let resp = run(
+            server,
+            Request::new(
+                "query($r: [_Any!]!) { _entities(representations: $r) { ... on Item { id } } }",
+            )
+            .variable(
+                "r",
+                Value::List(vec![
+                    item(Value::Int(1)),
+                    item(Value::Int(2)),
+                    item(Value::Int(3)),
+                    item(Value::from("not an int")),
+                    item(Value::Int(4)),
+                    item(Value::Int(1)),
+                ]),
+            ),
+        );
+        assert_eq!(
+            resp.data.unwrap().to_json_string(),
+            r#"{"_entities":[{"id":1},null,null,null,{"id":4},{"id":1}]}"#
+        );
+        let errors: Vec<_> = resp
+            .errors
+            .iter()
+            .map(|e| (e.message.as_str(), e.path[1].to_string()))
+            .collect();
+        assert_eq!(
+            errors,
+            [
+                ("inventory backend timeout", "1".to_owned()),
+                (
+                    "representation of Item does not contain its key fields",
+                    "3".to_owned()
+                ),
+            ]
+        );
+        assert_eq!(*batches.lock().unwrap(), [[1, 2, 3, 4]]);
+    }
 }

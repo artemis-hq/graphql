@@ -56,6 +56,11 @@ pub trait BatchLoader: Send + Sync {
     /// Error type returned if the batch load fails.
     type Error: Clone + Send + Sync + 'static;
 
+    /// Whether [`Self::load_batch_output`] can fail single keys of a batch that
+    /// otherwise succeeds, so bulk callers know to keep per-key outcomes apart.
+    #[doc(hidden)]
+    const PER_KEY_ERRORS: bool = false;
+
     /// Load values for `keys` in a single batch call.
     fn load_batch(
         &self,
@@ -260,6 +265,8 @@ where
     type Value = L::Value;
     type Error = L::Error;
 
+    const PER_KEY_ERRORS: bool = true;
+
     async fn load_batch(
         &self,
         keys: &[Self::Key],
@@ -363,6 +370,8 @@ where
     type Key = L::Key;
     type Value = L::Value;
     type Error = L::Error;
+
+    const PER_KEY_ERRORS: bool = true;
 
     async fn load_batch(
         &self,
@@ -1280,7 +1289,8 @@ where
     /// [`Self::with_name`], else `std::any::type_name::<L>()`.
     ///
     /// A registry or server registration name is applied as the fallback only
-    /// when an observer is attached, since nothing else reads it.
+    /// when an observer is attached (to this handle, the registry or the
+    /// server), since nothing else reads it.
     pub fn loader_name(&self) -> &str {
         self.meta
             .as_deref()
@@ -1299,6 +1309,21 @@ where
     pub fn with_default_name(mut self, name: impl Into<Cow<'static, str>>) -> Self {
         self.meta_mut().name.get_or_insert_with(|| name.into());
         self
+    }
+
+    /// Apply the name this handle is registered under as its fallback name.
+    ///
+    /// Does nothing (and allocates nothing) unless an observer is attached and
+    /// the handle is still unnamed.
+    #[doc(hidden)]
+    pub fn set_registered_name(&mut self, name: &str) {
+        let needs_name = self
+            .meta
+            .as_deref()
+            .is_some_and(|meta| meta.observers.is_some() && meta.name.is_none());
+        if needs_name {
+            self.meta_mut().name = Some(Cow::Owned(name.to_owned()));
+        }
     }
 
     /// This handle's metadata, unshared from its clones first.
@@ -1964,19 +1989,12 @@ where
     /// attached. A no-op if the same allocation ([`Arc::ptr_eq`]) is already
     /// attached.
     pub fn add_observer(mut self, observer: impl LoaderObserver) -> Self {
-        self.attach_observer_in_place(observer.into_shared(), None);
+        self.attach_observer_in_place(observer.into_shared());
         self
     }
 
-    pub(crate) fn attach_observer_in_place(
-        &mut self,
-        observer: Arc<dyn LoaderObserver>,
-        fallback_name: Option<&str>,
-    ) {
+    pub(crate) fn attach_observer_in_place(&mut self, observer: Arc<dyn LoaderObserver>) {
         let meta = self.meta_mut();
-        if meta.name.is_none() {
-            meta.name = fallback_name.map(|name| Cow::Owned(name.to_owned()));
-        }
         match &mut meta.observers {
             Some(set) => set.insert(observer),
             None => meta.observers = Some(ObserverSet::new(TypeId::of::<L>(), observer)),

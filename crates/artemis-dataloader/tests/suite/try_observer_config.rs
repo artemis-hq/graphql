@@ -1467,3 +1467,27 @@ async fn registry_observer_does_not_outlive_its_registry_on_a_shared_loader() {
     // Nothing keeps a finished request's probe alive.
     assert_eq!(Arc::strong_count(&probes[0]), 1);
 }
+
+/// A loader registered by name reports that name to an observer it brought
+/// along itself, whether or not the registry has observers of its own.
+#[tokio::test]
+async fn registered_name_reaches_an_observer_attached_to_the_loader() {
+    let own = Arc::new(RecordingObserver::default());
+    let registry = LoaderRegistry::new()
+        .loader_named(
+            "users",
+            DataLoader::new(EchoLoader { panic_on: None }).with_observer(Arc::clone(&own)),
+        )
+        .loader_named(
+            "ignored",
+            DataLoader::new(EchoLoader { panic_on: None })
+                .with_name("explicit")
+                .with_observer(Arc::clone(&own)),
+        );
+    for name in ["users", "ignored"] {
+        let _f = registry.get_named::<EchoLoader>(name).unwrap().load(1);
+        assert_eq!(registry.dispatch_all().await, 1);
+    }
+    let names: Vec<_> = own.ends().into_iter().map(|e| e.loader_name).collect();
+    assert_eq!(names, ["users", "explicit"]);
+}

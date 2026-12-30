@@ -124,10 +124,12 @@ where
     ) -> Box<dyn ScopedLoader> {
         let mut loader = (self.f)(ctx);
         if let Some(obs) = observer {
-            if let Some(name) = fallback_name {
-                loader = loader.with_default_name(name.to_owned());
-            }
             loader = loader.add_observer(Arc::clone(obs));
+        }
+        // After attaching, and also without a server observer: the factory may
+        // have attached one of its own.
+        if let Some(name) = fallback_name {
+            loader.set_registered_name(name);
         }
         Box::new(loader)
     }

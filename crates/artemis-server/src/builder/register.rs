@@ -950,6 +950,11 @@ impl ServerBuilder {
     /// carrying a value of the wrong type fails with a per-item
     /// `BAD_USER_INPUT` error.
     ///
+    /// With a [`TryLoader`](artemis_dataloader::TryLoader) or
+    /// [`TryPositional`](artemis_dataloader::TryPositional) loader, keys are
+    /// loaded individually (still in one batch) and a failed key fails only its
+    /// own entities; an error from any other loader fails the whole batch.
+    ///
     /// For compound keys or custom conversions, use
     /// [`ServerBuilder::entity_loader_with_key`].
     ///
