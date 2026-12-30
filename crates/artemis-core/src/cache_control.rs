@@ -1490,6 +1490,22 @@ impl AbstractField<'_> {
             self.record_item(tracker, DirectiveHint::default(), None, field_hint, path);
             return;
         }
+        if !self.options.include_extension {
+            for (idx, item) in items.iter().enumerate() {
+                if matches!(item, Value::List(_)) {
+                    self.record_value(tracker, None, field_hint, path, item);
+                } else {
+                    let rep = representations.and_then(|reps| reps.get(idx));
+                    let rep_typename = rep
+                        .and_then(Value::as_object)
+                        .and_then(|m| m.get_str("__typename"))
+                        .and_then(Value::as_str);
+                    let concrete_dir = self.concrete_hint(item, rep);
+                    self.record_item(tracker, concrete_dir, rep_typename, field_hint, path);
+                }
+            }
+            return;
+        }
         let mut item_path = Vec::with_capacity(path.len() + 1);
         item_path.extend_from_slice(path);
         item_path.push(PathSegment::Index(0));
@@ -1503,7 +1519,7 @@ impl AbstractField<'_> {
                 let rep = representations.and_then(|reps| reps.get(idx));
                 let rep_typename = rep
                     .and_then(Value::as_object)
-                    .and_then(|m| m.get("__typename"))
+                    .and_then(|m| m.get_str("__typename"))
                     .and_then(Value::as_str);
                 let concrete_dir = self.concrete_hint(item, rep);
                 self.record_item(tracker, concrete_dir, rep_typename, field_hint, &item_path);

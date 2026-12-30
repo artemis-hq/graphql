@@ -2032,72 +2032,8 @@ where
     }
 }
 
-#[inline(never)]
-#[allow(clippy::too_many_arguments)]
-fn load_many_cached_warm_miss<K, V, E>(
-    cache: &mut FastHashMap<K, CacheEntry>,
-    pending: &mut PendingQueue<K, V, E>,
-    batches: &mut BatchTable<V, E>,
-    cache_mutation_epoch: u64,
-    chunk_layout: ChunkLayout,
-    has_pending: &AtomicBool,
-    key: K,
-    lower: usize,
-    reserved_miss: &mut bool,
-    allow_contiguous: bool,
-    pending_acc: &mut LoadManyAcc<K, V, E>,
-) where
-    K: Eq + Hash + Clone,
-{
-    let remaining_hint = if !*reserved_miss && lower > 1 {
-        *reserved_miss = true;
-        pending.reserve_if_open(lower);
-        cache.reserve(lower);
-        lower
-    } else {
-        0
-    };
-    let slot_idx = next_slot_idx(pending.len());
-    // Clone both copies and look up the vacant bucket BEFORE pushing to
-    // `pending` so neither a panicking `K::clone()` nor a panicking `Hash`/`Eq`
-    // can ever leave a key in `pending` absent from `cache`.
-    let key_for_pending = key.clone();
-    let key_for_cache = key.clone();
-    match cache.entry(key_for_cache) {
-        Entry::Vacant(vac) => {
-            let (batch_id, batch_ref, _) = pending.push_cached(
-                key_for_pending,
-                batches,
-                cache_mutation_epoch,
-                chunk_layout,
-                has_pending,
-                remaining_hint,
-            );
-            vac.insert(CacheEntry::batch(batch_id, slot_idx));
-            pending_acc.push_batch_slot(key, batch_ref, slot_idx, lower, allow_contiguous);
-        }
-        Entry::Occupied(occ) => {
-            let entry = *occ.get();
-            if let Some(pb) = pending.open_batch()
-                && pb.id == entry.batch_id
-            {
-                pending_acc.push_batch_slot(
-                    key,
-                    &pb.batch,
-                    entry.slot_idx,
-                    lower,
-                    allow_contiguous,
-                );
-            } else {
-                let batch = batches.get(entry.batch_id);
-                pending_acc.push_batch_slot(key, batch, entry.slot_idx, lower, allow_contiguous);
-            }
-        }
-    }
-}
-
 #[inline]
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn load_many_cached_warm<K, V, E, I>(
     cache: &mut FastHashMap<K, CacheEntry>,
     primed: &FastHashMap<K, Option<V>>,
@@ -2106,7 +2042,7 @@ fn load_many_cached_warm<K, V, E, I>(
     cache_mutation_epoch: u64,
     chunk_layout: ChunkLayout,
     has_pending: &AtomicBool,
-    iter: I,
+    mut iter: I,
     lower: usize,
 ) -> LoadManyState<K, V, E>
 where
@@ -2115,18 +2051,22 @@ where
     E: Clone,
     I: Iterator<Item = K>,
 {
+    let call_start_slot = next_slot_idx(pending.len());
     let mut results = HashMap::new();
     let mut pending_acc = LoadManyAcc::Empty;
     let mut results_reserved = false;
-    let mut reserved_miss = false;
+    let mut had_miss = false;
+    let mut seen = 0usize;
     let has_primed = !primed.is_empty();
-    let mut iter = iter;
 
-    // Fast path when only primed entries exist (no batches yet): single inline lookup
-    // in `primed` with no batch-table branching. Falls through to the general
-    // loop on the first miss.
+    // Phase 1: before the first cache miss, look up by reference so cache-hit
+    // batches never clone `K` or reserve `cache`/`pending`.
     if has_primed && cache.is_empty() {
+        // Fast path when only primed entries exist (no batches yet): single inline
+        // lookup in `primed` with no batch-table branching. Breaks into Phase 2 on
+        // the first miss.
         for key in iter.by_ref() {
+            seen += 1;
             if let Some(opt) = primed.get(&key) {
                 if let Some(val) = opt {
                     if !results_reserved && lower > 0 {
@@ -2137,87 +2077,267 @@ where
                 }
                 continue;
             }
-            load_many_cached_warm_miss(
-                cache,
-                pending,
-                batches,
-                cache_mutation_epoch,
-                chunk_layout,
-                has_pending,
-                key,
-                lower,
-                &mut reserved_miss,
-                results.is_empty(),
-                &mut pending_acc,
-            );
-            break;
-        }
-    }
-
-    for key in iter {
-        if has_primed && let Some(opt) = primed.get(&key) {
-            if let Some(val) = opt {
-                if !results_reserved && lower > 0 {
-                    results.reserve(lower);
-                    results_reserved = true;
-                }
-                results.insert(key, val.clone());
-            }
-            continue;
-        }
-        if let Some(&entry) = cache.get(&key) {
-            if let Some(pb) = pending.open_batch()
-                && pb.id == entry.batch_id
-            {
-                pending_acc.push_batch_slot(
-                    key,
-                    &pb.batch,
-                    entry.slot_idx,
-                    lower,
-                    results.is_empty(),
-                );
+            let remaining = lower.saturating_sub(seen - 1);
+            let cap_hint = if remaining > 1 {
+                pending.reserve_if_open(remaining);
+                cache.reserve(remaining);
+                remaining
             } else {
-                let batch = batches.get(entry.batch_id);
-                if let Some(res) = batch.try_read_fast(entry.slot_idx) {
-                    match res {
-                        Ok(Some(val)) => {
-                            if !results_reserved && lower > 0 {
-                                results.reserve(lower);
-                                results_reserved = true;
-                            }
-                            results.insert(key, val);
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            return LoadManyState::Ready(Err(err));
-                        }
+                0
+            };
+            match cache.entry(key) {
+                Entry::Vacant(vac) => {
+                    let slot_idx = next_slot_idx(pending.len());
+                    // Clone both copies BEFORE opening/mutating `pending` so a
+                    // panicking `K::clone()` cannot leave `pending` and `cache`
+                    // out of sync.
+                    let key_for_pending = vac.key().clone();
+                    let key_for_acc = vac.key().clone();
+                    let (batch_id, batch_ref, _) = pending.push_cached(
+                        key_for_pending,
+                        batches,
+                        cache_mutation_epoch,
+                        chunk_layout,
+                        has_pending,
+                        cap_hint,
+                    );
+                    vac.insert(CacheEntry::batch(batch_id, slot_idx));
+                    pending_acc.push_batch_slot(
+                        key_for_acc,
+                        batch_ref,
+                        slot_idx,
+                        remaining,
+                        results.is_empty(),
+                    );
+                    had_miss = true;
+                    break;
+                }
+                Entry::Occupied(_) => unreachable!("cache started empty"),
+            }
+        }
+    } else {
+        let mut reserved_miss = false;
+        for key in iter.by_ref() {
+            seen += 1;
+            if has_primed && let Some(opt) = primed.get(&key) {
+                if let Some(val) = opt {
+                    if !results_reserved && lower > 0 {
+                        results.reserve(lower);
+                        results_reserved = true;
                     }
-                } else {
+                    results.insert(key, val.clone());
+                }
+                continue;
+            }
+            if let Some(&entry) = cache.get(&key) {
+                if let Some(pb) = pending.open_batch()
+                    && pb.id == entry.batch_id
+                {
                     pending_acc.push_batch_slot(
                         key,
-                        batch,
+                        &pb.batch,
                         entry.slot_idx,
                         lower,
                         results.is_empty(),
                     );
+                } else {
+                    let batch = batches.get(entry.batch_id);
+                    if let Some(res) = batch.try_read_fast(entry.slot_idx) {
+                        match res {
+                            Ok(Some(val)) => {
+                                if !results_reserved && lower > 0 {
+                                    results.reserve(lower);
+                                    results_reserved = true;
+                                }
+                                results.insert(key, val);
+                            }
+                            Ok(None) => {}
+                            Err(err) => {
+                                return LoadManyState::Ready(Err(err));
+                            }
+                        }
+                    } else {
+                        pending_acc.push_batch_slot(
+                            key,
+                            batch,
+                            entry.slot_idx,
+                            lower,
+                            results.is_empty(),
+                        );
+                    }
+                }
+                continue;
+            }
+
+            let remaining = lower.saturating_sub(seen - 1);
+            let cap_hint = if !reserved_miss && remaining > 1 {
+                reserved_miss = true;
+                pending.reserve_if_open(remaining);
+                cache.reserve(remaining);
+                remaining
+            } else {
+                0
+            };
+            match cache.entry(key) {
+                Entry::Vacant(vac) => {
+                    let slot_idx = next_slot_idx(pending.len());
+                    // Clone both copies BEFORE opening/mutating `pending` so a
+                    // panicking `K::clone()` cannot leave `pending` and `cache`
+                    // out of sync.
+                    let key_for_pending = vac.key().clone();
+                    let key_for_acc = vac.key().clone();
+                    let (batch_id, batch_ref, _) = pending.push_cached(
+                        key_for_pending,
+                        batches,
+                        cache_mutation_epoch,
+                        chunk_layout,
+                        has_pending,
+                        cap_hint,
+                    );
+                    vac.insert(CacheEntry::batch(batch_id, slot_idx));
+                    pending_acc.push_batch_slot(
+                        key_for_acc,
+                        batch_ref,
+                        slot_idx,
+                        remaining,
+                        results.is_empty(),
+                    );
+                    had_miss = true;
+                    break;
+                }
+                Entry::Occupied(occ) => {
+                    // Only reachable if `K`'s `Hash`/`Eq` is inconsistent across calls.
+                    let entry = *occ.get();
+                    if let Some(pb) = pending.open_batch()
+                        && pb.id == entry.batch_id
+                    {
+                        pending_acc.push_batch_slot(
+                            occ.key().clone(),
+                            &pb.batch,
+                            entry.slot_idx,
+                            remaining,
+                            results.is_empty(),
+                        );
+                    } else {
+                        let batch = batches.get(entry.batch_id);
+                        if let Some(res) = batch.try_read_fast(entry.slot_idx) {
+                            match res {
+                                Ok(Some(val)) => {
+                                    if !results_reserved && lower > 0 {
+                                        results.reserve(lower);
+                                        results_reserved = true;
+                                    }
+                                    results.insert(occ.key().clone(), val);
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    return LoadManyState::Ready(Err(err));
+                                }
+                            }
+                        } else {
+                            pending_acc.push_batch_slot(
+                                occ.key().clone(),
+                                batch,
+                                entry.slot_idx,
+                                remaining,
+                                results.is_empty(),
+                            );
+                        }
+                    }
                 }
             }
-            continue;
         }
+    }
 
-        load_many_cached_warm_miss(
-            cache,
-            pending,
-            batches,
-            cache_mutation_epoch,
-            chunk_layout,
-            has_pending,
-            key,
-            lower,
-            &mut reserved_miss,
-            results.is_empty(),
-            &mut pending_acc,
-        );
+    // Phase 2: once a miss has opened `pending` and reserved `cache`, probe
+    // `cache` once per key via `cache.entry(key)` and append misses directly to
+    // `pending_keys`, skipping duplicate keys already queued in this call.
+    if had_miss {
+        let PendingQueue::Open {
+            batch: open_batch,
+            keys: pending_keys,
+            ..
+        } = pending
+        else {
+            unreachable!("PendingQueue is Open after push_cached");
+        };
+        const {
+            let Some((PendingQueuePhase::Open, PendingQueueEffect::AppendToOpen)) =
+                pending_queue_transition(PendingQueuePhase::Open, PendingQueueEvent::EnqueueKey)
+            else {
+                panic!("Open + EnqueueKey must append");
+            };
+        }
+        let open_batch_id = open_batch.id;
+        for key in iter {
+            if has_primed && let Some(opt) = primed.get(&key) {
+                if let Some(val) = opt {
+                    if !results_reserved && lower > 0 {
+                        results.reserve(lower);
+                        results_reserved = true;
+                    }
+                    results.insert(key, val.clone());
+                }
+                continue;
+            }
+            match cache.entry(key) {
+                Entry::Vacant(vac) => {
+                    let slot_idx = next_slot_idx(pending_keys.len());
+                    let key_for_pending = vac.key().clone();
+                    let key_for_acc = vac.key().clone();
+                    pending_keys.push(key_for_pending);
+                    vac.insert(CacheEntry::batch(open_batch_id, slot_idx));
+                    pending_acc.push_batch_slot(
+                        key_for_acc,
+                        &open_batch.batch,
+                        slot_idx,
+                        lower,
+                        results.is_empty(),
+                    );
+                }
+                Entry::Occupied(occ) => {
+                    let entry = *occ.get();
+                    if entry.batch_id == open_batch_id {
+                        if entry.slot_idx >= call_start_slot {
+                            // Already queued and recorded in `pending_acc` earlier in this call.
+                            continue;
+                        }
+                        pending_acc.push_batch_slot(
+                            occ.key().clone(),
+                            &open_batch.batch,
+                            entry.slot_idx,
+                            lower,
+                            results.is_empty(),
+                        );
+                    } else {
+                        let batch = batches.get(entry.batch_id);
+                        if let Some(res) = batch.try_read_fast(entry.slot_idx) {
+                            match res {
+                                Ok(Some(val)) => {
+                                    if !results_reserved && lower > 0 {
+                                        results.reserve(lower);
+                                        results_reserved = true;
+                                    }
+                                    results.insert(occ.key().clone(), val);
+                                }
+                                Ok(None) => {}
+                                Err(err) => {
+                                    return LoadManyState::Ready(Err(err));
+                                }
+                            }
+                        } else {
+                            pending_acc.push_batch_slot(
+                                occ.key().clone(),
+                                batch,
+                                entry.slot_idx,
+                                lower,
+                                results.is_empty(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
     }
 
     pending_acc.into_state(results)
@@ -2325,33 +2445,46 @@ where
         );
     }
 
-    let open_batch = Arc::clone(
-        &pending
-            .open_batch()
-            .expect("pending batch must be open when pending_index is non-empty")
-            .batch,
-    );
+    let PendingQueue::Open {
+        batch: open_pending_batch,
+        keys: pending_keys,
+        ..
+    } = pending
+    else {
+        unreachable!("pending batch must be open when pending_index is non-empty");
+    };
+    const {
+        let Some((PendingQueuePhase::Open, PendingQueueEffect::AppendToOpen)) =
+            pending_queue_transition(PendingQueuePhase::Open, PendingQueueEvent::EnqueueKey)
+        else {
+            panic!("Open + EnqueueKey must append");
+        };
+    }
+    let call_start_slot = next_slot_idx(pending_keys.len());
+    let open_batch = Arc::clone(&open_pending_batch.batch);
     let mut entries = Vec::with_capacity(lower);
     for key in iter {
-        let slot_idx = if let Some(&idx) = pending_index.get(&key) {
-            idx
-        } else {
-            let idx = next_slot_idx(pending.len());
-            // Clone both copies and claim the vacant slot BEFORE pushing to
-            // `pending` so neither `K::clone()` nor `Hash`/`Eq` panics can
-            // desynchronize `pending` and `pending_index`.
-            let key_for_pending = key.clone();
-            let key_for_index = key.clone();
-            match pending_index.entry(key_for_index) {
-                Entry::Occupied(occ) => *occ.get(),
-                Entry::Vacant(vac) => {
-                    pending.push_uncached(key_for_pending, false, lower, chunk_layout, has_pending);
-                    vac.insert(idx);
-                    idx
+        match pending_index.entry(key) {
+            Entry::Occupied(occ) => {
+                let idx = *occ.get();
+                if idx >= call_start_slot {
+                    // Already queued and recorded in `entries` earlier in this call.
+                    continue;
                 }
+                entries.push((occ.key().clone(), idx));
             }
-        };
-        entries.push((key, slot_idx));
+            Entry::Vacant(vac) => {
+                let idx = next_slot_idx(pending_keys.len());
+                // Clone both copies BEFORE pushing to `pending_keys` so a
+                // panicking `K::clone()` cannot desynchronize `pending` and
+                // `pending_index`.
+                let key_for_pending = vac.key().clone();
+                let key_for_entries = vac.key().clone();
+                pending_keys.push(key_for_pending);
+                vac.insert(idx);
+                entries.push((key_for_entries, idx));
+            }
+        }
     }
     if entries.is_empty() {
         LoadManyState::Ready(Ok(HashMap::new()))
@@ -2756,8 +2889,10 @@ where
 {
     let mut acc = OrderedAcc::Ready(Vec::new());
     let mut reserved_miss = false;
+    let mut seen = 0usize;
     let has_primed = !primed.is_empty();
     for key in iter {
+        seen += 1;
         if has_primed && let Some(val) = primed.get(&key) {
             acc.push_ready(val.clone(), lower);
             continue;
@@ -2782,17 +2917,46 @@ where
                 }
             }
             Entry::Vacant(vac) => {
+                let remaining = lower.saturating_sub(seen - 1);
+                // Reserve `cache` BEFORE `vac.insert(...)` on the first miss so a
+                // full table grows once to the final size instead of triggering a
+                // throwaway 2x rehash followed by a second reserve rehash.
+                let (vac, cap_hint) = if !reserved_miss && remaining > 1 {
+                    reserved_miss = true;
+                    let key = vac.into_key();
+                    pending.reserve_if_open(remaining);
+                    cache.reserve(remaining);
+                    match cache.entry(key) {
+                        Entry::Vacant(vac) => (vac, remaining),
+                        Entry::Occupied(occ) => {
+                            let entry = *occ.get();
+                            if let Some(pb) = pending.open_batch()
+                                && pb.id == entry.batch_id
+                            {
+                                acc.push_pending(&pb.batch, entry.slot_idx, lower);
+                            } else {
+                                let batch = batches.get(entry.batch_id);
+                                if let Some(res) = batch.try_read_fast(entry.slot_idx) {
+                                    match res {
+                                        Ok(val) => acc.push_ready(val, lower),
+                                        Err(err) => {
+                                            return LoadManyOrderedState::Ready(Err(err));
+                                        }
+                                    }
+                                } else {
+                                    acc.push_pending(batch, entry.slot_idx, lower);
+                                }
+                            }
+                            continue;
+                        }
+                    }
+                } else {
+                    (vac, 0)
+                };
                 let slot_idx = next_slot_idx(pending.len());
                 // Clone BEFORE opening/mutating `pending` so a panicking `K::clone()`
                 // leaves the queue unchanged before `PendingTx` rolls back prior keys.
                 let key_for_pending = vac.key().clone();
-                let cap_hint = if !reserved_miss && lower > 1 {
-                    reserved_miss = true;
-                    pending.reserve_if_open(lower);
-                    lower
-                } else {
-                    0
-                };
                 let (batch_id, batch_ref, _) = pending.push_cached(
                     key_for_pending,
                     batches,
@@ -2803,9 +2967,6 @@ where
                 );
                 vac.insert(CacheEntry::batch(batch_id, slot_idx));
                 acc.push_pending(batch_ref, slot_idx, lower);
-                if cap_hint > 1 {
-                    cache.reserve(cap_hint - 1);
-                }
             }
         }
     }

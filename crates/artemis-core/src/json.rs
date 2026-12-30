@@ -723,6 +723,10 @@ fn scan_string(bytes: &[u8], i: usize) -> usize {
         }
         return avx2::scan_string(bytes, probed);
     }
+    #[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+    if bytes.len().saturating_sub(i) >= neon::WIDTH {
+        return neon::scan_string(bytes, i);
+    }
     scan_string_swar(bytes, i)
 }
 
@@ -799,6 +803,51 @@ mod avx2 {
                 return i + mask.trailing_zeros() as usize;
             }
             i += WIDTH;
+        }
+
+        scan_string_swar(bytes, i)
+    }
+}
+
+#[cfg(all(target_arch = "aarch64", target_endian = "little"))]
+#[allow(unsafe_code)]
+mod neon {
+    use std::arch::aarch64::{
+        vceqq_u8, vcleq_u8, vdupq_n_u8, vget_lane_u64, vld1q_u8, vmaxvq_u8, vorrq_u8,
+        vreinterpret_u64_u8, vreinterpretq_u16_u8, vshrn_n_u16,
+    };
+
+    use super::scan_string_swar;
+
+    /// Bytes per NEON vector.
+    pub(super) const WIDTH: usize = 16;
+
+    /// [`scan_string_swar`], 16 bytes at a time using baseline `aarch64` NEON.
+    #[inline]
+    pub(super) fn scan_string(bytes: &[u8], mut i: usize) -> usize {
+        let Some(tail) = bytes.get(i..) else {
+            return i;
+        };
+        let (chunks, _) = tail.as_chunks::<WIDTH>();
+        // SAFETY: NEON is mandatory on `aarch64` and every `chunk` has 16 readable bytes.
+        unsafe {
+            let ctrl_max = vdupq_n_u8(0x1F);
+            let quote = vdupq_n_u8(b'"');
+            let backslash = vdupq_n_u8(b'\\');
+
+            for chunk in chunks {
+                let v = vld1q_u8(chunk.as_ptr());
+                let is_ctrl = vcleq_u8(v, ctrl_max);
+                let is_quote = vceqq_u8(v, quote);
+                let is_bs = vceqq_u8(v, backslash);
+                let stops = vorrq_u8(vorrq_u8(is_ctrl, is_quote), is_bs);
+                if vmaxvq_u8(stops) != 0 {
+                    let narrow = vshrn_n_u16(vreinterpretq_u16_u8(stops), 4);
+                    let mask = vget_lane_u64(vreinterpret_u64_u8(narrow), 0);
+                    return i + (mask.trailing_zeros() as usize >> 2);
+                }
+                i += WIDTH;
+            }
         }
 
         scan_string_swar(bytes, i)

@@ -306,6 +306,21 @@ impl<T: FromValue> FromValue for Vec<T> {
             other => Ok(vec![T::from_value(other)?]),
         }
     }
+
+    #[inline]
+    fn from_object_field(field: ObjectField<'_>) -> Result<Self, Error> {
+        match field {
+            ObjectField::Owned(Value::List(items)) => items
+                .into_iter()
+                .map(|v| T::from_object_field(ObjectField::Owned(v)))
+                .collect(),
+            ObjectField::Owned(Value::Null) | ObjectField::Null => {
+                Err(mismatch_field("list", &ObjectField::Null))
+            }
+            ObjectField::Value(v) => Self::from_value(v),
+            other => Ok(vec![T::from_object_field(other)?]),
+        }
+    }
 }
 
 impl FromValue for OrderedMap<String, Value> {
@@ -1131,5 +1146,45 @@ mod shared_str_tests {
         let mut mutable_arc = Arc::clone(&arc);
         let taken = mutable_arc.take_field_value();
         assert!(matches!(&taken, Value::SharedStr(a) if Arc::ptr_eq(a, &arc)));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vec_from_object_field_handles_owned_borrowed_null_and_single() {
+        let owned = ObjectField::Owned(Value::List(vec![
+            Value::String("a".to_owned()),
+            Value::String("b".to_owned()),
+        ]));
+        assert_eq!(
+            Vec::<String>::from_object_field(owned).expect("owned list"),
+            vec!["a".to_owned(), "b".to_owned()]
+        );
+
+        let nested = ObjectField::Owned(Value::List(vec![Value::List(vec![Value::String(
+            "x".to_owned(),
+        )])]));
+        assert_eq!(
+            Vec::<Vec<String>>::from_object_field(nested).expect("nested owned list"),
+            vec![vec!["x".to_owned()]]
+        );
+
+        let borrowed_val = Value::List(vec![Value::Int(1), Value::Int(2)]);
+        assert_eq!(
+            Vec::<i64>::from_object_field(ObjectField::Value(&borrowed_val))
+                .expect("borrowed list"),
+            vec![1, 2]
+        );
+
+        assert_eq!(
+            Vec::<String>::from_object_field(ObjectField::Str("solo")).expect("single value"),
+            vec!["solo".to_owned()]
+        );
+
+        assert!(Vec::<String>::from_object_field(ObjectField::Null).is_err());
+        assert!(Vec::<String>::from_object_field(ObjectField::Owned(Value::Null)).is_err());
     }
 }

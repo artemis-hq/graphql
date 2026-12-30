@@ -831,8 +831,9 @@ impl TraceNode {
     }
 }
 
-/// Encode a complete inline `Trace` protobuf message into the prefix of a
-/// buffer sized for base64 encoding, returning `(buf, proto_len)`.
+/// Encode a complete inline `Trace` protobuf message into the tail of a
+/// buffer sized for base64 encoding (`buf[buf.len() - proto_len..]`),
+/// returning `(buf, proto_len)`.
 ///
 /// Both size calculation and emission are iterative so arbitrarily deep trees
 /// cannot overflow the call stack. Because every child node is allocated after
@@ -885,11 +886,13 @@ pub(crate) fn encode_trace(
         total_len += 1 + varint_len_u64(duration_ns);
     }
 
-    // Pass 2: single-allocation pre-order emission into a buffer sized for the
-    // final base64 string so `base64::encode_in_place` needs no second buffer.
-    let mut buf = vec![0u8; super::base64::encoded_len(total_len)];
+    // Pass 2: single-allocation pre-order emission into the tail of a buffer
+    // sized for the final base64 string so `base64::encode_in_place` encodes
+    // forward in one contiguous pass with no second buffer.
+    let out_len = super::base64::encoded_len(total_len);
+    let mut buf = vec![0u8; out_len];
     {
-        let mut w = ProtoWriter::new(&mut buf[..total_len]);
+        let mut w = ProtoWriter::new(&mut buf[out_len - total_len..]);
         w.write_len_prefix(TAG_TRACE_END_TIME, end_len);
         end_time.encode(&mut w);
         w.write_len_prefix(TAG_TRACE_START_TIME, start_len);
@@ -1232,6 +1235,6 @@ mod tests {
         let (buf1, len1) = encode_trace(ts, ts, 20, &mut nodes, &strings, &[]);
         let (buf2, len2) = encode_trace(ts, ts, 20, &mut nodes, &strings, &[]);
         assert_eq!(len1, len2);
-        assert_eq!(&buf1[..len1], &buf2[..len2]);
+        assert_eq!(&buf1[buf1.len() - len1..], &buf2[buf2.len() - len2..]);
     }
 }

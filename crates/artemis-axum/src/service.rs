@@ -1263,7 +1263,7 @@ where
 #[inline]
 fn decode_post_body(
     stage: Stage,
-    body_res: Result<Bytes, GraphQLRejection>,
+    body_res: Result<BodyBytes, GraphQLRejection>,
 ) -> Result<(Delivery, params::Params), GraphQLRejection> {
     let decoded = match body_res {
         Ok(body) => params::from_json_body(&body),
@@ -2094,7 +2094,6 @@ fn apply_context_start(
     apply_context_hooks_start(config, method, stage, parts, params, budget)
 }
 
-#[cold]
 #[inline(never)]
 #[deny(clippy::wildcard_enum_match_arm)]
 fn apply_context_hooks_start(
@@ -2191,7 +2190,7 @@ fn read_body_with_timeout_boxed<B>(
     declared: Option<u64>,
     body: B,
     budget: TimeoutBudget,
-) -> BoxFuture<Result<Bytes, GraphQLRejection>>
+) -> BoxFuture<Result<BodyBytes, GraphQLRejection>>
 where
     B: http_body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
@@ -2535,11 +2534,31 @@ fn attach_federated_trace(
     request
 }
 
+/// Collected HTTP request body bytes: single-frame bodies borrow `Bytes`
+/// without copying, while multi-frame bodies keep their `Vec<u8>` directly
+/// without allocating `Bytes`'s `Box<Shared>`.
+enum BodyBytes {
+    One(Bytes),
+    Many(Vec<u8>),
+}
+
+impl std::ops::Deref for BodyBytes {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            Self::One(bytes) => bytes,
+            Self::Many(vec) => vec,
+        }
+    }
+}
+
 async fn read_body<B>(
     limit: usize,
     declared: Option<u64>,
     body: B,
-) -> Result<Bytes, GraphQLRejection>
+) -> Result<BodyBytes, GraphQLRejection>
 where
     B: http_body::Body<Data = Bytes> + Send + 'static,
     B::Error: Into<BoxError>,
@@ -2557,10 +2576,9 @@ where
     // Collect the data frames: a body that arrives in one chunk (the
     // common case in process and for small bodies) is returned as is,
     // without a copy; several are concatenated once into a buffer sized
-    // from `Content-Length`.
+    // from `Content-Length` without wrapping it in `Bytes::from(Vec)`.
     let mut body = std::pin::pin!(Limited::new(body, limit));
-    let mut first = Bytes::new();
-    let mut joined: Option<Vec<u8>> = None;
+    let mut acc = BodyBytes::One(Bytes::new());
     while let Some(frame) = body.frame().await {
         let Ok(data) = frame.map_err(limit_error)?.into_data() else {
             continue; // trailers
@@ -2568,23 +2586,25 @@ where
         if data.is_empty() {
             continue;
         }
-        if let Some(buf) = &mut joined {
-            buf.extend_from_slice(&data);
-        } else if first.is_empty() {
-            first = data;
-            if http_body::Body::is_end_stream(&*body) {
-                break;
+        match &mut acc {
+            BodyBytes::Many(buf) => buf.extend_from_slice(&data),
+            BodyBytes::One(first) if first.is_empty() => {
+                *first = data;
+                if http_body::Body::is_end_stream(&*body) {
+                    break;
+                }
             }
-        } else {
-            let hint = declared.and_then(|len| usize::try_from(len).ok());
-            let mut buf =
-                Vec::with_capacity(hint.unwrap_or(0).max(first.len() + data.len()).min(limit));
-            buf.extend_from_slice(&first);
-            buf.extend_from_slice(&data);
-            joined = Some(buf);
+            BodyBytes::One(first) => {
+                let hint = declared.and_then(|len| usize::try_from(len).ok());
+                let mut buf =
+                    Vec::with_capacity(hint.unwrap_or(0).max(first.len() + data.len()).min(limit));
+                buf.extend_from_slice(first);
+                buf.extend_from_slice(&data);
+                acc = BodyBytes::Many(buf);
+            }
         }
     }
-    Ok(joined.map_or(first, Bytes::from))
+    Ok(acc)
 }
 
 enum RequestParts {
@@ -2676,6 +2696,67 @@ fn without_body(response: Response) -> Response {
     Response::from_parts(parts, axum::body::Body::empty())
 }
 
+// `Ready(Response)` stays inline to avoid heap-boxing early rejections and
+// synchronous responses (405, 406, 413, 415, bad GET queries, GraphiQL page).
+#[allow(clippy::large_enum_variant)]
+enum GraphQLFutureState {
+    Ready(Response),
+    Pending(BoxFuture<Result<Response, Infallible>>),
+    Done,
+}
+
+/// Response future returned by [`GraphQL`]'s [`tower::Service`]
+/// implementation.
+///
+/// Early rejections and synchronous responses resolve inline without
+/// heap-boxing a future.
+pub struct GraphQLFuture {
+    state: GraphQLFutureState,
+}
+
+impl GraphQLFuture {
+    #[inline]
+    fn ready(response: Response) -> Self {
+        Self {
+            state: GraphQLFutureState::Ready(response),
+        }
+    }
+
+    #[inline]
+    fn pending(fut: BoxFuture<Result<Response, Infallible>>) -> Self {
+        Self {
+            state: GraphQLFutureState::Pending(fut),
+        }
+    }
+}
+
+impl fmt::Debug for GraphQLFuture {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("GraphQLFuture").finish_non_exhaustive()
+    }
+}
+
+impl Future for GraphQLFuture {
+    type Output = Result<Response, Infallible>;
+
+    #[inline]
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        match std::mem::replace(&mut this.state, GraphQLFutureState::Done) {
+            GraphQLFutureState::Ready(response) => Poll::Ready(Ok(response)),
+            GraphQLFutureState::Pending(mut fut) => match fut.as_mut().poll(cx) {
+                Poll::Pending => {
+                    this.state = GraphQLFutureState::Pending(fut);
+                    Poll::Pending
+                }
+                Poll::Ready(res) => Poll::Ready(res),
+            },
+            GraphQLFutureState::Done => unreachable!("GraphQLFuture polled after completion"),
+        }
+    }
+}
+
 impl<B> tower::Service<http::Request<B>> for GraphQL
 where
     B: http_body::Body<Data = Bytes> + Send + 'static,
@@ -2683,7 +2764,7 @@ where
 {
     type Response = Response;
     type Error = Infallible;
-    type Future = BoxFuture<Result<Response, Infallible>>;
+    type Future = GraphQLFuture;
 
     fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
         Poll::Ready(Ok(()))
@@ -2693,19 +2774,28 @@ where
         let (parts, body) = request.into_parts();
         let is_head = parts.method == Method::HEAD;
         match self.prepare_request(parts, body) {
-            Prepared::Ready(response) => Box::pin(std::future::ready(Ok(maybe_without_body(
-                response, is_head,
-            )))),
+            Prepared::Ready(response) => {
+                GraphQLFuture::ready(maybe_without_body(response, is_head))
+            }
             Prepared::Post(post) => match post.stage {
                 Stage::ReadingBody(Delivery::Single(_)) => {
-                    Box::pin(run_post_single_service(Arc::clone(&self.config), post))
+                    GraphQLFuture::pending(Box::pin(run_post_single_service(
+                        Arc::clone(&self.config),
+                        post,
+                    )))
                 }
                 #[cfg(feature = "sse")]
                 Stage::ReadingBody(Delivery::EventStream) => {
-                    Box::pin(run_post_sse_service(Arc::clone(&self.config), post))
+                    GraphQLFuture::pending(Box::pin(run_post_sse_service(
+                        Arc::clone(&self.config),
+                        post,
+                    )))
                 }
                 Stage::ReadingBody(Delivery::Multipart) => {
-                    Box::pin(run_post_multipart_service(Arc::clone(&self.config), post))
+                    GraphQLFuture::pending(Box::pin(run_post_multipart_service(
+                        Arc::clone(&self.config),
+                        post,
+                    )))
                 }
                 stage => unreachable!("PreparedPost must be in ReadingBody: {stage:?}"),
             },
@@ -2716,34 +2806,40 @@ where
                 params,
                 budget,
             } => match stage {
-                Stage::Decoded(Delivery::Single(_)) => Box::pin(run_decoded_single_service(
-                    Arc::clone(&self.config),
-                    method,
-                    stage,
-                    parts,
-                    params,
-                    budget,
-                    is_head,
-                )),
+                Stage::Decoded(Delivery::Single(_)) => {
+                    GraphQLFuture::pending(Box::pin(run_decoded_single_service(
+                        Arc::clone(&self.config),
+                        method,
+                        stage,
+                        parts,
+                        params,
+                        budget,
+                        is_head,
+                    )))
+                }
                 #[cfg(feature = "sse")]
-                Stage::Decoded(Delivery::EventStream) => Box::pin(run_decoded_sse_service(
-                    Arc::clone(&self.config),
-                    method,
-                    stage,
-                    parts,
-                    params,
-                    budget,
-                    is_head,
-                )),
-                Stage::Decoded(Delivery::Multipart) => Box::pin(run_decoded_multipart_service(
-                    Arc::clone(&self.config),
-                    method,
-                    stage,
-                    parts,
-                    params,
-                    budget,
-                    is_head,
-                )),
+                Stage::Decoded(Delivery::EventStream) => {
+                    GraphQLFuture::pending(Box::pin(run_decoded_sse_service(
+                        Arc::clone(&self.config),
+                        method,
+                        stage,
+                        parts,
+                        params,
+                        budget,
+                        is_head,
+                    )))
+                }
+                Stage::Decoded(Delivery::Multipart) => {
+                    GraphQLFuture::pending(Box::pin(run_decoded_multipart_service(
+                        Arc::clone(&self.config),
+                        method,
+                        stage,
+                        parts,
+                        params,
+                        budget,
+                        is_head,
+                    )))
+                }
                 stage => unreachable!("Prepared::Decoded must be in Decoded: {stage:?}"),
             },
         }

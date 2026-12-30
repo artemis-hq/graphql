@@ -49,6 +49,7 @@ pub use self::decode::{
 use std::any::Any;
 use std::borrow::Cow;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::fmt;
 use std::sync::atomic::{AtomicU8, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -59,6 +60,8 @@ use artemis_core::{
     Instrumentation, InstrumentationPhases, NextSubscribe, OrderedMap, PathSegment, RequestAction,
     RequestContext, RequestEndContext, SubscribeContext, TypeRef, ValidationCacheability, Value,
 };
+
+use crate::transform::FnvBuildHasher;
 
 use self::lifecycle::{
     FieldFilterPolicy, FieldStartStep, TraceAction, TraceEvent, TracePhase, classify_field_end,
@@ -399,9 +402,14 @@ struct TraceTree {
     nodes: Vec<TraceNode>,
     strings: StringTable,
     errors: Vec<TraceErrorEntry>,
-    /// Lazily populated only when a wide parent (>= 16 children) sees a lookup
-    /// that misses both `last_child` and sequential-index fast paths.
-    child_index: Option<HashMap<(u32, NodeId), u32>>,
+    /// Lazily populated when a wide parent (`>= INDEX_THRESHOLD` children) sees
+    /// a lookup that misses both `last_child` and sequential-index fast paths.
+    child_index: Option<HashMap<(u32, NodeId), u32, FnvBuildHasher>>,
+    /// Lazily populated tail pointers for nodes with `>= 2` errors so
+    /// `record_error` appends in O(1) while preserving exact error order and
+    /// keeping `TraceNode` at 64 bytes (boxed so error-free traces pay 8B).
+    #[allow(clippy::box_collection)]
+    error_tails: Option<Box<HashMap<u32, u32, FnvBuildHasher>>>,
     /// 2-way set-associative cache (16 sets x 2 ways = 32 entries) avoiding
     /// repeated `StringTable::intern` and `TypeRef` formatting for the same
     /// schema field across list/entity items without direct-mapped thrashing.
@@ -412,6 +420,8 @@ struct TraceTree {
 }
 
 impl TraceTree {
+    const INDEX_THRESHOLD: u32 = 16;
+
     fn new() -> Self {
         let mut nodes = Vec::with_capacity(32);
         nodes.push(TraceNode::new(NodeId::Root, NONE));
@@ -420,6 +430,7 @@ impl TraceTree {
             strings: StringTable::new(),
             errors: Vec::new(),
             child_index: None,
+            error_tails: None,
             field_cache: [[CachedFieldMeta::default(); 2]; FIELD_CACHE_SETS],
             last_started: NONE,
         }
@@ -491,6 +502,7 @@ impl TraceTree {
 
     /// Look up an existing child of `parent_idx` matching `seg` without
     /// mutating the tree or interning strings.
+    #[cfg(test)]
     fn find_child(&self, parent_idx: u32, seg: &PathSegment) -> Option<u32> {
         let parent = &self.nodes[parent_idx as usize];
         let last_child = parent.last_child;
@@ -553,10 +565,95 @@ impl TraceTree {
 
     /// Look up an existing node at `path` without creating nodes or interning
     /// strings.
+    #[cfg(test)]
     fn find_node(&self, path: &[PathSegment]) -> Option<u32> {
         let mut cur = 0u32;
         for seg in path {
             cur = self.find_child(cur, seg)?;
+        }
+        Some(cur)
+    }
+
+    /// Look up an existing child of `parent_idx` matching `seg`, lazily
+    /// indexing wide parents (`>= INDEX_THRESHOLD` children) when `last_child`
+    /// misses so async/DataLoader completions stay O(1) instead of walking
+    /// long sibling chains. Never creates nodes or interns strings.
+    fn find_child_mut(&mut self, parent_idx: u32, seg: &PathSegment) -> Option<u32> {
+        let parent = &self.nodes[parent_idx as usize];
+        let last_child = parent.last_child;
+        match seg {
+            PathSegment::Index(idx) => {
+                let idx_u32 = u32::try_from(*idx).unwrap_or(u32::MAX);
+                if last_child != NONE
+                    && self.nodes[last_child as usize].id == NodeId::Index(idx_u32)
+                {
+                    return Some(last_child);
+                }
+                let child_count = parent.child_count();
+                if parent.sequential_indices() && idx_u32 >= child_count {
+                    return None;
+                }
+                if parent.is_indexed() || child_count >= Self::INDEX_THRESHOLD {
+                    if !parent.is_indexed() {
+                        self.index_children(parent_idx);
+                    }
+                    return self
+                        .child_index
+                        .as_ref()
+                        .and_then(|m| m.get(&(parent_idx, NodeId::Index(idx_u32))).copied());
+                }
+                let mut cur = parent.first_child;
+                while cur != NONE {
+                    let node = &self.nodes[cur as usize];
+                    if node.id == NodeId::Index(idx_u32) {
+                        return Some(cur);
+                    }
+                    cur = node.next_sibling;
+                }
+                None
+            }
+            PathSegment::Field(name) => {
+                let name_bytes = name.as_bytes();
+                if last_child != NONE
+                    && let NodeId::ResponseName(name_id) = self.nodes[last_child as usize].id
+                    && bytes_eq(self.strings.get_bytes(name_id), name_bytes)
+                {
+                    return Some(last_child);
+                }
+                if parent.is_indexed() || parent.child_count() >= Self::INDEX_THRESHOLD {
+                    let name_id = self.strings.lookup(name)?;
+                    if !self.nodes[parent_idx as usize].is_indexed() {
+                        self.index_children(parent_idx);
+                    }
+                    return self.child_index.as_ref().and_then(|m| {
+                        m.get(&(parent_idx, NodeId::ResponseName(name_id))).copied()
+                    });
+                }
+                let spans = self.strings.spans_slice();
+                let text = self.strings.text().as_bytes();
+                let mut cur = parent.first_child;
+                while cur != NONE {
+                    let node = &self.nodes[cur as usize];
+                    if let NodeId::ResponseName(name_id) = node.id {
+                        let span = spans[name_id.0 as usize];
+                        let start = span.offset as usize;
+                        if bytes_eq(&text[start..start + span.len as usize], name_bytes) {
+                            return Some(cur);
+                        }
+                    }
+                    cur = node.next_sibling;
+                }
+                None
+            }
+        }
+    }
+
+    /// Look up an existing node at `path`, lazily indexing wide parents without
+    /// creating nodes or interning strings.
+    fn find_node_mut(&mut self, path: &[PathSegment]) -> Option<u32> {
+        let mut cur = 0u32;
+        for seg in path {
+            cur = self.find_child_mut(cur, seg)?;
         }
         Some(cur)
     }
@@ -603,15 +700,13 @@ impl TraceTree {
     /// Find or create a child node for an already-interned field response name.
     #[inline]
     fn ensure_field_child_id(&mut self, parent_idx: u32, name_id: StrId) -> u32 {
-        const INDEX_THRESHOLD: u32 = 16;
-
         let id = NodeId::ResponseName(name_id);
         let parent = &self.nodes[parent_idx as usize];
         let last_child = parent.last_child;
         if last_child != NONE && self.nodes[last_child as usize].id == id {
             return last_child;
         }
-        if parent.is_indexed() || parent.child_count() >= INDEX_THRESHOLD {
+        if parent.is_indexed() || parent.child_count() >= Self::INDEX_THRESHOLD {
             if !parent.is_indexed() {
                 self.index_children(parent_idx);
             }
@@ -636,8 +731,6 @@ impl TraceTree {
     }
 
     fn ensure_child(&mut self, parent_idx: u32, seg: &PathSegment) -> u32 {
-        const INDEX_THRESHOLD: u32 = 16;
-
         let parent = &self.nodes[parent_idx as usize];
         let last_child = parent.last_child;
 
@@ -655,7 +748,7 @@ impl TraceTree {
                 if parent.sequential_indices() && idx_u32 == parent.child_count() {
                     return self.push_child(parent_idx, NodeId::Index(idx_u32));
                 }
-                if parent.is_indexed() || parent.child_count() >= INDEX_THRESHOLD {
+                if parent.is_indexed() || parent.child_count() >= Self::INDEX_THRESHOLD {
                     if !parent.is_indexed() {
                         self.index_children(parent_idx);
                     }
@@ -687,7 +780,7 @@ impl TraceTree {
                 {
                     return last_child;
                 }
-                if parent.is_indexed() || parent.child_count() >= INDEX_THRESHOLD {
+                if parent.is_indexed() || parent.child_count() >= Self::INDEX_THRESHOLD {
                     if !parent.is_indexed() {
                         self.index_children(parent_idx);
                     }
@@ -771,7 +864,7 @@ impl TraceTree {
         }
         let map = self
             .child_index
-            .get_or_insert_with(|| HashMap::with_capacity(count * 2));
+            .get_or_insert_with(|| HashMap::with_capacity_and_hasher(count * 2, FnvBuildHasher));
         let mut cur = first;
         while cur != NONE {
             let node = &self.nodes[cur as usize];
@@ -863,7 +956,7 @@ impl TraceTree {
         let idx = if self.last_started != NONE && self.node_matches_path(self.last_started, path) {
             self.last_started
         } else {
-            let Some(found) = self.find_node(path) else {
+            let Some(found) = self.find_node_mut(path) else {
                 return;
             };
             found
@@ -878,20 +971,35 @@ impl TraceTree {
     }
 
     fn record_error(&mut self, path: &[PathSegment], error: TraceError) {
-        let idx = self.ensure_node(path) as usize;
+        let node_idx = self.ensure_node(path);
+        let idx = node_idx as usize;
         let err_idx = u32::try_from(self.errors.len()).expect("ftv1 error arena overflow");
         self.errors.push(TraceErrorEntry {
             error,
             next_error: NONE,
         });
-        let mut cur = self.nodes[idx].first_error;
-        if cur == NONE {
+        let first = self.nodes[idx].first_error;
+        if first == NONE {
             self.nodes[idx].first_error = err_idx;
         } else {
-            while self.errors[cur as usize].next_error != NONE {
-                cur = self.errors[cur as usize].next_error;
+            let tails = self
+                .error_tails
+                .get_or_insert_with(|| Box::new(HashMap::with_hasher(FnvBuildHasher)));
+            match tails.entry(node_idx) {
+                Entry::Occupied(mut entry) => {
+                    let prev_tail = *entry.get();
+                    self.errors[prev_tail as usize].next_error = err_idx;
+                    entry.insert(err_idx);
+                }
+                Entry::Vacant(entry) => {
+                    let mut cur = first;
+                    while self.errors[cur as usize].next_error != NONE {
+                        cur = self.errors[cur as usize].next_error;
+                    }
+                    self.errors[cur as usize].next_error = err_idx;
+                    entry.insert(err_idx);
+                }
             }
-            self.errors[cur as usize].next_error = err_idx;
         }
     }
 }
@@ -2042,5 +2150,114 @@ mod tests {
             );
             assert!(state.step(ev).is_none());
         }
+    }
+
+    /// Verifies `end_field` lazily indexes wide sequentially-added lists
+    /// (`>= INDEX_THRESHOLD` items) on async/DataLoader FIFO completion without
+    /// creating nodes or interning strings on misses.
+    #[test]
+    fn end_field_lazily_indexes_wide_async_lists() {
+        const N: usize = 64;
+        let mut tree = TraceTree::new();
+        let ty = TypeRef::Named("String".to_owned());
+
+        // Start all N items sequentially (hits fast path B, so `items` stays unindexed).
+        for i in 0..N {
+            let path = vec![
+                PathSegment::Field("items".to_owned()),
+                PathSegment::Index(i),
+                PathSegment::Field("name".to_owned()),
+            ];
+            let ts = u64::try_from(i).unwrap() + 1;
+            tree.start_field(&path, "name", "name", "Item", &ty, 1, 2, ts);
+        }
+        let items_idx = tree.find_node(&field_path(&["items"])).unwrap() as usize;
+        assert!(tree.nodes[items_idx].sequential_indices());
+        assert!(!tree.nodes[items_idx].is_indexed());
+
+        // Out-of-bounds index miss must not trigger indexing or create nodes.
+        let nodes_before = tree.nodes.len();
+        tree.end_field(
+            &[
+                PathSegment::Field("items".to_owned()),
+                PathSegment::Index(N + 10),
+                PathSegment::Field("name".to_owned()),
+            ],
+            9999,
+        );
+        assert_eq!(tree.nodes.len(), nodes_before);
+        assert!(!tree.nodes[items_idx].is_indexed());
+
+        // End items in FIFO order (0..N): item 0 misses `last_started` and lazily indexes `items`.
+        for i in 0..N {
+            let path = vec![
+                PathSegment::Field("items".to_owned()),
+                PathSegment::Index(i),
+                PathSegment::Field("name".to_owned()),
+            ];
+            let end_ts = 1000 + u64::try_from(i).unwrap();
+            tree.end_field(&path, end_ts);
+        }
+        assert!(tree.nodes[items_idx].is_indexed());
+        assert_eq!(tree.nodes.len(), nodes_before);
+
+        for i in 0..N {
+            let path = vec![
+                PathSegment::Field("items".to_owned()),
+                PathSegment::Index(i),
+                PathSegment::Field("name".to_owned()),
+            ];
+            let idx = tree.find_node(&path).unwrap() as usize;
+            let i_u64 = u64::try_from(i).unwrap();
+            assert_eq!(tree.nodes[idx].span_state(), SpanState::Ended);
+            assert_eq!(tree.nodes[idx].start_time, i_u64 + 1);
+            assert_eq!(tree.nodes[idx].end_time, 1000 + i_u64);
+        }
+    }
+
+    /// Verifies `record_error` preserves exact insertion order across many
+    /// errors on the same node and interleaved across distinct nodes.
+    #[test]
+    fn record_error_preserves_order_with_tail_cache() {
+        let mut tree = TraceTree::new();
+        let p_a = field_path(&["a"]);
+        let p_b = field_path(&["b"]);
+
+        for i in 0u64..20 {
+            let path = if i % 3 == 0 { &p_b } else { &p_a };
+            tree.record_error(
+                path,
+                TraceError {
+                    message: format!("err-{i}"),
+                    locations: Vec::new(),
+                    time_ns: i,
+                    json: String::new(),
+                },
+            );
+        }
+
+        let collect_msgs = |node_idx: usize| -> Vec<String> {
+            let mut out = Vec::new();
+            let mut cur = tree.nodes[node_idx].first_error;
+            while cur != NONE {
+                let entry = &tree.errors[cur as usize];
+                out.push(entry.error.message.clone());
+                cur = entry.next_error;
+            }
+            out
+        };
+
+        let a_idx = tree.find_node(&p_a).unwrap() as usize;
+        let b_idx = tree.find_node(&p_b).unwrap() as usize;
+        let expected_a: Vec<String> = (0..20)
+            .filter(|i| i % 3 != 0)
+            .map(|i| format!("err-{i}"))
+            .collect();
+        let expected_b: Vec<String> = (0..20)
+            .filter(|i| i % 3 == 0)
+            .map(|i| format!("err-{i}"))
+            .collect();
+        assert_eq!(collect_msgs(a_idx), expected_a);
+        assert_eq!(collect_msgs(b_idx), expected_b);
     }
 }

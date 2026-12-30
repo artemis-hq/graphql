@@ -108,7 +108,80 @@ thread_local! {
 fn encode_response_owned(response: &artemis_server::Response) -> Bytes {
     let mut buf = Vec::with_capacity(response.json_size_hint());
     response.write_json_bytes(|chunk| buf.extend_from_slice(chunk));
-    Bytes::from(buf.into_boxed_slice())
+    Bytes::from(buf)
+}
+
+/// Explicit chunk-encoding state for [`encode_response_bytes`]: guarantees
+/// `json_size_hint()` runs at most once per response and oversized payloads
+/// stream into a one-shot `Vec<u8>`.
+enum EncodeState {
+    /// Before the first JSON chunk is received.
+    Initial,
+    /// First chunk was `< SINGLE_CHUNK_LIMIT` and written into the slab;
+    /// `json_size_hint()` has not been consulted yet.
+    SmallFirstChunk,
+    /// `json_size_hint()` has already been consulted and the slab has been
+    /// sized for this response.
+    SlabSized,
+    /// Payload exceeded [`RESPONSE_SLAB_MAX_RETAIN`]; streaming into a
+    /// one-shot `Vec<u8>` without retaining an oversized thread-local slab.
+    Overflow(Vec<u8>),
+}
+
+#[deny(clippy::wildcard_enum_match_arm)]
+fn push_response_chunk(
+    state: &mut EncodeState,
+    slab: &mut BytesMut,
+    response: &artemis_server::Response,
+    chunk: &[u8],
+) {
+    match state {
+        EncodeState::Initial => {
+            if chunk.len() < SINGLE_CHUNK_LIMIT {
+                if slab.capacity() < chunk.len() && !slab.try_reclaim(RESPONSE_SLAB_CAP) {
+                    *slab = BytesMut::with_capacity(RESPONSE_SLAB_CAP.max(chunk.len()));
+                }
+                slab.extend_from_slice(chunk);
+                *state = EncodeState::SmallFirstChunk;
+                return;
+            }
+            let est = response.json_size_hint().max(chunk.len());
+            if est > RESPONSE_SLAB_MAX_RETAIN {
+                let mut vec = Vec::with_capacity(est);
+                vec.extend_from_slice(chunk);
+                *state = EncodeState::Overflow(vec);
+                return;
+            }
+            if slab.capacity() < est && !slab.try_reclaim(RESPONSE_SLAB_CAP.max(est)) {
+                *slab = BytesMut::with_capacity(RESPONSE_SLAB_CAP.max(est));
+            }
+            slab.extend_from_slice(chunk);
+            *state = EncodeState::SlabSized;
+        }
+        EncodeState::SmallFirstChunk => {
+            let est = response.json_size_hint();
+            let needed = est.max(slab.len() + chunk.len());
+            if needed > RESPONSE_SLAB_MAX_RETAIN {
+                let mut vec = Vec::with_capacity(needed);
+                vec.extend_from_slice(slab);
+                slab.clear();
+                vec.extend_from_slice(chunk);
+                *state = EncodeState::Overflow(vec);
+                return;
+            }
+            if slab.capacity() < needed {
+                slab.reserve(needed - slab.len());
+            }
+            slab.extend_from_slice(chunk);
+            *state = EncodeState::SlabSized;
+        }
+        EncodeState::SlabSized => {
+            slab.extend_from_slice(chunk);
+        }
+        EncodeState::Overflow(vec) => {
+            vec.extend_from_slice(chunk);
+        }
+    }
 }
 
 /// RAII guard for the thread-local [`RESPONSE_BUF`] slab (`spec/ResponseBuf.tla`):
@@ -134,6 +207,7 @@ impl Drop for SlabGuard<'_> {
 /// (for <= 2 KiB) and per-request heap allocation / `realloc`, while oversized
 /// responses (> 64 KiB) use a dedicated buffer so thread-local storage never
 /// retains large allocations.
+#[deny(clippy::wildcard_enum_match_arm)]
 fn encode_response_bytes(response: &artemis_server::Response) -> Bytes {
     RESPONSE_BUF.with(|cell| {
         let Ok(mut guard) = cell.try_borrow_mut() else {
@@ -145,58 +219,24 @@ fn encode_response_bytes(response: &artemis_server::Response) -> Bytes {
         if slab.buf.capacity() < RESPONSE_SLAB_RECLAIM_AT {
             let _ = slab.buf.try_reclaim(RESPONSE_SLAB_CAP);
         }
-        let mut chunk_idx = 0u32;
-        let mut overflow: Option<Vec<u8>> = None;
+        let mut state = EncodeState::Initial;
         response.write_json_bytes(|chunk| {
-            if let Some(vec) = &mut overflow {
-                vec.extend_from_slice(chunk);
-                return;
-            }
-            if chunk_idx == 0 {
-                chunk_idx = 1;
-                if chunk.len() < SINGLE_CHUNK_LIMIT {
-                    if slab.buf.capacity() < chunk.len() && !slab.buf.try_reclaim(RESPONSE_SLAB_CAP)
-                    {
-                        *slab.buf = BytesMut::with_capacity(RESPONSE_SLAB_CAP.max(chunk.len()));
-                    }
-                    slab.buf.extend_from_slice(chunk);
-                    return;
-                }
-                let est = response.json_size_hint().max(chunk.len());
-                if est > RESPONSE_SLAB_MAX_RETAIN {
-                    let mut vec = Vec::with_capacity(est);
-                    vec.extend_from_slice(chunk);
-                    overflow = Some(vec);
-                    return;
-                }
-                if slab.buf.capacity() < est && !slab.buf.try_reclaim(RESPONSE_SLAB_CAP.max(est)) {
-                    *slab.buf = BytesMut::with_capacity(RESPONSE_SLAB_CAP.max(est));
-                }
-                slab.buf.extend_from_slice(chunk);
-            } else {
-                chunk_idx = chunk_idx.saturating_add(1);
-                if chunk_idx == 2 {
-                    let est = response.json_size_hint();
-                    let needed = est.max(slab.buf.len() + chunk.len());
-                    if needed > RESPONSE_SLAB_MAX_RETAIN {
-                        let mut vec = Vec::with_capacity(needed);
-                        vec.extend_from_slice(slab.buf);
-                        slab.buf.clear();
-                        vec.extend_from_slice(chunk);
-                        overflow = Some(vec);
-                        return;
-                    }
-                    if slab.buf.capacity() < needed {
-                        slab.buf.reserve(needed - slab.buf.len());
-                    }
-                }
-                slab.buf.extend_from_slice(chunk);
-            }
+            push_response_chunk(&mut state, slab.buf, response, chunk);
         });
-        if let Some(vec) = overflow {
-            return Bytes::from(vec.into_boxed_slice());
+        match state {
+            EncodeState::Overflow(vec) => Bytes::from(vec),
+            EncodeState::Initial | EncodeState::SmallFirstChunk | EncodeState::SlabSized => {
+                // Check capacity BEFORE `split()`, because `split()` reduces the
+                // remaining capacity view even when the underlying `Shared`
+                // allocation grew past `RESPONSE_SLAB_MAX_RETAIN`.
+                let grew_oversized = slab.buf.capacity() > RESPONSE_SLAB_MAX_RETAIN;
+                let bytes = slab.buf.split().freeze();
+                if grew_oversized {
+                    *slab.buf = BytesMut::new();
+                }
+                bytes
+            }
         }
-        slab.buf.split().freeze()
     })
 }
 
@@ -569,5 +609,82 @@ mod tests {
             assert_eq!(buf.len(), 0);
             assert!(buf.capacity() <= RESPONSE_SLAB_MAX_RETAIN);
         });
+    }
+
+    struct LargeTyped(usize);
+    impl TypedObject for LargeTyped {
+        fn type_name(&self) -> &'static str {
+            "LargeTyped"
+        }
+        fn field(&self, _name: &str) -> Option<ObjectField<'_>> {
+            None
+        }
+        fn to_value_object(&self) -> OrderedMap<String, Value> {
+            let mut map = OrderedMap::new();
+            map.insert("blob".to_owned(), Value::from("x".repeat(self.0)));
+            map
+        }
+        fn as_any(&self) -> &(dyn Any + Send + Sync) {
+            self
+        }
+        fn into_any_arc(self: Arc<Self>) -> Arc<dyn Any + Send + Sync> {
+            self
+        }
+    }
+
+    /// Underestimated oversized responses (`TypedObject` reports a 128-byte
+    /// `json_size_hint` but serializes > 64 KiB) must drop the overgrown TLS
+    /// slab before returning rather than leaking it via post-`split()` capacity.
+    #[test]
+    fn underestimated_oversized_response_drops_oversized_tls_slab() {
+        let resp = artemis_server::Response::new(
+            Some(Value::object([
+                ("lead", Value::from("a".repeat(3000))),
+                (
+                    "big",
+                    Value::Typed(
+                        Arc::new(LargeTyped(RESPONSE_SLAB_MAX_RETAIN + 8192))
+                            as Arc<dyn TypedObject>,
+                    ),
+                ),
+            ])),
+            Vec::new(),
+        );
+        assert!(resp.json_size_hint() <= RESPONSE_SLAB_MAX_RETAIN);
+        let encoded = encode_response_bytes(&resp);
+        assert_eq!(encoded.as_ref(), resp.to_json_string().as_bytes());
+        assert!(encoded.len() > RESPONSE_SLAB_MAX_RETAIN);
+
+        RESPONSE_BUF.with(|cell| {
+            let guard = cell.borrow();
+            let buf = guard.as_ref().expect("slab present");
+            assert_eq!(buf.len(), 0);
+            assert_eq!(
+                buf.capacity(),
+                0,
+                "overgrown slab must be dropped rather than retained in TLS"
+            );
+        });
+
+        // Also verify medium (2 KiB..64 KiB) and upfront-oversized (>64 KiB) paths.
+        let medium = artemis_server::Response::new(
+            Some(Value::object([("blob", Value::from("m".repeat(12_000)))])),
+            Vec::new(),
+        );
+        assert_eq!(
+            encode_response_bytes(&medium).as_ref(),
+            medium.to_json_string().as_bytes()
+        );
+        let upfront_big = artemis_server::Response::new(
+            Some(Value::object([(
+                "blob",
+                Value::from("b".repeat(RESPONSE_SLAB_MAX_RETAIN + 16_384)),
+            )])),
+            Vec::new(),
+        );
+        assert_eq!(
+            encode_response_bytes(&upfront_big).as_ref(),
+            upfront_big.to_json_string().as_bytes()
+        );
     }
 }

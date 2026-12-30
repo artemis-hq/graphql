@@ -9,7 +9,7 @@ use crate::simd::{
     scan_ascii_string_safe, scan_until_block_special, scan_until_line_terminator,
     scan_until_quote_or_backslash,
 };
-use crate::span::Span;
+use crate::span::{SourceLocation, Span};
 
 /// A lexical error, built only if someone will read it.
 ///
@@ -341,6 +341,11 @@ pub struct Lexer<'src> {
     /// changes the error list's phase, so the lexer never builds an error the
     /// list would drop. Syncing per lexeme instead cost ~3% on SDL parsing.
     report: bool,
+    /// Cached line boundary from the most recent lexical error so subsequent
+    /// errors in source order compute their [`SourceLocation`] incrementally
+    /// instead of rescanning from byte 0.
+    last_err_line: usize,
+    last_err_line_start: usize,
 }
 
 impl<'src> Lexer<'src> {
@@ -354,6 +359,8 @@ impl<'src> Lexer<'src> {
             comment_count: 0,
             max_comments: usize::MAX,
             report: true,
+            last_err_line: 1,
+            last_err_line_start: 0,
         }
     }
 
@@ -393,7 +400,7 @@ impl<'src> Lexer<'src> {
     #[cold]
     #[inline(never)]
     fn error<M: Into<String>>(
-        &self,
+        &mut self,
         kind: ParseErrorKind,
         span: Span,
         message: impl FnOnce() -> M,
@@ -406,19 +413,27 @@ impl<'src> Lexer<'src> {
     #[cold]
     #[inline(never)]
     fn error_if<M: Into<String>>(
-        &self,
+        &mut self,
         report: bool,
         kind: ParseErrorKind,
         span: Span,
         message: impl FnOnce() -> M,
     ) -> LexError {
         if report {
-            Some(Box::new(ParseError::new(
-                kind,
-                message(),
-                span,
+            let (location, line_start) = SourceLocation::from_offset_since(
                 self.source,
-            )))
+                span.start_usize(),
+                self.last_err_line,
+                self.last_err_line_start,
+            );
+            self.last_err_line = location.line;
+            self.last_err_line_start = line_start;
+            Some(Box::new(ParseError {
+                kind,
+                message: message().into(),
+                span,
+                location,
+            }))
         } else {
             None
         }
@@ -447,20 +462,22 @@ impl<'src> Lexer<'src> {
 
             let mut tag = DISPATCH[bytes[pos] as usize];
             if tag == D_IGNORED {
-                pos += 1;
-                while pos < len && DISPATCH[bytes[pos] as usize] == D_IGNORED {
+                loop {
                     pos += 1;
+                    if pos >= len {
+                        self.pos = pos;
+                        let eof = Span::from_usize(pos, pos);
+                        return Ok(Token {
+                            kind: TokenKind::Eof,
+                            span: eof,
+                            text: "",
+                        });
+                    }
+                    tag = DISPATCH[bytes[pos] as usize];
+                    if tag != D_IGNORED {
+                        break;
+                    }
                 }
-                if pos >= len {
-                    self.pos = pos;
-                    let eof = Span::from_usize(pos, pos);
-                    return Ok(Token {
-                        kind: TokenKind::Eof,
-                        span: eof,
-                        text: "",
-                    });
-                }
-                tag = DISPATCH[bytes[pos] as usize];
             }
 
             if tag < 13 {
@@ -544,15 +561,17 @@ impl<'src> Lexer<'src> {
 
         let mut tag = DISPATCH[bytes[pos] as usize];
         if tag == D_IGNORED {
-            pos += 1;
-            while pos < len && DISPATCH[bytes[pos] as usize] == D_IGNORED {
+            loop {
                 pos += 1;
+                if pos >= len {
+                    self.pos = pos;
+                    return RawToken::from_usize(TokenKind::Eof, pos, pos);
+                }
+                tag = DISPATCH[bytes[pos] as usize];
+                if tag != D_IGNORED {
+                    break;
+                }
             }
-            if pos >= len {
-                self.pos = pos;
-                return RawToken::from_usize(TokenKind::Eof, pos, pos);
-            }
-            tag = DISPATCH[bytes[pos] as usize];
         }
 
         if tag < 13 {
@@ -592,7 +611,6 @@ impl<'src> Lexer<'src> {
         self.next_parser_token_slow(diag, token_count, token_limit, pos, tag)
     }
 
-    #[cold]
     #[inline(never)]
     #[allow(clippy::cast_possible_truncation)]
     fn next_parser_token_slow(
@@ -621,15 +639,17 @@ impl<'src> Lexer<'src> {
                             }
                             tag = DISPATCH[bytes[pos] as usize];
                             if tag == D_IGNORED {
-                                pos += 1;
-                                while pos < len && DISPATCH[bytes[pos] as usize] == D_IGNORED {
+                                loop {
                                     pos += 1;
+                                    if pos >= len {
+                                        self.pos = pos;
+                                        return RawToken::from_usize(TokenKind::Eof, pos, pos);
+                                    }
+                                    tag = DISPATCH[bytes[pos] as usize];
+                                    if tag != D_IGNORED {
+                                        break;
+                                    }
                                 }
-                                if pos >= len {
-                                    self.pos = pos;
-                                    return RawToken::from_usize(TokenKind::Eof, pos, pos);
-                                }
-                                tag = DISPATCH[bytes[pos] as usize];
                             }
                             if tag < 13 || tag == D_NAME {
                                 self.pos = pos;
@@ -667,15 +687,17 @@ impl<'src> Lexer<'src> {
             }
             tag = DISPATCH[bytes[pos] as usize];
             if tag == D_IGNORED {
-                pos += 1;
-                while pos < len && DISPATCH[bytes[pos] as usize] == D_IGNORED {
+                loop {
                     pos += 1;
+                    if pos >= len {
+                        self.pos = pos;
+                        return RawToken::from_usize(TokenKind::Eof, pos, pos);
+                    }
+                    tag = DISPATCH[bytes[pos] as usize];
+                    if tag != D_IGNORED {
+                        break;
+                    }
                 }
-                if pos >= len {
-                    self.pos = pos;
-                    return RawToken::from_usize(TokenKind::Eof, pos, pos);
-                }
-                tag = DISPATCH[bytes[pos] as usize];
             }
             if tag < 13 || tag == D_NAME {
                 self.pos = pos;
@@ -696,14 +718,27 @@ impl<'src> Lexer<'src> {
         span: Span,
     ) -> RawToken {
         self.pos = self.bytes.len();
+        let source = self.source;
+        let mut last_line = self.last_err_line;
+        let mut last_line_start = self.last_err_line_start;
         diag.raise(|| {
-            ParseError::new(
-                ParseErrorKind::TokenLimitExceeded,
-                format!("document contains more than {limit} tokens; parsing aborted"),
+            let (location, line_start) = SourceLocation::from_offset_since(
+                source,
+                span.start_usize(),
+                last_line,
+                last_line_start,
+            );
+            last_line = location.line;
+            last_line_start = line_start;
+            ParseError {
+                kind: ParseErrorKind::TokenLimitExceeded,
+                message: format!("document contains more than {limit} tokens; parsing aborted"),
                 span,
-                self.source,
-            )
+                location,
+            }
         });
+        self.last_err_line = last_line;
+        self.last_err_line_start = last_line_start;
         self.sync_report(diag);
         RawToken::eof(span.start)
     }
@@ -737,7 +772,6 @@ impl<'src> Lexer<'src> {
         }
     }
 
-    #[cold]
     #[inline(never)]
     fn skip_comment(&mut self) -> Result<(), CommentLimitError> {
         let bytes = self.bytes;
@@ -786,7 +820,7 @@ impl<'src> Lexer<'src> {
 
     #[cold]
     #[inline(never)]
-    fn lex_single_quote_error(&self, start: usize) -> Result<(TokenKind, Span), LexError> {
+    fn lex_single_quote_error(&mut self, start: usize) -> Result<(TokenKind, Span), LexError> {
         Err(self.error(
             ParseErrorKind::UnexpectedCharacter,
             Span::from_usize(start, start + 1),
@@ -1083,14 +1117,16 @@ impl<'src> Lexer<'src> {
             self.pos += 1; // consume '}'
 
             if digits_start == digits_end || overflow || char::from_u32(value).is_none() {
+                let source = self.source;
+                let end = self.pos;
                 return Err(self.error_if(
                     report,
                     ParseErrorKind::InvalidEscape,
-                    Span::from_usize(esc_start, self.pos),
+                    Span::from_usize(esc_start, end),
                     || {
                         format!(
                             "invalid Unicode escape sequence '{}'",
-                            &self.source[esc_start..self.pos]
+                            &source[esc_start..end]
                         )
                     },
                 ));
@@ -1195,7 +1231,7 @@ impl<'src> Lexer<'src> {
 
     #[cold]
     #[inline(never)]
-    fn unterminated_block_string(&self, pos: usize) -> Result<(TokenKind, Span), LexError> {
+    fn unterminated_block_string(&mut self, pos: usize) -> Result<(TokenKind, Span), LexError> {
         let span = Span::from_usize(pos, pos);
         Err(self.error(
             ParseErrorKind::UnterminatedString,
@@ -1936,5 +1972,27 @@ mod tests {
         let eof = lexer.next_token().expect("eof token");
         assert_eq!(eof.kind, TokenKind::Eof);
         assert_eq!(lexer.comment_count(), 4);
+    }
+
+    #[test]
+    fn incremental_lexical_error_locations_match_from_offset() {
+        let src = "a 'b' ..\r\ncafé ? \"\\z\" 01\rline3 ~\n  \"unterminated\n  foo bar";
+        let mut lexer = Lexer::new(src);
+        let mut err_count = 0usize;
+        loop {
+            match lexer.next_token() {
+                Ok(tok) if tok.kind == TokenKind::Eof => break,
+                Ok(_) => {}
+                Err(err) => {
+                    err_count += 1;
+                    assert_eq!(
+                        err.location,
+                        SourceLocation::from_offset(src, err.span.start_usize()),
+                        "mismatch for error {err:?}"
+                    );
+                }
+            }
+        }
+        assert!(err_count >= 6);
     }
 }

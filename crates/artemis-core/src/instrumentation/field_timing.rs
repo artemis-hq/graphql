@@ -341,7 +341,7 @@ impl RecordingSessions {
 #[derive(Debug, Default)]
 struct TimingSessions {
     recording: RecordingSessions,
-    last_finished: CompactSession,
+    last_finished: std::sync::Arc<CompactSession>,
 }
 
 impl TimingSessions {
@@ -362,7 +362,8 @@ impl TimingSessions {
                 }
             }
             TimingAction::Publish => {
-                self.last_finished = self.recording.remove(id).unwrap_or_default();
+                self.last_finished =
+                    std::sync::Arc::new(self.recording.remove(id).unwrap_or_default());
             }
             TimingAction::Discard => {
                 self.recording.remove(id);
@@ -396,7 +397,8 @@ impl FieldTimingInstrumentation {
     /// Return a snapshot of the [`FieldTiming`] entries of the most recently
     /// finished execution.
     pub fn timings(&self) -> Vec<FieldTiming> {
-        self.lock().last_finished.to_field_timings()
+        let finished = std::sync::Arc::clone(&self.lock().last_finished);
+        finished.to_field_timings()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, TimingSessions> {
@@ -451,14 +453,15 @@ impl Instrumentation for FieldTimingInstrumentation {
     }
 
     fn on_execute_end(&self, info: &ExecutionInfo<'_>, response: &mut ExecutionResponse) {
-        let tracing_val = {
+        let finished = {
             let mut sessions = self.lock();
             sessions.apply(info.execution_id, TimingEvent::ExecuteEnd, None);
             if !self.attach_extensions {
                 return;
             }
-            sessions.last_finished.to_tracing_value()
+            std::sync::Arc::clone(&sessions.last_finished)
         };
+        let tracing_val = finished.to_tracing_value();
         response
             .extensions
             .insert("tracing".to_owned(), tracing_val);

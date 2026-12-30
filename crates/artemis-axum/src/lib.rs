@@ -200,6 +200,6 @@ pub use rejection::GraphQLRejection;
 pub use response::GraphQLResponse;
 #[cfg(feature = "sse")]
 pub use service::DEFAULT_SSE_KEEP_ALIVE;
-pub use service::{DEFAULT_BODY_LIMIT, GraphQL};
+pub use service::{DEFAULT_BODY_LIMIT, GraphQL, GraphQLFuture};
 pub use shutdown::Shutdown;
 pub use timer::TokioTimer;

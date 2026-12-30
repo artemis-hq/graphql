@@ -387,25 +387,48 @@ impl Link {
         version: Version,
         links: &Links,
     ) -> Vec<String> {
-        let mut applied = BTreeSet::new();
-        let mut declared = BTreeSet::new();
-        collect_applied_and_declared_directives_ref(docs, &mut applied, Some(&mut declared));
-        let mut added = Vec::new();
-        for name in applied {
-            let Some(fed_dir) = FederationDirective::from_spec_name(name) else {
-                continue;
-            };
-            if fed_dir.min_version() > version
-                || declared.contains(name)
-                || is_claimed_by_other_links(name, links)
+        let mut applied_mask = 0u32;
+        let mut declared_mask = 0u32;
+        visit_sdl_directives(
+            docs,
+            &mut |name| {
+                if let Some(dir) = FederationDirective::from_spec_name(name) {
+                    applied_mask |= dir.bit();
+                }
+            },
+            &mut |name| {
+                if let Some(dir) = FederationDirective::from_spec_name(name) {
+                    declared_mask |= dir.bit();
+                }
+            },
+        );
+        let mut candidate_mask = applied_mask & !declared_mask;
+        if candidate_mask == 0 {
+            return Vec::new();
+        }
+        for imp in &self.imports {
+            if let Some(n) = imp.name.strip_prefix('@')
+                && let Some(dir) = FederationDirective::from_spec_name(n)
             {
+                candidate_mask &= !dir.bit();
+            }
+            if let Some(alias) = &imp.alias
+                && let Some(n) = alias.strip_prefix('@')
+                && let Some(dir) = FederationDirective::from_spec_name(n)
+            {
+                candidate_mask &= !dir.bit();
+            }
+        }
+        if candidate_mask == 0 {
+            return Vec::new();
+        }
+        let mut added = Vec::new();
+        for fed_dir in FederationDirective::LEX_SORTED {
+            if (candidate_mask & fed_dir.bit()) == 0 {
                 continue;
             }
-            let already_present = self.imports.iter().any(|imp| {
-                imp.name.strip_prefix('@') == Some(name)
-                    || imp.local_name().strip_prefix('@') == Some(name)
-            });
-            if already_present {
+            let name = fed_dir.spec_name();
+            if fed_dir.min_version() > version || is_claimed_by_other_links(name, links) {
                 continue;
             }
             let mut import_name = String::with_capacity(name.len() + 1);
@@ -1004,37 +1027,40 @@ fn merge_federation_links_in_documents_with(
 /// object fields, enum values, and `directive` definitions and extensions.
 pub fn collect_applied_directives(docs: &[ast::Document]) -> BTreeSet<String> {
     let mut refs = BTreeSet::new();
-    collect_applied_and_declared_directives_ref(docs, &mut refs, None);
+    visit_sdl_directives(
+        docs,
+        &mut |name| {
+            refs.insert(name);
+        },
+        &mut |_| {},
+    );
     refs.into_iter().map(str::to_owned).collect()
 }
 
-/// Single-pass borrowed scan collecting all applied directive names (and
-/// optionally all user-declared `directive @...` names) without allocating
-/// duplicate `String`s.
+/// Single-pass borrowed AST scan invoking `on_applied` for every applied
+/// directive name and `on_declared` for every `directive @...` definition name.
 #[deny(clippy::wildcard_enum_match_arm)]
-fn collect_applied_and_declared_directives_ref<'a>(
+fn visit_sdl_directives<'a>(
     docs: &'a [ast::Document],
-    applied: &mut BTreeSet<&'a str>,
-    mut declared: Option<&mut BTreeSet<&'a str>>,
+    on_applied: &mut impl FnMut(&'a str),
+    on_declared: &mut impl FnMut(&'a str),
 ) {
     for doc in docs {
         for def in &doc.definitions {
             match def {
-                ast::Definition::Schema(s) => record_directives_ref(&s.directives, applied),
+                ast::Definition::Schema(s) => visit_directives(&s.directives, on_applied),
                 ast::Definition::SchemaExtension(s) => {
-                    record_directives_ref(&s.directives, applied);
+                    visit_directives(&s.directives, on_applied);
                 }
-                ast::Definition::Type(td) => collect_type_def_directives_ref(td, applied),
-                ast::Definition::TypeExtension(te) => collect_type_ext_directives_ref(te, applied),
+                ast::Definition::Type(td) => visit_type_def_directives(td, on_applied),
+                ast::Definition::TypeExtension(te) => visit_type_ext_directives(te, on_applied),
                 ast::Definition::Directive(dd) => {
-                    if let Some(decl) = declared.as_deref_mut() {
-                        decl.insert(dd.name.as_str());
-                    }
-                    record_directives_ref(&dd.directives, applied);
-                    record_input_value_directives_ref(&dd.arguments, applied);
+                    on_declared(dd.name.as_str());
+                    visit_directives(&dd.directives, on_applied);
+                    visit_input_value_directives(&dd.arguments, on_applied);
                 }
                 ast::Definition::DirectiveExtension(de) => {
-                    record_directives_ref(&de.directives, applied);
+                    visit_directives(&de.directives, on_applied);
                 }
                 ast::Definition::Operation(_) | ast::Definition::Fragment(_) => {}
             }
@@ -1042,79 +1068,88 @@ fn collect_applied_and_declared_directives_ref<'a>(
     }
 }
 
-fn record_directives_ref<'a>(directives: &'a [ast::Directive], out: &mut BTreeSet<&'a str>) {
+#[inline]
+fn visit_directives<'a>(directives: &'a [ast::Directive], on_applied: &mut impl FnMut(&'a str)) {
     for dir in directives {
-        out.insert(dir.name.as_str());
+        on_applied(dir.name.as_str());
     }
 }
 
-fn record_input_value_directives_ref<'a>(
+#[inline]
+fn visit_input_value_directives<'a>(
     values: &'a [ast::InputValueDefinition],
-    out: &mut BTreeSet<&'a str>,
+    on_applied: &mut impl FnMut(&'a str),
 ) {
     for val in values {
-        record_directives_ref(&val.directives, out);
+        visit_directives(&val.directives, on_applied);
     }
 }
 
-fn record_field_directives_ref<'a>(
+#[inline]
+fn visit_field_directives<'a>(
     fields: &'a [ast::FieldDefinition],
-    out: &mut BTreeSet<&'a str>,
+    on_applied: &mut impl FnMut(&'a str),
 ) {
     for field in fields {
-        record_directives_ref(&field.directives, out);
-        record_input_value_directives_ref(&field.arguments, out);
+        visit_directives(&field.directives, on_applied);
+        visit_input_value_directives(&field.arguments, on_applied);
     }
 }
 
 #[deny(clippy::wildcard_enum_match_arm)]
-fn collect_type_def_directives_ref<'a>(td: &'a ast::TypeDefinition, out: &mut BTreeSet<&'a str>) {
+fn visit_type_def_directives<'a>(
+    td: &'a ast::TypeDefinition,
+    on_applied: &mut impl FnMut(&'a str),
+) {
     match td {
-        ast::TypeDefinition::Scalar(s) => record_directives_ref(&s.directives, out),
+        ast::TypeDefinition::Scalar(s) => visit_directives(&s.directives, on_applied),
         ast::TypeDefinition::Object(o) => {
-            record_directives_ref(&o.directives, out);
-            record_field_directives_ref(&o.fields, out);
+            visit_directives(&o.directives, on_applied);
+            visit_field_directives(&o.fields, on_applied);
         }
         ast::TypeDefinition::Interface(i) => {
-            record_directives_ref(&i.directives, out);
-            record_field_directives_ref(&i.fields, out);
+            visit_directives(&i.directives, on_applied);
+            visit_field_directives(&i.fields, on_applied);
         }
-        ast::TypeDefinition::Union(u) => record_directives_ref(&u.directives, out),
+        ast::TypeDefinition::Union(u) => visit_directives(&u.directives, on_applied),
         ast::TypeDefinition::Enum(e) => {
-            record_directives_ref(&e.directives, out);
+            visit_directives(&e.directives, on_applied);
             for val in &e.values {
-                record_directives_ref(&val.directives, out);
+                visit_directives(&val.directives, on_applied);
             }
         }
         ast::TypeDefinition::InputObject(io) => {
-            record_directives_ref(&io.directives, out);
-            record_input_value_directives_ref(&io.fields, out);
+            visit_directives(&io.directives, on_applied);
+            visit_input_value_directives(&io.fields, on_applied);
         }
     }
 }
 
 #[deny(clippy::wildcard_enum_match_arm)]
-fn collect_type_ext_directives_ref<'a>(te: &'a ast::TypeExtension, out: &mut BTreeSet<&'a str>) {
+fn visit_type_ext_directives<'a>(
+    te: &'a ast::TypeExtension,
+    on_applied: &mut impl FnMut(&'a str),
+) {
     match te {
-        ast::TypeExtension::Scalar(s) => record_directives_ref(&s.directives, out),
+        ast::TypeExtension::Scalar(s) => visit_directives(&s.directives, on_applied),
         ast::TypeExtension::Object(o) => {
-            record_directives_ref(&o.directives, out);
-            record_field_directives_ref(&o.fields, out);
+            visit_directives(&o.directives, on_applied);
+            visit_field_directives(&o.fields, on_applied);
         }
         ast::TypeExtension::Interface(i) => {
-            record_directives_ref(&i.directives, out);
-            record_field_directives_ref(&i.fields, out);
+            visit_directives(&i.directives, on_applied);
+            visit_field_directives(&i.fields, on_applied);
         }
-        ast::TypeExtension::Union(u) => record_directives_ref(&u.directives, out),
+        ast::TypeExtension::Union(u) => visit_directives(&u.directives, on_applied),
         ast::TypeExtension::Enum(e) => {
-            record_directives_ref(&e.directives, out);
+            visit_directives(&e.directives, on_applied);
             for val in &e.values {
-                record_directives_ref(&val.directives, out);
+                visit_directives(&val.directives, on_applied);
             }
         }
         ast::TypeExtension::InputObject(io) => {
-            record_directives_ref(&io.directives, out);
-            record_input_value_directives_ref(&io.fields, out);
+            visit_directives(&io.directives, on_applied);
+            visit_input_value_directives(&io.fields, on_applied);
         }
     }
 }

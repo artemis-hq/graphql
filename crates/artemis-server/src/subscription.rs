@@ -57,11 +57,21 @@ pub type ResponseStream = artemis_core::ResponseStream<'static>;
 /// Implemented for every [`IntoResolvedValue`] type (an infallible source) and
 /// for `Result<T, E>` with `T: IntoResolvedValue` and `E: Into<Error>`.
 pub trait IntoEvent {
+    /// Whether converting an item can return `Err`, requiring the server's
+    /// [`crate::ErrorPolicy`] to map errors.
+    ///
+    /// Infallible implementations (`impl<T: IntoResolvedValue> IntoEvent for T`)
+    /// set this to `false` so stream adaptation avoids cloning the server's
+    /// shared state.
+    const FALLIBLE: bool = true;
+
     /// The event's resolved value, or the error that ends the stream.
     fn into_event(self) -> Result<ResolvedValue, Error>;
 }
 
 impl<T: IntoResolvedValue> IntoEvent for T {
+    const FALLIBLE: bool = false;
+
     #[inline]
     fn into_event(self) -> Result<ResolvedValue, Error> {
         Ok(self.into_resolved_value())
@@ -69,6 +79,8 @@ impl<T: IntoResolvedValue> IntoEvent for T {
 }
 
 impl<T: IntoResolvedValue, E: Into<Error>> IntoEvent for Result<T, E> {
+    const FALLIBLE: bool = true;
+
     #[inline]
     fn into_event(self) -> Result<ResolvedValue, Error> {
         self.map(IntoResolvedValue::into_resolved_value)
@@ -100,6 +112,12 @@ where
     S: Stream + Send + 'static,
     S::Item: IntoEvent,
 {
+    if !S::Item::FALLIBLE {
+        return Box::pin(stream.map(|item| {
+            item.into_event()
+                .map_err(|e| crate::error::ErrorPolicy::default().map(e))
+        }));
+    }
     let shared = Arc::clone(shared);
     Box::pin(stream.map(move |item| item.into_event().map_err(|e| shared.policy.map(e))))
 }
@@ -286,19 +304,32 @@ pub(crate) enum EventLoaders {
 
 impl EventScope for EventLoaders {
     fn event_context(&self, subscription_data: &RequestData) -> EventContext {
-        let mut data = subscription_data.clone();
-        let mut fresh_scope = |server_id| {
-            let scope = Arc::new(RequestScope::new(server_id));
-            data.insert_arc(Arc::clone(&scope));
-            scope
+        let clone_for_fresh_scope = || {
+            if subscription_data.len() == 1 && subscription_data.get::<RequestScope>().is_some() {
+                RequestData::new()
+            } else {
+                subscription_data.clone()
+            }
         };
-        let (scope, attached) = match self {
-            Self::PerEvent { server_id } => (Some(fresh_scope(*server_id)), None),
+        let (data, scope, attached) = match self {
+            Self::PerEvent { server_id } => {
+                let mut data = clone_for_fresh_scope();
+                let scope = Arc::new(RequestScope::new(*server_id));
+                data.insert_arc(Arc::clone(&scope));
+                (data, Some(scope), None)
+            }
             Self::PerEventAndAttached {
                 server_id,
                 attached,
-            } => (Some(fresh_scope(*server_id)), Some(Arc::clone(attached))),
-            Self::Attached { attached } => (None, Some(Arc::clone(attached))),
+            } => {
+                let mut data = clone_for_fresh_scope();
+                let scope = Arc::new(RequestScope::new(*server_id));
+                data.insert_arc(Arc::clone(&scope));
+                (data, Some(scope), Some(Arc::clone(attached)))
+            }
+            Self::Attached { attached } => {
+                (subscription_data.clone(), None, Some(Arc::clone(attached)))
+            }
         };
         let dispatcher = compose_dispatchers(scope, attached);
         EventContext { data, dispatcher }

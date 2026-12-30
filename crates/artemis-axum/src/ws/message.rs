@@ -479,27 +479,12 @@ impl OperationFrames {
     }
 
     /// `{"id":…,"type":"next","payload":<response>}` written into `frame_buf`.
-    /// `frame_buf` records a bounded size hint so subsequent frames skip
-    /// walking the response tree with `json_size_hint`, and cleans up on
-    /// panic unwind via [`crate::frame_buf::FrameBuf`].
+    /// Small single-chunk frames skip `json_size_hint()` and size exactly,
+    /// while oversized frames (> 64 KiB) stream into a one-shot buffer without
+    /// touching the reusable slab; panics clean up via [`crate::frame_buf::FrameBuf`].
     pub(crate) fn next_into(&self, response: &Response, frame_buf: &mut FrameBuf) -> Utf8Bytes {
         let head = self.next_head();
-        let bytes = frame_buf.write_frame(
-            ReservePolicy::WsAmortized,
-            true,
-            |hint| {
-                if hint == 0 {
-                    head.len() + 1 + response.json_size_hint()
-                } else {
-                    hint as usize
-                }
-            },
-            |buf| {
-                buf.extend_from_slice(head);
-                response.write_json_bytes(|chunk| buf.extend_from_slice(chunk));
-                buf.extend_from_slice(b"}");
-            },
-        );
+        let bytes = frame_buf.write_json_frame(ReservePolicy::WsAmortized, head, response, b"}");
         Utf8Bytes::try_from(bytes).expect("JSON frame is valid UTF-8")
     }
 

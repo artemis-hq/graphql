@@ -1239,6 +1239,24 @@ pub(crate) struct DeferredFieldEnds {
 }
 
 impl DeferredFieldEnds {
+    /// Wrap a full-range `InstStates::start` (covering `0..total`) as a
+    /// [`DeferredFieldEnds`] when at least one `on_field_start` callback ran.
+    #[inline]
+    pub(crate) fn from_full_start(
+        total: usize,
+        field_states: crate::executor::InstStates,
+    ) -> Option<Self> {
+        if matches!(field_states, crate::executor::InstStates::None) {
+            None
+        } else {
+            Some(Self {
+                start_index: 0,
+                entered_end: total,
+                field_states,
+            })
+        }
+    }
+
     #[expect(clippy::too_many_arguments)]
     pub(crate) fn finish<'a>(
         self,

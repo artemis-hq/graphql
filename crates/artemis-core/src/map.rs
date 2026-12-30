@@ -118,6 +118,17 @@ impl<K: Eq + Hash, V> HashedMap<K, V> {
     }
 }
 
+/// Shared-keys representation holding an immutable `Arc<[K]>` key slice shared
+/// across homogeneous response objects paired with a per-object `Vec<V>`.
+///
+/// Invariant: `values.len() <= keys.len() <= INDEX_THRESHOLD`, and keys in
+/// `keys[..values.len()]` are distinct.
+#[derive(Clone)]
+struct KeyedValuesMap<K, V> {
+    keys: Arc<[K]>,
+    values: Vec<V>,
+}
+
 /// Internal storage representation for [`OrderedMap`].
 ///
 /// Invariants:
@@ -128,6 +139,7 @@ impl<K: Eq + Hash, V> HashedMap<K, V> {
 ///   and `end - start <= INDEX_THRESHOLD`.
 /// - `Projected { data, indices, len }` satisfies `len <= PROJECTED_INLINE_CAP`
 ///   and every `indices[i]` (`i < len`) is `< data.len()`.
+/// - `KeyedValues(kv)` satisfies `kv.values.len() <= kv.keys.len() <= INDEX_THRESHOLD`.
 enum MapRepr<K, V> {
     Linear(Vec<(K, V)>),
     Hashed(Box<HashedMap<K, V>>),
@@ -141,6 +153,7 @@ enum MapRepr<K, V> {
         indices: [u8; PROJECTED_INLINE_CAP],
         len: u8,
     },
+    KeyedValues(Box<KeyedValuesMap<K, V>>),
 }
 
 impl<K: Clone, V: Clone> Clone for MapRepr<K, V> {
@@ -159,6 +172,7 @@ impl<K: Clone, V: Clone> Clone for MapRepr<K, V> {
                 indices: *indices,
                 len: *len,
             },
+            Self::KeyedValues(kv) => Self::KeyedValues(kv.clone()),
         }
     }
 }
@@ -306,27 +320,36 @@ impl Hasher for FastHasher {
     #[inline]
     fn write(&mut self, bytes: &[u8]) {
         let len = bytes.len();
-        self.mix_u64((len as u64).wrapping_mul(LEN_MIX));
+        self.state ^= (len as u64).wrapping_mul(LEN_MIX);
 
-        if len >= 8 {
-            let (words, rest) = bytes.as_chunks::<8>();
-            for &word in words {
-                self.mix_u64(u64::from_ne_bytes(word));
+        if len <= 16 {
+            if len >= 8 {
+                let lo = u64::from_ne_bytes(bytes[..8].try_into().expect("head 8 bytes"));
+                let hi = u64::from_ne_bytes(bytes[len - 8..].try_into().expect("tail 8 bytes"));
+                self.state = folded_mul(self.state ^ lo, self.secret ^ hi);
+            } else if len >= 4 {
+                let head = u32::from_ne_bytes(bytes[..4].try_into().expect("head 4 bytes"));
+                let tail = u32::from_ne_bytes(bytes[len - 4..].try_into().expect("tail 4 bytes"));
+                let word = u64::from(head) | (u64::from(tail) << 32);
+                self.mix_u64(word);
+            } else if len > 0 {
+                let word = u64::from(bytes[0])
+                    | (u64::from(bytes[len >> 1]) << 8)
+                    | (u64::from(bytes[len - 1]) << 16);
+                self.mix_u64(word);
+            } else {
+                self.mix_u64(0);
             }
-            if !rest.is_empty() {
-                let tail = u64::from_ne_bytes(bytes[len - 8..].try_into().expect("tail 8 bytes"));
-                self.mix_u64(tail);
-            }
-        } else if len >= 4 {
-            let head = u32::from_ne_bytes(bytes[..4].try_into().expect("head 4 bytes"));
-            let tail = u32::from_ne_bytes(bytes[len - 4..].try_into().expect("tail 4 bytes"));
-            let word = u64::from(head) | (u64::from(tail) << 32);
-            self.mix_u64(word);
-        } else if len > 0 {
-            let word = u64::from(bytes[0])
-                | (u64::from(bytes[len >> 1]) << 8)
-                | (u64::from(bytes[len - 1]) << 16);
-            self.mix_u64(word);
+            return;
+        }
+
+        let (words, rest) = bytes.as_chunks::<8>();
+        for &word in words {
+            self.mix_u64(u64::from_ne_bytes(word));
+        }
+        if !rest.is_empty() {
+            let tail = u64::from_ne_bytes(bytes[len - 8..].try_into().expect("tail 8 bytes"));
+            self.mix_u64(tail);
         }
     }
 
@@ -408,6 +431,10 @@ pub(crate) enum MapEntriesView<'a, K, V> {
         data: &'a [(K, V)],
         indices: &'a [u8],
     },
+    KeyedValues {
+        keys: &'a [K],
+        values: &'a [V],
+    },
 }
 
 /// Single-dispatch mutable access to an [`OrderedMap`] for hot all-leaf execution.
@@ -437,6 +464,10 @@ enum IterInner<'a, K, V> {
         data: &'a [(K, V)],
         indices: std::slice::Iter<'a, u8>,
     },
+    KeyedValues {
+        keys: std::slice::Iter<'a, K>,
+        values: std::slice::Iter<'a, V>,
+    },
 }
 
 impl<'a, K, V> Iterator for Iter<'a, K, V> {
@@ -451,6 +482,7 @@ impl<'a, K, V> Iterator for Iter<'a, K, V> {
                 let (k, v) = &data[usize::from(idx)];
                 Some((k, v))
             }
+            IterInner::KeyedValues { keys, values } => Some((keys.next()?, values.next()?)),
         }
     }
 
@@ -467,6 +499,47 @@ impl<K, V> ExactSizeIterator for Iter<'_, K, V> {
         match &self.inner {
             IterInner::Slice(it) => it.len(),
             IterInner::Projected { indices, .. } => indices.len(),
+            IterInner::KeyedValues { values, .. } => values.len(),
+        }
+    }
+}
+
+enum IterMutInner<'a, K, V> {
+    Slice(std::slice::IterMut<'a, (K, V)>),
+    KeyedValues {
+        keys: std::slice::Iter<'a, K>,
+        values: std::slice::IterMut<'a, V>,
+    },
+}
+
+struct IterMut<'a, K, V> {
+    inner: IterMutInner<'a, K, V>,
+}
+
+impl<'a, K, V> Iterator for IterMut<'a, K, V> {
+    type Item = (&'a K, &'a mut V);
+
+    #[inline]
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.inner {
+            IterMutInner::Slice(it) => it.next().map(|(k, v)| (&*k, v)),
+            IterMutInner::KeyedValues { keys, values } => Some((keys.next()?, values.next()?)),
+        }
+    }
+
+    #[inline]
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let len = self.len();
+        (len, Some(len))
+    }
+}
+
+impl<K, V> ExactSizeIterator for IterMut<'_, K, V> {
+    #[inline]
+    fn len(&self) -> usize {
+        match &self.inner {
+            IterMutInner::Slice(it) => it.len(),
+            IterMutInner::KeyedValues { values, .. } => values.len(),
         }
     }
 }
@@ -494,6 +567,7 @@ impl<K, V> OrderedMap<K, V> {
             MapRepr::Hashed(h) => h.entries.len(),
             MapRepr::SharedSlice { start, end, .. } => (*end - *start) as usize,
             MapRepr::Projected { len, .. } => usize::from(*len),
+            MapRepr::KeyedValues(kv) => kv.values.len(),
         }
     }
 
@@ -520,6 +594,10 @@ impl<K, V> OrderedMap<K, V> {
                     None
                 }
             }
+            MapRepr::KeyedValues(kv) => {
+                let v = kv.values.get(index)?;
+                Some((&kv.keys[index], v))
+            }
         }
     }
 
@@ -535,6 +613,10 @@ impl<K, V> OrderedMap<K, V> {
             MapRepr::Projected { data, indices, len } => IterInner::Projected {
                 data,
                 indices: indices[..usize::from(*len)].iter(),
+            },
+            MapRepr::KeyedValues(kv) => IterInner::KeyedValues {
+                keys: kv.keys[..kv.values.len()].iter(),
+                values: kv.values.iter(),
             },
         };
         Iter { inner }
@@ -553,7 +635,8 @@ impl<K, V> OrderedMap<K, V> {
     }
 
     /// Return the underlying contiguous slice of `(K, V)` pairs if this map is
-    /// stored contiguously, or `None` if it is a non-contiguous projection.
+    /// stored contiguously, or `None` if it is a non-contiguous projection or
+    /// shared-key representation.
     #[inline]
     pub fn try_as_slice(&self) -> Option<&[(K, V)]> {
         match &self.repr {
@@ -562,11 +645,11 @@ impl<K, V> OrderedMap<K, V> {
             MapRepr::SharedSlice { data, start, end } => {
                 Some(&data[*start as usize..*end as usize])
             }
-            MapRepr::Projected { .. } => None,
+            MapRepr::Projected { .. } | MapRepr::KeyedValues(_) => None,
         }
     }
 
-    /// Return a borrowed slice or projection view for hot read loops.
+    /// Return a borrowed slice, projection, or shared-keys view for hot read loops.
     #[inline]
     pub(crate) fn entries_view(&self) -> MapEntriesView<'_, K, V> {
         match &self.repr {
@@ -578,6 +661,10 @@ impl<K, V> OrderedMap<K, V> {
             MapRepr::Projected { data, indices, len } => MapEntriesView::Projected {
                 data,
                 indices: &indices[..usize::from(*len)],
+            },
+            MapRepr::KeyedValues(kv) => MapEntriesView::KeyedValues {
+                keys: &kv.keys[..kv.values.len()],
+                values: kv.values.as_slice(),
             },
         }
     }
@@ -607,11 +694,101 @@ impl<K, V> OrderedMap<K, V> {
     /// Return `true` if cloning this map is an O(1) `Arc::clone` with zero
     /// heap allocation (`SharedSlice` or `Projected`).
     #[inline]
-    pub(crate) const fn is_shared_or_projected(&self) -> bool {
+    pub const fn is_shared_or_projected(&self) -> bool {
         matches!(
             self.repr,
             MapRepr::SharedSlice { .. } | MapRepr::Projected { .. }
         )
+    }
+
+    /// Convert a small owned map (`1..=12` entries) into a copy-on-write shared
+    /// slice so subsequent clones are O(1) reference-count bumps with zero
+    /// per-entry heap allocations.
+    ///
+    /// Empty maps, maps already in a copy-on-write shared/projected form,
+    /// shared-key maps, and large hashed maps are returned unchanged.
+    #[inline]
+    pub fn into_shared(self) -> Self {
+        match self.repr {
+            MapRepr::Linear(v) if !v.is_empty() => {
+                debug_assert!(v.len() <= INDEX_THRESHOLD);
+                let len = v.len();
+                let data: Arc<[(K, V)]> = Arc::from(v);
+                #[allow(clippy::cast_possible_truncation)]
+                Self {
+                    repr: MapRepr::SharedSlice {
+                        data,
+                        start: 0,
+                        end: len as u32,
+                    },
+                }
+            }
+            _ => self,
+        }
+    }
+
+    /// Clone this map into a copy-on-write shared slice when it holds
+    /// `1..=12` entries, applying `map_val` to each value (allocating a single
+    /// `Arc` slice with no intermediate `Vec`).
+    ///
+    /// Maps already in `SharedSlice` / `Projected` form are cloned in O(1) via
+    /// `Arc::clone` when `skip_if_shared` is `true`, and empty maps return an
+    /// empty map.
+    #[inline]
+    pub fn clone_shared_with(&self, mut map_val: impl FnMut(&V) -> V) -> Self
+    where
+        K: Clone,
+        V: Clone,
+    {
+        match &self.repr {
+            MapRepr::Linear(v) if !v.is_empty() => {
+                debug_assert!(v.len() <= INDEX_THRESHOLD);
+                let len = v.len();
+                let data: Arc<[(K, V)]> =
+                    v.iter().map(|(k, val)| (k.clone(), map_val(val))).collect();
+                #[allow(clippy::cast_possible_truncation)]
+                Self {
+                    repr: MapRepr::SharedSlice {
+                        data,
+                        start: 0,
+                        end: len as u32,
+                    },
+                }
+            }
+            MapRepr::KeyedValues(kv) if !kv.values.is_empty() => {
+                let len = kv.values.len();
+                let data: Arc<[(K, V)]> = kv.keys[..len]
+                    .iter()
+                    .zip(&kv.values)
+                    .map(|(k, val)| (k.clone(), map_val(val)))
+                    .collect();
+                #[allow(clippy::cast_possible_truncation)]
+                Self {
+                    repr: MapRepr::SharedSlice {
+                        data,
+                        start: 0,
+                        end: len as u32,
+                    },
+                }
+            }
+            MapRepr::SharedSlice { .. } | MapRepr::Projected { .. } => self.clone(),
+            MapRepr::Linear(_) | MapRepr::KeyedValues(_) => Self::new(),
+            MapRepr::Hashed(h) => {
+                let entries: Vec<(K, V)> = h
+                    .entries
+                    .iter()
+                    .map(|(k, val)| (k.clone(), map_val(val)))
+                    .collect();
+                Self {
+                    repr: MapRepr::Hashed(Box::new(HashedMap {
+                        entries,
+                        index: h.index.clone(),
+                        seed: h.seed,
+                        secret: h.secret,
+                    })),
+                }
+            }
+        }
     }
 
     /// Construct a contiguous shared slice view over `data[start..end]`.
@@ -644,7 +821,7 @@ impl<K, V> OrderedMap<K, V> {
         match &mut self.repr {
             MapRepr::Linear(v) => v.as_mut_slice(),
             MapRepr::Hashed(h) => h.entries.as_mut_slice(),
-            MapRepr::SharedSlice { .. } | MapRepr::Projected { .. } => {
+            MapRepr::SharedSlice { .. } | MapRepr::Projected { .. } | MapRepr::KeyedValues(_) => {
                 unreachable!("as_mut_slice_owned called on shared OrderedMap")
             }
         }
@@ -707,7 +884,9 @@ impl<K, V> OrderedMap<K, V> {
                     LeafMapAccess::Other
                 }
             }
-            MapRepr::Hashed(_) | MapRepr::Projected { .. } => LeafMapAccess::Other,
+            MapRepr::Hashed(_) | MapRepr::Projected { .. } | MapRepr::KeyedValues(_) => {
+                LeafMapAccess::Other
+            }
         }
     }
 
@@ -720,7 +899,7 @@ impl<K, V> OrderedMap<K, V> {
                 entries.clear();
                 self.repr = MapRepr::Linear(entries);
             }
-            MapRepr::SharedSlice { .. } | MapRepr::Projected { .. } => {
+            MapRepr::SharedSlice { .. } | MapRepr::Projected { .. } | MapRepr::KeyedValues(_) => {
                 self.repr = MapRepr::Linear(Vec::new());
             }
         }
@@ -728,20 +907,30 @@ impl<K, V> OrderedMap<K, V> {
 }
 
 impl<K: Clone, V: Clone> OrderedMap<K, V> {
-    /// Materialize a `SharedSlice` or `Projected` representation into a mutable
-    /// `Linear` `Vec` (preserving insertion order).
+    /// Materialize a `SharedSlice`, `Projected`, or `KeyedValues`
+    /// representation into a mutable `Linear` `Vec` (preserving insertion
+    /// order).
     #[cold]
     #[inline(never)]
     fn materialize_shared(&mut self) {
-        let entries: Vec<(K, V)> = match &self.repr {
-            MapRepr::Linear(_) | MapRepr::Hashed(_) => return,
-            MapRepr::SharedSlice { data, start, end } => {
-                data[*start as usize..*end as usize].to_vec()
+        let old = std::mem::replace(&mut self.repr, MapRepr::Linear(Vec::new()));
+        let entries: Vec<(K, V)> = match old {
+            MapRepr::Linear(v) => v,
+            MapRepr::Hashed(h) => {
+                self.repr = MapRepr::Hashed(h);
+                return;
             }
-            MapRepr::Projected { data, indices, len } => indices[..usize::from(*len)]
+            MapRepr::SharedSlice { data, start, end } => {
+                data[start as usize..end as usize].to_vec()
+            }
+            MapRepr::Projected { data, indices, len } => indices[..usize::from(len)]
                 .iter()
                 .map(|&i| data[usize::from(i)].clone())
                 .collect(),
+            MapRepr::KeyedValues(kv) => {
+                let KeyedValuesMap { keys, values } = *kv;
+                keys.iter().cloned().zip(values).collect()
+            }
         };
         self.repr = MapRepr::Linear(entries);
     }
@@ -749,7 +938,21 @@ impl<K: Clone, V: Clone> OrderedMap<K, V> {
     /// Iterate mutably over `(&K, &mut V)` pairs in insertion order.
     #[inline]
     pub fn iter_mut(&mut self) -> impl ExactSizeIterator<Item = (&K, &mut V)> {
-        self.as_mut_slice().iter_mut().map(|(k, v)| (&*k, v))
+        if matches!(self.repr, MapRepr::KeyedValues(_)) {
+            let MapRepr::KeyedValues(kv) = &mut self.repr else {
+                unreachable!()
+            };
+            let len = kv.values.len();
+            return IterMut {
+                inner: IterMutInner::KeyedValues {
+                    keys: kv.keys[..len].iter(),
+                    values: kv.values.iter_mut(),
+                },
+            };
+        }
+        IterMut {
+            inner: IterMutInner::Slice(self.as_mut_slice().iter_mut()),
+        }
     }
 
     /// Return the underlying mutable slice of `(K, V)` pairs in insertion order.
@@ -762,7 +965,7 @@ impl<K: Clone, V: Clone> OrderedMap<K, V> {
             MapRepr::SharedSlice { data, .. } => {
                 Arc::strong_count(data) > 1 || Arc::weak_count(data) > 0
             }
-            MapRepr::Projected { .. } => true,
+            MapRepr::Projected { .. } | MapRepr::KeyedValues(_) => true,
         };
         if needs_materialize {
             self.materialize_shared();
@@ -777,13 +980,17 @@ impl<K: Clone, V: Clone> OrderedMap<K, V> {
                     Arc::get_mut(data).expect("unique Arc (strong == 1, weak == 0) checked above");
                 &mut slice[s..e]
             }
-            MapRepr::Projected { .. } => unreachable!(),
+            MapRepr::Projected { .. } | MapRepr::KeyedValues(_) => unreachable!(),
         }
     }
 
     /// Replace the value at a known entry index without altering keys or index state.
     #[inline]
     pub(crate) fn set_value_at(&mut self, idx: usize, value: V) {
+        if let MapRepr::KeyedValues(kv) = &mut self.repr {
+            kv.values[idx] = value;
+            return;
+        }
         self.as_mut_slice()[idx].1 = value;
     }
 
@@ -841,6 +1048,14 @@ impl<K: Clone, V: Clone> OrderedMap<K, V> {
                 }
                 out
             }
+            MapRepr::KeyedValues(kv) => {
+                let KeyedValuesMap { keys, values } = *kv;
+                let mut out = Vec::with_capacity(values.len().max(min_cap));
+                for (k, v) in keys.iter().zip(values) {
+                    out.push((k.clone(), v));
+                }
+                out
+            }
         }
     }
 
@@ -857,6 +1072,10 @@ impl<K: Clone, V: Clone> OrderedMap<K, V> {
                 .iter()
                 .map(|&i| data[usize::from(i)].clone())
                 .collect(),
+            MapRepr::KeyedValues(kv) => {
+                let KeyedValuesMap { keys, values } = *kv;
+                keys.iter().cloned().zip(values).collect()
+            }
         }
     }
 
@@ -945,6 +1164,40 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
         }
     }
 
+    /// Construct an `OrderedMap` backed by a shared key slice `keys` and a
+    /// parallel `values` vector (`keys.len() == values.len()`).
+    ///
+    /// Keys must be distinct. Maps of length `<= INDEX_THRESHOLD` share `keys`
+    /// via [`MapRepr::KeyedValues`] without duplicating key allocations; larger
+    /// maps promote to [`MapRepr::Hashed`].
+    #[inline]
+    pub(crate) fn from_shared_keys(keys: Arc<[K]>, values: Vec<V>) -> Self
+    where
+        K: Clone,
+    {
+        assert_eq!(
+            keys.len(),
+            values.len(),
+            "OrderedMap::from_shared_keys requires keys.len() == values.len()"
+        );
+        if values.is_empty() {
+            return Self::new();
+        }
+        #[cfg(debug_assertions)]
+        for i in 1..keys.len() {
+            for j in 0..i {
+                debug_assert!(keys[i] != keys[j], "duplicate key in from_shared_keys");
+            }
+        }
+        if values.len() > INDEX_THRESHOLD {
+            let entries: Vec<(K, V)> = keys.iter().cloned().zip(values).collect();
+            return Self::from_unique_entries(entries);
+        }
+        Self {
+            repr: MapRepr::KeyedValues(Box::new(KeyedValuesMap { keys, values })),
+        }
+    }
+
     /// Mutate the underlying entry vector directly in place, restoring the
     /// `Linear`/`Hashed` lookup index invariant afterwards.
     ///
@@ -957,7 +1210,7 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
     {
         if matches!(
             self.repr,
-            MapRepr::SharedSlice { .. } | MapRepr::Projected { .. }
+            MapRepr::SharedSlice { .. } | MapRepr::Projected { .. } | MapRepr::KeyedValues(_)
         ) {
             self.materialize_shared();
         }
@@ -980,7 +1233,9 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
                 }
                 res
             }
-            MapRepr::SharedSlice { .. } | MapRepr::Projected { .. } => unreachable!(),
+            MapRepr::SharedSlice { .. } | MapRepr::Projected { .. } | MapRepr::KeyedValues(_) => {
+                unreachable!()
+            }
         }
     }
 
@@ -1023,6 +1278,11 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
                     }
                 }
             }
+            MapRepr::KeyedValues(kv) => {
+                if new_len < kv.values.len() {
+                    kv.values.truncate(new_len);
+                }
+            }
         }
     }
 
@@ -1041,6 +1301,9 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
             MapRepr::Projected { data, indices, len } => indices[..usize::from(*len)]
                 .iter()
                 .position(|&i| data[usize::from(i)].0.borrow() == key),
+            MapRepr::KeyedValues(kv) => kv.keys[..kv.values.len()]
+                .iter()
+                .position(|k| k.borrow() == key),
         }
     }
 
@@ -1081,7 +1344,7 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
                     slot = (slot + 1) & h.index.mask;
                 }
             }
-            MapRepr::SharedSlice { .. } | MapRepr::Projected { .. } => {
+            MapRepr::SharedSlice { .. } | MapRepr::Projected { .. } | MapRepr::KeyedValues(_) => {
                 unreachable!("insert_owned_inner called on shared OrderedMap")
             }
         }
@@ -1097,8 +1360,13 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
     {
         if matches!(
             self.repr,
-            MapRepr::SharedSlice { .. } | MapRepr::Projected { .. }
+            MapRepr::SharedSlice { .. } | MapRepr::Projected { .. } | MapRepr::KeyedValues(_)
         ) {
+            if let MapRepr::KeyedValues(kv) = &mut self.repr
+                && let Some(pos) = kv.keys[..kv.values.len()].iter().position(|k| *k == key)
+            {
+                return Some(std::mem::replace(&mut kv.values[pos], value));
+            }
             if let MapRepr::SharedSlice { data, start, end } = &mut self.repr
                 && Arc::strong_count(data) == 1
                 && let Some(slice) = Arc::get_mut(data)
@@ -1134,7 +1402,7 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
                     h.index.insert_slot(hash, pos);
                 }
             }
-            MapRepr::SharedSlice { .. } | MapRepr::Projected { .. } => {
+            MapRepr::SharedSlice { .. } | MapRepr::Projected { .. } | MapRepr::KeyedValues(_) => {
                 unreachable!("push_unique called on shared OrderedMap")
             }
         }
@@ -1178,6 +1446,10 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
                 }
                 None
             }
+            MapRepr::KeyedValues(kv) => kv.keys[..kv.values.len()]
+                .iter()
+                .position(|k| k.borrow() == key)
+                .map(|i| &kv.values[i]),
         }
     }
 
@@ -1232,6 +1504,12 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
         Q: Hash + Eq + ?Sized,
     {
         let pos = self.find_index(key)?;
+        if matches!(self.repr, MapRepr::KeyedValues(_)) {
+            let MapRepr::KeyedValues(kv) = &mut self.repr else {
+                unreachable!()
+            };
+            return Some(&mut kv.values[pos]);
+        }
         Some(&mut self.as_mut_slice()[pos].1)
     }
 
@@ -1245,9 +1523,9 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
         self.find_index(key).is_some()
     }
 
-    /// Move the value for `key` out of an owned (`Linear` / `Hashed`) map,
-    /// leaving `placeholder` in its slot, without materializing or cloning
-    /// any other entry.
+    /// Move the value for `key` out of an owned (`Linear` / `Hashed` /
+    /// `KeyedValues`) map, leaving `placeholder` in its slot, without
+    /// materializing or cloning any other entry.
     ///
     /// Returns `Err(placeholder)` when the key is absent or the map is a
     /// shared view (`SharedSlice` / `Projected`), so the caller can fall back
@@ -1258,6 +1536,15 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
         K: Borrow<Q>,
         Q: Hash + Eq + ?Sized,
     {
+        if let MapRepr::KeyedValues(kv) = &mut self.repr {
+            let Some(pos) = kv.keys[..kv.values.len()]
+                .iter()
+                .position(|k| k.borrow() == key)
+            else {
+                return Err(placeholder);
+            };
+            return Ok(std::mem::replace(&mut kv.values[pos], placeholder));
+        }
         if !matches!(self.repr, MapRepr::Linear(_) | MapRepr::Hashed(_)) {
             return Err(placeholder);
         }
@@ -1280,7 +1567,7 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
         let pos = self.find_index(key)?;
         if matches!(
             self.repr,
-            MapRepr::SharedSlice { .. } | MapRepr::Projected { .. }
+            MapRepr::SharedSlice { .. } | MapRepr::Projected { .. } | MapRepr::KeyedValues(_)
         ) {
             self.materialize_shared();
         }
@@ -1296,7 +1583,9 @@ impl<K: Eq + Hash, V> OrderedMap<K, V> {
                 }
                 Some(val)
             }
-            MapRepr::SharedSlice { .. } | MapRepr::Projected { .. } => unreachable!(),
+            MapRepr::SharedSlice { .. } | MapRepr::Projected { .. } | MapRepr::KeyedValues(_) => {
+                unreachable!()
+            }
         }
     }
 }
@@ -1343,6 +1632,14 @@ impl<V> OrderedMap<String, V> {
                     let (k, val) = &data[usize::from(i)];
                     if fast_str_eq(k, key) {
                         return Some(val);
+                    }
+                }
+                None
+            }
+            MapRepr::KeyedValues(kv) => {
+                for (i, k) in kv.keys[..kv.values.len()].iter().enumerate() {
+                    if fast_str_eq(k, key) {
+                        return Some(&kv.values[i]);
                     }
                 }
                 None
@@ -1467,6 +1764,10 @@ mod tests {
                 for &idx in &indices[..usize::from(*len)] {
                     assert!(usize::from(idx) < data.len());
                 }
+            }
+            MapRepr::KeyedValues(kv) => {
+                assert!(kv.values.len() <= kv.keys.len());
+                assert!(kv.keys.len() <= INDEX_THRESHOLD);
             }
         }
     }
@@ -1784,7 +2085,7 @@ mod tests {
     fn check_against_model(
         map: &OrderedMap<String, i64>,
         model: &[(String, i64)],
-        variants: &mut [u64; 4],
+        variants: &mut [u64; 5],
     ) {
         use std::fmt::Write as _;
 
@@ -1793,6 +2094,7 @@ mod tests {
             MapRepr::Hashed(_) => variants[1] += 1,
             MapRepr::SharedSlice { .. } => variants[2] += 1,
             MapRepr::Projected { .. } => variants[3] += 1,
+            MapRepr::KeyedValues(_) => variants[4] += 1,
         }
         assert_mode_invariant(map);
         if let MapRepr::Hashed(h) = &map.repr {
@@ -1879,7 +2181,7 @@ mod tests {
                 model.push((k, v));
             }
         }
-        match rng.below(6) {
+        match rng.below(7) {
             0 => (raw.into_iter().collect(), model),
             1 => (OrderedMap::from_unique_entries(model.clone()), model),
             2 if raw.len() <= INDEX_THRESHOLD => {
@@ -1911,6 +2213,11 @@ mod tests {
                 }
                 (OrderedMap::from_projected(data, indices, len as u8), sub)
             }
+            6 if !model.is_empty() => {
+                let keys: Arc<[String]> = model.iter().map(|(k, _)| k.clone()).collect();
+                let values: Vec<i64> = model.iter().map(|(_, v)| *v).collect();
+                (OrderedMap::from_shared_keys(keys, values), model)
+            }
             _ => {
                 let mut m = OrderedMap::new();
                 for (k, v) in raw {
@@ -1932,7 +2239,7 @@ mod tests {
             .ok()
             .and_then(|s| s.parse().ok())
             .unwrap_or(60);
-        let mut variants = [0u64; 4];
+        let mut variants = [0u64; 5];
         for seed in 0..seeds {
             let mut rng =
                 ModelRng(0x9E37_79B9_7F4A_7C15 ^ (seed.wrapping_mul(0x2545_F491_4F6C_DD1D)) | 1);
@@ -2398,5 +2705,147 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn keyed_values_accessors_mutations_and_sharing() {
+        let keys: Arc<[String]> = Arc::from(["id".to_owned(), "title".to_owned(), "score".to_owned()]);
+        let mut a = OrderedMap::from_shared_keys(Arc::clone(&keys), vec![1, 2, 3]);
+        let b = OrderedMap::from_shared_keys(Arc::clone(&keys), vec![10, 20, 30]);
+        assert!(matches!(a.repr, MapRepr::KeyedValues(_)));
+        assert_eq!(Arc::strong_count(&keys), 3);
+
+        // Read accessors.
+        assert_eq!(a.len(), 3);
+        assert!(!a.is_empty());
+        assert_eq!(a.get("id"), Some(&1));
+        assert_eq!(a.get_str("title"), Some(&2));
+        assert_eq!(a.get_str("missing"), None);
+        assert_eq!(a.get_index(2), Some((&"score".to_owned(), &3)));
+        assert_eq!(a.get_index(3), None);
+        assert!(a.try_as_slice().is_none());
+        assert_eq!(
+            a.iter().map(|(k, &v)| (k.as_str(), v)).collect::<Vec<_>>(),
+            vec![("id", 1), ("title", 2), ("score", 3)]
+        );
+        assert_eq!(format!("{a:?}"), r#"{"id": 1, "title": 2, "score": 3}"#);
+
+        // PartialEq against Linear map.
+        let mut linear = OrderedMap::new();
+        linear.insert("id".to_owned(), 1);
+        linear.insert("title".to_owned(), 2);
+        linear.insert("score".to_owned(), 3);
+        assert_eq!(a, linear);
+        assert_eq!(linear, a);
+        assert_ne!(a, b);
+
+        // In-place value updates keep KeyedValues without materializing.
+        a.set_value_at(1, 22);
+        assert!(matches!(a.repr, MapRepr::KeyedValues(_)));
+        assert_eq!(a.get("title"), Some(&22));
+        *a.get_mut("score").unwrap() = 33;
+        assert!(matches!(a.repr, MapRepr::KeyedValues(_)));
+        assert_eq!(a.insert("id".to_owned(), 11), Some(1));
+        assert!(matches!(a.repr, MapRepr::KeyedValues(_)));
+        for (_, v) in a.iter_mut() {
+            *v += 1;
+        }
+        assert!(matches!(a.repr, MapRepr::KeyedValues(_)));
+        assert_eq!(a.values().copied().collect::<Vec<_>>(), vec![12, 23, 34]);
+        assert_eq!(a.take_owned("title", 0), Ok(23));
+        assert!(matches!(a.repr, MapRepr::KeyedValues(_)));
+        assert_eq!(a.get("title"), Some(&0));
+
+        // Cloning shares the Arc<[String]> keys; mutating clone doesn't affect original.
+        let mut cloned = a.clone();
+        assert!(matches!(cloned.repr, MapRepr::KeyedValues(_)));
+        assert_eq!(cloned.insert("extra".to_owned(), 99), None);
+        assert!(matches!(cloned.repr, MapRepr::Linear(_)));
+        assert_eq!(cloned.len(), 4);
+        assert_eq!(a.len(), 3);
+        assert_eq!(b.get("id"), Some(&10));
+
+        // shift_remove materializes cleanly.
+        let mut c = b.clone();
+        assert_eq!(c.shift_remove("title"), Some(20));
+        assert!(matches!(c.repr, MapRepr::Linear(_)));
+        assert_eq!(
+            c.iter().map(|(k, &v)| (k.as_str(), v)).collect::<Vec<_>>(),
+            vec![("id", 10), ("score", 30)]
+        );
+        assert_eq!(b.len(), 3);
+
+        // Truncate stays KeyedValues and drops trailing keys from view.
+        let mut d = b.clone();
+        d.truncate(2);
+        assert!(matches!(d.repr, MapRepr::KeyedValues(_)));
+        assert_eq!(d.len(), 2);
+        assert_eq!(d.get("score"), None);
+        assert_eq!(d.get_str("score"), None);
+
+        // JSON serialization works on KeyedValues.
+        let val = crate::Value::Object(OrderedMap::from_shared_keys(
+            Arc::clone(&keys),
+            vec![
+                crate::Value::Int(7),
+                crate::Value::from("hi"),
+                crate::Value::Boolean(true),
+            ],
+        ));
+        assert_eq!(
+            val.to_json_string(),
+            r#"{"id":7,"title":"hi","score":true}"#
+        );
+
+        // Empty and > INDEX_THRESHOLD fallbacks preserve invariants.
+        let empty: OrderedMap<String, i32> = OrderedMap::from_shared_keys(Arc::from([]), vec![]);
+        assert!(empty.is_empty());
+        assert_mode_invariant(&empty);
+
+        let big_keys: Arc<[String]> = (0..=INDEX_THRESHOLD).map(|i| format!("k{i}")).collect();
+        let big_vals: Vec<usize> = (0..=INDEX_THRESHOLD).collect();
+        let big = OrderedMap::from_shared_keys(big_keys, big_vals);
+        assert!(matches!(big.repr, MapRepr::Hashed(_)));
+        assert_mode_invariant(&big);
+        assert_eq!(big.get("k12"), Some(&12));
+    }
+
+    #[test]
+    fn into_shared_and_clone_shared_with_preserve_cow_isolation() {
+        let mut linear = OrderedMap::new();
+        linear.insert("a".to_owned(), 1);
+        linear.insert("b".to_owned(), 2);
+        let shared = linear.into_shared();
+        assert!(shared.is_shared_or_projected());
+        assert_mode_invariant(&shared);
+
+        let mut copy = shared.clone();
+        assert_eq!(copy.insert("c".to_owned(), 3), None);
+        assert_eq!(copy.len(), 3);
+        assert_eq!(shared.len(), 2);
+        assert_eq!(shared.get("c"), None);
+
+        // Empty and large maps keep valid representations.
+        let empty = OrderedMap::<String, i32>::new().into_shared();
+        assert!(empty.is_empty());
+        assert_mode_invariant(&empty);
+
+        let mut large = OrderedMap::new();
+        for i in 0..=INDEX_THRESHOLD {
+            large.insert(format!("k{i}"), i);
+        }
+        let large_after = large.into_shared();
+        assert!(matches!(large_after.repr, MapRepr::Hashed(_)));
+        assert_mode_invariant(&large_after);
+
+        // clone_shared_with maps values directly into a SharedSlice.
+        let mut src = OrderedMap::new();
+        src.insert("x".to_owned(), 10);
+        src.insert("y".to_owned(), 20);
+        let mapped = src.clone_shared_with(|v| v * 2);
+        assert!(mapped.is_shared_or_projected());
+        assert_eq!(mapped.get("x"), Some(&20));
+        assert_eq!(mapped.get("y"), Some(&40));
+        assert_eq!(src.get("x"), Some(&10));
     }
 }

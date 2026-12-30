@@ -3,9 +3,9 @@
 use artemis_parser as ast;
 
 use super::compile::{
-    CollectedField, OwnedParentMode, SlotHints, build_collected_field, classify_owned_parent_mode,
-    collect_compiled_fields, has_any_custom_resolver, is_all_leaves, precompile_object_children,
-    with_sub_selection_sets,
+    CollectedField, LazySharedKeys, OwnedParentMode, SlotHints, build_collected_field,
+    classify_owned_parent_mode, collect_compiled_fields, has_any_custom_resolver, is_all_leaves,
+    precoerce_compiled_args, precompile_object_children, with_sub_selection_sets,
 };
 use super::complete::{
     DetachedBatchOutcome, DetachedDispatchStrategy, DetachedFutSlot, DetachedWorkShape,
@@ -74,6 +74,7 @@ pub(super) enum CompiledItemPlanInner<'a> {
         item_non_null: bool,
         object_type: &'a ObjectType,
         collected: Vec<CollectedField<'a>>,
+        shared_keys: LazySharedKeys,
         mode: OwnedParentMode,
         all_leaves: bool,
         has_custom: bool,
@@ -103,14 +104,17 @@ impl<'a> CompiledItemPlan<'a> {
                     let mut collected = with_sub_selection_sets(field_nodes, |sub_sets| {
                         collect_compiled_fields(ctx, object_type, sub_sets)
                     });
+                    precoerce_compiled_args(ctx, &mut collected);
                     precompile_object_children(ctx, &mut collected, 8);
                     let mode = classify_owned_parent_mode(&collected, ctx.has_field_hooks);
                     let all_leaves = is_all_leaves(&collected);
                     let has_custom = has_any_custom_resolver(&collected);
+                    let shared_keys = LazySharedKeys::for_fields(&collected);
                     CompiledItemPlanInner::Object {
                         item_non_null,
                         object_type,
                         collected,
+                        shared_keys,
                         mode,
                         all_leaves,
                         has_custom,
@@ -535,10 +539,12 @@ pub(super) fn complete_stream_items_inner<'a>(
             item_non_null,
             object_type,
             collected,
+            shared_keys,
             mode,
             all_leaves,
             ..
         } => {
+            let shared_keys = Some(shared_keys);
             let mut slot_hints = SlotHints::new(collected.len());
             let hints = slot_hints.as_mut_slice(collected.len());
             let mut first_failed: Option<usize> = None;
@@ -568,6 +574,7 @@ pub(super) fn complete_stream_items_inner<'a>(
                             object_type,
                             parent_map,
                             collected,
+                            shared_keys,
                             hints,
                             item_path,
                             item_local,
@@ -577,6 +584,7 @@ pub(super) fn complete_stream_items_inner<'a>(
                             object_type,
                             parent_arc,
                             collected,
+                            shared_keys,
                             item_path,
                             item_local,
                         ),
@@ -621,6 +629,7 @@ pub(super) fn complete_stream_items_inner<'a>(
                         object_type,
                         ValueInput::Owned(item),
                         collected,
+                        shared_keys,
                         *mode,
                         *all_leaves,
                         hints,

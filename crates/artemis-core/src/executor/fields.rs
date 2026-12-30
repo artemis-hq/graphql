@@ -6,9 +6,9 @@ use std::sync::{Arc, OnceLock};
 use artemis_parser as ast;
 
 use super::compile::{
-    CollectedField, CompiledSelection, LeafKind, OwnedParentMode, build_collected_field,
-    classify_owned_parent_mode, collect_compiled_fields, does_fragment_type_apply, is_all_leaves,
-    with_sub_selection_sets,
+    CollectedField, CompiledSelection, LazySharedKeys, LeafKind, OwnedParentMode,
+    build_collected_field, classify_owned_parent_mode, collect_compiled_fields,
+    does_fragment_type_apply, is_all_leaves, with_sub_selection_sets,
 };
 use super::complete::{
     complete_value_step, finish_resolved_saved_async, finish_resolved_value_step,
@@ -46,6 +46,209 @@ use crate::value::{ObjectField, TypedObject, Value};
 // ---------------------------------------------------------------------------
 // Selection set & field execution (sync fast-path + async fallback)
 // ---------------------------------------------------------------------------
+
+/// Response-object accumulator backed either by a shared `Arc<[String]>` key
+/// slice ([`OrderedMap::from_shared_keys`], zero per-field `String`
+/// allocations) or a `Vec<(String, Value)>` fallback.
+///
+/// Transitions monotonically `Keyed | Pairs -> Bubbled` (dropping any buffered
+/// entries immediately) and converts into [`ObjectResult`] or
+/// `Result<Value, NullBubble>`.
+pub(super) enum ObjectBuilder {
+    Keyed {
+        keys: Arc<[String]>,
+        values: Vec<Value>,
+    },
+    Pairs(Vec<(String, Value)>),
+    Bubbled,
+}
+
+impl ObjectBuilder {
+    #[inline]
+    pub(super) fn new(
+        collected: &[CollectedField<'_>],
+        shared_keys: Option<&LazySharedKeys>,
+    ) -> Self {
+        match shared_keys.and_then(|s| s.get_or_init(collected)) {
+            Some(keys) => Self::Keyed {
+                keys: Arc::clone(keys),
+                values: Vec::with_capacity(keys.len()),
+            },
+            None => Self::Pairs(Vec::with_capacity(collected.len())),
+        }
+    }
+
+    #[cfg(test)]
+    #[inline]
+    fn with_capacity(cap: usize) -> Self {
+        Self::Pairs(Vec::with_capacity(cap))
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    #[inline]
+    fn from_bubble_state(
+        bubble: BubbleState,
+        collected: &[CollectedField<'_>],
+        shared_keys: Option<&LazySharedKeys>,
+    ) -> Self {
+        match bubble {
+            BubbleState::Building => Self::new(collected, shared_keys),
+            BubbleState::Bubbled => Self::Bubbled,
+        }
+    }
+
+    #[inline]
+    const fn is_building(&self) -> bool {
+        !matches!(self, Self::Bubbled)
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    #[inline]
+    pub(super) fn push_value(&mut self, name: &str, val: Value) {
+        match self {
+            Self::Keyed { values, .. } => values.push(val),
+            Self::Pairs(entries) => entries.push((name.to_owned(), val)),
+            Self::Bubbled => {}
+        }
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    #[inline]
+    fn reserve_slot(&mut self, name: &str) -> ResultSlot {
+        match self {
+            Self::Keyed { values, .. } => {
+                let idx = values.len();
+                values.push(Value::Null);
+                ResultSlot::Active(idx)
+            }
+            Self::Pairs(entries) => {
+                let idx = entries.len();
+                entries.push((name.to_owned(), Value::Null));
+                ResultSlot::Active(idx)
+            }
+            Self::Bubbled => ResultSlot::Discarded,
+        }
+    }
+
+    #[inline]
+    fn bubble(&mut self) {
+        *self = Self::Bubbled;
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    #[inline]
+    fn into_object_result(self) -> ObjectResult {
+        match self {
+            Self::Keyed { keys, values } => ObjectResult::BuildingKeyed { keys, values },
+            Self::Pairs(entries) => {
+                ObjectResult::Building(OrderedMap::from_unique_entries(entries))
+            }
+            Self::Bubbled => ObjectResult::Bubbled,
+        }
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    #[inline]
+    pub(super) fn into_result(self) -> Result<Value, NullBubble> {
+        match self {
+            Self::Keyed { keys, values } => {
+                Ok(Value::Object(OrderedMap::from_shared_keys(keys, values)))
+            }
+            Self::Pairs(entries) => {
+                Ok(Value::Object(OrderedMap::from_unique_entries(entries)))
+            }
+            Self::Bubbled => Err(NullBubble),
+        }
+    }
+}
+
+/// Coerced field arguments: borrowed directly from [`CollectedField::pre_coerced_args`]
+/// (or [`EMPTY_STATIC_ARGS`]) with zero allocations across list items, or owned when
+/// coerced on demand for a single object field so `resolve_taking_args` can
+/// move them without cloning.
+enum FieldArgs<'a> {
+    Borrowed(&'a OrderedMap<String, Value>),
+    Owned(OrderedMap<String, Value>),
+}
+
+impl FieldArgs<'_> {
+    #[inline]
+    fn as_ref(&self) -> &OrderedMap<String, Value> {
+        match self {
+            Self::Borrowed(m) => m,
+            Self::Owned(m) => m,
+        }
+    }
+
+    #[inline]
+    fn into_owned(self) -> OrderedMap<String, Value> {
+        match self {
+            Self::Borrowed(m) => m.clone(),
+            Self::Owned(m) => m,
+        }
+    }
+}
+
+static EMPTY_STATIC_ARGS: OrderedMap<String, Value> = OrderedMap::new();
+
+/// Resolve field arguments for `cf`, borrowing pre-coerced arguments when
+/// compiled for a list or coercing on demand otherwise. On coercion error,
+/// stamps the current item's path and location identically to the GraphQL spec.
+#[inline]
+fn resolve_field_args<'a, 'c>(
+    ctx: &'a ExecCtx<'a>,
+    field_def: &'a FieldDef,
+    cf: &'c CollectedField<'a>,
+    path: &ExecPath<'_, '_, 'a>,
+) -> Result<FieldArgs<'c>, FieldOutcome> {
+    if field_def.arguments.is_empty() {
+        return Ok(FieldArgs::Borrowed(&EMPTY_STATIC_ARGS));
+    }
+    let field_node = cf.nodes.first();
+    if let Some(pre) = &cf.pre_coerced_args {
+        return match pre {
+            Ok(args) => Ok(FieldArgs::Borrowed(args)),
+            Err(err_template) => {
+                let mut err = (**err_template).clone();
+                err.path = path.to_vec();
+                if err.locations.is_empty()
+                    && let Some(loc) = ctx.location(field_node.span)
+                {
+                    err.locations.push(loc);
+                }
+                ctx.push_error(err);
+                Err(if field_def.ty.is_non_null() {
+                    FieldOutcome::NullBubble
+                } else {
+                    FieldOutcome::Value(Value::Null)
+                })
+            }
+        };
+    }
+    match coerce_argument_values(
+        ctx.schema,
+        &field_def.arguments,
+        &field_node.arguments,
+        ctx.variables,
+        ctx.source,
+    ) {
+        Ok(args) => Ok(FieldArgs::Owned(args)),
+        Err(mut err) => {
+            err.path = path.to_vec();
+            if err.locations.is_empty()
+                && let Some(loc) = ctx.location(field_node.span)
+            {
+                err.locations.push(loc);
+            }
+            ctx.push_error(*err);
+            Err(if field_def.ty.is_non_null() {
+                FieldOutcome::NullBubble
+            } else {
+                FieldOutcome::Value(Value::Null)
+            })
+        }
+    }
+}
 
 /// Return value for [`execute_field_step`] and [`resolve_hybrid_custom_field`].
 ///
@@ -134,65 +337,6 @@ impl BubbleState {
     pub(super) fn into_object_result(self, map: OrderedMap<String, Value>) -> ObjectResult {
         match self {
             Self::Building => ObjectResult::Building(map),
-            Self::Bubbled => ObjectResult::Bubbled,
-        }
-    }
-}
-
-/// Compact 24-byte `Vec`-backed object builder for paths that defer
-/// [`OrderedMap::from_unique_entries`] until completion.
-///
-/// Transitions monotonically `Building(Vec) -> Bubbled` (dropping the buffer
-/// immediately) and converts into [`ObjectResult`].
-pub(super) enum ObjectEntries {
-    Building(Vec<(String, Value)>),
-    Bubbled,
-}
-
-impl ObjectEntries {
-    #[inline]
-    fn with_capacity(cap: usize) -> Self {
-        Self::Building(Vec::with_capacity(cap))
-    }
-
-    #[inline]
-    fn from_bubble_state(bubble: BubbleState, cap: usize) -> Self {
-        match bubble {
-            BubbleState::Building => Self::Building(Vec::with_capacity(cap)),
-            BubbleState::Bubbled => Self::Bubbled,
-        }
-    }
-
-    #[inline]
-    fn push_value(&mut self, name: &str, val: Value) {
-        if let Self::Building(entries) = self {
-            entries.push((name.to_owned(), val));
-        }
-    }
-
-    #[inline]
-    fn reserve_slot(&mut self, name: &str) -> ResultSlot {
-        match self {
-            Self::Building(entries) => {
-                let idx = entries.len();
-                entries.push((name.to_owned(), Value::Null));
-                ResultSlot::Active(idx)
-            }
-            Self::Bubbled => ResultSlot::Discarded,
-        }
-    }
-
-    #[inline]
-    fn bubble(&mut self) {
-        *self = Self::Bubbled;
-    }
-
-    #[inline]
-    fn into_object_result(self) -> ObjectResult {
-        match self {
-            Self::Building(entries) => {
-                ObjectResult::Building(OrderedMap::from_unique_entries(entries))
-            }
             Self::Bubbled => ObjectResult::Bubbled,
         }
     }
@@ -1230,6 +1374,7 @@ pub(super) fn execute_direct_fields_1<'a>(
         object_type,
         parent_value,
         std::slice::from_ref(&cf),
+        None,
         mode,
         all_leaves,
         &mut [],
@@ -1283,6 +1428,7 @@ pub(super) fn execute_direct_fields_2<'a>(
         object_type,
         parent_value,
         &cfs,
+        None,
         mode,
         all_leaves,
         &mut [],
@@ -1343,6 +1489,7 @@ pub(super) fn execute_direct_fields_3<'a>(
         object_type,
         parent_value,
         &cfs,
+        None,
         mode,
         all_leaves,
         &mut [],
@@ -1466,6 +1613,7 @@ pub(super) fn execute_selection_set_step<'a>(
         object_type,
         parent_value,
         &collected,
+        None,
         mode,
         all_leaves,
         &mut [],
@@ -1481,6 +1629,7 @@ pub(super) fn execute_compiled_fields_step<'a>(
     object_type: &'a ObjectType,
     parent_value: ValueInput<'_>,
     collected: &[CollectedField<'a>],
+    shared_keys: Option<&LazySharedKeys>,
     mode: OwnedParentMode,
     all_leaves: bool,
     hints: &mut [usize],
@@ -1502,6 +1651,7 @@ pub(super) fn execute_compiled_fields_step<'a>(
                     object_type,
                     parent_value,
                     collected,
+                    shared_keys,
                     path,
                     local,
                 );
@@ -1512,6 +1662,7 @@ pub(super) fn execute_compiled_fields_step<'a>(
                 object_type,
                 parent_arc,
                 collected,
+                shared_keys,
                 mode,
                 all_leaves,
                 path,
@@ -1523,6 +1674,7 @@ pub(super) fn execute_compiled_fields_step<'a>(
                 object_type,
                 Arc::clone(parent_arc),
                 collected,
+                shared_keys,
                 mode,
                 all_leaves,
                 path,
@@ -1558,6 +1710,7 @@ pub(super) fn execute_compiled_fields_step<'a>(
                                     object_type,
                                     parent_map,
                                     collected,
+                                    shared_keys,
                                     hints,
                                     path,
                                     local,
@@ -1570,6 +1723,7 @@ pub(super) fn execute_compiled_fields_step<'a>(
                         object_type,
                         parent_map,
                         collected,
+                        shared_keys,
                         hints,
                         path,
                         local,
@@ -1581,6 +1735,7 @@ pub(super) fn execute_compiled_fields_step<'a>(
                         object_type,
                         parent_map,
                         collected,
+                        shared_keys,
                         hints,
                         path,
                         local,
@@ -1592,6 +1747,7 @@ pub(super) fn execute_compiled_fields_step<'a>(
                         object_type,
                         parent_map,
                         collected,
+                        shared_keys,
                         hints,
                         path,
                         local,
@@ -1603,6 +1759,7 @@ pub(super) fn execute_compiled_fields_step<'a>(
                         object_type,
                         &Value::Object(parent_map),
                         collected,
+                        shared_keys,
                         path,
                         local,
                         false,
@@ -1616,6 +1773,7 @@ pub(super) fn execute_compiled_fields_step<'a>(
                 parent_val,
                 parent_map,
                 collected,
+                shared_keys,
                 mode,
                 all_leaves,
                 hints,
@@ -1630,18 +1788,20 @@ pub(super) fn execute_compiled_fields_step<'a>(
         object_type,
         parent_value.as_ref(),
         collected,
+        shared_keys,
         path,
         local,
         serial,
     )
 }
 
-#[expect(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(super) fn execute_compiled_fields_borrowed<'a>(
     ctx: &'a ExecCtx<'a>,
     object_type: &'a ObjectType,
     parent_value: &Value,
     collected: &[CollectedField<'a>],
+    shared_keys: Option<&LazySharedKeys>,
     path: &mut ExecPath<'_, '_, 'a>,
     local: &LocalContext,
     serial: bool,
@@ -1746,7 +1906,7 @@ pub(super) fn execute_compiled_fields_borrowed<'a>(
     // Parallel execution (queries & nested object selection sets):
     // execute all synchronous fields inline without boxing, and only box/join
     // fields that genuinely suspend.
-    let mut object = ObjectResult::with_capacity(collected.len());
+    let mut builder = ObjectBuilder::new(collected, shared_keys);
     let mut pending = PendingObjectFields::None;
 
     for cf in collected {
@@ -1758,27 +1918,27 @@ pub(super) fn execute_compiled_fields_borrowed<'a>(
         });
         match step {
             FieldStep::Ready(FieldOutcome::Value(val)) => {
-                object.push_value(cf.response_name, val);
+                builder.push_value(cf.response_name, val);
             }
             FieldStep::Ready(FieldOutcome::Omit) => {}
             FieldStep::Ready(FieldOutcome::NullBubble) => {
-                object.bubble();
+                builder.bubble();
             }
             FieldStep::PendingDetached(pd) => {
-                let slot = object.reserve_slot(cf.response_name);
+                let slot = builder.reserve_slot(cf.response_name);
                 pending.push_detached(ctx, slot, pd);
             }
             FieldStep::PendingFuture(fut) => {
-                let slot = object.reserve_slot(cf.response_name);
+                let slot = builder.reserve_slot(cf.response_name);
                 pending.push_future(ctx, slot, fut);
             }
         }
     }
 
     if pending.is_none() {
-        return StepResult::Ready(object.into_object_result());
+        return StepResult::Ready(builder.into_result());
     }
-    finalize_pending_object_results(ctx, object, pending)
+    finalize_pending_object_results(ctx, builder.into_object_result(), pending)
 }
 
 #[inline(never)]
@@ -1787,10 +1947,11 @@ pub(super) fn execute_compiled_fields_borrowed_parallel_raw<'a>(
     object_type: &'a ObjectType,
     parent_value: &Value,
     collected: &[CollectedField<'a>],
+    shared_keys: Option<&LazySharedKeys>,
     path: &mut ExecPath<'_, '_, 'a>,
     local: &LocalContext,
 ) -> HybridStep<'a> {
-    let mut object = ObjectResult::with_capacity(collected.len());
+    let mut builder = ObjectBuilder::new(collected, shared_keys);
     let mut pending = PendingObjectFields::None;
 
     for cf in collected {
@@ -1802,24 +1963,24 @@ pub(super) fn execute_compiled_fields_borrowed_parallel_raw<'a>(
         });
         match step {
             FieldStep::Ready(FieldOutcome::Value(val)) => {
-                object.push_value(cf.response_name, val);
+                builder.push_value(cf.response_name, val);
             }
             FieldStep::Ready(FieldOutcome::Omit) => {}
             FieldStep::Ready(FieldOutcome::NullBubble) => {
-                object.bubble();
+                builder.bubble();
             }
             FieldStep::PendingDetached(pd) => {
-                let slot = object.reserve_slot(cf.response_name);
+                let slot = builder.reserve_slot(cf.response_name);
                 pending.push_detached(ctx, slot, pd);
             }
             FieldStep::PendingFuture(fut) => {
-                let slot = object.reserve_slot(cf.response_name);
+                let slot = builder.reserve_slot(cf.response_name);
                 pending.push_future(ctx, slot, fut);
             }
         }
     }
 
-    pending.into_hybrid_step(ctx, object)
+    pending.into_hybrid_step(ctx, builder.into_object_result())
 }
 
 #[expect(clippy::too_many_arguments)]
@@ -1941,6 +2102,7 @@ impl<'a> OwnedCollectedField<'a> {
             is_aliased: self.is_aliased,
             is_introspection: self.is_introspection,
             child_selection: self.child_selection.clone(),
+            pre_coerced_args: None,
         }
     }
 }
@@ -2781,11 +2943,13 @@ pub(super) fn execute_all_leaf_fields_owned<'a>(
 /// allocations) whenever `parent_map` is a `SharedSlice` and all selected fields
 /// are unaliased valid leaves.
 #[inline]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn execute_all_leaf_fields_borrowed<'a>(
     ctx: &'a ExecCtx<'a>,
     object_type: &'a ObjectType,
     parent_map: &OrderedMap<String, Value>,
     collected: &[CollectedField<'a>],
+    shared_keys: Option<&LazySharedKeys>,
     hints: &mut [usize],
     path: &mut ExecPath<'_, '_, 'a>,
     any_alias: bool,
@@ -2813,7 +2977,15 @@ pub(super) fn execute_all_leaf_fields_borrowed<'a>(
             SharedLeafPlan::Fallback => {}
         }
     }
-    execute_all_leaf_borrowed_slow(ctx, object_type, parent_map, collected, hints, path)
+    execute_all_leaf_borrowed_slow(
+        ctx,
+        object_type,
+        parent_map,
+        collected,
+        shared_keys,
+        hints,
+        path,
+    )
 }
 
 #[inline(never)]
@@ -2822,14 +2994,14 @@ pub(super) fn execute_all_leaf_borrowed_slow<'a>(
     object_type: &'a ObjectType,
     parent_map: &OrderedMap<String, Value>,
     collected: &[CollectedField<'a>],
+    shared_keys: Option<&LazySharedKeys>,
     hints: &mut [usize],
     path: &mut ExecPath<'_, '_, 'a>,
 ) -> Result<Value, NullBubble> {
     let active = parent_map
         .try_as_slice()
         .filter(|s| s.len() <= crate::map::INDEX_THRESHOLD);
-    let mut out = Vec::with_capacity(collected.len());
-    let mut bubbled = false;
+    let mut out = ObjectBuilder::new(collected, shared_keys);
     for (idx, cf) in collected.iter().enumerate() {
         let entry_val = if let Some(slice) = active {
             find_entry_with_hint_ro(slice, idx, cf.field_name, hints).map(|pos| &slice[pos].1)
@@ -2838,33 +3010,25 @@ pub(super) fn execute_all_leaf_borrowed_slow<'a>(
         };
         if let Some(raw_val) = entry_val {
             if is_valid_leaf_fast(cf.leaf_kind, raw_val) {
-                if !bubbled {
-                    out.push((cf.response_name.to_owned(), raw_val.clone()));
+                if out.is_building() {
+                    out.push_value(cf.response_name, raw_val.clone());
                 }
             } else {
                 let mut val = raw_val.clone();
                 if finish_leaf_slow(ctx, object_type, cf, path, &mut val) {
-                    bubbled = true;
+                    out.bubble();
                 }
-                if !bubbled {
-                    out.push((cf.response_name.to_owned(), val));
-                }
+                out.push_value(cf.response_name, val);
             }
         } else {
             if cf.non_null {
                 push_non_null_error_for_field(ctx, object_type, cf, path);
-                bubbled = true;
+                out.bubble();
             }
-            if !bubbled {
-                out.push((cf.response_name.to_owned(), Value::Null));
-            }
+            out.push_value(cf.response_name, Value::Null);
         }
     }
-    if bubbled {
-        Err(NullBubble)
-    } else {
-        Ok(Value::Object(OrderedMap::from_unique_entries(out)))
-    }
+    out.into_result()
 }
 
 /// Convert a borrowed field value from a shared/borrowed parent into a
@@ -2892,6 +3056,7 @@ pub(super) fn execute_compiled_fields_borrowed_object_dispatch<'a>(
     parent_val: &Value,
     parent_map: &OrderedMap<String, Value>,
     collected: &[CollectedField<'a>],
+    shared_keys: Option<&LazySharedKeys>,
     mode: OwnedParentMode,
     all_leaves: bool,
     hints: &mut [usize],
@@ -2908,6 +3073,7 @@ pub(super) fn execute_compiled_fields_borrowed_object_dispatch<'a>(
                         object_type,
                         parent_map,
                         collected,
+                        shared_keys,
                         hints,
                         path,
                         any_alias,
@@ -2930,6 +3096,7 @@ pub(super) fn execute_compiled_fields_borrowed_object_dispatch<'a>(
                 object_type,
                 parent_map,
                 collected,
+                shared_keys,
                 hints,
                 path,
                 local,
@@ -2940,6 +3107,7 @@ pub(super) fn execute_compiled_fields_borrowed_object_dispatch<'a>(
             object_type,
             parent_map,
             collected,
+            shared_keys,
             hints,
             path,
             local,
@@ -2951,6 +3119,7 @@ pub(super) fn execute_compiled_fields_borrowed_object_dispatch<'a>(
                 parent_val,
                 parent_map,
                 collected,
+                shared_keys,
                 hints,
                 path,
                 local,
@@ -2962,6 +3131,7 @@ pub(super) fn execute_compiled_fields_borrowed_object_dispatch<'a>(
                 object_type,
                 parent_val,
                 collected,
+                shared_keys,
                 path,
                 local,
                 false,
@@ -2979,6 +3149,7 @@ pub(super) fn execute_compiled_fields_typed_dispatch<'a>(
     object_type: &'a ObjectType,
     mut parent_arc: Arc<dyn TypedObject>,
     collected: &[CollectedField<'a>],
+    shared_keys: Option<&LazySharedKeys>,
     mode: OwnedParentMode,
     all_leaves: bool,
     path: &mut ExecPath<'_, '_, 'a>,
@@ -2992,6 +3163,7 @@ pub(super) fn execute_compiled_fields_typed_dispatch<'a>(
                     object_type,
                     &mut parent_arc,
                     collected,
+                    shared_keys,
                     path,
                 ));
             }
@@ -3000,6 +3172,7 @@ pub(super) fn execute_compiled_fields_typed_dispatch<'a>(
                 object_type,
                 parent_arc,
                 collected,
+                shared_keys,
                 path,
                 local,
             )
@@ -3009,6 +3182,7 @@ pub(super) fn execute_compiled_fields_typed_dispatch<'a>(
             object_type,
             parent_arc,
             collected,
+            shared_keys,
             path,
             local,
         ),
@@ -3018,6 +3192,7 @@ pub(super) fn execute_compiled_fields_typed_dispatch<'a>(
                 object_type,
                 parent_arc,
                 collected,
+                shared_keys,
                 path,
                 local,
             )
@@ -3028,6 +3203,7 @@ pub(super) fn execute_compiled_fields_typed_dispatch<'a>(
                 object_type,
                 &Value::Typed(parent_arc),
                 collected,
+                shared_keys,
                 path,
                 local,
                 false,
@@ -3076,10 +3252,10 @@ pub(super) fn execute_all_leaf_fields_typed<'a>(
     object_type: &'a ObjectType,
     parent_arc: &mut Arc<dyn TypedObject>,
     collected: &[CollectedField<'a>],
+    shared_keys: Option<&LazySharedKeys>,
     path: &mut ExecPath<'_, '_, 'a>,
 ) -> Result<Value, NullBubble> {
-    let mut raw = Vec::with_capacity(collected.len());
-    let mut bubbled = false;
+    let mut raw = ObjectBuilder::new(collected, shared_keys);
     let unique = Arc::get_mut(parent_arc);
 
     if let Some(obj) = unique {
@@ -3089,18 +3265,16 @@ pub(super) fn execute_all_leaf_fields_typed<'a>(
                     if !is_valid_leaf_fast(cf.leaf_kind, &val)
                         && finish_leaf_slow(ctx, object_type, cf, path, &mut val)
                     {
-                        bubbled = true;
+                        raw.bubble();
                     }
-                    if !bubbled {
-                        raw.push((cf.response_name.to_owned(), val));
-                    }
+                    raw.push_value(cf.response_name, val);
                 }
                 None => {
                     if cf.non_null {
                         push_non_null_error_for_field(ctx, object_type, cf, path);
-                        bubbled = true;
-                    } else if !bubbled {
-                        raw.push((cf.response_name.to_owned(), Value::Null));
+                        raw.bubble();
+                    } else {
+                        raw.push_value(cf.response_name, Value::Null);
                     }
                 }
             }
@@ -3113,29 +3287,23 @@ pub(super) fn execute_all_leaf_fields_typed<'a>(
                     if !is_valid_leaf_fast(cf.leaf_kind, &val)
                         && finish_leaf_slow(ctx, object_type, cf, path, &mut val)
                     {
-                        bubbled = true;
+                        raw.bubble();
                     }
-                    if !bubbled {
-                        raw.push((cf.response_name.to_owned(), val));
-                    }
+                    raw.push_value(cf.response_name, val);
                 }
                 None => {
                     if cf.non_null {
                         push_non_null_error_for_field(ctx, object_type, cf, path);
-                        bubbled = true;
-                    } else if !bubbled {
-                        raw.push((cf.response_name.to_owned(), Value::Null));
+                        raw.bubble();
+                    } else {
+                        raw.push_value(cf.response_name, Value::Null);
                     }
                 }
             }
         }
     }
 
-    if bubbled {
-        Err(NullBubble)
-    } else {
-        Ok(Value::Object(OrderedMap::from_unique_entries(raw)))
-    }
+    raw.into_result()
 }
 
 /// Fast path for owned [`Value::Typed`] objects when all collected fields are
@@ -3146,11 +3314,12 @@ pub(super) fn execute_compiled_fields_typed<'a, const HAS_TYPENAME: bool>(
     object_type: &'a ObjectType,
     mut parent_arc: Arc<dyn TypedObject>,
     collected: &[CollectedField<'a>],
+    shared_keys: Option<&LazySharedKeys>,
     path: &mut ExecPath<'_, '_, 'a>,
     local: &LocalContext,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
     let has_inst = ctx.has_field_callbacks;
-    let mut entries = ObjectEntries::with_capacity(collected.len());
+    let mut entries = ObjectBuilder::new(collected, shared_keys);
     let mut pending = PendingFutures::None;
     let mut typed_access = match Arc::get_mut(&mut parent_arc) {
         Some(obj) => TypedAccess::Unique(obj),
@@ -3159,7 +3328,7 @@ pub(super) fn execute_compiled_fields_typed<'a, const HAS_TYPENAME: bool>(
 
     for cf in collected {
         if HAS_TYPENAME && cf.is_introspection {
-            if matches!(entries, ObjectEntries::Building(_)) {
+            if entries.is_building() {
                 entries.push_value(cf.response_name, Value::String(object_type.name.clone()));
             }
             continue;
@@ -3234,11 +3403,10 @@ pub(super) fn execute_compiled_fields_typed<'a, const HAS_TYPENAME: bool>(
         }
     }
 
-    let object = entries.into_object_result();
     if pending.is_none() {
-        return StepResult::Ready(object.into_object_result());
+        return StepResult::Ready(entries.into_result());
     }
-    finalize_pending_futures(object, pending)
+    finalize_pending_futures(entries.into_object_result(), pending)
 }
 
 /// Fast execution path for shared/borrowed `Value::Object` parents when all
@@ -3248,12 +3416,13 @@ pub(super) fn execute_compiled_fields_typed<'a, const HAS_TYPENAME: bool>(
 /// Clones only the selected leaf entries using `hints` and `is_valid_leaf_fast`
 /// and passes O(1)-cloned shared child objects / borrowed child lists downstream.
 #[inline(never)]
-#[expect(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(super) fn execute_compiled_fields_shared<'a, const HAS_TYPENAME: bool>(
     ctx: &'a ExecCtx<'a>,
     object_type: &'a ObjectType,
     parent_map: &OrderedMap<String, Value>,
     collected: &[CollectedField<'a>],
+    shared_keys: Option<&LazySharedKeys>,
     hints: &mut [usize],
     path: &mut ExecPath<'_, '_, 'a>,
     local: &LocalContext,
@@ -3262,12 +3431,12 @@ pub(super) fn execute_compiled_fields_shared<'a, const HAS_TYPENAME: bool>(
     let active = parent_map
         .try_as_slice()
         .filter(|s| s.len() <= crate::map::INDEX_THRESHOLD);
-    let mut entries = ObjectEntries::with_capacity(collected.len());
+    let mut entries = ObjectBuilder::new(collected, shared_keys);
     let mut pending = PendingFutures::None;
 
     for (idx, cf) in collected.iter().enumerate() {
         if HAS_TYPENAME && cf.is_introspection {
-            if matches!(entries, ObjectEntries::Building(_)) {
+            if entries.is_building() {
                 entries.push_value(cf.response_name, Value::String(object_type.name.clone()));
             }
             continue;
@@ -3282,7 +3451,7 @@ pub(super) fn execute_compiled_fields_shared<'a, const HAS_TYPENAME: bool>(
         if !has_inst && !matches!(cf.leaf_kind, LeafKind::NotLeaf) {
             if let Some(raw_val) = entry_val {
                 if is_valid_leaf_fast(cf.leaf_kind, raw_val) {
-                    if matches!(entries, ObjectEntries::Building(_)) {
+                    if entries.is_building() {
                         entries.push_value(cf.response_name, raw_val.clone());
                     }
                 } else {
@@ -3363,11 +3532,10 @@ pub(super) fn execute_compiled_fields_shared<'a, const HAS_TYPENAME: bool>(
         }
     }
 
-    let object = entries.into_object_result();
     if pending.is_none() {
-        return StepResult::Ready(object.into_object_result());
+        return StepResult::Ready(entries.into_result());
     }
-    finalize_pending_futures(object, pending)
+    finalize_pending_futures(entries.into_object_result(), pending)
 }
 
 #[inline]
@@ -3442,12 +3610,13 @@ pub(super) fn hybrid_owned_peak_capacity(
 /// per-list `hints`, completing fields without allocating a new `Vec`, key
 /// `String`s, or leaf `String`s even when the selection is a subset or
 /// reordered relative to the parent object's keys.
-#[expect(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(super) fn execute_compiled_fields_owned<'a, const HAS_TYPENAME: bool>(
     ctx: &'a ExecCtx<'a>,
     object_type: &'a ObjectType,
     mut parent_map: OrderedMap<String, Value>,
     collected: &[CollectedField<'a>],
+    shared_keys: Option<&LazySharedKeys>,
     hints: &mut [usize],
     path: &mut ExecPath<'_, '_, 'a>,
     local: &LocalContext,
@@ -3462,6 +3631,7 @@ pub(super) fn execute_compiled_fields_owned<'a, const HAS_TYPENAME: bool>(
             object_type,
             &parent_map,
             collected,
+            shared_keys,
             hints,
             path,
             local,
@@ -3863,11 +4033,13 @@ pub(super) fn complete_detached_field_step<'a>(
 }
 
 #[inline]
+#[expect(clippy::too_many_arguments)]
 pub(super) fn execute_compiled_fields_hybrid_owned<'a>(
     ctx: &'a ExecCtx<'a>,
     object_type: &'a ObjectType,
     parent_map: OrderedMap<String, Value>,
     collected: &[CollectedField<'a>],
+    shared_keys: Option<&LazySharedKeys>,
     hints: &mut [usize],
     path: &mut ExecPath<'_, '_, 'a>,
     local: &LocalContext,
@@ -3877,6 +4049,7 @@ pub(super) fn execute_compiled_fields_hybrid_owned<'a>(
         object_type,
         parent_map,
         collected,
+        shared_keys,
         hints,
         path,
         local,
@@ -3903,6 +4076,7 @@ pub(super) fn execute_compiled_fields_hybrid_borrowed<'a>(
     parent_val: &Value,
     parent_map: &OrderedMap<String, Value>,
     collected: &[CollectedField<'a>],
+    shared_keys: Option<&LazySharedKeys>,
     hints: &mut [usize],
     path: &mut ExecPath<'_, '_, 'a>,
     local: &LocalContext,
@@ -3913,6 +4087,7 @@ pub(super) fn execute_compiled_fields_hybrid_borrowed<'a>(
         parent_val,
         parent_map,
         collected,
+        shared_keys,
         hints,
         path,
         local,
@@ -3946,32 +4121,9 @@ pub(super) fn resolve_hybrid_custom_field<'a>(
         .expect("HybridCustomAndDefault guarantees field_def");
     let field_node = cf.nodes.first();
     path.with_field(cf.response_name, |field_path| {
-        let arguments = if field_def.arguments.is_empty() {
-            OrderedMap::new()
-        } else {
-            match coerce_argument_values(
-                ctx.schema,
-                &field_def.arguments,
-                &field_node.arguments,
-                ctx.variables,
-                ctx.source,
-            ) {
-                Ok(args) => args,
-                Err(mut err) => {
-                    err.path = field_path.to_vec();
-                    if err.locations.is_empty()
-                        && let Some(loc) = ctx.location(field_node.span)
-                    {
-                        err.locations.push(loc);
-                    }
-                    ctx.push_error(*err);
-                    return FieldStep::Ready(if field_def.ty.is_non_null() {
-                        FieldOutcome::NullBubble
-                    } else {
-                        FieldOutcome::Value(Value::Null)
-                    });
-                }
-            }
+        let arguments = match resolve_field_args(ctx, field_def, cf, field_path) {
+            Ok(args) => args,
+            Err(outcome) => return FieldStep::Ready(outcome),
         };
 
         let p_cow = field_path.as_cow();
@@ -3982,7 +4134,7 @@ pub(super) fn resolve_hybrid_custom_field<'a>(
             field_def,
             field_node,
             field_nodes: cf.nodes.as_slice(),
-            arguments: &arguments,
+            arguments: arguments.as_ref(),
             variables: ctx.variables,
             extensions: ctx.extensions,
             path: p_cow.as_ref(),
@@ -4034,7 +4186,7 @@ pub(super) fn resolve_hybrid_custom_field<'a>(
                     field_path,
                     local,
                     resolver,
-                    arguments,
+                    arguments.into_owned(),
                 )
             }
         }
@@ -4052,6 +4204,7 @@ pub(super) fn execute_compiled_fields_hybrid_borrowed_raw<'a>(
     parent_val: &Value,
     parent_map: &OrderedMap<String, Value>,
     collected: &[CollectedField<'a>],
+    shared_keys: Option<&LazySharedKeys>,
     hints: &mut [usize],
     path: &mut ExecPath<'_, '_, 'a>,
     local: &LocalContext,
@@ -4059,7 +4212,7 @@ pub(super) fn execute_compiled_fields_hybrid_borrowed_raw<'a>(
     let active = parent_map
         .try_as_slice()
         .filter(|s| s.len() <= crate::map::INDEX_THRESHOLD);
-    let mut entries = ObjectEntries::with_capacity(collected.len());
+    let mut entries = ObjectBuilder::new(collected, shared_keys);
     let mut pending = PendingObjectFields::None;
 
     for (idx, cf) in collected.iter().enumerate() {
@@ -4096,7 +4249,7 @@ pub(super) fn execute_compiled_fields_hybrid_borrowed_raw<'a>(
                 }
             }
         } else if cf.is_introspection {
-            if matches!(entries, ObjectEntries::Building(_)) {
+            if entries.is_building() {
                 entries.push_value(cf.response_name, Value::String(object_type.name.clone()));
             }
         } else {
@@ -4144,7 +4297,7 @@ pub(super) fn execute_compiled_fields_hybrid_borrowed_raw<'a>(
                         }
                     }
                 } else if is_valid_leaf_fast(cf.leaf_kind, entry_val) {
-                    if matches!(entries, ObjectEntries::Building(_)) {
+                    if entries.is_building() {
                         entries.push_value(cf.response_name, entry_val.clone());
                     }
                 } else {
@@ -4233,6 +4386,7 @@ pub(super) fn execute_compiled_fields_hybrid_shared_phase2<'a>(
     object_type: &'a ObjectType,
     parent_map: &OrderedMap<String, Value>,
     collected: &[CollectedField<'a>],
+    shared_keys: Option<&LazySharedKeys>,
     hints: &mut [usize],
     path: &mut ExecPath<'_, '_, 'a>,
     local: &LocalContext,
@@ -4241,7 +4395,7 @@ pub(super) fn execute_compiled_fields_hybrid_shared_phase2<'a>(
     let active = parent_map
         .try_as_slice()
         .filter(|s| s.len() <= crate::map::INDEX_THRESHOLD);
-    let mut entries = ObjectEntries::from_bubble_state(phase2.bubble(), collected.len());
+    let mut entries = ObjectBuilder::from_bubble_state(phase2.bubble(), collected, shared_keys);
     let mut pending = PendingObjectFields::None;
 
     for (idx, cf) in collected.iter().enumerate() {
@@ -4273,7 +4427,7 @@ pub(super) fn execute_compiled_fields_hybrid_shared_phase2<'a>(
                 }
             }
         } else if cf.is_introspection {
-            if matches!(entries, ObjectEntries::Building(_)) {
+            if entries.is_building() {
                 entries.push_value(cf.response_name, Value::String(object_type.name.clone()));
             }
         } else {
@@ -4321,7 +4475,7 @@ pub(super) fn execute_compiled_fields_hybrid_shared_phase2<'a>(
                         }
                     }
                 } else if is_valid_leaf_fast(cf.leaf_kind, entry_val) {
-                    if matches!(entries, ObjectEntries::Building(_)) {
+                    if entries.is_building() {
                         entries.push_value(cf.response_name, entry_val.clone());
                     }
                 } else {
@@ -4413,12 +4567,13 @@ pub(super) fn execute_compiled_fields_hybrid_phase1<'a>(
 }
 
 #[inline(never)]
-#[expect(clippy::too_many_lines)]
+#[expect(clippy::too_many_lines, clippy::too_many_arguments)]
 pub(super) fn execute_compiled_fields_hybrid_owned_raw<'a>(
     ctx: &'a ExecCtx<'a>,
     object_type: &'a ObjectType,
     parent_map: OrderedMap<String, Value>,
     collected: &[CollectedField<'a>],
+    shared_keys: Option<&LazySharedKeys>,
     hints: &mut [usize],
     path: &mut ExecPath<'_, '_, 'a>,
     local: &LocalContext,
@@ -4439,6 +4594,7 @@ pub(super) fn execute_compiled_fields_hybrid_owned_raw<'a>(
             &parent_val,
             parent_ref,
             collected,
+            shared_keys,
             hints,
             path,
             local,
@@ -4477,6 +4633,7 @@ pub(super) fn execute_compiled_fields_hybrid_owned_raw<'a>(
             object_type,
             &parent_map,
             collected,
+            shared_keys,
             hints,
             path,
             local,
@@ -4771,6 +4928,7 @@ pub(super) fn execute_compiled_fields_hybrid_typed<'a>(
     object_type: &'a ObjectType,
     parent_arc: Arc<dyn TypedObject>,
     collected: &[CollectedField<'a>],
+    shared_keys: Option<&LazySharedKeys>,
     path: &mut ExecPath<'_, '_, 'a>,
     local: &LocalContext,
 ) -> StepResult<'a, Result<Value, NullBubble>> {
@@ -4779,6 +4937,7 @@ pub(super) fn execute_compiled_fields_hybrid_typed<'a>(
         object_type,
         parent_arc,
         collected,
+        shared_keys,
         path,
         local,
     ) {
@@ -4809,6 +4968,7 @@ pub(super) fn execute_compiled_fields_hybrid_typed_raw<'a>(
     object_type: &'a ObjectType,
     parent_arc: Arc<dyn TypedObject>,
     collected: &[CollectedField<'a>],
+    shared_keys: Option<&LazySharedKeys>,
     path: &mut ExecPath<'_, '_, 'a>,
     local: &LocalContext,
 ) -> HybridStep<'a> {
@@ -4833,7 +4993,7 @@ pub(super) fn execute_compiled_fields_hybrid_typed_raw<'a>(
         Some(obj) => TypedAccess::Unique(obj),
         None => TypedAccess::Shared(parent_arc.as_ref()),
     };
-    let mut entries = ObjectEntries::from_bubble_state(phase2.bubble(), collected.len());
+    let mut entries = ObjectBuilder::from_bubble_state(phase2.bubble(), collected, shared_keys);
     let mut pending = PendingObjectFields::None;
 
     for (idx, cf) in collected.iter().enumerate() {
@@ -4865,7 +5025,7 @@ pub(super) fn execute_compiled_fields_hybrid_typed_raw<'a>(
                 }
             }
         } else if cf.is_introspection {
-            if matches!(entries, ObjectEntries::Building(_)) {
+            if entries.is_building() {
                 entries.push_value(cf.response_name, Value::String(object_type.name.clone()));
             }
         } else if matches!(cf.leaf_kind, LeafKind::NotLeaf) {
@@ -5117,33 +5277,11 @@ pub(super) fn execute_field_step<'a>(
         }
     }
 
-    // Coerce arguments (0 allocations when `field_def.arguments` is empty).
-    let arguments = if field_def.arguments.is_empty() {
-        OrderedMap::new()
-    } else {
-        match coerce_argument_values(
-            ctx.schema,
-            &field_def.arguments,
-            &field_node.arguments,
-            ctx.variables,
-            ctx.source,
-        ) {
-            Ok(args) => args,
-            Err(mut err) => {
-                err.path = path.to_vec();
-                if err.locations.is_empty()
-                    && let Some(loc) = ctx.location(field_node.span)
-                {
-                    err.locations.push(loc);
-                }
-                ctx.push_error(*err);
-                return FieldStep::Ready(if field_def.ty.is_non_null() {
-                    FieldOutcome::NullBubble
-                } else {
-                    FieldOutcome::Value(Value::Null)
-                });
-            }
-        }
+    // Coerce arguments (0 allocations when `field_def.arguments` is empty or
+    // pre-coerced for a compiled list selection).
+    let arguments = match resolve_field_args(ctx, field_def, cf, path) {
+        Ok(args) => args,
+        Err(outcome) => return FieldStep::Ready(outcome),
     };
 
     let has_custom_resolver = cf.resolver.is_some();
@@ -5171,7 +5309,7 @@ pub(super) fn execute_field_step<'a>(
                 parent_value,
                 cf,
                 field_def,
-                arguments,
+                arguments: arguments.into_owned(),
                 path,
                 local,
             },
@@ -5210,7 +5348,7 @@ pub(super) fn execute_field_step<'a>(
             &parent_type.name,
             field_name,
             parent_value,
-            &arguments,
+            arguments.as_ref(),
         )
     {
         return match finish_resolved_value_step(
@@ -5238,7 +5376,7 @@ pub(super) fn execute_field_step<'a>(
             field_def,
             field_node,
             field_nodes: cf.nodes.as_slice(),
-            arguments: &arguments,
+            arguments: arguments.as_ref(),
             variables: ctx.variables,
             extensions: ctx.extensions,
             path: p_cow.as_ref(),
@@ -5299,7 +5437,7 @@ pub(super) fn execute_field_step<'a>(
                     path,
                     local,
                     resolver,
-                    arguments,
+                    arguments.into_owned(),
                     inst_states,
                 );
             }
@@ -5695,6 +5833,298 @@ mod shared_leaf_callback_tests {
         assert_eq!(events[1].0, "items.0.first");
         assert_eq!(events[1].1, "a");
     }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn precoerced_list_args_cover_variables_errors_nulls_and_bubbling() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        use crate::error::FieldError;
+        use crate::types::ScalarCoercer;
+
+        struct CountingPrefixScalar(Arc<AtomicUsize>);
+        impl ScalarCoercer for CountingPrefixScalar {
+            fn serialize(&self, value: &Value) -> Result<Value, FieldError> {
+                Ok(value.clone())
+            }
+            fn parse_value(&self, value: &Value) -> Result<Value, FieldError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                let Some(s) = value.as_str() else {
+                    return Err(FieldError::new("expected string"));
+                };
+                if s == "BAD" {
+                    return Err(FieldError::new("rejected BAD prefix"));
+                }
+                Ok(Value::String(s.to_owned()))
+            }
+            fn parse_literal(&self, literal: &artemis_parser::Value) -> Result<Value, FieldError> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                match &literal.kind {
+                    artemis_parser::ValueKind::String(s) if s.value.as_str() != "BAD" => {
+                        Ok(Value::String(s.value.as_str().to_owned()))
+                    }
+                    artemis_parser::ValueKind::String(_) => {
+                        Err(FieldError::new("rejected BAD prefix"))
+                    }
+                    _ => Err(FieldError::new("expected string literal")),
+                }
+            }
+        }
+
+        let coercions = Arc::new(AtomicUsize::new(0));
+        let schema = SchemaBuilder::new()
+            .add_sdl(
+                r"
+                scalar Prefix
+                type Query {
+                    items: [Item]
+                    strictItems: [Item!]!
+                }
+                type Item {
+                    id: Int!
+                    fmt(prefix: Prefix!): String
+                    fmtStrict(prefix: Prefix!): String!
+                }
+                ",
+            )
+            .scalar_coercer("Prefix", CountingPrefixScalar(Arc::clone(&coercions)))
+            .sync_resolver("Query", "items", |_| {
+                Ok(Value::List(vec![
+                    Value::object([("id", Value::Int(1))]),
+                    Value::Null,
+                    Value::object([("id", Value::Int(3))]),
+                    Value::object([("id", Value::Int(4))]),
+                ]))
+            })
+            .sync_resolver("Query", "strictItems", |_| {
+                Ok(Value::List(vec![
+                    Value::object([("id", Value::Int(1))]),
+                    Value::object([("id", Value::Int(2))]),
+                ]))
+            })
+            .sync_resolver("Item", "fmt", |ctx| {
+                let id = ctx
+                    .parent
+                    .as_object()
+                    .and_then(|o| o.get("id"))
+                    .and_then(Value::as_i64)
+                    .unwrap();
+                let prefix = ctx.arg_value("prefix").and_then(Value::as_str).unwrap();
+                Ok(Value::String(format!("{prefix}-{id}")))
+            })
+            .async_resolver("Item", "fmtStrict", |ctx| {
+                let id = ctx
+                    .parent
+                    .as_object()
+                    .and_then(|o| o.get("id"))
+                    .and_then(Value::as_i64)
+                    .unwrap();
+                let prefix = ctx
+                    .arg_value("prefix")
+                    .and_then(Value::as_str)
+                    .unwrap()
+                    .to_owned();
+                async move { Ok(Value::String(format!("{prefix}:{id}"))) }
+            })
+            .build()
+            .unwrap();
+
+        // 1. Literal argument coerced ONCE during execution across 3 non-null items
+        // (1 during validation + 1 pre-coercion = 2, vs 1 + 3 = 4 without pre-coercion).
+        coercions.store(0, Ordering::SeqCst);
+        let resp = execute(
+            &schema,
+            ExecutionRequest::new(r#"{ items { id fmt(prefix: "ok") } }"#),
+        )
+        .await;
+        assert!(resp.errors.is_empty(), "errors: {:?}", resp.errors);
+        assert_eq!(
+            resp.to_json_string(),
+            r#"{"data":{"items":[{"id":1,"fmt":"ok-1"},null,{"id":3,"fmt":"ok-3"},{"id":4,"fmt":"ok-4"}]}}"#
+        );
+        assert_eq!(
+            coercions.load(Ordering::SeqCst),
+            2,
+            "validation (1) + compiled list pre-coercion (1), not once per item"
+        );
+
+        // 1b. With validation skipped, execution coerces the literal exactly once for all 3 items.
+        coercions.store(0, Ordering::SeqCst);
+        let resp = execute(
+            &schema,
+            ExecutionRequest::new(r#"{ items { id fmt(prefix: "ok") } }"#).validate(false),
+        )
+        .await;
+        assert!(resp.errors.is_empty(), "errors: {:?}", resp.errors);
+        assert_eq!(coercions.load(Ordering::SeqCst), 1);
+
+        // 1c. Variable argument coerced once across all items.
+        coercions.store(0, Ordering::SeqCst);
+        let mut vars = OrderedMap::new();
+        vars.insert("p".to_owned(), Value::from("var"));
+        let resp = execute(
+            &schema,
+            ExecutionRequest::new("query($p: Prefix!) { items { id fmt(prefix: $p) } }")
+                .variables(vars),
+        )
+        .await;
+        assert!(resp.errors.is_empty(), "errors: {:?}", resp.errors);
+        assert_eq!(
+            resp.to_json_string(),
+            r#"{"data":{"items":[{"id":1,"fmt":"var-1"},null,{"id":3,"fmt":"var-3"},{"id":4,"fmt":"var-4"}]}}"#
+        );
+        assert_eq!(coercions.load(Ordering::SeqCst), 1);
+
+        // 2. Coercion error on nullable field stamps exact per-item paths and skips null items.
+        coercions.store(0, Ordering::SeqCst);
+        let resp = execute(
+            &schema,
+            ExecutionRequest::new(r#"{ items { id fmt(prefix: "BAD") } }"#).validate(false),
+        )
+        .await;
+        assert_eq!(
+            resp.to_json_string(),
+            r#"{"errors":[{"message":"Argument \"prefix\" has invalid value: rejected BAD prefix","locations":[{"line":1,"column":26}],"path":["items",0,"fmt"]},{"message":"Argument \"prefix\" has invalid value: rejected BAD prefix","locations":[{"line":1,"column":26}],"path":["items",2,"fmt"]},{"message":"Argument \"prefix\" has invalid value: rejected BAD prefix","locations":[{"line":1,"column":26}],"path":["items",3,"fmt"]}],"data":{"items":[{"id":1,"fmt":null},null,{"id":3,"fmt":null},{"id":4,"fmt":null}]}}"#
+        );
+        assert_eq!(coercions.load(Ordering::SeqCst), 1);
+
+        // 3. Coercion error on non-null field bubbles out of `[Item!]!` and stamps both item paths.
+        coercions.store(0, Ordering::SeqCst);
+        let resp = execute(
+            &schema,
+            ExecutionRequest::new(r#"{ strictItems { id fmtStrict(prefix: "BAD") } }"#)
+                .validate(false),
+        )
+        .await;
+        assert_eq!(
+            resp.data,
+            Some(Value::Null),
+            "non-null root list must bubble to data: null"
+        );
+        assert_eq!(resp.errors.len(), 2);
+        assert_eq!(
+            resp.errors[0].path,
+            vec![
+                PathSegment::Field("strictItems".into()),
+                PathSegment::Index(0),
+                PathSegment::Field("fmtStrict".into()),
+            ]
+        );
+        assert_eq!(
+            resp.errors[1].path,
+            vec![
+                PathSegment::Field("strictItems".into()),
+                PathSegment::Index(1),
+                PathSegment::Field("fmtStrict".into()),
+            ]
+        );
+        assert_eq!(coercions.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn keyed_values_typed_and_hybrid_lists_handle_bubbling_and_json() {
+        use crate::value::{ObjectField, TypedObject};
+
+        struct Row {
+            id: i64,
+            name: Option<String>,
+        }
+        impl TypedObject for Row {
+            fn type_name(&self) -> &'static str {
+                "Row"
+            }
+            fn field(&self, name: &str) -> Option<ObjectField<'_>> {
+                match name {
+                    "id" => Some(ObjectField::Int(self.id)),
+                    "name" => Some(match &self.name {
+                        Some(s) => ObjectField::Str(s),
+                        None => ObjectField::Null,
+                    }),
+                    _ => None,
+                }
+            }
+            fn to_value_object(&self) -> OrderedMap<String, Value> {
+                let mut m = OrderedMap::with_capacity(2);
+                m.insert("id".into(), Value::Int(self.id));
+                m.insert(
+                    "name".into(),
+                    self.name
+                        .as_ref()
+                        .map_or(Value::Null, |s| Value::String(s.clone())),
+                );
+                m
+            }
+            fn as_any(&self) -> &(dyn std::any::Any + Send + Sync) {
+                self
+            }
+            fn into_any_arc(self: Arc<Self>) -> Arc<dyn std::any::Any + Send + Sync> {
+                self
+            }
+        }
+
+        let schema = SchemaBuilder::new()
+            .add_sdl(
+                r"
+                type Query {
+                    rows: [Row]
+                    hybridRows: [Row]
+                }
+                type Row {
+                    id: Int!
+                    name: String!
+                    tag: String!
+                }
+                ",
+            )
+            .sync_resolver("Query", "rows", |_| {
+                Ok(Value::List(vec![
+                    Value::Typed(Arc::new(Row {
+                        id: 1,
+                        name: Some("alpha".into()),
+                    })),
+                    Value::Typed(Arc::new(Row { id: 2, name: None })),
+                    Value::Typed(Arc::new(Row {
+                        id: 3,
+                        name: Some("gamma".into()),
+                    })),
+                ]))
+            })
+            .sync_resolver("Query", "hybridRows", |_| {
+                Ok(Value::List(vec![
+                    Value::Typed(Arc::new(Row {
+                        id: 10,
+                        name: Some("ten".into()),
+                    })),
+                    Value::Typed(Arc::new(Row { id: 20, name: None })),
+                ]))
+            })
+            .async_resolver("Row", "tag", |ctx| {
+                let id = ctx.parent_downcast::<Row>().map_or(0, |r| r.id);
+                async move { Ok(Value::String(format!("t{id}"))) }
+            })
+            .build()
+            .unwrap();
+
+        // Pure-leaf typed list with non-null bubbling on item 1.
+        let resp = execute(&schema, ExecutionRequest::new("{ rows { id name } }")).await;
+        assert_eq!(resp.errors.len(), 1);
+        assert_eq!(
+            resp.data.as_ref().unwrap().to_json_string(),
+            r#"{"rows":[{"id":1,"name":"alpha"},null,{"id":3,"name":"gamma"}]}"#
+        );
+
+        // Hybrid async typed list with non-null bubbling on item 1.
+        let resp = execute(
+            &schema,
+            ExecutionRequest::new("{ hybridRows { id name tag } }"),
+        )
+        .await;
+        assert_eq!(resp.errors.len(), 1);
+        assert_eq!(
+            resp.data.as_ref().unwrap().to_json_string(),
+            r#"{"hybridRows":[{"id":10,"name":"ten","tag":"t10"},null]}"#
+        );
+    }
 }
 
 #[cfg(test)]
@@ -5704,7 +6134,7 @@ mod staging_state_tests {
     use super::{
         BubbleState, FieldStep, HybridCompactSlot, HybridCustomQueue, HybridExecAction,
         HybridExecEvent, HybridExecPhase, HybridQueueAction, HybridQueueEvent, HybridQueuePhase,
-        HybridStep, ObjectEntries, ObjectResult, PendingDetachedField, PendingFieldsAction,
+        HybridStep, ObjectBuilder, ObjectResult, PendingDetachedField, PendingFieldsAction,
         PendingFieldsEvent, PendingFieldsPhase, PendingFutures, PendingListDetached,
         PendingObjectFields, Phase1Errors, ResultSlot, fill_pending_slots, hybrid_exec_transition,
         hybrid_queue_transition, pending_fields_transition,
@@ -5883,20 +6313,20 @@ mod staging_state_tests {
     }
 
     /// Performance gate: keep hot staging enum sizes strictly bounded (zero
-    /// bloat on `ObjectResult`, `ObjectEntries`, `Phase1Errors`, `PendingFutures`,
+    /// bloat on `ObjectResult`, `ObjectBuilder`, `Phase1Errors`, `PendingFutures`,
     /// `HybridCompactSlot`, and detached staging containers).
     #[test]
     fn hot_staging_type_sizes_stay_bounded() {
         assert_eq!(size_of::<BubbleState>(), 1);
-        assert_eq!(
-            size_of::<ObjectResult>(),
-            size_of::<OrderedMap<String, Value>>(),
-            "ObjectResult must reuse OrderedMap niche with zero size overhead"
+        assert!(
+            size_of::<ObjectResult>() <= 48,
+            "ObjectResult ({}) must stay <= 48B (BuildingKeyed Arc<[String]> + Vec<Value> + tag)",
+            size_of::<ObjectResult>()
         );
-        assert_eq!(
-            size_of::<ObjectEntries>(),
-            size_of::<Vec<(String, Value)>>(),
-            "ObjectEntries must reuse Vec niche with zero size overhead"
+        assert!(
+            size_of::<ObjectBuilder>() <= 48,
+            "ObjectBuilder ({}) must stay <= 48B (Keyed Arc<[String]> + Vec<Value> + tag)",
+            size_of::<ObjectBuilder>()
         );
         assert_eq!(size_of::<ResultSlot>(), 16);
         assert_eq!(size_of::<Phase1Errors<'_>>(), 8);
@@ -5934,12 +6364,12 @@ mod staging_state_tests {
         );
     }
 
-    /// Hostile sequences on `ObjectResult`, `ObjectEntries`, and `fill_pending_slots`:
+    /// Hostile sequences on `ObjectResult`, `ObjectBuilder`, and `fill_pending_slots`:
     /// `Discarded` slots never index out of bounds, `Bubbled` is monotonic, and
     /// a `NullBubble` outcome during `fill_pending_slots` discards the object.
     #[test]
     fn object_result_and_fill_pending_slots_reject_hostile_combinations() {
-        let mut entries = ObjectEntries::with_capacity(2);
+        let mut entries = ObjectBuilder::with_capacity(2);
         let s0 = entries.reserve_slot("a");
         assert_eq!(s0, ResultSlot::Active(0));
         entries.bubble();
@@ -5960,6 +6390,39 @@ mod staging_state_tests {
             ),
             Err(NullBubble)
         ));
+
+        // Keyed ObjectBuilder: active slots fill cleanly, Discarded slots are ignored,
+        // and bubbling transitions monotonically to Bubbled.
+        let keys: std::sync::Arc<[String]> =
+            std::sync::Arc::from(["k0".to_owned(), "k1".to_owned()]);
+        let mut keyed = ObjectBuilder::Keyed {
+            keys: std::sync::Arc::clone(&keys),
+            values: Vec::with_capacity(2),
+        };
+        let ks0 = keyed.reserve_slot("k0");
+        assert_eq!(ks0, ResultSlot::Active(0));
+        keyed.push_value("k1", Value::Int(2));
+        let built_keyed = fill_pending_slots(
+            keyed.into_object_result(),
+            vec![ks0, ResultSlot::Discarded],
+            [
+                FieldOutcome::Value(Value::Int(1)),
+                FieldOutcome::Value(Value::Int(99)),
+            ],
+        );
+        let Ok(val) = built_keyed else {
+            panic!("expected Ok(Object) for keyed builder when no field bubbled");
+        };
+        assert_eq!(val.to_json_string(), r#"{"k0":1,"k1":2}"#);
+
+        let mut keyed_bubbled = ObjectBuilder::Keyed {
+            keys,
+            values: Vec::with_capacity(2),
+        };
+        let _ = keyed_bubbled.reserve_slot("k0");
+        keyed_bubbled.bubble();
+        assert_eq!(keyed_bubbled.reserve_slot("k1"), ResultSlot::Discarded);
+        assert!(keyed_bubbled.into_object_result().is_bubbled());
 
         // Hostile: Building object with a Discarded slot ignores the write cleanly.
         let mut obj = ObjectResult::with_capacity(1);

@@ -85,6 +85,16 @@ impl ChunkLayout {
             }
         }
     }
+
+    #[inline]
+    fn first_slot_of_chunk(self, chunk_idx: usize) -> u32 {
+        match self.0 {
+            None => 0,
+            Some(size) => u32::try_from(chunk_idx)
+                .expect("chunk index exceeds u32::MAX")
+                .saturating_mul(size.get()),
+        }
+    }
 }
 
 /// Shared resolution container for all keys queued in a single [`DataLoader`](crate::DataLoader)
@@ -651,10 +661,10 @@ fn poll_pending_slow<V, E>(
     let guard = batch.lock_and_mark_waiters();
 
     if batch.is_published(slot_idx) {
+        drop(guard);
         // `slot_idx` is published, so `Finish` is guaranteed a no-op by
         // `PUBLISHED_FINISH_IS_NOOP`.
         *waiter = Waiter::Unregistered;
-        drop(guard);
         return true;
     }
 
@@ -1002,13 +1012,49 @@ enum SingleBatchReady {
     ChunkedAborted,
 }
 
-fn scan_chunked_slots<V, E>(
+fn check_contiguous_chunks<V, E>(
     batch: &Batch<V, E>,
     chunked: &ChunkedOutcome<V, E>,
-    slots: impl Iterator<Item = u32>,
+    start_slot: u32,
+    len: u32,
+) -> Result<SingleBatchReady, u32> {
+    if len == 0 {
+        return Ok(SingleBatchReady::ChunkedResolved);
+    }
+    let last_slot = start_slot + (len - 1);
+    let (start_chunk, _) = batch.chunk_layout.split_index(start_slot);
+    let (end_chunk, _) = batch.chunk_layout.split_index(last_slot);
+    let mut first_pending = None;
+    for chunk_idx in start_chunk..=end_chunk {
+        match chunked.chunks[chunk_idx].get() {
+            Some(FastOutcome::Resolved(_)) => {}
+            Some(FastOutcome::Failed(_)) => return Ok(SingleBatchReady::ChunkedFailed(chunk_idx)),
+            Some(FastOutcome::Aborted) => return Ok(SingleBatchReady::ChunkedAborted),
+            None => {
+                if first_pending.is_none() {
+                    let wait_slot = if chunk_idx == start_chunk {
+                        start_slot
+                    } else {
+                        batch.chunk_layout.first_slot_of_chunk(chunk_idx)
+                    };
+                    first_pending = Some(wait_slot);
+                }
+            }
+        }
+    }
+    match first_pending {
+        Some(wait_slot) => Err(wait_slot),
+        None => Ok(SingleBatchReady::ChunkedResolved),
+    }
+}
+
+fn check_entries_chunks<K, V, E>(
+    batch: &Batch<V, E>,
+    chunked: &ChunkedOutcome<V, E>,
+    entries: &[(K, u32)],
 ) -> Result<SingleBatchReady, u32> {
     let mut first_pending = None;
-    for slot_idx in slots {
+    for &(_, slot_idx) in entries {
         let (chunk_idx, _) = batch.chunk_layout.split_index(slot_idx);
         match chunked.chunks[chunk_idx].get() {
             Some(FastOutcome::Resolved(_)) => {}
@@ -1027,6 +1073,60 @@ fn scan_chunked_slots<V, E>(
     }
 }
 
+fn check_slots_chunks<V, E>(
+    batch: &Batch<V, E>,
+    chunked: &ChunkedOutcome<V, E>,
+    slots: &[u32],
+) -> Result<SingleBatchReady, u32> {
+    let mut first_pending = None;
+    for &slot_idx in slots {
+        let (chunk_idx, _) = batch.chunk_layout.split_index(slot_idx);
+        match chunked.chunks[chunk_idx].get() {
+            Some(FastOutcome::Resolved(_)) => {}
+            Some(FastOutcome::Failed(_)) => return Ok(SingleBatchReady::ChunkedFailed(chunk_idx)),
+            Some(FastOutcome::Aborted) => return Ok(SingleBatchReady::ChunkedAborted),
+            None => {
+                if first_pending.is_none() {
+                    first_pending = Some(slot_idx);
+                }
+            }
+        }
+    }
+    match first_pending {
+        Some(wait_slot) => Err(wait_slot),
+        None => Ok(SingleBatchReady::ChunkedResolved),
+    }
+}
+
+fn check_ordered_entries_chunks<V, E>(
+    batch: &Batch<V, E>,
+    chunked: &ChunkedOutcome<V, E>,
+    entries: &[OrderedSlot<V>],
+) -> Result<SingleBatchReady, u32> {
+    let mut first_pending = None;
+    for entry in entries {
+        if let OrderedSlot::Slot(slot_idx) = *entry {
+            let (chunk_idx, _) = batch.chunk_layout.split_index(slot_idx);
+            match chunked.chunks[chunk_idx].get() {
+                Some(FastOutcome::Resolved(_)) => {}
+                Some(FastOutcome::Failed(_)) => {
+                    return Ok(SingleBatchReady::ChunkedFailed(chunk_idx));
+                }
+                Some(FastOutcome::Aborted) => return Ok(SingleBatchReady::ChunkedAborted),
+                None => {
+                    if first_pending.is_none() {
+                        first_pending = Some(slot_idx);
+                    }
+                }
+            }
+        }
+    }
+    match first_pending {
+        Some(wait_slot) => Err(wait_slot),
+        None => Ok(SingleBatchReady::ChunkedResolved),
+    }
+}
+
 /// Slow-path readiness check and waiter parking for any single-batch multi-key
 /// future (`LoadManyFuture` or `LoadManyOrderedFuture`).
 ///
@@ -1034,17 +1134,15 @@ fn scan_chunked_slots<V, E>(
 /// returning `Poll::Ready`, and leaves `waiter` intact if `Waker::clone`
 /// panics inside `waiter.park`.
 #[cold]
-fn poll_single_batch_slow<V, E, I>(
+fn poll_single_batch_slow<V, E>(
     batch: &Batch<V, E>,
     waiter: &mut SlotWaiter,
     cx: &mut Context<'_>,
-    mut slots: impl FnMut() -> I,
-) -> Poll<SingleBatchReady>
-where
-    I: Iterator<Item = u32>,
-{
+    mut check_chunks: impl FnMut(&ChunkedOutcome<V, E>) -> Result<SingleBatchReady, u32>,
+    first_slot: impl FnOnce() -> Option<u32>,
+) -> Poll<SingleBatchReady> {
     if let Some(chunked) = batch.chunked.get()
-        && let Ok(ready) = scan_chunked_slots(batch, chunked, slots())
+        && let Ok(ready) = check_chunks(chunked)
     {
         return Poll::Ready(ready);
     }
@@ -1057,7 +1155,7 @@ where
     }
 
     let wait_slot = if let Some(chunked) = batch.chunked.get() {
-        match scan_chunked_slots(batch, chunked, slots()) {
+        match check_chunks(chunked) {
             Ok(ready) => {
                 drop(guard);
                 return Poll::Ready(ready);
@@ -1065,9 +1163,7 @@ where
             Err(slot) => slot,
         }
     } else {
-        slots()
-            .next()
-            .expect("single-batch pending future must contain at least one pending slot")
+        first_slot().expect("single-batch pending future must contain at least one pending slot")
     };
 
     waiter.park(batch, guard, wait_slot, cx.waker());
@@ -1083,19 +1179,59 @@ fn read_chunked_error<V, E: Clone>(batch: &Batch<V, E>, chunk_idx: usize) -> E {
     err.clone()
 }
 
-/// Read one slot of a batch whose requested chunks were all classified
-/// [`SingleBatchReady::ChunkedResolved`].
-///
-/// Chunk outcomes are write-once, so any other outcome here is a bug; trap
-/// instead of silently omitting the key or shortening an ordered result.
-#[inline]
-fn read_chunked_resolved<V, E>(batch: &Batch<V, E>, slot_idx: u32) -> Option<&V> {
-    let chunked = batch.chunked.get().expect("chunked outcome initialized");
-    let (chunk_idx, in_chunk) = batch.chunk_layout.split_index(slot_idx);
-    let Some(FastOutcome::Resolved(values)) = chunked.chunks[chunk_idx].get() else {
-        unreachable!("ChunkedResolved chunk must hold FastOutcome::Resolved");
-    };
-    values[in_chunk as usize].as_ref()
+fn collect_many_contiguous_chunked<K, V, E>(
+    chunk_layout: ChunkLayout,
+    chunked: &ChunkedOutcome<V, E>,
+    start_slot: u32,
+    keys: Vec<K>,
+) -> HashMap<K, V>
+where
+    K: Eq + Hash,
+    V: Clone,
+{
+    let mut results = HashMap::with_capacity(keys.len());
+    let mut key_iter = keys.into_iter();
+    let (mut chunk_idx, mut in_chunk) = chunk_layout.split_index(start_slot);
+    while key_iter.len() > 0 {
+        let Some(FastOutcome::Resolved(vals)) = chunked.chunks[chunk_idx].get() else {
+            unreachable!("ChunkedResolved chunk must hold FastOutcome::Resolved");
+        };
+        let start = in_chunk as usize;
+        let take = key_iter.len().min(vals.len() - start);
+        for (key, maybe_val) in (&mut key_iter).take(take).zip(&vals[start..start + take]) {
+            if let Some(val) = maybe_val {
+                results.insert(key, val.clone());
+            }
+        }
+        chunk_idx += 1;
+        in_chunk = 0;
+    }
+    results
+}
+
+fn collect_many_indexed_chunked<K, V, E>(
+    chunk_layout: ChunkLayout,
+    chunked: &ChunkedOutcome<V, E>,
+    entries: Vec<(K, u32)>,
+    mut results: HashMap<K, V>,
+) -> HashMap<K, V>
+where
+    K: Eq + Hash,
+    V: Clone,
+{
+    if results.capacity() == 0 && !entries.is_empty() {
+        results.reserve(entries.len());
+    }
+    for (key, slot_idx) in entries {
+        let (chunk_idx, in_chunk) = chunk_layout.split_index(slot_idx);
+        let Some(FastOutcome::Resolved(vals)) = chunked.chunks[chunk_idx].get() else {
+            unreachable!("ChunkedResolved chunk must hold FastOutcome::Resolved");
+        };
+        if let Some(val) = &vals[in_chunk as usize] {
+            results.insert(key, val.clone());
+        }
+    }
+    results
 }
 
 #[inline]
@@ -1139,14 +1275,16 @@ where
             }
         }
         SingleBatchReady::ChunkedResolved => {
-            let mut results = HashMap::with_capacity(keys.len());
-            for (offset, key) in keys.into_iter().enumerate() {
-                let slot_idx = start_slot + u32::try_from(offset).expect("batch exceeds u32::MAX");
-                if let Some(val) = read_chunked_resolved(batch, slot_idx) {
-                    results.insert(key, val.clone());
-                }
+            if keys.is_empty() {
+                return Poll::Ready(Ok(HashMap::new()));
             }
-            Poll::Ready(Ok(results))
+            let chunked = batch.chunked.get().expect("chunked outcome initialized");
+            Poll::Ready(Ok(collect_many_contiguous_chunked(
+                batch.chunk_layout,
+                chunked,
+                start_slot,
+                keys,
+            )))
         }
         SingleBatchReady::ChunkedFailed(chunk_idx) => {
             drop(keys);
@@ -1202,15 +1340,16 @@ where
             }
         }
         SingleBatchReady::ChunkedResolved => {
-            if results.capacity() == 0 && !entries.is_empty() {
-                results.reserve(entries.len());
+            if entries.is_empty() {
+                return Poll::Ready(Ok(results));
             }
-            for (key, slot_idx) in entries {
-                if let Some(val) = read_chunked_resolved(batch, slot_idx) {
-                    results.insert(key, val.clone());
-                }
-            }
-            Poll::Ready(Ok(results))
+            let chunked = batch.chunked.get().expect("chunked outcome initialized");
+            Poll::Ready(Ok(collect_many_indexed_chunked(
+                batch.chunk_layout,
+                chunked,
+                entries,
+                results,
+            )))
         }
         SingleBatchReady::ChunkedFailed(chunk_idx) => {
             drop(entries);
@@ -1299,12 +1438,14 @@ where
                     SingleBatchReady::Fast
                 } else {
                     let start = *start_slot;
-                    let len = keys.len();
-                    match poll_single_batch_slow(batch, waiter, cx, || {
-                        (0..len).map(move |offset| {
-                            start + u32::try_from(offset).expect("batch exceeds u32::MAX")
-                        })
-                    }) {
+                    let len = u32::try_from(keys.len()).expect("batch exceeds u32::MAX");
+                    match poll_single_batch_slow(
+                        batch,
+                        waiter,
+                        cx,
+                        |chunked| check_contiguous_chunks(batch, chunked, start, len),
+                        || (len > 0).then_some(start),
+                    ) {
                         Poll::Ready(ready) => ready,
                         Poll::Pending => return Poll::Pending,
                     }
@@ -1332,9 +1473,13 @@ where
                 let ready = if batch.fast_outcome.get().is_some() {
                     SingleBatchReady::Fast
                 } else {
-                    match poll_single_batch_slow(batch, waiter, cx, || {
-                        entries.iter().map(|&(_, slot_idx)| slot_idx)
-                    }) {
+                    match poll_single_batch_slow(
+                        batch,
+                        waiter,
+                        cx,
+                        |chunked| check_entries_chunks(batch, chunked, entries),
+                        || entries.first().map(|&(_, slot_idx)| slot_idx),
+                    ) {
                         Poll::Ready(ready) => ready,
                         Poll::Pending => return Poll::Pending,
                     }
@@ -1460,6 +1605,65 @@ impl<V, E> Drop for LoadManyOrderedFuture<V, E> {
 
 impl<V, E> Unpin for LoadManyOrderedFuture<V, E> {}
 
+fn collect_ordered_contiguous_chunked<V: Clone, E>(
+    chunk_layout: ChunkLayout,
+    chunked: &ChunkedOutcome<V, E>,
+    start_slot: u32,
+    len: u32,
+) -> Vec<Option<V>> {
+    let mut remaining = len as usize;
+    let mut out = Vec::with_capacity(remaining);
+    let (mut chunk_idx, mut in_chunk) = chunk_layout.split_index(start_slot);
+    while remaining > 0 {
+        let Some(FastOutcome::Resolved(vals)) = chunked.chunks[chunk_idx].get() else {
+            unreachable!("ChunkedResolved chunk must hold FastOutcome::Resolved");
+        };
+        let start = in_chunk as usize;
+        let take = remaining.min(vals.len() - start);
+        out.extend_from_slice(&vals[start..start + take]);
+        remaining -= take;
+        chunk_idx += 1;
+        in_chunk = 0;
+    }
+    out
+}
+
+fn collect_ordered_slots_chunked<V: Clone, E>(
+    chunk_layout: ChunkLayout,
+    chunked: &ChunkedOutcome<V, E>,
+    slots: &[u32],
+) -> Vec<Option<V>> {
+    let mut out = Vec::with_capacity(slots.len());
+    for &slot_idx in slots {
+        let (chunk_idx, in_chunk) = chunk_layout.split_index(slot_idx);
+        let Some(FastOutcome::Resolved(vals)) = chunked.chunks[chunk_idx].get() else {
+            unreachable!("ChunkedResolved chunk must hold FastOutcome::Resolved");
+        };
+        out.push(vals[in_chunk as usize].clone());
+    }
+    out
+}
+
+fn collect_ordered_indexed_chunked<V: Clone, E>(
+    chunk_layout: ChunkLayout,
+    chunked: &ChunkedOutcome<V, E>,
+    entries: Vec<OrderedSlot<V>>,
+) -> Vec<Option<V>> {
+    entries
+        .into_iter()
+        .map(|entry| match entry {
+            OrderedSlot::Ready(v) => v,
+            OrderedSlot::Slot(slot_idx) => {
+                let (chunk_idx, in_chunk) = chunk_layout.split_index(slot_idx);
+                let Some(FastOutcome::Resolved(vals)) = chunked.chunks[chunk_idx].get() else {
+                    unreachable!("ChunkedResolved chunk must hold FastOutcome::Resolved");
+                };
+                vals[in_chunk as usize].clone()
+            }
+        })
+        .collect()
+}
+
 #[inline]
 fn settle_ordered_contiguous<V: Clone, E: Clone>(
     batch: &Batch<V, E>,
@@ -1483,11 +1687,16 @@ fn settle_ordered_contiguous<V: Clone, E: Clone>(
             }
         }
         SingleBatchReady::ChunkedResolved => {
-            let mut out = Vec::with_capacity(len as usize);
-            for offset in 0..len {
-                out.push(read_chunked_resolved(batch, start_slot + offset).cloned());
+            if len == 0 {
+                return Poll::Ready(Ok(Vec::new()));
             }
-            Poll::Ready(Ok(out))
+            let chunked = batch.chunked.get().expect("chunked outcome initialized");
+            Poll::Ready(Ok(collect_ordered_contiguous_chunked(
+                batch.chunk_layout,
+                chunked,
+                start_slot,
+                len,
+            )))
         }
         SingleBatchReady::ChunkedFailed(chunk_idx) => {
             Poll::Ready(Err(read_chunked_error(batch, chunk_idx)))
@@ -1524,11 +1733,15 @@ fn settle_ordered_slots<V: Clone, E: Clone>(
             }
         }
         SingleBatchReady::ChunkedResolved => {
-            let mut out = Vec::with_capacity(slots.len());
-            for slot_idx in slots {
-                out.push(read_chunked_resolved(batch, slot_idx).cloned());
+            if slots.is_empty() {
+                return Poll::Ready(Ok(Vec::new()));
             }
-            Poll::Ready(Ok(out))
+            let chunked = batch.chunked.get().expect("chunked outcome initialized");
+            Poll::Ready(Ok(collect_ordered_slots_chunked(
+                batch.chunk_layout,
+                chunked,
+                &slots,
+            )))
         }
         SingleBatchReady::ChunkedFailed(chunk_idx) => {
             drop(slots);
@@ -1575,14 +1788,12 @@ fn settle_ordered_indexed<V: Clone, E: Clone>(
             }
         }
         SingleBatchReady::ChunkedResolved => {
-            let out = entries
-                .into_iter()
-                .map(|entry| match entry {
-                    OrderedSlot::Ready(v) => v,
-                    OrderedSlot::Slot(slot_idx) => read_chunked_resolved(batch, slot_idx).cloned(),
-                })
-                .collect();
-            Poll::Ready(Ok(out))
+            let chunked = batch.chunked.get().expect("chunked outcome initialized");
+            Poll::Ready(Ok(collect_ordered_indexed_chunked(
+                batch.chunk_layout,
+                chunked,
+                entries,
+            )))
         }
         SingleBatchReady::ChunkedFailed(chunk_idx) => {
             drop(entries);
@@ -1626,9 +1837,13 @@ where
                 } else {
                     let start = *start_slot;
                     let count = *len;
-                    match poll_single_batch_slow(batch, waiter, cx, || {
-                        (0..count).map(move |offset| start + offset)
-                    }) {
+                    match poll_single_batch_slow(
+                        batch,
+                        waiter,
+                        cx,
+                        |chunked| check_contiguous_chunks(batch, chunked, start, count),
+                        || (count > 0).then_some(start),
+                    ) {
                         Poll::Ready(ready) => ready,
                         Poll::Pending => return Poll::Pending,
                     }
@@ -1655,7 +1870,13 @@ where
                 let ready = if batch.fast_outcome.get().is_some() {
                     SingleBatchReady::Fast
                 } else {
-                    match poll_single_batch_slow(batch, waiter, cx, || slots.iter().copied()) {
+                    match poll_single_batch_slow(
+                        batch,
+                        waiter,
+                        cx,
+                        |chunked| check_slots_chunks(batch, chunked, slots),
+                        || slots.first().copied(),
+                    ) {
                         Poll::Ready(ready) => ready,
                         Poll::Pending => return Poll::Pending,
                     }
@@ -1681,12 +1902,18 @@ where
                 let ready = if batch.fast_outcome.get().is_some() {
                     SingleBatchReady::Fast
                 } else {
-                    match poll_single_batch_slow(batch, waiter, cx, || {
-                        entries.iter().filter_map(|entry| match entry {
-                            OrderedSlot::Slot(idx) => Some(*idx),
-                            OrderedSlot::Ready(_) => None,
-                        })
-                    }) {
+                    match poll_single_batch_slow(
+                        batch,
+                        waiter,
+                        cx,
+                        |chunked| check_ordered_entries_chunks(batch, chunked, entries),
+                        || {
+                            entries.iter().find_map(|entry| match entry {
+                                OrderedSlot::Slot(idx) => Some(*idx),
+                                OrderedSlot::Ready(_) => None,
+                            })
+                        },
+                    ) {
                         Poll::Ready(ready) => ready,
                         Poll::Pending => return Poll::Pending,
                     }

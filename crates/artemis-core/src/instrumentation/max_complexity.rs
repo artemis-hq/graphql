@@ -250,7 +250,7 @@ impl ComplexityEval<'_> {
         let frags = crate::depth::FragTable::from_document(document);
         let parent = schema
             .root_type(operation.operation_type)
-            .map(|o| o.name.as_str());
+            .and_then(|o| schema.type_def(&o.name));
         if frags.is_empty() {
             return self.collect_cost_plain(schema, parent, &operation.selection_set);
         }
@@ -271,7 +271,9 @@ impl ComplexityEval<'_> {
             let mut max_seen = 0usize;
             for def in &document.definitions {
                 if let ast::Definition::Operation(op) = def {
-                    let parent = schema.root_type(op.operation_type).map(|o| o.name.as_str());
+                    let parent = schema
+                        .root_type(op.operation_type)
+                        .and_then(|o| schema.type_def(&o.name));
                     let op_cost = self.collect_cost_plain(schema, parent, &op.selection_set);
                     max_seen = max_seen.max(op_cost);
                 }
@@ -284,7 +286,9 @@ impl ComplexityEval<'_> {
         let mut had_cycle = false;
         for def in &document.definitions {
             if let ast::Definition::Operation(op) = def {
-                let parent = schema.root_type(op.operation_type).map(|o| o.name.as_str());
+                let parent = schema
+                    .root_type(op.operation_type)
+                    .and_then(|o| schema.type_def(&o.name));
                 if let Some(op_cost) =
                     self.measure_cost_dag(schema, parent, &op.selection_set, &frags, &mut memo)
                 {
@@ -321,7 +325,7 @@ impl ComplexityEval<'_> {
                 let mut edges = Vec::new();
                 let own_cost = self.collect_cost(
                     schema,
-                    Some(frag.type_condition.as_str()),
+                    schema.type_def(frag.type_condition.as_str()),
                     &frag.selection_set,
                     &frag_index.by_name,
                     1,
@@ -336,7 +340,9 @@ impl ComplexityEval<'_> {
         let mut max_seen = 0usize;
         let mut edges = Vec::new();
         for op in operations {
-            let parent = schema.root_type(op.operation_type).map(|o| o.name.as_str());
+            let parent = schema
+                .root_type(op.operation_type)
+                .and_then(|o| schema.type_def(&o.name));
             edges.clear();
             let own_cost = self.collect_cost(
                 schema,
@@ -392,22 +398,26 @@ impl ComplexityEval<'_> {
             .unwrap_or(fallback)
     }
 
+    #[inline]
     fn field_cost_step<'a>(
         &self,
         schema: &'a Schema,
-        cur_parent: Option<&'a str>,
+        cur_parent: Option<&'a TypeDef>,
         field: &ast::Field,
         cur_mult: usize,
-    ) -> (usize, Option<&'a str>, usize) {
-        let fdef = cur_parent.and_then(|p| schema.field_def(p, field.name.as_str()));
+    ) -> (usize, Option<&'a TypeDef>, usize) {
+        let has_sub = field.selection_set.is_some();
+        let fdef = cur_parent.and_then(|p| schema.get_type_field_def(p, field.name.as_str()));
         let is_list = fdef
             .as_ref()
             .is_some_and(|fd| fd.ty.nullable_type().is_list());
-        let child_parent = fdef
-            .as_ref()
-            .and_then(|fd| schema.type_def(fd.ty.type_name()))
-            .filter(|t| t.is_composite_type())
-            .map(TypeDef::name);
+        let child_parent = if has_sub {
+            fdef.as_ref()
+                .and_then(|fd| schema.type_def(fd.ty.type_name()))
+                .filter(|t| t.is_composite_type())
+        } else {
+            None
+        };
 
         let field_multiplier = if is_list {
             match extract_limit_arg(field) {
@@ -427,12 +437,12 @@ impl ComplexityEval<'_> {
     fn collect_cost_plain<'a>(
         &self,
         schema: &'a Schema,
-        parent_type: Option<&'a str>,
+        parent_type: Option<&'a TypeDef>,
         ss: &'a ast::SelectionSet,
     ) -> usize {
         let mut total = 0usize;
         let mut stack = crate::depth::InlineStack::<
-            (Option<&'a str>, &'a ast::SelectionSet, usize),
+            (Option<&'a TypeDef>, &'a ast::SelectionSet, usize),
             32,
         >::new((None, ss, 0));
         stack.push((parent_type, ss, 1));
@@ -459,7 +469,7 @@ impl ComplexityEval<'_> {
                         let next_parent = inline
                             .type_condition
                             .as_ref()
-                            .map_or(cur_parent, |tc| Some(tc.as_str()));
+                            .map_or(cur_parent, |tc| schema.type_def(tc.as_str()));
                         stack.push((next_parent, &inline.selection_set, cur_mult));
                     }
                     ast::Selection::FragmentSpread(_) => {}
@@ -473,7 +483,7 @@ impl ComplexityEval<'_> {
     fn measure_cost_dag<'a>(
         &self,
         schema: &'a Schema,
-        parent_type: Option<&'a str>,
+        parent_type: Option<&'a TypeDef>,
         ss: &'a ast::SelectionSet,
         frags: &crate::depth::FragTable<'a>,
         memo: &mut crate::depth::FragMemo,
@@ -481,7 +491,7 @@ impl ComplexityEval<'_> {
         #[derive(Clone, Copy)]
         enum CostWork<'a> {
             Sels {
-                parent_type: Option<&'a str>,
+                parent_type: Option<&'a TypeDef>,
                 sels: &'a [ast::Selection],
                 mult: usize,
             },
@@ -549,7 +559,7 @@ impl ComplexityEval<'_> {
                                 let next_parent = inline
                                     .type_condition
                                     .as_ref()
-                                    .map_or(cur_parent, |tc| Some(tc.as_str()));
+                                    .map_or(cur_parent, |tc| schema.type_def(tc.as_str()));
                                 stack.push(CostWork::Sels {
                                     parent_type: next_parent,
                                     sels: &inline.selection_set.selections,
@@ -588,7 +598,7 @@ impl ComplexityEval<'_> {
                                     });
                                     cur_total = 0;
                                     stack.push(CostWork::Sels {
-                                        parent_type: Some(frag.type_condition.as_str()),
+                                        parent_type: schema.type_def(frag.type_condition.as_str()),
                                         sels: &frag.selection_set.selections,
                                         mult: 1,
                                     });
@@ -607,7 +617,7 @@ impl ComplexityEval<'_> {
     fn collect_cost<'a>(
         &self,
         schema: &'a Schema,
-        parent_type: Option<&'a str>,
+        parent_type: Option<&'a TypeDef>,
         ss: &'a ast::SelectionSet,
         frag_ids: &HashMap<&str, usize>,
         enclosing_multiplier: usize,
@@ -615,7 +625,7 @@ impl ComplexityEval<'_> {
     ) -> usize {
         let mut total = 0usize;
         let mut stack = crate::depth::InlineStack::<
-            (Option<&'a str>, &'a ast::SelectionSet, usize),
+            (Option<&'a TypeDef>, &'a ast::SelectionSet, usize),
             32,
         >::new((None, ss, 0));
         stack.push((parent_type, ss, enclosing_multiplier));
@@ -642,7 +652,7 @@ impl ComplexityEval<'_> {
                         let next_parent = inline
                             .type_condition
                             .as_ref()
-                            .map_or(cur_parent, |tc| Some(tc.as_str()));
+                            .map_or(cur_parent, |tc| schema.type_def(tc.as_str()));
                         stack.push((next_parent, &inline.selection_set, cur_mult));
                     }
                     ast::Selection::FragmentSpread(spread) => {
