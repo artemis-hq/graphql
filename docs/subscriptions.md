@@ -1,5 +1,18 @@
 # Subscriptions
 
+You need `artemis-server` for subscription resolvers, `artemis-axum` with
+`ws` for WebSocket transport (`sse` is enabled by default), and
+`artemis-test` with `ws` (or `http`) for transport tests:
+
+```toml
+[dependencies]
+artemis-server = "0.2.0"
+artemis-axum = { version = "0.2.0", features = ["ws"] }
+
+[dev-dependencies]
+artemis-test = { version = "0.2.0", features = ["ws"] }
+```
+
 A subscription field has a **subscribe** step that returns a stream of
 source events. It can optionally have a per-event step that maps each
 event to the field's value. Each event is then executed like a query over
@@ -120,7 +133,7 @@ let server = Server::builder()
     .unwrap();
 let http = HttpTester::new(GraphQL::new(server).sse_keep_alive(None));
 
-tokio::runtime::Runtime::new().unwrap().block_on(async {
+artemis_test::block_on(async {
     let r = http
         .post("subscription { count(to: 2) }")
         .accept("text/event-stream")
@@ -135,3 +148,11 @@ tokio::runtime::Runtime::new().unwrap().block_on(async {
 
 The single-connection SSE mode (reservations) is not implemented. See
 [known limitations](known-limitations.md).
+
+## Graceful shutdown
+
+An open SSE stream keeps `axum::serve(...).with_graceful_shutdown(...)`
+waiting indefinitely, and `axum::serve` does not wait for WebSockets at all.
+Share an `artemis_axum::Shutdown` with `GraphQL::shutdown` and
+`GraphQLWs::shutdown`; see
+[HTTP and context](http-and-context.md#graceful-shutdown).

@@ -55,8 +55,7 @@ let apq_ext = || {
     exts
 };
 
-let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-rt.block_on(async {
+artemis_test::block_on(async {
     // 1. Hash-only miss -> PersistedQueryNotFound.
     let miss = server.execute(Request::new("").extensions(apq_ext())).await;
     assert_eq!(
@@ -139,8 +138,7 @@ let server = Server::builder()
     .build()
     .unwrap();
 
-let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
-rt.block_on(async {
+artemis_test::block_on(async {
     // Arbitrary document is rejected before lexing/parsing.
     let refused = server.execute(Request::new("{ secret }")).await;
     assert_eq!(

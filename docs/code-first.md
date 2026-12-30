@@ -11,6 +11,14 @@ feature of `artemis-server` — federation, dataloaders, subscriptions,
 Because both paradigms target `ServerBuilder`, you can also mix them in one
 **hybrid** subgraph.
 
+## You need
+
+```toml
+[dependencies]
+artemis-code-first = "0.2.0"
+artemis-server = "0.2.0"
+```
+
 ## Defining types and resolvers
 
 ```rust
@@ -78,11 +86,11 @@ Tester::new(server)
     .assert_data(r#"{"books":[{"id":"1","title":"Dune","byline":"Dune by Frank Herbert"}]}"#);
 ```
 
-- **`SimpleObject`, `InputObject`, `Enum`, and `Scalar`** are the single
-  unified derives exported by `artemis-schema-first` and re-exported here.
-  Each emits both `artemis-server` value conversions and
+- **`SimpleObject`, `InputObject`, `Enum`, `Scalar`, `Union`, and `Interface`**
+  are the six unified derives exported by `artemis-schema-first` and
+  re-exported here. Each emits both `artemis-server` value conversions and
   `artemis_server::schema` metadata (`GraphQLType`, `OutputType`, `InputType`),
-  so a domain struct derived once in a schema-first or shared models crate can
+  so a domain type derived once in a schema-first or shared models crate can
   be registered directly in a `Schema` with no wrapper types or `From`
   conversions.
   - **`SimpleObject`** derives `TypedObject`, `IntoValue`, `AsFieldValue`,
@@ -96,18 +104,18 @@ Tester::new(server)
   - **`Scalar`** registers its coercer automatically when any field or argument
     uses it in a `Schema`, and also generates `register_scalar` for
     schema-first `ServerBuilder::register`.
+  - **`Union` and `Interface`** derive GraphQL abstract types from enums of
+    single-field tuple variants.
 - **`#[object]`** turns an inherent `impl` block into a GraphQL object type
   (`Query`, `Mutation`, or any object). Parameter attributes (`#[arg]`,
-  `#[field]`, `#[data]`, `#[local]`, `#[loader]`, `#[parent]`) and
-  `#[entity]` / `#[entity_key]` syntax match `artemis-schema-first`'s
+  `#[field]`, `#[data]`, `#[extract]`, `#[local]`, `#[loader]`, `#[parent]`)
+  and `#[entity]` / `#[entity_key]` syntax match `artemis-schema-first`'s
   `#[resolvers]`. Use `#[object(subscription)]` for a `Subscription` root,
   `#[graphql(stream)]` for `@stream` list streams, `#[graphql(skip)]` for helper
   methods, and `#[graphql(default = ...)]` for default argument values. Return
   `WithLocal<T>` (or `Option<WithLocal<T>>` / `Vec<WithLocal<T>>`) to pass
   subtree-scoped `LocalContext` down to descendant resolvers and read it with
   `#[local]` without affecting the generated SDL.
-- **`Union` and `Interface`** derive GraphQL abstract types from enums of
-  single-field tuple variants.
 - **Built-in scalars**: `artemis_code_first::Id` re-exports
   `artemis_server::Id` (emitting GraphQL `ID`, while `String` emits `String`),
   and `i32`, `i64`, `u32`, `u64`, and `usize` all map to GraphQL `Int`. See

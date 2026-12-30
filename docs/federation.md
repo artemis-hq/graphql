@@ -1,11 +1,38 @@
 # Federation
 
-A server whose SDL links the federation spec (or uses `@key`) is built as
-an Apollo Federation 2 subgraph by `artemis-federation`. The builder adds
-the federation directive definitions, `_Any`, `_Service`, `_Entity`,
-`Query._service` and `Query._entities`, and checks `@key`, `@requires` and
-`@provides` field sets against the schema. Composition and query planning
-belong to the router and are out of scope.
+A server whose SDL links the federation spec (`extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", ...)`)
+is built as an Apollo Federation 2 subgraph by `artemis-federation`. A schema
+without a federation `@link` (for example one that only uses `@key` or
+`@extends`) is treated as a Federation v1 subgraph, where v2-only directives
+such as `@shareable` are rejected as unknown.
+Supported Federation 2 versions are `v2.0` through `v2.11`
+(`artemis_server::schema::FederationVersion::V2_0`..`V2_11`, default `V2_3`).
+
+The builder adds the federation directive definitions, `_Any`, `_Service`,
+`_Entity`, `Query._service` and `Query._entities`, and checks `@key`,
+`@requires` and `@provides` field sets against the schema. Composition and
+query planning belong to the router and are out of scope.
+
+When a subgraph is assembled from multiple SDL documents with separate
+federation `@link` directives, `artemis_federation::merge_federation_links` /
+`merge_federation_links_in_documents` merge them (selecting the highest
+compatible `v2.x` version and checking namespace and alias compatibility), and
+`artemis_federation::auto_import_federation_directives` also appends missing
+`import: [...]` entries for applied Federation 2 directives.
+`ServerBuilder::default_sdl` merges federation `@link` directives
+automatically.
+
+## You need
+
+```toml
+[dependencies]
+artemis-server = "0.2.0"
+artemis-schema-first = "0.2.0"   # for #[derive(SimpleObject)]
+artemis-dataloader = "0.2.0"     # for entity_loader
+
+[dev-dependencies]
+artemis-test = "0.2.0"
+```
 
 ## Entities
 
@@ -15,6 +42,7 @@ representation the router sends: `__typename`, the key fields, and any
 fields named by `@requires`.
 
 ```rust
+use artemis_schema_first::SimpleObject;
 use artemis_server::{Server, Value};
 use artemis_test::{EntityRepresentation, Tester};
 
@@ -29,17 +57,24 @@ const SDL: &str = r#"
     }
 "#;
 
+#[derive(SimpleObject)]
+struct Product {
+    upc: String,
+    shipping_estimate: i64,
+}
+
 let server = Server::builder()
     .sdl(SDL)
-    .query("topProduct", |_| Ok(Value::Null))
+    .query("topProduct", |_| Ok(None::<Product>))
     .entity("Product", |_ctx, rep| {
         // `@requires(fields: "weight")`: the router sends `weight` in the
         // representation.
+        let upc = rep.get("upc").and_then(Value::as_str).unwrap_or_default().to_owned();
         let weight = rep.get("weight").and_then(Value::as_i64).unwrap_or(0);
-        Ok(Value::object([
-            ("upc", rep.get("upc").cloned().unwrap_or(Value::Null)),
-            ("shippingEstimate", Value::from(weight / 2)),
-        ]))
+        Ok(Product {
+            upc,
+            shipping_estimate: weight / 2,
+        })
     })
     .build()
     .unwrap();
@@ -59,16 +94,17 @@ tester
 artemis_test::block_on(tester.assert_subgraph_sdl(&[SDL]));
 ```
 
-There are four ways to register an entity resolver. Representations are
-routed by `__typename` and batched per type:
+Representations are routed by `__typename` and batched per type:
 
 | Builder call | Schema-first macro | Called |
 |---|---|---|
-| `entity` / `entity_async_fn` | `#[entity(Type)]` on a function | once per representation (sync/async closure, or named `async fn(&EntityCtx<'_>, Representation)`) |
+| `entity` / `entity_async_fn` / `entity_impl` | `#[entity(Type)]` on a function | once per representation (sync/async closure, named `async fn(&EntityCtx<'_>, Representation)`, or `AsyncEntityResolver` / `EntityResolver`) |
 | `entity_batch` / `entity_batch_async_fn` | `#[entity(Type, batch)]` on a function | once per type per request, with every representation |
 | `entity_loader::<L>(type, "key")` | `#[entity(Type, key = "sku", loader = L)]` on `#[resolvers]` / unit struct | through this request's `DataLoader<L>`, converting the named `@key` field via `FromValue` |
 | `entity_loader_with_key::<L>(type, key_fn)` | `#[entity(Type, key = ["a", "b"], loader = L)]`, or `#[entity_key(Type, loader = L)]` on a key-projection function | through this request's `DataLoader<L>`: `key_fn` projects a representation to `Option<L::Key>` (for compound keys or custom conversions) |
 | `entity_from_representation` | `#[entity(Type, from_representation)]` on `#[resolvers]` / unit struct | the representation itself is the entity (no lookup) |
+| `entity_resolver_for_types(types, resolver)` | — | one shared `EntityResolver` / `AsyncEntityResolver` (shared by `Arc`) for every listed entity type |
+| `default_entity_resolver(resolver)` | — | fallback `EntityResolver` / `AsyncEntityResolver` for any resolvable entity type without an explicit registration (satisfies `Requirements::entity_resolvers`) |
 
 `entity_loader` is usually best: pass the entity type and the `@key` field
 name (checked against the SDL at startup) and `ServerBuilder` reads that
@@ -84,28 +120,38 @@ use std::collections::HashMap;
 use std::future::Future;
 
 use artemis_dataloader::BatchLoader;
-use artemis_server::{Server, Value};
+use artemis_schema_first::SimpleObject;
+use artemis_server::{Id, Server};
 use artemis_test::{EntityRepresentation, Tester};
+
+#[derive(SimpleObject, Clone)]
+struct Product {
+    sku: Id,
+    name: String,
+}
 
 #[derive(Clone)]
 struct ProductLoader;
 
 impl BatchLoader for ProductLoader {
     type Key = String;
-    type Value = Value;
+    type Value = Product;
     type Error = std::convert::Infallible;
 
     fn load_batch(
         &self,
         skus: &[String],
-    ) -> impl Future<Output = Result<HashMap<String, Value>, Self::Error>> + Send {
+    ) -> impl Future<Output = Result<HashMap<String, Product>, Self::Error>> + Send {
         let found = skus
             .iter()
             .filter(|s| s.as_str() == "apollo-1")
             .map(|s| {
                 (
                     s.clone(),
-                    Value::object([("sku", Value::from(s.as_str())), ("name", Value::from("Apollo"))]),
+                    Product {
+                        sku: Id::from(s.as_str()),
+                        name: "Apollo".into(),
+                    },
                 )
             })
             .collect();
@@ -208,10 +254,12 @@ a server with a single builder call,
 custom activation predicate):
 
 ```rust
+use artemis_schema_first::SimpleObject;
 use artemis_server::{
-    FEDERATED_TRACING_EXTENSION_KEY, FederatedTracingOptions, FederatedTracingRequest, Request,
-    Server, Value,
+    FEDERATED_TRACING_EXTENSION_KEY, FederatedTracingOptions, FederatedTracingRequest, Server,
+    Value, decode_ftv1,
 };
+use artemis_test::Tester;
 
 const SDL: &str = r#"
     extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
@@ -219,29 +267,43 @@ const SDL: &str = r#"
     type Product @key(fields: "upc") { upc: String! name: String! }
 "#;
 
+#[derive(SimpleObject)]
+struct Product {
+    upc: String,
+    name: String,
+}
+
 let server = Server::builder()
     .sdl(SDL)
     .query("ping", |_| Ok("pong"))
     .entity("Product", |_ctx, rep| {
-        let upc = rep.get("upc").and_then(Value::as_str).unwrap_or("");
-        Ok(Value::object([
-            ("upc", Value::from(upc)),
-            ("name", Value::from(format!("Widget {upc}"))),
-        ]))
+        let upc = rep.get("upc").and_then(Value::as_str).unwrap_or("").to_owned();
+        let name = format!("Widget {upc}");
+        Ok(Product { upc, name })
     })
     .federated_tracing(FederatedTracingOptions::new())
     .build()
     .unwrap();
+let tester = Tester::new(server);
 
-let resp = artemis_test::block_on(
-    server.execute(Request::new("{ ping }").data(FederatedTracingRequest::Ftv1)),
-);
-assert!(resp.extensions.get(FEDERATED_TRACING_EXTENSION_KEY).and_then(Value::as_str).is_some());
+let resp = tester
+    .query("{ ping }")
+    .data(FederatedTracingRequest::Ftv1)
+    .execute_blocking();
+let trace = resp.ftv1_trace();
+assert!(trace.root.is_some());
+
+// Outside tests, decode raw `extensions.ftv1`.
+let encoded = resp.response().extensions.get(FEDERATED_TRACING_EXTENSION_KEY).and_then(Value::as_str).unwrap();
+assert_eq!(decode_ftv1(encoded).unwrap(), trace);
 
 // Without the context value, tracing is skipped with zero allocation and no extension.
-let plain = artemis_test::block_on(server.execute(Request::new("{ ping }")));
-assert!(plain.extensions.get(FEDERATED_TRACING_EXTENSION_KEY).is_none());
+let plain = tester.execute_blocking("{ ping }");
+assert!(plain.try_ftv1_trace().unwrap().is_none());
 ```
+
+`decode_ftv1` takes the base64 string and `decode_ftv1_bytes` the raw
+protobuf bytes; neither needs `prost` or `base64` in your crate.
 
 - **Context-driven, transport-wired.** Instrumentations never read HTTP
   headers directly; `FederatedTracingInstrumentation` checks for the typed

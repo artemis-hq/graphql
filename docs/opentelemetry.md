@@ -6,12 +6,29 @@ depends only on the `opentelemetry` API crate (no SDK or exporter dependency),
 so `artemis-core` and `artemis-server` stay free of telemetry dependencies and
 you bring whichever SDK and exporter your service uses.
 
+```toml
+[dependencies]
+artemis-server = "0.2.0"
+artemis-opentelemetry = "0.2.0"
+opentelemetry = "0.33"
+opentelemetry_sdk = "0.33"
+# plus an exporter such as `opentelemetry-otlp`
+```
+
 ## Installing the instrumentation
 
-Attach `OpenTelemetryInstrumentation` to your `ServerBuilder` (or directly to
-an `ExecutionRequest`). Use `OpenTelemetryInstrumentation::global()` to read
-the global OpenTelemetry tracer, or `OpenTelemetryInstrumentation::new(tracer)`
-for an explicit `Tracer`:
+Attach `OpenTelemetryInstrumentation` to your `ServerBuilder` with
+`outer_instrumentation` (or directly to an `ExecutionRequest`). Use
+`OpenTelemetryInstrumentation::global()` to read the global OpenTelemetry
+tracer, or `OpenTelemetryInstrumentation::new(tracer)` for an explicit
+`Tracer`.
+
+Prefer `outer_instrumentation` over `instrumentation`: in the outer ring,
+`graphql.parse` runs on document-cache hits and misses and covers cache
+lookups and persisted-operation resolution. An inner instrumentation sits
+inside the `DocumentCache` (see
+[ring order](limits.md#composition-order-and-guarantees)), so it emits
+`graphql.parse` on cache misses only.
 
 ```rust
 use artemis_opentelemetry::{DocumentRecording, FieldSpans, OpenTelemetryInstrumentation};
@@ -30,7 +47,7 @@ let server = Server::builder()
         let id: String = ctx.arg("id")?;
         Ok(format!("Book {id}"))
     })
-    .instrumentation(
+    .outer_instrumentation(
         OpenTelemetryInstrumentation::new(provider.tracer("books-subgraph"))
             .document_recording(DocumentRecording::Sanitized)
             .field_spans(FieldSpans::Resolvers),
@@ -59,7 +76,7 @@ conventions:
 | Span | Kind | Parent | Notes |
 |---|---|---|---|
 | `{graphql.operation.type}` (or `semconv::SPAN_REQUEST_FALLBACK`, `"GraphQL Operation"`, when unknown) | `SERVER` | Incoming trace context (if present) | Request span. Sets `graphql.operation.type`, `graphql.operation.name`, and opt-in `graphql.document`. Enable `include_operation_name_in_span_name(true)` to include the operation name in the request span name (off by default to avoid high span-name cardinality). |
-| `graphql.parse` | `INTERNAL` | Request span | Wraps document parsing. |
+| `graphql.parse` | `INTERNAL` | Request span | Wraps document parsing (and cache lookup when installed with `outer_instrumentation`). |
 | `graphql.validate` | `INTERNAL` | Request span | Wraps schema validation and depth/complexity guards. |
 | `graphql.execute` | `INTERNAL` | Request span | Wraps query/mutation execution. |
 | `graphql.subscribe` | `INTERNAL` | Request span | Wraps `CreateSourceEventStream` for subscriptions. |
@@ -94,6 +111,66 @@ Choose a filter when you want resolver-level spans:
 - `FieldSpans::Filter(...)`: arbitrary `FieldSpanFilter` predicate on a
   `FieldSpanCandidate` (`parent_type`, `field_def`, `has_custom_resolver`,
   `depth`).
+
+### Custom span attributes
+
+Attach custom attributes with three optional hooks on `OpenTelemetryOptions`
+(or directly on `OpenTelemetryInstrumentation`). When unset, they add zero
+overhead:
+
+| Hook | Runs | Signature / notes |
+|---|---|---|
+| `request_attributes` | In `on_request_start`, **before** the request span starts | `Fn(&RequestContext<'_>, &mut Vec<KeyValue>)`. Runs at span creation so head-based samplers can inspect the attributes when deciding whether to sample. |
+| `response_attributes` | Once in `on_request_end` on recording spans | `Fn(&RequestEndContext<'_>, Option<&ExecutionResponse>, &mut Vec<KeyValue>)`. Receives `None` when a subscription ends; `ctx.document_cache_hit()` reports cache hits. |
+| `field_attributes` | Before each selected field span starts | `Fn(&FieldSpanCandidate<'_>, &RequestData, &mut Vec<KeyValue>)`. Only called for fields enabled by `field_spans` on recording spans. |
+
+```rust
+use artemis_opentelemetry::{FieldSpans, OpenTelemetryInstrumentation, OpenTelemetryOptions};
+use artemis_server::{Request, Server};
+use opentelemetry::KeyValue;
+use opentelemetry::trace::TracerProvider;
+use opentelemetry_sdk::trace::{InMemorySpanExporter, SdkTracerProvider};
+
+struct Tenant(&'static str);
+
+let exporter = InMemorySpanExporter::default();
+let provider = SdkTracerProvider::builder()
+    .with_simple_exporter(exporter.clone())
+    .build();
+
+let opts = OpenTelemetryOptions::new()
+    .field_spans(FieldSpans::Resolvers)
+    .request_attributes(|ctx, attrs| {
+        if let Some(t) = ctx.data_opt::<Tenant>() {
+            attrs.push(KeyValue::new("app.tenant", t.0));
+        }
+    })
+    .response_attributes(|ctx, _resp, attrs| {
+        if let Some(hit) = ctx.document_cache_hit() {
+            attrs.push(KeyValue::new("graphql.document_cache.hit", hit));
+        }
+    })
+    .field_attributes(|candidate, _data, attrs| {
+        attrs.push(KeyValue::new("graphql.field.depth", candidate.depth as i64));
+    });
+
+let server = Server::builder()
+    .sdl("type Query { ok: Boolean! }")
+    .query("ok", |_| Ok(true))
+    .outer_instrumentation(OpenTelemetryInstrumentation::with_options(
+        provider.tracer("app"),
+        opts,
+    ))
+    .build()
+    .unwrap();
+
+artemis_test::block_on(server.execute(Request::new("{ ok }").data(Tenant("acme"))));
+
+let spans = exporter.get_finished_spans().unwrap();
+let root = spans.iter().find(|s| s.name == "query").unwrap();
+assert!(root.attributes.iter().any(|kv| kv.key.as_str() == "app.tenant"));
+assert!(root.attributes.iter().any(|kv| kv.key.as_str() == "graphql.document_cache.hit"));
+```
 
 ### Errors and cancellation
 

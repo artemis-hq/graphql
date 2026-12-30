@@ -152,6 +152,15 @@ then reaches the caller. Explicit `remove` / `remove_by_sha256` and
 `clear()` do not invoke callbacks. Use `DocumentCache::with_shared_observer`
 to attach an existing `Arc<dyn DocumentCacheObserver>` without re-wrapping it.
 
+To inspect cache hits per request inside an instrumentation hook, call `document_cache_hit() -> Option<bool>`
+on `RequestEndContext`, `ExecutionInfo`, or `ExecuteContext`:
+
+- `Some(true)` on a `DocumentCache` hit,
+- `Some(false)` on a `DocumentCache` miss,
+- `None` when no document cache ran for the request (caching disabled,
+  pre-parsed `execute_document`, or an outer persisted-operations hook
+  supplied the document before the cache ran).
+
 ## Rule for request-dependent validation hooks
 
 Skipping validation on a cache hit is only safe for rules whose outcome depends
@@ -165,9 +174,11 @@ exclusively on `(schema, document)`. Artemis enforces this with
   can **never** let a request through that a per-request rule would reject.
 - **`ValidationCacheability::DocumentOnly`.** Built-in
   `MaxDepthInstrumentation` and `MaxComplexityInstrumentation` declare
-  `DocumentOnly`. Because `Server` installs its `DocumentCache` outermost,
-  inner `DocumentOnly` validators run on a miss before the document is stored
-  and are skipped on a hit. Override `validation_cacheability()` to return
+  `DocumentOnly`. Because `Server` installs its `DocumentCache` outside
+  `instrumentation(...)` hooks (see
+  [ring order](limits.md#composition-order-and-guarantees)), inner
+  `DocumentOnly` validators run on a miss before the document is stored and
+  are skipped on a hit. Override `validation_cacheability()` to return
   `ValidationCacheability::DocumentOnly` on a custom validator **only** when
   its accept/reject decision depends strictly on `(schema, document)` with no
   request data, extensions, operation name, or mutable external policy.

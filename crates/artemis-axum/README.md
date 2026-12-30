@@ -6,7 +6,9 @@ GraphQL transports on axum: GraphQL over HTTP (POST and GET,
 delivery, request context hooks and an optional GraphiQL page.
 
 Part of [Artemis](https://github.com/artemis-hq/graphql), a Rust GraphQL
-stack for federation subgraphs. The crate documentation has the API and a
-tested example; the repository's `docs/` directory has the guides.
+stack for federation subgraphs. See the
+[HTTP, context and auth guide](https://github.com/artemis-hq/graphql/blob/main/docs/http-and-context.md)
+and the
+[subscriptions guide](https://github.com/artemis-hq/graphql/blob/main/docs/subscriptions.md).
 
 Artemis is at `0.2.0` (`0.x`): breaking API changes may still occur in minor releases.

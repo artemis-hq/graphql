@@ -94,7 +94,9 @@ assert_eq!(*logged.lock().unwrap(), ["db password is hunter2"]);
 - `artemis_server::codes` has the well-known codes (`BAD_USER_INPUT`,
   `NOT_FOUND`, `UNAUTHENTICATED`, `FORBIDDEN`, `INTERNAL_SERVER_ERROR`).
 - Errors in deferred and streamed fields, entity resolvers, subscription
-  events and scalar coercions go through the same policy.
+  events, and closure-based scalar coercions (`ServerBuilder::scalar` /
+  `scalar_if_declared`) go through the same policy; `scalar_impl` coercers
+  bypass it.
 - `server.error_policy().map(...)` maps an error the same way outside a
   resolver, for example in a transport.
 

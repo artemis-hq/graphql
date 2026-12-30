@@ -34,6 +34,15 @@ makes the earlier crate fail to package. (`artemis-server` publishes before
 `artemis-schema-first` is versionless while `artemis-schema-first`'s
 dev-dependency on `artemis-server` stays versioned.)
 
+## Docs checklist
+
+Before cutting a release, check that documentation matches the tree:
+
+- Every `feat` change updates the relevant guide in `docs/` and
+  `CHANGELOG.md` under `[Unreleased]`.
+- `docs/specs.md` matches the TLA+ models in `crates/*/spec/*.tla`.
+- Feature rows in `README.md` match `[features]` in `crates/*/Cargo.toml`.
+
 ## Steps
 
 1. Make sure `main` is green in CI, including the MSRV and documentation
@@ -42,7 +51,12 @@ dev-dependency on `artemis-server` stays versioned.)
    `artemis-*` entries in `[workspace.dependencies]` (including the exact `=`
    entries for `artemis-macros-impl` and `artemis-code-first-macros`), and
    `artemis-axum`'s optional dependency version in `crates/artemis-test/Cargo.toml`.
-   All crates share one version. Then regenerate the codegen snapshots with
+   All crates share one version. Update the hard-coded version strings in
+   `README.md`, `docs/*.md`, `crates/*/README.md`, and rustdoc Cargo snippets:
+   ```bash
+   rg -n 'artemis-[a-z-]+ = (\{[^}]*version = )?"[0-9]|Artemis is at `[0-9]|Status:\*\* `[0-9]' README.md docs/ crates/*/README.md crates/*/src/
+   ```
+   Then regenerate the codegen snapshots with
    `ARTEMIS_UPDATE_SNAPSHOTS=1 cargo test -p artemis-codegenerator --test suite snapshots`.
 3. Move the `[Unreleased]` section of `CHANGELOG.md` under the new
    version and date, and add the compare link.
@@ -72,8 +86,8 @@ dev-dependency on `artemis-server` stays versioned.)
    `artemis-test` can never drift behind the core crates. (You can still
    publish individually in the order above with `cargo publish -p <crate>`
    if resuming a partial upload.)
-8. Check the docs.rs builds. `artemis-axum`, `artemis-code-first`,
-   `artemis-opentelemetry`, and `artemis-test` set
-   `[package.metadata.docs.rs] all-features = true`, so their optional
-   modules are documented. CI checks the same build
-   (`cargo doc --all-features` with `-D warnings`).
+8. Check the docs.rs builds. `artemis-core`, `artemis-server`,
+   `artemis-axum`, `artemis-code-first`, `artemis-opentelemetry`, and
+   `artemis-test` set `[package.metadata.docs.rs] all-features = true`, so
+   their optional modules and features are documented. CI checks the same
+   build (`cargo doc --all-features` with `-D warnings`).
