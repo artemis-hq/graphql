@@ -102,6 +102,30 @@ impl Query {
         })
     }
 
+    /// Nested `WithLocal` layers (list and items) unwrap to `[Invoice!]!`.
+    async fn batch_invoices() -> Result<WithLocal<Vec<WithLocal<Invoice>>>, Error> {
+        tokio::task::yield_now().await;
+        let items = [("i1", 100, "first"), ("i2", 200, "second")]
+            .into_iter()
+            .map(|(id, cents, note)| {
+                WithLocal::new(
+                    Invoice {
+                        id: Id::from(id),
+                        cents,
+                    },
+                    LineNote(note.into()),
+                )
+            })
+            .collect();
+        Ok(WithLocal::new(
+            items,
+            OrgScope {
+                org_id: "batch".into(),
+                currency: "CAD",
+            },
+        ))
+    }
+
     #[graphql(stream)]
     fn stream_invoices(
         #[local] req_scope: Option<OrgScope>,
@@ -175,6 +199,7 @@ fn code_first_local_context_never_leaks_into_sdl_and_executes() {
         &[("present", "Boolean!")],
         "Invoice",
     );
+    assert_field_sig(&doc, "Query", "batchInvoices", &[], "[Invoice!]!");
     assert_field_sig(&doc, "Query", "streamInvoices", &[], "[Invoice!]!");
     assert_field_sig(&doc, "Invoice", "formatted", &[], "String!");
     assert_field_sig(&doc, "Invoice", "orgTag", &[], "String!");
@@ -191,6 +216,7 @@ fn code_first_local_context_never_leaks_into_sdl_and_executes() {
             inv: invoice(id: "1", eur: true) { formatted orgTag }
             m1: maybeInvoice(present: true) { formatted }
             m2: maybeInvoice(present: false) { formatted }
+            batchInvoices { formatted orgTag }
             streamInvoices { formatted }
         }"#,
     )));
@@ -200,6 +226,7 @@ fn code_first_local_context_never_leaks_into_sdl_and_executes() {
         concat!(
             r#"{"inv":{"formatted":"19.99 EUR","orgTag":"org-1:1:-"},"#,
             r#""m1":{"formatted":"2.50 GBP"},"m2":null,"#,
+            r#""batchInvoices":[{"formatted":"1.00 CAD (first)","orgTag":"batch:i1:first"},{"formatted":"2.00 CAD (second)","orgTag":"batch:i2:second"}],"#,
             r#""streamInvoices":[{"formatted":"1.00 JPY (s1)"},{"formatted":"2.00 JPY (s2)"}]}"#
         )
     );

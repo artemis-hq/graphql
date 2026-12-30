@@ -1201,7 +1201,9 @@ impl Builder<'_> {
         for f in fields {
             let ty_pos = self.pos(f.ty.span());
             let pos = self.pos(f.name.span);
-            // `@external` means something only in a federation subgraph.
+            // `@external` means something only in a federation subgraph: in a
+            // plain schema (one that declares the directive itself) the server
+            // treats it as any other directive, and so does classification.
             let external = is_federated
                 && f.directives
                     .iter()

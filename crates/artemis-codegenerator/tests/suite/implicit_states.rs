@@ -649,3 +649,36 @@ fn output_target_conflict_is_reported_with_other_problems() {
         ]
     );
 }
+
+/// Config problems are reported option kind by option kind in a fixed order,
+/// whatever order the options were set in.
+#[test]
+fn config_problems_are_reported_in_a_fixed_order() {
+    let err = Generator::new()
+        .schema_str("s.graphql", "type Query { a: Int }")
+        .config(
+            Config::new()
+                .arg_type("Args.f", "a", "u64")
+                .field_type("Field.f", "u64")
+                .extra_field("Extra", "f", "u8")
+                .type_attribute("Attr", "#[x]")
+                .entity_async("Entity")
+                .subscription_event("Event.f", "Ev")
+                .resolver("Mode.f")
+                .rename_type("Rename", "Renamed")
+                .map_type("Map", "crate::M"),
+        )
+        .render()
+        .unwrap_err();
+    let messages = messages(&err);
+    let unknown: Vec<&str> = messages
+        .iter()
+        .map(|m| m.rsplit('`').nth(1).unwrap())
+        .collect();
+    assert_eq!(
+        unknown,
+        [
+            "Map", "Rename", "Mode", "Event", "Entity", "Attr", "Extra", "Field", "Args"
+        ]
+    );
+}

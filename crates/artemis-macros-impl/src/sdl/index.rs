@@ -2,7 +2,7 @@
 //! resolution, and Apollo Federation directive resolution (`@link` aliases,
 //! namespace prefixes, `resolvable: false`, and `@external`).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 use artemis_parser::{self as ast, CompactStr};
@@ -710,6 +710,14 @@ fn detect_federation(docs: &[ast::Document]) -> FederationNames {
     names
 }
 
+/// Whether a `@key` directive says `resolvable: false`: the router never sends
+/// this subgraph a reference by that key.
+fn is_unresolvable(key: &ast::Directive) -> bool {
+    key.arguments.iter().any(|a| {
+        a.name.as_str() == "resolvable" && matches!(a.value.kind, ast::ValueKind::Boolean(false))
+    })
+}
+
 /// Types, fields and roots of one or more SDL documents (definitions and
 /// extensions merged).
 #[derive(Debug, Default)]
@@ -717,6 +725,8 @@ pub struct SchemaIndex {
     types: Vec<(CompactStr, TypeInfo)>,
     by_name: HashMap<CompactStr, usize>,
     roots: [RootSlot; 3],
+    /// Types with at least one `@key(resolvable: false)`.
+    unresolvable_keys: HashSet<CompactStr>,
 }
 
 /// Phase-typed builder for [`SchemaIndex`]: holds the in-progress [`RootState`]
@@ -731,6 +741,7 @@ struct SchemaIndexBuilder {
     extensions: Vec<ast::TypeExtension>,
     root_state: RootState,
     federation: FederationNames,
+    unresolvable_keys: HashSet<CompactStr>,
 }
 
 impl SchemaIndexBuilder {
@@ -742,6 +753,7 @@ impl SchemaIndexBuilder {
             extensions: Vec::new(),
             root_state: RootState::new(),
             federation,
+            unresolvable_keys: HashSet::new(),
         };
         for name in BUILTIN_SCALARS {
             let _ = builder.entry_if_kind(CompactStr::new(name), Kind::Scalar);
@@ -809,6 +821,7 @@ impl SchemaIndexBuilder {
             extensions: _,
             root_state,
             federation: _,
+            unresolvable_keys,
         } = self;
         let roots =
             root_state.finish(|name| by_name.get(name).map(|&idx| (idx, types[idx].1.kind)));
@@ -816,6 +829,7 @@ impl SchemaIndexBuilder {
             types,
             by_name,
             roots,
+            unresolvable_keys,
         }
     }
 
@@ -823,14 +837,25 @@ impl SchemaIndexBuilder {
     /// matching [`Kind`]; mismatched definitions/extensions are ignored rather
     /// than corrupting an existing entry's kind or field lists.
     fn entry_if_kind(&mut self, name: CompactStr, kind: Kind) -> Option<&mut TypeInfo> {
-        if let Some(&idx) = self.by_name.get(name.as_str()) {
-            let info = &mut self.types[idx].1;
+        Self::entry_in(&mut self.types, &mut self.by_name, name, kind)
+    }
+
+    /// [`entry_if_kind`](Self::entry_if_kind) borrowing only the type table,
+    /// so callers can read `self.federation` while they fill the entry in.
+    fn entry_in<'t>(
+        types: &'t mut Vec<(CompactStr, TypeInfo)>,
+        by_name: &mut HashMap<CompactStr, usize>,
+        name: CompactStr,
+        kind: Kind,
+    ) -> Option<&'t mut TypeInfo> {
+        if let Some(&idx) = by_name.get(name.as_str()) {
+            let info = &mut types[idx].1;
             return (info.kind == kind).then_some(info);
         }
-        let idx = self.types.len();
-        self.types.push((name.clone(), TypeInfo::new(kind)));
-        self.by_name.insert(name, idx);
-        Some(&mut self.types[idx].1)
+        let idx = types.len();
+        types.push((name.clone(), TypeInfo::new(kind)));
+        by_name.insert(name, idx);
+        Some(&mut types[idx].1)
     }
 
     fn fields(info: &mut TypeInfo, fields: Vec<ast::FieldDefinition>, fed: &FederationNames) {
@@ -852,11 +877,7 @@ impl SchemaIndexBuilder {
             if !fed.is_key(d.name.as_str()) {
                 continue;
             }
-            let resolvable = !d.arguments.iter().any(|a| {
-                a.name.as_str() == "resolvable"
-                    && matches!(a.value.kind, ast::ValueKind::Boolean(false))
-            });
-            if !resolvable {
+            if is_unresolvable(d) {
                 continue;
             }
             info.has_key = true;
@@ -877,21 +898,16 @@ impl SchemaIndexBuilder {
         fields: Vec<ast::FieldDefinition>,
         directives: &[ast::Directive],
     ) {
-        let Some(&idx) = self.by_name.get(name.as_str()) else {
-            let idx = self.types.len();
-            self.types.push((name.clone(), TypeInfo::new(kind)));
-            self.by_name.insert(name, idx);
-            let info = &mut self.types[idx].1;
-            info.interfaces
-                .extend(interfaces.into_iter().map(|n| n.value));
-            Self::fields(info, fields, &self.federation);
-            Self::keyed(info, directives, &self.federation);
+        let entry = Self::entry_in(&mut self.types, &mut self.by_name, name.clone(), kind);
+        let Some(info) = entry else {
             return;
         };
-        if self.types[idx].1.kind != kind {
-            return;
+        if directives
+            .iter()
+            .any(|d| self.federation.is_key(d.name.as_str()) && is_unresolvable(d))
+        {
+            self.unresolvable_keys.insert(name);
         }
-        let info = &mut self.types[idx].1;
         info.interfaces
             .extend(interfaces.into_iter().map(|n| n.value));
         Self::fields(info, fields, &self.federation);
@@ -1096,6 +1112,11 @@ impl SchemaIndex {
         builder.finish()
     }
 
+    /// Whether type `name` has a `@key(resolvable: false)`.
+    pub(crate) fn has_unresolvable_key(&self, name: &str) -> bool {
+        self.unresolvable_keys.contains(name)
+    }
+
     /// Type `name`.
     pub fn get(&self, name: &str) -> Option<&TypeInfo> {
         self.by_name.get(name).map(|&idx| &self.types[idx].1)
@@ -1260,6 +1281,7 @@ mod tests {
 
         let unimported = index.get("Unimported").unwrap();
         assert!(!unimported.has_key);
+        assert!(!index.has_unresolvable_key("Unimported"));
         assert!(unimported.keys.is_empty(), "{:?}", unimported.keys);
         assert!(!unimported.field("other").unwrap().is_external);
     }
@@ -1300,18 +1322,26 @@ mod tests {
               id: ID!
               slug: String!
             }
+
+            type MixedReversed @key(fields: "slug", resolvable: false) @key(fields: "id") {
+              id: ID!
+              slug: String!
+            }
         "#;
         let index = SchemaIndex::parse(&[("fed.graphql", sdl)]).unwrap();
 
         let stub = index.get("StubOnly").unwrap();
         assert!(!stub.has_key);
+        assert!(index.has_unresolvable_key("StubOnly"));
         assert!(stub.keys.is_empty(), "{:?}", stub.keys);
         assert!(stub.field("body").unwrap().is_external);
 
-        let mixed = index.get("Mixed").unwrap();
-        assert!(mixed.has_key);
-        assert!(mixed.has_key_field("id"));
-        assert!(!mixed.has_key_field("slug"));
+        for name in ["Mixed", "MixedReversed"] {
+            let mixed = index.get(name).unwrap();
+            assert!(mixed.has_key);
+            assert!(mixed.has_key_field("id"));
+            assert!(!mixed.has_key_field("slug"));
+        }
     }
 
     #[test]

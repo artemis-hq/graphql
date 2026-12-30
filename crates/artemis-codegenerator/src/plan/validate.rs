@@ -74,6 +74,8 @@ impl<'a> Planner<'a, NamingPhase> {
         self.validate_type_options();
         self.validate_field_modes();
         self.validate_subscription_events();
+        self.validate_async_entities();
+        self.validate_type_attributes();
         self.validate_extra_fields();
         self.validate_field_types();
         self.validate_arg_types();
@@ -136,7 +138,10 @@ impl<'a> Planner<'a, NamingPhase> {
                 None => self.unknown_type(&format!("rename_type(\"{name}\")"), name),
             }
         }
-        for name in &config.async_entities {
+    }
+
+    fn validate_async_entities(&mut self) {
+        for name in &self.config.async_entities {
             match self.model.get(name) {
                 Some(t) if t.is_resolvable_entity() => {}
                 Some(_) => self.config_error(
@@ -148,7 +153,11 @@ impl<'a> Planner<'a, NamingPhase> {
                 None => self.unknown_type(&format!("entity_async(\"{name}\")"), name),
             }
         }
-        let mut attribute_targets: Vec<&String> = config
+    }
+
+    fn validate_type_attributes(&mut self) {
+        let mut attribute_targets: Vec<&String> = self
+            .config
             .type_attributes
             .iter()
             .map(|(t, _)| t)

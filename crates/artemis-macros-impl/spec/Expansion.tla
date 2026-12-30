@@ -2,7 +2,7 @@
 \* What one macro invocation reports and emits when something is wrong:
 \* `function` and `resolvers` (`src/item/`), the six unified derives
 \* (`src/derive/{simple_object,input_object,enumeration,scalar,union,interface,attrs}.rs`),
-\* and code-first `#[object]` (`src/code_first/object.rs`).
+\* and code-first `#[object]` (`src/code_first/object/`).
 \*
 \* Four disjoint tables (`table` selector):
 \*   1. "outcome": one row per kind of item (`fn`, `method`, `derive`,
@@ -49,7 +49,7 @@ VARIABLES
     dKind, dBadShape, dHasSer, dHasParse, dIsBuiltin, dNestedErr, dLaterAttrErr,
     dDupField, dDupArg, dHasSchema, dSchemaErr, dContainerSdlErr, dHasUnchecked,
     dReported, dEmitsScalar, dSuccessHasBox, dFallbackHasBox, dUncheckedRequiresGraphQLType,
-    \* Table 4: 3-state `AttrSlot<T>` (`src/meta.rs`, `src/derive/*.rs`, `src/code_first/object.rs`)
+    \* Table 4: 3-state `AttrSlot<T>` (`src/meta.rs`, `src/derive/*.rs`, `src/code_first/object/`)
     aDomain, aFirst, aSecond, aCrateHasSchema,
     aSlot, aDupReported, aFellBackToCrate, aLoadedExplicit, aMissingRequiredReported
 
@@ -69,7 +69,7 @@ vars == <<
 If(c, x) == IF c THEN {x} ELSE {}
 
 \* ---------------------------------------------------------------------------
-\* Table 1: Outcome (`src/item/`, `src/derive/*.rs`, `src/code_first/object.rs`)
+\* Table 1: Outcome (`src/item/`, `src/derive/*.rs`, `src/code_first/object/`)
 \* ---------------------------------------------------------------------------
 TargetKnown == ~argsSyntax /\ ~argsKey /\ ~targetErr
 FnOutcome ==
@@ -89,7 +89,7 @@ DeriveOutcome ==
              \cup If(~schemaErr /\ sdlErr, "sdl")
     IN [reported |-> r, stripped |-> TRUE, implEmitted |-> TRUE]
 
-\* `object_method` (`src/code_first/object.rs`): drains all method-level
+\* `object_method` (`src/code_first/object/`): drains all method-level
 \* macro attributes up front, strips parameter helpers on every path, and
 \* emits placeholder fallback trait impls (`emit_object_fallback`) on error.
 \* `containerErr` (`#[object(...)]` does not parse, its mode flags conflict, or

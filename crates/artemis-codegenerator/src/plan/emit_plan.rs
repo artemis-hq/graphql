@@ -639,21 +639,19 @@ impl<'a> Planner<'a, TypedPhase> {
         let mut variants = Vec::with_capacity(keys.len());
         let mut hashable = true;
         let mut variant_names = LocalNamer::pascal();
-        let mut walk = KeyWalkCtx {
-            nested_keys: spec.nested_keys,
-            nested_cursor: 0,
-            pos: Pos {
-                source: 0,
-                offset: 0,
-            },
-        };
+        let mut nested_cursor = 0;
         for (&k, parsed) in keys.iter().zip(spec.parsed_keys) {
             let Some(selection) = parsed.as_ref() else {
                 continue;
             };
-            walk.pos = k.pos;
+            let mut walk = KeyWalkCtx {
+                nested_keys: spec.nested_keys,
+                nested_cursor,
+                pos: k.pos,
+            };
             let mut fields = Vec::new();
             self.key_fields(plan, t, selection, &mut walk, &mut fields, &mut hashable);
+            nested_cursor = walk.nested_cursor;
             let joined = fields
                 .iter()
                 .map(|f: &FieldItem<'_>| f.key)
@@ -662,19 +660,11 @@ impl<'a> Planner<'a, TypedPhase> {
             let variant = variant_names.claim_variant(&joined, &mut self.scratch, &mut self.arena);
             variants.push((variant, self.ms(k.fields), fields));
         }
-        debug_assert_eq!(walk.nested_cursor, spec.nested_keys.len());
+        debug_assert_eq!(nested_cursor, spec.nested_keys.len());
         let selections: Vec<&'a str> = keys.iter().map(|k| self.ms(k.fields)).collect();
-        let mut iter = variants.into_iter();
-        let shape = match (iter.next(), iter.next()) {
-            (Some((_, _, fields)), None) => KeyShape::Struct(fields),
-            (Some(first), Some(second)) => {
-                let mut all = Vec::with_capacity(2 + iter.len());
-                all.push(first);
-                all.push(second);
-                all.extend(iter);
-                KeyShape::Enum(all)
-            }
-            (None, _) => KeyShape::Enum(Vec::new()),
+        let shape = match <[_; 1]>::try_from(variants) {
+            Ok([(_, _, fields)]) => KeyShape::Struct(fields),
+            Err(variants) => KeyShape::Enum(variants),
         };
         plan.keys.push(KeyItem {
             type_name: tname,

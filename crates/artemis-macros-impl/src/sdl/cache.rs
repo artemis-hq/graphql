@@ -73,19 +73,6 @@ impl<S, V> SlotState<S, V> {
     }
 }
 
-/// Result of comparing a live filesystem stamp against a cached stamp
-/// (`spec/MacroSdlCache.tla`).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-enum StampMatch {
-    /// Live stamp was readable and equaled the cached stamp.
-    Matched,
-    /// Live stamp was readable and differed from the cached stamp.
-    Mismatched,
-    /// `metadata()` or `Metadata::modified()` failed (file missing,
-    /// unreadable, or filesystem has no mtime).
-    Unavailable,
-}
-
 /// Decision for a cache lookup (`CheckHit` in `spec/MacroSdlCache.tla`).
 /// Carries the cached value directly in `Hit(V)` so callers never unwrap.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -97,35 +84,18 @@ enum LookupOutcome<V> {
 }
 
 /// Pure hit/reload rule (`CheckHit` in `spec/MacroSdlCache.tla`).
-/// A hit requires both a `Ready` slot and a readable, matching live stamp.
+/// A hit requires both a `Ready` slot and a readable, matching live stamp; an
+/// unavailable stamp (`None`: file missing, unreadable, or no mtime) never hits.
 #[deny(clippy::wildcard_enum_match_arm)]
 fn check_cached_hit<S: PartialEq, V>(
     slot: SlotState<S, V>,
     live_stamp: Option<&S>,
 ) -> LookupOutcome<V> {
     match slot {
-        SlotState::Ready { stamp, value } => {
-            let stamp_match = match live_stamp {
-                Some(live) if *live == stamp => StampMatch::Matched,
-                Some(_) => StampMatch::Mismatched,
-                None => StampMatch::Unavailable,
-            };
-            match stamp_match {
-                StampMatch::Matched => LookupOutcome::Hit(value),
-                StampMatch::Mismatched | StampMatch::Unavailable => LookupOutcome::Reload,
-            }
+        SlotState::Ready { stamp, value } if live_stamp == Some(&stamp) => {
+            LookupOutcome::Hit(value)
         }
-        SlotState::Empty => {
-            let stamp_match = match live_stamp {
-                Some(_) => StampMatch::Mismatched,
-                None => StampMatch::Unavailable,
-            };
-            match stamp_match {
-                StampMatch::Matched | StampMatch::Mismatched | StampMatch::Unavailable => {
-                    LookupOutcome::Reload
-                }
-            }
-        }
+        SlotState::Ready { .. } | SlotState::Empty => LookupOutcome::Reload,
     }
 }
 
@@ -575,21 +545,9 @@ fn files_only_stamp_matches(
     stamp: &[(PathBuf, FileStamp)],
     regular_stat: &mut impl FnMut(&Path) -> Option<FileStamp>,
 ) -> bool {
-    let mut stamp_match = StampMatch::Matched;
-    for (p, expected) in stamp {
-        match regular_stat(p) {
-            None => {
-                stamp_match = StampMatch::Unavailable;
-                break;
-            }
-            Some(actual) if actual != *expected => {
-                stamp_match = StampMatch::Mismatched;
-                break;
-            }
-            Some(_) => {}
-        }
-    }
-    stamp_match == StampMatch::Matched
+    stamp
+        .iter()
+        .all(|(p, expected)| regular_stat(p) == Some(*expected))
 }
 
 struct CollectedSchemaFiles {

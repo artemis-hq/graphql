@@ -86,6 +86,23 @@ fn count_ident(ts: TokenStream, target: &str) -> usize {
     n
 }
 
+/// Every string literal in `ts`, unescaped.
+fn string_literals(ts: TokenStream) -> Vec<String> {
+    let mut out = Vec::new();
+    for tt in ts {
+        match tt {
+            TokenTree::Literal(l) => {
+                if let Ok(s) = syn::parse2::<syn::LitStr>(TokenTree::Literal(l).into()) {
+                    out.push(s.value());
+                }
+            }
+            TokenTree::Group(g) => out.extend(string_literals(g.stream())),
+            TokenTree::Ident(_) | TokenTree::Punct(_) => {}
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Machine 1: `InputObject` field defaults & `skip` span
 // ---------------------------------------------------------------------------
@@ -1148,7 +1165,19 @@ fn representation_derive_expands_attributes_and_reports_diagnostics() {
     }));
     assert!(count_ident(ok.clone(), "representation_deny_unknown_fields") > 0);
     assert!(count_ident(ok.clone(), "type_name") > 0);
-    assert!(count_ident(ok, "default") > 0);
+    assert!(count_ident(ok.clone(), "default") > 0);
+    // `rename_all = "snake_case"` and the explicit `name` pick the wire names.
+    let literals = string_literals(ok.clone());
+    for wire in ["internal_sku", "sku"] {
+        assert!(literals.iter().any(|l| l == wire), "{wire}: {literals:?}");
+    }
+    assert!(
+        !literals.iter().any(|l| l == "external_sku"),
+        "{literals:?}"
+    );
+    // `crate = ::my_server` replaces every `::artemis_server` path.
+    assert!(count_ident(ok.clone(), "my_server") > 0);
+    assert_eq!(count_ident(ok, "artemis_server"), 0);
 
     // Invalid inputs still emit fallback `FromRepresentation` impl alongside errors.
     for (input, ty_name) in [
@@ -1223,7 +1252,8 @@ fn rep_param_expands_for_single_batch_and_entity_key_sites() {
     );
     assert_eq!(collect_compile_errors(batch.clone()), Vec::<String>::new());
     let _: syn::File = syn::parse2(batch.clone()).expect("valid Rust items");
-    assert!(count_ident(batch, "entity_batch_typed") > 0);
+    assert!(count_ident(batch.clone(), "entity_batch_typed") > 0);
+    assert!(string_literals(batch).iter().any(|l| l == "ProductVariant"));
 
     let key_fn = crate::entity_key(
         quote!(ProductVariant, loader = VariantLoader),

@@ -87,7 +87,7 @@ return `impl Stream<Item = T> + Send + use<>` under Edition 2024.
 All six schema-metadata derives (`SimpleObject`, `InputObject`, `Enum`,
 `Scalar`, `Union`, `Interface`) are shared identically with
 `artemis-code-first`, emitting both value conversions and
-`artemis_server::schema` metadata alongside [`Representation`]
+`artemis_server::schema` metadata alongside `Representation`
 (`FromRepresentation`):
 
 - **`SimpleObject`** (named-field struct): `TypedObject`, `IntoValue`,

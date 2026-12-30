@@ -581,7 +581,6 @@ fn classify_method(
     opts: &MethodGraphqlOpts,
     entity_attrs: &[(syn::Attribute, bool)],
     sub_attrs: &[syn::Attribute],
-    ident_span: Span,
     errors: &mut Errors,
 ) -> MethodKind {
     let role = if let Some(span) = opts.skip_span {
@@ -655,7 +654,6 @@ fn classify_method(
                     "`#[graphql(stream)]` is for list-stream fields on `#[object]`, not `#[object(subscription)]` methods",
                 );
             }
-            let _ = ident_span;
             let site = if is_sub {
                 Site::Subscription
             } else if opts.stream_span.is_some() {
@@ -755,14 +753,7 @@ pub(super) fn prepare_method(
     }
 
     let mut opts = parse_method_graphql_opts(&graphql_attrs, errors);
-    let kind = classify_method(
-        mode,
-        &opts,
-        &entity_attrs,
-        &sub_attrs,
-        method.sig.ident.span(),
-        errors,
-    );
+    let kind = classify_method(mode, &opts, &entity_attrs, &sub_attrs, errors);
 
     match kind {
         MethodKind::Skip => {
