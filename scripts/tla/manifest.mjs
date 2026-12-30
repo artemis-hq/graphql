@@ -187,6 +187,16 @@ export const EXTRA_CONFIGS = {
     kind: "negative",
     expectedViolations: ["ReadNoticed"],
   },
+  "crates/artemis-axum/spec/WsInitHookPlantCatchUnwind.cfg": {
+    spec: "crates/artemis-axum/spec/WsInitHook.tla",
+    kind: "negative",
+    expectedViolations: ["NoUncaughtPanic", "NoRepollAfterDone"],
+  },
+  "crates/artemis-axum/spec/WsInitHookPlantMoveBeforeCatch.cfg": {
+    spec: "crates/artemis-axum/spec/WsInitHook.tla",
+    kind: "negative",
+    expectedViolations: ["NoDoublePanicAbort"],
+  },
 
   // --- artemis-core ---------------------------------------------------------
   "crates/artemis-core/spec/TimerWorkerPlantIgnoredSpawnErr.cfg": {
