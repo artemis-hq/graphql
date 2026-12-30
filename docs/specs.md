@@ -30,7 +30,7 @@ Running them needs Node only. The checker is the `tla` npm package, a
 reimplementation of TLC, fetched by `npx`. For example:
 
 ```bash
-npx --yes tla@0.0.11 -continue crates/artemis-dataloader/spec/KeyCache.tla \
+npx --yes tla@0.0.37 -continue crates/artemis-dataloader/spec/KeyCache.tla \
   | grep "is violated" | sort | uniq -c
 ```
 
