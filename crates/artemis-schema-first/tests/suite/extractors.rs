@@ -898,3 +898,85 @@ fn from_request_ctx_works_without_bridge_macro_and_supports_override() {
         );
     }
 }
+
+#[test]
+fn extract_dispatch_handles_generics_aliases_and_entity_precedence() {
+    use artemis_server::{FromRequestCtx, RequestCtx};
+
+    /// Generic extractor with no bridge macro.
+    struct Injected<T>(T);
+
+    impl<T: Clone + Send + Sync + 'static> FromRequestCtx for Injected<T> {
+        fn from_request_ctx(ctx: &impl RequestCtx) -> Result<Self, Error> {
+            Ok(Self(ctx.data::<T>()?.clone()))
+        }
+    }
+
+    /// Overrides only `FromEntityCtx`; resolvers fall back to `FromRequestCtx`.
+    struct EntitySpecialized(&'static str);
+
+    impl FromRequestCtx for EntitySpecialized {
+        fn from_request_ctx(_ctx: &impl RequestCtx) -> Result<Self, Error> {
+            Ok(Self("request-ctx"))
+        }
+    }
+
+    impl FromEntityCtx for EntitySpecialized {
+        fn from_entity_ctx(_ctx: &EntityCtx<'_>) -> Result<Self, Error> {
+            Ok(Self("entity-override"))
+        }
+    }
+
+    type Maybe<T> = Option<T>;
+
+    struct Api;
+
+    #[resolvers]
+    impl Api {
+        #[query]
+        async fn info(
+            #[extract] present: Injected<u32>,
+            #[extract] absent: Maybe<Injected<u64>>,
+            #[extract] s: EntitySpecialized,
+        ) -> String {
+            tokio::task::yield_now().await;
+            format!("{}:{}:{}", present.0, absent.is_some(), s.0)
+        }
+
+        #[entity(Item)]
+        fn item(
+            id: String,
+            #[extract] n: Injected<u32>,
+            #[extract] s: EntitySpecialized,
+            #[extract] s_opt: Maybe<EntitySpecialized>,
+        ) -> Value {
+            let s_opt = s_opt.map_or("none", |s| s.0);
+            Value::object([("id", Value::from(format!("{id}:{}:{}:{s_opt}", n.0, s.0)))])
+        }
+    }
+
+    let server = Server::builder()
+        .sdl(
+            r#"
+            extend schema @link(url: "https://specs.apollo.dev/federation/v2.3", import: ["@key"])
+            type Query { info: String! }
+            type Item @key(fields: "id") { id: ID! }
+            "#,
+        )
+        .register(Api)
+        .build()
+        .expect("server builds");
+    let resp = block_on(
+        server.execute(
+            Request::new(
+                r#"{ info _entities(representations: [{ __typename: "Item", id: "1" }]) { ... on Item { id } } }"#,
+            )
+            .data(7_u32),
+        ),
+    );
+    assert!(resp.errors.is_empty(), "{:?}", resp.errors);
+    assert_eq!(
+        resp.data.unwrap().to_json_string(),
+        r#"{"info":"7:false:request-ctx","_entities":[{"id":"1:7:entity-override:entity-override"}]}"#
+    );
+}

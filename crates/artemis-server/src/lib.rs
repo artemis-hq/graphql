@@ -430,6 +430,11 @@ pub mod __private {
     }
 
     // --- #[extract] dispatch (`FromCtx` / `FromEntityCtx` -> `FromRequestCtx`) ---
+    //
+    // Tier 2 bounds its *methods*, not its impls, on `FromRequestCtx`: it is
+    // always selected when tier 1 does not apply, so a type implementing no
+    // extractor trait reports `T: FromRequestCtx` (with that trait's
+    // `on_unimplemented` note) instead of a missing `__artemis_*` method.
 
     pub struct Extract2<T>(PhantomData<fn() -> T>);
     pub struct Extract1<T>(Extract2<T>);
@@ -467,11 +472,16 @@ pub mod __private {
     }
 
     pub trait ExtractCtxTier2<T> {
-        fn __artemis_extract_ctx(&self, ctx: &Ctx<'_>) -> Result<T, Error>;
+        fn __artemis_extract_ctx(&self, ctx: &Ctx<'_>) -> Result<T, Error>
+        where
+            T: FromRequestCtx;
     }
-    impl<T: FromRequestCtx> ExtractCtxTier2<T> for Extract2<T> {
+    impl<T> ExtractCtxTier2<T> for Extract2<T> {
         #[inline]
-        fn __artemis_extract_ctx(&self, ctx: &Ctx<'_>) -> Result<T, Error> {
+        fn __artemis_extract_ctx(&self, ctx: &Ctx<'_>) -> Result<T, Error>
+        where
+            T: FromRequestCtx,
+        {
             T::from_request_ctx(ctx)
         }
     }
@@ -487,11 +497,16 @@ pub mod __private {
     }
 
     pub trait ExtractEntityCtxTier2<T> {
-        fn __artemis_extract_entity_ctx(&self, ctx: &EntityCtx<'_>) -> Result<T, Error>;
+        fn __artemis_extract_entity_ctx(&self, ctx: &EntityCtx<'_>) -> Result<T, Error>
+        where
+            T: FromRequestCtx;
     }
-    impl<T: FromRequestCtx> ExtractEntityCtxTier2<T> for Extract2<T> {
+    impl<T> ExtractEntityCtxTier2<T> for Extract2<T> {
         #[inline]
-        fn __artemis_extract_entity_ctx(&self, ctx: &EntityCtx<'_>) -> Result<T, Error> {
+        fn __artemis_extract_entity_ctx(&self, ctx: &EntityCtx<'_>) -> Result<T, Error>
+        where
+            T: FromRequestCtx,
+        {
             T::from_request_ctx(ctx)
         }
     }

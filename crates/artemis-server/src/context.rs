@@ -1719,7 +1719,7 @@ impl ContextData {
     }
 }
 
-/// Shared read-only request context interface implemented by both [`Ctx`] and
+/// Shared request context interface implemented by both [`Ctx`] and
 /// [`EntityCtx`].
 ///
 /// Covers the common surface shared by field resolvers and Apollo Federation
@@ -1732,7 +1732,7 @@ impl ContextData {
 ///
 /// Because methods such as [`data`](Self::data) and [`loader`](Self::loader)
 /// are generic, `RequestCtx` is not dyn-compatible; accept `&impl RequestCtx`
-/// or `<C: RequestCtx + ?Sized>(ctx: &C)` for zero-overhead monomorphization.
+/// or `<C: RequestCtx>(ctx: &C)` for zero-overhead monomorphization.
 pub trait RequestCtx {
     /// Look up an injected value of type `T` (request data shadowing
     /// application data), returning `None` when absent.
@@ -1850,6 +1850,10 @@ pub trait RequestCtx {
 
     /// Extract a value implementing [`FromRequestCtx`] synchronously from this
     /// context.
+    ///
+    /// Always runs [`FromRequestCtx::from_request_ctx`], even when `T` also has
+    /// its own [`FromCtx`] / [`FromEntityCtx`] impl (which `#[extract]`,
+    /// [`Ctx::extract`], and [`EntityCtx::extract`] use instead).
     #[inline]
     fn extract<T: FromRequestCtx>(&self) -> Result<T, Error>
     where
@@ -2134,6 +2138,13 @@ impl RequestCtx for EntityCtx<'_> {
 /// [`FromRequestCtx::from_request_ctx_opt`] when absence (`Ok(None)`) should
 /// be distinguished from invalid data (`Err(_)`).
 ///
+/// A hand-written [`FromCtx`] / [`FromEntityCtx`] impl on the same type takes
+/// precedence for `#[extract]`, including for `Option<T>`. Such an impl does
+/// not inherit a custom [`FromRequestCtx::from_request_ctx_opt`]: also override
+/// [`FromCtx::from_ctx_opt`] / [`FromEntityCtx::from_entity_ctx_opt`], or their
+/// defaults turn invalid data into `Ok(None)`.
+/// [`impl_from_request_ctx!`](crate::impl_from_request_ctx) forwards both.
+///
 /// # Example
 ///
 /// ```
@@ -2161,6 +2172,9 @@ impl RequestCtx for EntityCtx<'_> {
 /// #     Ok(())
 /// # }
 /// ```
+#[diagnostic::on_unimplemented(
+    note = "implement `FromRequestCtx` to share one extractor across both `Ctx` and `EntityCtx`, or implement `FromCtx` (resolvers) / `FromEntityCtx` (`#[entity]` functions) for context-specific extraction"
+)]
 pub trait FromRequestCtx: Sized {
     /// Extract `Self` synchronously from `ctx`.
     fn from_request_ctx(ctx: &impl RequestCtx) -> Result<Self, Error>;
