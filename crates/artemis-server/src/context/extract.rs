@@ -6,7 +6,7 @@ use artemis_core::{
     CacheHint, Cancellation, LocalContext, OrderedMap, ResponseHeadersHandle, Schema,
     SelectionSetLookahead, Value,
 };
-use artemis_dataloader::{BatchLoader, DataLoader};
+use artemis_dataloader::{BatchLoader, DataLoader, TryBatchLoader, TryLoader};
 
 use super::app_data::{ContextData, missing_data, missing_local};
 use super::ctx::Ctx;
@@ -48,6 +48,23 @@ pub trait RequestCtx {
 
     /// This request's dataloader registered under `name`.
     fn loader_named<L: BatchLoader + 'static>(&self, name: &str) -> Result<DataLoader<L>, Error>;
+
+    /// Shorthand for `self.loader::<TryLoader<L>>()` to look up a registered
+    /// [`TryBatchLoader`].
+    #[inline]
+    fn loader_try<L: TryBatchLoader + 'static>(&self) -> Result<DataLoader<TryLoader<L>>, Error> {
+        self.loader::<TryLoader<L>>()
+    }
+
+    /// Shorthand for `self.loader_named::<TryLoader<L>>(name)` to look up a
+    /// named [`TryBatchLoader`].
+    #[inline]
+    fn loader_try_named<L: TryBatchLoader + 'static>(
+        &self,
+        name: &str,
+    ) -> Result<DataLoader<TryLoader<L>>, Error> {
+        self.loader_named::<TryLoader<L>>(name)
+    }
 
     /// The executable [`Schema`].
     fn schema(&self) -> &Schema;

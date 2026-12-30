@@ -684,8 +684,9 @@ fn poll_pending_slow<V, E>(
 
     if batch.is_published(slot_idx) {
         drop(guard);
-        // `slot_idx` is published, so `Finish` is guaranteed a no-op by
-        // `PUBLISHED_FINISH_IS_NOOP`.
+        // `slot_idx` is published, so `WaiterEvent::Finish` is guaranteed a
+        // no-op by the `(Unregistered | RegisteredOnPublished, Finish)`
+        // compile-time assertion after `impl Waiter`.
         *waiter = Waiter::Unregistered;
         return true;
     }
@@ -724,8 +725,10 @@ where
                 if batch.is_published(*slot_idx) || poll_pending_slow(batch, *slot_idx, waiter, cx)
                 {
                     // `slot_idx` is published and a `LoadFuture` only ever parks
-                    // on its own `slot_idx`, so `Finish` is guaranteed a no-op
-                    // by `PUBLISHED_FINISH_IS_NOOP`.
+                    // on its own `slot_idx`, so `WaiterEvent::Finish` is
+                    // guaranteed a no-op by the
+                    // `(Unregistered | RegisteredOnPublished, Finish)`
+                    // compile-time assertion after `impl Waiter`.
                     // Move out to `Completed` before cloning `V`/`E` so a caught
                     // user panic in `Clone` cannot leave the future `Pending`.
                     let LoadFutureInner::Pending {
@@ -897,7 +900,7 @@ const _: () = {
 /// `waiter_transition(Unregistered | RegisteredOnPublished, Finish)` is
 /// `(Unregistered, Nothing)`, which lets futures skip `Waiter::settle` once
 /// their parked slot (or `fast_outcome`) is known to be published.
-const PUBLISHED_FINISH_IS_NOOP: bool = {
+const _: () = {
     let phases = [
         WaiterPhase::Unregistered,
         WaiterPhase::RegisteredOnPublished,
@@ -909,9 +912,7 @@ const PUBLISHED_FINISH_IS_NOOP: bool = {
         assert!(matches!(effect, WaiterEffect::Nothing));
         i += 1;
     }
-    true
 };
-const _: () = assert!(PUBLISHED_FINISH_IS_NOOP);
 
 /// A [`Waiter`] together with the slot it last parked on, for the
 /// single-batch multi-key futures, whose wait slot changes between polls.
@@ -1024,7 +1025,9 @@ impl<K, V, E> Unpin for LoadManyFuture<K, V, E> {}
 /// holding `Batch::state`.
 enum SingleBatchReady<'a, V, E> {
     /// `batch.fast_outcome` is published (publisher owns all waiters, so
-    /// `WaiterEvent::Finish` is a no-op by `PUBLISHED_FINISH_IS_NOOP`).
+    /// `WaiterEvent::Finish` is guaranteed a no-op by the
+    /// `(Unregistered | RegisteredOnPublished, Finish)` compile-time assertion
+    /// after `impl Waiter`).
     Fast(&'a FastOutcome<V, E>),
     /// Every requested slot in `batch.chunked` resolved to `Ok(_)`.
     ChunkedResolved(&'a ChunkedOutcome<V, E>),
