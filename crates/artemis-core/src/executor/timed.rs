@@ -401,9 +401,9 @@ pub(crate) enum InheritedCancelKind {
     /// Active outer token with no deadline, or with a deadline no earlier than
     /// this request's own budget.
     ActiveNotEarlier,
-    /// Active outer token with an earlier (stricter) deadline than this
+    /// Active outer token with this earlier (stricter) deadline than this
     /// request's own budget.
-    ActiveEarlier,
+    ActiveEarlier(Instant),
     /// Outer token is already cancelled (or its active deadline already elapsed).
     Cancelled,
 }
@@ -416,8 +416,8 @@ pub(crate) enum TimedEntryAction {
     AbortTimeout,
     /// Run with the request's own [`TimeoutBudget`] unchanged.
     UseOwnBudget,
-    /// Clamp [`TimeoutBudget`] to the active inherited deadline (stricter wins).
-    ClampToInherited,
+    /// Clamp [`TimeoutBudget`] to this active inherited deadline (stricter wins).
+    ClampToInherited(Instant),
 }
 
 /// Pure 10-pair entry decision table for requests with their own timeout or
@@ -432,36 +432,15 @@ pub(crate) const fn timed_entry_decision(
     use TimedEntryBudget as B;
     match budget {
         B::Expired => match inherited {
-            I::Absent | I::Disarmed | I::ActiveNotEarlier | I::ActiveEarlier | I::Cancelled => {
+            I::Absent | I::Disarmed | I::ActiveNotEarlier | I::ActiveEarlier(_) | I::Cancelled => {
                 A::AbortTimeout
             }
         },
         B::Live => match inherited {
             I::Absent | I::Disarmed | I::ActiveNotEarlier => A::UseOwnBudget,
-            I::ActiveEarlier => A::ClampToInherited,
+            I::ActiveEarlier(outer_deadline) => A::ClampToInherited(outer_deadline),
             I::Cancelled => A::AbortTimeout,
         },
-    }
-}
-
-enum ResolvedInherited {
-    Absent,
-    Disarmed,
-    ActiveNotEarlier,
-    ActiveEarlier(Instant),
-    Cancelled,
-}
-
-impl ResolvedInherited {
-    #[deny(clippy::wildcard_enum_match_arm)]
-    const fn kind(&self) -> InheritedCancelKind {
-        match self {
-            Self::Absent => InheritedCancelKind::Absent,
-            Self::Disarmed => InheritedCancelKind::Disarmed,
-            Self::ActiveNotEarlier => InheritedCancelKind::ActiveNotEarlier,
-            Self::ActiveEarlier(_) => InheritedCancelKind::ActiveEarlier,
-            Self::Cancelled => InheritedCancelKind::Cancelled,
-        }
     }
 }
 
@@ -476,6 +455,8 @@ impl ResolvedInherited {
 /// - An active inherited token with an earlier (stricter) deadline clamps the
 ///   nested budget to that outer deadline so nested work and downstream
 ///   `ctx.deadline()` / `ctx.remaining()` never outlive the enclosing deadline.
+///   The clamp is fixed at entry: it still applies if the outer request
+///   completes (disarming its token) while the nested one is running.
 /// - A disarmed inherited token (from a completed outer request) or an active
 ///   token with no earlier deadline leaves the request's own budget unchanged.
 /// - Callers that intentionally want detached nested work unbound by an active
@@ -492,42 +473,34 @@ pub(crate) fn resolve_timed_entry(
         TimedEntryBudget::Live
     };
     let inherited = data.get::<Cancellation>();
-    let resolved = match inherited {
-        None => ResolvedInherited::Absent,
+    let inherited_kind = match inherited {
+        None => InheritedCancelKind::Absent,
         Some(cancel) => match cancel.snapshot() {
-            CancellationSnapshot::Cancelled => ResolvedInherited::Cancelled,
-            CancellationSnapshot::Disarmed => ResolvedInherited::Disarmed,
+            CancellationSnapshot::Cancelled => InheritedCancelKind::Cancelled,
+            CancellationSnapshot::Disarmed => InheritedCancelKind::Disarmed,
             CancellationSnapshot::Active(Some(outer_d)) if outer_d < budget.deadline => {
-                ResolvedInherited::ActiveEarlier(outer_d)
+                InheritedCancelKind::ActiveEarlier(outer_d)
             }
-            CancellationSnapshot::Active(_) => ResolvedInherited::ActiveNotEarlier,
+            CancellationSnapshot::Active(_) => InheritedCancelKind::ActiveNotEarlier,
         },
     };
-    match timed_entry_decision(budget_state, resolved.kind()) {
+    match timed_entry_decision(budget_state, inherited_kind) {
         TimedEntryAction::AbortTimeout => None,
         TimedEntryAction::UseOwnBudget => Some(budget),
-        TimedEntryAction::ClampToInherited => match resolved {
-            ResolvedInherited::ActiveEarlier(outer_d) => {
-                let remaining = outer_d.saturating_duration_since(Instant::now());
-                if remaining.is_zero() {
-                    // Re-check in case the outer token raced to `Disarmed` as
-                    // `outer_d` elapsed; if still `Active`, latches `Cancelled`.
-                    return inherited
-                        .is_some_and(|c| !c.is_cancelled())
-                        .then_some(budget);
-                }
-                Some(TimeoutBudget {
-                    deadline: outer_d,
-                    duration: remaining.min(budget.duration),
-                })
+        TimedEntryAction::ClampToInherited(outer_d) => {
+            let remaining = outer_d.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                // Re-check in case the outer token raced to `Disarmed` as
+                // `outer_d` elapsed; if still `Active`, latches `Cancelled`.
+                return inherited
+                    .is_some_and(|c| !c.is_cancelled())
+                    .then_some(budget);
             }
-            ResolvedInherited::Absent
-            | ResolvedInherited::Disarmed
-            | ResolvedInherited::ActiveNotEarlier
-            | ResolvedInherited::Cancelled => {
-                unreachable!("ClampToInherited is only produced for ActiveEarlier")
-            }
-        },
+            Some(TimeoutBudget {
+                deadline: outer_d,
+                duration: remaining.min(budget.duration),
+            })
+        }
     }
 }
 
@@ -788,16 +761,17 @@ mod tests {
         use TimedEntryAction as A;
         use TimedEntryBudget as B;
 
+        let outer = Instant::now();
         let table: [(B, I, A); 10] = [
             (B::Expired, I::Absent, A::AbortTimeout),
             (B::Expired, I::Disarmed, A::AbortTimeout),
             (B::Expired, I::ActiveNotEarlier, A::AbortTimeout),
-            (B::Expired, I::ActiveEarlier, A::AbortTimeout),
+            (B::Expired, I::ActiveEarlier(outer), A::AbortTimeout),
             (B::Expired, I::Cancelled, A::AbortTimeout),
             (B::Live, I::Absent, A::UseOwnBudget),
             (B::Live, I::Disarmed, A::UseOwnBudget),
             (B::Live, I::ActiveNotEarlier, A::UseOwnBudget),
-            (B::Live, I::ActiveEarlier, A::ClampToInherited),
+            (B::Live, I::ActiveEarlier(outer), A::ClampToInherited(outer)),
             (B::Live, I::Cancelled, A::AbortTimeout),
         ];
 

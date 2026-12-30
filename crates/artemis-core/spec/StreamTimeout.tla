@@ -203,9 +203,11 @@ SetupIncrementalOk ==
 \* Modes 2 & 3: `IncrementalStream` + `StreamCancellation` + `response_stream`
 \* ===========================================================================
 
+\* Wall clock is independent of `cancelPhase`: it also passes the old deadline
+\* of an inherited token the outer request already disarmed or cancelled.
 StreamClockExpires ==
     /\ mode /= "Setup"
-    /\ streamPhase /= "Done" /\ HasLiveDeadline /\ ~expired
+    /\ streamPhase /= "Done" /\ cancelMode \in {"Owned", "InheritedActive"} /\ ~expired
     /\ expired' = TRUE
     /\ UNCHANGED <<mode, cancelMode, cancelPhase, outerDisarmed, outerCancelled, timerFired, slotPresent,
                    setupState, setupDropSawCancel,
@@ -239,12 +241,15 @@ OuterCancels ==
 
 \* Outer request completes cleanly and disarms its `CancelGuard` while a
 \* nested stream inheriting it is still running: the inherited token stays
-\* non-cancelled even if its old deadline later passes.
+\* non-cancelled even if its old deadline later passes. `cancel_transition` does
+\* not consult the clock, so a disarm also wins after the deadline as long as
+\* nothing latched `Cancelled` first (outer commit running past its deadline),
+\* even if the nested waiter's sleep already fired but was not yet polled.
 OuterDisarms ==
     /\ mode /= "Setup"
     /\ cancelMode = "InheritedActive"
     /\ streamPhase /= "Done"
-    /\ cancelPhase = "Active" /\ ~expired
+    /\ cancelPhase = "Active"
     /\ cancelPhase' = "Disarmed"
     /\ outerDisarmed' = TRUE
     /\ UNCHANGED <<mode, cancelMode, outerCancelled, expired, timerFired, slotPresent,
@@ -450,7 +455,7 @@ InheritedNormalOrDropNeverCancelsOuter ==
         /\ streamOutcome \in {"GotLast", "Dropped", "Panicked"}) => cancelPhase /= "Cancelled"
 
 NoTimeoutWhenDisarmedOrAbsent ==
-    (mode /= "Setup" /\ cancelMode \in {"InheritedDisarmed", "Absent"}) => ~emittedTimeout
+    (mode /= "Setup" /\ (outerDisarmed \/ cancelMode = "Absent")) => ~emittedTimeout
 
 PanicEndsFailedAndCancelled ==
     streamOutcome = "Panicked" =>
@@ -489,5 +494,6 @@ ProbeInheritedAlreadyCancelled == ~(cancelMode = "InheritedCancelled" /\ streamO
 ProbeInheritedCompletePreservesActive == ~(mode = "StreamMultiPayload" /\ cancelMode = "InheritedActive" /\ sawLast /\ cancelPhase = "Active")
 ProbeInheritedDropPreservesActive == ~(mode = "StreamMultiPayload" /\ cancelMode = "InheritedActive" /\ streamOutcome = "Dropped" /\ phase = "Cancelled" /\ cancelPhase = "Active")
 ProbeInheritedDisarmedCompletesPastDeadline == ~(mode = "StreamMultiPayload" /\ cancelMode = "InheritedDisarmed" /\ sawLast /\ expired)
+ProbeInheritedDisarmedWhileParkedCompletes == ~(mode = "StreamMultiPayload" /\ cancelMode = "InheritedActive" /\ outerDisarmed /\ timerFired /\ sawLast)
 ProbeAbsentCompletes == ~(mode = "StreamMultiPayload" /\ cancelMode = "Absent" /\ sawLast)
 =============================================================================

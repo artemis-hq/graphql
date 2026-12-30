@@ -1847,6 +1847,7 @@ mod tests {
     use crate::timeout::resolve_timeout;
     use std::panic::{AssertUnwindSafe, catch_unwind};
     use std::task::Waker;
+    use std::time::{Duration, Instant};
 
     /// Panics when polled, like the built-in timer when its thread cannot start.
     struct BrokenTimer;
@@ -1984,5 +1985,52 @@ mod tests {
         // 3. Dropping outer_guard still cancels outer_cancel (proving it was not disarmed).
         drop(outer_guard);
         assert!(outer_cancel.is_cancelled());
+    }
+
+    /// The outer request completes (disarming its token) while the nested
+    /// stream is parked on an armed `CancelledFuture`: the old deadline passing
+    /// afterwards must neither abort the stream nor lose its final payload.
+    #[test]
+    fn inherited_cancellation_disarmed_while_parked_completes_past_old_deadline() {
+        let deadline = Instant::now() + Duration::from_millis(200);
+        let (mut outer_guard, outer_cancel) = CancelGuard::new(Some(deadline));
+        let emitter = Emitter::new();
+        let out = emitter.clone();
+        let mut polls = 0;
+        let publisher = Box::pin(std::future::poll_fn(move |_| {
+            polls += 1;
+            if polls < 3 {
+                return Poll::Pending;
+            }
+            out.finish_with(FinalPayload::InitialComplete(ExecutionResponse::new(
+                Some(Value::Null),
+                Vec::new(),
+            )));
+            Poll::Ready(())
+        }));
+        let mut stream = IncrementalStream::new(
+            publisher,
+            emitter.clone(),
+            Some(StreamCancellation::inherited(outer_cancel.clone())),
+        );
+        let mut cx = Context::from_waker(Waker::noop());
+
+        // Poll 1 arms the waiter; the outer request then completes.
+        assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+        outer_guard.disarm();
+        while let Some(rem) = deadline.checked_duration_since(Instant::now()) {
+            std::thread::sleep(rem.saturating_add(Duration::from_millis(1)));
+        }
+        assert!(Instant::now() >= deadline);
+
+        // Poll 2 re-polls the armed waiter past the old deadline.
+        assert!(Pin::new(&mut stream).poll_next(&mut cx).is_pending());
+        // Poll 3 yields the real final payload.
+        let Poll::Ready(Some(last)) = Pin::new(&mut stream).poll_next(&mut cx) else {
+            panic!("expected the final payload");
+        };
+        assert!(!crate::timeout::is_timeout_response(&last));
+        assert_eq!(emitter.lock().phase, PublisherPhase::Completed);
+        assert!(!outer_cancel.is_cancelled());
     }
 }

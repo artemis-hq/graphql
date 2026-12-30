@@ -640,14 +640,15 @@ This directory holds TLA+ specifications for the explicit state machines in
   (`CancelHookMatchesTerminalReason`), that inherited streams never disarm or
   cancel an active outer token on normal completion, drop, or panic
   (`InheritedNeverDisarmsOuter`, `InheritedNormalOrDropNeverCancelsOuter`),
-  that disarmed or absent tokens never emit spurious timeouts
+  that disarmed (before the stream started or while it is parked, even past the
+  old deadline) or absent tokens never emit spurious timeouts
   (`NoTimeoutWhenDisarmedOrAbsent`), that panics end `Failed`
   (`PanicEndsFailedAndCancelled`), the accepted ST-2 wire contract
   (`TimeoutWireMatchesPhase`: `request_timeout_response()` before initial
   payload vs `incremental_timeout_response()` with `hasNext: false` and empty
   `completed` mid-stream), and setup cancel-before-drop / handoff ordering
-  (`SetupTeardownSeesCancelled`, `SetupOkNeverCancels`). 261 distinct states
-  (depth 6), all 18 probes reached. Regression tests live in
+  (`SetupTeardownSeesCancelled`, `SetupOkNeverCancels`). 300 distinct states
+  (depth 8), all 19 probes reached. Regression tests live in
   `incremental::publisher::tests`, `incremental::lifecycle::tests`, and
   `tests/incremental/stream_timeout_states.rs`.
 - [`TimedIncrementalCommit.tla`](TimedIncrementalCommit.tla) models the
