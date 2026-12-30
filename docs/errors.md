@@ -97,6 +97,27 @@ assert_eq!(*logged.lock().unwrap(), ["db password is hunter2"]);
   events, and closure-based scalar coercions (`ServerBuilder::scalar` /
   `scalar_if_declared`) go through the same policy; `scalar_impl` coercers
   bypass it.
+- In custom `FromValue`, `FromValueRef`, and `FromRepresentation`
+  implementations, returning a public `Error::new(...)` produces a public
+  `BAD_USER_INPUT` error decorated with the argument or dotted field path
+  (across `Ctx::arg`, `Ctx::arg_ref`, `DirectiveSite::arg`, `input_field`,
+  `representation_field`, and derived `InputObject` / `Representation`
+  structs). Internal errors returned via `?` (where `Error::is_internal()` is
+  `true`) remain internal and pass through those wrappers unchanged so they
+  route through `ErrorPolicy` (`map_error`, `on_internal_error`,
+  `fallback_error_mapper`, `transform_field_error`, `expose_internal_errors`)
+  instead of leaking raw internal error text as `BAD_USER_INPUT`.
+  `CustomScalar::from_scalar_value` follows the same rules. A `FieldError` or
+  `GraphQLError` returned via `?` counts as internal here too: the client gets
+  it as is, without the path or a default code. Return
+  `Error::public(field_error)` instead to have it decorated. Decorating keeps
+  only the message of a public error: its code becomes `BAD_USER_INPUT` and
+  its other extensions are dropped.
+- Entity loader keys follow the internal half of that rule. Key fields read by
+  `entity_loader`, `#[entity(Type, key = ..., loader = L)]`, `#[entity_key]`
+  parameters without a `#[rep]` key, and generated `*Key` types report a public
+  conversion error as `representation of <Type> does not contain its key
+  fields` (`BAD_USER_INPUT`), without the original message.
 - `server.error_policy().map(...)` maps an error the same way outside a
   resolver, for example in a transport.
 

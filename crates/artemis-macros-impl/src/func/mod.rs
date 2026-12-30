@@ -31,7 +31,7 @@ use crate::types::{is_named, unwrap_ref};
 
 pub(crate) use emit::{
     emit_declared_key_closure, emit_entity_batch_closure, emit_entity_key_closure,
-    emit_entity_key_try_closure, emit_entity_single_closure, emit_resolver_closure,
+    emit_entity_single_closure, emit_resolver_closure,
 };
 pub(crate) use parse::{batch_output, parse, stream_item, strip_helpers};
 

@@ -27,6 +27,7 @@ mod shared;
 pub(crate) use app_data::AppData;
 pub use app_data::ContextData;
 pub use ctx::Ctx;
+pub(crate) use ctx::{bad_arg_value, missing_arg};
 pub use entity_ctx::EntityCtx;
 pub use extract::{FromCtx, FromEntityCtx, FromRequestCtx, RequestCtx};
 pub use shared::LoaderContext;

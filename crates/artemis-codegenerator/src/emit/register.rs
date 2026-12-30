@@ -763,6 +763,38 @@ impl Emitter<'_> {
     // Helpers
     // ------------------------------------------------------------------
 
+    /// `input_field_or_default`, for defaults applied through `FromValue`.
+    fn input_default_helper(&self, c: &mut Code, object: &str) {
+        let (value, error) = (self.rt(Rt::Value), self.rt(Rt::Error));
+        c.blank();
+        c.line(
+            "/// Input field `field`, or `default` when it is absent. Internal errors pass through unchanged.",
+        );
+        c.list(
+            &format!("fn input_field_or_default<T: {}>(", self.rt(Rt::FromValue)),
+            &[
+                format!("object: {object}"),
+                "type_name: &str".into(),
+                "field: &str".into(),
+                format!("default: fn() -> {value}"),
+            ],
+            &format!(") -> {}<T, {error}> {{", self.rt(Rt::Result)),
+        );
+        c.open("match object.get(field) {");
+        c.open("Some(v) => T::from_value(v).map_err(|e| {");
+        c.open("if e.is_internal() {");
+        c.line("return e;");
+        c.close("}");
+        c.line_fmt(format_args!(
+            "{error}::new(format!(\"{{type_name}}.{{field}}: {{e}}\")).with_code({}::BAD_USER_INPUT)",
+            self.rt(Rt::Codes)
+        ));
+        c.close("}),");
+        c.line("None => T::from_value(&default()),");
+        c.close("}");
+        c.close("}");
+    }
+
     pub(super) fn helpers(&self, c: &mut Code) {
         let object = || {
             format!(
@@ -781,29 +813,7 @@ impl Emitter<'_> {
                     .any(|f| matches!(f.default, Some(DefaultExpr::Value(_))))
         });
         if any_value_default {
-            let (value, error, object) = (self.rt(Rt::Value), self.rt(Rt::Error), object());
-            c.blank();
-            c.line("/// Input field `field`, or `default` when it is absent.");
-            c.list(
-                &format!("fn input_field_or_default<T: {}>(", self.rt(Rt::FromValue)),
-                &[
-                    format!("object: {object}"),
-                    "type_name: &str".into(),
-                    "field: &str".into(),
-                    format!("default: fn() -> {value}"),
-                ],
-                &format!(") -> {}<T, {error}> {{", self.rt(Rt::Result)),
-            );
-            c.open("match object.get(field) {");
-            c.open("Some(v) => T::from_value(v).map_err(|e| {");
-            c.line_fmt(format_args!(
-                "{error}::new(format!(\"{{type_name}}.{{field}}: {{e}}\")).with_code({}::BAD_USER_INPUT)",
-                self.rt(Rt::Codes)
-            ));
-            c.close("}),");
-            c.line("None => T::from_value(&default()),");
-            c.close("}");
-            c.close("}");
+            self.input_default_helper(c, &object());
         }
         if !self.plan.abstracts.is_empty() {
             let (value, error) = (self.rt(Rt::Value), self.rt(Rt::Error));

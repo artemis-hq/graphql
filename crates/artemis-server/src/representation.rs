@@ -26,6 +26,12 @@ use crate::value::{FromValue, FromValueRef};
 /// `"__typename"` and should ignore unknown extra fields (such as `@requires`
 /// fields or fields from wider `@key` directives) unless explicitly configured
 /// to reject them.
+///
+/// Return [`Error::new`] for invalid client representations so helpers attach
+/// the type name, dotted field path, and `BAD_USER_INPUT`. Internal errors
+/// returned via `?` (where [`Error::is_internal`] is `true`) are preserved
+/// unchanged by [`representation_field`] and its siblings so they flow through
+/// [`crate::ErrorPolicy`].
 pub trait FromRepresentation: Sized {
     /// Parse `Self` from a borrowed federation representation.
     fn from_representation(rep: &Representation) -> Result<Self, Error>;
@@ -171,8 +177,11 @@ fn unknown_representation_field(type_name: &str, field: &str) -> Error {
 
 #[cold]
 #[inline(never)]
-fn invalid_representation_field(type_name: &str, field: &str, err: &Error) -> Error {
-    match InputFault::at_field(field, err) {
+fn invalid_representation_field(type_name: &str, field: &str, err: Error) -> Error {
+    if err.is_internal() {
+        return err;
+    }
+    match InputFault::at_field(field, &err) {
         InputFault::Missing { path } => missing_representation_field(type_name, &path),
         InputFault::Invalid { path, message } => Error::new(format!(
             "representation for \"{type_name}\" has invalid field \"{path}\": {message}"
@@ -184,9 +193,11 @@ fn invalid_representation_field(type_name: &str, field: &str, err: &Error) -> Er
 /// Extract `field` from `rep` and convert it to `T`.
 ///
 /// An absent field uses [`FromValue::absent`] (`None` for `Option<T>`, error
-/// otherwise). Errors have code `BAD_USER_INPUT` and include the
-/// representation's `__typename` (or `fallback_type_name` if empty) and the
-/// dotted field path for nested input objects.
+/// otherwise). Public conversion errors have code `BAD_USER_INPUT` and include
+/// the representation's `__typename` (or `fallback_type_name` if empty) and
+/// the dotted field path for nested input objects. Internal errors returned
+/// via `?` ([`Error::is_internal`]) pass through unchanged so they route
+/// through [`crate::ErrorPolicy`].
 #[inline]
 pub fn representation_field<T: FromValue>(
     rep: &Representation,
@@ -195,7 +206,7 @@ pub fn representation_field<T: FromValue>(
 ) -> Result<T, Error> {
     match rep.get(field) {
         Some(v) => T::from_value(v).map_err(|e| {
-            invalid_representation_field(display_type_name(rep, fallback_type_name), field, &e)
+            invalid_representation_field(display_type_name(rep, fallback_type_name), field, e)
         }),
         None => T::absent().ok_or_else(|| {
             missing_representation_field(display_type_name(rep, fallback_type_name), field)
@@ -214,7 +225,7 @@ pub fn representation_field_or_else<T: FromValue>(
 ) -> Result<T, Error> {
     match rep.get(field) {
         Some(v) => T::from_value(v).map_err(|e| {
-            invalid_representation_field(display_type_name(rep, fallback_type_name), field, &e)
+            invalid_representation_field(display_type_name(rep, fallback_type_name), field, e)
         }),
         None => Ok(absent()),
     }
@@ -230,7 +241,7 @@ pub fn representation_field_ref<'a, T: FromValueRef<'a>>(
 ) -> Result<T, Error> {
     match rep.get(field) {
         Some(v) => T::from_value_ref(v).map_err(|e| {
-            invalid_representation_field(display_type_name(rep, fallback_type_name), field, &e)
+            invalid_representation_field(display_type_name(rep, fallback_type_name), field, e)
         }),
         None => T::absent().ok_or_else(|| {
             missing_representation_field(display_type_name(rep, fallback_type_name), field)
@@ -546,6 +557,118 @@ mod tests {
                 .err()
                 .unwrap(),
             "representation for \"ProductVariant\" has unknown field \"weight\"",
+        );
+    }
+
+    #[test]
+    fn representation_helpers_preserve_internal_errors_and_public_dotted_paths() {
+        use std::io;
+
+        #[derive(Debug)]
+        struct FailingScalar;
+        impl FromValue for FailingScalar {
+            fn from_value(value: &Value) -> Result<Self, Error> {
+                match value.as_str() {
+                    Some("io") => Err(io::Error::other("secret rep io").into()),
+                    Some("io_ext") => Err(Error::from(io::Error::other("secret rep ext"))
+                        .with_extension("span", Value::from("s-9"))),
+                    Some("pub") => Err(Error::new("bad scalar")),
+                    _ => Ok(Self),
+                }
+            }
+        }
+
+        #[derive(Debug)]
+        struct FailingRefScalar;
+        impl<'a> FromValueRef<'a> for FailingRefScalar {
+            fn from_value_ref(value: &'a Value) -> Result<Self, Error> {
+                match value.as_str() {
+                    Some("io") => Err(io::Error::other("secret rep ref io").into()),
+                    Some("pub") => Err(Error::new("bad ref scalar")),
+                    _ => Ok(Self),
+                }
+            }
+        }
+
+        struct NestedInput;
+        impl FromValue for NestedInput {
+            fn from_value(value: &Value) -> Result<Self, Error> {
+                let obj = input_object(value, "NestedInput")?;
+                let _: FailingScalar = input_field(obj, "NestedInput", "code")?;
+                Ok(Self)
+            }
+        }
+
+        #[derive(Debug)]
+        struct BoxedRep;
+        impl FromRepresentation for BoxedRep {
+            fn from_representation(rep: &Representation) -> Result<Self, Error> {
+                let _: NestedInput = representation_field(rep, "BoxedRep", "nested")?;
+                Ok(Self)
+            }
+        }
+
+        let rep_io = make_rep(Value::object([
+            ("__typename", Value::from("Item")),
+            ("sku", Value::from("io")),
+            ("extSku", Value::from("io_ext")),
+            ("nested", Value::object([("code", Value::from("io"))])),
+        ]));
+
+        let e1 = representation_field::<FailingScalar>(&rep_io, "Item", "sku").unwrap_err();
+        assert!(e1.is_internal());
+        assert_eq!(
+            e1.downcast_ref::<io::Error>().map(ToString::to_string),
+            Some("secret rep io".to_owned())
+        );
+
+        let e2 =
+            representation_field_or_else::<FailingScalar>(&rep_io, "Item", "sku", || FailingScalar)
+                .unwrap_err();
+        assert!(e2.is_internal());
+        assert!(e2.downcast_ref::<io::Error>().is_some());
+
+        let e3 = representation_field_ref::<FailingRefScalar>(&rep_io, "Item", "sku").unwrap_err();
+        assert!(e3.is_internal());
+        assert_eq!(
+            e3.downcast_ref::<io::Error>().map(ToString::to_string),
+            Some("secret rep ref io".to_owned())
+        );
+
+        // Nested InputObject + Box<T> preserve internal error untouched.
+        let e_nested = Box::<BoxedRep>::from_representation(&rep_io).unwrap_err();
+        assert!(e_nested.is_internal());
+        assert_eq!(
+            e_nested
+                .downcast_ref::<io::Error>()
+                .map(ToString::to_string),
+            Some("secret rep io".to_owned())
+        );
+
+        // Extensions on an internal error survive representation_field and merge via ErrorPolicy.
+        let e_ext = representation_field::<FailingScalar>(&rep_io, "Item", "extSku").unwrap_err();
+        assert!(e_ext.is_internal());
+        let fe_ext = ErrorPolicy::default().map(e_ext);
+        assert_eq!(fe_ext.message, crate::error::INTERNAL_ERROR_MESSAGE);
+        assert_eq!(
+            fe_ext.extensions.get("code"),
+            Some(&Value::from(codes::INTERNAL_SERVER_ERROR))
+        );
+        assert_eq!(fe_ext.extensions.get("span"), Some(&Value::from("s-9")));
+
+        // Public error inside nested InputObject preserves dotted path + BAD_USER_INPUT.
+        let rep_pub = make_rep(Value::object([
+            ("__typename", Value::from("Item")),
+            ("sku", Value::from("pub")),
+            ("nested", Value::object([("code", Value::from("pub"))])),
+        ]));
+        assert_bad_user_input(
+            representation_field_ref::<FailingRefScalar>(&rep_pub, "Item", "sku").unwrap_err(),
+            "representation for \"Item\" has invalid field \"sku\": bad ref scalar",
+        );
+        assert_bad_user_input(
+            Box::<BoxedRep>::from_representation(&rep_pub).unwrap_err(),
+            "representation for \"Item\" has invalid field \"nested.code\": bad scalar",
         );
     }
 }

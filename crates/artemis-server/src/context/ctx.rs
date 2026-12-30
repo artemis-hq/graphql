@@ -57,13 +57,16 @@ fn wrong_parent_type_inner<T>(inner: &CtxInner<'_>) -> Error {
 
 #[cold]
 #[inline(never)]
-fn bad_arg_value(name: &str, e: &Error) -> Error {
+pub(crate) fn bad_arg_value(name: &str, e: Error) -> Error {
+    if e.is_internal() {
+        return e;
+    }
     Error::new(format!("argument \"{name}\": {e}")).with_code(crate::error::codes::BAD_USER_INPUT)
 }
 
 #[cold]
 #[inline(never)]
-fn missing_arg(name: &str) -> Error {
+pub(crate) fn missing_arg(name: &str) -> Error {
     Error::new(format!("missing argument \"{name}\""))
         .with_code(crate::error::codes::BAD_USER_INPUT)
 }
@@ -328,19 +331,29 @@ impl<'a> Ctx<'a> {
 
     /// A coerced argument converted to `T`. An absent nullable argument
     /// converts to `None` for `Option<T>`.
+    ///
+    /// Public conversion errors (such as built-in type mismatches or
+    /// [`Error::new`]) are wrapped with the argument name and
+    /// `BAD_USER_INPUT`. Internal errors returned via `?` (where
+    /// [`Error::is_internal`] is `true`) pass through unchanged so they flow
+    /// through [`crate::ErrorPolicy`].
     #[inline]
     pub fn arg<T: FromValue>(&self, name: &str) -> Result<T, Error> {
         match self.inner.arg(name) {
-            Some(v) => T::from_value(v).map_err(|e| bad_arg_value(name, &e)),
+            Some(v) => T::from_value(v).map_err(|e| bad_arg_value(name, e)),
             None => T::absent().ok_or_else(|| missing_arg(name)),
         }
     }
 
     /// A coerced argument borrowed as `T` without allocating.
+    ///
+    /// Like [`Ctx::arg`], public conversion errors are wrapped with the
+    /// argument name and `BAD_USER_INPUT`, while internal errors
+    /// ([`Error::is_internal`]) pass through unchanged to [`crate::ErrorPolicy`].
     #[inline]
     pub fn arg_ref<T: FromValueRef<'a>>(&self, name: &str) -> Result<T, Error> {
         match self.inner.arg(name) {
-            Some(v) => T::from_value_ref(v).map_err(|e| bad_arg_value(name, &e)),
+            Some(v) => T::from_value_ref(v).map_err(|e| bad_arg_value(name, e)),
             None => T::absent().ok_or_else(|| missing_arg(name)),
         }
     }

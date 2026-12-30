@@ -239,6 +239,7 @@ pub mod __private {
     use std::ops::{Deref, DerefMut};
     use std::sync::Arc;
 
+    pub use crate::entity::{entity_key_field, missing_entity_key};
     use crate::{
         AsFieldValue, Ctx, EntityCtx, Error, FromCtx, FromEntityCtx, FromRequestCtx, FromValue,
         IntoValue, ObjectField, TakeFieldValue, TypedObject, Value,

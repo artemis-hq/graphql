@@ -605,6 +605,7 @@ impl<'a> Planner<'a, NamingPhase> {
             "with_typename",
             "unknown_abstract_type",
             "key_field",
+            "try_key_field",
             "missing_key",
             "one_of_error",
         ] {

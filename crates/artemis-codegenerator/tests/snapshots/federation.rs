@@ -497,7 +497,7 @@ impl AccountKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(uid) = key_field(object, "Account", "uid") {
+        if let Some(uid) = try_key_field(object, "Account", "uid")? {
             return Ok(Self { uid });
         }
         Err(missing_key("Account"))
@@ -515,7 +515,7 @@ impl BookKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Book", "id") {
+        if let Some(id) = try_key_field(object, "Book", "id")? {
             return Ok(Self { id });
         }
         Err(missing_key("Book"))
@@ -533,7 +533,7 @@ impl MediaKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "Media", "id") {
+        if let Some(id) = try_key_field(object, "Media", "id")? {
             return Ok(Self { id });
         }
         Err(missing_key("Media"))
@@ -577,12 +577,12 @@ impl UserKey {
     /// Read the key from an `_entities` representation. A representation without the key fields fails with the error `artemis-server`'s entity resolvers report for it (`BAD_USER_INPUT`).
     pub fn from_representation(representation: &Representation) -> Result<Self, Error> {
         let object = representation.fields();
-        if let Ok(id) = key_field(object, "User", "id") {
+        if let Some(id) = try_key_field(object, "User", "id")? {
             return Ok(Self::Id { id });
         }
-        if let (Ok(org), Ok(email)) = (
-            key_field(object, "User", "org"),
-            key_field(object, "User", "email"),
+        if let (Some(org), Some(email)) = (
+            try_key_field(object, "User", "org")?,
+            try_key_field(object, "User", "email")?,
         ) {
             return Ok(Self::OrgEmail { org, email });
         }
@@ -893,7 +893,7 @@ fn unknown_abstract_type(type_name: &str, found: Option<&str>) -> Error {
     Error::internal_message(format!("{found:?} is not a type of {type_name}"))
 }
 
-/// Key field `field`: present (even when nullable) and of the right type.
+/// Key field `field`: present (even when nullable) and of the right type. Internal errors pass through unchanged.
 fn key_field<T: FromValue>(
     object: &OrderedMap<String, Value>,
     type_name: &str,
@@ -901,9 +901,25 @@ fn key_field<T: FromValue>(
 ) -> Result<T, Error> {
     match object.get(field) {
         Some(v) => T::from_value(v).map_err(|e| {
+            if e.is_internal() {
+                return e;
+            }
             Error::new(format!("{type_name}.{field}: {e}")).with_code(codes::BAD_USER_INPUT)
         }),
         None => Err(missing_key(type_name)),
+    }
+}
+
+/// [`key_field`], or `None` when the representation does not carry it; only internal errors fail.
+fn try_key_field<T: FromValue>(
+    object: &OrderedMap<String, Value>,
+    type_name: &str,
+    field: &str,
+) -> Result<Option<T>, Error> {
+    match key_field(object, type_name, field) {
+        Ok(key) => Ok(Some(key)),
+        Err(e) if e.is_internal() => Err(e),
+        Err(_) => Ok(None),
     }
 }
 

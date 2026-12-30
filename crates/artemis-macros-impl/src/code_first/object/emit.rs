@@ -112,7 +112,7 @@ fn emit_registration_step(
                 emit_field_registration_chain(&g, &f.func, gql_name, &f.gql_name, blk);
             }
             for ent in ctx.item_entities {
-                emit_declared_entity_chain(server, gql_name, ent, empty, blk);
+                emit_declared_entity_chain(server, gql_name, ent, blk);
             }
             for ent in ctx.entities {
                 let g = Gen {
@@ -672,12 +672,10 @@ fn emit_entity_registration_chain(
                 .output
                 .value_type()
                 .is_some_and(|t| unwrap_named(t, "Option").is_some());
-            let has_typed_rep = f.has_typed_rep();
-            let method = match (name.is_some(), has_typed_rep) {
-                (false, false) => "entity_loader_with_key",
-                (true, false) => "entity_loader_named_with_key",
-                (false, true) => "entity_loader_try_with_key",
-                (true, true) => "entity_loader_named_try_with_key",
+            let method = if name.is_some() {
+                "entity_loader_named_try_with_key"
+            } else {
+                "entity_loader_try_with_key"
             };
             emit::ident(out, method, cs);
             emit::colon2(out, cs);
@@ -692,11 +690,7 @@ fn emit_entity_registration_chain(
                     emit::punct(args, ',', Spacing::Alone, cs);
                 }
                 emit_closure_arg(f.is_self_arc(), args, |a| {
-                    if has_typed_rep {
-                        func::emit_entity_key_try_closure(g, f, returns_option, a);
-                    } else {
-                        func::emit_entity_key_closure(g, f, returns_option, a);
-                    }
+                    func::emit_entity_key_closure(g, f, returns_option, a);
                 });
             });
         }

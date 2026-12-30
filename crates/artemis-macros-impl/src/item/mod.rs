@@ -1019,7 +1019,7 @@ fn emit_resolvers_body(
         emit::ident(out, "__artemis_builder", cs);
         for &target_idx in item_registered {
             let target = &seen.entries[target_idx].0;
-            emit_item_entity_chain(target, cx.krate, &empty, out);
+            emit_item_entity_chain(target, cx.krate, out);
         }
         for (target_idx, f, plan) in &analyzed.registered {
             let target = &seen.entries[*target_idx].0;
@@ -1194,7 +1194,6 @@ fn entity_struct(attr: TokenStream, item_struct: &syn::ItemStruct) -> TokenStrea
     }
     let krate = cx.krate;
     let ident = &item_struct.ident;
-    let empty = TokenStream::new();
     let body = lazy(|out| {
         let cs = Span::call_site();
         emit::ident(out, "let", cs);
@@ -1206,7 +1205,7 @@ fn entity_struct(attr: TokenStream, item_struct: &syn::ItemStruct) -> TokenStrea
         if errors.is_empty()
             && let Some(target) = &target
         {
-            emit_item_entity_chain(target, cx.krate, &empty, out);
+            emit_item_entity_chain(target, cx.krate, out);
         }
     });
     let tracking = lazy(|out| loaded.emit_tracking(out));
