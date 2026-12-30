@@ -1150,6 +1150,10 @@ impl ServerBuilder {
 
     /// Send internal error messages to clients instead of the generic
     /// `"Internal server error"` (default `false`; enable in development).
+    ///
+    /// When a [`fallback_error_mapper`](Self::fallback_error_mapper) is
+    /// registered it builds the message instead, and this flag only reaches it
+    /// as [`UnmappedErrorContext::expose_internal_errors`].
     pub fn expose_internal_errors(mut self, expose: bool) -> Self {
         self.expose_internal = expose;
         self
@@ -1172,7 +1176,9 @@ impl ServerBuilder {
     /// mapper, and calling this method again replaces the previous fallback
     /// mapper. When unset, Artemis returns `"Internal server error"` (or
     /// `error.to_string()` if [`expose_internal_errors`](Self::expose_internal_errors)
-    /// is enabled) with `extensions.code = "INTERNAL_SERVER_ERROR"`.
+    /// is enabled) with `extensions.code = "INTERNAL_SERVER_ERROR"`. A fallback
+    /// mapper replaces that error completely: no `extensions.code` is added
+    /// unless the mapper (or the throw site) sets one.
     ///
     /// ```
     /// use artemis_server::{FieldError, Request, Server, Value};
@@ -1209,12 +1215,26 @@ impl ServerBuilder {
         self
     }
 
-    /// Transform or observe every resolver [`FieldError`] after error mapping.
+    /// Transform or observe every [`FieldError`] the server's [`ErrorPolicy`](crate::ErrorPolicy)
+    /// produces, after error mapping.
     ///
     /// Hooks run in registration order for [`ErrorOrigin::Public`],
     /// [`ErrorOrigin::Mapped`], and [`ErrorOrigin::UnmappedInternal`] errors,
     /// after any throw-site [`Error::with_extension`] / [`Error::with_code`]
     /// entries are merged.
+    ///
+    /// Errors that never pass through the policy do not reach these hooks, so
+    /// do not rely on them alone to redact a whole response:
+    ///
+    /// - errors the executor creates itself (request errors, null in a non-null
+    ///   field, built-in scalar coercion, timeouts, `_entities` input
+    ///   or results the federation layer rejects);
+    /// - [`FieldError`]s returned by `artemis-core`-level resolvers
+    ///   ([`FieldResolver`], [`sync_resolver_impl`](Self::sync_resolver_impl)),
+    ///   [`ScalarCoercer`](crate::ScalarCoercer)s and directive wirings.
+    ///
+    /// For a custom scalar's input errors, only the transformed message reaches
+    /// the client: input coercion does not carry extensions.
     ///
     /// ```
     /// use artemis_server::{Error, ErrorOrigin, Request, Server, Value};

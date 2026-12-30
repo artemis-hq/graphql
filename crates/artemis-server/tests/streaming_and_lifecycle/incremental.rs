@@ -6,13 +6,15 @@
 
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use crate::common::{build_err, message, problems};
 use artemis_dataloader::BatchLoader;
 use artemis_server::stream;
-use artemis_server::{DiagnosticCode, Error, Request, Server, ServerBuilder, Value};
+use artemis_server::{
+    DiagnosticCode, Error, ErrorOrigin, FieldError, Request, Server, ServerBuilder, Value,
+};
 use artemis_test::{TestResponse, Tester, block_on};
 
 const SDL: &str = r"
@@ -201,6 +203,38 @@ fn errors_in_subsequent_payloads_are_mapped_and_masked() {
         "{all}"
     );
     assert!(payloads.last().unwrap().ends_with(r#""hasNext":false}"#));
+}
+
+#[test]
+fn errors_in_subsequent_payloads_apply_fallback_and_transformers_once() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let origins = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&origins);
+    let server = builder(&calls)
+        .fallback_error_mapper(|_| FieldError::new("unavailable"))
+        .transform_field_error(move |err, origin| {
+            seen.lock().unwrap().push(origin);
+            err.extensions
+                .insert("tagged".to_owned(), Value::Boolean(true));
+        })
+        .build()
+        .unwrap();
+    let payloads = block_on(collect(
+        &server,
+        "{ user(id: 1) { id } ... @defer { secret } broken @stream }",
+    ));
+    let all = payloads.join("\n");
+    assert_eq!(
+        all.matches(r#""message":"unavailable""#).count(),
+        2,
+        "{all}"
+    );
+    assert_eq!(all.matches(r#""tagged":true"#).count(), 2, "{all}");
+    assert!(!all.contains("Internal server error"), "{all}");
+    assert_eq!(
+        *origins.lock().unwrap(),
+        [ErrorOrigin::UnmappedInternal, ErrorOrigin::UnmappedInternal]
+    );
 }
 
 #[test]

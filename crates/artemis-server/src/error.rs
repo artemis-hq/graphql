@@ -31,8 +31,8 @@
 //! on, useful in development) with `extensions.code = "INTERNAL_SERVER_ERROR"`.
 //!
 //! Finally, any [`transform_field_error`](crate::ServerBuilder::transform_field_error)
-//! hooks run in registration order on every outgoing [`FieldError`], along with
-//! its [`ErrorOrigin`].
+//! hooks run in registration order on every [`FieldError`] the policy produces,
+//! along with its [`ErrorOrigin`].
 
 use std::any::TypeId;
 use std::error::Error as StdError;
@@ -302,8 +302,9 @@ pub struct UnmappedErrorContext<'a> {
 /// by [`crate::ServerBuilder::transform_field_error`] hooks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ErrorOrigin {
-    /// Created explicitly as a public error ([`Error::new`] or
-    /// [`Error::public`]).
+    /// Created as a public error ([`Error::new`] or [`Error::public`]),
+    /// including those `artemis-server` creates itself, such as invalid
+    /// arguments or an entity representation without its key fields.
     Public,
     /// Mapped from an internal error via [`FieldError`] / [`GraphQLError`] in
     /// the source chain or a registered [`crate::ServerBuilder::map_error`] /
@@ -323,8 +324,9 @@ pub type InternalErrorHook = dyn Fn(&(dyn StdError + 'static)) + Send + Sync;
 /// [`crate::ServerBuilder::fallback_error_mapper`]).
 pub type FallbackErrorMapper = dyn Fn(&UnmappedErrorContext<'_>) -> FieldError + Send + Sync;
 
-/// Callback invoked to inspect or transform every [`FieldError`] after error
-/// mapping (see [`crate::ServerBuilder::transform_field_error`]).
+/// Callback invoked to inspect or transform every [`FieldError`] an
+/// [`ErrorPolicy`] produces (see
+/// [`crate::ServerBuilder::transform_field_error`]).
 pub type FieldErrorTransformer = dyn Fn(&mut FieldError, ErrorOrigin) + Send + Sync;
 
 pub(crate) type MapperFn = dyn Fn(&(dyn StdError + 'static)) -> Option<FieldError> + Send + Sync;

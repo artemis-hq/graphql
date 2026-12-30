@@ -53,7 +53,7 @@
 //!   [`ServerBuilder::map_error`], [`ServerBuilder::map_error_impl`]),
 //!   customized via [`ServerBuilder::fallback_error_mapper`], or explicitly
 //!   exposed. [`ServerBuilder::transform_field_error`] hooks run on every
-//!   outgoing [`FieldError`] after mapping.
+//!   [`FieldError`] the [`ErrorPolicy`] produces.
 //!
 //! Everything is plain method calls — no macros are needed. Front-end
 //! crates such as `artemis-schema-first` (proc macros with compile-time
