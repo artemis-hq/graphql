@@ -22,10 +22,13 @@
 \*      takes precedence over `extend schema { ... }` in every document order
 \*      (matching `artemis-core`), first-wins holds within each source, and
 \*      every duplicate binding emits `RootEffect::Duplicate` (producing
-\*      `"Must provide only one {} type in schema."`).
+\*      `"Must provide only one {} type in schema."`). A repeated
+\*      `schema { ... }` sends no event: it is reported and never binds.
 \*   3. `Model::roots` (`[RootSlot<Sym>; 3]`) is the single source of truth
 \*      (`TypeDef::root_op` is removed; `root`, `is_root`, and `is_root_op`
 \*      query `roots[..].winner()` directly).
+\* Not modelled: `check_declared_roots` (declared winners naming a missing or
+\* non-object type), a stateless check over the finished model.
 
 EXTENDS FiniteSets, Naturals
 
@@ -33,7 +36,7 @@ Ops == {"Query", "Mutation"}
 Types == {"_Any", "Entity", "Query", "Mutation", "CustomQ", "CustomM", "DupQ", "DupM"}
 RootNames == Types \cup {"none"}
 ExtTargets == {"CustomM", "CustomQ"}
-DupKinds == {"None", "ExtQuery", "ExtMut"}
+DupKinds == {"None", "ExtQuery", "ExtMut", "RepeatSchema"}
 FedModes == {"Plain", "V1", "V2"}
 RootStates == {"Implicit", "Explicit", "Resolved"}
 DeclaredStates == {"Unbound", "FromSchema", "FromExt", "DuplicateFromSchema", "DuplicateFromExt"}
@@ -46,6 +49,7 @@ VARIABLES
     hasSchemaExt,   \* `extend schema { mutation: extMutTarget }` present
     extMutTarget,   \* target of `extend schema { mutation: ... }`
     dupKind,        \* "None" | "ExtQuery" (`extend schema { query: DupQ }`) | "ExtMut" (2nd `extend schema { mutation: DupM }`)
+                    \* | "RepeatSchema" (a second `schema { query: DupQ mutation: DupM }`)
     hasFedType,     \* `scalar _Any` present
     hasKeyType,     \* `type Entity @key` present
     hasMutType,     \* `type Mutation` present
@@ -59,13 +63,14 @@ VARIABLES
     slotStatus,     \* resolved `RootSlot` variant per op (when `Resolved`)
     roots,          \* single source of truth winner: [Query |-> ..., Mutation |-> ...]
     dupDiags,       \* number of `RootEffect::Duplicate` diagnostics emitted
+    schemaDiags,    \* number of "Must provide only one schema definition." diagnostics
     \* Remaining builder state
     pending,        \* definitions not yet visited by `add_document`
     types,          \* set of type names added to `Model::types`
     queryHasService,\* whether `Query` still carries `_service`
     fieldExternal   \* whether an `@external` field has `external = true`
 
-vars == <<hasLink, hasSchemaDef, hasSchemaExt, extMutTarget, dupKind,
+vars == <<schemaDiags, hasLink, hasSchemaDef, hasSchemaExt, extMutTarget, dupKind,
           hasFedType, hasKeyType, hasMutType, federation, rootState,
           declaredState, declaredFirst, declaredDup, slotStatus, roots,
           dupDiags, pending, types, queryHasService, fieldExternal>>
@@ -78,6 +83,7 @@ InitialPending(sd, se, dk, ft, kt, mt) ==
     \cup (IF se THEN {"schemaExt"} ELSE {})
     \cup (IF dk = "ExtQuery" THEN {"dupExtQuery"} ELSE {})
     \cup (IF dk = "ExtMut" THEN {"dupExtMut"} ELSE {})
+    \cup (IF dk = "RepeatSchema" THEN {"repeatSchema"} ELSE {})
     \cup (IF ft THEN {"fedType"} ELSE {})
     \cup (IF kt THEN {"keyType"} ELSE {})
     \cup (IF mt THEN {"mutType"} ELSE {})
@@ -103,6 +109,8 @@ Init ==
     /\ (dupKind = "ExtMut") =>
         (~hasSchemaDef /\ hasSchemaExt /\ extMutTarget = "CustomM"
          /\ ~hasLink /\ ~hasFedType /\ ~hasKeyType /\ hasMutType)
+    /\ (dupKind = "RepeatSchema") =>
+        (hasSchemaDef /\ ~hasLink /\ ~hasFedType /\ ~hasKeyType)
     /\ federation = DetectFederation(hasLink, hasKeyType)
     /\ rootState = "Implicit"
     /\ declaredState = [op \in Ops |-> "Unbound"]
@@ -111,6 +119,7 @@ Init ==
     /\ slotStatus = [op \in Ops |-> "Unset"]
     /\ roots = [op \in Ops |-> "none"]
     /\ dupDiags = 0
+    /\ schemaDiags = 0
     /\ pending = InitialPending(hasSchemaDef, hasSchemaExt, dupKind, hasFedType, hasKeyType, hasMutType)
     /\ types = {}
     /\ queryHasService = FALSE
@@ -152,9 +161,23 @@ AddSchemaDef ==
     /\ declaredDup' = [declaredDup EXCEPT !["Query"] = BindSchemaDup(declaredState["Query"], declaredFirst["Query"], declaredDup["Query"], "CustomQ")]
     /\ dupDiags' = IF declaredState["Query"] = "Unbound" THEN dupDiags ELSE dupDiags + 1
     /\ types' = types \cup {"CustomQ"}
-    /\ UNCHANGED <<hasLink, hasSchemaDef, hasSchemaExt, extMutTarget, dupKind,
+    /\ UNCHANGED <<schemaDiags, hasLink, hasSchemaDef, hasSchemaExt, extMutTarget, dupKind,
                    hasFedType, hasKeyType, hasMutType, federation,
                    slotStatus, roots, queryHasService, fieldExternal>>
+
+\* Every `schema { ... }` after the first (`RootState::Explicit` when visited):
+\* reported once, no `RootEvent` is sent, and its roots never bind. The block
+\* visited first is by definition `schemaDef`.
+AddRepeatedSchemaDef ==
+    /\ rootState = "Explicit"
+    /\ "repeatSchema" \in pending
+    /\ pending' = pending \ {"repeatSchema"}
+    /\ schemaDiags' = schemaDiags + 1
+    /\ types' = types \cup {"DupQ", "DupM"}
+    /\ UNCHANGED <<hasLink, hasSchemaDef, hasSchemaExt, extMutTarget, dupKind,
+                   hasFedType, hasKeyType, hasMutType, federation, rootState,
+                   declaredState, declaredFirst, declaredDup, slotStatus, roots,
+                   dupDiags, queryHasService, fieldExternal>>
 
 \* `Definition::SchemaExtension(s)`: `RootEvent::BindExt(Mutation, extMutTarget)` only;
 \* stays in `Implicit` if no `schema { ... }` was seen.
@@ -167,7 +190,7 @@ AddSchemaExt ==
     /\ declaredDup' = [declaredDup EXCEPT !["Mutation"] = BindExtDup(declaredState["Mutation"], declaredDup["Mutation"], extMutTarget)]
     /\ dupDiags' = IF declaredState["Mutation"] = "Unbound" THEN dupDiags ELSE dupDiags + 1
     /\ types' = IF extMutTarget = "CustomM" THEN types \cup {"CustomM"} ELSE types
-    /\ UNCHANGED <<hasLink, hasSchemaDef, hasSchemaExt, extMutTarget, dupKind,
+    /\ UNCHANGED <<schemaDiags, hasLink, hasSchemaDef, hasSchemaExt, extMutTarget, dupKind,
                    hasFedType, hasKeyType, hasMutType, federation, rootState,
                    slotStatus, roots, queryHasService, fieldExternal>>
 
@@ -181,7 +204,7 @@ AddDupExtQuery ==
     /\ declaredDup' = [declaredDup EXCEPT !["Query"] = BindExtDup(declaredState["Query"], declaredDup["Query"], "DupQ")]
     /\ dupDiags' = IF declaredState["Query"] = "Unbound" THEN dupDiags ELSE dupDiags + 1
     /\ types' = types \cup {"DupQ"}
-    /\ UNCHANGED <<hasLink, hasSchemaDef, hasSchemaExt, extMutTarget, dupKind,
+    /\ UNCHANGED <<schemaDiags, hasLink, hasSchemaDef, hasSchemaExt, extMutTarget, dupKind,
                    hasFedType, hasKeyType, hasMutType, federation, rootState,
                    slotStatus, roots, queryHasService, fieldExternal>>
 
@@ -195,7 +218,7 @@ AddDupExtMut ==
     /\ declaredDup' = [declaredDup EXCEPT !["Mutation"] = BindExtDup(declaredState["Mutation"], declaredDup["Mutation"], "DupM")]
     /\ dupDiags' = IF declaredState["Mutation"] = "Unbound" THEN dupDiags ELSE dupDiags + 1
     /\ types' = types \cup {"DupM"}
-    /\ UNCHANGED <<hasLink, hasSchemaDef, hasSchemaExt, extMutTarget, dupKind,
+    /\ UNCHANGED <<schemaDiags, hasLink, hasSchemaDef, hasSchemaExt, extMutTarget, dupKind,
                    hasFedType, hasKeyType, hasMutType, federation, rootState,
                    slotStatus, roots, queryHasService, fieldExternal>>
 
@@ -205,7 +228,7 @@ AddFedType ==
     /\ "fedType" \in pending
     /\ pending' = pending \ {"fedType"}
     /\ types' = IF IsFederated THEN types ELSE types \cup {"_Any"}
-    /\ UNCHANGED <<hasLink, hasSchemaDef, hasSchemaExt, extMutTarget, dupKind,
+    /\ UNCHANGED <<schemaDiags, hasLink, hasSchemaDef, hasSchemaExt, extMutTarget, dupKind,
                    hasFedType, hasKeyType, hasMutType, federation, rootState,
                    declaredState, declaredFirst, declaredDup, slotStatus, roots,
                    dupDiags, queryHasService, fieldExternal>>
@@ -217,7 +240,7 @@ AddKeyType ==
     /\ pending' = pending \ {"keyType"}
     /\ types' = types \cup {"Entity"}
     /\ fieldExternal' = IsFederated
-    /\ UNCHANGED <<hasLink, hasSchemaDef, hasSchemaExt, extMutTarget, dupKind,
+    /\ UNCHANGED <<schemaDiags, hasLink, hasSchemaDef, hasSchemaExt, extMutTarget, dupKind,
                    hasFedType, hasKeyType, hasMutType, federation, rootState,
                    declaredState, declaredFirst, declaredDup, slotStatus, roots,
                    dupDiags, queryHasService>>
@@ -229,7 +252,7 @@ AddQueryType ==
     /\ pending' = pending \ {"queryType"}
     /\ types' = types \cup {"Query"}
     /\ queryHasService' = TRUE
-    /\ UNCHANGED <<hasLink, hasSchemaDef, hasSchemaExt, extMutTarget, dupKind,
+    /\ UNCHANGED <<schemaDiags, hasLink, hasSchemaDef, hasSchemaExt, extMutTarget, dupKind,
                    hasFedType, hasKeyType, hasMutType, federation, rootState,
                    declaredState, declaredFirst, declaredDup, slotStatus, roots,
                    dupDiags, fieldExternal>>
@@ -240,7 +263,7 @@ AddMutType ==
     /\ "mutType" \in pending
     /\ pending' = pending \ {"mutType"}
     /\ types' = types \cup {"Mutation"}
-    /\ UNCHANGED <<hasLink, hasSchemaDef, hasSchemaExt, extMutTarget, dupKind,
+    /\ UNCHANGED <<schemaDiags, hasLink, hasSchemaDef, hasSchemaExt, extMutTarget, dupKind,
                    hasFedType, hasKeyType, hasMutType, federation, rootState,
                    declaredState, declaredFirst, declaredDup, slotStatus, roots,
                    dupDiags, queryHasService, fieldExternal>>
@@ -272,7 +295,7 @@ Finish ==
             IF IsFederated /\ finalRoots["Query"] = "Query" /\ "Query" \in types
             THEN FALSE
             ELSE queryHasService
-    /\ UNCHANGED <<hasLink, hasSchemaDef, hasSchemaExt, extMutTarget, dupKind,
+    /\ UNCHANGED <<schemaDiags, hasLink, hasSchemaDef, hasSchemaExt, extMutTarget, dupKind,
                    hasFedType, hasKeyType, hasMutType, federation,
                    declaredState, declaredFirst, declaredDup, dupDiags,
                    pending, types, fieldExternal>>
@@ -281,6 +304,7 @@ Terminated == rootState = "Resolved" /\ UNCHANGED vars
 
 Next ==
     \/ AddSchemaDef
+    \/ AddRepeatedSchemaDef
     \/ AddSchemaExt
     \/ AddDupExtQuery
     \/ AddDupExtMut
@@ -315,6 +339,7 @@ TypeOK ==
     /\ \A op \in Ops : slotStatus[op] \in SlotStatuses
     /\ \A op \in Ops : roots[op] \in RootNames
     /\ dupDiags \in 0..2
+    /\ schemaDiags \in 0..1
     /\ types \subseteq Types
     /\ queryHasService \in BOOLEAN
     /\ fieldExternal \in BOOLEAN
@@ -385,7 +410,25 @@ DuplicateMutExtReported ==
 NoSpuriousDupDiag ==
     (dupKind = "None") => dupDiags = 0
 
+\* Rule 11: A repeated `schema { ... }` is reported exactly once and its roots
+\* neither bind an operation, displace an `extend schema` root, nor count as a
+\* duplicate root.
+RepeatedSchemaReported ==
+    (rootState = "Resolved" /\ dupKind = "RepeatSchema") =>
+        /\ schemaDiags = 1
+        /\ dupDiags = 0
+        /\ roots["Query"] = "CustomQ"
+        /\ roots["Mutation"] = IF hasSchemaExt THEN extMutTarget ELSE "none"
+
+\* Rule 12: No spurious repeated-schema diagnostics.
+NoSpuriousSchemaDiag ==
+    (dupKind # "RepeatSchema") => schemaDiags = 0
+
 \* Reachability probes (ordered most-specific to least-specific; each MUST fail).
+ProbeRepeatedSchemaBeforeExt ==
+    ~(rootState = "Explicit" /\ schemaDiags = 1 /\ "schemaExt" \in pending)
+ProbeRepeatedSchemaResolved ==
+    ~(rootState = "Resolved" /\ schemaDiags = 1 /\ IsRootOp("CustomM", "Mutation"))
 ProbeDupQueryExtBeforeSchema ==
     ~(rootState = "Implicit" /\ declaredState["Query"] = "FromExt" /\ "schemaDef" \in pending)
 ProbeDupQueryResolved ==

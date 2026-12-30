@@ -641,10 +641,16 @@ impl SchemaIndexBuilder {
     fn add_definitions(&mut self, definitions: Vec<ast::Definition>) {
         for def in definitions {
             match def {
-                ast::Definition::Schema(s) => {
-                    self.advance_roots(RootEvent::SchemaDef);
-                    self.add_schema_roots(s.root_operation_types);
-                }
+                ast::Definition::Schema(s) => match self.root_state {
+                    RootState::Implicit { .. } => {
+                        self.advance_roots(RootEvent::SchemaDef);
+                        self.add_schema_roots(s.root_operation_types);
+                    }
+                    // `artemis-core` ignores every `schema { ... }` after the
+                    // first (building the schema reports it), so its roots
+                    // never bind.
+                    RootState::Explicit { .. } => {}
+                },
                 ast::Definition::SchemaExtension(s) => {
                     self.add_ext_roots(s.root_operation_types);
                 }
@@ -4103,6 +4109,30 @@ schema = [
                 duplicate: "ValidB",
             }
         ));
+    }
+
+    /// A repeated `schema { ... }` definition is ignored like in
+    /// `artemis-core`: it neither displaces an `extend schema` root nor binds
+    /// an operation nothing else declares.
+    #[test]
+    fn schema_index_ignores_roots_of_a_repeated_schema_definition() {
+        let types = "type Q { q: Int } type M1 { a: Int } type M2 { b: Int } type S { s: Int }";
+        for sdl in [
+            "schema { query: Q } schema { mutation: M2 subscription: S } extend schema { mutation: M1 }",
+            "extend schema { mutation: M1 } schema { query: Q } schema { mutation: M2 subscription: S }",
+        ] {
+            let source = format!("{types} {sdl}");
+            let index = SchemaIndex::parse(&[("s.graphql", source.as_str())]).unwrap();
+            assert_eq!(index.root(Root::Query), Some("Q"), "{sdl}");
+            assert!(
+                matches!(
+                    index.resolve_root(Root::Mutation),
+                    ResolvedRoot::Valid("M1", _)
+                ),
+                "{sdl}"
+            );
+            assert_eq!(index.root(Root::Subscription), None, "{sdl}");
+        }
     }
 
     /// Order-independence & `Schema` vs `SchemaExtension` semantics pinned

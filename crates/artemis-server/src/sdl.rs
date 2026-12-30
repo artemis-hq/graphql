@@ -897,9 +897,17 @@ impl<'a> SchemaIndexBuilder<'a> {
         for def in definitions {
             match def {
                 ast::Definition::Schema(s) => {
-                    self.advance_roots(RootEvent::SchemaDef);
                     self.federation_detected |= s.directives.iter().any(is_federation_link);
-                    self.add_schema_roots(&s.root_operation_types);
+                    match self.root_state {
+                        RootState::Implicit { .. } => {
+                            self.advance_roots(RootEvent::SchemaDef);
+                            self.add_schema_roots(&s.root_operation_types);
+                        }
+                        // `artemis-core` ignores every `schema { ... }` after
+                        // the first (building the schema reports it), so its
+                        // roots never bind.
+                        RootState::Explicit { .. } => {}
+                    }
                 }
                 ast::Definition::SchemaExtension(s) => {
                     self.federation_detected |= s.directives.iter().any(is_federation_link);

@@ -10,6 +10,7 @@
 \*   - `sdl::tests::schema_index_duplicate_roots_keep_first_wins_and_record_duplicate`
 \*   - `sdl::tests::schema_index_order_independence_agrees_with_model`
 \*   - `sdl::tests::schema_index_definition_wins_over_earlier_mismatched_extension`
+\*   - `sdl::tests::schema_index_ignores_roots_of_a_repeated_schema_definition`
 \*   - `item::sdl::tests::resolve_sdl_field_*`
 \*   - `item::sdl::tests::unresolved_root_diagnostics_say_why`
 \*
@@ -25,6 +26,7 @@
 \*      the indexed type table (verifying existence and `Kind::Object`); the
 \*      model's `Resolved` is the `[RootSlot; 3]` it returns, so in Rust no
 \*      event can follow it.
+\*      A repeated `schema { ... }` sends no event: its roots never bind.
 \*   2. Every resolved slot is an explicit 5-variant `RootSlot`:
 \*      `Unset | Valid(idx) | Missing(name) | NotObject { name, kind } |
 \*       Duplicate { first: PrimaryRootSlot, duplicate }`.
@@ -51,7 +53,7 @@ SlotStatuses == {"Unset", "Valid", "Missing", "NotObject", "Duplicate"}
 PrimaryStatuses == {"None", "Valid", "Missing", "NotObject"}
 SchemaQueryTargets == {"CustomQ", "MissingQ", "BadKindQ"}
 ExtMutTargets == {"CustomM", "CustomQ", "MissingM"}
-DupKinds == {"None", "ExtQuery", "ExtMut"}
+DupKinds == {"None", "ExtQuery", "ExtMut", "RepeatSchema"}
 TypeNames == {"Query", "Mutation", "Subscription", "CustomQ", "CustomM", "MissingQ", "BadKindQ", "MissingM", "DupQ", "DupM"}
 RootNames == TypeNames \cup {"none"}
 
@@ -62,6 +64,7 @@ VARIABLES
     hasSchemaExt,       \* `extend schema { mutation: extMutTarget }` present
     extMutTarget,       \* target of `extend schema { mutation: ... }`
     dupKind,            \* "None" | "ExtQuery" (`extend schema { query: DupQ }`) | "ExtMut" (2nd `extend schema { mutation: DupM }`)
+                        \* | "RepeatSchema" (a second `schema { query: DupQ mutation: DupM }`)
     defaultQueryKind,   \* kind of `Query` in SDL ("None" | "Object" | "NonObject")
     defaultMutKind,     \* kind of `Mutation` in SDL ("None" | "Object" | "NonObject")
     defaultSubKind,     \* kind of `Subscription` in SDL ("None" | "Object" | "NonObject")
@@ -93,6 +96,7 @@ InitialPending(sd, qt, se, mt, dk, dq, dm, ds, me) ==
     \cup (IF se /\ mt = "CustomM" THEN {"extMutTargetDef"} ELSE {})
     \cup (IF dk = "ExtQuery" THEN {"dupExtQuery", "dupQDef"} ELSE {})
     \cup (IF dk = "ExtMut" THEN {"dupExtMut", "dupMDef"} ELSE {})
+    \cup (IF dk = "RepeatSchema" THEN {"repeatSchema", "dupQDef", "dupMDef"} ELSE {})
     \cup (IF dq # "None" THEN {"defDefaultQuery"} ELSE {})
     \cup (IF dm # "None" THEN {"defDefaultMut"} ELSE {})
     \cup (IF ds # "None" THEN {"defDefaultSub"} ELSE {})
@@ -120,6 +124,9 @@ Init ==
         (~hasSchemaDef /\ hasSchemaExt /\ extMutTarget \in {"CustomM", "MissingM"}
          /\ defaultQueryKind = "Object" /\ defaultMutKind = "Object"
          /\ defaultSubKind = "None" /\ mutExtKind = "None")
+    /\ (dupKind = "RepeatSchema") =>
+        (hasSchemaDef /\ defaultQueryKind = "None"
+         /\ defaultMutKind = "None" /\ defaultSubKind = "None" /\ mutExtKind = "None")
     /\ rootState = "Implicit"
     /\ declaredState = [op \in Ops |-> "Unbound"]
     /\ declaredFirst = [op \in Ops |-> "none"]
@@ -169,6 +176,19 @@ AddSchemaDef ==
     /\ declaredDup' = [declaredDup EXCEPT !["Query"] = BindSchemaDup(declaredState["Query"], declaredFirst["Query"], declaredDup["Query"], schemaQueryTarget)]
     /\ UNCHANGED <<hasSchemaDef, schemaQueryTarget, hasSchemaExt, extMutTarget, dupKind,
                    defaultQueryKind, defaultMutKind, defaultSubKind, mutExtKind, mutExtBuffered,
+                   slotStatus, slotPrimary, slotName, slotDupName, typeKind>>
+
+\* Every `schema { ... }` after the first (`RootState::Explicit` when visited):
+\* `artemis-core` skips it, so no `RootEvent` is sent and its roots never bind.
+\* The block visited first is by definition `schemaDef`.
+AddRepeatedSchemaDef ==
+    /\ rootState = "Explicit"
+    /\ "repeatSchema" \in pending
+    /\ pending' = pending \ {"repeatSchema"}
+    /\ UNCHANGED <<hasSchemaDef, schemaQueryTarget, hasSchemaExt, extMutTarget, dupKind,
+                   defaultQueryKind, defaultMutKind, defaultSubKind, mutExtKind, mutExtBuffered,
+                   rootState,
+                   declaredState, declaredFirst, declaredDup,
                    slotStatus, slotPrimary, slotName, slotDupName, typeKind>>
 
 \* `Definition::SchemaExtension(s)`: `RootEvent::BindExt(Mutation, extMutTarget)` only;
@@ -345,6 +365,7 @@ Terminated == rootState = "Resolved" /\ UNCHANGED vars
 
 Next ==
     \/ AddSchemaDef
+    \/ AddRepeatedSchemaDef
     \/ AddSchemaExt
     \/ AddDupExtQuery
     \/ AddDupExtMut
@@ -505,7 +526,20 @@ DuplicateExtMutClassified ==
         /\ slotName["Mutation"] # slotDupName["Mutation"]
         /\ PublicRoot("Mutation") # "Mutation"
 
+\* Rule 14 (RepeatedSchemaIgnored): Roots of a repeated `schema { ... }` neither
+\* bind an operation nor displace an `extend schema` root nor mark a duplicate.
+RepeatedSchemaIgnored ==
+    (rootState = "Resolved" /\ dupKind = "RepeatSchema") =>
+        /\ slotName["Query"] = schemaQueryTarget
+        /\ \A op \in Ops : slotStatus[op] # "Duplicate"
+        /\ slotName["Mutation"] = IF hasSchemaExt THEN extMutTarget ELSE "none"
+
 \* Reachability probes (ordered most-specific to least-specific; each MUST fail).
+ProbeRepeatedSchemaBeforeExt ==
+    ~(rootState = "Explicit" /\ dupKind = "RepeatSchema"
+      /\ "repeatSchema" \notin pending /\ "schemaExt" \in pending)
+ProbeRepeatedSchemaResolved ==
+    ~(rootState = "Resolved" /\ dupKind = "RepeatSchema" /\ PublicRoot("Mutation") = "CustomM")
 ProbeDupSchemaQueryValidFirst ==
     ~(rootState = "Resolved" /\ dupKind = "ExtQuery" /\ schemaQueryTarget = "CustomQ"
       /\ slotStatus["Query"] = "Duplicate" /\ PublicRoot("Query") = "CustomQ")

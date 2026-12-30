@@ -397,6 +397,16 @@ fn duplicate_root_operation_bindings_are_rejected_with_diagnostics() {
             ",
             "Must provide only one mutation type in schema.",
         ),
+        (
+            "repeated schema definition",
+            r"
+            schema { query: A }
+            schema { query: B, mutation: B }
+            type A { a: Int }
+            type B { b: Int }
+            ",
+            "Must provide only one schema definition.",
+        ),
     ] {
         let err = Generator::new()
             .schema_str("s.graphql", sdl)
@@ -404,6 +414,37 @@ fn duplicate_root_operation_bindings_are_rejected_with_diagnostics() {
             .expect_err(label);
         assert_eq!(messages(&err), [expected], "{label}");
     }
+}
+
+/// An explicit root naming a missing or non-object type is a diagnostic, not
+/// an empty output or a panic. A federated subgraph may leave its query root
+/// undefined: the federation transform adds it.
+#[test]
+fn unusable_explicit_roots_are_rejected_with_diagnostics() {
+    for (sdl, expected) in [
+        (
+            "schema { query: Missing } type Query { a: Int }",
+            "the schema's query root type `Missing` is not defined",
+        ),
+        (
+            "type Query { a: Int } extend schema { mutation: S } scalar S",
+            "the schema's mutation root type `S` is a scalar, not an object type",
+        ),
+    ] {
+        let err = Generator::new()
+            .schema_str("s.graphql", sdl)
+            .render()
+            .expect_err(sdl);
+        assert_eq!(messages(&err), [expected], "{sdl}");
+    }
+
+    Generator::new()
+        .schema_str(
+            "s.graphql",
+            r#"schema { query: Query } type User @key(fields: "id") { id: ID! }"#,
+        )
+        .render()
+        .expect("the federation transform defines the query root");
 }
 
 // ---------------------------------------------------------------------------

@@ -35,7 +35,9 @@ other builds read it.
   never true outside federation (`ExternalOnlyInFederation`), duplicate root
   bindings keep first-wins with `schema` taking precedence over `extend schema`
   and emit diagnostics (`DuplicateQuerySchemaWins`, `DuplicateMutExtReported`,
-  `NoSpuriousDupDiag`). Pinned by
+  `NoSpuriousDupDiag`), and every `schema { ... }` after the first is reported
+  (`"Must provide only one schema definition."`) without binding its roots
+  (`RepeatedSchemaReported`, `NoSpuriousSchemaDiag`). Pinned by
   `model::tests::root_state_transition_table_agrees_with_model`,
   `model::tests::model_build_agrees_with_the_model_across_all_orders`,
   `model::tests::model_build_duplicate_roots_keep_first_wins_and_diagnose`, and
@@ -136,7 +138,7 @@ Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (every probe in each
 model's `.cfg` must appear). Any other name is a bug in the code or
 in the model; drop the `grep` to see its shortest counterexample. Sizes:
-ModelBuild 1,747 states, Classification 1,536 rows, Naming 2,744, Options 213
+ModelBuild 1,843 states, Classification 1,536 rows, Naming 2,744, Options 213
 (188 `Config` rows + 25 `OutputTarget` states), Output 1,044 states with two
 runs; each runs in seconds.
 

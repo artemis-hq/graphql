@@ -237,9 +237,11 @@ TLA+ specifications for the state machines in `artemis-server`.
   `ExplicitSchemaIgnoresDefaults`, `ImplicitQueryPreserved`,
   `SchemaExtensionRootPreserved`, `SharedRootRecognizedForBothOps`,
   `DefinitionDecidesKind`, `NoMismatchedExtensionLeak`,
-  `ExtensionOnlyTypeIsIndexed`, `DuplicateSchemaQueryFirstWins`, and
-  `DuplicateExtMutClassified`. 14,621 distinct states (depth 9), all 18
-  probes reached; no property violated. Pinned by
+  `ExtensionOnlyTypeIsIndexed`, `DuplicateSchemaQueryFirstWins`,
+  `DuplicateExtMutClassified`, and `RepeatedSchemaIgnored` (like
+  `artemis-core`, roots of every `schema { ... }` after the first never bind).
+  15,099 distinct states (depth 9), all 20 probes reached; no property
+  violated. Pinned by
   `sdl::tests::root_state_transition_table_agrees_with_model`,
   `sdl::tests::root_state_classifies_every_non_object_kind`,
   `sdl::tests::sdl_index_duplicate_roots_keep_first_wins_and_record_duplicate`,
@@ -291,7 +293,7 @@ listed: each proves the model reaches that situation (all 13 probes in
 `Build.cfg`, all 11 in `BuildSubscriptions.cfg`, all 8 in
 `BuildWireSchema.cfg`, all 12 in `RequestScope.cfg`,
 all 12 in `JoinAllFutures.cfg`, all 3 in `CompositeDispatcher.cfg`, all 16 in
-`Pipeline.cfg`, all 8 in `SubscriptionScope.cfg` and all 18 in `SdlIndex.cfg`
+`Pipeline.cfg`, all 8 in `SubscriptionScope.cfg` and all 20 in `SdlIndex.cfg`
 must appear). Any other name in
 the list is a bug in the code or in the model; drop the `grep` to see its
 shortest counterexample trace. A temporal violation prints `Temporal property
@@ -306,7 +308,7 @@ does not finish in 30 minutes. `BuildWireSchema.cfg` varies the
 states, under a minute). `RequestScope.tla` takes ~1 second (4,224
 distinct states), `JoinAllFutures.tla` takes <1 second (332 distinct states),
 `Pipeline.tla` seconds (5,366), `SubscriptionScope.tla` explores 106,508 in
-about a minute and `SdlIndex.tla` explores 14,621 in ~60 seconds.
+about a minute and `SdlIndex.tla` explores 15,099 in ~60 seconds.
 
 ## Rerun when
 

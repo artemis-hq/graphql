@@ -136,11 +136,14 @@ lookups.
   that is only extended is still indexed (`ExtensionOnlyTypeIsIndexed`); and
   duplicate root bindings keep first-wins with `schema` taking precedence over
   `extend schema` in every document order (`DuplicateSchemaQueryFirstWins`,
-  `DuplicateExtMutClassified`). Pinned by
+  `DuplicateExtMutClassified`); and, like `artemis-core`, roots of every
+  `schema { ... }` after the first never bind (`RepeatedSchemaIgnored`).
+  Pinned by
   `sdl::tests::root_state_transition_table_agrees_with_model`,
   `sdl::tests::schema_index_duplicate_roots_keep_first_wins_and_record_duplicate`,
   `sdl::tests::schema_index_order_independence_agrees_with_model`,
   `sdl::tests::schema_index_definition_wins_over_earlier_mismatched_extension`,
+  `sdl::tests::schema_index_ignores_roots_of_a_repeated_schema_definition`,
   `item::sdl::tests::resolve_sdl_field_*`, and
   `item::sdl::tests::unresolved_root_diagnostics_say_why`.
 - [`SchemaSource.tla`](SchemaSource.tla): where a macro gets its schema
@@ -268,7 +271,7 @@ be listed: each proves the model reaches that situation (all probes in
 each `.cfg` must appear). Any other name is a bug in the code or in the
 model; drop the `grep` to see its shortest counterexample. A temporal
 violation prints `Temporal property ... was violated`. Sizes: AttrArgs
-3,224 rows, Params 248,904, ObjectAttrs 3,641, SchemaIndex 14,621 states,
+3,224 rows, Params 248,904, ObjectAttrs 3,641, SchemaIndex 15,099 states,
 SchemaSource 6,611 states (3 edits), MacroSdlCache 42,635 states (2 workers,
 2 edits, 3 calls), Expansion 1,710, InputFields 16, EntityJoin 416; each runs
 in seconds.

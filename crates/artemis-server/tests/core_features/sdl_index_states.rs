@@ -474,3 +474,45 @@ fn duplicate_subscription_root_keeps_first_wins() {
         "losing duplicate SubB must not be treated as the subscription root: {err}"
     );
 }
+
+/// `artemis-core` ignores a repeated `schema { ... }` definition entirely, so
+/// its bindings must neither displace an `extend schema` root nor turn an
+/// otherwise unbound operation into a root.
+#[test]
+fn repeated_schema_definition_does_not_bind_roots() {
+    const TYPES: &str =
+        "type Q { ok: String! } type M1 { set: String! } type M2 { other: String! }";
+    for sources in [
+        [
+            "schema { query: Q }",
+            "schema { mutation: M2 }",
+            "extend schema { mutation: M1 }",
+        ],
+        [
+            "extend schema { mutation: M1 }",
+            "schema { query: Q }",
+            "schema { mutation: M2 }",
+        ],
+    ] {
+        let mut builder = Server::builder().sdl(TYPES);
+        for sdl in sources {
+            builder = builder.sdl(sdl);
+        }
+        let err = build_err(
+            builder
+                .query("ok", |_| Ok("hi"))
+                .mutation("set", |_| Ok("done")),
+        );
+        assert_eq!(
+            problems(&err),
+            [(C::InvalidSchema, None)],
+            "{sources:?}: {err}"
+        );
+        assert!(
+            err.diagnostics[0]
+                .message
+                .contains("Must provide only one schema definition."),
+            "{sources:?}: {err}"
+        );
+    }
+}

@@ -913,19 +913,31 @@ impl Builder<'_> {
         }
     }
 
+    #[deny(clippy::wildcard_enum_match_arm)]
     fn add_document(&mut self, doc: ast::Document) {
         for def in doc.definitions {
             match def {
-                ast::Definition::Schema(s) => {
-                    self.advance_roots(RootEvent::SchemaDef);
-                    self.add_schema_roots(s.root_operation_types);
-                }
+                ast::Definition::Schema(s) => match self.root_state {
+                    RootState::Implicit { .. } => {
+                        self.advance_roots(RootEvent::SchemaDef);
+                        self.add_schema_roots(s.root_operation_types);
+                    }
+                    // Like `artemis-core`: every `schema { ... }` after the
+                    // first is an error and its roots never bind.
+                    RootState::Explicit { .. } => {
+                        let pos = self.pos(s.span);
+                        self.error(pos, "Must provide only one schema definition.");
+                    }
+                },
                 ast::Definition::SchemaExtension(s) => {
                     self.add_ext_roots(s.root_operation_types);
                 }
                 ast::Definition::Type(t) => self.add_type(t),
                 ast::Definition::TypeExtension(t) => self.add_extension(t),
-                _ => {}
+                ast::Definition::Directive(_)
+                | ast::Definition::DirectiveExtension(_)
+                | ast::Definition::Operation(_)
+                | ast::Definition::Fragment(_) => {}
             }
         }
     }
@@ -1339,9 +1351,59 @@ impl Builder<'_> {
                 .fields
                 .retain(|f| !matches!(arena.get(f.name), "_service" | "_entities"));
         }
+        check_declared_roots(
+            &model,
+            sources,
+            root_state.finish([None; 3], |b| b),
+            &mut diags,
+        );
         check_references(&model, sources, &mut diags);
         check_input_default_cycles(&model, sources, &mut diags);
         (model, diags)
+    }
+}
+
+/// Reject explicitly declared roots (the winner, when declared more than once)
+/// that name a missing or non-object type. The federation transform defines a
+/// subgraph's missing query root itself, so that one is accepted.
+fn check_declared_roots(
+    model: &Model,
+    sources: &[Source<'_>],
+    declared: [RootSlot<RootBinding>; 3],
+    diags: &mut Vec<Diagnostic>,
+) {
+    for op in [
+        OperationType::Query,
+        OperationType::Mutation,
+        OperationType::Subscription,
+    ] {
+        let Some(binding) = declared[op_index(op)].winner() else {
+            continue;
+        };
+        let name = model.str(binding.sym);
+        match model.get(name).map(|t| t.kind) {
+            Some(Kind::Object) => {}
+            Some(kind) => diags.push(Diagnostic::new(
+                location(sources, binding.pos),
+                format!(
+                    "the schema's {} root type `{name}` is {}, not an object type",
+                    op.as_str(),
+                    kind.describe()
+                ),
+            )),
+            None if op == OperationType::Query && model.federation.is_federated() => {}
+            None => {
+                let mut d = Diagnostic::new(
+                    location(sources, binding.pos),
+                    format!(
+                        "the schema's {} root type `{name}` is not defined",
+                        op.as_str()
+                    ),
+                );
+                d.help = suggest_type(model, name);
+                diags.push(d);
+            }
+        }
     }
 }
 
