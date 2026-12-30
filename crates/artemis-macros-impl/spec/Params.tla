@@ -1,11 +1,11 @@
 ------------------------------- MODULE Params -------------------------------
-\* Parameter classification and the generated call (src/func.rs `parse`,
-\* `role`, `Site::admits`, `Uses::take`, and `src/item/`
+\* Parameter classification and the generated call (src/func/ `parse`,
+\* `classify_role`, `Site::admits`, `Uses::take`, and `src/item/`
 \* `plan_registration`).
 \*
 \* One row per (site, is_async, first parameter, second parameter), where a
 \* parameter is a parameter attribute (or none) and a type form. `Classify` is
-\* `role`; a classified parameter is then kept only if the site's generated
+\* `classify_role`; a classified parameter is then kept only if the site's generated
 \* call passes it (`Admit`, `Site::admits`) and it does not use the context
 \* or representation another parameter moves, or move one another parameter
 \* uses (`Take`, `Uses::take`, applied in parameter order). A batch takes
@@ -38,11 +38,8 @@
 \* (so its `Use` is `None`) and moving the batch vector in `batch` (`Use` is
 \* `MoveRep`). Rejected outside entity sites and when given reference types.
 \*
-\* Pinned by func::tests::classification_agrees_with_the_model (every
-\* site x is_async x helper x type), func::tests::pairs_agree_with_the_model
-\* (every parameter row), and
-\* func::tests::receiver_decision_table_agrees_with_the_model
-\* (every site x receiver_mode x has_receiver x is_shared_ref row).
+\* Covered by the hostile cases in func::tests and the artemis-schema-first and
+\* artemis-code-first suites and trybuild tests; no test enumerates every row.
 \*
 \* rustc type errors on a role's own extraction (e.g. `#[arg] x: Ctx<'_>`,
 \* which has no `FromValue`) are spanned on the parameter's type and not
@@ -143,7 +140,7 @@ Admit(s, r) ==
        \/ (s = "subscription" /\ r \in {"ParentRef", "ParentOwned"})
     THEN "err" ELSE r
 
-\* `decide_receiver` (src/func.rs): maps (site, receiver_mode, has_receiver,
+\* `decide_receiver` (src/func/): maps (site, receiver_mode, has_receiver,
 \* is_shared_ref) to the 3-way `Receiver` enum (`none | self_arc | parent`)
 \* or `"err"`.
 DecideReceiver(s, m, hr, sr) ==

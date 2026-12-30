@@ -9,8 +9,9 @@
 \*               routing failures buffer errors in `routing_errors` (deferredErrs)
 \*               rather than emitting eagerly into `ctx`.
 \*   dispatching each batch is dispatched sequentially (matching the synchronous
-\*               `for batch in batches` loop) through one pure transition table
-\*               dispatch_step(DispatchState, DispatchEvent) (= DispatchTable):
+\*               `for batch in batches` loop) through this transition table
+\*               (= DispatchTable), which the control flow of dispatch_batch and
+\*               run_sync_per_item follows:
 \*                 Init -> SyncPerItem -> Ready (per-item sync fast path)
 \*                                     -> TryBatchSync (safe fallback on Err)
 \*                 Init -> TryBatchSync -> Ready (resolve_entities_sync Ok)
@@ -53,7 +54,7 @@ NoItems == [s \in Slots |-> "null"]
 
 DispatchStates == {"None", "Init", "SyncPerItem", "TryBatchSync", "Pending", "Ready"}
 
-\* dispatch_step(state, event) in src/entity.rs
+\* Dispatch control flow of one batch in src/entity.rs
 DispatchTable(st, ev) ==
     CASE st = "Init"         /\ ev = "StartSyncPerItem"  -> "SyncPerItem"
       [] st = "Init"         /\ ev = "StartBatch"        -> "TryBatchSync"

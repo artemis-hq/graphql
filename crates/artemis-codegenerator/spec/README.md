@@ -38,7 +38,6 @@ other builds read it.
   `NoSpuriousDupDiag`), and every `schema { ... }` after the first is reported
   (`"Must provide only one schema definition."`) without binding its roots
   (`RepeatedSchemaReported`, `NoSpuriousSchemaDiag`). Pinned by
-  `model::tests::root_state_transition_table_agrees_with_model`,
   `model::tests::model_build_agrees_with_the_model_across_all_orders`,
   `model::tests::model_build_duplicate_roots_keep_first_wins_and_diagnose`, and
   `tests/suite/implicit_states.rs`.
@@ -86,9 +85,10 @@ other builds read it.
      object property field, mapped object resolved field, root with and without
      a struct, subscription root). Rules: no option is accepted and dropped
      (`NoOptionIgnored`), and an option given twice replaces the earlier setting
-     (`LaterReplacesEarlier`). Pinned by `tests/suite/implicit_states.rs`
-     `options_agree_with_the_model`, which renders all 188 rows with and without
-     the option and compares (`subscription_event` has an effect only on a
+     (`LaterReplacesEarlier`). Covered by `tests/suite/implicit_states.rs`
+     `config_options_reject_invalid_targets` and
+     `config_options_later_replaces_earlier`, which render representative rows
+     (not all 188) (`subscription_event` has an effect only on a
      subscription root field, `list_stream` only on a list field of an object
      that is not the subscription root, `field_type` on unmapped input objects,
      non-mapped objects, roots, and mapped-object resolver/entity-key fields,
@@ -103,7 +103,8 @@ other builds read it.
      yields a configuration error (`OutputTargetOutcomeConsistent`), and `Both`
      is absorbing so a later call cannot clear the conflict
      (`OutputTargetBothIsAbsorbing`). Pinned by
-     `generator::tests::output_target_transition_agrees_with_the_model` and
+     `generator::tests::repeated_out_file_replaces_earlier_target` and
+     `output_target_conflict_is_order_independent_and_absorbing` in
      `tests/suite/implicit_states.rs`.
 - [`Output.tla`](Output.tla): one build-script run (`generate`,
   `src/output.rs`): generate, print `cargo:rerun-if-changed`, compare with
@@ -130,7 +131,7 @@ Needs Node only; the checker (`tla`, a TLC reimplementation) is fetched by
 cd crates/artemis-codegenerator/spec
 for spec in ModelBuild Classification Naming Options Output; do
   echo "== $spec"
-  npx --yes tla@0.0.15 -continue $spec.tla | grep -E "is violated" | sort | uniq -c
+  npx --yes tla@0.0.37 -continue $spec.tla | grep -E "is violated" | sort | uniq -c
 done
 ```
 
@@ -164,7 +165,7 @@ runs; each runs in seconds.
   `Builder::add_document`, `Builder::entry`, `Builder::finish`, or
   `Model::is_root` / `is_root_op` (`src/model.rs`) change.
 - `Classification.tla`: `classify` (`src/classify.rs`), how `model.rs`
-  sets `external` or the roots, the `properties` loop in `plan.rs`, or
+  sets `external` or the roots, the `properties` loop in `plan/emit_plan.rs`, or
   `artemis-server`'s `check_required` / `ResolverRequirements` or its
   list-stream verification (`NotAListField`) change.
 - `Naming.tla`: `decide_type_names`, `Namer::claim`, the reserved names in

@@ -1,6 +1,6 @@
 --------------------------- MODULE MacroSdlCache ----------------------------
 \* Explicit state machine for the process-global SDL caches in
-\* crates/artemis-macros-impl/src/sdl.rs:
+\* crates/artemis-macros-impl/src/sdl/:
 \*   - CONFIG / crate_schema_with  (sdl.rs)
 \*   - CACHE  / load_cached_with   (sdl.rs)
 \*

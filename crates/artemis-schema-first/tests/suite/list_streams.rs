@@ -157,19 +157,12 @@ fn server() -> Server {
         .unwrap()
 }
 
-fn rt() -> tokio::runtime::Runtime {
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-}
-
 fn execute(server: &Server, query: &str) -> String {
-    rt().block_on(server.execute(Request::new(query)))
-        .to_json_string()
+    crate::block_on(server.execute(Request::new(query))).to_json_string()
 }
 
 fn incremental(server: &Server, query: &str) -> Vec<String> {
-    rt().block_on(async {
+    crate::block_on(async {
         match server.execute_incremental(Request::new(query)).await {
             Err(response) => vec![response.to_json_string()],
             Ok(mut stream) => {

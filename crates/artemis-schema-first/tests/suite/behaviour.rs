@@ -26,11 +26,7 @@ use artemis_server::{
 };
 
 fn run(server: &Server, request: Request) -> String {
-    tokio::runtime::Builder::new_current_thread()
-        .build()
-        .unwrap()
-        .block_on(server.execute(request))
-        .to_json_string()
+    crate::block_on(server.execute(request)).to_json_string()
 }
 
 fn query_json(server: &Server, query: &str) -> String {

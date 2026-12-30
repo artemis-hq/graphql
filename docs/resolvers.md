@@ -1,8 +1,10 @@
 # Schema-first resolvers
 
 The SDL is the source of truth, and Rust code is checked against it. There
-are three ways to write the Rust side. Each generates the same
-`ServerBuilder` calls, so you can mix them in one server:
+are three schema-first ways to write the Rust side (plus
+[code-first](code-first.md) as a fourth, where Rust types define the
+schema). Each generates the same `ServerBuilder` calls, so you can mix them
+in one server:
 
 | Way | Checked | Example |
 |---|---|---|
@@ -10,8 +12,8 @@ are three ways to write the Rust side. Each generates the same
 | `artemis-schema-first` (`#[resolvers]`, derives) | at compile time, when the schema path is configured, and at startup | `examples/subgraph-macros` |
 | `artemis-codegenerator` (`build.rs`) | at compile time (generated traits) and at startup | `examples/subgraph-codegen` |
 
-The three examples serve the same schema. Their tests check that all
-three answer every request identically.
+These examples and `examples/subgraph-code-first` serve the same schema, and
+their tests check that all four answer every request identically.
 
 ## The runtime API
 
@@ -67,17 +69,15 @@ Tester::new(server)
   Each accepts a synchronous closure (`|ctx| Ok(value)`), an async closure
   (`|ctx| async move { ... }`), a fallible-setup async closure
   (`|ctx| { let x = ctx.arg("x")?; Ok(async move { ... }) }`), or (on a list
-  field) a `Stream` of items for `@stream` and list collection. Extracting
-  inputs from `ctx` before `async move` keeps async resolvers on the
-  executor's detached fast path (`resolve_detached_borrowed`) with minimal
-  boxed future state and zero parent cloning.
-- When readability matters more than minimizing per-field allocation overhead,
-  you can write a named `async fn(&Ctx<'_>) -> Result<T, Error>` that borrows
-  `&Ctx<'_>` (including `ctx.parent::<T>()`, `ctx.arg_ref`, `ctx.data`, and
-  `ctx.local`) directly across `.await` and register it with `query_async_fn`,
-  `mutation_async_fn`, or `resolver_async_fn` (and `subscription_async_fn`,
-  `subscription_event_async_fn`, `entity_async_fn`, `entity_batch_async_fn`
-  for subscriptions and entities):
+  field) a `Stream` of items for `@stream` and list collection. Extract
+  inputs from `ctx` before `async move` to keep hot async resolvers on the
+  lowest-allocation detached path.
+- When you prefer a named `async fn(&Ctx<'_>) -> Result<T, Error>` that
+  borrows `&Ctx<'_>` (including `ctx.parent::<T>()`, `ctx.arg_ref`,
+  `ctx.data`, and `ctx.local`) directly across `.await`, register it with
+  `query_async_fn`, `mutation_async_fn`, or `resolver_async_fn` (and
+  `subscription_async_fn`, `subscription_event_async_fn`, `entity_async_fn`,
+  `entity_batch_async_fn` for subscriptions and entities):
 
   ```rust
   use artemis_schema_first::SimpleObject;
@@ -121,31 +121,20 @@ Tester::new(server)
       .assert_data(r#"{"product":{"warehouseLabel":"Warehouse east-1"}}"#);
   ```
 
-  Named `async fn` resolvers adapt directly to `AsyncFieldResolver` /
-  `AsyncStreamResolver` / `AsyncEntityResolver` with zero extra boxing or
-  dynamic dispatch beyond that borrowing path, and route field resolvers
-  through `FieldResolver::resolve_owned` (`OwnedResolveContext`). Compared to
-  the detached closure form on the 2-level dataloader N+1 benchmark (100
-  posts, 200 non-root async field calls; see [Performance](performance.md#detached-closures-vs-borrowing-async-fn-resolvers)):
-
-  - with `#[derive(SimpleObject)]` typed parents: `+100` allocations
-    (`2,380` vs `2,280`, `+4.4%`), `+47 KB` (`250 KB` vs `203 KB`), and
-    `~14%` higher median latency (`94.0 µs` vs `82.5 µs`; retaining the parent
-    `Arc` across `.await` prevents moving non-`Copy` sibling fields like
-    `Author.name`, and the boxed future carries `OwnedResolveContext`);
-  - with dynamic `Value::Object` parents: `+600` allocations (`2,649` vs
-    `2,049`, `+29.3%`), `+65 KB` (`271 KB` vs `206 KB`), and `~20%` higher
-    median latency (`107.0 µs` vs `89.0 µs`; each non-root call clones the
-    parent `Value::Object` map into `OwnedResolveContext`).
-
-  Keep the default detached closure form (or `DetachedFieldResolver`) for hot
-  non-root fields. In Rust 2024, a stream-returning `async fn` using
+  Borrowing `&Ctx<'_>` across `.await` trades a modest extra per-field
+  allocation cost on hot non-root fields for ergonomics; keep the default
+  detached closure form for hot fields (see
+  [Performance](performance.md#detached-closures-vs-borrowing-async-fn-resolvers)
+  for benchmark numbers). In Rust 2024, a stream-returning `async fn` using
   `impl Stream<Item = …> + Send` must add `+ use<>` (or return a concrete
   stream type such as `stream::Iter` or `EventStream`) so the returned stream
   does not capture `&Ctx<'_>`'s lifetimes.
-- For trait-based resolvers whose futures borrow `&self` and `&Ctx<'_>` across
-  `.await`, use `resolver_impl` (`AsyncFieldResolver`, `DetachedFieldResolver`, or
-  `artemis_core::FieldResolver`).
+- For specialized registrations: `sync_resolver` registers a sync-only `Ctx`
+  closure; `sync_resolver_impl` (`SyncFieldResolver`) and
+  `detached_resolver_impl` (`DetachedCoreFieldResolver`) register low-level
+  `artemis-core` trait resolvers directly; `resolver_impl` registers
+  `AsyncFieldResolver`, `DetachedFieldResolver`, or
+  `artemis_core::FieldResolver`.
 - Output structs deriving `SimpleObject` implement `TypedObject` and
   `IntoValue`: the executor carries the struct directly as `Value::Typed`
   without allocating an intermediate `Value::Object` map, reads visible fields
@@ -162,13 +151,244 @@ Tester::new(server)
   `Option`, `Vec`, `Value` and `OrderedMap`, and derived by the macros.
 - `Registration` groups registrations. `ServerBuilder::register` applies
   them.
-- Request data is attached per request with `Request::data` (a transport's
-  context hook does this) and read with `ctx.data::<T>()`.
+- Request data is attached per request with `Request::data` /
+  `Request::data_arc` (see [HTTP and context](http-and-context.md) for HTTP
+  context hooks) and read with `ctx.data::<T>()` / `ctx.data_arc::<T>()`.
 - An initial root value can be attached per request with `Request::root_value`
   (accepting any `IntoValue`, including raw `Value::object` or typed
   `TypedObject` values) and read from query, mutation, and subscription
   source-stream resolvers with `ctx.parent_value()`, `ctx.parent_field`, or
   `ctx.parent::<T>()` / `ctx.parent_arc::<T>()`.
+
+### App data, request data, and local context
+
+| Kind | Scope | Set via | Read via | Notes |
+|---|---|---|---|---|
+| App data | Entire `Server` | `ServerBuilder::app_data` / `app_data_arc` | `ctx.data::<T>()` / `data_arc::<T>()` | Shared across all requests (e.g. DB pool, config). |
+| Request data | One `Request` | `Request::data` / `data_arc` (or HTTP context hook) | `ctx.data::<T>()` / `data_arc::<T>()` | Checked **before** app data, so request data shadows app data of the same type. |
+| Local context | One field's subtree | `WithLocal::new` / `Request::local` | `ctx.local::<T>()` / `local_arc::<T>()` | Layered per subtree; never leaks to sibling fields. |
+
+Values registered with `app_data_arc(Arc<T>)` or `Request::data_arc(Arc<T>)`
+are keyed by `T`, **not** `Arc<T>`, so `ctx.data::<Arc<T>>()` fails. Read
+them with `ctx.data::<T>()` (borrowing `&T`) or `ctx.data_arc::<T>()`
+(cloning `Arc<T>`).
+
+## Request data and custom extractors
+
+Implement `FromRequestCtx` once on an owned domain type (such as an
+authenticated caller or tenant) to share extraction logic across both field
+resolvers (`Ctx`) and federation entity resolvers (`EntityCtx`), both of
+which implement `RequestCtx`:
+
+- `#[extract]` parameters in `#[resolvers]` (and `artemis-code-first`'s
+  `#[object]`) accept `FromRequestCtx` directly and run synchronously before
+  an `async fn` future starts, keeping the future `'static`.
+- Add `impl_from_request_ctx!(MyType);` when you also want to call
+  `ctx.extract::<MyType>()` / `entity_ctx.extract::<MyType>()` or satisfy
+  `FromCtx` / `FromEntityCtx` bounds.
+- `Option<T>` extraction delegates to `from_request_ctx_opt`, which turns any
+  `Err` into `Ok(None)` by default; override it when missing data (`Ok(None)`)
+  must be distinguished from invalid input (`Err(_)`).
+- Take `data: ContextData` (or call `ctx.context_data()`) for an owned,
+  `'static` handle to request + app data, request extensions, and cancellation
+  without cloning stored values.
+
+```rust
+use artemis_schema_first::resolvers;
+use artemis_server::{
+    ContextData, Error, FromRequestCtx, RequestCtx, Server, impl_from_request_ctx,
+};
+use artemis_test::Tester;
+
+struct RawMarket(String);
+
+#[derive(Clone)]
+struct Market(String);
+
+impl FromRequestCtx for Market {
+    fn from_request_ctx(ctx: &impl RequestCtx) -> Result<Self, Error> {
+        let raw = ctx
+            .data_opt::<RawMarket>()
+            .ok_or_else(|| Error::new("missing market").with_code("BAD_USER_INPUT"))?;
+        Ok(Self(raw.0.clone()))
+    }
+}
+
+impl_from_request_ctx!(Market);
+
+struct Api;
+
+#[resolvers]
+impl Api {
+    #[query]
+    async fn market(#[extract] m: Market) -> String {
+        m.0
+    }
+
+    #[query]
+    async fn maybe_market(#[extract] m: Option<Market>) -> Option<String> {
+        m.map(|m| m.0)
+    }
+
+    #[query]
+    async fn via_snapshot(data: ContextData) -> Option<String> {
+        data.data_opt::<RawMarket>().map(|m| m.0.clone())
+    }
+}
+
+let server = Server::builder()
+    .sdl("type Query { market: String! maybeMarket: String viaSnapshot: String }")
+    .register(Api)
+    .build()
+    .unwrap();
+let tester = Tester::new(server);
+
+tester
+    .query("{ market maybeMarket viaSnapshot }")
+    .data(RawMarket("US".into()))
+    .execute_blocking()
+    .assert_data(r#"{"market":"US","maybeMarket":"US","viaSnapshot":"US"}"#);
+
+tester
+    .execute_blocking("{ maybeMarket viaSnapshot }")
+    .assert_data(r#"{"maybeMarket":null,"viaSnapshot":null}"#);
+```
+
+## Interfaces and unions
+
+Every interface or union field must resolve to a concrete GraphQL object type
+at runtime. Returning a plain `Value::object` without type information fails
+with:
+
+```text
+Abstract type "<Type>" must resolve to an Object type at runtime for field "<Parent>.<field>".
+```
+
+Three ways to supply the concrete type:
+
+1. **Typed structs and derives (recommended):** derive `SimpleObject` on each
+   member struct and wrap them in a `#[derive(Union)]` or `#[derive(Interface)]`
+   enum. The enum's `IntoValue` preserves the concrete `__typename`
+   automatically.
+2. **Dynamic `__typename`:** include `"__typename"` in a `Value::object`.
+3. **Type resolvers:** register `ServerBuilder::type_resolver("SearchResult", |value, _abstract_type, _data| ...)`
+   for one abstract type, or `ServerBuilder::default_type_resolver(...)` as a
+   fallback across abstract types (returning `None` falls back to
+   `__typename` / `TypedObject::type_name`).
+
+```rust
+use artemis_schema_first::{SimpleObject, Union};
+use artemis_server::{Server, Value};
+use artemis_test::Tester;
+
+#[derive(SimpleObject)]
+struct Book { title: String }
+
+#[derive(SimpleObject)]
+struct Author { name: String }
+
+#[derive(Union)]
+enum SearchResult {
+    Book(Book),
+    Author(Author),
+}
+
+let server = Server::builder()
+    .sdl(r#"
+        union SearchResult = Book | Author
+        type Book { title: String! }
+        type Author { name: String! }
+        type Query { typed: SearchResult! dynamic: SearchResult! }
+    "#)
+    .query("typed", |_| Ok(SearchResult::Book(Book { title: "Dune".into() })))
+    .query("dynamic", |_| Ok(Value::object([("name", Value::from("Frank Herbert"))])))
+    .type_resolver("SearchResult", |value, _, _| {
+        value.as_object()?.contains_key("name").then(|| "Author".to_owned())
+    })
+    .build()
+    .unwrap();
+
+Tester::new(server)
+    .execute_blocking(r#"{ typed { __typename ... on Book { title } } dynamic { __typename ... on Author { name } } }"#)
+    .assert_data(r#"{"typed":{"__typename":"Book","title":"Dune"},"dynamic":{"__typename":"Author","name":"Frank Herbert"}}"#);
+```
+
+## Selection-set lookahead
+
+`ctx.selection_set()` (also on `EntityCtx` and `RequestCtx`) returns a
+zero-allocation `SelectionSetLookahead` view over the current field's
+selection set. Fragment expansion and `@skip`/`@include` evaluation run
+lazily when you query it:
+
+- `contains("profile/bio")`: checks a slash-separated path of **schema field
+  names** (ignoring aliases; supports `*`, `?`, and `**` globs).
+- `contains_any_of(&["profile/bio", "profile/avatar"])`: checks several paths.
+- `contains_for_type("Book", "isbn")`: narrows to a concrete member of an
+  interface or union.
+- `immediate_fields()` / `immediate_fields_for_type(...)`: lists selected
+  immediate fields (`SelectedField::name`, `response_name`, `alias`).
+
+```rust
+use artemis_schema_first::SimpleObject;
+use artemis_server::Server;
+use artemis_test::Tester;
+
+#[derive(SimpleObject)]
+struct User { id: String, profile: Option<Profile> }
+
+#[derive(SimpleObject)]
+struct Profile { bio: String }
+
+let server = Server::builder()
+    .sdl("type Query { user: User! } type User { id: ID! profile: Profile } type Profile { bio: String! }")
+    .query("user", |ctx| {
+        let ss = ctx.selection_set();
+        let profile = ss.contains("profile/bio").then(|| Profile { bio: "Loaded on demand".into() });
+        Ok(User { id: "1".into(), profile })
+    })
+    .build()
+    .unwrap();
+let tester = Tester::new(server);
+
+tester.execute_blocking("{ user { id } }").assert_data(r#"{"user":{"id":"1"}}"#);
+tester
+    .execute_blocking("{ user { id profile { bio } } }")
+    .assert_data(r#"{"user":{"id":"1","profile":{"bio":"Loaded on demand"}}}"#);
+```
+
+## Startup checks
+
+`ServerBuilder::build()` checks every registration against the schema at
+startup and reports all problems together in `BuildError`. By default,
+`Requirements::default()` enforces:
+
+| Check (`Requirements` field) | Default | How to relax |
+|---|---|---|
+| `root_fields` (`Query`, `Mutation`, `Subscription`) | `true` | `Requirements::none()`, `property_field`, or `FilteredRequirements` |
+| `fields_with_arguments` (any object field declaring args) | `true` | `ServerBuilder::property_field("Type", "field")` or `requirements(...)` |
+| `entity_resolvers` (resolvable `@key` entities) | `true` | `entity_from_representation` or `requirements(...)` |
+| `scalars` (custom scalar coercers) | `false` | set `scalars: true` to require every custom scalar to be registered |
+
+Relax checks selectively with `ServerBuilder::requirements` accepting
+`Requirements` or `FilteredRequirements`:
+
+- `Requirements::default().ignore_tag("internal")` — skip elements carrying `@tag(name: "internal")`.
+- `ignore_type("LegacyType")` — skip a named type.
+- `ignore_field_when(|obj, field| ...)` / `ignore_entity_when(|obj| ...)` — predicate filters.
+- `ignore_field_with_schema(|ctx, obj, field| ...)` / `ignore_entity_with_schema(|ctx, obj| ...)` — schema-aware predicates receiving `RequirementContext`.
+
+Other schema-build hooks on `ServerBuilder`:
+
+- `wire_schema(|ctx: &mut SchemaWiringContext<'_>| ...)` / `try_wire_schema`:
+  inspect the merged, validated schema (and `app_data`) and register
+  resolvers programmatically in one pass before requirement checks run.
+- `default_sdl` / `default_sdl_named`: supply fallback `scalar` and
+  `directive` definitions that apply only when not declared by user SDL.
+- `schema_validation_options(SchemaValidationOptions)`: relax spec schema
+  checks (for example `allow_implementer_deprecation(true)`).
+- `Server::sdl()`: returns the full executable schema in canonical SDL on any
+  server (`Server::service_sdl()` returns subgraph composition SDL for
+  federation).
 
 ## Local context
 
@@ -238,7 +458,6 @@ Tester::new(server)
 - `WithLocal<T>` works in `Option<WithLocal<T>>`, `Vec<WithLocal<T>>`
   (per-item local context), `WithLocal<Vec<WithLocal<T>>>`, federation
   entities, subscriptions, `@defer`, and `@stream`.
-- Seed initial local context on a request with `Request::local`.
 
 ## Macros
 
@@ -306,21 +525,119 @@ the `#[resolvers]` impl block when no function body is needed
 (`#[entity(Product)]`, `#[entity(Product, batch)]`, or
 `#[entity_key(Product, loader = ProductLoader)]`). The six data-type derives
 (`SimpleObject`, `InputObject`, `Enum`, `Scalar`, `Union` and `Interface`)
-are shared across every Artemis tier — `artemis-code-first` re-exports the exact
-same macros. Each derive emits both the `artemis-server` value conversions and
-`artemis_server::schema` metadata, so a type derived once works in runtime
-closures, `#[resolvers]`, `artemis-codegenerator`'s `Config::map_type`, and
-`artemis_code_first::Schema` (without needing to depend on `artemis-code-first`).
-Parameter attributes (`#[arg]`, `#[field]`, `#[data]`, `#[local]`,
-`#[loader]`, `#[parent]`) and `#[entity]` / `#[entity_key]` syntax
-are identical between `#[resolvers]` and `artemis-code-first`'s `#[object]`.
+emit both value conversions and `artemis_server::schema` metadata, so a type
+derived once works in runtime closures, `#[resolvers]`,
+`artemis-codegenerator`'s `Config::map_type`, and `artemis_code_first::Schema`.
+Parameter attributes and `#[entity]` / `#[entity_key]` syntax are identical
+between `#[resolvers]` and `artemis-code-first`'s `#[object]`. Because
+`async fn` resolvers return a `'static` future, they cannot borrow from the
+context:
+
+| Parameter | Sync | Async | Notes |
+|---|---|---|---|
+| `name: T`, `#[arg("gqlName")]` | yes | yes | GraphQL argument (camelCased by default) |
+| `#[field("name")]` (in `#[entity]` / `#[entity_key]`) | yes | yes | Federation representation field |
+| `#[data] x: &T`, `Option<&T>` | yes | **no** | Borrows from context; use `Arc<T>` or `T: Clone` in `async fn` |
+| `#[data] x: Arc<T>`, `Option<Arc<T>>`, `T`, `Option<T>` | yes | yes | Shared `Arc<T>` (`data_arc`) or cloned `T` |
+| `data: ContextData` | yes | yes | Owned `'static` snapshot of request + app data |
+| `#[extract] x: T`, `Option<T>` | yes | yes | `FromRequestCtx`, `FromCtx`, or `FromEntityCtx`; runs before future starts |
+| `#[local] x: &T`, `Option<&T>` | yes | **no** | Subtree local context; use `Arc<T>` or `T: Clone` in `async fn` |
+| `#[local] x: Arc<T>`, `Option<Arc<T>>`, `T`, `Option<T>` | yes | yes | Shared or cloned local context (`LocalContext` also works by value) |
+| `loader: DataLoader<L>`, `#[loader("name")]` | yes | yes | Request-scoped dataloader |
+| `#[parent] p: &T`, `Arc<T>`, `T`, `#[parent("f")]` | yes | yes | `T: TypedObject` (`&T` works in both sync and `async fn`; `&Value` is sync-only) |
+| `ctx: &Ctx<'_>`, `Ctx<'_>` | yes | **no** | Raw context access |
+
+```rust
+use std::sync::Arc;
+use artemis_schema_first::resolvers;
+use artemis_server::Server;
+use artemis_test::Tester;
+
+struct Db { prefix: &'static str }
+struct Api;
+
+#[resolvers]
+impl Api {
+    #[query]
+    async fn greet(name: String, #[data] db: Arc<Db>) -> String {
+        std::future::ready(()).await;
+        format!("{}{name}", db.prefix)
+    }
+}
+
+let server = Server::builder()
+    .sdl("type Query { greet(name: String!): String! }")
+    .app_data_arc(Arc::new(Db { prefix: "Hello, " }))
+    .register(Api)
+    .build()
+    .unwrap();
+
+Tester::new(server)
+    .execute_blocking(r#"{ greet(name: "Ada") }"#)
+    .assert_data(r#"{"greet":"Hello, Ada"}"#);
+```
 
 ## Code generation
 
-`artemis-codegenerator` runs in `build.rs`. It writes a struct per object
-type, an argument struct per field with arguments, and a resolver trait per
-type whose fields need code. A missing or mistyped resolver does not
-compile. `Generator::render` returns the code without writing it:
+`artemis-codegenerator` runs in `build.rs`. You need `artemis-server` at
+runtime and `artemis-codegenerator` as a build dependency:
+
+```toml
+[dependencies]
+artemis-server = "0.2.0"
+
+[build-dependencies]
+artemis-codegenerator = "0.2.0"
+```
+
+It writes a struct per object type, an argument struct per field with
+arguments, and a resolver trait per type whose fields need code. A missing or
+mistyped resolver does not compile.
+
+1. Run `Generator::generate()` in `build.rs` (writes `$OUT_DIR/artemis_schema.rs`
+   wrapped in `pub mod schema` and emits `cargo:rerun-if-changed`):
+
+```rust,no_run
+use artemis_codegenerator::{CodegenError, Config, Generator};
+
+fn main() -> Result<(), CodegenError> {
+    Generator::new()
+        .schema("schema") // every .graphql/.graphqls/.gql file below it
+        .config(Config::new().resolver_async("Query.book"))
+        .generate()?;
+    Ok(())
+}
+```
+
+2. Include the generated module, implement each generated trait, and register
+   it with `schema::register(...)`:
+
+```text
+include!(concat!(env!("OUT_DIR"), "/artemis_schema.rs"));
+
+struct Books;
+
+impl schema::QueryResolvers for Books {
+    async fn book(
+        &self,
+        _ctx: &artemis_server::Ctx<'_>,
+        args: schema::QueryBookArgs,
+    ) -> Result<Option<schema::Book>, artemis_server::Error> {
+        Ok((args.id == "1").then(|| schema::Book {
+            id: args.id,
+            title: "Dune".into(),
+        }))
+    }
+}
+
+let server = artemis_server::Server::builder()
+    .register(schema::register(Books))
+    .build()
+    .unwrap();
+```
+
+`Generator::render` returns the generated source as a `String` without
+writing it to disk (useful in tests or tooling):
 
 ```rust
 use artemis_codegenerator::{Config, Generator};
@@ -361,6 +678,5 @@ Use `Config::map_type` to bind GraphQL object types to existing
 any of the five `Int` types (`i32`, `i64`, `u32`, `u64`, `usize`; see
 [built-in scalar mapping](scalars-and-directives.md#built-in-scalar-mapping)).
 
-In a real crate, `build.rs` calls `generate()`, and the crate includes
-`$OUT_DIR/artemis_schema.rs`. See `examples/subgraph-codegen` (its
-`build.rs` and `src/lib.rs`) and the `artemis-codegenerator` crate docs.
+See `examples/subgraph-codegen` (its `build.rs` and `src/lib.rs`) and the
+`artemis-codegenerator` crate docs.

@@ -10,11 +10,11 @@ use std::pin::pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll, Waker};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use artemis_dataloader::{
     BatchEndEvent, BatchLoader, BatchStartEvent, DataLoader, LoadFuture, LoaderConfig,
-    LoaderObserver, LoaderRegistry, PositionalBatchLoader, TryBatchLoader, TryLoader,
+    LoaderObserver, LoaderRegistry, Positional, PositionalBatchLoader, TryBatchLoader, TryLoader,
     TryPositional, TryPositionalBatchLoader,
 };
 use tokio::sync::Notify;
@@ -942,60 +942,74 @@ async fn try_positional_mixed_short_long_cache_errors_and_no_dedup() {
 // LoaderObserver & LoaderRegistry tests
 // ============================================================================
 
+#[derive(Default)]
+struct NamedLoader {
+    events: Arc<Mutex<Vec<&'static str>>>,
+    /// How long `load_batch` measured itself to take.
+    load_elapsed: Arc<Mutex<Duration>>,
+}
+
+impl BatchLoader for NamedLoader {
+    type Key = u64;
+    type Value = u64;
+    type Error = ();
+    async fn load_batch(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
+        // Suspend at least once and until the clock visibly advances, so an
+        // observer that times nothing cannot pass for one that times the load.
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_millis(1) {
+            tokio::task::yield_now().await;
+        }
+        *self.load_elapsed.lock().unwrap() = start.elapsed();
+        self.events.lock().unwrap().push("load_batch");
+        Ok(keys
+            .iter()
+            .copied()
+            .filter(|&k| k % 2 == 0)
+            .map(|k| (k, k * 2))
+            .collect())
+    }
+}
+
 #[tokio::test]
 async fn observer_metadata_composition_dedup_timing_and_registry() {
-    struct NamedLoader;
-    impl BatchLoader for NamedLoader {
-        type Key = u64;
-        type Value = u64;
-        type Error = ();
-        async fn load_batch(&self, keys: &[u64]) -> Result<HashMap<u64, u64>, ()> {
-            tokio::time::sleep(Duration::from_millis(5)).await;
-            Ok(keys
-                .iter()
-                .copied()
-                .filter(|&k| k % 2 == 0)
-                .map(|k| (k, k * 2))
-                .collect())
-        }
-    }
-
-    struct OrderedObs {
-        label: &'static str,
-        order: Arc<Mutex<Vec<&'static str>>>,
-    }
+    struct OrderedObs(Arc<Mutex<Vec<&'static str>>>);
     impl LoaderObserver for OrderedObs {
         fn on_batch_start(&self, _event: &BatchStartEvent<'_>) {
-            self.order.lock().unwrap().push(self.label);
+            self.0.lock().unwrap().push("start");
+        }
+        fn on_batch_end(&self, _event: &BatchEndEvent<'_>) {
+            self.0.lock().unwrap().push("end");
         }
     }
 
-    let order = Arc::new(Mutex::new(Vec::<&'static str>::new()));
-
+    let events = Arc::new(Mutex::new(Vec::<&'static str>::new()));
     let obs_a = Arc::new(RecordingObserver::default());
     let dyn_obs: Arc<dyn LoaderObserver> = obs_a.clone();
-    let loader = DataLoader::new(NamedLoader)
-        .with_name("custom-loader")
-        .with_default_name("should-not-override")
-        .with_observer(dyn_obs.clone())
-        .add_observer(dyn_obs) // deduplicated via Arc::ptr_eq
-        .add_observer(OrderedObs {
-            label: "second",
-            order: Arc::clone(&order),
-        });
+    let load_elapsed = Arc::new(Mutex::new(Duration::ZERO));
+    let loader = DataLoader::new(NamedLoader {
+        events: Arc::clone(&events),
+        load_elapsed: Arc::clone(&load_elapsed),
+    })
+    .with_name("custom-loader")
+    .with_default_name("should-not-override")
+    .with_observer(dyn_obs.clone())
+    .add_observer(dyn_obs) // deduplicated via Arc::ptr_eq
+    .add_observer(OrderedObs(Arc::clone(&events)));
 
     assert_eq!(loader.loader_name(), "custom-loader");
-    let f1 = loader.load(1);
-    let f2 = loader.load(2);
+    let (f1, f2) = (loader.load(1), loader.load(2));
+    let wall_start = Instant::now();
     assert_eq!(loader.dispatch().await, 2);
-    assert_eq!(f1.await, Ok(None));
-    assert_eq!(f2.await, Ok(Some(4)));
+    let wall_elapsed = wall_start.elapsed();
+    assert_eq!((f1.await, f2.await), (Ok(None), Ok(Some(4))));
 
-    assert_eq!(obs_a.starts().len(), 1);
-    assert_eq!(obs_a.ends().len(), 1);
-    assert_eq!(order.lock().unwrap().as_slice(), &["second"]);
-    let start = &obs_a.starts()[0];
-    let end = &obs_a.ends()[0];
+    assert_eq!((obs_a.starts().len(), obs_a.ends().len()), (1, 1));
+    assert_eq!(
+        events.lock().unwrap().as_slice(),
+        &["start", "load_batch", "end"]
+    );
+    let (start, end) = (&obs_a.starts()[0], &obs_a.ends()[0]);
     assert_eq!(start.loader_name, "custom-loader");
     assert_eq!(start.loader_type_id, TypeId::of::<NamedLoader>());
     assert_eq!(
@@ -1007,33 +1021,35 @@ async fn observer_metadata_composition_dedup_timing_and_registry() {
         ),
         (1, 1, 0, false)
     );
+    // `load_batch`'s own interval nests inside the reported one, which nests
+    // inside the dispatch, however slowly the test runs.
+    let load_elapsed = *load_elapsed.lock().unwrap();
+    assert!(load_elapsed >= Duration::from_millis(1));
     assert!(
-        end.elapsed >= Duration::from_millis(1),
-        "elapsed={:?}",
+        load_elapsed <= end.elapsed && end.elapsed <= wall_elapsed,
+        "load {load_elapsed:?} <= reported {:?} <= dispatch {wall_elapsed:?}",
         end.elapsed
     );
 
     // Registry attaches observer both to loaders registered before AND after.
     let reg_obs = RecordingObserver::default();
-    let pre = DataLoader::new(NamedLoader);
-    let post_named = DataLoader::new(NamedLoader);
+    let pre = DataLoader::new(NamedLoader::default());
+    let post_named = DataLoader::new(NamedLoader::default());
     let registry = LoaderRegistry::new()
         .loader(pre.clone())
         .with_observer(reg_obs.clone())
         .loader_named("named-after", post_named.clone());
 
-    let f_pre = pre.load(2);
-    let f_post = post_named.load(3);
+    let (f_pre, f_post) = (pre.load(2), post_named.load(3));
     assert_eq!(registry.dispatch_all().await, 2);
-    assert_eq!(f_pre.await, Ok(Some(4)));
-    assert_eq!(f_post.await, Ok(None));
+    assert_eq!((f_pre.await, f_post.await), (Ok(Some(4)), Ok(None)));
     let names: Vec<_> = reg_obs.ends().into_iter().map(|e| e.loader_name).collect();
     assert!(names.iter().any(|n| n.contains("NamedLoader")));
     assert!(names.iter().any(|n| n == "named-after"));
 
     // Explicit with_name overrides registry's fallback name.
     reg_obs.clear();
-    let explicit = DataLoader::new(NamedLoader).with_name("explicit");
+    let explicit = DataLoader::new(NamedLoader::default()).with_name("explicit");
     let registry2 = LoaderRegistry::new()
         .with_observer(reg_obs.clone())
         .loader_named("fallback", explicit.clone());
@@ -1136,113 +1152,99 @@ async fn observer_hostile_no_deadlock_and_panic_safety() {
     assert_eq!(fut.await, Ok(Some(42)));
 }
 
-// ============================================================================
-// default_config() & LoaderConfig backwards-compatibility tests
-// ============================================================================
-
-#[tokio::test]
-async fn default_config_applies_and_explicit_config_overrides() {
-    struct ConfiguredMapLoader;
-    impl BatchLoader for ConfiguredMapLoader {
+/// Every constructor without an explicit config takes the loader's own
+/// `default_config()`, through each adapter; an explicit config replaces it.
+#[test]
+fn default_config_applies_through_every_adapter_and_explicit_config_overrides() {
+    struct Configured;
+    fn configured() -> LoaderConfig {
+        LoaderConfig::new().max_batch_size(2).cache_errors(true)
+    }
+    impl BatchLoader for Configured {
         type Key = u64;
         type Value = u64;
         type Error = ();
         fn load_batch(
             &self,
-            keys: &[u64],
+            _: &[u64],
         ) -> impl Future<Output = Result<HashMap<u64, u64>, ()>> + Send {
-            std::future::ready(Ok(keys.iter().map(|&k| (k, k)).collect()))
+            std::future::ready(Err(()))
         }
         fn default_config(&self) -> LoaderConfig {
-            LoaderConfig::new()
-                .max_batch_size(2)
-                .caching(false)
-                .cache_errors(true)
+            configured()
         }
     }
-
-    struct ConfiguredPosLoader;
-    impl PositionalBatchLoader for ConfiguredPosLoader {
+    impl PositionalBatchLoader for Configured {
         type Key = u64;
         type Value = u64;
         type Error = ();
         fn load_batch_positional(
             &self,
-            keys: &[u64],
+            _: &[u64],
         ) -> impl Future<Output = Result<Vec<Option<u64>>, ()>> + Send {
-            std::future::ready(Ok(keys.iter().copied().map(Some).collect()))
+            std::future::ready(Err(()))
         }
         fn default_config(&self) -> LoaderConfig {
-            LoaderConfig::new().max_batch_size(3)
+            configured()
         }
     }
-
-    struct ConfiguredTryLoader;
-    impl TryBatchLoader for ConfiguredTryLoader {
+    impl TryBatchLoader for Configured {
         type Key = u64;
         type Value = u64;
         type Error = ();
         fn load_batch_try(
             &self,
-            keys: &[u64],
+            _: &[u64],
         ) -> impl Future<Output = Result<HashMap<u64, Result<u64, ()>>, ()>> + Send {
-            std::future::ready(Ok(keys.iter().map(|&k| (k, Ok(k))).collect()))
+            std::future::ready(Err(()))
         }
         fn default_config(&self) -> LoaderConfig {
-            LoaderConfig::new().max_batch_size(4).cache_errors(true)
+            configured()
         }
     }
-
-    struct ConfiguredTryPosLoader;
-    impl TryPositionalBatchLoader for ConfiguredTryPosLoader {
+    impl TryPositionalBatchLoader for Configured {
         type Key = u64;
         type Value = u64;
         type Error = ();
         fn load_batch_try_positional(
             &self,
-            keys: &[u64],
+            _: &[u64],
         ) -> impl Future<Output = Result<Vec<Option<Result<u64, ()>>>, ()>> + Send {
-            std::future::ready(Ok(keys.iter().copied().map(|k| Some(Ok(k))).collect()))
+            std::future::ready(Err(()))
         }
         fn default_config(&self) -> LoaderConfig {
-            LoaderConfig::new().max_batch_size(5)
+            configured()
         }
     }
 
-    assert_eq!(
-        DataLoader::new(ConfiguredMapLoader).config(),
-        &LoaderConfig {
-            caching: false,
-            deduplicate: true,
-            max_batch_size: Some(2),
-            cache_errors: true,
-        }
-    );
-    assert_eq!(
-        DataLoader::with_config(ConfiguredMapLoader, LoaderConfig::new()).config(),
-        &LoaderConfig::new()
-    );
-    assert_eq!(
-        DataLoader::from_positional(ConfiguredPosLoader)
-            .config()
-            .max_batch_size,
-        Some(3)
-    );
-    assert_eq!(
-        DataLoader::from_try(ConfiguredTryLoader).config(),
-        &LoaderConfig::new().max_batch_size(4).cache_errors(true)
-    );
-    assert_eq!(
-        DataLoader::from_try_positional(ConfiguredTryPosLoader)
-            .config()
-            .max_batch_size,
-        Some(5)
-    );
+    let want = configured();
+    assert_ne!(want, LoaderConfig::new());
+    assert_eq!(DataLoader::new(Configured).config(), &want);
+    assert_eq!(DataLoader::from_positional(Configured).config(), &want);
+    assert_eq!(DataLoader::from_try(Configured).config(), &want);
+    assert_eq!(DataLoader::from_try_positional(Configured).config(), &want);
+    // The adapters forward it as `BatchLoader`s too.
+    assert_eq!(DataLoader::new(Positional(Configured)).config(), &want);
+    assert_eq!(DataLoader::new(TryLoader(Configured)).config(), &want);
+    assert_eq!(DataLoader::new(TryPositional(Configured)).config(), &want);
 
-    // Ensure TryPositional wrapper also implements BatchLoader directly.
-    let direct_pos: DataLoader<TryPositional<ConfiguredTryPosLoader>> =
-        DataLoader::new(TryPositional(ConfiguredTryPosLoader));
-    assert_eq!(direct_pos.config().max_batch_size, Some(5));
+    let plain = LoaderConfig::new();
+    assert_eq!(
+        DataLoader::with_config(Configured, plain.clone()).config(),
+        &plain
+    );
+    assert_eq!(
+        DataLoader::from_positional_with_config(Configured, plain.clone()).config(),
+        &plain
+    );
+    assert_eq!(
+        DataLoader::from_try_with_config(Configured, plain.clone()).config(),
+        &plain
+    );
+    assert_eq!(
+        DataLoader::from_try_positional_with_config(Configured, plain.clone()).config(),
+        &plain
+    );
 }
 
 // ============================================================================
@@ -1375,10 +1377,25 @@ fn chunked_panics_keep_every_chunk_reported_to_the_observer() {
 
 #[test]
 fn observer_elapsed_excludes_waking_waiters() {
-    struct SlowWaker;
-    impl std::task::Wake for SlowWaker {
+    // Instead of a fixed wall-clock sleep, spin inside `wake()` until its own
+    // duration strictly exceeds the entire pre-wake interval (`dispatch_start`
+    // -> `wake_start`). Because `end.elapsed <= pre_wake` whenever elapsed is
+    // captured before waking waiters (and `end.elapsed >= wake_elapsed` if
+    // captured after), `end.elapsed < wake_elapsed` is deterministic under any
+    // scheduler load without long sleeps.
+    struct MeasuringWaker {
+        dispatch_start: Instant,
+        wake_duration: Mutex<Option<Duration>>,
+    }
+    impl std::task::Wake for MeasuringWaker {
         fn wake(self: Arc<Self>) {
-            std::thread::sleep(Duration::from_millis(300));
+            let wake_start = Instant::now();
+            let pre_wake = wake_start.saturating_duration_since(self.dispatch_start);
+            let target = pre_wake + Duration::from_millis(1);
+            while wake_start.elapsed() <= target {
+                std::thread::yield_now();
+            }
+            *self.wake_duration.lock().unwrap() = Some(wake_start.elapsed());
         }
     }
 
@@ -1394,21 +1411,31 @@ fn observer_elapsed_excludes_waking_waiters() {
         );
         let mut parked = loader.load(1);
         let _other = loader.load(2);
-        let waker = Waker::from(Arc::new(SlowWaker));
+        let measuring = Arc::new(MeasuringWaker {
+            dispatch_start: Instant::now(),
+            wake_duration: Mutex::new(None),
+        });
+        let waker = Waker::from(Arc::clone(&measuring));
         assert!(
             pin!(&mut parked)
                 .poll(&mut Context::from_waker(&waker))
                 .is_pending()
         );
         assert!(poll_dispatch_catching(&loader).is_ok());
-        // Chunk 0 is the one whose waiter is slow to wake.
+        // Chunk 0 is the one whose waiter ran `MeasuringWaker::wake`.
+        let wake_dur = measuring
+            .wake_duration
+            .lock()
+            .unwrap()
+            .expect("parked waiter must be woken before on_batch_end");
         let end = &observer.ends()[0];
         assert_eq!(end.chunk_index, 0);
         assert!(
-            end.elapsed < Duration::from_millis(150),
-            "chunk 0 of {}: {:?}",
+            end.elapsed < wake_dur,
+            "chunk 0 of {}: elapsed {:?} was not strictly less than wake duration {:?}",
             end.chunk_count,
-            end.elapsed
+            end.elapsed,
+            wake_dur
         );
     }
 }

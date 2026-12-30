@@ -135,7 +135,7 @@ first in the `.cfg` (`ProbeCancelled` before `ProbeTraced`).
 
 ```bash
 for spec in ParentContext SpanLifecycle RequestTrace OperationMetadata Traceparent; do
-  npx --yes tla@0.0.22 -continue crates/artemis-opentelemetry/spec/$spec.tla \
+  npx --yes tla@0.0.37 -continue crates/artemis-opentelemetry/spec/$spec.tla \
     | grep "is violated" | sort | uniq -c
 done
 ```
@@ -150,7 +150,7 @@ done
 - `span_transition`, `SpanGuard`, `SharedSpanGuard`, or `SpanHandle`
   (`src/lifecycle.rs`) change, a hook starts a span without creating its
   guard in the same step, or a new span site is added (`SpanLifecycle.tla`).
-- `request_mode`, `RequestFacts`, the `RequestState` modes, or what a hook
+- `request_mode`, `RequestSpanState`, `ParentTraceState`, the `RequestState` modes, or what a hook
   attaches as current change; artemis-core changes its request hook
   guarantees; a new tracer or parent behaviour matters (for example a
   propagator that extracts suppression) (`RequestTrace.tla`).

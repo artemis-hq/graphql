@@ -14,51 +14,6 @@ that graphql-java, java-dataloader, federation-jvm and DGS play on the JVM.
 > [known limitations and what is unverified](docs/known-limitations.md)
 > before relying on it.
 
-## Crates
-
-| Crate | What it does |
-|---|---|
-| [`artemis-parser`](crates/artemis-parser) | Dependency-free lexer, parser, AST and printer for executable documents and SDL |
-| [`artemis-core`](crates/artemis-core) | Type system, schema building from SDL, validation, introspection, execution, subscriptions, `@defer`/`@stream` |
-| [`artemis-dataloader`](crates/artemis-dataloader) | Runtime-agnostic batching and caching with explicit dispatch (std only) |
-| [`artemis-federation`](crates/artemis-federation) | Apollo Federation 2 subgraph support: `@link`, the federation directives, `_service` and `_entities` |
-| [`artemis-server`](crates/artemis-server) | The shared server runtime: schema loading, resolver registration with startup checks, context, per-request dataloaders, entities, scalars, directives and error mapping |
-| [`artemis-schema-first`](crates/artemis-schema-first) | Schema-first proc macros (`#[resolvers]`, `#[entity]`) and the six unified data-type derives (`SimpleObject`, `InputObject`, `Enum`, `Scalar`, `Union`, `Interface`), checked against the SDL at compile time |
-| [`artemis-code-first`](crates/artemis-code-first) | Code-first schema construction: `#[object]`, re-exports of the six unified derives (`SimpleObject`, `InputObject`, `Enum`, `Scalar`, `Union`, `Interface`), and runtime `Schema` / `TypeRegistry` |
-| [`artemis-code-first-macros`](crates/artemis-code-first-macros) | Code-first proc macro (`#[object]`); a lockstep implementation detail re-exported by `artemis-code-first` |
-| [`artemis-macros-impl`](crates/artemis-macros-impl) | Shared proc-macro expansion logic (a lockstep implementation detail of `artemis-schema-first` and `artemis-code-first-macros`) |
-| [`artemis-codegenerator`](crates/artemis-codegenerator) | `build.rs` code generation: Rust types and resolver traits from SDL |
-| [`artemis-axum`](crates/artemis-axum) | Transports on axum: GraphQL over HTTP, SSE, WebSocket (`graphql-transport-ws`), multipart incremental delivery |
-| [`artemis-opentelemetry`](crates/artemis-opentelemetry) | Optional OpenTelemetry tracing instrumentation (API crate only): request/phase/subscription/field spans and W3C `traceparent` propagation |
-| [`artemis-test`](crates/artemis-test) | Test helpers: in-process requests and assertions, federation, streams, HTTP/SSE/WebSocket clients |
-
-The unpublished `bench/` crate holds the shared benchmark corpora and
-helpers, `docs/` compiles the guides, and `examples/` holds the same
-federated subgraph written four ways.
-
-### Dependency graph
-
-```text
-artemis-parser
-├── artemis-macros-impl (proc_macro2 expansion logic)
-│   ├── artemis-schema-first (proc macros targeting artemis-server)
-│   └── artemis-code-first-macros (proc macros targeting artemis-code-first)
-└── artemis-core
-    ├── artemis-federation
-    │   └── artemis-server (also uses artemis-dataloader)
-    │       ├── artemis-axum
-    │       ├── artemis-code-first (also uses artemis-schema-first, artemis-code-first-macros)
-    │       └── artemis-test (also uses artemis-axum with `http` or `ws`)
-    ├── artemis-opentelemetry (also uses the opentelemetry API)
-    └── artemis-codegenerator
-
-artemis-dataloader (standalone)
-```
-
-Each crate depends on the one it is nested under. `artemis-dataloader` has no
-dependency on the other crates, so it can be used on its own. `artemis-core`
-exposes the dispatch hooks the dataloader needs.
-
 ## Quick start
 
 Add the Artemis crates from crates.io:
@@ -123,12 +78,67 @@ async fn main() -> std::io::Result<()> {
 ```
 
 Then [getting started](docs/getting-started.md) goes further.
-`examples/subgraph` is a complete federated service
-(`cargo run -p artemis-example-subgraph`).
+[`examples/`](examples/README.md) holds the same complete federated
+inventory subgraph written four ways.
+
+## Crates
+
+| Crate | What it does |
+|---|---|
+| [`artemis-parser`](crates/artemis-parser) | Dependency-free lexer, parser, AST and printer for executable documents and SDL |
+| [`artemis-core`](crates/artemis-core) | Type system, schema building from SDL, validation, introspection, execution, subscriptions, `@defer`/`@stream` |
+| [`artemis-dataloader`](crates/artemis-dataloader) | Runtime-agnostic batching and caching with explicit dispatch (std only) |
+| [`artemis-federation`](crates/artemis-federation) | Apollo Federation 2 subgraph support: `@link`, the federation directives, `_service` and `_entities` |
+| [`artemis-server`](crates/artemis-server) | The shared server runtime: schema loading, resolver registration with startup checks, context, per-request dataloaders, entities, scalars, directives and error mapping |
+| [`artemis-schema-first`](crates/artemis-schema-first) | Schema-first proc macros (`#[resolvers]`, `#[entity]`) and the six unified data-type derives (`SimpleObject`, `InputObject`, `Enum`, `Scalar`, `Union`, `Interface`), checked against the SDL at compile time |
+| [`artemis-code-first`](crates/artemis-code-first) | Code-first schema construction: `#[object]`, re-exports of the six derives, and runtime `Schema` / `TypeRegistry` |
+| [`artemis-code-first-macros`](crates/artemis-code-first-macros) | Code-first proc macro (`#[object]`); a lockstep implementation detail re-exported by `artemis-code-first` |
+| [`artemis-macros-impl`](crates/artemis-macros-impl) | Shared proc-macro expansion logic (a lockstep implementation detail of `artemis-schema-first` and `artemis-code-first-macros`) |
+| [`artemis-codegenerator`](crates/artemis-codegenerator) | `build.rs` code generation: Rust types and resolver traits from SDL |
+| [`artemis-axum`](crates/artemis-axum) | Transports on axum: GraphQL over HTTP, SSE, WebSocket (`graphql-transport-ws`), multipart incremental delivery |
+| [`artemis-opentelemetry`](crates/artemis-opentelemetry) | Optional OpenTelemetry tracing instrumentation (API crate only): request/phase/subscription/field spans and W3C `traceparent` propagation |
+| [`artemis-test`](crates/artemis-test) | Test helpers: in-process requests and assertions, federation, streams, HTTP/SSE/WebSocket clients |
+
+The unpublished `bench/` crate holds the shared benchmark corpora and
+helpers, and `docs/` compiles the guides.
+
+### Dependency graph
+
+```text
+artemis-parser
+├── artemis-macros-impl (proc_macro2 expansion logic)
+│   ├── artemis-schema-first (proc macros targeting artemis-server)
+│   └── artemis-code-first-macros (proc macros targeting artemis-code-first)
+└── artemis-core
+    ├── artemis-federation
+    │   └── artemis-server (also uses artemis-dataloader)
+    │       ├── artemis-axum
+    │       ├── artemis-code-first (also uses artemis-schema-first, artemis-code-first-macros)
+    │       └── artemis-test (also uses artemis-axum with `http` or `ws`)
+    ├── artemis-opentelemetry (also uses the opentelemetry API)
+    └── artemis-codegenerator
+
+artemis-dataloader (standalone)
+```
+
+Each crate depends on the one it is nested under. `artemis-dataloader` has no
+dependency on the other crates, so it can be used on its own. `artemis-core`
+exposes the dispatch hooks the dataloader needs.
 
 ## Four ways to write a subgraph
 
-All four generate the same `ServerBuilder` calls and share **one set of six data-type derives** (`SimpleObject`, `InputObject`, `Enum`, `Scalar`, `Union`, `Interface` — canonically exported by `artemis-schema-first` and re-exported by `artemis-code-first`). A type that derives `SimpleObject` (or `InputObject`, `Enum`, `Scalar`, `Union`, `Interface`) once emits both value conversions and `artemis_server::schema` metadata, so it can be returned from runtime closures and `#[resolvers]` functions, bound in codegen with `Config::map_type`, and registered directly in a `artemis_code_first::Schema` without duplicating structs. `examples/subgraph`, `examples/subgraph-macros`, `examples/subgraph-codegen` and `examples/subgraph-code-first` all share the same domain types and dataloaders from `examples/subgraph`, and their tests check that all four answer every request identically.
+All four styles generate the same `ServerBuilder` calls and share the six
+derives (exported by `artemis-schema-first` and re-exported by
+`artemis-code-first`).
+
+A type derived once emits both value conversions and
+`artemis_server::schema` metadata, so it can be returned from runtime
+closures and `#[resolvers]` functions, bound in codegen with
+`Config::map_type`, and registered directly in an `artemis_code_first::Schema`
+without duplicating structs.
+
+The four [examples](examples/README.md) share their dataloaders and domain
+store, and their tests check that all four answer every request identically.
 
 1. **The runtime API.** Closures registered with `ServerBuilder` (`query`,
    `resolver`, `entity_loader`, …), returning typed `SimpleObject` structs
@@ -136,32 +146,33 @@ All four generate the same `ServerBuilder` calls and share **one set of six data
    Checked against the SDL at startup.
 2. **Schema-first macros (`artemis-schema-first`).** `#[resolvers]` on an
    `impl` block with typed arguments and typed parents (`#[parent] p: &T`),
-   plus the six unified derives (`SimpleObject`, `InputObject`, `Enum`,
-   `Scalar`, `Union`, `Interface`). Checked at compile time when
+   plus the six derives. Checked at compile time when
    `[package.metadata.artemis] schema` points at the SDL.
 3. **Code generation (`artemis-codegenerator`).** `build.rs` generates
    types and one resolver trait per type from SDL (or binds existing
    `SimpleObject` domain structs via `Config::map_type`), so a missing or
    mistyped resolver does not compile.
 4. **Code-first (`artemis-code-first`).** Define objects (`#[object]`),
-   federation directives and resolvers in Rust alongside the six unified
-   derives (`SimpleObject`, `InputObject`, `Enum`, `Scalar`, `Union`,
-   `Interface`), emitting AST and registrations for `ServerBuilder`, with
-   `.to_sdl()` export, `#[object(extends)]` and `.external_type::<T>()`
-   for hybrid subgraphs.
+   federation directives and resolvers in Rust alongside the six derives,
+   emitting AST and registrations for `ServerBuilder`, with `.to_sdl()`
+   export, `#[object(extends)]` and `.external_type::<T>()` for hybrid
+   subgraphs.
 
-See [schema-first resolvers](docs/resolvers.md) and
+See [choosing an authoring style](docs/README.md#choosing-an-authoring-style),
+[schema-first resolvers](docs/resolvers.md), and
 [code-first schemas](docs/code-first.md).
 
 ## Feature flags
 
 | Crate | Feature | Default | Adds |
 |---|---|---|---|
-| `artemis-code-first` | `macros` | **on** | re-exports `#[object]` and the six unified derives (`SimpleObject`, `InputObject`, `Enum`, `Scalar`, `Union`, `Interface`) |
+| `artemis-core` | `serde-json` | off | `artemis_core::Value` ↔ `serde_json::Value` conversions (`JsonConversionError`, `Value::from_json_ref`, `From`/`TryFrom`) |
+| `artemis-server` | `serde-json` | off | enables `artemis-core/serde-json` and `FromValue` / `IntoValue` / `AsFieldValue` / `TakeFieldValue` for `serde_json::Value` |
+| `artemis-code-first` | `macros` | **on** | re-exports `#[object]` and the six derives |
 | `artemis-axum` | `sse` | **on** | GraphQL over SSE on the `GraphQL` service (adds the SSE response body and keep-alive loop; `TokioTimer` is always available) |
 | `artemis-axum` | `ws` | off | `artemis_axum::ws`: `graphql-transport-ws` (adds axum's WebSocket stack) |
 | `artemis-axum` | `graphiql` | off | a GraphiQL page for browsers (loaded from a CDN) |
-| `artemis-opentelemetry` | `http` | **on** | `extract_from_headers` / `extract_from_header_map` helpers for `http::HeaderMap` |
+| `artemis-opentelemetry` | `http` | **on** | `ParentTraceContext::from_headers`, `ParentTraceContext::from_headers_with`, and `HeaderMapExtractor` for `http::HeaderMap` |
 | `artemis-test` | `http` | off | `artemis_test::http`: in-process HTTP, SSE and multipart |
 | `artemis-test` | `ws` | off | `artemis_test::ws`: an in-memory WebSocket client (implies `http`) |
 
@@ -176,21 +187,19 @@ an async runtime. `artemis-core` depends only on `artemis-parser` and
 
 ## Minimum supported Rust version
 
-The minimum supported Rust version is **1.88**. CI checks that every
-target and feature compiles with it
-(`cargo +1.88 check --workspace --all-targets --all-features`, warnings
-allowed: 1.88 reports two dead-code warnings later compilers do not), and
-runs the lints and tests on the latest stable (1.100 when this was
-written). The compile-fail UI snapshots are recorded with the latest
-stable and run only there.
+The minimum supported Rust version is **1.88**. CI checks that every target
+and feature compiles on `1.88.0`
+(`cargo check --workspace --all-targets --all-features`), and runs Clippy,
+tests, rustdoc, and the compile-fail UI snapshots on current `stable`
+(trybuild diagnostics are compiler-version-specific).
 
 ## Documentation
 
-- [The guides](docs/README.md): getting started, resolvers, dataloaders,
-  federation, errors, scalars and directives, subscriptions, `@defer` /
-  `@stream`, limits, testing, performance, and the TLA+ specs. Every Rust
-  block in them is compiled and run (`cargo test -p artemis-docs --doc`).
-- The crate docs: `cargo doc --no-deps --all-features --open`.
+- [Guide index](docs/README.md): all guides by topic, every Rust code block
+  compiled and run as a doc test (`cargo test -p artemis-docs --doc`).
+- [Examples](examples/README.md): the federated inventory subgraph written
+  in all four styles.
+- Crate docs: `cargo doc --no-deps --all-features --open`.
 - [Known limitations and what is unverified](docs/known-limitations.md).
 - [CHANGELOG](CHANGELOG.md) and [RELEASING](RELEASING.md).
 

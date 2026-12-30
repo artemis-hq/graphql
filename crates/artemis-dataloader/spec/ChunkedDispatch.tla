@@ -1,6 +1,6 @@
 -------------------------- MODULE ChunkedDispatch --------------------------
 \* Model of `dispatch_chunked` / `MultiGroupState` / `run_chunk_group` /
-\* `poll_group_slots` (crates/artemis-dataloader/src/loader.rs) driven by the
+\* `poll_group_slots` (crates/artemis-dataloader/src/loader/dispatch.rs) driven by the
 \* explicit `chunk_dispatch_transition` state machine in `src/lifecycle.rs`,
 \* together with `DispatchGuard::drop` (`batch_transition`) and
 \* `Batch::{init_chunks, resolve_all_ok, resolve_chunk_*, abort_unresolved}`
@@ -51,7 +51,7 @@ VARIABLES
     \* Explicit storage machine phase (`ChunkDispatchPhase`, src/lifecycle.rs)
     storagePhase,   \* "Unified" | "Chunked" | "Settled"
 
-    \* Explicit multi-group poll driver state (`MultiGroupState`, src/loader.rs)
+    \* Explicit multi-group poll driver state (`MultiGroupState`, src/loader/dispatch.rs)
     mgState,        \* "Init" | "Polling" | "Done"
     enteredPolling, \* model-only ghost flag: TRUE once `mgState` has entered `"Polling"`
     repollTrapped,  \* TRUE after a hostile re-poll in `MultiGroupState::Done` traps

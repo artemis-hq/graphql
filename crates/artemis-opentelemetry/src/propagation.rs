@@ -11,7 +11,8 @@ use opentelemetry::trace::{SpanContext, SpanId, TraceContextExt, TraceFlags, Tra
 use opentelemetry::{Context, global};
 
 use crate::lifecycle::{
-    ExtractDecision, ExtractFacts, ParentContextSource, extract_decision, select_parent_context,
+    ExtractDecision, ExtractObservation, ParentContextSource, extract_decision,
+    select_parent_context,
 };
 
 const SUPPORTED_VERSION: u8 = 0;
@@ -100,20 +101,24 @@ impl ParentTraceContext {
         propagator: &dyn TextMapPropagator,
     ) -> Option<Self> {
         let extracted = propagator.extract_with_context(ambient, extractor);
-        let facts = {
+        let obs = {
             let ext_span = extracted.span();
             let ext_sc = ext_span.span_context();
-            let extracted_valid = ext_sc.is_valid();
-            let amb_span = ambient.span();
-            let amb_sc = amb_span.span_context();
-            let ambient_valid = amb_sc.is_valid();
-            ExtractFacts {
-                extracted_valid,
-                ambient_valid,
-                differs_from_ambient: extracted_valid && ambient_valid && ext_sc != amb_sc,
+            if ext_sc.is_valid() {
+                let amb_span = ambient.span();
+                let amb_sc = amb_span.span_context();
+                if !amb_sc.is_valid() {
+                    ExtractObservation::ValidOverInvalidAmbient
+                } else if ext_sc == amb_sc {
+                    ExtractObservation::ValidMatchesAmbient
+                } else {
+                    ExtractObservation::ValidDiffersFromAmbient
+                }
+            } else {
+                ExtractObservation::ExtractedInvalid
             }
         };
-        match extract_decision(facts) {
+        match extract_decision(obs) {
             ExtractDecision::Accept => Some(Self(extracted)),
             ExtractDecision::Reject => None,
             ExtractDecision::ProbeEmpty => {

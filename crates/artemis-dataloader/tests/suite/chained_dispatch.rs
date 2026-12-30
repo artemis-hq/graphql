@@ -7,66 +7,9 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use artemis_dataloader::{BatchLoader, DataLoader, LoaderConfig, LoaderRegistry};
-use futures_util_join::join_all_futures;
 use tokio::sync::Notify;
 
 const TEST_TIMEOUT: Duration = Duration::from_secs(2);
-
-mod futures_util_join {
-    use std::future::Future;
-    use std::pin::Pin;
-    use std::task::{Context, Poll};
-
-    pub(super) fn join_all_futures<F: Future>(futs: Vec<F>) -> JoinVec<F> {
-        JoinVec {
-            slots: futs
-                .into_iter()
-                .map(|f| Slot::Pending(Box::pin(f)))
-                .collect(),
-        }
-    }
-
-    enum Slot<F: Future> {
-        Pending(Pin<Box<F>>),
-        Ready(F::Output),
-        Taken,
-    }
-
-    pub(super) struct JoinVec<F: Future> {
-        slots: Vec<Slot<F>>,
-    }
-
-    impl<F: Future> Unpin for JoinVec<F> {}
-
-    impl<F: Future> Future for JoinVec<F> {
-        type Output = Vec<F::Output>;
-
-        fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-            let mut any_pending = false;
-            for slot in &mut self.slots {
-                if let Slot::Pending(fut) = slot {
-                    match fut.as_mut().poll(cx) {
-                        Poll::Ready(out) => *slot = Slot::Ready(out),
-                        Poll::Pending => any_pending = true,
-                    }
-                }
-            }
-            if any_pending {
-                Poll::Pending
-            } else {
-                let out = self
-                    .slots
-                    .iter_mut()
-                    .map(|slot| match std::mem::replace(slot, Slot::Taken) {
-                        Slot::Ready(v) => v,
-                        Slot::Pending(_) | Slot::Taken => unreachable!("all slots ready"),
-                    })
-                    .collect();
-                Poll::Ready(out)
-            }
-        }
-    }
-}
 
 #[derive(Clone, Default)]
 struct RecordedBatches {
@@ -140,12 +83,12 @@ impl BatchLoader for LoaderA {
                     })
                     .collect())
             } else {
-                // Enqueue all `.load()` calls concurrently so LoaderB receives a single coalesced wave.
+                // Enqueue all `.load()` calls synchronously before awaiting so LoaderB
+                // receives a single coalesced wave.
                 let futs: Vec<_> = keys.iter().map(|&k| loader_b.load(k * 10)).collect();
-                let results = join_all_futures(futs).await;
                 let mut out = HashMap::with_capacity(keys.len());
-                for (k, res) in keys.into_iter().zip(results) {
-                    let b_val = res?.unwrap_or_default();
+                for (k, fut) in keys.into_iter().zip(futs) {
+                    let b_val = fut.await?.unwrap_or_default();
                     out.insert(k, format!("A({k})->{b_val}"));
                 }
                 Ok(out)

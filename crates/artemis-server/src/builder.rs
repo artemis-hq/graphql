@@ -1339,9 +1339,6 @@ impl ServerBuilder {
     ///   ([`FieldResolver`], [`sync_resolver_impl`](Self::sync_resolver_impl)),
     ///   [`ScalarCoercer`](crate::ScalarCoercer)s and directive wirings.
     ///
-    /// For a custom scalar's input errors, only the transformed message reaches
-    /// the client: input coercion does not carry extensions.
-    ///
     /// ```
     /// use artemis_server::{Error, ErrorOrigin, Request, Server, Value};
     ///

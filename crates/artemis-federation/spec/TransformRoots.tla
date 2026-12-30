@@ -4,12 +4,10 @@
 \* `QueryRootState`, `QueryRootEvent`, `QueryRootState::transition`,
 \* `QueryRootState::finish`, `first_query_root`, and `scan_definitions`).
 \*
-\* Transition table pinned row-for-row by:
-\*   - `transform::tests::query_root_transition_agrees_with_spec_on_every_pair`
-\*   - `transform::tests::query_root_finish_agrees_with_spec`
+\* Tests:
 \*   - `transform::tests::first_query_root_picks_first_query_and_skips_other_ops`
-\* Integration & order-independence regression tests live in:
-\*   - `tests/federation/implicit_states.rs`
+\*   - `tests/federation/implicit_states.rs` (integration and
+\*     order-independence regressions)
 \*
 \* Matches `artemis-core`'s schema builder (and PR #270's `SdlIndex` /
 \* `ModelBuild` / `SchemaIndex` rules):
