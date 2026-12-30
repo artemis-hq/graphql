@@ -104,22 +104,27 @@ lookups.
   alongside `code_first::object::tests`, `meta::tests`, and
   `crates/artemis-code-first/tests/ui/implicit_states.rs`.
 - [`SchemaIndex.tla`](SchemaIndex.tla): root-operation resolution during
-  `SchemaIndex` construction (`RootState`, `RootEvent`, `RootSlot`,
-  `ResolvedRoot`, `SchemaIndexBuilder` in `src/sdl.rs`, and
-  `resolve_sdl_field` in `src/item/sdl.rs`). Models the explicit 2-state
-  machine (`Implicit` / `Explicit`; the model's `Resolved` is the slots
-  returned by `RootState::finish`, which consumes the state) across arbitrary
-  SDL definition orderings (`schema { ... }`, `extend schema { ... }`, default
-  `Query`/`Mutation`/`Subscription` types as absent, `Object`, or non-`Object`,
-  custom `Object` targets, missing targets, non-`Object` explicit targets, and
-  a matching or mismatched `extend ... Mutation`, buffered until `finish`)
-  and the 4-variant resolved slot (`Unset | Valid(idx) | Missing(name) |
-  NotObject { name, kind }`). Rules: every root returned by
+  `SchemaIndex` construction (`RootState`, `RootEvent`, `ExtRoot`,
+  `ExplicitRoot`, `PrimaryRootSlot`, `RootSlot`, `PrimaryRoot`, `ResolvedRoot`,
+  `SchemaIndexBuilder` in `src/sdl.rs`, and `resolve_sdl_field` in
+  `src/item/sdl.rs`). Models the explicit 2-state machine
+  (`Implicit { declared: [ExtRoot; 3] }` / `Explicit { declared: [ExplicitRoot; 3] }`;
+  the model's `Resolved` is the slots returned by `RootState::finish`, which
+  consumes the state) across arbitrary SDL definition orderings (`schema { ... }`,
+  `extend schema { ... }`, duplicate `extend schema` bindings for `Query` or
+  `Mutation`, default `Query`/`Mutation`/`Subscription` types as absent,
+  `Object`, or non-`Object`, custom `Object` targets, missing targets,
+  non-`Object` explicit targets, and a matching or mismatched `extend ...
+  Mutation`, buffered until `finish`) and the 5-variant resolved slot
+  (`Unset | Valid(idx) | Missing(name) | NotObject { name, kind } |
+  Duplicate { first: PrimaryRootSlot, duplicate }`). Rules: `Implicit` never
+  holds a schema binding (`ImplicitHasNoSchemaBinding`), every root returned by
   `SchemaIndex::root` / `subscription_root` exists in `by_name`
   (`NoMissingRootPanic`, eliminating the `resolve_sdl_field` `.expect(...)`
   panic) and has `Kind::Object` (`ResolvedRootIsObject`); missing or
-  non-`Object` explicit bindings are classified as `Missing` / `NotObject`
-  (`MissingDeclaredRootClassified`, `NonObjectDeclaredRootClassified`);
+  non-`Object` explicit bindings are classified as `Missing` / `NotObject` (or
+  `Duplicate { first: Missing | NotObject, .. }`,
+  `MissingDeclaredRootClassified`, `NonObjectDeclaredRootClassified`);
   non-`Object` default-named types stay `Unset` (`NonObjectDefaultIsUnset`);
   explicit `schema { ... }` suppresses default root names
   (`ExplicitSchemaIgnoresDefaults`); `extend schema` without `schema { ... }`
@@ -127,12 +132,18 @@ lookups.
   (`ImplicitQueryPreserved`, `SchemaExtensionRootPreserved`); a shared
   root type is recognized for both operations
   (`SharedRootRecognizedForBothOps`); a definition decides its type's kind
-  even after an extension of another kind (`DefinitionDecidesKind`); and a
-  type that is only extended is still indexed
-  (`ExtensionOnlyTypeIsIndexed`). Pinned by
+  even after an extension of another kind (`DefinitionDecidesKind`); a type
+  that is only extended is still indexed (`ExtensionOnlyTypeIsIndexed`); and
+  duplicate root bindings keep first-wins with `schema` taking precedence over
+  `extend schema` in every document order (`DuplicateSchemaQueryFirstWins`,
+  `DuplicateExtMutClassified`); and, like `artemis-core`, roots of every
+  `schema { ... }` after the first never bind (`RepeatedSchemaIgnored`).
+  Pinned by
   `sdl::tests::root_state_transition_table_agrees_with_model`,
+  `sdl::tests::schema_index_duplicate_roots_keep_first_wins_and_record_duplicate`,
   `sdl::tests::schema_index_order_independence_agrees_with_model`,
   `sdl::tests::schema_index_definition_wins_over_earlier_mismatched_extension`,
+  `sdl::tests::schema_index_ignores_roots_of_a_repeated_schema_definition`,
   `item::sdl::tests::resolve_sdl_field_*`, and
   `item::sdl::tests::unresolved_root_diagnostics_say_why`.
 - [`SchemaSource.tla`](SchemaSource.tla): where a macro gets its schema
@@ -260,7 +271,7 @@ be listed: each proves the model reaches that situation (all probes in
 each `.cfg` must appear). Any other name is a bug in the code or in the
 model; drop the `grep` to see its shortest counterexample. A temporal
 violation prints `Temporal property ... was violated`. Sizes: AttrArgs
-3,224 rows, Params 248,904, ObjectAttrs 3,641, SchemaIndex 14,454 states,
+3,224 rows, Params 248,904, ObjectAttrs 3,641, SchemaIndex 15,099 states,
 SchemaSource 6,611 states (3 edits), MacroSdlCache 42,635 states (2 workers,
 2 edits, 3 calls), Expansion 1,710, InputFields 16, EntityJoin 416; each runs
 in seconds.

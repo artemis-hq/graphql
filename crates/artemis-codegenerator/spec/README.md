@@ -11,13 +11,19 @@ other builds read it.
 
 - [`ModelBuild.tla`](ModelBuild.tla): `Model::build` federation detection and
   root-operation resolution (`src/model.rs`: `FederationMode`, `RootState`,
-  `RootEvent`, `detect_federation`, `Model::build`). Upfront federation
-  detection classifies every document into `Plain`, `V1` (`@key` / `@extends`),
-  or `V2` (`@link`) before any type is merged; root resolution is a 3-state
-  machine (`Implicit`, `Explicit`, `Resolved`) where `schema { ... }` enters
-  `Explicit`, `extend schema { op: T }` records bindings without leaving
-  `Implicit`, and `Finish` fills only unbound `None` slots when `Implicit`;
+  `RootEvent`, `RootEffect`, `ExtRoot`, `ExplicitRoot`, `RootSlot`,
+  `detect_federation`, `Model::build`). Upfront federation detection classifies
+  every document into `Plain`, `V1` (`@key` / `@extends`), or `V2` (`@link`)
+  before any type is merged; root resolution is a 2-state machine
+  (`Implicit { declared: [ExtRoot; 3] }`,
+  `Explicit { declared: [ExplicitRoot; 3] }`; consumed by `RootState::finish`
+  to return `[RootSlot<Sym>; 3]`) where `schema { ... }` enters `Explicit` and
+  always takes precedence over `extend schema { ... }` in every document order
+  (matching `artemis-core`), first-wins holds within each source, every
+  duplicate binding emits `RootEffect::Duplicate` (`"Must provide only one {}
+  type in schema."`), and `finish` fills only `Unbound` slots when `Implicit`;
   `Model::roots` is the single source of truth for root operations. Rules:
+  `Implicit` never holds a schema binding (`ImplicitHasNoSchemaBinding`),
   federation built-in types (`_Any`, `_Service`, ...) are never added in a
   federated subgraph regardless of definition order
   (`FederationTypesAlwaysSkipped`), `extend schema { mutation: ... }` never
@@ -25,9 +31,16 @@ other builds read it.
   default `type Mutation` (`SchemaExtensionRootPreserved`), explicit `schema`
   ignores default names (`ExplicitSchemaIgnoresDefaults`), a shared root type
   is recognized for both operations (`SharedRootRecognizedForBothOps`),
-  `_service` is stripped from `Query` (`ServiceFieldStripped`), and `@external`
-  is never true outside federation (`ExternalOnlyInFederation`). Pinned by
-  `model::tests::model_build_agrees_with_the_model_across_all_orders` and
+  `_service` is stripped from `Query` (`ServiceFieldStripped`), `@external` is
+  never true outside federation (`ExternalOnlyInFederation`), duplicate root
+  bindings keep first-wins with `schema` taking precedence over `extend schema`
+  and emit diagnostics (`DuplicateQuerySchemaWins`, `DuplicateMutExtReported`,
+  `NoSpuriousDupDiag`), and every `schema { ... }` after the first is reported
+  (`"Must provide only one schema definition."`) without binding its roots
+  (`RepeatedSchemaReported`, `NoSpuriousSchemaDiag`). Pinned by
+  `model::tests::root_state_transition_table_agrees_with_model`,
+  `model::tests::model_build_agrees_with_the_model_across_all_orders`,
+  `model::tests::model_build_duplicate_roots_keep_first_wins_and_diagnose`, and
   `tests/suite/implicit_states.rs`.
 - [`Classification.tla`](Classification.tla): per field, what the
   generator emits and which builder call the generated registration makes,
@@ -125,7 +138,7 @@ Invariants named `Probe*` are reachability probes and are *supposed* to be
 listed: each proves the model reaches that situation (every probe in each
 model's `.cfg` must appear). Any other name is a bug in the code or
 in the model; drop the `grep` to see its shortest counterexample. Sizes:
-ModelBuild 1,716 states, Classification 1,536 rows, Naming 2,744, Options 213
+ModelBuild 1,843 states, Classification 1,536 rows, Naming 2,744, Options 213
 (188 `Config` rows + 25 `OutputTarget` states), Output 1,044 states with two
 runs; each runs in seconds.
 

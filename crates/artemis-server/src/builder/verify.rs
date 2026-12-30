@@ -15,7 +15,7 @@ use crate::diagnostics::{Diagnostic, DiagnosticCode, hint};
 use crate::error::RegisteredMapper;
 use crate::lifecycle::{Federation, Stage};
 use crate::loaders::{LoaderFactory, LoaderKey};
-use crate::sdl::{FnvBuildHasher, Kind, ResolvedRoot, SchemaIndex};
+use crate::sdl::{FnvBuildHasher, Kind, PrimaryRoot, ResolvedRoot, SchemaIndex};
 
 use super::wire::{StaticWiringState, WiredCoverage};
 use super::{
@@ -858,6 +858,14 @@ impl<'a> Verifier<'a> {
                 ResolvedRoot::Valid(name)
                 | ResolvedRoot::Missing(name)
                 | ResolvedRoot::NotObject { name, kind: _ } => Some(name),
+                ResolvedRoot::Duplicate {
+                    first,
+                    duplicate: _,
+                } => match first {
+                    PrimaryRoot::Valid(name)
+                    | PrimaryRoot::Missing(name)
+                    | PrimaryRoot::NotObject { name, kind: _ } => Some(name),
+                },
                 ResolvedRoot::Unset => {
                     if self.known {
                         self.diags.push(
@@ -883,11 +891,20 @@ impl<'a> Verifier<'a> {
             Target::Type(_) => return true,
             Target::Root(op) => *op,
         };
-        let diagnostic = match self.index.resolve_root(op) {
+        let primary = match self.index.resolve_root(op) {
             ResolvedRoot::Valid(_) => return true,
             // Reported by `resolve_target`.
             ResolvedRoot::Unset => return false,
-            ResolvedRoot::Missing(name) => Diagnostic::new(
+            ResolvedRoot::Missing(name) => PrimaryRoot::Missing(name),
+            ResolvedRoot::NotObject { name, kind } => PrimaryRoot::NotObject { name, kind },
+            ResolvedRoot::Duplicate {
+                first,
+                duplicate: _,
+            } => first,
+        };
+        let diagnostic = match primary {
+            PrimaryRoot::Valid(_) => return true,
+            PrimaryRoot::Missing(name) => Diagnostic::new(
                 DiagnosticCode::UnknownType,
                 format!(
                     "the schema's {} root type \"{name}\" is not defined.{}",
@@ -896,7 +913,7 @@ impl<'a> Verifier<'a> {
                 ),
             )
             .at(format!("{name}.{field}")),
-            ResolvedRoot::NotObject { name, kind } => Diagnostic::new(
+            PrimaryRoot::NotObject { name, kind } => Diagnostic::new(
                 DiagnosticCode::NotAnObjectType,
                 format!(
                     "\"{name}\" is {}; {} root type must be an object type",
@@ -1037,22 +1054,38 @@ impl<'a> Verifier<'a> {
         if !self.known {
             return true;
         }
-        let message = match self.index.resolve_root(OperationType::Subscription) {
-            ResolvedRoot::Valid(root) if root == type_name => return true,
-            ResolvedRoot::Valid(root) => format!(
+        let primary = match self.index.resolve_root(OperationType::Subscription) {
+            ResolvedRoot::Unset => {
+                self.diags.push(
+                    Diagnostic::new(
+                        DiagnosticCode::NotASubscriptionField,
+                        "subscribe resolvers are registered on root subscription fields, and the \
+                         schema has no subscription root type (register a field resolver instead)",
+                    )
+                    .at(format!("{type_name}.{field}")),
+                );
+                return false;
+            }
+            ResolvedRoot::Valid(root) => PrimaryRoot::Valid(root),
+            ResolvedRoot::Missing(root) => PrimaryRoot::Missing(root),
+            ResolvedRoot::NotObject { name, kind } => PrimaryRoot::NotObject { name, kind },
+            ResolvedRoot::Duplicate {
+                first,
+                duplicate: _,
+            } => first,
+        };
+        let message = match primary {
+            PrimaryRoot::Valid(root) if root == type_name => return true,
+            PrimaryRoot::Valid(root) => format!(
                 "subscribe resolvers are registered on root subscription fields (type \
                  \"{root}\"); this field is not one (register a field resolver instead)"
             ),
-            ResolvedRoot::Unset => "subscribe resolvers are registered on root subscription \
-                 fields, and the schema has no subscription root type (register a field resolver \
-                 instead)"
-                .to_owned(),
-            ResolvedRoot::Missing(root) => format!(
+            PrimaryRoot::Missing(root) => format!(
                 "subscribe resolvers are registered on root subscription fields, and the schema's \
                  subscription root type \"{root}\" is not defined (register a field resolver \
                  instead)"
             ),
-            ResolvedRoot::NotObject { name, kind } => format!(
+            PrimaryRoot::NotObject { name, kind } => format!(
                 "subscribe resolvers are registered on root subscription fields, and the schema's \
                  subscription root type \"{name}\" is {} rather than an object type (register a \
                  field resolver instead)",

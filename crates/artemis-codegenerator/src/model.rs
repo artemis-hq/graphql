@@ -295,22 +295,194 @@ impl FederationMode {
     }
 }
 
+/// One explicit root operation binding (`op: TypeName`) with its source
+/// position for duplicate-root diagnostics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RootBinding {
+    pub(crate) sym: Sym,
+    pub(crate) pos: Pos,
+}
+
+/// Per-operation binding slot while [`RootState`] is [`RootState::Implicit`]:
+/// no `schema { ... }` definition has been seen yet, so only `extend schema`
+/// bindings can exist.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ExtRoot<T> {
+    #[default]
+    Unbound,
+    Bound(T),
+    Duplicate {
+        first: T,
+        duplicate: T,
+    },
+}
+
+impl<T: Copy> ExtRoot<T> {
+    #[deny(clippy::wildcard_enum_match_arm)]
+    const fn into_explicit(self) -> ExplicitRoot<T> {
+        match self {
+            Self::Unbound => ExplicitRoot::Unbound,
+            Self::Bound(t) => ExplicitRoot::FromExt(t),
+            Self::Duplicate { first, duplicate } => {
+                ExplicitRoot::DuplicateFromExt { first, duplicate }
+            }
+        }
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    const fn bind_ext(self, op: OperationType, new: T) -> (Self, RootEffect<T>) {
+        match self {
+            Self::Unbound => (Self::Bound(new), RootEffect::None),
+            Self::Bound(first) => (
+                Self::Duplicate {
+                    first,
+                    duplicate: new,
+                },
+                RootEffect::Duplicate { op, rejected: new },
+            ),
+            Self::Duplicate { first, duplicate } => (
+                Self::Duplicate { first, duplicate },
+                RootEffect::Duplicate { op, rejected: new },
+            ),
+        }
+    }
+}
+
+/// Per-operation binding slot while [`RootState`] is [`RootState::Explicit`].
+/// `schema { ... }` bindings always win over `extend schema { ... }` bindings
+/// regardless of document order (matching `artemis-core`'s ingestion pass
+/// followed by schema-extension application), and first binding wins within
+/// each source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ExplicitRoot<T> {
+    #[default]
+    Unbound,
+    FromSchema(T),
+    FromExt(T),
+    DuplicateFromSchema {
+        first: T,
+        duplicate: T,
+    },
+    DuplicateFromExt {
+        first: T,
+        duplicate: T,
+    },
+}
+
+impl<T: Copy> ExplicitRoot<T> {
+    #[deny(clippy::wildcard_enum_match_arm)]
+    const fn bind_schema(self, op: OperationType, new: T) -> (Self, RootEffect<T>) {
+        match self {
+            Self::Unbound => (Self::FromSchema(new), RootEffect::None),
+            Self::FromSchema(first) => (
+                Self::DuplicateFromSchema {
+                    first,
+                    duplicate: new,
+                },
+                RootEffect::Duplicate { op, rejected: new },
+            ),
+            Self::FromExt(ext_first)
+            | Self::DuplicateFromExt {
+                first: ext_first,
+                duplicate: _,
+            } => (
+                Self::DuplicateFromSchema {
+                    first: new,
+                    duplicate: ext_first,
+                },
+                RootEffect::Duplicate {
+                    op,
+                    rejected: ext_first,
+                },
+            ),
+            Self::DuplicateFromSchema { first, duplicate } => (
+                Self::DuplicateFromSchema { first, duplicate },
+                RootEffect::Duplicate { op, rejected: new },
+            ),
+        }
+    }
+
+    #[deny(clippy::wildcard_enum_match_arm)]
+    const fn bind_ext(self, op: OperationType, new: T) -> (Self, RootEffect<T>) {
+        match self {
+            Self::Unbound => (Self::FromExt(new), RootEffect::None),
+            Self::FromSchema(first) => (
+                Self::DuplicateFromSchema {
+                    first,
+                    duplicate: new,
+                },
+                RootEffect::Duplicate { op, rejected: new },
+            ),
+            Self::FromExt(first) => (
+                Self::DuplicateFromExt {
+                    first,
+                    duplicate: new,
+                },
+                RootEffect::Duplicate { op, rejected: new },
+            ),
+            Self::DuplicateFromSchema { first, duplicate } => (
+                Self::DuplicateFromSchema { first, duplicate },
+                RootEffect::Duplicate { op, rejected: new },
+            ),
+            Self::DuplicateFromExt { first, duplicate } => (
+                Self::DuplicateFromExt { first, duplicate },
+                RootEffect::Duplicate { op, rejected: new },
+            ),
+        }
+    }
+}
+
+/// Resolved state of one root operation slot after [`RootState::finish`]
+/// (`spec/ModelBuild.tla`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum RootSlot<T> {
+    /// No root type was declared (and no implicit default applies).
+    #[default]
+    Unset,
+    /// Bound once (explicitly or via implicit default).
+    Bound(T),
+    /// Declared more than once; keeps first-wins `first` (matching
+    /// `artemis-core`) alongside the first conflicting `duplicate`.
+    Duplicate { first: T, duplicate: T },
+}
+
+impl<T: Copy> RootSlot<T> {
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) const fn winner(self) -> Option<T> {
+        match self {
+            Self::Unset => None,
+            Self::Bound(t) | Self::Duplicate { first: t, .. } => Some(t),
+        }
+    }
+}
+
+/// Diagnostic side effect emitted by [`RootState::transition`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RootEffect<T> {
+    /// No diagnostic to report.
+    None,
+    /// A duplicate root operation binding was rejected (first binding wins;
+    /// `rejected` is the conflicting binding to report).
+    Duplicate { op: OperationType, rejected: T },
+}
+
 /// Explicit root-operation resolution state during [`Model::build`]
-/// (spec/ModelBuild.tla).
+/// (`spec/ModelBuild.tla`). [`finish`](Self::finish) consumes the state and
+/// returns the resolved [`RootSlot`]s, so an event after resolution does not
+/// compile.
 ///
 /// - [`Implicit`](Self::Implicit): no `schema { ... }` definition has been
-///   seen yet. `extend schema { op: T }` records explicit bindings while
-///   keeping default names (`Query`, `Mutation`, `Subscription`) active for
-///   any unbound operation.
+///   seen yet. `extend schema { op: T }` records explicit bindings (first-wins,
+///   emitting [`RootEffect::Duplicate`] on repeats) while keeping default names
+///   (`Query`, `Mutation`, `Subscription`) active for any unbound operation.
 /// - [`Explicit`](Self::Explicit): a `schema { ... }` definition was seen;
-///   only explicitly declared root operations are bound, never default names.
-/// - [`Resolved`](Self::Resolved): `finish()` has applied defaults (if
-///   `Implicit`, only to `None` slots) and frozen the root bindings.
+///   only explicitly declared root operations (with `schema` taking precedence
+///   over `extend schema` and first-wins within each) are bound, never default
+///   names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum RootState<T> {
-    Implicit { roots: [Option<T>; 3] },
-    Explicit { roots: [Option<T>; 3] },
-    Resolved { roots: [Option<T>; 3] },
+    Implicit { declared: [ExtRoot<T>; 3] },
+    Explicit { declared: [ExplicitRoot<T>; 3] },
 }
 
 /// Events that advance [`RootState`].
@@ -318,56 +490,93 @@ pub(crate) enum RootState<T> {
 pub(crate) enum RootEvent<T> {
     /// A `schema { ... }` definition was encountered.
     SchemaDef,
-    /// A `schema { op: T }` or `extend schema { op: T }` root binding.
-    Bind(OperationType, T),
-    /// End of all documents: default object types `[Query, Mutation, Subscription]`.
-    Finish([Option<T>; 3]),
+    /// A `schema { op: T }` root binding.
+    BindSchema(OperationType, T),
+    /// An `extend schema { op: T }` root binding.
+    BindExt(OperationType, T),
 }
 
 impl<T: Copy> RootState<T> {
     pub(crate) const fn new() -> Self {
         Self::Implicit {
-            roots: [None, None, None],
+            declared: [ExtRoot::Unbound; 3],
         }
     }
 
     #[deny(clippy::wildcard_enum_match_arm)]
-    pub(crate) fn transition(self, event: RootEvent<T>) -> Self {
+    pub(crate) fn transition(self, event: RootEvent<T>) -> (Self, RootEffect<T>) {
         match self {
-            Self::Implicit { mut roots } => match event {
-                RootEvent::SchemaDef => Self::Explicit { roots },
-                RootEvent::Bind(op, ty) => {
-                    roots[op_index(op)] = Some(ty);
-                    Self::Implicit { roots }
+            Self::Implicit { mut declared } => match event {
+                RootEvent::SchemaDef => (
+                    Self::Explicit {
+                        declared: declared.map(ExtRoot::into_explicit),
+                    },
+                    RootEffect::None,
+                ),
+                RootEvent::BindSchema(op, ty) => {
+                    let mut explicit = declared.map(ExtRoot::into_explicit);
+                    let idx = op_index(op);
+                    let (next_slot, effect) = explicit[idx].bind_schema(op, ty);
+                    explicit[idx] = next_slot;
+                    (Self::Explicit { declared: explicit }, effect)
                 }
-                RootEvent::Finish(defaults) => {
-                    for i in 0..3 {
-                        if roots[i].is_none() {
-                            roots[i] = defaults[i];
-                        }
-                    }
-                    Self::Resolved { roots }
+                RootEvent::BindExt(op, ty) => {
+                    let idx = op_index(op);
+                    let (next_slot, effect) = declared[idx].bind_ext(op, ty);
+                    declared[idx] = next_slot;
+                    (Self::Implicit { declared }, effect)
                 }
             },
-            Self::Explicit { mut roots } => match event {
-                RootEvent::SchemaDef => Self::Explicit { roots },
-                RootEvent::Bind(op, ty) => {
-                    roots[op_index(op)] = Some(ty);
-                    Self::Explicit { roots }
+            Self::Explicit { mut declared } => match event {
+                RootEvent::SchemaDef => (Self::Explicit { declared }, RootEffect::None),
+                RootEvent::BindSchema(op, ty) => {
+                    let idx = op_index(op);
+                    let (next_slot, effect) = declared[idx].bind_schema(op, ty);
+                    declared[idx] = next_slot;
+                    (Self::Explicit { declared }, effect)
                 }
-                RootEvent::Finish(_) => Self::Resolved { roots },
-            },
-            Self::Resolved { roots } => match event {
-                RootEvent::SchemaDef | RootEvent::Bind(_, _) | RootEvent::Finish(_) => {
-                    Self::Resolved { roots }
+                RootEvent::BindExt(op, ty) => {
+                    let idx = op_index(op);
+                    let (next_slot, effect) = declared[idx].bind_ext(op, ty);
+                    declared[idx] = next_slot;
+                    (Self::Explicit { declared }, effect)
                 }
             },
         }
     }
 
-    pub(crate) const fn roots(&self) -> [Option<T>; 3] {
-        match *self {
-            Self::Implicit { roots } | Self::Explicit { roots } | Self::Resolved { roots } => roots,
+    /// End of all documents: apply default object types `[Query, Mutation,
+    /// Subscription]` to unbound slots when `Implicit`, and freeze the
+    /// resolved [`RootSlot`]s.
+    #[deny(clippy::wildcard_enum_match_arm)]
+    pub(crate) fn finish<U: Copy>(
+        self,
+        defaults: [Option<U>; 3],
+        map_binding: impl Fn(T) -> U,
+    ) -> [RootSlot<U>; 3] {
+        match self {
+            Self::Implicit { declared } => [0, 1, 2].map(|i| match declared[i] {
+                ExtRoot::Unbound => match defaults[i] {
+                    Some(d) => RootSlot::Bound(d),
+                    None => RootSlot::Unset,
+                },
+                ExtRoot::Bound(t) => RootSlot::Bound(map_binding(t)),
+                ExtRoot::Duplicate { first, duplicate } => RootSlot::Duplicate {
+                    first: map_binding(first),
+                    duplicate: map_binding(duplicate),
+                },
+            }),
+            Self::Explicit { declared } => [0, 1, 2].map(|i| match declared[i] {
+                ExplicitRoot::Unbound => RootSlot::Unset,
+                ExplicitRoot::FromSchema(t) | ExplicitRoot::FromExt(t) => {
+                    RootSlot::Bound(map_binding(t))
+                }
+                ExplicitRoot::DuplicateFromSchema { first, duplicate }
+                | ExplicitRoot::DuplicateFromExt { first, duplicate } => RootSlot::Duplicate {
+                    first: map_binding(first),
+                    duplicate: map_binding(duplicate),
+                },
+            }),
         }
     }
 }
@@ -382,7 +591,7 @@ pub(crate) struct Model {
     pub(crate) all_args: Vec<InputValue>,
     index: FxHashMap<CompactStr, usize>,
     /// Single source of truth for root operation bindings `[Query, Mutation, Subscription]`.
-    roots: [Option<Sym>; 3],
+    roots: [RootSlot<Sym>; 3],
     /// Whether the schema is a federation subgraph, detected before merging.
     pub(crate) federation: FederationMode,
 }
@@ -564,7 +773,7 @@ struct Builder<'a> {
     sources: &'a [Source<'a>],
     diags: Vec<Diagnostic>,
     source: usize,
-    root_state: RootState<Sym>,
+    root_state: RootState<RootBinding>,
 }
 
 impl Model {
@@ -603,7 +812,7 @@ impl Model {
                 types: Vec::with_capacity(cap),
                 all_args: Vec::with_capacity(cap),
                 index: FxHashMap::with_capacity_and_hasher(cap, FxBuildHasher::default()),
-                roots: [None, None, None],
+                roots: [RootSlot::Unset; 3],
                 federation,
             },
             names,
@@ -616,8 +825,7 @@ impl Model {
             b.source = i;
             b.add_document(doc);
         }
-        b.finish();
-        (b.model, b.diags)
+        b.finish()
     }
 
     #[inline]
@@ -635,9 +843,17 @@ impl Model {
         self.index.get(name).map(|&i| &self.types[i])
     }
 
+    #[cfg(test)]
+    #[inline]
+    pub(crate) fn root_slot(&self, op: OperationType) -> RootSlot<Sym> {
+        self.roots[op_index(op)]
+    }
+
     #[inline]
     pub(crate) fn root(&self, op: OperationType) -> Option<&str> {
-        self.roots[op_index(op)].map(|sym| self.arena.get(sym))
+        self.roots[op_index(op)]
+            .winner()
+            .map(|sym| self.arena.get(sym))
     }
 
     /// Is `name` bound to at least one root operation (`Query`, `Mutation`, or
@@ -646,7 +862,7 @@ impl Model {
     pub(crate) fn is_root(&self, name: &str) -> bool {
         self.roots
             .iter()
-            .any(|r| r.is_some_and(|sym| self.arena.get(sym) == name))
+            .any(|slot| slot.winner().is_some_and(|sym| self.arena.get(sym) == name))
     }
 
     /// Is `name` bound as the root type for `op`? Derived directly from
@@ -682,29 +898,69 @@ impl Builder<'_> {
         self.diags.last_mut().expect("just pushed")
     }
 
-    fn add_document(&mut self, doc: ast::Document) {
-        for def in doc.definitions {
-            match def {
-                ast::Definition::Schema(s) => {
-                    self.root_state = self.root_state.transition(RootEvent::SchemaDef);
-                    self.add_roots(s.root_operation_types);
-                }
-                ast::Definition::SchemaExtension(s) => {
-                    self.add_roots(s.root_operation_types);
-                }
-                ast::Definition::Type(t) => self.add_type(t),
-                ast::Definition::TypeExtension(t) => self.add_extension(t),
-                _ => {}
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn advance_roots(&mut self, event: RootEvent<RootBinding>) {
+        let (next, effect) = self.root_state.transition(event);
+        self.root_state = next;
+        match effect {
+            RootEffect::None => {}
+            RootEffect::Duplicate { op, rejected } => {
+                self.error(
+                    rejected.pos,
+                    format!("Must provide only one {} type in schema.", op.as_str()),
+                );
             }
         }
     }
 
-    fn add_roots(&mut self, roots: Vec<ast::RootOperationTypeDefinition>) {
+    #[deny(clippy::wildcard_enum_match_arm)]
+    fn add_document(&mut self, doc: ast::Document) {
+        for def in doc.definitions {
+            match def {
+                ast::Definition::Schema(s) => match self.root_state {
+                    RootState::Implicit { .. } => {
+                        self.advance_roots(RootEvent::SchemaDef);
+                        self.add_schema_roots(s.root_operation_types);
+                    }
+                    // Like `artemis-core`: every `schema { ... }` after the
+                    // first is an error and its roots never bind.
+                    RootState::Explicit { .. } => {
+                        let pos = self.pos(s.span);
+                        self.error(pos, "Must provide only one schema definition.");
+                    }
+                },
+                ast::Definition::SchemaExtension(s) => {
+                    self.add_ext_roots(s.root_operation_types);
+                }
+                ast::Definition::Type(t) => self.add_type(t),
+                ast::Definition::TypeExtension(t) => self.add_extension(t),
+                ast::Definition::Directive(_)
+                | ast::Definition::DirectiveExtension(_)
+                | ast::Definition::Operation(_)
+                | ast::Definition::Fragment(_) => {}
+            }
+        }
+    }
+
+    fn add_schema_roots(&mut self, roots: Vec<ast::RootOperationTypeDefinition>) {
         for r in roots {
             let sym = self.model.arena.push(r.type_name.value.as_str());
-            self.root_state = self
-                .root_state
-                .transition(RootEvent::Bind(r.operation_type, sym));
+            let pos = self.pos(r.span);
+            self.advance_roots(RootEvent::BindSchema(
+                r.operation_type,
+                RootBinding { sym, pos },
+            ));
+        }
+    }
+
+    fn add_ext_roots(&mut self, roots: Vec<ast::RootOperationTypeDefinition>) {
+        for r in roots {
+            let sym = self.model.arena.push(r.type_name.value.as_str());
+            let pos = self.pos(r.span);
+            self.advance_roots(RootEvent::BindExt(
+                r.operation_type,
+                RootBinding { sym, pos },
+            ));
         }
     }
 
@@ -1046,10 +1302,18 @@ impl Builder<'_> {
         }
     }
 
-    fn finish(&mut self) {
+    fn finish(self) -> (Model, Vec<Diagnostic>) {
+        let Self {
+            mut model,
+            names: _,
+            sources,
+            mut diags,
+            source: _,
+            root_state,
+        } = self;
         for name in BUILTIN_SCALARS {
-            if !self.model.index.contains_key(name) {
-                let sym = self.model.arena.push(name);
+            if !model.index.contains_key(name) {
+                let sym = model.arena.push(name);
                 let mut t = TypeDef::new(
                     sym,
                     Kind::Scalar,
@@ -1060,203 +1324,254 @@ impl Builder<'_> {
                 );
                 t.builtin = true;
                 t.defined = true;
-                let idx = self.model.types.len();
-                self.model.index.insert(CompactStr::new(name), idx);
-                self.model.types.push(t);
+                let idx = model.types.len();
+                model.index.insert(CompactStr::new(name), idx);
+                model.types.push(t);
             }
         }
         let default_root = |name: &str| {
-            self.model
+            model
                 .index
                 .get(name)
-                .filter(|&&idx| self.model.types[idx].kind == Kind::Object)
-                .map(|&idx| self.model.types[idx].name)
+                .filter(|&&idx| model.types[idx].kind == Kind::Object)
+                .map(|&idx| model.types[idx].name)
         };
         let defaults = [
             default_root("Query"),
             default_root("Mutation"),
             default_root("Subscription"),
         ];
-        self.root_state = self.root_state.transition(RootEvent::Finish(defaults));
-        self.model.roots = self.root_state.roots();
-        if self.model.federation.is_federated()
-            && let Some(query_sym) = self.model.roots[0]
-            && let Some(&i) = self.model.index.get(self.model.arena.get(query_sym))
+        model.roots = root_state.finish(defaults, |b| b.sym);
+        if model.federation.is_federated()
+            && let Some(query_sym) = model.roots[0].winner()
+            && let Some(&i) = model.index.get(model.arena.get(query_sym))
         {
-            let arena = &self.model.arena;
-            self.model.types[i]
+            let arena = &model.arena;
+            model.types[i]
                 .fields
                 .retain(|f| !matches!(arena.get(f.name), "_service" | "_entities"));
         }
-        self.check_references();
-        self.check_input_default_cycles();
+        check_declared_roots(
+            &model,
+            sources,
+            root_state.finish([None; 3], |b| b),
+            &mut diags,
+        );
+        check_references(&model, sources, &mut diags);
+        check_input_default_cycles(&model, sources, &mut diags);
+        (model, diags)
     }
+}
 
-    fn check_type(
-        &self,
-        ty: &TypeRef,
-        pos: Pos,
-        output: bool,
-        owner: impl FnOnce() -> String,
-        diags: &mut Vec<Diagnostic>,
-    ) {
-        let name = ty.base(&self.model.arena);
-        if matches!(name, "String" | "ID" | "Int" | "Boolean" | "Float") {
-            return;
-        }
-        let (what, ok) = match self.model.get(name) {
+/// Reject explicitly declared roots (the winner, when declared more than once)
+/// that name a missing or non-object type. The federation transform defines a
+/// subgraph's missing query root itself, so that one is accepted.
+fn check_declared_roots(
+    model: &Model,
+    sources: &[Source<'_>],
+    declared: [RootSlot<RootBinding>; 3],
+    diags: &mut Vec<Diagnostic>,
+) {
+    for op in [
+        OperationType::Query,
+        OperationType::Mutation,
+        OperationType::Subscription,
+    ] {
+        let Some(binding) = declared[op_index(op)].winner() else {
+            continue;
+        };
+        let name = model.str(binding.sym);
+        match model.get(name).map(|t| t.kind) {
+            Some(Kind::Object) => {}
+            Some(kind) => diags.push(Diagnostic::new(
+                location(sources, binding.pos),
+                format!(
+                    "the schema's {} root type `{name}` is {}, not an object type",
+                    op.as_str(),
+                    kind.describe()
+                ),
+            )),
+            None if op == OperationType::Query && model.federation.is_federated() => {}
             None => {
-                let owner = owner();
                 let mut d = Diagnostic::new(
-                    location(self.sources, pos),
-                    format!("`{owner}` refers to unknown type `{name}`"),
+                    location(sources, binding.pos),
+                    format!(
+                        "the schema's {} root type `{name}` is not defined",
+                        op.as_str()
+                    ),
                 );
-                d.help = self.suggest(name);
+                d.help = suggest_type(model, name);
                 diags.push(d);
-                return;
             }
-            Some(t) if output => ("an output", t.kind.is_output()),
-            Some(t) => ("an input", t.kind.is_input()),
-        };
-        if !ok {
+        }
+    }
+}
+
+fn check_type(
+    model: &Model,
+    sources: &[Source<'_>],
+    ty: &TypeRef,
+    pos: Pos,
+    output: bool,
+    owner: impl FnOnce() -> String,
+    diags: &mut Vec<Diagnostic>,
+) {
+    let name = ty.base(&model.arena);
+    if matches!(name, "String" | "ID" | "Int" | "Boolean" | "Float") {
+        return;
+    }
+    let (what, ok) = match model.get(name) {
+        None => {
             let owner = owner();
-            let kind = self.model.get(name).map_or("", |t| t.kind.describe());
-            diags.push(Diagnostic::new(
-                location(self.sources, pos),
-                format!("`{owner}` must have {what} type, but `{name}` is {kind}"),
-            ));
-        }
-    }
-
-    fn suggest(&self, name: &str) -> Option<String> {
-        crate::plan::did_you_mean(
-            name,
-            self.model.types.iter().map(|t| self.model.str(t.name)),
-        )
-    }
-
-    fn check_references(&mut self) {
-        let mut new_diags = Vec::new();
-        for t in &self.model.types {
-            let tname = self.model.str(t.name);
-            for f in &t.fields {
-                let fname = self.model.str(f.name);
-                self.check_type(
-                    &f.ty,
-                    f.ty_pos,
-                    true,
-                    || format!("{tname}.{fname}"),
-                    &mut new_diags,
-                );
-                for a in self.model.field_args(f) {
-                    self.check_type(
-                        &a.ty,
-                        a.ty_pos,
-                        false,
-                        || format!("{tname}.{fname}({}:)", self.model.str(a.name)),
-                        &mut new_diags,
-                    );
-                }
-            }
-            for v in &t.input_fields {
-                self.check_type(
-                    &v.ty,
-                    v.ty_pos,
-                    false,
-                    || format!("{tname}.{}", self.model.str(v.name)),
-                    &mut new_diags,
-                );
-            }
-            for &(m_sym, pos) in &t.members {
-                let m = self.model.str(m_sym);
-                match self.model.get(m).map(|d| d.kind) {
-                    Some(Kind::Object) => {}
-                    Some(k) => {
-                        new_diags.push(Diagnostic::new(
-                            location(self.sources, pos),
-                            format!(
-                                "`{tname}` refers to `{m}` as {}, but it is {}",
-                                Kind::Object.describe(),
-                                k.describe()
-                            ),
-                        ));
-                    }
-                    None => {
-                        let mut d = Diagnostic::new(
-                            location(self.sources, pos),
-                            format!("`{tname}` refers to unknown type `{m}`"),
-                        );
-                        d.help = self.suggest(m);
-                        new_diags.push(d);
-                    }
-                }
-            }
-            for &(i_sym, pos) in &t.implements {
-                let i = self.model.str(i_sym);
-                match self.model.get(i).map(|d| d.kind) {
-                    Some(Kind::Interface) => {}
-                    Some(k) => {
-                        new_diags.push(Diagnostic::new(
-                            location(self.sources, pos),
-                            format!(
-                                "`{tname}` refers to `{i}` as {}, but it is {}",
-                                Kind::Interface.describe(),
-                                k.describe()
-                            ),
-                        ));
-                    }
-                    None => {
-                        let mut d = Diagnostic::new(
-                            location(self.sources, pos),
-                            format!("`{tname}` refers to unknown type `{i}`"),
-                        );
-                        d.help = self.suggest(i);
-                        new_diags.push(d);
-                    }
-                }
-            }
-        }
-        self.diags.extend(new_diags);
-    }
-
-    /// Reject input-object field defaults whose expansion cycles
-    /// (GraphQL spec, Input Objects type validation:
-    /// `InputObjectDefaultValueHasCycle`).
-    fn check_input_default_cycles(&mut self) {
-        let has_candidate = self.model.types.iter().any(|t| {
-            t.kind == Kind::InputObject
-                && t.input_fields.iter().any(|f| {
-                    f.default.is_some()
-                        && self
-                            .model
-                            .get(f.ty.base(&self.model.arena))
-                            .is_some_and(|target| target.kind == Kind::InputObject)
-                })
-        });
-        if !has_candidate {
+            let mut d = Diagnostic::new(
+                location(sources, pos),
+                format!("`{owner}` refers to unknown type `{name}`"),
+            );
+            d.help = suggest_type(model, name);
+            diags.push(d);
             return;
         }
+        Some(t) if output => ("an output", t.kind.is_output()),
+        Some(t) => ("an input", t.kind.is_input()),
+    };
+    if !ok {
+        let owner = owner();
+        let kind = model.get(name).map_or("", |t| t.kind.describe());
+        diags.push(Diagnostic::new(
+            location(sources, pos),
+            format!("`{owner}` must have {what} type, but `{name}` is {kind}"),
+        ));
+    }
+}
 
-        let mut checker = DefaultCycleChecker {
-            model: &self.model,
-            sources: self.sources,
-            state: FxHashMap::default(),
-            reported: FxHashSet::default(),
-            trace: Vec::new(),
-            diags: Vec::new(),
-        };
-        for (type_idx, ty) in self.model.types.iter().enumerate() {
-            if ty.kind != Kind::InputObject {
-                continue;
+fn suggest_type(model: &Model, name: &str) -> Option<String> {
+    crate::plan::did_you_mean(name, model.types.iter().map(|t| model.str(t.name)))
+}
+
+fn check_references(model: &Model, sources: &[Source<'_>], diags: &mut Vec<Diagnostic>) {
+    for t in &model.types {
+        let tname = model.str(t.name);
+        for f in &t.fields {
+            let fname = model.str(f.name);
+            check_type(
+                model,
+                sources,
+                &f.ty,
+                f.ty_pos,
+                true,
+                || format!("{tname}.{fname}"),
+                diags,
+            );
+            for a in model.field_args(f) {
+                check_type(
+                    model,
+                    sources,
+                    &a.ty,
+                    a.ty_pos,
+                    false,
+                    || format!("{tname}.{fname}({}:)", model.str(a.name)),
+                    diags,
+                );
             }
-            for (field_idx, field) in ty.input_fields.iter().enumerate() {
-                if field.default.is_some() {
-                    checker.visit_field_default(type_idx, field_idx);
+        }
+        for v in &t.input_fields {
+            check_type(
+                model,
+                sources,
+                &v.ty,
+                v.ty_pos,
+                false,
+                || format!("{tname}.{}", model.str(v.name)),
+                diags,
+            );
+        }
+        for &(m_sym, pos) in &t.members {
+            let m = model.str(m_sym);
+            match model.get(m).map(|d| d.kind) {
+                Some(Kind::Object) => {}
+                Some(k) => {
+                    diags.push(Diagnostic::new(
+                        location(sources, pos),
+                        format!(
+                            "`{tname}` refers to `{m}` as {}, but it is {}",
+                            Kind::Object.describe(),
+                            k.describe()
+                        ),
+                    ));
+                }
+                None => {
+                    let mut d = Diagnostic::new(
+                        location(sources, pos),
+                        format!("`{tname}` refers to unknown type `{m}`"),
+                    );
+                    d.help = suggest_type(model, m);
+                    diags.push(d);
                 }
             }
         }
-        self.diags.extend(checker.diags);
+        for &(i_sym, pos) in &t.implements {
+            let i = model.str(i_sym);
+            match model.get(i).map(|d| d.kind) {
+                Some(Kind::Interface) => {}
+                Some(k) => {
+                    diags.push(Diagnostic::new(
+                        location(sources, pos),
+                        format!(
+                            "`{tname}` refers to `{i}` as {}, but it is {}",
+                            Kind::Interface.describe(),
+                            k.describe()
+                        ),
+                    ));
+                }
+                None => {
+                    let mut d = Diagnostic::new(
+                        location(sources, pos),
+                        format!("`{tname}` refers to unknown type `{i}`"),
+                    );
+                    d.help = suggest_type(model, i);
+                    diags.push(d);
+                }
+            }
+        }
     }
+}
+
+/// Reject input-object field defaults whose expansion cycles
+/// (GraphQL spec, Input Objects type validation:
+/// `InputObjectDefaultValueHasCycle`).
+fn check_input_default_cycles(model: &Model, sources: &[Source<'_>], diags: &mut Vec<Diagnostic>) {
+    let has_candidate = model.types.iter().any(|t| {
+        t.kind == Kind::InputObject
+            && t.input_fields.iter().any(|f| {
+                f.default.is_some()
+                    && model
+                        .get(f.ty.base(&model.arena))
+                        .is_some_and(|target| target.kind == Kind::InputObject)
+            })
+    });
+    if !has_candidate {
+        return;
+    }
+
+    let mut checker = DefaultCycleChecker {
+        model,
+        sources,
+        state: FxHashMap::default(),
+        reported: FxHashSet::default(),
+        trace: Vec::new(),
+        diags: Vec::new(),
+    };
+    for (type_idx, ty) in model.types.iter().enumerate() {
+        if ty.kind != Kind::InputObject {
+            continue;
+        }
+        for (field_idx, field) in ty.input_fields.iter().enumerate() {
+            if field.default.is_some() {
+                checker.visit_field_default(type_idx, field_idx);
+            }
+        }
+    }
+    diags.extend(checker.diags);
 }
 
 /// Explicit 3-state DFS visit state for [`DefaultCycleChecker`].
@@ -1511,6 +1826,362 @@ mod tests {
                 .field("x", &model.arena)
                 .unwrap()
                 .external
+        );
+    }
+
+    /// Table-driven conformance test pinning every `(RootState, RootEvent)`
+    /// transition, emitted [`RootEffect`], and `finish` against
+    /// `spec/ModelBuild.tla`.
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn root_state_transition_table_agrees_with_model() {
+        // 1. Implicit + BindExt: Unbound -> Bound -> Duplicate (absorbing, first-wins).
+        let (imp_bound, eff) =
+            RootState::new().transition(RootEvent::BindExt(OperationType::Mutation, "ExtM1"));
+        assert_eq!(eff, RootEffect::None);
+        assert_eq!(
+            imp_bound,
+            RootState::Implicit {
+                declared: [ExtRoot::Unbound, ExtRoot::Bound("ExtM1"), ExtRoot::Unbound],
+            }
+        );
+
+        let (imp_dup, eff) =
+            imp_bound.transition(RootEvent::BindExt(OperationType::Mutation, "ExtM2"));
+        assert_eq!(
+            eff,
+            RootEffect::Duplicate {
+                op: OperationType::Mutation,
+                rejected: "ExtM2",
+            }
+        );
+        assert_eq!(
+            imp_dup,
+            RootState::Implicit {
+                declared: [
+                    ExtRoot::Unbound,
+                    ExtRoot::Duplicate {
+                        first: "ExtM1",
+                        duplicate: "ExtM2",
+                    },
+                    ExtRoot::Unbound,
+                ],
+            }
+        );
+
+        let (imp_dup_again, eff) =
+            imp_dup.transition(RootEvent::BindExt(OperationType::Mutation, "ExtM3"));
+        assert_eq!(imp_dup_again, imp_dup);
+        assert_eq!(
+            eff,
+            RootEffect::Duplicate {
+                op: OperationType::Mutation,
+                rejected: "ExtM3",
+            }
+        );
+
+        // 2. Implicit + SchemaDef promotes ExtRoot -> ExplicitRoot with no effect.
+        let (exp_from_ext, eff) = imp_bound.transition(RootEvent::SchemaDef);
+        assert_eq!(eff, RootEffect::None);
+        assert_eq!(
+            exp_from_ext,
+            RootState::Explicit {
+                declared: [
+                    ExplicitRoot::Unbound,
+                    ExplicitRoot::FromExt("ExtM1"),
+                    ExplicitRoot::Unbound,
+                ],
+            }
+        );
+        assert_eq!(
+            exp_from_ext.transition(RootEvent::SchemaDef),
+            (exp_from_ext, RootEffect::None)
+        );
+
+        let (exp_dup_from_ext, eff) = imp_dup.transition(RootEvent::SchemaDef);
+        assert_eq!(eff, RootEffect::None);
+        assert_eq!(
+            exp_dup_from_ext,
+            RootState::Explicit {
+                declared: [
+                    ExplicitRoot::Unbound,
+                    ExplicitRoot::DuplicateFromExt {
+                        first: "ExtM1",
+                        duplicate: "ExtM2",
+                    },
+                    ExplicitRoot::Unbound,
+                ],
+            }
+        );
+
+        // 3. Implicit + BindSchema promotes directly to Explicit with schema precedence.
+        assert_eq!(
+            RootState::new().transition(RootEvent::BindSchema(OperationType::Query, "SchemaQ")),
+            (
+                RootState::Explicit {
+                    declared: [
+                        ExplicitRoot::FromSchema("SchemaQ"),
+                        ExplicitRoot::Unbound,
+                        ExplicitRoot::Unbound,
+                    ],
+                },
+                RootEffect::None,
+            )
+        );
+        assert_eq!(
+            imp_bound.transition(RootEvent::BindSchema(OperationType::Mutation, "SchemaM")),
+            (
+                RootState::Explicit {
+                    declared: [
+                        ExplicitRoot::Unbound,
+                        ExplicitRoot::DuplicateFromSchema {
+                            first: "SchemaM",
+                            duplicate: "ExtM1",
+                        },
+                        ExplicitRoot::Unbound,
+                    ],
+                },
+                RootEffect::Duplicate {
+                    op: OperationType::Mutation,
+                    rejected: "ExtM1",
+                },
+            )
+        );
+        assert_eq!(
+            imp_dup.transition(RootEvent::BindSchema(OperationType::Mutation, "SchemaM")),
+            (
+                RootState::Explicit {
+                    declared: [
+                        ExplicitRoot::Unbound,
+                        ExplicitRoot::DuplicateFromSchema {
+                            first: "SchemaM",
+                            duplicate: "ExtM1",
+                        },
+                        ExplicitRoot::Unbound,
+                    ],
+                },
+                RootEffect::Duplicate {
+                    op: OperationType::Mutation,
+                    rejected: "ExtM1",
+                },
+            )
+        );
+
+        // 4. Explicit + BindSchema and Explicit + BindExt across all 5 ExplicitRoot states.
+        let (exp_schema, eff) =
+            RootState::new().transition(RootEvent::BindSchema(OperationType::Query, "SchemaQ1"));
+        assert_eq!(eff, RootEffect::None);
+        let (exp_schema_dup, eff) =
+            exp_schema.transition(RootEvent::BindSchema(OperationType::Query, "SchemaQ2"));
+        assert_eq!(
+            eff,
+            RootEffect::Duplicate {
+                op: OperationType::Query,
+                rejected: "SchemaQ2",
+            }
+        );
+        assert_eq!(
+            exp_schema_dup,
+            RootState::Explicit {
+                declared: [
+                    ExplicitRoot::DuplicateFromSchema {
+                        first: "SchemaQ1",
+                        duplicate: "SchemaQ2",
+                    },
+                    ExplicitRoot::Unbound,
+                    ExplicitRoot::Unbound,
+                ],
+            }
+        );
+        assert_eq!(
+            exp_schema_dup.transition(RootEvent::BindSchema(OperationType::Query, "SchemaQ3")),
+            (
+                exp_schema_dup,
+                RootEffect::Duplicate {
+                    op: OperationType::Query,
+                    rejected: "SchemaQ3",
+                },
+            )
+        );
+        assert_eq!(
+            exp_schema_dup.transition(RootEvent::BindExt(OperationType::Query, "ExtQ")),
+            (
+                exp_schema_dup,
+                RootEffect::Duplicate {
+                    op: OperationType::Query,
+                    rejected: "ExtQ",
+                },
+            )
+        );
+        assert_eq!(
+            exp_schema.transition(RootEvent::BindExt(OperationType::Query, "ExtQ")),
+            (
+                RootState::Explicit {
+                    declared: [
+                        ExplicitRoot::DuplicateFromSchema {
+                            first: "SchemaQ1",
+                            duplicate: "ExtQ",
+                        },
+                        ExplicitRoot::Unbound,
+                        ExplicitRoot::Unbound,
+                    ],
+                },
+                RootEffect::Duplicate {
+                    op: OperationType::Query,
+                    rejected: "ExtQ",
+                },
+            )
+        );
+        assert_eq!(
+            exp_from_ext.transition(RootEvent::BindSchema(OperationType::Mutation, "SchemaM")),
+            (
+                RootState::Explicit {
+                    declared: [
+                        ExplicitRoot::Unbound,
+                        ExplicitRoot::DuplicateFromSchema {
+                            first: "SchemaM",
+                            duplicate: "ExtM1",
+                        },
+                        ExplicitRoot::Unbound,
+                    ],
+                },
+                RootEffect::Duplicate {
+                    op: OperationType::Mutation,
+                    rejected: "ExtM1",
+                },
+            )
+        );
+        assert_eq!(
+            exp_dup_from_ext.transition(RootEvent::BindSchema(OperationType::Mutation, "SchemaM")),
+            (
+                RootState::Explicit {
+                    declared: [
+                        ExplicitRoot::Unbound,
+                        ExplicitRoot::DuplicateFromSchema {
+                            first: "SchemaM",
+                            duplicate: "ExtM1",
+                        },
+                        ExplicitRoot::Unbound,
+                    ],
+                },
+                RootEffect::Duplicate {
+                    op: OperationType::Mutation,
+                    rejected: "ExtM1",
+                },
+            )
+        );
+        assert_eq!(
+            exp_dup_from_ext.transition(RootEvent::BindExt(OperationType::Mutation, "ExtM3")),
+            (
+                exp_dup_from_ext,
+                RootEffect::Duplicate {
+                    op: OperationType::Mutation,
+                    rejected: "ExtM3",
+                },
+            )
+        );
+
+        // 5. Finish from Implicit applies defaults only to Unbound slots;
+        //    Finish from Explicit never applies defaults.
+        let defaults = [Some("Query"), Some("Mutation"), None];
+        assert_eq!(
+            imp_dup.finish(defaults, |s| s),
+            [
+                RootSlot::Bound("Query"),
+                RootSlot::Duplicate {
+                    first: "ExtM1",
+                    duplicate: "ExtM2",
+                },
+                RootSlot::Unset,
+            ]
+        );
+        assert_eq!(
+            exp_schema_dup.finish(defaults, |s| s),
+            [
+                RootSlot::Duplicate {
+                    first: "SchemaQ1",
+                    duplicate: "SchemaQ2",
+                },
+                RootSlot::Unset,
+                RootSlot::Unset,
+            ]
+        );
+    }
+
+    /// Duplicate root operation bindings keep first-wins (with `schema` taking
+    /// precedence over `extend schema` in every document order) and emit
+    /// `"Must provide only one {} type in schema."` diagnostics matching
+    /// `artemis-core`.
+    #[test]
+    fn model_build_duplicate_roots_keep_first_wins_and_diagnose() {
+        // 1. `schema { query: A }` + `extend schema { query: B }` across all permutations.
+        let parts = [
+            "schema { query: A }",
+            "extend schema { query: B }",
+            "type A { a: Int }",
+            "type B { b: Int }",
+        ];
+        for perm in permutations(&parts) {
+            let sdl = perm.join("\n");
+            let (model, diags) = Model::build(&[src(&sdl)]);
+            assert_eq!(
+                model.root(OperationType::Query),
+                Some("A"),
+                "schema must win over extend schema:\n{sdl}"
+            );
+            assert!(model.is_root("A"), "{sdl}");
+            assert!(!model.is_root("B"), "{sdl}");
+            assert!(
+                matches!(model.root_slot(OperationType::Query), RootSlot::Duplicate { first, duplicate }
+                    if model.str(first) == "A" && model.str(duplicate) == "B"),
+                "{sdl}"
+            );
+            assert_eq!(
+                diags.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(),
+                ["Must provide only one query type in schema."],
+                "{sdl}"
+            );
+        }
+
+        // 2. Duplicate inside one `schema` block.
+        let (model, diags) = Model::build(&[src(
+            "schema { query: A, query: B } type A { a: Int } type B { b: Int }",
+        )]);
+        assert_eq!(model.root(OperationType::Query), Some("A"));
+        assert_eq!(
+            diags.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(),
+            ["Must provide only one query type in schema."]
+        );
+
+        // 3. Duplicate across two `extend schema` blocks without `schema`:
+        //    preserves implicit `Query`, keeps first extension `M1`.
+        let (model, diags) = Model::build(&[src(
+            "type Query { q: Int } type M1 { a: Int } type M2 { b: Int }
+             extend schema { mutation: M1 }
+             extend schema { mutation: M2 }",
+        )]);
+        assert_eq!(model.root(OperationType::Query), Some("Query"));
+        assert_eq!(model.root(OperationType::Mutation), Some("M1"));
+        assert!(model.is_root("M1"));
+        assert!(!model.is_root("M2"));
+        assert_eq!(
+            diags.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(),
+            ["Must provide only one mutation type in schema."]
+        );
+
+        // 4. Two extensions before `schema { query: A }`: `schema` wins and both
+        //    conflicting extension bindings are reported.
+        let (model, diags) = Model::build(&[src("extend schema { query: B }
+             extend schema { query: C }
+             schema { query: A }
+             type A { a: Int } type B { b: Int } type C { c: Int }")]);
+        assert_eq!(model.root(OperationType::Query), Some("A"));
+        assert_eq!(
+            diags.iter().map(|d| d.message.as_str()).collect::<Vec<_>>(),
+            [
+                "Must provide only one query type in schema.",
+                "Must provide only one query type in schema.",
+            ]
         );
     }
 }
